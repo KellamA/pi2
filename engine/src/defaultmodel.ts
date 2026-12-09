@@ -76,9 +76,12 @@ export async function defaultModel(): Promise<ModelRef> {
 const hiddenModel = (model: ModelRef) => settings.hiddenModels?.[model.provider]?.includes(model.modelId) === true;
 export const sameModel = (a: ModelRef | null | undefined, b: ModelRef | null | undefined) => a?.provider === b?.provider && a?.modelId === b?.modelId;
 
+/** A catalog lookup for commits, without asking a provider. */
+export const offersModel = (model: ModelRef): boolean => providers?.models.getModel(model.provider, model.modelId) !== undefined;
+
 /** The thinking level of a conversation on the default model: the one chosen with it in Settings, else the model's own. */
 export function defaultModelThinking(model: ModelRef): string | null {
-	const chosen = settings.agentDefault;
+	const chosen = settings?.agentDefault;
 	return chosen !== undefined && chosen.thinkingLevel !== null && sameModel(chosen.model, model) ? chosen.thinkingLevel : defaultThinking(model);
 }
 

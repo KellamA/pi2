@@ -10,7 +10,7 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +21,9 @@ const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-agentmodel-work-"))
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-agentmodel-${process.pid}`);
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
-const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_DEMO_TEXT_MODEL: "1", PI2_APP_BUNDLE: standInApp() };
+const summaryGate = join(scratch, "summary");
+const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_DEMO_TEXT_MODEL: "1",
+	PI2_DEMO_COMPACTION_GATE: summaryGate, PI2_APP_BUNDLE: standInApp() };
 
 /** Lets every command still waiting go, so that none outlives the test. */
 const all = join(scratch, "all-gates");
@@ -113,9 +115,8 @@ class Client extends EngineClient {
 const same = (a: Ref | null | undefined, b: Ref) => a?.provider === b.provider && a?.modelId === b.modelId;
 
 engine = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
-const client = await Client.connect(engine, home);
+let c = await Client.connect(engine, home);
 try {
-	const c = client;
 	await c.until("first events", () => c.events.providers && c.events.agents && c.events.projects);
 
 	// ---- In no project, and chats: their own model, as before
@@ -168,6 +169,32 @@ try {
 	assert.equal(await c.answeredBy(own, "still"), "demo-1", "one with a model of its own keeps it");
 	step("a conversation working as its agent's model changed finishes on the old model, and runs on the new one after");
 
+	// Manual compaction holds a queued input without a live run. Its completion drains the queue without another submit.
+	await c.setModel(builder, demo, "high");
+	assert.equal(await c.answeredBy(busy, `/compaction-history ${"keep context long enough for a cut ".repeat(2_800)}`), "demo-1");
+	writeFileSync(summaryGate, "succeed");
+	await c.call("conversation.compact", { id: busy });
+	await c.until("the manual summary is waiting", () => existsSync(`${summaryGate}.started`));
+	const queuedGate = join(scratch, "queued-gate");
+	const { submissionId } = await c.call("submit", { id: busy, text: `/bash until [ -e '${queuedGate}' ] || [ -e '${all}' ]; do sleep 0.05; done; echo queued` });
+	const queuedStatus = async () => (await c.call("submission.get", { id: busy, submissionId })).submission;
+	assert.equal((await queuedStatus()).status, "queued");
+	await c.setModel(builder, text, "low");
+	c.close();
+	await stop(engine);
+	engine = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
+	c = await Client.connect(engine, home);
+	for (const id of [busy, orchestrator, plain, chat]) await c.open(id);
+	assert.equal((await queuedStatus()).status, "queued", "the same input is queued after restart");
+	rmSync(summaryGate);
+	await c.until("the queued input's command running", () => c.state(busy)?.busy === true && c.state(busy)?.tools.some((tool: any) => tool.name === "bash" && tool.status === "running"));
+	// While busy the state reports the model and thinking actually written at placement, not the idle preview.
+	assert.deepEqual({ model: c.model(busy), thinking: c.state(busy).agent.thinkingLevel }, { model: text, thinking: "low" });
+	writeFileSync(queuedGate, "");
+	const answered = await c.until("the queued submission answered", () => c.state(busy)?.busy === false && c.answers(busy).at(-1)?.text.includes("queued") && c.answers(busy).at(-1));
+	assert.equal(answered.model, "demo-text");
+	step("a queued input placed after restart runs on its agent's new model and thinking level");
+
 	// The orchestrator's conversation follows its agent: the hub's bar changes the agent alone.
 	const orchestratorId = (await c.call("projects.list")).projects.find((row: any) => row.id === projectId).orchestratorId as string;
 	assert.equal(await c.answeredBy(orchestrator, "hello"), "demo-1");
@@ -213,7 +240,7 @@ try {
 	assert.ok(same(c.agent(waiter).model, standInModel), "nor does it change the agent");
 	step("a model chosen with Carry on with… holds for that run, and the next message runs on the agent's model");
 } finally {
-	client.close();
+	c.close();
 	await stop(engine);
 	standIn.close();
 }

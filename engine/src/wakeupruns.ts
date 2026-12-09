@@ -144,7 +144,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		const conversation = entry?.teams[wake.team]?.conversation;
 		if (!preview) return refuse("preview");
 		if (conversation == null) return refuse("standing");
-		const admission = await wakeAdmissionIn(tx, conversation, req.now?.from);
+		const admission = await wakeAdmissionIn(tx, conversation, req.now?.from, "nextIdle");
 		if (!("target" in admission) || admission.target.projectId !== wake.projectId || admission.target.team !== wake.team) {
 			return refuse(admission.kind === "hold" && admission.why !== "limit" ? admission.why : "standing");
 		}

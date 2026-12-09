@@ -25,7 +25,7 @@ import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -35,6 +35,7 @@ import { KeychainObjects } from "../src/credentials.ts";
 import { PROJECT_DELETED, Projects } from "../src/projects.ts";
 import { Agents, Library } from "../src/state.ts";
 import { copyAgentValues, variables, VariableValues, variablesAccount } from "../src/variables.ts";
+import { variableEngineArgs, variableObjects, VARIABLE_STORE_FILE } from "./fixtures/variable-store.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // Commits made here use a fixed identity and none of the person's own git settings.
@@ -46,9 +47,8 @@ process.env.PI2_LOGIN_SHELL ??= "off";
 // Allow everything is turned on only from the app (#504): a stand-in takes this test's connections for it.
 process.env.PI2_APP_BUNDLE = standInApp();
 
-const home = mkdtempSync(join(tmpdir(), "pi2-carry-"));
+const home = realpathSync(mkdtempSync(join(tmpdir(), "pi2-carry-")));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-carry-work-")));
-const main = join(import.meta.dirname, "..", "src", "main.ts");
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-carryover-${process.pid}`);
 const secretsGate = join(work, "secrets-gate");
 const commitGate = join(work, "commit-gate");
@@ -60,11 +60,7 @@ process.on("exit", () => {
 	if (engine !== undefined && engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
 	rmSync(home, { recursive: true, force: true });
 	rmSync(work, { recursive: true, force: true });
-	try {
-		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
-	} catch {
-		// None left.
-	}
+	// testKeychain removes this run's items on macOS; Linux's fixture goes with home.
 });
 
 function step(name: string): void {
@@ -189,7 +185,7 @@ const start = (extra: Record<string, string> = {}) => {
 	// Match the app's logging: a bare engine writes to stderr, not to a file of its own.
 	const log = openSync(logPath, "a");
 	try {
-		return spawn(process.execPath, [main], { env: env(extra), stdio: ["ignore", "ignore", log] });
+		return spawn(process.execPath, variableEngineArgs(home), { env: env(extra), stdio: ["ignore", "ignore", log] });
 	} finally {
 		closeSync(log);
 	}
@@ -469,13 +465,13 @@ try {
 	client = await Client.connect(engine, home);
 	await ready(client);
 	await client.until("the values copied at start", () => client.events.projects.carryOver?.secretsPending?.length === 0);
-	const keychain = new KeychainObjects(KEYCHAIN_SERVICE);
+	const objects = process.platform === "linux" ? variableObjects(home) : new KeychainObjects(KEYCHAIN_SERVICE);
 	const copies = client.events.agents.agents.filter((agent: any) => agent.projectId !== undefined);
 	for (const [template, values] of [["forge", { GH_TOKEN: "token-458" }], ["atlas", { ATLAS_KEY: "key-458" }]] as const) {
 		const ids = copies.filter((agent: any) => agent.template?.id === template).map((agent: any) => agent.id);
 		assert.equal(ids.length, report.projects.filter((entry: any) => copyIn(entry, template) !== undefined).length);
 		for (const id of ids) {
-			assert.deepEqual(await keychain.read(`variables/${id}`), values);
+			assert.deepEqual(await objects.read(`variables/${id}`), values);
 			await client.until("marked set", () => client.agent(id).variables?.[0]?.set === true);
 		}
 	}
@@ -835,5 +831,8 @@ try {
 } finally {
 	client.close();
 	await stop(engine);
-	if (process.env.PI2_CARRY_KEEP !== undefined) cpSync(home, process.env.PI2_CARRY_KEEP, { recursive: true });
+	if (process.env.PI2_CARRY_KEEP !== undefined) cpSync(home, process.env.PI2_CARRY_KEEP, {
+		recursive: true,
+		filter: (file) => basename(file) !== VARIABLE_STORE_FILE && !basename(file).startsWith(`${VARIABLE_STORE_FILE}.`),
+	});
 }
