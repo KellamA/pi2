@@ -66,7 +66,7 @@ public enum DeviceLogWords {
 
     public static func action(format: DeviceLogFormat?, action: String?, method: String) -> String {
         if format == .v1, let action { return action }
-        return legacyActions[method] ?? method
+        return legacyActions[method] ?? (format == .unknown ? unknownAction : method)
     }
 
     public static func markedLines(format: DeviceLogFormat?, labels: [DeviceLogLabel]?) -> [String] {
@@ -89,6 +89,8 @@ public enum DeviceLogWords {
         "device": "Device name",
         "replacedDevice": "Replaced device name",
     ]
+
+    private static let unknownAction = "A request your Mac does not know"
 
     /// The phone's existing words for requests and for lifecycle rows as the engine projects them (4.4).
     private static let legacyActions = [
@@ -126,7 +128,7 @@ public enum DeviceLogWords {
         "pushes.follow": "Changed a Live Activity",
         "settings.setAgentDefault": "Chose the default model for new agents",
         "devices.forgetSelf": "Unpaired itself",
-        "unknown": "A request your Mac does not know",
+        "unknown": unknownAction,
         "pair": "Paired",
         "attach": "Attached",
         "resume": "Resumed",
