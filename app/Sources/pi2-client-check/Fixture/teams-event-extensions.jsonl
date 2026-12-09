@@ -1,0 +1,9 @@
+{"event":"library","conversations":[{"id":1,"title":"Flat","updatedAt":0,"busy":false},{"id":2,"title":"Current","updatedAt":0,"busy":false,"lead":{"teamId":"t-web","current":true},"team":"t-web"},{"id":3,"title":"Earlier","updatedAt":0,"busy":false,"lead":{"teamId":"t-web","current":false},"team":"t-web","readOnly":["earlierLead","outsideText"]}],"archived":[{"id":4,"title":"Removed","archivedAt":0,"subChats":0,"lead":{"teamId":"t-old","current":false},"team":"t-old","readOnly":["removedLead","earlierLead"]}]}
+{"event":"teams","preview":false,"projects":{}}
+{"event":"library","conversations":[{"id":5,"title":"Review","updatedAt":0,"busy":false,"lookOver":{"watcher":"t-watch"},"readOnly":["previewOff","lookOver","frozen","watcher","futureFence"]},{"id":6,"title":"Safe row","updatedAt":0,"busy":false,"lead":{"teamId":"t-web","current":"false"},"team":true,"lookOver":{"watcher":9},"readOnly":["previewOff",false]}],"archived":[]}
+{"event":"activity","runs":[{"conversationId":2,"rootConversationId":2,"title":"Current","status":"running","since":0,"teamId":"t-start"},{"conversationId":3,"rootConversationId":3,"title":"Old","status":"running","since":0},{"conversationId":5,"rootConversationId":5,"title":"Unknown","status":"running","since":0,"teamId":false}]}
+{"event":"mcp","servers":[{"id":"s1","name":"First","transport":"stdio","status":"ready","tools":[]},{"id":"s2","name":"Second","transport":"stdio","status":"ready","tools":[]}],"ownData":{"s1":true,"s2":false}}
+{"event":"mcp","servers":[]}
+{"event":"mcp","servers":[],"ownData":{}}
+{"event":"mcp","servers":[{"id":"s1","name":"First","transport":"stdio","status":"ready","tools":[]}],"ownData":{"s1":0}}
+{"event":"mcp","servers":[{"id":"s1","name":"First","transport":"stdio","status":"ready","tools":[]}],"ownData":{}}

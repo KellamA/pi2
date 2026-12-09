@@ -97,6 +97,11 @@ public struct ConversationSummary: Codable, Identifiable, Equatable, Sendable {
     public var orchestrator: String? = nil
     /// A conversation with a project's orchestrator begun with Start fresh: the one it followed (docs/projects.md, 6.5).
     public var freshFrom: Int? = nil
+    @TeamEventField public var lead: TeamLeadRef? = nil
+    /// Pinned lineage, not current membership.
+    @TeamEventField public var team: String? = nil
+    @TeamEventField public var lookOver: TeamLookOverRef? = nil
+    @TeamEventField public var readOnly: [TeamReadOnlyReason]? = nil
 }
 
 /// The branch a conversation's folder is on, as the engine's tracker last saw it (worktrees.ts). Shown in the sidebar,
@@ -173,6 +178,10 @@ public struct ArchivedConversation: Codable, Identifiable, Equatable, Sendable {
     /// A project's side chat put away (docs/projects.md, 6.7, #1271): its project, which `projectId` does not name. It
     /// is read and deleted, never restored. Nil for any other conversation, and from an engine older than the side chat.
     public var sideChat: SideChatOf? = nil
+    @TeamEventField public var lead: TeamLeadRef? = nil
+    @TeamEventField public var team: String? = nil
+    @TeamEventField public var lookOver: TeamLookOverRef? = nil
+    @TeamEventField public var readOnly: [TeamReadOnlyReason]? = nil
 }
 
 /// Whose side chat a conversation is (docs/projects.md, 6.7, #1271): the project it is beside, in place of a
@@ -784,6 +793,8 @@ public struct ActivityRun: Codable, Equatable, Identifiable, Sendable {
     /// The last line of text its agent wrote, at most 140 characters, or nil from an engine older than this field
     /// (docs/projects.md, 4.3): the Now tab's "working" row.
     public var lastLine: String?
+    /// The run's pinned start, not the agent's current team.
+    @TeamEventField public var teamId: String? = nil
     public var id: Int { conversationId }
 }
 
@@ -1266,6 +1277,41 @@ public struct McpServer: Codable, Equatable, Identifiable, Sendable {
     public let status: String
     public let error: String?
     public let tools: [Tool]
+}
+
+public struct McpEvent: Decodable, Sendable {
+    public let servers: [McpServer]
+    /// A complete snapshot for this catalogue, from the authenticated Mac app's connection only.
+    public let ownData: [String: Bool]?
+
+    private enum CodingKeys: String, CodingKey { case servers, ownData }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        servers = try fields.decode([McpServer].self, forKey: .servers)
+        #if os(macOS)
+        if let flags = try? fields.decode([String: Bool].self, forKey: .ownData), Set(flags.keys) == Set(servers.map(\.id)) {
+            ownData = flags
+        } else {
+            ownData = nil
+        }
+        #else
+        ownData = nil
+        #endif
+    }
+}
+
+/// Reads only the `teams` slot of an unwrapped device `engine.info` reply. No authority follows from a level.
+public struct TeamsCapability: Decodable, Equatable, Sendable {
+    public let level: Int?
+    public var previewSwitchGone: Bool { level != nil }
+
+    private enum CodingKeys: String, CodingKey { case teams }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        level = try? fields.teamInteger(.teams, in: 1...9_007_199_254_740_991)
+    }
 }
 
 public struct SearchResult: Codable, Equatable, Identifiable, Sendable {

@@ -153,6 +153,9 @@ public final class EngineSession<Draft: MessageDraft> {
     public private(set) var recovery: RecoveryReport?
     public private(set) var usage: UsageSummary?
     public private(set) var mcpServers: [McpServer] = []
+    #if os(macOS)
+    public private(set) var mcpOwnData: [String: Bool]?
+    #endif
     /// The branch each conversation's folder is on, for conversations working in a git repository.
     public private(set) var branches: [Int: BranchStatus] = [:]
     /// Worktrees of conversations that were archived or deleted, newest first.
@@ -515,6 +518,9 @@ public final class EngineSession<Draft: MessageDraft> {
         }
         self.transport = transport
         update(\.leadWakeCounts, nil)
+        #if os(macOS)
+        update(\.mcpOwnData, nil)
+        #endif
         buffer.removeAll()
         transport.start { [weak self, weak transport] event in
             guard let self, let transport, self.transport === transport else { return }
@@ -635,7 +641,6 @@ public final class EngineSession<Draft: MessageDraft> {
     private struct BackgroundEvent: Decodable { let commands: [BackgroundCommand] }
     private struct SchedulesEvent: Decodable { let schedules: [Schedule] }
     private struct RecoveryEvent: Decodable { let recovery: RecoveryReport? }
-    private struct McpEvent: Decodable { let servers: [McpServer] }
     private struct ProvidersEvent: Decodable {
         let providers: [ProviderInfo]
         let models: [ModelInfo]
@@ -727,7 +732,11 @@ public final class EngineSession<Draft: MessageDraft> {
             case "usage":
                 update(\.usage, try decoder.decode(UsageSummary.self, from: line))
             case "mcp":
-                update(\.mcpServers, try decoder.decode(McpEvent.self, from: line).servers)
+                let event = Result { try decoder.decode(McpEvent.self, from: line) }
+                #if os(macOS)
+                update(\.mcpOwnData, (try? event.get())?.ownData)
+                #endif
+                update(\.mcpServers, try event.get().servers)
             case "branches":
                 let event = try decoder.decode(BranchesEvent.self, from: line)
                 update(\.branches, Dictionary(uniqueKeysWithValues: event.conversations.compactMap { key, value in Int(key).map { ($0, value) } }))
@@ -848,6 +857,9 @@ public final class EngineSession<Draft: MessageDraft> {
         transport?.cancel()
         transport = nil
         update(\.leadWakeCounts, nil)
+        #if os(macOS)
+        update(\.mcpOwnData, nil)
+        #endif
         if status == .connected { status = .restarting }
         for continuation in pending.values { continuation.resume(throwing: EngineError(message: "The engine stopped before it answered.", unanswered: true)) }
         pending.removeAll()

@@ -145,7 +145,7 @@
   hasLoadedLibrary unchanged
 32 library
   conversations = 1 elements
-    [0] ConversationSummary(id: 9, title: "", updatedAt: 1795378166556.0, busy: false, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil)
+    [0] ConversationSummary(id: 9, title: "", updatedAt: 1795378166556.0, busy: false, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -203,7 +203,7 @@
   inbox unchanged
 48 library
   conversations = 2 elements
-    [0] ConversationSummary(id: 17, title: "", updatedAt: 1795378166711.0, busy: false, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 17, title: "", updatedAt: 1795378166711.0, busy: false, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -211,7 +211,7 @@
   inbox unchanged
 50 library
   conversations = 2 elements
-    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378166711.0, busy: false, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378166711.0, busy: false, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -219,7 +219,7 @@
   inbox unchanged
 52 library
   conversations = 3 elements
-    [0] ConversationSummary(id: 23, title: "", updatedAt: 1795378166714.0, busy: false, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 23, title: "", updatedAt: 1795378166714.0, busy: false, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -227,7 +227,7 @@
   inbox unchanged
 54 library
   conversations = 3 elements
-    [0] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378166714.0, busy: false, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378166714.0, busy: false, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -235,7 +235,7 @@
   inbox unchanged
 56 library
   conversations = 4 elements
-    [0] ConversationSummary(id: 29, title: "", updatedAt: 1795378166716.0, busy: false, agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", createdAt: 1795378166716.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 29, title: "", updatedAt: 1795378166716.0, busy: false, agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", createdAt: 1795378166716.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -243,7 +243,7 @@
   inbox unchanged
 58 library
   conversations = 4 elements
-    [0] ConversationSummary(id: 29, title: "Verify the preview", updatedAt: 1795378166716.0, busy: false, agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", createdAt: 1795378166716.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 29, title: "Verify the preview", updatedAt: 1795378166716.0, busy: false, agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", createdAt: 1795378166716.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -323,14 +323,14 @@
   hasLoadedLibrary unchanged
 86 activity
   activity = 1 elements
-    [0] ActivityRun(conversationId: 37, parent: nil, rootConversationId: 37, title: "", agentId: nil, status: "working", since: 1795378166749.0, limit: nil, commands: [], chat: false, projectId: nil, runsAs: nil, lastLine: nil)
+    [0] ActivityRun(conversationId: 37, parent: nil, rootConversationId: 37, title: "", agentId: nil, status: "working", since: 1795378166749.0, limit: nil, commands: [], chat: false, projectId: nil, runsAs: nil, lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount = 1
   limitWaits unchanged
   subChatLimitWaits unchanged
   heldByLimits unchanged
 87 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 37, title: "Read the draft notes", updatedAt: 1795378166747.0, busy: true, agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", createdAt: 1795378166747.0, parent: 9, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 37, title: "Read the draft notes", updatedAt: 1795378166747.0, busy: true, agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", createdAt: 1795378166747.0, parent: 9, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -356,8 +356,8 @@
     page nothing new, 0 to send
 95 library
   conversations = 5 elements
-    [3] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378166711.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
-    [4] ConversationSummary(id: 9, title: "", updatedAt: 1795378166556.0, busy: true, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil)
+    [3] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378166711.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
+    [4] ConversationSummary(id: 9, title: "", updatedAt: 1795378166556.0, busy: true, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -369,7 +369,7 @@
     page {"items":[{"attachments":[],"id":48,"images":0,"kind":"user","text":"/tool work {\"action\":\"take\",\"id\":3}"},{"id":51,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 97 library
   conversations = 5 elements
-    [2] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378166714.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378166714.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -392,7 +392,7 @@
     page {"items":[{"details":{"wake":{"text":"[pi² — the project as it stands, 22 November 12:09]\nWorking now: sub-chat 37 “Read the draft notes” (Scout, since 12:09).\nUnder Needs you: none.\nReports not read: none.\nWork: 4 open, 0 in progress, 0 waiting, 0 blocked.\nThe person wrote to Atlas in conversation 17: “/tool work {\"action\":\"take\",\"id\":3}”\nThe person wrote to Forge in conversation 23: “/tool work {\"action\":\"take\",\"id\":4}”"}},"id":56,"kind":"marker","text":"pi² told the orchestrator how the project stands"},{"attachments":[],"id":57,"images":0,"kind":"user","text":"Put together a short walkthrough for Friday."}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 101 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378166772.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378166772.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -400,7 +400,7 @@
   inbox unchanged
 103 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378166773.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378166773.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -408,7 +408,7 @@
   inbox unchanged
 105 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 9, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378166775.0, busy: true, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil)
+    [0] ConversationSummary(id: 9, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378166775.0, busy: true, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -465,10 +465,10 @@
   usage = UsageSummary(models: [], agents: [], chats: Spend(cost: 0.0, tokens: 0) => {costText: "$0.00", tokensText: "0"}, projects: [ProjectSpend(id: "p-bae6908c-84e6-4971-94f5-3a00f06625da", today: Spend(cost: 0.0, tokens: 0) => {costText: "$0.00", tokensText: "0"}, sideChat: nil)], teamSpend: nil, conversations: [], total: Spend(cost: 0.0, tokens: 0) => {costText: "$0.00", tokensText: "0"}, today: Spend(cost: 0.0, tokens: 0) => {costText: "$0.00", tokensText: "0"}, days: [], budget: Budget(daily: nil), overBudget: false)
 120 activity
   activity = 4 elements
-    [0] ActivityRun(conversationId: 37, parent: 9, rootConversationId: 9, title: "Read the draft notes", agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", status: "working", since: 1795378166749.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", lastLine: nil)
-    [1] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378166762.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: nil)
-    [2] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378166769.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: nil)
-    [3] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378166771.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: nil)
+    [0] ActivityRun(conversationId: 37, parent: 9, rootConversationId: 9, title: "Read the draft notes", agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", status: "working", since: 1795378166749.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
+    [1] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378166762.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
+    [2] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378166769.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
+    [3] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378166771.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount = 4
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -499,7 +499,7 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Put together a short ","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 127 activity
   activity = 4 elements
-    [1] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378166762.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Calling that tool.")
+    [1] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378166762.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Calling that tool.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -578,7 +578,7 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Put together a short walkthrough for ","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 146 activity
   activity = 4 elements
-    [2] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378166769.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Calling that tool.")
+    [2] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378166769.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Calling that tool.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -611,10 +611,10 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Work #5: Read the draft notes\n\nThe sample notes are ready for","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 154 activity
   activity = 4 elements
-    [0] ActivityRun(conversationId: 37, parent: 9, rootConversationId: 9, title: "Read the draft notes", agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", status: "working", since: 1795378166749.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", lastLine: "The sample notes a")
-    [1] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378166762.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned:")
-    [2] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378166769.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Done. The tool r")
-    [3] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378166771.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am t")
+    [0] ActivityRun(conversationId: 37, parent: 9, rootConversationId: 9, title: "Read the draft notes", agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", status: "working", since: 1795378166749.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", lastLine: "The sample notes a", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [1] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378166762.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned:", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [2] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378166769.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Done. The tool r", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [3] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378166771.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am t", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -677,14 +677,14 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Took #4 “Review the handoff checklist”: in progress, he","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 169 activity
   activity = 4 elements
-    [1] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378166762.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Took #3 “Confirm the walkthrough date”: in progress, held by you.")
+    [1] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378166762.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Took #3 “Confirm the walkthrough date”: in progress, held by you.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
   heldByLimits unchanged
 170 library
   conversations = 5 elements
-    [2] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378166772.0, busy: false, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378166772.0, busy: false, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -695,7 +695,7 @@
     page {"items":[{"id":74,"kind":"assistant","model":"demo-1","stop":"stop","text":"Done. The tool returned: Took #3 “Confirm the walkthrough date”: in progress, held by you.","thinking":"","toolCalls":[]}],"live":{"busy":false,"retrying":false,"tools":[]}}, 0 to send
 172 library
   conversations = 5 elements
-    [1] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378166773.0, busy: false, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil)
+    [1] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378166773.0, busy: false, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -710,7 +710,7 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Conne","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 175 library
   conversations = 5 elements
-    [2] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378166772.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378166772.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -722,7 +722,7 @@
     page {"items":[{"attachments":[],"id":76,"images":0,"kind":"user","text":"/tool work {\"action\":\"wait\",\"id\":3,\"text\":\"Waiting on the walkthrough date.\"}"},{"id":79,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 177 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378168598.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378168598.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -734,7 +734,7 @@
     page nothing new, 0 to send
 180 library
   conversations = 5 elements
-    [2] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378166773.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378166773.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -746,7 +746,7 @@
     page {"items":[{"attachments":[],"id":80,"images":0,"kind":"user","text":"/tool work {\"action\":\"block\",\"id\":4,\"text\":\"The handoff summary is not ready.\"}"},{"id":83,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 182 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378168603.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378168603.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -774,8 +774,8 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real pr","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 189 activity
   activity = 4 elements
-    [2] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378168597.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Took #3 “Confirm the walkthrough date”: in progress, held by you.")
-    [3] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378168603.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Done. The tool returned: Took #4 “Review the handoff checklist”: in progress, held by you.")
+    [2] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378168597.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Took #3 “Confirm the walkthrough date”: in progress, held by you.", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [3] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378168603.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Done. The tool returned: Took #4 “Review the handoff checklist”: in progress, held by you.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -800,8 +800,8 @@
     page {"live":{"busy":true,"partial":{"text":"Calling that tool.","thinking":"","toolCalls":[{"arguments":{},"callId":"tool:1795378168601:oge4yb3rg5l","name":"work"}]},"retrying":false,"tools":[]}}, 0 to send
 195 activity
   activity = 4 elements
-    [0] ActivityRun(conversationId: 37, parent: 9, rootConversationId: 9, title: "Read the draft notes", agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", status: "working", since: 1795378166749.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", lastLine: "The sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no int")
-    [1] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378166771.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect…")
+    [0] ActivityRun(conversationId: 37, parent: 9, rootConversationId: 9, title: "Read the draft notes", agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", status: "working", since: 1795378166749.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", lastLine: "The sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no int", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [1] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378166771.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect…", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -864,7 +864,7 @@
     page {"live":{"busy":true,"partial":{"text":"Calling that tool.","thinking":"","toolCalls":[{"arguments":{"action":"block","id":4,"text":"The handoff summary is "},"callId":"tool:1795378168605:gcsgp1zyoet","name":"work"}]},"retrying":false,"tools":[]}}, 0 to send
 210 activity
   activity = 4 elements
-    [3] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378168603.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Calling that tool.")
+    [3] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378168603.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Calling that tool.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -943,8 +943,8 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Work #5: Read the draft notes\n\nThe sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real provider in Settings, then pick its model from the toolb","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 229 activity
   activity = 4 elements
-    [0] ActivityRun(conversationId: 37, parent: 9, rootConversationId: 9, title: "Read the draft notes", agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", status: "working", since: 1795378166749.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", lastLine: "The sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real p…")
-    [2] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378168597.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Calling that tool.")
+    [0] ActivityRun(conversationId: 37, parent: 9, rootConversationId: 9, title: "Read the draft notes", agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", status: "working", since: 1795378166749.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", lastLine: "The sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real p…", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [2] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378168597.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Calling that tool.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1041,7 +1041,7 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Marked #4 “Review the handoff checklist” blocked, held by you, with","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 253 activity
   activity = 4 elements
-    [2] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378168597.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, held by y")
+    [2] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378168597.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, held by y", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1064,7 +1064,7 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Marked #4 “Review the handoff checklist” blocked, held by you, with your reason","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 258 activity
   activity = 4 elements
-    [3] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378168603.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Done. The tool returned: Marked #4 “Review the handoff checklist” blocked, held by you, with")
+    [3] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378168603.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Done. The tool returned: Marked #4 “Review the handoff checklist” blocked, held by you, with", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1079,7 +1079,7 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real provider in Settings, then pick its model from the toolbar. Until then you can try `/bash <command>`, `/read <path>`, `/ask <question>` or `/delegate <agent>: <task>` to see tool calls. One, two, three,","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 261 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378168603.0, busy: false, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378168603.0, busy: false, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1090,7 +1090,7 @@
     page {"items":[{"id":94,"kind":"assistant","model":"demo-1","stop":"stop","text":"Done. The tool returned: Marked #4 “Review the handoff checklist” blocked, held by you, with your reason as a note (1 note).","thinking":"","toolCalls":[]}],"live":{"busy":false,"retrying":false,"tools":[]}}, 0 to send
 263 library
   conversations = 5 elements
-    [1] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378168598.0, busy: false, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [1] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378168598.0, busy: false, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1101,7 +1101,7 @@
     page {"items":[{"id":95,"kind":"assistant","model":"demo-1","stop":"stop","text":"Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, held by you, with your reason as a note (1 note).","thinking":"","toolCalls":[]}],"live":{"busy":false,"retrying":false,"tools":[]}}, 0 to send
 265 library
   conversations = 5 elements
-    [1] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378168598.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [1] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378168598.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1113,7 +1113,7 @@
     page {"items":[{"attachments":[],"id":96,"images":0,"kind":"user","text":"/tool work {\"action\":\"take\",\"id\":2}"},{"id":99,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 267 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378171340.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378171340.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1144,7 +1144,7 @@
     page {"live":{"busy":true,"partial":{"text":"","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 274 activity
   activity = 2 elements
-    [1] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378171339.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, held by you, with your reason as a note (1 note).")
+    [1] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378171339.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, held by you, with your reason as a note (1 note).", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount = 2
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1165,8 +1165,8 @@
   usage = UsageSummary(models: [ModelRow(key: "demo/demo-1", tokens: 47646, cost: 0.0, subscription: false, unpriced: false, pictureName: nil, lookName: nil) => {id: "demo/demo-1"}], agents: [AgentRow(agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", cost: 0.0, tokens: 18934), AgentRow(agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", cost: 0.0, tokens: 18932), AgentRow(agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", cost: 0.0, tokens: 9780)], chats: Spend(cost: 0.0, tokens: 0) => {costText: "$0.00", tokensText: "0"}, projects: [ProjectSpend(id: "p-bae6908c-84e6-4971-94f5-3a00f06625da", today: Spend(cost: 0.0, tokens: 47646) => {costText: "$0.00", tokensText: "48k"}, sideChat: nil)], teamSpend: nil, conversations: [ConversationRow(id: 23, title: "Check the handoff", cost: 0.0, tokens: 18934), ConversationRow(id: 17, title: "Check the sample build", cost: 0.0, tokens: 18932), ConversationRow(id: 9, title: "Put together a short walkthrough for Friday.", cost: 0.0, tokens: 9780)], total: Spend(cost: 0.0, tokens: 47646) => {costText: "$0.00", tokensText: "48k"}, today: Spend(cost: 0.0, tokens: 47646) => {costText: "$0.00", tokensText: "48k"}, days: [Day(day: "2026-11-22", cost: 0.0, tokens: 47646)], budget: Budget(daily: nil), overBudget: false)
 279 library
   conversations = 5 elements
-    [2] ConversationSummary(id: 9, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378166775.0, busy: false, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil)
-    [3] ConversationSummary(id: 37, title: "Read the draft notes", updatedAt: 1795378166747.0, busy: false, agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", createdAt: 1795378166747.0, parent: 9, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 9, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378166775.0, busy: false, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
+    [3] ConversationSummary(id: 37, title: "Read the draft notes", updatedAt: 1795378166747.0, busy: false, agentId: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", createdAt: 1795378166747.0, parent: 9, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "scout-deca7112-30d6-4a22-9d40-eb3b3b3db534", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1220,7 +1220,7 @@
     page {"live":{"busy":true,"partial":{"text":"","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 292 activity
   activity = 1 elements
-    [0] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378171339.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Calling that tool.")
+    [0] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378171339.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Calling that tool.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1245,14 +1245,14 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Took #2 “Check the sample build”: i","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 298 activity
   activity = 1 elements
-    [0] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378171339.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Took #2 “Check the sample build”: i")
+    [0] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378171339.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Took #2 “Check the sample build”: i", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
   heldByLimits unchanged
 299 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378171340.0, busy: false, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378171340.0, busy: false, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1263,7 +1263,7 @@
     page {"items":[{"id":107,"kind":"assistant","model":"demo-1","stop":"stop","text":"Done. The tool returned: Took #2 “Check the sample build”: in progress, held by you.","thinking":"","toolCalls":[]}],"live":{"busy":false,"retrying":false,"tools":[]}}, 0 to send
 301 library
   conversations = 5 elements
-    [2] ConversationSummary(id: 9, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378166775.0, busy: true, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil)
+    [2] ConversationSummary(id: 9, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378166775.0, busy: true, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1275,7 +1275,7 @@
     page {"items":[{"details":{"wake":{"text":"[pi² — what changed in the project since your last turn]\n- Took work #3 “Confirm the walkthrough date”\n- Work #3: Confirm the walkthrough date (take).\n- Took work #4 “Review the handoff checklist”\n- Work #4: Review the handoff checklist (take).\n- The person wrote to Atlas in conversation 17: “/tool work {\"action\":\"wait\",\"id\":3,\"text\":\"Waiting on the walkthrough date.\"}”\n- The person wrote to Forge in conversation 23: “/tool work {\"action\":\"block\",\"id\":4,\"text\":\"The handoff summary is not ready.\"}”\n- Marked as blocked work #4 “Review the handoff checklist”\n- Work #4: Review the handoff checklist (block).\n- Marked as waiting work #3 “Confirm the walkthrough date”\n- Work #3: Confirm the walkthrough date (wait).\n- The person wrote to Atlas in conversation 17: “/tool work {\"action\":\"take\",\"id\":2}”\n- Sub-chat 37 “Read the draft notes” (Scout) answered at 12:09; not read yet.\n- Took work #2 “Check the sample build”\n- Work #2: Check the sample build (take)."}},"id":108,"kind":"marker","text":"pi² told the orchestrator what changed (14)"},{"attachments":[],"id":109,"images":0,"kind":"user","text":"/tools [{\"name\":\"needs_you\",\"arguments\":{\"action\":\"ask\",\"question\":\"Who should join the Friday walkthrough?\"}},{\"name\":\"needs_you\",\"arguments\":{\"action\":\"ask\",\"question\":\"Which preview layout should we show?\",\"choices\":[\"Side by side\",\"Board first\"]}}]"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 303 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 9, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378173063.0, busy: true, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil)
+    [0] ConversationSummary(id: 9, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378173063.0, busy: true, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1287,7 +1287,7 @@
     page nothing new, 0 to send
 306 activity
   activity = 1 elements
-    [0] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378173062.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect…")
+    [0] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378173062.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect…", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1312,7 +1312,7 @@
     page {"live":{"busy":true,"partial":{"text":"Calling those tools.","thinking":"","toolCalls":[{"arguments":{"action":"ask","question":"Who shou"},"callId":"tool:1795378173067:u70sws1knq","name":"needs_you"}]},"retrying":false,"tools":[]}}, 0 to send
 312 activity
   activity = 1 elements
-    [0] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378173062.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "Calling those tools.")
+    [0] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378173062.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "Calling those tools.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1427,7 +1427,7 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Put to the person as n2. Carry on with ","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 337 activity
   activity = 1 elements
-    [0] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378173062.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "Done. The tool returned: Put to the person as n2. Carry on with")
+    [0] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378173062.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "Done. The tool returned: Put to the person as n2. Carry on with", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1450,7 +1450,7 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Put to the person as n2. Carry on with what does not depend on it; their answer will come to yo","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 342 activity
   activity = 1 elements
-    [0] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378173062.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "Done. The tool returned: Put to the person as n2. Carry on with what does not depend on it; their answer will come to you as a message.")
+    [0] ActivityRun(conversationId: 9, parent: nil, rootConversationId: 9, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", status: "working", since: 1795378173062.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", lastLine: "Done. The tool returned: Put to the person as n2. Carry on with what does not depend on it; their answer will come to you as a message.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1462,7 +1462,7 @@
   carryOver unchanged
 344 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 9, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378173063.0, busy: false, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil)
+    [0] ConversationSummary(id: 9, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378173063.0, busy: false, agentId: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", createdAt: 1795378166556.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1527,7 +1527,7 @@
     page nothing new, 0 to send
 360 library
   conversations = 5 elements
-    [1] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378171340.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [1] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378171340.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1539,7 +1539,7 @@
     page {"items":[{"attachments":[],"id":120,"images":0,"kind":"user","text":"/timeout 600 /bin/sleep 540"},{"id":123,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 362 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378177326.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 17, title: "Check the sample build", updatedAt: 1795378177326.0, busy: true, agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", createdAt: 1795378166711.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1547,7 +1547,7 @@
   inbox unchanged
 364 library
   conversations = 5 elements
-    [2] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378168603.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378168603.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1559,7 +1559,7 @@
     page {"items":[{"attachments":[],"id":124,"images":0,"kind":"user","text":"/timeout 600 /bin/sleep 540"},{"id":127,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 366 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378177329.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 23, title: "Check the handoff", updatedAt: 1795378177329.0, busy: true, agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", createdAt: 1795378166714.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1571,7 +1571,7 @@
     page nothing new, 0 to send
 369 library
   conversations = 5 elements
-    [4] ConversationSummary(id: 29, title: "Verify the preview", updatedAt: 1795378166716.0, busy: true, agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", createdAt: 1795378166716.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", orchestrator: nil, freshFrom: nil)
+    [4] ConversationSummary(id: 29, title: "Verify the preview", updatedAt: 1795378166716.0, busy: true, agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", createdAt: 1795378166716.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1583,7 +1583,7 @@
     page {"items":[{"attachments":[],"id":128,"images":0,"kind":"user","text":"/bash /usr/bin/true"},{"id":131,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 371 library
   conversations = 5 elements
-    [0] ConversationSummary(id: 29, title: "Verify the preview", updatedAt: 1795378177334.0, busy: true, agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", createdAt: 1795378166716.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 29, title: "Verify the preview", updatedAt: 1795378177334.0, busy: true, agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", createdAt: 1795378166716.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1615,9 +1615,9 @@
     page {"live":{"busy":true,"partial":{"text":"","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 379 activity
   activity = 3 elements
-    [0] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378177326.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Took #2 “Check the sample build”: in progress, held by you.")
-    [1] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378177328.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Done. The tool returned: Marked #4 “Review the handoff checklist” blocked, held by you, with your reason as a note (1 note).")
-    [2] ActivityRun(conversationId: 29, parent: nil, rootConversationId: 29, title: "Verify the preview", agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", status: "working", since: 1795378177334.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", lastLine: nil)
+    [0] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378177326.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Done. The tool returned: Took #2 “Check the sample build”: in progress, held by you.", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [1] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378177328.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Done. The tool returned: Marked #4 “Review the handoff checklist” blocked, held by you, with your reason as a note (1 note).", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [2] ActivityRun(conversationId: 29, parent: nil, rootConversationId: 29, title: "Verify the preview", agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", status: "working", since: 1795378177334.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount = 3
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1646,7 +1646,7 @@
     page {"live":{"busy":true,"partial":{"text":"Running that command.","thinking":"","toolCalls":[{"arguments":{"command":"/bin"},"callId":"tool:1795378177332:o2pvmisfom","name":"bash"}]},"retrying":false,"tools":[]}}, 0 to send
 386 activity
   activity = 3 elements
-    [2] ActivityRun(conversationId: 29, parent: nil, rootConversationId: 29, title: "Verify the preview", agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", status: "working", since: 1795378177334.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", lastLine: "Running that command.")
+    [2] ActivityRun(conversationId: 29, parent: nil, rootConversationId: 29, title: "Verify the preview", agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", status: "working", since: 1795378177334.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", lastLine: "Running that command.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -1707,7 +1707,7 @@
   hasLoadedLibrary unchanged
 399 library
   conversations = 6 elements
-    [0] ConversationSummary(id: 139, title: "", updatedAt: 1795378178241.0, busy: false, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil)
+    [0] ConversationSummary(id: 139, title: "", updatedAt: 1795378178241.0, busy: false, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1885,7 +1885,7 @@
     page {"names":{"agentName":"Scout","agents":[{"color":"violet","id":"atlas","model":"scripted","name":"Atlas"},{"color":"orange","id":"forge","model":"scripted","name":"Forge"},{"color":"teal","id":"scout","model":"scripted","name":"Scout"},{"color":"violet","id":"orchestrator-be192f55-07e3-4821-b600-b5e9b2f79b8d","model":"scripted","name":"Orchestrator"},{"color":"blue","id":"atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52","model":"scripted","name":"Atlas"},{"color":"orange","id":"forge-ea0bf624-f304-4a74-9686-a8c1615b0b82","model":"scripted","name":"Forge"},{"color":"green","id":"scout-deca7112-30d6-4a22-9d40-eb3b3b3db534","model":"scripted","name":"Scout"},{"color":"pink","id":"beacon-d1e6177a-1292-428b-9443-b89b767128a7","model":"scripted","name":"Beacon"},{"color":"violet","id":"orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4","model":"scripted","name":"Orchestrator"},{"color":"blue","id":"atlas-99687169-2557-4367-9bdf-8c81bca8b2ec","model":"scripted","name":"Atlas"},{"color":"orange","id":"forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c","model":"scripted","name":"Forge"},{"color":"green","id":"scout-87746dcd-63b6-4abb-bc2f-f957ed223023","model":"scripted","name":"Scout"},{"color":"pink","id":"beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956","model":"scripted","name":"Beacon"}],"apps":{},"conversationId":37,"folder":true,"mcp":{}}}, 0 to send
 445 library
   conversations = 7 elements
-    [0] ConversationSummary(id: 146, title: "", updatedAt: 1795378178288.0, busy: false, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 146, title: "", updatedAt: 1795378178288.0, busy: false, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1893,7 +1893,7 @@
   inbox unchanged
 447 library
   conversations = 7 elements
-    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378178288.0, busy: false, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378178288.0, busy: false, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1901,7 +1901,7 @@
   inbox unchanged
 449 library
   conversations = 8 elements
-    [0] ConversationSummary(id: 152, title: "", updatedAt: 1795378178292.0, busy: false, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 152, title: "", updatedAt: 1795378178292.0, busy: false, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1909,7 +1909,7 @@
   inbox unchanged
 451 library
   conversations = 8 elements
-    [0] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378178292.0, busy: false, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378178292.0, busy: false, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1917,7 +1917,7 @@
   inbox unchanged
 453 library
   conversations = 9 elements
-    [0] ConversationSummary(id: 158, title: "", updatedAt: 1795378178294.0, busy: false, agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", createdAt: 1795378178294.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 158, title: "", updatedAt: 1795378178294.0, busy: false, agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", createdAt: 1795378178294.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -1925,7 +1925,7 @@
   inbox unchanged
 455 library
   conversations = 9 elements
-    [0] ConversationSummary(id: 158, title: "Verify the preview", updatedAt: 1795378178294.0, busy: false, agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", createdAt: 1795378178294.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 158, title: "Verify the preview", updatedAt: 1795378178294.0, busy: false, agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", createdAt: 1795378178294.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2000,9 +2000,9 @@
   result .object([])
 482 activity
   activity = 3 elements
-    [0] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378177326.0, limit: nil, commands: [RunningCommand(command: "/bin/sleep 540", startedAt: 1795378178192.0, lastOutputAt: nil)], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Running that command.")
-    [1] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378177328.0, limit: nil, commands: [RunningCommand(command: "/bin/sleep 540", startedAt: 1795378178197.0, lastOutputAt: nil)], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Running that command.")
-    [2] ActivityRun(conversationId: 29, parent: nil, rootConversationId: 29, title: "Verify the preview", agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", status: "waiting", since: 1795378177334.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", lastLine: "Running that command.")
+    [0] ActivityRun(conversationId: 17, parent: nil, rootConversationId: 17, title: "Check the sample build", agentId: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", status: "working", since: 1795378177326.0, limit: nil, commands: [RunningCommand(command: "/bin/sleep 540", startedAt: 1795378178192.0, lastOutputAt: nil)], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "atlas-d8284fd6-1a9c-4c8d-ba03-6fcb5c34ec52", lastLine: "Running that command.", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [1] ActivityRun(conversationId: 23, parent: nil, rootConversationId: 23, title: "Check the handoff", agentId: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", status: "working", since: 1795378177328.0, limit: nil, commands: [RunningCommand(command: "/bin/sleep 540", startedAt: 1795378178197.0, lastOutputAt: nil)], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "forge-ea0bf624-f304-4a74-9686-a8c1615b0b82", lastLine: "Running that command.", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [2] ActivityRun(conversationId: 29, parent: nil, rootConversationId: 29, title: "Verify the preview", agentId: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", status: "waiting", since: 1795378177334.0, limit: nil, commands: [], chat: false, projectId: "p-bae6908c-84e6-4971-94f5-3a00f06625da", runsAs: "beacon-d1e6177a-1292-428b-9443-b89b767128a7", lastLine: "Running that command.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2014,7 +2014,7 @@
   hasLoadedLibrary unchanged
 484 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 164, title: "Read the draft notes", updatedAt: 1795378178329.0, busy: true, agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", createdAt: 1795378178329.0, parent: 139, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 164, title: "Read the draft notes", updatedAt: 1795378178329.0, busy: true, agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", createdAt: 1795378178329.0, parent: 139, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2040,8 +2040,8 @@
     page nothing new, 0 to send
 492 library
   conversations = 10 elements
-    [3] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378178288.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
-    [4] ConversationSummary(id: 139, title: "", updatedAt: 1795378178241.0, busy: true, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil)
+    [3] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378178288.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
+    [4] ConversationSummary(id: 139, title: "", updatedAt: 1795378178241.0, busy: true, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2053,7 +2053,7 @@
     page {"items":[{"attachments":[],"id":174,"images":0,"kind":"user","text":"/tool work {\"action\":\"take\",\"id\":3}"},{"id":177,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 494 library
   conversations = 10 elements
-    [2] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378178292.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378178292.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2076,7 +2076,7 @@
     page {"items":[{"details":{"wake":{"text":"[pi² — the project as it stands, 22 November 12:09]\nWorking now: sub-chat 164 “Read the draft notes” (Scout, since 12:09).\nUnder Needs you: none.\nReports not read: none.\nWork: 4 open, 0 in progress, 0 waiting, 0 blocked.\nThe person wrote to Atlas in conversation 146: “/tool work {\"action\":\"take\",\"id\":3}”\nThe person wrote to Forge in conversation 152: “/tool work {\"action\":\"take\",\"id\":4}”"}},"id":182,"kind":"marker","text":"pi² told the orchestrator how the project stands"},{"attachments":[],"id":183,"images":0,"kind":"user","text":"Put together a short walkthrough for Friday."}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 498 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378178338.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378178338.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2084,7 +2084,7 @@
   inbox unchanged
 500 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378178344.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378178344.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2092,7 +2092,7 @@
   inbox unchanged
 502 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 139, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378178345.0, busy: true, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil)
+    [0] ConversationSummary(id: 139, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378178345.0, busy: true, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2149,10 +2149,10 @@
     page {"live":{"busy":true,"partial":{"text":"","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 517 activity
   activity = 7 elements
-    [3] ActivityRun(conversationId: 164, parent: 139, rootConversationId: 139, title: "Read the draft notes", agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", status: "working", since: 1795378178331.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", lastLine: nil)
-    [4] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378178335.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: nil)
-    [5] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378178337.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: nil)
-    [6] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378178338.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: nil)
+    [3] ActivityRun(conversationId: 164, parent: 139, rootConversationId: 139, title: "Read the draft notes", agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", status: "working", since: 1795378178331.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
+    [4] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378178335.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
+    [5] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378178337.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
+    [6] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378178338.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount = 7
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2183,7 +2183,7 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Put together a sh","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 524 activity
   activity = 7 elements
-    [4] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378178335.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Calling that tool.")
+    [4] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378178335.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Calling that tool.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2266,7 +2266,7 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Work #5: Read the draft notes\n\nThe sample","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 544 activity
   activity = 7 elements
-    [5] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378178337.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Calling that tool.")
+    [5] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378178337.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Calling that tool.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2291,10 +2291,10 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Work #5: Read the draft notes\n\nThe sample notes are ready for","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 550 activity
   activity = 7 elements
-    [3] ActivityRun(conversationId: 164, parent: 139, rootConversationId: 139, title: "Read the draft notes", agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", status: "working", since: 1795378178331.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", lastLine: "The sample")
-    [4] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378178335.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The to")
-    [5] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378178337.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Done. The to")
-    [6] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378178338.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "You said: \"Put together a short walkthrough for")
+    [3] ActivityRun(conversationId: 164, parent: 139, rootConversationId: 139, title: "Read the draft notes", agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", status: "working", since: 1795378178331.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", lastLine: "The sample", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [4] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378178335.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The to", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [5] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378178337.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Done. The to", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [6] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378178338.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "You said: \"Put together a short walkthrough for", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2357,14 +2357,14 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Work #5: Read the draft notes\n\nThe sample notes are ready for the walkthrough.\". I am the demo model, a scripted stan","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 565 activity
   activity = 7 elements
-    [4] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378178335.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Took #3 “Confirm the walkthrough date”: in progress, held by you.")
+    [4] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378178335.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Took #3 “Confirm the walkthrough date”: in progress, held by you.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
   heldByLimits unchanged
 566 library
   conversations = 10 elements
-    [2] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378178338.0, busy: false, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378178338.0, busy: false, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2375,7 +2375,7 @@
     page {"items":[{"id":199,"kind":"assistant","model":"demo-1","stop":"stop","text":"Done. The tool returned: Took #3 “Confirm the walkthrough date”: in progress, held by you.","thinking":"","toolCalls":[]}],"live":{"busy":false,"retrying":false,"tools":[]}}, 0 to send
 568 library
   conversations = 10 elements
-    [1] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378178344.0, busy: false, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil)
+    [1] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378178344.0, busy: false, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2390,7 +2390,7 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. C","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 571 library
   conversations = 10 elements
-    [2] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378178338.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378178338.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2402,7 +2402,7 @@
     page {"items":[{"attachments":[],"id":201,"images":0,"kind":"user","text":"/tool work {\"action\":\"wait\",\"id\":3,\"text\":\"Waiting on the walkthrough date.\"}"},{"id":204,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 573 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378180169.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378180169.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2414,7 +2414,7 @@
     page nothing new, 0 to send
 576 library
   conversations = 10 elements
-    [2] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378178344.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378178344.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2426,7 +2426,7 @@
     page {"items":[{"attachments":[],"id":205,"images":0,"kind":"user","text":"/tool work {\"action\":\"block\",\"id\":4,\"text\":\"The handoff summary is not ready.\"}"},{"id":208,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 578 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378180174.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378180174.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2450,10 +2450,10 @@
     page {"live":{"busy":true,"partial":{"text":"","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 584 activity
   activity = 7 elements
-    [3] ActivityRun(conversationId: 164, parent: 139, rootConversationId: 139, title: "Read the draft notes", agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", status: "working", since: 1795378178331.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", lastLine: "The sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no int")
-    [4] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378178338.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. C")
-    [5] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378180168.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Took #3 “Confirm the walkthrough date”: in progress, held by you.")
-    [6] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378180173.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Done. The tool returned: Took #4 “Review the handoff checklist”: in progress, held by you.")
+    [3] ActivityRun(conversationId: 164, parent: 139, rootConversationId: 139, title: "Read the draft notes", agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", status: "working", since: 1795378178331.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", lastLine: "The sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no int", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [4] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378178338.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. C", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [5] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378180168.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Took #3 “Confirm the walkthrough date”: in progress, held by you.", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [6] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378180173.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Done. The tool returned: Took #4 “Review the handoff checklist”: in progress, held by you.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2530,7 +2530,7 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Work #5: Read the draft notes\n\nThe sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real provider in Settings, then pick its model fr","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 603 activity
   activity = 7 elements
-    [5] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378180168.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Calling that tool.")
+    [5] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378180168.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Calling that tool.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2609,9 +2609,9 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Work #5: Read the draft notes\n\nThe sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real provider in Settings, then pick its model from the toolbar. ","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 622 activity
   activity = 7 elements
-    [3] ActivityRun(conversationId: 164, parent: 139, rootConversationId: 139, title: "Read the draft notes", agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", status: "working", since: 1795378178331.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", lastLine: "The sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real p…")
-    [4] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378178338.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect…")
-    [6] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378180173.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Calling that tool.")
+    [3] ActivityRun(conversationId: 164, parent: 139, rootConversationId: 139, title: "Read the draft notes", agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", status: "working", since: 1795378178331.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", lastLine: "The sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real p…", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [4] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378178338.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect…", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [6] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378180173.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Calling that tool.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2688,7 +2688,7 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, h","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 641 activity
   activity = 7 elements
-    [5] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378180168.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, h")
+    [5] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378180168.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, h", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2719,7 +2719,7 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, held by you, with you","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 648 activity
   activity = 7 elements
-    [6] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378180173.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Done. The tool returned: Marked #4 “Review the handoff checklist")
+    [6] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378180173.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Done. The tool returned: Marked #4 “Review the handoff checklist", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2742,7 +2742,7 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, held by you, with your reason as a no","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 653 library
   conversations = 10 elements
-    [1] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378180169.0, busy: false, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [1] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378180169.0, busy: false, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2753,7 +2753,7 @@
     page {"items":[{"id":219,"kind":"assistant","model":"demo-1","stop":"stop","text":"Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, held by you, with your reason as a note (1 note).","thinking":"","toolCalls":[]}],"live":{"busy":false,"retrying":false,"tools":[]}}, 0 to send
 655 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378180174.0, busy: false, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378180174.0, busy: false, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2770,7 +2770,7 @@
   heldByLimits unchanged
 658 library
   conversations = 10 elements
-    [1] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378180169.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [1] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378180169.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2782,7 +2782,7 @@
     page {"items":[{"attachments":[],"id":221,"images":0,"kind":"user","text":"/tool work {\"action\":\"take\",\"id\":2}"},{"id":224,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 660 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378182899.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378182899.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2817,7 +2817,7 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Work #5: Read the draft notes\n\nThe sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real provider in Settings, then pick its model from the toolbar. Until then you can try `/bash <command>`, `/read <path>`, `/ask <question>` or `/delegate <agent>: <task>` to see tool calls","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 668 activity
   activity = 5 elements
-    [4] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378182898.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, held by you, with your reason as a note (1 note).")
+    [4] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378182898.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Marked #3 “Confirm the walkthrough date” waiting, held by you, with your reason as a note (1 note).", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2834,8 +2834,8 @@
     page {"live":{"busy":true,"partial":{"text":"You said: \"Work #5: Read the draft notes\n\nThe sample notes are ready for the walkthrough.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect a real provider in Settings, then pick its model from the toolbar. Until then you can try `/bash <command>`, `/read <path>`, `/ask <question>` or `/delegate <agent>: <task>` to see tool calls. One, two, three, f","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 672 library
   conversations = 10 elements
-    [2] ConversationSummary(id: 139, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378178345.0, busy: false, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil)
-    [3] ConversationSummary(id: 164, title: "Read the draft notes", updatedAt: 1795378178329.0, busy: false, agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", createdAt: 1795378178329.0, parent: 139, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 139, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378178345.0, busy: false, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
+    [3] ConversationSummary(id: 164, title: "Read the draft notes", updatedAt: 1795378178329.0, busy: false, agentId: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", createdAt: 1795378178329.0, parent: 139, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "scout-87746dcd-63b6-4abb-bc2f-f957ed223023", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2889,7 +2889,7 @@
     page {"live":{"busy":true,"partial":{"text":"","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 685 activity
   activity = 4 elements
-    [3] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378182898.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Calling that tool.")
+    [3] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378182898.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Calling that tool.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2914,14 +2914,14 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Took #2 “Check the sample build”: in progre","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 691 activity
   activity = 4 elements
-    [3] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378182898.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Took #2 “Check the sample build”: in progre")
+    [3] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378182898.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Took #2 “Check the sample build”: in progre", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
   heldByLimits unchanged
 692 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378182899.0, busy: false, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378182899.0, busy: false, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2932,7 +2932,7 @@
     page {"items":[{"id":232,"kind":"assistant","model":"demo-1","stop":"stop","text":"Done. The tool returned: Took #2 “Check the sample build”: in progress, held by you.","thinking":"","toolCalls":[]}],"live":{"busy":false,"retrying":false,"tools":[]}}, 0 to send
 694 library
   conversations = 10 elements
-    [2] ConversationSummary(id: 139, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378178345.0, busy: true, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil)
+    [2] ConversationSummary(id: 139, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378178345.0, busy: true, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2944,7 +2944,7 @@
     page {"items":[{"details":{"wake":{"text":"[pi² — what changed in the project since your last turn]\n- Took work #3 “Confirm the walkthrough date”\n- Work #3: Confirm the walkthrough date (take).\n- Took work #4 “Review the handoff checklist”\n- Work #4: Review the handoff checklist (take).\n- The person wrote to Atlas in conversation 146: “/tool work {\"action\":\"wait\",\"id\":3,\"text\":\"Waiting on the walkthrough date.\"}”\n- The person wrote to Forge in conversation 152: “/tool work {\"action\":\"block\",\"id\":4,\"text\":\"The handoff summary is not ready.\"}”\n- Marked as waiting work #3 “Confirm the walkthrough date”\n- Work #3: Confirm the walkthrough date (wait).\n- Marked as blocked work #4 “Review the handoff checklist”\n- Work #4: Review the handoff checklist (block).\n- The person wrote to Atlas in conversation 146: “/tool work {\"action\":\"take\",\"id\":2}”\n- Sub-chat 164 “Read the draft notes” (Scout) answered at 12:09; not read yet.\n- Took work #2 “Check the sample build”\n- Work #2: Check the sample build (take)."}},"id":233,"kind":"marker","text":"pi² told the orchestrator what changed (14)"},{"attachments":[],"id":234,"images":0,"kind":"user","text":"/tools [{\"name\":\"needs_you\",\"arguments\":{\"action\":\"ask\",\"question\":\"Who should join the Friday walkthrough?\"}},{\"name\":\"needs_you\",\"arguments\":{\"action\":\"ask\",\"question\":\"Which preview layout should we show?\",\"choices\":[\"Side by side\",\"Board first\"]}}]"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 696 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 139, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378184619.0, busy: true, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil)
+    [0] ConversationSummary(id: 139, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378184619.0, busy: true, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -2956,7 +2956,7 @@
     page nothing new, 0 to send
 699 activity
   activity = 4 elements
-    [3] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378184618.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect…")
+    [3] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378184618.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "You said: \"Put together a short walkthrough for Friday.\". I am the demo model, a scripted stand-in with no intelligence behind it. Connect…", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -2985,7 +2985,7 @@
     page {"live":{"busy":true,"partial":{"text":"Calling those tools.","thinking":"","toolCalls":[{"arguments":{"action":"ask","question":"Who should join the "},"callId":"tool:1795378184622:aeeyy3efizh","name":"needs_you"}]},"retrying":false,"tools":[]}}, 0 to send
 706 activity
   activity = 4 elements
-    [3] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378184618.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "Calling those tools.")
+    [3] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378184618.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "Calling those tools.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -3096,7 +3096,7 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Put to the person as n4. Carry ","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 730 activity
   activity = 4 elements
-    [3] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378184618.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "Done. The tool returned: Put to the person as n4. Carry")
+    [3] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378184618.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "Done. The tool returned: Put to the person as n4. Carry", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -3119,7 +3119,7 @@
     page {"live":{"busy":true,"partial":{"text":"Done. The tool returned: Put to the person as n4. Carry on with what does not depend on it; their answer will come t","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 735 activity
   activity = 4 elements
-    [3] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378184618.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "Done. The tool returned: Put to the person as n4. Carry on with what does not depend on it; their answer will come to you as a message.")
+    [3] ActivityRun(conversationId: 139, parent: nil, rootConversationId: 139, title: "Put together a short walkthrough for Friday.", agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", status: "working", since: 1795378184618.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", lastLine: "Done. The tool returned: Put to the person as n4. Carry on with what does not depend on it; their answer will come to you as a message.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -3131,7 +3131,7 @@
   carryOver unchanged
 737 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 139, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378184619.0, busy: false, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil)
+    [0] ConversationSummary(id: 139, title: "Put together a short walkthrough for Friday.", updatedAt: 1795378184619.0, busy: false, agentId: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", createdAt: 1795378178241.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "orchestrator-4ba4ae8c-b135-461a-aa78-a693a813dbe4", orchestrator: "current", freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -3236,7 +3236,7 @@
     page nothing new, 0 to send
 763 library
   conversations = 10 elements
-    [1] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378182899.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [1] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378182899.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -3248,7 +3248,7 @@
     page {"items":[{"attachments":[],"id":244,"images":0,"kind":"user","text":"/timeout 600 /bin/sleep 540"},{"id":247,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 765 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378188877.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 146, title: "Check the sample build", updatedAt: 1795378188877.0, busy: true, agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", createdAt: 1795378178288.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -3256,7 +3256,7 @@
   inbox unchanged
 767 library
   conversations = 10 elements
-    [2] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378180174.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil)
+    [2] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378180174.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -3268,7 +3268,7 @@
     page {"items":[{"attachments":[],"id":248,"images":0,"kind":"user","text":"/timeout 600 /bin/sleep 540"},{"id":251,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 769 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378188884.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 152, title: "Check the handoff", updatedAt: 1795378188884.0, busy: true, agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", createdAt: 1795378178292.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -3280,7 +3280,7 @@
     page nothing new, 0 to send
 772 library
   conversations = 10 elements
-    [4] ConversationSummary(id: 158, title: "Verify the preview", updatedAt: 1795378178294.0, busy: true, agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", createdAt: 1795378178294.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", orchestrator: nil, freshFrom: nil)
+    [4] ConversationSummary(id: 158, title: "Verify the preview", updatedAt: 1795378178294.0, busy: true, agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", createdAt: 1795378178294.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -3292,7 +3292,7 @@
     page {"items":[{"attachments":[],"id":252,"images":0,"kind":"user","text":"/bash /usr/bin/true"},{"id":255,"kind":"marker","text":"The orchestrator will be told"}],"live":{"busy":true,"retrying":false,"tools":[]}}, 0 to send
 774 library
   conversations = 10 elements
-    [0] ConversationSummary(id: 158, title: "Verify the preview", updatedAt: 1795378188893.0, busy: true, agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", createdAt: 1795378178294.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", orchestrator: nil, freshFrom: nil)
+    [0] ConversationSummary(id: 158, title: "Verify the preview", updatedAt: 1795378188893.0, busy: true, agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", createdAt: 1795378178294.0, parent: nil, chat: false, pinned: false, continuedFrom: nil, continuedIn: [], allowEverything: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", orchestrator: nil, freshFrom: nil, _lead: TeamEventField<TeamLeadRef>(wrappedValue: nil), _team: TeamEventField<String>(wrappedValue: nil), _lookOver: TeamEventField<TeamLookOverRef>(wrappedValue: nil), _readOnly: TeamEventField<Array<TeamReadOnlyReason>>(wrappedValue: nil))
   archived unchanged
   autoArchiveDays unchanged
   hasLoadedLibrary unchanged
@@ -3324,9 +3324,9 @@
     page {"live":{"busy":true,"partial":{"text":"","thinking":"","toolCalls":[]},"retrying":false,"tools":[]}}, 0 to send
 782 activity
   activity = 6 elements
-    [3] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378188877.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Took #2 “Check the sample build”: in progress, held by you.")
-    [4] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378188883.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Done. The tool returned: Marked #4 “Review the handoff checklist” blocked, held by you, with your reason as a note (1 note).")
-    [5] ActivityRun(conversationId: 158, parent: nil, rootConversationId: 158, title: "Verify the preview", agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", status: "working", since: 1795378188892.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", lastLine: nil)
+    [3] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378188877.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Done. The tool returned: Took #2 “Check the sample build”: in progress, held by you.", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [4] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378188883.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Done. The tool returned: Marked #4 “Review the handoff checklist” blocked, held by you, with your reason as a note (1 note).", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [5] ActivityRun(conversationId: 158, parent: nil, rootConversationId: 158, title: "Verify the preview", agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", status: "working", since: 1795378188892.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", lastLine: nil, _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount = 6
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -3363,7 +3363,7 @@
     page {"live":{"busy":true,"partial":{"text":"Running that command.","thinking":"","toolCalls":[{"arguments":{"command":"/bin/sle"},"callId":"tool:1795378188891:wq720wo1kg","name":"bash"}]},"retrying":false,"tools":[]}}, 0 to send
 791 activity
   activity = 6 elements
-    [5] ActivityRun(conversationId: 158, parent: nil, rootConversationId: 158, title: "Verify the preview", agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", status: "working", since: 1795378188892.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", lastLine: "Running that command.")
+    [5] ActivityRun(conversationId: 158, parent: nil, rootConversationId: 158, title: "Verify the preview", agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", status: "working", since: 1795378188892.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", lastLine: "Running that command.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
@@ -3415,9 +3415,9 @@
     page {"live":{"busy":true,"retrying":false,"tools":[{"callId":"tool:1795378188894:ce9swgfkds8","name":"bash","output":"","startedAt":1795378189755,"status":"running"}]}}, 0 to send
 802 activity
   activity = 6 elements
-    [3] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378188877.0, limit: nil, commands: [RunningCommand(command: "/bin/sleep 540", startedAt: 1795378189751.0, lastOutputAt: nil)], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Running that command.")
-    [4] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378188883.0, limit: nil, commands: [RunningCommand(command: "/bin/sleep 540", startedAt: 1795378189755.0, lastOutputAt: nil)], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Running that command.")
-    [5] ActivityRun(conversationId: 158, parent: nil, rootConversationId: 158, title: "Verify the preview", agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", status: "waiting", since: 1795378188892.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", lastLine: "Running that command.")
+    [3] ActivityRun(conversationId: 146, parent: nil, rootConversationId: 146, title: "Check the sample build", agentId: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", status: "working", since: 1795378188877.0, limit: nil, commands: [RunningCommand(command: "/bin/sleep 540", startedAt: 1795378189751.0, lastOutputAt: nil)], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "atlas-99687169-2557-4367-9bdf-8c81bca8b2ec", lastLine: "Running that command.", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [4] ActivityRun(conversationId: 152, parent: nil, rootConversationId: 152, title: "Check the handoff", agentId: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", status: "working", since: 1795378188883.0, limit: nil, commands: [RunningCommand(command: "/bin/sleep 540", startedAt: 1795378189755.0, lastOutputAt: nil)], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "forge-455dc7ac-589d-4459-aaa3-7a05f9e1214c", lastLine: "Running that command.", _teamId: TeamEventField<String>(wrappedValue: nil))
+    [5] ActivityRun(conversationId: 158, parent: nil, rootConversationId: 158, title: "Verify the preview", agentId: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", status: "waiting", since: 1795378188892.0, limit: nil, commands: [], chat: false, projectId: "p-01bfa954-2bb5-4fe8-8cb9-54d3714d6312", runsAs: "beacon-652a9ebb-f8a1-477c-90bf-f69a3eeab956", lastLine: "Running that command.", _teamId: TeamEventField<String>(wrappedValue: nil))
   runningCount unchanged
   limitWaits unchanged
   subChatLimitWaits unchanged
