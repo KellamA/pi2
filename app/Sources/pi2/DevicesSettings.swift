@@ -186,24 +186,6 @@ struct DevicesEvent: Decodable, Equatable {
     var unreadable: String?
 }
 
-/// One line of a device's log (`DeviceLogEntry`, 4.4).
-struct DeviceLogEntry: Decodable, Equatable, Identifiable {
-    let at: Double
-    let device: String
-    let path: String
-    let method: String
-    let summary: String
-    let presence: Bool
-    let outcome: String
-    let why: String?
-    /// Refusals of the same request for the same reason within a minute of each other, made one entry: how many, and
-    /// the last one's time (#776).
-    let count: Int?
-    let lastAt: Double?
-
-    var id: String { "\(at)-\(method)-\(summary)" }
-}
-
 /// The words for a path a device came by.
 enum DevicePathWords {
     static func how(_ path: String?) -> String? {
@@ -1452,29 +1434,13 @@ struct DeviceLogSheet: View {
             if loaded && entries.isEmpty {
                 Text("Nothing yet.").foregroundStyle(Theme.tx2).frame(maxWidth: .infinity, minHeight: 200)
             } else {
-                Table(entries) {
-                    TableColumn("When") { entry in
-                        Text(when(entry.at)).monospacedDigit().foregroundStyle(Theme.tx2)
+                List {
+                    // Pages only append, and rows of one millisecond can otherwise read alike.
+                    ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
+                        DeviceLogRow(entry: entry)
                     }
-                    .width(76)
-                    TableColumn("What") { entry in
-                        let times = entry.count.map { $0 > 1 ? " · \($0) times, the last at \(when(entry.lastAt ?? entry.at))" : "" } ?? ""
-                        Text(entry.summary + times).lineLimit(2).help(entry.summary + times)
-                    }
-                    .width(min: 150, ideal: 220)
-                    TableColumn("Path") { entry in
-                        Text(entry.path).foregroundStyle(Theme.tx2)
-                    }
-                    .width(50)
-                    TableColumn("Face ID") { entry in
-                        if entry.presence { Image(systemName: "checkmark").foregroundStyle(Theme.ok).accessibilityLabel("Face ID") }
-                    }
-                    .width(50)
-                    TableColumn("") { entry in
-                        outcome(entry)
-                    }
-                    .width(min: 160, ideal: 230)
                 }
+                .listStyle(.plain)
                 .frame(minHeight: 280)
             }
             HStack {
@@ -1488,25 +1454,6 @@ struct DeviceLogSheet: View {
         .padding(20)
         .frame(width: 760, height: 480)
         .task { await load(before: nil) }
-    }
-
-    private func outcome(_ entry: DeviceLogEntry) -> some View {
-        let words = switch entry.outcome {
-        case "refused": "refused" + (entry.why.map { ": \($0)" } ?? "")
-        case "failed": "failed" + (entry.why.map { ": \($0)" } ?? "")
-        default: entry.why ?? entry.outcome
-        }
-        return Text(words)
-            .foregroundStyle(entry.outcome == "done" ? Theme.tx3 : Theme.bad)
-            .lineLimit(3)
-            .help(words)
-    }
-
-    private func when(_ at: Double) -> String {
-        let date = engineDate(at)
-        return Calendar.current.isDateInToday(date)
-            ? date.formatted(date: .omitted, time: .shortened)
-            : date.formatted(.dateTime.day().month(.abbreviated).hour().minute())
     }
 
     private func load(before: Double?) async {
@@ -1523,5 +1470,70 @@ struct DeviceLogSheet: View {
             problem = error.localizedDescription
         }
         loaded = true
+    }
+}
+
+private struct DeviceLogRow: View {
+    let entry: DeviceLogEntry
+    @State private var showsOriginal = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: actionWithRepeats)
+            ForEach(Array(entry.labelLines.enumerated()), id: \.offset) { _, line in
+                Text(verbatim: line)
+                    .font(.callout)
+                    .foregroundStyle(Theme.tx2)
+                    .lineLimit(1)
+                    .help(Text(verbatim: line))
+            }
+            HStack(spacing: 8) {
+                Text(verbatim: "\(when(entry.at)) · \(entry.path)").monospacedDigit()
+                if entry.presence {
+                    Label("Face ID", systemImage: "checkmark").foregroundStyle(Theme.ok)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(Theme.tx2)
+            Text(verbatim: outcome)
+                .font(.caption)
+                .foregroundStyle(entry.outcome == "done" ? Theme.tx3 : Theme.bad)
+                .lineLimit(3)
+                .help(Text(verbatim: outcome))
+            if let original = entry.originalWording {
+                Button(showsOriginal ? "Hide Original Wording" : "Show Original Wording") {
+                    showsOriginal.toggle()
+                }
+                .buttonStyle(.link)
+                if showsOriginal {
+                    Text("Original log wording — may contain supplied names")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(Theme.tx2)
+                    Text(verbatim: original).textSelection(.enabled)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 5)
+    }
+
+    private var actionWithRepeats: String {
+        guard let count = entry.count, count > 1 else { return entry.actionLine }
+        return "\(entry.actionLine) · \(count) times, the last at \(when(entry.lastAt ?? entry.at))"
+    }
+
+    private var outcome: String {
+        switch entry.outcome {
+        case "refused": "refused" + (entry.why.map { ": \($0)" } ?? "")
+        case "failed": "failed" + (entry.why.map { ": \($0)" } ?? "")
+        default: entry.why ?? entry.outcome
+        }
+    }
+
+    private func when(_ at: Double) -> String {
+        let date = engineDate(at)
+        return Calendar.current.isDateInToday(date)
+            ? date.formatted(date: .omitted, time: .shortened)
+            : date.formatted(.dateTime.day().month(.abbreviated).hour().minute())
     }
 }
