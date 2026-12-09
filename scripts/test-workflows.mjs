@@ -103,7 +103,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -3504,12 +3505,19 @@ function secondProbe(step, env, answer = '') {
 	// GitHub enables pipefail for explicit bash, not for the default Linux shell.
 	const flags = step.key('shell')?.value === 'bash' ? ['--noprofile', '--norc', '-eo', 'pipefail'] : ['-e'];
 	const curl = 'curl() { IFS= read -r config; printf "%s" "$ANSWER"; return "${CURL_STATUS:-0}"; }\n';
-	const run = spawnSync('/bin/bash', [...flags, '-c', curl + step.code], {
-		env: { PATH: process.env.PATH, GITHUB_OUTPUT: '/dev/stdout', ANSWER: answer, ...env }, encoding: 'utf8', timeout: 3000,
-	});
-	assert.ifError(run.error);
-	assert.equal(run.status, 0, run.stderr);
-	return run.stdout.trim();
+	const dir = mkdtempSync(join(tmpdir(), 'engine-probe-'));
+	try {
+		const output = join(dir, 'output');
+		writeFileSync(output, '');
+		const run = spawnSync('/bin/bash', [...flags, '-c', curl + step.code], {
+			env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, ANSWER: answer, ...env }, encoding: 'utf8', timeout: 3000,
+		});
+		assert.ifError(run.error);
+		assert.equal(run.status, 0, run.stderr);
+		return readFileSync(output, 'utf8').trim();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 }
 
 test('Engine continuation: opt-in only, one actual producer with the required name, no new ordinary dependency', () => {
