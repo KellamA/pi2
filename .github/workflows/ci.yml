@@ -30,8 +30,8 @@ jobs:
   #
   # It also decides where the macOS jobs run (#1041, #1235). GitHub settles `runs-on` when a job is queued, and a queued
   # job never moves to another runner, so the owner's runner is chosen here, as the run starts: one job of the run at
-  # most goes there, and when it is not free every macOS job goes to GitHub's runners. The answer is one word, in the
-  # `runner` output.
+  # most goes there at the start. The answer is one word in `runner`. An opt-in Engine continuation uses a separate
+  # decision after that job finishes, without holding the ordinary Engine job behind a macOS sibling.
   changes:
     name: Which jobs the change needs
     runs-on: ubuntu-latest
@@ -48,6 +48,7 @@ jobs:
       # Which one macOS job goes to the owner's runner: "iphone", "app", "engine" or "relay", or empty for GitHub's
       # runners for all of them (#1041, #1235).
       runner: ${{ steps.runner.outputs.runner }}
+      engine_second: ${{ steps.engine-second.outputs.primary }}
       # A missing plan is not a skip decision. Empty runner is valid (all hosted) once the runner step has finished.
       # A retry that reuses this job reuses the plan, even though its macOS jobs now run on hosted runners.
       app_relay_plan: >-
@@ -147,11 +148,33 @@ jobs:
             ;;
           esac
           printf 'runner=%s\n' "$word" >>"$GITHUB_OUTPUT"
+      - id: engine-second
+        if: >-
+          ${{ vars.CI_MAC_RUNNER_SECOND == 'true' && steps.runner.outputs.runner != '' &&
+          steps.runner.outputs.runner != 'engine' && steps.files.outputs.engine != 'false' }}
+        env:
+          SECOND: ${{ vars.CI_MAC_RUNNER_SECOND }}
+          RUNNER_LABEL: ${{ vars.CI_MAC_RUNNER }}
+          MORE_LABEL: ${{ vars.CI_MAC_RUNNER_MORE }}
+          PRIMARY: ${{ steps.runner.outputs.runner }}
+          ENGINE: ${{ steps.files.outputs.engine }}
+        run: |
+          # Exact opt-in, and both jobs must be for this same runner, not two different owner labels.
+          if [[ $SECOND == true && $RUNNER_LABEL == pi2-mini && $ENGINE != false ]]; then
+            case $PRIMARY in
+              app) printf 'primary=app\n' >>"$GITHUB_OUTPUT" ;;
+              iphone | relay)
+                if [[ $MORE_LABEL == "$RUNNER_LABEL" ]]; then printf 'primary=%s\n' "$PRIMARY" >>"$GITHUB_OUTPUT"; fi ;;
+            esac
+          fi
 
   engine:
-    name: Engine (type-check and tests)
+    name: >-
+      ${{ needs.changes.result == 'success' && needs.changes.outputs.engine_second != '' && 'Engine (ordinary path, not selected)' || 'Engine (type-check and tests)' }}
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.engine != 'false' }}
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.engine != 'false' &&
+      (needs.changes.result != 'success' || needs.changes.outputs.engine_second == '') }}
     concurrency:
       group: ci-engine-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}
       cancel-in-progress: true
@@ -188,6 +211,126 @@ jobs:
         run: scripts/ci-runner-clean start
       # The Engine's tests write dummy items to the default keychain, which in a job's own security session on the owner's
       # runner is the account's login keychain, locked and unopenable (#993). GitHub's runners get a new one at each job.
+      - name: Make a keychain of the job's own
+        if: runner.environment == 'self-hosted'
+        working-directory: ${{ github.workspace }}
+        run: scripts/ci-runner-clean keychain-start
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npm run test:macos
+      - name: Put the job's own keychain back
+        if: always() && runner.environment == 'self-hosted'
+        working-directory: ${{ github.workspace }}
+        run: scripts/ci-runner-clean keychain-end
+      - name: Clean the owner's runner after the job
+        if: always() && runner.environment == 'self-hosted'
+        continue-on-error: true
+        working-directory: ${{ github.workspace }}
+        run: scripts/ci-runner-clean end
+
+  engine-second-route:
+    name: Check if the mini is free for Engine
+    needs: changes
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.engine != 'false' &&
+      needs.changes.outputs.engine_second != '' && github.run_attempt == '1' && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner &&
+      vars.CI_MAC_RUNNER_SECOND == 'true' && vars.CI_MAC_RUNNER == 'pi2-mini' &&
+      (needs.changes.outputs.engine_second == 'app' || vars.CI_MAC_RUNNER_MORE == vars.CI_MAC_RUNNER) }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    # Let up to 60 minutes of iPhone work finish; fall back after 65 minutes including its queue time.
+    timeout-minutes: 70
+    outputs:
+      free: ${{ steps.free.outputs.free }}
+    steps:
+      # No checkout. Wait only for the selected producer, not for any hosted macOS siblings.
+      - id: primary
+        shell: bash
+        env:
+          ACTIONS_TOKEN: ${{ github.token }}
+          PRIMARY: ${{ needs.changes.outputs.engine_second }}
+        run: |
+          case $PRIMARY in
+            app) name='App (standalone)' ;;
+            iphone) name='iPhone app (tests and Release build)' ;;
+            relay) name='Relay protocol (standalone)' ;;
+            *) exit 0 ;;
+          esac
+          while (( SECONDS < 3900 )); do
+            state=$(printf 'header = "Authorization: Bearer %s"\n' "$ACTIONS_TOKEN" |
+              curl --config - --silent --fail --max-time 5 \
+                "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
+              jq -res --arg name "$name" '
+                select(length == 1) | .[0] | select((.jobs | type) == "array" and (.jobs | length) == .total_count) |
+                [.jobs[] | select(.name == $name)] | select(length == 1) | .[0] |
+                if .status == "completed" and .conclusion == "success" and .runner_name == "pi2-mini" and
+                   (.runner_id | type == "number" and . > 0 and floor == .) then .runner_id
+                elif (.status == "queued" and (.runner_name == null or .runner_name == "" or .runner_name == "pi2-mini")) or
+                     (.status == "in_progress" and .runner_name == "pi2-mini") then "pending"
+                else empty end
+              ' 2>/dev/null) || exit 0
+            if [[ $state != pending ]]; then
+              printf 'runner_id=%s\n' "$state" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 10
+          done
+      - id: free
+        if: steps.primary.outputs.runner_id != ''
+        shell: bash
+        env:
+          CI_RUNNER_STATUS_TOKEN: ${{ secrets.CI_RUNNER_STATUS_TOKEN }}
+          RUNNER_LABEL: ${{ vars.CI_MAC_RUNNER }}
+          PRIMARY_RUNNER_ID: ${{ steps.primary.outputs.runner_id }}
+        run: |
+          if [[ -n $CI_RUNNER_STATUS_TOKEN && $RUNNER_LABEL == pi2-mini ]] &&
+            printf 'header = "Authorization: Bearer %s"\n' "$CI_RUNNER_STATUS_TOKEN" |
+            curl --config - --silent --fail --max-time 5 \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" |
+            jq -es --arg label "$RUNNER_LABEL" --argjson id "$PRIMARY_RUNNER_ID" '
+              select(length == 1) | .[0] | select((.runners | type) == "array" and (.runners | length) == .total_count) |
+              select(all(.runners[]; (.labels | type) == "array" and all(.labels[]; (.name | type) == "string"))) |
+              [.runners[] | select(any(.labels[]; (.name | ascii_downcase) == $label))] |
+              length == 1 and .[0].id == $id and .[0].status == "online" and .[0].busy == false
+            ' >/dev/null 2>&1; then
+            printf 'free=true\n' >>"$GITHUB_OUTPUT"
+          fi
+
+  # The actual producer carries the required name, not a reporter: the existing retry controller still sees
+  # the Engine allocation and its own result under the same name. On a partial retry the plan can be carried
+  # forward to select this producer again, but its runs-on independently forces hosted after attempt 1.
+  engine-second:
+    name: >-
+      ${{ needs.changes.result == 'success' && needs.changes.outputs.engine_second != '' && 'Engine (type-check and tests)' || 'Engine (continuation path, not selected)' }}
+    needs: [changes, engine-second-route]
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.engine != 'false' &&
+      needs.changes.result == 'success' && needs.changes.outputs.engine_second != '' }}
+    concurrency:
+      group: ci-engine-${{ github.run_id }}
+      cancel-in-progress: true
+    runs-on: "${{ github.run_attempt == '1' && needs.engine-second-route.result == 'success' && needs.engine-second-route.outputs.free == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER_SECOND == 'true' && vars.CI_MAC_RUNNER == 'pi2-mini' && vars.CI_MAC_RUNNER || 'macos-26' }}"
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          clean: ${{ runner.environment != 'self-hosted' }}
+      - name: Clean the owner's runner
+        if: runner.environment == 'self-hosted'
+        working-directory: ${{ github.workspace }}
+        run: scripts/ci-runner-clean start
       - name: Make a keychain of the job's own
         if: runner.environment == 'self-hosted'
         working-directory: ${{ github.workspace }}
