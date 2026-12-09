@@ -783,7 +783,7 @@ enum Relayed {
 		let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 		let engineSource = (try? String(contentsOf: repository.appendingPathComponent("engine/src/devices.ts"), encoding: .utf8)) ?? ""
 		let relayEnd = (try? String(contentsOf: repository.appendingPathComponent("app/Sources/pi2-remote/Relay/RelayEnd.swift"), encoding: .utf8)) ?? ""
-		Check.expect(engineSource.contains("const DAY = 86_400_000;") && engineSource.contains("if (now - at > DAY) return refuse(ITEM_TOO_OLD);") && relayEnd.contains("static let itemOldest: Int64 = 86_400_000"),
+		Check.expect(engineSource.contains("const DAY = 86_400_000;") && engineSource.contains("if (checkedAt - at > DAY) return refuse(ITEM_TOO_OLD);") && relayEnd.contains("static let itemOldest: Int64 = 86_400_000"),
 		             "pi² Remote hands on no item older than the engine takes: a day on each side")
 		guard let relay = LyingRelay() else { return Check.expect(false, "a lying relay listens on 127.0.0.1") }
 		defer { relay.stop() }
