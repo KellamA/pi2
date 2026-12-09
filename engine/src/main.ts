@@ -77,7 +77,7 @@ import { followAgent, followedModel } from "./followmodel.ts";
 import { armSchedules, runScheduleNow, scheduleRequests, schedulesEvent, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "./scheduleruns.ts";
 import { agents, busyConversations, chatOf, conversationsWithWork, isSubChat, library, refreshBusy, rootOf, setAgents, setLibrary, setVersions, setWorking, versions, working } from "./indexes.ts";
 import { McpServers } from "./mcp.ts";
-import { claim } from "./needs.ts";
+import { claim, needItems } from "./needs.ts";
 import { presentedStorage } from "./presented.ts";
 import { ComputerHost, hasApps } from "./computer.ts";
 import { plainProviderError } from "./providererror.ts";
@@ -98,8 +98,6 @@ import { earlierLeadIn, leadFenced, oneAtATime, orchestratorConversation, placeI
 import {
 	checkSideChatCarryOn,
 	chooseSideChatModel,
-	isLegacySideChat,
-	isOpenSideChat,
 	isSideChat,
 	isSubmissionId,
 	placeSideChatInput,
@@ -694,15 +692,13 @@ await wireDevices({
 	release: build !== null,
 	names: { conversation: (id) => {
 		const meta = library.conversations[String(id)];
-		return isOpenSideChat(meta) || isLegacySideChat(meta) ? undefined : meta?.title;
-	}, sideChat: (id) => {
-		const side = library.conversations[String(id)]?.sideChat;
+		return meta?.deleted || meta?.sideChat !== undefined ? undefined : meta?.title;
+	}, sideChat: (id) => library.conversations[String(id)]?.sideChat?.projectId,
+	needProject: (id) => needItems().find((item) => item.id === id)?.projectId ?? undefined,
+	project: (id) => {
 		const projects = allProjects();
-		return side !== undefined && Object.hasOwn(projects, side.projectId) ? projects[side.projectId]?.name : undefined;
-	}, project: (id) => {
-		// Its own key only: a name on Object's prototype (`constructor`) is no project.
-		const projects = allProjects();
-		return Object.hasOwn(projects, id) ? projects[id]?.name : undefined;
+		const project = Object.hasOwn(projects, id) ? projects[id] : undefined;
+		return project?.deletedAt === undefined ? project?.name : undefined;
 	}, readFolders: (id) => (Object.hasOwn(agents, id) ? agents[id]?.readFolders : undefined) },
 });
 

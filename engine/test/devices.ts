@@ -29,7 +29,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { allowsHiddenApproval, checkDeviceLists, deviceLogged, type DevicePath, HIDDEN_FROM_THE_PHONE, deviceMay, devicePlacement, type DeviceSession, MAX_TYPED_FROM_A_DEVICE, ONLY_FROM_THE_HELPER, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, PERSON_REQUESTS, typedRefusal } from "../src/answers.ts";
 import { bundledTeam, TEAM_FILE, TEAM_FILE_MOST } from "../src/devices.ts";
 import { logDevice as writeDeviceEntry } from "../src/devices.ts";
-import { APPROVAL_DEPTH, checkRequestItem, type Device, deviceRequests, DeviceLog, Devices, devicesState, flushDeviceLog, fromBase64url, helperWanted, hidesSomething, LEAVE_NOT_SIGNED, logDevice, macNameNow, maskValue, NOT_A_LEAVE, NOT_KEPT, pairClaim, pairUnkept, PART_HIDDEN, remoteHooks, revokedWatchers, shownName, summarize, TOO_DEEP, ITEM_TOO_OLD, ITEM_TOO_OLD_FACE, KEY_HIDDEN, maskKeys, maskKeysFrom, readSigned, SECOND_CLAIM, START_AGAIN_CHANGED, wireDevices } from "../src/devices.ts";
+import { APPROVAL_DEPTH, checkRequestItem, type Device, deviceRequests, DeviceLog, Devices, devicesState, flushDeviceLog, fromBase64url, helperWanted, hidesSomething, LEAVE_NOT_SIGNED, logDevice, macNameNow, maskValue, NOT_A_LEAVE, NOT_KEPT, pairClaim, pairUnkept, PART_HIDDEN, remoteHooks, revokedWatchers, shownName, describeDeviceAction, TOO_DEEP, ITEM_TOO_OLD, ITEM_TOO_OLD_FACE, KEY_HIDDEN, maskKeys, maskKeysFrom, readSigned, SECOND_CLAIM, START_AGAIN_CHANGED, wireDevices } from "../src/devices.ts";
 import { type Client, clients as liveClients } from "../src/clients.ts";
 import { conversationRequests } from "../src/conversationevents.ts";
 import { attachChallenge, checkAttach, offerPresenceKey, PRESENCE_BY_NEITHER_KEY, PRESENCE_KEY_ALREADY_WAITS, PRESENCE_KEY_CHANGED, PRESENCE_KEY_WAITS } from "../src/devices.ts";
@@ -1198,11 +1198,47 @@ class Phone {
 	await logDevice({ device: other, path: "relay", method: "submit", summary: "Sent a message", presence: true, outcome: "done" });
 	await logDevice({ device: phone.id, path: "relay", method: "pair", summary: "Paired", presence: false, outcome: "done" });
 	await logDevice({ device: phone.id, path: "relay", method: "x".repeat(5_000), summary: "y".repeat(5_000), presence: true, outcome: "refused", why: "z".repeat(5_000) });
+	const taggedAt = Date.now();
+	const tagged = { at: taggedAt, device: phone.id, path: "relay" as const, method: "conversation.export", summary: "Exported conversation #42", presence: true, logTargets: ["42"] };
+	const dirty = { kind: "conversationTitle" as const, value: `one\n\u202Eghp_${"a".repeat(36)} ${"x".repeat(200)}` };
+	const expected = { kind: dirty.kind, value: `one ${KEY_HIDDEN} ${"x".repeat(119 - 5 - KEY_HIDDEN.length)}…` };
+	await logDevice({ ...tagged, outcome: "done", labels: [{ kind: "unknown", value: "drop this" }, { kind: "model", value: 42 }, ...Array(5).fill(dirty)] });
+	await logDevice({ ...tagged, at: taggedAt + 1, outcome: "failed", labels: [dirty], why: "Unknown conversation: some supplied text" });
+	const echoes = [
+		["pushes.set", "Unknown setting: a key the phone made up"],
+		["agents.save", "There is already an agent called A name from the phone"],
+		["projects.rules.remove", "Unknown rule: a rule id from the phone"],
+	] as const;
+	for (const [method, why] of echoes) await logDevice({ ...tagged, method, outcome: "failed", why });
 	await flushDeviceLog();
+	const legacy: DeviceLogEntry = { at: taggedAt - 100, device: phone.id, path: "relay", method: "conversation.export", summary: "Private title from an old row", action: "Stray action without a format", presence: true, outcome: "done", labels: [{ kind: "conversationTitle", value: "Do not infer a format" }] };
+	await harness.commit(async (tx) => { (await tx.doc(DeviceLog)).entries.unshift(legacy); }, context);
+	const { labels: _legacyLabels, action: _legacyAction, ...legacyWire } = legacy;
+	const deviceClient = { device: { id: phone.id } } as Client;
+	const older = await deviceRequests["devices.selfLog"]!({ before: taggedAt }, deviceClient) as { entries: DeviceLogEntry[] };
+	assert.deepEqual(older.entries.find((row) => row.at === legacy.at && row.method === legacy.method), { ...legacyWire, summary: legacy.method }, "an older page projects the unmarked record too");
+	for (const [method, field] of [["devices.selfLog", "entries"], ["devices.self", "log"]] as const) {
+		const reply = await deviceRequests[method]!({}, { device: { id: phone.id } } as Client) as Record<string, DeviceLogEntry[]>;
+		const rows = reply[field]!;
+		assert.deepEqual(rows.find((row) => row.at === legacy.at && row.method === legacy.method), { ...legacyWire, summary: legacy.method }, method);
+		assert.ok(rows.every(({ device }) => device === phone.id), method);
+		const done = rows.find((row) => row.at === taggedAt && row.outcome === "done" && row.method === tagged.method)!;
+		const failed = rows.find((row) => row.at === taggedAt + 1 && row.outcome === "failed" && row.method === tagged.method)!;
+		assert.deepEqual(Object.keys(done).sort(), ["action", "at", "device", "labels", "logFormat", "method", "outcome", "path", "presence", "summary"], method);
+		assert.deepEqual(Object.keys(failed).sort(), ["action", "at", "device", "logFormat", "method", "outcome", "path", "presence", "summary", "why"], method);
+		assert.equal(failed.why, "Unknown conversation.", method);
+	}
 	let entries = (await harness.snapshot(DeviceLog, context))!.entries;
-	const oversized = entries.at(-1)!;
+	assert.deepEqual(entries.find((row) => row.at === taggedAt && row.method === tagged.method)?.labels, Array(4).fill(expected), "only four known, string, cleaned labels are stored");
+	assert.deepEqual(entries[0], legacy, "reading both projections left the unmarked record as stored");
+	const oversized = entries.findLast((row) => row.method === "unknown")!;
 	assert.equal(oversized.method, "unknown", "a method no list places is logged under one name, never its text");
-	assert.ok(oversized.summary.length <= 200 && oversized.why!.length <= 200, "summary and why are cut short");
+	assert.ok(oversized.summary.length <= 200 && !Object.hasOwn(oversized, "why"), "summary is bounded and unapproved why is absent");
+	for (const [method] of echoes) {
+		const row = entries.find((entry) => entry.at === taggedAt && entry.method === method && entry.outcome === "failed");
+		assert.ok(row !== undefined && !Object.hasOwn(row, "why"), method);
+	}
+	assert.equal(entries.find((entry) => entry.at === taggedAt + 1 && entry.method === tagged.method)?.why, "Unknown conversation.", "keeps the exact allow-listed reason");
 	const refusedOnce = { device: phone.id, path: "relay" as const, summary: "providers.setKey", presence: true, outcome: "refused" as const, why: ONLY_ON_THE_MAC };
 	for (let i = 0; i < 30; i++) {
 		await logDevice({ ...refusedOnce, method: "providers.setKey" });
@@ -3731,33 +3767,60 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 // ---- A log line never throws, whatever a device sends (#895): it runs before the request's own `try`
 
 {
-	assert.equal(summarize("pushes.set", { project: null }), "Notifications: unquieted a project", "a project of null");
-	assert.equal(summarize("pushes.set", { project: "x", needs: true }), "Notifications: needs on, unquieted a project", "a project that is a string");
-	const cannotBeWords = { toString: 1, valueOf: 1 };
-	assert.throws(() => String(cannotBeWords), TypeError, "String of what a device can send can throw");
-	assert.equal(summarize("conversation.rename", { title: cannotBeWords }), "Renamed a conversation to “?”");
-	assert.equal(summarize("github.merge", { number: cannotBeWords }), "Merged #?");
-	assert.equal(summarize("work.act", { action: cannotBeWords, id: cannotBeWords }), "? work #?");
-	// And a line that throws all the same is the method's name alone.
-	const throwing = Object.defineProperty({}, "needs", {
-		enumerable: true,
-		get() {
-			throw new Error("A getter's fault.");
-		},
-	});
-	assert.equal(summarize("pushes.set", throwing), "pushes.set");
-	step("a log line is made of whatever a device sends (null, an object for a string) and never throws: at worst it is the method's name");
-}
-
-// ---- A log line shows what a device sent as it reads (#902): nothing invisible, nothing turned around
-
-{
-	assert.equal(summarize("files.preview", { path: "notes\u202Etxt.md" }), "Showed the file “notestxt.md”", "a right-to-left override");
-	assert.equal(summarize("files.preview", { path: "a\u2066b\u2069\u200Bc\u200D\uFEFF\u061C\u2060.md" }), "Showed the file “abc.md”", "isolates, zero-width characters, marks");
-	assert.equal(summarize("conversation.rename", { title: "one\ntwo\u0000\uD800" }), "Renamed a conversation to “one two ”", "a line break, a NUL, half a character");
+	const p = "p-6f0c1a", agent = "sample-aabbccdd-0000-0000-0000-000000000000";
+	const kind = (kind: string, value: string) => ({ kind, value });
+	const P = kind("projectName", "Harbor"), C = kind("conversationTitle", "Notes"), M = kind("model", "demo/demo-1");
+	const model = { provider: "demo", modelId: "demo-1" };
+	await wireDevices({ harness: { snapshot: async () => undefined } as never, context, log: () => {}, release: false, names: {
+		conversation: (id) => id === 42 ? "Notes" : undefined, project: (id) => id === p ? "Harbor" : undefined,
+		sideChat: (id) => id === 43 ? p : undefined, readFolders: (id) => id === agent ? ["/example/old"] : undefined, needProject: (id) => id === "need" ? p : undefined,
+	} });
+	for (const [method, summary, extra, labels] of [
+		["sideChat.open", "Opened the side chat", {}, [P]], ["submit", "Asked the side chat", {}, [P]],
+		["continue", "Continued the side chat", {}, [P]], ["abort", "Stopped the side chat", {}, [P]],
+		["conversation.archive", "Put away the side chat", {}, [P]], ["conversation.compact", "Summarised the side chat", {}, [P]],
+		["conversation.reset", "Started the side chat afresh", {}, [P]], ["conversation.dismissCompactionError", "Dismissed a failed summary in the side chat", {}, [P]],
+		["conversation.carryOn", "Carried on in the side chat", { model }, [P, M]],
+		["conversation.configure", "Changed the side chats' settings", { model, thinkingLevel: "low" }, [P, M, kind("thinking", "low")]],
+	] as const) {
+		const row = describeDeviceAction(method, { id: 43, projectId: p, ...extra }, true);
+		assert.deepEqual([row.summary, row.labels], [`${summary} in project ${p}`, labels], method);
+	}
+	for (const [method, summary, extra, labels] of [
+		["submit", "Sent a message in conversation #42", {}, [C]], ["continue", "Continued conversation #42", {}, [C]],
+		["abort", "Stopped conversation #42", {}, [C]], ["withdraw", "Took back a message in conversation #42", {}, [C]],
+		["conversation.export", "Exported conversation #42", {}, [C]], ["conversation.rename", "Renamed conversation #42", { title: "New" }, [kind("requestedTitle", "New")]],
+		["conversation.delete", "Deleted conversation #42", {}, [C]], ["conversation.configure", "Changed settings for conversation #42", {}, [C]],
+		["needs.answer", `Answered under Needs you in project ${p}`, { id: "need" }, [P]],
+		["agents.save", "Changed an agent's settings", { agent: { id: agent, readFolders: ["/example/new"] } }, [kind("foldersAdded", "new"), kind("foldersRemoved", "old")]],
+		["settings.setAgentDefault", "Set the default model for new agents", { model }, [M]],
+		["github.merge", `Merged pull request #8 in project ${p}`, { number: 8 }, [P]],
+		["github.settle", `Marked a write not done in project ${p}`, { happened: false }, [P]],
+		["work.act", `Closed work #8 in project ${p}`, { id: 8, action: "close" }, [P]],
+		["pushes.set", `Notifications: needs on, quieted project ${p}`, { needs: true, project: { id: p, quiet: true } }, [P]],
+		["pushes.follow", `Stopped following project ${p} in a Live Activity`, { on: false }, [P]],
+		["projects.create", "Made a project", { folder: "/example/docs" }, [kind("projectFolder", "docs")]],
+		["files.preview", "Showed a file in conversation #42", { path: "./doc/../notes.md" }, [C, kind("filePath", "notes.md")]],
+		["projects.archive", `Archived project ${p}`, { id: p }, [P]],
+		["projects.startFresh", `projects.startFresh in project ${p}`, { id: p, projectId: "p-000000" }, [P]],
+		["conversation.archive", "Archived conversation #42", {}, [C]], ["work.create", `work.create in project ${p}`, {}, [P]],
+		["github.sendBack", `github.sendBack in project ${p}`, { number: 8 }, [P]],
+	] as const) {
+		const row = describeDeviceAction(method, { id: 42, projectId: p, ...extra }, false, 42);
+		assert.deepEqual([row.summary, row.labels], [summary, labels], method);
+	}
+	const cleanPath = (path: string) => describeDeviceAction("files.preview", { id: 42, path }).labels?.[1]?.value;
+	const cleanTitle = (title: string) => describeDeviceAction("conversation.rename", { id: 42, title }).labels?.[0]?.value;
+	assert.equal(cleanPath("a\u2066b\u2069\u200Bc\u200D\uFEFF\u061C\u2060.md"), "abc.md");
+	assert.equal(cleanTitle("one\ntwo\u0000\uD800"), "one two");
 	const split = "sk-ant-api03-aKeyShapedString\u200BSplitByAZeroWidthSpace0123456789";
-	assert.equal(summarize("conversation.rename", { title: split }), `Renamed a conversation to “${KEY_HIDDEN}”`, "nothing invisible splits a key out of the masks' sight");
-	step("a log line has right-to-left overrides, other direction controls, zero-width characters and half characters taken out, before the masks");
+	assert.equal(cleanTitle(`\u202Eone\n${split} ${"x".repeat(200)}`), `one ${KEY_HIDDEN} ${"x".repeat(119 - 5 - KEY_HIDDEN.length)}…`, "mask, clean and then clip");
+	assert.equal(cleanTitle(`${"x".repeat(118)}😀more`), `${"x".repeat(118)}…`, "no half surrogate");
+	const throwing = Object.defineProperty({}, "needs", { get() { throw new Error("A getter's fault."); } });
+	assert.deepEqual(describeDeviceAction("pushes.set", throwing), { summary: "Changed notifications" });
+	assert.deepEqual(describeDeviceAction("conversation.export", { id: 43 }), { summary: "Exported" }, "no lookup of a side chat's title");
+	assert.deepEqual(describeDeviceAction("agents.save", { agent: { id: agent } }), { summary: "Changed an agent's settings" }, "a UUID-shaped slug is not evidence of an engine-generated id");
+	step("every named log form stores its own action and attributed labels, cleaned and bounded");
 }
 
 // ---- A revocation reaches pi² Remote and the device's sessions whatever its watchers do (#895)
@@ -4631,28 +4694,21 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 			assert.ok(refusal.startsWith("Unknown list: pi2:") && [...refusal.slice("Unknown list: ".length)].length <= 60 && !/[\n]|sk-ant|kkk/.test(refusal), refusal);
 		}
 		assert.deepEqual(
-			(await logOf("work.create")).map((entry) => [entry.summary, entry.outcome]).reverse(),
+			(await logOf("work.create")).map((entry) => [entry.summary, entry.outcome, entry.labels]).reverse(),
 			[
-				[`work.create (${shopName})`, "done"],
-				[`work.create (project ${shop.slice(0, 8)}, list ${shop.slice(0, 8)})`, "done"],
+				[`work.create in project ${shop.slice(0, 8)}`, "done", [{ kind: "projectName", value: shopName }]],
+				[`work.create in project ${shop.slice(0, 8)} (list ${shop.slice(0, 8)})`, "done", undefined],
 			],
 		);
-		const acts = (await logOf("work.act")).reverse();
-		assert.deepEqual(
-			acts.slice(0, 2).map((entry) => [entry.summary, entry.outcome, entry.why]),
-			[
-				[`close work #1 (project ${shop.slice(0, 8)}, list ${web.slice(0, 8)})`, "refused", `Unknown list: pi2:${web}`],
-				[`close work #1 (project ${shop.slice(0, 8)}, list “pi2:${gone}”)`, "refused", `Unknown list: pi2:${gone}`],
-			],
-		);
-		const forgedLine = acts[2]!.summary;
-		assert.ok(forgedLine.startsWith(`close work #1 (project ${shop.slice(0, 8)}, list “pi2:fff`) && forgedLine.endsWith("…”)") && !forgedLine.includes("\n") && acts[2]!.outcome === "refused", forgedLine);
-		const spanned = acts[3]!;
-		assert.ok(spanned.outcome === "refused" && !/sk-ant|kkk/.test(`${spanned.summary} ${spanned.why}`) && spanned.why!.startsWith(`Unknown list: pi2:${"s".repeat(40)} `), `the stored summary and why: ${spanned.summary} / ${spanned.why}`);
+		const acts = await logOf("work.act");
+		assert.equal(acts.reduce((count, entry) => count + (entry.count ?? 1), 0), 4);
+		for (const { action, summary, why, outcome, logFormat, labels } of acts) {
+			assert.deepEqual({ action, summary, why, outcome, logFormat, labels }, { action: "Acted on work", summary: "Acted on work", why: "Unknown list.", outcome: "refused", logFormat: 1, labels: undefined });
+		}
 		assert.ok(!onDiskIn(teamsHome, (entry) => typeof entry.why === "string" && /sk-ant|kkkk/.test(entry.why)), "and on disk");
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
-		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names a list by id, a hidden one as sent; off refused while a lead is there");
+		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names only admitted lists by id; off refused while a lead is there");
 
 		// Only leads the phone is not sent (a team under a removed one): turning the preview off is taken, and its refusal
 		// can tell the phone nothing of them.
@@ -4686,7 +4742,7 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 		assert.deepEqual((await phone.ask("teams.setPreview", { on: false })).result, {}, "turning it off is the way out");
 		assert.equal((await phone.ask("teams.setPreview", { on: true })).error, unreadable);
 		const failed = (await logOf("teams.setPreview"))[0]!;
-		assert.deepEqual([failed.summary, failed.outcome, failed.why], ["Turned the teams preview on", "failed", unreadable], "the log keeps the fixed sentence, not the cause");
+		assert.deepEqual([failed.summary, failed.outcome, failed.why], ["Changed the teams preview", "failed", unreadable], "the log keeps the fixed sentence, not the cause");
 		step("teams from a phone: a stored team that cannot be read is told in fixed sentences, never its cause: the list refused, off taken, on refused");
 
 		// A slot teams add to a transcript entry (#1485), made by a stand-in of piece 9's `team` tool: the Mac's app is sent it
@@ -4903,12 +4959,10 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 		const said = JSON.stringify(started.map((entry) => [entry.summary, entry.outcome, entry.why]));
 		const seenLine = `Started a fresh conversation with team ${web.slice(0, 8)} (project ${shop.slice(0, 8)})`;
 		const entryOf = (why: string | undefined, outcome: string) => started.find((entry) => entry.why === why && entry.outcome === outcome);
-		assert.equal(entryOf(both, "failed")?.summary, seenLine, said);
-		assert.equal(entryOf(ONLY_ON_THE_MAC, "refused")?.summary, seenLine, `refused by its row, and by the mailbox: ${said}`);
-		// A removed team's and a made-up one's read alike: the id as sent, no project, the same refusal.
-		assert.equal(entryOf(`Unknown team: ${gone}`, "failed")?.summary, `Started a fresh conversation with team “${gone}”`, said);
-		assert.equal(entryOf(`Unknown team: ${nowhere}`, "failed")?.summary, `Started a fresh conversation with team “${nowhere}”`, said);
-		assert.equal(entryOf(`Unknown team: ${garbled}`, "failed")?.summary, `Started a fresh conversation with team “${garbled}”`, `the log names it as the request was decided: ${said}`);
+		for (const [why, outcome] of [[both, "failed"], [ONLY_ON_THE_MAC, "refused"], ["Unknown team.", "failed"]] as const) {
+			const entry = entryOf(why, outcome);
+			assert.deepEqual([entry?.action, entry?.summary, entry?.labels], ["Started a fresh conversation with a team", "Started a fresh conversation with a team", undefined], said);
+		}
 		assert.deepEqual([started.at(-1)!.summary, started.at(-1)!.outcome, started.at(-1)!.widens], [seenLine, "done", undefined], `last, taken, and it does not widen: ${said}`);
 		step("teams from a phone: a lead's Start fresh with both of what its confirmation showed, refused when either changed; a removed team's answered and logged as one not there; lead and team on the rows and state it sees");
 	} finally {
@@ -5106,7 +5160,8 @@ try {
 	await app.until("the pairing taken back", () => app.devicesEvents.at(-1)?.closed?.why === NOT_KEPT && !app.devicesEvents.at(-1).devices.some((one: any) => one.id === lost.id));
 	assert.match((await remote.call("remote.pairUnkept", { device: lost.id })).error ?? "", /may take back only/, "once");
 	const takenBack = (await app.call("devices.log", { device: lost.id })).entries;
-	assert.deepEqual(takenBack.map((entry: any) => [entry.method, entry.outcome, entry.summary]), [["pair", "failed", "Pairing of “Lee's iPhone” taken back"], ["pair", "done", "Paired"]], "the log says so, naming the phone as shown");
+	assert.deepEqual(takenBack.map((entry: any) => [entry.method, entry.outcome, entry.summary]), [["pair", "failed", `Took back pairing for device ${lost.id}`], ["pair", "done", "Paired"]], "the action uses only the id");
+	assert.deepEqual(takenBack[0].labels, [{ kind: "device", value: "Lee's iPhone" }]);
 	assert.deepEqual(app.devicesEvents.at(-1).devices.filter((one: any) => one.revokedAt === null).map((one: any) => one.id), [phone.id], "nothing else was paired, and the first device stays");
 	step(`one claim per window: a second closes it and refuses both; so do ${refusals.length} claims that fail a check, a claimer pi² Remote refused itself, a pairing it could not keep, and three wrong digits; a claim's name and model shown stripped; a pairing pi² Remote could not keep taken back, once, and no other device`);
 
@@ -5150,7 +5205,9 @@ try {
 	await app.until("Morgan's old device replaced", () => !stillPaired(morgan.id));
 	assert.deepEqual((await remote.call("remote.pairUnkept", { device: morgan2.id })).result, {});
 	await app.until("Morgan's new pairing taken back", () => !app.devicesEvents.at(-1).devices.some((one: any) => one.id === morgan2.id));
-	assert.equal((await app.call("devices.log", { device: morgan2.id })).entries[0].summary, "Pairing of “Morgan's iPhone” taken back; it had replaced “Morgan's iPhone”, which stays revoked");
+	const reversedPair = (await app.call("devices.log", { device: morgan2.id })).entries[0];
+	assert.equal(reversedPair.summary, `Took back pairing for device ${morgan2.id}; replaced device ${morgan.id} stays revoked`);
+	assert.deepEqual(reversedPair.labels, [{ kind: "device", value: "Morgan's iPhone" }, { kind: "replacedDevice", value: "Morgan's iPhone" }]);
 	assert.notEqual(app.devicesEvents.at(-1).devices.find((one: any) => one.id === morgan.id)?.revokedAt ?? null, null, "the replaced device stays revoked");
 	// A phone that attached is never taken back, whatever pi² Remote says; nor can a device ask in its session.
 	const quinn = await pairNew("Quinn's iPhone");
@@ -5321,6 +5378,12 @@ try {
 		assert.ok((await ask("submit", { id: sideChat, text: question, requestId: "phone-side-chat" })).result.submissionId);
 		assert.deepEqual((await ask("abort", { id: sideChat })).result, {});
 		assert.deepEqual((await ask("withdraw", { submissionId: sideSubmission })).result, {});
+		const { id: ordinary } = await app.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
+		await app.call("conversation.rename", { id: ordinary, title: "Withdraw owner" });
+		const { submissionId } = await app.call("submit", { id: ordinary, text: "A demo message to withdraw." });
+		assert.deepEqual((await ask("withdraw", { submissionId })).result, {});
+		const withdrawal = ((await app.call("devices.log", { device: phone.id })).entries as DeviceLogEntry[]).find((row) => row.method === "withdraw" && row.outcome === "done");
+		assert.deepEqual([withdrawal?.action, withdrawal?.labels], [`Took back a message in conversation #${ordinary}`, [{ kind: "conversationTitle", value: "Withdraw owner" }]]);
 		assert.deepEqual((await ask("conversation.close", { id: sideChat })).result, {});
 		assert.equal((await ask("conversation.older", { id: sideChat })).error, "That conversation is not open");
 		assert.deepEqual((await ask("search", { query: question })).result.results, [], "not in search while open");
@@ -5350,8 +5413,8 @@ try {
 	// sent, and in no answer to its project requests.
 	await app.call("conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1" } });
 	const sentBefore = (remote.sessionLines.get(session) ?? []).length;
-	await app.call("projects.rename", { id: sideProject.id, name: "Side, renamed" });
-	await until("the renamed project sent to the phone", () => (remote.sessionLines.get(session) ?? []).slice(sentBefore).some((line: any) => line.event === "projects" && line.projects.some((row: any) => row.name === "Side, renamed")));
+	await app.call("projects.rename", { id: sideProject.id, name: "Deleted all conversations" });
+	await until("the renamed project sent to the phone", () => (remote.sessionLines.get(session) ?? []).slice(sentBefore).some((line: any) => line.event === "projects" && line.projects.some((row: any) => row.name === "Deleted all conversations")));
 	const phoneSaw = { events: remote.sessionLines.get(session)?.filter((line) => line.event === "projects"), set: await ask("projects.set", { id: sideProject.id, settings: {} }), list: await ask("projects.list") };
 	assert.ok("result" in phoneSaw.set, JSON.stringify(phoneSaw.set));
 	for (const [what, seen] of Object.entries(phoneSaw)) assert.ok(!JSON.stringify(seen).includes("sideChatModel"), `no side chat model in what the phone was sent: ${what}`);
@@ -5369,14 +5432,16 @@ try {
 		}
 	});
 	assert.deepEqual((await ask("conversation.archive", { id: sideChat })).result, {});
+	await app.call("projects.rename", { id: sideProject.id, name: "Side again" });
 	await checkSideChat("the Mac's admitted side-chat lines name the project and do not widen", async () => {
 		const stored = ((await app.call("devices.log", { device: phone.id })).entries as DeviceLogEntry[]);
-		for (const summary of ["Opened the side chat (Side)", "Asked the side chat (Side)", "Continued the side chat (Side)", "Stopped the side chat (Side)",
-			"Put away the side chat (Side, renamed)", "Chose the side chats' model (Side, renamed): demo/demo-1", "Chose the side chats' model (Side, renamed): thinking off"]) {
-			assert.ok(stored.some((entry) => entry.summary === summary && entry.outcome === "done" && !entry.widens), summary);
+		for (const action of ["Opened the side chat", "Asked the side chat", "Continued the side chat", "Stopped the side chat", "Put away the side chat", "Changed the side chats' settings"]) {
+			assert.ok(stored.some((entry) => entry.summary === `${action} in project ${sideProject.id.slice(0, 8)}` && entry.outcome === "done" && !entry.widens), action);
 		}
-		assert.ok(stored.some((entry) => entry.method === "conversation.configure" && entry.outcome === "refused" && entry.why === MODEL_NOT_OFFERED && entry.summary === "Changed the settings of a conversation"));
-		assert.ok(!JSON.stringify(stored).includes("A unique side-chat question from the phone"));
+		const claimed = stored.filter(({ labels }) => labels?.some(({ value }) => value === "Deleted all conversations"));
+		assert.ok(claimed.length > 0 && claimed.every(({ action, summary, labels, logFormat }) => logFormat === 1 && action === summary && !summary.includes("Deleted all conversations") && labels?.[0]?.kind === "projectName"), "the misleading name appears only as a label, even after another rename");
+		assert.ok(stored.some((entry) => entry.method === "conversation.configure" && entry.outcome === "refused" && entry.why === MODEL_NOT_OFFERED && entry.action === "Changed settings for a conversation" && entry.labels === undefined));
+		assert.ok(!JSON.stringify(stored).includes("A unique side-chat question from the phone"));;
 	});
 	assert.deepEqual((await ask("conversation.open", { id: sideChat })).result, {}, "a side chat put away is read as any archived conversation");
 	const putAwayRead = await until("the side chat put away, as the phone reads it", () => (remote.sessionLines.get(session) ?? []).findLast((line: any) => line.event === "conversation" && line.id === sideChat && line.state.archived === true));
@@ -5448,7 +5513,7 @@ try {
 	const widenedFrom = app.devicesEvents.length;
 	const addedByPhone = await phoneSave([originalFolder], "Added by the phone");
 	// The removal's notice may come after its answer: the addition's is the one that names a folder added.
-	const addNotice = await app.until("the Mac told of the folder added", () => app.devicesEvents.slice(widenedFrom).find((event) => event.notice?.kind === "widening" && event.notice.text.includes("added"))?.notice.text);
+	const addNotice = await app.until("the Mac told of the folder added", () => app.devicesEvents.slice(widenedFrom).find((event) => event.notice?.kind === "widening" && event.notice.text === "Changed an agent's settings")?.notice.text);
 	const notOffered = await phoneSave([originalFolder, anotherFolder], "Must not be written: there");
 	const notThere = await phoneSave([originalFolder, missingFolder], "Must not be written: not there");
 	// Offered when the phone asked, and no longer by the commit: the agent that lent it works elsewhere now. The first
@@ -5525,7 +5590,6 @@ try {
 		const withFolder = all.find((a: any) => a.id === madeWithFolder.result.id);
 		return withFolder !== undefined && all.some((a: any) => a.id === madeWithoutFolder.result.id) ? withFolder : undefined;
 	});
-	const summaries = savesLogged.map((entry: any) => [entry.outcome, entry.summary, entry.why ?? null]);
 	const folderName = (path: string) => path.split("/").at(-1);
 	assert.deepEqual({
 		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList, maskedKept, maskedRemoved, reordered,
@@ -5535,7 +5599,7 @@ try {
 	}, {
 		removedByPhone: ["saved", [], "Removed by the phone"],
 		addedByPhone: ["saved", [originalFolder], "Added by the phone"],
-		addNotice: `Alex's iPhone: Changed an agent's settings: folders it may read, added “${folderName(originalFolder)}”`,
+		addNotice: "Changed an agent's settings",
 		notOffered: [READ_FOLDER_NOT_OFFERED, [originalFolder], "Added by the phone"],
 		notThere: [READ_FOLDER_NOT_OFFERED, [originalFolder], "Added by the phone"],
 		goneAtTheCommit: [READ_FOLDER_NOT_OFFERED, [originalFolder], "Added by the phone"],
@@ -5552,14 +5616,12 @@ try {
 		copy: [originalFolder],
 		make: [[originalFolder], READ_FOLDER_NOT_OFFERED, false],
 	});
-	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${folderName(originalFolder)}”`), JSON.stringify(summaries));
-	assert.ok(summaries.some(([outcome, summary, why]: string[]) => outcome === "failed" && summary === `Changed an agent's settings: folders it may read, added “${folderName(missingFolder)}”` && why === READ_FOLDER_NOT_OFFERED), JSON.stringify(summaries));
-	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === "Changed an agent's settings"), "a save that keeps the list says nothing of it");
-	assert.equal(summaries.filter(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${folderName(originalFolder)}”`).length, 2, "the masked folder sent back is neither added nor removed");
-	assert.ok(!JSON.stringify(summaries).includes(work), "never a folder's path, only its last name");
-	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${"a".repeat(45)} ${KEY_HIDDEN}”`), JSON.stringify(summaries));
-	assert.ok(!JSON.stringify(summaries).includes("sk-ant-api03"), "the folder masked before its last part is cut");
-	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === "Changed an agent's settings"), "the same folders reordered say nothing of them");
+	assert.equal(savesLogged.filter((entry: DeviceLogEntry) => entry.outcome === "done" && entry.labels?.some(({ kind, value }) => kind === "foldersRemoved" && value === folderName(originalFolder))).length, 2, "the masked folder sent back is neither added nor removed");
+	assert.ok(savesLogged.some((entry: DeviceLogEntry) => entry.outcome === "failed" && entry.summary === "Changed an agent's settings" && entry.labels === undefined && entry.why === READ_FOLDER_NOT_OFFERED));
+	assert.ok(savesLogged.some((entry: DeviceLogEntry) => entry.outcome === "done" && entry.labels === undefined), "unchanged/reordered folders have no labels");
+	assert.ok(savesLogged.some((entry: DeviceLogEntry) => entry.labels?.some(({ kind, value }) => kind === "foldersRemoved" && value === `${"a".repeat(45)} ${KEY_HIDDEN}`)), "mask before taking the basename");
+	assert.doesNotMatch(JSON.stringify(savesLogged), /sk-ant-api03/);
+	assert.ok(!JSON.stringify(savesLogged).includes(work), "never a folder's path, only its last name");
 	step("from a phone: a folder an agent may read removed, or added only from those the Mac offers, checked again at the commit; any other refused in one sentence whether it is there or not; logged by the folder's name; a phone's duplicate keeps them; a project agent made with one offered");
 
 	const folderTarget = madeWithoutFolder.result.id;
@@ -5686,7 +5748,7 @@ try {
 
 	const widened = app.devicesEvents.length;
 	assert.ok((await ask("usage.setBudget", { daily: 25 })).result !== undefined);
-	assert.match((await app.notice("widening", widened)).text, /^Alex's iPhone: usage\.setBudget/, "the Mac is told of a request that widens");
+	assert.match((await app.notice("widening", widened)).text, /^usage\.setBudget$/, "the Mac is told of a request that widens");
 	// An approval judged by its project's switch, through the engine's own lookup of the waiting approval: once on what
 	// makeAgents holds back widens; once on an ordinary approval does not. (The merge switch is judged by the same
 	// lookup; reaching it would need a pull request on GitHub's stand-in.)
@@ -5697,7 +5759,7 @@ try {
 	const switched = await app.until("the makeAgents switch's approval", () => app.events.inbox?.items?.find((item: any) => item.projectSwitch === "makeAgents"));
 	const beforeSwitch = app.devicesEvents.length;
 	assert.deepEqual((await ask("inbox.decide", { id: switched.id, decision: "once" })).result, {});
-	assert.match((await app.notice("widening", beforeSwitch)).text, /^Alex's iPhone: Answered an approval: once/, "once past makeAgents widens");
+	assert.match((await app.notice("widening", beforeSwitch)).text, /^Answered an approval: once$/, "once past makeAgents widens");
 	const { id: plain } = await app.call("conversation.create", { agentId: "forge" });
 	await app.call("conversation.open", { id: plain });
 	await app.call("conversation.configure", { id: plain, access: "ask", cwd: work });
@@ -5956,19 +6018,18 @@ try {
 	assert.equal(alone!.text, "remote: a device's request failed in the engine (a device past the table's bound):", "with words of its own, and no \"again\": nothing came since the shared entry's last line");
 	assert.equal(alone!.detail, undefined, "and never with a stack, as a first is");
 	assert.deepEqual((await ask("pushes.set", { limits: true, project: { id: made.id, quiet: false } })).result.quiet, []);
-	assert.deepEqual((await ask("pushes.follow", { projectId: made.id, activity, on: false })).result.follows, []);
+	assert.deepEqual((await ask("pushes.follow", { projectId: sideProject.id, activity, on: false })).result.follows, []);
 	for (const deadline = Date.now() + PATIENT_MS; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
 		const logged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: any) => entry.method.startsWith("pushes."));
 		// The log is newest first.
 		const seen = logged.map((entry: any) => `${entry.method} ${entry.outcome} ${entry.summary}${entry.count === undefined ? "" : ` ×${entry.count}`}`).reverse();
 		const wanted = [
-			/^pushes\.set done Notifications: limits off, quieted “.+”$/,
-			/^pushes\.follow done Followed \(.+\) in a Live Activity$/,
-			/^pushes\.set failed Notifications: quieted a project$/,
-			// The three alike within a minute (the same request about the same thing, in other words): one entry (#997).
-			/^pushes\.set failed Notifications: unquieted a project ×3$/,
-			/^pushes\.set done Notifications: limits on, unquieted “.+”$/,
-			/^pushes\.follow done Stopped following \(.+\) in a Live Activity$/,
+			/^pushes\.set done Notifications: limits off, quieted project p-[\da-f]{6}$/,
+			/^pushes\.follow done Followed project p-[\da-f]{6} in a Live Activity$/,
+			/^pushes\.set failed Changed notifications$/,
+			/^pushes\.set failed Changed notifications ×3$/,
+			/^pushes\.set done Notifications: limits on, unquieted project p-[\da-f]{6}$/,
+			new RegExp(`^pushes\\.follow done Stopped following project ${made.id.slice(0, 8)} in a Live Activity$`),
 		];
 		if (seen.length === wanted.length && wanted.every((pattern, i) => pattern.test(seen[i]!))) break;
 		assert.ok(seen.length <= wanted.length && Date.now() < deadline, `pushes.set and pushes.follow logged, saying what changed, and the read not: ${JSON.stringify(seen)}`);
@@ -6291,7 +6352,7 @@ try {
 		assert.equal((await ask("needs.answer", { id: "no-such", answer: { kind: "decision", text: overByOne } })).error, overAnswer("just over 1 MB"), "an answer under Needs you");
 		const fromMac = await app.call("submit", { id: typedIn, text: overByOne });
 		assert.ok(fromMac.submissionId !== undefined, "the same message from the Mac's own app is taken");
-		const logged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: any) => entry.why === overMessage("just over 1 MB"));
+		const logged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: any) => entry.why === undefined);
 		assert.ok(logged.some((entry: any) => entry.method === "submit" && entry.outcome === "refused" && entry.summary === "submit: refused for the text it carries"), "refused in the devices' log, summarized by its method alone (#940)");
 		assert.ok(!JSON.stringify(logged).includes("éééé"), "with nothing of the text");
 
@@ -6621,7 +6682,7 @@ try {
 			assert.equal(read.sized.reply.error, overTheRest, `a ${read.what} of 66 MiB is past the rest's count`);
 			assert.ok(read.sized.took <= 2 * read.table.took + 1_000, `in ${Math.round(read.sized.took)} ms, where the same line refused by the table took ${Math.round(read.table.took)} ms`);
 			const entry = (await app.call("devices.log", { device: phone.id })).entries.find((one: any) => one.method === read.method && one.why === overTheRest);
-			assert.equal(entry?.summary, `${read.method}: refused for the text it carries`, `logged by its method alone: ${JSON.stringify(entry).slice(0, 200)}`);
+			assert.deepEqual([entry?.summary, entry?.action, entry?.labels], [`${read.method}: refused for the text it carries`, entry?.summary, undefined], `logged by method alone: ${JSON.stringify(entry).slice(0, 200)}`);
 		}
 		// Its last assertion has run (the path's, above): the bounded engine stops here rather than at the file's end (#1063).
 		await stopBounded();
@@ -6636,7 +6697,7 @@ try {
 		// Nothing of a refused text anywhere: the devices' log keeps the sentence, engine.log and the engine's files nothing.
 		const mark = refused(8);
 		const logged = (await app.call("devices.log", { device: phone.id })).entries;
-		assert.ok(logged.some((entry: any) => entry.method === "work.act" && entry.outcome === "refused" && entry.why === over("A task", 20_000, 20_001)), "refused in the devices' log, with its sentence");
+		assert.ok(logged.some((entry: any) => entry.method === "work.act" && entry.outcome === "refused" && entry.action === "work.act: refused for the text it carries" && entry.why === undefined), "refused in the devices' log, without request-derived size");
 		assert.ok(!JSON.stringify(logged).includes(mark), "the devices' log holds nothing of a refused text");
 		assert.ok(!engineLog.slice(logFrom).includes(mark), "nor engine.log");
 		const keptIn = (text: string) =>
@@ -6655,6 +6716,8 @@ try {
 	{
 		// The log's cleaner is the push's (`unhidden`): the security read of #950's characters, which split a key out of the
 		// masks' sight, are taken out, and a line or paragraph separator is a space, as a line break is.
+		await wireDevices({ harness: { snapshot: async () => undefined } as never, context, log: () => {}, release: false, names: { conversation: () => "Notes", project: () => undefined } });
+		const cleanTitle = (title: string) => describeDeviceAction("conversation.rename", { id: 42, title }).labels?.[0]?.value;
 		const body = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
 		const splitters: [string, string][] = [
 			["U+FE0F, a variation selector", "\uFE0F"],
@@ -6668,10 +6731,10 @@ try {
 		];
 		for (const [what, character] of splitters) {
 			const split = `ghp_${body.slice(0, 18)}${character}${body.slice(18)}`;
-			assert.equal(summarize("conversation.rename", { title: split }), `Renamed a conversation to “${KEY_HIDDEN}”`, `${what} splits no key out of the masks' sight`);
-			assert.equal(summarize("conversation.rename", { title: `a${character}b` }), "Renamed a conversation to “ab”", `${what} is taken out`);
+			assert.equal(cleanTitle(split), `${KEY_HIDDEN}`, `${what} splits no key out of the masks' sight`);
+			assert.equal(cleanTitle(`a${character}b`), "ab", `${what} is taken out`);
 		}
-		assert.equal(summarize("conversation.rename", { title: "one\u2028two\u2029three" }), "Renamed a conversation to “one two three”", "a line or paragraph separator is a space");
+		assert.equal(cleanTitle("one\u2028two\u2029three"), "one two three", "a line or paragraph separator is a space");
 		const { shown: pushed } = await import("../src/pushes.ts");
 		for (const [what, character] of splitters) assert.equal(pushed(`a${character}b`, 100).text, "ab", `a push takes out ${what} too: one set`);
 		assert.equal(pushed("one\u2028two", 100).text, "one\ntwo", "and keeps its lines");
@@ -6700,7 +6763,7 @@ try {
 		// At most four combining marks on one character (#1254, item 133), as the phone keeps: the shared cases hold both to
 		// it, a soft hyphen or an unassigned code point between marks starting no count again.
 		assert.equal(MARKS_ON_ONE, 4, "four marks, as RemoteKit's ShownText.keptMarks");
-		assert.equal(summarize("conversation.rename", { title: `Z${"\u030D".repeat(60)}` }), `Renamed a conversation to “Z${"\u030D".repeat(4)}”`, "60 marks stacked on a phone's title: four");
+		assert.equal(cleanTitle(`Z${"\u030D".repeat(60)}`), `Z${"\u030D".repeat(4)}`, "60 marks stacked on a phone's title: four");
 		// The phone keeps a variation selector where the engine's rule for a card (`readsOtherwise`) says it reads as it runs,
 		// and nowhere else (#1254, item 134): the shared bases are exactly the engine's, every code point checked, and each
 		// shared case reads otherwise exactly when the phone shows other than it was given.
@@ -6735,8 +6798,8 @@ try {
 		// The masks see a known secret as it was kept, its blanks as they were: blanks are collapsed only after them
 		// (#1297's read: "hunter two22" was logged where "•••" had been).
 		knowSecrets("variables/item-97", ["hunter\u00A0two22", "Wq7  zp9Kx#mLxr4  Ty"]);
-		assert.equal(summarize("conversation.rename", { title: "hunter\u00A0two22" }), `Renamed a conversation to “${SECRET_HIDDEN}”`, "a known secret with a no-break space in its head and its foot is masked");
-		assert.equal(summarize("conversation.rename", { title: "Wq7  zp9Kx#mLxr4  Ty" }), `Renamed a conversation to “${SECRET_HIDDEN}”`, "and one with two spaces in each");
+		assert.equal(cleanTitle("hunter\u00A0two22"), `${SECRET_HIDDEN}`, "a known secret with a no-break space in its head and its foot is masked");
+		assert.equal(cleanTitle("Wq7  zp9Kx#mLxr4  Ty"), `${SECRET_HIDDEN}`, "and one with two spaces in each");
 		forgetSecrets("variables/item-97");
 		// Nor does cleaning take out of a known secret, before the masks see it, a character it holds in its head and its foot
 		// (#1297's second read: "hunter\uF8FFtwo22" was logged as "huntertwo22"): the log's line is masked as it came first.
@@ -6744,7 +6807,7 @@ try {
 		for (const [what, inside] of [["U+F8FF, Apple's private-use logo", "\uF8FF"], ["U+E000, private use", "\uE000"], ["U+FFFC", "\uFFFC"], ["U+0378, unassigned", "\u0378"], ["U+200B, a zero-width space", "\u200B"]]) {
 			const value = `hunter${inside}two22`;
 			knowSecrets("variables/item-97-inside", [value]);
-			assert.equal(summarize("conversation.rename", { title: value }), `Renamed a conversation to “${SECRET_HIDDEN}”`, `a known secret holding ${what} is masked as a title`);
+			assert.equal(cleanTitle(value), `${SECRET_HIDDEN}`, `a known secret holding ${what} is masked as a title`);
 			assert.equal(logLine(`Could not open ${value}`), `Could not open ${SECRET_HIDDEN}`, `and as a why (logDevice's \`logLine\`), ${what}`);
 			const inPush = pushed(value, 100);
 			assert.ok(inPush.text === SECRET_HIDDEN && inPush.masked, `and in a push, ${what}: ${JSON.stringify(inPush)}`);
@@ -6766,7 +6829,7 @@ try {
 			const value = `ab${inside}cdefgh${inside}ij`;
 			const written = `ab\u200B${inside}cdefgh${inside}\u200Bij`;
 			knowSecrets("variables/item-131", [value, `hunter${inside}two22`]);
-			assert.equal(summarize("conversation.rename", { title: written }), `Renamed a conversation to “${SECRET_HIDDEN}”`, `a known secret holding ${what}, written with zero-width spaces beside it, is masked as a title`);
+			assert.equal(cleanTitle(written), `${SECRET_HIDDEN}`, `a known secret holding ${what}, written with zero-width spaces beside it, is masked as a title`);
 			assert.equal(logLine(`Could not open ${written}.`), `Could not open ${SECRET_HIDDEN}.`, `and as a why, ${what}`);
 			assert.equal(pushed(written, 100).text, SECRET_HIDDEN, `and in a push, ${what}`);
 			// Against its foot alone, a zero-width space in its head: "h•••" before.
@@ -6785,8 +6848,8 @@ try {
 		assert.equal(pushed(`a ${shortHead}\u200B${tail} b`, 100).text, `a ${KEY_HIDDEN} b`, "and in a push");
 		assert.equal(maskedUnhidden("nothing to hide\u200B here"), "nothing to hide here", "a line with nothing to mask is the cleaned line");
 		const posing = `That request was already answered.${"\u2800".repeat(60)}`;
-		assert.equal(summarize("conversation.rename", { title: posing }), "Renamed a conversation to “That request was already answered. ”", "60 braille blanks after a phone's title: one space");
-		assert.equal(summarize("conversation.rename", { title: `a\u2003\u2800\u3000 \u00A0\u3164\u00AD\u202Fb` }), "Renamed a conversation to “a b”", "a run of blanks of mixed kinds is one space");
+		assert.equal(cleanTitle(posing), "That request was already answered.", "60 braille blanks after a phone's title: one space");
+		assert.equal(cleanTitle(`a\u2003\u2800\u3000 \u00A0\u3164\u00AD\u202Fb`), "a b", "a run of blanks of mixed kinds is one space");
 		assert.equal(pushed(`npm  test\u2800`, 100).text, "npm  test\u2800", "a push keeps its blanks: it shows lines of its own, and a command's spaces are what it runs");
 
 		// The log of a store of this test's own, for what only logDevice decides.
@@ -6828,29 +6891,23 @@ try {
 		// are five entries, each its own, never one that reads as five tries of the first; the same file five times is one
 		// of five; so are refusals that name different things (two titles).
 		const asked = `dev_${b64url(randomBytes(16))}`;
-		const paths = ["notes.md", "evil\u202Etxt.md", "../../.ssh/id_ed25519", "~/.aws/credentials", ".env"];
-		for (const path of paths) await logDevice({ device: asked, path: "relay", method: "files.preview", summary: summarize("files.preview", { path }), presence: true, outcome: "failed", why: NOT_LINKED });
-		for (let i = 0; i < 5; i++) await logDevice({ device: asked, path: "relay", method: "files.preview", summary: summarize("files.preview", { path: "same.md" }), presence: true, outcome: "failed", why: NOT_LINKED });
-		for (const title of ["First title", "Second title"]) await logDevice({ device: asked, path: "mailbox", method: "conversation.rename", summary: summarize("conversation.rename", { title }), presence: false, outcome: "refused", why: ONLY_ON_THE_MAC });
-		const askedEntries = (await stored()).filter((entry) => entry.device === asked).map((entry) => `${entry.summary}${entry.count === undefined ? "" : ` ×${entry.count}`}`);
-		assert.deepEqual(
-			askedEntries,
-			[
-				...["notes.md", "eviltxt.md", "../../.ssh/id_ed25519", "~/.aws/credentials", ".env"].map((path) => `Showed the file “${path}”`),
-				"Showed the file “same.md” ×5",
-				"Renamed a conversation to “First title”",
-				"Renamed a conversation to “Second title”",
-			],
-			"each thing asked for its own entry; the same thing again, one",
-		);
-
-		// Refusals in 2,500 words of their own, which nothing merges: they push out only one another, past half the share.
-		const words = (i: number) => [...i.toString(26)].map((digit) => String.fromCharCode(97 + Number.parseInt(digit, 26))).join("");
-		for (let i = 0; i < 2_500; i++) await logDevice({ device, path: "relay", method: "variables.set", summary: "variables.set", presence: true, outcome: "refused", why: `Refused for ${words(i)}`, at: base + 200_000 + i });
+		const row = { device: asked, path: "relay" as const, method: "pair", summary: "Took back pairing", presence: false, outcome: "failed" as const, why: NOT_KEPT };
+		const at = Date.now();
+		const add = (id: string, value: string) => logDevice({ ...row, at, logTargets: [id], labels: [{ kind: "device", value }] });
+		await add("dev_a", "One");
+		await add("dev_b", "One");
+		await add("dev_a", "Two");
+		await flushDeviceLog();
+		await add("dev_a", "One");
+		await flushDeviceLog();
+		assert.deepEqual((await stored()).filter((entry) => entry.device === asked).map(({ logTargets, labels, count }) => [logTargets?.[0], labels?.[0]?.value, count]),
+			[["dev_a", "One", 2], ["dev_b", "One", undefined], ["dev_a", "Two", undefined]], "same time and action: only identical full target and label merge");
+		// Distinct synthetic actions keep these refusals apart even without a stored reason.
+		for (let i = 0; i < 2_500; i++) await logDevice({ device, path: "relay", method: "variables.set", summary: `Refused action ${i}`, presence: true, outcome: "refused", why: `Refused for supplied value ${i}`, at: base + 200_000 + i });
 		mine = (await stored()).filter((entry) => entry.device === device);
 		assert.equal(mine.filter((entry) => entry.outcome === "done").length, 5, "2,500 refusals in words of their own push out no file shown");
 		assert.equal(mine.length, 2_000, "and the device keeps its share of 2,000");
-		assert.ok(mine.some((entry) => entry.why === `Refused for ${words(2_499)}`) && !mine.some((entry) => entry.why === `Refused for ${words(0)}`), "the newest refusals, the oldest gone first");
+		assert.ok(mine.some((entry) => entry.summary === "Refused action 2499" && entry.why === undefined) && !mine.some((entry) => entry.summary === "Refused action 0"), "the newest refusals, the oldest gone first");
 		// And the reverse: what the device did pushes out no more than half its share of refusals.
 		for (let i = 0; i < 2_500; i++) await logDevice({ device, path: "relay", method: "submit", summary: `Sent a message ${i}`, presence: true, outcome: "done" });
 		mine = (await stored()).filter((entry) => entry.device === device);
@@ -6977,8 +7034,8 @@ try {
 			const mine = entries.filter((entry) => entry.method === method && entry.outcome === outcome && why(entry.why ?? ""));
 			return { entries: mine.length, count: mine.reduce((sum, entry) => sum + (entry.count ?? 1), 0) };
 		};
-		const compacting = (text: string) => text.startsWith("Instructions for compacting from a phone can be at most 20,000 characters; this one has ");
-		const pinning = (text: string) => text.startsWith("Unknown conversation: ");
+		const compacting = (text: string) => text === "";
+		const pinning = (text: string) => text === "Unknown conversation.";
 		const before = await logged();
 		const { id: compacted } = (await ask("conversation.create", { model: { provider: "demo", modelId: "demo-1" } })).result;
 		const times = 30;
@@ -7239,7 +7296,7 @@ try {
 		const widening = await leave(phone.item(remote.pairing, "inbox.decide", { id: byMail.id, decision: "always" }));
 		assert.deepEqual(widening.reply.result, { taken: true, outcome: "done" }, "always on an approval, by mailbox, is taken and done");
 		assert.ok(onDisk((entry) => entry.path === "mailbox" && entry.method === "inbox.decide" && entry.outcome === "done"), "its log entry is on disk when the engine answers taken");
-		assert.match((await app.notice("widening", widenedBefore)).text, /^Alex's iPhone: Answered an approval: always/, "the Mac is told of a widening request left in the mailbox");
+		assert.match((await app.notice("widening", widenedBefore)).text, /^Answered an approval: always$/, "the Mac is told of a widening request left in the mailbox");
 		// A fault of the engine's by mailbox (#895's catch): the fixed refusal in the receipt, taken, and the engine runs on.
 		const faulted = await leave(phone.item(remote.pairing, "inbox.answer", { id: "no-such", text: "x" }));
 		assert.deepEqual(faulted.reply.result, { taken: true, outcome: "failed" }, "an item whose handling fails in the engine is taken, and failed");
@@ -7311,9 +7368,9 @@ try {
 		assert.equal((await ask("files.preview", { id: linking, path: "other.md" })).error, NOT_LINKED);
 		assert.equal((await ask("files.preview", { id: linking, path: "evil\u202Etxt.md" })).error, NOT_LINKED);
 		const logged = (await app.call("devices.log", { device: phone.id })).entries;
-		assert.ok(logged.some((entry: any) => entry.method === "files.preview" && entry.summary.startsWith("Showed the file “evilt")), "a path with a right-to-left override is logged without it (#902)");
+		assert.ok(logged.some((entry: DeviceLogEntry) => entry.method === "files.preview" && entry.outcome === "failed" && entry.action === "Showed a file" && entry.labels === undefined), "an unlinked path is not logged, with or without direction controls");
 		assert.ok(!JSON.stringify(logged).includes("\\u202e") && !logged.some((entry: any) => /[\u202A-\u202E]/.test(entry.summary)), "anywhere in the log");
-		assert.ok(logged.some((entry: any) => entry.method === "files.preview" && entry.outcome === "done" && entry.summary.startsWith("Showed the file “notes.md”")), "a file shown is logged, by its path from the folder");
+		assert.ok(logged.some((entry: any) => entry.method === "files.preview" && entry.outcome === "done" && entry.labels?.some((label: { kind: string; value: string }) => label.kind === "filePath" && label.value === "notes.md")), "a file shown is logged, by its path from the folder");
 		assert.ok(logged.some((entry: any) => entry.method === "projects.create" && entry.outcome === "refused" && entry.why === ONLY_ON_THE_MAC), "a folder refused by the table");
 		assert.ok(logged.some((entry: any) => entry.method === "projects.create" && entry.outcome === "failed" && entry.why === NOT_OFFERED), "and one refused as it was made");
 		assert.ok(!logged.some((entry: any) => entry.method === "projects.folders"), "asking for the folders is reading");
@@ -7725,7 +7782,7 @@ try {
 		const chosen = (await ask("settings.setAgentDefault", { model: demo })).result;
 		assert.deepEqual([chosen.model, chosen.using], [demo, demo], "chosen from the phone");
 		await app.until("the Mac's Settings told", () => app.events.agentDefault?.model?.modelId === "demo-1" && app.events.agentDefault);
-		assert.ok((await logOf(phone.id)).some((entry) => entry.method === "settings.setAgentDefault" && entry.outcome === "done" && entry.summary === "Set the default model for new agents to demo/demo-1"), "in the devices' log, by its model");
+		assert.ok((await logOf(phone.id)).some((entry) => entry.method === "settings.setAgentDefault" && entry.outcome === "done" && entry.summary === "Set the default model for new agents" && entry.labels?.some(({ kind, value }) => kind === "model" && value === "demo/demo-1")), "in the devices' log, by its model");
 		assert.deepEqual((await ask("settings.setAgentDefault", { model: null })).result.model, null, "the model used last");
 		assert.ok((await logOf(phone.id)).some((entry) => entry.summary === "Set the default model for new agents to the model used last"));
 		await app.call("engine.info");
@@ -7794,8 +7851,9 @@ try {
 		// Paged as the Mac's is, over what it is shown, chosen before the page is cut: the same entries, by time, outcome
 		// and count, as the Mac's own, read page by page as far, kept by the same rule; the next page strictly older. (What a
 		// phone is sent is masked as everything sent to a phone is; the Mac's is not.)
-		const trace = (entry: DeviceLogEntry) => [entry.at, entry.outcome, entry.count ?? 1];
+		const trace = (entry: DeviceLogEntry) => [entry.at, entry.outcome, entry.count ?? 1, entry.logFormat, entry.action, entry.labels];
 		const first = (await ask("devices.selfLog")).result.entries as DeviceLogEntry[];
+		assert.ok(first.some((entry) => entry.labels?.length) && first.every((entry) => entry.logTargets === undefined), "the phone gets attributed labels but no private repeat ids");
 		const oldest = first.at(-1)!.at;
 		const macs: DeviceLogEntry[] = [];
 		for (let before: number | undefined; ; ) {
@@ -7820,9 +7878,9 @@ try {
 		const toSideChat = await ask("conversation.export", { id: sideOfWidgets });
 		const sideEntry = (await newestExport())!;
 		assert.equal(toSideChat.error, toAbsent.error);
-		const refusalOf = (entry: DeviceLogEntry) => ({ outcome: entry.outcome, why: entry.why, summary: entry.summary, path: entry.path });
+		const refusalOf = (entry: DeviceLogEntry) => ({ outcome: entry.outcome, why: entry.why, summary: entry.summary, path: entry.path, action: entry.action, logFormat: entry.logFormat, labels: entry.labels });
 		assert.deepEqual(refusalOf(sideEntry), refusalOf(absentEntry), "the side chat's entry reads as the absent one's");
-		assert.deepEqual(refusalOf(sideEntry), { outcome: "refused", why: toAbsent.error, summary: "conversation.export", path: "relay" }, "in the words the phone was answered");
+		assert.deepEqual(refusalOf(sideEntry), { outcome: "refused", why: toAbsent.error, summary: "conversation.export", path: "relay", action: "Exported", logFormat: 1, labels: undefined }, "in the words the phone was answered");
 		assert.ok(!JSON.stringify((await ask("devices.selfLog")).result).includes("Side chat"), "the side chat's title appears nowhere");
 		await app.call("conversation.archive", { id: sideOfWidgets });
 		step("from the phone: its own log, a page at a time as the Mac's, with none of another phone's entries and not logged as it is read; another device named, devices.log, the mailbox, the Mac's app refused; an open side chat's refusal reads as an absent conversation's");
@@ -7918,7 +7976,7 @@ try {
 		assert.ok(kinds.includes(kind), `the log has ${kind}: ${kinds.join(" ")}`);
 	}
 	assert.ok(!kinds.some((kind: string) => kind.startsWith("engine.info") || kind.startsWith("conversation.open")), "reading is not logged");
-	assert.equal(entries.find((entry: any) => entry.method === "submit").summary, "Sent a message", "a summary says what, never the message");
+	assert.ok(entries.some((entry: DeviceLogEntry) => entry.method === "submit" && entry.outcome === "done" && /^Sent a message in conversation #\d+$/.test(entry.summary)), "a summary says what and the verified id, never the message");
 	assert.ok(!JSON.stringify(entries).includes(typed), "and nothing key-shaped");
 	assert.ok(!entries.some((entry: any) => entry.why?.includes("not signed by the device key")), "what a stranger signed is not in the log");
 	const unknown = entries.find((entry: any) => entry.method === "unknown");
@@ -8543,9 +8601,8 @@ try {
 		});
 		await checkSideChat("the Mac's log names the four menu actions without instructions, notes or widening", async () => {
 			const entries = (await sideMac.call("devices.log", { device: phone2.id })).entries as DeviceLogEntry[];
-			for (const summary of ["Summarised the side chat (Model race)", "Dismissed a failed summary in the side chat (Model race)",
-				"Carried on in the side chat (Menu wait) with demo/demo-1", "Started the side chat afresh (Menu wait)"]) {
-				assert.ok(entries.some((entry) => entry.summary === summary && entry.outcome === "done" && !entry.widens), summary);
+			for (const action of ["Summarised the side chat", "Dismissed a failed summary in the side chat", "Carried on in the side chat", "Started the side chat afresh"]) {
+				assert.ok(entries.some((entry) => entry.summary.startsWith(`${action} in project `) && entry.outcome === "done" && !entry.widens && entry.labels?.[0]?.kind === "projectName"), action);
 			}
 			assert.doesNotMatch(JSON.stringify(entries), /synthetic summary instruction|An idle reset note|A queued reset note/);
 		});
@@ -8597,8 +8654,8 @@ try {
 			await heldChoice({ thinkingLevel: null }, () => sideMac.call("devices.revoke", { device: phone2.id }));
 			// Revocation closes the session; the handler's failure is still logged.
 			const logged = await until("the revoked choice finishes", () => onDisk((entry) => entry.device === phone2.id &&
-				entry.summary === "Chose the side chats' model (Model race): thinking off" &&
-				(entry.outcome === "done" || entry.outcome === "failed")));
+				entry.method === "conversation.configure" && entry.why === "No such device is paired with this Mac." &&
+				entry.summary === "Changed settings for a conversation" && entry.labels === undefined));
 			assert.ok(logged);
 			assert.ok(onDisk((entry) => entry.device === phone2.id && entry.method === "conversation.configure" && entry.why === "No such device is paired with this Mac."));
 			assert.equal(sideMac.conversations.get(id)?.state.sideChatModel.next.thinkingLevel, "low");
