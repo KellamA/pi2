@@ -64,6 +64,8 @@ import {
 	INTENT_NOT_SAVED,
 	ITEM_TAKEN_BEFORE,
 	ItemNotYet,
+	ItemTakenBefore,
+	takeDeviceNonce,
 	maskKeys,
 	remoteOn,
 	attachChallenge,
@@ -764,7 +766,7 @@ function relayWord(within: number, settled = false): Promise<Record<string, unkn
  * (logged, on disk first and the person notified when it widens). Answered `{ taken: true }` once it was handled or
  * refused for good, and only then does pi² Remote tell the relay `took` (#806); an error is what could pass later
  * (remote access off, the device suspended, the nonce not stored), and the relay hands the item over again until it
- * expires. The phone is left a receipt either way (5.3), but for an item taken before, which had one.
+ * expires. The phone is left a receipt either way (5.3), including for a verified repeat.
  */
 async function mailboxIn(current: Helper, params: Params): Promise<{ taken: true; outcome: "done" | "failed" | "refused" }> {
 	if (current.hello === null) throw new Error("pi² Remote has not said hello.");
@@ -779,17 +781,18 @@ async function mailboxIn(current: Helper, params: Params): Promise<{ taken: true
 	// Past its minute's share of logged requests, the item is left for a later take, before its nonce is stored: an Outbox
 	// that empties at once loses nothing (#1088).
 	if (record !== undefined && !loggedRoom(device)) throw new Error(TOO_MANY_LOGGED);
-	const item = params.item as { request?: { method?: unknown }; signed?: unknown } | undefined;
+	const item = params.item as { request?: { method?: unknown } } | undefined;
 	const named = typeof item?.request?.method === "string" ? item.request.method.slice(0, 128) : null;
 	let checked: Awaited<ReturnType<typeof checkRequestItem>>;
 	try {
-		checked = await checkRequestItem(device, params.item, { approvalSwitch, approvalHidden });
-		// pi² Remote opened it at this id, which HPKE's info binds; its signed nonce must be the same.
-		if ((JSON.parse(item!.signed as string) as { nonce?: unknown }).nonce !== id) throw new Error("The item's nonce is not its id.");
+		checked = await checkRequestItem(device, params.item, { approvalSwitch, approvalHidden }, undefined, id);
 	} catch (error) {
 		if (error instanceof ItemNotYet) throw error;
-		const why = error instanceof Error ? error.message : String(error);
-		if (record !== undefined && why !== ITEM_TAKEN_BEFORE) receipt(device, id, named, "refused", why);
+		if (error instanceof ItemTakenBefore) {
+			if (deviceHolds(device) === null) receipt(device, id, null, "alreadyTaken");
+		} else if (record !== undefined) {
+			receipt(device, id, named, "refused", error instanceof Error ? error.message : String(error));
+		}
 		return { taken: true, outcome: "refused" };
 	}
 	const { method, params: given } = checked;
@@ -819,7 +822,7 @@ async function mailboxIn(current: Helper, params: Params): Promise<{ taken: true
 }
 
 /** A receipt for the phone (5.3): what became of the item it left, which pi² Remote seals for it and puts in its mailbox. */
-function receipt(device: string, nonce: string, method: string | null, outcome: "done" | "failed" | "refused", why?: string): void {
+function receipt(device: string, nonce: string, method: string | null, outcome: "done" | "failed" | "refused" | "alreadyTaken", why?: string): void {
 	const body = { nonce, method, outcome, ...(why === undefined ? {} : { why: maskKeys(why.slice(0, 500)) }) };
 	toHelper({ kind: "mailboxOut", device, item: { kind: "receipt", body } });
 }
@@ -1760,8 +1763,8 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const answer = tooLong === null ? deviceMay(method, params as Params, gate) : "no";
 	// The log's own names (a pairing, an offer of a Face ID key) are the engine's to write: a device's are "unknown" (#786).
 	const requestSummary = summarize(requestLogged(method), tooLong !== null);
-	const record = (outcome: "done" | "refused" | "failed", why?: string) =>
-		void logDevice({ device: deviceId, path, method: requestLogged(method), summary: requestSummary, presence: true, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
+	const record = (outcome: "done" | "refused" | "failed", why?: string, presence = true) =>
+		void logDevice({ device: deviceId, path, method: requestLogged(method), summary: requestSummary, presence, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
 	if (tooLong !== null) {
@@ -1778,6 +1781,13 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		record("refused", why);
 		return "refused";
 	}
+	const refuseStop = (why: string) => {
+		answerOnce({ error: why });
+		record("refused", why);
+		return "refused" as const;
+	};
+	const keptStop = path !== "mailbox" && method === "abort" && Object.hasOwn(params, "outboxId");
+	if (keptStop && fromBase64url(params.outboxId, 16) === null) return refuseStop("The Stop's Outbox id is not valid.");
 	// A mailbox item may have waited on its nonce. Check the device before resolving the target, and again
 	// after the lookup (which may await a submission), with nothing awaited from there to the handler (#1088).
 	const refuseGone = () => {
@@ -1864,11 +1874,11 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			return "refused";
 		}
 	}
-	if (turn !== undefined) {
+	const stillHere = () => deviceHolds(deviceId) ?? (stopping || transport === null || transport.stopping ||
+		transport.wire.destroyed || !transport.wire.writable ||
+		(path !== "mailbox" && !sessions.has(client.device!.session)) ? OPEN_WITH_FACE_ID : null);
+	if (turn !== undefined || keptStop) {
 		// A queued request or an intent write yielded: recheck the originating transport and admission.
-		const stillHere = () => deviceHolds(deviceId) ?? (stopping || transport === null || transport.stopping ||
-			transport.wire.destroyed || !transport.wire.writable ||
-			(path !== "mailbox" && !sessions.has(client.device!.session)) ? OPEN_WITH_FACE_ID : null);
 		const target = stillHere() === null ? await deviceSideChatRefusal(method, params, path, () => stillHere() === null) : undefined;
 		const why = stillHere() ?? target ??
 			(deviceMay(method, params, gate) !== answer ? (allowsHiddenApproval(method, params, gate) ? hiddenFromThePhone(method, params) : ONLY_ON_THE_MAC) : null) ??
@@ -1881,6 +1891,23 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			return "refused";
 		}
 		sideChat = isOpenSideChatId(params.id) && deviceSideChatAllowed(method, params, path);
+	}
+	if (keptStop) {
+		let seen: boolean;
+		try {
+			seen = await takeDeviceNonce(deviceId, params.outboxId as string);
+		} catch (error) {
+			logFailed(error);
+			return refuseStop(STORAGE_COMMIT_FAILED);
+		}
+		const target = stillHere() === null ? await deviceSideChatRefusal(method, params, path, () => stillHere() === null) : undefined;
+		const why = stillHere() ?? target;
+		if (why !== undefined) return refuseStop(why);
+		if (seen) {
+			answerOnce({ result: { alreadyTaken: true } });
+			record("refused", ITEM_TAKEN_BEFORE, false);
+			return "refused";
+		}
 	}
 	// Stopping a follow uses the existing activity's project, not the request's unused projectId.
 	const stopsFollow = logged && method === "pushes.follow" && params.on === false;

@@ -146,17 +146,21 @@ function step(text: string): void {
 	console.log(`ok  ${text}`);
 }
 
-// Run all the independent #1313 checks on the baseline, even if one fails.
+// Run all independent checks on the baseline, even if one fails.
 const sideChatFailures: string[] = [];
-async function checkSideChat(what: string, check: () => unknown): Promise<void> {
+const outboxFailures: string[] = [];
+async function checkDeviceCase(failures: string[], what: string, check: () => unknown): Promise<void> {
 	try {
 		await check();
 		step(what);
 	} catch (error) {
-		sideChatFailures.push(what);
+		failures.push(what);
 		console.error(`not ok  ${what}`, error);
 	}
 }
+const checkSideChat = (what: string, check: () => unknown) => checkDeviceCase(sideChatFailures, what, check);
+const checkOutboxStop = (what: string, check: () => unknown) => checkDeviceCase(outboxFailures, what, check);
+const takenBefore = (nonce: string) => ({ nonce, method: null, outcome: "alreadyTaken" });
 
 // ---- The device lists (4.1, 4.2)
 
@@ -1090,6 +1094,15 @@ class Phone {
 	await assert.rejects(take(replay), /taken before/, "after a restart too");
 	assert.equal(suspended(), false, "two refused presence signatures do not suspend");
 	step("sealed items: the device key's signature first, before anything is logged or counted; then the presence signature, a day (an hour if it widens), its row, and each nonce once, stored before the answer, through a restart");
+	await checkOutboxStop("the first take expires just after 48 hours across a reopen, even after a repeat", async () => {
+		const nonce = b64url(randomBytes(16)), at = Date.now(), end = at + 48 * 3_600_000;
+		const fresh = (at: number) => phone.item(pairing, "abort", { id: 4 }, { nonce, at });
+		await take(fresh(at), at);
+		await harness.close(context);
+		harness = await open();
+		await assert.rejects(take(fresh(end), end), /taken before/);
+		assert.equal((await take(fresh(end + 1), end + 1)).method, "abort");
+	});
 
 	// A new Face ID key that waits to be accepted signs no item (#786); the accepted key still does.
 	const waitingKey = p256();
@@ -4140,6 +4153,8 @@ const storageRefusalFailures: string[] = [];
 	};
 	let phase = "";
 	let handled = 0;
+	let stops = 0;
+	const outboxSide = 903;
 	let cut = false;
 	let beforeCommit: (() => Promise<unknown>) | undefined;
 	const installCommitFault = () => {
@@ -4189,7 +4204,9 @@ const storageRefusalFailures: string[] = [];
 			"conversation.older": conversationRequests["conversation.older"]!,
 			"github.attach": async () => failSave("session"),
 			"inbox.answer": async () => failSave("mailbox"),
-			abort: async () => harness.commit(async (tx) => {
+			abort: async (params) => harness.commit(async (tx) => {
+				stops++;
+				if (params.id === outboxSide) return {};
 				await tx.doc(Devices);
 				throw new Error(engineWords);
 			}, context),
@@ -4362,9 +4379,12 @@ const storageRefusalFailures: string[] = [];
 			const given = item();
 			assert.deepEqual(await deliver(given), ["done", undefined]);
 			assert.equal(receiptOutcome, "asked", "a completion-write failure leaves the intent at receipt");
-			const receipts = remote.events.filter((event) => event.kind === "mailboxOut").length;
+			const from = remote.events.length;
 			assert.deepEqual((await take(given)).result, { taken: true, outcome: "refused" });
-			assert.deepEqual([handled, remote.events.filter((event) => event.kind === "mailboxOut").length], [3, receipts], "the same nonce neither runs nor gets a second receipt");
+			assert.equal(handled, 3, "the same nonce never runs again");
+			await checkOutboxStop("a verified repeat gets one generic receipt even when the widening outcome was not saved", () => {
+				assert.deepEqual(remote.events.slice(from).filter((event) => event.kind === "mailboxOut").map((event) => event.item.body), [takenBefore(JSON.parse(given.signed).nonce)]);
+			});
 			cut = false;
 			assert.equal(seen.length, 3, "one reply per live call");
 			assert.ok(readFileSync(path, "utf8").includes("fixture: the devices log write failed"));
@@ -4490,6 +4510,76 @@ const storageRefusalFailures: string[] = [];
 		await flushDeviceLog();
 		assert.deepEqual(protectedIds(), ids, "the global cap refuses dispatch without evicting another device's open row");
 		await harness.commit(async (tx) => { (await tx.doc(DeviceLog)).entries = []; }, context);
+		const stopId = ordinary.id;
+		const nonce = () => b64url(randomBytes(16));
+		const liveStop = (outboxId: unknown, to = session, id = stopId) => remote.inSession(to, "abort", { id, outboxId });
+		const mailStop = (nonce: string, opened = nonce, params: Record<string, unknown> = { id: stopId }, signedPairing = pairing) =>
+			remote.call("remote.mailboxIn", { device: phone.id, id: opened, item: phone.item(signedPairing, "abort", params, { nonce }) });
+		const mailBodies = (from: number) => remote.events.slice(from).filter((event) => event.kind === "mailboxOut").map(({ device, item }) => [device, item]);
+		const repeatReceipt = (id: string) => [phone.id, { kind: "receipt", body: takenBefore(id) }];
+		const liveRepeat = (reply: any) => assert.deepEqual(reply, { id: reply.id, result: { alreadyTaken: true } });
+		const refused = { taken: true, outcome: "refused" };
+		for (const first of ["channel", "mailbox"] as const) await checkOutboxStop(`an unanswered Stop taken by ${first} runs only once across both paths`, async () => {
+			const id = nonce(), before = stops, otherFrom = remote.sessionLines.get(secondSession)!.length;
+			if (first === "channel") await liveStop(id); // Discard the failed handler's reply.
+			else await mailStop(id); // Discard the first receipt.
+			const from = remote.events.length;
+			let mailRepeat = first === "channel" ? await mailStop(id) : undefined;
+			const channelRepeat = await liveStop(id);
+			mailRepeat ??= await mailStop(id);
+			assert.deepEqual([stops - before, mailRepeat.result, mailBodies(from)], [1, refused, [repeatReceipt(id)]]);
+			liveRepeat(channelRepeat);
+			assert.ok(!remote.sessionLines.get(secondSession)!.slice(otherFrom).some((line) => line.result?.alreadyTaken));
+			assert.equal((await liveStop(id, secondSession)).error, engineWords, "another device has its own first take");
+			liveRepeat(await liveStop(id, secondSession));
+			assert.equal(stops - before, 2);
+			await flushDeviceLog();
+			const rows = disk("pi2.deviceLog").entries as DeviceLogEntry[];
+			for (const path of ["relay", "mailbox"]) {
+				const row = rows.findLast((row) => row.device === phone.id && row.path === path && row.method === "abort" && row.outcome === "refused");
+				assert.ok(row && !Object.hasOwn(row, "why"), path);
+				assert.ok(!JSON.stringify(row).includes(id) && !JSON.stringify(row).includes(engineWords), path);
+			}
+		});
+		await checkOutboxStop("overlapping first claims admit only one Stop handler", async () => {
+			await flushDeviceLog();
+			const id = nonce(), before = stops, held = latch(), release = latch();
+			beforeCommit = async () => { held.resolve(); await release.promise; };
+			const live = liveStop(id);
+			try {
+				await Promise.race([held.promise, live.then(() => assert.fail("the live Stop did not wait on its store"))]);
+				assert.deepEqual((await mailStop(id)).result, { taken: true, outcome: "failed" });
+			} finally { release.resolve(); }
+			liveRepeat(await live);
+			assert.equal(stops - before, 1);
+		});
+		await checkOutboxStop("malformed Outbox ids cannot run or consume a canonical id", async () => {
+			const id = nonce(), before = stops;
+			const malformed = await Promise.all([id + "=", id.slice(0, -1), id.slice(0, -1) + "B", null, 22, [id]].map((value) => liveStop(value)));
+			assert.ok(malformed.every((reply) => reply.error === "The Stop's Outbox id is not valid."));
+			assert.equal(stops, before);
+			assert.equal((await liveStop(id)).error, engineWords);
+		});
+		await checkOutboxStop("mailbox binding and params are checked before a Stop can claim or acknowledge an id", async () => {
+			const id = nonce(), opened = nonce(), from = remote.events.length;
+			assert.deepEqual((await mailStop(id, opened)).result, refused);
+			assert.deepEqual(mailBodies(from), [[phone.id, { kind: "receipt", body: { nonce: opened, method: "abort", outcome: "refused", why: "The item's nonce is not its id." } }]]);
+			assert.deepEqual((await mailStop(id)).result, { taken: true, outcome: "failed" }, "the mismatch did not claim the signed id");
+			const again = remote.events.length;
+			for (const attempt of [await mailStop(id, opened), await mailStop(id, id, { id: stopId }, nonce()), await mailStop(id, id, { id: stopId, outboxId: id })]) assert.deepEqual(attempt.result, refused);
+			assert.deepEqual(mailBodies(again).map(([, item]) => item.body.outcome), ["refused", "refused", "refused"]);
+		});
+		await checkOutboxStop("a side-chat Stop may be bare, but may not claim an Outbox id", async () => {
+			const id = nonce(), before = stops;
+			Object.assign(library.conversations, { [outboxSide]: { ...library.conversations[stopId], sideChat: { projectId: "side", root: stopId } } });
+			const bare = await ask("abort", { id: outboxSide });
+			assert.equal(JSON.stringify(bare), JSON.stringify({ id: bare.id, result: {} }));
+			assert.equal((await liveStop(id, session, outboxSide)).error, UNKNOWN_DEVICE_CONVERSATION);
+			assert.equal((await liveStop(id)).error, engineWords, "the ordinary target still gets the first take");
+			assert.equal((await liveStop(id, session, outboxSide)).error, UNKNOWN_DEVICE_CONVERSATION, "the side chat cannot test a remembered id either");
+			liveRepeat(await liveStop(id));
+			assert.equal(stops - before, 2);
+		});
 		beforeCommit = async () => { stopRemote(); };
 		await request();
 		assert.equal(wideningRows().at(-1)?.outcome, "refused", "shutdown during a live intent write stops dispatch");
@@ -7521,7 +7611,7 @@ try {
 		const again = await leave(aborted);
 		assert.deepEqual(again.reply.result, { taken: true, outcome: "refused" }, "the same item again is refused, and taken: the relay may delete it");
 		await app.call("engine.info");
-		assert.equal(receipts(again.before).length, 0, "with no second receipt");
+		assert.deepEqual(receipts(again.before).map(({ device, item }) => [device, item]), [[phone.id, { kind: "receipt", body: takenBefore(JSON.parse(aborted.signed).nonce) }]], "with one generic receipt that does not report the failed first run");
 		const kept = await leave(phone.item(remote.pairing, "github.merge", { projectId: "p", number: 1 }));
 		assert.deepEqual(kept.reply.result, { taken: true, outcome: "refused" }, "a request its row keeps from the mailbox is refused");
 		const refusedReceipt = await remote.event("mailboxOut", kept.before);
@@ -7578,7 +7668,7 @@ try {
 		assert.deepEqual((await remote.call("remote.state", { relay: { available: false, state: "stopped", why: "the relay refused, saying update-required", refused: "update-required" } })).result, {});
 		await app.until("the relay's word on the Devices page", () => app.devicesEvents.at(-1)?.helper?.relay?.refused === "update-required");
 	}
-	step("the mailbox: a request a phone left is checked again, handled on the path mailbox and taken, with a receipt left for the phone; the same item again is refused and taken with no receipt; remote.state carries the relay path's state to the Devices page; a widening request by mailbox is on disk before it is taken and the person is told; a fault by mailbox gets the fixed refusal");
+	step("the mailbox: a request a phone left is checked again, handled on the path mailbox and taken, with a receipt left for the phone; the same item again is refused and taken with a generic receipt; remote.state carries the relay path's state to the Devices page; a widening request by mailbox is on disk before it is taken and the person is told; a fault by mailbox gets the fixed refusal");
 
 	// ---- A new project's folder, and a file shown, from the phone (#698; engine/test/folders.ts has every refusal)
 	{
@@ -8943,3 +9033,4 @@ try {
 }
 assert.deepEqual(sideChatFailures, [], "the side chat and log checks above");
 assert.deepEqual(storageRefusalFailures, [], "the device storage refusal checks above");
+assert.deepEqual(outboxFailures, [], "the Outbox Stop and mailbox receipt checks above");

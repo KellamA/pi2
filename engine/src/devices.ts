@@ -93,7 +93,7 @@ export const Devices = defineDoc<DevicesState>({
 	checkpointWhen: () => true,
 });
 
-/** The nonces of the sealed items taken, by device and nonce, with when: kept 48 hours, through a restart (4.3). */
+/** The ids of items taken on either path, by device and nonce: kept 48 hours, through a restart (4.3). */
 export const DeviceNonces = defineDoc<{ taken: Record<string, number> }>({
 	kind: "pi2.deviceNonces",
 	version: 1,
@@ -3470,21 +3470,40 @@ export const ITEM_TOO_OLD = "Not sent: more than a day passed before your Mac sa
 export const ITEM_TOO_OLD_FACE = "Not sent: more than an hour passed before your Mac saw it.";
 /** A sealed item whose nonce was taken before: the relay handed it over again, or it was copied. */
 export const ITEM_TAKEN_BEFORE = "The item was taken before.";
+export class ItemTakenBefore extends Error {}
 
 /** A sealed item that could not be taken now but could later (its nonce not stored): left at the relay, which hands it over again (#806). */
 export class ItemNotYet extends Error {}
+
+const nonceRemembered = (taken: Record<string, number>, key: string, now: number) =>
+	Object.hasOwn(taken, key) && now - taken[key]! <= NONCES_KEPT;
+
+/** True for a repeat; otherwise durably claim the id before either path can run it. */
+export async function takeDeviceNonce(device: string, nonce: string, now?: number): Promise<boolean> {
+	try {
+		return await harness.commit(async (tx) => {
+			const doc = await tx.doc(DeviceNonces);
+			const at = now ?? Date.now();
+			const key = `${device}:${nonce}`;
+			if (nonceRemembered(doc.taken, key, at)) return true;
+			doc.taken[key] = at;
+			for (const [taken, when] of Object.entries(doc.taken)) if (at - when > NONCES_KEPT) delete doc.taken[taken];
+			return false;
+		}, context);
+	} catch (error) {
+		throw new ItemNotYet(`The item's nonce could not be stored: ${error instanceof Error ? error.message : String(error)}`);
+	}
+}
 
 /**
  * Checks a request a device sealed into the mailbox, once opened by pi² Remote, before it is handled
  * (remote.mailboxIn, #678, calls this): remote access on; the device paired and not suspended; first its form and the
  * device key's signature over the exact `signed` text, before anything is written or counted, since the relay, which
  * the contract does not trust, can hand pi² Remote any item "from" a device; then, logged and not counted, `at` at most
- * a day old and not ahead of the Mac's clock by more than five minutes, and its nonce not taken before (read); then,
- * logged and not counted (#891), the presence key's signature; then, logged, that the request is the one signed, for this
- * pairing, its row of the device's table allowing the mailbox, `at` at most an hour old for one that widens, and its
- * nonce never taken before, stored before this answers, after a restart too.
+ * a day old and not ahead of the Mac's clock by more than five minutes, and its signed request bound to its device,
+ * pairing and opened-at id before the nonce lookup; then its presence signature if fresh, mailbox row and age limit.
  */
-export async function checkRequestItem(device: string, item: unknown, approvals: Omit<DeviceSession, "path">, now = Date.now()): Promise<{ method: string; params: Params; widens: boolean }> {
+export async function checkRequestItem(device: string, item: unknown, approvals: Omit<DeviceSession, "path">, now?: number, openedAt?: string): Promise<{ method: string; params: Params; widens: boolean }> {
 	if (!remoteOn()) throw new Error("Reach from an iPhone is off on this Mac.");
 	const record = pairedDevice(device);
 	if (record === undefined) throw new Error("No such device is paired with this Mac.");
@@ -3507,7 +3526,7 @@ export async function checkRequestItem(device: string, item: unknown, approvals:
 		} catch (error) {
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error);
 		}
-		throw new Error(why);
+		throw why === ITEM_TAKEN_BEFORE ? new ItemTakenBefore(why) : new Error(why);
 	};
 	// A relay can hand over again any item it ever held, long after the device's Face ID key changed: an item past the
 	// longest any item waits, or one taken before, is refused before the presence signature is looked at (#921's
@@ -3515,39 +3534,30 @@ export async function checkRequestItem(device: string, item: unknown, approvals:
 	// (#891): only live attaches count, so that items a relay held back and delivered after a Face ID change cannot
 	// suspend the device.
 	const nonce = signed.nonce;
-	if (fromBase64url(nonce, 16) === null) return refuse("The item's nonce is not one.");
+	if (typeof nonce !== "string" || fromBase64url(nonce, 16) === null) return refuse("The item's nonce is not one.");
+	const checkedAt = now ?? Date.now();
 	const at = signed.at;
-	if (typeof at !== "number" || !Number.isSafeInteger(at) || at > now + ITEM_AHEAD) return refuse("The item's time is ahead of the Mac's.");
-	if (now - at > DAY) return refuse(ITEM_TOO_OLD);
+	if (typeof at !== "number" || !Number.isSafeInteger(at) || at > checkedAt + ITEM_AHEAD) return refuse("The item's time is ahead of the Mac's.");
+	if (checkedAt - at > DAY) return refuse(ITEM_TOO_OLD);
+	if (signed.device !== device || typeof signed.pairing !== "string" || state.pairing === null || !sameText(signed.pairing, state.pairing)) return refuse("The item is for another device or pairing.");
+	if (signed.method !== request.method || JSON.stringify(signed.params) !== JSON.stringify(request.params)) return refuse("The item's request is not the one signed.");
+	if (openedAt !== undefined && nonce !== openedAt) throw new Error("The item's nonce is not its id.");
 	let seen: boolean;
 	try {
-		seen = Object.hasOwn((await harness.snapshot(DeviceNonces, context))?.taken ?? {}, `${device}:${nonce as string}`);
+		seen = nonceRemembered((await harness.snapshot(DeviceNonces, context))?.taken ?? {}, `${device}:${nonce}`, now ?? Date.now());
 	} catch (error) {
 		throw new ItemNotYet(`The item's nonce could not be read: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	if (seen) return refuse(ITEM_TAKEN_BEFORE);
-	const presenceKey = record.presenceKey === null ? null : p256Key(record.presenceKey);
-	if (presenceKey === null || !signedBy(item.signed as string, item.presence, presenceKey)) return refuse("The item's presence signature is not the presence key's.");
-	if (signed.device !== device || typeof signed.pairing !== "string" || state.pairing === null || !sameText(signed.pairing, state.pairing)) return refuse("The item is for another device or pairing.");
-	if (signed.method !== request.method || JSON.stringify(signed.params) !== JSON.stringify(request.params)) return refuse("The item's request is not the one signed.");
+	if (!seen) {
+		const presenceKey = record.presenceKey === null ? null : p256Key(record.presenceKey);
+		if (presenceKey === null || !signedBy(item.signed as string, item.presence, presenceKey)) return refuse("The item's presence signature is not the presence key's.");
+	}
 	const method = request.method;
 	const params = request.params as Params;
 	const answer = deviceMay(method, params, { path: "mailbox", ...approvals });
 	if (answer === "no") return refuse(ONLY_ON_THE_MAC);
-	if (now - at > (answer === "face" ? 3_600_000 : DAY)) return refuse(answer === "face" ? ITEM_TOO_OLD_FACE : ITEM_TOO_OLD);
-	let replayed = false;
-	try {
-		await harness.commit(async (tx) => {
-			const doc = await tx.doc(DeviceNonces);
-			const key = `${device}:${nonce as string}`;
-			if (Object.hasOwn(doc.taken, key)) replayed = true;
-			else doc.taken[key] = now;
-			for (const [taken, when] of Object.entries(doc.taken)) if (now - when > NONCES_KEPT) delete doc.taken[taken];
-		}, context);
-	} catch (error) {
-		throw new ItemNotYet(`The item's nonce could not be stored: ${error instanceof Error ? error.message : String(error)}`);
-	}
-	if (replayed) return refuse(ITEM_TAKEN_BEFORE);
+	if (checkedAt - at > (answer === "face" ? 3_600_000 : DAY)) return refuse(answer === "face" ? ITEM_TOO_OLD_FACE : ITEM_TOO_OLD);
+	if (seen || await takeDeviceNonce(device, nonce, now)) return refuse(ITEM_TAKEN_BEFORE);
 	return { method, params, widens: answer === "face" };
 }
 
