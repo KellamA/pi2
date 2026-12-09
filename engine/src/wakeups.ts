@@ -199,11 +199,11 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 		return put(tx, wake, site);
 	} };
 	const manual = { ...runner, commit, holdLimitConfirmation, nextInputModelIn, overBudget: () => engine.overBudget() };
-	let timer: ReturnType<typeof setTimeout> | undefined, stopped = false, ready = false;
+	let timer: ReturnType<typeof setTimeout> | undefined, stopped = false, ready = false, previewOff = false;
 	let views: WakeViews | undefined, kept: Readonly<WakeupsDoc> | undefined, seen = 0;
 	let serialized: string | undefined, refreshQueued = false;
 	const requestRefresh = () => {
-		if (refreshQueued || stopped) return;
+		if (refreshQueued || stopped || previewOff) return;
 		refreshQueued = true;
 		queueMicrotask(() => { refreshQueued = false; void refresh(); });
 	};
@@ -211,7 +211,7 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 	const dispatching = new Set<string>();
 	const arm = () => {
 		clearTimeout(timer);
-		if (!ready || stopped) return;
+		if (!ready || stopped || previewOff) return;
 		let at = views?.next ?? Infinity;
 		if (views !== undefined) for (const wake of Object.values(kept?.items ?? {})) {
 			if (wake.on && wake.allowed && wake.nextRunAt !== null && !dispatching.has(wake.id) && wakeKind(wake.kind)) at = Math.min(at, Math.max(wake.nextRunAt, retry.get(wake.id) ?? 0));
@@ -223,11 +223,14 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 		try {
 			const hasStore = await snapshot() !== undefined;
 			const read = await commit(async (tx) => {
-				const now = clock();
-				const next = await wakeViewsIn(tx, now, hasStore);
-				return { next, doc: next && hasStore ? copy(await tx.doc(Wakeups)) : undefined };
+				const preview = (await storedProjectTeamsIn(tx, "")).preview;
+				if (!preview) return { preview };
+				const doc = hasStore ? copy(await tx.doc(Wakeups)) : undefined;
+				const next = await wakeViewsIn(tx, clock(), hasStore);
+				return { preview, next, doc: next ? doc : undefined };
 			});
 			if (version !== seen || stopped) return;
+			previewOff = !read.preview;
 			views = read.next;
 			kept = read.doc;
 			// An unchanged timestamp for the next expiry is not wire data.
@@ -240,10 +243,11 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			kept = undefined;
 			clearTimeout(timer);
 			engine.log("Could not read the wake-up views.");
+			if (ready && !previewOff) timer = setTimeout(() => void tick(), 60_000).unref();
 		}
 	}
 	async function tick() {
-		if (!ready || stopped) return;
+		if (!ready || stopped || previewOff) return;
 		const now = clock();
 		if (views !== undefined) for (const wake of Object.values(kept?.items ?? {})) {
 			if (!wake.on || !wake.allowed || !wakeKind(wake.kind) || wake.nextRunAt === null || wake.nextRunAt > now ||
@@ -277,6 +281,15 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 					}, async () => { hasStore = await snapshot() !== undefined; });
 				},
 				in: async (tx) => { if (existing.has(tx)) await invalidateWakeRunsIn(tx, undefined, clock()); },
+				changed(on) {
+					previewOff = !on;
+					if (on) { requestRefresh(); return; }
+					++seen;
+					clearTimeout(timer);
+					views = kept = undefined;
+					serialized = undefined;
+					delivery?.publish(undefined);
+				},
 			});
 			wireScheduleLeadGate(scheduleLead);
 			wireTeamsReadFor(async (connection) => {

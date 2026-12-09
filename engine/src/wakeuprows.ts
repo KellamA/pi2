@@ -256,6 +256,7 @@ const deviceWords = {
 
 export function wakeUpRowFor(wake: Readonly<WakeUp>, client: WakeRowClient, wakesThisHour: number): WakeUpRow | undefined {
 	const device = client.kind === "device";
+	const diagnostics = client.kind === "mac" && client.authenticated;
 	const { id, projectId, team, title, words, kind, every, tell, on, revision, asking, nextRunAt, failures, found, lastRun, offBecause, createdAt, updatedAt, createdBy } = wake;
 	if (device && kind === "work" && (typeof wake.spec.list !== "string" || !client.seesList(wake.spec.list))) return undefined;
 	let spec: RowSpec | undefined;
@@ -270,8 +271,8 @@ export function wakeUpRowFor(wake: Readonly<WakeUp>, client: WakeRowClient, wake
 		createdBy: createdBy.kind === "person" ? { kind: "person" } : { kind: "proposal", need: createdBy.need },
 		allowed: wake.allowed !== null, pending: wake.pending.length, wokenThisHour: wakesThisHour,
 		lastRun: lastRun === null ? null : { at: lastRun.at, outcome: lastRun.outcome,
-			...(lastRun.why === undefined ? {} : { why: device ? deviceWords.failed.get(kind) ?? deviceWords.otherFailure : lastRun.why }) },
-		...(offBecause === undefined ? {} : { offBecause: device ? offBecause.startsWith("It failed three times in a row") ? deviceWords.three : deviceWords.again : offBecause }),
+			...(lastRun.why === undefined ? {} : { why: diagnostics ? lastRun.why : deviceWords.failed.get(kind) ?? deviceWords.otherFailure }) },
+		...(offBecause === undefined ? {} : { offBecause: diagnostics ? offBecause : offBecause.startsWith("It failed three times in a row") ? deviceWords.three : deviceWords.again }),
 		...(spec === undefined ? {} : { spec }),
 	};
 }

@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
+import { defineDoc } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Engine } from "../src/features.ts";
-import { runScheduleNow, setSchedules, wireSchedules } from "../src/scheduleruns.ts";
+import type { Host } from "../src/extensions.ts";
+import { setAgents } from "../src/indexes.ts";
+import { wireProjectSpend } from "../src/projectlimits.ts";
+import { Projects } from "../src/projects.ts";
+import { Agents } from "../src/state.ts";
+import { runScheduleNow, scheduleRequests, setSchedules, wireSchedules } from "../src/scheduleruns.ts";
 import { Schedules, ScheduleWakeRuns, wireScheduleLeadGate, type Schedule } from "../src/schedules.ts";
-import { folderNow, putTeam, scheduleLead } from "../src/teams.ts";
-import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
+import { folderNow, putTeam, scheduleLead, Teams, teams } from "../src/teams.ts";
+import { createWakeRunner, finishRunIn, type FindResult, type RunTicket } from "../src/wakeupruns.ts";
 import { wireUsage } from "../src/usage.ts";
 import { Wakes } from "../src/wakes.ts";
 import { allowWakeup, askWakeupIn, createWakeupRuntime, defineWakeKind, deleteWakeupIn, shownOf, type WakeCard, type WakeDraft, type WakeUp, Wakeups, saveWakeupIn, wireWakeupDelivery } from "../src/wakeups.ts";
@@ -161,10 +168,19 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	Reflect.deleteProperty(harness, "commit");
 	await runtime.stop();
 
-	wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
+	const budget: { dailyBudget?: number } = {};
+	wireUsage({ harness: read(), context, settings: budget, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
 	const kind = "test-due";
-	let found = true;
-	defineWakeKind(kind, { ...checkKind, isCheck: false, run: async () => ({ found: found ? ["private result"] : [] }) });
+	let broken: "check" | "binding" | undefined, launches = 0;
+	let result: FindResult = { found: ["private result"] };
+	defineWakeKind(kind, { ...checkKind, isCheck: false,
+		check: async () => { if (broken === "check") throw new Error("private check error"); },
+		binding: async (tx, spec, target) => {
+			if (broken === "binding") throw new Error("private binding error");
+			return checkKind.binding(tx, spec, target);
+		},
+		run: async () => { ++launches; return result; },
+	});
 	const row = async () => (await commit(async (tx) => {
 		const { wakeup } = await saveWakeupIn(tx, { ...draft, kind });
 		(await tx.doc(Wakeups)).items[wakeup.id]!.nextRunAt = due;
@@ -198,7 +214,79 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	await commit((tx) => teamIn(tx, ids));
 	await dispatch(waited);
 	assert.equal(await text(waited), draft.words, "a durable pause is not downtime after restart");
-	found = false;
+	for (const hold of ["limit", "budget", "preview", "running"] as const) {
+		const id = await row();
+		now = due;
+		if (hold === "limit") {
+			wireProjectSpend(async () => 1);
+			await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = 1; });
+		}
+		if (hold === "budget") budget.dailyBudget = 0;
+		if (hold === "preview") await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		if (hold === "running") assert.ok((await runner.reserve({ ...request(id), due: undefined })).ok);
+		const refusal = await runner.reserve(request(id));
+		assert.ok(!refusal.ok);
+		assert.equal(refusal.why, hold);
+		if (hold === "limit") await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = null; });
+		if (hold === "budget") delete budget.dailyBudget;
+		if (hold === "preview") await preview();
+		if (hold === "running") { await runner.stop(); runner = makeRunner(); }
+		now = due + 6 * 60_000;
+		await dispatch(id);
+		assert.equal(await text(id), draft.words, `a ${hold} hold is not downtime`);
+	}
+	for (const mode of ["memory", "restart", "claim"] as const) {
+		const id = await row();
+		now = due;
+		const reserve = mode === "claim" ? await runner.reserve(request(id)) : undefined;
+		if (reserve !== undefined) assert.ok(reserve.ok);
+		broken = mode === "restart" ? "binding" : "check";
+		const real = read().commit.bind(read());
+		const fault = mode === "memory" ? mock.method(read(), "commit", (fn: Parameters<typeof real>[0]) => real(async (tx) => {
+			await fn(tx);
+			throw new Error("the hold write rolled back");
+		}, context)) : undefined;
+		try {
+			if (reserve?.ok) assert.deepEqual(await runner.dispatch(reserve.ticket), { ok: false, why: "unavailable" });
+			else assert.deepEqual(await runner.reserve(request(id)), { ok: false, why: "unavailable" });
+		} finally { fault?.mock.restore(); }
+		broken = undefined;
+		if (mode === "restart") { await runner.stop(); await restart(); runner = makeRunner(); }
+		now = due + 6 * 60_000;
+		await dispatch(id);
+		assert.equal(await text(id), draft.words, `a thrown read's ${mode} backoff is not downtime`);
+	}
+
+	const uncertain = await row();
+	const claim = await runner.reserve(request(uncertain));
+	assert.ok(claim.ok);
+	const slots = defineDoc<{ items: Record<string, { owner: string; phase: "claimed"; ticket: RunTicket }> }>({
+		kind: "pi2.wakeRunSlots", version: 1, scope: "session", initial: () => ({ items: {} }), checkpointWhen: () => true,
+	});
+	await commit(async (tx) => { (await tx.doc(slots)).items[uncertain] = { owner: "previous engine", phase: "claimed", ticket: claim.ticket }; });
+	await restart();
+	runner = makeRunner();
+	broken = "binding";
+	await runner.recover();
+	const savedClaim = (await read().snapshot(slots, context))?.items[uncertain];
+	broken = undefined;
+	const beforeTick = launches;
+	const tick = await runner.reserve(request(uncertain));
+	if (tick.ok) await runner.dispatch(tick.ticket);
+	assert.equal(launches, beforeTick, "a due tick cannot replay the occurrence under a new ticket");
+	assert.deepEqual(savedClaim?.ticket, claim.ticket, "unreadable recovery retains the claim");
+	await runner.recover();
+	assert.equal((await read().snapshot(slots, context))?.items[uncertain], undefined);
+	const recorded = (await read().snapshot(Wakeups, context))!.items[uncertain]!;
+	assert.equal(recorded.lastRun?.outcome, "failed");
+	assert.equal(recorded.nextRunAt, recorded.lastRun!.at + recorded.every * 60_000);
+
+	result = { failed: "The test check failed." };
+	const failed = await row();
+	await dispatch(failed);
+	assert.equal(await text(failed), undefined, "a failed late run creates no notice");
+	assert.equal((await read().snapshot(Wakeups, context))!.items[failed]!.lastRun?.outcome, "failed");
+	result = { found: [] };
 	const empty = await row();
 	await dispatch(empty);
 	assert.equal(await text(empty), undefined, "a missed check with no finds makes no wake");
@@ -216,4 +304,109 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		assert.equal(await read().snapshot(ScheduleWakeRuns, context), undefined, "withdrawing the proof rolls back reservation");
 	} finally { unwire(); setSchedules({}); }
 	console.log("ok  committed wake views, missed due checks, and schedule Run Now proof at its write");
+});
+
+await withWakeStore(async ({ commit, read, preview }) => {
+	const context = BACKGROUND_CONTEXT;
+	await commit(projectIn);
+	await preview();
+	wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
+	setAgents((await read().snapshot(Agents, context))!.agents);
+	wireSchedules({ harness: read(), context, log() {}, host: { features: [] } as unknown as Host, takeSwitch: async () => {},
+		syncTools: async () => {}, agentChange: async () => ({}) } as Parameters<typeof wireSchedules>[0]);
+	const unwire = wireScheduleLeadGate(scheduleLead);
+	const absent = async (where: string) => assert.equal(await read().snapshot(ScheduleWakeRuns, context), undefined, where);
+	try {
+		const { id } = await scheduleRequests["schedules.save"]!({ schedule: { title: "Flat", prompt: "Check", agentId: lead,
+			repeat: { kind: "once", at: Date.now() + 60_000 } } }) as { id: string };
+		await absent("flat save creates no reservation store with the lead gate registered");
+		setSchedules((await read().snapshot(Schedules, context))!.schedules);
+		const run = await runScheduleNow({ id });
+		assert.ok(run.conversationId, "the ordinary schedule actually ran");
+		await absent("flat run creates no reservation store with the lead gate registered");
+		await scheduleRequests["schedules.delete"]!({ id });
+		assert.equal((await read().snapshot(Schedules, context))!.schedules[id], undefined);
+		await absent("flat delete creates no reservation store with the lead gate registered");
+	} finally { unwire(); setAgents({}); setSchedules({}); }
+});
+
+await withWakeStore(async ({ commit, read, preview }) => {
+	const context = BACKGROUND_CONTEXT, ids = await commit(projectIn);
+	await preview();
+	await commit((tx) => teamIn(tx, ids));
+	let now = Date.now(), fail = false;
+	const engineLog: string[] = [];
+	const engine = { harness: read, context: () => context, broadcast() {}, log: (line: string) => engineLog.push(line) } as unknown as Engine;
+	const teamFeature = teams({} as Host, engine);
+	await teamFeature.start!();
+	const setPreview = (on: boolean) => teamFeature.handlers!["teams.setPreview"]!({ on });
+	const realSnapshot = read().snapshot.bind(read());
+	const snapshot = mock.method(read(), "snapshot", async (...args: Parameters<typeof realSnapshot>) => {
+		if (fail && Object.is(args[0], Wakeups)) throw new Error("private binding or snapshot diagnostic");
+		return realSnapshot(...args);
+	});
+	type FakeTimer = { delay: number; callback: () => void; unrefd: boolean; unref(): FakeTimer };
+	const pending = new Set<FakeTimer>();
+	const set = mock.method(globalThis, "setTimeout", (callback: () => void, delay: number) => {
+		const timer: FakeTimer = { delay, callback, unrefd: false, unref() { this.unrefd = true; return this; } };
+		pending.add(timer);
+		return timer;
+	});
+	const clear = mock.method(globalThis, "clearTimeout", (timer: FakeTimer) => pending.delete(timer));
+	const runtime = createWakeupRuntime(engine, () => now);
+	let sawView: (() => void) | undefined;
+	const cut: unknown[] = [];
+	wireWakeupDelivery({ deviceStandingIn: async () => undefined, publish: (view) => { cut.push(view); if (view) sawView?.(); } });
+	try {
+		await runtime.start();
+		await runtime.ready();
+		assert.ok(runtime.views());
+		fail = true;
+		await runtime.refresh();
+		await runtime.refresh();
+		assert.equal(pending.size, 1, "one retry replaces the previous timer despite repeated failure");
+		const retry = [...pending][0]!;
+		assert.deepEqual([retry.delay, retry.unrefd], [60_000, true]);
+		assert.equal(runtime.views(), undefined);
+		fail = false;
+		now += retry.delay;
+		// The callback has no waiter; force the refreshed view to differ and wait for the commit-derived publication.
+		await commit(async (tx) => { (await tx.doc(Wakes)).woken[ids.current] = [now]; });
+		await runtime.refresh();
+		fail = true;
+		await runtime.refresh();
+		const later = [...pending][0]!;
+		fail = false;
+		const published = new Promise<void>((resolve) => { sawView = resolve; });
+		// Change just the clock: this hold's expiry changes what the retry will read.
+		now += 3_600_000;
+		pending.delete(later);
+		later.callback();
+		await published;
+		assert.equal(runtime.views()?.wakes.leadCounts?.[ids.current]?.thisHour, 0);
+
+		await commit((tx) => teamIn(tx, ids, { removedAt: now }));
+		fail = true;
+		await runtime.refresh();
+		assert.equal(pending.size, 1, "a failure still has a retry to clear on off");
+		await setPreview(false);
+		assert.equal((await read().snapshot(Teams, context))?.preview?.on, false, "a failed wrapper cannot block off");
+		assert.equal(pending.size, 0, "turning off clears the retry");
+		assert.equal(runtime.views(), undefined);
+		assert.equal(cut.at(-1), undefined);
+		assert.equal(engineLog.filter((line) => line === "Could not invalidate wake-ups while turning off the teams preview.").length, 1);
+		assert.equal(engineLog.some((line) => line.includes("private")), false);
+		await assert.rejects(setPreview(true), /private binding or snapshot diagnostic/);
+		assert.equal((await read().snapshot(Teams, context))?.preview?.on, false, "a failed wrapper cannot turn the preview on");
+		fail = false;
+		await setPreview(true);
+		fail = true;
+		await runtime.refresh();
+		assert.equal(pending.size, 1);
+		await runtime.stop();
+		assert.equal(pending.size, 0, "stop clears the retry");
+	} finally {
+		await runtime.stop();
+		snapshot.mock.restore(); set.mock.restore(); clear.mock.restore();
+	}
 });

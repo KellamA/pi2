@@ -721,7 +721,7 @@ export function wireTeamsPartIn(name: TeamsPart, read: SnapshotPart): () => void
 	return () => { if (snapshotParts.get(name) === read) snapshotParts.delete(name); };
 }
 
-type PreviewWrite = { in(tx: Tx, on: boolean): Promise<void>; commit<T>(write: (tx: Tx) => Promise<T>): Promise<T> };
+type PreviewWrite = { in(tx: Tx, on: boolean): Promise<void>; commit<T>(write: (tx: Tx) => Promise<T>): Promise<T>; changed?(on: boolean): void };
 let previewWrite: PreviewWrite | undefined;
 /** Wrap the preview change in the ticket gate, and invalidate inside the preview's own write. */
 export function wirePreviewWrite(write: PreviewWrite): () => void {
@@ -1894,7 +1894,7 @@ export const teams: Feature = (host, engine) => {
 				if (typeof params.on !== "boolean") throw new Error("on must be true or false");
 				const on = params.on;
 				const write = previewWrite;
-				const edit = async (tx: Tx) => {
+				const edit = async (tx: Tx, invalidate = true) => {
 					const doc = stored ? ((await tx.doc(Teams)) as TeamsDoc) : emptyTeams();
 					if ((doc.preview?.on === true) === on) return false;
 					// One check of whether the stored teams can be read, from this commit's own documents: on, refused if not, so the
@@ -1913,11 +1913,22 @@ export const teams: Feature = (host, engine) => {
 					// deleted project's, one under a removed team, one that cannot be read) is kept as it is, and is as inactive with the
 					// preview off as it was with it on.
 					if (!on && projects !== undefined && liveLeads(doc, projects)) throw new Error(PREVIEW_STAYS_ON);
-					await write?.in(tx, on);
+					if (invalidate) await write?.in(tx, on);
 					(await writable(tx)).preview = { on, at: Date.now() };
 					return true;
 				};
-				const changed = write === undefined ? await engine.harness().commit(edit, engine.context()) : await write.commit(edit);
+				let changed: boolean;
+				let invalidationFailed = false;
+				try {
+					changed = write === undefined ? await engine.harness().commit(edit, engine.context()) : await write.commit(edit);
+				} catch (error) {
+					if (on || write === undefined) throw error;
+					// The failed hook's writes rolled back. Recheck the usual off rules in a clean commit.
+					changed = await engine.harness().commit((tx) => edit(tx, false), engine.context());
+					invalidationFailed = true;
+				}
+				if (changed || invalidationFailed) write?.changed?.(on);
+				if (invalidationFailed) engine.log("Could not invalidate wake-ups while turning off the teams preview.");
 				if (changed) {
 					await reload();
 					engine.log(`teams preview turned ${on ? "on" : "off"}`);

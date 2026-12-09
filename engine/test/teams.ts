@@ -983,6 +983,14 @@ async function waitFor<T>(check: () => T | undefined): Promise<T> {
 	assert.equal(invalidated, true, "the preview change invalidates in the write, before the new value");
 	assert.equal(docs.get(Teams).preview.on, true);
 	assert.deepEqual((await waitFor(() => (broadcasts.length === 2 ? broadcasts[1] : undefined))).projects.p1.teams, [], "a project whose teams were all removed keeps its entry, with none listed");
+	const threw = wirePreviewWrite({ commit: async (edit) => edit(commitOver(docs)), in: async () => { throw new Error("test invalidation"); } });
+	try {
+		await setPreview({ on: false });
+		assert.equal(docs.get(Teams).preview.on, false, "an invalidation failure cannot block turning off");
+		await assert.rejects(setPreview({ on: true }), /test invalidation/);
+		assert.equal(docs.get(Teams).preview.on, false, "an invalidation failure cannot turn on");
+	} finally { threw(); }
+	await setPreview({ on: true });
 	for (const id of [T1, T2, T3, T4]) delete docs.get(Teams).projects.p1.teams[id].removedAt;
 	// Off is refused only for a lead the event shows: one under a removed team, or of a deleted project, is not counted,
 	// so the refusal tells a phone nothing of what it is not sent; and it stays as stored, as inactive as before.
@@ -2145,8 +2153,11 @@ FEATURES.push((host) => {
 				said({ gate: conversationId, from, kind });
 				said({ retainedIn: conversationId, value: await retainedTeamConversationIn(tx, conversationId) });
 			}
-			// Deliberately mark in preflight, too: that commit must never keep a write, even on success.
-			if (phase !== "queued") await mark(tx, conversationId, "gated");
+			if (phase === "preflight") {
+				await mark(tx, conversationId, "preflight-only");
+				said({ preflightTitle: (await tx.doc(Library)).conversations[String(conversationId)]?.title });
+			}
+			if (phase === "accept") await mark(tx, conversationId, "gated");
 			return control().gate === conversationId && phase === "accept" ? "The test's gate refuses this input." : undefined;
 		},
 		forkRefusalIn: async (tx, sourceId) => {
@@ -2198,6 +2209,8 @@ FEATURES.push((host) => {
 		const titleNow = () => app.events.library?.conversations.find((row: any) => row.id === conv)?.title as string | undefined;
 		const unmarked = titleNow();
 		await app.answer(conv, "Through the gate");
+		assert.deepEqual(seenSince(count).filter((one) => one.preflightTitle !== undefined), [{ preflightTitle: `${unmarked} preflight-only` }], "successful preflight made its test write");
+		assert.equal(JSON.parse(storedText("pi2.library", seamsHome)!).conversations[conv].title, `${unmarked} gated`, "successful preflight rolled back before acceptance");
 		assert.deepEqual(seenSince(count).filter((one) => one.gate !== undefined), [{ gate: conv, from: { person: true }, kind: "submit" }], "the app's own connection is the person");
 		assert.equal(await app.until("the title marked", () => (titleNow() === `${unmarked} gated` ? "marked" : undefined), 60_000), "marked", "what the gate wrote in its commit is kept with the input");
 		count = seen().length;
@@ -2983,6 +2996,13 @@ FEATURES.push((host, engine) => {
 		assert.equal(await status(paused.submissionId), "queued", "queued person input does not clear Pause");
 		await restartQueue(true);
 		await op("set", { teamId: team, fields: {}, unset: ["paused"] });
+		const pendingBeforeScript = await inbox();
+		await useScript(async (script) => {
+			await assert.rejects(script.call("continue", { id: lc }), /Past the project's limit:/,
+				"a stored person origin cannot authorize a live Continue from a script");
+		});
+		assert.equal(await status(paused.submissionId), "queued");
+		assert.equal(await inbox(), pendingBeforeScript);
 		await app.call("continue", { id: lc });
 		await app.until("stored person origin passed the limit after restart", () => app.state(lc)?.busy === false && seenInput("Person held by Pause") === 1, SOON);
 		assert.equal(await status(paused.submissionId), "done");

@@ -11,7 +11,7 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
-import type { ConversationId } from "@earendil-works/pi-durable";
+import type { ConversationId, Tx } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
@@ -179,6 +179,43 @@ await withWakeStore(async ({ commit, read }) => {
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	assert.deepEqual(log, ["Could not deliver a wake."], "detached delivery owns its rejection and does not log the error payload");
 	assert.equal((await read().snapshot(Wakes, BACKGROUND_CONTEXT))?.arrived[current]?.[0]?.key, "kept");
+});
+
+await withWakeStore(async ({ commit, read }) => {
+	const ids = await commit(projectIn);
+	const id = ids.current as unknown as ConversationId;
+	const library = (await read().snapshot(Library, BACKGROUND_CONTEXT))!;
+	let placed = false, finish!: () => void;
+	const given = new Promise<void>((resolve) => { finish = resolve; });
+	const checked: number[] = [];
+	const handle = {
+		id,
+		async submit(tx: Tx, draft: { entry: { kind: string; data: Record<string, never> } }) {
+			await tx.appendEntry(id, draft.entry);
+			placed = true;
+		},
+	};
+	const lookup = mock.method(read(), "conversation", async () => handle);
+	const feature = wakes({ ready: Promise.resolve() } as Host, {
+		harness: read, context: () => BACKGROUND_CONTEXT, library: () => library, busy: () => false,
+		overBudget: () => undefined, log() {},
+		hasSubmitGates: (target: number) => { checked.push(target); return target === ids.other; },
+		broadcast: () => { if (placed) finish(); },
+	} as unknown as Engine);
+	try {
+		await feature.start!();
+		await commit(async (tx) => {
+			// A retained hold drives the common placement path, on a project that never had a team.
+			(await tx.doc(Wakes)).arrived[id] = [{ at: 1, key: "old", kind: "answer", ref: "old", label: "answer", ended: "answered", text: "words",
+				placementHold: { why: "limit", since: 1, until: null } }];
+		});
+		await arrivedIn(ids.current);
+		await given;
+		assert.deepEqual(checked, [ids.current], "placement asks whether the unrelated gate applies to this target");
+		const { items } = await commit((tx) => tx.scanEntries({ conversationId: id }, 10));
+		assert.deepEqual(items.find((item) => item.kind === WAKE_ENTRY)?.data,
+			{ items: [{ kind: "answer", ref: "old", label: "answer", ended: "answered" }] }, "flat placement retains the exact entry without an automatic mark");
+	} finally { lookup.mock.restore(); }
 });
 
 if (process.argv[2] === "lead-counts") process.exit(0);

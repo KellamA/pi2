@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Teams, wireWakeupTeam } from "../src/teams.ts";
-import { wakeUpRowFor, wakeViewsIn } from "../src/wakeuprows.ts";
+import { wakeUpRowFor, wakeViewsIn, type WakeUpRow } from "../src/wakeuprows.ts";
 import { defineWakeKind, Wakeups, type WakeUp } from "../src/wakeups.ts";
 import { Wakes } from "../src/wakes.ts";
 import { projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
@@ -106,11 +106,18 @@ await withWakeStore(async ({ commit, preview }) => {
 	assert.deepEqual(seen, [[ids.root, now], [ids.current, now]], "one scan at one clock for counts, two rows and expiry");
 	assert.deepEqual(before.deviceCounts?.[ids.current], { thisHour: 1, today: 1 });
 	assert.equal(before.next, now - 100 + 3_600_000);
-	const rows = (event: typeof before.device) => event.projects[projectId]?.wakeups as { wokenThisHour: number; spec?: unknown }[] | undefined;
+	const rows = (event: typeof before.device) => event.projects[projectId]?.wakeups as WakeUpRow[] | undefined;
 	assert.deepEqual(rows(before.device)?.map((r) => r.wokenThisHour), [1, 1]);
 	assert.deepEqual(rows(before.device)?.[0]?.spec, { when: "changed", variableCount: 1 });
 	assert.equal(rows(before.socket)?.[0]?.spec, undefined);
 	assert.deepEqual(rows(before.mac)?.[0]?.spec, { command, variables: ["SELECTED"], when: "changed" });
+	assert.equal(rows(before.mac)?.[0]?.lastRun?.why, commandWake.lastRun?.why);
+	assert.equal(rows(before.mac)?.[0]?.offBecause, commandWake.offBecause);
+	for (const view of [before.socket, before.device]) {
+		assert.equal(rows(view)?.[0]?.lastRun?.why, "The command failed.");
+		assert.equal(rows(view)?.[0]?.offBecause, "It failed three times in a row.");
+		assert.ok(!JSON.stringify(rows(view)).includes(command!), "raw command diagnostics are for the authenticated Mac only");
+	}
 	await commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[scope.team]!.madeBy = { kind: "unknown" } as never; });
 	const after = (await views())!;
 	assert.deepEqual(after.wakes.leadCounts?.[ids.current], { thisHour: 1, today: 1 }, "still counts on the Mac");

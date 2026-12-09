@@ -200,16 +200,17 @@ function putAway(id: number): "archived" | "deleted" | undefined {
 
 /** What the apps are sent: everything a conversation will be woken for, running or arrived, and why it is held. */
 function event() {
-	return wakesEventOf(mirror, Date.now());
+	return wakesEventOf(mirror);
 }
 
 /** The cutover supplies the counts only from the same committed read as this document. */
-export function wakesEventOf(doc: WakesDoc, now: number, leadCounts?: Record<string, { thisHour: number; today: number }>) {
+export function wakesEventOf(doc: WakesDoc, now?: number, leadCounts?: Record<string, { thisHour: number; today: number }>) {
 	const items = [
 		...Object.values(doc.watching).map((watch) => ({ ...shown(watch), state: "running" })),
 		...Object.entries(doc.arrived).flatMap(([id, list]) => list.map((item) => ({ ...shown({ ...item, conversationId: Number(id), startedAt: item.at }), state: "arrived" }))),
 	];
-	const held = Object.entries(doc.held).map(([id, hold]) => ({ conversationId: Number(id), why: hold.why as string, since: hold.since, until: hold.why === "cap" ? capEnd(recentWakes(doc, id, now)) : null }));
+	const at = now ?? Date.now();
+	const held = Object.entries(doc.held).map(([id, hold]) => ({ conversationId: Number(id), why: hold.why as string, since: hold.since, until: hold.why === "cap" ? capEnd(recentWakes(doc, id, at)) : null }));
 	if (leadCounts !== undefined) for (const [id, waiting] of Object.entries(doc.arrived)) {
 		const reasons = new Set<string>();
 		for (const { placementHold: hold } of waiting) {

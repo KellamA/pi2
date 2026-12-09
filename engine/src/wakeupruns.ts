@@ -78,7 +78,8 @@ function missedLine({ due, started }: Missed): string {
 export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin, missed?: Missed): Promise<void | RecordedRun> {
 	const slot = (await tx.doc(Slots)).items[ticket.id];
 	if (slot?.phase !== "claimed" || !matches(slot.ticket, ticket) || slot.completed) return;
-	slot.completed = true; // Also consume a stale or aborted result, without changing its wake-up row.
+	// An unreadable uncertain result can be retried by a later recovery of this same claim.
+	if (outcome.kind !== "uncertain") slot.completed = true;
 	if (outcome.kind === "aborted") return;
 	const { items } = await tx.doc(Wakeups);
 	let wake = items[ticket.id];
@@ -118,6 +119,7 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 		wake.generation !== ticket.generation || wake.revision !== ticket.revision || !wake.on || allowed == null ||
 		allowed.revision !== ticket.revision || allowed.shown !== shownOf(wake) || allowed.binding !== ticket.binding || digest !== ticket.binding) return;
 
+	slot.completed = true;
 	const at = Date.now();
 	const turnOff = (why: string) => {
 		wake.on = false;
@@ -157,9 +159,15 @@ const kindUnavailable = Symbol("wake-up kind unavailable");
 export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapshot(token: typeof Slots): Promise<Readonly<SlotsDoc> | undefined> }, log: (line: string) => void,
 	completeIn?: typeof finishRunIn, clock = Date.now) {
 	const active = new Map<string, Active>();
-	async function checked<T>(id: string, work: () => Promise<T>): Promise<T | RunRefusal> {
+	const backedOff = new Map<string, { revision: number; due: number }>();
+	async function checked<T>(id: string, work: () => Promise<T>, req?: RunRequest): Promise<T | RunRefusal> {
 		try { return await work(); }
 		catch (error) {
+			if (error === kindUnavailable && req?.due !== undefined) {
+				// The failed check or bind rolled back. Write its hold separately, without keeping any of its writes.
+				try { await commit((tx) => rememberHold(tx, req)); }
+				catch { backedOff.set(id, { revision: req.revision, due: req.due }); }
+			}
 			if (error !== kindUnavailable) log(`Wake-up ${id} could not be checked.`);
 			return refuse("unavailable");
 		}
@@ -294,7 +302,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 			const { ticket, bound, permit } = prepared;
 			active.set(ticket.runId, { ticket, bound, permit, req, abort: new AbortController(), claimed: false });
 			return { ok: true, ticket } as const;
-		})),
+		}, request)),
 		async dispatch(ticket: RunTicket, request?: RunRequest): Promise<{ ok: true; found?: number } | RunRefusal> {
 			const start = await serial(async () => {
 				const run = active.get(ticket.runId);
@@ -325,10 +333,12 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 					}
 					ready.slots![ticket.id]!.phase = "claimed";
 					const due = run.req.due, started = clock();
-					const missed = due !== undefined && ready.wake.heldDue !== due && started - due >= 5 * 60_000 ? { due, started } : undefined;
+					const backoff = backedOff.get(ticket.id);
+					const pausedForRetry = backoff !== undefined && backoff.due === due && backoff.revision === ticket.revision;
+					const missed = due !== undefined && ready.wake.heldDue !== due && !pausedForRetry && started - due >= 5 * 60_000 ? { due, started } : undefined;
 					if (due !== undefined) ready.wake.heldDue = due; // A claimed occurrence is not a fresh missed timer on restart.
 					return { ok: true, kind: ready.kind, generation: ready.wake.generation, missed } as const;
-				}));
+				}), run.req);
 				if (!claim.ok) { await finish(run); return claim; }
 				const budget = budgetRefusal(run.req.now?.overBudget?.());
 				if (budget) { await finish(run); return budget; }
@@ -338,6 +348,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 					return refuse("changed");
 				}
 				run.claimed = true;
+				backedOff.delete(ticket.id);
 				run.missed = claim.missed;
 				const result = (async (): Promise<RunOutcome> => {
 					try { return { kind: "finished", result: await claim.kind.run(run.ticket, run.bound, run.abort.signal) }; }
@@ -374,6 +385,9 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 				for (const [id, slot] of Object.entries(items)) {
 					if (slot.owner === incarnation) continue;
 					const recorded = slot.phase === "claimed" ? await completeIn?.(tx, copy(slot.ticket), { kind: "uncertain" }) : undefined;
+					// An extant claimed occurrence must not dispatch again while its uncertain result is unreadable.
+					// A deleted wake-up has no occurrence to advance, and its id is never reused.
+					if (slot.phase === "claimed" && recorded === undefined && (await tx.doc(Wakeups)).items[id] !== undefined) continue;
 					if (recorded?.notify) after.push([id, recorded.notify]);
 					delete items[id];
 				}
