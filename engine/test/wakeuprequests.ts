@@ -574,10 +574,13 @@ await runNowTest("Run Now rolls back its reserve token and its completion, and r
 	const confirmLimit = await f.limit();
 	f.rollback("reserve");
 	await f.denied(unavailable, { confirmLimit });
+	await f.change((wake) => { wake.heldDue = 1; });
+	const { heldDue: _, ...before } = await f.row();
 	f.setResult(["uncommitted"]); f.rollback("complete");
 	await assert.rejects(f.run({ confirmLimit }), { message: unavailable });
-	assert.equal((await f.row()).lastRun?.why, "The check could not finish.");
-	assert.equal((await f.row()).failures, 1);
+	const at = (await f.row()).lastRun!.at;
+	assert.deepEqual(await f.row(), { ...before, lastRun: { at, why: "The check could not finish.", outcome: "failed" },
+		nextRunAt: at + before.every * 60_000, failures: before.failures + 1 });
 	assert.equal(f.notifications(), 0);
 	assert.deepEqual((await f.wakes())!.arrived, {});
 	f.failKind();

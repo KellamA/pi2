@@ -39,7 +39,6 @@ type SlotsDoc = { items: Record<string, Slot> };
 const Slots = defineDoc<SlotsDoc>({
 	kind: "pi2.wakeRunSlots", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true,
 });
-const incarnation = randomUUID();
 const refuse = (why: Exclude<RunRefusal["why"], "limit">): RunRefusal => ({ ok: false, why });
 const matches = (a: RunTicket, b: RunTicket) => a.id === b.id && a.runId === b.runId && a.generation === b.generation && a.revision === b.revision && a.binding === b.binding;
 
@@ -52,6 +51,7 @@ export async function invalidateWakeRunsIn(tx: Tx, scope?: WakeScope, previewAt?
 	}
 }
 
+// Drift and leftover-claim settlement are pi²'s own narrowing acts, independent of the caller.
 function drift(wake: WakeUp): RunRefusal {
 	wake.on = false;
 	wake.allowed = null;
@@ -62,7 +62,9 @@ function drift(wake: WakeUp): RunRefusal {
 	return refuse("changed");
 }
 
-type RecordedRun = { found: number; notify?: () => void | Promise<void> };
+type RecordedRun = { found: number; notify?: () => void | Promise<void>; unreadable?: never };
+// No result means stale; only an unreadable recovery keeps the claim for another attempt.
+type Completion = RecordedRun | { unreadable: true; found?: never; notify?: never };
 const couldNotFinish = "The check could not finish.";
 
 function currentOccurrence(wake: WakeUp | undefined, ticket: RunTicket): wake is WakeUp {
@@ -107,7 +109,7 @@ function missedLine({ due, started }: Missed): string {
 }
 
 /** Complete only an invoked or recovered claimed run, in the commit that releases its slot. */
-export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin, missed?: Missed): Promise<void | RecordedRun> {
+export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin, missed?: Missed): Promise<void | Completion> {
 	const slot = (await tx.doc(Slots)).items[ticket.id];
 	if (slot?.phase !== "claimed" || !matches(slot.ticket, ticket) || slot.completed) return;
 	// An unreadable uncertain result can be retried by a later recovery of this same claim.
@@ -142,8 +144,10 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 	} catch {
 		// Unreadable is not stale: a live check already ran and must spend its occurrence.
 		wake = items[ticket.id];
-		if (outcome.kind !== "uncertain" && currentOccurrence(wake, ticket) && wake.projectId === projectId && wake.team === team && wake.kind === kindId)
+		if (currentOccurrence(wake, ticket) && wake.projectId === projectId && wake.team === team && wake.kind === kindId) {
+			if (outcome.kind === "uncertain") return { unreadable: true };
 			failedRun(wake, Date.now(), couldNotFinish);
+		}
 		return;
 	}
 	if (digest !== ticket.binding) return;
@@ -180,17 +184,23 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 }
 
 type Commit = <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
-type Active = { ticket: RunTicket; req: RunRequest; bound: BoundWake; permit?: RunPermit; abort: AbortController; claimed: boolean; missed?: Missed };
+type Active = { ticket: RunTicket; req: RunRequest; bound: BoundWake; permit?: RunPermit; abort: AbortController; claimed: boolean; keepClaim?: true; missed?: Missed };
 const kindUnavailable = Symbol("wake-up kind unavailable");
+class EmptyReservation extends Error {
+	readonly refusal: RunRefusal;
+	constructor(refusal: RunRefusal) { super(); this.refusal = refusal; }
+}
 
 /** One runner for the engine's exclusively owned store. Change, launch, and completion share its gate. */
 export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapshot(token: typeof Slots): Promise<Readonly<SlotsDoc> | undefined> }, log: (line: string) => void,
 	completeIn?: typeof finishRunIn, clock = Date.now) {
+	const incarnation = randomUUID();
 	const active = new Map<string, Active>();
 	const backedOff = new Map<string, { revision: number; due: number }>();
 	async function checked<T>(id: string, work: () => Promise<T>, req?: RunRequest): Promise<T | RunRefusal> {
 		try { return await work(); }
 		catch (error) {
+			if (error instanceof EmptyReservation) return error.refusal;
 			if (error === kindUnavailable && req?.due !== undefined) {
 				// The failed check or bind rolled back. Write its hold separately, without keeping any of its writes.
 				try { await commit((tx) => rememberHold(tx, req)); }
@@ -294,6 +304,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		});
 		const failed = () => log(`Wake-up ${run.ticket.id} could not record its run.`);
 		try {
+			if (run.keepClaim) return; // An invoked check stopped with the engine is uncertain on restart.
 			const recorded = await release(outcome);
 			await notify(run.ticket.id, recorded?.notify);
 			return recorded?.found;
@@ -303,8 +314,12 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 			if (outcome) { try { await release(outcome, true); } catch { failed(); } }
 		} finally { active.delete(run.ticket.runId); }
 	}
-	async function cancel(runs: Active[]) {
-		for (const run of runs) run.abort.abort();
+	async function cancel(runs: Active[], shutdown = false) {
+		for (const run of runs) {
+			if (!shutdown) delete run.keepClaim;
+			else if (run.claimed && !run.abort.signal.aborted) run.keepClaim = true;
+			run.abort.abort();
+		}
 		for (const run of runs) if (!run.claimed) await finish(run);
 	}
 	return {
@@ -319,16 +334,19 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 				if (!ready.ok) { await rememberHold(tx, req); return ready; }
 				const { id, revision, generation } = ready.wake;
 				const admission = req.now?.admitIn && await req.now.admitIn(tx, ready.wake, ready.target, onSettled);
+				const slots = ready.slots ?? (admission?.ok === false || stopped ? undefined : (await tx.doc(Slots)).items);
+				const reject = (refusal: RunRefusal) => {
+					if (ready.slots === undefined && slots !== undefined) throw new EmptyReservation(refusal);
+					return refusal;
+				};
 				if (req.now?.admitIn) {
 					const denial = await lastPersonGate(tx, req.now, ready.wake);
-					if (denial) return denial;
+					if (denial) return reject(denial);
 				}
-				if (stopped || ready.slots?.[id] !== undefined) return refuse(stopped ? "unavailable" : "running");
+				if (stopped || slots?.[id] !== undefined) return reject(refuse(stopped ? "unavailable" : "running"));
 				if (admission?.ok === false) return admission;
-				const slots = ready.slots ?? (await tx.doc(Slots)).items;
-				if (stopped) throw kindUnavailable; // Roll back a new empty Slots document too.
 				const ticket = Object.freeze({ id, revision, generation, binding: ready.bound.digest, runId: randomUUID() });
-				slots[id] = { ticket: { ...ticket }, owner: incarnation, phase: "reserved" };
+				slots![id] = { ticket: { ...ticket }, owner: incarnation, phase: "reserved" };
 				return { ok: true, ticket, bound: ready.bound, permit: admission?.permit } as const;
 			});
 			if (!prepared.ok) return prepared;
@@ -407,7 +425,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		}),
 		stop() {
 			stopped = true;
-			return serial(() => cancel([...active.values()]));
+			return serial(() => cancel([...active.values()], true));
 		},
 		/** Run at startup, with exclusive ownership; do not resurrect a ticket even if it was only reserved. */
 		recover: () => serial(async () => {
@@ -418,9 +436,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 				for (const [id, slot] of Object.entries(items)) {
 					if (slot.owner === incarnation) continue;
 					const recorded = slot.phase === "claimed" ? await completeIn?.(tx, copy(slot.ticket), { kind: "uncertain" }) : undefined;
-					// An extant claimed occurrence must not dispatch again while its uncertain result is unreadable.
-					// A deleted wake-up has no occurrence to advance, and its id is never reused.
-					if (slot.phase === "claimed" && recorded === undefined && (await tx.doc(Wakeups)).items[id] !== undefined) continue;
+					if (recorded?.unreadable) continue;
 					if (recorded?.notify) after.push([id, recorded.notify]);
 					delete items[id];
 				}

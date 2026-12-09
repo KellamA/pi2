@@ -5015,16 +5015,46 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 `,
 	);
 	const gates = join(teamsHome, "gates.jsonl");
+	const standingMode = join(teamsHome, "standing-mode");
+	const standingResult = join(teamsHome, "standing-result");
 	const gate = join(teamsHome, "gate.mjs");
 	writeFileSync(
 		gate,
-		`import { appendFileSync } from "node:fs";
+		`import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { FEATURES } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "features.ts")).href)};
 FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind, phase) => { if (phase === "accept") appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n"); } }));
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piece 9's tool (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "Handed to Web." }], details: { handoff: "h1", message: "m1" } }) }], toolNames: () => ["team"] }));
 FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results, more than the first part of a conversation holds (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "More." }] }) }], toolNames: () => ["bulk"] }));
-import { defineWakeKind } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
+import { defineWakeKind, Wakeups, wakeups } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
+import { Devices } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "devices.ts")).href)};
+// Interpose only after remote's real door hands the request to its handler. The acting commit still uses remote's actual adapter.
+const pos = FEATURES.indexOf(wakeups);
+FEATURES[pos] = (host, engine) => {
+  const feature = wakeups(host, engine), off = feature.handlers["wakeups.turnOff"];
+  feature.handlers["wakeups.turnOff"] = async (params, client) => {
+    const flag = ${JSON.stringify(standingMode)};
+    if (!client?.device || !existsSync(flag)) return off(params, client);
+    const mode = readFileSync(flag, "utf8"); rmSync(flag);
+    const store = engine.harness(), context = engine.context();
+    const snapshot = async () => JSON.stringify(await store.snapshot(Wakeups, context));
+    const before = await snapshot();
+    const flip = (value) => store.commit(async (tx) => {
+      const device = (await tx.doc(Devices)).devices.find((row) => row.id === client.device.id);
+      device[mode] = value;
+    }, context);
+    if (mode === "ended") client.socket.destroy();
+    else await flip(Date.now());
+    let answer;
+    try { answer = { result: await off(params, client) }; return answer.result; }
+    catch (error) { answer = { error: error.message }; throw error; }
+    finally {
+      if (mode !== "ended") await flip(null);
+      writeFileSync(${JSON.stringify(standingResult)}, JSON.stringify({ ...answer, unchanged: before === await snapshot() }));
+    }
+  };
+  return feature;
+};
 const inert = { isCheck: false, carriesOutsideText: false, check: async () => {}, binding: async () => ({ digest: "test", handle: null }), run: async () => ({ found: [] }) };
 defineWakeKind("test-empty", inert);
 defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ when: spec.when, variableCount: spec.variables.length }) });
@@ -5164,7 +5194,8 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			asking: null, lastBinding: "private-binding-marker", generation: 1, revision: 1, nextRunAt: null,
 			lastRun: { at: 1, outcome: "failed", why: command }, failures: 1, offBecause: command, found: [], pending: [],
 			createdAt: 1, updatedAt: 1, createdBy: { kind: "person" } };
-		await storeTeams(stored, [wake, { ...wake, id: "u13", team: gone }]);
+		await storeTeams(stored, [wake, { ...wake, id: "u13", team: gone },
+			{ ...wake, id: "u14", kind: "work", spec: { list: `pi2:${gone}`, events: ["itemOpened"] } }]);
 		itsMac = await startIt();
 		const second = await until("the teams engine's second pi² Remote", () => (itsRemotes[1] !== undefined && itsRemotes[1].standIn !== null ? itsRemotes[1] : undefined), { over: ended });
 		await second.event("start");
@@ -5189,6 +5220,8 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.deepEqual(listed, content, "teams.list answers the phone through the same projection");
 		assert.ok(!JSON.stringify(listed).includes("secretly"));
 		const safeWake = { ...macEvent.wakeups[0] };
+		const safeWork = macEvent.wakeups[1];
+		assert.equal(safeWork.id, "u14", "the socket may see a wake-up tied to a list hidden from the phone");
 		assert.equal(safeWake.id, wake.id);
 		assert.equal(safeWake.spec, undefined);
 		assert.equal(safeWake.lastRun.why, "The command failed.");
@@ -5205,7 +5238,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.deepEqual(privateWake.spec, wake.spec);
 		assert.equal(privateWake.lastRun.why, command);
 		assert.equal(privateWake.offBecause, command);
-		macListed.projects[shop].wakeups = [safeWake];
+		macListed.projects[shop].wakeups = [safeWake, safeWork];
 		assert.deepEqual(macListed, { preview: true, projects: { [shop]: macEvent } });
 		const savedSchedule = await phone.ask("schedules.save", { schedule: { title: "Check the lead", agentId: scout, prompt: "Check", repeat: { kind: "once", at: Date.now() + 3_600_000 } } });
 		assert.equal(typeof savedSchedule.result?.id, "string");
@@ -5237,22 +5270,36 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.deepEqual(created.result, { id: "u1", asking: null });
 		assert.deepEqual((await phone.ask("wakeups.runNow", { id: "u1" })).result, { ran: true, found: 0 });
 		assert.deepEqual((await phone.ask("wakeups.delete", { id: "u1" })).result, {});
+		for (const [mode, error] of [["revokedAt", "No such device is paired with this Mac."],
+			["suspendedAt", "This device is suspended. Resume it on the Mac's Devices page."], ["ended", OPEN_WITH_FACE_ID]] as const) {
+			writeFileSync(standingMode, mode);
+			if (mode === "ended") {
+				second.socket.write(`${JSON.stringify({ session: phone.session, message: { id: "ending-wake-up", method: "wakeups.turnOff", params: { id: wake.id } } })}\n`);
+			} else assert.equal((await phone.ask("wakeups.turnOff", { id: wake.id })).error, error);
+			const observed = await until(`the wake-up acting commit refused ${mode}`, () => existsSync(standingResult) && readFileSync(standingResult, "utf8"), { over: ended });
+			rmSync(standingResult);
+			assert.deepEqual(JSON.parse(observed), { error, unchanged: true });
+		}
+		phone = await attachVia(second);
 		for (const [method, params, action] of [
 			["wakeups.save", (id: string) => ({ wakeup: { id, on: true } }), "Saved a wake-up"],
 			["wakeups.turnOff", (id: string) => ({ id }), "Turned a wake-up off"],
 			["wakeups.delete", (id: string) => ({ id }), "Deleted a wake-up"],
 			["wakeups.runNow", (id: string) => ({ id }), "Ran a wake-up now"],
 		] as const) {
-			for (const id of ["u13", "u94"]) assert.equal((await phone.ask(method, params(id))).error, `Unknown wake-up: ${id}`);
+			for (const id of ["u13", "u14", "u94"]) assert.equal((await phone.ask(method, params(id))).error, `Unknown wake-up: ${id}`);
 			assert.deepEqual(await mailbox(second, method, params("u12")), { outcome: "refused", why: ONLY_ON_THE_MAC });
 			const denied = (await logOf(method)).filter((entry) => entry.outcome === "refused" || entry.outcome === "failed");
 			assert.ok(denied.some((entry) => entry.summary === action && entry.why === "Unknown wake-up." && entry.labels === undefined));
-			assert.ok(!JSON.stringify(denied).includes("u13") && !JSON.stringify(denied).includes("u94"), "refused ids do not enter the audit log");
+			assert.ok(!["u13", "u14", "u94"].some((id) => JSON.stringify(denied).includes(id)), "refused ids do not enter the audit log");
 		}
 		assert.equal((await phone.ask("wakeups.runNow", { id: wake.id })).error, "Turn this wake-up on first: it is off.");
 		assert.deepEqual((await phone.ask("schedules.runNow", { id: scheduleId })).result, { conversationId: scoutChat });
 		assert.deepEqual((await phone.ask("wakeups.delete", { id: wake.id })).result, {});
-		const sentWithoutWake = await itsMac.until("a safe teams broadcast after deletion", () => itsMac.events.teams?.projects?.[shop]?.wakeups === undefined && itsMac.events.teams?.preview === true);
+		const sentWithoutWake = await itsMac.until("a safe teams broadcast after deletion", () => {
+			const rows = itsMac.events.teams?.projects?.[shop]?.wakeups;
+			return rows?.length === 1 && rows[0].id === "u14";
+		});
 		assert.equal(sentWithoutWake, true);
 		for (const [method, summary] of [["wakeups.turnOff", `Turned wake-up u12 of team ${web.slice(0, 8)} off (project ${shop.slice(0, 8)})`],
 			["wakeups.delete", `Deleted wake-up u12 of team ${web.slice(0, 8)} (project ${shop.slice(0, 8)})`]])

@@ -11,6 +11,7 @@ import type { WakeTarget } from "./wakeadmission.ts";
 import type { createWakeRunner, RunRefusal, RunRequest } from "./wakeupruns.ts";
 import { askWakeupIn, deleteWakeupIn, saveWakeupIn, wakeKind, WakeKindRefusal, wakeSiteIn, Wakeups, type WakeCard, type WakeDraft, type WakeUp } from "./wakeups.ts";
 import { reloadWakes, Wakes } from "./wakes.ts";
+import { deviceWakeVisibleIn } from "./wakeuprows.ts";
 
 type Maybe<T> = T | Promise<T>;
 export type WakeupRequester = {
@@ -36,7 +37,12 @@ const previewOff = "Teams are off. Turn on the teams preview in Settings first."
 // Read in team–wake-up order from the same transaction, then decide without another read.
 async function visibilityIn(tx: Tx, { device }: WakeupRequester, team?: string, id?: string) {
 	const teamSeen = team === undefined || device === undefined || await device.seesIn(tx, { team });
-	const wakeSeen = id === undefined || device === undefined || await device.seesIn(tx, { wakeup: id });
+	let wakeSeen = true;
+	if (id !== undefined && device !== undefined) {
+		const { items } = await tx.doc(Wakeups);
+		const wake = Object.hasOwn(items, id) ? items[id] : undefined;
+		wakeSeen = wake !== undefined && await deviceWakeVisibleIn(tx, wake, device.seesIn);
+	}
 	return () => {
 		if (id !== undefined && (!wakeSeen || !teamSeen)) throw unknownWake(id);
 		if (!teamSeen) throw unknownTeam(team!);
@@ -215,13 +221,14 @@ export async function runWakeupNow(deps: WakeupNow, who: WakeupRequester, params
 	const id = typeof given === "string" ? given : "";
 	const { device } = who;
 	const personIn = async (tx: Tx) => await who.provePerson(tx) && await device?.standingIn(tx) === undefined;
-	const seesIn = async (tx: Tx, team: string) => device === undefined || await device.seesIn(tx, { team }) && await device.seesIn(tx, { wakeup: id });
+	const seesIn = async (tx: Tx, wake: Readonly<WakeUp>) => device === undefined ||
+		await device.seesIn(tx, { team: wake.team }) && await deviceWakeVisibleIn(tx, wake, device.seesIn);
 	const request = await deps.commit(async (tx) => {
 		if (!await personIn(tx)) throw new Error(unknownWakeWords(given));
 		text(given, "id");
 		const { items } = await tx.doc(Wakeups);
 		const wake = Object.hasOwn(items, id) ? items[id] : undefined;
-		if (!wake || !await seesIn(tx, wake.team)) throw unknownWake(id);
+		if (!wake || !await seesIn(tx, wake)) throw unknownWake(id);
 		const team = await storedTeamIn(tx, wake.team);
 		if (team?.projectId !== wake.projectId || team.removedAt !== undefined) throw unknownWake(id);
 		await previewIn(tx);
@@ -232,8 +239,8 @@ export async function runWakeupNow(deps: WakeupNow, who: WakeupRequester, params
 	const confirm = confirmLimit(params.confirmLimit);
 	const now: NonNullable<RunRequest["now"]> = {
 		authorize: async (tx, wake, final) => final
-			? await seesIn(tx, wake.team) && await personIn(tx)
-			: await personIn(tx) && await seesIn(tx, wake.team),
+			? await seesIn(tx, wake) && await personIn(tx)
+			: await personIn(tx) && await seesIn(tx, wake),
 		overBudget: () => deps.overBudget(),
 		async admitIn(tx, wake, { lead, conversationId, projectId }, onSettled) {
 			const { revision, allowed } = wake;
