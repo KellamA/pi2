@@ -171,6 +171,12 @@ struct TeamsScreenTests {
 
     // MARK: - The Settings switch
 
+    @Test func settingsCopyStaysExactThroughThePhoneAlias() {
+        #expect(TeamsPhoneWords.downgrade == "Do not open this data folder in a version from before teams. It cannot enforce watcher isolation; removing a watcher does not erase its retained history.")
+        #expect(TeamsPhoneWords.beingBuilt == "Leads and teams are being built. You cannot make a lead or a team yet.")
+        #expect(TeamsPhoneWords.turnOffMessage(leads: 1) == "1 lead is paused, its turns and checks stop, and nothing of teams is shown until you turn this on again. It comes back paused.")
+    }
+
     @Test func theSwitchSendsOnlyAfterItsConfirmationAndReadsTheEvent() async throws {
         let (session, wire) = try await Self.session(Self.event(preview: false))
         let control = TeamsPreviewSwitch(session: session)
