@@ -8,7 +8,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineDoc, Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
-	consumeTeamDraftIn, invalidateTeamDraftsIn, prepareTeamDraftIn, readTeamDraftIn, recordTeamPlanReceiptIn, replayTeamPlanIn,
+	consumeTeamDraftIn, dropProjectTeamPlansIn, invalidateTeamDraftsIn, prepareTeamDraftIn, readTeamDraftIn, recordTeamPlanReceiptIn, replayTeamPlanIn,
 	teamDraftReady, type StoredTeamDraft, type TeamDraftKey, type TeamItemEvidence, type TeamPlanCards, type TeamPlanRef,
 } from "../src/teamplanstore.ts";
 
@@ -49,6 +49,7 @@ async function withStore(run: (fixture: {
 
 const at = 1_000;
 const hour = 3_600_000;
+const month = 30 * 24 * hour;
 const requester = "person";
 const scope = { action: "make", target: "p-test", projectId: "p-test", requester } as const;
 const proposal = { id: "n-proposal", revision: 7, digest: "proposal-input" };
@@ -77,12 +78,14 @@ test("identical preparations reuse reserved ids, comparisons and cards, not thei
 	assert.equal(new Set(draft.items.map(({ key }) => key)).size, 2);
 	await restart();
 	assert.deepEqual(await commit((tx) => prepare(tx, key, at + 2)), draft);
+	assert.equal(await commit((tx) => readTeamDraftIn(tx, draft, "other-person", at)), undefined);
 	assert.deepEqual(await commit(async (tx) => ({ ...(await tx.doc(Cards)).live })), Object.fromEntries(draft.items.map(({ need, key }) => [need, key])));
 	for (const changed of [
 		{ ...key, scope: { ...key.scope, action: "set" as const } },
 		{ ...key, scope: { ...key.scope, target: "different-team" } },
 		{ ...key, scope: { ...key.scope, requester: "other-person" } },
 		{ ...key, input: { name: "Test", wakeups: ["check", null] } },
+		{ ...key, scope: { ...scope, proposal: { ...proposal, id: "n-other-proposal" } } },
 		{ ...key, scope: { ...scope, proposal: { ...proposal, revision: 8 } } },
 		{ ...key, scope: { ...scope, proposal: { ...proposal, digest: "changed-input" } } },
 		{ ...key, basis: "changed-facts" },
@@ -93,22 +96,32 @@ test("identical preparations reuse reserved ids, comparisons and cards, not thei
 	}
 }));
 
-test("pending cap is per project; expiry withdraws items and frees slots at exactly one hour", () => withStore(async ({ commit }) => {
+test("pending cap replaces only the requester's oldest; expiry frees slots at exactly one hour", () => withStore(async ({ commit }) => {
+	const foreign = await commit((tx) => prepare(tx, { ...key, scope: { ...scope, requester: "other-person" } }));
 	const first = await commit((tx) => prepare(tx));
 	await commit(async (tx) => {
-		for (let i = 1; i < 20; i++) assert.ok(await prepare(tx, { ...key, input: i }));
+		const second = await prepare(tx, { ...key, input: 1 });
+		for (let i = 2; i < 19; i++) assert.ok(await prepare(tx, { ...key, input: i }));
 		assert.deepEqual(await prepare(tx, key, at + hour - 1), first);
-		assert.equal(await prepare(tx, { ...key, input: 20 }, at + hour - 1), undefined);
-		assert.ok(await prepare(tx, { ...key, scope: { ...scope, projectId: "other-project" } }, at + 1));
+		assert.equal(await prepare(tx, { ...key, scope: { ...scope, requester: "new-person" } }, at + hour - 1), undefined);
+		assert.ok(await answer(tx, first, 0));
+		assert.ok(await prepare(tx, { ...key, input: 20 }, at + hour - 1));
+		assert.equal(await read(tx, first), undefined);
+		assert.equal(await answer(tx, first, 1), false);
+		assert.ok(await read(tx, second));
+		assert.ok(await readTeamDraftIn(tx, foreign, "other-person", at));
+		const { live } = await tx.doc(Cards);
+		assert.equal(Object.keys(live).length, 40);
+		assert.ok(first.items.every(({ need }) => !(need in live)));
+		assert.ok(await prepare(tx, { ...key, scope: { ...scope, projectId: "other-project" } }, at + hour - 1));
 	});
-	assert.equal(first.expiresAt, at + hour);
-	assert.ok(await commit((tx) => read(tx, first, at + hour - 1)));
 	await commit(async (tx) => {
-		assert.equal(await read(tx, first, at + hour), undefined);
+		assert.equal(foreign.expiresAt, at + hour);
+		assert.equal(await readTeamDraftIn(tx, foreign, "other-person", at + hour), undefined);
 		const fresh = await prepare(tx, key, at + hour);
 		assert.notEqual(fresh.plan, first.plan);
 		assert.notEqual(fresh.items[0].key, first.items[0].key);
-		assert.equal(Object.keys((await tx.doc(Cards)).live).length, 4);
+		assert.equal(Object.keys((await tx.doc(Cards)).live).length, 6);
 	});
 }));
 
@@ -181,24 +194,97 @@ test("consume survives SQLite reopen and replays only the visible compact result
 	receipt.revision += 1;
 	assert.equal(teamDraftReady(mismatched, key.basis), false);
 	const result = { teamId: draft.target, lead: "agent", conversation: 12 };
-	await assert.rejects(commit(async (tx) => {
-		await consumeTeamDraftIn(tx, draft, requester, at, key.basis, result);
-		throw new Error("abort apply");
-	}), /abort apply/);
-	assert.deepEqual(await commit((tx) => read(tx, draft)), ready);
 	await commit((tx) => consumeTeamDraftIn(tx, draft, requester, at, key.basis, result));
 	await restart();
 	await commit(async (tx) => {
 		const ref = refOf(draft);
 		assert.equal(await read(tx, ref), undefined);
-		assert.equal(await replayTeamPlanIn(tx, ref, requester, async () => false), undefined);
+		assert.equal(await replayTeamPlanIn(tx, ref, requester, at, async () => false), undefined);
 		const unexpected = async () => assert.fail("visibility inspected an unavailable result");
-		assert.equal(await replayTeamPlanIn(tx, { ...ref, revision: draft.revision + 1 }, requester, unexpected), undefined);
-		assert.equal(await replayTeamPlanIn(tx, ref, "other-person", unexpected), undefined);
+		assert.equal(await replayTeamPlanIn(tx, { ...ref, revision: draft.revision + 1 }, requester, at, unexpected), undefined);
+		assert.equal(await replayTeamPlanIn(tx, ref, "other-person", at, unexpected), undefined);
 		await invalidateTeamDraftsIn(tx, at + hour * 2, cards.withdraw, () => true);
-		assert.deepEqual(await replayTeamPlanIn(tx, ref, requester, async (_tx, entry) => entry.result !== null),
-			{ ...ref, scope: key.scope, target: draft.target, result });
+		assert.deepEqual(await replayTeamPlanIn(tx, ref, requester, at + hour * 2, async () => true),
+			{ ...ref, scope: key.scope, target: draft.target, consumedAt: at, result });
 		assert.deepEqual(await snapshot(tx), before);
 	});
 	await assert.rejects(commit((tx) => consumeTeamDraftIn(tx, draft, requester, at, key.basis, result)), /This plan is no longer available/);
+}));
+
+const bare = (ref: TeamPlanRef) => ({ ...make(ref), items: [] });
+const replay = (tx: Tx, ref: TeamPlanRef, now = at) => replayTeamPlanIn(tx, ref, requester, now, async () => true);
+
+test("oversize drafts fail before putting or withdrawing any cards", () => withStore(async ({ commit }) => {
+	const expired = await commit((tx) => prepare(tx));
+	const untouched = { put: async () => assert.fail("put a card"), withdraw: async () => assert.fail("withdrew a card") };
+	const refuse = { message: "This plan is too large. Make the change in smaller steps." };
+	await assert.rejects(commit((tx) => prepareTeamDraftIn(tx, key, at + hour, untouched, (ref) => {
+		const draft = make(ref);
+		return { ...draft, items: Array(201).fill(draft.items[0]) };
+	})), refuse);
+	await assert.rejects(commit((tx) => prepareTeamDraftIn(tx, { ...key, input: "é".repeat(80_000) }, at + hour, untouched,
+		(ref) => ({ ...make(ref), changes: [{ target: "t", field: "name", before: null, after: "é".repeat(60_000), widens: false }] }))), refuse);
+	assert.deepEqual(await commit((tx) => read(tx, expired)), expired);
+}));
+
+test("a replay result is a flat record of scalars, at most 4 KiB", () => withStore(async ({ commit }) => {
+	const draft = (await commit((tx) => prepareTeamDraftIn(tx, key, at, cards, bare)))!;
+	for (const result of [null, [], { nested: { id: "x" } }, { nonfinite: Infinity }, { [Symbol()]: "id" }, { id: "é".repeat(2049) }]) {
+		await assert.rejects(commit((tx) => consumeTeamDraftIn(tx, draft, requester, at, key.basis, result as never)), /Invalid team plan replay result/);
+		assert.equal(await commit((tx) => replay(tx, draft)), undefined);
+		assert.ok(await commit((tx) => read(tx, draft)));
+	}
+	const result = { id: "é".repeat(2043) + "a" }; // 4096 bytes with the JSON framing
+	await commit((tx) => consumeTeamDraftIn(tx, draft, requester, at, key.basis, result));
+	assert.deepEqual((await commit((tx) => replay(tx, draft)))?.result, result);
+}));
+
+test("consumed records expire after 30 days, keep 200 per project and drop with their project", () => withStore(async ({ commit, restart }) => {
+	const [oldest, next, other] = await commit(async (tx) => {
+		const use = async (draftKey: TeamDraftKey) => {
+			const draft = (await prepareTeamDraftIn(tx, draftKey, at, cards, bare))!;
+			await consumeTeamDraftIn(tx, draft, requester, at, key.basis, { id: draft.target });
+			return refOf(draft);
+		};
+		const oldest = await use(key), next = await use(key);
+		const other = await use({ ...key, scope: { ...scope, projectId: "other-project" } });
+		for (let i = 2; i < 201; i++) await use(key);
+		return [oldest, next, other];
+	});
+	await restart();
+	const draft = await commit((tx) => prepare(tx));
+	await commit(async (tx) => {
+		assert.equal(await replay(tx, oldest), undefined);
+		assert.ok(await replay(tx, next, at + month - 1));
+		assert.ok(await replay(tx, other, at + month - 1));
+		await dropProjectTeamPlansIn(tx, scope.projectId, cards.withdraw);
+		assert.equal(await replay(tx, next), undefined);
+		assert.equal(await read(tx, draft), undefined);
+		assert.deepEqual(Object.keys((await tx.doc(Cards)).live), []);
+		assert.ok(await replay(tx, other, at + month - 1));
+		assert.equal(await replay(tx, other, at + month), undefined);
+		assert.equal(await replay(tx, other, at), undefined);
+		assert.ok((await prepare(tx)).revision > draft.revision);
+	});
+}));
+
+test("racing applies commit exactly one active write; an aborted apply leaves neither write nor replay", () => withStore(async ({ commit }) => {
+	const draft = (await commit((tx) => prepareTeamDraftIn(tx, key, at, cards, bare)))!;
+	const apply = (id: string, abort = false) => commit(async (tx) => {
+		(await tx.doc(active[0])).marker += id;
+		await consumeTeamDraftIn(tx, draft, requester, at, key.basis, { id });
+		if (abort) throw new Error("abort apply");
+		return id;
+	});
+	const marker = () => commit(async (tx) => (await tx.doc(active[0])).marker);
+	await assert.rejects(apply("aborted", true), /abort apply/);
+	assert.equal(await marker(), "");
+	assert.equal(await commit((tx) => replay(tx, draft)), undefined);
+	const outcomes = await Promise.allSettled([apply("first"), apply("second")]);
+	const winners = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : []);
+	assert.equal(winners.length, 1);
+	const loser = outcomes.find((outcome) => outcome.status === "rejected");
+	assert.match(String(loser?.reason), /This plan is no longer available/);
+	assert.equal(await marker(), winners[0]);
+	assert.deepEqual((await commit((tx) => replay(tx, draft)))?.result, { id: winners[0] });
 }));
