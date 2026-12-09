@@ -3233,7 +3233,7 @@ It adds one sentence to its description: "In a project with teams, a lead the pe
 
 It answers with `team` (15.5): `action: "answer"`, `need`, and `text` for a question or a decision that takes words, or `choice`, a choice's id ("c2"), for a decision. A decision's choices are named by id alone, since `needs_you` lets two choices have the same label; ids are by position ("c1" first), and `team` `list` shows each id with its label.
 
-**Checked at the claim.** `claimAsLead(id, answer, by)` in `needs.ts` takes the item in the same step `claim` does (3.9), and in that step works every condition above out again from the documents as they are then; if any fails, nothing is taken, the item stays, and the call says why. So two answers, the person's and a lead's, take it once between them. Refusals, in this order:
+**Checked at the claim.** `claimAsLead(id, answer, by)` in `needs.ts` takes the item in the same step `claim` does (3.9), and in that step works every condition above out again from the documents as they are then; if any fails, nothing is taken, the item stays, and the call says why. So two answers, the person's and a lead's, take it once between them. After the id check, a caller that is not a current lead or orchestrator gets “n12 was not asked in your team: only the person answers it.” whether or not the card exists; for a current caller, a card in another project, or one whose asker's path does not contain the caller's team (except for the orchestrator), gets the missing-card refusal before any other check. Refusals, in this order:
 
 1. no `need`: "Name the item to answer: need, as n12."
 2. gone: "This is no longer waiting: it was answered or withdrawn."
