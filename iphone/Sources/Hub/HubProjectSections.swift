@@ -74,6 +74,7 @@ struct HubProjectSections: View {
                 }
             }
 
+            TeamsNow(projectID: project.id)
             finished
         }
         .onChange(of: project.settings?.wakeOnReports) { _, _ in wakeChoice = nil }

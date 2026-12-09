@@ -86,6 +86,7 @@ struct OrchestratorPane: View {
                 .frame(maxWidth: .infinity)
                 .background(Theme.window)
             }
+            TeamsDashboardLine.lines(model: model, project: project)
             HubStrip(engine: engine, project: project, showsLastWords: folded, focusRequest: focusRequest)
         }
         .background(Theme.panel)

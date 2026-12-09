@@ -8,7 +8,8 @@ struct ProjectBranchesTab: View {
     let project: ProjectRow
 
     var body: some View {
-        if project.folder == nil {
+        if let content = TeamsBranches.content(model: model, project: project) { content }
+        else if project.folder == nil {
             // A project with no folder has its agents work in the shared workspace folder (docs/projects.md, 3.2),
             // which is not a git repository: no branch ever shows here.
             VStack(spacing: 8) {

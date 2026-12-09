@@ -44,6 +44,7 @@ struct BoardNotesPage: View {
                     Text(looked.isEmpty ? "\(notes.count) note\(notes.count == 1 ? "" : "s")" : "\(matching.count) of \(notes.count)")
                 }
             }
+            TeamRulesNotes(projectID: project.id, collection: .notes)
             Section {
                 TextField("New note", text: $newNote, prompt: Text("Add a note of your own"), axis: .vertical)
                     .lineLimit(1...5)

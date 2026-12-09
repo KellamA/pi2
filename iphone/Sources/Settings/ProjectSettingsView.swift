@@ -90,6 +90,7 @@ struct ProjectSettingsForm: View {
                 projectSection.id("project")
                 repositorySection.id("repository")
                 orchestratorSection.id("orchestrator")
+                ProjectTeamsSettings(projectID: project.id)
                 switchesSection.id("switches")
                 reportsSection.id("reports")
                 SettingsPushSection(projectID: project.id).id("notifications")

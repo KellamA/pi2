@@ -98,7 +98,8 @@ struct ProjectWorkTab: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if project.repository != nil {
+            if let content = TeamsWorkLists.content(model: model, project: project) { content }
+            else if project.repository != nil {
                 ProjectWorkGitHub(model: model, project: project)
             } else {
                 let work = self.work
@@ -110,6 +111,7 @@ struct ProjectWorkTab: View {
                     list(work)
                 }
             }
+            TeamReleases.section(model: model, project: project)
             if let held = heldStart {
                 HeldStartCard(
                     held: held,

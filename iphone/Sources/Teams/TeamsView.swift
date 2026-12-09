@@ -21,7 +21,7 @@ struct TeamsView: View {
         let project = TeamsShown.project(projectID, in: session)
         Group {
             if let project {
-                TeamsList(rows: TeamsScreenRow.rows(project, engine: session.engine))
+                TeamsList(rows: TeamsScreenRow.rows(project, engine: session.engine), projectID: projectID)
             } else {
                 Color.clear
             }
@@ -37,6 +37,7 @@ struct TeamsView: View {
 /// The rows and the line under them, apart from the session so that a test or a picture can draw them from a fixture.
 struct TeamsList: View {
     let rows: [TeamsScreenRow]
+    var projectID: String? = nil
 
     var body: some View {
         List {
@@ -50,6 +51,12 @@ struct TeamsList: View {
                 }
             } footer: {
                 Text(TeamsPhoneWords.beingBuilt)
+            }
+            if let projectID {
+                TeamsLeftForYou(projectID: projectID)
+                TeamsReportsToYou(projectID: projectID)
+                TeamsPauseAll(projectID: projectID)
+                TeamsLoopNotices(projectID: projectID)
             }
         }
         .listStyle(.insetGrouped)

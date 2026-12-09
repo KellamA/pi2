@@ -144,6 +144,7 @@ public final class EngineSession<Draft: MessageDraft> {
     /// What will wake an agent when it ends, and what has and waits for it (docs/wakes.md).
     public private(set) var wakes: [WakeItem] = []
     public private(set) var wakeHolds: [WakeHold] = []
+    public private(set) var leadWakeCounts: [String: LeadWakeCounts]?
     /// Models running on this Mac (`local.running`).
     public private(set) var localRunning: [LocalServer] = []
     /// The conversations the window shows in its panes, as the engine was last told (`conversations.shown`).
@@ -513,6 +514,7 @@ public final class EngineSession<Draft: MessageDraft> {
             continuation.resume(throwing: EngineError(message: "The connection changed before this was answered, so it may not have arrived.", unanswered: true))
         }
         self.transport = transport
+        update(\.leadWakeCounts, nil)
         buffer.removeAll()
         transport.start { [weak self, weak transport] event in
             guard let self, let transport, self.transport === transport else { return }
@@ -631,10 +633,6 @@ public final class EngineSession<Draft: MessageDraft> {
     private struct InboxEvent: Decodable { let items: [InboxItem] }
     private struct ActivityEvent: Decodable { let runs: [ActivityRun] }
     private struct BackgroundEvent: Decodable { let commands: [BackgroundCommand] }
-    private struct WakesEvent: Decodable {
-        let items: [WakeItem]
-        let held: [WakeHold]
-    }
     private struct SchedulesEvent: Decodable { let schedules: [Schedule] }
     private struct RecoveryEvent: Decodable { let recovery: RecoveryReport? }
     private struct McpEvent: Decodable { let servers: [McpServer] }
@@ -719,6 +717,7 @@ public final class EngineSession<Draft: MessageDraft> {
                 let event = try decoder.decode(WakesEvent.self, from: line)
                 update(\.wakes, event.items)
                 update(\.wakeHolds, event.held)
+                update(\.leadWakeCounts, event.leadCounts)
             case "local.running":
                 update(\.localRunning, try decoder.decode(LocalRunningEvent.self, from: line).running)
             case "schedules":
@@ -744,7 +743,12 @@ public final class EngineSession<Draft: MessageDraft> {
                 // change with every finished answer and would draw the list of projects again for nothing.
                 if let sidebar = try? decoder.decode(SidebarProjectsEvent.self, from: line) { host?.took(projects: sidebar) }
             case "teams":
-                update(\.teams, try decoder.decode(TeamsEvent.self, from: line))
+                #if os(iOS)
+                let audience = TeamWireAudience.device // live, kept copy and demo use the same receive path
+                #else
+                let audience = TeamWireAudience.mac
+                #endif
+                update(\.teams, try audience.decoder().decode(TeamsEvent.self, from: line))
             case "providers":
                 let event = try decoder.decode(ProvidersEvent.self, from: line)
                 update(\.providers, event.providers)
@@ -843,6 +847,7 @@ public final class EngineSession<Draft: MessageDraft> {
     private func retry() {
         transport?.cancel()
         transport = nil
+        update(\.leadWakeCounts, nil)
         if status == .connected { status = .restarting }
         for continuation in pending.values { continuation.resume(throwing: EngineError(message: "The engine stopped before it answered.", unanswered: true)) }
         pending.removeAll()

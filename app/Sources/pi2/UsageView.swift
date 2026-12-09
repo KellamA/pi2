@@ -23,6 +23,7 @@ struct UsageView: View {
                         let agent = engine.agent(row.agentId)
                         return (agent?.name ?? "Deleted agent", projectName(of: agent), row.tokens, Formats.usage(tokens: row.tokens, cost: row.cost), AgentColor.color(agent?.color))
                     })
+                    TeamsUsage.section(model: model)
                     // The engine counts each project's spend for today only, for its daily limit (`usage`'s `projects`,
                     // docs/projects.md, 8.3), so this one says so where the others above are of all time (#655).
                     if let projects = usage.projects {

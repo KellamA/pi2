@@ -25,47 +25,77 @@ struct PhoneLogTests {
     @Test func entriesAreReadAsTheEngineSendsThem() throws {
         let page = try entries(#"""
         {"entries":[
-          {"at":2000,"device":"dev_a","path":"relay","method":"conversation.export","summary":"Exported","presence":true,"outcome":"refused","why":"Unknown conversation.","count":3,"lastAt":2500},
+          {"at":2000,"device":"dev_a","path":"relay","method":"conversation.export","summary":"conversation.export","presence":true,"outcome":"refused","why":"Unknown conversation.","count":3,"lastAt":2500},
           {"at":1000,"device":"dev_a","path":"home","method":"pair","summary":"Paired","presence":false,"outcome":"done"},
-          {"at":900,"device":"dev_a","path":"relay","method":"github.merge","summary":"Merged #4 (Demo site)","presence":true,"outcome":"done","widens":true}
+          {"at":900,"device":"dev_a","path":"relay","method":"github.merge","summary":"github.merge","presence":true,"outcome":"done","widens":true}
         ]}
         """#)
         #expect(page.map(\.method) == ["conversation.export", "pair", "github.merge"])
         #expect(page[0].why == "Unknown conversation." && page[0].count == 3 && page[0].lastAt == 2500)
         #expect(page[1].why == nil && page[1].count == nil && !page[1].presence)
         #expect(page[2].widens == true)
-        #expect(Set(page.map(\.id)).count == 3)
         #expect(try entries(#"{}"#).isEmpty, "an answer with no entries is an empty page")
+    }
+
+    @Test func newRowsReadTheActionAndSeparateLabelsInWireOrder() throws {
+        let page = try entries(#"""
+        {"entries":[
+          {"at":5000,"path":"relay","method":"conversation.export","summary":"conversation.export","presence":true,"outcome":"refused",
+           "logFormat":1,"action":"Exported","why":"Unknown conversation."},
+          {"at":4000,"path":"relay","method":"submit","summary":"submit","presence":true,"outcome":"done",
+           "logFormat":1,"action":"Asked the side chat in project p-6f0c1a","labels":[{"kind":"projectName","value":"**Harbor**"}]},
+          {"at":3000,"path":"home","method":"conversation.configure","summary":"conversation.configure","presence":true,"outcome":"done",
+           "logFormat":1,"action":"Changed settings for conversation #42","labels":[{"kind":"model","value":"demo/small"},{"kind":"thinking","value":"off"},{"kind":"conversationTitle","value":"Weekly notes"},{"kind":"requestedTitle","value":"New notes"}]},
+          {"at":2000,"path":"home","method":"files.preview","summary":"files.preview","presence":true,"outcome":"done",
+           "logFormat":1,"action":"Showed a file in conversation #42","labels":[{"kind":"future","value":"Unknown kind"},{"kind":"filePath","value":"[notes](https://example.com)"}]}
+        ]}
+        """#)
+        try #require(page.count == 4)
+        #expect(PhoneLogWords.what(page[0]) == "Exported")
+        #expect(PhoneLogWords.labels(page[0]).isEmpty)
+        #expect(PhoneLogWords.what(page[1]) == "Asked the side chat in project p-6f0c1a")
+        #expect(PhoneLogWords.labels(page[1]) == ["Project's own name at the time: **Harbor**"])
+        #expect(PhoneLogWords.what(page[2]) == "Changed settings for conversation #42")
+        #expect(PhoneLogWords.labels(page[2]) == ["Model sent by the phone: demo/small", "Thinking level sent by the phone: off",
+                                                 "Conversation title at the time: Weekly notes", "Title sent by the phone: New notes"])
+        #expect(PhoneLogWords.what(page[3]) == "Showed a file in conversation #42")
+        #expect(PhoneLogWords.labels(page[3]) == ["File path sent by the phone: [notes](https://example.com)"])
+    }
+
+    @Test func onlyMarkedRowsCanUseAnActionOrLabels() throws {
+        let page = try entries(#"""
+        {"entries":[
+          {"at":2000,"path":"home","method":"conversation.archive","summary":"Supplied summary","presence":true,"outcome":"done",
+           "action":"Unmarked action","labels":[{"kind":"conversationTitle","value":"Not shown"}]},
+          {"at":1000,"path":"home","method":"pair","summary":"Paired","presence":false,"outcome":"done"}
+        ]}
+        """#)
+        #expect(page.map { PhoneLogWords.what($0) } == ["Archived a conversation", "Paired"])
+        #expect(page.allSatisfy { PhoneLogWords.labels($0).isEmpty })
     }
 
     @Test func eachEntryIsSaidAsTheMacSaysIt() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let at = now.timeIntervalSince1970 * 1000 - 60_000
-        let refused = PhoneLogEntry(at: at, path: "relay", method: "conversation.export", summary: "Exported", presence: true, outcome: "refused",
-                                    why: "Unknown conversation.", count: 3, lastAt: at + 20_000, widens: nil)
+        let refused = PhoneLogEntry(at: at, path: "relay", method: "conversation.export", presence: true, outcome: "refused",
+                                    why: "Unknown conversation.", count: 3, lastAt: at + 20_000, widens: nil, logFormat: nil, action: nil, labels: nil)
         #expect(PhoneLogWords.outcome(refused) == "Refused: Unknown conversation.")
-        #expect(PhoneLogWords.what(refused, now: now).hasPrefix("Exported · 3 times, the last at "))
+        #expect(PhoneLogWords.what(refused, now: now).hasPrefix("Exported a conversation · 3 times, the last at "))
         #expect(PhoneLogWords.detail(refused, now: now).hasSuffix(" · through pi²’s relay · under Face ID"))
-        let failed = PhoneLogEntry(at: at, path: "mailbox", method: "submit", summary: "Sent a message", presence: false, outcome: "failed",
-                                   why: nil, count: nil, lastAt: nil, widens: nil)
+        let failed = PhoneLogEntry(at: at, path: "mailbox", method: "submit", presence: false, outcome: "failed",
+                                   why: nil, count: nil, lastAt: nil, widens: nil, logFormat: nil, action: nil, labels: nil)
         #expect(PhoneLogWords.outcome(failed) == "Failed", "an entry shown without the Mac's reason says only how it ended")
         #expect(PhoneLogWords.what(failed, now: now) == "Sent a message")
         #expect(PhoneLogWords.detail(failed, now: now).hasSuffix(" · from the relay’s mailbox"))
-        let merged = PhoneLogEntry(at: at, path: "home", method: "github.merge", summary: "Merged #4", presence: true, outcome: "done",
-                                   why: nil, count: 1, lastAt: nil, widens: true)
+        let merged = PhoneLogEntry(at: at, path: "home", method: "github.merge", presence: true, outcome: "done",
+                                   why: nil, count: 1, lastAt: nil, widens: true, logFormat: 1, action: "Merged pull request #4", labels: nil)
         #expect(PhoneLogWords.outcome(merged) == "Done")
-        #expect(PhoneLogWords.what(merged, now: now) == "Merged #4", "a count of one is not said")
+        #expect(PhoneLogWords.what(merged, now: now) == "Merged pull request #4", "a count of one is not said")
         #expect(PhoneLogWords.detail(merged, now: now).hasSuffix(" · at home · under Face ID · your Mac told you"))
         #expect(PhoneLogWords.path("direct") == "direct" && PhoneLogWords.path("elsewhere") == nil)
-        // A request comes by its method's name, which the phone puts in words; a method it has no words for, as it is.
-        let byMethod = PhoneLogEntry(at: at, path: "relay", method: "conversation.export", summary: "conversation.export", presence: true, outcome: "refused",
-                                     why: "Unknown conversation.", count: 2, lastAt: at, widens: nil)
-        #expect(PhoneLogWords.what(byMethod, now: now).hasPrefix("Exported a conversation · 2 times"))
-        let unnamed = PhoneLogEntry(at: at, path: "relay", method: "memory.add", summary: "memory.add", presence: true, outcome: "done",
-                                    why: nil, count: nil, lastAt: nil, widens: nil)
-        #expect(PhoneLogWords.label(unnamed) == "memory.add")
-        #expect(PhoneLogWords.label(PhoneLogEntry(at: at, path: "home", method: "pair", summary: "Paired", presence: false, outcome: "done",
-                                                  why: nil, count: nil, lastAt: nil, widens: nil)) == "Paired")
+        let unnamed = PhoneLogEntry(at: at, path: "relay", method: "memory.add", presence: true, outcome: "done",
+                                    why: nil, count: nil, lastAt: nil, widens: nil, logFormat: nil, action: nil, labels: nil)
+        #expect(PhoneLogWords.what(unnamed) == "memory.add")
         let yesterday = PhoneLogWords.when(at - 86_400_000, now: now)
         #expect(yesterday != PhoneLogWords.when(at, now: now), "another day says its day")
         #expect(PhoneLogWords.footer.contains("never another device’s") && PhoneLogWords.footer.contains("adds nothing"))
@@ -149,7 +179,7 @@ struct PhoneLogTests {
         #expect(book.problem == nil && book.entries.count > 5)
         #expect(book.entries.map(\.at) == book.entries.map(\.at).sorted(by: >), "newest first")
         #expect(Set(book.entries.map(\.outcome)) == ["done", "refused", "failed"])
-        #expect(book.entries.contains { $0.method == "pair" && $0.summary == "Paired" })
+        #expect(book.entries.contains { $0.method == "pair" && $0.logFormat == nil && PhoneLogWords.what($0) == "Paired" })
         #expect(book.entries.contains { ($0.count ?? 1) > 1 } && book.entries.contains { $0.widens == true })
         await book.load(session.engine, older: true)
         #expect(!book.more)
@@ -198,7 +228,7 @@ final class PhoneLogTransport: EngineTransport {
         }
         let before = params["before"] as? Double ?? .infinity
         let page = log.filter { $0 < before }.prefix(2).map { at -> [String: Any] in
-            ["at": at, "device": "dev_a", "path": "relay", "method": "submit", "summary": "Sent a message", "presence": true, "outcome": "done"]
+            ["at": at, "device": "dev_a", "path": "relay", "method": "submit", "summary": "submit", "presence": true, "outcome": "done"]
         }
         let answer: [String: Any] = ["id": id, "result": ["entries": Array(page)]]
         if holding { held.append(answer) } else { reply(answer) }
