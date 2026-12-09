@@ -435,7 +435,7 @@ The app carries three app extensions, each a target of `pi2.xcodeproj` embedded 
 
 Before 36 to 40, piece 35's seams (the second pull request of #1405, after its scaffold and 2b; [projects.md 15.19](projects.md#which-piece-owns-which-file-and-when-each-starts)) make, at once, everything two phone pieces would otherwise both change (T56):
 
-- **PiModels**: the decoders of the whole of 15.4 and `TeamWords` (both clients').
+- **PiModels**: the decoders of the whole of 15.4 and `TeamWords` (both clients'). `TeamTranscriptFields.swift` reads Teams transcript fields; `iphone/Tests/TeamEventDecodingTests.swift` checks the added event fields on the phone.
 - **Routes**: the cases in `App/Route.swift`'s `Route` and `RouteView.view(for:)`, the launch values in `App/DebugLaunch.swift` (`PI2_SHOW`: `teams:<project>`, `lead:<project>#<team id>`, `team-edit:<project>[#watcher|lead|blank]`, `wake-up-edit:<team id>[#<wake-up id>]`), and the `DemoRoute` cases and `DemoScreens` lines in `iphone/Tests/DemoTests.swift`:
 
   | Route | Screen | Entry view, its file | Piece |
