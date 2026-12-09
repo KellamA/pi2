@@ -51,11 +51,12 @@ export function projectTeamSpend(projectId: string, day: string, tree: readonly 
 		if (delta.projectId !== projectId || delta.day !== day || counted.has(delta.key)) continue;
 		counted.add(delta.key);
 		const team = delta.teamId === undefined ? undefined : teams.get(delta.teamId);
-		if (team === undefined || delta.agentId === undefined) {
+		if (team === undefined) {
 			add(unattributed, delta.amount);
 			continue;
 		}
 		add(team.own, delta.amount);
+		if (delta.agentId === undefined) continue;
 		const agent = agents.get(delta.agentId) ?? noSpend();
 		add(agent, delta.amount);
 		agents.set(delta.agentId, agent);

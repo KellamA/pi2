@@ -23,6 +23,7 @@ function rollUp(deltas: readonly SpendDelta[], options: {
 	const projectId = options.projectId ?? project;
 	const readingDay = options.day ?? day;
 	const row = projectTeamSpend(projectId, readingDay, options.tree ?? tree, deltas);
+	assert.deepEqual(Object.keys(row).sort(), ["agents", "day", "leads", "teams", "unattributed"]);
 	const charged = options.counted ?? deltas;
 	const topTotal = row.teams[projectId]?.total ?? amount(0, 0);
 	assert.equal(row.day, readingDay);
@@ -86,17 +87,19 @@ test("an agent who moves and becomes a lead does not move earlier spend", () => 
 	assert.deepEqual(row.leads, { worker: amount(3, 18) });
 });
 
-test("only proven top placement goes to top; an unpinned owner and a side chat do not", () => {
+test("a live team pin credits the team without an agent; no team pin stays unattributed", () => {
 	const row = rollUp([
 		spend("1:1", 1, 7, project, "orchestrator"),
 		spend("2:1", 2, 11, undefined, "orchestrator"),
 		spend("3:1", 4, 13), // A side chat belongs to the project, not a team or an agent.
-		spend("4:1", 8, 17, web.id), // A team id alone does not establish the charged owner.
+		spend("4:1", 8, 17, web.id),
+		spend("5:1", 16, 19, project),
 	]);
-	assert.deepEqual(row.teams[project], bucket(amount(1, 7)));
-	assert.deepEqual(row.teams[web.id], bucket(amount(0, 0)));
+	assert.deepEqual(row.teams[project], bucket(amount(17, 26), amount(25, 43)));
+	assert.deepEqual(row.teams[web.id], bucket(amount(8, 17)));
 	assert.deepEqual(row.agents, { orchestrator: amount(1, 7) });
-	assert.deepEqual(row.unattributed, amount(14, 41));
+	assert.deepEqual(row.leads, { orchestrator: amount(1, 7) });
+	assert.deepEqual(row.unattributed, amount(6, 24));
 });
 
 test("removing a team leaves its spend and its disconnected descendant's at project level until Restore", () => {
@@ -110,10 +113,60 @@ test("removing a team leaves its spend and its disconnected descendant's at proj
 	assert.deepEqual(restored.unattributed, amount(0, 0));
 });
 
-test("price corrections use the signed cost delta", () => {
-	const row = rollUp([spend("2:1", 2, 11, web.id, "web"), spend("2:2", -0.5, 0, web.id, "web")]);
-	assert.deepEqual(row.agents, { web: amount(1.5, 11) });
-	assert.deepEqual(row.teams[web.id], bucket(amount(1.5, 11)));
+test("price and token corrections use the signed delta", () => {
+	const row = rollUp([spend("2:1", 2, 11, web.id, "web"), spend("2:2", -0.5, -3, web.id, "web")]);
+	assert.deepEqual(row.agents, { web: amount(1.5, 8) });
+	assert.deepEqual(row.teams[web.id], bucket(amount(1.5, 8)));
+});
+
+test("a reparented team keeps its own spend and rolls up only through its new ancestors", () => {
+	const deltas = [spend("2:1", 1, 7, web.id, "web"), spend("3:1", 2, 11, mobile.id, "mobile"), spend("4:1", 4, 13, api.id, "api")];
+	const before = rollUp(deltas);
+	const after = rollUp(deltas, { tree: [top, web, { ...mobile, above: api.id }, api] });
+	assert.deepEqual(before.teams, {
+		[project]: bucket(amount(0, 0), amount(7, 31)),
+		[web.id]: bucket(amount(1, 7), amount(3, 18)),
+		[mobile.id]: bucket(amount(2, 11)),
+		[api.id]: bucket(amount(4, 13)),
+	});
+	assert.deepEqual(after.teams, {
+		[project]: before.teams[project],
+		[web.id]: bucket(amount(1, 7)),
+		[mobile.id]: before.teams[mobile.id],
+		[api.id]: bucket(amount(4, 13), amount(6, 24)),
+	});
+});
+
+test("one agent leading two teams has one lead amount, not one charge per team", () => {
+	const deltas = [spend("2:1", 1, 7, web.id, "web"), spend("3:1", 2, 11, api.id, "web")];
+	const row = rollUp(deltas, { tree: [top, web, { ...api, lead: "web" }] });
+	assert.deepEqual(row.agents, { web: amount(3, 18) });
+	assert.deepEqual(row.leads, { web: amount(3, 18) });
+});
+
+test("a cycle off the top has no live teams and its charges stay unattributed", () => {
+	const row = rollUp([
+		spend("1:1", 1, 7, project, "orchestrator"), spend("2:1", 2, 11, web.id, "web"), spend("3:1", 4, 13, mobile.id, "mobile"),
+	], { tree: [top, mobile, { ...web, above: mobile.id }] });
+	assert.deepEqual(row.teams, { [project]: bucket(amount(1, 7)) });
+	assert.deepEqual(row.unattributed, amount(6, 24));
+});
+
+test("a duplicated id whose effective parent is missing has no live team", () => {
+	const charged = spend("2:1", 2, 11, web.id, "web");
+	const row = rollUp([charged, { ...charged }], {
+		tree: [top, web, { ...web, above: "t-absent" }], counted: [charged],
+	});
+	assert.deepEqual(row.teams, { [project]: bucket(amount(0, 0)) });
+	assert.deepEqual(row.unattributed, amount(2, 11));
+});
+
+test("a second top and its descendants are not part of the requested project tree", () => {
+	const row = rollUp([
+		spend("1:1", 1, 7, project, "orchestrator"), spend("2:1", 2, 11, web.id, "web"), spend("3:1", 4, 13, mobile.id, "mobile"),
+	], { tree: [top, { ...web, above: null }, mobile] });
+	assert.deepEqual(row.teams, { [project]: bucket(amount(1, 7)) });
+	assert.deepEqual(row.unattributed, amount(6, 24));
 });
 
 test("without the requested top there is no live tree to attribute spend to", () => {
