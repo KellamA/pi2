@@ -32,10 +32,12 @@ struct TeamRowsDecodingTests {
             wake(#""id":"u9","kind":"tool""#).replacingOccurrences(of: #","need":"n1""#, with: ""),
             wake(#""id":"u10","kind":"command","spec":{"when":"changed","variableCount":33}"#),
         ].joined(separator: ",") + "]"
-        let (session, _) = try await TeamsScreenTests.session(event(parts).replacingOccurrences(of: #"{"preview""#, with: #"{"event":"teams","preview""#))
+        let line = (#"{"event":"teams","# + event(parts).dropFirst()).components(separatedBy: .newlines).joined()
+        let (session, _) = try await TeamsScreenTests.session(line)
         let device = try row(parts)
         let wakes = try #require(device.wakeups)
-        #expect(session.engine.teams?.projects["p"] == device)
+        let received = try #require(session.engine.teams?.projects["p"])
+        #expect(received == device)
         #expect(wakes.map(\.id) == ["u1", "u3", "u5", "u6", "u7"])
         if case .deviceCommand(let command) = wakes.first?.spec {
             #expect(command.when == "changed" && command.variableCount == 0)
