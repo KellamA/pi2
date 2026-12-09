@@ -1,0 +1,2 @@
+@MainActor
+func checkTeamCards32() {}

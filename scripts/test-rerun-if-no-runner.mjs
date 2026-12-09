@@ -160,6 +160,19 @@ const reporterNotes = source => [sourceNote(source), annotation('Process complet
 const pairedNotes = { 4: [annotation(missedHosted)], 5: reporterNotes('app-relay'), 6: reporterNotes('app-relay') };
 const pairedMiss = { jobs: [appResult, relayResult, pair], annotations: pairedNotes };
 const refused = { output: /^Not every failed job ended for want of a hosted runner/m };
+const engineNotNeeded = { ...appResult, name: engine.name, steps: [{ conclusion: 'failure' }] };
+fixture('the successful Engine skip check is not a capacity miss or mini job', {
+	jobs: [hosted, { ...engineNotNeeded, conclusion: 'success', steps: [{ conclusion: 'success' }] }],
+}, { dry: true, output: /Would rerun 1 checks that no hosted runner took/ });
+fixture('a failed Engine skip check is not a consequence of a hosted miss', {
+	jobs: [hosted, engineNotNeeded],
+}, refused);
+fixture('a genuine hosted acquisition miss on the Engine producer still retries', {
+	jobs: [{ ...hosted, name: engine.name }],
+}, { post: true });
+fixture('a real hosted Engine test failure still blocks a capacity retry', {
+	jobs: [hosted, { ...engine, labels: ['macos-26'], runner_name: 'GitHub Actions', steps: [{ conclusion: 'failure' }] }],
+}, refused);
 fixture('an unacquired hosted pair retries even though both required reporters failed', pairedMiss, { post: true });
 fixture('a hosted retry counts the producer, not its two failed reporters', pairedMiss, {
 	dry: true, output: /Would rerun 1 checks that no hosted runner took/,

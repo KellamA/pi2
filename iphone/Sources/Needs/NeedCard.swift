@@ -52,6 +52,7 @@ struct NeedCard: View {
                 openRoute(.conversation(need.conversationId))
             }
             content
+            TeamCards(need: need, item: item, opened: opened)
             outcome
         }
         // As tall as what it holds, whatever height it is offered. A list sizes a row by offering it no limit, then lays

@@ -3556,6 +3556,32 @@ test('Engine continuation: opt-in only, one actual producer with the required na
 	assert.equal(jobCondition(next, failed), false);
 });
 
+test('Engine reports exactly one required check even when its tests are not needed (#1486)', () => {
+	const all = ciJobs();
+	const required = 'Engine (type-check and tests)';
+	const candidates = [...all].filter(([, job]) => /^ {4}name:/m.test(job.text))
+		.map(([id, job]) => [id, job, ciScalar(job.text, 4, 'name')]).filter(([, , name]) => name.includes(required));
+	for (const [needed, plan, expected] of [
+		['false', '', 'engine-not-needed'], ['true', '', 'engine'], ['true', 'iphone', 'engine-second'],
+	]) {
+		const c = { ...secondContext, 'needs.changes.outputs.engine': needed, [planKey]: plan };
+		const reported = candidates.filter(([, job, name]) => {
+			// GitHub shows the raw name for a skipped job; even a skipped literal name would count here.
+			return (name.startsWith('${{') && jobCondition(job, c) ? ciEval(name, c) : name) === required;
+		});
+		assert.deepEqual(reported.map(([id]) => id), [expected], `required check for ${expected}`);
+	}
+	const fallback = all.get('engine-not-needed');
+	const gate = "needs.changes.result == 'success' && needs.changes.outputs.engine == 'false'";
+	assert.deepEqual(fallback.needs, ['changes']);
+	assert.equal(ciScalar(fallback.text, 4, 'if'), `\${{ ${gate} }}`);
+	assert.equal(ciScalar(fallback.text, 4, 'name'), `\${{ ${gate} && '${required}' || 'Engine (skip check, not selected)' }}`);
+	assert.equal(ciScalar(fallback.text, 4, 'runs-on'), 'ubuntu-latest');
+	assert.equal(ciScalar(fallback.text, 4, 'permissions'), '{}');
+	assert.equal(ciScalar(fallback.text, 4, 'timeout-minutes'), '2');
+	assert.deepEqual(hostedCISteps(fallback).map(step => step.trim()), ['- run: echo "Engine type-check and tests are not needed for this change."']);
+});
+
 test('Engine continuation: one scheduled producer carries the required name after a skipped or cancelled plan, on main, and on retry', () => {
 	const all = ciJobs();
 	const producers = ['engine', 'engine-second'].map(id => [id, all.get(id)]);

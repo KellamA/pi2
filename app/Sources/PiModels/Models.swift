@@ -662,7 +662,7 @@ public struct WakeItem: Codable, Equatable, Identifiable, Sendable {
     public let key: String
     /// The conversation that will be woken.
     public let conversationId: Int
-    /// "subchat" or "background".
+    /// "subchat", "background", "team", "wakeup" or a later kind.
     public let kind: String
     /// The sub-chat's number, or the command's id.
     public let ref: String
@@ -678,12 +678,61 @@ public struct WakeItem: Codable, Equatable, Identifiable, Sendable {
     public var id: String { key }
 }
 
-/// Why a conversation's agent is not woken for now: "stopped" (the person's Stop), "cap" (woken too often this hour,
-/// until `until`) or "budget".
+/// One reason a conversation's agent is not woken for now: "stopped", "cap", "budget", "limit", "paused" or a later reason.
 public struct WakeHold: Codable, Equatable, Sendable {
     public let conversationId: Int
     public let why: String
     public let until: Double?
+}
+
+public struct LeadWakeCounts: Decodable, Equatable, Sendable {
+    public let thisHour, today: Int
+    private enum CodingKeys: String, CodingKey { case thisHour, today }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        thisHour = try fields.decode(Int.self, forKey: .thisHour)
+        today = try fields.decode(Int.self, forKey: .today)
+        guard (0...9_007_199_254_740_991).contains(thisHour), (0...9_007_199_254_740_991).contains(today) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Expected safe, nonnegative wake counts."))
+        }
+    }
+}
+
+public struct WakesEvent: Decodable, Equatable, Sendable {
+    public let items: [WakeItem]
+    public let held: [WakeHold]
+    /// By decimal conversation id. An absent count is not zero.
+    public let leadCounts: [String: LeadWakeCounts]?
+    // docs/projects.md §15 limits tree depth but not the number of teams; bound this optional wire map on receive.
+    private static let maxLeadCounts = 1_000
+    private enum CodingKeys: String, CodingKey { case items, held, leadCounts }
+    private struct CountKey: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        items = try fields.decode([WakeItem].self, forKey: .items)
+        held = try fields.decode([WakeHold].self, forKey: .held)
+        guard let counts = try? fields.nestedContainer(keyedBy: CountKey.self, forKey: .leadCounts) else {
+            leadCounts = nil
+            return
+        }
+        let keys = counts.allKeys
+        guard keys.count <= Self.maxLeadCounts else {
+            leadCounts = nil
+            return
+        }
+        leadCounts = keys.reduce(into: [:]) { kept, key in
+            let text = key.stringValue
+            guard let id = Int(text), id >= 0, String(id) == text else { return }
+            kept[text] = try? counts.decode(LeadWakeCounts.self, forKey: key)
+        }
+    }
 }
 
 /// A background command and the output of it the engine keeps, as the person reads it (`background.output`).

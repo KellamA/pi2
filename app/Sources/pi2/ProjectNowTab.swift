@@ -80,6 +80,7 @@ struct ProjectNowTab: View {
     var body: some View {
         VStack(spacing: 0) {
             needsSection
+            AnsweredForYou.section(model: model, project: project)
             Divider().overlay(Theme.line)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -250,7 +251,7 @@ struct NeedCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            card
+            if let teamCard = TeamCards.card(model: model, need: need, compact: compact, answer: answer) { teamCard } else { card }
             if let problem {
                 Text(problem).font(.callout).foregroundStyle(Theme.bad)
             }

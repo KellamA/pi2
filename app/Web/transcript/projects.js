@@ -48,7 +48,7 @@
 	function readNeeds(list) {
 		return (Array.isArray(list) ? list : [])
 			.filter(isObject)
-			.map((need) => ({
+			.map((need) => (globalThis.PiTeamCards?.readNeed(need) ?? {
 				id: str(need.id),
 				kind: need.kind === "rule" ? "rule" : need.kind === "reach" ? "reach" : "",
 				agentName: typeof need.agentName === "string" ? need.agentName : "",

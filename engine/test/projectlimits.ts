@@ -9,10 +9,11 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { type ProviderLimits } from "../src/limits.ts";
 import { GONE } from "../src/needs.ts";
-import { localMidnight, uncovered } from "../src/projectlimits.ts";
-import { defaultProjectSettings, type LimitReading, PERMISSION_CHANGED } from "../src/projects.ts";
+import { admit, holdLimitConfirmation, localMidnight, uncovered, wireProjectSpend } from "../src/projectlimits.ts";
+import { defaultProjectSettings, type LimitReading, PERMISSION_CHANGED, Projects, type Start } from "../src/projects.ts";
 import { conversationSpend } from "../src/projectspend.ts";
 import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
+import { lead, projectId, projectIn, withWakeStore } from "./wakefixtures.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-pl-"));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
@@ -164,6 +165,34 @@ class Client extends EngineClient {
 	assert.deepEqual(uncovered([spend(5.5)], []), spend(5.5), "nothing confirmed");
 	console.log("ok  a confirmed reading covers its own limit however much more is spent; tighter, another limit or a new day does not");
 }
+
+await withWakeStore(async ({ commit, restart }) => {
+	const { current } = await commit(projectIn);
+	wireProjectSpend(async () => 10);
+	await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = 5; });
+	const start: Start = { by: { kind: "person" }, agentId: lead, agentName: lead, kind: "wakeup", parent: null,
+		chat: current, work: null, title: null, task: "", options: { wakeup: "u1" } };
+	const use = (id: string) => commit((tx) => admit(start, id, { tx, projectId, model: demo }));
+	const hold = (id?: string) => commit((tx) => holdLimitConfirmation(start, id, { tx, projectId, model: demo }));
+	const reading = await hold();
+	assert.ok(!reading.admission.ok);
+	const id = reading.admission.limit.id;
+	assert.equal((await use(id)).ok, false, "uncommitted reading id is not usable");
+	reading.settle(true);
+	const first = await hold(id);
+	assert.equal(first.admission.ok, true);
+	const concurrent = await hold(id);
+	assert.equal(concurrent.admission.ok, false, "a second holder cannot use a held confirmation");
+	concurrent.settle(false);
+	assert.equal((await use(id)).ok, false, "neither can an existing admit caller");
+	first.settle(false);
+	await restart(); // Reopens SQLite, not the process; socket confirmations have always been process-local.
+	const again = await hold(id);
+	assert.equal(again.admission.ok, true, "release makes the original confirmation usable");
+	again.settle(true); again.settle(false);
+	assert.equal((await use(id)).ok, false, "a committed hold cannot be released or spent again");
+	console.log("ok  held confirmations are exclusive, released on rollback and spent after commit");
+});
 
 const cid = (reply: { id: number }) => reply.id;
 engine = startEngine();

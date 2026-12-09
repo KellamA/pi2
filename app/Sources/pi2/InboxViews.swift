@@ -91,9 +91,13 @@ struct InboxCard: View {
     }
 
     /// What is asked, in the row's words: an approval's request, or a question's asking.
+    @ViewBuilder
     private var asking: some View {
-        Text(isApproval ? request : "\(item.agentName ?? "The agent") has a question")
-            .font(.system(size: 13, weight: .semibold))
+        if let line = TeamAsksLine.line(engine: engine, item: item, decision: decision) { line }
+        else {
+            Text(isApproval ? request : "\(item.agentName ?? "The agent") has a question")
+                .font(.system(size: 13, weight: .semibold))
+        }
     }
 
     /// What a document written by the agent is, from the ending of the file name it chose: the file itself is shown below.
