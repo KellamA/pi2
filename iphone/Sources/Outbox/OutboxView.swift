@@ -116,8 +116,10 @@ struct OutboxCard: View {
             OutboxStateLine(state: item.state, widens: item.widens)
             if item.state.isSettled {
                 HStack(spacing: 12) {
-                    Button("Send again") { act { try outbox.sendAgain(item) } }
-                        .buttonStyle(.borderedProminent)
+                    if item.state != .alreadyTaken {
+                        Button("Send again") { act { try outbox.sendAgain(item) } }
+                            .buttonStyle(.borderedProminent)
+                    }
                     Button("Remove", role: .destructive) { act { try outbox.remove(item.id) } }
                         .buttonStyle(.bordered)
                 }
@@ -248,6 +250,10 @@ struct OutboxStateLine: View {
             NotSentLine(why: OutboxItem.unsaid, symbol: "questionmark.circle")
         case .notSent(let why):
             NotSentLine(why: why)
+        case .alreadyTaken:
+            Text(OutboxItem.alreadyTakenWords)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 }
@@ -278,12 +284,13 @@ struct OutboxLine: View {
         let notSent = outbox.notSentCount
         let notKnown = outbox.notKnownCount
         let warns = notSent > 0 || notKnown > 0 || sharesNotSent > 0
-        if waiting > 0 || inRelay > 0 || warns {
+        let hasCounts = waiting > 0 || inRelay > 0 || warns
+        if hasCounts || outbox.items.contains(where: { $0.state == .alreadyTaken }) {
             HStack(spacing: 8) {
                 Image(systemName: warns ? "exclamationmark.triangle" : "tray.and.arrow.up")
                     .foregroundStyle(warns ? .orange : .secondary)
                     .accessibilityHidden(true)
-                Text(Self.words(waiting: waiting, notSent: notSent, sharesNotSent: sharesNotSent, inRelay: inRelay, notKnown: notKnown))
+                Text(hasCounts ? Self.words(waiting: waiting, notSent: notSent, sharesNotSent: sharesNotSent, inRelay: inRelay, notKnown: notKnown) : "Outbox")
                     .font(.subheadline)
                 Spacer(minLength: 0)
             }

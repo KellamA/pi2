@@ -185,6 +185,70 @@ struct MailboxTests {
         #expect(phone.store.outbox == phone.outbox.items)
     }
 
+    @Test(arguments: [false, true])
+    func alreadyTakenSettlesAMailboxStopEvenAfterItsLifetime(_ expired: Bool) async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let stop = try phone.outbox.add("abort", ["id": 1])
+        let courier = Courier(.inMailbox, mailbox: true)
+        #expect(await phone.outbox.send(through: courier).inMailbox == [stop.id])
+        if expired {
+            phone.clock.advance(86_400 + OutboxItem.mailboxMargin + 1)
+            phone.outbox.expire()
+            #expect(phone.outbox.items.first?.state == .notKnown)
+        }
+
+        let mailbox = phone.mailbox()
+        let body: [(String, JSONValue)] = [("nonce", .string(stop.id)), ("method", .null), ("outcome", .string("alreadyTaken"))]
+        func keep(_ items: [RelayMailItem]) throws -> MailboxKept {
+            try mailbox.keep(RelayTaken(items: items, state: nil, repeats: 0), mac: phone.mac)
+        }
+        let before = phone.outbox.items
+        let invalid = [
+            try Self.item(phone, body: .object(body + [("why", .string("extra"))])),
+            try Self.item(phone, body: .object(body.filter { $0.0 != "method" })),
+            try Self.item(phone, body: Self.receipt(stop.id, "alreadyTaken", method: "abort")),
+            try Self.item(phone, body: .object(body), identity: .init()),
+            try Self.item(phone, body: .object(body), for: .random()),
+            try Self.item(phone, body: .object(body), at: phone.clock.date.addingTimeInterval(-PhoneMailbox.oldest - 1)),
+        ]
+        #expect(try !keep(invalid).genuine && phone.outbox.items == before)
+        let receipt = try Self.item(phone, body: .object(body))
+        let kept = try keep([receipt])
+        #expect(kept.genuine && kept.done == [receipt.id])
+        let card = try #require(phone.outbox.shown.first)
+        #expect(card.id == stop.id && card.mailbox == true && card.state == .alreadyTaken)
+        #expect(OutboxItem.alreadyTakenWords == "Your Mac already took this.")
+        #expect(phone.outbox.waitingCount == 0 && phone.outbox.inRelayCount == 0)
+        #expect(phone.outbox.notKnownCount == 0 && phone.outbox.notSentCount == 0)
+        #expect(throws: StoreError.self) { try phone.outbox.sendAgain(card) }
+        await phone.outbox.send(through: courier)
+        #expect(courier.handed == [stop.id])
+
+        _ = try keep([Self.item(phone, body: Self.receipt(stop.id, "refused", method: "abort"))])
+        let later = Self.relaunched(phone)
+        defer { later.store.close() }
+        #expect(later.outbox.shown == [card])
+        let state = try JSONEncoder().encode(card.state)
+        #expect(try JSONDecoder().decode(OutboxLateTests.StateBefore.self, from: state) == .notSent(OutboxItem.unsaid))
+    }
+
+    @Test(arguments: ["refused", "failed"])
+    func aMailboxRefusalDoesNotSettleAnEarlierUnansweredStop(_ outcome: String) async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let uncertain = try phone.outbox.add("abort", ["id": 1])
+        await phone.outbox.send(through: Courier(.unreachable("No reply."), mailbox: false))
+        let first = try phone.outbox.add("abort", ["id": 2])
+        await phone.outbox.send(through: Courier(.inMailbox, mailbox: true))
+        let receipts = try [uncertain, first].map { try Self.item(phone, body: Self.receipt($0.id, outcome, why: Self.noLongerWaiting, method: "abort")) }
+        _ = try phone.mailbox().keep(RelayTaken(items: receipts, state: nil, repeats: 0), mac: phone.mac)
+        #expect(phone.outbox.shown.map(\.state) == [.notKnown, .notSent(Self.noLongerWaiting)])
+        let retry = try phone.outbox.sendAgain(#require(phone.outbox.shown.first))
+        #expect(retry.id == uncertain.id && retry.mailbox == true)
+        #expect(try phone.outbox.sendAgain(#require(phone.outbox.shown.first)).id != first.id)
+    }
+
     @Test func whatDoesNotOpenWithThePairingsKeysIsDroppedNeverShown() async throws {
         let phone = try await Self.phone()
         defer { phone.end() }
@@ -624,6 +688,23 @@ struct MailboxTests {
         return try SealedItem.openRequest(
             item, at: ItemAddress(pairing: phone.pairing, reader: .mac, id: id), readerKey: phone.paired.mac.recordKey, writer: phone.device,
             writerRecordKey: software.record.publicKey, deviceKey: software.device.publicKey, presenceKey: software.softwarePresence.key.publicKey)
+    }
+
+    @Test func sendingAnExpiredStopAgainKeepsItsNonceButNotTheExpiredSeal() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        var puts: [(Data, ItemID)] = []
+        let courier = Self.courier(phone, sealed: phone.mailbox().sealed) { data, id, _ in
+            puts.append((data, id))
+            return .unknown
+        }
+        let stop = try phone.outbox.add("abort", ["id": 1])
+        await phone.outbox.send(through: courier)
+        phone.clock.advance(86_400 + OutboxItem.mailboxMargin + 1)
+        _ = try phone.outbox.sendAgain(#require(phone.outbox.shown.first))
+        await phone.outbox.send(through: courier)
+        try #require(puts.map { $0.1.text } == [stop.id, stop.id])
+        #expect(puts[0].0 != puts[1].0)
     }
 
     /// What goes into the Mac's mailbox is padded inside the seal to 1, 2, 4, 8 or 16 KB (item 23 of #1254), by both
