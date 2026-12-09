@@ -1013,6 +1013,10 @@ public struct ConversationState: Codable, Equatable, Sendable {
     /// chosen that is passed by because it is not offered now. Nil for any other conversation, one put away, and from an
     /// engine older than the choice.
     public var sideChatModel: SideChatModelSource? = nil
+    @TeamEventField public var lead: TeamLeadRef? = nil
+    @TeamEventField public var team: String? = nil
+    @TeamEventField public var lookOver: TeamLookOverRef? = nil
+    @TeamEventField public var readOnly: [TeamReadOnlyReason]? = nil
 }
 
 /// Where an open side chat's next question takes its model from (#1347): `project`, picked for its project's side chats;

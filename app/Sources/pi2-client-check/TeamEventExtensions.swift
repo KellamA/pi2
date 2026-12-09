@@ -55,6 +55,24 @@ func checkTeamEventExtensions() {
             let capability = try JSONDecoder().decode(TeamsCapability.self, from: Data(json.utf8))
             check(capability.level == level && capability.previewSwitchGone == (level != nil), "teams capability \(json)")
         }
+        let conversations = Recording()
+        session.connect(conversations)
+        session.openConversation(2)
+        conversations.play(lines[9])
+        let current = session.open[2]?.state
+        check(current?.lead?.teamId == "t-web" && current?.lead?.current == true && current?.team == "t-web" &&
+              current?.readOnly == [.frozen], "frozen current lead in state")
+        conversations.play(lines[10])
+        let earlier = session.open[2]?.state
+        check(earlier?.lead?.current == false && earlier?.team == nil && earlier?.lookOver?.watcher == "t-watch" &&
+              earlier?.readOnly == [.previewOff, .lookOver, .earlierLead, .unknown("futureFence")], "off state keeps standing without pin")
+        conversations.play(lines[11])
+        let badState = session.open[2]?.state
+        check(badState?.busy == true && badState?.lead == nil && badState?.team == nil &&
+              badState?.lookOver == nil && badState?.readOnly == nil, "wrong types do not discard or complete state")
+        conversations.play(lines[12])
+        let legacy = session.open[2]?.state
+        check(legacy?.busy == false && legacy?.lead == nil && legacy?.team == nil && legacy?.readOnly == nil, "old state without Teams fields")
         check(session.lastError == nil, "optional extensions do not break events")
         if !failures.isEmpty { fail("team event extensions: \(failures.joined(separator: "; "))") }
     } catch { fail("team event fixtures: \(error)") }

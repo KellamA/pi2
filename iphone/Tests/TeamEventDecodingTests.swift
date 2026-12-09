@@ -47,6 +47,15 @@ struct TeamEventDecodingTests {
         #expect(!Mirror(reflecting: session).children.contains { $0.label == "_mcpOwnData" })
         #expect(session.lastError == nil)
     }
+
+    @Test func projectedStateKeepsFencesWithoutInventingLineage() throws {
+        let base = #"{"busy":false,"tools":[],"queued":[],"agent":{"access":"none"},"usage":{"cost":0,"tokens":0},"context":{"used":0},"compacting":false"#
+        let state = try decode(ConversationState.self, base + #", "lookOver":{"watcher":"t-watch"},"readOnly":["previewOff","lookOver","removedLead","futureFence"]}"#)
+        #expect(state.lead == nil && state.team == nil && state.lookOver?.watcher == "t-watch")
+        #expect(state.readOnly == [.previewOff, .lookOver, .removedLead, .unknown("futureFence")])
+        let malformed = try decode(ConversationState.self, base + #", "lookOver":{"watcher":null},"readOnly":["lookOver",{}]}"#)
+        #expect(malformed.lookOver == nil && malformed.readOnly == nil)
+    }
 }
 
 @MainActor

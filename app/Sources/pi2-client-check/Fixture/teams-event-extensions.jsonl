@@ -7,3 +7,7 @@
 {"event":"mcp","servers":[],"ownData":{}}
 {"event":"mcp","servers":[{"id":"s1","name":"First","transport":"stdio","status":"ready","tools":[]}],"ownData":{"s1":0}}
 {"event":"mcp","servers":[{"id":"s1","name":"First","transport":"stdio","status":"ready","tools":[]}],"ownData":{}}
+{"event":"conversation","id":2,"reset":true,"items":[],"state":{"busy":false,"tools":[],"queued":[],"agent":{"access":"none"},"usage":{"cost":0,"tokens":0},"context":{"used":0},"compacting":false,"lead":{"teamId":"t-web","current":true},"team":"t-web","readOnly":["frozen"]}}
+{"event":"conversation","id":2,"reset":false,"items":[],"state":{"busy":false,"tools":[],"queued":[],"agent":{"access":"none"},"usage":{"cost":0,"tokens":0},"context":{"used":0},"compacting":false,"lead":{"teamId":"t-web","current":false},"lookOver":{"watcher":"t-watch"},"readOnly":["previewOff","lookOver","earlierLead","futureFence"]}}
+{"event":"conversation","id":2,"reset":false,"items":[],"state":{"busy":true,"tools":[],"queued":[],"agent":{"access":"none"},"usage":{"cost":0,"tokens":0},"context":{"used":0},"compacting":false,"lead":true,"team":{},"lookOver":[],"readOnly":["previewOff",0]}}
+{"event":"conversation","id":2,"reset":false,"items":[],"state":{"busy":false,"tools":[],"queued":[],"agent":{"access":"none"},"usage":{"cost":0,"tokens":0},"context":{"used":0},"compacting":false}}
