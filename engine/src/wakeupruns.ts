@@ -1,11 +1,12 @@
-// Wake-up check launch and reservation only (15.8). Placement, timers, and request authority are elsewhere.
+// Wake-up check reservation, launch and completion (15.8). Placement, timers and request authority are elsewhere.
 import { randomUUID } from "node:crypto";
 import { defineDoc, type Tx } from "@earendil-works/pi-durable";
 import type { LimitReading } from "./projects.ts";
 import { copy } from "./reach.ts";
-import { storedProjectTeamsIn } from "./teams.ts";
+import { storedProjectTeamsIn, teamName } from "./teams.ts";
 import { overBudget } from "./usage.ts";
-import { wakeAdmissionIn, type WakeOrigin, type WakeTarget } from "./wakeadmission.ts";
+import { wakeAdmissionIn, type WakeOrigin, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
+import { arrivedIn, arriveIn, Wakes } from "./wakes.ts";
 import { shownOf, wakeKind, Wakeups, type WakeScope, type WakeUp } from "./wakeups.ts";
 
 export type RunTicket = { id: string; revision: number; binding: string; generation: number; runId: string };
@@ -20,7 +21,7 @@ export type RunRequest = WakeScope & { id: string; revision: number; now?: {
 	authorize(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget): boolean | Promise<boolean>;
 } };
 
-type Slot = { ticket: RunTicket; owner: string; phase: "reserved" | "claimed" };
+type Slot = { ticket: RunTicket; owner: string; phase: "reserved" | "claimed"; completed?: true };
 type SlotsDoc = { items: Record<string, Slot> };
 const Slots = defineDoc<SlotsDoc>({
 	kind: "pi2.wakeRunSlots", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true,
@@ -46,13 +47,88 @@ function drift(wake: WakeUp): RunRefusal {
 	return refuse("changed");
 }
 
+type AfterCommit = () => void | Promise<void>;
+
+/** Complete only an invoked or recovered claimed run, in the commit that releases its slot. */
+export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin): Promise<void | AfterCommit> {
+	const slot = (await tx.doc(Slots)).items[ticket.id];
+	if (slot?.phase !== "claimed" || !matches(slot.ticket, ticket) || slot.completed) return;
+	slot.completed = true; // Also consume a stale or aborted result, without changing its wake-up row.
+	if (outcome.kind === "aborted") return;
+	const { items } = await tx.doc(Wakeups);
+	let wake = items[ticket.id];
+	if (wake === undefined) return;
+	const { projectId, team, kind: kindId } = wake;
+	const kind = wakeKind(kindId);
+	if (kind === undefined) return;
+	const result = outcome.kind === "finished" ? outcome.result : undefined;
+	const found = result !== undefined && "found" in result && result.found.length > 0;
+	const fired = found && wake.tell === "fired";
+	const resolveTarget = async () => {
+		const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
+		const conversation = entry?.teams[team]?.conversation;
+		if (!preview || conversation == null) return;
+		const standing = await wakeTargetIn(tx, conversation);
+		return standing.kind === "lead" ? standing.target : undefined;
+	};
+	let target: WakeTarget, digest: string, waiting = 0, name!: string;
+	try {
+		const boundFor = await resolveTarget();
+		if (boundFor?.team !== team || boundFor.projectId !== projectId) return;
+		digest = (await kind.binding(tx, copy(wake.spec), { ...boundFor })).digest;
+		// Binding is handed this transaction; do not act on standing or queue depth from before it ran.
+		const current = await resolveTarget();
+		if (current === undefined || current.team !== boundFor.team || current.projectId !== boundFor.projectId ||
+			current.lead !== boundFor.lead || current.conversationId !== boundFor.conversationId) return;
+		target = current;
+		if (fired) {
+			const { arrived } = await tx.doc(Wakes);
+			waiting = (arrived[target.conversationId] ?? []).filter((item) => item.kind === "wakeup" && item.ref === ticket.id).length;
+			if (waiting >= 49) name = await teamName(team, tx);
+		}
+	} catch { return; } // Unreadable standing or binding is not a result of the check.
+	wake = items[ticket.id];
+	const allowed = wake?.allowed;
+	if (wake === undefined || wake.projectId !== projectId || wake.team !== team || wake.kind !== kindId ||
+		wake.generation !== ticket.generation || wake.revision !== ticket.revision || !wake.on || allowed == null ||
+		allowed.revision !== ticket.revision || allowed.shown !== shownOf(wake) || allowed.binding !== ticket.binding || digest !== ticket.binding) return;
+
+	const at = Date.now();
+	const turnOff = (why: string) => {
+		wake.on = false;
+		wake.nextRunAt = null;
+		wake.generation++;
+		wake.updatedAt = at;
+		wake.offBecause = why;
+	};
+	const why = outcome.kind === "threw" ? "The check could not finish." : outcome.kind === "uncertain" ? "pi² restarted while the check was running."
+		: result !== undefined && "failed" in result ? result.failed : undefined;
+	wake.nextRunAt = at + wake.every * 60_000;
+	if (why !== undefined) {
+		wake.lastRun = { at, outcome: "failed", why };
+		if (++wake.failures >= 3) turnOff(`It failed three times in a row: ${why}`);
+		return;
+	}
+	wake.lastRun = { at, outcome: found ? "found" : "nothing" };
+	wake.failures = 0;
+	if (!found) return;
+	wake.found = [...wake.found.slice(-9), at]; // The newest ten timestamps (15.3), not the check's text.
+	if (!fired) return; // Piece 11 owns outside text, including stored tell: "found" rows.
+	if (waiting >= 49) turnOff(`50 finds are waiting for ${name}: it was turned off until they are given.`);
+	if (waiting >= 50) return;
+	const confirmed = from?.person !== true && from?.confirmed !== undefined ? copy([...from.confirmed]) : undefined;
+	await arriveIn(tx, target.conversationId, { key: `wakeup:${ticket.id}:${ticket.runId}`, kind: "wakeup", ref: ticket.id,
+		label: `wake-up “${wake.title}”`, ended: "fired", text: wake.words, ...(confirmed === undefined ? {} : { confirmed }) });
+	return () => arrivedIn(target.conversationId);
+}
+
 type Commit = <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
 type Active = { ticket: RunTicket; req: RunRequest; bound: BoundWake; abort: AbortController; claimed: boolean };
 const kindUnavailable = Symbol("wake-up kind unavailable");
 
 /** One runner for the engine's exclusively owned store. Change, launch, and completion share its gate. */
 export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapshot(token: typeof Slots): Promise<Readonly<SlotsDoc> | undefined> }, log: (line: string) => void,
-	completeIn?: (tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin) => Promise<void>) {
+	completeIn?: (tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin) => Promise<void | AfterCommit>) {
 	const active = new Map<string, Active>();
 	async function checked<T>(id: string, work: () => Promise<T>): Promise<T | RunRefusal> {
 		try { return await work(); }
@@ -106,16 +182,21 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		tail = next.then(() => {}, () => {});
 		return next;
 	}
+	async function notify(id: string, after: void | AfterCommit) {
+		try { await after?.(); }
+		catch { log(`Wake-up ${id} could not notify its conversation.`); }
+	}
 	async function finish(run: Active, outcome?: RunOutcome) {
 		const release = (result?: RunOutcome) => commit(async (tx) => {
 			const { items } = await tx.doc(Slots);
 			const slot = items[run.ticket.id];
 			if (slot?.owner !== incarnation || !matches(slot.ticket, run.ticket)) return;
-			if (result) await completeIn?.(tx, run.ticket, result, run.req.now?.from);
+			const after = result && await completeIn?.(tx, run.ticket, result, run.req.now?.from);
 			delete items[run.ticket.id];
+			return after;
 		});
 		const failed = () => log(`Wake-up ${run.ticket.id} could not record its run.`);
-		try { await release(outcome); }
+		try { await notify(run.ticket.id, await release(outcome)); }
 		catch {
 			failed();
 			if (outcome) { try { await release(); } catch { failed(); } }
@@ -192,14 +273,18 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		/** Run at startup, with exclusive ownership; do not resurrect a ticket even if it was only reserved. */
 		recover: () => serial(async () => {
 			if (await snapshot(Slots) === undefined) return;
-			await commit(async (tx) => {
+			const notifications = await commit(async (tx) => {
 				const { items } = await tx.doc(Slots);
+				const after: [string, AfterCommit][] = [];
 				for (const [id, slot] of Object.entries(items)) {
 					if (slot.owner === incarnation) continue;
-					if (slot.phase === "claimed") await completeIn?.(tx, copy(slot.ticket), { kind: "uncertain" });
+					const notifyRun = slot.phase === "claimed" ? await completeIn?.(tx, copy(slot.ticket), { kind: "uncertain" }) : undefined;
+					if (notifyRun) after.push([id, notifyRun]);
 					delete items[id];
 				}
+				return after;
 			});
+			for (const [id, after] of notifications) await notify(id, after);
 		}),
 	};
 }
