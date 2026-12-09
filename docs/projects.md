@@ -2706,7 +2706,8 @@ type AnsweredRow = { need: string; kind: "question" | "decision"; question: stri
 // Whole payloads; each is intersected with the existing frame and revision.
 type CheckCard = {
   teamId: string; lead: string; wakeupId: string; // lead is an agent id (existing or reserved by make)
-  title: string; words: string; every: number; tell: "fired" | "found";
+  wakeupTitle: string; // the frame's title stays the conversation's
+  words: string; every: number; tell: "fired" | "found";
 }; // target project is the frame's projectId
 type TeamNeed =
   | { kind: "teamLead"; input: MakeProposalDraft; why?: string }

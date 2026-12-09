@@ -144,6 +144,67 @@ public struct NeedItem: Decodable, Equatable, Identifiable, Sendable {
     /// A decision a `present` call put (#946): what it is about, for its pictures on the card. Absent for every other
     /// need, a `needs_you` decision among them.
     public let presentation: Presentation?
+    public let askedIn: AskedIn?
+    public let forPerson: Bool?
+    public let revision: Int?
+    public let teamPayload: TeamNeedPayload?
+
+    public struct AskedIn: Decodable, Equatable, Sendable {
+        public let team, line: String
+        public let watcher: Bool
+    }
+
+    private enum Keys: String, CodingKey {
+        case id, projectId, kind, conversationId, rootConversationId, title, rootTitle, agentId, agentName, blocking, createdAt
+        case text, binds, why, question, choices, words, tool, arguments, projectSwitch, change, start, limit, work
+        case partHidden, presentation, askedIn, forPerson, revision
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let f = try decoder.container(keyedBy: Keys.self)
+        id = try f.decode(String.self, forKey: .id)
+        kind = try f.decode(String.self, forKey: .kind)
+        conversationId = try f.decode(Int.self, forKey: .conversationId)
+        rootConversationId = try f.decode(Int.self, forKey: .rootConversationId)
+        title = try f.decode(String.self, forKey: .title)
+        rootTitle = try f.decode(String.self, forKey: .rootTitle)
+        blocking = try f.decode(Bool.self, forKey: .blocking)
+        createdAt = try f.decode(Double.self, forKey: .createdAt)
+        let teamKind = TeamNeedPayload.Kind(rawValue: kind)
+        func framed(_ key: Keys) throws -> String? {
+            if teamKind != nil { return try f.decode(String?.self, forKey: key) }
+            return try f.decodeIfPresent(String.self, forKey: key)
+        }
+        projectId = try framed(.projectId)
+        agentId = try framed(.agentId)
+        agentName = try framed(.agentName)
+        let hidden = try f.decodeIfPresent(Bool.self, forKey: .partHidden)
+        partHidden = hidden
+        askedIn = try? f.decode(AskedIn.self, forKey: .askedIn)
+        forPerson = (kind == "question" || kind == "decision") && (try? f.decode(Bool.self, forKey: .forPerson)) == true ? true : nil
+        revision = try teamKind.map { _ in try f.teamRevision(.revision) }
+        teamPayload = teamKind.flatMap { try? TeamNeedPayload(from: decoder, kind: $0, partial: hidden == true) }
+        let legacy = ["approval", "question", "decision", "reach", "rule", "limit"].contains(kind)
+        func prior<T: Decodable>(_ type: T.Type, _ key: Keys) throws -> T? {
+            guard teamKind == nil else { return nil }
+            if legacy { return try f.decodeIfPresent(type, forKey: key) }
+            return try? f.decodeIfPresent(type, forKey: key)
+        }
+        text = try prior(String.self, .text)
+        binds = try prior(ProjectRule.Binds.self, .binds)
+        why = try prior(String.self, .why)
+        question = try prior(String.self, .question)
+        choices = try prior([Choice].self, .choices)
+        words = try prior(Bool.self, .words)
+        tool = try prior(String.self, .tool)
+        arguments = try prior(JSONValue.self, .arguments)
+        projectSwitch = try prior(String.self, .projectSwitch)
+        change = try prior(ReachChange.self, .change)
+        start = try prior(Start.self, .start)
+        limit = try prior(LimitReading.self, .limit)
+        work = try prior(Int.self, .work)
+        presentation = try prior(Presentation.self, .presentation)
+    }
 
     /// Whether the engine marked this approval's call as shown in part: the safe side is hidden.
     public var isPartlyHidden: Bool { partHidden == true }
@@ -212,6 +273,87 @@ public struct NeedItem: Decodable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct TeamNeedPayload: Equatable, Sendable {
+    public enum Kind: String, Sendable {
+        case teamLead, teamSettings, teamPlanItem, commandCheck, toolCheck, workWake, lookOver, teamRemoval, teamRule
+    }
+    public struct Check: Equatable, Sendable {
+        public let teamId, lead, wakeupId, wakeupTitle, words, tell: String?
+        public let every: Int?
+    }
+    public struct CommandSpec: Decodable, Equatable, Sendable {
+        public let command, when: String
+        public let variables: [String]
+    }
+    public struct ToolSpec: Decodable, Equatable, Sendable {
+        public let serverId, tool: String
+        public let arguments: [String: JSONValue]
+        public let wakeForExisting: Bool
+    }
+    public enum Details: Equatable, Sendable {
+        case teamLead(input: MakeProposalDraft?, why: String?)
+        case teamSettings(teamId: String?, fields: TeamFields?, why: String?)
+        case teamPlanItem(teamId: String?, change: TeamPlanChange?)
+        case commandCheck(Check, folder: String?, spec: CommandSpec?)
+        case toolCheck(Check, server: String?, definition: ToolCheckDefinition?, spec: ToolSpec?)
+        case workWake(Check, spec: WorkWakeSpec?)
+        case lookOver(proposal: String?, watcher: String?, watcherConversation: Int?, list: String?,
+                      sameAs: TeamWorkRef?, proposalTitle: String?, text: String?)
+        case teamRemoval(teamId: String?, why: String?)
+        case teamRule(teamId: String?, collectionRevision: Int?, text: String?, why: String?)
+    }
+    public let kind: Kind
+    /// Required variant fields can be absent only on a device's marked partial payload.
+    public let isWhole: Bool
+    public let details: Details
+
+    private enum Keys: String, CodingKey {
+        case input, why, teamId, fields, change, lead, wakeupId, wakeupTitle, words, tell, every, folder, spec
+        case server, definition, proposal, watcher, watcherConversation, list, sameAs, proposalTitle, text, collectionRevision
+    }
+
+    init(from decoder: any Decoder, kind: Kind, partial: Bool) throws {
+        let f = try decoder.container(keyedBy: Keys.self)
+        self.kind = kind
+        isWhole = !partial
+        func read<T: Decodable>(_ type: T.Type, _ key: Keys, required: Bool = true) throws -> T? {
+            if partial { return try? f.decode(type, forKey: key) }
+            return required ? try f.decode(type, forKey: key) : try f.teamOptional(type, key)
+        }
+        func check() throws -> Check {
+            let tell = try read(String.self, .tell)
+            if !partial && (tell != "fired" && (kind == .workWake || tell != "found")) { throw f.teamInvalid(.tell) }
+            return try Check(teamId: read(String.self, .teamId), lead: read(String.self, .lead),
+                             wakeupId: read(String.self, .wakeupId), wakeupTitle: read(String.self, .wakeupTitle),
+                             words: read(String.self, .words), tell: tell, every: read(Int.self, .every))
+        }
+        func why() throws -> String? { try read(String.self, .why, required: false) }
+        details = switch kind {
+        case .teamLead: .teamLead(input: try read(MakeProposalDraft.self, .input), why: try why())
+        case .teamSettings: .teamSettings(teamId: try read(String.self, .teamId), fields: try read(TeamFields.self, .fields), why: try why())
+        case .teamPlanItem: .teamPlanItem(teamId: try read(String.self, .teamId), change: try read(TeamPlanChange.self, .change))
+        case .commandCheck: .commandCheck(try check(), folder: try read(String.self, .folder), spec: try read(CommandSpec.self, .spec))
+        case .toolCheck: .toolCheck(try check(), server: try read(String.self, .server),
+                                    definition: try read(ToolCheckDefinition.self, .definition), spec: try read(ToolSpec.self, .spec))
+        case .workWake: .workWake(try check(), spec: try read(WorkWakeSpec.self, .spec))
+        case .lookOver: .lookOver(proposal: try read(String.self, .proposal), watcher: try read(String.self, .watcher),
+                                  watcherConversation: try read(Int.self, .watcherConversation), list: try read(String.self, .list),
+                                  sameAs: try read(TeamWorkRef.self, .sameAs, required: false),
+                                  proposalTitle: try read(String.self, .proposalTitle), text: try read(String.self, .text))
+        case .teamRemoval: .teamRemoval(teamId: try read(String.self, .teamId), why: try why())
+        case .teamRule: .teamRule(teamId: try read(String.self, .teamId),
+                                  collectionRevision: partial ? try? f.teamRevision(.collectionRevision) : try f.teamRevision(.collectionRevision),
+                                  text: try read(String.self, .text), why: try why())
+        }
+    }
+}
+
 public struct NeedItemsEvent: Decodable, Sendable {
     public let items: [NeedItem]
+
+    private enum Keys: String, CodingKey { case items }
+    public init(from decoder: any Decoder) throws {
+        let f = try decoder.container(keyedBy: Keys.self)
+        items = try f.decode([TeamWireRow<NeedItem>].self, forKey: .items).compactMap(\.value)
+    }
 }

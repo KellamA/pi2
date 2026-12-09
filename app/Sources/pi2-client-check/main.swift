@@ -29,6 +29,7 @@ func fail(_ message: String) -> Never {
 }
 
 await checkTeams(fixture: URL(fileURLWithPath: "Sources/pi2-client-check/Fixture/teams.json"))
+checkTeamPlans()
 checkPresented()
 checkOpener()
 checkReadFolders()
