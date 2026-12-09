@@ -6,7 +6,7 @@ import { PROJECT_ARCHIVED, Projects } from "./projects.ts";
 import { storedProjectTeamsIn, storedTeamIn, type DeviceTarget } from "./teams.ts";
 import type { WakeTarget } from "./wakeadmission.ts";
 import type { createWakeRunner } from "./wakeupruns.ts";
-import { askWakeupIn, deleteWakeupIn, saveWakeupIn, wakeKind, wakeSiteIn, Wakeups, type WakeCard, type WakeDraft, type WakeUp } from "./wakeups.ts";
+import { askWakeupIn, deleteWakeupIn, saveWakeupIn, wakeKind, WakeKindRefusal, wakeSiteIn, Wakeups, type WakeCard, type WakeDraft, type WakeUp } from "./wakeups.ts";
 import { reloadWakes, Wakes } from "./wakes.ts";
 
 type Maybe<T> = T | Promise<T>;
@@ -26,8 +26,14 @@ async function authorize(tx: Tx, who: WakeupRequester) {
 }
 const unknownWake = (id: string) => new Error(`Unknown wake-up: ${id}`);
 const unknownTeam = (team: string) => new Error(`Unknown team: ${team}`);
-async function see(tx: Tx, who: WakeupRequester, target: DeviceTarget, denied: Error) {
-	if (who.device !== undefined && !await who.device.seesIn(tx, target)) throw denied;
+// Read in team–wake-up order from the same transaction, then decide without another read.
+async function visibilityIn(tx: Tx, { device }: WakeupRequester, team?: string, id?: string) {
+	const teamSeen = team === undefined || device === undefined || await device.seesIn(tx, { team });
+	const wakeSeen = id === undefined || device === undefined || await device.seesIn(tx, { wakeup: id });
+	return () => {
+		if (!teamSeen) throw unknownTeam(team!);
+		if (!wakeSeen) throw unknownWake(id!);
+	};
 }
 async function previewIn(tx: Tx) {
 	if (!(await storedProjectTeamsIn(tx, "")).preview) throw new Error("Teams are off. Turn on the teams preview in Settings first.");
@@ -81,16 +87,17 @@ export async function saveWakeup(deps: WakeupSettings, who: WakeupRequester, par
 		const id = Object.hasOwn(given, "id") ? text(given.id, "id") : undefined;
 		const short = id !== undefined && given.on === true && Object.keys(given).length === 2 && Object.hasOwn(given, "on");
 		let draft = short ? undefined : draftOf(given, id);
+		const teamId = draft?.team;
 		await previewIn(tx);
-		if (draft !== undefined) await see(tx, who, { team: draft.team }, unknownTeam(draft.team));
-		if (id !== undefined) await see(tx, who, { wakeup: id }, unknownWake(id));
+		(await visibilityIn(tx, who, teamId, id))();
 		const { items } = await tx.doc(Wakeups);
 		const old = id !== undefined && Object.hasOwn(items, id) ? items[id] : undefined;
-		if (id !== undefined && (old === undefined || (draft && (old.team !== draft.team || old.projectId !== draft.projectId)))) throw unknownWake(id);
+		if (id !== undefined && old === undefined) throw unknownWake(id);
 		if (draft && draft.team !== draft.projectId) {
 			const team = await storedTeamIn(tx, draft.team);
 			if (team?.projectId !== draft.projectId || team.removedAt !== undefined) throw unknownTeam(draft.team);
 		}
+		if (id !== undefined && draft && (old?.team !== draft.team || old.projectId !== draft.projectId)) throw unknownWake(id);
 		await projectIn(tx, draft?.projectId ?? old!.projectId);
 		const revision = old?.revision;
 		let invalid = "This wake-up's settings are not valid.";
@@ -112,14 +119,13 @@ export async function saveWakeup(deps: WakeupSettings, who: WakeupRequester, par
 				const receipt = await deps.putCardIn(tx, wakeup, target);
 				if (!await askWakeupIn(tx, wakeup.id, receipt, wakeup.revision, true)) throw new Error(invalid);
 				asking = receipt.id;
-			} catch { throw new Error(invalid); } // Card construction/binding diagnostics can contain private fields.
-		}
-		if (who.device !== undefined) {
-			await authorize(tx, who);
-			if (id !== undefined) await see(tx, who, { wakeup: id }, unknownWake(id));
-			if (!short) await see(tx, who, { team: wakeup.team }, unknownTeam(wakeup.team));
+			} catch (error) {
+				if (!short && error instanceof WakeKindRefusal) throw error;
+				throw new Error(invalid); // Unexpected card diagnostics can contain private fields.
+			}
 		}
 		await authorize(tx, who);
+		(await visibilityIn(tx, who, teamId, id))();
 		if (items[wakeup.id]?.revision !== wakeup.revision) throw unknownWake(wakeup.id);
 		return { result: { id: wakeup.id, asking }, discarded };
 	});
@@ -133,26 +139,23 @@ async function narrow(deps: WakeupSettings, who: WakeupRequester, params: Record
 		keys(params, "id", deleting ? "wakeups.delete" : "wakeups.turnOff");
 		const id = text(params.id, "id");
 		await previewIn(tx);
-		await see(tx, who, { wakeup: id }, unknownWake(id));
+		(await visibilityIn(tx, who, undefined, id))();
 		const { items } = await tx.doc(Wakeups);
 		if (!Object.hasOwn(items, id)) throw unknownWake(id);
 		const wake = items[id]!;
 		const { revision, asking } = wake;
 		await projectIn(tx, wake.projectId);
-		const finalCheck = async () => {
-			if (who.device !== undefined) {
-				await authorize(tx, who);
-				await see(tx, who, { wakeup: id }, unknownWake(id));
-			}
+		const readGate = async () => {
 			await authorize(tx, who);
+			return visibilityIn(tx, who, undefined, id);
 		};
 		const discarded = await discardIn(tx, id);
 		if (asking !== null) await withdrawNeed(tx, asking);
 		if (deleting) {
-			if (!await deleteWakeupIn(tx, wake, id, revision, finalCheck)) throw unknownWake(id);
+			if (!await deleteWakeupIn(tx, wake, id, revision, readGate)) throw unknownWake(id);
 		} else {
 			if (!await wakeSiteIn(tx, wake, true)) throw unknownWake(id);
-			await finalCheck();
+			(await readGate())();
 			if (items[id] !== wake || wake.revision !== revision) throw unknownWake(id);
 			if (wake.on || wake.asking !== null || wake.allowed !== null || wake.pending.length > 0) wake.revision++;
 			Object.assign(wake, { on: false, allowed: null, asking: null, generation: wake.generation + 1,

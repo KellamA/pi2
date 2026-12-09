@@ -41,6 +41,9 @@ type WakeKind = {
 	/** Recheck external identity against bound.handle immediately before spawning or calling; do not substitute a handle. */
 	run(ticket: RunTicket, bound: BoundWake, signal: AbortSignal): Promise<FindResult>;
 };
+/** A kind's deliberate, fixed refusal to show the person. Never put a spec or external diagnostic in it. */
+export class WakeKindRefusal extends Error {}
+
 const kinds = new Map<string, WakeKind>();
 export function defineWakeKind(kind: string, registration: WakeKind): void {
 	if (kinds.has(kind)) throw new Error(`Wake-up kind already defined: ${kind}`);
@@ -83,7 +86,10 @@ export async function saveWakeupIn(tx: Tx, draft: WakeDraft, by: WakeUp["created
 	if (fields.tell === "found") throw new Error("pi² cannot yet tell a lead what a check found.");
 	const validate = async <T>(read: () => Promise<T>): Promise<T> => {
 		try { return await read(); }
-		catch (error) { throw settings === undefined ? error : new Error(settings.invalid); }
+		catch (error) {
+			if (settings === undefined || (settings.binding === undefined && error instanceof WakeKindRefusal)) throw error;
+			throw new Error(settings.invalid);
+		}
 	};
 	await validate(() => kind.check(tx, settings === undefined ? fields.spec : copy(fields.spec), target));
 	const doc = await tx.doc(Wakeups);
@@ -148,10 +154,11 @@ export async function allowWakeup(tx: Tx, id: string, need: WakeCard, revision: 
 }
 
 /** Delete just the inspected revision. Its card id goes back to the caller for withdrawal in this commit. */
-export async function deleteWakeupIn(tx: Tx, scope: WakeScope, id: string, revision: number, beforeDelete?: () => Promise<void>): Promise<{ asking: string | null } | undefined> {
-	if (await wakeSiteIn(tx, scope, beforeDelete !== undefined) === undefined) return undefined;
+export async function deleteWakeupIn(tx: Tx, scope: WakeScope, id: string, revision: number, readGate?: () => Promise<() => void>): Promise<{ asking: string | null } | undefined> {
+	if (await wakeSiteIn(tx, scope, readGate !== undefined) === undefined) return undefined;
 	const { items } = await tx.doc(Wakeups);
-	if (beforeDelete !== undefined) await beforeDelete();
+	const decide = readGate === undefined ? undefined : await readGate();
+	decide?.();
 	const wakeup = items[id];
 	if (wakeup === undefined || wakeup.revision !== revision || wakeup.projectId !== scope.projectId || wakeup.team !== scope.team) return undefined;
 	const { asking } = wakeup;
