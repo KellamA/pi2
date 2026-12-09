@@ -1,5 +1,6 @@
 // The unwired team calls and hand-off store (docs/projects.md 15.3, 15.5).
 import { homedir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { defineDoc, type Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { isPutAway } from "./archive.ts";
 import { checkSwitchIn, PERMISSION_CHANGED, Projects, requireSwitch, type SwitchAsk, switchSiteIn } from "./projects.ts";
@@ -43,11 +44,17 @@ export type TeamCall = Pick<TeamMessage, "projectId" | "from" | "to"> & (
 	| { kind: "report"; text: string; handoff?: string; outcome?: NonNullable<TeamMessage["outcome"]>; refs?: readonly WorkRef[] }
 	| { kind: "ask" | "cancel"; handoff: string; text?: string }
 );
-export type TeamCallReceipt = { text: string; message: string; handoff: string | null; opened: boolean };
+export type TeamCallReceipt = { text: string; message: string; handoff: string | null; opened: boolean; from: TeamMessage["from"] };
 export const TeamCallReceipts = defineDoc<{ results: Record<string, TeamCallReceipt> }>({
 	kind: "pi2.teamToolCall", scope: "task", version: 1, initial: () => ({ results: {} }), checkpointWhen: () => true,
 });
 export const teamCallKey = (callId: string): string => `call:${callId}`;
+
+function ownedReceipt(receipt: TeamCallReceipt, from: TeamMessage["from"]): TeamCallReceipt {
+	const sender = receipt.from;
+	if (sender?.team !== from.team || sender.agentId !== from.agentId || sender.conversationId !== from.conversationId || sender.callId !== from.callId) throw new Error(PERMISSION_CHANGED);
+	return receipt;
+}
 
 const KEEP = 30 * 86_400_000;
 
@@ -107,7 +114,10 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	const { results } = await tx.doc(TeamCallReceipts, task);
 	const key = teamCallKey(call.from.callId);
 	const prior = results[key];
-	if (prior !== undefined) return { ...prior };
+	if (prior !== undefined) {
+		const receipt = ownedReceipt(prior, call.from);
+		return { ...receipt, from: { ...receipt.from } };
+	}
 
 	const { kind, projectId, from, to } = call;
 	if (to === "person" && (kind !== "report" || call.handoff !== undefined)) throw new Error("Only an unasked report goes to the person.");
@@ -140,13 +150,14 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	const { team, agentId, conversationId, callId } = from;
 	const message: TeamMessage = { id, projectId, from: { team, agentId, conversationId, callId }, to, kind, handoff: handoff?.id ?? null, text,
 		...(outcome === undefined ? {} : { outcome }), at, given: null };
-	const receipt = { text: answer(message, handoff), message: id, handoff: message.handoff, opened: opening };
+	// Keep the sender in the receipt so ownership can still be proved after pruning the message.
+	const receipt = { text: answer(message, handoff), message: id, handoff: message.handoff, opened: opening, from: { ...message.from } };
 	if (handoff !== undefined) doc.handoffs[handoff.id] = handoff;
 	doc.messages[id] = message;
 	doc.next += count;
 	pruneHandoffs(doc, at);
 	results[key] = receipt;
-	return { ...receipt };
+	return { ...receipt, from: { ...receipt.from } };
 }
 
 export type TeamCaller = { projectId: string; team: string; agentId: string; watcher: boolean };
@@ -188,36 +199,58 @@ export type ResolveTeamRef = (tx: Tx, caller: Readonly<TeamCaller>, text: string
 export type TeamWriteResult = { text: string; details?: { handoff: string; message: string } };
 
 const confirmedName = (tx: Tx, projectId: string, team: string) => team === projectId ? "Orchestrator" : teamName(team, tx);
+const fromFor = ({ team, agentId }: TeamCaller, { conversationId, callId }: TeamWriteSite) => ({ team, agentId, conversationId, callId });
+const oneLine = (text: unknown): text is string => typeof text === "string" && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text);
+const NAME_LIMIT = 200;
 
 async function messageTarget(tx: Tx, caller: TeamCaller, lead: string | undefined): Promise<string> {
 	const { projectId, team } = caller;
-	const wanted = lead?.trim();
 	const missing = "Name the lead to message: one directly under you.";
-	if (!wanted) throw new Error(missing);
+	if (!oneLine(lead) || lead.length > NAME_LIMIT || lead.trim() === "") throw new Error(missing);
+	const wanted = lead.trim();
+	const above = await aboveOf(team, tx);
+	const siblings = above === null ? [] : (await directlyUnder(above, tx)).filter((id) => id !== team);
+	const descendants = await teamsUnder(team, tx);
 	const children = await directlyUnder(team, tx);
-	const ids = [projectId, ...await teamsUnder(projectId, tx)];
-	const names = new Map(await Promise.all(ids.map(async (id) => [id, await confirmedName(tx, projectId, id)] as const)));
-	const matches = ids.filter((id) => names.get(id)!.toLowerCase() === wanted.toLowerCase());
-	if (matches.length === 0) throw new Error(`${wanted} is not a lead of this project.`);
+	const visible = [...descendants, ...siblings, ...(above === null ? [] : [above])];
+	const name = (id: string) => confirmedName(tx, projectId, id);
+	const names = new Map(await Promise.all(visible.map(async (id) => [id, await name(id)] as const)));
+	const matches = visible.filter((id) => names.get(id)!.toLowerCase() === wanted.toLowerCase());
+	if (matches.length === 0) throw new Error(`${wanted} is not a lead you can see.`);
 	const direct = matches.filter((id) => children.includes(id));
 	if (direct.length === 1) return direct[0]!;
-	if (matches.length !== 1 || matches[0] === team) throw new Error(missing);
+	if (matches.length !== 1) throw new Error(missing);
 	const to = matches[0]!;
+	if (to === above) throw new Error(`${names.get(to)} is above you: use report.`);
+	if (siblings.includes(to)) throw new Error(`${await name(team)} and ${names.get(to)} speak through ${names.get(above!)}.`);
 	const path = await pathOf(to, tx);
-	const yours = await pathOf(team, tx);
-	if (yours.includes(to)) throw new Error(`${names.get(to)} is above you: use report.`);
-	const below = path.indexOf(team);
-	if (below !== -1) throw new Error(`${names.get(to)} is under ${names.get(path[below + 1]!)}: message ${names.get(path[below + 1]!)}, which hands it on.`);
-	const common = yours.filter((id) => path.includes(id)).at(-1)!;
-	throw new Error(`${names.get(team)} and ${names.get(to)} speak through ${names.get(common)}.`);
+	const child = names.get(path[path.indexOf(team) + 1]!);
+	throw new Error(`${names.get(to)} is under ${child}: message ${child}, which hands it on.`);
 }
 
-async function prepare(tx: Tx, caller: TeamCaller, site: TeamWriteSite, args: TeamWriteArgs, resolveRef: ResolveTeamRef) {
-	const { projectId, team, agentId, watcher } = caller;
+// A syntax bound for echoing the ref, not a list lookup or authority check (15.5–15.6, teams.ts's parseRef).
+function refCanBeQuoted(word: string): boolean {
+	if (!oneLine(word) || word.length > NAME_LIMIT + 17) return false;
+	const match = /^\s*(?:(.*?\S)\s*)?#([0-9]{1,15})\s*$/u.exec(word);
+	return match !== null && (match[1]?.length ?? 0) <= NAME_LIMIT && Number(match[2]) > 0;
+}
+
+function freezeArgs(args: TeamWriteArgs, action: TeamWriteArgs["action"]): TeamWriteArgs {
+	const copy = { ...args };
+	if (copy.action !== action) throw new Error(PERMISSION_CHANGED);
+	// Parsed arguments are scalars except for this array of strings.
+	if ("refs" in copy && copy.refs !== undefined) copy.refs = Object.freeze([...copy.refs]);
+	return Object.freeze(copy);
+}
+
+async function prepare(tx: Tx, caller: TeamCaller, site: TeamWriteSite, args: TeamWriteArgs, resolveRef: ResolveTeamRef, afterApproval = false) {
+	const { projectId, team, watcher } = caller;
 	const { action, text = "" } = args;
 	let to: string, handoff: string | undefined;
 	if (action === "message") {
-		to = await messageTarget(tx, caller, args.lead);
+		to = await messageTarget(tx, caller, args.lead).catch((error: unknown) => {
+			throw afterApproval ? new Error(PERMISSION_CHANGED) : error;
+		});
 	} else {
 		if (action === "report" && team === projectId) throw new Error("The orchestrator reports to nobody: the person reads this conversation.");
 		handoff = args.handoff;
@@ -250,12 +283,15 @@ async function prepare(tx: Tx, caller: TeamCaller, site: TeamWriteSite, args: Te
 		if (inform || (action === "report" && handoff === undefined)) throw new Error("Name work items only on a hand-off.");
 		refs = [];
 		for (const word of args.refs) {
-			const resolved = await resolveRef(tx, caller, word);
-			if (resolved === undefined) throw new Error(`${word} is not on a list you can read.`);
-			refs.push(resolved);
+			if (!refCanBeQuoted(word)) throw new Error("That work item is not on a list you can read.");
+			const resolved = await resolveRef(tx, caller, word).catch((error: unknown) => {
+				throw afterApproval ? new Error(PERMISSION_CHANGED) : error;
+			});
+			if (resolved === undefined) throw new Error(afterApproval ? PERMISSION_CHANGED : `${word} is not on a list you can read.`);
+			refs.push({ list: resolved.list, number: resolved.number });
 		}
 	}
-	const base = { projectId, from: { team, agentId, conversationId: site.conversationId, callId: site.callId }, to, text };
+	const base = { projectId, from: fromFor(caller, site), to, text };
 	const call: TeamCall = action === "message" ? { ...base, kind: action, title, inform, refs } : action === "report"
 		? { ...base, kind: action, handoff, outcome: args.outcome, refs } : { ...base, kind: action, handoff: handoff! };
 	return { call, name };
@@ -301,28 +337,31 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 	await api.commit((tx) => checkTeamCallerIn(tx, conversationId, action), context);
 	// No draft just to look for an absent receipt: a denied start must not create one.
 	const prior = (await api.snapshot(TeamCallReceipts, task, context))?.results[key];
-	if (prior !== undefined) return resultOf(prior);
+	if (prior !== undefined) return api.commit(async (tx) => {
+		const caller = await checkTeamCallerIn(tx, conversationId, action).catch(() => { throw new Error(PERMISSION_CHANGED); });
+		return resultOf(ownedReceipt(prior, fromFor(caller, site)));
+	}, context);
+	const frozen = freezeArgs(args, action);
 	const plan = await api.commit(async (tx) => {
 		const caller = await checkTeamCallerIn(tx, conversationId, action);
 		if (action === "report" || action === "cancel") {
 			const replay = (await tx.doc(TeamCallReceipts, task)).results[key];
-			return { receipt: replay ?? await writePrepared(tx, task, await prepare(tx, caller, site, args, resolveRef)) };
+			return { receipt: replay !== undefined ? ownedReceipt(replay, fromFor(caller, site)) : await writePrepared(tx, task, await prepare(tx, caller, site, frozen, resolveRef)) };
 		}
-		const prepared = await prepare(tx, caller, site, args, resolveRef);
+		const prepared = await prepare(tx, caller, site, frozen, resolveRef);
 		return { question: startQuestion(prepared.call), call: prepared.call, site: await startSiteIn(tx, caller, site, prepared.call) };
 	}, context);
 	if (plan.receipt !== undefined) return resultOf(plan.receipt);
-	const permission = await askSwitch({ conversationId, id: String(task), callId, tool: "team", arguments: args, api, context }, "startAgents", plan.question);
+	const permission = await askSwitch({ conversationId, id: String(task), callId, tool: "team", arguments: frozen, api, context }, "startAgents", plan.question);
 	if (!permission.ok) throw new Error(permission.reason);
 	return api.commit(async (tx) => {
 		const caller = await checkTeamCallerIn(tx, conversationId, action).catch(() => { throw new Error(PERMISSION_CHANGED); });
 		const replay = (await tx.doc(TeamCallReceipts, task)).results[key];
-		if (replay !== undefined) return resultOf(replay);
+		if (replay !== undefined) return resultOf(ownedReceipt(replay, fromFor(caller, site)));
 		if (await startSiteIn(tx, caller, site, plan.call) !== plan.site) throw new Error(PERMISSION_CHANGED);
 		await checkSwitchIn(tx, { conversationId, task: String(task), call: callId }, "startAgents", permission);
-		const prepared = await prepare(tx, caller, site, args, resolveRef);
-		const refs = (call: TeamCall) => JSON.stringify("refs" in call ? call.refs : undefined);
-		if (prepared.call.to !== plan.call.to || refs(prepared.call) !== refs(plan.call)) throw new Error(PERMISSION_CHANGED);
-		return resultOf(await writePrepared(tx, task, prepared));
+		const prepared = await prepare(tx, caller, site, frozen, resolveRef, true);
+		if (!isDeepStrictEqual(prepared.call, plan.call)) throw new Error(PERMISSION_CHANGED);
+		return resultOf(await writePrepared(tx, task, { ...prepared, call: plan.call }));
 	}, context);
 }
