@@ -7,7 +7,9 @@ import { AgentDoc, ConversationBusy, type ConversationId, type HarnessSettings, 
 import { changes } from "../src/changes.ts";
 import type { Client } from "../src/clients.ts";
 import { conversationRequests, wireConversationEvents } from "../src/conversationevents.ts";
+import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { Host } from "../src/extensions.ts";
+import { followAgent, nextInputModelIn } from "../src/followmodel.ts";
 import type { Engine } from "../src/features.ts";
 import { setAgents, setLibrary } from "../src/indexes.ts";
 import { claim, needs, putNeed } from "../src/needs.ts";
@@ -574,7 +576,10 @@ await fixture(async (store) => {
 	const teamRow = async (tx: Tx) => (await tx.doc(Teams)).projects[projectId]!.teams[team]!;
 	let reading!: LimitReading;
 	const refused = (token?: string, id?: string) => assert.rejects(run(token, id), (error) => { reading = limitOf(error); return true; });
-	const setModel = (modelId: string) => commit(async (tx) => { (await tx.doc(AgentDoc, chat(f.current))).model = { provider: "demo", modelId }; });
+	const setModel = (modelId: string) => commit(async (tx) => {
+		(await tx.doc(Library)).conversations[f.current]!.ownModel = true;
+		(await tx.doc(AgentDoc, chat(f.current))).model = { provider: "demo", modelId };
+	});
 	const plan = { id: "demo", name: "Demo", plan: null, note: null, reports: "usage", source: "usage", error: null, errorAt: null,
 		windows: [{ id: "weekly", label: "This week", usedPercent: 90, resetsAt: null }] } as const;
 	const plans = () => [{ ...plan, reports: "usage" as const, fetchedAt: Date.now(), windows: [...plan.windows] }];
@@ -675,6 +680,103 @@ await fixture(async (store) => {
 const queuedWakeGate: NonNullable<HarnessSettings["checkQueuedInput"]> = (tx, id, origin) =>
 	origin !== undefined && "wakes" in origin ? checkQueuedWakeInput(tx, Number(id), origin, [leadSubmitGate])
 		: leadSubmitGate(tx, Number(id), origin ?? { person: false }, "submit", "queued").then((refusal) => refusal === undefined);
+
+const oldModel = { provider: "demo", modelId: "demo-1" }, newModel = { provider: "full-plan", modelId: "offered" };
+const applyModel: HarnessSettings = { placeInput: async (tx, id) => { await followAgent(tx, Number(id)); } };
+
+async function changeWakeModel({ commit }: Parameters<Parameters<typeof withWakeStore>[0]>[0], id: number) {
+	wireDefaultModel({ settings: {}, saveSettings() {}, providers: { models: { getModel: () => ({}) } } as never,
+		host: {} as Host, log() {}, followersChanged() {} });
+	projectLimits({ features: [{ planLimits: () => [{ id: newModel.provider, name: "Full plan", plan: null, reports: "usage",
+		fetchedAt: Date.now(), windows: [{ id: "weekly", label: "This week", usedPercent: 90, resetsAt: null }] }] }] } as unknown as Host, {} as Engine);
+	const set = (model: typeof oldModel) => commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.model = model; });
+	await commit(async (tx) => {
+		const limits = (await tx.doc(Projects)).projects[projectId]!.settings.limits;
+		limits.dailySpend = null;
+		limits.planShare = 80;
+		(await tx.doc(AgentDoc, chat(id))).model = oldModel;
+	});
+	await set(oldModel);
+	return set;
+}
+
+for (const check of ["reservation", "placement"] as const) await fixture(async (store) => {
+	const f = await scheduled(store);
+	try {
+		const set = await changeWakeModel(store, f.current);
+		const row = await f.put(); await f.sync();
+		const run = () => runScheduleNow({ id: row.id }, person);
+		if (check === "reservation") {
+			await set(newModel);
+			await assert.rejects(run, (error) => limitOf(error).provider === newModel.provider);
+			assert.equal(await f.reservations(), undefined);
+			assert.deepEqual(await f.queue(f.current), []);
+			await set(oldModel);
+		}
+		f.busy(true);
+		await run();
+		const key = (await f.reservations())!.runs[row.id]!.key;
+		if (check === "placement") {
+			await set(newModel);
+			f.busy(false); await arrivedIn(f.current);
+			await f.held(f.current, "limit", [key], "the reserved wake must check the newly selected provider");
+			assert.equal(await f.entry(f.current, key), undefined);
+			await set(oldModel);
+		}
+		f.busy(false); await arrivedIn(f.current);
+		await f.given(f.current, key, "switching back releases the wake");
+	} finally { clearTimeout(scheduleTimer); f.unwire(); setAgents({}); setSchedules({}); }
+}, `schedule next model at ${check}`, applyModel);
+
+await fixture(async (store) => {
+	const f = await placement(store);
+	const { commit, read } = store;
+	const set = await changeWakeModel(store, f.current);
+	const conv = (await read().conversation(chat(f.current), context))!;
+	const queued = await commit(async (tx) => {
+		const live = await tx.doc(LiveDoc, conv.id);
+		live.compactions = [{ taskId: "test-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+		const inputOrigin = { person: false, wakes: [{ person: false }] };
+		const id = await conv.submit(tx, { type: "input", content: "queued wake", inputOrigin });
+		delete live.compactions;
+		return id;
+	});
+	const drain = () => conv.submit({ type: "input", content: "drain" }, context);
+	const inbox = async () => (await read().snapshot(InboxDoc, conv.id, context))!.items.map(({ id }) => id);
+	assert.deepEqual(await inbox(), [queued]);
+	await set(newModel);
+	const later = await drain();
+	assert.deepEqual(await inbox(), [queued, later.id], "the real queued boundary holds the wake on the new plan");
+	await set(oldModel); await drain();
+	assert.ok(!(await inbox()).includes(queued), "the same queued wake can be given after switching back");
+	await conv.abort(context);
+}, "queued wake next model", { ...applyModel, checkQueuedInput: queuedWakeGate });
+
+await fixture(async (store) => {
+	const f = await placement(store, false);
+	const { commit, read } = store;
+	const set = await changeWakeModel(store, f.current);
+	const syncAgents = async () => setAgents((await read().snapshot(Agents, context))!.agents);
+	setLibrary((await read().snapshot(Library, context))!);
+	try {
+		await syncAgents();
+		await set(newModel); // The committed profile and old watch intentionally disagree.
+		const conv = (await read().conversation(chat(f.earlier), context))!;
+		const model = await commit(async (tx) => {
+			assert.deepEqual(await nextInputModelIn(tx, f.current), newModel);
+			await conv.submit(tx, { type: "input", content: "ordinary append in the same commit" });
+			return { ...(await tx.doc(AgentDoc, conv.id)).model };
+		});
+		assert.deepEqual(model, oldModel, "an ordinary append does not read another conversation's choice");
+		await commit(async (tx) => {
+			await followAgent(tx, f.other);
+			const latest = { ...(await tx.doc(Agents)).agents[lead]!, id: otherLead };
+			setAgents({ [otherLead]: latest });
+			await followAgent(tx, f.other);
+			assert.deepEqual((await tx.doc(AgentDoc, chat(f.other))).model, newModel, "an ordinary append does not memoize its choice");
+		});
+	} finally { setAgents({}); setLibrary({ conversations: {} }); }
+}, "ordinary append has no admission choice", applyModel);
 
 for (const receipt of [false, true]) await fixture(async (store) => {
 	let gates = false;

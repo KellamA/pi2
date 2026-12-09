@@ -5,9 +5,10 @@
 
 import { randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
-import { AgentDoc, type AgentChange, type Conversation, type ConversationId, type Harness, type Tx } from "@earendil-works/pi-durable";
+import { type AgentChange, type Conversation, type ConversationId, type Harness, type Tx } from "@earendil-works/pi-durable";
 import { carriedProjectFor } from "./carryover.ts";
 import type { Host } from "./extensions.ts";
+import { nextInputModelIn } from "./followmodel.ts";
 import { agents } from "./indexes.ts";
 import { admit, limitError } from "./projectlimits.ts";
 import { type LimitReading, PROJECT_ARCHIVED, PROJECT_DELETED, Projects, refuseStartWith, startWithRefusal } from "./projects.ts";
@@ -107,7 +108,7 @@ async function reserveWake(schedule: Schedule, now: number, edit: string | undef
 				throw new Error("This schedule's team cannot be woken now. Nothing was run.");
 			}
 			const { projectId, lead, team } = standing.target;
-			const model = (await tx.doc(AgentDoc, anchor as unknown as ConversationId)).model;
+			const model = await nextInputModelIn(tx, anchor, "nextIdle");
 			const admission = await admit({ by: { kind: "person" }, agentId: lead, agentName: lead, kind: "wakeup", parent: null,
 				chat: anchor, work: null, title: null, task: current.prompt, options: { schedule: current.id, edit, team } },
 				startConfirmation(manual), { tx, projectId, model, keepConfirmation: true });
