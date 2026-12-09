@@ -306,13 +306,17 @@ export function putTeamNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<An
 	return insertNeed(tx, given, recordNeedNews);
 }
 
-async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: (tx: Tx, doc: NeedsDoc, need: AnyStoredNeed) => Promise<void>): Promise<AnyStoredNeed> {
+async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: typeof recordNeedNews, ask?: { forPerson: boolean; taskId: TaskId }): Promise<AnyStoredNeed> {
 	const doc = await needsIn(tx);
 	const registered = registeredKinds.has(given.kind);
 	if (!registered && !isBuiltinStoredKind(given.kind)) throw new Error("This need kind is not registered");
 	const previous = registered ? doc.registeredItems : doc.items;
+	const submissionId = ask !== undefined && await teamsOn(given.projectId, tx) ? await askingSubmissionIn(tx, given.conversationId, ask.taskId) : undefined;
 	if (given.callId !== null && previous !== undefined) {
-		const earlier = Object.values(previous).find((need) => need.callId === given.callId);
+		const earlier = placed === undefined ? Object.values(previous).find((need) => need.callId === given.callId) : Object.values(previous).find((need) => {
+			const askedInRun = doc.origins?.[need.id]?.submissionId;
+			return need.conversationId === given.conversationId && need.callId === given.callId && (askedInRun === undefined || askedInRun === submissionId);
+		});
 		if (earlier !== undefined) return earlier;
 	}
 	const project = (await tx.doc(Projects)).projects[given.projectId];
@@ -321,7 +325,7 @@ async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: (tx:
 	doc.next += 1;
 	const items: Record<string, AnyStoredNeed> = registered ? (doc.registeredItems ??= {}) : doc.items;
 	items[need.id] = need;
-	if (placed !== undefined) await placed(tx, doc, need);
+	if (placed !== undefined) await placed(tx, doc, need, ask === undefined ? undefined : { forPerson: ask.forPerson, submissionId });
 	return need;
 }
 
@@ -367,7 +371,11 @@ const isBuiltinStoredKind = (kind: string) => kind !== "approval" && (KINDS as r
 
 /** The built-in needs stored and waiting, oldest first: a plain copy. */
 export function storedNeeds(): StoredNeed[] {
-	return Object.values(structuredClone(current.items)).filter((need) => isBuiltinStoredKind(need.kind)).sort(oldestFirst);
+	return builtInNeeds(current);
+}
+
+function builtInNeeds(doc: NeedsDoc): StoredNeed[] {
+	return Object.values(structuredClone(doc.items)).filter((need) => isBuiltinStoredKind(need.kind)).sort(oldestFirst);
 }
 
 const allStored = (doc: NeedsDoc): AnyStoredNeed[] => [...Object.values(doc.items), ...Object.values(doc.registeredItems ?? {})];
@@ -670,19 +678,22 @@ function storedLeadNeed(need: AnyStoredNeed, asker: NeedAsker | undefined, origi
 	};
 }
 
-async function recordNeedNews(tx: Tx, doc: NeedsDoc, need: AnyStoredNeed, ask?: { forPerson?: boolean; taskId: TaskId }): Promise<void> {
-	if (!(await teamsOn(need.projectId, tx))) return;
-	const meta = (await tx.doc(Library)).conversations[String(need.conversationId)];
+async function askingSubmissionIn(tx: Tx, conversationId: number, taskId: TaskId): Promise<number | undefined> {
+	const meta = (await tx.doc(Library)).conversations[String(conversationId)];
+	if (meta?.parent === undefined || meta.version === true) return;
+	const live = await tx.doc(LiveDoc, conversationId as ConversationId);
+	// A run appends steered inputs. Its first input identifies it even when the latest hand-off is queued.
+	if ([...(live.tools ?? []), ...(live.nestedTools ?? [])].some((slot) => slot.taskId === taskId)) return live.run?.inputs[0];
+}
+
+async function recordNeedNews(tx: Tx, doc: NeedsDoc, need: AnyStoredNeed, ask?: { forPerson: boolean; submissionId?: number }): Promise<void> {
+	// Even a watcher gets no status for a kind without contract wording.
+	if (!KINDS.some((kind: NeedKind) => kind === need.kind) || !(await teamsOn(need.projectId, tx))) return;
 	const origin: NeedOrigin = {};
 	if (ask !== undefined && (need.kind === "question" || need.kind === "decision")) {
 		origin.asked = "needs_you";
 		if (ask.forPerson === true) origin.forPerson = true;
-		if (meta?.parent !== undefined && meta.version !== true) {
-			const live = await tx.doc(LiveDoc, need.conversationId as ConversationId);
-			// A run appends steered inputs. Its first input identifies it even when the latest hand-off is queued.
-			const submissionId = live.run?.inputs[0];
-			if (submissionId !== undefined && [...(live.tools ?? []), ...(live.nestedTools ?? [])].some((slot) => slot.taskId === ask.taskId)) origin.submissionId = submissionId;
-		}
+		if (ask.submissionId !== undefined) origin.submissionId = ask.submissionId;
 	}
 	const asker = await askingSite(need.conversationId, tx, origin.submissionId);
 	if (asker?.projectId === need.projectId) {
@@ -706,6 +717,7 @@ async function recordNeedNews(tx: Tx, doc: NeedsDoc, need: AnyStoredNeed, ask?: 
 const agentOf = (meta: Meta | undefined, agents: Record<string, AgentProfile>): string | null => runsAs(meta, agents) ?? null;
 
 type AskedInBy = ReadonlyMap<number, WireBase["askedIn"]>;
+type FrameRecords = { conversations: Record<string, Meta>; agents: Record<string, AgentProfile> };
 
 function needFrame(conversations: Record<string, Meta>, agents: Record<string, AgentProfile>, framing?: AskedInBy) {
 	return (id: string, conversation: number, projectId: string | null | undefined, blocking: boolean, createdAt: number, original = conversation): WireBase => {
@@ -733,12 +745,12 @@ export function needItems(): NeedItem[] {
 	return projectNeedItems();
 }
 
-function projectNeedItems(framing?: AskedInBy): NeedItem[] {
+function projectNeedItems(framing?: AskedInBy, doc = current, inbox = wired?.inbox.list() ?? [], records?: FrameRecords): NeedItem[] {
 	if (wired === undefined || running === undefined) return [];
-	const conversations = running.library().conversations;
-	const agents = running.agents();
+	const conversations = records?.conversations ?? running.library().conversations;
+	const agents = records?.agents ?? running.agents();
 	const base = needFrame(conversations, agents, framing);
-	const waiting: NeedItem[] = wired.inbox.list().map((item) => {
+	const waiting: NeedItem[] = inbox.map((item) => {
 		// A question from a chat's version is the chat's: the app shows the chat under its own id, as the Inbox does.
 		const wire = base(item.id, chatIdOf(conversations, item.conversationId), undefined, true, item.createdAt, item.conversationId);
 		// A `present` question that waits is a decision that blocks, which takes words too (#946).
@@ -760,7 +772,7 @@ function projectNeedItems(framing?: AskedInBy): NeedItem[] {
 			answers: answersOf(item),
 		};
 	});
-	const stored: NeedItem[] = storedNeeds().map((need) => {
+	const stored: NeedItem[] = builtInNeeds(doc).map((need) => {
 		const { id, projectId, conversationId, callId: _, createdAt, ...rest } = need;
 		// Earlier confirmations are private to the card handler; only the reading now asking is on the wire.
 		if (rest.kind === "limit") delete rest.confirmed;
@@ -774,11 +786,11 @@ export function registeredNeedItems(): RegisteredNeedItem[] {
 	return projectRegisteredNeedItems();
 }
 
-function projectRegisteredNeedItems(framing?: AskedInBy): RegisteredNeedItem[] {
+function projectRegisteredNeedItems(framing?: AskedInBy, doc = current, records?: FrameRecords): RegisteredNeedItem[] {
 	if (running === undefined) return [];
-	const base = needFrame(running.library().conversations, running.agents(), framing);
+	const base = needFrame(records?.conversations ?? running.library().conversations, records?.agents ?? running.agents(), framing);
 	const items: RegisteredNeedItem[] = [];
-	for (const need of Object.values(structuredClone(current.registeredItems ?? {}))) {
+	for (const need of Object.values(structuredClone(doc.registeredItems ?? {}))) {
 		const registered = registeredKinds.get(need.kind);
 		if (registered === undefined) continue;
 		const { id, projectId, conversationId, createdAt, kind, data } = need;
@@ -800,9 +812,18 @@ function projectRegisteredNeedItems(framing?: AskedInBy): RegisteredNeedItem[] {
 
 /** For cutover only: frame both buckets without routing either to a client. They stay separate. */
 export async function teamsNeedItems(): Promise<{ items: NeedItem[]; registered: RegisteredNeedItem[] }> {
-	const ids = new Set([...(wired?.inbox.list() ?? []), ...allStored(current)].map((need) => need.conversationId));
-	const framing = new Map(await Promise.all([...ids].map(async (id) => [id, await askedInFor(id)] as const)));
-	return { items: projectNeedItems(framing), registered: projectRegisteredNeedItems(framing) };
+	if (running === undefined) return { items: [], registered: [] };
+	return running.harness().commit(async (tx) => {
+		const doc = current;
+		const inbox = wired?.inbox.list() ?? [];
+		const ids = new Set([...inbox, ...allStored(doc)].map((need) => need.conversationId));
+		if (ids.size === 0) return { items: [], registered: [] };
+		const records = { conversations: (await tx.doc(Library)).conversations, agents: (await tx.doc(Agents)).agents };
+		// Resolve current, last-confirmed framing at dispatch (15.11); permission to answer is rechecked separately at claim.
+		const framing = new Map<number, WireBase["askedIn"]>();
+		for (const id of ids) framing.set(id, await askedInFor(id, tx));
+		return { items: projectNeedItems(framing, doc, inbox, records), registered: projectRegisteredNeedItems(framing, doc, records) };
+	}, running.context());
 }
 
 const needsEvent = () => ({ event: "needs" as const, items: needItems() });
@@ -911,7 +932,7 @@ function needsYouTool(teamVariant = false) {
 				const given: NeedToPut<StoredNeed> = choices === undefined ? { ...base, kind: "question", question } : { ...base, kind: "decision", question, choices, words: args.words !== false };
 				const need = await commit(
 					(tx) => teamVariant
-						? insertNeed(tx, given, (tx, doc, need) => recordNeedNews(tx, doc, need, { forPerson: args.for_person === true, taskId: api.taskId }))
+						? insertNeed(tx, given, recordNeedNews, { forPerson: args.for_person === true, taskId: api.taskId })
 						: putNeed(tx, given),
 					context,
 				);

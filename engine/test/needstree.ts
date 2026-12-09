@@ -4,11 +4,17 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { claim, leadAnswerSiteIn, leadNeedIn, needItems, needs, needsIn, onAnswer, putTeamNeed, teamsNeedItems, teamsNeedsYouTool } from "../src/needs.ts";
+import { claim, defineNeedKind, leadAnswerSiteIn, leadNeedIn, needItems, needs, needsIn, onAnswer, putTeamNeed, teamsNeedItems, teamsNeedsYouTool } from "../src/needs.ts";
 import { defaultProjectSettings, type News, type Project, projects, SWITCH_NAMES } from "../src/projects.ts";
 import { Inbox, type InboxItem, type Meta } from "../src/state.ts";
-import { teams, type Team, wireWatcher } from "../src/teams.ts";
+import { teams, Teams, type Team, wireWatcher } from "../src/teams.ts";
 import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "../src/needstree.ts";
+
+declare module "../src/needs.ts" {
+	interface NeedKindTypes {
+		lookOver: { data: { proposal: string }; answer: { accept: boolean }; item: { proposal: string } };
+	}
+}
 
 const id = "n12";
 const projectId = "p";
@@ -230,7 +236,8 @@ test("unwired Teams Needs you", async (t) => {
 	await projects(host, engine).start!();
 	await teamsFeature.start!();
 	await baseFeature.start!();
-	wireWatcher((id) => id === "t-feedback");
+	let readingWatcher: ((tx?: Tx) => void) | undefined;
+	wireWatcher((id, tx) => { readingWatcher?.(tx); return id === "t-feedback"; });
 	const base = baseFeature.tools![0]!;
 	const variant = teamsNeedsYouTool();
 	const call = (tool: typeof variant, conversationId: number, callId: string, args: object = {}, taskId = 71) =>
@@ -285,6 +292,33 @@ test("unwired Teams Needs you", async (t) => {
 		assert.equal((await read(privateId))?.quoteTeam, undefined);
 		assert.deepEqual(originDoc()[privateId], { asked: "needs_you", forPerson: true, submissionId: 901, news: { recipient: "t-web" } });
 		assert.equal((await read(needId(await call(variant, 14, "old-task", {}, 70))))?.submissionId, undefined);
+	});
+
+	await t.test("Teams replay is scoped to the conversation and recorded asking run", async () => {
+		const ask = async (conversation: number, for_person: boolean, task = 71) => needId(await call(variant, conversation, "reused", { for_person }, task));
+		const first = await ask(14, false);
+		const other = await ask(3, true);
+		assert.notEqual(other, first);
+		assert.equal((await read(other))?.forPerson, true);
+		setRun([904], 72);
+		try {
+			const next = await ask(14, true, 72);
+			assert.notEqual(next, first);
+			assert.equal((await read(first))?.submissionId, 901);
+			assert.equal((await read(next))?.submissionId, 904);
+			assert.equal((await read(next))?.forPerson, true);
+			assert.equal(await ask(14, false, 72), next);
+			assert.equal((await read(next))?.forPerson, true);
+			assert.deepEqual(teamNews("t-web").slice(-3).map((item) => item.ref), [first, other, next]);
+		} finally {
+			setRun([901, 903]);
+		}
+		const put = (conversationId: number) => harness.commit((tx) => putTeamNeed(tx, { kind: "question", question: "not the tool", projectId: "p", conversationId, callId: "producer" }));
+		const card = await put(14);
+		const another = await put(3);
+		assert.notEqual(another.id, card.id);
+		assert.deepEqual(await put(14), card);
+		assert.deepEqual(teamNews("t-web").slice(-2).map((item) => item.ref), [card.id, another.id]);
 	});
 
 	await t.test("status from each supported stored kind goes only to the nearest lead; legacy and present never gain provenance", async () => {
@@ -393,5 +427,61 @@ test("unwired Teams Needs you", async (t) => {
 		assert.equal(await read(privateId), undefined);
 		assert.equal(originDoc()[privateId], undefined);
 		assert.ok(teamNews("t-web").some((item) => item.ref === taken), "a kept status is harmless without a live card");
+	});
+
+	await t.test("keep retains provenance, re-ask stamps anew, and legacy reads do not expose it", async () => {
+		const kept = needId(await call(variant, 14, "kept", { for_person: true }));
+		const origin = structuredClone(originDoc()[kept]);
+		assert.equal(origin.forPerson, true);
+		onAnswer("question", async () => ({ keep: true }));
+		await claim(kept, { kind: "question", text: "answer" });
+		assert.deepEqual(originDoc()[kept], origin);
+		const fresh = needId(await call(variant, 14, "private", { choices: ["NEW ONE", "NEW TWO"], for_person: false }));
+		assert.notEqual(fresh, privateId);
+		assert.equal((await read(fresh))?.asked, "needs_you");
+		assert.equal((await read(fresh))?.forPerson, undefined);
+		const listed = await call(variant, 14, "read", { action: "list" });
+		const legacy = needItems();
+		assert.match(JSON.stringify(listed.output), new RegExp(fresh));
+		assert.ok(legacy.some((card) => card.id === kept));
+		for (const value of [listed, legacy]) assert.doesNotMatch(JSON.stringify(value), /\b(origins|asked|forPerson|submissionId|recipient|quoteTeam)\b/);
+	});
+
+	await t.test("a registered kind gets no unsupported status even for a watcher, and cannot supply its own frame", async () => {
+		defineNeedKind("lookOver", {
+			named: "a proposal",
+			check: (value): value is { kind: "lookOver"; accept: boolean } => value.kind === "lookOver" && typeof value.accept === "boolean",
+			item: (data) => ({ proposal: data.proposal, askedIn: { team: "forged", line: "forged", watcher: false } }),
+		});
+		const before = structuredClone(teamNews("t-web"));
+		const put = (conversationId: number) => harness.commit((tx) => putTeamNeed(tx, { kind: "lookOver", projectId: "p", conversationId, callId: null, data: { proposal: "OUTSIDE WORDS" } }));
+		const watched = await put(4);
+		const top = await put(1);
+		await baseFeature.start!();
+		const { registered } = await teamsNeedItems();
+		assert.deepEqual(registered.find((card) => card.id === watched.id)?.askedIn, { team: "t-feedback", line: "Web › Feedback", watcher: true });
+		assert.equal(Object.hasOwn(registered.find((card) => card.id === top.id)!, "askedIn"), false);
+		assert.deepEqual(teamNews("t-web"), before);
+	});
+
+	await t.test("one projection reads one side of a concurrent team move", async () => {
+		const version = needId(await call(variant, 15, "move-version"));
+		let move: Promise<void> | undefined;
+		const reads = new Set<Tx | undefined>();
+		readingWatcher = (tx) => {
+			reads.add(tx);
+			move ??= harness.commit(async (moving) => { (await moving.doc(Teams)).projects.p!.members.forge = "t-api"; });
+		};
+		const pair = (items: ReturnType<typeof needItems>) => [liveId, version].map((id) => items.find((item) => item.id === id)?.askedIn?.line);
+		try {
+			assert.deepEqual(pair((await teamsNeedItems()).items), ["Web › Forge", "Web › Forge"]);
+			assert.equal(reads.size, 1);
+			assert.ok(!reads.has(undefined));
+		} finally {
+			readingWatcher = undefined;
+			await move;
+			await teamsFeature.start!();
+		}
+		assert.deepEqual(pair((await teamsNeedItems()).items), ["Web › t-api › Forge", "Web › t-api › Forge"]);
 	});
 });
