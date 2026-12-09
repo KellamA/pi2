@@ -103,7 +103,7 @@ import {
 	remoteHooks,
 	requestLogged,
 	sessionsChanged,
-	summarize,
+	summarize, describeDeviceAction,
 	unknownListWords,
 	DEVICE_FAULT,
 	DEVICE_FAULT_AFTER,
@@ -1359,8 +1359,7 @@ function faultAfterAnswer(device: string, path: DevicePath, method: string, erro
 function requestFaulted(device: string, path: DevicePath, method: string, params: unknown): void {
 	const given = (typeof params === "object" && params !== null && !Array.isArray(params) ? params : {}) as Params;
 	const named = requestLogged(method);
-	// A request refused for its text is summarized by its method alone: a summary reads the title, path or folder it names.
-	const summary = typedRefusal(method, given) === null ? summarize(named, given) : `${named}: refused for the text it carries`;
+	const summary = summarize(named, typedRefusal(method, given) !== null);
 	void logDevice({ device, path, method: named, summary, presence: true, outcome: "failed", why: DEVICE_LINE_FAILED }).catch((error) =>
 		log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 	);
@@ -1745,11 +1744,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	};
 	const answer = tooLong === null ? deviceMay(method, params as Params, gate) : "no";
 	// The log's own names (a pairing, an offer of a Face ID key) are the engine's to write: a device's are "unknown" (#786).
-	// A request refused for its text is summarized by its method alone: a summary reads the title, path or folder it
-	// names, which would clean and mask the whole of what was refused (#940's security read).
-	const requestSummary = () => tooLong === null ? summarize(requestLogged(method), params as Params) : `${requestLogged(method)}: refused for the text it carries`;
+	const requestSummary = summarize(requestLogged(method), tooLong !== null);
 	const record = (outcome: "done" | "refused" | "failed", why?: string) =>
-		void logDevice({ device: deviceId, path, method: requestLogged(method), summary: requestSummary(), presence: true, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
+		void logDevice({ device: deviceId, path, method: requestLogged(method), summary: requestSummary, presence: true, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
 	if (tooLong !== null) {
@@ -1777,7 +1774,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	};
 	if (refuseGone()) return "refused";
 	// A side chat the device cannot reach looks absent on both paths and in the device's log.
-	const unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null);
+	let withdrawnFrom: number | undefined;
+	const unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null,
+		method === "withdraw" ? (id) => { withdrawnFrom = id; } : undefined);
 	if (refuseGone()) return "refused";
 	if (unavailable !== undefined || answer === "no") {
 		const why = unavailable ?? ONLY_ON_THE_MAC;
@@ -1836,11 +1835,15 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			return "refused";
 		}
 	}
-	const summary = logged ? summarize(requestLogged(method), params, sideChat || method === "sideChat.open") : "";
+	// Stopping a follow uses the existing activity's project, not the request's unused projectId.
+	const stopsFollow = logged && method === "pushes.follow" && params.on === false;
+	const follow = stopsFollow ? pushes?.followForLog(deviceId, params.activity) : undefined;
+	const logParams = stopsFollow ? { ...params, projectId: follow?.projectId } : params;
+	const words = logged ? describeDeviceAction(requestLogged(method), logParams, sideChat || method === "sideChat.open", withdrawnFrom) : { summary: requestSummary };
 	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
 	const widens = answer === "face";
 	const writeLog = (outcome: "done" | "failed", why?: string) =>
-		logDevice({ device: deviceId, path, method, summary, presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
+		logDevice({ device: deviceId, path, method, ...(outcome === "done" && (follow?.stillLive() ?? true) ? words : { summary: requestSummary }), presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
 	// deviceHolds just checked that the device is still paired.
@@ -1868,7 +1871,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		else answerOnce({ result: { mimeType: picture.mimeType } }, picture.data);
 		// The folders offered, as this device was sent them, masked (#1464): what its next choice of one is checked against.
 		if (method === "projects.folders") offeredToDevice(deviceId, foldersSent(result));
-		if (widens) notify("widening", device.id, `${device.name}: ${summary}`);
+		if (widens) notify("widening", device.id, words.summary);
 		// A fault in a step after the answer, for a test (#905): `PI2_DEVICE_FAULT_AFTER`'s method, asked with the id
 		// "after-answer", throws here so that engine/test/devices.ts meets the one-answer-per-id rule. A development
 		// engine only; a release one ignores it.
@@ -1888,7 +1891,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		answerOnce(refused);
 		if (widens) {
 			try {
-				notify("widening", device.id, `${device.name} tried: ${summary}`);
+				notify("widening", device.id, requestSummary);
 			} catch (again) {
 				// The refusal has gone out: a fault in the notice after it sends nothing more, and is said after the answer.
 				faultAfterAnswer(device.id, path, method, again);

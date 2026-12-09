@@ -1169,12 +1169,35 @@ public struct UsageSummary: Codable, Equatable, Sendable {
     /// recording that does not have it.
     public var chats: Spend? = nil
     public var projects: [ProjectSpend]? = nil
+    /// The same team spending projection as `teams`, keyed by project. Nothing is inferred from project spend.
+    public var teamSpend: [String: TeamSpendRow]? = nil
     public let conversations: [ConversationRow]
     public let total: Spend
     public let today: Spend
     public let days: [Day]
     public let budget: Budget
     public let overBudget: Bool
+}
+
+extension UsageSummary {
+    private enum CodingKeys: String, CodingKey {
+        case models, agents, chats, projects, teamSpend, conversations, total, today, days, budget, overBudget
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        models = try fields.decode([ModelRow].self, forKey: .models)
+        agents = try fields.decode([AgentRow].self, forKey: .agents)
+        chats = try fields.decodeIfPresent(Spend.self, forKey: .chats)
+        projects = try fields.decodeIfPresent([ProjectSpend].self, forKey: .projects)
+        teamSpend = fields.teamRowsByID(TeamSpendRow.self, forKey: .teamSpend)
+        conversations = try fields.decode([ConversationRow].self, forKey: .conversations)
+        total = try fields.decode(Spend.self, forKey: .total)
+        today = try fields.decode(Spend.self, forKey: .today)
+        days = try fields.decode([Day].self, forKey: .days)
+        budget = try fields.decode(Budget.self, forKey: .budget)
+        overBudget = try fields.decode(Bool.self, forKey: .overBudget)
+    }
 }
 
 public struct McpServer: Codable, Equatable, Identifiable, Sendable {
