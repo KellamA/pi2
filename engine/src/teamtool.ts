@@ -5,7 +5,7 @@ import { defineDoc, type Harness, type TaskId, type Tx } from "@earendil-works/p
 import { isPutAway } from "./archive.ts";
 import { checkSwitchIn, PERMISSION_CHANGED, Projects, requireSwitch, type SwitchAsk, switchSiteIn } from "./projects.ts";
 import { Agents, Library, runsAs } from "./state.ts";
-import { aboveOf, activeIn, directlyUnder, isWatcher, listNow, pathOf, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, type WorkRef } from "./teams.ts";
+import { aboveOf, directlyUnder, isWatcher, listNow, pathOf, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, type Team, type WorkRef } from "./teams.ts";
 import { Wakes } from "./wakes.ts";
 
 export type Handoff = {
@@ -207,7 +207,7 @@ export type TeamWriteResult = { text: string; details?: { handoff: string; messa
 
 const confirmedName = (tx: Tx, projectId: string, team: string) => team === projectId ? "Orchestrator" : teamName(team, tx);
 type HandoffLabel = Pick<Handoff, "id" | "title">;
-const handoffLabel = ({ id, title }: HandoffLabel) => `${id} “${title}”`;
+const handoffLabel = ({ id, title }: HandoffLabel) => `${id} “${title.replace(/[\r\n\u2028\u2029]+/gu, " ").replaceAll("”", "’")}”`;
 const handoffFrom = (sender: string, row: HandoffLabel) => `${sender} gave you ${handoffLabel(row)}:`;
 const fromFor = ({ team, agentId }: TeamCaller, { conversationId, callId }: TeamWriteSite) => ({ team, agentId, conversationId, callId });
 const oneLine = (text: unknown): text is string => typeof text === "string" && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text);
@@ -316,7 +316,7 @@ function startQuestion(call: TeamCall): string {
 async function writePrepared(tx: Tx, task: TaskId, { call, name }: Awaited<ReturnType<typeof prepare>>): Promise<TeamCallReceipt> {
 	const sender = call.kind === "cancel" ? await confirmedName(tx, call.projectId, call.from.team) : undefined;
 	return recordTeamCallIn(tx, task, call, (message, handoff) => {
-		const label = handoff === undefined ? undefined : handoffLabel(handoff);
+		const label = handoff === undefined ? undefined : `${handoff.id} “${handoff.title}”`;
 		switch (call.kind) {
 			case "message": return `${label === undefined ? `Told ${name}.` : `Opened ${label} for ${name}.`} ${name} reads it with team list: pi² does not wake it for this yet.`;
 			case "report": return call.to === "person" ? "Reported to the person. Orchestrator is told only that you reported."
@@ -385,39 +385,70 @@ export type TeamItemsToGive = {
 	at?: number;
 };
 
-/** Only pass ids for this destination, after any admission check. The caller commits placement with this result. */
-export async function giveTeamItems(tx: Tx, { ids, by = "wake", select, at = Date.now() }: TeamItemsToGive, conversationId: number):
-	Promise<{ given: GivenTeamItem[]; letGo: string[] }> {
-	const given: GivenTeamItem[] = [], letGo: string[] = [], eligible: GivenTeamItem[] = [];
-	if (ids.length === 0) return { given, letGo };
-	const doc = await tx.doc(Handoffs);
-	const receiver = await currentTeamCallerIn(tx, conversationId).catch((error: unknown) => {
+async function teamTreeIn(tx: Tx, projectId: string, caller?: string) {
+	const { entry, preview } = await storedProjectTeamsIn(tx, projectId);
+	const project = (await tx.doc(Projects)).projects[projectId];
+	const { agents } = await tx.doc(Agents);
+	const rows = new Map<string, Team>(), children = new Map<string, Team[]>(), levels = new Map<string, number>();
+	const owner = new Map<number, string | null>(), below: Team[] = [];
+	const claim = (id: number | null, team: string) => {
+		if (id !== null) owner.set(id, !owner.has(id) || owner.get(id) === team ? team : null);
+	};
+	if (project !== undefined) for (const id of [project.conversation, ...project.earlier]) claim(id, projectId);
+	for (const [id, row] of Object.entries(entry?.teams ?? {})) {
+		if (row?.id !== id || row.projectId !== projectId || id === projectId) continue;
+		rows.set(id, row);
+		for (const conversation of [row.conversation, ...row.earlier]) claim(conversation, id);
+		if (row.removedAt !== undefined) continue;
+		const siblings = children.get(row.above) ?? [];
+		siblings.push(row);
+		children.set(row.above, siblings);
+	}
+	for (const siblings of children.values()) siblings.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+	const visit = (id: string, level: number, under = false) => {
+		levels.set(id, level);
+		for (const child of children.get(id) ?? []) {
+			if (under || id === caller) below.push(child);
+			visit(child.id, level + 1, under || id === caller);
+		}
+	};
+	if (preview && project !== undefined) visit(projectId, 0);
+	return { projectId, rows, children, levels, owner, below, earlier: (id: string) => (id === projectId ? project?.earlier : rows.get(id)?.earlier) ?? [],
+		name: (id: string) => id === projectId ? "Orchestrator" : agents[rows.get(id)!.lead]?.name ?? rows.get(id)!.lead };
+}
+
+type TeamTree = Awaited<ReturnType<typeof teamTreeIn>>;
+
+/** Pass admitted destination candidates in the commit that gives them. A foreign id is ignored, never discarded. */
+export async function giveTeamItems(tx: Tx, items: TeamItemsToGive, conversationId: number) {
+	const projectId = (await tx.doc(Library)).conversations[String(conversationId)]?.projectId;
+	if (projectId === undefined || items.ids.length === 0) return { given: [], letGo: [] };
+	const current = await currentTeamCallerIn(tx, conversationId).catch((error: unknown) => {
 		if (!(error instanceof Error) || error.message !== NOT_LEAD) throw error;
 		return undefined;
 	});
-	const access = new Map<string, { up: boolean; down: boolean }>();
+	const tree = await teamTreeIn(tx, projectId);
+	return giveIn(tx, await tx.doc(Handoffs), items, conversationId, tree, current?.team ?? tree.owner.get(conversationId), current !== undefined);
+}
+
+async function giveIn(tx: Tx, doc: HandoffsDoc, { ids, by = "wake", select, at = Date.now() }: TeamItemsToGive,
+	conversationId: number, tree: TeamTree, team: string | null | undefined, current: boolean) {
+	const given: GivenTeamItem[] = [], letGo: string[] = [], eligible: GivenTeamItem[] = [];
+	const watchers = new Map<string, boolean>();
 	for (const id of new Set(ids)) {
 		const message = doc.messages[id];
-		if (message?.given !== null || message.to === "person") continue;
-		const { projectId, from, kind, to } = message;
+		if (message?.given !== null || message.to !== team || message.to === "person" || message.projectId !== tree.projectId) continue;
+		const { from, kind, to } = message;
 		const handoff = message.handoff === null ? undefined : doc.handoffs[message.handoff];
-		let allowed = false;
-		if (receiver?.projectId === projectId && receiver.team === to) {
-			let direction = access.get(from.team);
-			if (direction === undefined) {
-				const live = from.team === projectId || await activeIn(tx, projectId, from.team);
-				direction = { up: live && await aboveOf(to, tx) === from.team,
-					down: live && await aboveOf(from.team, tx) === to && !(await isWatcher(from.team, tx)) };
-				access.set(from.team, direction);
-			}
-			allowed = kind === "report" ? direction.down : direction.up;
-		}
-		if (!allowed) {
+		const adjacent = current && tree.levels.has(from.team) && (kind === "report"
+			? tree.rows.get(from.team)?.above === to : tree.rows.get(to)?.above === from.team);
+		if (adjacent && kind === "report" && !watchers.has(from.team)) watchers.set(from.team, await isWatcher(from.team, tx));
+		if (!adjacent || (kind === "report" && watchers.get(from.team) === true)) {
 			delete doc.messages[id];
 			if (handoff !== undefined) handoff.thread = handoff.thread.filter((key) => key !== id);
 			letGo.push(id);
 		} else {
-			eligible.push({ message, handoff: handoff && { id: handoff.id, title: handoff.title }, sender: await confirmedName(tx, projectId, from.team) });
+			eligible.push({ message, handoff: handoff && { id: handoff.id, title: handoff.title }, sender: tree.name(from.team) });
 		}
 	}
 	eligible.sort((a, b) => a.message.at - b.message.at || Number(a.message.id.slice(1)) - Number(b.message.id.slice(1)));
@@ -431,17 +462,22 @@ export async function giveTeamItems(tx: Tx, { ids, by = "wake", select, at = Dat
 	const taken = new Set([...letGo, ...(by === "read" ? given.map(({ message }) => message.id) : [])].map((id) => `team:${id}`));
 	if (taken.size !== 0) {
 		const { arrived } = await tx.doc(Wakes);
-		for (const [id, queue] of Object.entries(arrived)) {
+		const { conversations } = await tx.doc(Library);
+		// Placement can still route earlier arrivals. Only Team.earlier or Project.earlier, with matching Library project and unique ownership, proves that lineage.
+		const earlier = current && team != null ? tree.earlier(team).filter((id) => tree.owner.get(id) === team && conversations[String(id)]?.projectId === tree.projectId) : [];
+		for (const id of [conversationId, ...earlier]) {
+			const queue = arrived[String(id)];
+			if (queue === undefined) continue;
 			const left = queue.filter((item) => item.kind !== "team" || !taken.has(item.key));
 			if (left.length === queue.length) continue;
-			if (left.length === 0) delete arrived[id];
-			else arrived[id] = left;
+			if (left.length === 0) delete arrived[String(id)];
+			else arrived[String(id)] = left;
 		}
 	}
 	return { given, letGo };
 }
 
-/** 15.8's shared lines: the attributed body is separate from pi²'s line. */
+/** 15.8's shared lines: the attributed body is separate from pi²'s line. Piece 22 may append independent evidence separately. */
 export function teamItemText({ message, handoff, sender }: GivenTeamItem): string {
 	const label = handoff === undefined ? "" : handoffLabel(handoff);
 	const words = message.text === "" ? "" : `\n${message.text}`;
@@ -472,17 +508,25 @@ const needCount = (n: number) => `${n} ${n === 1 ? "needs" : "need"} the person`
 const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const dayMonth = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" });
 const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-const dated = (at: number) => `${dayMonth.format(at)} ${clock.format(at)}`;
+const listTime = (at: number, now: number) => new Date(at).toDateString() === new Date(now).toDateString()
+	? clock.format(at) : `${dayMonth.format(at)} ${clock.format(at)}`;
 
 function outgoingLine(row: Handoff, name: string, doc: HandoffsDoc, now: number): string {
 	const prefix = `${handoffLabel(row)} to ${name}: ${row.state}`;
-	if (row.closedAt !== null) return `${prefix} ${dated(row.closedAt)}.`;
-	const last = row.thread.map((id) => doc.messages[id]).findLast((msg) => msg?.kind === "report");
+	if (row.closedAt !== null) return `${prefix} ${listTime(row.closedAt, now)}.`;
+	let last: TeamMessage | undefined, blockedAt: number | undefined;
+	for (const id of row.thread) {
+		const message = doc.messages[id];
+		if (message?.kind !== "report") continue;
+		blockedAt = message.outcome === "blocked" ? blockedAt ?? message.at : undefined;
+		last = message;
+	}
+	// updatedAt includes asks and more reports on the same state; use the retained transition instead.
+	const since = row.state === "blocked" ? blockedAt ?? row.createdAt : row.createdAt;
 	const stale = now - (last?.at ?? row.createdAt) >= DAY;
-	const lastAt = last === undefined ? "" : stale || dayMonth.format(last.at) !== dayMonth.format(row.createdAt) ? dated(last.at) : clock.format(last.at);
 	const summary = last === undefined ? (stale ? "no report in a day" : "no report yet")
-		: `last report ${lastAt}, ${last.outcome}${stale ? "; no report in a day" : ""}`;
-	return `${prefix} since ${dated(row.createdAt)}; ${summary}.`;
+		: `last report ${listTime(last.at, now)}, ${last.outcome}${stale ? "; no report in a day" : ""}`;
+	return `${prefix} since ${listTime(since, now)}; ${summary}.`;
 }
 
 /** The arguments are deliberately opaque: list takes no information from them, including caller identity. */
@@ -495,46 +539,65 @@ export async function runTeamList(site: TeamListSite, _args: unknown, readers: T
 		const key = teamCallKey(callId), prior = results[key];
 		if (prior !== undefined) return { text: ownedReceipt(prior, from).text };
 		const { projectId, team } = caller;
-		const name = (id: string) => confirmedName(tx, projectId, id);
-		const above = await aboveOf(team, tx);
+		const tree = await teamTreeIn(tx, projectId, team), { name, children, levels, below } = tree;
+		const above = tree.rows.get(team)?.above, direct = new Set(children.get(team)?.map(({ id }) => id));
 		const doc = await tx.doc(Handoffs);
-		const handoffs = Object.values(doc.handoffs).filter((row) => row.projectId === projectId);
-		const incoming = handoffs.filter((row) => row.to === team && liveHandoff(row) && row.from === above);
-		const incomingIds = new Set(incoming.slice(0, LIST_LIMIT).map((row) => row.id));
+		const sent: Handoff[] = [], live = new Map<string, Handoff>(), closedIds = new Set<string>(), open = new Map<string, number>();
+		for (const row of Object.values(doc.handoffs)) {
+			if (row.projectId !== projectId) continue;
+			const active = liveHandoff(row);
+			if (active) for (const id of [row.from, row.to]) open.set(id, (open.get(id) ?? 0) + 1);
+			if (row.from === team && (active || (row.closedAt !== null && now - row.closedAt <= DAY))) sent.push(row);
+			if (row.to === team && row.from === above) {
+				if (active) live.set(row.id, row);
+				else closedIds.add(row.id);
+			}
+		}
 		const ids = Object.values(doc.messages).filter((row) => row.projectId === projectId && row.to === team && row.given === null).map((row) => row.id);
-		let reports = 0, informs = 0;
-		const { given } = await giveTeamItems(tx, { ids, by: "read", at: now, select: (eligible) => eligible.filter(({ message: m }) => {
-			if (m.kind === "report") return reports++ < LIST_LIMIT;
-			if (m.handoff !== null && incomingIds.has(m.handoff)) return true;
-			return (m.handoff === null || m.kind === "cancel") && informs++ < LIST_LIMIT;
-		}).map(({ message }) => message.id) }, conversationId);
+		const incoming = new Map<string, Handoff>();
+		let reports = 0, informs = 0, closedMessages = 0;
+		const { given } = await giveIn(tx, doc, { ids, by: "read", at: now, select: (eligible) => {
+			// Eligibility is checked before a waiting message can give its hand-off priority.
+			for (const { message: m } of eligible) {
+				if (incoming.size === LIST_LIMIT) break;
+				if (m.kind !== "report" && m.handoff !== null && live.has(m.handoff)) incoming.set(m.handoff, live.get(m.handoff)!);
+			}
+			for (const [id, row] of live) {
+				if (incoming.size === LIST_LIMIT) break;
+				incoming.set(id, row);
+			}
+			return eligible.filter(({ message: m }) => {
+				if (m.kind === "report") return reports++ < LIST_LIMIT;
+				if (m.handoff === null) return informs++ < LIST_LIMIT;
+				return incoming.has(m.handoff) || (closedIds.has(m.handoff) && closedMessages++ < LIST_LIMIT - incoming.size);
+			}).map(({ message }) => message.id);
+		} }, conversationId, tree, team, true);
 		const lines: string[] = [];
 		const section = async <T>(rows: readonly T[], line: (row: T) => string | Promise<string>) => {
 			for (const row of rows.slice(0, LIST_LIMIT)) lines.push(await line(row));
 			if (rows.length > LIST_LIMIT) lines.push(`and ${rows.length - LIST_LIMIT} more`);
 		};
-		await section(await teamsUnder(team, tx), async (id) => {
-			const path = await pathOf(id, tx);
-			const parent = path.at(-2)!;
-			const under = parent === team ? "under you" : `under ${await name(parent)}`;
-			const head = `${await name(id)} (`;
+		await section(below, async ({ id, above: parent }) => {
+			const under = parent === team ? "under you" : `under ${name(parent)}`;
+			const head = `${name(id)} (`;
 			const state = await readers.leadState(tx, id);
 			if (await isWatcher(id, tx)) {
 				const { proposals, questions } = await readers.watcherCounts(tx, id);
 				return `${head}a watcher, ${under}): ${state}; ${count(proposals, "proposal")} waiting; ${count(questions, "question")} for the person.`;
 			}
-			const open = handoffs.filter((row) => liveHandoff(row) && (row.from === id || row.to === id)).length;
-			return `${head}${under}; level ${path.length - 1}): ${state}; ${needCount(await readers.needsPerson(tx, id))}; list ${await readers.listName(tx, await listNow(id, tx))}; ${count(open, "open hand-off")}.`;
+			return `${head}${under}; level ${levels.get(id)}): ${state}; ${needCount(await readers.needsPerson(tx, id))}; list ${await readers.listName(tx, await listNow(id, tx))}; ${count(open.get(id) ?? 0, "open hand-off")}.`;
 		});
-		await section(above === null ? [] : (await directlyUnder(above, tx)).filter((id) => id !== team), async (id) =>
-			`Beside you: ${await name(id)} (${await readers.leadState(tx, id)}, ${needCount(await readers.needsPerson(tx, id))}).`);
-		await section(handoffs.filter((row) => row.from === team && (liveHandoff(row) || (row.closedAt !== null && now - row.closedAt <= DAY))),
-			async (row) => outgoingLine(row, await name(row.to), doc, now));
-		await section(incoming, async (row) => {
+		await section((above === undefined ? [] : children.get(above) ?? []).filter(({ id }) => id !== team), async ({ id }) =>
+			`Beside you: ${name(id)} (${await readers.leadState(tx, id)}, ${needCount(await readers.needsPerson(tx, id))}).`);
+		await section(sent, (row) => outgoingLine(row, direct.has(row.to) ? name(row.to) : "a lead no longer under you", doc, now));
+		await section([...incoming.values()], (row) => {
 			const unread = given.filter(({ message }) => message.kind !== "report" && message.handoff === row.id);
-			return unread.length === 0 ? handoffFrom(await name(row.from), row) : unread.map(teamItemText).join("\n");
+			return unread.length === 0 ? handoffFrom(name(row.from), row) : unread.map(teamItemText).join("\n");
 		});
-		lines.push(...given.filter(({ message }) => message.kind !== "report" && (message.handoff === null || !incomingIds.has(message.handoff))).map(teamItemText));
+		lines.push(...given.filter(({ message }) => message.kind !== "report" && message.handoff !== null && closedIds.has(message.handoff)).map(teamItemText));
+		const receivedCount = live.size + closedMessages;
+		if (receivedCount > LIST_LIMIT) lines.push(`and ${receivedCount - LIST_LIMIT} more`);
+		lines.push(...given.filter(({ message }) => message.kind !== "report" && message.handoff === null).map(teamItemText));
 		if (informs > LIST_LIMIT) lines.push(`and ${informs - LIST_LIMIT} more`);
 		lines.push(...given.filter(({ message }) => message.kind === "report").map(teamItemText));
 		if (reports > LIST_LIMIT) lines.push(`and ${reports - LIST_LIMIT} more`);

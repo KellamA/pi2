@@ -631,8 +631,8 @@ async function lists(check: (f: Awaited<ReturnType<typeof listFixture>>) => Prom
 	await calls(async (f) => check(await listFixture(f)));
 }
 async function listFixture(f: Awaited<ReturnType<typeof teamFixture>>) {
-	const list = async (conversationId: number, callId: string, facts: Partial<TeamListReaders> = {}, args: unknown = {}, now = dec7(16)) =>
-		(await runTeamList({ api: { commit: f.commit }, context, task: f.task, callId, conversationId }, args, { ...listFacts, ...facts }, now)).text;
+	const list = async (conversationId: number, callId: string, facts: Partial<TeamListReaders> = {}, args: unknown = {}, now = dec7(16), commit = f.commit) =>
+		(await runTeamList({ api: { commit }, context, task: f.task, callId, conversationId }, args, { ...listFacts, ...facts }, now)).text;
 	const give = (conversationId: number, ...ids: string[]) => f.commit((tx) => giveTeamItems(tx, { ids, at: dec7(16) }, conversationId), context);
 	const write = (callId: string, call: TeamCall, at = dec7(14, 2)) => f.write(f.task, { ...call, from: { ...call.from, callId } }, at);
 	const arrived = (id: number, ...ids: string[]) => f.change(async (tx) => {
@@ -648,7 +648,7 @@ await test("list renders the five parts in contract words; beside you shows stat
 	await change(async (tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[webTeam]!.list = "above"; });
 	const incoming = await write("from-root", { ...opening, title: "Order history" });
 	const sibling = await write("to-web", { ...opening, to: webTeam, title: "SIBLING TITLE", text: "SIBLING BODY" });
-	const sent = await write("to-payments", { ...opening, from: lead, to: paymentsTeam, title: "Saved carts endpoint" });
+	const sent = await write("to-payments", { ...opening, from: lead, to: paymentsTeam, title: "Saved carts endpoint" }, new Date(2025, 11, 6, 14, 2).getTime());
 	await write("ask-root", { ...follow, handoff: incoming.handoff! }, dec7(15));
 	await write("inform", { ...opening, inform: true, text: "A separate instruction" });
 	const payments = { team: paymentsTeam, agentId: "payments", conversationId: 4, callId: "unused" };
@@ -662,7 +662,7 @@ await test("list renders the five parts in contract words; beside you shows stat
 		"Payments (under you; level 2): idle; 0 need the person; list Payments; 1 open hand-off.",
 		"Beside you: Web (working, 2 need the person).",
 		"Beside you: Feedback (idle, 0 need the person).",
-		`${sent.handoff} “Saved carts endpoint” to Payments: open since 7 Dec 14:02; last report 15:30, progress.`,
+		`${sent.handoff} “Saved carts endpoint” to Payments: open since 6 Dec 14:02; last report 15:30, progress.`,
 		`Orchestrator gave you ${incoming.handoff} “Order history”:\n${opening.text}`,
 		`Orchestrator asks how ${incoming.handoff} “Order history” stands. Answer with team report.`,
 		"Orchestrator tells you:\nA separate instruction",
@@ -674,42 +674,86 @@ await test("list renders the five parts in contract words; beside you shows stat
 		"Payments (under API; level 2): idle; 0 need the person; list Payments; 1 open hand-off.",
 		"Web (under you; level 1): working; 2 need the person; list Shop; 1 open hand-off.",
 		"Feedback (a watcher, under you): idle; 3 proposals waiting; 1 question for the person.",
-		`${incoming.handoff} “Order history” to API: open since 7 Dec 14:02; no report yet.`,
-		`${sibling.handoff} “SIBLING TITLE” to Web: open since 7 Dec 14:02; no report yet.`,
+		`${incoming.handoff} “Order history” to API: open since 14:02; no report yet.`,
+		`${sibling.handoff} “SIBLING TITLE” to Web: open since 14:02; no report yet.`,
 	].join("\n"));
+	await change(async (tx) => {
+		const web = (await tx.doc(Teams)).projects[root.team]!.teams[webTeam]!;
+		(await tx.doc(Agents)).agents.hidden = { id: "hidden", name: "SIBLING CHILD", projectId: root.team } as AgentProfile;
+		await putTeam(tx, { ...web, id: web.id.slice(0, -1) + "9", lead: "hidden", above: web.id, conversation: null });
+	});
+	await write("other project", { ...opening, projectId: "other", inform: true, text: "OTHER PROJECT" });
+	assert.doesNotMatch(await list(2, "private"), /SIBLING|OTHER PROJECT/);
 }));
 
-await test("list uses report age, not activity; recent closed hand-offs and unread cancels have their own lines", () => lists(async ({ list, write }) => {
+await test("outgoing history hides former recipients; titles stay within their quotes", () => lists(async ({ list, write, give, change, doc }) => {
+	const raw = "Quoted” then\r\n\u2028\u2029next", title = "Quoted’ then next";
+	const row = await write("sent", opening);
+	await change(async (tx) => { (await tx.doc(Handoffs)).handoffs[row.handoff!]!.title = raw; });
+	assert.match(teamItemText((await give(2, row.message)).given[0]!), new RegExp(`“${title}”:`));
+	assert.match(await list(2, "in"), new RegExp(`“${title}”:`));
+	await write("done", { ...report, handoff: row.handoff!, outcome: "done" }, new Date(2025, 11, 8, 9, 10).getTime());
+	for (const reason of ["moved", "removed"]) {
+		await change(async (tx) => {
+			const api = (await tx.doc(Teams)).projects[root.team]!.teams[apiTeam]!;
+			api.above = reason === "moved" ? webTeam : root.team;
+			if (reason === "removed") api.removedAt = 1;
+		});
+		assert.ok((await list(1, reason, {}, {}, new Date(2025, 11, 9, 8).getTime())).includes(`${row.handoff} “${title}” to a lead no longer under you: done 8 Dec 09:10.`));
+	}
+	assert.equal((await doc())?.handoffs[row.handoff!]?.title, raw);
+}));
+
+await test("list uses report age and the blocked transition; all unread messages on closed hand-offs are given", () => lists(async ({ list, write, change, doc }) => {
 	const old = await write("old", opening), stale = await write("stale", { ...opening, title: "Stale" });
-	const newer = new Date(2025, 11, 8, 9, 10).getTime();
-	const recent = await write("recent", { ...opening, title: "Recent" });
-	const cancelled = await write("cancelled", { ...opening, title: "Cancelled" }, newer);
+	const yesterday = new Date(2025, 11, 8, 9, 10).getTime(), today = new Date(2025, 11, 9, 7, 5).getTime();
+	const recent = await write("recent", { ...opening, title: "Recent", text: "Pending opener on a done hand-off" });
+	const cancelled = await write("cancelled", { ...opening, title: "Cancelled", text: "Pending opener before cancel" }, yesterday);
 	const expired = await write("expired", { ...opening, title: "EXPIRED" }, dec7(13));
+	const fallback = await write("fallback", { ...opening, title: "Fallback" }, today);
+	await change(async (tx) => { (await tx.doc(Handoffs)).handoffs[fallback.handoff!]!.state = "blocked"; });
+	await write("blocked", { ...report, handoff: stale.handoff!, outcome: "blocked" }, dec7(15));
 	await write("stale report", { ...report, handoff: stale.handoff!, outcome: "blocked" }, dec7(15, 30));
-	await write("done", { ...report, handoff: recent.handoff!, outcome: "done" }, newer);
+	await write("done", { ...report, handoff: recent.handoff!, outcome: "done" }, yesterday);
 	await write("failed", { ...report, handoff: expired.handoff!, outcome: "failed" }, dec7(13));
-	await write("cancel", { ...follow, kind: "cancel", handoff: cancelled.handoff!, text: "Not needed" }, newer);
-	const text = await list(1, "statuses", {}, {}, new Date(2025, 11, 8, 16).getTime());
+	const asked = await write("pending ask", { ...follow, handoff: cancelled.handoff! }, yesterday);
+	const stopped = await write("cancel", { ...follow, kind: "cancel", handoff: cancelled.handoff!, text: "Not needed" }, today);
+	const now = new Date(2025, 11, 9, 8).getTime();
+	const text = await list(1, "statuses", {}, {}, now);
 	assert.deepEqual(text.split("\n").filter((line) => line.startsWith("h")), [
 		`${old.handoff} “Saved carts” to API: open since 7 Dec 14:02; no report in a day.`,
-		`${stale.handoff} “Stale” to API: blocked since 7 Dec 14:02; last report 7 Dec 15:30, blocked; no report in a day.`,
+		`${stale.handoff} “Stale” to API: blocked since 7 Dec 15:00; last report 7 Dec 15:30, blocked; no report in a day.`,
 		`${recent.handoff} “Recent” to API: done 8 Dec 09:10.`,
-		`${cancelled.handoff} “Cancelled” to API: cancelled 8 Dec 09:10.`,
+		`${cancelled.handoff} “Cancelled” to API: cancelled 07:05.`,
+		`${fallback.handoff} “Fallback” to API: blocked since 07:05; no report yet.`,
 	]);
-	assert.match(await list(2, "cancelled"), new RegExp(`Orchestrator cancelled ${cancelled.handoff} “Cancelled”: stop work on it.\nNot needed`));
-	assert.doesNotMatch(await list(2, "cancel-once"), /Not needed|gave you .*Cancelled/);
+	const received = await list(2, "closed", {}, {}, now);
+	const lines = [
+		`Orchestrator gave you ${fallback.handoff} “Fallback”:`,
+		`Orchestrator gave you ${recent.handoff} “Recent”:\nPending opener on a done hand-off`,
+		`Orchestrator gave you ${cancelled.handoff} “Cancelled”:\nPending opener before cancel`,
+		`Orchestrator asks how ${cancelled.handoff} “Cancelled” stands. Answer with team report.`,
+		`Orchestrator cancelled ${cancelled.handoff} “Cancelled”: stop work on it.\nNot needed`,
+	];
+	let previous = -1;
+	for (const line of lines) { const at = received.indexOf(line); assert.ok(at > previous, line); previous = at; }
+	for (const { message } of [recent, expired, cancelled, asked, stopped]) {
+		assert.deepEqual((await doc())?.messages[message]?.given, { by: "read", at: now, conversationId: 2 });
+	}
+	assert.doesNotMatch(await list(2, "closed-once"), /Pending opener|Not needed|gave you .*Cancelled/);
 }));
 
 await test("list cuts sections independently; their overflow messages stay queued and unread", () => lists(async ({ list, write, doc, arrived, wakes }) => {
 	const overflow: string[] = [];
 	for (let n = 0; n <= 30; n++) {
-		const openingReceipt = await write(`open${n}`, { ...opening, title: `Work ${n}`, text: `Opener ${n}` });
+		const openingReceipt = await write(`open${n}`, { ...opening, title: `Work ${n}`, text: `Opener ${n}` }, dec7(14, n === 1 ? 1 : 2));
 		const inform = await write(`inform${n}`, { ...opening, inform: true, text: `Inform ${n}` });
 		const loose = await write(`report${n}`, { ...report, handoff: undefined, text: `Report ${n}` });
 		if (n === 30) overflow.push(openingReceipt.message, inform.message, loose.message);
 	}
 	await arrived(2, ...overflow.slice(0, 2));
 	const lower = await list(2, "capped");
+	assert.ok(lower.indexOf("Opener 1\n") < lower.indexOf("Opener 0\n"), "oldest pending text first, even out of allocation order");
 	const upper = await list(1, "capped-above");
 	for (const [text, shown, hidden] of [[lower, "Opener 29", "Opener 30"], [lower, "Inform 29", "Inform 30"],
 		[upper, "Work 29", "Work 30"], [upper, "Report 29", "Report 30"]] as const) {
@@ -719,34 +763,59 @@ await test("list cuts sections independently; their overflow messages stay queue
 	for (const text of [lower, upper]) assert.equal(text.split("\n").filter((line) => line === "and 1 more").length, 2);
 	for (const id of overflow) assert.equal((await doc())?.messages[id]?.given, null);
 	assert.equal((await wakes())?.arrived["2"]?.length, 3);
-	assert.match(await list(2, "next"), /Inform 30/);
+	assert.match(await list(2, "next"), /Opener 30\n[\s\S]*Inform 30/);
 	assert.match(await list(1, "next-above"), /Report 30/);
 }));
 
-await test("descendant and sibling sections each cap at thirty teams", () => lists(async ({ list, change }) => {
-	await change(async (tx) => {
-		const teams = (await tx.doc(Teams)).projects[root.team]!.teams;
-		const agents = (await tx.doc(Agents)).agents;
-		for (let n = 10; n < 41; n++) {
-			const id = `t-00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
-			const lead = `agent-${n}`;
-			agents[lead] = { id: lead, name: `Lead ${n}`, projectId: root.team } as AgentProfile;
-			await putTeam(tx, { ...teams[webTeam]!, id, lead, conversation: null, createdAt: n });
+await test("descendant and sibling caps; reads stay bounded with more senders and hand-offs", () => lists(async ({ list, change, write, commit }) => {
+	const add = async (start: number, end: number) => {
+		for (let n = start; n < end; n++) {
+			const id = `t-00000000-0000-0000-0000-${String(n).padStart(12, "0")}`, agentId = `agent-${n}`;
+			await change(async (tx) => {
+				const teams = (await tx.doc(Teams)).projects[root.team]!.teams;
+				(await tx.doc(Agents)).agents[agentId] = { id: agentId, name: `Lead ${n}`, projectId: root.team } as AgentProfile;
+				await putTeam(tx, { ...teams[webTeam]!, id, lead: agentId, conversation: null, createdAt: n });
+			});
+			const row = await write(`open${n}`, { ...opening, to: id });
+			await write(`report${n}`, { ...report, from: { ...lead, team: id, agentId }, handoff: row.handoff! });
 		}
-	});
+	};
+	const readsAt = async (call: string) => {
+		let reads = 0;
+		const counted: Harness["commit"] = (fn, ctx) => commit((tx) => fn(new Proxy(tx, { get: (target, key) => key !== "doc"
+			? Reflect.get(target, key) : (...args: unknown[]) => { reads++; return Reflect.apply(tx.doc, tx, args); } })), ctx);
+		assert.match(await list(1, call, {}, {}, dec7(16), counted), /Lead 35 .*1 open hand-off/);
+		return reads;
+	};
+	await add(10, 41);
+	const small = await readsAt("small");
 	for (const [id, extra, last] of [[1, 5, 35], [2, 3, 37]] as const) {
 		const rows = (await list(id, "team-cap" + id)).split("\n").filter((line) => id === 1 || !line.startsWith("Payments"));
-		assert.equal(rows.length, 31);
 		assert.match(rows[29]!, new RegExp(`Lead ${last} `));
 		assert.equal(rows[30], `and ${extra} more`);
 	}
+	await add(41, 103);
+	assert.equal(await readsAt("large"), small);
 }));
 
-await test("read and wake settle once in both orders, with an atomic arrived removal and durable replay", () => lists(async ({ list, write, doc, give, arrived, wakes, reopen, observeDocuments }) => {
+await test("read and wake settle once in both orders, with an atomic arrived removal and durable replay", () => lists(async ({ list, write, doc, give, arrived, wakes, reopen, observeDocuments, commit, change }) => {
 	const early = await write("early", { ...opening, inform: true, text: "Read first" });
-	await arrived(2, early.message);
+	for (const id of [2, 3, 8, 9]) await arrived(id, early.message);
+	await change(async (tx) => {
+		(await tx.doc(Teams)).projects[root.team]!.teams[apiTeam]!.earlier = [9];
+		const library = (await tx.doc(Library)).conversations;
+		library["9"] = { ...library["2"]! };
+		library["8"] = { ...library["2"]!, projectId: "other" };
+		const wakes = await tx.doc(Wakes);
+		wakes.held["2"] = { why: "stopped", since: 1 };
+		wakes.woken["2"] = [1];
+	});
 	const before = await doc(), queued = await wakes();
-	await assert.rejects(list(2, "read", { leadState: async () => { throw new Error("rollback"); } }), /rollback/);
+	assert.deepEqual(await give(3, early.message), { given: [], letGo: [] });
+	assert.deepEqual(await doc(), before);
+	assert.deepEqual(await wakes(), queued);
+	const abort: Harness["commit"] = (fn, ctx) => commit(async (tx) => { await fn(tx); throw new Error("rollback"); }, ctx);
+	await assert.rejects(list(2, "read", {}, {}, dec7(16), abort), /rollback/);
 	assert.deepEqual(await doc(), before);
 	assert.deepEqual(await wakes(), queued);
 	const changes: string[] = [];
@@ -756,8 +825,9 @@ await test("read and wake settle once in both orders, with an atomic arrived rem
 	assert.match(first, /Read first/);
 	assert.deepEqual(changes.sort(), ["pi2.handoffs", "pi2.teamListCall", "pi2.wakes"]);
 	assert.deepEqual((await doc())?.messages[early.message]?.given, { by: "read", at: dec7(16), conversationId: 2 });
-	assert.deepEqual((await wakes())?.arrived["2"]?.map((item) => item.key), ["bg:other"]);
-	assert.deepEqual((await wakes())?.seen, queued?.seen);
+	const expected = structuredClone(queued!);
+	for (const id of ["2", "9"]) expected.arrived[id] = expected.arrived[id]!.filter(({ kind }) => kind !== "team");
+	assert.deepEqual(await wakes(), expected);
 	await reopen();
 	assert.equal(await list(2, "read", { leadState: async () => assert.fail("replay must not render") }), first);
 	await assert.rejects(list(3, "read"), { message: PERMISSION_CHANGED });
@@ -803,6 +873,7 @@ await test("list ignores arguments, checks standing and watcher first, and accep
 		library["5"]!.access = "read";
 	});
 	await assert.rejects(list(6, "not-current", unread, args), { message: notLead });
+	await assert.rejects(list(7, "sub-chat", unread, args), { message: notLead });
 	await assert.rejects(list(5, "watcher", unread, args), { message: watcherOnly });
 	assert.equal(await doc(), undefined);
 	assert.equal(await list(4, "read-only", {}, args), emptyList);
