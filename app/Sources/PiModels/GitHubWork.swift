@@ -51,6 +51,8 @@ public struct GitHubPull: Identifiable, Equatable, Sendable {
     public let work: Int?
     /// Only what its row shows was read: a closed one, until it is opened (`github.show`, #599).
     public let partial: Bool
+    /// Raw list provenance, separate from the login. Only `outside` is a known tag.
+    public let authorTag: String?
 
     public var id: Int { number }
 
@@ -64,6 +66,7 @@ public struct GitHubPull: Identifiable, Equatable, Sendable {
         head = value["head"]?.stringValue ?? ""
         base = value["base"]?.stringValue ?? ""
         author = value["author"]?.stringValue ?? ""
+        authorTag = WorkWire.authorTag(value)
         state = value["state"]?.stringValue ?? "open"
         self.draft = draft
         checks = value["checks"]?.stringValue ?? "none"
@@ -151,14 +154,16 @@ public struct GitHubWork: Sendable {
     public let openPulls: [GitHubPull]
     public let closedPulls: [GitHubPull]
 
-    public init(_ value: JSONValue?) {
+    public init(_ value: JSONValue?) { self.init(value, validatedIssues: nil) }
+
+    fileprivate init(_ value: JSONValue?, validatedIssues: [WorkPiece]?) {
         state = value?["state"]?.stringValue ?? "loading"
         error = value?["error"]?.stringValue
         var read = 0.0
         if case .number(let milliseconds)? = value?["readAt"] { read = milliseconds }
         readAt = read > 0 ? Date(timeIntervalSince1970: read / 1000) : nil
         reading = value?["reading"] == .bool(true)
-        issues = (value?["issues"]?.arrayValue ?? []).compactMap(WorkPiece.init)
+        issues = validatedIssues ?? (value?["issues"]?.arrayValue ?? []).compactMap(WorkPiece.init)
         pulls = (value?["pulls"]?.arrayValue ?? []).compactMap(GitHubPull.init)
         unknown = (value?["unknown"]?.arrayValue ?? []).compactMap(GitHubUnknownWrite.init)
         grouped = ProjectWork(pieces: issues).grouped
@@ -173,4 +178,48 @@ public struct GitHubWork: Sendable {
 
     /// Nothing has been read yet, and the first read is under way: the page shows its frame, calmly, until it lands.
     public var firstRead: Bool { readAt == nil && !troubled }
+}
+
+/// Reads `github` from EngineSession.extras, with the same provenance field on project and team-list rows.
+public struct GitHubWorkLists: Sendable {
+    public struct Listing: Sendable {
+        public let projectId: String
+        public let work: GitHubWork
+    }
+
+    public let projects: [String: GitHubWork]
+    public let lists: [String: Listing]?
+
+    public init(_ event: JSONValue?) {
+        projects = WorkWire.object(event?["projects"])?.mapValues(GitHubWork.init) ?? [:]
+        lists = WorkWire.object(event?["lists"])?.compactMapValues { value in
+            guard let projectId = value["projectId"]?.stringValue, !projectId.isEmpty,
+                  WorkWire.tag(value["state"], ["ok", "loading", "signed_out", "unreachable", "rate_limited"]),
+                  value["error"] == nil || value["error"] == .null || WorkWire.strings(value, ["error"]),
+                  value["readAt"] == nil || value["readAt"] == .null || WorkWire.number(value["readAt"]),
+                  case .bool? = value["reading"],
+                  let issues = value["issues"]?.arrayValue,
+                  value["pulls"]?.arrayValue?.allSatisfy(Self.pull) == true,
+                  value["unknown"]?.arrayValue?.allSatisfy({ WorkWire.strings($0, ["intent", "summary"]) && WorkWire.number($0["at"]) }) == true
+            else { return nil }
+            let validatedIssues = issues.compactMap(WorkPiece.listItem)
+            guard issues.count == validatedIssues.count else { return nil }
+            return Listing(projectId: projectId, work: GitHubWork(value, validatedIssues: validatedIssues))
+        }
+    }
+
+    private static func pull(_ row: JSONValue) -> Bool {
+        WorkWire.id(row["number"]) && WorkWire.strings(row, ["title", "url", "head", "base"]) &&
+        WorkWire.tag(row["state"], ["open", "merged", "closed"]) &&
+        (row["draft"] == .bool(true) || row["draft"] == .bool(false)) &&
+        WorkWire.tag(row["checks"], ["passing", "failing", "pending", "none"]) &&
+        row["failingChecks"]?.arrayValue?.allSatisfy { WorkWire.strings($0, ["name", "url"]) } == true &&
+        WorkWire.tag(row["mergeable"], ["yes", "no", "unknown"]) &&
+        row["findings"]?.arrayValue?.allSatisfy {
+            WorkWire.strings($0, ["agentName", "url", "text"]) &&
+            WorkWire.tag($0["verdict"], ["approve", "changes", "comment"]) && WorkWire.number($0["at"])
+        } == true &&
+        (row["openedBy"] == .null || WorkWire.id(row["openedBy"]?["conversationId"])) &&
+        (row["work"] == .null || WorkWire.id(row["work"])) && WorkWire.partial(row)
+    }
 }
