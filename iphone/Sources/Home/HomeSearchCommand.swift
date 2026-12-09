@@ -46,7 +46,10 @@ struct HomeSearchCommand: Identifiable {
         }
     }
 
-    static func matching(_ query: String, projects: [ProjectRow], inDemo: Bool, acting: [Self] = []) -> [Self] {
+    static func matching(
+        _ query: String, projects: [ProjectRow], inDemo: Bool, acting: [Self] = [],
+        teams: TeamsEvent? = nil, agents: [AgentProfile] = []
+    ) -> [Self] {
         let needle = HomeSearch.needle(query)
         var commands: [Self] = []
         func add(_ id: String, _ title: String, _ icon: String, _ action: Action) {
@@ -57,6 +60,8 @@ struct HomeSearchCommand: Identifiable {
         add("new-project", String(localized: "New Project…"), "folder.badge.plus", .open(.newProject))
         add("dashboard", String(localized: "Go to Dashboard"), "square.grid.2x2", .open(.dashboard()))
         commands += acting
+        commands += TeamsSearchEntries.matching(needle, projects: projects, teams: teams)
+        commands += LeadSearchEntries.matching(needle, projects: projects, teams: teams, agents: agents)
         // Like the Mac, only bring in project-specific commands once there are words to match.
         if !needle.isEmpty {
             for project in HomeSearch.activeProjects(projects) {

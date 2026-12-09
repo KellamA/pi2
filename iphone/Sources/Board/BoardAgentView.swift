@@ -25,6 +25,7 @@ struct BoardAgentView: View {
                 BoardAgentForm(saved: agent, data: data)
                     // Drawn anew for another agent, so that one page's edits never land on another's.
                     .id(agentID)
+                MakeLeadButton(agentID: agent.id, projectID: projectID)
             } else {
                 BoardMissing(waiting: !data.connected || !data.loaded, title: projectID == nil ? "No such template" : "No such agent",
                              description: "Your Mac has no such agent now. It may have been deleted.")
