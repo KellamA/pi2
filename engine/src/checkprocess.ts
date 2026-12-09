@@ -1,8 +1,7 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { addAbortListener } from "node:events";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import type { Readable } from "node:stream";
 import type { CommandBinding } from "./checks.ts";
 
 type Binding = CommandBinding["handle"];
@@ -16,8 +15,9 @@ declare const preparedBrand: unique symbol;
 const prepared = new WeakMap<PreparedCommandLaunch, { binding: Binding; env: NodeJS.ProcessEnv; prove: () => LiveIdentity | undefined }>();
 const refused = <T extends string>(why: T) => ({ ok: false, why } as const);
 
-// These keys would change the launcher or dynamic loader before the approved text is evaluated.
-const startup = /^(?:PATH$|ENV$|BASH_|BASHOPTS$|SHELLOPTS$|PS4$|IFS$|CDPATH$|GLOBIGNORE$|POSIXLY_CORRECT$|LD_|DYLD_)/;
+// Refuse names that could change /bin/sh or its loader/runtime before the approved text is evaluated.
+// There is no promise about what programs called by that text read (§15.8).
+const startup = /^(?:PATH$|ENV$|BASH_|BASHOPTS$|SHELLOPTS$|PS4$|IFS$|CDPATH$|GLOBIGNORE$|POSIXLY_CORRECT$|LD_|DYLD_|Malloc|__)/;
 
 /** Snapshot selected values and their actual revisions; the opaque, one-use token contains no enumerable data. */
 export function prepareCommandLaunch(binding: Binding, values: ReadonlyMap<string, SelectedValue>, prove: () => LiveIdentity | undefined):
@@ -78,14 +78,14 @@ export async function runCommandCheck(binding: Binding, launch: PreparedCommandL
 	if (!snapshot || snapshot.binding !== binding) return refused("unavailable");
 	occupied = true;
 	try {
-		// Under Node's permission model spawn can inject NODE_OPTIONS even with an explicit env.
-		if (process.permission !== undefined) return refused("unavailable");
+		// Permission mode can inject NODE_OPTIONS; Node diagnostics can log the private spawn options.
+		if (process.permission !== undefined || process.env.NODE_DEBUG) return refused("unavailable");
 		let drift: Refusal | undefined;
 		try { drift = checkIdentity(binding, snapshot.prove()); }
 		catch { return refused("unavailable"); }
 		if (signal.aborted) return refused("interrupted");
 		if (drift) return refused(drift);
-		let child: ChildProcessByStdio<null, Readable, Readable>;
+		let child: ChildProcess;
 		try {
 			child = spawn("/bin/sh", ["-c", binding.spec.command], {
 				cwd: binding.directory.realPath, env: snapshot.env, detached: true, stdio: ["ignore", "pipe", "pipe"],
@@ -95,8 +95,9 @@ export async function runCommandCheck(binding: Binding, launch: PreparedCommandL
 	} finally { occupied = false; }
 }
 
-function collect(child: ChildProcessByStdio<null, Readable, Readable>, signal: AbortSignal): Promise<CommandProcessResult> {
+function collect(child: ChildProcess, signal: AbortSignal): Promise<CommandProcessResult> {
 	return new Promise((resolve) => {
+		child.on("error", () => stop("failed")); // Spawn may emit a deferred error even when it returned no pipes.
 		const pid = child.pid;
 		const stdout: Buffer[] = [];
 		let bytes = 0, stdoutBytes = 0;
@@ -106,8 +107,10 @@ function collect(child: ChildProcessByStdio<null, Readable, Readable>, signal: A
 
 		function group(sig: NodeJS.Signals | 0) {
 			if (gone || pid === undefined) return;
-			try { process.kill(-pid, sig); }
-			catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") gone = true; }
+			try {
+				// Node cannot pin a numeric group id; the gap between these adjacent system calls remains.
+				if (process.kill(-pid, 0) && sig !== 0) process.kill(-pid, sig);
+			} catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") gone = true; }
 		}
 		function finish() {
 			if (done) return;
@@ -117,8 +120,8 @@ function collect(child: ChildProcessByStdio<null, Readable, Readable>, signal: A
 			clearTimeout(backstop);
 			clearInterval(poll);
 			abort[Symbol.dispose]();
-			child.stdout.destroy();
-			child.stderr.destroy();
+			child.stdout?.destroy();
+			child.stderr?.destroy();
 			// Never start another command while the old group might still be live. Do not signal it later on a stale PID.
 			if (!gone) unconfirmedGroup = true;
 			if (!closed) child.unref();
@@ -133,7 +136,10 @@ function collect(child: ChildProcessByStdio<null, Readable, Readable>, signal: A
 		function stop(why?: Failure) {
 			if (done) return;
 			failure ??= why;
-			if (failure) stdout.length = 0;
+			if (failure) {
+				stdout.length = 0;
+				if (pid === undefined) return finish();
+			}
 			if (backstop === undefined) {
 				group("SIGTERM");
 				// Close is not proof: descendants can close both pipes and stay in the group.
@@ -149,15 +155,13 @@ function collect(child: ChildProcessByStdio<null, Readable, Readable>, signal: A
 			if (bytes > MAX_BYTES) return stop("overflow");
 			if (keep) { stdout.push(chunk); stdoutBytes += chunk.length; }
 		}
-		child.stdout.on("data", (chunk: Buffer) => read(chunk, true));
-		child.stderr.on("data", (chunk: Buffer) => read(chunk, false));
-		child.stdout.on("error", () => stop("failed"));
-		child.stderr.on("error", () => stop("failed"));
-		child.once("error", () => stop("failed"));
+		child.stdout?.on("data", (chunk: Buffer) => read(chunk, true)).on("error", () => stop("failed"));
+		child.stderr?.on("data", (chunk: Buffer) => read(chunk, false)).on("error", () => stop("failed"));
 		child.once("exit", (code) => stop(code === 0 ? undefined : "failed"));
 		child.once("close", (code) => { closed = true; stop(code === 0 ? undefined : "failed"); });
 		const deadline = setTimeout(() => stop("timeout"), RUN_MS);
 		const abort = addAbortListener(signal, () => stop("interrupted"));
-		if (signal.aborted) stop("interrupted");
+		if (!child.stdout || !child.stderr) stop("failed");
+		else if (signal.aborted) stop("interrupted");
 	});
 }

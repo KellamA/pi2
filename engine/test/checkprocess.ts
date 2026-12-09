@@ -16,6 +16,15 @@ const spawn = childProcess.spawn;
 const kill = process.kill.bind(process);
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 const gone = (pid: number) => assert.throws(() => kill(-pid, 0), { code: "ESRCH" });
+const realSetTimeout = setTimeout, realClearTimeout = clearTimeout;
+async function bounded<T>(result: Promise<T>): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	try {
+		return await Promise.race([result, new Promise<never>((_, reject) => {
+			timer = realSetTimeout(() => reject(new Error("Stand-in did not finish.")), 8_000);
+		})]);
+	} finally { realClearTimeout(timer); }
+}
 
 function fixture(t: TestContext, names: string[] = []) {
 	const home = realpathSync.native(mkdtempSync(join(process.env.PI2_SCRATCH ?? tmpdir(), "pi2-checkprocess-")));
@@ -36,11 +45,14 @@ function fixture(t: TestContext, names: string[] = []) {
 		return result.launch;
 	};
 	const children: ChildProcess[] = [];
+	const closes: Promise<void>[] = [];
 	const runs: ReturnType<typeof runCommandCheck>[] = [];
 	const invocations: SpawnOptions[] = [];
+	const stop = new AbortController();
+	const absent = new Set<ChildProcess>();
 	let beforeSpawn = () => {};
-	let badCwd = false;
-	const spy = t.mock.method(childProcess, "spawn", (file: string, args: string[], options: SpawnOptions) => {
+	let badCwd = false, cleaned = false, standIn: ChildProcess | undefined;
+	t.mock.method(childProcess, "spawn", (file: string, args: string[], options: SpawnOptions) => {
 		// Never run a mutation with login options, an unrecognized command, inherited env or an outsider's cwd.
 		assert.equal(file, "/bin/sh");
 		assert.deepEqual(args, ["-c", command]);
@@ -49,31 +61,55 @@ function fixture(t: TestContext, names: string[] = []) {
 		assert.deepEqual(options.stdio, ["ignore", "pipe", "pipe"]);
 		beforeSpawn();
 		invocations.push(options);
+		if (standIn) return standIn;
 		const child = spawn(file, args, badCwd ? { ...options, cwd: join(home, "missing") } : options);
 		children.push(child);
+		closes.push(new Promise((resolve) => child.once("close", () => {
+			if (child.pid !== undefined) {
+				try { kill(-child.pid, 0); } catch (error) {
+					if ((error as NodeJS.ErrnoException).code === "ESRCH") absent.add(child);
+				}
+			}
+			resolve();
+		})));
 		return child;
 	});
 	syncBuiltinESMExports();
-	t.after(async () => {
-		await Promise.allSettled(runs);
-		spy.mock.restore();
-		syncBuiltinESMExports();
-		try { for (const child of children) if (child.pid !== undefined) gone(child.pid); }
-		finally { rmSync(home, { recursive: true, force: true }); }
-	});
+	async function cleanup() {
+		if (cleaned) return;
+		cleaned = true;
+		try {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+			stop.abort();
+			// Do not wait for the mock clock to send KILL. Only groups started by this fixture are eligible.
+			for (const child of children) {
+				if (child.pid === undefined || absent.has(child)) continue;
+				try { if (kill(-child.pid, 0)) kill(-child.pid, "SIGKILL"); }
+				catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+					if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+				}
+			}
+			await bounded(Promise.all(closes));
+			for (const child of children) if (child.pid !== undefined && !absent.has(child)) gone(child.pid);
+			await bounded(Promise.allSettled(runs));
+		} finally { rmSync(home, { recursive: true, force: true }); }
+	}
+	t.after(cleanup);
 	const script = (source: string) => writeFileSync(join(folder, "probe.sh"), source);
 	script("printf fresh; :\n");
-	return { folder, alias, live, values, handle, prepare, binding, children, invocations, script,
-		before: (fn: () => void) => { beforeSpawn = fn; }, denyCwd: () => { badCwd = true; },
+	return { folder, alias, live, values, handle, prepare, binding, children, invocations, script, cleanup,
+		before: (fn: () => void) => { beforeSpawn = fn; }, denyCwd: () => { badCwd = true; }, useChild: (child: ChildProcess) => { standIn = child; },
 		node(source: string, extra: Record<string, string> = {}) {
 			writeFileSync(join(folder, "probe.cjs"), source);
 			for (const [name, text] of Object.entries(extra)) writeFileSync(join(folder, name), text);
 			script(`exec ${quote(process.execPath)} ./probe.cjs\n`);
 		},
 		run(launch = prepare(), signal = new AbortController().signal, bound = handle) {
-			const result = runCommandCheck(bound, launch, signal);
+			const result = runCommandCheck(bound, launch, AbortSignal.any([stop.signal, signal]));
 			runs.push(result);
-			return result;
+			return bounded(result);
 		},
 	};
 }
@@ -111,10 +147,30 @@ test("launches the exact text in the bound folder, with a literal private env sn
 	assert(Object.hasOwn(opts.env!, "NODE_V8_COVERAGE"));
 });
 
-for (const name of ["PATH", "BASH_ENV", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "BAD=KEY"]) test(`refuses launcher-changing or invalid selection ${name}`, (t) => {
+for (const name of ["PATH", "ENV", "BASH_ENV", "BASHOPTS", "SHELLOPTS", "PS4", "IFS", "CDPATH", "GLOBIGNORE",
+	"POSIXLY_CORRECT", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "MallocStackLogging", "__CF_USER_TEXT_ENCODING", "BAD=KEY"]) test(`refuses launcher-changing or invalid selection ${name}`, (t) => {
 	const f = fixture(t, [name]);
 	f.values.set(name, { revision: "v1", value: "fixture" });
 	assert.deepEqual(prepareCommandLaunch(f.handle, f.values, () => f.live), refusal("unavailable"));
+});
+
+test("passes ordinary selected names, including NODE_OPTIONS, with case-sensitive policy", async (t) => {
+	const values = { API_TOKEN: "fixture", http_proxy: "fixture", NODE_OPTIONS: "--no-warnings", mallocFixture: "fixture" };
+	const f = fixture(t, Object.keys(values));
+	for (const [name, value] of Object.entries(values)) f.values.set(name, { revision: "v1", value });
+	f.script('printf "%s|%s|%s|%s" "$API_TOKEN" "$http_proxy" "$NODE_OPTIONS" "$mallocFixture"\n');
+	assert.deepEqual(await f.run(), { ok: true, stdout: Buffer.from("fixture|fixture|--no-warnings|fixture") });
+});
+
+test("engine NODE_DEBUG refuses before proof and spawn", async (t) => {
+	const f = fixture(t);
+	seed(t, { NODE_DEBUG: "child_process" });
+	f.before(() => assert.fail("diagnostics must not reach spawn"));
+	let proved = false;
+	const launch = f.prepare(() => { proved = true; return f.live; });
+	assert.deepEqual(await f.run(launch), refusal("unavailable"));
+	assert.equal(proved, false);
+	assert.equal(commandCheckRunning(), false);
 });
 
 test("preparation needs a matching revision even for unset, and rejects unrepresentable values", (t) => {
@@ -177,11 +233,67 @@ test("exit, synchronous spawn and asynchronous launch errors give only the fixed
 	assert.equal(commandCheckRunning(), false);
 });
 
+test("a no-pipe spawn's deferred error gives only failed and releases the slot", async (t) => {
+	const f = fixture(t);
+	const child = new childProcess.ChildProcess();
+	f.useChild(child);
+	const running = f.run();
+	await Promise.resolve();
+	assert(child.listenerCount("error") > 0);
+	child.emit("error", Object.assign(new Error("private fixture"), { code: "EMFILE" }));
+	assert.deepEqual(await running, refusal("failed"));
+	assert.equal(commandCheckRunning(), false);
+});
+
 async function ready(child: ChildProcess) {
 	assert(child.stdout);
-	const [chunk] = await once(child.stdout, "data");
-	assert.equal(String(chunk), "ready");
+	const early = "Stand-in closed before ready.";
+	assert(child.exitCode === null && child.signalCode === null, early);
+	const abort = new AbortController();
+	const options = { signal: abort.signal };
+	try {
+		const [chunk] = await bounded(Promise.race([
+			once(child.stdout, "data", options), once(child, "close", options).then(() => { throw new Error(early); }),
+		]));
+		assert.equal(String(chunk), "ready");
+	} finally { abort.abort(); }
 }
+
+test("readiness refuses a stand-in that closes without announcing", async (t) => {
+	const f = fixture(t);
+	f.script(":\n");
+	const running = f.run();
+	await assert.rejects(ready(f.children[0]), { message: "Stand-in closed before ready." });
+	await running;
+});
+
+test("fixture cleanup reaps its stalled stand-in and removes its folder without advancing mock time", async (t) => {
+	const f = fixture(t);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	f.node('process.on("SIGTERM", () => {}); setTimeout(() => process.exit(0), 4000); process.stdout.write("ready");');
+	const running = f.run();
+	const child = f.children[0];
+	await ready(child);
+	await f.cleanup();
+	assert.deepEqual(await running, refusal("interrupted"));
+	assert.equal(child.signalCode, "SIGKILL");
+	gone(child.pid!);
+	assert.equal(existsSync(f.folder), false);
+});
+
+for (const member of [false, true]) test(`natural exit ${member ? "with" : "without"} remaining members probes before signalling`, async (t) => {
+	const f = fixture(t);
+	const calls: (NodeJS.Signals | number | undefined)[] = [];
+	// Simulate the group table after the leader's natural exit, without orphaning a process in the test.
+	t.mock.method(process, "kill", (pid: number, sig?: NodeJS.Signals | number) => {
+		assert.equal(pid, -f.children[0].pid!);
+		calls.push(sig);
+		if (sig === 0 && (!member || calls.includes("SIGTERM"))) throw Object.assign(new Error(), { code: "ESRCH" });
+		return true;
+	});
+	assert.deepEqual(await f.run(), { ok: true, stdout: Buffer.from("fresh") });
+	assert.deepEqual(calls, member ? [0, "SIGTERM", 0] : [0]);
+});
 
 test("in-flight abort signals the whole group and refuses overlap through teardown, without replay", async (t) => {
 	const f = fixture(t);
@@ -221,22 +333,24 @@ test("the 60 second timer stops a stubborn group, with TERM then bounded KILL", 
 	const f = fixture(t);
 	f.node('process.on("SIGTERM", () => {}); setTimeout(() => process.exit(0), 4000); process.stdout.write("ready");');
 	t.mock.timers.enable({ apis: ["setTimeout"] });
-	const signals: (NodeJS.Signals | number | undefined)[] = [];
+	const calls: (NodeJS.Signals | number | undefined)[] = [];
+	const signals = () => calls.filter((signal) => signal !== 0);
 	t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
 		assert.equal(pid, -f.children[0].pid!);
-		if (signal !== 0) signals.push(signal);
+		calls.push(signal);
 		return kill(pid, signal);
 	});
 	const running = f.run();
 	await ready(f.children[0]);
 	t.mock.timers.tick(59_999);
-	assert.deepEqual(signals, []);
+	assert.deepEqual(calls, []);
 	t.mock.timers.tick(1);
-	assert.deepEqual(signals, ["SIGTERM"]);
+	assert.deepEqual(calls.slice(0, 2), [0, "SIGTERM"]);
 	t.mock.timers.tick(149);
-	assert.deepEqual(signals, ["SIGTERM"]);
+	assert.deepEqual(signals(), ["SIGTERM"]);
+	const escalation = calls.length;
 	t.mock.timers.tick(1);
-	assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+	assert.deepEqual(calls.slice(escalation, escalation + 2), [0, "SIGKILL"]);
 	await setImmediate();
 	assert.deepEqual(await running, refusal("timeout"));
 	gone(f.children[0].pid!);
@@ -258,7 +372,7 @@ test("closing the pipes is not proof of teardown; the backstop fails closed", as
 	let settled = false;
 	const running = f.run().then((result) => { settled = true; return result; });
 	try {
-		await once(f.children[0], "close");
+		await bounded(once(f.children[0], "close"));
 		await setImmediate();
 		gone(f.children[0].pid!);
 		assert.deepEqual(signals, ["SIGTERM"]);
