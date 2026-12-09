@@ -13,7 +13,7 @@ const changedError = "This check no longer fits its folder or variables: edit it
 
 for (const [name, input, message] of [
 	["null spec", null, shapeError],
-	["non-object spec", "not a spec", shapeError],
+	["non-object spec", undefined, shapeError],
 	["array spec", [], shapeError],
 	["inherited spec", Object.create({ command: exact.command, when: exact.when }), shapeError],
 	["unexpected field", { ...exact, shouldNotEchoThisKey: "private fixture" }, shapeError],
@@ -26,7 +26,7 @@ for (const [name, input, message] of [
 	["unpaired surrogate in command", { ...exact, command: "private\ud800fixture" }, textError],
 	["no mode", { command: exact.command }, modeError],
 	["unknown mode", { ...exact, when: "not a mode" }, modeError],
-	["nonarray selection", { ...exact, variables: "ALREADY_SET" }, selectionError],
+	["nonarray selection", { ...exact, variables: { 0: "ALREADY_SET", length: 1 } }, selectionError],
 	["explicit undefined selection", { ...exact, variables: undefined }, selectionError],
 	["nontext selection", { ...exact, variables: [42] }, selectionError],
 	["sparse selection", { ...exact, variables: Array(1) }, selectionError],
@@ -58,7 +58,7 @@ test("omitted selection is empty and an empty replacement keeps nothing", () => 
 
 test("accepts both command bounds, both modes, and 32 names", () => {
 	const variables = Array.from({ length: 32 }, (_, n) => `VAR_${n}`);
-	for (const input of [{ command: "x", when: "nonempty", variables }, { command: "x".repeat(20_000), when: "changed", variables }]) {
+	for (const input of [{ command: "x", when: "nonempty", variables }, { command: "x".repeat(19_998) + "\u{1F50E}", when: "changed", variables }]) {
 		assert.deepEqual(parseCommandSpec(input, new Set(variables)), input);
 	}
 });

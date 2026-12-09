@@ -36,7 +36,7 @@ export function parseCommandSpec(input: unknown, leadNames: ReadonlySet<string>)
 	if (typeof command !== "string" || command.length === 0 || command.length > 20_000)
 		throw new Error("A check's command must be 1 to 20,000 characters.");
 	// Do not approve text that the launcher cannot pass through unchanged.
-	if (command.includes("\0") || !command.isWellFormed()) throw new Error("A check's command must be valid text with no NUL characters.");
+	if (command.includes("\0") || /[\uD800-\uDFFF]/u.test(command)) throw new Error("A check's command must be valid text with no NUL characters.");
 	if (when !== "nonempty" && when !== "changed") throw new Error("Choose whether the check wakes on nonempty or changed output.");
 	const badSelection = "Choose at most 32 distinct variable names from this lead.";
 	if (!Array.isArray(selection) || selection.length > 32) throw new Error(badSelection);
