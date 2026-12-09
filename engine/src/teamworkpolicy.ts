@@ -3,7 +3,7 @@ import type { Tx } from "@earendil-works/pi-durable";
 import { isPutAway } from "./archive.ts";
 import { checkSwitchIn, PERMISSION_CHANGED, PROJECT_ARCHIVED, Projects, switchSiteIn, type SwitchName, type SwitchPermission, type Who } from "./projects.ts";
 import { Agents, Library, runsAs } from "./state.ts";
-import { aboveOf, isWatcher, listNow, listOwner, listsOf, pathOf, retainedTeamConversationIn, storedProjectTeamsIn, teamOf, teamOfConversation, teamsOn, unavailableTeamPlacement, type ProjectTeams } from "./teams.ts";
+import { aboveOf, isWatcher, listNow, pathOf, retainedTeamConversationIn, storedProjectTeamsIn, teamOf, teamOfConversation, teamsOn, teamsUnder, unavailableTeamPlacement, type ProjectTeams } from "./teams.ts";
 import type { LocalWorkTarget } from "./teamwork.ts";
 import { canWrite, writeRefusal, type PullAction, type WorkAction } from "./work.ts";
 
@@ -28,12 +28,16 @@ export type TeamWorkSite = Readonly<{
 	lead: Readonly<{ agentId: string; conversationId: number | null }>;
 	canSetTier: boolean;
 	switchName?: SwitchName;
+	invocation?: TeamWorkInvocation;
 	/** Commit binding: includes both paths and, for agent writes, the switch site on the caller's own list. */
 	binding: string;
 }>;
 
-type CallPermission = { task: string; call: string; permission: SwitchPermission };
+export type TeamWorkInvocation = Readonly<{ task: string; call: string }>;
+/** Keep the site used to ask about the switch with the answer, not a site read when the answer comes back. */
+export type TeamWorkAuthorization = Readonly<{ site: TeamWorkSite; permission: SwitchPermission }>;
 type OwnedList = { list: string; owner: string; name: string; path: string[] };
+const listKey = (list: string) => list.startsWith("gh:") ? list.toLowerCase() : list;
 
 function selection(value: unknown): string {
 	// Keep the existing work-reference bound, and never quote malformed input or coerce an object.
@@ -46,35 +50,35 @@ function select(readable: OwnedList[], asked: string, agent: boolean): OwnedList
 	if (exact !== undefined) return exact;
 	// Requests name IDs. Tool names are matched only among readable lists.
 	if (agent) {
-		const named = readable.filter(({ name }) => name.toLowerCase() === asked.toLowerCase());
-		if (named.length === 1) return named[0]!;
-		if (named.length > 1) throw new Error(`"${asked.slice(0, 60)}" names more than one list of this project: name it by its id.`);
+		const named = new Map(readable.filter(({ name }) => name.toLowerCase() === asked.toLowerCase()).map((row) => [listKey(row.list), row]));
+		if (named.size === 1) return named.values().next().value!;
+		if (named.size > 1) throw new Error("More than one list has that name. Use the list's id.");
 	}
 	throw new Error(`Unknown list: ${asked}`);
 }
 
-/** Check standing before reading any action payload, then repeat with the returned site in the writing commit.
- * No approval is asked here. An agent write under a switch needs the exact call's permission at the second check.
- * Item state and holder rules remain the backend's job; strip a filing tier when `canSetTier` is false.
- */
-export async function checkTeamWorkIn(tx: Tx, projectId: string, by: Who, action: TeamWorkAction, requestedList?: unknown, expected?: TeamWorkSite, authorization?: CallPermission): Promise<TeamWorkSite> {
+/** Check standing before reading any action payload. For agent writes, supply IDs from the engine's current invocation. */
+export async function checkTeamWorkIn(tx: Tx, projectId: string, by: Who, action: TeamWorkAction, requestedList?: unknown, invocation?: TeamWorkInvocation): Promise<TeamWorkSite> {
+	return workSiteIn(tx, projectId, by, action, requestedList, invocation);
+}
+
+/** Recheck a write in its transaction. The adapter must never construct an expected site from an approval receipt. */
+export async function recheckTeamWorkWriteIn(tx: Tx, projectId: string, by: Who, action: TeamWorkAction, list: string, expected: TeamWorkSite, invocation: TeamWorkInvocation | undefined, authorization: TeamWorkAuthorization | undefined): Promise<TeamWorkSite> {
 	try {
-		const site = await workSiteIn(tx, projectId, by, action, requestedList);
-		if (expected !== undefined) {
-			if (site.binding !== expected.binding) throw changed();
-			if (site.switchName !== undefined && by.kind === "agent") {
-				if (authorization === undefined) throw changed();
-				await checkSwitchIn(tx, { conversationId: by.conversationId, task: authorization.task, call: authorization.call }, site.switchName, authorization.permission);
-			}
+		if (expected == null || actions[action] === "read" || expected.target.list !== list) throw changed();
+		const site = await workSiteIn(tx, projectId, by, action, list, invocation);
+		if (site.binding !== expected.binding) throw changed();
+		if (site.switchName !== undefined && by.kind === "agent") {
+			if (authorization?.site.binding !== expected.binding || site.invocation === undefined) throw changed();
+			await checkSwitchIn(tx, { conversationId: by.conversationId, ...site.invocation }, site.switchName, authorization.permission);
 		}
 		return site;
-	} catch (error) {
-		if (expected !== undefined) throw changed();
-		throw error;
+	} catch {
+		throw changed();
 	}
 }
 
-async function workSiteIn(tx: Tx, projectId: string, by: Who, action: TeamWorkAction, requestedList: unknown): Promise<TeamWorkSite> {
+async function workSiteIn(tx: Tx, projectId: string, by: Who, action: TeamWorkAction, requestedList: unknown, invocation: TeamWorkInvocation | undefined): Promise<TeamWorkSite> {
 	const projects = (await tx.doc(Projects)).projects;
 	const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
 	const ability = actions[action];
@@ -105,7 +109,8 @@ async function workSiteIn(tx: Tx, projectId: string, by: Who, action: TeamWorkAc
 		: { agentId: rows[owner]!.lead, conversationId: rows[owner]!.conversation };
 	const leadName = (owner: string) => { const { agentId } = leadOf(owner); return agents[agentId]?.name ?? agentId; };
 	let caller: TeamWorkSite["caller"], callerPath: string[] | undefined, access: string | undefined, switchSite: string | undefined, parent: number | undefined;
-	let defaultList = await listNow(projectId, tx);
+	const projectList = await listNow(projectId, tx);
+	let defaultList = projectList, watcherTeam = false;
 	if (by.kind === "agent") {
 		const meta = (await tx.doc(Library)).conversations[String(by.conversationId)];
 		const profile = agents[by.agentId];
@@ -120,10 +125,11 @@ async function workSiteIn(tx: Tx, projectId: string, by: Who, action: TeamWorkAc
 		const standing = await teamOfConversation(by.conversationId, tx);
 		if ((standing !== undefined && (!standing.current || standing.team !== team || leadOf(team).agentId !== by.agentId || meta.parent !== undefined)) ||
 			(standing === undefined && (await retainedTeamConversationIn(tx, by.conversationId)).lead)) throw new Error(currentConversation);
-		const watcher = await isWatcher(team, tx);
+		watcherTeam = await isWatcher(team, tx);
+		const watcher = watcherTeam && standing?.current === true;
 		if (watcher && !read) throw new Error("A watcher only lists and shows its lead's work: propose an item with propose.");
-		if (!read && !canWrite(meta.access)) throw new Error(writeRefusal);
 		if (!read && paused(callerPath)) throw changed();
+		if (!read && !canWrite(meta.access)) throw new Error(writeRefusal);
 		const role = watcher ? "watcher" : standing !== undefined ? team === projectId ? "top" : "lead" : meta.parent === undefined ? "own" : "sub-chat";
 		const own = await listNow(team, tx);
 		defaultList = role === "watcher" ? await listNow((await aboveOf(team, tx))!, tx) : own;
@@ -134,16 +140,19 @@ async function workSiteIn(tx: Tx, projectId: string, by: Who, action: TeamWorkAc
 	const asked = requestedList === undefined ? defaultList : selection(requestedList);
 	const isLead = caller?.role === "top" || caller?.role === "lead";
 	const readable: OwnedList[] = [];
-	for (const list of await listsOf(projectId, tx)) {
-		const owner = await listOwner(list, tx);
-		if (owner === undefined || (owner !== projectId && !Object.hasOwn(rows, owner))) continue;
+	const claims = new Map<string, number>();
+	for (const owner of [projectId, ...await teamsUnder(projectId, tx)]) {
+		if (rows[owner]?.list === "above") continue;
 		const path = await livePath(owner);
-		if (await listNow(owner, tx) !== list) continue; // A historical owner is not an active attachment.
+		const list = owner === projectId ? projectList : await listNow(owner, tx);
+		const key = listKey(list);
+		claims.set(key, (claims.get(key) ?? 0) + 1);
 		if (caller !== undefined && list !== defaultList && !(isLead && path.includes(caller.team))) continue;
 		const name = list.startsWith("gh:") ? list.slice(3) : owner === projectId ? project.name : leadName(owner);
 		readable.push({ list, owner, name, path });
 	}
 	const { list, owner, name, path } = select(readable, asked, caller !== undefined);
+	if (claims.get(listKey(list)) !== 1) throw new Error("This team's GitHub work list is not available yet.");
 	if (by.kind === "agent" && caller !== undefined && !read) {
 		if (paused(path)) throw changed();
 		if ((ability === "own" || ability === "repo") && list !== caller.list) throw new Error(`You take and finish work only on your team's list, ${readable.find((row) => row.list === caller.list)!.name}.`);
@@ -152,7 +161,10 @@ async function workSiteIn(tx: Tx, projectId: string, by: Who, action: TeamWorkAc
 			if (isLead && list === caller.list) throw new Error(`Your team shares ${name}'s list: only ${lead} assigns, closes, reopens, edits, classifies, merges and sends back on it. Hand work to your agents with delegate.`);
 			throw new Error(`Only ${lead} assigns work on ${name}'s list. ${isLead ? "Message it with team." : "Tell it in your report."}`);
 		}
-		switchSite = await switchSiteIn(tx, projectId, by.conversationId, by.agentId, ability === "owner", caller.list);
+		if (invocation === undefined || !invocation.task || !invocation.call) throw changed();
+		// switchSiteIn fences whole watcher teams. For their ordinary conversations the same facts are bound below;
+		// switchHoldsIn (via checkSwitchIn) still reads that team's effective switch in the write.
+		if (!watcherTeam) switchSite = await switchSiteIn(tx, projectId, by.conversationId, by.agentId, ability === "owner", caller.list);
 	}
 	if (by.kind === "person" && agentOnly.has(action)) throw new Error(`The person cannot use ${action}. Ask the agent holding the work, or use release or close.`);
 	if ((ability === "repo" || action === "merge" || action === "send_back") && !list.startsWith("gh:")) throw new Error("This project's work is kept by pi², which has no pull requests.");
@@ -160,7 +172,8 @@ async function workSiteIn(tx: Tx, projectId: string, by: Who, action: TeamWorkAc
 	const switchName = by.kind === "agent" ? switches[action] : undefined;
 	return {
 		target: { project: JSON.parse(JSON.stringify(project)), list, owner }, by: { ...by }, action, caller, lead, canSetTier: by.kind === "person" || (isLead && caller?.team === owner), switchName,
-		binding: JSON.stringify([projectId, list, path, owner, lead.agentId, lead.conversationId, action, by.kind,
+		invocation: invocation === undefined ? undefined : { task: invocation.task, call: invocation.call },
+		binding: JSON.stringify([projectId, list, path, owner, lead.agentId, lead.conversationId, action, by.kind, invocation?.task, invocation?.call,
 			by.kind === "agent" ? [by.agentId, by.conversationId, caller!.role, caller!.list, callerPath, access, parent, switchSite] : null]),
 	};
 }

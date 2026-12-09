@@ -13,7 +13,7 @@ import type { Engine } from "../src/features.ts";
 import { defaultProjectSettings, Projects, type Project, type Who } from "../src/projects.ts";
 import { Agents, Library } from "../src/state.ts";
 import { Teams, teams, TEAM_SWITCHES, wireWatcher, type Team, type ProjectTeams } from "../src/teams.ts";
-import { checkTeamWorkIn, type TeamWorkAction, type TeamWorkSite } from "../src/teamworkpolicy.ts";
+import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAction, type TeamWorkAuthorization, type TeamWorkInvocation, type TeamWorkSite } from "../src/teamworkpolicy.ts";
 import { localWork, resolveLocalWorkItemIn, TeamWork, type LocalWorkTarget, type LocalWorkWrite } from "../src/teamwork.ts";
 import { Work, type WorkAction, type WorkItem, type WorkState } from "../src/work.ts";
 
@@ -248,16 +248,20 @@ test("committed reads strip the old class and return detached values", () => fix
 }));
 
 const top = agent("shop", 11), shared = agent("shared", 22), deep = agent("deep", 23), watcher = agent("watcher", 24);
-const workerOwn = agent("worker", 32), apiFork = agent("api", 33), earlierLead = agent("api", 20);
-const repo = "gh:example/deep", denied = "The project's permission changed. Ask the person before trying again.";
+const workerOwn = agent("worker", 32), apiFork = agent("api", 33), earlierLead = agent("api", 20), watcherOwn = agent("watcher", 25);
+const repo = "gh:example/deep", watchRepo = "gh:example/watch", denied = "The project's permission changed. Ask the person before trying again.";
+const invocation = { task: "task", call: "call" };
+const switchOn = (site: TeamWorkSite): TeamWorkAuthorization => ({ site, permission: { ok: true, by: "switch" } });
 const watcherRefusal = "A watcher only lists and shows its lead's work: propose an item with propose.";
 const personRefusal = (action: TeamWorkAction) => `The person cannot use ${action}. Ask the agent holding the work, or use release or close.`;
 wireWatcher((team) => team === "t-watcher");
 
 const storedEntry = async (tx: Tx) => (await tx.doc(Teams)).projects[project.id]! as ProjectTeams & { frozenConversations?: Record<string, true> };
-type PolicyCheck = (by: Who, action: TeamWorkAction, list?: unknown, expected?: TeamWorkSite, authorization?: Parameters<typeof checkTeamWorkIn>[6]) => Promise<TeamWorkSite>;
+type PolicyCheck = (by: Who, action: TeamWorkAction, list?: unknown, ids?: TeamWorkInvocation) => Promise<TeamWorkSite>;
+type PolicyRecheck = (by: Who, action: TeamWorkAction, list: string, expected: TeamWorkSite, authorization?: TeamWorkAuthorization, ids?: TeamWorkInvocation) => Promise<TeamWorkSite>;
 function withPolicy(run: (f: {
 	check: PolicyCheck;
+	recheck: PolicyRecheck;
 	commit: <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
 	read: () => Harness;
 }) => Promise<void>) {
@@ -268,26 +272,27 @@ function withPolicy(run: (f: {
 			projects["p-away"] = { ...project, id: "p-away", name: "Away", conversation: null, orchestratorId: "away" };
 			const { agents } = await tx.doc(Agents);
 			const { conversations } = await tx.doc(Library);
-			for (const who of [top, apiLead, shared, deep, watcher, worker, workerOwn, apiFork, earlierLead, other]) {
+			for (const who of [top, apiLead, shared, deep, watcher, watcherOwn, worker, workerOwn, apiFork, earlierLead, other]) {
 				const { agentId: id, conversationId } = who;
 				const name = id[0]!.toUpperCase() + id.slice(1);
 				agents[id] = { id, name, projectId: project.id, description: "", color: "blue", model: null, thinkingLevel: null, instructions: "", access: "ask", cwd: null, delegates: [], maxTurns: null, createdAt: 1 };
 				conversations[conversationId] = { title: name, agentId: id, projectId: project.id, access: "ask", ...(who === worker ? { parent: apiLead.conversationId } : {}), createdAt: 1, updatedAt: 1 };
 			}
 			const row = (lead: typeof top, above: string, list: Team["list"]): Team => ({ id: `t-${lead.agentId}`, projectId: project.id, above, list, lead: lead.agentId, conversation: lead.conversationId, earlier: lead === apiLead ? [20] : [], withoutAsking: Object.fromEntries(TEAM_SWITCHES.map((key) => [key, true])) as Team["withoutAsking"], madeBy: person, createdAt: 1, updatedAt: 1 });
-			const tree = [row(apiLead, project.id, "own"), row(shared, api.owner, "above"), row(deep, "t-shared", { owner: "example", name: "deep" }), row(watcher, api.owner, "own"), { ...row(other, project.id, "own"), id: web.owner }];
+			const tree = [row(apiLead, project.id, "own"), row(shared, api.owner, "above"), row(deep, "t-shared", { owner: "example", name: "deep" }), row(watcher, api.owner, { owner: "example", name: "watch" }), { ...row(other, project.id, "own"), id: web.owner }];
 			const doc = await tx.doc(Teams);
 			doc.preview = { on: true, at: 1 };
 			doc.projects[project.id] = { teams: Object.fromEntries(tree.map((row) => [row.id, row])), members: { ...Object.fromEntries(tree.map((row) => [row.lead, row.id])), worker: api.owner }, news: {} };
 		});
 		// Let the stored-tree readers discover the committed doc; no engine process or tool registry.
 		await teams({} as Host, { harness: read, context: () => context, broadcast() {}, log() {} } as unknown as Engine).start!();
-		const check: PolicyCheck = (by, action, list, expected, authorization) => commit((tx) => checkTeamWorkIn(tx, project.id, by, action, list, expected, authorization));
-		await run({ check, commit, read });
+		const check: PolicyCheck = (by, action, list, ids = invocation) => commit((tx) => checkTeamWorkIn(tx, project.id, by, action, list, ids));
+		const recheck: PolicyRecheck = (by, action, list, site, authorization, ids = invocation) => commit((tx) => recheckTeamWorkWriteIn(tx, project.id, by, action, list, site, ids, authorization));
+		await run({ check, recheck, commit, read });
 	});
 }
 
-test("team work action table distinguishes the owner, shared lead, worker, fork, watcher and person", () => withPolicy(async ({ check }) => {
+test("team work action table distinguishes the owner, shared lead, worker, fork, watcher and person", () => withPolicy(async ({ check, recheck }) => {
 	const reads = ["list", "show"] as const;
 	const workerWrites = ["take", "release", "wait", "block", "resume", "finish", "file", "note"] as const;
 	const ownerWrites = ["assign", "close", "reopen", "edit", "classify"] as const;
@@ -297,21 +302,30 @@ test("team work action table distinguishes the owner, shared lead, worker, fork,
 		const pr = [...pulls, ...ownerPulls].some((a) => a === action);
 		const leadOnly = [...ownerWrites, ...ownerPulls].some((a) => a === action);
 		const read = reads.some((a) => a === action);
-		for (const who of [apiLead, top, deep, shared, worker, workerOwn, apiFork, watcher, person]) {
-			const target = who === deep || (who === person && pr) ? repo : who === top || who === person ? shop.list : api.list;
+		for (const who of [apiLead, top, deep, shared, worker, workerOwn, apiFork, watcher, watcherOwn, person]) {
+			const target = who === watcherOwn ? watchRepo : who === deep || (who === person && pr) ? repo : who === top || who === person ? shop.list : api.list;
 			const outcome = check(who, action, target);
 			const error = who === watcher && !read ? watcherRefusal
 				: who === person && ["take", "wait", "block", "finish", ...pulls].includes(action) ? personRefusal(action)
 				: leadOnly && who === shared ? "Your team shares Api's list: only Api assigns, closes, reopens, edits, classifies, merges and sends back on it. Hand work to your agents with delegate."
 				: leadOnly && (who === worker || who === workerOwn || who === apiFork) ? "Only Api assigns work on Api's list. Tell it in your report."
-				: pr && target !== repo ? "This project's work is kept by pi², which has no pull requests." : undefined;
+				: leadOnly && who === watcherOwn ? "Only Watcher assigns work on example/watch's list. Tell it in your report."
+				: pr && target !== repo && target !== watchRepo ? "This project's work is kept by pi², which has no pull requests." : undefined;
 			if (error !== undefined) await assert.rejects(outcome, { message: error }, `${action} / ${JSON.stringify(who)}`);
-			else assert.equal((await outcome).target.list, target, action);
+			else {
+				const site = await outcome;
+				assert.equal(site.target.list, target, action);
+				if (who === watcherOwn && !read) await recheck(who, action, target, site, switchOn(site));
+			}
 		}
 	}
 	assert.equal((await check(shared, "show")).target.owner, api.owner);
 	assert.equal((await check(person, "list")).target.list, shop.list);
 	assert.equal((await check(watcher, "list")).target.list, api.list);
+	assert.equal((await check(watcherOwn, "show")).target.list, watchRepo);
+	await assert.rejects(check(watcher, "show", watchRepo), { message: `Unknown list: ${watchRepo}` });
+	await assert.rejects(check(watcherOwn, "note", api.list), { message: `Unknown list: ${api.list}` });
+	await assert.rejects(check(worker, "note", repo), { message: `Unknown list: ${repo}` });
 	assert.equal((await check(worker, "show")).caller?.role, "sub-chat");
 	assert.equal((await check(apiFork, "show")).caller?.role, "own");
 	const switchNames = { file: "fileWork", assign: "startAgents", finish: "closeWork", close: "closeWork", merge: "merge" } as const;
@@ -331,7 +345,10 @@ test("higher leads read, file and note down the tree, but cannot take or use own
 	for (const [who, target, keep] of [[top, api, false], [shared, api, false], [apiLead, api, true], [person, web, true]] as const) {
 		const site = await check(who, "file", target.list);
 		assert.equal(site.canSetTier, keep);
-		await commit((tx) => localWork.applyIn(tx, site.target, "file", null, who, { title: target.owner, ...(site.canSetTier ? { tier: 2 } : {}) }));
+		await commit(async (tx) => {
+			const live = await recheckTeamWorkWriteIn(tx, project.id, who, "file", target.list, site, invocation, switchOn(site));
+			await localWork.applyIn(tx, live.target, "file", null, who, { title: target.owner, ...(live.canSetTier ? { tier: 2 } : {}) });
+		});
 	}
 	assert.deepEqual((await localWork.list(read(), context, api)).map(({ id, tier }) => [id, tier]), [[1, null], [2, null], [3, 2]]);
 	assert.equal((await localWork.show(read(), context, web, 1)).tier, 2);
@@ -345,8 +362,9 @@ test("only readable names can match or tie and hidden selectors look absent", ()
 	}
 	await commit(async (tx) => { (await tx.doc(Agents)).agents.other!.name = "Api"; });
 	assert.equal((await check(apiLead, "show", "aPI")).target.list, api.list);
-	await assert.rejects(check(top, "show", "Api"), { message: '"Api" names more than one list of this project: name it by its id.' });
-	assert.equal((await check(top, "show", web.list)).target.list, web.list);
+	await assert.rejects(check(top, "show", "aPI"), { message: "More than one list has that name. Use the list's id." });
+	await commit(async (tx) => { (await tx.doc(Agents)).agents.api!.name = web.list; });
+	assert.equal((await check(top, "show", web.list)).target.list, web.list, "exact ID wins over another readable list's name");
 	await assert.rejects(check(person, "show", "Api"), { message: "Unknown list: Api" });
 	await commit(async (tx) => { (await storedEntry(tx)).members.worker = "t-deep"; });
 	for (const action of ["pull_request", "update_pull_request", "review"] as const) assert.equal((await check(workerOwn, action)).target.list, repo);
@@ -380,15 +398,35 @@ test("pause fences agent writes at entry; person acts and reads stay available",
 	assert.equal((await check(person, "close", api.list)).target.list, api.list);
 	await commit(async (tx) => { (await tx.doc(Library)).conversations[41]!.access = "read"; });
 	assert.equal((await check(other, "show")).target.list, web.list);
-	await assert.rejects(check(other, "note"), { message: "This agent's access does not let it change the work list." });
+	const access = "This agent's access does not let it change the work list.";
+	await assert.rejects(check(other, "note"), { message: access });
+	await assert.rejects(check(other, "note", api.list), { message: access });
+	await commit(async (tx) => { (await tx.doc(Library)).conversations[11]!.access = "read"; });
+	await assert.rejects(check(top, "note", api.list), { message: access });
+	await commit(async (tx) => {
+		(await tx.doc(Library)).conversations[21]!.access = "read";
+		(await tx.doc(Library)).conversations[41]!.access = "ask";
+	});
+	await assert.rejects(check(apiLead, "note", web.list), { message: denied });
+	await assert.rejects(check(other, "note", api.list), { message: `Unknown list: ${api.list}` });
 }));
 
-test("the checked owner is used by 3.11, without waiving holder or state rules for anyone", () => withPolicy(async ({ commit, read }) => {
-	const apply = (by: Who, action: WorkAction, args: Record<string, unknown> = {}) => commit(async (tx) => {
-		const site = await checkTeamWorkIn(tx, project.id, by, action, api.list);
-		const { lead } = site;
-		return localWork.applyIn(tx, site.target, action, action === "file" ? null : 1, by, args, { lead: lead.conversationId === null ? undefined : { agentId: lead.agentId, conversationId: lead.conversationId } });
-	});
+test("repository claims in other projects neither hide nor own this project's list", () => withPolicy(async ({ check, commit }) => {
+	const repository = { owner: "example", name: "deep" };
+	await commit(async (tx) => { (await tx.doc(Projects)).projects["p-away"]!.repository = repository; });
+	assert.equal((await check(deep, "review", repo)).target.owner, "t-deep");
+	await commit(async (tx) => { (await tx.doc(Projects)).projects[project.id]!.repository = { ...repository, owner: "Example" }; });
+	for (const selector of [repo, "example/deep"]) await assert.rejects(check(top, "show", selector), { message: "This team's GitHub work list is not available yet." });
+}));
+
+test("the checked owner is used by 3.11, without waiving holder or state rules for anyone", () => withPolicy(async ({ check, commit, read }) => {
+	const apply = async (by: Who, action: WorkAction, args: Record<string, unknown> = {}) => {
+		const site = await check(by, action, api.list);
+		return commit(async (tx) => {
+			const { lead, target } = await recheckTeamWorkWriteIn(tx, project.id, by, action, api.list, site, invocation, switchOn(site));
+			return localWork.applyIn(tx, target, action, action === "file" ? null : 1, by, args, { lead: lead.conversationId === null ? undefined : { agentId: lead.agentId, conversationId: lead.conversationId } });
+		});
+	};
 	await apply(top, "file", title("Trial"));
 	await apply(worker, "take");
 	await assert.rejects(apply(person, "wait"), { message: personRefusal("wait") });
@@ -399,40 +437,67 @@ test("the checked owner is used by 3.11, without waiving holder or state rules f
 	assert.equal((await localWork.show(read(), context, api, 1)).state, "open");
 }));
 
-test("the write rechecks the caller's own switch and the exact approval receipt", () => withPolicy(async ({ check, commit }) => {
+test("the write rechecks the caller's switch and requires the entry site and an invocation-bound approval", () => withPolicy(async ({ check, recheck, commit }) => {
 	const site = await check(apiLead, "file", repo);
-	const permission = { task: "task", call: "call", permission: { ok: true, by: "switch" } } as const;
-	const approval = { ...permission, permission: { ok: true, by: "approval", receipt: { task: "task", call: "call", conversation: 21, name: "fileWork" } } } as const;
+	const approval = { site, permission: { ok: true, by: "approval", receipt: { ...invocation, conversation: 21, name: "fileWork" } } } as const;
 	assert.equal(site.switchName, "fileWork");
 	assert.equal(site.caller?.list, api.list);
-	await check(apiLead, "file", repo, site, permission);
+	assert.deepEqual(site.invocation, invocation);
+	await recheck(apiLead, "file", repo, site, switchOn(site));
+	// @ts-expect-error The write requires a site at compile time, and refuses a missing one at runtime too.
+	await assert.rejects(recheck(apiLead, "file", repo, undefined, approval), { message: denied });
 	await commit(async (tx) => { (await storedEntry(tx)).teams[api.owner]!.withoutAsking.fileWork = false; });
-	await assert.rejects(check(apiLead, "file", repo, site, permission), { message: denied });
-	await assert.rejects(check(apiLead, "file", repo, site), { message: denied });
-	for (const auth of [{ ...approval, task: "another" }, { ...approval, call: "another" }]) await assert.rejects(check(apiLead, "file", repo, site, auth), { message: denied });
-	await check(apiLead, "file", repo, site, approval);
+	await assert.rejects(recheck(apiLead, "file", repo, site, switchOn(site)), { message: denied });
+	await assert.rejects(recheck(apiLead, "file", repo, site), { message: denied });
+	for (const ids of [{ ...invocation, task: "another" }, { ...invocation, call: "another" }]) {
+		const fresh = await check(apiLead, "file", repo, ids);
+		await assert.rejects(recheck(apiLead, "file", repo, fresh, { ...approval, site: fresh }, ids), { message: denied });
+		await assert.rejects(recheck(apiLead, "file", repo, fresh, approval, invocation), { message: denied });
+		await assert.rejects(recheck(apiLead, "file", repo, site, approval, ids), { message: denied });
+	}
+	await assert.rejects(recheck(apiLead, "file", api.list, await check(apiLead, "file", api.list), approval), { message: denied });
+	const close = await check(apiLead, "close", api.list);
+	const closeApproval = { site: close, permission: { ok: true, by: "approval", receipt: { ...invocation, conversation: 21, name: "closeWork" } } } as const;
+	await assert.rejects(recheck(apiLead, "finish", api.list, close, closeApproval), { message: denied });
+	await assert.rejects(recheck(apiLead, "finish", api.list, await check(apiLead, "finish", api.list), closeApproval), { message: denied });
+	await recheck(apiLead, "file", repo, site, approval);
 	await commit(async (tx) => { (await storedEntry(tx)).teams["t-deep"]!.above = api.owner; });
-	await assert.rejects(check(apiLead, "file", repo, site, approval), { message: denied });
+	await assert.rejects(recheck(apiLead, "file", repo, site, approval), { message: denied });
 }));
 
-test("a move, Start Fresh, a changed list or preview-off cannot keep an old site", () => withPolicy(async ({ check, commit }) => {
+test("an unchanged selector does not survive pause, removal or a different owner", () => withPolicy(async ({ check, recheck, commit }) => {
+	const site = await check(top, "note", repo);
+	const edit = (change: (team: Team, entry: ProjectTeams) => void) => commit(async (tx) => {
+		const entry = await storedEntry(tx);
+		change(entry.teams["t-deep"]!, entry);
+	});
+	await edit((team) => { team.paused = { at: 2, by: "person" }; });
+	await assert.rejects(recheck(top, "note", repo, site), { message: denied });
+	await edit((team) => { delete team.paused; team.removedAt = 3; });
+	await assert.rejects(recheck(top, "note", repo, site), { message: denied });
+	await edit((team, entry) => { delete team.removedAt; entry.teams["t-shared"]!.list = team.list; team.list = "above"; });
+	assert.equal((await check(top, "note", repo)).target.owner, "t-shared");
+	await assert.rejects(recheck(top, "note", repo, site), { message: denied });
+}));
+
+test("a move, Start Fresh, a changed list or preview-off cannot keep an old site", () => withPolicy(async ({ check, recheck, commit }) => {
 	const note = await check(worker, "note");
 	const ownerSite = await check(person, "assign", api.list);
 	await commit(async (tx) => { (await storedEntry(tx)).members.worker = "t-shared"; });
-	await assert.rejects(check(worker, "note", undefined, note), { message: denied });
+	await assert.rejects(recheck(worker, "note", api.list, note), { message: denied });
 	const sharedSite = await check(shared, "note");
 	await commit(async (tx) => {
 		const api = (await storedEntry(tx)).teams["t-api"]!;
 		api.earlier.push(api.conversation!);
 		api.conversation = apiFork.conversationId;
 	});
-	await assert.rejects(check(person, "assign", api.list, ownerSite), { message: denied });
+	await assert.rejects(recheck(person, "assign", api.list, ownerSite), { message: denied });
 	const nextSite = await check(shared, "note");
 	assert.notEqual(nextSite.binding, sharedSite.binding);
 	await commit(async (tx) => { (await storedEntry(tx)).teams["t-shared"]!.list = "own"; });
-	await assert.rejects(check(shared, "note", undefined, nextSite), { message: denied });
+	await assert.rejects(recheck(shared, "note", api.list, nextSite), { message: denied });
 	const newSite = await check(shared, "note");
 	await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
-	await assert.rejects(check(shared, "note", undefined, newSite), { message: denied });
+	await assert.rejects(recheck(shared, "note", newSite.target.list, newSite), { message: denied });
 	await assert.rejects(check(shared, "note"), { message: "Teams are off. Turn on the teams preview to write to this conversation." });
 }));
