@@ -23,12 +23,13 @@ type TeamReleaseRow = { id: string; teamId: string; ref: WorkRef; state: "pendin
 type Adoption = {
 	sourceProject: string;
 	destinationProject: string;
-	kind: "agent" | "conversation" | "list" | "folder" | "worktree" | "rules" | "notes" | "schedule";
 	id: string;
 	from: string;
 	to: string;
-	held?: true;
-};
+} & (
+	| { kind: "schedule"; held?: true }
+	| { kind: "agent" | "conversation" | "list" | "folder" | "worktree" | "rules" | "notes"; held?: never }
+);
 type Values = Omit<Required<TeamFields>, "withoutAsking"> & Record<`withoutAsking.${TeamSwitch}`, boolean> & {
 	paused: boolean;
 	removedAt: number;
@@ -41,7 +42,12 @@ type Values = Omit<Required<TeamFields>, "withoutAsking"> & Record<`withoutAskin
 type UnmarkedPlanChange = {
 	[F in keyof Values]: { target: string; field: F; before: Values[F] | null; after: Values[F] | null };
 }[keyof Values];
-export type TeamPlanChange = UnmarkedPlanChange & { widens: boolean };
+type Consequence = Extract<UnmarkedPlanChange, { field: "release" | "adoption" | "endedHandoff" }>;
+export type TeamPlanChange = (Consequence & { widens: false }) | (Exclude<UnmarkedPlanChange, Consequence> & { widens: boolean });
+
+function isConsequence(change: UnmarkedPlanChange): change is Consequence {
+	return change.field === "release" || change.field === "adoption" || change.field === "endedHandoff";
+}
 
 type PlanItem = { key: string; need: string; state: "waiting" | "allowed" | "denied" };
 export type TeamPlanRow = {
@@ -103,8 +109,10 @@ function wireChange(change: UnmarkedPlanChange): UnmarkedPlanChange {
 			return { target, field, before: whenSet(before, pick), after: whenSet(after, pick) };
 		}
 		case "adoption": {
-			const pick = ({ sourceProject, destinationProject, kind, id, from, to, held }: Adoption): Adoption =>
-				({ sourceProject, destinationProject, kind, id, from, to, ...(held === true ? { held } : {}) });
+			const pick = ({ sourceProject, destinationProject, kind, id, from, to, held }: Adoption): Adoption => {
+				const translation = { sourceProject, destinationProject, id, from, to };
+				return kind === "schedule" && held === true ? { ...translation, kind, held } : { ...translation, kind };
+			};
 			return { target, field, before: whenSet(before, pick), after: whenSet(after, pick) };
 		}
 		default:
@@ -119,9 +127,9 @@ function wireChange(change: UnmarkedPlanChange): UnmarkedPlanChange {
 /** Input is an engine comparison of validated values, not a request body. */
 export function planChange(change: UnmarkedPlanChange): TeamPlanChange {
 	const wire = wireChange(change);
+	if (isConsequence(wire)) return { ...wire, widens: false };
 	const { field, before, after } = wire;
-	const widens = field === "release" || field === "adoption" || field === "endedHandoff" ? false
-		: field === "move" ? moveWidens(before, after) : teamFieldWidens(field, before, after);
+	const widens = field === "move" ? moveWidens(before, after) : teamFieldWidens(field, before, after);
 	return { ...wire, widens };
 }
 
@@ -133,7 +141,10 @@ type PlanVisibility = {
 /** The caller has already checked the row's scope. Its predicates check all the refs and values of each entry. */
 export function projectTeamPlan(row: TeamPlanRow, visible: PlanVisibility): TeamPlanRow {
 	const { plan, revision, action, projectId, target, expiresAt } = row;
-	const changes = row.changes.filter((change) => visible.change(change)).map((change) => ({ ...wireChange(change), widens: change.widens }));
+	const changes = row.changes.filter((change) => visible.change(change)).map((change): TeamPlanChange => {
+		const wire = wireChange(change);
+		return isConsequence(wire) ? { ...wire, widens: false } : { ...wire, widens: change.widens };
+	});
 	const items = row.items.filter((item) => visible.item(item)).map(({ key, need, state }) => ({ key, need, state }));
 	const partHidden = row.partHidden === true || changes.length !== row.changes.length || items.length !== row.items.length;
 	return { plan, revision, action, projectId, target, expiresAt, ready: !partHidden && row.ready, changes, items, ...(partHidden ? { partHidden } : {}) };

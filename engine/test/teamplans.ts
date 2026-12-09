@@ -24,7 +24,15 @@ if (false) {
 	const unmarked: TeamPlanChange = { target, field: "name", before: null, after: "API" };
 	// @ts-expect-error Release refs aren't bare numbers: the same number can be on another list.
 	planChange({ target, field: "release", before: null, after: { id: "r1", teamId: target, ref: 2, state: "pending" } });
-	void [fields, unmarked];
+	// @ts-expect-error A non-schedule adoption cannot carry held.
+	planChange({ target, field: "adoption", before: null, after: { sourceProject: "p-api", destinationProject: "p-shop", kind: "agent", id: "a1", from: "p-api", to: "p-shop", held: true } });
+	// @ts-expect-error A release never widens.
+	const release: TeamPlanChange = { target, field: "release", before: null, after: null, widens: true };
+	// @ts-expect-error An adoption never widens.
+	const adoption: TeamPlanChange = { target, field: "adoption", before: null, after: null, widens: true };
+	// @ts-expect-error An ended hand-off never widens.
+	const ended: TeamPlanChange = { target, field: "endedHandoff", before: null, after: "h1", widens: true };
+	void [fields, unmarked, release, adoption, ended];
 }
 
 test("settings use the engine's widening directions, not a supplied mark", () => {
@@ -56,6 +64,13 @@ test("settings use the engine's widening directions, not a supplied mark", () =>
 		{ message: "This plan is no longer available." });
 });
 
+test("pausing and removal do not widen, but resuming and restoring do", () => {
+	assert.equal(compare({ field: "paused", before: false, after: true }).widens, false);
+	assert.equal(compare({ field: "paused", before: true, after: false }).widens, true);
+	assert.equal(compare({ field: "removedAt", before: null, after: 123 }).widens, false);
+	assert.equal(compare({ field: "removedAt", before: 123, after: null }).widens, true);
+});
+
 test("mixed shares keep losses and count a new reader as widening", () => {
 	const before = [{ path: "api.md", readers: ["t-old", "t-stays"] }];
 	const after = [{ path: "api.md", readers: ["t-stays", "t-new"], credentials: "not a field" }];
@@ -63,6 +78,16 @@ test("mixed shares keep losses and count a new reader as widening", () => {
 		target, field: "sharedFiles", before, after: [{ path: "api.md", readers: ["t-stays", "t-new"] }], widens: true,
 	});
 	assert.equal(compare({ field: "sharedFiles", before, after: [{ path: "api.md", readers: ["t-stays"] }] }).widens, false);
+});
+
+test("shared-file comparisons copy nested reader arrays on both sides", () => {
+	const before = [{ path: "api.md", readers: ["t-old"] }];
+	const after = [{ path: "api.md", readers: ["t-new"] }];
+	const change = compare({ field: "sharedFiles", before, after });
+	before[0].readers.push("t-unrelated");
+	after[0].readers.length = 0;
+	assert.deepEqual(change.before, [{ path: "api.md", readers: ["t-old"] }]);
+	assert.deepEqual(change.after, [{ path: "api.md", readers: ["t-new"] }]);
 });
 
 const authority: MoveAuthority = {
@@ -76,7 +101,7 @@ test("a move uses exact authority gains, while keeping losses and omitting non-w
 	const gained = { ...lost, ownerActions: ["pi2:t-api"] };
 	const given = { ...gained, switches: { ...gained.switches, toolArguments: true }, command: "not a field" };
 	assert.deepEqual(compare({ field: "move", before: authority, after: given }), { target, field: "move", before: authority, after: gained, widens: true });
-	for (const change of [{ folder: "/other" }, { list: "pi2:t-other" }, { read: ["pi2:t-new"] }, { file: ["pi2:t-new"] }, { note: ["pi2:t-new"] }]) {
+	for (const change of [{ folder: "/other" }, { list: "pi2:t-other" }, { read: ["pi2:t-new"] }, { file: ["pi2:t-new"] }, { note: ["pi2:t-new"] }, { switches: { ...authority.switches, merge: true } }]) {
 		assert.equal(compare({ field: "move", before: authority, after: { ...authority, ...change } }).widens, true);
 	}
 });
@@ -124,9 +149,34 @@ test("projection retains marks and order, not store metadata, and doesn't edit t
 	const source = {
 		...row, binding: "private digest",
 		items: row.items.map((item) => ({ ...item, receipt: "private receipt" })),
-		changes: row.changes.map((change) => ({ ...change, widens: !change.widens, spec: "private spec" })),
+		changes: row.changes.map((change) => {
+			assert(change.field === "wakeAbove" || change.field === "folder" || change.field === "list");
+			return { ...change, widens: !change.widens, spec: "private spec" };
+		}),
 	};
 	const snapshot = structuredClone(source);
 	assert.deepEqual(projectTeamPlan(source, allVisible), { ...row, changes: row.changes.map((change) => ({ ...change, widens: !change.widens })) });
 	assert.deepEqual(source, snapshot);
+});
+
+test("projection strips extras inside structured values and repairs wrong consequence marks", () => {
+	const member = { agentId: "a1", teamId: target };
+	const share = { path: "api.md", readers: ["t-web"] };
+	const ref = { list: "gh:org/repo", number: 2 };
+	const release = { id: "r1", teamId: target, ref, state: "pending" };
+	const adoption = { sourceProject: "p-api", destinationProject: "p-shop", kind: "agent", id: "a1", from: "p-api", to: "p-shop" };
+	const source = { ...row, changes: [
+		{ target, field: "members", before: null, after: [{ ...member, variables: ["not a field"] }], widens: true },
+		{ target, field: "sharedFiles", before: null, after: [{ ...share, root: "/not-sent" }], widens: true },
+		{ target, field: "release", before: null, after: { ...release, ref: { ...ref, token: "not a field" } }, widens: true },
+		{ target, field: "adoption", before: null, after: { ...adoption, held: true, arguments: "not a field" }, widens: true },
+		{ target, field: "endedHandoff", before: null, after: "h1", widens: true },
+	] };
+	assert.deepEqual(Reflect.apply(projectTeamPlan, undefined, [source, allVisible]), { ...row, changes: [
+		{ target, field: "members", before: null, after: [member], widens: true },
+		{ target, field: "sharedFiles", before: null, after: [share], widens: true },
+		{ target, field: "release", before: null, after: release, widens: false },
+		{ target, field: "adoption", before: null, after: adoption, widens: false },
+		{ target, field: "endedHandoff", before: null, after: "h1", widens: false },
+	] });
 });
