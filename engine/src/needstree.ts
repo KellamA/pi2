@@ -40,9 +40,9 @@ export type LeadNeed = {
 const shownName = ({ id, confirmedName }: NeedTeamName): string => confirmedName || id;
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 const agentName = (asker: NeedAsker): string => oneLine(asker.agentName ?? "") || "An agent";
-const askerName = (asker: NeedAsker): string => {
+const teamSpeaker = (asker: NeedAsker): string => {
 	const team = asker.path.at(-1);
-	return asker.source.kind === "lead" || asker.watcher ? (team === undefined ? "Orchestrator" : shownName(team)) : agentName(asker);
+	return team === undefined ? "Orchestrator" : shownName(team);
 };
 
 /** The one test for both listing and taking a card as a lead, in the contract's refusal order.
@@ -73,8 +73,9 @@ export function leadNeedRefusal(id: string | undefined, by: NeedAnswerSite | und
 	const ownedSubchat = source.kind === "subchat" && source.ownerTeamId === teamId && (team?.id ?? by.projectId) === teamId;
 	const directlyUnder = source.kind === "lead" && source.current && by.team !== null && path.at(-2)?.id === teamId;
 	if (!ownedSubchat && !directlyUnder) {
-		// A lead asking in its own conversation goes to the lead above, not to itself.
-		const closest = source.kind === "lead" ? path.at(-2) : team;
+		// An ordinary conversation has no candidate. A sub-chat must still belong to the team that owns its run.
+		const closest = source.kind === "lead" && source.current ? path.at(-2)
+			: source.kind === "subchat" && source.runGoing && source.ownerTeamId === team?.id ? team : undefined;
 		const level = by.team === null ? -1 : path.findIndex((row) => row.id === teamId);
 		if ((by.team === null || level >= 0) && closest !== undefined && path.indexOf(closest) > level) {
 			const name = shownName(closest);
@@ -82,7 +83,7 @@ export function leadNeedRefusal(id: string | undefined, by: NeedAnswerSite | und
 		}
 		return notYours;
 	}
-	if (asker.watcher) return `${id} was asked by ${askerName(asker)}, which reads outside text: only the person answers it.`;
+	if (asker.watcher) return `${id} was asked by ${teamSpeaker(asker)}, which reads outside text: only the person answers it.`;
 	if (need.forPerson === true) return `${id} is for the person alone, as its asker said.`;
 	if (source.kind === "subchat" && !source.runGoing) {
 		return `Sub-chat ${source.id}'s run has ended, so your answer would come back to you: continue the sub-chat with delegate, or leave ${id} for the person.`;
@@ -98,18 +99,17 @@ export function askedInOf(asker: NeedAsker): { team: string; line: string; watch
 	return { team: team.id, line: names.join(" › "), watcher: asker.watcher };
 }
 
-/** A line of news without the item's words. The quote, when allowed, is resolved only at placement. */
-export function needStatus(asker: NeedAsker, kind: string, couldAnswer = false): string {
-	const name = askerName(asker);
-	if (asker.watcher) return `${name} asked the person a question.`;
-	const who = asker.source.kind === "subchat" ? `${name}'s sub-chat ${asker.source.id}` : name;
+/** A status-only line for the contract's kinds. An eligible question gets an attributed quote at placement instead. */
+export function needStatus(asker: NeedAsker, kind: string): string | undefined {
+	if (asker.watcher) return `${teamSpeaker(asker)} asked the person a question.`;
+	const who = asker.source.kind === "subchat" ? `${agentName(asker)}'s sub-chat ${asker.source.id}`
+		: asker.source.kind === "lead" ? teamSpeaker(asker) : "An agent";
 	switch (kind) {
 		case "approval": return `${who} asked the person for approval.`;
 		case "reach": return `${who} asked the person for more reach.`;
 		case "rule": return `${who} proposed a rule to the person.`;
 		case "limit": return `${who} is held by the project's limit.`;
 		case "question":
-		case "decision": return `${who} asked the person a question${couldAnswer ? "" : " only the person answers"}.`;
-		default: return `${who} put a card under Needs you.`;
+		case "decision": return `${who} asked the person a question only the person answers.`;
 	}
 }

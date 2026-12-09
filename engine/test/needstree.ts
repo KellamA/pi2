@@ -35,7 +35,7 @@ test("only a current, proven answering site may list or claim", () => {
 	assert.equal(claimRefusal(site(web, false), undefined), "This is no longer waiting: it was answered or withdrawn.");
 	assert.equal(claimRefusal(undefined, webQuestion), notYours);
 	assert.equal(claimRefusal({ ...webLead, current: false }, webQuestion), notYours);
-	const forbidden = { ...webQuestion, kind: "approval", named: "a request for approval" };
+	const forbidden = { ...webQuestion, kind: "approval", named: "an approval" };
 	assert.equal(claimRefusal(site(web, false), forbidden), off("Web"));
 	assert.equal(claimRefusal(site(null, false), question(worker([]))), off("Orchestrator"));
 	assert.equal(claimRefusal(site({ id: "t-web" }, false), webQuestion), off("t-web"));
@@ -80,17 +80,34 @@ test("only its own active sub-chat or the current lead directly under it may ask
 	assert.ok(!listed(webLead, question(worker([web, api, db]))));
 });
 
-const nonQuestions = {
-	approval: "a request for approval", reach: "a request for more reach", rule: "a proposed rule", limit: "a start held back by a limit",
-	teamLead: "a proposed lead", teamSettings: "a proposed change to a team", teamPlanItem: "an item in a plan",
-	commandCheck: "a command check", toolCheck: "a tool check", workWake: "a work-list wake-up", lookOver: "a proposal",
-	teamRemoval: "a team's removal", teamRule: "a proposed team rule",
-};
-for (const [kind, named] of Object.entries(nonQuestions)) {
+test("a deeper team is named only when the source is one its lead could answer", () => {
+	assert.equal(claimRefusal(webLead, question({ ...worker([web, api]), source: { kind: "agent" } })), notYours);
+	assert.equal(claimRefusal(webLead, question(worker([web, api], web.id))), notYours);
+	assert.equal(claimRefusal(webLead, question(worker([web, api], api.id, false))), notYours);
+	assert.equal(claimRefusal(webLead, question(lead([web, api, db], false))), notYours);
+});
+
+const nonQuestions = [
+	["approval", "an approval", "n12 is an approval: only the person answers it."],
+	["reach", "a request for more reach", "n12 is a request for more reach: only the person answers it."],
+	["rule", "a proposed rule", "n12 is a proposed rule: only the person answers it."],
+	["limit", "a start refused for a limit", "n12 is a start refused for a limit: only the person answers it."],
+	["teamLead", "a proposed lead", "n12 is a proposed lead: only the person answers it."],
+	["teamSettings", "a proposed change to a team", "n12 is a proposed change to a team: only the person answers it."],
+	["teamPlanItem", "an item in a plan", "n12 is an item in a plan: only the person answers it."],
+	["commandCheck", "a command check", "n12 is a command check: only the person answers it."],
+	["toolCheck", "a tool check", "n12 is a tool check: only the person answers it."],
+	["workWake", "a work-list wake-up", "n12 is a work-list wake-up: only the person answers it."],
+	["lookOver", "a proposal", "n12 is a proposal: only the person answers it."],
+	["teamRemoval", "a team's removal", "n12 is a team's removal: only the person answers it."],
+	["teamRule", "a proposed team rule", "n12 is a proposed team rule: only the person answers it."],
+	["unknownKind", "an unknown kind of card", "n12 is an unknown kind of card: only the person answers it."],
+] as const;
+for (const [kind, named, refusal] of nonQuestions) {
 	test(`the ${kind} kind can never be answered by a lead, even with an ask mark`, () => {
 		const need = { ...webQuestion, kind, named, blocking: kind === "approval" };
 		assert.ok(!listed(webLead, need));
-		assert.equal(claimRefusal(webLead, need), `${id} is ${named}: only the person answers it.`);
+		assert.equal(claimRefusal(webLead, need), refusal);
 	});
 }
 
@@ -114,6 +131,26 @@ test("watcher, for-person and ended-run refusals stay in order", () => {
 	assert.equal(claimRefusal(webLead, ended), `Sub-chat 14's run has ended, so your answer would come back to you: continue the sub-chat with delegate, or leave ${id} for the person.`);
 });
 
+test("a watcher's otherwise eligible sub-chat waits for the person", () => {
+	const need = question({ ...worker([web, feedback]), watcher: true });
+	assert.ok(!listed(site(feedback), need));
+	assert.equal(claimRefusal(site(feedback), need), "n12 was asked by Feedback, which reads outside text: only the person answers it.");
+});
+
+test("the orchestrator may not answer a lower team's sub-chat", () => {
+	assert.ok(!listed(top, webQuestion));
+	assert.equal(claimRefusal(top, webQuestion), "n12 was asked under Web: Web answers it, if the person allowed it, or the person.");
+});
+
+test("paired failures report the first refusal", () => {
+	assert.equal(claimRefusal(site(null, false), question(lead([web]))), "Answering for the person is off for Orchestrator: n12 waits for the person.");
+	const sibling = question(worker([api]));
+	assert.equal(claimRefusal(webLead, { ...sibling, kind: "reach", named: "a request for more reach" }), "n12 is a request for more reach: only the person answers it.");
+	assert.equal(claimRefusal(webLead, { ...sibling, asked: undefined }), "n12 was not put with needs_you: only the person answers it.");
+	const siblingWatcher = question(lead([feedback], true, true));
+	assert.equal(claimRefusal(webLead, siblingWatcher), "n12 was not asked in your team: only the person answers it.");
+});
+
 test("askedIn only frames teams under the top, using confirmed names or ids and the attributed worker name", () => {
 	assert.equal(askedInOf(worker([])), undefined);
 	assert.equal(askedInOf(lead([])), undefined);
@@ -128,11 +165,13 @@ test("news uses fixed status words rather than the card's text", () => {
 	const lines = {
 		approval: "asked the person for approval.", reach: "asked the person for more reach.", rule: "proposed a rule to the person.",
 		limit: "is held by the project's limit.", question: "asked the person a question only the person answers.",
-		decision: "asked the person a question only the person answers.", lookOver: "put a card under Needs you.",
+		decision: "asked the person a question only the person answers.",
 	};
 	for (const [kind, line] of Object.entries(lines)) assert.equal(needStatus(asker, kind), `Forge's sub-chat 14 ${line}`);
-	assert.equal(needStatus(asker, "decision", true), "Forge's sub-chat 14 asked the person a question.");
-	assert.equal(needStatus(lead([web]), "question", true), "Web asked the person a question.");
+	assert.equal(needStatus({ ...asker, source: { kind: "agent" } }, "approval"), "An agent asked the person for approval.");
+	assert.equal(needStatus(asker, "lookOver"), undefined);
+	assert.equal(Reflect.apply(needStatus, undefined, [asker, "decision", true]), "Forge's sub-chat 14 asked the person a question only the person answers.");
+	assert.equal(needStatus(lead([web]), "question"), "Web asked the person a question only the person answers.");
 	assert.equal(needStatus(lead([]), "question"), "Orchestrator asked the person a question only the person answers.");
 	assert.equal(needStatus(lead([web, feedback], true, true), "approval"), "Feedback asked the person a question.");
 });
