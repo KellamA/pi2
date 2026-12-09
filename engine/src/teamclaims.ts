@@ -23,16 +23,21 @@ const teamFolder = "That folder is already used by a team, or overlaps a team be
 const checkoutFolder = "That checkout already has a folder here. Choose a subfolder or another repository.";
 
 const segments = (path: string): string[] => path === "/" ? [] : path.slice(1).split("/");
+const isCanonical = (path: string): boolean =>
+	path.startsWith("/") && segments(path).every((part) => part !== "" && part !== "." && part !== "..");
+
 function strictlyInside(path: string, folder: string): boolean {
 	const child = segments(path), parent = segments(folder);
 	return parent.length < child.length && parent.every((part, i) => part === child[i]);
 }
 
+// See the hand-over in PR #1553 for what the writing caller must still check.
 /** Check folder ownership and placement without resolving paths or looking up a checkout. */
 export function checkFolderClaim(candidate: FolderCandidate, claims: readonly ExplicitFolderClaim[]):
 	"ok" | typeof unavailable | typeof projectFolder | typeof teamFolder | typeof checkoutFolder {
 	if (candidate.status !== "available") return unavailable;
 	const { path, checkout, linkedWorktree, by } = candidate;
+	if (!isCanonical(path) || (by.kind === "team" && !isCanonical(by.above.path))) return unavailable;
 	if (claims.some((claim) => claim.kind === "project" && path === claim.path)) return projectFolder;
 	if (claims.some((claim) => claim.kind === "team" && (path === claim.path || (
 		claim.relation === "beside" && (strictlyInside(path, claim.path) || strictlyInside(claim.path, path))
@@ -55,6 +60,7 @@ export type RepositoryCandidate =
 const listMismatch = "The team's folder and work list must belong to the same repository.";
 const duplicateList = "That repository already has a work list. Use the list above or choose another repository.";
 
+// See the hand-over in PR #1553 for what the writing caller must still check.
 /** The other active explicit GitHub lists are claims, including those of projects not deleted. */
 export function checkRepositoryClaim(candidate: RepositoryCandidate, claims: readonly ClaimRepository[]):
 	"ok" | typeof listMismatch | typeof duplicateList {

@@ -28,6 +28,17 @@ for (const status of ["missing", "unstable", "app-owned"] as const) {
 	});
 }
 
+for (const [form, path] of [
+	["relative", "ab/c"], ["trailing slash", "/a/b/"], ["empty segment", "/a//b"],
+	["dot segment", "/a/./b"], ["dot-dot segment", "/a/../b"],
+] as const) {
+	test(`noncanonical path is unavailable before other refusals: ${form}`, () => {
+		assert.equal(checkFolderClaim(candidate(project, folder(path)), [linkedClaim]), unavailable);
+		const by: FolderClaimant = { kind: "team", above: folder(path) };
+		assert.equal(checkFolderClaim(candidate(by), [main]), unavailable);
+	});
+}
+
 test("exact project claims come before team and checkout conflicts", () => {
 	assert.equal(checkFolderClaim(candidate(team), [peer("/a/b/child"), linkedClaim, main]), projectFolder);
 	assert.equal(checkFolderClaim(candidate(project), [main]), projectFolder);
@@ -44,6 +55,10 @@ test("exact team claims include ancestors and descendants and apply to projects 
 test("either direction of peer overlap is refused before a checkout conflict", () => {
 	assert.equal(checkFolderClaim(candidate(team, folder("/a/b/sub/deep")), [linkedClaim, peer("/a/b/sub")]), teamFolder);
 	assert.equal(checkFolderClaim(candidate(team, folder("/a/b/sub")), [linkedClaim, peer("/a/b/sub/deep")]), teamFolder);
+});
+
+test("a project cannot overlap a team beside it without being equal", () => {
+	assert.equal(checkFolderClaim(candidate(project, folder("/a/b/area")), [peer("/a/b/area/child")]), teamFolder);
 });
 
 test("ancestral overlap is allowed; subfolders never claim the whole checkout", () => {
@@ -78,6 +93,18 @@ test("one linked worktree cannot be a second checkout claim in either order", ()
 	assert.equal(checkFolderClaim(candidate(project, folder("/linked/sub", "one", "first")), [linkedClaim]), "ok");
 	assert.equal(checkFolderClaim(candidate(team, folder("/second", "two", "second")), [main]), "ok");
 	assert.equal(checkFolderClaim(candidate(project, linked), []), "ok");
+});
+
+test("a team's claim rules out another worktree of its checkout", () => {
+	assert.equal(checkFolderClaim(candidate(project, linked), [peer("/a/b")]), checkoutFolder);
+});
+
+test("a team outside its parent's folder fails placement even in a linked worktree", () => {
+	const above = folder("/linked/parent", "one", "first");
+	const site = folder("/linked/sibling", "one", "first");
+	assert.equal(checkFolderClaim(candidate({ kind: "team", above }, site), [
+		{ kind: "team", relation: "above", ...above },
+	]), checkoutFolder);
 });
 
 const repo = { id: "100", name: "Owner/Name" };
