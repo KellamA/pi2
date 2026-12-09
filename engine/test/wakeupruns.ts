@@ -384,7 +384,16 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 			["approval binding", () => edit((w) => { w.allowed!.binding = "other"; })],
 			["live binding", () => { bindingIn = async () => "moved"; }],
 			["unreadable binding", () => { bindingIn = async () => { throw new Error("private binding"); }; }],
-			["generation at the final await", () => { bindingIn = async (tx) => { (await tx.doc(Wakeups)).items[base.id]!.generation++; return "approved"; }; }],
+			["generation at the final await", () => { bindingIn = async (tx) => {
+				const { items } = await tx.doc(Wakeups);
+				const wake = items[base.id]!;
+				items[base.id] = { ...wake, generation: wake.generation + 1 };
+				return "approved";
+			}; }],
+			["conversation moved during binding", () => { bindingIn = async (tx) => {
+				await teamIn(tx, ids, { conversation: ids.earlier, earlier: [ids.current] });
+				return "approved";
+			}; }],
 			["preview", () => commit(async (tx) => { (await tx.doc(Teams)).preview = { on: false, at }; })],
 			["paused", () => commit((tx) => teamIn(tx, ids, { paused: { at, by: "person" } }))],
 			["removed", () => commit((tx) => teamIn(tx, ids, { removedAt: at }))],
@@ -453,8 +462,6 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		assert.deepEqual(notifications, [keyOf(late.ticket)]);
 		await edit((w) => { w.tell = "fired"; w.allowed!.shown = shownOf(w); });
 
-		await finish(await start(), { failed: "First." }); await failure("First.", 1);
-		await finish(await start(), { failed: "Second." }); await failure("Second.", 2);
 		const dead = await runner.reserve(req); assert.ok(dead.ok);
 		await commit(async (tx) => {
 			const items = (await tx.doc(Slots)).items;
@@ -463,17 +470,26 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		});
 		at += 90_000; const launches = runs;
 		await restart(); await runner.recover(); await runner.recover();
-		await failure("pi² restarted while the check was running.", 3);
+		await failure("pi² restarted while the check was running.", 1);
+		assert.deepEqual(await slots(), {});
+		assert.equal(runs, launches, "recovery never replays the kind");
+		const recovered = (await committed())!;
+		assert.equal(recovered.on, true);
+		assert.equal(recovered.generation, dead.ticket.generation);
+		assert.deepEqual(recovered.allowed, base.allowed);
+		assert.deepEqual(await queue(), firstQueue, "recovery does not wake or lose a previously arrived item");
+		await commit((tx) => finishRunIn(tx, dead.ticket, result));
+		assert.deepEqual(await committed(), recovered, "an already released run cannot complete again after restart");
+		assert.deepEqual(await queue(), firstQueue, "replay cannot queue an item even if the row is still live");
+
+		await finish(await start(), { failed: "Second." }); await failure("Second.", 2);
+		await finish(await start(), { failed: "Third." }); await failure("Third.", 3);
 		const off = (await committed())!;
 		assert.equal(off.on, false);
 		assert.equal(off.generation, base.generation + 1);
 		assert.deepEqual(off.allowed, base.allowed);
-		assert.equal(off.offBecause, "It failed three times in a row: pi² restarted while the check was running.");
-		assert.deepEqual(await slots(), {});
-		assert.equal(runs, launches, "recovery never replays the kind");
-		await commit((tx) => finishRunIn(tx, dead.ticket, result));
-		assert.deepEqual(await committed(), off, "an already released run cannot complete again after restart");
-		assert.deepEqual(await queue(), firstQueue, "failures/recovery do not wake or lose a previously arrived item");
+		assert.equal(off.offBecause, "It failed three times in a row: Third.");
+		assert.deepEqual(await queue(), firstQueue, "failures do not wake or lose a previously arrived item");
 
 		for (const waiting of [48, 49, 50]) {
 			await commit(async (tx) => {

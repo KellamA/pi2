@@ -64,21 +64,28 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 	const result = outcome.kind === "finished" ? outcome.result : undefined;
 	const found = result !== undefined && "found" in result && result.found.length > 0;
 	const fired = found && wake.tell === "fired";
-	let target: WakeTarget, digest: string, waiting = 0, name: string | undefined;
-	try {
+	const resolveTarget = async () => {
 		const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
 		const conversation = entry?.teams[team]?.conversation;
 		if (!preview || conversation == null) return;
 		const standing = await wakeTargetIn(tx, conversation);
-		if (standing.kind !== "lead" || standing.target.team !== team || standing.target.projectId !== projectId) return;
-		target = standing.target;
+		return standing.kind === "lead" ? standing.target : undefined;
+	};
+	let target: WakeTarget, digest: string, waiting = 0, name!: string;
+	try {
+		const boundFor = await resolveTarget();
+		if (boundFor?.team !== team || boundFor.projectId !== projectId) return;
+		digest = (await kind.binding(tx, copy(wake.spec), { ...boundFor })).digest;
+		// Binding is handed this transaction; do not act on standing or queue depth from before it ran.
+		const current = await resolveTarget();
+		if (current === undefined || current.team !== boundFor.team || current.projectId !== boundFor.projectId ||
+			current.lead !== boundFor.lead || current.conversationId !== boundFor.conversationId) return;
+		target = current;
 		if (fired) {
-			// Load the same queue arriveIn will write before the last eligibility read.
 			const { arrived } = await tx.doc(Wakes);
 			waiting = (arrived[target.conversationId] ?? []).filter((item) => item.kind === "wakeup" && item.ref === ticket.id).length;
 			if (waiting >= 49) name = await teamName(team, tx);
 		}
-		digest = (await kind.binding(tx, copy(wake.spec), target)).digest;
 	} catch { return; } // Unreadable standing or binding is not a result of the check.
 	wake = items[ticket.id];
 	const allowed = wake?.allowed;
@@ -107,7 +114,7 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 	if (!found) return;
 	wake.found = [...wake.found.slice(-9), at]; // The newest ten timestamps (15.3), not the check's text.
 	if (!fired) return; // Piece 11 owns outside text, including stored tell: "found" rows.
-	if (name !== undefined) turnOff(`50 finds are waiting for ${name}: it was turned off until they are given.`);
+	if (waiting >= 49) turnOff(`50 finds are waiting for ${name}: it was turned off until they are given.`);
 	if (waiting >= 50) return;
 	const confirmed = from?.person !== true && from?.confirmed !== undefined ? copy([...from.confirmed]) : undefined;
 	await arriveIn(tx, target.conversationId, { key: `wakeup:${ticket.id}:${ticket.runId}`, kind: "wakeup", ref: ticket.id,
