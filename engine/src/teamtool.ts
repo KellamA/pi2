@@ -5,7 +5,8 @@ import { defineDoc, type Harness, type TaskId, type Tx } from "@earendil-works/p
 import { isPutAway } from "./archive.ts";
 import { checkSwitchIn, PERMISSION_CHANGED, Projects, requireSwitch, type SwitchAsk, switchSiteIn } from "./projects.ts";
 import { Agents, Library, runsAs } from "./state.ts";
-import { aboveOf, directlyUnder, isWatcher, listNow, pathOf, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, type WorkRef } from "./teams.ts";
+import { aboveOf, activeIn, directlyUnder, isWatcher, listNow, pathOf, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, type WorkRef } from "./teams.ts";
+import { Wakes } from "./wakes.ts";
 
 export type Handoff = {
 	id: string;
@@ -50,7 +51,7 @@ export const TeamCallReceipts = defineDoc<{ results: Record<string, TeamCallRece
 });
 export const teamCallKey = (callId: string): string => `call:${callId}`;
 
-function ownedReceipt(receipt: TeamCallReceipt, from: TeamMessage["from"]): TeamCallReceipt {
+function ownedReceipt<T extends Pick<TeamCallReceipt, "from">>(receipt: T, from: TeamMessage["from"]): T {
 	const sender = receipt.from;
 	if (sender?.team !== from.team || sender.agentId !== from.agentId || sender.conversationId !== from.conversationId || sender.callId !== from.callId) throw new Error(PERMISSION_CHANGED);
 	return receipt;
@@ -163,8 +164,8 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 export type TeamCaller = { projectId: string; team: string; agentId: string; watcher: boolean };
 const NOT_LEAD = "team is for a lead, in its current conversation.";
 
-/** 15.5's checks, in order. The caller supplies no tool argument but action. */
-export async function checkTeamCallerIn(tx: Tx, conversationId: number, action: string): Promise<TeamCaller> {
+/** Shared standing check: an inform may be given to a watcher, which cannot itself call list. */
+async function currentTeamCallerIn(tx: Tx, conversationId: number) {
 	const meta = (await tx.doc(Library)).conversations[String(conversationId)];
 	const projectId = meta?.projectId;
 	if (projectId === undefined || !(await teamsOn(projectId, tx))) throw new Error(NOT_LEAD);
@@ -178,9 +179,15 @@ export async function checkTeamCallerIn(tx: Tx, conversationId: number, action: 
 	const row = team === projectId ? undefined : await storedTeamIn(tx, team);
 	if (agentId === undefined || agents[agentId]?.removedAt !== undefined || agents[agentId] === undefined ||
 		agentId !== (team === projectId ? project.orchestratorId : row?.lead) || await teamOf(conversationId, tx) !== team) throw new Error(NOT_LEAD);
+	return { projectId, team, agentId, access: meta.access };
+}
+
+/** 15.5's checks, in order. The caller supplies no tool argument but action. */
+export async function checkTeamCallerIn(tx: Tx, conversationId: number, action: string): Promise<TeamCaller> {
+	const { projectId, team, agentId, access } = await currentTeamCallerIn(tx, conversationId);
 	const watcher = await isWatcher(team, tx);
 	if (watcher && action !== "report") throw new Error("A watcher only reports, to the person: use team with report.");
-	if (action !== "list" && !watcher && meta.access !== "ask" && meta.access !== "full") throw new Error("This agent's access does not let it speak for its team.");
+	if (action !== "list" && !watcher && access !== "ask" && access !== "full") throw new Error("This agent's access does not let it speak for its team.");
 	return { projectId, team, agentId, watcher };
 }
 
@@ -199,6 +206,9 @@ export type ResolveTeamRef = (tx: Tx, caller: Readonly<TeamCaller>, text: string
 export type TeamWriteResult = { text: string; details?: { handoff: string; message: string } };
 
 const confirmedName = (tx: Tx, projectId: string, team: string) => team === projectId ? "Orchestrator" : teamName(team, tx);
+type HandoffLabel = Pick<Handoff, "id" | "title">;
+const handoffLabel = ({ id, title }: HandoffLabel) => `${id} “${title}”`;
+const handoffFrom = (sender: string, row: HandoffLabel) => `${sender} gave you ${handoffLabel(row)}:`;
 const fromFor = ({ team, agentId }: TeamCaller, { conversationId, callId }: TeamWriteSite) => ({ team, agentId, conversationId, callId });
 const oneLine = (text: unknown): text is string => typeof text === "string" && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text);
 const NAME_LIMIT = 200;
@@ -306,7 +316,7 @@ function startQuestion(call: TeamCall): string {
 async function writePrepared(tx: Tx, task: TaskId, { call, name }: Awaited<ReturnType<typeof prepare>>): Promise<TeamCallReceipt> {
 	const sender = call.kind === "cancel" ? await confirmedName(tx, call.projectId, call.from.team) : undefined;
 	return recordTeamCallIn(tx, task, call, (message, handoff) => {
-		const label = handoff === undefined ? undefined : `${handoff.id} “${handoff.title}”`;
+		const label = handoff === undefined ? undefined : handoffLabel(handoff);
 		switch (call.kind) {
 			case "message": return `${label === undefined ? `Told ${name}.` : `Opened ${label} for ${name}.`} ${name} reads it with team list: pi² does not wake it for this yet.`;
 			case "report": return call.to === "person" ? "Reported to the person. Orchestrator is told only that you reported."
@@ -363,5 +373,174 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 		const prepared = await prepare(tx, caller, site, frozen, resolveRef, true);
 		if (!isDeepStrictEqual(prepared.call, plan.call)) throw new Error(PERMISSION_CHANGED);
 		return resultOf(await writePrepared(tx, task, { ...prepared, call: plan.call }));
+	}, context);
+}
+
+export type GivenTeamItem = { message: Readonly<TeamMessage>; handoff?: Readonly<HandoffLabel>; sender: string };
+export type TeamItemsToGive = {
+	ids: readonly string[];
+	by?: NonNullable<TeamMessage["given"]>["by"];
+	/** Return just the eligible ids that will be rendered, if not all of them. */
+	select?: (eligible: readonly GivenTeamItem[]) => readonly string[];
+	at?: number;
+};
+
+/** Only pass ids for this destination, after any admission check. The caller commits placement with this result. */
+export async function giveTeamItems(tx: Tx, { ids, by = "wake", select, at = Date.now() }: TeamItemsToGive, conversationId: number):
+	Promise<{ given: GivenTeamItem[]; letGo: string[] }> {
+	const given: GivenTeamItem[] = [], letGo: string[] = [], eligible: GivenTeamItem[] = [];
+	if (ids.length === 0) return { given, letGo };
+	const doc = await tx.doc(Handoffs);
+	const receiver = await currentTeamCallerIn(tx, conversationId).catch((error: unknown) => {
+		if (!(error instanceof Error) || error.message !== NOT_LEAD) throw error;
+		return undefined;
+	});
+	const access = new Map<string, { up: boolean; down: boolean }>();
+	for (const id of new Set(ids)) {
+		const message = doc.messages[id];
+		if (message?.given !== null || message.to === "person") continue;
+		const { projectId, from, kind, to } = message;
+		const handoff = message.handoff === null ? undefined : doc.handoffs[message.handoff];
+		let allowed = false;
+		if (receiver?.projectId === projectId && receiver.team === to) {
+			let direction = access.get(from.team);
+			if (direction === undefined) {
+				const live = from.team === projectId || await activeIn(tx, projectId, from.team);
+				direction = { up: live && await aboveOf(to, tx) === from.team,
+					down: live && await aboveOf(from.team, tx) === to && !(await isWatcher(from.team, tx)) };
+				access.set(from.team, direction);
+			}
+			allowed = kind === "report" ? direction.down : direction.up;
+		}
+		if (!allowed) {
+			delete doc.messages[id];
+			if (handoff !== undefined) handoff.thread = handoff.thread.filter((key) => key !== id);
+			letGo.push(id);
+		} else {
+			eligible.push({ message, handoff: handoff && { id: handoff.id, title: handoff.title }, sender: await confirmedName(tx, projectId, from.team) });
+		}
+	}
+	eligible.sort((a, b) => a.message.at - b.message.at || Number(a.message.id.slice(1)) - Number(b.message.id.slice(1)));
+	const selected = select === undefined ? undefined : new Set(select(eligible));
+	for (const item of eligible) {
+		const { id } = item.message;
+		if (selected !== undefined && !selected.has(id)) continue;
+		const message = doc.messages[id] = { ...item.message, given: { by, at, conversationId } };
+		given.push({ ...item, message });
+	}
+	const taken = new Set([...letGo, ...(by === "read" ? given.map(({ message }) => message.id) : [])].map((id) => `team:${id}`));
+	if (taken.size !== 0) {
+		const { arrived } = await tx.doc(Wakes);
+		for (const [id, queue] of Object.entries(arrived)) {
+			const left = queue.filter((item) => item.kind !== "team" || !taken.has(item.key));
+			if (left.length === queue.length) continue;
+			if (left.length === 0) delete arrived[id];
+			else arrived[id] = left;
+		}
+	}
+	return { given, letGo };
+}
+
+/** 15.8's shared lines: the attributed body is separate from pi²'s line. */
+export function teamItemText({ message, handoff, sender }: GivenTeamItem): string {
+	const label = handoff === undefined ? "" : handoffLabel(handoff);
+	const words = message.text === "" ? "" : `\n${message.text}`;
+	switch (message.kind) {
+		case "message": return `${handoff === undefined ? `${sender} tells you:` : handoffFrom(sender, handoff)}${words}`;
+		case "report": return `${sender} reported${label === "" ? "" : ` ${message.outcome} on ${label}`}:${words}`;
+		case "ask": return `${sender} asks how ${label} stands. Answer with team report.`;
+		case "cancel": return `${sender} cancelled ${label}: stop work on it.${words}`;
+	}
+}
+
+export type TeamListReaders = {
+	leadState: (tx: Tx, team: string) => Promise<"working" | "idle">;
+	needsPerson: (tx: Tx, team: string) => Promise<number>;
+	listName: (tx: Tx, list: string) => Promise<string>;
+	watcherCounts: (tx: Tx, team: string) => Promise<{ proposals: number; questions: number }>;
+	/** Piece 13 supplies the effective-switch and scope checks, and returns only eligible lines. */
+	answerQuestions?: (tx: Tx, caller: Readonly<TeamCaller>) => Promise<readonly string[]>;
+};
+export type TeamListSite = Pick<TeamWriteSite, "conversationId" | "callId" | "context" | "task"> & { api: Pick<Harness, "commit"> };
+const TeamListReceipts = defineDoc<{ results: Record<string, Pick<TeamCallReceipt, "from" | "text">> }>({
+	kind: "pi2.teamListCall", scope: "task", version: 1, initial: () => ({ results: {} }), checkpointWhen: () => true,
+});
+const LIST_LIMIT = 30;
+const DAY = 86_400_000;
+const liveHandoff = ({ state }: Handoff) => state === "open" || state === "blocked";
+const needCount = (n: number) => `${n} ${n === 1 ? "needs" : "need"} the person`;
+const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const dayMonth = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" });
+const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const dated = (at: number) => `${dayMonth.format(at)} ${clock.format(at)}`;
+
+function outgoingLine(row: Handoff, name: string, doc: HandoffsDoc, now: number): string {
+	const prefix = `${handoffLabel(row)} to ${name}: ${row.state}`;
+	if (row.closedAt !== null) return `${prefix} ${dated(row.closedAt)}.`;
+	const last = row.thread.map((id) => doc.messages[id]).findLast((msg) => msg?.kind === "report");
+	const stale = now - (last?.at ?? row.createdAt) >= DAY;
+	const lastAt = last === undefined ? "" : stale || dayMonth.format(last.at) !== dayMonth.format(row.createdAt) ? dated(last.at) : clock.format(last.at);
+	const summary = last === undefined ? (stale ? "no report in a day" : "no report yet")
+		: `last report ${lastAt}, ${last.outcome}${stale ? "; no report in a day" : ""}`;
+	return `${prefix} since ${dated(row.createdAt)}; ${summary}.`;
+}
+
+/** The arguments are deliberately opaque: list takes no information from them, including caller identity. */
+export async function runTeamList(site: TeamListSite, _args: unknown, readers: TeamListReaders, now = Date.now()): Promise<{ text: string }> {
+	const { api, context, conversationId, task, callId } = site;
+	return api.commit(async (tx) => {
+		const caller = await checkTeamCallerIn(tx, conversationId, "list");
+		const from = { team: caller.team, agentId: caller.agentId, conversationId, callId };
+		const { results } = await tx.doc(TeamListReceipts, task);
+		const key = teamCallKey(callId), prior = results[key];
+		if (prior !== undefined) return { text: ownedReceipt(prior, from).text };
+		const { projectId, team } = caller;
+		const name = (id: string) => confirmedName(tx, projectId, id);
+		const above = await aboveOf(team, tx);
+		const doc = await tx.doc(Handoffs);
+		const handoffs = Object.values(doc.handoffs).filter((row) => row.projectId === projectId);
+		const incoming = handoffs.filter((row) => row.to === team && liveHandoff(row) && row.from === above);
+		const incomingIds = new Set(incoming.slice(0, LIST_LIMIT).map((row) => row.id));
+		const ids = Object.values(doc.messages).filter((row) => row.projectId === projectId && row.to === team && row.given === null).map((row) => row.id);
+		let reports = 0, informs = 0;
+		const { given } = await giveTeamItems(tx, { ids, by: "read", at: now, select: (eligible) => eligible.filter(({ message: m }) => {
+			if (m.kind === "report") return reports++ < LIST_LIMIT;
+			if (m.handoff !== null && incomingIds.has(m.handoff)) return true;
+			return (m.handoff === null || m.kind === "cancel") && informs++ < LIST_LIMIT;
+		}).map(({ message }) => message.id) }, conversationId);
+		const lines: string[] = [];
+		const section = async <T>(rows: readonly T[], line: (row: T) => string | Promise<string>) => {
+			for (const row of rows.slice(0, LIST_LIMIT)) lines.push(await line(row));
+			if (rows.length > LIST_LIMIT) lines.push(`and ${rows.length - LIST_LIMIT} more`);
+		};
+		await section(await teamsUnder(team, tx), async (id) => {
+			const path = await pathOf(id, tx);
+			const parent = path.at(-2)!;
+			const under = parent === team ? "under you" : `under ${await name(parent)}`;
+			const head = `${await name(id)} (`;
+			const state = await readers.leadState(tx, id);
+			if (await isWatcher(id, tx)) {
+				const { proposals, questions } = await readers.watcherCounts(tx, id);
+				return `${head}a watcher, ${under}): ${state}; ${count(proposals, "proposal")} waiting; ${count(questions, "question")} for the person.`;
+			}
+			const open = handoffs.filter((row) => liveHandoff(row) && (row.from === id || row.to === id)).length;
+			return `${head}${under}; level ${path.length - 1}): ${state}; ${needCount(await readers.needsPerson(tx, id))}; list ${await readers.listName(tx, await listNow(id, tx))}; ${count(open, "open hand-off")}.`;
+		});
+		await section(above === null ? [] : (await directlyUnder(above, tx)).filter((id) => id !== team), async (id) =>
+			`Beside you: ${await name(id)} (${await readers.leadState(tx, id)}, ${needCount(await readers.needsPerson(tx, id))}).`);
+		await section(handoffs.filter((row) => row.from === team && (liveHandoff(row) || (row.closedAt !== null && now - row.closedAt <= DAY))),
+			async (row) => outgoingLine(row, await name(row.to), doc, now));
+		await section(incoming, async (row) => {
+			const unread = given.filter(({ message }) => message.kind !== "report" && message.handoff === row.id);
+			return unread.length === 0 ? handoffFrom(await name(row.from), row) : unread.map(teamItemText).join("\n");
+		});
+		lines.push(...given.filter(({ message }) => message.kind !== "report" && (message.handoff === null || !incomingIds.has(message.handoff))).map(teamItemText));
+		if (informs > LIST_LIMIT) lines.push(`and ${informs - LIST_LIMIT} more`);
+		lines.push(...given.filter(({ message }) => message.kind === "report").map(teamItemText));
+		if (reports > LIST_LIMIT) lines.push(`and ${reports - LIST_LIMIT} more`);
+		await section(await readers.answerQuestions?.(tx, caller) ?? [], (line) => line);
+		const text = lines.join("\n") || "Nothing to list: no teams under or beside you, no hand-offs, messages or reports.";
+		results[key] = { from, text };
+		return { text };
 	}, context);
 }

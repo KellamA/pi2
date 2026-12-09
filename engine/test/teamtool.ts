@@ -10,8 +10,9 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { PERMISSION_CHANGED, Projects, type Project, type requireSwitch } from "../src/projects.ts";
 import { Agents, Library, type AgentProfile, type Meta } from "../src/state.ts";
 import { putTeam, Teams, wireWatcher, type Team } from "../src/teams.ts";
-import { checkTeamCallerIn, Handoffs, type HandoffsDoc, pruneHandoffs, recordTeamCallIn, runTeamWrite, type ResolveTeamRef, type TeamCall,
-	teamCallKey, type TeamCallReceipt, TeamCallReceipts, type TeamWriteArgs } from "../src/teamtool.ts";
+import { checkTeamCallerIn, giveTeamItems, Handoffs, type HandoffsDoc, pruneHandoffs, recordTeamCallIn, runTeamList, runTeamWrite, type ResolveTeamRef, type TeamCall,
+	teamCallKey, type TeamCallReceipt, TeamCallReceipts, teamItemText, type TeamListReaders, type TeamWriteArgs } from "../src/teamtool.ts";
+import { Wakes, type Arrived } from "../src/wakes.ts";
 
 const contextTask = defineTask({
 	name: "test.handoff-call", version: 1, initial: () => ({ phase: "held" as const }),
@@ -616,4 +617,193 @@ await test("twenty raw refs resolve and an ask can itself take slot 200", () => 
 	assert.equal(after?.handoffs[handoff]?.thread.length, 200);
 	assert.equal(after?.messages[last!]?.kind, "ask");
 	await refuse(`${handoff} already has 200 messages: it takes no more.`, 1, { ...ask, handoff });
+}));
+
+const dec7 = (hour: number, minute = 0) => new Date(2025, 11, 7, hour, minute).getTime();
+const emptyList = "Nothing to list: no teams under or beside you, no hand-offs, messages or reports.";
+const listFacts: TeamListReaders = {
+	leadState: async (_tx, id) => id === apiTeam || id === webTeam ? "working" : "idle",
+	needsPerson: async (_tx, id) => id === apiTeam ? 1 : id === webTeam ? 2 : 0,
+	listName: async (_tx, list) => list === ownRef.list ? "Shop" : list === leadRef.list ? "API" : "Payments",
+	watcherCounts: async () => ({ proposals: 3, questions: 1 }),
+};
+async function lists(check: (f: Awaited<ReturnType<typeof listFixture>>) => Promise<void>) {
+	await calls(async (f) => check(await listFixture(f)));
+}
+async function listFixture(f: Awaited<ReturnType<typeof teamFixture>>) {
+	const list = async (conversationId: number, callId: string, facts: Partial<TeamListReaders> = {}, args: unknown = {}, now = dec7(16)) =>
+		(await runTeamList({ api: { commit: f.commit }, context, task: f.task, callId, conversationId }, args, { ...listFacts, ...facts }, now)).text;
+	const give = (conversationId: number, ...ids: string[]) => f.commit((tx) => giveTeamItems(tx, { ids, at: dec7(16) }, conversationId), context);
+	const write = (callId: string, call: TeamCall, at = dec7(14, 2)) => f.write(f.task, { ...call, from: { ...call.from, callId } }, at);
+	const arrived = (id: number, ...ids: string[]) => f.change(async (tx) => {
+		const doc = await tx.doc(Wakes);
+		const row = (key: string, kind: Arrived["kind"]): Arrived => ({ key, kind, ref: key, at: dec7(15), ended: "", text: "not authoritative", label: "" });
+		doc.arrived[String(id)] = [...ids.map((id) => row(`team:${id}`, "team")), row("bg:other", "background")];
+		for (const { key, at } of doc.arrived[String(id)]!) doc.seen[key] = at;
+	});
+	return { ...f, list, give, write, arrived, wakes: () => f.snapshot(Wakes, context) };
+}
+
+await test("list renders the five parts in contract words; beside you shows state alone", () => lists(async ({ list, write, change }) => {
+	await change(async (tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[webTeam]!.list = "above"; });
+	const incoming = await write("from-root", { ...opening, title: "Order history" });
+	const sibling = await write("to-web", { ...opening, to: webTeam, title: "SIBLING TITLE", text: "SIBLING BODY" });
+	const sent = await write("to-payments", { ...opening, from: lead, to: paymentsTeam, title: "Saved carts endpoint" });
+	await write("ask-root", { ...follow, handoff: incoming.handoff! }, dec7(15));
+	await write("inform", { ...opening, inform: true, text: "A separate instruction" });
+	const payments = { team: paymentsTeam, agentId: "payments", conversationId: 4, callId: "unused" };
+	await write("unasked", { ...report, from: payments, to: apiTeam, handoff: undefined, text: "Other progress" }, dec7(15));
+	await write("progress", { ...report, from: payments, to: apiTeam, handoff: sent.handoff! }, dec7(15, 30));
+	await write("person", { ...report, from: { ...payments, team: watcherTeam }, to: "person", handoff: undefined, text: "PERSON ONLY" });
+	assert.equal(await list(2, "all-parts", { listName: async (_tx, id) => {
+		assert.equal(id, `pi2:${paymentsTeam}`, "no sibling list looked up");
+		return "Payments";
+	} }), [
+		"Payments (under you; level 2): idle; 0 need the person; list Payments; 1 open hand-off.",
+		"Beside you: Web (working, 2 need the person).",
+		"Beside you: Feedback (idle, 0 need the person).",
+		`${sent.handoff} “Saved carts endpoint” to Payments: open since 7 Dec 14:02; last report 15:30, progress.`,
+		`Orchestrator gave you ${incoming.handoff} “Order history”:\n${opening.text}`,
+		`Orchestrator asks how ${incoming.handoff} “Order history” stands. Answer with team report.`,
+		"Orchestrator tells you:\nA separate instruction",
+		"Payments reported:\nOther progress",
+		`Payments reported progress on ${sent.handoff} “Saved carts endpoint”:\nUpdate`,
+	].join("\n"));
+	assert.equal(await list(1, "whole-tree"), [
+		"API (under you; level 1): working; 1 needs the person; list API; 2 open hand-offs.",
+		"Payments (under API; level 2): idle; 0 need the person; list Payments; 1 open hand-off.",
+		"Web (under you; level 1): working; 2 need the person; list Shop; 1 open hand-off.",
+		"Feedback (a watcher, under you): idle; 3 proposals waiting; 1 question for the person.",
+		`${incoming.handoff} “Order history” to API: open since 7 Dec 14:02; no report yet.`,
+		`${sibling.handoff} “SIBLING TITLE” to Web: open since 7 Dec 14:02; no report yet.`,
+	].join("\n"));
+}));
+
+await test("list uses report age, not activity; recent closed hand-offs and unread cancels have their own lines", () => lists(async ({ list, write }) => {
+	const old = await write("old", opening), stale = await write("stale", { ...opening, title: "Stale" });
+	const newer = new Date(2025, 11, 8, 9, 10).getTime();
+	const recent = await write("recent", { ...opening, title: "Recent" });
+	const cancelled = await write("cancelled", { ...opening, title: "Cancelled" }, newer);
+	const expired = await write("expired", { ...opening, title: "EXPIRED" }, dec7(13));
+	await write("stale report", { ...report, handoff: stale.handoff!, outcome: "blocked" }, dec7(15, 30));
+	await write("done", { ...report, handoff: recent.handoff!, outcome: "done" }, newer);
+	await write("failed", { ...report, handoff: expired.handoff!, outcome: "failed" }, dec7(13));
+	await write("cancel", { ...follow, kind: "cancel", handoff: cancelled.handoff!, text: "Not needed" }, newer);
+	const text = await list(1, "statuses", {}, {}, new Date(2025, 11, 8, 16).getTime());
+	assert.deepEqual(text.split("\n").filter((line) => line.startsWith("h")), [
+		`${old.handoff} “Saved carts” to API: open since 7 Dec 14:02; no report in a day.`,
+		`${stale.handoff} “Stale” to API: blocked since 7 Dec 14:02; last report 7 Dec 15:30, blocked; no report in a day.`,
+		`${recent.handoff} “Recent” to API: done 8 Dec 09:10.`,
+		`${cancelled.handoff} “Cancelled” to API: cancelled 8 Dec 09:10.`,
+	]);
+	assert.match(await list(2, "cancelled"), new RegExp(`Orchestrator cancelled ${cancelled.handoff} “Cancelled”: stop work on it.\nNot needed`));
+	assert.doesNotMatch(await list(2, "cancel-once"), /Not needed|gave you .*Cancelled/);
+}));
+
+await test("list cuts sections independently; their overflow messages stay queued and unread", () => lists(async ({ list, write, doc, arrived, wakes }) => {
+	const overflow: string[] = [];
+	for (let n = 0; n <= 30; n++) {
+		const openingReceipt = await write(`open${n}`, { ...opening, title: `Work ${n}`, text: `Opener ${n}` });
+		const inform = await write(`inform${n}`, { ...opening, inform: true, text: `Inform ${n}` });
+		const loose = await write(`report${n}`, { ...report, handoff: undefined, text: `Report ${n}` });
+		if (n === 30) overflow.push(openingReceipt.message, inform.message, loose.message);
+	}
+	await arrived(2, ...overflow.slice(0, 2));
+	const lower = await list(2, "capped");
+	const upper = await list(1, "capped-above");
+	for (const [text, shown, hidden] of [[lower, "Opener 29", "Opener 30"], [lower, "Inform 29", "Inform 30"],
+		[upper, "Work 29", "Work 30"], [upper, "Report 29", "Report 30"]] as const) {
+		assert.ok(text.includes(shown));
+		assert.ok(!text.includes(hidden));
+	}
+	for (const text of [lower, upper]) assert.equal(text.split("\n").filter((line) => line === "and 1 more").length, 2);
+	for (const id of overflow) assert.equal((await doc())?.messages[id]?.given, null);
+	assert.equal((await wakes())?.arrived["2"]?.length, 3);
+	assert.match(await list(2, "next"), /Inform 30/);
+	assert.match(await list(1, "next-above"), /Report 30/);
+}));
+
+await test("descendant and sibling sections each cap at thirty teams", () => lists(async ({ list, change }) => {
+	await change(async (tx) => {
+		const teams = (await tx.doc(Teams)).projects[root.team]!.teams;
+		const agents = (await tx.doc(Agents)).agents;
+		for (let n = 10; n < 41; n++) {
+			const id = `t-00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+			const lead = `agent-${n}`;
+			agents[lead] = { id: lead, name: `Lead ${n}`, projectId: root.team } as AgentProfile;
+			await putTeam(tx, { ...teams[webTeam]!, id, lead, conversation: null, createdAt: n });
+		}
+	});
+	for (const [id, extra, last] of [[1, 5, 35], [2, 3, 37]] as const) {
+		const rows = (await list(id, "team-cap" + id)).split("\n").filter((line) => id === 1 || !line.startsWith("Payments"));
+		assert.equal(rows.length, 31);
+		assert.match(rows[29]!, new RegExp(`Lead ${last} `));
+		assert.equal(rows[30], `and ${extra} more`);
+	}
+}));
+
+await test("read and wake settle once in both orders, with an atomic arrived removal and durable replay", () => lists(async ({ list, write, doc, give, arrived, wakes, reopen, observeDocuments }) => {
+	const early = await write("early", { ...opening, inform: true, text: "Read first" });
+	await arrived(2, early.message);
+	const before = await doc(), queued = await wakes();
+	await assert.rejects(list(2, "read", { leadState: async () => { throw new Error("rollback"); } }), /rollback/);
+	assert.deepEqual(await doc(), before);
+	assert.deepEqual(await wakes(), queued);
+	const changes: string[] = [];
+	const observer = observeDocuments(changes);
+	const first = await list(2, "read");
+	observer.detach();
+	assert.match(first, /Read first/);
+	assert.deepEqual(changes.sort(), ["pi2.handoffs", "pi2.teamListCall", "pi2.wakes"]);
+	assert.deepEqual((await doc())?.messages[early.message]?.given, { by: "read", at: dec7(16), conversationId: 2 });
+	assert.deepEqual((await wakes())?.arrived["2"]?.map((item) => item.key), ["bg:other"]);
+	assert.deepEqual((await wakes())?.seen, queued?.seen);
+	await reopen();
+	assert.equal(await list(2, "read", { leadState: async () => assert.fail("replay must not render") }), first);
+	await assert.rejects(list(3, "read"), { message: PERMISSION_CHANGED });
+	assert.doesNotMatch(await list(2, "different-call"), /Read first/);
+	assert.deepEqual(await give(2, early.message), { given: [], letGo: [] });
+	const newest = await write("late-wake", { ...opening, inform: true, text: "Second to wake" }, dec7(15));
+	const oldest = await write("early-wake", { ...opening, inform: true, text: "First to wake" });
+	const wake = await give(2, newest.message, oldest.message, newest.message);
+	assert.deepEqual(wake.given.map(teamItemText), ["Orchestrator tells you:\nFirst to wake", "Orchestrator tells you:\nSecond to wake"]);
+	assert.deepEqual((await doc())?.messages[oldest.message]?.given, { by: "wake", at: dec7(16), conversationId: 2 });
+	assert.doesNotMatch(await list(2, "after-wake"), /to wake/);
+}));
+
+await test("delivery lets go of invalid relationships without giving or retaining their words", async (t) => {
+	for (const when of ["moved", "sender removed", "receiver removed", "not current", "wrong direction"] as const) await t.test(when, () => lists(async ({ list, write, give, change, arrived, doc, wakes }) => {
+		const id = when === "sender removed" ? 1 : when === "moved" ? 4 : 2;
+		const pending = await write("pending", when === "wrong direction" ? { ...report, from: root, to: lead.team, handoff: undefined, text: "PRIVATE" }
+			: when === "sender removed" ? { ...report, handoff: undefined, text: "PRIVATE" }
+			: when === "moved" ? { ...opening, from: lead, to: paymentsTeam } : opening);
+		await arrived(id, pending.message);
+		await change(async (tx) => {
+			const teams = (await tx.doc(Teams)).projects[root.team]!.teams;
+			if (when === "moved") teams[paymentsTeam]!.above = webTeam;
+			if (when === "sender removed" || when === "receiver removed") teams[apiTeam]!.removedAt = 1;
+			if (when === "not current") { teams[apiTeam]!.earlier = [2]; teams[apiTeam]!.conversation = 9; }
+		});
+		if (when === "moved" || when === "sender removed" || when === "wrong direction") assert.doesNotMatch(await list(id, "stale"), /Saved carts|Please implement|PRIVATE/);
+		else assert.deepEqual(await give(id, pending.message), { given: [], letGo: [pending.message] });
+		assert.equal((await doc())?.messages[pending.message], undefined);
+		if (pending.handoff !== null) assert.deepEqual((await doc())?.handoffs[pending.handoff]?.thread, []);
+		assert.deepEqual((await wakes())?.arrived[String(id)]?.map((item) => item.key), ["bg:other"]);
+		assert.deepEqual(await give(id, pending.message), { given: [], letGo: [] });
+	}));
+});
+
+await test("list ignores arguments, checks standing and watcher first, and accepts any current lead access", () => lists(async ({ list, change, doc }) => {
+	const args = new Proxy({}, { get() { assert.fail("arguments were read"); }, ownKeys() { assert.fail("arguments were enumerated"); } });
+	const unread = { leadState: async () => assert.fail("read before checking the caller") };
+	await change(async (tx) => {
+		const library = (await tx.doc(Library)).conversations;
+		library["4"]!.access = "read";
+		library["6"]!.access = "read";
+		library["5"]!.access = "read";
+	});
+	await assert.rejects(list(6, "not-current", unread, args), { message: notLead });
+	await assert.rejects(list(5, "watcher", unread, args), { message: watcherOnly });
+	assert.equal(await doc(), undefined);
+	assert.equal(await list(4, "read-only", {}, args), emptyList);
 }));
