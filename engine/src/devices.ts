@@ -1218,6 +1218,7 @@ const actions: Record<string, string> = {
 	"projects.folders": "Asked for the folders offered for a new project", "projects.create": "Made a project",
 	"projects.archive": "Archived a project", "files.preview": "Showed a file",
 	"teams.setPreview": "Changed the teams preview", "teams.startFresh": "Started a fresh conversation with a team",
+	"wakeups.save": "Saved a wake-up", "wakeups.turnOff": "Turned a wake-up off", "wakeups.delete": "Deleted a wake-up", "wakeups.runNow": "Ran a wake-up now",
 };
 const sideActions: Record<string, string> = {
 	"sideChat.open": "Opened the side chat", submit: "Asked the side chat", continue: "Continued the side chat",
@@ -1252,7 +1253,8 @@ function logLabel(kind: LabelKind, value: unknown, show: (text: string) => strin
 }
 
 /** Snapshot an admitted request before it changes its target. Only a successful handler publishes these details. */
-export function describeDeviceAction(given: string, params: Params, side = false, withdrawnFrom?: number): LogWords {
+export function describeDeviceAction(given: string, params: Params, side = false, withdrawnFrom?: number,
+	wakeTarget?: (id: string) => { projectId: string; team: string } | undefined): LogWords {
 	const method = loggedMethod(given);
 	const generic = summarize(method);
 	try {
@@ -1325,6 +1327,20 @@ export function describeDeviceAction(given: string, params: Params, side = false
 				if (team !== undefined && teamShown(team.id, team.projectId, "device")) summary = `Started a fresh conversation with team ${shortId(team.id)} (project ${shortId(team.projectId)})`;
 				break;
 			}
+			case "wakeups.save": case "wakeups.turnOff": case "wakeups.delete": case "wakeups.runNow": {
+				const input = method === "wakeups.save" ? fields(params.wakeup) : params;
+				const making = method === "wakeups.save" && !Object.hasOwn(input, "id");
+				const info = making && typeof input.projectId === "string" && typeof input.team === "string" ? { projectId: input.projectId, team: input.team }
+					: typeof input.id === "string" && deviceSees({ wakeup: input.id }) ? wakeTarget?.(input.id) : undefined;
+				if (!info || !teamShown(info.team, info.projectId, "device") || !deviceSees({ team: info.team })) break;
+				const team = shortId(logLine(info.team)), project = shortId(logLine(info.projectId));
+				const wake = `wake-up ${clip(logLine(String(input.id)), 60)} of team ${team}`;
+				const verb = method === "wakeups.save" ? making ? `Made a wake-up of team ${team}` : `Saved ${wake}`
+					: method === "wakeups.turnOff" ? `Turned ${wake} off` : method === "wakeups.delete" ? `Deleted ${wake}`
+						: `Ran ${wake} now${params.confirmLimit === undefined ? "" : ", past the project's limit"}`;
+				summary = `${verb} (project ${project})`;
+				break;
+			}
 			default: summary += c ? ` in${c}` : p;
 		}
 		if (list !== undefined && deviceSees({ list })) {
@@ -1387,6 +1403,10 @@ export function listNamed(list: unknown): string {
  */
 export function unknownListWords(list: unknown): string {
 	return `Unknown list: ${clip(logLine(said(list)), 60)}`;
+}
+
+export function unknownWakeWords(id: unknown): string {
+	return `Unknown wake-up: ${clip(logLine(said(id)), 60)}`;
 }
 
 /** The refusal of a team a device may not see, or that is not there: "Unknown team: <id>", the id as sent, cleaned and cut as a list's is (piece 3). */
@@ -1929,7 +1949,7 @@ function hasGithubLogWhy(method: string): boolean {
 }
 
 // These refusals quote what the phone sent; the RPC keeps that text, the audit record does not.
-const UNKNOWN_KINDS = ["list", "team", "project", "conversation", "agent", "model", "work item", "method"];
+const UNKNOWN_KINDS = ["list", "team", "wake-up", "project", "conversation", "agent", "model", "work item", "method"];
 const UNKNOWN_SENT = new RegExp(`^(Unknown (?:${UNKNOWN_KINDS.join("|")})):[\\s\\S]*$`);
 const UNKNOWN_WORDS = UNKNOWN_KINDS.map((kind) => `Unknown ${kind}.`);
 let auditReasons: ReadonlySet<string> | undefined;

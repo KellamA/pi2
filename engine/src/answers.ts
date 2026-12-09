@@ -21,6 +21,14 @@ import { dirname, isAbsolute, join } from "node:path";
 import { MAX_IMAGE_BYTES, MAX_TEXT_CHARACTERS, sizeText } from "./attachments.ts";
 import type { SwitchName } from "./projects.ts";
 
+let runsLeadSchedule = (_id: unknown) => false;
+let unknownWakeWords = (_id: unknown) => "Unknown wake-up: ?";
+/** Share the run predicate and clipped refusal without giving the request table a runtime dependency on the engine. */
+export function wireWakeupAnswers(leadRun: typeof runsLeadSchedule, unknownWake: typeof unknownWakeWords): void {
+	runsLeadSchedule = leadRun;
+	unknownWakeWords = unknownWake;
+}
+
 /** What a connection that is not the app's is told: it reaches an agent that tried, so it says what to do instead. */
 export const ONLY_IN_THE_APP =
 	"Only the person can answer this, in the pi² app: answers to approvals, questions and sign-ins, starting past a project limit, and turning on Allow everything are not taken from a command or any other program. Ask the person instead.";
@@ -38,7 +46,7 @@ const FOR_THE_PERSON: Record<string, (params: Record<string, unknown>) => boolea
 	// First attempts stay open to scripts; overriding the reading is the person's answer.
 	"conversation.create": (params) => params.confirmLimit !== undefined,
 	"chat.continueWithAgent": (params) => params.confirmLimit !== undefined,
-	"schedules.runNow": (params) => params.confirmLimit !== undefined,
+	"schedules.runNow": (params) => params.confirmLimit !== undefined || runsLeadSchedule(params.id),
 	"auth.answer": () => true, // a prompt in a sign-in to a provider
 	"agents.allowEverything": (params) => params.on === true, // sent once the person confirmed it in the app
 };
@@ -90,6 +98,10 @@ const FOR_THE_PERSON_SETTINGS: Record<string, (params: Record<string, unknown>) 
 	"projects.startFresh": () => true, // Start fresh
 	// Teams (projects.md 15.2, T4): on offers agents a new tool, and off will put the leads away, so both are the person's.
 	"teams.setPreview": () => true,
+	"wakeups.save": () => true,
+	"wakeups.turnOff": () => true,
+	"wakeups.delete": () => true,
+	"wakeups.runNow": () => true,
 	// Start fresh for a lead (projects.md 15.4, piece 3), as projects.startFresh is for the orchestrator.
 	"teams.startFresh": () => true,
 	"projects.setOrchestrator": () => true, // the orchestrator's role carries its switches and tools
@@ -180,6 +192,7 @@ export function settingsForThePerson(method: string, params: Record<string, unkn
 
 /** The refusal to use if only the app can send this request. Ordinary first starts and retries stay open. */
 export function personOnly(method: string, params: Record<string, unknown>): string | undefined {
+	if (method === "wakeups.runNow") return unknownWakeWords(params.id);
 	if (answersForThePerson(method, params) || (method === "work.act" && params.action === "assign" && params.confirmLimit !== undefined)) return ONLY_IN_THE_APP;
 	if (settingsForThePerson(method, params) || (method === "chat.continueWithAgent" && params.cwd != null)) return SETTINGS_ONLY_IN_THE_APP;
 	return undefined;
@@ -607,6 +620,9 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	"background.stop": { why: "stopping only narrows" },
 	"wakes.cancel": { why: "cancelling only narrows" },
 	"wakes.resume": { why: "the person's ordinary act; the limits bound it" },
+	"wakeups.turnOff": { why: "turning off a wake-up only narrows" },
+	"wakeups.delete": { why: "deleting a wake-up only narrows" },
+	"wakeups.runNow": { why: "running an allowed wake-up; past a limit, it widens", may: pastALimit },
 	"reports.wake": { why: "waking never widens; the limits bound it" },
 	"schedules.runNow": { why: "running a schedule the person made; past a limit, it widens", may: pastALimit },
 	// Names, pins, notes.
@@ -789,6 +805,7 @@ const WITH_FACE_ID: Record<string, string> = {
 	"memory.setEnabled": "a memory switch turned on plants what an agent read",
 	"rules.add": "an allowed command",
 	"schedules.save": "schedules start work with nobody there",
+	"wakeups.save": "stores a wake-up that may run with nobody there",
 	"usage.setBudget": "raising the budget unbinds spending",
 	"changes.undo": "undo can restore what the person narrowed",
 	"projects.addAgent": "making an agent",
@@ -813,6 +830,7 @@ const WITH_FACE_ID: Record<string, string> = {
 const TEXTS_WITH_FACE_ID: Record<string, Texts> = {
 	"agents.save": { "agent.instructions": { what: "An agent's instructions", max: FREE_TEXT } },
 	"schedules.save": { "schedule.prompt": { what: "A schedule's prompt", max: FREE_TEXT }, "schedule.title": { what: "A schedule's title", max: SHORT_TEXT } },
+	"wakeups.save": { "wakeup.title": { what: "A wake-up's title", max: SHORT_TEXT }, "wakeup.words": { what: "What a wake-up tells its lead", max: FREE_TEXT } },
 	"projects.addAgent": { "agent.instructions": { what: "An agent's instructions", max: FREE_TEXT } },
 };
 
@@ -928,6 +946,10 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"usage.setBudget": [],
 	"wakes.cancel": ["conversationId"],
 	"wakes.resume": ["conversationId"],
+	"wakeups.save": [],
+	"wakeups.turnOff": [],
+	"wakeups.delete": [],
+	"wakeups.runNow": [],
 	withdraw: ["submissionId"],
 	"work.act": [],
 	"work.create": [],

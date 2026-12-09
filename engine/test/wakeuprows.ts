@@ -25,6 +25,7 @@ const unknown = wake("test-later", { path: path! });
 assert.deepEqual(wakeUpRowFor(commandWake, mac, 0)?.spec, { command, variables: ["SELECTED"], when: "changed" });
 assert.ok(!Object.hasOwn(wakeUpRowFor(commandWake, { ...mac, authenticated: false }, 0)!, "spec"));
 assert.deepEqual(wakeUpRowFor(toolWake, mac, 0)?.spec, { serverId: "internal-id", tool: "Lookup", argumentCount: 1, wakeForExisting: true });
+assert.equal(wakeUpRowFor(toolWake, { ...mac, authenticated: false }, 0)?.spec, undefined, "the common wire has no tool selector fields");
 assert.deepEqual(wakeUpRowFor(workWake, mac, 0)?.spec, workWake.spec);
 assert.ok(!Object.hasOwn(wakeUpRowFor(commandWake, device, 0)!, "spec"), "no projection yet: don't send the spec at all");
 
@@ -110,6 +111,7 @@ await withWakeStore(async ({ commit, preview }) => {
 	assert.deepEqual(rows(before.device)?.map((r) => r.wokenThisHour), [1, 1]);
 	assert.deepEqual(rows(before.device)?.[0]?.spec, { when: "changed", variableCount: 1 });
 	assert.equal(rows(before.socket)?.[0]?.spec, undefined);
+	assert.ok(before.mac);
 	assert.deepEqual(rows(before.mac)?.[0]?.spec, { command, variables: ["SELECTED"], when: "changed" });
 	assert.equal(rows(before.mac)?.[0]?.lastRun?.why, commandWake.lastRun?.why);
 	assert.equal(rows(before.mac)?.[0]?.offBecause, commandWake.offBecause);
@@ -124,5 +126,6 @@ await withWakeStore(async ({ commit, preview }) => {
 	assert.deepEqual(after.device.projects[projectId]?.teams, [], "the team dropped by the device projection");
 	assert.deepEqual(after.deviceCounts, { [ids.root]: { thisHour: 0, today: 0 } }, "no count key for the dropped row, even if its id resolves");
 	assert.equal(rows(after.device), undefined, "no wake-up of a dropped row either");
+	assert.deepEqual(Object.keys(after.deviceLeads), [String(ids.root)], "send-time authorization starts only with projected leads");
 	console.log("ok  rows, counts, visibility and expiry share one committed read");
 });

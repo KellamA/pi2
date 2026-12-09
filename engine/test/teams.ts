@@ -2907,8 +2907,8 @@ FEATURES.push((host, engine) => {
 		await app.call("submit", { id: lc, text: "/slow Take your time." });
 		await app.until("answering", () => app.state(lc)?.busy === true);
 		await refused("Web is answering. Let it finish, or stop it, first.");
-		const ungated = await app.call("submit", { id: lc, text: "Queued for later.", mode: "followUp" });
-		assert.equal(storedText("pi.inbox", leadHome, lc), JSON.stringify([["p", ["items"], 0, 0, [{ id: ungated.submissionId, mode: "followUp", content: "Queued for later." }]]]), "ungated pi.inbox delta bytes are main's");
+		const queued = await app.call("submit", { id: lc, text: "Queued for later.", mode: "followUp" });
+		assert.equal(storedText("pi.inbox", leadHome, lc), JSON.stringify([["p", ["items"], 0, 0, [{ id: queued.submissionId, mode: "followUp", content: "Queued for later.", inputOrigin: { person: true } }]]]), "a live lead keeps trusted provenance with the gate registered");
 		await refused("Send or take back your queued message first.");
 		await app.call("abort", { id: lc });
 		await app.until("idle again", () => app.state(lc)?.busy === false && app.state(lc)?.queued?.length === 0);

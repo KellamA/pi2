@@ -2,7 +2,7 @@
 import { types } from "node:util";
 import type { ConversationId, Cursor, EntryId, Tx } from "@earendil-works/pi-durable";
 import { Projects } from "./projects.ts";
-import { deviceSeesIn, storedProjectTeamsIn, teamsEventIn, teamsOn, type TeamsEvent, type TeamsViewer } from "./teams.ts";
+import { deviceSeesIn, PREVIEW_UNREADABLE, storedProjectTeamsIn, teamsEventIn, teamsOn, type TeamsEvent, type TeamsViewer } from "./teams.ts";
 import { wakeTargetIn } from "./wakeadmission.ts";
 import { recentWakes, WAKE_ENTRY, WAKE_HOUR_MS, Wakes, wakesEventOf } from "./wakes.ts";
 import { wakeKind, wakeSiteIn, Wakeups, type WakeUp } from "./wakeups.ts";
@@ -131,6 +131,22 @@ export type WakeUpRow = Omit<WakeUp, "pending" | "allowed" | "generation" | "las
 };
 export type WakeRowClient = { kind: "mac"; authenticated: boolean } | { kind: "device"; seesList: (list: string) => boolean };
 
+// undefined for a kind with no list, null for a work wake-up whose list cannot be resolved.
+const wakeListOf = (wake: Readonly<WakeUp>) => wake.kind !== "work" ? undefined : typeof wake.spec.list === "string" ? wake.spec.list : null;
+
+export async function deviceWakeVisibleIn(tx: Tx, wake: Readonly<WakeUp>, sees: (tx: Tx, target: Parameters<typeof deviceSeesIn>[1]) => boolean | Promise<boolean> = deviceSeesIn) {
+	if (!await sees(tx, { wakeup: wake.id })) return false;
+	const list = wakeListOf(wake);
+	return list === undefined || (list !== null && await sees(tx, { list }));
+}
+
+const deviceRows = new WeakMap<object, string | undefined>();
+export function isDeviceWakeRow(value: unknown, seesList: (list: string) => boolean): value is WakeUpRow {
+	if (value === null || typeof value !== "object" || !deviceRows.has(value)) return false;
+	const list = deviceRows.get(value);
+	return list === undefined || seesList(list);
+}
+
 const commandMode = (value: unknown): value is CommandMode => value === "nonempty" || value === "changed";
 const workEvent = (value: unknown): value is WorkEvent => value === "itemOpened" || value === "pullOpened" || value === "labelAdded";
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -197,8 +213,8 @@ function specFor(kind: string, value: unknown, device: boolean): RowSpec | undef
 }
 
 /** Build all views from one transaction and one clock. Never pass the socket or Mac's rows to the device pick. */
-export async function wakeViewsIn(tx: Tx, now: number, storedWakeups: boolean, placements: typeof wakePlacementsIn = wakePlacementsIn) {
-	const socket = await teamsEventIn(tx, "socket", false);
+export async function wakeViewsIn(tx: Tx, now: number, storedWakeups: boolean, placements: typeof wakePlacementsIn = wakePlacementsIn, includeMac = true) {
+	const socket = await teamsEventIn(tx, "socket", false).catch(() => { throw new Error(PREVIEW_UNREADABLE); });
 	if (!socket.preview || Object.keys(socket.projects).length === 0) return undefined;
 	const memo = new Map<number, Promise<WakePlacement[] | undefined>>();
 	const read: typeof wakePlacementsIn = (_tx, id) => {
@@ -206,19 +222,25 @@ export async function wakeViewsIn(tx: Tx, now: number, storedWakeups: boolean, p
 		if (found === undefined) memo.set(id, found = placements(tx, id, now));
 		return found;
 	};
-	const mac = await teamsEventIn(tx, "mac", false);
+	const mac = includeMac ? await teamsEventIn(tx, "mac", false) : undefined;
 	const device = await teamsEventIn(tx, "device", false);
+	// The legacy greeting uses the last safe rows. Never feed that cache back into a fresh read.
+	for (const event of [socket, mac, device]) for (const row of Object.values(event?.projects ?? {})) delete row.wakeups;
 	const woke = await tx.doc(Wakes);
 	const counts = await leadCountsIn(tx, now, read);
 	const { projects } = await tx.doc(Projects);
-	const visible = new Set<string>();
+	const deviceLeads: Record<string, { projectId: string; team: string }> = {};
 	for (const [projectId, row] of Object.entries(device.projects)) {
-		const top = projects[projectId]?.conversation;
-		if (top != null && await deviceSeesIn(tx, { team: projectId })) visible.add(String(top));
-		for (const team of row.teams) if (team.conversation !== null && await deviceSeesIn(tx, { team: team.id })) visible.add(String(team.conversation));
+		for (const { id: team, conversation } of [{ id: projectId, conversation: projects[projectId]?.conversation }, ...row.teams]) {
+			if (conversation == null || !await deviceSeesIn(tx, { team })) continue;
+			const standing = await wakeTargetIn(tx, conversation, true);
+			if (standing.kind === "lead" && standing.target.team === team && standing.target.projectId === projectId)
+				deviceLeads[conversation] = { projectId, team };
+		}
 	}
 	const rows = storedWakeups ? Object.values(JSON.parse(JSON.stringify((await tx.doc(Wakeups)).items)) as Record<string, WakeUp>) : [];
-	const views: [TeamsViewer, TeamsEvent][] = [["socket", socket], ["mac", mac], ["device", device]];
+	const views: [TeamsViewer, TeamsEvent][] = [["socket", socket], ["device", device]];
+	if (mac !== undefined) views.push(["mac", mac]);
 	let next: number | undefined;
 	for (const id of Object.keys(counts ?? {})) {
 		const entries = await read(tx, Number(id));
@@ -233,18 +255,16 @@ export async function wakeViewsIn(tx: Tx, now: number, storedWakeups: boolean, p
 		if (entries === undefined) continue;
 		const hourly = wokenThisHour(wake.id, entries, now);
 		const deviceTeam = device.projects[wake.projectId]?.teams.some(({ id, conversation }) => id === wake.team && conversation === site.conversationId);
-		const list = wake.kind === "work" && typeof wake.spec.list === "string" ? wake.spec.list : undefined;
-		const wakesVisible = deviceTeam && await deviceSeesIn(tx, { wakeup: wake.id });
-		const listVisible = list !== undefined && wakesVisible && await deviceSeesIn(tx, { list });
+		const wakesVisible = deviceTeam && await deviceWakeVisibleIn(tx, wake);
 		for (const [viewer, event] of views) {
 			const project = event.projects[wake.projectId];
 			if (project === undefined || (viewer === "device" && !wakesVisible)) continue;
-			const row = wakeUpRowFor(wake, viewer === "device" ? { kind: "device", seesList: (id) => listVisible === true && id === list }
+			const row = wakeUpRowFor(wake, viewer === "device" ? { kind: "device", seesList: () => true }
 				: { kind: "mac", authenticated: viewer === "mac" }, hourly);
 			if (row !== undefined) ((project.wakeups ??= []) as WakeUpRow[]).push(row);
 		}
 	}
-	return { mac, socket, device, wakes: wakesEventOf(woke, now, counts), deviceCounts: leadCountsForDevice(counts, visible), next };
+	return { mac, socket, device, wakes: wakesEventOf(woke, now, counts), deviceCounts: leadCountsForDevice(counts, new Set(Object.keys(deviceLeads))), deviceLeads, next };
 }
 
 const deviceWords = {
@@ -258,15 +278,16 @@ export function wakeUpRowFor(wake: Readonly<WakeUp>, client: WakeRowClient, wake
 	const device = client.kind === "device";
 	const diagnostics = client.kind === "mac" && client.authenticated;
 	const { id, projectId, team, title, words, kind, every, tell, on, revision, asking, nextRunAt, failures, found, lastRun, offBecause, createdAt, updatedAt, createdBy } = wake;
-	if (device && kind === "work" && (typeof wake.spec.list !== "string" || !client.seesList(wake.spec.list))) return undefined;
+	const list = wakeListOf(wake);
+	if (device && list !== undefined && (list === null || !client.seesList(list))) return undefined;
 	let spec: RowSpec | undefined;
 	if (device) {
 		try {
 			spec = specFor(kind, wakeKind(kind)?.forDevice?.(structuredClone(wake.spec)), true);
 			if (kind === "work" && spec !== undefined && (!("list" in spec) || spec.list !== wake.spec.list)) spec = undefined;
 		} catch { /* A missing or unreadable projection never falls back to the raw spec. */ }
-	} else if (kind !== "command" || client.authenticated) spec = specFor(kind, wake.spec, false);
-	return {
+	} else if ((kind !== "command" && kind !== "tool") || client.authenticated) spec = specFor(kind, wake.spec, false);
+	const row: WakeUpRow = {
 		id, projectId, team, title, words, kind, every, tell, on, revision, asking, nextRunAt, failures, found: [...found], createdAt, updatedAt,
 		createdBy: createdBy.kind === "person" ? { kind: "person" } : { kind: "proposal", need: createdBy.need },
 		allowed: wake.allowed !== null, pending: wake.pending.length, wokenThisHour: wakesThisHour,
@@ -275,4 +296,6 @@ export function wakeUpRowFor(wake: Readonly<WakeUp>, client: WakeRowClient, wake
 		...(offBecause === undefined ? {} : { offBecause: diagnostics ? offBecause : offBecause.startsWith("It failed three times in a row") ? deviceWords.three : deviceWords.again }),
 		...(spec === undefined ? {} : { spec }),
 	};
+	if (device) deviceRows.set(row, list ?? undefined);
+	return row;
 }

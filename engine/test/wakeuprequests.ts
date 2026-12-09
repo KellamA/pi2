@@ -85,7 +85,7 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	const phone = { ...mac, device: { standingIn: () => denial, seesIn: (_tx, target) => "team" in target || sees } } satisfies WakeupRequester;
 	const realPhone = { ...mac, device: { standingIn: () => undefined, seesIn: deviceSeesIn } };
 	const show = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview = { on, at: 1 }; });
-	await reject(save(), previewOff);
+	await reject(save(), `Unknown team: ${scope.team}`);
 	await preview();
 	await commit(async (tx) => { await teamIn(tx, ids, { paused: { at: 1, by: "person" } }); await putTeam(tx, otherTeamFixture(ids)); });
 	const script = { provePerson: () => false };
@@ -112,19 +112,20 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	assert.equal(await allow(a), false, "Allow does not pass a paused team");
 	assert.deepEqual(await cards(), [a.id]);
 	await show(false);
-	for (const attempt of [() => save({ id, on: true }, realPhone), () => off(id, realPhone), () => del(id, realPhone)]) await unchanged(attempt, previewOff);
+	for (const [who, expected] of [[realPhone, unknown(id)], [mac, previewOff]] as const)
+		for (const attempt of [() => save({ id, on: true }, who), () => off(id, who), () => del(id, who)]) await unchanged(attempt, expected);
 	await show(true);
 	await restart();
 	wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
 	assert.deepEqual(await save({ ...draft, id }), first);
 	assert.deepEqual(await cards(), [a.id]);
 	await commit((tx) => teamIn(tx, ids, { removedAt: 2 }));
-	for (const team of [scope.team, "absent"]) await unchanged(() => save({ ...edit, team }, realPhone), `Unknown team: ${team}`);
+	for (const team of [scope.team, "absent"]) await unchanged(() => save({ ...edit, team }, realPhone), unknown(id));
 	for (const hiddenId of [id, "absent"]) {
 		await unchanged(() => save({ ...edit, ...otherScope, id: hiddenId }, realPhone), unknown(hiddenId));
 		await unchanged(() => off(hiddenId, realPhone), unknown(hiddenId));
 	}
-	await unchanged(() => save(edit), `Unknown team: ${scope.team}`);
+	await unchanged(() => save(edit), unknown(id));
 	await unchanged(() => off(id), unknown(id));
 	await commit((tx) => teamIn(tx, ids));
 	const foreign = (project: string) => commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.projectId = project; });
@@ -134,7 +135,7 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	await foreign(projectId);
 	const blocked = { ...mac, device: { standingIn: () => "Device no longer stands.", seesIn: () => assert.fail("lookup before standing") } };
 	for (const attempt of [() => save(edit, blocked), () => off(id, blocked), () => del(id, blocked)]) await unchanged(attempt, "Device no longer stands.");
-	await unchanged(() => save({ ...edit, projectId: "wrong-project" }, realPhone), `Unknown team: ${scope.team}`);
+	await unchanged(() => save({ ...edit, projectId: "wrong-project" }, realPhone), unknown(id));
 	await unchanged(() => save({ ...edit, projectId: "wrong-project", id: "absent" }, realPhone), unknown("absent"));
 	await unchanged(() => save({ ...edit, ...otherScope }), unknown(id));
 	checkProblem = new WakeKindRefusal(checkRefusal);
@@ -181,7 +182,8 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		seesIn: (tx, target) => { reads.push("team" in target ? "team" : "wake-up"); return deviceSeesIn(tx, target); },
 	} };
 	const replaced = await save(edit, traced), b = written;
-	assert.deepEqual(reads, ["person", "standing", "team", "wake-up", "person", "standing", "team", "wake-up"]);
+	assert.deepEqual(reads, ["person", "standing", "team", "wake-up", "person", "standing", "team", "wake-up", "standing"],
+		"the session is still standing after the last visibility read");
 	assert.deepEqual(replaced, { id, asking: b.id });
 	assert.notEqual(a.id, b.id);
 	assert.deepEqual(await cards(), [b.id]);
@@ -572,9 +574,13 @@ await runNowTest("Run Now rolls back its reserve token and its completion, and r
 	const confirmLimit = await f.limit();
 	f.rollback("reserve");
 	await f.denied(unavailable, { confirmLimit });
+	await f.change((wake) => { wake.heldDue = 1; });
+	const { heldDue: _, ...before } = await f.row();
 	f.setResult(["uncommitted"]); f.rollback("complete");
 	await assert.rejects(f.run({ confirmLimit }), { message: unavailable });
-	assert.equal((await f.row()).lastRun, null);
+	const at = (await f.row()).lastRun!.at;
+	assert.deepEqual(await f.row(), { ...before, lastRun: { at, why: "The check could not finish.", outcome: "failed" },
+		nextRunAt: at + before.every * 60_000, failures: before.failures + 1 });
 	assert.equal(f.notifications(), 0);
 	assert.deepEqual((await f.wakes())!.arrived, {});
 	f.failKind();
