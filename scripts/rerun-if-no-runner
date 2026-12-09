@@ -63,8 +63,8 @@ missed_hosted() {
 		(.runner_name == "" or .runner_name == null) and .steps == []' <<<"$1" >/dev/null &&
 		annotations "$1" | jq -se --arg msg "$HOSTED" 'add | any(.[]; (.message // "") | contains($msg))' >/dev/null
 }
-# A PR result check fails closed on a cancelled producer. Count it as a consequence, not another acquisition miss,
-# only when it names the selected producer and that exact job in THIS attempt meets the usual capacity criterion.
+# A PR result check fails closed when its producer is reported as cancelled or abandoned. Count it as a consequence,
+# not another acquisition miss, only when the selected producer in THIS attempt meets the usual capacity criterion.
 # Don't accept a reporter's annotation as evidence of the producer's reason for cancellation.
 missed_dependency() {
 	[[ $event == pull_request ]] || return 1
@@ -78,11 +78,13 @@ missed_dependency() {
 	jq -e '[.steps[] | select(.conclusion == "failure") | .name] == ["Report the selected CI result"]' <<<"$1" >/dev/null || return 1
 	notes=$(annotations "$1") || return 1
 	# The runner adds its own annotation for the reporter's exit 1. Other failures still make the result ambiguous.
-	id=$(jq -ser --arg check "CI result source: $key (cancelled)" '
+	id=$(jq -ser --arg key "$key" '
 		add | [.[] | select(.annotation_level == "failure") | .message |
 		select(. != "Process completed with exit code 1.")] |
-		if . == [$check] then "standalone"
-		elif . == ["CI result source: app-relay (cancelled)"] then "paired"
+		if . == ["CI result source: \($key) (cancelled)"] or
+			. == ["CI result source: \($key) (abandoned)"] then "standalone"
+		elif . == ["CI result source: app-relay (cancelled)"] or
+			. == ["CI result source: app-relay (abandoned)"] then "paired"
 		else empty end' <<<"$notes") || return 1
 	[[ $id == standalone ]] || standalone='App + Relay (hosted)'
 	source=$(jq -ce --arg name "$standalone" '[.[] | select(.name == $name)] | select(length == 1) | .[0]' <<<"$jobs") || return 1
