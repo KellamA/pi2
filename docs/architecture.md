@@ -284,7 +284,7 @@ A development build measures this when asked: see [Measuring the app's speed](de
 | `src/worktrees.ts` | A git worktree per conversation, its agent's set-up command, and the branch tracker. See [worktrees.md](worktrees.md) |
 | `src/selfschedule.ts` | Schedules an agent sets for itself, each approved by the person. See [schedules.md](schedules.md) |
 | `src/environment.ts` | The environment the engine gives what it starts for an agent: its own, without the `PI2_` variables that configure pi² |
-| `src/variables.ts` | An agent's own environment variables (#96) and an MCP server's (#273): names in its settings, values in the Keychain, the names refused, and what each command is given. See [An agent's own variables](#an-agents-own-variables) |
+| `src/variables.ts` | An agent's own environment variables (#96) and an MCP server's (#273): names in its settings, values in the Keychain, the names refused, and what each command is given. Owns the private `pi2.variableRevisions` document for command checks (#1387). See [An agent's own variables](#an-agents-own-variables) |
 | `src/priority.ts` | Agents' commands run under `nice -n 10`, and the setting that turns it off. See [Agents' commands at a lower priority](#agents-commands-at-a-lower-priority) |
 | `src/shellpath.ts` | The `PATH` the engine gives what it starts: asked of the person's login shell once, at start, and taken when it comes if the shell is slow |
 | `src/commands.ts` | The shell tool: how long a command may run, the default time limit, and what the model is told about it and about a long output |
