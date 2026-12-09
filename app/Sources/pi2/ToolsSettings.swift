@@ -41,6 +41,7 @@ struct ToolsSettings: View {
                         if !server.tools.isEmpty {
                             Text(server.tools.map(\.name).joined(separator: ", ")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                         }
+                        TeamOwnData.control(engine: engine, server: server)
                     }
                 }
                 Button("Add Server…") { adding = true }

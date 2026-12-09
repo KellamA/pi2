@@ -380,6 +380,8 @@ The web view the conversation page lives in, and the page loaded ahead for the n
 cd app && swift build --product pi2-transcript-check && .build/debug/pi2-transcript-check
 ```
 
+The layout check also loads both Teams seam scripts and exercises their host calls without overriding ordinary rows. `TeamsTranscript31.swift` and `TeamCards32.swift` reserve each piece's check and `Fixture/teams-<piece>/` for the transcript rows it will add.
+
 What it cannot check is the app's bridge feeding a pane's page, which needs the engine, nor how soon WebKit draws on a real screen: that is for the speed probe in a throwaway copy ([Measuring the app's speed](#measuring-the-apps-speed)).
 
 ### A presented page
@@ -407,6 +409,8 @@ What the app's client reads of the engine (the client in `app/Sources/EngineKit`
 ```bash
 cd app && swift build --product pi2-client-check && .build/debug/pi2-client-check
 ```
+
+`Teams28.swift` through `Teams34.swift` reserve each Mac Teams piece's check and a `Fixture/teams-<piece>/` of its own. The original Teams wire check still reads `Fixture/teams.json`.
 
 A change that alters what a model reads or works out on purpose writes the file again with `--write`, and says so in its pull request; a move must not need it. CI runs it after building the app (#761).
 
@@ -596,6 +600,8 @@ A development build (ordinary or optimised, not a release build) also reads a fe
   ```
 
   The copy draws a project's hub (#471): its bar, the conversation with the orchestrator and the board, in the fold asked for, on the tab asked for. A project is found by its id or by its name in any case; one named at launch that does not exist yet, such as before `fill --project`, opens when it comes. `show` answers once the hub has drawn it, and the orchestrator's conversation in its panel when the panel shows it, saying which tab and fold it drew: at a width too narrow for both panels (`HubFold.narrowWidth`, 640 points of the window's detail), `both` draws the board folded and the answer says so. `#agent:<name>` also takes a fold: with the board folded, the agent's conversation shows the board's side again, and the answer says that the board was unfolded, since the copy's preferences keep it that way (#553); in a window too narrow for both panels it takes the width. `--hub` alone folds the project already shown. The fold and the tab are kept by project in the copy's preferences, as the hub keeps them when the person folds a panel. `#agent:<name>` opens that agent's working conversation in place of the board, as clicking its row in the sidebar does (#473), and `show` answers once its page has drawn it; a name the project has no agent for, or an agent with no conversation of it, is an error that says so. `dashboard` selects the Dashboard's row in the sidebar of projects (#470), and `show` answers once the Dashboard has drawn its columns, saying how many (#481). Every request is also written to `project-view.json` in the copy's data folder.
+
+  In a development test copy, `#teams` selects the Teams tab when the preview and a project with teams make it available. A running copy's `show` also parses `project:<name or id>#lead:<name>` and reports the parse without navigating; a lead page is not wired yet. To show the existing switch, use `settings:teams` (or `settings:general#teams`).
 
   A row of the Work tab can be opened for a picture, since a copy parked behind other windows cannot be clicked: the copy's own preference `work-open` names it, set before launch. `defaults write dev.pi2.app.test-7 work-open -string 'pull:8'` opens pull request 8, `issue:1` opens issue 1, `merge:8` opens pull request 8 with the question to merge it showing, and `diff:8` with its diff. A development build reads it, as it reads the variables above; a release build does not (`WorkRowLaunch`, `TestCopyControl.swift`).
 

@@ -16,30 +16,36 @@ struct ConversationActions: View {
 
     var body: some View {
         if let conversation = engine.conversations.first(where: { $0.id == id }) {
-            let current = conversation.orchestrator == "current"
-            if engine.isWorking(id) {
-                Button("Stop") { engine.perform("abort", ["id": id]) }
-                    .help("Stop its run and everything it started")
-                Divider()
-            }
-            if !current {
-                Button("Rename…") { model.beginRename(conversation) }
-                    .help("Rename this conversation")
-            }
-            Menu("Export") {
-                Button("As Markdown…") { StorageActions.export(conversation, format: "markdown", engine: engine) }
-                Button("As JSON…") { StorageActions.export(conversation, format: "json", engine: engine) }
-            }
-            .help("Save this conversation to a file")
-            if !current {
-                Divider()
-                let refusal = Self.archiveRefusal(conversation)
-                Button("Archive") { model.archive(conversation) }
-                    .disabled(refusal != nil)
-                    .help(refusal ?? "Put this conversation away, stopping its work. It can be restored from the Archive.")
-                Button("Delete…", role: .destructive) { model.delete(conversation) }
-                    .help("Delete this conversation, after asking")
-            }
+            if let items = LeadConversationActions.items(model: model, conversation: conversation) { items }
+            else { ordinaryItems(conversation) }
+        }
+    }
+
+    @ViewBuilder
+    private func ordinaryItems(_ conversation: ConversationSummary) -> some View {
+        let current = conversation.orchestrator == "current"
+        if engine.isWorking(id) {
+            Button("Stop") { engine.perform("abort", ["id": id]) }
+                .help("Stop its run and everything it started")
+            Divider()
+        }
+        if !current {
+            Button("Rename…") { model.beginRename(conversation) }
+                .help("Rename this conversation")
+        }
+        Menu("Export") {
+            Button("As Markdown…") { StorageActions.export(conversation, format: "markdown", engine: engine) }
+            Button("As JSON…") { StorageActions.export(conversation, format: "json", engine: engine) }
+        }
+        .help("Save this conversation to a file")
+        if !current {
+            Divider()
+            let refusal = Self.archiveRefusal(conversation)
+            Button("Archive") { model.archive(conversation) }
+                .disabled(refusal != nil)
+                .help(refusal ?? "Put this conversation away, stopping its work. It can be restored from the Archive.")
+            Button("Delete…", role: .destructive) { model.delete(conversation) }
+                .help("Delete this conversation, after asking")
         }
     }
 
