@@ -53,7 +53,7 @@ async function store(check: (f: Fixture) => Promise<void>) {
 			const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
 			return tx.createTask(contextTask, null, { ownership: { kind: "conversation" }, conversationId: id });
 		}, context);
-		return { commit, task, reopen, snapshot: db!.snapshot.bind(db), doc: () => db!.snapshot(Handoffs, context),
+		return { commit, task, reopen, get snapshot() { return db!.snapshot.bind(db); }, doc: () => db!.snapshot(Handoffs, context),
 			receipts: (id: TaskId) => db!.snapshot(TeamCallReceipts, id, context),
 			observeDocuments: (kinds: string[]) => db!.observeCommits({
 				advance({ changes }) {
