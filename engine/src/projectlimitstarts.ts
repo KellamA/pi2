@@ -64,7 +64,7 @@ export async function createDelegateChild(tx: Tx, args: { parent: number; target
 type LimitNeed = Extract<StoredNeed, { kind: "limit" }>;
 /** `child` null: work on GitHub, where the claim and the start come after this commit (github.ts, #468). */
 type AssignmentAnswer = (tx: Tx, need: LimitNeed, prepared?: unknown) => Promise<{ limit: LimitNeed["limit"] } | { child: number | null; after?: () => Promise<void> }>;
-type PrepareAssignment = (need: LimitNeed, device?: string) => Promise<PreparedAnswer | undefined>;
+type PrepareAssignment = (need: LimitNeed, device?: string) => Promise<PreparedAnswer | undefined> | undefined;
 type PreparedAssignment = { card: string; value: unknown };
 let startAssignment: AssignmentAnswer | undefined;
 let prepareAssignment: PrepareAssignment | undefined;
@@ -170,7 +170,7 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 	onPrepare("limit", (need, answer, device) => {
 		if (prepareAssignment === undefined || answer.kind !== "limit" || answer.start !== true || need.start.kind !== "assign") return undefined;
 		const card = JSON.stringify(need);
-		return prepareAssignment(need, device).then((prepared) => prepared === undefined ? undefined : {
+		return prepareAssignment(need, device)?.then((prepared) => prepared === undefined ? undefined : {
 			value: { card, value: prepared.value } satisfies PreparedAssignment,
 			settle: (committed) => prepared.settle(committed),
 		});

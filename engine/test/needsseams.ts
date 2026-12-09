@@ -765,6 +765,26 @@ await test("prepare only Start Anyway on an assignment, bound to the whole card"
 		assert.equal(savedLimit(row.id), undefined);
 	});
 
+	await t.test("a flat assignment opens its commit immediately even with a preparer installed", async () => {
+		const row = await putLimit();
+		let skipped = false;
+		onLimitAssignment(async (_tx, card, value) => {
+			assert.deepEqual(card, row);
+			assert.equal(value, undefined);
+			return { child: 3 };
+		}, (card) => {
+			assert.equal(card.start.list, undefined);
+			skipped = true;
+			return undefined;
+		});
+		const initial = opened;
+		const taken = claim(row.id, allow);
+		assert.equal(skipped, true);
+		assert.equal(opened, initial + 1);
+		assert.deepEqual(await taken, {});
+		assert.equal(savedLimit(row.id), undefined);
+	});
+
 	await t.test("Leave and non-assignment starts do not call the assignment preparer", async () => {
 		onLimitAssignment(async () => assert.fail("not an assignment answer"), async () => assert.fail("not a start to prepare"));
 		const leave = await putLimit();
