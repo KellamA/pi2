@@ -117,7 +117,7 @@ import type { SwitchName } from "./projects.ts";
 import { type NeedItem, needItems } from "./needs.ts";
 import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
-import type { Params } from "./requests.ts";
+import { type Params, repeated } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
 import { isStorageCommitFailure } from "./storagecommit.ts";
 import { testSwitch } from "./testswitches.ts";
@@ -1788,6 +1788,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	};
 	const keptStop = path !== "mailbox" && method === "abort" && Object.hasOwn(params, "outboxId");
 	if (keptStop && fromBase64url(params.outboxId, 16) === null) return refuseStop("The Stop's Outbox id is not valid.");
+	if (keptStop && !Number.isSafeInteger(params.id)) return refuseStop(`Unknown conversation: ${repeated(params.id)}`);
 	// A mailbox item may have waited on its nonce. Check the device before resolving the target, and again
 	// after the lookup (which may await a submission), with nothing awaited from there to the handler (#1088).
 	const refuseGone = () => {

@@ -20,7 +20,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
@@ -4118,7 +4118,11 @@ const storageRefusalFailures: string[] = [];
 	const log = (...parts: unknown[]) => appendFileSync(path, `${parts.join(" ")}\n`);
 	writeFileSync(path, "");
 	const file = join(folder, "session.sqlite");
-	const open = async () => Harness.open(markStorageCommits(await openNodeSqliteStorage(file), log), { registry: createRegistry(), models: createModels() }, context);
+	let storage!: Awaited<ReturnType<typeof openNodeSqliteStorage>>;
+	const open = async () => {
+		storage = markStorageCommits(await openNodeSqliteStorage(file), log);
+		return Harness.open(storage, { registry: createRegistry(), models: createModels() }, context);
+	};
 	let harness = await open();
 	const wire = () => wireDevices({ harness, context, log, release: false, names: { conversation: () => undefined, project: () => undefined } });
 	const disk = (kind: string) => {
@@ -4154,6 +4158,7 @@ const storageRefusalFailures: string[] = [];
 	let phase = "";
 	let handled = 0;
 	let stops = 0;
+	let holdStop: (() => Promise<void>) | undefined;
 	const outboxSide = 903;
 	let cut = false;
 	let beforeCommit: (() => Promise<unknown>) | undefined;
@@ -4204,12 +4209,17 @@ const storageRefusalFailures: string[] = [];
 			"conversation.older": conversationRequests["conversation.older"]!,
 			"github.attach": async () => failSave("session"),
 			"inbox.answer": async () => failSave("mailbox"),
-			abort: async (params) => harness.commit(async (tx) => {
+			abort: async (params) => {
 				stops++;
-				if (params.id === outboxSide) return {};
-				await tx.doc(Devices);
-				throw new Error(engineWords);
-			}, context),
+				const held = holdStop;
+				holdStop = undefined;
+				await held?.();
+				return harness.commit(async (tx) => {
+					if (params.id === outboxSide) return {};
+					await tx.doc(Devices);
+					throw new Error(engineWords);
+				}, context);
+			},
 		}, greet: () => {}, drop: (client) => { liveClients.delete(client); }, approvalSwitch: () => null, approvalHidden: () => false });
 		const remote = await nextRemote(1);
 		await until("the storage fixture's helper said hello", () => remoteHooks.helper().running);
@@ -4512,62 +4522,145 @@ const storageRefusalFailures: string[] = [];
 		await harness.commit(async (tx) => { (await tx.doc(DeviceLog)).entries = []; }, context);
 		const stopId = ordinary.id;
 		const nonce = () => b64url(randomBytes(16));
-		const liveStop = (outboxId: unknown, to = session, id = stopId) => remote.inSession(to, "abort", { id, outboxId });
+		const liveStop = (outboxId: unknown, to = session, id: unknown = stopId) => remote.inSession(to, "abort", { id, outboxId });
+		const nonces = async () => (await harness.snapshot(DeviceNonces, context))?.taken ?? {};
+		const watchNonceDoc = (read: () => void) => {
+			const commit = harness.commit;
+			harness.commit = ((edit, ...args) => commit.call(harness, (tx) => edit(new Proxy(tx, {
+				get(target, key) {
+					if (key === "doc") return (doc: unknown, ...args: unknown[]) => {
+						if (doc === DeviceNonces) read();
+						return Reflect.apply(target.doc, target, [doc, ...args]);
+					};
+					return Reflect.get(target, key, target);
+				},
+			})), ...args)) as typeof commit;
+			return () => { harness.commit = commit; };
+		};
 		const mailStop = (nonce: string, opened = nonce, params: Record<string, unknown> = { id: stopId }, signedPairing = pairing) =>
 			remote.call("remote.mailboxIn", { device: phone.id, id: opened, item: phone.item(signedPairing, "abort", params, { nonce }) });
 		const mailBodies = (from: number) => remote.events.slice(from).filter((event) => event.kind === "mailboxOut").map(({ device, item }) => [device, item]);
 		const repeatReceipt = (id: string) => [phone.id, { kind: "receipt", body: takenBefore(id) }];
 		const liveRepeat = (reply: any) => assert.deepEqual(reply, { id: reply.id, result: { alreadyTaken: true } });
 		const refused = { taken: true, outcome: "refused" };
+		const auditRows = async () => {
+			await flushDeviceLog();
+			return disk("pi2.deviceLog").entries as DeviceLogEntry[];
+		};
+		const auditRepeat = async <T>(path: DevicePath, request: () => Promise<T>): Promise<T> => {
+			const before = await auditRows();
+			const reply = await request();
+			const after = await auditRows();
+			const changed = after.findIndex((row, i) => !isDeepStrictEqual(row, before[i]));
+			assert.notEqual(changed, -1, `${path}: the repeat logs one refusal`);
+			const { at, count, lastAt, ...row } = after[changed]!;
+			assert.deepEqual(row, { device: phone.id, path, method: "abort", summary: "Stopped", logFormat: 1, action: "Stopped", presence: false, outcome: "refused" });
+			assert.deepEqual(after.filter((_, i) => i !== changed), before.filter((_, i) => i !== changed));
+			const prior = before[changed];
+			if (prior !== undefined) assert.equal(at, prior.at);
+			assert.equal(count ?? 1, prior === undefined ? 1 : (prior.count ?? 1) + 1);
+			assert.equal(lastAt === undefined, prior === undefined);
+			return reply;
+		};
 		for (const first of ["channel", "mailbox"] as const) await checkOutboxStop(`an unanswered Stop taken by ${first} runs only once across both paths`, async () => {
 			const id = nonce(), before = stops, otherFrom = remote.sessionLines.get(secondSession)!.length;
 			if (first === "channel") await liveStop(id); // Discard the failed handler's reply.
 			else await mailStop(id); // Discard the first receipt.
 			const from = remote.events.length;
-			let mailRepeat = first === "channel" ? await mailStop(id) : undefined;
-			const channelRepeat = await liveStop(id);
-			mailRepeat ??= await mailStop(id);
+			const repeatMail = () => auditRepeat("mailbox", () => mailStop(id));
+			let mailRepeat = first === "channel" ? await repeatMail() : undefined;
+			const channelRepeat = await auditRepeat("relay", () => liveStop(id));
+			mailRepeat ??= await repeatMail();
 			assert.deepEqual([stops - before, mailRepeat.result, mailBodies(from)], [1, refused, [repeatReceipt(id)]]);
 			liveRepeat(channelRepeat);
 			assert.ok(!remote.sessionLines.get(secondSession)!.slice(otherFrom).some((line) => line.result?.alreadyTaken));
 			assert.equal((await liveStop(id, secondSession)).error, engineWords, "another device has its own first take");
 			liveRepeat(await liveStop(id, secondSession));
 			assert.equal(stops - before, 2);
-			await flushDeviceLog();
-			const rows = disk("pi2.deviceLog").entries as DeviceLogEntry[];
-			for (const path of ["relay", "mailbox"]) {
-				const row = rows.findLast((row) => row.device === phone.id && row.path === path && row.method === "abort" && row.outcome === "refused");
-				assert.ok(row && !Object.hasOwn(row, "why"), path);
-				assert.ok(!JSON.stringify(row).includes(id) && !JSON.stringify(row).includes(engineWords), path);
-			}
 		});
-		await checkOutboxStop("overlapping first claims admit only one Stop handler", async () => {
+		for (const [waiting, winning] of [["live", "mailbox"], ["live", "live"], ["mailbox", "live"]] as const) await checkOutboxStop(`${waiting} waits at the claim, ${winning} wins, and the repeat replies while the winner runs`, async () => {
 			await flushDeviceLog();
-			const id = nonce(), before = stops, held = latch(), release = latch();
+			const id = nonce(), before = stops, held = latch(), release = latch(), started = latch(), finish = latch();
+			const sendStop = (route: "live" | "mailbox") => route === "live" ? liveStop(id) : mailStop(id);
 			beforeCommit = async () => { held.resolve(); await release.promise; };
-			const live = liveStop(id);
+			const loser = sendStop(waiting);
+			let winner: Promise<any> | undefined;
 			try {
-				await Promise.race([held.promise, live.then(() => assert.fail("the live Stop did not wait on its store"))]);
-				assert.deepEqual((await mailStop(id)).result, { taken: true, outcome: "failed" });
-			} finally { release.resolve(); }
-			liveRepeat(await live);
-			assert.equal(stops - before, 1);
+				await Promise.race([held.promise, loser.then(() => assert.fail("the first claim did not wait on its store"))]);
+				holdStop = async () => { started.resolve(); await finish.promise; };
+				winner = sendStop(winning);
+				await Promise.race([started.promise, winner.then(() => assert.fail("the second claim did not reach its handler"))]);
+				const from = remote.events.length;
+				release.resolve();
+				const repeat = await loser;
+				if (waiting === "live") liveRepeat(repeat);
+				else assert.deepEqual([repeat.result, mailBodies(from)], [refused, [repeatReceipt(id)]]);
+				assert.equal(stops - before, 1);
+			} finally {
+				release.resolve();
+				finish.resolve();
+				holdStop = undefined;
+				await Promise.allSettled([loser, winner]);
+			}
+			const first = await winner;
+			if (winning === "live") assert.equal(first.error, engineWords);
+			else assert.deepEqual(first.result, { taken: true, outcome: "failed" });
 		});
 		await checkOutboxStop("malformed Outbox ids cannot run or consume a canonical id", async () => {
 			const id = nonce(), before = stops;
+			const stored = await nonces();
 			const malformed = await Promise.all([id + "=", id.slice(0, -1), id.slice(0, -1) + "B", null, 22, [id]].map((value) => liveStop(value)));
 			assert.ok(malformed.every((reply) => reply.error === "The Stop's Outbox id is not valid."));
 			assert.equal(stops, before);
+			assert.deepEqual(await nonces(), stored);
 			assert.equal((await liveStop(id)).error, engineWords);
 		});
+		for (const from of ["another method", "outside a session"] as const) await checkOutboxStop(`an Outbox id from ${from} is refused without a take`, async () => {
+			const id = nonce(), before = stops, stored = await nonces();
+			const reply = from === "another method" ? await ask("conversation.open", { id: stopId, outboxId: id }) : await liveStop(id, `closed-${id}`);
+			assert.equal(reply.error, from === "another method" ? ONLY_ON_THE_MAC : OPEN_WITH_FACE_ID);
+			assert.equal(stops, before);
+			assert.deepEqual(await nonces(), stored);
+		});
+		await checkOutboxStop("a malformed or missing live Stop target cannot take or test an Outbox id", async () => {
+			const id = nonce(), before = stops, stored = await nonces();
+			const malformed = () => ask("abort", { id: "not a conversation number", outboxId: id });
+			const missing = () => ask("abort", { outboxId: id });
+			for (let i = 0; i < 2; i++) {
+				assert.equal((await malformed()).error, "Unknown conversation: not a conversation number");
+				assert.equal((await missing()).error, "Unknown conversation: undefined");
+				assert.equal(stops, before + i);
+				if (i === 0) {
+					assert.deepEqual(await nonces(), stored);
+					assert.equal((await liveStop(id)).error, engineWords);
+				} else liveRepeat(await liveStop(id));
+			}
+		});
 		await checkOutboxStop("mailbox binding and params are checked before a Stop can claim or acknowledge an id", async () => {
-			const id = nonce(), opened = nonce(), from = remote.events.length;
-			assert.deepEqual((await mailStop(id, opened)).result, refused);
+			const id = nonce(), opened = nonce(), from = remote.events.length, stored = await nonces();
+			const snapshot = harness.snapshot;
+			let reads = 0;
+			const restore = watchNonceDoc(() => { reads++; });
+			harness.snapshot = ((...args: Parameters<typeof snapshot>) => {
+				if (Object.is(args[0], DeviceNonces)) reads++;
+				return snapshot.apply(harness, args);
+			}) as typeof snapshot;
+			try { assert.deepEqual((await mailStop(id, opened)).result, refused); }
+			finally { harness.snapshot = snapshot; restore(); }
+			assert.equal(reads, 0, "a mismatch did not look up either id");
+			assert.deepEqual(await nonces(), stored);
 			assert.deepEqual(mailBodies(from), [[phone.id, { kind: "receipt", body: { nonce: opened, method: "abort", outcome: "refused", why: "The item's nonce is not its id." } }]]);
-			assert.deepEqual((await mailStop(id)).result, { taken: true, outcome: "failed" }, "the mismatch did not claim the signed id");
+			for (const free of [id, opened]) assert.deepEqual((await mailStop(free)).result, { taken: true, outcome: "failed" }, "the mismatch did not claim either id");
 			const again = remote.events.length;
 			for (const attempt of [await mailStop(id, opened), await mailStop(id, id, { id: stopId }, nonce()), await mailStop(id, id, { id: stopId, outboxId: id })]) assert.deepEqual(attempt.result, refused);
 			assert.deepEqual(mailBodies(again).map(([, item]) => item.body.outcome), ["refused", "refused", "refused"]);
+		});
+		await checkOutboxStop("a fresh mailbox Stop with Outbox metadata is refused without a take", async () => {
+			const id = nonce(), from = remote.events.length, before = stops, stored = await nonces();
+			assert.deepEqual((await mailStop(id, id, { id: stopId, outboxId: id })).result, refused);
+			assert.deepEqual(mailBodies(from).map(([, item]) => item.body.outcome), ["refused"]);
+			assert.deepEqual(await nonces(), stored);
+			assert.equal(stops, before);
 		});
 		await checkOutboxStop("a side-chat Stop may be bare, but may not claim an Outbox id", async () => {
 			const id = nonce(), before = stops;
@@ -4579,6 +4672,46 @@ const storageRefusalFailures: string[] = [];
 			assert.equal((await liveStop(id, session, outboxSide)).error, UNKNOWN_DEVICE_CONVERSATION, "the side chat cannot test a remembered id either");
 			liveRepeat(await liveStop(id));
 			assert.equal(stops - before, 2);
+		});
+		for (const fault of ["read", "write"] as const) await checkOutboxStop(`a live nonce ${fault} failure never dispatches Stop`, async () => {
+			await flushDeviceLog();
+			const id = nonce(), before = stops, stored = await nonces();
+			const save = storage.commit;
+			let reached = false;
+			const failed = () => { reached = true; throw new Error(`fixture: nonce ${fault} failed`); };
+			const restore = fault === "read" ? watchNonceDoc(failed) : undefined;
+			if (fault === "write") storage.commit = async () => failed();
+			let answer: any;
+			try { answer = await liveStop(id); }
+			finally {
+				restore?.();
+				storage.commit = save;
+				if (fault === "write") await restart();
+			}
+			assert.deepEqual([reached, answer.error, stops], [true, saveWords, before]);
+			assert.deepEqual(await nonces(), stored);
+		});
+		installCommitFault();
+		for (const lost of ["session", "device", "target"] as const) await checkOutboxStop(`losing the ${lost} during the live nonce take stops dispatch`, async () => {
+			await flushDeviceLog();
+			const id = nonce(), before = stops, device = devicesState().devices.find((one) => one.id === phone.id)!;
+			const ordinaryTarget = library.conversations[stopId];
+			let reached = false;
+			beforeCommit = async () => {
+				reached = true;
+				if (lost === "session") assert.deepEqual((await remote.call("remote.sessionEnd", { session: secondSession })).result, {});
+				else if (lost === "device") device.suspendedAt = Date.now();
+				else Reflect.deleteProperty(library.conversations, stopId);
+			};
+			try {
+				if (lost === "session") await deviceLine(secondSession, { id: "closed-during-take", method: "abort", params: { id: stopId, outboxId: id } });
+				else assert.equal((await liveStop(id)).error, lost === "device" ? "This device is suspended. Resume it on the Mac's Devices page." : UNKNOWN_DEVICE_CONVERSATION);
+				assert.deepEqual([reached, stops], [true, before]);
+			} finally {
+				beforeCommit = undefined;
+				device.suspendedAt = null;
+				library.conversations[stopId] = ordinaryTarget;
+			}
 		});
 		beforeCommit = async () => { stopRemote(); };
 		await request();
@@ -7669,6 +7802,17 @@ try {
 		await app.until("the relay's word on the Devices page", () => app.devicesEvents.at(-1)?.helper?.relay?.refused === "update-required");
 	}
 	step("the mailbox: a request a phone left is checked again, handled on the path mailbox and taken, with a receipt left for the phone; the same item again is refused and taken with a generic receipt; remote.state carries the relay path's state to the Devices page; a widening request by mailbox is on disk before it is taken and the person is told; a fault by mailbox gets the fixed refusal");
+
+	await checkOutboxStop("the Mac ignores a stray Outbox id on Stop and remembers nothing", async () => {
+		using db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+		const read = () => db.prepare(`SELECT r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id
+			WHERE d.kind = ? ORDER BY r.seq DESC LIMIT 1`).get(JSON.stringify("pi2.deviceNonces"));
+		const { id } = await app.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
+		const before = read();
+		assert.ok(before, "the mailbox cases above created the nonce document");
+		assert.deepEqual(await app.call("abort", { id, outboxId: b64url(randomBytes(16)) }), {});
+		assert.deepEqual(read(), before);
+	});
 
 	// ---- A new project's folder, and a file shown, from the phone (#698; engine/test/folders.ts has every refusal)
 	{
