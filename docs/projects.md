@@ -3341,7 +3341,7 @@ Use existing `library`/`search` rows, adding `lead: { teamId, current }` to each
 
 #### Lifecycle (piece 21)
 
-`pi2.teamLifecycle` holds by team (top id included) `{ generation, paused?, removed?, releaseIds }`; for non-top leads `paused` and `removedAt` live on `Team` alone. `removed` stores former above, current/earlier conversation ids, effective reach ceiling, folder and list claims at removal, and cap stamps. `TeamReleaseRow = { id, teamId, ref, state: "pending" | "released" | "unknown" | "failed" }`. The app shows rows by committed state, not a client guess. Before 21 pieces 1–13 honor test-set flags. `teams` lists paused live teams and provides tombstones only in `removed` (Archive), filtered by 15.13.
+`pi2.teamLifecycle` holds by team (top id included) `{ generation, paused?, removed?, releaseIds }`; for non-top leads `paused` and `removedAt` live on `Team` alone. `removed` stores former above, current/earlier conversation ids, effective reach ceiling, folder and list claims at removal, and cap stamps. `TeamReleaseRow = { id: string; teamId: string; ref: WorkRef; state: "pending" | "released" | "unknown" | "failed" }`. The app shows rows by committed state, not a client guess. Before 21 pieces 1–13 honor test-set flags. `teams` lists paused live teams and provides tombstones only in `removed` (Archive), filtered by 15.13.
 
 | Action | Turn, checks, workers | Work, cards, wakes and hand-offs |
 |---|---|---|
