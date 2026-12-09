@@ -31,12 +31,13 @@ struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
         /// mailbox, or over the channel with no answer, and no word came back (#1254, items 123 and 129). Its text stays,
         /// to send again once the person has looked on the Mac. A kind of its own, not told apart by its words (item 130).
         case notKnown
+        /// The Mac already took it; the outcome is not known.
+        case alreadyTaken
 
-        /// Settled without being seen taken, so that it offers Send again: not sent, or not known to be taken once the
-        /// Mac can no longer take it.
+        /// A card that stays for the person to read and remove, not one that is pending or in the mailbox.
         var isSettled: Bool {
             switch self {
-            case .notSent, .notKnown: true
+            case .notSent, .notKnown, .alreadyTaken: true
             case .waiting, .sending, .inMailbox: false
             }
         }
@@ -147,6 +148,8 @@ struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
     /// shown as "Not sent", which would lead the person to send it again (#1254, item 123).
     var takenNotKnown: Bool { state == .notKnown }
 
+    static let alreadyTakenWords = "Your Mac already took this."
+
     /// What it is marked once the Mac can no longer take it at `date` (`Outbox.expire`), or nil while it can, or once it
     /// is settled already: not sent, for one that never left the phone; `notKnown`, for one in the mailbox or handed to
     /// it, once the last put's lifetime is over too (`macTakesUntil`, #1254, item 128), and for one handed over the
@@ -154,7 +157,7 @@ struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
     /// lifetime and not the last put's, goes no more and may lie in the mailbox: `inMailbox` since that put.
     func lateState(at date: Date) -> State? {
         switch state {
-        case .notSent, .notKnown:
+        case .notSent, .notKnown, .alreadyTaken:
             return nil
         case .inMailbox:
             return date > macTakesUntil ? .notKnown : nil
@@ -175,7 +178,7 @@ struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
     var isPending: Bool {
         switch state {
         case .waiting, .sending: true
-        case .inMailbox, .notSent, .notKnown: false
+        case .inMailbox, .notSent, .notKnown, .alreadyTaken: false
         }
     }
 
@@ -201,7 +204,7 @@ extension OutboxItem {
     /// The item for `method` with `params`, written at `date`, or why the Outbox does not take it. It takes what may wait
     /// in the relay's mailbox while the Mac is away (4.2): a message in words alone, of at most 4,000 characters; a
     /// stop; an answer to an approval, a question, or anything under Needs you. Everything else needs the Mac.
-    static func make(_ method: String, _ params: [String: Any], at date: Date) -> Result<OutboxItem, Refusal> {
+    static func make(_ method: String, _ params: [String: Any], at date: Date, id: String? = nil) -> Result<OutboxItem, Refusal> {
         var params = params
         let kind: Kind
         let summary: String
@@ -252,7 +255,7 @@ extension OutboxItem {
               let json = try? JSONSerialization.data(withJSONObject: params, options: [.sortedKeys]),
               let text = String(data: json, encoding: .utf8) else { return .failure(.notKept) }
         var item = OutboxItem(
-            id: newID(), kind: kind, method: method, params: text, widens: widens, writtenAt: date, summary: summary,
+            id: id ?? newID(), kind: kind, method: method, params: text, widens: widens, writtenAt: date, summary: summary,
             conversation: conversation, state: .waiting, tries: 0
         )
         // Written by the person, or sent again: their own act.
@@ -312,13 +315,14 @@ extension OutboxItem {
 /// kept as `notSent` with its words, `unsaid`, and `"notKnown": true` beside them, which an older build passes over,
 /// reading the item by those words as it did; `notSent` with `"notKnown": false`. Read back, that mark says which it is,
 /// whatever the words; an item with no mark, kept before it, is `notKnown` by those words alone, as it was told apart.
+/// `alreadyTaken` adds a mark to that same uncertain form: a build without it still does not claim success.
 extension OutboxItem.State: Codable {
     private enum CaseKey: String, CodingKey {
         case waiting, sending, inMailbox, notSent
     }
 
     private enum Value: String, CodingKey {
-        case _0, notKnown
+        case _0, notKnown, alreadyTaken
     }
 
     init(from decoder: any Decoder) throws {
@@ -337,7 +341,8 @@ extension OutboxItem.State: Codable {
         case .notSent:
             let why = try value.decode(String.self, forKey: ._0)
             let notKnown = try value.decodeIfPresent(Bool.self, forKey: .notKnown) ?? (why == OutboxItem.unsaid)
-            self = notKnown ? .notKnown : .notSent(why)
+            let alreadyTaken = try value.decodeIfPresent(Bool.self, forKey: .alreadyTaken) ?? false
+            self = alreadyTaken ? .alreadyTaken : notKnown ? .notKnown : .notSent(why)
         }
     }
 
@@ -355,10 +360,11 @@ extension OutboxItem.State: Codable {
             var value = container.nestedContainer(keyedBy: Value.self, forKey: .notSent)
             try value.encode(why, forKey: ._0)
             try value.encode(false, forKey: .notKnown)
-        case .notKnown:
+        case .notKnown, .alreadyTaken:
             var value = container.nestedContainer(keyedBy: Value.self, forKey: .notSent)
             try value.encode(OutboxItem.unsaid, forKey: ._0)
             try value.encode(true, forKey: .notKnown)
+            if self == .alreadyTaken { try value.encode(true, forKey: .alreadyTaken) }
         }
     }
 }

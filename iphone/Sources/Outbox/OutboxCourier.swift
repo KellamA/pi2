@@ -64,6 +64,8 @@ extension PresenceSigning {
 enum OutboxDelivery: Equatable, Sendable {
     /// The Mac answered and took it.
     case taken
+    /// The Mac had already taken it, without saying how it ended.
+    case alreadyTaken
     /// The Mac answered and refused it, with why in the person's words.
     case refused(String)
     /// Sealed in the relay's mailbox; the Mac's receipt comes later (`Outbox.receipt`).
@@ -106,7 +108,14 @@ struct EngineOutboxCourier<Draft: MessageDraft>: OutboxCourier {
         // waits as it is, for the mailbox's courier or the channel.
         guard !(engine.transport is CachedTransport) else { return .notReady(Self.notConnected) }
         do {
-            _ = try await engine.call(item.method, item.parameters)
+            var params = item.parameters
+            if item.kind == .stop { params["outboxId"] = item.id }
+            let result = try await engine.call(item.method, params)
+            if item.kind == .stop {
+                if result == .object(["alreadyTaken": .bool(true)]) { return .alreadyTaken }
+                // An older Mac's ordinary Stop result is the empty object.
+                guard result == .object([:]) else { return .unreachable("Invalid abort result") }
+            }
             return .taken
         } catch let error as EngineError {
             return error.unanswered ? .unreachable(error.message) : .refused(error.message)
