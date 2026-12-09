@@ -342,8 +342,10 @@ export async function wireDevices(parts: DeviceParts): Promise<void> {
 	unreadable = null;
 	state = Devices.definition.initial();
 	failedIntents.clear();
+	stoppedIntents.clear();
 	waitingNotices.length = 0;
 	recoveredNotices.clear();
+	recoveryWrites.clear();
 	triesAgain();
 	let problem: string | null;
 	try {
@@ -1819,6 +1821,7 @@ const INTENT_WAITING = "Waiting for the Mac to finish.";
 const INTENT_STOPPED = "Not known: the Mac stopped.";
 const INTENT_OUTCOME_NOT_SAVED = "Not known: the Mac could not save the outcome.";
 const failedIntents = new Set<string>();
+const stoppedIntents = new Set<string>();
 
 export async function askWidening(entry: Omit<LogInput, "outcome" | "why" | "widens" | "labels" | "logTargets">): Promise<string> {
 	if (unreadable !== null) throw new Error(unreadable);
@@ -1869,9 +1872,11 @@ async function logEntries(device: string | null, before: number | undefined, cou
 	let from = Math.max(0, entries.length - count);
 	const earliest = Math.max(0, entries.length - 400);
 	while (from > earliest && entries[from - 1]!.at === entries[from]!.at) from--;
-	return entries.slice(from).reverse().map(({ intentId, intentNoticeHanded: _, ...entry }) =>
-		entry.outcome === "asked" && intentId !== undefined && failedIntents.has(intentId)
-			? { ...entry, outcome: "unknown", why: INTENT_OUTCOME_NOT_SAVED } : entry);
+	return entries.slice(from).reverse().map(({ intentId, intentNoticeHanded: _, ...entry }) => {
+		if (entry.outcome !== "asked" || intentId === undefined) return entry;
+		const why = stoppedIntents.has(intentId) ? INTENT_STOPPED : failedIntents.has(intentId) ? INTENT_OUTCOME_NOT_SAVED : undefined;
+		return why === undefined ? entry : { ...entry, outcome: "unknown", why: auditReason(why) };
+	});
 }
 
 /**
@@ -1960,7 +1965,8 @@ export function toldTheDevice(entries: DeviceLogEntry[]): DeviceLogEntry[] {
 	const shown: DeviceLogEntry[] = [];
 	for (const entry of entries) {
 		if (!shownToTheDevice(entry)) continue;
-		const { at, device, path, method, presence, outcome, why, count, lastAt, widens, logFormat, action, labels } = entry;
+		const { at, device, path, method, presence, outcome, count, lastAt, widens, logFormat, action, labels } = entry;
+		const why = outcome === "asked" || outcome === "unknown" ? auditReason(entry.why ?? "") : entry.why;
 		const own = LOG_OWN.has(method) && method !== "unknown";
 		shown.push({ at, device, path, method, presence, outcome, summary: own ? summarize(method) : loggedMethod(method),
 			...(count === undefined ? {} : { count }), ...(lastAt === undefined ? {} : { lastAt }), ...(widens === undefined ? {} : { widens }),
@@ -1980,37 +1986,65 @@ const watchers = new Set<Client>();
 let window: PairingWindow | null = null;
 let closed: { why: string; at: number } | null = null;
 const recoveredNotices = new Map<string, DeviceLogEntry>();
+const recoveryWrites = new Map<string, { client: Client }>();
 const waitingNotices: Notice[] = [];
 let wideningAt = 0;
 
 async function recoverIntents(entries: DeviceLogEntry[]): Promise<void> {
 	if (entries.some((row) => row.intentId !== undefined && row.outcome === "asked")) {
-		await harness.commit(async (tx) => {
-			for (const row of (await tx.doc(DeviceLog)).entries) if (row.intentId !== undefined && row.outcome === "asked") {
-				row.outcome = "unknown";
-				row.why = INTENT_STOPPED;
-				row.intentNoticeHanded = false;
-			}
-		}, context);
+		try {
+			await harness.commit(async (tx) => {
+				for (const row of (await tx.doc(DeviceLog)).entries) if (row.intentId !== undefined && row.outcome === "asked") {
+					row.outcome = "unknown";
+					row.why = auditReason(INTENT_STOPPED);
+					row.intentNoticeHanded = false;
+				}
+			}, context);
+		} catch (error) {
+			// A usable store can retry at the next start. If Durable closed the store, the read below still fails.
+			log("devices: widening intents could not be recovered:", error);
+		}
 		entries = (await harness.snapshot(DeviceLog, context))?.entries ?? [];
 	}
-	for (const row of entries) if (row.intentId !== undefined && row.intentNoticeHanded === false) recoveredNotices.set(row.intentId, row);
+	for (const row of entries) if (row.intentId !== undefined) {
+		if (row.outcome === "asked") stoppedIntents.add(row.intentId);
+		if (row.intentNoticeHanded === false) recoveredNotices.set(row.intentId, row);
+	}
+}
+
+const noticeHanded = new Set<string>();
+function markNoticeHanded(id: string): void {
+	if (noticeHanded.size === 0) queueMicrotask(() => {
+		const ids = new Set(noticeHanded);
+		noticeHanded.clear();
+		void harness.commit(async (tx) => {
+			for (const row of (await tx.doc(DeviceLog)).entries) if (row.intentId !== undefined && ids.has(row.intentId)) row.intentNoticeHanded = true;
+		}, context).catch((error) => log("devices: the notice hand-over could not be saved:", error));
+	});
+	noticeHanded.add(id);
 }
 
 function handOverWideningNotices(): void {
-	const handed = new Set<string>();
+	const client = [...watchers].find((one) => !one.socket.destroyed);
+	if (client === undefined) return;
+	// devices.watch is the Mac's alone; its wire is a Node socket with write completion callbacks.
+	const socket = client.socket as { write(line: string, done: (error?: Error | null) => void): unknown };
 	for (const [id, row] of recoveredNotices) {
-		if (!announce(wideningNotice(row.device, summarize(row.method)))) break;
-		handed.add(id);
-		recoveredNotices.delete(id);
+		if (recoveryWrites.has(id)) continue;
+		const attempt = { client };
+		recoveryWrites.set(id, attempt);
+		const done = (error?: Error | null) => {
+			if (recoveryWrites.get(id) !== attempt) return;
+			if (error != null) return devicesClientGone(client);
+			recoveryWrites.delete(id);
+			recoveredNotices.delete(id);
+			markNoticeHanded(id);
+		};
+		try { socket.write(`${JSON.stringify(devicesEvent(wideningNotice(row.device, summarize(row.method))))}\n`, done); }
+		catch { devicesClientGone(client); }
+		if (!watchers.has(client)) return;
 	}
 	while (waitingNotices.length !== 0 && announce(waitingNotices[0]!)) waitingNotices.shift();
-	// Mark only after the socket write. A stop before this commit errs on the side of repeating the notice.
-	if (handed.size !== 0) void harness.commit(async (tx) => {
-		for (const row of (await tx.doc(DeviceLog)).entries) {
-			if (row.intentId !== undefined && handed.has(row.intentId)) row.intentNoticeHanded = true;
-		}
-	}, context).catch((error) => log("devices: the notice hand-over could not be saved:", error));
 }
 
 /**
@@ -2093,6 +2127,9 @@ function wideningNotice(device: string | null, text: string): Notice {
 /** A connection that went: it is sent nothing more. */
 export function devicesClientGone(client: Client): void {
 	watchers.delete(client);
+	let retry = false;
+	for (const [id, attempt] of recoveryWrites) if (attempt.client === client) { recoveryWrites.delete(id); retry = true; }
+	if (retry) handOverWideningNotices();
 }
 
 /** Tells the person at the Mac: an event the app turns into a notification. */

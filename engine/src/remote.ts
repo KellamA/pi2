@@ -800,7 +800,7 @@ async function mailboxIn(current: Helper, params: Params): Promise<{ taken: true
 		// Both paths check the device again after any wait in admission, including the intent commit (4.4, #1088).
 		outcome = await deviceRequest(device, "mailbox", client, method, given, (body) => {
 			why = typeof body.error === "string" ? body.error : undefined;
-		});
+		}, current);
 	} catch (error) {
 		// A fault of the engine's, as a live session's line has it (deviceLineFailed): said in engine.log throttled, kept in the
 		// devices' log as a failed request in fixed words, and the item refused in fixed words. Its nonce is stored, so it is
@@ -1466,7 +1466,7 @@ export async function deviceLine(id: string, message: unknown): Promise<void> {
 		reply({ error: "Request parameters must be an object" });
 		return;
 	}
-	await deviceRequest(device.id, session.path, session.client, method, params as Params, reply);
+	await deviceRequest(device.id, session.path, session.client, method, params as Params, reply, helper);
 }
 
 /**
@@ -1719,6 +1719,20 @@ function withPicture(out: string, data: string): string {
 	return JSON.stringify({ ...answer, result: { ...answer.result, data } });
 }
 
+// Only a widening admission creates a wait; later logged requests take a turn after the existing rate gate.
+const deviceStarts = new Map<string, Promise<void>>();
+function deviceStart(device: string, widens: boolean) {
+	const previous = deviceStarts.get(device);
+	if (!widens && previous === undefined) return;
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => { resolve = done; });
+	deviceStarts.set(device, promise);
+	return { previous, [Symbol.dispose]() {
+		if (deviceStarts.get(device) === promise) deviceStarts.delete(device);
+		resolve();
+	} };
+}
+
 /**
  * A device's request once the device is known, on either path: a live session's line (`deviceLine`) or an item from the
  * mailbox that `checkRequestItem` passed (`mailboxIn`). Checked against the device's table on its path, handled as from
@@ -1729,7 +1743,7 @@ function withPicture(out: string, data: string): string {
  * the request as done. What throws here before the answer (a fault of the engine's) is the caller's to catch, with
  * `DEVICE_LINE_FAILED`'s words.
  */
-async function deviceRequest(deviceId: string, path: DevicePath, client: Client, method: string, params: Params, reply: (body: Record<string, unknown>, picture?: string) => void): Promise<"done" | "failed" | "refused"> {
+async function deviceRequest(deviceId: string, path: DevicePath, client: Client, method: string, params: Params, reply: (body: Record<string, unknown>, picture?: string) => void, transport: Helper | null): Promise<"done" | "failed" | "refused"> {
 	// One answer per request id (#905): once the reply has gone out, a fault in a step after it sends nothing more.
 	let answered = false;
 	const answerOnce = (body: Record<string, unknown>, picture?: string) => {
@@ -1815,6 +1829,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		}
 		loggedSpent(deviceId);
 	}
+	const widens = answer === "face";
+	using turn = logged || widens ? deviceStart(deviceId, widens) : undefined;
+	if (turn?.previous !== undefined) await turn.previous;
 	let sideChat = isOpenSideChatId(params.id) && deviceSideChatAllowed(method, params, path);
 	let refundReset: (() => void) | undefined;
 	if (sideChat && method === "conversation.reset") {
@@ -1836,7 +1853,6 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			return "refused";
 		}
 	}
-	const widens = answer === "face";
 	let intent: string | undefined;
 	const logFailed = (error: unknown) => log("devices: the log could not be written:", error instanceof Error ? error.message : error);
 	if (widens) {
@@ -1847,15 +1863,20 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			answerOnce({ error: INTENT_NOT_SAVED });
 			return "refused";
 		}
-		// While the commit waited, both the target's visibility and the caller's standing may have changed.
-		const stillHere = () => deviceHolds(deviceId) ??
-			(path !== "mailbox" && !sessions.has(client.device!.session) ? OPEN_WITH_FACE_ID : null);
+	}
+	if (turn !== undefined) {
+		// A queued request or an intent write yielded: recheck the originating transport and admission.
+		const stillHere = () => deviceHolds(deviceId) ?? (stopping || transport === null || transport.stopping ||
+			transport.wire.destroyed || !transport.wire.writable ||
+			(path !== "mailbox" && !sessions.has(client.device!.session)) ? OPEN_WITH_FACE_ID : null);
 		const target = stillHere() === null ? await deviceSideChatRefusal(method, params, path, () => stillHere() === null) : undefined;
 		const why = stillHere() ?? target ??
-			(deviceMay(method, params, gate) !== "face" ? (allowsHiddenApproval(method, params, gate) ? hiddenFromThePhone(method, params) : ONLY_ON_THE_MAC) : null) ??
+			(deviceMay(method, params, gate) !== answer ? (allowsHiddenApproval(method, params, gate) ? hiddenFromThePhone(method, params) : ONLY_ON_THE_MAC) : null) ??
 			(deviceListRefused(method, params) ? unknownListWords(params.list) : undefined);
 		if (why !== undefined) {
-			await completeWidening(intent, "refused", { summary: requestSummary }, why).catch(logFailed);
+			refundReset?.();
+			if (intent === undefined) record("refused", why);
+			else await completeWidening(intent, "refused", { summary: requestSummary }, why).catch(logFailed);
 			answerOnce({ error: why });
 			return "refused";
 		}
@@ -1890,7 +1911,10 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		// Called unbound, as takeRequest calls one (#1131): a handler's `this` is never the table of every request.
 		const handler = handlers[method]!;
 		// A device's read of an issue or pull request: one at a time, and charged for what it cost (#1363's security read).
-		const run = () => handler(params as Params, client);
+		const run = () => {
+			try { return handler(params as Params, client); }
+			finally { turn?.[Symbol.dispose](); }
+		};
 		const handled = method === "github.show" ? await githubShowFor(deviceId, run) : writeAttempt === undefined ? await run() : await trackGithubWrites(writeAttempt, run);
 		refundReset = undefined; // A reset placed or queued counts, even if the answer fails to reach the phone.
 		// What a device is sent of an answer with a projection of its own (`teams.list`'s, projects.md 15.13).
