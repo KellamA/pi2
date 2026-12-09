@@ -11,7 +11,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, checkAnswer, claim, defineNeedKind, GONE, type NeedItem, needItems, needs, needsIn, onAnswer, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, withdrawNeed } from "../src/needs.ts";
+import { answerText, checkAnswer, claim, defineNeedKind, GONE, type NeedItem, type NeedKindDefinition, needItems, needs, needsIn, onAnswer, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, projects, type Start } from "../src/projects.ts";
 import { Inbox, type InboxItem, type Meta } from "../src/state.ts";
 import { teams } from "../src/teams.ts";
@@ -458,13 +458,25 @@ declare module "../src/needs.ts" {
 		testCard: { data: { label: string; internal: string }; answer: { allow: boolean }; item: { label: string } };
 	}
 }
-const definition = {
+const definition: NeedKindDefinition<typeof TEST_KIND> = {
 	named: "a test card",
 	check: (answer: Readonly<Record<string, unknown>>): answer is { kind: typeof TEST_KIND; allow: boolean } => {
 		if (typeof answer.allow === "string") throw new Error(answer.allow); // Even a mistaken validator cannot echo input.
 		return answer.kind === TEST_KIND && typeof answer.allow === "boolean" && Object.keys(answer).length === 2;
 	},
-	item: ({ label }: { label: string }) => ({ label }),
+	item: ({ label }, frame) => {
+		const fakeFrame = {
+			id: "payload-id", conversation: 701, conversationId: 702, rootConversationId: 703, projectId: "payload-project",
+			blocking: true, createdAt: 704, kind: "approval", title: "Payload title", rootTitle: "Payload root title",
+			askedIn: { team: "payload-team", line: "Payload line", watcher: true },
+		};
+		Object.assign(frame, fakeFrame, { id: "mutated-id", agentId: "mutated-agent", agentName: "Mutated agent" });
+		return {
+			label, ...fakeFrame,
+			agentId: label === "Still waiting" ? null : "projected-agent",
+			agentName: label === "Still waiting" ? "Projected name" : 7 as unknown as string,
+		};
+	},
 };
 for (const kind of ["approval", "question", "decision", "reach", "rule", "limit"]) {
 	assert.throws(() => defineNeedKind(kind as never, definition), { message: `Need kind already defined: ${kind}` });
@@ -476,17 +488,24 @@ assert.throws(() => checkAnswer(answer), { message: `Unknown kind of answer: ${T
 await assert.rejects(harness.commit((tx) => putNeed(tx, given)), { message: "This need kind is not registered" });
 assert.equal(docs.get("pi2.needs").registeredItems, undefined);
 defineNeedKind(TEST_KIND, definition);
-assert.throws(() => defineNeedKind(TEST_KIND, definition), { message: `Need kind already defined: ${TEST_KIND}` });
-step("registration rejects built-in kinds and duplicates; an unregistered answer kind is unknown");
+const replacement: NeedKindDefinition<typeof TEST_KIND> = {
+	named: "a replacement card",
+	check: (input): input is typeof answer => input.allow === "replacement",
+	item: () => ({ label: "Replacement label" }),
+};
+assert.throws(() => defineNeedKind(TEST_KIND, replacement), { message: `Need kind already defined: ${TEST_KIND}` });
+assert.doesNotThrow(() => checkAnswer(answer), "the first check still accepts");
+assert.throws(() => checkAnswer({ kind: TEST_KIND, allow: "replacement" }), { message: "The answer to a test card is not in the right form." });
+step("registration rejects built-in kinds and duplicates; a rejected replacement changes neither the name nor the check");
 
 const card = await harness.commit(async (tx) => Object.assign(await putNeed(tx, given), { provenance: "engine-only" }));
 assert.deepEqual(await harness.commit((tx) => putNeed(tx, given)), card, "registered puts also replay by call id");
 const findCard = (items: readonly { id: string }[]) => items.find(({ id }) => id === card.id);
-await until("the registered card read back", () => findCard(registeredNeedItems()));
+await until("the registered card read back", () => registeredNeedItems().length === 1);
 assert.deepEqual(docs.get("pi2.needs").registeredItems[card.id], { ...given, id: card.id, provenance: "engine-only" });
 assert.equal(docs.get("pi2.needs").items[card.id], undefined);
 const publicCard = { ...baseOf(card.id, 40), kind: TEST_KIND, label: data.label };
-assert.deepEqual(registeredNeedItems(), [publicCard]);
+assert.deepEqual(registeredNeedItems(), [{ ...publicCard, agentId: "projected-agent" }], "the first item builder cannot replace or mutate the frame; only string attribution overrides count");
 assert.equal(findCard(storedNeeds()), undefined);
 assertLegacy();
 assert.equal(broadcasts.filter((message) => message.event === "needs").length, legacyEventCount);
@@ -516,7 +535,7 @@ await assert.rejects(handlers["needs.answer"]!({ id: card.id, answer: { kind: TE
 assert.equal(commits, beforeMalformed);
 assert.ok(findCard(registeredNeedItems()));
 assert.deepEqual(await handlers["needs.answer"]!({ id: card.id, answer }), {});
-assert.equal(registeredNeedItems()[0]?.label, "Still waiting");
+assert.deepEqual(registeredNeedItems(), [{ ...publicCard, label: "Still waiting", agentName: "Projected name" }]);
 keepRegistered = false;
 const racing = await Promise.allSettled([claim(card.id, answer), claim(card.id, answer)]);
 assert.deepEqual(racing.map((result) => result.status), ["fulfilled", "rejected"]);
@@ -536,3 +555,13 @@ await harness.commit(async () => {}); // The archive hook queues its commit sync
 assert.equal(docs.get("pi2.needs").registeredItems[forArchive.id], undefined);
 assert.deepEqual(registeredNeedItems(), []);
 step("the built-in archive cleanup also withdraws a registered card");
+
+const sharedCall = { projectId: "p1", conversationId: 1, callId: "shared-call" } as const;
+const builtin = { ...sharedCall, kind: "question", question: "Built-in first" } as const;
+const registered = { ...given, ...sharedCall };
+const builtinFirst = await harness.commit((tx) => putNeed(tx, builtin));
+const registeredFirst = await harness.commit((tx) => putNeed(tx, registered));
+assert.notEqual(builtinFirst.id, registeredFirst.id);
+assert.deepEqual(await harness.commit((tx) => putNeed(tx, { ...builtin, question: "Built-in replay" })), builtinFirst);
+assert.deepEqual(await harness.commit((tx) => putNeed(tx, { ...registered, data: { ...data, label: "Registered replay" } })), registeredFirst);
+step("a built-in and registered card sharing one call id each replay to their own first card");

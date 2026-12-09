@@ -635,7 +635,17 @@ export function registeredNeedItems(): RegisteredNeedItem[] {
 		if (registered === undefined) continue;
 		const { id, projectId, conversationId, createdAt, kind, data } = need;
 		const frame = base(id, conversationId, projectId, false, createdAt);
-		items.push({ ...frame, ...registered.item(data as never, frame), kind } as RegisteredNeedItem);
+		// Only the engine supplies framing, including absent optional fields. The projector may attribute the agent.
+		const { agentId, agentName, askedIn: _askedIn, conversation: _conversation, ...payload } = {
+			...registered.item(data as never, structuredClone(frame)),
+		} as Partial<WireBase> & { conversation?: unknown };
+		items.push({
+			...payload,
+			...frame,
+			agentId: typeof agentId === "string" ? agentId : frame.agentId,
+			agentName: typeof agentName === "string" ? agentName : frame.agentName,
+			kind,
+		} as RegisteredNeedItem);
 	}
 	return items.sort(oldestFirst);
 }
