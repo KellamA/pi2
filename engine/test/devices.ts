@@ -5246,7 +5246,8 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			for (const id of ["u13", "u94"]) assert.equal((await phone.ask(method, params(id))).error, `Unknown wake-up: ${id}`);
 			assert.deepEqual(await mailbox(second, method, params("u12")), { outcome: "refused", why: ONLY_ON_THE_MAC });
 			const denied = (await logOf(method)).filter((entry) => entry.outcome === "refused" || entry.outcome === "failed");
-			assert.ok(denied.some((entry) => entry.summary === action && entry.labels === undefined));
+			assert.ok(denied.some((entry) => entry.summary === action && entry.why === "Unknown wake-up." && entry.labels === undefined));
+			assert.ok(!JSON.stringify(denied).includes("u13") && !JSON.stringify(denied).includes("u94"), "refused ids do not enter the audit log");
 		}
 		assert.equal((await phone.ask("wakeups.runNow", { id: wake.id })).error, "Turn this wake-up on first: it is off.");
 		assert.deepEqual((await phone.ask("schedules.runNow", { id: scheduleId })).result, { conversationId: scoutChat });

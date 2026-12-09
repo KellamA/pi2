@@ -1949,7 +1949,7 @@ function hasGithubLogWhy(method: string): boolean {
 }
 
 // These refusals quote what the phone sent; the RPC keeps that text, the audit record does not.
-const UNKNOWN_KINDS = ["list", "team", "project", "conversation", "agent", "model", "work item", "method"];
+const UNKNOWN_KINDS = ["list", "team", "wake-up", "project", "conversation", "agent", "model", "work item", "method"];
 const UNKNOWN_SENT = new RegExp(`^(Unknown (?:${UNKNOWN_KINDS.join("|")})):[\\s\\S]*$`);
 const UNKNOWN_WORDS = UNKNOWN_KINDS.map((kind) => `Unknown ${kind}.`);
 let auditReasons: ReadonlySet<string> | undefined;
