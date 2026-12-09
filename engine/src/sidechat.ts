@@ -1247,7 +1247,7 @@ export function deviceSideChatAllowed(method: string, params: Record<string, unk
 }
 
 /** A side chat is an absent target unless it is device-visible and its open-chat row lets this request through. */
-export async function deviceSideChatRefusal(method: string, params: Record<string, unknown>, path: DevicePath, stillPaired: () => boolean = () => true): Promise<string | undefined> {
+export async function deviceSideChatRefusal(method: string, params: Record<string, unknown>, path: DevicePath, stillPaired: () => boolean = () => true, admittedSubmissionOwner?: (id: number) => void): Promise<string | undefined> {
 	const fields = deviceConversationParams(method);
 	if (fields === undefined || (method === "sideChat.open" && !deviceSideChatAllowed(method, params, path))) return ONLY_ON_THE_MAC;
 	if (engine === undefined) return undefined;
@@ -1272,6 +1272,8 @@ export async function deviceSideChatRefusal(method: string, params: Record<strin
 			const ownerId = Number(submission.conversationId);
 			if (absent(ownerId) ||
 				(method === "submission.get" && params.id !== ownerId && (isOpenSideChatId(ownerId) || isOpenSideChatId(params.id)))) return UNKNOWN_DEVICE_SUBMISSION;
+			// Report only the owner verified by this read, after the pairing and visibility checks.
+			admittedSubmissionOwner?.(ownerId);
 		} else if (absent(value)) return UNKNOWN_DEVICE_CONVERSATION;
 	}
 	return undefined;
