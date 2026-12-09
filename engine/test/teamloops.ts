@@ -48,6 +48,18 @@ test("only deliveries between these two distinct leads pair; each end is used on
 	}
 });
 
+test("a delivery with both ends outside the pair neither opens nor completes a trip", () => {
+	const outside = { kind: "delivery", from: "other-a", to: "other-b", at: 19 } as const;
+	const empty = step(undefined, outside);
+	assert.equal(empty.state.pending, undefined);
+	assert.deepEqual(empty.state.trips, []);
+	const pending = replay([...rounds(9), down(18)]);
+	const unchanged = step(pending, outside);
+	assert.deepEqual(unchanged.state, pending);
+	assert.equal(unchanged.notice, undefined);
+	assert.equal(step(unchanged.state, up(20)).notice?.row.count, 10);
+});
+
 test("only the latest duplicate opens; the opener, not the reply, ages out", () => {
 	const state = replay([down(0), down(1), up(2), ...rounds(9, 3)]);
 	assert.equal(tick(state, hour).notice?.row.count, 10);
@@ -74,6 +86,21 @@ test("the rolling count falls before expiry and a delayed tick reports the actua
 	assert.equal(live.endedAt, undefined);
 	assert.equal(exchange(rounds(12), hour + 4), undefined);
 	assert.equal(tick(state, hour + 500).endedAt, hour + 4);
+});
+
+test("a late tick or delivery records the actual expiry and lets the late delivery open", () => {
+	const state = replay(rounds(10));
+	const lateAt = hour + 100;
+	const lateTick = tick(state, lateAt);
+	const lateDelivery = step(state, down(lateAt));
+	assert.equal(lateTick.endedAt, hour);
+	assert.equal(lateTick.state.after, hour);
+	assert.equal(lateDelivery.endedAt, hour);
+	assert.equal(lateDelivery.state.after, hour);
+	for (const fresh of [lateDelivery, step(lateTick.state, down(lateAt))]) {
+		assert.deepEqual(fresh.state.pending, { from: teams[0], at: lateAt });
+		assert.deepEqual(step(fresh.state, up(lateAt + 1)).state.trips, [{ at: lateAt, count: 1 }]);
+	}
 });
 
 test("after expiry even surviving trips and the pending opener cannot carry over", () => {
@@ -105,6 +132,16 @@ test("a reset for either lead clears trips and openers, but a reset for another 
 		assert.equal(end.notice, undefined);
 		assert.equal(end.endedAt, 20);
 	}
+});
+
+test("a person resetting a live episode fences out an opener in the same millisecond", () => {
+	const end = step(replay(rounds(10)), { kind: "reset", team: teams[0], at: 20 });
+	assert.equal(end.state.after, 20);
+	const sameTime = step(end.state, down(20));
+	assert.equal(sameTime.state.pending, undefined);
+	const reply = step(sameTime.state, up(21));
+	assert.deepEqual(reply.state.trips, []);
+	assert.deepEqual(reply.state.pending, { from: teams[1], at: 21 });
 });
 
 test("scope loss ends the exchange and only a strictly later opener counts", () => {
