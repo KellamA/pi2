@@ -495,7 +495,7 @@ struct HubBoard: View {
             switch selected {
             case .now: ProjectNowTab(model: model, project: project)
             case .teams:
-                if let teams { TeamsTab(engine: model.engine, project: teams) }
+                if let teams { TeamsTab(model: model, project: teams) }
             case .work: ProjectWorkTab(model: model, project: project)
             case .agents: ProjectAgentsTab(model: model, project: project)
             case .rules: ProjectRulesTab(model: model, project: project)
@@ -563,25 +563,30 @@ struct HubAgentPanel: View {
     }
     private var title: String { summary?.title ?? engine.archived.first { $0.id == conversation }?.title ?? engine.open[conversation]?.state?.title ?? "" }
 
+    @ViewBuilder
+    private var ordinaryHeading: some View {
+        // A sub-chat's way up to the conversation that handed it its work (#642).
+        ParentButton(model: model, project: project, id: conversation)
+        // 14, as the conversation panel's header beside it (PanelHeader).
+        AgentAvatar(agent: agent, size: 14)
+        Text(agent?.name ?? "Agent")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(Theme.tx)
+            .lineLimit(1)
+            .fixedSize()
+        Text(title.isEmpty ? "New conversation" : title)
+            .font(.system(size: 12))
+            .foregroundStyle(Theme.tx2)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .help(title.isEmpty ? "This conversation has no title yet" : title)
+            .layoutPriority(1)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                // A sub-chat's way up to the conversation that handed it its work (#642).
-                ParentButton(model: model, project: project, id: conversation)
-                // 14, as the conversation panel's header beside it (PanelHeader).
-                AgentAvatar(agent: agent, size: 14)
-                Text(agent?.name ?? "Agent")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Theme.tx)
-                    .lineLimit(1)
-                    .fixedSize()
-                Text(title.isEmpty ? "New conversation" : title)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.tx2)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(title.isEmpty ? "This conversation has no title yet" : title)
-                    .layoutPriority(1)
+                if let header = LeadPaneHeader.header(model: model, project: project, conversation: conversation) { header } else { ordinaryHeading }
                 Spacer(minLength: 8)
                 // Its branch, as a conversation's toolbar shows it, and the size of its change (#598). The branch's name gives
                 // way before the title does.

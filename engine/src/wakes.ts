@@ -221,10 +221,17 @@ const shown = (item: { key: string; conversationId: number; kind: WakeKind; ref:
 });
 const announce = () => engine?.broadcast(event());
 
+const recentWakes = (doc: Doc, id: string, now: number) => (doc.woken[id] ?? []).filter((at) => at > now - HOUR);
+const capEnd = (recent: number[]) => recent.length < WAKES_PER_HOUR ? null : recent[recent.length - WAKES_PER_HOUR]! + HOUR;
+
 /** When the oldest wake of the last hour drops out of it, letting another one through. */
 function capEnds(id: number): number | null {
-	const recent = (mirror.woken[String(id)] ?? []).filter((at) => at > Date.now() - HOUR);
-	return recent.length < WAKES_PER_HOUR ? null : recent[recent.length - WAKES_PER_HOUR]! + HOUR;
+	return capEnd(recentWakes(mirror, String(id), Date.now()));
+}
+
+/** The same rolling cap as placement, read from this transaction, not the mirror. */
+export async function wakeCapIn(tx: Tx, conversationId: number): Promise<number | null> {
+	return capEnd(recentWakes(await tx.doc(Wakes), String(conversationId), Date.now()));
 }
 
 /** Write a line for the person into a conversation. Never throws. */
@@ -590,7 +597,7 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 		lookAgainAt(id, Date.now() + BUDGET_RECHECK_MS);
 		return;
 	}
-	const recent = (mirror.woken[String(id)] ?? []).filter((at) => at > Date.now() - HOUR);
+	const recent = recentWakes(mirror, String(id), Date.now());
 	if (recent.length >= WAKES_PER_HOUR) {
 		const until = capEnds(id)!;
 		await hold(id, "cap", { until, perHour: WAKES_PER_HOUR });
@@ -766,12 +773,13 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 		return { to, retry: to === id ? retry : Math.min(retry ?? Infinity, now + PLACEMENT_RECHECK_MS), ...saveHeld() };
 	}
 	const target = String(to);
-	const recent = (doc.woken[target] ?? []).filter((at) => at > now - HOUR);
+	const recent = recentWakes(doc, target, now);
+	const cappedUntil = capEnd(recent);
 	const over = running.overBudget();
-	if (over !== undefined || recent.length >= WAKES_PER_HOUR) {
+	if (over !== undefined || cappedUntil !== null) {
 		const saved = saveHeld();
 		const why = over !== undefined ? "budget" : "cap";
-		const until = over !== undefined ? now + BUDGET_RECHECK_MS : recent[recent.length - WAKES_PER_HOUR]! + HOUR;
+		const until = over !== undefined ? now + BUDGET_RECHECK_MS : cappedUntil!;
 		retry = Math.min(retry ?? Infinity, until);
 		if (doc.held[target]?.why === why) return { to, retry, ...saved };
 		doc.held[target] = { why, since: now };

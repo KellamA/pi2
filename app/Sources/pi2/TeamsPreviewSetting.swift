@@ -2,7 +2,7 @@
 import SwiftUI
 
 /// This switch is a development build's alone until Mac and phone can ship the preview together.
-struct TeamsPreviewSettings: View {
+struct TeamsPreviewSetting: View {
     let engine: EngineClient
 
     var body: some View {
