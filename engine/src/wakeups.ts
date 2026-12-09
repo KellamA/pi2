@@ -1,10 +1,18 @@
-// The inert wake-up store (15.3, 15.8). Only later parts wire requests, kinds, cards and runs.
+// The wake-up store and its feature (15.3, 15.8). The feature stays unregistered until cutover.
 import { createHash } from "node:crypto";
 import { defineDoc, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import { canonical, copy } from "./reach.ts";
-import { storedProjectTeamsIn } from "./teams.ts";
-import { type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
-import type { BoundWake, FindResult, RunTicket } from "./wakeupruns.ts";
+import type { Client } from "./clients.ts";
+import type { Engine, Feature } from "./features.ts";
+import { nextInputModelIn } from "./followmodel.ts";
+import { mayAnswer } from "./mayanswer.ts";
+import { holdLimitConfirmation } from "./projectlimits.ts";
+import { wireScheduleLeadGate } from "./schedules.ts";
+import { deviceSeesIn, scheduleLead, storedProjectTeamsIn, wirePreviewWrite, wireTeamsReadFor, wireWakeupTeam, type TeamsViewer } from "./teams.ts";
+import { leadSubmitGate, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
+import { deleteWakeup, runWakeupNow, saveWakeup, turnOffWakeup, type WakeupRequester } from "./wakeuprequests.ts";
+import { wakeViewsIn } from "./wakeuprows.ts";
+import { type BoundWake, createWakeRunner, type FindResult, finishRunIn, invalidateWakeRunsIn, type RunTicket } from "./wakeupruns.ts";
 
 type Shown = { title: string; words: string; kind: string; spec: JsonObject; every: number; tell: "fired" | "found" };
 export type WakeScope = { projectId: string; team: string };
@@ -20,6 +28,8 @@ export type WakeUp = Shown & WakeScope & {
 	revision: number;
 	offBecause?: string;
 	nextRunAt: number | null;
+	/** Store-only: the currently due occurrence was held or already claimed, not a missed timer. */
+	heldDue?: number;
 	lastRun: { at: number; outcome: "nothing" | "found" | "failed"; why?: string } | null;
 	failures: number;
 	found: number[];
@@ -37,6 +47,7 @@ type WakeKind = {
 	isCheck: boolean;
 	carriesOutsideText: boolean;
 	forDevice?(spec: WakeUp["spec"]): unknown;
+	putCardIn?(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget): Promise<WakeCard>;
 	check(tx: Tx, spec: WakeUp["spec"], team: WakeTarget): Promise<void>;
 	binding(tx: Tx, spec: WakeUp["spec"], team: WakeTarget): Promise<BoundWake>;
 	/** Recheck external identity against bound.handle immediately before spawning or calling; do not substitute a handle. */
@@ -166,3 +177,147 @@ export async function deleteWakeupIn(tx: Tx, scope: WakeScope, id: string, revis
 	delete items[id];
 	return { asking };
 }
+
+export type WakeViews = NonNullable<Awaited<ReturnType<typeof wakeViewsIn>>>;
+type Delivery = { deviceStandingIn(tx: Tx, client: Client): Promise<string | undefined>; publish(views: WakeViews | undefined): void };
+let delivery: Delivery | undefined;
+/** The protected send path will supply the live session proof and recipient-specific publisher (k2). */
+export function wireWakeupDelivery(next: Delivery): void { delivery = next; }
+
+export async function wakeViewer(client?: Client): Promise<TeamsViewer> {
+	if (client?.device !== undefined) return "device";
+	return client !== undefined && (await mayAnswer(client)).allowed ? "mac" : "socket";
+}
+
+export function createWakeupRuntime(engine: Engine, clock = Date.now) {
+	const commit = <T>(edit: (tx: Tx) => Promise<T>) => engine.harness().commit(edit, engine.context());
+	const snapshot = () => engine.harness().snapshot(Wakeups, engine.context());
+	const runner = createWakeRunner({ commit, snapshot: (token) => engine.harness().snapshot(token, engine.context()) }, engine.log, finishRunIn, clock);
+	const settings = { changeAndCancel: runner.changeAndCancel, async putCardIn(tx: Tx, wake: Readonly<WakeUp>, site: WakeTarget) {
+		const put = wakeKind(wake.kind)?.putCardIn;
+		if (put === undefined) throw new Error("pi² cannot make this kind of wake-up yet.");
+		return put(tx, wake, site);
+	} };
+	const manual = { ...runner, commit, holdLimitConfirmation, nextInputModelIn, overBudget: () => engine.overBudget() };
+	let timer: ReturnType<typeof setTimeout> | undefined, stopped = false, ready = false, previewOff = false;
+	let views: WakeViews | undefined, kept: Readonly<WakeupsDoc> | undefined, seen = 0;
+	let serialized: string | undefined, refreshQueued = false;
+	const requestRefresh = () => {
+		if (refreshQueued || stopped || previewOff) return;
+		refreshQueued = true;
+		queueMicrotask(() => { refreshQueued = false; void refresh(); });
+	};
+	const retry = new Map<string, number>();
+	const dispatching = new Set<string>();
+	const arm = () => {
+		clearTimeout(timer);
+		if (!ready || stopped || previewOff) return;
+		let at = views?.next ?? Infinity;
+		if (views !== undefined) for (const wake of Object.values(kept?.items ?? {})) {
+			if (wake.on && wake.allowed && wake.nextRunAt !== null && !dispatching.has(wake.id) && wakeKind(wake.kind)) at = Math.min(at, Math.max(wake.nextRunAt, retry.get(wake.id) ?? 0));
+		}
+		if (Number.isFinite(at)) timer = setTimeout(() => void tick(), Math.min(2_000_000_000, Math.max(0, at - clock()))).unref();
+	};
+	async function refresh() {
+		const version = ++seen;
+		try {
+			const hasStore = await snapshot() !== undefined;
+			const read = await commit(async (tx) => {
+				const preview = (await storedProjectTeamsIn(tx, "")).preview;
+				if (!preview) return { preview };
+				const doc = hasStore ? copy(await tx.doc(Wakeups)) : undefined;
+				const next = await wakeViewsIn(tx, clock(), hasStore);
+				return { preview, next, doc: next ? doc : undefined };
+			});
+			if (version !== seen || stopped) return;
+			previewOff = !read.preview;
+			views = read.next;
+			kept = read.doc;
+			// An unchanged timestamp for the next expiry is not wire data.
+			const line = JSON.stringify(views === undefined ? null : { ...views, next: undefined });
+			if (line !== serialized) { serialized = line; delivery?.publish(views); }
+			arm();
+		} catch {
+			if (version !== seen || stopped) return;
+			views = undefined;
+			kept = undefined;
+			clearTimeout(timer);
+			engine.log("Could not read the wake-up views.");
+			if (ready && !previewOff) timer = setTimeout(() => void tick(), 60_000).unref();
+		}
+	}
+	async function tick() {
+		if (!ready || stopped || previewOff) return;
+		const now = clock();
+		if (views !== undefined) for (const wake of Object.values(kept?.items ?? {})) {
+			if (!wake.on || !wake.allowed || !wakeKind(wake.kind) || wake.nextRunAt === null || wake.nextRunAt > now ||
+				dispatching.has(wake.id) || (retry.get(wake.id) ?? 0) > now) continue;
+			dispatching.add(wake.id);
+			void runner.reserve({ projectId: wake.projectId, team: wake.team, id: wake.id, revision: wake.revision, due: wake.nextRunAt }).then(async (reservation) => {
+				if (reservation.ok && !stopped) await runner.dispatch(reservation.ticket);
+			}).catch(() => engine.log("Could not run a due wake-up.")).finally(() => {
+				dispatching.delete(wake.id);
+				retry.set(wake.id, clock() + 60_000);
+				void refresh();
+			});
+		}
+		await refresh();
+	}
+	function requester(client?: Client): WakeupRequester {
+		return { provePerson: async () => client?.device !== undefined ? delivery !== undefined : await wakeViewer(client) === "mac",
+			...(client?.device === undefined ? {} : { device: { seesIn: deviceSeesIn, standingIn: (tx: Tx) => delivery?.deviceStandingIn(tx, client) ?? "Open pi² with Face ID." } }) };
+	}
+	return {
+		refresh, tick, views: () => views,
+		async start() {
+			wireWakeupTeam((id, tx) => tx === undefined ? kept?.items[id]?.team : tx.doc(Wakeups).then((doc) => doc.items[id]?.team));
+			const existing = new WeakSet<Tx>();
+			wirePreviewWrite({
+				commit<T>(edit: (tx: Tx) => Promise<T>) {
+					let hasStore = false;
+					return runner.changeAndCancel((tx) => {
+						if (hasStore) existing.add(tx);
+						return edit(tx);
+					}, async () => { hasStore = await snapshot() !== undefined; });
+				},
+				in: async (tx) => { if (existing.has(tx)) await invalidateWakeRunsIn(tx, undefined, clock()); },
+				changed(on) {
+					previewOff = !on;
+					if (on) { requestRefresh(); return; }
+					++seen;
+					clearTimeout(timer);
+					views = kept = undefined;
+					serialized = undefined;
+					delivery?.publish(undefined);
+				},
+			});
+			wireScheduleLeadGate(scheduleLead);
+			wireTeamsReadFor(async (connection) => {
+				const viewer = await wakeViewer(connection as Client | undefined);
+				const hasStore = await snapshot() !== undefined;
+				return (await commit((tx) => wakeViewsIn(tx, clock(), hasStore)))?.[viewer];
+			});
+			await runner.recover();
+			engine.harness().observeCommits({ advance({ changes }) {
+				if (changes.some((one) => one.type === "entry" ? one.value.kind === "pi2.wake" :
+					(one.type === "document" || one.type === "document.copy") && ["pi2.wakeups", "pi2.wakes", "pi2.teams", "pi2.projects", "pi2.library", "pi2.agents"].includes(one.record.kind))) requestRefresh();
+			}, end() {} });
+			await refresh();
+		},
+		ready() { ready = true; return tick(); },
+		async stop() { stopped = true; clearTimeout(timer); await runner.stop(); },
+		handlers: {
+			"wakeups.save": (params: Record<string, unknown>, client?: Client) => saveWakeup(settings, requester(client), params),
+			"wakeups.turnOff": (params: Record<string, unknown>, client?: Client) => turnOffWakeup(settings, requester(client), params),
+			"wakeups.delete": (params: Record<string, unknown>, client?: Client) => deleteWakeup(settings, requester(client), params),
+			"wakeups.runNow": (params: Record<string, unknown>, client?: Client) => runWakeupNow(manual, requester(client), params),
+		},
+	};
+}
+
+export const wakeups: Feature = (host, engine) => {
+	const runtime = createWakeupRuntime(engine);
+	return { handlers: runtime.handlers as NonNullable<ReturnType<Feature>["handlers"]>, submitGate: leadSubmitGate,
+		submitGateAppliesIn: async (tx, id) => (await wakeTargetIn(tx, id, true)).kind !== "legacy",
+		start: async () => { await runtime.start(); void host.ready.then(runtime.ready); }, stopping: runtime.stop };
+};

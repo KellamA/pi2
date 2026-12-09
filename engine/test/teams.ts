@@ -102,6 +102,10 @@ import {
 	type TeamSwitch,
 	wireTeamCheck,
 	wireTeamRow,
+	wirePreviewWrite,
+	teamsEventIn,
+	wireTeamsPartIn,
+	wireTeamsReadFor,
 	wireTeamsPart,
 } from "../src/teams.ts";
 import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
@@ -277,6 +281,7 @@ const rowValues = new Map<string, (team: Team) => unknown>();
 const PROJECTED = ["reports", "spend"];
 const announcePart = new Map<string, () => void>();
 for (const name of TEAMS_PARTS) {
+	if (name === "adoptions") continue; // Reserved below for the transaction-aware test part.
 	const read = (projectId: string) => partValues.get(name)?.(projectId);
 	announcePart.set(name, PROJECTED.includes(name) ? wireTeamsPart(name, read, (value, sees) => partProjections.get(name)?.(value, sees)) : wireTeamsPart(name, read));
 }
@@ -306,7 +311,13 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	await pinTeamIn(tx, "p1", 20, { teamId: T1 });
 	await pinTeamIn(tx, "p1", 20, { parentId: 10 });
 	assert.deepEqual(made, [], "no read in a commit, nor putting an agent in the top team, nor a pin, makes pi2.teams");
-	await feature.handlers!["teams.setPreview"]!({ on: false });
+	let wrapped = false, invalidated = false;
+	const removePreview = wirePreviewWrite({ commit: async (edit) => { wrapped = true; return edit(commitOver(docs)); },
+		in: async () => { invalidated = true; } });
+	try { await feature.handlers!["teams.setPreview"]!({ on: false }); }
+	finally { removePreview(); }
+	assert.equal(wrapped, true, "the preview write is serialized even when it turns out to be redundant");
+	assert.equal(invalidated, false, "setting the same preview value does not invalidate tickets");
 	assert.equal(docs.has(Teams), false, "turning off a preview never on makes no document");
 	await assert.rejects(addTeamNews(tx, T1, { kind: "team", text: "x", ref: "1" }), { message: `Unknown team: ${T1}` });
 	assert.deepEqual(made, []);
@@ -964,9 +975,22 @@ async function waitFor<T>(check: () => T | undefined): Promise<T> {
 	assert.equal(docs.get(Teams).preview.on, false);
 	assert.ok(docs.get(Teams).preview.at > at);
 	assert.deepEqual(await waitFor(() => broadcasts.at(-1)), { event: "teams", preview: false, projects: {} });
-	assert.deepEqual(await setPreview({ on: true }), {});
+	let invalidated = false;
+	const successful = wirePreviewWrite({ commit: async (edit) => edit(commitOver(docs)),
+		in: async (tx, on) => { assert.equal(on, true); assert.equal((await storedProjectTeamsIn(tx, "p1")).preview, false); invalidated = true; } });
+	try { assert.deepEqual(await setPreview({ on: true }), {}); }
+	finally { successful(); }
+	assert.equal(invalidated, true, "the preview change invalidates in the write, before the new value");
 	assert.equal(docs.get(Teams).preview.on, true);
 	assert.deepEqual((await waitFor(() => (broadcasts.length === 2 ? broadcasts[1] : undefined))).projects.p1.teams, [], "a project whose teams were all removed keeps its entry, with none listed");
+	const threw = wirePreviewWrite({ commit: async (edit) => edit(commitOver(docs)), in: async () => { throw new Error("test invalidation"); } });
+	try {
+		await setPreview({ on: false });
+		assert.equal(docs.get(Teams).preview.on, false, "an invalidation failure cannot block turning off");
+		await assert.rejects(setPreview({ on: true }), /test invalidation/);
+		assert.equal(docs.get(Teams).preview.on, false, "an invalidation failure cannot turn on");
+	} finally { threw(); }
+	await setPreview({ on: true });
 	for (const id of [T1, T2, T3, T4]) delete docs.get(Teams).projects.p1.teams[id].removedAt;
 	// Off is refused only for a lead the event shows: one under a removed team, or of a deleted project, is not counted,
 	// so the refusal tells a phone nothing of what it is not sent; and it stays as stored, as inactive as before.
@@ -1127,6 +1151,28 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	assert.deepEqual(Object.keys(row), ["depth", "answerQuestions", "teams", "members", "reports"], "handoffs, wired with no projection, left out");
 	assert.deepEqual(row.members, { web: T1, ui: T2, pixel: T3, api: T4, worker: T2 }, "a member of a removed team left out");
 	assert.deepEqual(row.reports, [{ from: T1, text: "seen" }], "a part through its own projection, its references filtered");
+	const tx = commitOver(docs);
+	const device = await teamsEventIn(tx, "device");
+	assert.equal(JSON.stringify(device), JSON.stringify({ event: "teams", ...shown }), "existing parts write the same device bytes");
+	const remove = wireTeamsPartIn("adoptions", (inTx, viewer, projectId, target) => {
+		assert.equal(inTx, tx);
+		assert.equal(projectId, "p1");
+		return viewer === "mac" ? "Mac only" : viewer === "device" ? target.teams.map(({ id }) => id) : undefined;
+	});
+	try {
+		assert.equal((await teamsEventIn(tx, "mac")).projects.p1?.adoptions, "Mac only");
+		assert.equal((await teamsEventIn(tx, "socket")).projects.p1?.adoptions, undefined);
+		assert.deepEqual((await teamsEventIn(tx, "device")).projects.p1?.adoptions, [T1, T2, T3, T4]);
+		assert.equal((await feature.handlers!["teams.list"]!({}) as any).projects.p1.adoptions, undefined, "the common path never gets private values");
+		const connection = {};
+		const stopRead = wireTeamsReadFor((client) => teamsEventIn(tx, client === connection ? "mac" : "socket"));
+		try {
+			assert.equal((await feature.handlers!["teams.list"]!({}, connection) as any).projects.p1.adoptions, "Mac only");
+			assert.equal((await feature.handlers!["teams.list"]!({}) as any).projects.p1.adoptions, undefined);
+			assert.equal((feature.greeting!()[0] as any).projects.p1.adoptions, undefined, "the common greeting never carries the private part");
+		} finally { stopRead(); }
+	} finally { remove(); }
+	wireTeamsPart("adoptions", (id) => partValues.get("adoptions")?.(id));
 	assert.deepEqual(
 		row.teams.map((one: any) => one.id),
 		[T1, T2, T3, T4],
@@ -2086,18 +2132,32 @@ const mark = async (tx, id, what) => { const meta = (await tx.doc(Library)).conv
 wireTopCheck(async (tx, projectId, agentId) => { said({ top: agentId, there: (await tx.doc(Agents)).agents[agentId] !== undefined, conversation: (await tx.doc(Projects)).projects[projectId]?.conversation ?? null, role: (await tx.doc(Agents)).agents[agentId]?.role ?? null }); return control().top === agentId ? "The test refuses this orchestrator." : undefined; });
 wireWatcher((teamId, tx) => { said({ watcher: teamId, inCommit: tx !== undefined }); return control().watcher === teamId; });
 FEATURES.push((host) => {
+	const sampled = new Set();
 	const parts = {
 		start: async () => {
 			const work = host.features.flatMap((feature) => feature.tools ?? []).find((tool) => tool.name === "work");
 			if (work !== undefined) parts.teamTools = [{ ...work, description: work.description + " (the test's team variant)" }];
+		},
+		submitGateAppliesIn: async (tx, id) => {
+			const change = control().gateChange;
+			if (!change || id !== change.id) return true;
+			const meta = (await tx.doc(Library)).conversations[String(id)];
+			const next = sampled.has(change.stamp);
+			sampled.add(change.stamp);
+			const applies = meta !== undefined && (next ? change.after : change.before);
+			said({ applies, id });
+			return applies;
 		},
 		submitGate: async (tx, conversationId, from, kind, phase) => {
 			if (phase === "accept") {
 				said({ gate: conversationId, from, kind });
 				said({ retainedIn: conversationId, value: await retainedTeamConversationIn(tx, conversationId) });
 			}
-			// Deliberately mark in preflight, too: that commit must never keep a write, even on success.
-			if (phase !== "queued") await mark(tx, conversationId, "gated");
+			if (phase === "preflight") {
+				await mark(tx, conversationId, "preflight-only");
+				said({ preflightTitle: (await tx.doc(Library)).conversations[String(conversationId)]?.title });
+			}
+			if (phase === "accept") await mark(tx, conversationId, "gated");
 			return control().gate === conversationId && phase === "accept" ? "The test's gate refuses this input." : undefined;
 		},
 		forkRefusalIn: async (tx, sourceId) => {
@@ -2149,6 +2209,8 @@ FEATURES.push((host) => {
 		const titleNow = () => app.events.library?.conversations.find((row: any) => row.id === conv)?.title as string | undefined;
 		const unmarked = titleNow();
 		await app.answer(conv, "Through the gate");
+		assert.deepEqual(seenSince(count).filter((one) => one.preflightTitle !== undefined), [{ preflightTitle: `${unmarked} preflight-only` }], "successful preflight made its test write");
+		assert.equal(JSON.parse(storedText("pi2.library", seamsHome)!).conversations[conv].title, `${unmarked} gated`, "successful preflight rolled back before acceptance");
 		assert.deepEqual(seenSince(count).filter((one) => one.gate !== undefined), [{ gate: conv, from: { person: true }, kind: "submit" }], "the app's own connection is the person");
 		assert.equal(await app.until("the title marked", () => (titleNow() === `${unmarked} gated` ? "marked" : undefined), 60_000), "marked", "what the gate wrote in its commit is kept with the input");
 		count = seen().length;
@@ -2176,6 +2238,21 @@ FEATURES.push((host) => {
 			rmSync(notApp);
 		}
 		await app.until("the run over", () => !app.conversations.get(conv).state.busy && users() > usersBefore, 60_000);
+		for (const method of ["submit", "continue"] as const) {
+			const before = users(), marker = await titleOf();
+			count = seen().length;
+			setControl({ gate: conv, gateChange: { id: conv, stamp: `${method}-promotion`, before: false, after: true } });
+			await assert.rejects(app.call(method, { id: conv, text: "Standing changed" }), /The test's gate refuses this input/);
+			assert.deepEqual(seenSince(count).filter((one) => one.id === conv).map((one) => one.applies), [false, true]);
+			assert.equal(users(), before);
+			assert.equal(await titleOf(), marker, "promotion refusal rolls back the acceptance write");
+		}
+		count = seen().length;
+		setControl({ gate: conv, gateChange: { id: conv, stamp: "demotion", before: true, after: false } });
+		await app.answer(conv, "Ordinary after demotion");
+		assert.deepEqual(seenSince(count).filter((one) => one.id === conv).slice(0, 2).map((one) => one.applies), [true, false]);
+		assert.equal(seenSince(count).some((one) => one.gate === conv), false, "a gate no longer applicable writes nothing at acceptance");
+		setControl({});
 		step("submitGate: asked by submit and continue in the commit that takes the input, told whether it is the person; its refusal takes nothing, and takes back what it wrote");
 
 		// The fork: asked in the fork's own commit, which its refusal ends with nothing copied.
@@ -2613,8 +2690,9 @@ FEATURES.push((host, engine) => {
 	};
 	return {
 		...(queueGate ? {
+			submitGateAppliesIn: (_tx, id) => id === queueGate,
 			submitGate: async (tx, id, from, kind, phase) => {
-				if (id !== queueGate) return;
+				if (id !== queueGate) { writeFileSync(queueFile("gate-called-for-flat"), ""); return; }
 				if (phase === "queued" && existsSync(queueFile("throw")) && ++queuedChecks === 2) throw new Error("The test's queued gate threw.");
 				return leadSubmitGate(tx, id, from, kind, phase);
 			},
@@ -2918,6 +2996,13 @@ FEATURES.push((host, engine) => {
 		assert.equal(await status(paused.submissionId), "queued", "queued person input does not clear Pause");
 		await restartQueue(true);
 		await op("set", { teamId: team, fields: {}, unset: ["paused"] });
+		const pendingBeforeScript = await inbox();
+		await useScript(async (script) => {
+			await assert.rejects(script.call("continue", { id: lc }), /Past the project's limit:/,
+				"a stored person origin cannot authorize a live Continue from a script");
+		});
+		assert.equal(await status(paused.submissionId), "queued");
+		assert.equal(await inbox(), pendingBeforeScript);
 		await app.call("continue", { id: lc });
 		await app.until("stored person origin passed the limit after restart", () => app.state(lc)?.busy === false && seenInput("Person held by Pause") === 1, SOON);
 		assert.equal(await status(paused.submissionId), "done");
@@ -2934,7 +3019,26 @@ FEATURES.push((host, engine) => {
 		for (const { id } of held) assert.equal(await status(id), "done");
 		await op("queueLimit", { projectId, dailySpend: null });
 		rmSync(join(lead3, "clock.json"));
+		const { conversation: flatChat } = await app.call("projects.create", { folder: null });
+		const flatQueue = async () => {
+			await app.open(flatChat);
+			rmSync(queueFile("waiting"), { force: true });
+			setFlag(queueFile("hold"));
+			try {
+				await app.call("submit", { id: flatChat, text: "/tool resolved_test_tools {}" });
+				await app.until("flat conversation waiting on its tool", () => existsSync(queueFile("waiting")), SOON);
+				const { submissionId } = await app.call("submit", { id: flatChat, text: "Flat input" });
+				const stored = await op("inbox", { conversation: flatChat }) as string;
+				assert.equal(stored, JSON.stringify({ items: [{ id: submissionId, mode: "followUp", content: "Flat input" }] }));
+				return stored.replace(`"id":${submissionId}`, '"id":0');
+			} finally { rmSync(queueFile("hold"), { force: true }); }
+		};
+		const withGate = await flatQueue();
+		await app.until("flat queue placed", () => app.state(flatChat)?.busy === false, SOON);
+		assert.equal(existsSync(queueFile("gate-called-for-flat")), false, "no gate check at preflight, acceptance or queued placement for a never-teamed project");
 		await restartQueue(false);
+		assert.equal(await flatQueue(), withGate, "except for the generated id, the flat project's inbox bytes match with or without registration");
+		await app.until("ungated flat queue placed", () => app.state(flatChat)?.busy === false, SOON);
 		step("10(c): stored origin, held at a boundary past the limit, and checked again after restart");
 
 		// ---- Pending state survives Start fresh: what the old conversation waits for moves, for a lead

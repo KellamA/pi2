@@ -84,7 +84,7 @@ export type Engine = {
 	providers(): Providers;
 	/** Whether a conversation (or one of its sub-chats' runs) is working right now. */
 	busy(id: number): boolean;
-	hasSubmitGates?(): boolean;
+	hasSubmitGates?(id: number, tx: Tx): boolean | Promise<boolean>;
 	/** The conversations the connected apps show: open in a pane, or chat mode's current chat (`conversations.shown`). */
 	shown(): ReadonlySet<number>;
 	/** How many apps are connected. */
@@ -272,6 +272,8 @@ export type FeatureParts = {
 	 * abort the boundary. A queued origin never authorizes a live resume, even if it was live at acceptance.
 	 */
 	submitGate?(tx: Tx, conversationId: number, from: { person: boolean; device?: { mailbox: boolean } }, kind: "submit" | "continue", phase: "preflight" | "accept" | "queued"): Promise<string | false | undefined>;
+	/** Read-only applicability, sampled again in acceptance and at the queue boundary. Absent means every target. */
+	submitGateAppliesIn?(tx: Tx, conversationId: number): boolean | Promise<boolean>;
 	/**
 	 * A check inside a fork's own commit (15.9, 15.14): asked by `conversation.fork` (main.ts) in the fork's `init`, against
 	 * the source and the marks as committed there; a string refuses the fork, which then copies nothing. As every hook in

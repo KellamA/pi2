@@ -337,7 +337,7 @@ const engine: Engine = {
 	},
 	saveAgent: (input, options) => saveAgent(input, options),
 	busy: (id) => working.has(id),
-	hasSubmitGates: () => submitGates.length !== 0,
+	hasSubmitGates: (id, tx) => submitGates.length !== 0 && applicableInputGates(tx, id).then((gates) => gates.length !== 0),
 	// A chat on screen shows its current version (versions.ts).
 	shown: () => new Set([...clients].flatMap((client) => [...client.shown].map((id) => versions.chats[String(id)]?.current ?? id))),
 	apps: () => clients.size,
@@ -350,7 +350,9 @@ const engine: Engine = {
 	providersChanged: () => void providersMoved(),
 };
 host.features = FEATURES.map((feature) => feature(host, engine));
-const submitGates = host.features.flatMap((feature) => feature.submitGate === undefined ? [] : [feature.submitGate.bind(feature)]);
+const submitGates = host.features.flatMap((feature) => feature.submitGate === undefined ? [] : [{
+	check: feature.submitGate.bind(feature), applies: feature.submitGateAppliesIn?.bind(feature),
+}]);
 // `read` shrinks a picture larger than the model takes (a Retina screenshot, say) and converts BMP, rather than refusing
 // it. Photon is WebAssembly, so it needs no native module or install script, and runs in a worker that exits when idle.
 const CodingTools = createCodingTools({ images: await createNodePhotonImages() });
@@ -512,17 +514,25 @@ async function forTeams<Agent extends { tools: readonly ToolRegistration[]; call
  * input. `person`: the app's own connection (`mayAnswer`) or a paired device's session, which says whether its request
  * came through the mailbox.
  */
+async function applicableInputGates(tx: Tx, id: number) {
+	const checks = [];
+	for (const { check, applies } of submitGates) if (applies === undefined || await applies(tx, id)) checks.push(check);
+	return checks;
+}
+
 async function inputGate(client: Client | undefined, id: number, kind: "submit" | "continue") {
 	if (submitGates.length === 0) return undefined;
 	const from: InputOrigin =
 		client?.device !== undefined ? { person: true, device: { mailbox: client.device.session === "mailbox" } } : { person: client !== undefined && (await mayAnswer(client)).allowed };
 	const check = async (tx: Tx, phase: "preflight" | "accept" = "accept") => {
-		for (const gate of submitGates) {
+		const gates = await applicableInputGates(tx, id);
+		for (const gate of gates) {
 			const refused = await gate(tx, id, from, kind, phase);
 			if (typeof refused === "string") throw new Error(refused);
 		}
+		return gates.length === 0 ? undefined : from;
 	};
-	return Object.assign(check, { from });
+	return check;
 }
 
 type InputOrigin = Parameters<NonNullable<FeatureParts["submitGate"]>>[2];
@@ -543,10 +553,13 @@ async function preflightInput(...args: Parameters<typeof inputGate>): Promise<ty
 }
 
 async function checkQueuedInput(tx: Tx, id: ConversationId, origin: InputOrigin | undefined): Promise<boolean> {
-	if (typeof origin === "object" && origin !== null && "wakes" in origin) return checkQueuedWakeInput(tx, id as unknown as number, origin, submitGates);
+	const conversationId = id as unknown as number;
+	const gates = await applicableInputGates(tx, conversationId);
+	if (gates.length === 0) return true;
+	if (typeof origin === "object" && origin !== null && "wakes" in origin) return checkQueuedWakeInput(tx, conversationId, origin, gates);
 	const from: InputOrigin = origin?.person === true && (origin.device === undefined || typeof origin.device?.mailbox === "boolean")
 		? origin : { person: false };
-	for (const gate of submitGates) if (await gate(tx, id as unknown as number, from, "submit", "queued") !== undefined) return false;
+	for (const gate of gates) if (await gate(tx, conversationId, from, "submit", "queued") !== undefined) return false;
 	return true;
 }
 
@@ -1478,7 +1491,6 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		const gate = await inputGate(client, conv.id as unknown as number, "submit");
 		// A lead's earlier conversation takes no message, decided in the commit that takes it (orchestrator.ts, 15.11).
 		const fenced = leadFenced(params.id as number);
-		const queuedDraft = gate === undefined ? draft : { ...draft, inputOrigin: gate.from };
 		const submission =
 			tell === undefined && gate === undefined && !fenced
 				? await conv.submit(draft, context)
@@ -1488,7 +1500,8 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 								const earlier = await earlierLeadIn(tx, conv.id as unknown as number);
 								if (earlier !== undefined) throw new Error(earlier);
 							}
-							await gate?.(tx);
+							const origin = await gate?.(tx);
+							const queuedDraft = origin === undefined ? draft : { ...draft, inputOrigin: origin };
 							if (tell === undefined) return conv.submit(tx, queuedDraft);
 							// The same request sent again is the same message, told once.
 							const again = draft.requestId === undefined ? undefined : await tx.submissionByRequest(conv.id, draft.requestId);
