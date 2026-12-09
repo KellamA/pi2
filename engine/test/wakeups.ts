@@ -172,6 +172,7 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	wireUsage({ harness: read(), context, settings: budget, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
 	const kind = "test-due";
 	let broken: "check" | "binding" | undefined, launches = 0;
+	let onRun: (() => void) | undefined, failAfterRun = 0;
 	let result: FindResult = { found: ["private result"] };
 	defineWakeKind(kind, { ...checkKind, isCheck: false,
 		check: async () => { if (broken === "check") throw new Error("private check error"); },
@@ -179,7 +180,7 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 			if (broken === "binding") throw new Error("private binding error");
 			return checkKind.binding(tx, spec, target);
 		},
-		run: async () => { ++launches; return result; },
+		run: async () => { ++launches; onRun?.(); return result; },
 	});
 	const row = async () => (await commit(async (tx) => {
 		const { wakeup } = await saveWakeupIn(tx, { ...draft, kind });
@@ -187,7 +188,11 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		return wakeup;
 	})).id;
 	const request = (id: string, at = due) => ({ ...scope, id, revision: 1, due: at });
-	const makeRunner = () => createWakeRunner({ commit, snapshot: (token) => read().snapshot(token, context) }, (line) => logs.push(line), finishRunIn, () => now);
+	const makeRunner = () => createWakeRunner({ commit: (edit) => commit(async (tx) => {
+		const value = await edit(tx);
+		if (failAfterRun > 0) { failAfterRun--; throw new Error("private commit failure"); }
+		return value;
+	}), snapshot: (token) => read().snapshot(token, context) }, (line) => logs.push(line), finishRunIn, () => now);
 	let runner = makeRunner();
 	const dispatch = async (id: string) => {
 		const run = await runner.reserve(request(id));
@@ -263,6 +268,37 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	const slots = defineDoc<{ items: Record<string, { owner: string; phase: "claimed"; ticket: RunTicket }> }>({
 		kind: "pi2.wakeRunSlots", version: 1, scope: "session", initial: () => ({ items: {} }), checkpointWhen: () => true,
 	});
+	const readWake = async (id: string) => (await read().snapshot(Wakeups, context))!.items[id]!;
+	for (const mode of ["unreadable", "fallback", "kept"] as const) {
+		const id = await row(), before = launches;
+		const at = mock.method(Date, "now", () => now);
+		try {
+			onRun = () => {
+				if (mode === "unreadable") broken = "binding";
+				else failAfterRun = mode === "fallback" ? 1 : 2;
+			};
+			await dispatch(id);
+			onRun = undefined; broken = undefined;
+			assert.equal(await text(id), undefined);
+			const kept = (await read().snapshot(slots, context))?.items[id];
+			if (mode === "kept") {
+				assert.equal(kept?.phase, "claimed", "both commits failed: retain the claim");
+				await commit(async (tx) => { (await tx.doc(slots)).items[id]!.owner = "previous engine"; });
+			} else {
+				assert.equal(kept, undefined);
+				assert.deepEqual((await readWake(id)).lastRun, { at: now, outcome: "failed", why: "The check could not finish." });
+			}
+			const retry = await runner.reserve(request(id));
+			assert.equal(retry.ok, false, "the tick cannot replay this occurrence");
+			await restart(); runner = makeRunner(); await runner.recover();
+			const spent = await readWake(id);
+			assert.equal(spent.nextRunAt, now + spent.every * 60_000);
+			assert.equal(spent.heldDue, undefined);
+			assert.equal(spent.failures, 1);
+			assert.equal((await runner.reserve(request(id))).ok, false);
+			assert.equal(launches, before + 1);
+		} finally { at.mock.restore(); }
+	}
 	await commit(async (tx) => { (await tx.doc(slots)).items[uncertain] = { owner: "previous engine", phase: "claimed", ticket: claim.ticket }; });
 	await restart();
 	runner = makeRunner();
@@ -386,18 +422,31 @@ await withWakeStore(async ({ commit, read, preview }) => {
 		assert.equal(runtime.views()?.wakes.leadCounts?.[ids.current]?.thisHour, 0);
 
 		await commit((tx) => teamIn(tx, ids, { removedAt: now }));
+		const realCommit = read().commit.bind(read());
+		let failedWrites = 0;
+		const writeFault = mock.method(read(), "commit", (edit: Parameters<typeof realCommit>[0]) => realCommit(async (tx) => {
+			const result = await edit(tx);
+			if ((await tx.doc(Teams)).preview?.on === false) { failedWrites++; throw new Error("preview write fault"); }
+			return result;
+		}, context));
+		try {
+			await assert.rejects(setPreview(false), /preview write fault/);
+			assert.equal(failedWrites, 1, "the preview's own failed write is not retried");
+			assert.equal((await read().snapshot(Teams, context))?.preview?.on, true);
+			assert.equal(engineLog.some((line) => line.includes("Could not invalidate")), false);
+		} finally { writeFault.mock.restore(); }
 		fail = true;
 		await runtime.refresh();
 		assert.equal(pending.size, 1, "a failure still has a retry to clear on off");
 		await setPreview(false);
-		assert.equal((await read().snapshot(Teams, context))?.preview?.on, false, "a failed wrapper cannot block off");
+		assert.equal((await read().snapshot(Teams, context))?.preview?.on, false, "a failed invalidation preparation cannot block off");
 		assert.equal(pending.size, 0, "turning off clears the retry");
 		assert.equal(runtime.views(), undefined);
 		assert.equal(cut.at(-1), undefined);
 		assert.equal(engineLog.filter((line) => line === "Could not invalidate wake-ups while turning off the teams preview.").length, 1);
 		assert.equal(engineLog.some((line) => line.includes("private")), false);
 		await assert.rejects(setPreview(true), /private binding or snapshot diagnostic/);
-		assert.equal((await read().snapshot(Teams, context))?.preview?.on, false, "a failed wrapper cannot turn the preview on");
+		assert.equal((await read().snapshot(Teams, context))?.preview?.on, false, "a failed invalidation preparation cannot turn the preview on");
 		fail = false;
 		await setPreview(true);
 		fail = true;

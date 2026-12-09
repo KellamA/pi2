@@ -301,8 +301,14 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		assert.equal((await slots())?.items[first.id]?.ticket.runId, mode === "twice" ? next.runId : undefined);
 		assert.deepEqual(logs.splice(0), Array(mode === "twice" ? 2 : 1).fill(`Wake-up ${req.id} could not record its run.`));
 		const previous = next;
+		if (mode === "twice") {
+			assert.deepEqual(await r.reserve(req), denied("changed"), "reserve spends a leftover claim without launching");
+			assert.equal((await slots())?.items[first.id], undefined);
+			assert.equal(calls, before + 1);
+		}
+		assert.equal((await stored())?.items[first.id]?.lastRun?.why, "The check could not finish.");
 		next = await reserve();
-		assert.notEqual(next.runId, previous.runId, "reserve replaces a leftover slot from this incarnation");
+		assert.notEqual(next.runId, previous.runId, "only a later reservation issues a new ticket");
 	}
 	await r.stop();
 	console.log("ok  exclusive run, pinned launch outside commit, typed completion, committed cancellation and restart recovery without replay");
@@ -432,7 +438,8 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 			assert.equal(run.signal.aborted, false, why);
 			const before = await committed();
 			await finish(run, result.result);
-			assert.deepEqual(await committed(), why === "generation at the final await" ? { ...before!, generation: before!.generation + 1 } : before, why);
+			if (why === "unreadable binding" || why === "unreadable standing") await failure("The check could not finish.", 1);
+			else assert.deepEqual(await committed(), why === "generation at the final await" ? { ...before!, generation: before!.generation + 1 } : before, why);
 			assert.deepEqual(await queue(), {}, why);
 			assert.deepEqual(notifications, [], why);
 			bindingIn = undefined;
@@ -444,7 +451,7 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 				await teamIn(tx, ids);
 			});
 		}
-		assert.deepEqual(logs, [], "stale/unreadable results are discarded, not completion faults");
+		assert.deepEqual(logs, [], "stale and unreadable results do not log errors");
 		const reserved = await runner.reserve(req); assert.ok(reserved.ok);
 		assert.equal(await commit((tx) => finishRunIn(tx, reserved.ticket, result)), undefined, "reserved is not claimed");
 		const first = await start(req, reserved.ticket);
@@ -476,7 +483,8 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		const firstQueue = await queue();
 		failCommit = true;
 		await finish(await start(), result.result);
-		assert.deepEqual(await committed(), firstHit, "slot commit rollback leaves the old result");
+		await failure("The check could not finish.", 1);
+		assert.deepEqual((await committed())!.found, firstHit.found, "slot commit rollback does not keep uncommitted finds");
 		assert.deepEqual(await queue(), firstQueue, "slot commit rollback leaves the old queue");
 		assert.deepEqual(notifications, [keyOf(late.ticket)], "a rolled-back arrival cannot notify");
 		assert.deepEqual(logs.splice(0), [`Wake-up ${base.id} could not record its run.`]);

@@ -723,6 +723,10 @@ export function wireTeamsPartIn(name: TeamsPart, read: SnapshotPart): () => void
 
 type PreviewWrite = { in(tx: Tx, on: boolean): Promise<void>; commit<T>(write: (tx: Tx) => Promise<T>): Promise<T>; changed?(on: boolean): void };
 let previewWrite: PreviewWrite | undefined;
+/** Only the invalidation hook (including its preparation) can ask for the off-only fallback. */
+export class PreviewInvalidationError extends Error {
+	constructor(cause: unknown) { super("Could not invalidate wake-ups.", { cause }); }
+}
 /** Wrap the preview change in the ticket gate, and invalidate inside the preview's own write. */
 export function wirePreviewWrite(write: PreviewWrite): () => void {
 	if (previewWrite !== undefined) throw wiredAlready("The teams preview write");
@@ -1913,7 +1917,10 @@ export const teams: Feature = (host, engine) => {
 					// deleted project's, one under a removed team, one that cannot be read) is kept as it is, and is as inactive with the
 					// preview off as it was with it on.
 					if (!on && projects !== undefined && liveLeads(doc, projects)) throw new Error(PREVIEW_STAYS_ON);
-					if (invalidate) await write?.in(tx, on);
+					if (invalidate && write !== undefined) {
+						try { await write.in(tx, on); }
+						catch (error) { throw new PreviewInvalidationError(error); }
+					}
 					(await writable(tx)).preview = { on, at: Date.now() };
 					return true;
 				};
@@ -1922,7 +1929,8 @@ export const teams: Feature = (host, engine) => {
 				try {
 					changed = write === undefined ? await engine.harness().commit(edit, engine.context()) : await write.commit(edit);
 				} catch (error) {
-					if (on || write === undefined) throw error;
+					if (!(error instanceof PreviewInvalidationError)) throw error;
+					if (on) throw error.cause;
 					// The failed hook's writes rolled back. Recheck the usual off rules in a clean commit.
 					changed = await engine.harness().commit((tx) => edit(tx, false), engine.context());
 					invalidationFailed = true;

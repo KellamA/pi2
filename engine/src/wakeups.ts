@@ -8,7 +8,7 @@ import { nextInputModelIn } from "./followmodel.ts";
 import { mayAnswer } from "./mayanswer.ts";
 import { holdLimitConfirmation } from "./projectlimits.ts";
 import { wireScheduleLeadGate } from "./schedules.ts";
-import { deviceSeesIn, scheduleLead, storedProjectTeamsIn, wirePreviewWrite, wireTeamsReadFor, wireWakeupTeam, type TeamsViewer } from "./teams.ts";
+import { deviceSeesIn, PreviewInvalidationError, scheduleLead, storedProjectTeamsIn, wirePreviewWrite, wireTeamsReadFor, wireWakeupTeam, type TeamsViewer } from "./teams.ts";
 import { leadSubmitGate, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
 import { deleteWakeup, runWakeupNow, saveWakeup, turnOffWakeup, type WakeupRequester } from "./wakeuprequests.ts";
 import { wakeViewsIn } from "./wakeuprows.ts";
@@ -278,7 +278,10 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 					return runner.changeAndCancel((tx) => {
 						if (hasStore) existing.add(tx);
 						return edit(tx);
-					}, async () => { hasStore = await snapshot() !== undefined; });
+					}, async () => {
+						try { hasStore = await snapshot() !== undefined; }
+						catch (error) { throw new PreviewInvalidationError(error); }
+					});
 				},
 				in: async (tx) => { if (existing.has(tx)) await invalidateWakeRunsIn(tx, undefined, clock()); },
 				changed(on) {
