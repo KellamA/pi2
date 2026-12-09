@@ -146,8 +146,8 @@ export class VariableValues {
 
 	async #load(account: string) {
 		const stored = (await this.#keychain.read(account)) ?? {};
-		const values: Record<string, string> = {};
-		for (const [name, value] of Object.entries(stored)) if (name !== MARKER && typeof value === "string") values[name] = value;
+		const values = Object.fromEntries(Object.entries(stored)
+			.filter((entry): entry is [string, string] => entry[0] !== MARKER && typeof entry[1] === "string"));
 		this.#keep(account, values);
 		return { values, marker: stored[MARKER] };
 	}
@@ -186,7 +186,7 @@ export class VariableValues {
 		return this.#keychain.exclusive(account, async () => {
 			this.#known.delete(account);
 			const kept = await this.read(account);
-			if (name in kept) return kept[name] === value;
+			if (Object.hasOwn(kept, name)) return kept[name] === value;
 			const next = { ...kept, [name]: value };
 			addSecrets(account, [value]);
 			await this.#keychain.write(account, next, "the value");
@@ -200,7 +200,7 @@ export class VariableValues {
 		return this.#keychain.exclusive(account, async () => {
 			this.#known.delete(account);
 			const values = { ...(await this.read(account)) };
-			if (!(name in values)) return;
+			if (!Object.hasOwn(values, name)) return;
 			delete values[name];
 			if (Object.keys(values).length === 0) await this.#keychain.delete(account);
 			else await this.#keychain.write(account, values, "the change");
@@ -323,10 +323,9 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		try {
 			const item = await values.readItem(account);
 			if (item.generation !== undefined && item.generation === stamp.generation) before = stamp;
-			const next = { ...item.values };
-			if (copy && name in next && next[name] !== value) return;
+			if (copy && Object.hasOwn(item.values, name) && item.values[name] !== value) return;
+			const next = value === undefined ? { ...item.values } : { ...item.values, [name]: value };
 			if (value === undefined) delete next[name];
-			else next[name] = value;
 			await putStamp(id, { generation: null, names: {} });
 			await values.writeStamped(account, next, generation, value === undefined ? "the change" : "the value");
 		} catch (error) {
@@ -345,7 +344,7 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 			if (!list || names.some((name) => !list.some((each) => each.name === name && refusal(name) === undefined))) return undefined;
 			const account = variablesAccount(id), stamp = await stampOf(id);
 			const item = await values.readItem(account);
-			// KeychainObjects also reports damaged/truncated items as absent. Do not replace potentially lost set values.
+			// An absent or damaged item can be stamped empty only when the profile expects no set values.
 			if (list.some(({ name, set }) => set && !Object.hasOwn(item.values, name))) return undefined;
 			const selected = stamp && item.generation === stamp.generation ? revisions(stamp, list, names) : undefined;
 			if (!selected) {
@@ -379,10 +378,10 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 					const list = (await stored(agent.id))?.variables;
 					if (!list?.some((each) => each.set)) return;
 					const kept = await read(agent.id);
-					if (list.every((variable) => !variable.set || variable.name in kept)) return;
+					if (list.every((variable) => !variable.set || Object.hasOwn(kept, variable.name))) return;
 					proof.delete(agent.id);
 					const stamp = await stampOf(agent.id);
-					await edit(agent.id, (current) => current.map((variable) => ({ ...variable, set: variable.set && variable.name in kept })),
+					await edit(agent.id, (current) => current.map((variable) => ({ ...variable, set: variable.set && Object.hasOwn(kept, variable.name) })),
 						stamp ? () => ({ generation: null, names: {} }) : undefined);
 					engine.log(`variables of agent ${agent.id}: some had no value in the Keychain, and are shown as not set`);
 				});
@@ -395,9 +394,10 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 	running = {
 		values: async (agent) => {
 			const kept = await read(agent.id);
-			const given: Record<string, string> = {};
-			for (const variable of agent.variables ?? []) if (variable.set && variable.name in kept) given[variable.name] = kept[variable.name]!;
-			return given;
+			return Object.fromEntries((agent.variables ?? []).flatMap(({ name, set }) => {
+				const value = set ? own(kept, name) : undefined;
+				return value === undefined ? [] : [[name, value]];
+			}));
 		},
 		meta: (id) => host.meta(id as never),
 		agents: () => engine.agents(),
@@ -415,7 +415,7 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 			if (!names.some((name) => marked.has(name))) return;
 			const source = await read(from);
 			for (const name of names) {
-				const value = marked.has(name) ? source[name] : undefined;
+				const value = marked.has(name) ? own(source, name) : undefined;
 				if (value !== undefined) await changeValue(to, name, value, true);
 			}
 		},
