@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type DeviceSession, deviceMay, devicePlacement } from "../src/answers.ts";
-import { Devices, KEY_HIDDEN, summarize, wireDevices } from "../src/devices.ts";
+import { Devices, describeDeviceAction, KEY_HIDDEN, summarize, wireDevices } from "../src/devices.ts";
 import { createModels, createProvider, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { EntryRecord } from "@earendil-works/pi-durable";
@@ -87,22 +87,22 @@ function step(name: string): void {
 {
 	await wireDevices({
 		harness: { snapshot: async () => undefined } as never, context: {} as never, log: () => {}, release: false,
-		names: { conversation: () => undefined, project: () => undefined, sideChat: () => "Demo project" },
+		names: { conversation: () => undefined, project: () => "Demo project", sideChat: () => "p-6f0c1a" },
 	});
 	const model = { provider: "demo", modelId: "demo-1" };
 	for (const [method, params, line] of [
-		["conversation.compact", { instructions: "secret instructions" }, "Summarised the side chat (Demo project)"],
-		["conversation.reset", { note: "secret note" }, "Started the side chat afresh (Demo project)"],
-		["conversation.dismissCompactionError", { errorId: 42 }, "Dismissed a failed summary in the side chat (Demo project)"],
-		["conversation.carryOn", { model, since: 42 }, "Carried on in the side chat (Demo project) with demo/demo-1"],
+		["conversation.compact", { instructions: "secret instructions" }, "Summarised the side chat in project p-6f0c1a"],
+		["conversation.reset", { note: "secret note" }, "Started the side chat afresh in project p-6f0c1a"],
+		["conversation.dismissCompactionError", { errorId: 42 }, "Dismissed a failed summary in the side chat in project p-6f0c1a"],
+		["conversation.carryOn", { model, since: 42 }, "Carried on in the side chat in project p-6f0c1a"],
 	] as const) {
-		assert.equal(summarize(method, { id: 1, ...params }, true), line);
-		assert.equal(summarize(method, { id: 1, ...params }), method, "no project name when the request is refused at the door");
+		assert.equal(describeDeviceAction(method, { id: 1, ...params }, true).summary, line);
+		assert.equal(summarize(method), method, "no project name when the request is refused at the door");
 		assert.equal(deviceMay(method, { id: 1, ...params }, { path: "relay", approvalSwitch: () => null, approvalHidden: () => false }), "yes");
 		assert.equal(deviceMay(method, { id: 1, ...params }, { path: "mailbox", approvalSwitch: () => null, approvalHidden: () => false }), "no");
 	}
-	const withKey = summarize("conversation.carryOn", { id: 1, model: { provider: "demo", modelId: `sk-ant-api03-${"k".repeat(90)}` }, since: 1 }, true);
-	assert.equal(withKey, `Carried on in the side chat (Demo project) with demo/${KEY_HIDDEN}`, "mask before clipping");
+	const withKey = describeDeviceAction("conversation.carryOn", { id: 1, model: { provider: "demo", modelId: `sk-ant-api03-${"k".repeat(90)}` }, since: 1 }, true).labels?.at(-1)?.value;
+	assert.equal(withKey, `demo/${KEY_HIDDEN}`, "mask before clipping");
 	step("the four side chat menu requests keep the ordinary path gate and log only the project and the chosen model");
 }
 
