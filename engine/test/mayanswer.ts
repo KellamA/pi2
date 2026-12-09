@@ -25,7 +25,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { stripTypeScriptTypes } from "node:module";
 import { join, relative, resolve } from "node:path";
-import { ONLY_FROM_THE_HELPER, PERSON_REQUESTS, personOnly } from "../src/answers.ts";
+import { ONLY_FROM_THE_HELPER, PERSON_REQUESTS, personOnly, wireWakeupAnswers } from "../src/answers.ts";
 import type { Client } from "../src/clients.ts";
 import { EngineClient, stop, testKeychain } from "./patience.ts";
 
@@ -35,6 +35,10 @@ process.env.PI2_LOGIN_SHELL ??= "off";
 delete process.env.PI2_APP_BUNDLE;
 delete process.env.PI2_TEST_COPY;
 const { mayAnswer, NOT_SERVED, openDeviceSessions, requestAs, serveHandlers, takeRequest, testCopyAnswerer } = await import("../src/mayanswer.ts");
+const { unknownWakeWords } = await import("../src/devices.ts");
+// The sweep compares personOnly's words here with the engine's refusal.
+// This process must therefore hold the same wake-up refusal words as the engine.
+wireWakeupAnswers(() => false, unknownWakeWords);
 
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-mayanswer-")));
 const src = join(import.meta.dirname, "..", "src");
