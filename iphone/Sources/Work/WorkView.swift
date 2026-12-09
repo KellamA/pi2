@@ -28,10 +28,12 @@ struct WorkView: View {
         let engine = session.engine
         if let project = engine.workProject(projectID) {
             let shown = WorkShown(engine: engine, project: project)
+            TeamReleases(projectID: projectID, itemID: itemID)
             if let itemID {
                 WorkItemScreen(project: project, listing: shown.listing, agents: shown.agents, itemID: itemID,
                                initialHeld: shown.held(itemID), sample: shown.sample)
             } else {
+                TeamsWorkLists(projectID: projectID)
                 WorkListScreen(project: project, listing: shown.listing, agents: shown.agents, sample: shown.sample)
             }
         } else {

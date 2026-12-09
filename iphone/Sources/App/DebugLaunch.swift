@@ -18,6 +18,8 @@ import PiModels
 ///   `work:<project>[#<number>]`, `pull-request:<project>#<number>[:<file>]`, `board:<project>[#agents|rules|notes|branches]`,
 ///   `agent:<id>` (a template) or `agent:<project>#<id>`, `templates`, `project-settings:<project>`, `settings`,
 ///   `schedules`, `usage`, `conversations[:<project>]`, `archive`, `background-commands[:<id>]`, `new-project`, `outbox`, `file:<conversation>:<a link's target>`.
+///   Teams: `teams:<project>`, `lead:<project>#<team id>`, `team-edit:<project>[#watcher|lead|blank]`,
+///   `wake-up-edit:<team id>[#<wake-up id>]`.
 struct DebugLaunch {
     var transport: String?
     var connection: String?
@@ -81,6 +83,9 @@ struct DebugLaunch {
             let named = text.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             return project(named[0]).map { ($0, named.count > 1 ? named[1] : nil) }
         }
+        func isID(_ text: String) -> Bool {
+            !text.contains("#") && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         switch parts.first {
         case "home":
             return .home
@@ -136,6 +141,20 @@ struct DebugLaunch {
             guard named.count == 2, let id = Int(named[0]), !named[1].isEmpty else { return nil }
             return .filePreview(conversation: id, path: named[1])
         case "outbox" where argument == nil: return .outbox
+        case "teams" where text.hasPrefix("teams:"):
+            return argument.flatMap(project).map { .teams(project: $0) }
+        case "lead" where text.hasPrefix("lead:"):
+            guard case let (project, team?)? = argument.flatMap(projectAndRest), isID(team) else { return nil }
+            return .lead(team: team, project: project)
+        case "team-edit" where text.hasPrefix("team-edit:"):
+            guard case let (project, rest)? = argument.flatMap(projectAndRest),
+                  let template = TeamEditTemplate(rawValue: rest ?? "blank") else { return nil }
+            return .teamEdit(project: project, team: nil, start: .make(template))
+        case "wake-up-edit" where text.hasPrefix("wake-up-edit:"):
+            guard let argument else { return nil }
+            let ids = argument.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            guard isID(ids[0]), ids.count == 1 || isID(ids[1]) else { return nil }
+            return .wakeUpEdit(team: ids[0], wakeUp: ids.count == 2 ? ids[1] : nil)
         default:
             return nil
         }

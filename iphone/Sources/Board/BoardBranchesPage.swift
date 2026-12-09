@@ -91,6 +91,7 @@ struct BoardBranchesPage: View {
                         Text("None of this project’s conversations is working in a git repository.").foregroundStyle(.secondary)
                     }
                 }
+                TeamsBranches(projectID: project.id)
                 ForEach(groups) { group in
                     Section {
                         ForEach(group.rows) { row in

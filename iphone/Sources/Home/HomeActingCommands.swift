@@ -66,7 +66,10 @@ final class HomeActingCommands {
                 add("start-with-\(agent.id)", String(localized: "New conversation with \(name)"), "plus.bubble", .board(.newConversation(agent.id)))
             }
         }
-        return HomeSearchCommand.matching(query, projects: projects, inDemo: session.connection == .demo, acting: acting).compactMap { command in
+        return HomeSearchCommand.matching(
+            query, projects: projects, inDemo: session.connection == .demo, acting: acting,
+            teams: TeamsShown.event(in: session), agents: data.allAgents
+        ).compactMap { command in
             guard case .act(let action) = command.action else { return command }
             let status = status(of: action, in: session, data: data, storage: storage)
             if case .hidden = status { return nil }
