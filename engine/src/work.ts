@@ -1,7 +1,7 @@
-// One work list per project (docs/projects.md, 3.11). Only the backend knows where the items are kept.
+// Project work (docs/projects.md, 3.11), and unwired adapters for teams' lists (15.6).
 
 import type { Context } from "@earendil-works/chord/context";
-import { AgentDoc, type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, defineTool, GenerationTask, LiveDoc, type ToolExecutionApi, type Tx, UserEntry } from "@earendil-works/pi-durable";
+import { AgentDoc, type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, defineTool, GenerationTask, LiveDoc, type ToolExecutionApi, type ToolRegistration, type Tx, UserEntry } from "@earendil-works/pi-durable";
 import { arr, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { realpathSync, statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
@@ -18,6 +18,10 @@ import { locate, rootOf } from "./look.ts";
 import { handOffWords, reportRun, stageReportRun } from "./reports.ts";
 import { conversationScratch, SCRATCH_VARIABLE } from "./scratch.ts";
 import { Agents, type Access, type AgentProfile, Library, type Meta, runsAs } from "./state.ts";
+import { listsOf, storedTeamIn, teamName, teamsOn, type ItemResolver, type ListsForDevice, type WorkRef } from "./teams.ts";
+import type { ResolveTeamRef } from "./teamtool.ts";
+import { localWork, resolveLocalWorkItemIn, TeamWork } from "./teamwork.ts";
+import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAuthorization, type TeamWorkSite } from "./teamworkpolicy.ts";
 import { Wakes, watch } from "./wakes.ts";
 import { branchSlug, removeWorktree, repoOf, subChatBranch, subChatFolder, worktreeOf } from "./worktrees.ts";
 
@@ -58,12 +62,15 @@ export type PullSummary = {
 	partial?: true;
 };
 export type WorkDoc = { projects: Record<string, { items: Record<string, WorkItem>; next: number }> };
-export interface WorkBackend {
-	list(project: Project, filter: { states?: WorkState[] }): Promise<WorkItem[]>;
-	show(project: Project, id: number, finishing?: { by: Who; call: Call }): Promise<WorkItem>;
+export type WorkListTarget = { project: Project; list: string; owner: string };
+interface Backend<Target> {
+	list(target: Target, filter: { states?: WorkState[] }): Promise<WorkItem[]>;
+	show(target: Target, id: number, finishing?: { by: Who; call: Call }): Promise<WorkItem>;
 	/** Applies one row, checking its source state against what this backend holds now. */
-	apply(project: Project, action: WorkAction, id: number | null, by: Who, args: Record<string, unknown>): Promise<WorkItem>;
+	apply(target: Target, action: WorkAction, id: number | null, by: Who, args: Record<string, unknown>): Promise<WorkItem>;
 }
+export type WorkBackend = Backend<WorkListTarget>;
+type LegacyWorkBackend = Backend<Project>;
 
 export const Work = defineDoc<WorkDoc>({ kind: "pi2.work", version: 1, scope: "session", initial: () => ({ projects: {} }), checkpointWhen: () => true });
 
@@ -71,7 +78,7 @@ export const Work = defineDoc<WorkDoc>({ kind: "pi2.work", version: 1, scope: "s
 // as the tool task does; it is committed with the action, not memoized in a second commit after it.
 // `change` is the change an agent's write was recorded as (changes.ts), for the result's `details.change`. `text` is
 // a pull request's action's answer (github.ts), which has no work item.
-type WorkReceipt = { call: string; item: WorkItem | null; refused?: string; note?: string; change?: number; text?: string; finishTarget?: { call: string; project: string; list: string } };
+type WorkReceipt = { call: string; item: WorkItem | null; refused?: string; note?: string; change?: number; text?: string; list?: string; listName?: string; finishTarget?: { call: string; project: string; list: string } };
 const WorkCall = defineDoc<WorkReceipt>({ kind: "pi2.workCall", version: 1, scope: "task", initial: () => ({ call: "", item: null }), checkpointWhen: () => true });
 
 /** Keep what a `work` call did with its task, in the commit `tx` that finishes it (github.ts): a call run again gives it. */
@@ -79,7 +86,7 @@ export async function workReceipt(tx: Tx, call: Call, done: Omit<WorkReceipt, "c
 	const receipt = await tx.doc(WorkCall, call.api.taskId);
 	receipt.call = call.api.callId;
 	receipt.item = done.item === null ? null : retained(done.item);
-	for (const key of ["refused", "note", "change", "text"] as const) {
+	for (const key of ["refused", "note", "change", "text", "list", "listName"] as const) {
 		if (done[key] === undefined) delete receipt[key];
 		else (receipt as Record<string, unknown>)[key] = done[key];
 	}
@@ -89,6 +96,14 @@ export async function workReceipt(tx: Tx, call: Call, done: Omit<WorkReceipt, "c
 export async function workReceiptOf(call: Call): Promise<WorkReceipt | undefined> {
 	const receipt = await call.api.snapshot(WorkCall, call.api.taskId, call.context);
 	return receipt?.call === call.api.callId ? receipt : undefined;
+}
+
+/** Replay after checking standing, on this exact list only; nothing is read from the selected list's items again. */
+export function replayListWork(receipt: WorkReceipt | undefined, target: WorkListTarget, action: Exclude<WorkAction, "assign">, by: Who, args: Record<string, unknown>, name: (id: string) => string): { text: string; change?: number } | undefined {
+	if (receipt?.list !== target.list) return undefined;
+	if (receipt.refused !== undefined) throw new Error(receipt.refused);
+	const text = receipt.text ?? (receipt.item === null ? undefined : actedAnswer(action, receipt.item, by, args, name, { list: receipt.list, listName: receipt.listName }));
+	return text === undefined ? undefined : { text, ...(receipt.change === undefined ? {} : { change: receipt.change }) };
 }
 
 export type WorkOperation = { projectId: string; action: WorkAction; by: Who; before: WorkItem | null; after: WorkItem; callId?: string };
@@ -117,7 +132,7 @@ export type GithubWriting = { call?: Call; gate?: WorkGate; assign?: GithubAssig
 
 /** What github.ts (#468) supplies for a project with a repository attached. */
 export type GithubWork = {
-	backend(project: Project, writing: GithubWriting): WorkBackend;
+	backend(project: Project, writing: GithubWriting): LegacyWorkBackend;
 	/** When the listing was read; null when it never was. */
 	readAt(project: Project): number | null;
 	/** The pull requests the listing holds, for the tool's `list` answer (#595). */
@@ -137,8 +152,185 @@ export function wireGithubWork(given: GithubWork): void {
 }
 
 /** The backend of a project with a repository attached; undefined until github.ts is running. Never the pi² list instead. */
-export function githubWorkBackend(project: Project, writing: GithubWriting = {}): WorkBackend | undefined {
+export function githubWorkBackend(project: Project, writing: GithubWriting = {}): LegacyWorkBackend | undefined {
 	return github?.backend(project, writing);
+}
+
+/** Use the legacy GitHub backend only for the project's exact attached list. Never fall back to another store. */
+export function githubListShim(legacy: typeof githubWorkBackend, writing: GithubWriting = {}): WorkBackend {
+	const backend = (target: WorkListTarget) => {
+		if (target.project.repository === null || target.owner !== target.project.id || target.list !== legacyList(target.project)) {
+			throw new Error("This team's GitHub work list is not available yet.");
+		}
+		const selected = legacy(target.project, writing);
+		if (selected === undefined) throw new Error("GitHub work is not available yet.");
+		return selected;
+	};
+	return {
+		list: async (target, filter) => backend(target).list(target.project, filter),
+		show: async (target, id, finishing) => backend(target).show(target.project, id, finishing),
+		apply: async (target, action, id, by, args) => backend(target).apply(target.project, action, id, by, args),
+	};
+}
+
+export type ListWorkWriting = GithubWriting & {
+	site?: TeamWorkSite;
+	authorization?: TeamWorkAuthorization;
+	/** Stage Undo, receipt and news in the transition's own commit, not in a second one. */
+	appliedIn?: (tx: Tx, site: TeamWorkSite, result: { before: WorkItem | null; item: WorkItem }) => Promise<void>;
+};
+
+/** Unwired. An assignment on a pi² list instead goes through prepareTeamAssignment/launchIn. */
+export function listWorkBackend(engine: Engine, writing: ListWorkWriting = {}): WorkBackend {
+	const onGithub = (target: WorkListTarget) => target.list.startsWith("gh:");
+	const github = githubListShim(githubWorkBackend, writing);
+	return {
+		list: async (target, filter) => onGithub(target) ? github.list(target, filter) : localWork.list(engine.harness(), engine.context(), target, filter),
+		show: async (target, id, finishing) => onGithub(target) ? github.show(target, id, finishing) : localWork.show(engine.harness(), engine.context(), target, id),
+		apply: async (target, action, id, by, args) => {
+			if (onGithub(target)) return github.apply(target, action, id, by, args);
+			const { call, site, authorization, appliedIn } = writing;
+			if (site === undefined || target.owner !== site.target.owner) throw new Error(PERMISSION_CHANGED);
+			const invocation = call === undefined ? undefined : { task: String(call.api.taskId), call: call.api.callId };
+			const apply = async (tx: Tx) => {
+				const checked = await recheckTeamWorkWriteIn(tx, target.project.id, by, action, target.list, site, invocation, authorization);
+				const { lead } = checked;
+				const payload = action === "file" && !checked.canSetTier ? { ...args, tier: undefined } : args;
+				const result = await localWork.applyIn(tx, checked.target, action, id, by, payload, {
+					lead: lead.conversationId === null ? undefined : { agentId: lead.agentId, conversationId: lead.conversationId },
+					agentName: (id) => engine.agents()[id]?.name ?? id,
+				});
+				await appliedIn?.(tx, checked, result);
+				return result.item;
+			};
+			return call === undefined ? engine.harness().commit(apply, engine.context()) : call.api.commit(apply, call.context);
+		},
+	};
+}
+
+/** Take only presence out of the store before the commits. Neither resolver snapshots or awaits GitHub in a commit. */
+export async function prepareWorkResolvers(read: DocumentReader, context: Context): Promise<{ resolveWorkRefForTeamIn: ResolveTeamRef; resolveWorkItemIn: ItemResolver }> {
+	const projectDoc = (await read.snapshot(Work, context)) !== undefined;
+	const teamDoc = (await read.snapshot(TeamWork, context)) !== undefined;
+	const resolveWorkItemIn: ItemResolver = (tx, ref) => {
+		const present = ref.list.startsWith("pi2:p-") ? projectDoc : ref.list.startsWith("pi2:t-") && teamDoc;
+		return present ? resolveLocalWorkItemIn(tx, ref) : Promise.resolve(undefined);
+	};
+	const resolveWorkRefForTeamIn: ResolveTeamRef = async (tx, caller, text) => {
+		if (typeof text !== "string" || text.length > 217 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(text)) return undefined;
+		const found = /^\s*(?:(.*?\S)\s*)?#(\d{1,15})\s*$/u.exec(text);
+		const number = Number(found?.[2]);
+		if (!Number.isSafeInteger(number) || number < 1 || (found?.[1]?.length ?? 0) > 200) return undefined;
+		const { projectId, team, agentId, watcher } = caller;
+		try {
+			if (!await teamsOn(projectId, tx)) return undefined;
+			const project = (await tx.doc(Projects)).projects[projectId];
+			const row = team === projectId ? undefined : await storedTeamIn(tx, team);
+			const conversationId = team === projectId ? project?.conversation : row?.conversation;
+			if (conversationId == null || (team !== projectId && row?.projectId !== projectId)) return undefined;
+			const asked = found?.[1];
+			const site = await checkTeamWorkIn(tx, projectId, { kind: "agent", agentId, conversationId }, "show", asked);
+			const { caller: current, target: { list } } = site;
+			if (current?.team !== team || current.role !== (watcher ? "watcher" : team === projectId ? "top" : "lead")) return undefined;
+			// A detached id is never an alias for a readable list that now happens to have that name.
+			if (asked !== undefined && /^(?:gh|pi2):/u.test(asked) && asked !== list) return undefined;
+			const ref = { list, number };
+			return await resolveWorkItemIn(tx, ref) === undefined ? undefined : ref;
+		} catch {
+			return undefined;
+		}
+	};
+	return { resolveWorkItemIn, resolveWorkRefForTeamIn };
+}
+
+const workFields = (value: unknown): Record<string, unknown> | undefined =>
+	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+const workId = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+const workTime = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function workHolder(value: unknown): NonNullable<WorkItem["takenBy"]> | undefined {
+	const row = workFields(value);
+	return row !== undefined && typeof row.agentId === "string" && row.agentId !== "" && workId(row.conversationId)
+		? { agentId: row.agentId, conversationId: row.conversationId } : undefined;
+}
+function workWho(value: unknown): Who | undefined {
+	const kind = workFields(value)?.kind;
+	if (kind === "person") return { kind };
+	const by = kind === "agent" ? workHolder(value) : undefined;
+	return by === undefined ? undefined : { kind: "agent", ...by };
+}
+
+// Rebuild the known row and nested fields; do not trust arbitrary additions from a stored document or an event.
+function workItemForDevice(value: unknown): WorkItem | undefined {
+	const fields = workFields(value);
+	if (fields === undefined) return undefined;
+	const { id, title, text, state, tier, takenBy, notes, result, filedBy, createdAt, updatedAt, closedAt } = fields;
+	if (!workId(id) || typeof title !== "string" || typeof text !== "string" || !states.includes(state as WorkState) ||
+		!(tier === null || isWorkTier(tier)) || !(result === null || typeof result === "string") || !Array.isArray(notes) ||
+		!workTime(createdAt) || !workTime(updatedAt) || !(closedAt === null || workTime(closedAt))) return undefined;
+	const holder = takenBy === null ? null : workHolder(takenBy);
+	const filed = workWho(filedBy);
+	if (holder === undefined || filed === undefined) return undefined;
+	const shown: WorkItem["notes"] = [];
+	for (const note of notes) {
+		const row = workFields(note);
+		const by = workWho(row?.by);
+		if (row === undefined || !workTime(row.at) || by === undefined || typeof row.text !== "string") return undefined;
+		shown.push({ at: row.at, by, text: row.text });
+	}
+	return { id, title, text, state: state as WorkState, tier, takenBy: holder, notes: shown, result, filedBy: filed, createdAt, updatedAt, closedAt };
+}
+
+function projectWorkLists(outside: WorkOutside): ListsForDevice {
+	return (lists, sees) => Object.fromEntries(Object.entries(lists).flatMap(([list, items]) => {
+		if (!/^pi2:t-[^\p{C}\s]+$/u.test(list) || !sees({ list }) || !Array.isArray(items)) return [];
+		return [[list, items.flatMap((value) => {
+			const item = workItemForDevice(value);
+			return item === undefined ? [] : [{ ...item, ...(outside({ list, number: item.id }) === true ? { authorTag: "outside" } : {}) }];
+		})]];
+	}));
+}
+
+const workDescription = "Keep this project's work list. Use list or show to read it (list answers a line an item, and on GitHub a line an open pull request, the merged and closed ones only when states asks for them; show one item's text and notes); file, take, release, note, wait, block, resume or finish to keep it up to date. Only the orchestrator can assign, close, reopen, edit or classify work. When the work list is a GitHub repository's issues: pull_request opens a pull request from the branch this conversation's folder is on (with id, it fixes that issue); update_pull_request replaces the text, and the title if given, of open pull request id that this conversation opened with pull_request, keeping the line naming its agent, its Fixes lines and pi²'s marker (use it, never gh pr edit, on a pull request the tool opened; the orchestrator may update any the tool opened); review posts what you found on pull request id; only the orchestrator can merge a pull request or send_back one to the conversation that opened it. A long text, such as a pull request's body, can be written to a file and given as text_file; a path given as text is refused.";
+const workParameters = {
+	action: str({ description: "list, show, file, take, assign, release, wait, block, resume, finish, close, reopen, note, edit, classify, pull_request, update_pull_request, review, merge, or send_back" }),
+	id: opt(int({ description: "Work item number (on GitHub, the issue's); for update_pull_request, review, merge and send_back, the pull request's" })),
+	text: opt(str({ description: "Note, reason for wait or block, result of finish, the work's text for file or edit, the finding for review, the reason for send_back, or a pull request's body for pull_request or update_pull_request" })),
+	text_file: opt(str({ description: "In place of text: a file whose contents are the text, in the conversation's folder or beginning with `$PI2_SCRATCH` for its scratch folder, as the file tools take a path" })),
+	title: opt(str({ description: "Work title for file or edit; sub-chat title for assign; pull request title for pull_request, or a new one for update_pull_request" })),
+	states: opt(arr(str(), { description: "States to list; defaults to open, in_progress, waiting and blocked. On GitHub, open also lists the open pull requests, and merged and closed list those pull requests, newest first, 30 at a time" })),
+	cursor: opt(str({ description: "list: where the merged and closed pull requests go on, from the previous list's answer; keep its states" })),
+	tier: opt(int({ description: "Difficulty tier (1 hardest to 4 easiest), for file or classify by the orchestrator" })),
+	agent: opt(str({ description: "Project agent to assign the work to" })),
+	task: opt(str({ description: "What to tell the assigned agent beyond the work's own text" })),
+	as: opt(str({ description: "done or dropped, for close" })),
+	worktree: opt(
+		union([str(), lit(false)], {
+			description: "assign: the branch for a git worktree of the sub-chat, as `delegate`'s `worktree`; false to keep it in the project's folder; without it a worktree named for the work is made when the project's folder is a git repository and the agent's own setting is off",
+		}),
+	),
+	from: opt(str({ description: "With `worktree`: what the new branch starts from, as `delegate`'s `from`" })),
+	base: opt(str({ description: "pull_request: the branch to merge into; defaults to the repository's default branch" })),
+	verdict: opt(str({ description: "review: approve, changes or comment" })),
+};
+const teamWorkParameters = obj({
+	...workParameters,
+	list: opt(str({ description: "The list to act on, by its name or id; default your team's list" })),
+});
+type TeamWorkExecute = ToolRegistration<typeof teamWorkParameters>["execute"];
+
+/** An unregistered variant and projection. Cutover supplies the checked dispatcher, and piece 7 supplies evidence. */
+export function createTeamWorkAdapters(execute: TeamWorkExecute, outside: WorkOutside) {
+	return {
+		variant: defineTool({
+			name: "work",
+			description: workDescription + " In a project with teams, list names a list other than your team's, where your place in the project's tree lets you act on it.",
+			parameters: teamWorkParameters,
+			replay: "safe",
+			execute,
+		}),
+		listsForDevice: projectWorkLists(outside),
+	};
 }
 
 const openStates: WorkState[] = ["open", "in_progress", "waiting", "blocked"];
@@ -388,7 +580,8 @@ export type Call = { api: ToolExecutionApi; context: Context };
 type Write = { call?: Call; launch?: Runner; gate?: WorkGate; assign?: GithubAssign };
 
 /** The line of news for a change to a work item. */
-export const workNewsText = (item: Pick<WorkItem, "id" | "title">, action: string) => `Work #${item.id}: ${item.title.replace(/\s+/g, " ")} (${action}).`;
+export const workNewsText = (item: Pick<WorkItem, "id" | "title">, action: string, display?: WorkDisplay) =>
+	`Work ${workNumber(item.id, display?.label)}${outsideMark(item.id, display)}: ${item.title.replace(/\s+/g, " ")} (${action}).`;
 
 // ---- How the tool answers `list` and `show` (#595): a line an item, so that a whole backlog's prose is not read again at
 // every later turn. `show` gives one item's text and notes; the newest notes come first, and a cut says what is left.
@@ -405,23 +598,41 @@ const STATE_WORDS: Record<WorkState, string> = { open: "open", in_progress: "in 
 const when = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")}Z`;
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 
+export type WorkOutside = (ref: Readonly<WorkRef>) => boolean;
+/** Keep the identity separately from the name used in answers; an absent name is the one-list spelling. */
+export type WorkListLabel = Readonly<{ list: string; listName?: string }>;
+type WorkDisplay = { label: WorkListLabel; outside?: WorkOutside };
+
+export async function workListLabelIn(tx: Tx, { project, list, owner }: WorkListTarget): Promise<WorkListLabel> {
+	const multiple = (await listsOf(project.id, tx)).length > 1;
+	return { list, ...(multiple ? { listName: list.startsWith("gh:") ? list.slice(3) : owner === project.id ? project.name : await teamName(owner, tx) } : {}) };
+}
+const workNumber = (id: number, label?: WorkListLabel) => label?.listName === undefined ? `#${id}` : `${label.listName} #${id}`;
+const outsideMark = (id: number, display?: WorkDisplay) => display?.outside?.({ list: display.label.list, number: id }) === true ? " (from outside)" : "";
+
+/** 15.11's below-top news, with canonical id data and no prose from the item. Routing belongs to the news producer. */
+export function teamWorkNewsLine(item: Pick<WorkItem, "id" | "state">, display: WorkDisplay): { ref: string; text: string } {
+	const ref = `${display.label.list} #${item.id}`;
+	return { ref, text: `Item ${display.label.listName === undefined ? `#${item.id}` : ref} is ${STATE_WORDS[item.state]}${outsideMark(item.id, display)}.` };
+}
+
 /** "Worker, sub-chat 34", or "nobody". */
 const holderWords = (item: WorkItem, name: (id: string) => string) =>
 	item.takenBy === null ? "nobody" : `${name(item.takenBy.agentId)}, sub-chat ${item.takenBy.conversationId}`;
 
 /** One line for a piece of work: its number, state, tier, who has it and in which sub-chat, when it last changed, and its title. */
-function itemLine(item: WorkItem, name: (id: string) => string): string {
-	return `#${item.id} ${STATE_WORDS[item.state]} · ${tierWords(item)} · ${holderWords(item, name)} · changed ${when(item.updatedAt)} · ${oneLine(item.title)}`;
+function itemLine(item: WorkItem, name: (id: string) => string, display?: WorkDisplay): string {
+	return `${workNumber(item.id, display?.label)}${outsideMark(item.id, display)} ${STATE_WORDS[item.state]} · ${tierWords(item)} · ${holderWords(item, name)} · changed ${when(item.updatedAt)} · ${oneLine(item.title)}`;
 }
 
 /** One line for a pull request: its number, state and draft, its checks and its review, each in a word, and its title. */
-function pullLine(pull: PullSummary): string {
+function pullLine(pull: PullSummary, label?: WorkListLabel): string {
 	const checks = pull.checks === "none" ? "no checks" : `checks ${pull.checks}`;
 	const newest = [...pull.findings].sort((one, other) => one.at - other.at).at(-1);
 	const review = newest === undefined ? "no review" : newest.verdict === "approve" ? "approved" : newest.verdict === "changes" ? "changes requested" : "comments only";
 	const state = pull.state === "merged" ? "merged" : pull.state === "closed" ? "closed" : pull.draft ? "open, a draft" : "open";
-	if (pull.partial === true) return `#${pull.number} pull request ${state} · ${oneLine(pull.title)}`;
-	return `#${pull.number} pull request ${state} · ${checks} · ${review} · ${oneLine(pull.title)}`;
+	if (pull.partial === true) return `${workNumber(pull.number, label)} pull request ${state} · ${oneLine(pull.title)}`;
+	return `${workNumber(pull.number, label)} pull request ${state} · ${checks} · ${review} · ${oneLine(pull.title)}`;
 }
 
 /**
@@ -466,14 +677,14 @@ function countWords(items: WorkItem[], pulls: PullSummary[]): string {
  * The merged and closed pull requests come newest first, `ENDED_PULLS_SHOWN` at a time, with a cursor for the next ones;
  * an answer that goes on from a cursor gives only those, since the rest was in the answer that gave it (#790).
  */
-function listAnswer(project: Project, items: WorkItem[], name: (id: string) => string, asked: ListAsked): string {
+function listAnswer(project: Project, items: WorkItem[], name: (id: string) => string, asked: ListAsked, display?: WorkDisplay): string {
 	const pulls = project.repository === null || github === undefined ? [] : github.pulls(project);
 	const newest = [...pulls].sort((one, other) => other.number - one.number);
 	const open = asked.below === undefined && asked.pulls.includes("open") ? newest.filter((pull) => pull.state === "open") : [];
 	const ended = newest.filter((pull) => pull.state !== "open" && asked.pulls.includes(pull.state) && (asked.below === undefined || pull.number < asked.below));
 	const shown = ended.slice(0, ENDED_PULLS_SHOWN);
-	const lines = (asked.below === undefined ? items : []).map((item) => itemLine(item, name));
-	lines.push(...open.map(pullLine), ...shown.map(pullLine));
+	const lines = (asked.below === undefined ? items : []).map((item) => itemLine(item, name, display));
+	lines.push(...open.map((pull) => pullLine(pull, display?.label)), ...shown.map((pull) => pullLine(pull, display?.label)));
 	if (ended.length > shown.length) {
 		const more = ended.length - shown.length;
 		lines.push(`${more} more ${more === 1 ? "pull request" : "pull requests"} ${asked.pulls.filter((state) => state !== "open").join(" or ")}: list again with the same states and cursor "${shown.at(-1)!.number}".`);
@@ -498,8 +709,8 @@ function cut(text: string, most: number): { shown: string; rest: number } {
 const restWords = (item: WorkItem) => (item.url === undefined ? "the project's Work tab shows it" : `the rest is on its page: ${item.url}`);
 
 /** The tool's `show` answer: the item's line, its text, what finishing it said, and its notes. */
-function showAnswer(item: WorkItem, name: (id: string) => string): string {
-	const lines = [itemLine(item, name)];
+function showAnswer(item: WorkItem, name: (id: string) => string, display?: WorkDisplay): string {
+	const lines = [itemLine(item, name, display)];
 	const text = cut(item.text.trim(), TEXT_SHOWN);
 	if (text.shown !== "") lines.push("", text.shown);
 	if (text.rest > 0) lines.push(`[${text.rest} more characters of the text; ${restWords(item)}]`);
@@ -532,7 +743,8 @@ function showAnswer(item: WorkItem, name: (id: string) => string): string {
  * chat's `project_read` (sidechat.ts, docs/projects.md 6.7), which reads the work list and changes nothing. `show` cuts
  * an item's text and notes: they are given `mask` first, so that a key across a cut is masked whole. `list` cuts nothing.
  */
-export async function readWork(engine: Engine, project: Project, action: "list" | "show", args: { states?: unknown; cursor?: unknown; id?: unknown }, mask: (text: string) => string): Promise<string> {
+export async function readWork(engine: Engine, project: Project, action: "list" | "show", args: { states?: unknown; cursor?: unknown; id?: unknown }, mask: (text: string) => string, checked?: TeamWorkSite, outside?: WorkOutside): Promise<string> {
+	if (checked !== undefined) return readListWork(engine, project, action, args, mask, checked, outside);
 	const names = (id: string) => engine.agents()[id]?.name ?? id;
 	if (action === "show") {
 		const item = await backendFor(engine, project).show(project, numberId(args.id));
@@ -543,6 +755,26 @@ export async function readWork(engine: Engine, project: Project, action: "list" 
 	return listAnswer(project, await backendFor(engine, project).list(project, { states: asked.work }), names, asked);
 }
 
+async function readListWork(engine: Engine, project: Project, action: "list" | "show", args: { states?: unknown; cursor?: unknown; id?: unknown }, mask: (text: string) => string, checked: TeamWorkSite, outside?: WorkOutside): Promise<string> {
+	if (checked.action !== action || checked.target.project.id !== project.id) throw new Error(PERMISSION_CHANGED);
+	const { target, label } = await engine.harness().commit(async (tx) => {
+		const site = await checkTeamWorkIn(tx, project.id, checked.by, action, checked.target.list, checked.invocation);
+		if (site.binding !== checked.binding) throw new Error(PERMISSION_CHANGED);
+		return { target: site.target, label: await workListLabelIn(tx, site.target) };
+	}, engine.context());
+	const backend = listWorkBackend(engine);
+	const names = (id: string) => engine.agents()[id]?.name ?? id;
+	const display = { label, outside };
+	if (action === "show") {
+		const item = await backend.show(target, numberId(args.id));
+		return showAnswer({ ...item, title: mask(item.title), text: mask(item.text), result: item.result === null ? null : mask(item.result), notes: item.notes.map((note) => ({ ...note, text: mask(note.text) })) }, names, display);
+	}
+	// A local team list has no pull requests, even in a project whose own list is on GitHub.
+	const listed = target.list.startsWith("gh:") ? target.project : { ...target.project, repository: null };
+	const asked = listAsked(listed, args.states, args.cursor);
+	return listAnswer(listed, await backend.list(target, { states: asked.work }), names, asked, display);
+}
+
 const tierWords = (item: WorkItem) => isWorkTier(item.tier) ? `tier ${item.tier}` : "no tier";
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
@@ -551,8 +783,8 @@ const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : 
  * filed on GitHub. Never the item's text or notes: the model sent what it added, `show` reads the rest, and the answer is
  * read again at every later turn.
  */
-export function actedAnswer(action: Exclude<WorkAction, "assign">, item: WorkItem, by: Who, args: Record<string, unknown>, name: (id: string) => string): string {
-	const named = `#${item.id} “${oneLine(item.title)}”`;
+export function actedAnswer(action: Exclude<WorkAction, "assign">, item: WorkItem, by: Who, args: Record<string, unknown>, name: (id: string) => string, label?: WorkListLabel): string {
+	const named = `${workNumber(item.id, label)} “${oneLine(item.title)}”`;
 	const holder = item.takenBy === null ? "held by nobody" : sameHolder(item.takenBy, by) ? "held by you" : `held by ${holderWords(item, name)}`;
 	const standing = `${STATE_WORDS[item.state]}, ${holder}`;
 	const notes = count(item.notes.length, "note", "notes");
@@ -629,14 +861,14 @@ export async function syncWorkForInput(tx: Tx, id: ConversationId, meta: Meta | 
 	stored.tools = offered ? [...stored.tools, "work"] : stored.tools.filter((name) => name !== "work");
 }
 
-function backendFor(engine: Engine, project: Project, writing: Write = {}): WorkBackend {
+function backendFor(engine: Engine, project: Project, writing: Write = {}): LegacyWorkBackend {
 	if (project.repository === null) return localWorkBackend(engine, writing);
 	const backend = githubWorkBackend(project, { call: writing.call, gate: writing.gate, assign: writing.assign });
 	if (backend === undefined) throw new Error("GitHub work is not available yet.");
 	return backend;
 }
 
-function localWorkBackend(engine: Engine, { call, launch, gate }: Write): WorkBackend {
+function localWorkBackend(engine: Engine, { call, launch, gate }: Write): LegacyWorkBackend {
 	const stored = async () => (await engine.harness().snapshot(Work, engine.context()))?.projects ?? {};
 	return {
 		list: async (project, { states }) => Object.values((await stored())[project.id]?.items ?? {}).map(readItem).filter((item) => states === undefined || states.includes(item.state)),
@@ -1026,28 +1258,8 @@ export const work: Feature = (host, engine) => {
 
 	const tool = defineTool({
 		name: "work",
-		description: "Keep this project's work list. Use list or show to read it (list answers a line an item, and on GitHub a line an open pull request, the merged and closed ones only when states asks for them; show one item's text and notes); file, take, release, note, wait, block, resume or finish to keep it up to date. Only the orchestrator can assign, close, reopen, edit or classify work. When the work list is a GitHub repository's issues: pull_request opens a pull request from the branch this conversation's folder is on (with id, it fixes that issue); update_pull_request replaces the text, and the title if given, of open pull request id that this conversation opened with pull_request, keeping the line naming its agent, its Fixes lines and pi²'s marker (use it, never gh pr edit, on a pull request the tool opened; the orchestrator may update any the tool opened); review posts what you found on pull request id; only the orchestrator can merge a pull request or send_back one to the conversation that opened it. A long text, such as a pull request's body, can be written to a file and given as text_file; a path given as text is refused.",
-		parameters: obj({
-			action: str({ description: "list, show, file, take, assign, release, wait, block, resume, finish, close, reopen, note, edit, classify, pull_request, update_pull_request, review, merge, or send_back" }),
-			id: opt(int({ description: "Work item number (on GitHub, the issue's); for update_pull_request, review, merge and send_back, the pull request's" })),
-			text: opt(str({ description: "Note, reason for wait or block, result of finish, the work's text for file or edit, the finding for review, the reason for send_back, or a pull request's body for pull_request or update_pull_request" })),
-			text_file: opt(str({ description: "In place of text: a file whose contents are the text, in the conversation's folder or beginning with `$PI2_SCRATCH` for its scratch folder, as the file tools take a path" })),
-			title: opt(str({ description: "Work title for file or edit; sub-chat title for assign; pull request title for pull_request, or a new one for update_pull_request" })),
-			states: opt(arr(str(), { description: "States to list; defaults to open, in_progress, waiting and blocked. On GitHub, open also lists the open pull requests, and merged and closed list those pull requests, newest first, 30 at a time" })),
-			cursor: opt(str({ description: "list: where the merged and closed pull requests go on, from the previous list's answer; keep its states" })),
-			tier: opt(int({ description: "Difficulty tier (1 hardest to 4 easiest), for file or classify by the orchestrator" })),
-			agent: opt(str({ description: "Project agent to assign the work to" })),
-			task: opt(str({ description: "What to tell the assigned agent beyond the work's own text" })),
-			as: opt(str({ description: "done or dropped, for close" })),
-			worktree: opt(
-				union([str(), lit(false)], {
-					description: "assign: the branch for a git worktree of the sub-chat, as `delegate`'s `worktree`; false to keep it in the project's folder; without it a worktree named for the work is made when the project's folder is a git repository and the agent's own setting is off",
-				}),
-			),
-			from: opt(str({ description: "With `worktree`: what the new branch starts from, as `delegate`'s `from`" })),
-			base: opt(str({ description: "pull_request: the branch to merge into; defaults to the repository's default branch" })),
-			verdict: opt(str({ description: "review: approve, changes or comment" })),
-		}),
+		description: workDescription,
+		parameters: obj(workParameters),
 		replay: "safe",
 		execute: async ({ action, id, ...args }, api, context) => {
 			try {
