@@ -299,6 +299,7 @@ A development build measures this when asked: see [Measuring the app's speed](de
 | `src/wakeuprequests.ts` | Unregistered person-only save, turn-off and delete handlers for wake-ups; settings, their cards and revoked finds change together. |
 | `src/wakeups.ts` | The `pi2.wakeups` store, kind definitions and revision-bound approval primitives. |
 | `src/checks.ts` | Unwired command-check helpers: validate the spec against the lead's variable names, bind it to a resolved directory identity and opaque variable revisions (never values), and project just the mode and count for a device row. |
+| `src/checkprocess.ts` | Unwired command-check process: one global slot, a final synchronous folder and variable revision check, a private launcher environment, bounded stdout and process-group teardown. |
 | `src/wakeupruns.ts` | Unwired runner for registered wake-up kinds: private reservations, generation-checked launch, cancellation, restart recovery, and completion that records the run and queues a fired wake in the slot-release commit. |
 | `src/wakes.ts` | Waking an agent that is not answering when a sub-chat it did not wait for answers, or a background command it asked to be woken for ends, within the budget, the turn limit and an hourly cap. For a lead, splits held items from admitted ones at placement. See [wakes.md](wakes.md) |
 | `src/watchers.ts` | Unwired watcher policy: fixed reasons from current sources and conversation history, and the exact tool-name allow-list. See [projects.md 15.9](projects.md#159-watchers-and-text-from-outside). |
