@@ -25,7 +25,7 @@ function chunkFind({ at, text }: WatcherFind, room: number): { chunks: WatcherFi
 	}
 }
 
-/** `pending` is already bounded; `unqueued` counts the pieces that did not fit, not text or runs. */
+/** Leave an over-cap queue intact. `unqueued` counts the pieces that did not fit, not text or runs. */
 export function queueWatcherFind(pending: readonly WatcherFind[], find: WatcherFind, confirmedTeamName: string): {
 	pending: WatcherFind[]; unqueued: number; turnOff: boolean; offBecause: string | undefined;
 } {
@@ -34,7 +34,7 @@ export function queueWatcherFind(pending: readonly WatcherFind[], find: WatcherF
 		? { chunks: room > 0 ? [find] : [], total: 1 }
 		: chunkFind(find, room);
 	const next = [...pending, ...chunks];
-	const turnOff = next.length === PENDING_LIMIT;
+	const turnOff = next.length >= PENDING_LIMIT;
 	return {
 		pending: next, unqueued: total - chunks.length, turnOff,
 		offBecause: turnOff ? `50 finds are waiting for ${confirmedTeamName}: it was turned off until they are given.` : undefined,

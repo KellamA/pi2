@@ -23,6 +23,18 @@ test("the label counts toward the chunk limit; a pair across the cut stays whole
 	assert.equal(queued.unqueued, 0);
 });
 
+test("a surrogate pair across the second cut stays whole", () => {
+	const first = "x".repeat(3_975);
+	const second = "y".repeat(3_974);
+	const third = "😀z";
+	const queued = queueWatcherFind([], find(17, first + second + third), "Web");
+	assert.deepEqual(queued.pending, [
+		find(17, `Part 1 of 3 of one find:\n${first}`),
+		find(17, `Part 2 of 3 of one find:\n${second}`),
+		find(17, `Part 3 of 3 of one find:\n${third}`),
+	]);
+});
+
 test("part and total digit widths count, even when the queue cannot fit all parts", () => {
 	const queued = queueWatcherFind([], find(17, "x".repeat(200_000)), "Web");
 	assert.equal(queued.pending.length, 50);
@@ -32,6 +44,17 @@ test("part and total digit widths count, even when the queue cannot fit all part
 		assert.deepEqual(part, find(17, `Part ${i + 1} of 51 of one find:\n${payload}`));
 	}
 	assert.equal(queued.turnOff, true);
+});
+
+test("a second increase in total digit width needs a third layout", () => {
+	// This needs 99 parts with one total digit reserved, then 100 with two digits reserved.
+	const queued = queueWatcherFind([], find(17, "x".repeat(393_435)), "Web");
+	assert.equal(queued.pending.length, 50);
+	assert.equal(queued.unqueued, 50);
+	for (const [i, { text }] of queued.pending.entries()) {
+		assert.ok(text.length <= 4_000);
+		assert.ok(text.startsWith(`Part ${i + 1} of 100 of one find:\n`));
+	}
 });
 
 test("filling the last slot turns the wake-up off, whether or not any parts were cut", () => {
@@ -51,6 +74,16 @@ test("filling the last slot turns the wake-up off, whether or not any parts were
 		...filled, unqueued: 1,
 	});
 });
+
+for (const count of [50, 51]) {
+	test(`with ${count} waiting, all incoming parts are refused and the queue stays intact`, () => {
+		const pending = Object.freeze(Array.from({ length: count }, (_, i) => find(i, "waiting")));
+		assert.deepEqual(queueWatcherFind(pending, find(count, "x".repeat(4_001)), "Data & Web"), {
+			pending, unqueued: 2, turnOff: true,
+			offBecause: "50 finds are waiting for Data & Web: it was turned off until they are given.",
+		});
+	});
+}
 
 test("a 4,000-unit oldest find is given whole and followed by the singular line", () => {
 	const whole = "😀".repeat(2_000);
