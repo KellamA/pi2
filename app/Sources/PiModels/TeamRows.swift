@@ -31,6 +31,23 @@ public struct HandoffRow: Decodable, Equatable, Identifiable, Sendable {
         case id, projectId, from, to, title, state, thread, createdAt, updatedAt
         case close = "closedAt", references = "refs", history = "messages", observations = "evidence"
     }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        projectId = try fields.decode(String.self, forKey: .projectId)
+        from = try fields.decode(String.self, forKey: .from)
+        to = try fields.decode(String.self, forKey: .to)
+        title = try fields.decode(String.self, forKey: .title)
+        state = try fields.decode(String.self, forKey: .state)
+        thread = try fields.decode([String].self, forKey: .thread)
+        createdAt = try fields.decode(Double.self, forKey: .createdAt)
+        updatedAt = try fields.decode(Double.self, forKey: .updatedAt)
+        close = try fields.decode(TeamNullable<Double>.self, forKey: .close)
+        references = try fields.decode(OrderedTeamRows<TeamWorkRef>.self, forKey: .references)
+        history = try fields.decode(OrderedTeamRows<HandoffMessage>.self, forKey: .history)
+        observations = try? fields.decode(OrderedTeamRows<HandOffEvidence>.self, forKey: .observations)
+    }
 }
 
 public struct HandoffMessage: Decodable, Equatable, Identifiable, Sendable {
@@ -246,6 +263,13 @@ public struct TeamLookOverRow: Decodable, Equatable, Sendable {
 public struct TeamOwnDataRow: Decodable, Equatable, Sendable {
     public let rules: TeamCollection<TeamRuleRow>?
     public let notes: TeamCollection<TeamNoteRow>?
+    private enum CodingKeys: String, CodingKey { case rules, notes }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        rules = try? fields.decode(TeamCollection<TeamRuleRow>.self, forKey: .rules)
+        notes = try? fields.decode(TeamCollection<TeamNoteRow>.self, forKey: .notes)
+    }
 }
 
 public struct TeamCollection<Row: Decodable & Equatable & Sendable>: Decodable, Equatable, Sendable {

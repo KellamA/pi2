@@ -213,17 +213,64 @@ func checkTeams(fixture: URL) async {
     await change(false, refusal: "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.")
     await change(false)
 
-    let wakes = #"{"event":"wakes","items":[{"key":"one","conversationId":21,"kind":"team","ref":"m1","label":"Report","startedAt":51,"state":"arrived"},{"key":"bad"},{"key":"two","conversationId":21,"kind":"future-kind","ref":"u1","label":"Check","startedAt":52,"state":"arrived"}],"held":[{"conversationId":21,"why":"limit","until":60},{"conversationId":21},{"conversationId":21,"why":"paused"},{"conversationId":21,"why":"future-hold"}],"leadCounts":{"21":{"thisHour":0,"today":4},"40":{"thisHour":-1,"today":0},"51":{"thisHour":1,"today":0},"not-an-id":{"thisHour":0,"today":0}}}"#
-    transport.play(wakes)
-    expect(session.wakes.map(\.kind) == ["team", "future-kind"] && session.wakeHolds.map(\.why) == ["limit", "paused", "future-hold"]
-           && session.wakeHolds.map(\.until) == [60, nil, nil], "wake items and multiple holds keep order, time and future tags")
-    expect(session.leadWakeCounts?.keys.sorted() == ["21", "51"] && session.leadWakeCounts?["21"]?.thisHour == 0
-           && session.leadWakeCounts?["21"]?.today == 4 && session.leadWakeCounts?["51"]?.today == 0, "only valid counts, including explicit zero")
-    transport.play(#"{"event":"wakes","items":[],"held":[]}"#)
+    let wakes = #"{"event":"wakes","items":[{"key":"one","conversationId":21,"kind":"team","ref":"m1","label":"Report","startedAt":51,"state":"arrived"},{"key":"two","conversationId":21,"kind":"future-kind","ref":"u1","label":"Check","startedAt":52,"state":"arrived"}],"held":[{"conversationId":21,"why":"limit","until":60},{"conversationId":21,"why":"paused"},{"conversationId":21,"why":"future-hold"}],"leadCounts":{"21":{"thisHour":0,"today":4},"40":{"thisHour":-1,"today":0},"51":{"thisHour":1,"today":0},"not-an-id":{"thisHour":0,"today":0}}}"#
+    let wakeWire = WakeLoopback()
+    session.connect(wakeWire)
+    wakeWire.play(wakes)
+    let items = session.wakes, holds = session.wakeHolds, counts = session.leadWakeCounts
+    expect(items.map(\.kind) == ["team", "future-kind"] && holds.map(\.why) == ["limit", "paused", "future-hold"]
+           && holds.map(\.until) == [60, nil, nil], "wake items and multiple holds keep order, time and future tags")
+    expect(counts?.keys.sorted() == ["21", "51"] && counts?["21"]?.thisHour == 0
+           && counts?["21"]?.today == 4 && counts?["51"]?.today == 0, "only valid counts, including explicit zero")
+    for (kind, badItems, badHolds) in [("item", [["key": "bad"]], []), ("hold", [], [["conversationId": "bad"]])] {
+        wakeWire.play(line(["event": "wakes", "items": badItems, "held": badHolds, "leadCounts": ["30": ["thisHour": 0, "today": 0]]]))
+        expect(session.wakes == items && session.wakeHolds == holds && session.leadWakeCounts == counts,
+               "malformed legacy \(kind) rejects the whole snapshot")
+        wakeWire.play(wakes)
+    }
+    wakeWire.play(#"{"event":"wakes","items":[],"held":[],"leadCounts":{"51":{"thisHour":2,"today":4}}}"#)
+    expect(session.leadWakeCounts?.keys.sorted() == ["51"] && session.leadWakeCounts?["51"]?.thisHour == 2,
+           "a new non-nil map replaces all keys from the previous map")
+    var replacement = try! JSONSerialization.jsonObject(with: Data(wakes.utf8)) as! [String: Any]
+    replacement["leadCounts"] = "not a map"
+    wakeWire.play(line(replacement))
+    expect(session.wakes == items && session.wakeHolds == holds && session.leadWakeCounts == nil,
+           "a malformed counts map does not prevent valid legacy fields from publishing")
+    var boundary = Dictionary(uniqueKeysWithValues: (1...1_000).map { (String($0), ["thisHour": 0, "today": 0]) })
+    replacement["leadCounts"] = boundary
+    wakeWire.play(line(replacement))
+    expect(session.leadWakeCounts?.count == 1_000, "the full count map at the cap survives")
+    boundary["1001"] = ["thisHour": 0, "today": 0]
+    replacement["leadCounts"] = boundary
+    replacement["items"] = [] as [String]
+    wakeWire.play(line(replacement))
+    expect(session.wakes.isEmpty && session.wakeHolds == holds && session.leadWakeCounts == nil,
+           "over the cap, discard the whole count map but publish the legacy arrays")
+    wakeWire.play(wakes)
+    wakeWire.play(#"{"event":"wakes","items":[],"held":[]}"#)
     expect(session.wakes.isEmpty && session.wakeHolds.isEmpty && session.leadWakeCounts == nil, "replacement without counts forgets old counts")
-    transport.play(wakes)
+    wakeWire.play(wakes)
+    wakeWire.close()
+    expect(session.transport == nil && session.wakes == items && session.wakeHolds == holds && session.leadWakeCounts == nil,
+           "connection loss clears counts before reconnecting, without clearing legacy arrays")
+    let next = WakeLoopback()
+    session.connect(next)
+    next.play(wakes)
     session.connect(Loopback())
     expect(session.leadWakeCounts == nil, "new session does not inherit counts")
     if !failures.isEmpty { fail("Teams:\n  " + failures.joined(separator: "\n  ")) }
     print("pi2-client-check: Teams wire event, later parts, tree, names, marks, counts, and preview request and refusal")
+}
+
+@MainActor
+private final class WakeLoopback: EngineTransport {
+    private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+    func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {
+        self.handler = handler
+        handler(.ready)
+    }
+    func send(_ data: Data) {}
+    func cancel() { handler = nil }
+    func play(_ line: String) { handler?(.received(Data((line + "\n").utf8))) }
+    func close() { handler?(.closed("Test connection lost")) }
 }

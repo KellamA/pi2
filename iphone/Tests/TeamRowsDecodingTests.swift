@@ -1,3 +1,4 @@
+import EngineKit
 import Foundation
 import PiModels
 import Testing
@@ -31,6 +32,10 @@ struct TeamRowsDecodingTests {
             wake(#""id":"u8","kind":"tool""#).replacingOccurrences(of: #""asking":null,"#, with: ""),
             wake(#""id":"u9","kind":"tool""#).replacingOccurrences(of: #","need":"n1""#, with: ""),
             wake(#""id":"u10","kind":"command","spec":{"when":"changed","variableCount":33}"#),
+            wake(#""id":"u11","kind":"tool""#),
+            wake(#""id":"u12","kind":"command","spec":null"#),
+            wake(#""id":"u13","kind":"tool","spec":null"#),
+            wake(#""id":"u14","kind":"work""#),
         ].joined(separator: ",") + "]"
         let line = (#"{"event":"teams","# + event(parts).dropFirst()).components(separatedBy: .newlines).joined()
         let (session, _) = try await TeamsScreenTests.session(line)
@@ -38,7 +43,11 @@ struct TeamRowsDecodingTests {
         let wakes = try #require(device.wakeups)
         let received = try #require(session.engine.teams?.projects["p"])
         #expect(received == device)
-        #expect(wakes.map(\.id) == ["u1", "u3", "u5", "u6", "u7"])
+        #expect(wakes.map(\.id) == ["u1", "u3", "u5", "u6", "u7", "u11"])
+        let omittedTool = wakes.first { $0.id == "u11" }
+        #expect(omittedTool?.kind == "tool" && omittedTool?.spec == nil, "a device tool row can omit its spec")
+        #expect(!wakes.contains { $0.id == "u12" || $0.id == "u13" }, "a null command/tool spec is not omission")
+        #expect(!wakes.contains { $0.id == "u14" }, "a work row cannot omit its spec")
         if case .deviceCommand(let command) = wakes.first?.spec {
             #expect(command.when == "changed" && command.variableCount == 0)
         } else { Issue.record("Expected the projected command spec") }
@@ -51,7 +60,7 @@ struct TeamRowsDecodingTests {
         let future = try #require(wakes.first { $0.id == "u6" })
         #expect(future.kind == "future-check" && future.spec == nil && future.pending == 0 && !future.allowed && future.createdBy.need == "n1")
         #expect(future.asking == nil && future.nextRunAt == nil && future.lastRun == nil)
-        if case .work(let work) = wakes.last?.spec {
+        if case .work(let work) = wakes.first(where: { $0.id == "u7" })?.spec {
             #expect(work.list == "pi2:p" && work.events == ["itemOpened", "future-event"])
         } else { Issue.record("Expected the common work spec") }
         let mac = try #require(row(parts, audience: .mac).wakeups)
@@ -60,6 +69,36 @@ struct TeamRowsDecodingTests {
             #expect(tool.serverId == "server-id" && tool.tool == "lookup" && tool.argumentCount == 1 && tool.wakeForExisting)
         } else { Issue.record("Expected the Mac tool spec") }
         #expect(try JSONDecoder().decode(TeamsEvent.self, from: Data(event(parts).utf8)).projects["p"]?.wakeups?.map(\.id) == ["u6"])
+
+        let wakesLine = #"{"event":"wakes","items":[{"key":"delegate:1","conversationId":21,"kind":"subchat","ref":"22","label":"Worker","startedAt":51,"state":"arrived"}],"held":[{"conversationId":21,"why":"cap","until":60}]}"#
+        var cache = StateCache()
+        for event in [line, wakesLine] {
+            let kept = cache.take(Data(event.utf8), at: Date())
+            #expect(kept)
+        }
+        let transports: [(any EngineTransport, AppSession.Connection)] = [
+            (CachedTransport(cache), .outOfReach(lastSeen: nil)),
+            (DemoTransport(recording: line + "\n" + wakesLine + "\n"), .demo),
+        ]
+        for (transport, connection) in transports {
+            let replay = AppSession()
+            replay.start(transport, as: connection)
+            #expect(await Wait.until { replay.engine.teams != nil && !replay.engine.wakes.isEmpty })
+            #expect(replay.engine.teams?.projects["p"] == device, "replay uses the device projection")
+            #expect(replay.engine.wakes.map(\.key) == ["delegate:1"] && replay.engine.wakeHolds.map(\.why) == ["cap"])
+        }
+    }
+
+    @Test func aMalformedOptionalCollectionDoesNotHideTheRestOfItsRow() throws {
+        let reading = try row(#"""
+            ,"handoffs":[{"id":"h1","projectId":"p","from":"p","to":"t","title":"Ship","refs":[],"state":"open",
+            "thread":[],"createdAt":1,"updatedAt":2,"closedAt":null,"messages":[],"evidence":{}}],
+            "data":{"withNotes":{"rules":{"items":[]},"notes":{"revision":5,"items":[]}},
+            "withRules":{"rules":{"revision":4,"items":[]},"notes":{"revision":5,"items":{}}}}
+            """#)
+        #expect(reading.handoffs?.map(\.id) == ["h1"] && reading.handoffs?.first?.evidence == nil)
+        #expect(reading.data?["withNotes"]?.rules == nil && reading.data?["withNotes"]?.notes?.revision == 5)
+        #expect(reading.data?["withRules"]?.notes == nil && reading.data?["withRules"]?.rules?.revision == 4)
     }
 
     @Test func laterRowsKeepClaimsSeparateFromEvidenceAndNamesAtClaim() throws {

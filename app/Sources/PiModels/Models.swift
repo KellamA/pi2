@@ -704,14 +704,33 @@ public struct WakesEvent: Decodable, Equatable, Sendable {
     public let held: [WakeHold]
     /// By decimal conversation id. An absent count is not zero.
     public let leadCounts: [String: LeadWakeCounts]?
+    // docs/projects.md §15 limits tree depth but not the number of teams; bound this optional wire map on receive.
+    private static let maxLeadCounts = 1_000
     private enum CodingKeys: String, CodingKey { case items, held, leadCounts }
+    private struct CountKey: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
 
     public init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
-        items = try fields.decode([TeamWireRow<WakeItem>].self, forKey: .items).compactMap(\.value)
-        held = try fields.decode([TeamWireRow<WakeHold>].self, forKey: .held).compactMap(\.value)
-        leadCounts = fields.teamRowsByID(LeadWakeCounts.self, forKey: .leadCounts)?.filter { key, _ in
-            Int(key).map { $0 >= 0 && String($0) == key } == true
+        items = try fields.decode([WakeItem].self, forKey: .items)
+        held = try fields.decode([WakeHold].self, forKey: .held)
+        guard let counts = try? fields.nestedContainer(keyedBy: CountKey.self, forKey: .leadCounts) else {
+            leadCounts = nil
+            return
+        }
+        let keys = counts.allKeys
+        guard keys.count <= Self.maxLeadCounts else {
+            leadCounts = nil
+            return
+        }
+        leadCounts = keys.reduce(into: [:]) { kept, key in
+            let text = key.stringValue
+            guard let id = Int(text), id >= 0, String(id) == text else { return }
+            kept[text] = try? counts.decode(LeadWakeCounts.self, forKey: key)
         }
     }
 }
