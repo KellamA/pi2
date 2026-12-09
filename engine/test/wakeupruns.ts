@@ -100,8 +100,8 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	const show = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview = { on, at: 1 }; });
 	const spend = (value: number | null) => commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = value; });
 	let authority = false;
-	const now: RunRequest = { ...req, now: { from: { person: true }, authorize: () => authority } };
-	assert.deepEqual(await r.reserve({ ...req, now: { from: { person: true }, authorize: async (tx) => {
+	const now: RunRequest = { ...req, now: { from: {}, authorize: () => authority } };
+	assert.deepEqual(await r.reserve({ ...req, now: { from: {}, authorize: async (tx) => {
 		(await row(tx)).words = "staged by authorize";
 		throw new Error("private authorization fault");
 	} } }), denied("unavailable"));
@@ -135,7 +135,8 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	await spend(5); authority = true;
 	const limited = await r.reserve(req);
 	assert.ok(!limited.ok && limited.why === "limit");
-	const confirmed = await reserve({ ...now, now: { ...now.now!, from: { confirmed: [limited.limit] } } });
+	const withReceipt = { ...req, now: { authorize: () => authority, from: { confirmed: [limited.limit] } } };
+	const confirmed = await reserve(withReceipt);
 	await r.changeAndCancel((tx) => invalidateWakeRunsIn(tx, otherScope));
 	assert.equal((await slots())?.items[first.id]?.ticket.runId, confirmed.runId, "another team's lifecycle cannot invalidate this ticket");
 	await r.changeAndCancel((tx) => invalidateWakeRunsIn(tx, scope));
@@ -187,7 +188,7 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	assert.equal(calls, 0, "no refused or stale ticket reached a kind");
 	console.log("ok  both commits fence standing, authority, budget/limit, revision/generation and exact approval; drift is not unavailability");
 	await spend(5);
-	const receipt = await reserve({ ...now, now: { ...now.now!, from: { confirmed: [limited.limit] } } });
+	const receipt = await reserve(withReceipt);
 	assert.deepEqual(await r.dispatch(receipt), { ok: true }, "the same covered receipt passes again at claim");
 	await spend(null);
 
@@ -307,6 +308,29 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	console.log("ok  exclusive run, pinned launch outside commit, typed completion, committed cancellation and restart recovery without replay");
 });
 
+await withWakeStore(async ({ commit, read, preview }) => {
+	const ids = await commit(projectIn);
+	await preview(); await commit((tx) => teamIn(tx, ids));
+	wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
+	defineWakeKind("stop-due-test", { isCheck: false, carriesOutsideText: false, check: async () => {},
+		binding: async () => ({ digest: "bound", handle: null }), run: async () => assert.fail("stopped timer invoked") });
+	const { wakeup } = await commit((tx) => saveWakeupIn(tx, { ...draft, kind: "stop-due-test" }));
+	let stopped!: Promise<void>;
+	const r = createWakeRunner({ snapshot: (doc) => read().snapshot(doc, context), commit: (fn) => commit(async (tx) => {
+		const doc = tx.doc.bind(tx);
+		const hook = mock.method(tx, "doc", async (...args: unknown[]) => {
+			const result = await Reflect.apply(doc, tx, args);
+			if ((args[0] as typeof Slots).definition?.kind === "pi2.wakeRunSlots" && !stopped) stopped = r.stop();
+			return result;
+		});
+		try { return await fn(tx); } finally { hook.mock.restore(); }
+	}) }, assert.fail);
+	assert.deepEqual(await r.reserve({ ...scope, id: wakeup.id, revision: wakeup.revision }), { ok: false, why: "unavailable" });
+	assert.ok(stopped); await stopped;
+	assert.deepEqual((await read().snapshot(Slots, context))?.items ?? {}, {});
+	console.log("ok  stop during first due slot read cannot report a reservation");
+});
+
 await withWakeStore(async ({ commit, read, restart, preview }) => {
 	const ids = await commit(projectIn);
 	await preview();
@@ -338,17 +362,18 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		if (rollback) { failCommit = false; throw new Error("private commit fault"); }
 		return value;
 	}) }, (line) => logs.push(line), async (tx, ticket, outcome, from) => {
-		const notify = await finishRunIn(tx, ticket, outcome, from);
+		const recorded = await finishRunIn(tx, ticket, outcome, from);
 		if (repeat) assert.equal(await finishRunIn(tx, ticket, { kind: "threw" }), undefined);
-		if (!notify) return;
+		const notify = recorded?.notify;
+		if (!notify) return recorded;
 		staged = true;
-		return async () => {
+		return { found: recorded.found, async notify() {
 			assert.equal((await slots())?.[ticket.id], undefined, "notify only after slot release committed");
 			assert.ok(Object.values(await queue()).flat().some((i) => i.key === keyOf(ticket)), "notify only after the arrival committed");
 			notifications.push(keyOf(ticket));
 			if (failNotify) throw new Error("private notification fault");
 			await notify();
-		};
+		} };
 	});
 	async function start(request: RunRequest = req, ticket?: RunTicket) {
 		if (ticket === undefined) {
@@ -361,10 +386,10 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		const signal = await Promise.race([entered.promise, done.then((r) => assert.fail(`did not dispatch: ${JSON.stringify(r)}`))]);
 		return { ticket, signal, done };
 	}
-	async function finish(run: Awaited<ReturnType<typeof start>>, found: FindResult | Error) {
+	async function finish(run: Awaited<ReturnType<typeof start>>, found: FindResult | Error, count?: number) {
 		at += 90_000;
 		if (found instanceof Error) settled.reject(found); else settled.resolve(found);
-		assert.deepEqual(await run.done, { ok: true });
+		assert.deepEqual(await run.done, count === undefined ? { ok: true } : { ok: true, found: count });
 		assert.deepEqual(await slots(), {}, "even a discarded or rolled-back completion releases its slot");
 	}
 	async function failure(why: string, count: number) {
@@ -431,11 +456,12 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		assert.equal((await committed())!.nextRunAt, at + 60_000);
 		await finish(await start(), new Error("private exception")); await failure("The check could not finish.", 1);
 		assert.deepEqual(logs.splice(0), [`Wake-up ${base.id} threw during its run.`]);
-		const late = await start({ ...req, now: { from: { person: true }, authorize: () => true } });
+		const late = await start({ ...req, now: { authorize: () => true, overBudget: () => undefined,
+			admitIn: async () => ({ ok: true, permit: { claimIn: async () => undefined } }) } });
 		await commit((tx) => teamIn(tx, ids, { conversation: ids.earlier, earlier: [ids.current] }));
 		await edit((row) => { row.found = Array.from({ length: 10 }, (_, i) => i); });
 		repeat = true; failNotify = true;
-		await finish(late, result.result);
+		await finish(late, result.result, 2);
 		repeat = false; failNotify = false;
 		const firstHit = (await committed())!;
 		assert.deepEqual(firstHit.lastRun, { at, outcome: "found" }, "a second completion in one transaction cannot replace the result");

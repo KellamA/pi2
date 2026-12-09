@@ -49,6 +49,7 @@ struct BoardRulesPage: View {
                     }
                 }
             }
+            TeamRulesNotes(projectID: project.id, collection: .rules)
             addSection
         }
         .listStyle(.insetGrouped)

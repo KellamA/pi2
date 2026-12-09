@@ -50,6 +50,7 @@ struct ProjectSettingsTab: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 projectSection
+                ProjectTeamsSettings.section(model: model, project: project)
                 repositorySection
                 orchestratorSection
                 reportsSection

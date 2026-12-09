@@ -269,7 +269,7 @@ struct GeneralSettings: View {
             }
             .id(SettingsSection.notifications)
             #if PI2_DEVELOPMENT
-            TeamsPreviewSettings(engine: engine).id(SettingsSection.teams)
+            TeamsPreviewSetting(engine: engine).id(SettingsSection.teams)
             #endif
             AgentDefaultSettings(engine: engine)
                 .id(SettingsSection.agents)

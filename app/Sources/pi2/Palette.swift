@@ -55,6 +55,9 @@ struct PaletteView: View {
             })
         }
         projectEntries(needle, into: &result)
+        result += TeamsPaletteEntries.entries(model: model, matching: needle)
+        result += LeadPaletteEntries.entries(model: model, matching: needle)
+        result += PauseAllPaletteEntry.entries(model: model, matching: needle)
         for agent in engine.agents where matches("new conversation with \(agent.name)") {
             result.append(Entry(id: "new-\(agent.id)", icon: "plus.bubble", title: "New conversation with \(agent.name)", detail: "Agent") { model.newConversation(agentId: agent.id) })
         }
