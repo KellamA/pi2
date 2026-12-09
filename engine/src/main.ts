@@ -72,7 +72,8 @@ import { addCommandRule, agentRequests, saveAgent, wireAgentRequests } from "./a
 import { conversationRequests, wireConversationEvents } from "./conversationevents.ts";
 import { activityEvent, agentsEvent, announceActivity, announceInbox, inboxEvent, libraryEvent, wireAppEvents } from "./appevents.ts";
 import { compactionSettingsEvent, settingsRequests, wireSettingsRequests } from "./settingsrequests.ts";
-import { agentDefaultEvent, announceProviders, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, providersEvent, rememberModel, sameModel, usable, wireDefaultModel } from "./defaultmodel.ts";
+import { agentDefaultEvent, announceProviders, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, providersEvent, rememberModel, usable, wireDefaultModel } from "./defaultmodel.ts";
+import { followAgent, followedModel } from "./followmodel.ts";
 import { armSchedules, runScheduleNow, scheduleRequests, schedulesEvent, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "./scheduleruns.ts";
 import { agents, busyConversations, chatOf, conversationsWithWork, isSubChat, library, refreshBusy, rootOf, setAgents, setLibrary, setVersions, setWorking, versions, working } from "./indexes.ts";
 import { McpServers } from "./mcp.ts";
@@ -92,7 +93,7 @@ import { sweepRuns, useRunFolder } from "./processes.ts";
 import { dueForArchive, isArchived, isDeleted, isPutAway, migrateDeleted } from "./archive.ts";
 import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
-import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
+import { allProjects, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { earlierLeadIn, leadFenced, oneAtATime, orchestratorConversation, placeInput, refuseEarlier, refuseEarlierLead, tellOrchestrator } from "./orchestrator.ts";
 import {
 	checkSideChatCarryOn,
@@ -106,7 +107,6 @@ import {
 	resetSideChat,
 	SIDE_CHAT_REFUSALS,
 	sideChatFileAccess,
-	sideChatNext,
 	sideChatProvidersMoved,
 	sideChatReady,
 	sideChatTools,
@@ -762,37 +762,6 @@ async function syncTools(conv: Conversation): Promise<void> {
 }
 
 /**
- * The model and thinking level a conversation of a project takes from the agent it runs as (state.ts, `runsAs`) at its
- * next message (docs/projects.md, 3.4): the agent's own model while its provider offers it, else the default model for
- * agents as it is now, and the agent's thinking level, else that model's own, as a conversation is made with
- * (`agentChange`). Undefined for a conversation that keeps the model it has: a chat, one in no project (a deleted
- * project's), one of an archived project, an archived or deleted one, an earlier conversation with a project's
- * orchestrator, one whose agent was deleted or removed, and one given a model of its own through the socket (`ownModel`).
- */
-function followedModel(id: number, meta: Meta | undefined): { model: ModelRef; thinkingLevel: string | null } | undefined {
-	// A side chat takes the orchestrator's (docs/projects.md 6.7, "Its model"); one put away keeps the model it has.
-	if (meta?.sideChat !== undefined) return isPutAway(meta) ? undefined : sideChatModel(meta.sideChat.projectId);
-	if (meta === undefined || meta.ownModel === true || isChat(meta) || meta.version === true || isPutAway(meta)) return undefined;
-	if (meta.parent !== undefined && isPutAway(library.conversations[String(meta.parent)])) return undefined;
-	const project = inProject(id);
-	if (project === undefined || project.earlier.includes(id)) return undefined;
-	const agent = agentOf(meta, agents);
-	if (agent === undefined) return undefined;
-	const own = agent.model !== null && providers.models.getModel(agent.model.provider, agent.model.modelId) !== undefined;
-	const model = own ? agent.model! : defaultNow;
-	return { model, thinkingLevel: agent.thinkingLevel ?? (own ? defaultThinking(model) : defaultModelThinking(model)) };
-}
-
-/**
- * The model and thinking level a side chat of project `projectId` takes at its next question (docs/projects.md 6.7):
- * the one picked for its project's side chats, else the one last picked for any, else the orchestrator's, the first that
- * is offered now (sidechat.ts, `sideChatNext`).
- */
-function sideChatModel(projectId: string): { model: ModelRef; thinkingLevel: string | null } {
-	return sideChatNext(projectId).next;
-}
-
-/**
  * The orchestrator's tier of a side chat's model: what the project's current conversation with its orchestrator would
  * take at its next message (`followedModel`), else what a new conversation of the orchestrator agent would start on: its
  * own model while its provider offers it, else the default for agents as it is now.
@@ -838,25 +807,6 @@ wireSideChat({
 		),
 	changed: () => followersChanged(),
 });
-
-/**
- * In commit `tx`, conversation `id` takes its agent's model and thinking level (`followedModel`) when it is not working:
- * a run under way finishes on the model it has, so a model chosen with the limit banner's Carry on with… holds until
- * the run ends. Called as an input is placed (the `placeInput` setting), which is every message, wake and queued input
- * that starts a run, and as the person's message or Continue is taken (`takeModel`). Returns whether it changed.
- */
-async function followAgent(tx: Tx, id: number): Promise<boolean> {
-	const wanted = followedModel(id, (await tx.doc(Library)).conversations[String(id)]);
-	if (wanted === undefined) return false;
-	const conversationId = id as unknown as ConversationId;
-	if ((await tx.doc(LiveDoc, conversationId)).run !== undefined) return false;
-	const agent = await tx.doc(AgentDoc, conversationId);
-	if (sameModel(agent.model, wanted.model) && (agent.thinkingLevel ?? null) === wanted.thinkingLevel) return false;
-	agent.model = { ...wanted.model };
-	if (wanted.thinkingLevel === null) delete agent.thinkingLevel;
-	else agent.thinkingLevel = wanted.thinkingLevel as never;
-	return true;
-}
 
 /**
  * Before a message is taken: conversation `id` takes its agent's model and thinking level (`followAgent`), so that its
