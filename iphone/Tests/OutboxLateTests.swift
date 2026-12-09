@@ -209,6 +209,40 @@ struct OutboxLateTests {
         #expect(MailboxTests.ChannelCourier().carries(retry) == !mailbox)
     }
 
+    @Test func aStaleNotSentCardCannotMintAStopIDAfterTheClockMovesBack() async throws {
+        let clock = StoreOutboxTests.Clock()
+        let (_, outbox, folder) = open(clock)
+        defer { try? folder.remove() }
+        let stop = try outbox.add("abort", ["id": 9])
+        clock.advance(Self.day + 1)
+        let drawn = try #require(outbox.shown.first)
+        #expect(drawn.state == .notSent(stop.tooLate))
+        clock.date = stop.writtenAt
+        await outbox.send(through: MailboxTests.Courier(.unreachable("No reply."), mailbox: false))
+        #expect(outbox.items.first?.handedOnTheChannel == true)
+        #expect(throws: StoreError.self) { try outbox.sendAgain(drawn) }
+        #expect(outbox.items.map(\.id) == [stop.id])
+    }
+
+    @Test func expiryKeepsALegacyMailboxStopOffTheChannel() async throws {
+        let clock = StoreOutboxTests.Clock()
+        let (store, outbox, folder) = open(clock)
+        defer { try? folder.remove() }
+        var stop = try outbox.add("abort", ["id": 9])
+        stop.state = .inMailbox(clock.date)
+        try store.setOutbox([stop])
+        #expect(store.outbox.first?.mailbox == nil)
+        clock.advance(Self.day + Self.margin + 1)
+        outbox.expire()
+        let expired = try #require(store.outbox.first)
+        #expect(expired.state == .notKnown && expired.mailbox == true)
+        let retry = try outbox.sendAgain(expired)
+        #expect(retry.id == stop.id && retry.mailbox == true)
+        let channel = MailboxTests.ChannelCourier()
+        await outbox.send(through: channel)
+        #expect(channel.handed.isEmpty)
+    }
+
     @Test func aLaterLiveRefusalDoesNotSettleAnUnansweredStop() async throws {
         let (_, outbox, folder) = open(StoreOutboxTests.Clock())
         defer { try? folder.remove() }

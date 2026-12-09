@@ -254,18 +254,25 @@ final class Outbox {
         guard let old = items.first(where: { $0.id == id }), old.state != .alreadyTaken else {
             throw StoreError("That is no longer in the Outbox.")
         }
-        guard old.kind != .stop || (old.writtenAt == shown.writtenAt && sendingItemID != id) else {
-            throw StoreError("That is no longer waiting in the Outbox.")
+        let date = now()
+        let current = effectiveState(of: old, at: date)
+        var retryStop = false
+        if old.kind == .stop {
+            guard old.writtenAt == shown.writtenAt, sendingItemID != id, current.isSettled else {
+                throw StoreError("That is no longer waiting in the Outbox.")
+            }
+            // A stored first refusal can settle a mailbox hand-off. A merely drawn Not sent card cannot.
+            let firstRefusal: Bool = if case .notSent = old.state { old.tries == 0 } else { false }
+            retryStop = current == .notKnown || old.handedOnTheChannel || old.tries > 0
+                || (old.handedToMailbox && !firstRefusal)
         }
         var params = old.parameters
         // A message the Mac refused, or that never left the phone, is a new message to the engine, so it needs a request
         // id of its own. One the Mac may have taken (`notKnown`) keeps its own: the engine finds a submission by it and
         // does not take it twice, whichever way the first one came. Trust uncertainty shown by the card even if the
         // phone's clock moved back since it was drawn; also keep the id if the item became uncertain after the draw.
-        let date = now()
-        let uncertain = shown.state == .notKnown || effectiveState(of: old, at: date) == .notKnown
+        let uncertain = shown.state == .notKnown || current == .notKnown
         if old.method == "submit", !uncertain { params["requestId"] = UUID().uuidString }
-        let retryStop = old.kind == .stop && uncertain
         let rest = items.filter { $0.id != id }
         switch OutboxItem.make(old.method, params, at: date, id: retryStop ? id : nil) {
         case .success(var item):
@@ -491,6 +498,8 @@ final class Outbox {
     private func update(_ id: String, _ change: (inout OutboxItem) -> Void) -> Bool {
         var all = items
         guard let index = all.firstIndex(where: { $0.id == id }) else { return true }
+        // A legacy Stop may carry the mailbox mark only in its state. Preserve it when that state changes.
+        if all[index].kind == .stop, case .inMailbox = all[index].state { all[index].mailbox = true }
         change(&all[index])
         return (try? store.setOutbox(all)) != nil
     }
