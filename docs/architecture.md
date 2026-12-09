@@ -298,6 +298,7 @@ A development build measures this when asked: see [Measuring the app's speed](de
 | `src/wakeadmission.ts` | Transaction-scoped lead standing and project-limit admission for wakes, including the scope of an already-confirmed limit. Used at wake placement in 10(b). |
 | `src/toolchecks.ts` | Unwired tool check spec validation and stable binding to one configured MCP tool and its declared input schema (projects.md 15.8). |
 | `src/wakeuprequests.ts` | Unregistered person-only save, turn-off and delete handlers for wake-ups; settings, their cards and revoked finds change together. |
+| `src/wakeuprows.ts` | Unpublished lead counts from cap stamps and committed wakes, wake-up rows for each client, and the next count expiry. |
 | `src/wakeups.ts` | The `pi2.wakeups` store, kind definitions and revision-bound approval primitives. |
 | `src/checks.ts` | Unwired command-check helpers: validate the spec against the lead's variable names, bind it to a resolved directory identity and opaque variable revisions (never values), and project just the mode and count for a device row. |
 | `src/checkprocess.ts` | Unwired command-check process: one global slot, a final synchronous folder and variable revision check, a private launcher environment, bounded stdout and process-group teardown. |

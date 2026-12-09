@@ -10,8 +10,140 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { wakeMarker, wakeMarkerDetails, wakeNoteMarker } from "../src/wakes.ts";
+import { mock } from "node:test";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import { deviceSeesIn, putTeam } from "../src/teams.ts";
+import { Library } from "../src/state.ts";
+import { leadCountsForDevice, leadCountsIn, wakeCountsChangeAt, wakePlacementsIn, wokenThisHour } from "../src/wakeuprows.ts";
+import { WAKE_ENTRY, WAKE_HOUR_MS, Wakes, wakeMarker, wakeMarkerDetails, wakeNoteMarker } from "../src/wakes.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain } from "./patience.ts";
+import { otherTeam, otherTeamFixture, projectIn, team, teamIn, withWakeStore } from "./wakefixtures.ts";
+
+// Lead counts from committed wakes. This mode never starts an engine process.
+await withWakeStore(async ({ commit, preview, restart }) => {
+	const ids = await commit(projectIn);
+	const { root, current, earlier, other } = ids;
+	const chat = (id: number) => id as unknown as ConversationId;
+	const midnight = new Date(2026, 11, 9).getTime(), at = midnight - 15 * 60_000;
+	const counts = (now: number) => commit((tx) => leadCountsIn(tx, now));
+	const note = { kind: "wakeup", ref: "u1" };
+	assert.equal(await counts(at), undefined, "the preview is off");
+	await commit(async (tx) => {
+		await teamIn(tx, ids);
+		await putTeam(tx, { ...otherTeamFixture(ids), removedAt: at });
+		for (const id of [current, earlier, other]) await tx.appendEntry(chat(id), { kind: WAKE_ENTRY,
+			data: { automatic: true, items: [note, note] }, model: [{ role: "user", content: "committed", timestamp: at }] });
+		await tx.appendEntry(chat(current), { kind: WAKE_ENTRY, data: { items: [{ kind: "answer" }] } });
+		const wakes = await tx.doc(Wakes);
+		wakes.woken[current] = [at];
+		wakes.arrived[current] = [{ key: "held", kind: "team", ref: "held", label: "held", ended: "arrived", text: "held", at,
+			placementHold: { why: "limit", since: at, until: midnight } }];
+		// The bounded scan must still find the batch past a page of newer, undated entries.
+		for (let i = 0; i < 205; i++) await tx.appendEntry(chat(current), { kind: "test.note" });
+	});
+	await preview();
+	const zero = { thisHour: 0, today: 0 };
+	assert.deepEqual(await counts(at), { [root]: zero, [current]: { thisHour: 1, today: 1 } }, "batch once, held and unmarked excluded, only current live leads");
+	await restart();
+	assert.deepEqual(await counts(midnight), { [root]: zero, [current]: { thisHour: 1, today: 0 } });
+	assert.deepEqual(await counts(at + WAKE_HOUR_MS), { [root]: zero, [current]: zero });
+	await commit(async (tx) => {
+		const entries = (await wakePlacementsIn(tx, current, at))!;
+		assert.equal(wokenThisHour("u1", entries, at), 1, "one wake-up counts once even with two items in the batch");
+		assert.equal(wokenThisHour("u1", entries, at + WAKE_HOUR_MS), 0);
+		assert.equal(wakeCountsChangeAt([at], entries, at), midnight);
+		assert.equal(wakeCountsChangeAt([at], entries, midnight), at + WAKE_HOUR_MS);
+		assert.equal(wakeCountsChangeAt([at], entries, at + WAKE_HOUR_MS), undefined);
+		assert.equal(wakeCountsChangeAt([at - 1], entries, midnight), at - 1 + WAKE_HOUR_MS, "the earlier cap stamp expires first");
+		assert.equal(wakeCountsChangeAt([at + 1], entries, midnight), at + WAKE_HOUR_MS, "the earlier row placement expires first");
+		const visible = new Set<string>();
+		for (const [id, scope] of [[current, team], [other, otherTeam]] as const) {
+			if (await deviceSeesIn(tx, { team: scope })) visible.add(String(id));
+		}
+		assert.deepEqual(leadCountsForDevice({ [current]: { thisHour: 1, today: 1 }, [other]: { thisHour: 9, today: 99 } }, visible),
+			{ [current]: { thisHour: 1, today: 1 } }, "the one lookup drops the hidden key and its counts");
+	});
+	await commit(async (tx) => {
+		const scan = tx.scanEntries.bind(tx);
+		const failed = mock.method(tx, "scanEntries", (...[query, limit, cursor]: Parameters<typeof scan>) => {
+			if (query.conversationId === chat(current) && cursor !== undefined) throw new Error("unreadable page");
+			return scan(query, limit, cursor);
+		});
+		try { assert.deepEqual(await leadCountsIn(tx, at), { [root]: zero }, "an unreadable page omits the key rather than reporting a partial count"); }
+		finally { failed.mock.restore(); }
+	});
+	await commit(async (tx) => {
+		await tx.appendEntry(chat(current), { kind: WAKE_ENTRY, data: { automatic: true, items: [note] },
+			model: [{ role: "user", content: "before the clock was moved back", timestamp: at + 1 }] });
+		(await tx.doc(Wakes)).woken[current] = [at + 1];
+	});
+	assert.deepEqual((await counts(at))?.[current], { thisHour: 1, today: 1 }, "future entries don't count, but cap stamps still do");
+	await commit(async (tx) => {
+		const entries = (await wakePlacementsIn(tx, current, at))!;
+		assert.equal(wokenThisHour("u1", entries, at), 1);
+		assert.equal(wakeCountsChangeAt([], entries, at), at + 1);
+	});
+	for (const malformed of [null, ["not a number"]]) {
+		await commit(async (tx) => { (await tx.doc(Wakes)).woken[current] = malformed as never; });
+		assert.deepEqual(await counts(at), { [root]: zero }, "an invalid stored stamp list is not a readable zero");
+	}
+	const inherited = await commit(async (tx) => {
+		const { id } = await tx.forkConversation(chat(current), (await tx.latestEntryId(chat(current)))!, { ownership: { kind: "ownerless" } });
+		const { conversations } = await tx.doc(Library);
+		conversations[String(id)] = { ...conversations[current]! };
+		await teamIn(tx, { ...ids, current: Number(id), earlier: current });
+		(await tx.doc(Wakes)).woken[String(id)] = [at];
+		return Number(id);
+	});
+	assert.deepEqual(await counts(at), { [root]: zero, [inherited]: { thisHour: 1, today: 0 } }, "a new current conversation inherits the cap stamp, not the visible history");
+	await commit(async (tx) => {
+		const scan = tx.scanEntries.bind(tx);
+		const read = mock.method(tx, "scanEntries", async (...args: Parameters<typeof scan>) => {
+			const page = await scan(...args);
+			assert.ok(args[0].minEntryId !== undefined, "exclude inherited entries in the query itself");
+			assert.ok(page.items.every((entry) => entry.conversationId === chat(inherited)));
+			assert.equal(page.next, undefined);
+			return page;
+		});
+		try {
+			assert.deepEqual(await wakePlacementsIn(tx, inherited, at), []);
+			assert.equal(read.mock.callCount(), 1, "an inherited tail longer than a page is never read");
+		} finally { read.mock.restore(); }
+	});
+	const pagesFor = async (length: number) => {
+		const id = await commit(async (tx) => {
+			const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+			for (let i = 0; i < length; i++) await tx.appendEntry(id, { kind: "test.old", model: [{ role: "user", content: "old", timestamp: at - WAKE_HOUR_MS - 86_400_000 }] });
+			await tx.appendEntry(id, { kind: WAKE_ENTRY, data: { automatic: true }, model: [{ role: "user", content: "recent", timestamp: at }] });
+			return Number(id);
+		});
+		return commit(async (tx) => {
+			const read = mock.method(tx, "scanEntries");
+			try {
+				assert.deepEqual(await wakePlacementsIn(tx, id, at), [{ at, automatic: true, wakeups: [] }]);
+				return read.mock.callCount();
+			} finally { read.mock.restore(); }
+		});
+	};
+	assert.deepEqual([await pagesFor(300), await pagesFor(850)], [1, 1], "more history behind the cut needs no more pages");
+
+	const zone = process.env.TZ;
+	try {
+		process.env.TZ = "America/Los_Angeles";
+		const day = new Date(2026, 2, 8).getTime(), nextDay = new Date(2026, 2, 9).getTime();
+		assert.equal(nextDay - day, 23 * WAKE_HOUR_MS);
+		await commit(async (tx) => { await tx.appendEntry(chat(inherited), { kind: WAKE_ENTRY, data: { automatic: true },
+			model: [{ role: "user", content: "on a short day", timestamp: day }] }); });
+		assert.equal((await counts(nextDay - 1))?.[inherited]?.today, 1);
+		assert.equal((await counts(nextDay))?.[inherited]?.today, 0);
+		assert.equal(wakeCountsChangeAt([], [{ at: day, automatic: true, wakeups: [] }], day), nextDay);
+	} finally {
+		if (zone === undefined) delete process.env.TZ;
+		else process.env.TZ = zone;
+	}
+});
+console.log("ok  lead counts from committed wakes");
+if (process.argv[2] === "lead-counts") process.exit(0);
 
 const home = mkdtempSync(join(tmpdir(), "pi2-wake-"));
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-wake-work-")));

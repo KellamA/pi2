@@ -50,6 +50,7 @@ export const WAKES_PER_HOUR = (() => {
 	return Number.isInteger(given) && given > 0 ? given : 30;
 })();
 const HOUR = 3_600_000;
+export { HOUR as WAKE_HOUR_MS };
 /** How often a wake held for the budget looks again, for a budget that is raised or a new day. */
 const BUDGET_RECHECK_MS = 60_000;
 const PLACEMENT_RECHECK_MS = 60_000;
@@ -221,7 +222,7 @@ const shown = (item: { key: string; conversationId: number; kind: WakeKind; ref:
 });
 const announce = () => engine?.broadcast(event());
 
-const recentWakes = (doc: Doc, id: string, now: number) => (doc.woken[id] ?? []).filter((at) => at > now - HOUR);
+export const recentWakes = (doc: Pick<WakesDoc, "woken">, id: string, now: number) => (doc.woken[id] ?? []).filter((at) => at > now - HOUR);
 const capEnd = (recent: number[]) => recent.length < WAKES_PER_HOUR ? null : recent[recent.length - WAKES_PER_HOUR]! + HOUR;
 
 /** When the oldest wake of the last hour drops out of it, letting another one through. */
@@ -807,7 +808,8 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 	if (running.hasSubmitGates?.()) {
 		const inputOrigin = { person: false, wakes: given.map(({ person, confirmed }) => person === true ? { person }
 			: confirmed === undefined ? { person: false } : { person: false, confirmed }) };
-		await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "reject", requestId: `wake:${to}:${given[0]!.key}`, inputOrigin });
+		const marked = inputOrigin.wakes.some(({ person }) => !person) ? { ...data, automatic: true } : data;
+		await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data: marked }, whenBusy: "reject", requestId: `wake:${to}:${given[0]!.key}`, inputOrigin });
 	} else {
 		await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "reject", requestId: `wake:${to}:${given[0]!.key}` });
 	}
@@ -833,7 +835,9 @@ async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draf
 		const content = items.map((item) => item.text).join("\n\n---\n\n");
 		const data = { items: items.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })), steered: true };
 		const { conversations } = await tx.doc(Library);
-		const submission = await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${id}:${items[0]!.key}` } as never);
+		const submission = engine!.hasSubmitGates?.() && items.some(({ person }) => person !== true)
+			? await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data: { ...data, automatic: true } }, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${id}:${items[0]!.key}` } as never)
+			: await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${id}:${items[0]!.key}` } as never);
 		await syncWorkForInput(tx, conv.id, conversations[String(id)]);
 		doc.steered = { ...(doc.steered ?? {}), [String(submission)]: { conversationId: id, items } };
 		delete doc.arrived[String(id)];
