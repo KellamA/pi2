@@ -55,15 +55,31 @@ export const resolveLocalWorkItemIn: ItemResolver = async (tx: Tx, ref: WorkRef)
 	return item === undefined ? undefined : { title: item.title, state: item.state };
 };
 
+async function listIn(tx: Tx, target: LocalWorkTarget): Promise<List | undefined> {
+	const { kind, key } = checkedAddress(target);
+	return kind === "project" ? (await tx.doc(Work)).projects[key] : (await tx.doc(TeamWork)).lists[key];
+}
+const listedItems = (list: List | undefined, states?: WorkState[]) =>
+	Object.values(list?.items ?? {}).filter((item) => states === undefined || states.includes(item.state)).map(itemForRead);
+function shownItem(list: List | undefined, id: number): WorkItem {
+	const item = itemAt(list, id);
+	if (item === undefined) throw unknownItem(id);
+	return itemForRead(item);
+}
+
 export const localWork = {
 	async list(read: DocumentReader, context: Context, target: LocalWorkTarget, filter: { states?: WorkState[] } = {}): Promise<WorkItem[]> {
-		const list = await listSnapshot(read, context, target);
-		return Object.values(list?.items ?? {}).filter((item) => filter.states === undefined || filter.states.includes(item.state)).map(itemForRead);
+		return listedItems(await listSnapshot(read, context, target), filter.states);
 	},
 	async show(read: DocumentReader, context: Context, target: LocalWorkTarget, id: number): Promise<WorkItem> {
-		const item = positive(id) ? itemAt(await listSnapshot(read, context, target), id) : undefined;
-		if (item === undefined) throw unknownItem(id);
-		return itemForRead(item);
+		return shownItem(positive(id) ? await listSnapshot(read, context, target) : undefined, id);
+	},
+	// Detached values from the same transaction in which the caller checked reach.
+	async listIn(tx: Tx, target: LocalWorkTarget, filter: { states?: WorkState[] } = {}): Promise<WorkItem[]> {
+		return listedItems(await listIn(tx, target), filter.states);
+	},
+	async showIn(tx: Tx, target: LocalWorkTarget, id: number): Promise<WorkItem> {
+		return shownItem(positive(id) ? await listIn(tx, target) : undefined, id);
 	},
 	/** Only the stored transition: caller checks roles, reach and switches in tx, and stages any assignment in tx. */
 	async applyIn(tx: Tx, target: LocalWorkTarget, action: WorkAction, id: number | null, by: Who, args: Record<string, unknown>, writing: LocalWorkWrite = {}): Promise<{ before: WorkItem | null; item: WorkItem }> {
