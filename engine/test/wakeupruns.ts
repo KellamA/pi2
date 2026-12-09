@@ -4,9 +4,11 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { defineDoc, type Tx } from "@earendil-works/pi-durable";
 import { wireProjectSpend } from "../src/projectlimits.ts";
 import { Projects } from "../src/projects.ts";
+import { Agents } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
-import { createWakeRunner, invalidateWakeRunsIn, type FindResult, type RunOutcome, type RunTicket, type RunRequest } from "../src/wakeupruns.ts";
+import { arriveIn, Wakes } from "../src/wakes.ts";
+import { createWakeRunner, finishRunIn, invalidateWakeRunsIn, type FindResult, type RunOutcome, type RunTicket, type RunRequest } from "../src/wakeupruns.ts";
 import { allowWakeup, askWakeupIn, defineWakeKind, deleteWakeupIn, saveWakeupIn, shownOf, Wakeups } from "../src/wakeups.ts";
 import { lead, otherScope, projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
 
@@ -303,4 +305,206 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	}
 	await r.stop();
 	console.log("ok  exclusive run, pinned launch outside commit, typed completion, committed cancellation and restart recovery without replay");
+});
+
+await withWakeStore(async ({ commit, read, restart, preview }) => {
+	const ids = await commit(projectIn);
+	await preview();
+	await commit(async (tx) => { await teamIn(tx, ids); (await tx.doc(Agents)).agents[lead]!.name = "Web"; });
+	wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
+	wireProjectSpend(async () => 10);
+	let at = Date.now();
+	const clock = mock.method(Date, "now", () => at);
+	const testDraft = { ...draft, kind: "completion-test", title: "Watch changes", words: "Read the work list." };
+	const result = { kind: "finished", result: { found: ["private find", "another find"], partial: true } } satisfies RunOutcome;
+	let bindingIn: ((tx: Tx) => Promise<string>) | undefined;
+	let entered = deferred<AbortSignal>(), settled = deferred<FindResult>();
+	let runs = 0, failCommit = false, failNotify = false, repeat = false, staged = false;
+	defineWakeKind(testDraft.kind, { isCheck: false, carriesOutsideText: true, check: async () => {},
+		binding: async (tx) => ({ digest: bindingIn ? await bindingIn(tx) : "approved", handle: null }),
+		run: async (_ticket, _bound, signal) => { runs++; entered.resolve(signal); return settled.promise; } });
+	const { wakeup: base } = await commit((tx) => saveWakeupIn(tx, testDraft));
+	const req = { ...scope, id: base.id, revision: base.revision };
+	const committed = async () => (await read().snapshot(Wakeups, context))!.items[base.id];
+	const edit = (fn: (row: typeof base) => void) => commit(async (tx) => fn((await tx.doc(Wakeups)).items[base.id]!));
+	const slots = async () => (await read().snapshot(Slots, context))?.items;
+	const queue = async () => (await read().snapshot(Wakes, context))?.arrived ?? {};
+	const keyOf = (t: RunTicket) => `wakeup:${t.id}:${t.runId}`;
+	const notifications: string[] = [], logs: string[] = [];
+	const runner = createWakeRunner({ snapshot: (doc) => read().snapshot(doc, context), commit: (fn) => commit(async (tx) => {
+		const value = await fn(tx);
+		const rollback = staged && failCommit;
+		staged = false;
+		if (rollback) { failCommit = false; throw new Error("private commit fault"); }
+		return value;
+	}) }, (line) => logs.push(line), async (tx, ticket, outcome, from) => {
+		const notify = await finishRunIn(tx, ticket, outcome, from);
+		if (repeat) assert.equal(await finishRunIn(tx, ticket, { kind: "threw" }), undefined);
+		if (!notify) return;
+		staged = true;
+		return async () => {
+			assert.equal((await slots())?.[ticket.id], undefined, "notify only after slot release committed");
+			assert.ok(Object.values(await queue()).flat().some((i) => i.key === keyOf(ticket)), "notify only after the arrival committed");
+			notifications.push(keyOf(ticket));
+			if (failNotify) throw new Error("private notification fault");
+			await notify();
+		};
+	});
+	async function start(request: RunRequest = req, ticket?: RunTicket) {
+		if (ticket === undefined) {
+			const issued = await runner.reserve(request);
+			assert.ok(issued.ok, JSON.stringify(issued));
+			ticket = issued.ticket;
+		}
+		entered = deferred(); settled = deferred();
+		const done = runner.dispatch(ticket);
+		const signal = await Promise.race([entered.promise, done.then((r) => assert.fail(`did not dispatch: ${JSON.stringify(r)}`))]);
+		return { ticket, signal, done };
+	}
+	async function finish(run: Awaited<ReturnType<typeof start>>, found: FindResult | Error) {
+		at += 90_000;
+		if (found instanceof Error) settled.reject(found); else settled.resolve(found);
+		assert.deepEqual(await run.done, { ok: true });
+		assert.deepEqual(await slots(), {}, "even a discarded or rolled-back completion releases its slot");
+	}
+	async function failure(why: string, count: number) {
+		const row = (await committed())!;
+		assert.deepEqual(row.lastRun, { at, outcome: "failed", why });
+		assert.equal(row.failures, count);
+		assert.equal(row.nextRunAt, count === 3 ? null : at + 60_000);
+	}
+	try {
+		const changed = [
+			["generation without abort", () => edit((w) => { w.generation++; })],
+			["revision", () => edit((w) => { w.revision++; })],
+			["shown words", () => edit((w) => { w.words = "changed"; })],
+			["not on", () => edit((w) => { w.on = false; })],
+			["no approval", () => edit((w) => { w.allowed = null; })],
+			["approval revision", () => edit((w) => { w.allowed!.revision++; })],
+			["approval binding", () => edit((w) => { w.allowed!.binding = "other"; })],
+			["live binding", () => { bindingIn = async () => "moved"; }],
+			["unreadable binding", () => { bindingIn = async () => { throw new Error("private binding"); }; }],
+			["generation at the final await", () => { bindingIn = async (tx) => { (await tx.doc(Wakeups)).items[base.id]!.generation++; return "approved"; }; }],
+			["preview", () => commit(async (tx) => { (await tx.doc(Teams)).preview = { on: false, at }; })],
+			["paused", () => commit((tx) => teamIn(tx, ids, { paused: { at, by: "person" } }))],
+			["removed", () => commit((tx) => teamIn(tx, ids, { removedAt: at }))],
+			["unreadable standing", () => commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[scope.team]!.above = "missing"; })],
+			...(["archivedAt", "deletedAt"] as const).map((field) => [field, () => commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]![field] = at; })] as const),
+			["unregistered kind", () => edit((w) => { w.kind = "missing"; })],
+			["deleted row", () => commit(async (tx) => { delete (await tx.doc(Wakeups)).items[base.id]; })],
+		] as const;
+		for (const [why, change] of changed) {
+			const run = await start(); await change();
+			assert.equal(run.signal.aborted, false, why);
+			const before = await committed();
+			await finish(run, result.result);
+			assert.deepEqual(await committed(), why === "generation at the final await" ? { ...before!, generation: before!.generation + 1 } : before, why);
+			assert.deepEqual(await queue(), {}, why);
+			assert.deepEqual(notifications, [], why);
+			bindingIn = undefined;
+			await commit(async (tx) => {
+				(await tx.doc(Wakeups)).items[base.id] = base;
+				const p = (await tx.doc(Projects)).projects[projectId]!;
+				delete p.archivedAt; delete p.deletedAt;
+				(await tx.doc(Teams)).preview = { on: true, at };
+				await teamIn(tx, ids);
+			});
+		}
+		assert.deepEqual(logs, [], "stale/unreadable results are discarded, not completion faults");
+		const reserved = await runner.reserve(req); assert.ok(reserved.ok);
+		assert.equal(await commit((tx) => finishRunIn(tx, reserved.ticket, result)), undefined, "reserved is not claimed");
+		const first = await start(req, reserved.ticket);
+		assert.equal(await commit((tx) => finishRunIn(tx, { ...first.ticket, runId: "other" }, result)), undefined, "another run cannot use the live slot");
+		await finish(first, { failed: "Fixed kind reason." }); await failure("Fixed kind reason.", 1);
+		await finish(await start(), { found: [] });
+		assert.deepEqual((await committed())!.lastRun, { at, outcome: "nothing" });
+		assert.equal((await committed())!.failures, 0, "empty success breaks a failure streak");
+		assert.equal((await committed())!.nextRunAt, at + 60_000);
+		await finish(await start(), new Error("private exception")); await failure("The check could not finish.", 1);
+		assert.deepEqual(logs.splice(0), [`Wake-up ${base.id} threw during its run.`]);
+		const late = await start({ ...req, now: { from: { person: true }, authorize: () => true } });
+		await commit((tx) => teamIn(tx, ids, { conversation: ids.earlier, earlier: [ids.current] }));
+		await edit((row) => { row.found = Array.from({ length: 10 }, (_, i) => i); });
+		repeat = true; failNotify = true;
+		await finish(late, result.result);
+		repeat = false; failNotify = false;
+		const firstHit = (await committed())!;
+		assert.deepEqual(firstHit.lastRun, { at, outcome: "found" }, "a second completion in one transaction cannot replace the result");
+		assert.deepEqual(firstHit.found, [1, 2, 3, 4, 5, 6, 7, 8, 9, at], "only the newest ten run stamps; never raw finds");
+		assert.deepEqual(firstHit.pending, []);
+		assert.equal(firstHit.failures, 0, "found success breaks a failure streak");
+		assert.equal(firstHit.nextRunAt, at + 60_000, "Run Now resets cadence from completion");
+		assert.deepEqual(await queue(), { [ids.earlier]: [{ key: keyOf(late.ticket), kind: "wakeup", ref: base.id,
+			label: "wake-up “Watch changes”", ended: "fired", text: testDraft.words, at }] });
+		assert.deepEqual(notifications, [keyOf(late.ticket)], "notify once after the commit");
+		assert.deepEqual(logs.splice(0), [`Wake-up ${base.id} could not notify its conversation.`]);
+		const firstQueue = await queue();
+		failCommit = true;
+		await finish(await start(), result.result);
+		assert.deepEqual(await committed(), firstHit, "slot commit rollback leaves the old result");
+		assert.deepEqual(await queue(), firstQueue, "slot commit rollback leaves the old queue");
+		assert.deepEqual(notifications, [keyOf(late.ticket)], "a rolled-back arrival cannot notify");
+		assert.deepEqual(logs.splice(0), [`Wake-up ${base.id} could not record its run.`]);
+		await edit((w) => { w.tell = "found"; w.allowed!.shown = shownOf(w); });
+		await finish(await start(), result.result);
+		assert.deepEqual((await committed())!.lastRun, { at, outcome: "found" });
+		assert.deepEqual((await committed())!.pending, [], "a seeded tell:found row cannot store raw text");
+		assert.deepEqual(await queue(), firstQueue, "a seeded tell:found row neither queues nor notifies");
+		assert.deepEqual(notifications, [keyOf(late.ticket)]);
+		await edit((w) => { w.tell = "fired"; w.allowed!.shown = shownOf(w); });
+
+		await finish(await start(), { failed: "First." }); await failure("First.", 1);
+		await finish(await start(), { failed: "Second." }); await failure("Second.", 2);
+		const dead = await runner.reserve(req); assert.ok(dead.ok);
+		await commit(async (tx) => {
+			const items = (await tx.doc(Slots)).items;
+			items[base.id] = { owner: "earlier engine", phase: "claimed", ticket: dead.ticket };
+			items.u90 = { owner: "earlier engine", phase: "reserved", ticket: { ...dead.ticket, id: "u90", runId: "reserved" } };
+		});
+		at += 90_000; const launches = runs;
+		await restart(); await runner.recover(); await runner.recover();
+		await failure("pi² restarted while the check was running.", 3);
+		const off = (await committed())!;
+		assert.equal(off.on, false);
+		assert.equal(off.generation, base.generation + 1);
+		assert.deepEqual(off.allowed, base.allowed);
+		assert.equal(off.offBecause, "It failed three times in a row: pi² restarted while the check was running.");
+		assert.deepEqual(await slots(), {});
+		assert.equal(runs, launches, "recovery never replays the kind");
+		await commit((tx) => finishRunIn(tx, dead.ticket, result));
+		assert.deepEqual(await committed(), off, "an already released run cannot complete again after restart");
+		assert.deepEqual(await queue(), firstQueue, "failures/recovery do not wake or lose a previously arrived item");
+
+		for (const waiting of [48, 49, 50]) {
+			await commit(async (tx) => {
+				(await tx.doc(Wakeups)).items[base.id] = base;
+				delete (await tx.doc(Wakes)).arrived[ids.earlier];
+				const item = { ref: base.id, label: "old", text: "old", ended: "fired" };
+				for (let i = 0; i < waiting; i++) await arriveIn(tx, ids.earlier, { ...item, key: `old:${waiting}:${i}`, kind: "wakeup" });
+				await arriveIn(tx, ids.earlier, { ...item, key: `wrong-kind:${waiting}`, kind: "team" });
+				await arriveIn(tx, ids.earlier, { ...item, key: `wrong-ref:${waiting}`, kind: "wakeup", ref: "other" });
+				await arriveIn(tx, ids.current, { ...item, key: `wrong-conversation:${waiting}`, kind: "wakeup" });
+			});
+			const before = await queue(), run = await start(), notified = notifications.length;
+			await finish(run, result.result);
+			const row = (await committed())!, after = await queue();
+			assert.deepEqual(row.lastRun, { at, outcome: "found" });
+			assert.equal(row.on, waiting < 49, `ceiling at ${waiting} waiting`);
+			assert.equal(row.generation, base.generation + Number(!row.on));
+			assert.deepEqual(row.allowed, base.allowed);
+			assert.equal(row.nextRunAt, row.on ? at + 60_000 : null);
+			assert.equal(row.offBecause, row.on ? undefined : "50 finds are waiting for Web: it was turned off until they are given.");
+			assert.deepEqual(after[ids.current], before[ids.current]);
+			assert.deepEqual(after[ids.earlier]!.map((i) => i.key), [...before[ids.earlier]!.map((i) => i.key), ...(waiting < 50 ? [keyOf(run.ticket)] : [])], "keep existing items; never add a 51st");
+			assert.equal(notifications.length, notified + Number(waiting < 50));
+		}
+		await commit(async (tx) => { (await tx.doc(Wakeups)).items[base.id] = base; });
+		const run = await start(), beforeStop = await committed(), beforeQueue = await queue();
+		await runner.stop();
+		assert.ok(run.signal.aborted);
+		await finish(run, result.result);
+		assert.deepEqual(await committed(), beforeStop, "abort without a generation change leaves cadence and counters alone");
+		assert.deepEqual(await queue(), beforeQueue);
+	} finally { clock.mock.restore(); }
+	console.log("ok  guarded completion, cadence, failure recovery, fired ceiling and notification after commit");
 });
