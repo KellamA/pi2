@@ -407,7 +407,7 @@ What the app's client reads of the engine (the client in `app/Sources/EngineKit`
 cd app && swift build --product pi2-client-check && .build/debug/pi2-client-check
 ```
 
-A change that alters what a model reads or works out on purpose writes the file again with `--write`, and says so in its pull request; a move must not need it. CI runs it after building the app (#761).
+The check also decodes fixtures for the Devices log (`DeviceLogWords.swift` in PiModels): the action and marked labels, with the original wording offered only for an old row. A change that alters what the recorded session reads or works out on purpose writes the file again with `--write`, and says so in its pull request; a move must not need it. CI runs it after building the app (#761).
 
 ### Relay tests
 

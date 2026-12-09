@@ -32,6 +32,7 @@ await checkTeams(fixture: URL(fileURLWithPath: "Sources/pi2-client-check/Fixture
 checkPresented()
 checkOpener()
 checkReadFolders()
+checkDeviceLog()
 await checkEventsNotAnswers()
 await checkReplacedTransport()
 await checkSideChat()

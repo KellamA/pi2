@@ -4,8 +4,8 @@ import Foundation
 /// first, a page at a time by time (`before`), each entry in the shape the engine sends a device (`toldTheDevice`). The
 /// demo keeps no log of what was done in it, so it answers with a few entries of a phone paired three days ago, dated
 /// from now, of each kind the screen draws: done, refused in the words the phone was told, failed, a repeat counted, one
-/// that widened and that the Mac told the person of, and the pairing and an attach, as the engine sends them: a request
-/// by its method's name, what the engine did of its own in words, and no refused attach (`shownToTheDevice`).
+/// that widened, and the pairing. New rows send the action and its marked labels; the legacy pairing has no format
+/// marker. The projected summary is still the method for requests and fixed words for lifecycle rows.
 extension DemoScript {
     static let phoneLog: [String: DemoAnswer] = [
         "devices.selfLog": { request, world in
@@ -25,10 +25,16 @@ enum DemoPhoneLog {
     /// One page: the engine's are 200, and the demo has fewer, so an older page is empty.
     static func entries(now: Double) -> [[String: Any]] {
         let minute = 60_000.0
-        func entry(_ ago: Double, _ method: String, _ summary: String, path: String = "relay", presence: Bool = true,
-                   outcome: String = "done", why: String? = nil, count: Int? = nil, widens: Bool = false) -> [String: Any] {
-            var one: [String: Any] = ["at": now - ago * minute, "device": "dev_demo", "path": path, "method": method, "summary": summary,
-                                      "presence": presence, "outcome": outcome]
+        func entry(_ ago: Double, _ method: String, summary: String? = nil, action: String? = nil, labels: [(String, String)] = [],
+                   path: String = "relay", presence: Bool = true, outcome: String = "done", why: String? = nil,
+                   count: Int? = nil, widens: Bool = false) -> [String: Any] {
+            var one: [String: Any] = ["at": now - ago * minute, "device": "dev_demo", "path": path, "method": method,
+                                      "summary": summary ?? method, "presence": presence, "outcome": outcome]
+            if let action {
+                one["logFormat"] = 1
+                one["action"] = action
+                if !labels.isEmpty { one["labels"] = labels.map { ["kind": $0.0, "value": $0.1] } }
+            }
             if let why { one["why"] = why }
             if let count {
                 one["count"] = count
@@ -38,17 +44,13 @@ enum DemoPhoneLog {
             return one
         }
         return [
-            entry(2, "attach", "Attached", path: "home"),
-            entry(14, "inbox.decide", "inbox.decide"),
-            entry(16, "submit", "submit"),
-            entry(48, "github.merge", "github.merge", widens: true),
-            entry(50, "agents.allowEverything", "agents.allowEverything", outcome: "refused", why: "This can be done only on the Mac, in the pi² app.", count: 2),
-            entry(52, "files.preview", "files.preview"),
-            entry(65, "submit", "submit", path: "mailbox", outcome: "refused", why: "Unknown conversation."),
-            entry(70, "settings.setAgentDefault", "settings.setAgentDefault"),
-            entry(24 * 60, "resume", "Resumed", path: "direct"),
-            entry(24 * 60 + 5, "work.act", "work.act", outcome: "failed", why: "That piece of work is closed already."),
-            entry(3 * 24 * 60, "pair", "Paired", path: "home", presence: false),
+            entry(2, "submit", action: "Asked the side chat in project p-6f0c1a", labels: [("projectName", "Harbor")]),
+            entry(16, "conversation.export", action: "Exported conversation #42", labels: [("conversationTitle", "Weekly notes")]),
+            entry(50, "submit", action: "Sent a message", path: "mailbox", outcome: "refused", why: "Unknown conversation.", count: 2),
+            entry(52, "agents.save", action: "Changed an agent's settings",
+                  labels: [("foldersAdded", "Handbooks"), ("foldersRemoved", "Old drafts")], widens: true),
+            entry(70, "github.merge", action: "Merged a pull request", outcome: "failed", why: "This pull request is closed. It cannot be merged."),
+            entry(3 * 24 * 60, "pair", summary: "Paired", path: "home", presence: false),
         ]
     }
 }
