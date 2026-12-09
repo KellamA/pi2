@@ -5,7 +5,7 @@ import { defineDoc, type Harness, type TaskId, type Tx } from "@earendil-works/p
 import { isPutAway } from "./archive.ts";
 import { checkSwitchIn, PERMISSION_CHANGED, Projects, requireSwitch, type SwitchAsk, switchSiteIn } from "./projects.ts";
 import { Agents, Library, runsAs } from "./state.ts";
-import { aboveOf, directlyUnder, isWatcher, listNow, pathOf, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, type Team, type WorkRef } from "./teams.ts";
+import { aboveOf, directlyUnder, isWatcher, listNow, pathOf, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, type DeviceTarget, type Team, type WorkRef } from "./teams.ts";
 import { Wakes } from "./wakes.ts";
 
 export type Handoff = {
@@ -58,6 +58,68 @@ function ownedReceipt<T extends Pick<TeamCallReceipt, "from">>(receipt: T, from:
 }
 
 const KEEP = 30 * 86_400_000;
+const liveHandoff = ({ state }: Handoff) => state === "open" || state === "blocked";
+const keptForEvent = (at: number, now: number) => at >= now - KEEP && at <= now;
+const byIdNumber = (a: { id: string }, b: { id: string }) => Number(a.id.slice(1)) - Number(b.id.slice(1));
+
+type HandoffRowMessage = Pick<TeamMessage, "id" | "kind" | "text" | "outcome" | "at" | "given">;
+export type HandoffRow = Handoff & { messages: HandoffRowMessage[] };
+type DeviceSees = (target: DeviceTarget) => boolean;
+
+function messageFields({ id, kind, text, outcome, at, given }: HandoffRowMessage): HandoffRowMessage {
+	const row: HandoffRowMessage = { id, kind, text, at,
+		given: given === null ? null : { by: given.by, at: given.at, conversationId: given.conversationId } };
+	if (outcome !== undefined) row.outcome = outcome;
+	return row;
+}
+
+function handoffRow(row: Readonly<Handoff>, refs: readonly WorkRef[], messages: readonly HandoffRowMessage[]): HandoffRow {
+	const { id, projectId, from, to, title, state, thread, createdAt, updatedAt, closedAt } = row;
+	return { id, projectId, from, to, title, refs: refs.map(({ list, number }) => ({ list, number })), state,
+		thread: thread.slice(), createdAt, updatedAt, closedAt, messages: messages.map(messageFields) };
+}
+
+/** The person's app view (15.4), not the model's list. History keeps the stored team ids after removal. */
+export function readHandoffRows(doc: Readonly<HandoffsDoc> | undefined, projectId: string, now: number): HandoffRow[] {
+	if (doc === undefined) return [];
+	return Object.values(doc.handoffs)
+		.filter((row) => row.projectId === projectId && (liveHandoff(row) || (row.closedAt !== null && keptForEvent(row.closedAt, now))))
+		.sort((a, b) => a.createdAt - b.createdAt || byIdNumber(a, b))
+		.map((row) => {
+			const messages: TeamMessage[] = [];
+			for (const id of row.thread) {
+				const message = doc.messages[id];
+				if (message?.projectId === projectId && message.handoff === row.id) messages.push(message);
+			}
+			return handoffRow(row, row.refs, messages);
+		});
+}
+
+/** Takes this part's own Mac value; the device applies its usual masking after visibility. */
+export function handoffRowsForDevice(value: unknown, sees: DeviceSees): HandoffRow[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	return (value as HandoffRow[]).filter(({ from, to }) => sees({ team: from }) && sees({ team: to }))
+		.map((row) => handoffRow(row, row.refs.filter(({ list }) => sees({ list })), row.messages));
+}
+
+function watcherReportRow(row: Readonly<TeamMessage>): TeamMessage {
+	const { projectId, from, to, handoff } = row;
+	return Object.assign(messageFields(row), { projectId, from: { team: from.team, agentId: from.agentId,
+		conversationId: from.conversationId, callId: from.callId }, to, handoff });
+}
+
+/** In this store, only a watcher's unasked report is addressed to the person. */
+export function readWatcherReports(doc: Readonly<HandoffsDoc> | undefined, projectId: string, now: number): TeamMessage[] {
+	if (doc === undefined) return [];
+	return Object.values(doc.messages)
+		.filter((row) => row.projectId === projectId && row.kind === "report" && row.to === "person" && keptForEvent(row.at, now))
+		.sort((a, b) => a.at - b.at || byIdNumber(a, b)).map(watcherReportRow);
+}
+
+export function watcherReportsForDevice(value: unknown, sees: DeviceSees): TeamMessage[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	return (value as TeamMessage[]).filter(({ from }) => sees({ team: from.team })).map(watcherReportRow);
+}
 
 /** Keep the hand-off's title for unread messages. Never rewind the shared counter. */
 export function pruneHandoffs(doc: HandoffsDoc, at: number): void {
@@ -327,8 +389,19 @@ async function writePrepared(tx: Tx, task: TaskId, { call, name }: Awaited<Retur
 	});
 }
 
+function detailsOf(receipt?: Readonly<TeamCallReceipt>): TeamWriteResult["details"] {
+	if (receipt?.opened !== true || receipt.handoff === null) return undefined;
+	return { handoff: receipt.handoff, message: receipt.message };
+}
+
+/** Pass the committed receipt of this successful call, or none for a failure or an old entry. */
+export function readTeamResultDetails(receipt?: Readonly<TeamCallReceipt>): TeamWriteResult["details"] {
+	return detailsOf(receipt);
+}
+
 function resultOf(receipt: TeamCallReceipt): TeamWriteResult {
-	return { text: receipt.text, ...(receipt.opened ? { details: { handoff: receipt.handoff!, message: receipt.message } } : {}) };
+	const details = detailsOf(receipt);
+	return details === undefined ? { text: receipt.text } : { text: receipt.text, details };
 }
 
 async function startSiteIn(tx: Tx, caller: TeamCaller, site: TeamWriteSite, call: TeamCall): Promise<string> {
@@ -485,7 +558,7 @@ export function teamItemText({ message, handoff, sender }: GivenTeamItem): strin
 	switch (message.kind) {
 		case "message": return `${handoff === undefined ? `${sender} tells you:` : handoffFrom(sender, handoff)}${words}`;
 		case "report": return `${sender} reported${label === "" ? "" : ` ${message.outcome} on ${label}`}:${words}`;
-		case "ask": return `${sender} asks how ${label} stands. Answer with team report.`;
+		case "ask": return `${sender} asks how ${label} stands. Answer with team report.${words}`;
 		case "cancel": return `${sender} cancelled ${label}: stop work on it.${words}`;
 	}
 }
@@ -504,7 +577,6 @@ const TeamListReceipts = defineDoc<{ results: Record<string, Pick<TeamCallReceip
 });
 const LIST_LIMIT = 30;
 const DAY = 86_400_000;
-const liveHandoff = ({ state }: Handoff) => state === "open" || state === "blocked";
 const needCount = (n: number) => `${n} ${n === 1 ? "needs" : "need"} the person`;
 const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const dayMonth = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" });

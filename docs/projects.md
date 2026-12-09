@@ -3109,7 +3109,7 @@ A project where teams are not on is as today (a report held past a limit, throug
 - **Given once.** `deliverNow` gives a `team` item only through `giveTeamItems(tx, items, conversationId)` (`teamtool.ts`), which marks each message `given: { by: "wake" }` in the commit that submits the wake and leaves out one already given by a read, as `settle` does for reports ([3.10](#310-reports-and-waking-pi2reports-pi2wakes)). A `team` `list` that gives one marks it `given: { by: "read" }`, and takes its item out of `arrived` in the same commit (15.5). Piece 12 makes that call in `deliverNow` itself: it is the one teams change to `wakes.ts` in wave 7, after piece 10's.
 - **What the lead reads**, each as one item of the wake, oldest first, after the wake's heading:
   - "Orchestrator gave you h12 “Saved carts endpoint”:" and the text; with `inform`, "Orchestrator tells you:" and the text;
-  - "Orchestrator asks how h12 “Saved carts endpoint” stands. Answer with team report.";
+  - "Orchestrator asks how h12 “Saved carts endpoint” stands. Answer with team report.", and the text if any;
   - "Orchestrator cancelled h12 “Saved carts endpoint”: stop work on it.", and the text if any;
   - "API reported done on h12 “Saved carts endpoint”:" and the text, then what pi² sees beside the claim (piece 22's independent evidence, 15.12); "API reported:" for a report made unasked.
 - **Nothing folded is lost**: what arrives while the lead answers comes in one wake when it is done, oldest first, as wakes do today.
