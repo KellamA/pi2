@@ -155,6 +155,35 @@ export async function admit(start: Start, confirm: string | undefined, site: Adm
 	return { ok: false, limit };
 }
 
+/** Reserve sole use of a socket token until the caller knows its commit's outcome. With carried readings and no
+ * token this prepares a claim retry. On a committed limit refusal the new reading replaces the presented token. */
+export async function holdLimitConfirmation(start: Start, confirm: string | undefined,
+	site: Pick<AdmissionSite, "tx" | "model"> & { projectId: string }, carried: readonly LimitReading[] = [],
+): Promise<{ admission: Admission; settle(accepted: boolean): void }> {
+	if (start.by.kind !== "person") throw new Error("Only a person's start can hold a confirmation.");
+	const key = startKey(start, site.model, site.projectId);
+	const candidate = confirm === undefined ? undefined : confirmations.get(confirm);
+	const held = candidate?.start === key && candidate.expires > Date.now() ? candidate : undefined;
+	if (held !== undefined) confirmations.delete(confirm!);
+	const restore = () => { if (held !== undefined && held.expires > Date.now()) confirmations.set(confirm!, held); };
+	const approved = held?.readings ?? carried;
+	try {
+		const result = await admit(start, undefined, { ...site, card: approved });
+		const admission = result.ok && approved.length ? { ...result, confirmed: [...approved] } : result;
+		let settled = false;
+		return { admission, settle(accepted) {
+			if (settled) return;
+			settled = true;
+			if (!accepted) restore();
+			else if (!result.ok) confirmations.set(result.limit.id, { start: key,
+				readings: rememberReading(approved, result.limit), expires: Date.now() + CONFIRM_MS });
+		} };
+	} catch (error) {
+		restore();
+		throw error;
+	}
+}
+
 /** What holds a wake for this receiving conversation, even with passLimits on. This never puts a card. */
 export async function wakePastLimit(tx: Tx, projectId: string, conversationId: number): Promise<LimitReading | null> {
 	const project = (await tx.doc(Projects)).projects[projectId];

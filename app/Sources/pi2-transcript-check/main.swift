@@ -282,7 +282,37 @@ func layouts(folder: URL) async {
         // The page's own scripts ran after the mark was set: what they saw is what the page draws with.
         let early = await js(phone, "document.documentElement.classList.contains('narrow') && typeof window.pi2?.receive === 'function'") as? Bool
         check("and the page's scripts ran with it", early == true)
+        await teamsSeams(in: mac)
+        await teamsSeams(in: phone)
     }
+}
+
+@MainActor
+private func teamsSeams(in page: WKWebView) async {
+    let loaded = await js(page, "typeof window.PiTeams?.entrySpec === 'function' && typeof window.PiTeamCards?.readNeed === 'function'") as? Bool
+    check("both Teams seam scripts loaded", loaded == true)
+    guard loaded == true else { return }
+    _ = try? await page.callAsyncJavaScript("""
+        const entrySpec = window.PiTeams.entrySpec;
+        const readNeed = window.PiTeamCards.readNeed;
+        window.teamSeamCalls = {};
+        window.PiTeams.entrySpec = (item) => {
+            const result = entrySpec(item);
+            if (item.id === 711) window.teamSeamCalls.entry = result === null;
+            return result;
+        };
+        window.PiTeamCards.readNeed = (need) => {
+            const result = readNeed(need);
+            if (need.id === "seam-need") window.teamSeamCalls.need = result === null;
+            return result;
+        };
+        const data = JSON.parse(message);
+        data.needs = [{id: "seam-need", kind: "rule", text: "An existing rule"}];
+        window.pi2.receive(JSON.stringify(data));
+        """, arguments: ["message": conversation(71, "Teams seam check")], in: nil, contentWorld: .page)
+    guard await until("the existing transcript still draws", { await shown(page).contains("An answer from Teams seam check") }) else { return }
+    check("the transcript calls the Teams seam without replacing the row", await js(page, "window.teamSeamCalls.entry") as? Bool == true)
+    check("the projects reader calls the team-card seam without an override", await js(page, "window.teamSeamCalls.need") as? Bool == true)
 }
 
 let app = NSApplication.shared
@@ -295,6 +325,8 @@ Task { @MainActor in
     if FileManager.default.fileExists(atPath: url.appendingPathComponent("index.html").path) {
         await run(folder: url)
         await layouts(folder: url)
+        checkTeamsTranscript31()
+        checkTeamCards32()
         let pictures = arguments.firstIndex(of: "--pictures").flatMap { arguments.indices.contains($0 + 1) ? URL(fileURLWithPath: arguments[$0 + 1], isDirectory: true) : nil }
         if let pictures { try? FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true) }
         await narrow(folder: url, pictures: pictures)

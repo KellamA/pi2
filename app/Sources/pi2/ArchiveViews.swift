@@ -52,6 +52,7 @@ struct ArchiveView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 ArchivedProjects(model: model)
+                RemovedLeadsArchive.section(model: model, matching: query)
                 DeletedProjects(model: model, restore: showRestore, restoreDisabled: working || restore != nil)
                 if let error {
                     Text(error).font(.callout).foregroundStyle(Theme.bad)
@@ -243,6 +244,7 @@ struct ArchiveRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).lineLimit(1)
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                LeadArchive.detail(model: model, row: row)
             }
             Spacer(minLength: 8)
             // A side chat put away is read and deleted, never brought back: a new one opens from its hub (6.7).
