@@ -36,6 +36,18 @@ public struct ToolArgumentHelp: Decodable, Equatable, Sendable {
         public let name, type: String
         public let required: Bool
         public let description: String?
+
+        private enum Keys: String, CodingKey { case name, type, required, description }
+        public init(from decoder: any Decoder) throws {
+            let f = try decoder.container(keyedBy: Keys.self)
+            name = try f.decode(String.self, forKey: .name)
+            type = try f.decode(String.self, forKey: .type)
+            guard ["string", "number", "integer", "boolean", "array", "object", "null", "any"].contains(type) else {
+                throw f.teamInvalid(.type)
+            }
+            required = try f.decode(Bool.self, forKey: .required)
+            description = try f.teamOptional(String.self, .description)
+        }
     }
     public enum Arguments: Decodable, Equatable, Sendable {
         case properties([Argument]), noHelp
@@ -78,7 +90,13 @@ public enum TeamReply {
     public struct StartFresh: Decodable, Equatable, Sendable { public let conversation: Int }
     public struct Make: Decodable, Equatable, Sendable { public let teamId, lead: String; public let conversation: Int }
     public struct Set: Decodable, Equatable, Sendable { public let teamId: String }
-    public struct Depth: Decodable, Equatable, Sendable { public let depth: Int }
+    public struct Depth: Decodable, Equatable, Sendable {
+        public let depth: Int
+        private enum Keys: String, CodingKey { case depth }
+        public init(from decoder: any Decoder) throws {
+            depth = try decoder.container(keyedBy: Keys.self).teamInteger(.depth, in: 1...10)
+        }
+    }
     public struct PauseOrResume: Decodable, Equatable, Sendable { public let teams: [String] }
     public struct Remove: Decodable, Equatable, Sendable {
         public let removed: [String]

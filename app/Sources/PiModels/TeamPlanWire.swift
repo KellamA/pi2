@@ -63,10 +63,19 @@ public struct TeamFields: Decodable, Equatable, Sendable {
         answerQuestions = try f.teamOptional(Bool.self, .answerQuestions)
         lookOver = try f.teamOptional(String.self, .lookOver)
         startsFresh = try f.teamValue(TeamRow.StartFresh.self, .startsFresh)
+        if let lookOver, !["person", "turn"].contains(lookOver) { throw f.teamInvalid(.lookOver) }
+        if case .value(let schedule) = startsFresh, !["day", "week"].contains(schedule.every) { throw f.teamInvalid(.startsFresh) }
         watcherTools = try f.teamOptional([String].self, .watcherTools)
         mcpServers = try f.teamOptional([String].self, .mcpServers)
         members = try f.teamOptional([Member].self, .members)
         sharedFiles = try f.teamOptional([TeamRow.OwnedSharedFile].self, .sharedFiles)
+    }
+}
+
+extension WorkWakeSpec {
+    var validEvents: Bool {
+        let selected = Set(events)
+        return !selected.isEmpty && selected.count == events.count && selected.isSubset(of: ["itemOpened", "pullOpened", "labelAdded"])
     }
 }
 
@@ -104,9 +113,12 @@ public struct MakeProposalDraft: Decodable, Equatable, Sendable {
             tell = try f.decode(String.self, forKey: .tell)
             every = try f.teamInteger(.every, in: 1...10_080)
             on = try f.decode(Bool.self, forKey: .on)
-            // Only work specs ever travel on a proposal. Even a future slot must not echo a check spec.
-            if (kind == "command" || kind == "tool") && f.contains(.spec) { throw f.teamInvalid(.spec) }
+            guard ["command", "tool", "work"].contains(kind) else { throw f.teamInvalid(.kind) }
+            guard tell == "fired" || (kind != "work" && tell == "found") else { throw f.teamInvalid(.tell) }
+            // Only work specs ever travel on a proposal.
+            if kind != "work" && f.contains(.spec) { throw f.teamInvalid(.spec) }
             spec = kind == "work" ? try f.decode(WorkWakeSpec.self, forKey: .spec) : nil
+            if spec?.validEvents == false { throw f.teamInvalid(.spec) }
         }
     }
 
@@ -116,6 +128,7 @@ public struct MakeProposalDraft: Decodable, Equatable, Sendable {
     public let workers: [Worker]?
     /// Unreadable slots are nil in place: later checks are addressed by original position, not by a compacted array.
     public let wakeups: [WakeDraft?]?
+    let isComplete: Bool
 
     private enum Keys: String, CodingKey { case projectId, above, template, lead, fields, workers, wakeups }
     public init(from decoder: any Decoder) throws {
@@ -123,10 +136,15 @@ public struct MakeProposalDraft: Decodable, Equatable, Sendable {
         projectId = try f.decode(String.self, forKey: .projectId)
         above = try f.decode(String.self, forKey: .above)
         template = try f.decode(String.self, forKey: .template)
+        guard ["watcher", "lead", "blank"].contains(template) else { throw f.teamInvalid(.template) }
         lead = try f.decode(Lead.self, forKey: .lead)
-        fields = try f.teamOptional(TeamFields.self, .fields)
-        workers = try f.teamOptional([Worker].self, .workers)
-        wakeups = try f.teamOptional([TeamWireRow<WakeDraft>].self, .wakeups)?.map(\.value)
+        fields = try? f.decode(TeamFields.self, forKey: .fields)
+        let workerRows = try? f.decode([TeamWireRow<Worker>].self, forKey: .workers)
+        workers = workerRows?.compactMap(\.value).filter { ["worker", "reviewer"].contains($0.role) }
+        wakeups = (try? f.decode([TeamWireRow<WakeDraft>].self, forKey: .wakeups))?.map(\.value)
+        isComplete = (!f.contains(.fields) || fields != nil)
+            && (!f.contains(.workers) || (workers != nil && workers?.count == workerRows?.count))
+            && (!f.contains(.wakeups) || wakeups?.allSatisfy { $0 != nil } == true)
     }
 }
 
@@ -169,8 +187,29 @@ public struct TeamPlanChange: Decodable, Equatable, Sendable {
     public let widens: Bool?
 
     private enum Keys: String, CodingKey { case target, field, before, after, widens }
-    private static let switchFields = Set(["startAgents", "fileWork", "closeWork", "makeAgents", "addRules", "merge",
-                                            "release", "passLimits", "answerQuestions"].map { "withoutAsking.\($0)" })
+    private static let switches: Set<String> = ["startAgents", "fileWork", "closeWork", "makeAgents", "addRules", "merge",
+                                                 "release", "passLimits", "answerQuestions"]
+    private static let switchFields = Set(switches.map { "withoutAsking.\($0)" })
+    private static let statusFields: Set<String> = ["release", "adoption", "endedHandoff"]
+    private static let settingsFields: Set<String> = ["name", "folder", "lookOver", "above", "lead", "wakeAbove",
+        "answerQuestions", "paused", "watcherTools", "mcpServers", "depth", "removedAt", "list", "startsFresh", "members", "sharedFiles", "move"]
+
+    private static func knows(_ field: String) -> Bool {
+        settingsFields.contains(field) || statusFields.contains(field) || switchFields.contains(field)
+    }
+
+    var isComplete: Bool {
+        guard Self.knows(field) else { return false }
+        return [before, after].allSatisfy {
+            switch $0 {
+            case .omitted, .value(.unrecognized): false
+            case .value(.move(let move)): Self.switches.isSubset(of: move.switches.keys)
+            case .value(.text(let route)) where field == "lookOver": ["person", "turn"].contains(route)
+            case .value(.startsFresh(let schedule)): ["day", "week"].contains(schedule.every)
+            default: true
+            }
+        }
+    }
 
     public init(from decoder: any Decoder) throws {
         let f = try decoder.container(keyedBy: Keys.self)
@@ -179,7 +218,8 @@ public struct TeamPlanChange: Decodable, Equatable, Sendable {
         before = try Self.read(field, f, .before)
         after = try Self.read(field, f, .after)
         // A widening mark cannot describe a comparison the client wasn't sent.
-        widens = before == .omitted || after == .omitted ? nil : try f.teamOptional(Bool.self, .widens)
+        widens = !Self.knows(field) || before == .omitted || after == .omitted ? nil : try f.teamOptional(Bool.self, .widens)
+        if widens == true && Self.statusFields.contains(field) { throw f.teamInvalid(.widens) }
     }
 
     private static func read(_ field: String, _ f: KeyedDecodingContainer<Keys>, _ key: Keys) throws -> TeamWireValue<Value> {
@@ -232,7 +272,7 @@ public struct TeamPlanRow: Decodable, Equatable, Sendable {
         items = itemRows.compactMap(\.value)
         let engineReady = try f.decode(Bool.self, forKey: .ready)
         ready = engineReady && partHidden != true && Action(rawValue: action) != nil && changes.count == changeRows.count
-            && changes.allSatisfy { $0.before != .omitted && $0.after != .omitted && $0.before != .value(.unrecognized) && $0.after != .value(.unrecognized) }
+            && changes.allSatisfy(\.isComplete)
             && items.count == itemRows.count && items.allSatisfy { $0.state == "allowed" }
     }
 }

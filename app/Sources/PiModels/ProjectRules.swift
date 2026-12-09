@@ -303,7 +303,7 @@ public struct TeamNeedPayload: Equatable, Sendable {
         case teamRule(teamId: String?, collectionRevision: Int?, text: String?, why: String?)
     }
     public let kind: Kind
-    /// Required variant fields can be absent only on a device's marked partial payload.
+    /// The wire did not mark this partial, and every required part was read in full.
     public let isWhole: Bool
     public let details: Details
 
@@ -315,36 +315,46 @@ public struct TeamNeedPayload: Equatable, Sendable {
     init(from decoder: any Decoder, kind: Kind, partial: Bool) throws {
         let f = try decoder.container(keyedBy: Keys.self)
         self.kind = kind
-        isWhole = !partial
+        if !partial && f.allKeys.isEmpty { throw f.teamInvalid(.input) } // Status frame, not an incomplete payload.
+        var whole = !partial
         func read<T: Decodable>(_ type: T.Type, _ key: Keys, required: Bool = true) throws -> T? {
             if partial { return try? f.decode(type, forKey: key) }
             return required ? try f.decode(type, forKey: key) : try f.teamOptional(type, key)
         }
+        // Keep the readable siblings, without calling the payload whole when a subtree failed.
+        func nested<T: Decodable>(_ type: T.Type, _ key: Keys, complete: (T) -> Bool = { _ in true }) -> T? {
+            let value = try? f.decode(type, forKey: key)
+            if value.map(complete) != true { whole = false }
+            return value
+        }
         func check() throws -> Check {
-            let tell = try read(String.self, .tell)
-            if !partial && (tell != "fired" && (kind == .workWake || tell != "found")) { throw f.teamInvalid(.tell) }
-            return try Check(teamId: read(String.self, .teamId), lead: read(String.self, .lead),
-                             wakeupId: read(String.self, .wakeupId), wakeupTitle: read(String.self, .wakeupTitle),
-                             words: read(String.self, .words), tell: tell, every: read(Int.self, .every))
+            try Check(teamId: read(String.self, .teamId), lead: read(String.self, .lead),
+                      wakeupId: read(String.self, .wakeupId), wakeupTitle: read(String.self, .wakeupTitle),
+                      words: read(String.self, .words),
+                      tell: nested(String.self, .tell) { $0 == "fired" || (kind != .workWake && $0 == "found") },
+                      every: nested(Int.self, .every) { (1...10_080).contains($0) })
         }
         func why() throws -> String? { try read(String.self, .why, required: false) }
         details = switch kind {
-        case .teamLead: .teamLead(input: try read(MakeProposalDraft.self, .input), why: try why())
-        case .teamSettings: .teamSettings(teamId: try read(String.self, .teamId), fields: try read(TeamFields.self, .fields), why: try why())
-        case .teamPlanItem: .teamPlanItem(teamId: try read(String.self, .teamId), change: try read(TeamPlanChange.self, .change))
-        case .commandCheck: .commandCheck(try check(), folder: try read(String.self, .folder), spec: try read(CommandSpec.self, .spec))
+        case .teamLead: .teamLead(input: nested(MakeProposalDraft.self, .input, complete: \.isComplete), why: try why())
+        case .teamSettings: .teamSettings(teamId: try read(String.self, .teamId), fields: nested(TeamFields.self, .fields), why: try why())
+        case .teamPlanItem: .teamPlanItem(teamId: try read(String.self, .teamId), change: nested(TeamPlanChange.self, .change, complete: \.isComplete))
+        case .commandCheck: .commandCheck(try check(), folder: try read(String.self, .folder), spec: nested(CommandSpec.self, .spec) {
+            ["nonempty", "changed"].contains($0.when) && $0.variables.count <= 32 && Set($0.variables).count == $0.variables.count
+        })
         case .toolCheck: .toolCheck(try check(), server: try read(String.self, .server),
-                                    definition: try read(ToolCheckDefinition.self, .definition), spec: try read(ToolSpec.self, .spec))
-        case .workWake: .workWake(try check(), spec: try read(WorkWakeSpec.self, .spec))
+                                    definition: nested(ToolCheckDefinition.self, .definition), spec: nested(ToolSpec.self, .spec))
+        case .workWake: .workWake(try check(), spec: nested(WorkWakeSpec.self, .spec, complete: \.validEvents))
         case .lookOver: .lookOver(proposal: try read(String.self, .proposal), watcher: try read(String.self, .watcher),
                                   watcherConversation: try read(Int.self, .watcherConversation), list: try read(String.self, .list),
-                                  sameAs: try read(TeamWorkRef.self, .sameAs, required: false),
+                                  sameAs: f.contains(.sameAs) ? nested(TeamWorkRef.self, .sameAs) : nil,
                                   proposalTitle: try read(String.self, .proposalTitle), text: try read(String.self, .text))
         case .teamRemoval: .teamRemoval(teamId: try read(String.self, .teamId), why: try why())
         case .teamRule: .teamRule(teamId: try read(String.self, .teamId),
                                   collectionRevision: partial ? try? f.teamRevision(.collectionRevision) : try f.teamRevision(.collectionRevision),
                                   text: try read(String.self, .text), why: try why())
         }
+        isWhole = whole
     }
 }
 
