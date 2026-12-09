@@ -253,6 +253,7 @@ jobs:
     steps:
       # No checkout. Wait only for the selected producer, not for any hosted macOS siblings.
       - id: primary
+        shell: bash
         env:
           ACTIONS_TOKEN: ${{ github.token }}
           PRIMARY: ${{ needs.changes.outputs.engine_second }}
@@ -284,6 +285,7 @@ jobs:
           done
       - id: free
         if: steps.primary.outputs.runner_id != ''
+        shell: bash
         env:
           CI_RUNNER_STATUS_TOKEN: ${{ secrets.CI_RUNNER_STATUS_TOKEN }}
           RUNNER_LABEL: ${{ vars.CI_MAC_RUNNER }}

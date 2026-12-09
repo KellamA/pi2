@@ -3367,12 +3367,12 @@ test('ci.yml: the first job selects exactly one App/Relay shape, including fail-
 });
 
 const hostedCISteps = j => steps(j).map(s => s.split('\n').filter(line => !/^ {0,6}#/.test(line)).join('\n').trimEnd());
-function ciStatusStep(job, id) {
+function ciStatusStep(job, id, shell = null) {
 	const matches = runScripts(job, 'ci.yml').steps.filter(s => id ? s.key('id')?.value === id : true);
 	assert.equal(matches.length, 1, id ?? 'one result step');
 	const [step] = matches;
 	assert.equal(step.key('continue-on-error'), null);
-	assert.equal(step.key('shell'), null);
+	assert.equal(step.key('shell')?.value ?? null, shell, `${id ?? 'result step'} shell`);
 	assert.ok(step.code);
 	return step;
 }
@@ -3501,7 +3501,10 @@ const secondContext = {
 };
 const engineOn = (job, c) => ciEval(ciScalar(job.text, 4, 'runs-on').slice(1, -1), c);
 function secondProbe(step, env, answer = '') {
-	const run = spawnSync('/bin/bash', ['-e', '-o', 'pipefail', '-c', 'curl() { printf "%s" "$ANSWER"; return "${CURL_STATUS:-0}"; }\n' + step.code], {
+	// GitHub enables pipefail for explicit bash, not for the default Linux shell.
+	const flags = step.key('shell')?.value === 'bash' ? ['--noprofile', '--norc', '-eo', 'pipefail'] : ['-e'];
+	const curl = 'curl() { IFS= read -r config; printf "%s" "$ANSWER"; return "${CURL_STATUS:-0}"; }\n';
+	const run = spawnSync('/bin/bash', [...flags, '-c', curl + step.code], {
 		env: { PATH: process.env.PATH, GITHUB_OUTPUT: '/dev/stdout', ANSWER: answer, ...env }, encoding: 'utf8', timeout: 3000,
 	});
 	assert.ifError(run.error);
@@ -3545,6 +3548,26 @@ test('Engine continuation: opt-in only, one actual producer with the required na
 	assert.equal(jobCondition(next, failed), false);
 });
 
+test('Engine continuation: one scheduled producer carries the required name after a skipped or cancelled plan, on main, and on retry', () => {
+	const all = ciJobs();
+	const producers = ['engine', 'engine-second'].map(id => [id, all.get(id)]);
+	for (const [label, overrides, expected] of [
+		['changes skipped', { 'needs.changes.result': 'skipped' }, 'engine'],
+		['changes cancelled, workflow still live', { 'needs.changes.result': 'cancelled' }, 'engine'],
+		['push to main', { 'github.event_name': 'push', 'github.ref': 'refs/heads/main',
+			'github.event.pull_request.head.repo.full_name': null, 'github.event.pull_request.user.login': null,
+			[planKey]: '', 'needs.changes.outputs.runner': '' }, 'engine'],
+		['attempt 2 reuses continuation plan and free result', { 'github.run_attempt': '2' }, 'engine-second'],
+	]) {
+		const c = { ...secondContext, ...overrides };
+		const named = producers.filter(([, j]) => ciEval(ciScalar(j.text, 4, 'name'), c) === 'Engine (type-check and tests)');
+		const scheduled = producers.filter(([, j]) => jobCondition(j, c));
+		assert.deepEqual(named.map(([id]) => id), [expected], `${label}: required name`);
+		assert.deepEqual(scheduled.map(([id]) => id), [expected], `${label}: scheduled producer`);
+		assert.equal(engineOn(all.get(expected), c), 'macos-26', `${label}: runs on hosted`);
+	}
+});
+
 test('Engine continuation: every trust gate and attempt limit applies to the probe and mini allocation', () => {
 	const all = ciJobs();
 	const route = all.get(secondRoute);
@@ -3570,8 +3593,8 @@ test('Engine continuation: every trust gate and attempt limit applies to the pro
 
 test('Engine continuation: the exact primary must succeed on the mini and exactly one matching runner must be free', () => {
 	const route = ciJobs().get(secondRoute);
-	const primary = ciStatusStep(route, 'primary');
-	const free = ciStatusStep(route, 'free');
+	const primary = ciStatusStep(route, 'primary', 'bash');
+	const free = ciStatusStep(route, 'free', 'bash');
 	assert.equal(ciScalar(route.text, 6, 'free'), '${{ steps.free.outputs.free }}');
 	assert.equal(free.key('if')?.value, "steps.primary.outputs.runner_id != ''", 'no status fetch without primary success');
 	const completed = { name: 'App (standalone)', status: 'completed', conclusion: 'success', runner_name: 'pi2-mini', runner_id: 7 };
@@ -3600,8 +3623,10 @@ test('Engine continuation: the exact primary must succeed on the mini and exactl
 		assert.equal(freeState(data), '', why);
 	}
 	assert.equal(freeState(states([idle]), ''), '', 'no status token');
-	assert.equal(secondProbe(free, { RUNNER_LABEL: 'pi2-mini', PRIMARY_RUNNER_ID: '7',
-		CI_RUNNER_STATUS_TOKEN: 'fixture', CURL_STATUS: '28' }, states([idle])), '', 'free request timed out');
+	for (const status of ['18', '28']) {
+		assert.equal(secondProbe(free, { RUNNER_LABEL: 'pi2-mini', PRIMARY_RUNNER_ID: '7',
+			CI_RUNNER_STATUS_TOKEN: 'fixture', CURL_STATUS: status }, states([idle])), '', `curl exits ${status} after printing a passing answer`);
+	}
 });
 
 test('Engine continuation: two status-fetch steps only; no checkout or PR code in the continuation decision', () => {
@@ -3614,7 +3639,7 @@ test('Engine continuation: two status-fetch steps only; no checkout or PR code i
 	assert.deepEqual(actionSteps(route), [], 'no checkout or action at all');
 	assert.equal(steps(route).length, 2);
 	for (const id of ['primary', 'free']) {
-		const code = ciStatusStep(route, id).code;
+		const code = ciStatusStep(route, id, 'bash').code;
 		const programs = readShell(code).filter(unit => !unit.data).flatMap(unit => commandsOf(unit.tokens))
 			.map(cmd => cmd.words.find(w => !/^[A-Za-z_]\w*=/.test(w.text))?.text).filter(Boolean);
 		for (const program of programs) assert.ok(['printf', 'curl', 'jq', 'exit', 'sleep'].includes(program), `${id}: unexpected program ${program}`);
