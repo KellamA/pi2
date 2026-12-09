@@ -46,6 +46,18 @@ test("refuses an accessor without reading it", () => {
 	assert.throws(() => parseCommandSpec({ ...exact, variables: selection }, catalogue), { message: selectionError });
 });
 
+test("refuses a proxy spec or selection with the fixed shape error before any trap runs", () => {
+	const traps: string[] = [];
+	const trap = (name: string) => () => { traps.push(name); throw new Error("private fixture"); };
+	const handler = {
+		getPrototypeOf: trap("getPrototypeOf"), ownKeys: trap("ownKeys"),
+		getOwnPropertyDescriptor: trap("getOwnPropertyDescriptor"), get: trap("get"),
+	};
+	assert.throws(() => parseCommandSpec(new Proxy(exact, handler), catalogue), { name: "Error", message: shapeError });
+	assert.throws(() => parseCommandSpec({ ...exact, variables: new Proxy(["NOT_SET"], handler) }, catalogue), { name: "Error", message: shapeError });
+	assert.deepEqual(traps, []);
+});
+
 test("preserves command text and selection order, including a name with no value", () => {
 	assert.deepEqual(parseCommandSpec(exact, catalogue), exact);
 });
@@ -56,11 +68,12 @@ test("omitted selection is empty and an empty replacement keeps nothing", () => 
 	assert.deepEqual(parseCommandSpec({ ...exact, variables: [] }, catalogue), { command, when, variables: [] });
 });
 
-test("accepts both command bounds, both modes, and 32 names", () => {
+test("counts command bounds in UTF-16 units and accepts both modes and 32 names", () => {
 	const variables = Array.from({ length: 32 }, (_, n) => `VAR_${n}`);
 	for (const input of [{ command: "x", when: "nonempty", variables }, { command: "x".repeat(19_998) + "\u{1F50E}", when: "changed", variables }]) {
 		assert.deepEqual(parseCommandSpec(input, new Set(variables)), input);
 	}
+	assert.throws(() => parseCommandSpec({ ...exact, command: "x".repeat(19_999) + "\u{1F50E}" }, catalogue), { message: commandError });
 });
 
 test("refuses 33 distinct names even if all belong to the lead", () => {
@@ -76,12 +89,28 @@ function fixture() {
 	return { spec, directory, variableRevisions, identity };
 }
 
-test("same bound fields give the same digest, ignoring unselected revisions and map order", () => {
-	const { spec, identity, directory } = fixture();
+test("same bound fields give the same digest, ignoring unselected revisions, map size and map order", () => {
+	const { spec, identity, directory, variableRevisions } = fixture();
 	const { digest } = bindCommand(spec, identity);
 	assert.match(digest, /^[a-f0-9]{64}$/);
-	const variableRevisions = new Map([["ALTERNATE", "r3"], ["NOT_SET", "r1"], ["ALREADY_SET", "r2"]]);
-	assert.equal(bindCommand({ ...spec, variables: [...spec.variables] }, { ...identity, directory: { ...directory }, variableRevisions }).digest, digest);
+	const fewer = new Map(variableRevisions);
+	fewer.delete("ALTERNATE");
+	for (const [label, revisions] of [
+		["unselected revision", new Map(variableRevisions).set("ALTERNATE", "r3")],
+		["map size", fewer],
+		["map order", new Map([...variableRevisions].reverse())],
+	] as const) {
+		assert.equal(bindCommand({ ...spec, variables: [...spec.variables] }, { ...identity, directory: { ...directory }, variableRevisions: revisions }).digest, digest, label);
+	}
+});
+
+test("binding frames fields that would be ambiguous if joined with a separator", () => {
+	const { spec, identity } = fixture();
+	const first = { ...spec, command: "printf x|changed", when: "nonempty" } as const;
+	const second = { ...spec, command: "printf x", when: "changed" } as const;
+	const other = { ...identity, lead: `nonempty|${identity.lead}` };
+	assert.equal([first.command, first.when, identity.lead].join("|"), [second.command, second.when, other.lead].join("|"));
+	assert.notEqual(bindCommand(first, identity).digest, bindCommand(second, other).digest);
 });
 
 {

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
+import { types } from "node:util";
 
 export type CommandSpec = { command: string; variables: string[]; when: "nonempty" | "changed" };
 export type DeviceCommandSpec = { when: CommandSpec["when"]; variableCount: number };
@@ -22,10 +23,10 @@ export type CommandBinding = Readonly<{
 	}>;
 }>;
 
-/** Parse the exact command spec (15.8). The catalogue is the lead's names, regardless of whether they are set. */
+/** Parse a command spec from decoded request data (15.8). The catalogue is the lead's names, whether set or not. */
 export function parseCommandSpec(input: unknown, leadNames: ReadonlySet<string>): CommandSpec {
 	const badSpec = "Use only the command, its wake condition and its selected variables.";
-	if (input === null || typeof input !== "object") throw new Error(badSpec);
+	if (input === null || typeof input !== "object" || types.isProxy(input)) throw new Error(badSpec);
 	const prototype: unknown = Object.getPrototypeOf(input);
 	if (prototype !== Object.prototype && prototype !== null) throw new Error(badSpec);
 	if (Reflect.ownKeys(input).some((key) => key !== "command" && key !== "when" && key !== "variables")) throw new Error(badSpec);
@@ -33,6 +34,7 @@ export function parseCommandSpec(input: unknown, leadNames: ReadonlySet<string>)
 	const when: unknown = Object.getOwnPropertyDescriptor(input, "when")?.value;
 	const chosen = Object.getOwnPropertyDescriptor(input, "variables");
 	const selection: unknown = chosen === undefined ? [] : chosen.value;
+	if (types.isProxy(selection)) throw new Error(badSpec);
 	if (typeof command !== "string" || command.length === 0 || command.length > 20_000)
 		throw new Error("A check's command must be 1 to 20,000 characters.");
 	// Do not approve text that the launcher cannot pass through unchanged.
