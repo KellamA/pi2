@@ -17,7 +17,7 @@ if (installedState(join(import.meta.dirname, "..")) !== "current") {
 }
 
 const linux = new Set([
-	"addedmodels", "appattest", "cache", "carryover", "chat", "codemode", "credentialsplatform", "earlystop", "everything", "exec", "github", "heed", "latepath", "limits",
+	"addedmodels", "appattest", "cache", "carryover", "chat", "codemode", "credentialsplatform", "devices", "earlystop", "everything", "exec", "github", "heed", "latepath", "limits",
 	"limitwait", "localmodels", "log", "look", "mcppath", "mcpreconnect", "modellists", "offered", "opening", "orchestrator", "pictures", "planwindows", "projectnotes",
 	"projectrules", "reading", "rules", "runcode", "sections", "shellpath", "sidechat", "socket", "testcopies", "versions", "wakes", "work",
 ]);

@@ -99,6 +99,7 @@ import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
 import { Library, type Meta } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
+import { variableEngineArgs } from "./fixtures/variable-store.ts";
 import { holdFirstConversationLookup } from "./heldconversation.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -118,6 +119,14 @@ const memoryOnlySaid = (ok: boolean, message: string) => {
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-dev-")));
+const variableHomes: string[] = [];
+function engineHome(name: string): string {
+	if (process.platform !== "linux") return mkdtempSync(join(work, `${name}-`));
+	// The variable fixture accepts only private folders directly under the real temp directory.
+	const folder = mkdtempSync(join(realpathSync(tmpdir()), `pi2-devices-${name}-`));
+	variableHomes.push(folder);
+	return folder;
+}
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-devices-${process.pid}`);
 const engines: ChildProcess[] = [];
 const execFileAsync = promisify(execFile);
@@ -127,6 +136,7 @@ process.on("SIGINT", () => process.exit(130));
 process.on("exit", () => {
 	for (const child of engines) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 	rmSync(work, { recursive: true, force: true });
+	for (const folder of variableHomes) rmSync(folder, { recursive: true, force: true });
 	try {
 		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
 	} catch {
@@ -3974,7 +3984,7 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 
 // ---- A real engine, and this test as its pi² Remote
 
-const home = mkdtempSync(join(work, "home-"));
+const home = engineHome("home");
 const helperPath = join(work, "helper.sock");
 const standIn = join(work, "stand-in.mjs");
 writeFileSync(
@@ -4573,7 +4583,6 @@ const env = {
 	// Its answer goes out and its step after it throws (#905): the device must be answered once, not twice.
 	PI2_DEVICE_FAULT_AFTER: "engine.info",
 };
-const main = join(import.meta.dirname, "..", "src", "main.ts");
 
 /** Whether the engine's store holds on disk now, read beside the running engine, a devices' log entry that `matches`. */
 function onDisk(matches: (entry: any) => boolean): boolean {
@@ -4634,7 +4643,7 @@ const BOUNDED_ROUNDS = 4;
  * engine ended before it answered.
  */
 async function heapBoundedEngine(limit: number) {
-	const boundedHome = mkdtempSync(join(work, "bounded-"));
+	const boundedHome = engineHome("bounded");
 	// A pi² Remote of its own for it, on a socket of its own: one that joined the test's own would be one more in `remotes`,
 	// and the counts the steps after it wait for would name another.
 	const itsHelper = join(boundedHome, "helper.sock");
@@ -4654,7 +4663,7 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	const itsRemotes: Remote[] = [];
 	const itsServer = createServer((socket) => itsRemotes.push(new Remote(socket)));
 	await new Promise<void>((resolve) => itsServer.listen(itsHelper, resolve));
-	const child = spawn(process.execPath, [`--max-old-space-size=${limit}`, main], { env: { ...env, PI2_HOME: boundedHome, PI2_REMOTE_STAND_IN: itsStandIn }, stdio: ["ignore", "ignore", "pipe"] });
+	const child = spawn(process.execPath, [`--max-old-space-size=${limit}`, ...variableEngineArgs(boundedHome)], { env: { ...env, PI2_HOME: boundedHome, PI2_REMOTE_STAND_IN: itsStandIn }, stdio: ["ignore", "ignore", "pipe"] });
 	engines.push(child);
 	// Its log comes nowhere: a heap running out prints a stack of its own, and nothing here reads it.
 	child.stderr!.resume();
@@ -4730,9 +4739,9 @@ async function titleUnderHeap(title: string, refusal: string): Promise<void> {
 // ---- A handler placed in no list stops the engine before it listens
 
 {
-	const unplacedHome = mkdtempSync(join(work, "unplaced-"));
+	const unplacedHome = engineHome("unplaced");
 	let errors = "";
-	const engine = spawn(process.execPath, [main], { env: { ...env, PI2_HOME: unplacedHome, PI2_UNPLACED_HANDLER: "made.up" }, stdio: ["ignore", "ignore", "pipe"] });
+	const engine = spawn(process.execPath, variableEngineArgs(unplacedHome), { env: { ...env, PI2_HOME: unplacedHome, PI2_UNPLACED_HANDLER: "made.up" }, stdio: ["ignore", "ignore", "pipe"] });
 	engines.push(engine);
 	engine.stderr!.setEncoding("utf8").on("data", (text: string) => (errors += text));
 	const code = await new Promise<number | null>((resolve) => engine.once("exit", resolve));
@@ -4748,7 +4757,7 @@ async function titleUnderHeap(title: string, refusal: string): Promise<void> {
 // loaded before the engine (`--import`, nothing of the engine changed for it), says who each input is from.
 
 {
-	const teamsHome = mkdtempSync(join(work, "teams-"));
+	const teamsHome = engineHome("teams");
 	const itsHelper = join(teamsHome, "helper.sock");
 	const itsStandIn = join(teamsHome, "stand-in.mjs");
 	writeFileSync(
@@ -4790,7 +4799,7 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 	let mac: App | undefined;
 	const ended = () => (child !== undefined && (child.exitCode !== null || child.signalCode !== null) ? "the engine ended" : undefined);
 	const startIt = async () => {
-		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer }, stdio: ["ignore", "ignore", "pipe"] });
+		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, ...variableEngineArgs(teamsHome)], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer }, stdio: ["ignore", "ignore", "pipe"] });
 		engines.push(child);
 		child.stderr!.resume();
 		mac = await App.connect(child, teamsHome);
@@ -5219,7 +5228,7 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 
 // Its log, kept to check what it never holds, and shown as it comes.
 let engineLog = "";
-const engine = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "pipe"] });
+const engine = spawn(process.execPath, variableEngineArgs(home), { env, stdio: ["ignore", "ignore", "pipe"] });
 engines.push(engine);
 engine.stderr!.setEncoding("utf8").on("data", (text: string) => {
 	engineLog += text;
@@ -8552,7 +8561,7 @@ try {
 	// ---- The engine's own bound on a session (4.5, 5.2): a day after its last attach, here shortened
 	app.close();
 	await stop(engine);
-	const limited = spawn(process.execPath, [main], { env: { ...env, PI2_DEVICE_SESSION_MS: "2000" }, stdio: ["ignore", "ignore", "pipe"] });
+	const limited = spawn(process.execPath, variableEngineArgs(home), { env: { ...env, PI2_DEVICE_SESSION_MS: "2000" }, stdio: ["ignore", "ignore", "pipe"] });
 	engines.push(limited);
 	let limitedLog = "";
 	limited.stderr!.setEncoding("utf8").on("data", (text: string) => {
@@ -8613,7 +8622,7 @@ try {
 	const offeredGate = join(home, "side-chat-device-offered-gate");
 	const summaryGate = join(home, "side-chat-summary");
 	const sideRemoteIndex = remotes.length + 1;
-	const sideEngine = spawn(process.execPath, [main], {
+	const sideEngine = spawn(process.execPath, variableEngineArgs(home), {
 		env: { ...env, PI2_DEMO_COST: "50", PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COMPACTION_GATE: summaryGate, PI2_SIDE_CHAT_OFFERED_GATE: offeredGate },
 		stdio: ["ignore", "ignore", "inherit"],
 	});
@@ -8918,7 +8927,7 @@ try {
 		(await tx.doc(Devices) as unknown as { devices: unknown }).devices = "garbled";
 	}, context);
 	await store.close(context);
-	const broken = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
+	const broken = spawn(process.execPath, variableEngineArgs(home), { env, stdio: ["ignore", "ignore", "inherit"] });
 	engines.push(broken);
 	const brokenApp = await App.connect(broken, home);
 	try {
