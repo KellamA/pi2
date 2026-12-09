@@ -3,7 +3,7 @@ import type { JsonObject, Tx } from "@earendil-works/pi-durable";
 import { SETTINGS_ONLY_IN_THE_APP } from "./answers.ts";
 import type { nextInputModelIn } from "./followmodel.ts";
 import { withdrawNeed } from "./needs.ts";
-import { type admit, confirmLimit, limitError } from "./projectlimits.ts";
+import { confirmLimit, type holdLimitConfirmation, limitError } from "./projectlimits.ts";
 import { PROJECT_ARCHIVED, Projects, type Start } from "./projects.ts";
 import { storedProjectTeamsIn, storedTeamIn, type DeviceTarget } from "./teams.ts";
 import type { WakeTarget } from "./wakeadmission.ts";
@@ -175,7 +175,7 @@ export const turnOffWakeup = (deps: WakeupSettings, who: WakeupRequester, params
 
 export type WakeupNow = Pick<ReturnType<typeof createWakeRunner>, "reserve" | "dispatch"> & {
 	commit<T>(read: (tx: Tx) => Promise<T>): Promise<T>;
-	admit: typeof admit;
+	holdLimitConfirmation: typeof holdLimitConfirmation;
 	nextInputModelIn: typeof nextInputModelIn;
 	/** Engine.overBudget: the same budget reading used to refuse messages. */
 	overBudget(): string | undefined;
@@ -192,6 +192,7 @@ function runError(id: string, result: RunRefusal): Error {
 		case "changed": return new Error(changed);
 		case "paused": return new Error("Resume this team first: it is paused.");
 		case "preview": return new Error(previewOff);
+		case "cap": return new Error("This lead has been woken 30 times this hour. Try again later.");
 		case "unavailable": return new Error(unavailable);
 		case "budget": return new Error(result.message === undefined ? unavailable : `${result.message} Raise it in Usage to carry on.`);
 		case "limit": return limitError(result.limit);
@@ -214,33 +215,35 @@ export async function runWakeupNow(deps: WakeupNow, who: WakeupRequester, params
 		return { id, projectId: wake.projectId, team: wake.team, revision: wake.revision };
 	});
 	const now: NonNullable<RunRequest["now"]> = {
-		authorize: async (tx, wake) => await personIn(tx) && await seesIn(tx, wake.team),
+		authorize: async (tx, wake, final) => final
+			? await seesIn(tx, wake.team) && await personIn(tx)
+			: await personIn(tx) && await seesIn(tx, wake.team),
 		overBudget: () => deps.overBudget(),
-		async admitIn(tx, wake, { lead, conversationId, projectId }) {
+		async admitIn(tx, wake, { lead, conversationId, projectId }, onSettled) {
 			const { revision, allowed } = wake;
 			const { shown, binding } = allowed!; // launchIn has checked the live approval before admission.
 			const chosen = await deps.nextInputModelIn(tx, conversationId, "nextIdle");
 			const model = chosen === undefined ? undefined : { provider: chosen.provider, modelId: chosen.modelId };
 			const start: Start = { kind: "wakeup", by: { kind: "person" }, agentId: lead, agentName: lead, parent: null,
 				chat: conversationId, work: null, title: null, task: "", options: { wakeup: id, revision, shown, binding } };
-			const admitted = await deps.admit(start, confirm, { tx, projectId, model, keepConfirmation: true });
-			if (!admitted.ok) return { ok: false, why: "limit", limit: admitted.limit };
-			const { confirmed } = admitted;
-			return { ok: true, permit: { confirmed, async claimIn(tx, current, target) {
+			const { admission, settle } = await deps.holdLimitConfirmation(start, confirm, { tx, projectId, model });
+			onSettled(settle);
+			if (!admission.ok) return { ok: false, why: "limit", limit: admission.limit };
+			const { confirmed } = admission;
+			return { ok: true, permit: { confirmed, async claimIn(tx, current, target, onSettled) {
 				if (target.lead !== lead || target.conversationId !== conversationId || current.allowed?.shown !== shown) return { ok: false, why: "changed" };
 				const next = await deps.nextInputModelIn(tx, conversationId, "nextIdle");
 				if (next?.provider !== model?.provider || next?.modelId !== model?.modelId) return { ok: false, why: "changed" };
-				const site = { tx, projectId, model: next };
-				if ((await deps.admit(start, undefined, { ...site, card: confirmed ?? [] })).ok) return;
-				// The previous token was spent in reserve. Offer a usable reading for a new attempt, not a card-only id.
-				const retry = await deps.admit(start, undefined, site);
-				return retry.ok ? { ok: false, why: "unavailable" } : { ok: false, why: "limit", limit: retry.limit };
+				const retry = await deps.holdLimitConfirmation(start, undefined, { tx, projectId, model: next }, confirmed);
+				onSettled(retry.settle);
+				if (!retry.admission.ok) return { ok: false, why: "limit", limit: retry.admission.limit };
 			} } };
 		},
 	};
-	const reservation = await deps.reserve({ ...request, now });
+	const run = { ...request, now };
+	const reservation = await deps.reserve(run);
 	if (!reservation.ok) throw runError(id, reservation);
-	const result = await deps.dispatch(reservation.ticket);
+	const result = await deps.dispatch(reservation.ticket, run);
 	if (!result.ok) throw runError(id, result);
 	if (result.found === undefined) throw new Error(unavailable);
 	return { ran: true, found: result.found };

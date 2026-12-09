@@ -6,29 +6,30 @@ import { copy } from "./reach.ts";
 import { storedProjectTeamsIn, teamName } from "./teams.ts";
 import { overBudget } from "./usage.ts";
 import { wakeAdmissionIn, type WakeOrigin, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
-import { arrivedIn, arriveIn, Wakes } from "./wakes.ts";
+import { arrivedIn, arriveIn, wakeCapIn, Wakes } from "./wakes.ts";
 import { shownOf, wakeKind, Wakeups, type WakeScope, type WakeUp } from "./wakeups.ts";
 
 export type RunTicket = { id: string; revision: number; binding: string; generation: number; runId: string };
 export type BoundWake = { digest: string; handle: unknown };
 export type FindResult = { found: string[]; partial?: true } | { failed: string };
 export type RunOutcome = { kind: "finished"; result: FindResult } | { kind: "threw" | "aborted" | "uncertain" };
-export type RunRefusal = { ok: false; why: "off" | "asking" | "running" | "changed" | "standing" | "paused" | "preview" | "unavailable" }
+export type RunRefusal = { ok: false; why: "off" | "asking" | "running" | "changed" | "standing" | "paused" | "preview" | "cap" | "unavailable" }
 	| { ok: false; why: "budget"; message?: string } | { ok: false; why: "limit"; limit: LimitReading };
+type OnSettled = (settle: (accepted: boolean) => void) => void;
 type RunPermit = {
 	confirmed?: readonly LimitReading[];
 	/** Recheck this reservation's identity and coverage, without spending again. */
-	claimIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget): Promise<RunRefusal | undefined>;
+	claimIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget, onSettled: OnSettled): Promise<RunRefusal | undefined>;
 };
 type RunNow = { /** Read-only proof of the act and of a device's live standing and visibility. */
-	authorize(tx: Tx, wake: Readonly<WakeUp>): boolean | Promise<boolean>;
+	authorize(tx: Tx, wake: Readonly<WakeUp>, final?: true): boolean | Promise<boolean>;
 } & (
 	// The existing engine-owned receipt seam, not a way to admit a socket request or a person-marked input.
 	{ from: { confirmed?: readonly LimitReading[] }; admitIn?: never; overBudget?: never } | {
 		from?: never;
 		overBudget(): string | undefined;
 		/** Last admission check in reserve, once every non-limit refusal has been checked. */
-		admitIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget): Promise<{ ok: true; permit: RunPermit } | RunRefusal>;
+		admitIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget, onSettled: OnSettled): Promise<{ ok: true; permit: RunPermit } | RunRefusal>;
 	}
 );
 export type RunRequest = WakeScope & { id: string; revision: number; now?: RunNow };
@@ -149,10 +150,26 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 			return refuse("unavailable");
 		}
 	}
-	async function launchIn(tx: Tx, req: RunRequest, hasSlots: boolean, ticket?: RunTicket) {
+	function gateCommit<T extends { ok: true } | RunRefusal>(manual: boolean, fn: (tx: Tx, onSettled: OnSettled) => Promise<T>): Promise<T> {
+		if (!manual) return commit((tx) => fn(tx, () => {}));
+		let settle: ((accepted: boolean) => void) | undefined;
+		return commit((tx) => fn(tx, (done) => { settle = done; })).then((result) => {
+			settle?.(result.ok || result.why === "limit");
+			return result;
+		}, (error) => { settle?.(false); throw error; });
+	}
+	const budgetRefusal = (message: string | undefined) => message === undefined ? undefined : { ok: false, why: "budget", message } as const;
+	async function lastPersonGate(tx: Tx, now: RunNow, wake: Readonly<WakeUp>) {
+		if (!await now.authorize(tx, wake, true)) return refuse("standing");
+		return budgetRefusal(now.overBudget?.());
+	}
+	async function authorizedWakeIn(tx: Tx, req: RunRequest) {
 		const wake = (await tx.doc(Wakeups)).items[req.id];
-		if (wake === undefined || wake.projectId !== req.projectId || wake.team !== req.team) return refuse("standing");
-		if (req.now && !await req.now.authorize(tx, wake)) return refuse("standing");
+		if (wake?.projectId === req.projectId && wake.team === req.team && (!req.now || await req.now.authorize(tx, wake))) return wake;
+	}
+	async function launchIn(tx: Tx, req: RunRequest, hasSlots: boolean, ticket?: RunTicket) {
+		const wake = await authorizedWakeIn(tx, req);
+		if (wake === undefined) return refuse("standing");
 		const { preview, entry } = await storedProjectTeamsIn(tx, wake.projectId);
 		const conversation = entry?.teams[wake.team]?.conversation;
 		if (!preview) return refuse("preview");
@@ -188,8 +205,9 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		if (bound.digest !== allowed.binding) return drift(wake);
 		if (ticket && bound.digest !== ticket.binding) return refuse("changed");
 		if (req.now?.overBudget) {
-			const message = req.now.overBudget();
-			if (message !== undefined) return { ok: false, why: "budget", message } as const;
+			const budget = budgetRefusal(req.now.overBudget());
+			if (budget) return budget;
+			if (await wakeCapIn(tx, admission.target.conversationId) !== null) return refuse("cap");
 		} else if (overBudget()) return refuse("budget");
 		return { ok: true, wake, kind, bound, slots, target: admission.target } as const;
 	}
@@ -235,16 +253,20 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 			const req = { ...request, now: now?.from ? { ...now, from: copy(now.from) } : now && { ...now } };
 			// tx.doc materializes an absent document, even on a read. Only a reservation may create this one.
 			const hasSlots = (await snapshot(Slots)) !== undefined;
-			const prepared = await commit(async (tx) => {
+			const prepared = await gateCommit(req.now?.admitIn !== undefined, async (tx, onSettled) => {
 				const ready = await launchIn(tx, req, hasSlots);
 				if (!ready.ok) return ready;
 				const { id, revision, generation } = ready.wake;
-				if (stopped || ready.slots?.[id] !== undefined) return refuse(stopped ? "unavailable" : "running");
-				const admission = await req.now?.admitIn?.(tx, ready.wake, ready.target);
+				const admission = req.now?.admitIn && await req.now.admitIn(tx, ready.wake, ready.target, onSettled);
+				const slots = ready.slots ?? (admission?.ok === false ? undefined : (await tx.doc(Slots)).items);
+				if (req.now?.admitIn) {
+					const denial = await lastPersonGate(tx, req.now, ready.wake);
+					if (denial) return denial;
+				}
+				if (stopped || slots?.[id] !== undefined) return refuse(stopped ? "unavailable" : "running");
 				if (admission?.ok === false) return admission;
-				const slots = ready.slots ?? (await tx.doc(Slots)).items;
 				const ticket = Object.freeze({ id, revision, generation, binding: ready.bound.digest, runId: randomUUID() });
-				slots[id] = { ticket: { ...ticket }, owner: incarnation, phase: "reserved" };
+				slots![id] = { ticket: { ...ticket }, owner: incarnation, phase: "reserved" };
 				return { ok: true, ticket, bound: ready.bound, permit: admission?.permit } as const;
 			});
 			if (!prepared.ok) return prepared;
@@ -252,21 +274,40 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 			active.set(ticket.runId, { ticket, bound, permit, req, abort: new AbortController(), claimed: false });
 			return { ok: true, ticket } as const;
 		})),
-		async dispatch(ticket: RunTicket): Promise<{ ok: true; found?: number } | RunRefusal> {
+		async dispatch(ticket: RunTicket, request?: RunRequest): Promise<{ ok: true; found?: number } | RunRefusal> {
 			const start = await serial(async () => {
 				const run = active.get(ticket.runId);
-				if (!run || !matches(run.ticket, ticket)) return refuse("changed");
+				if (!run || !matches(run.ticket, ticket)) {
+					if (request?.now && request.id === ticket.id) return checked(ticket.id, () => commit(async (tx) => {
+						const wake = await authorizedWakeIn(tx, request);
+						if (!wake) return refuse("standing");
+						const { preview, entry } = await storedProjectTeamsIn(tx, wake.projectId);
+						if (!preview) return refuse("preview");
+						const to = entry?.teams[wake.team]?.conversation;
+						const standing = to == null ? undefined : await wakeTargetIn(tx, to, true);
+						return refuse(standing?.kind === "lead" && standing.target.team === wake.team &&
+							standing.target.projectId === wake.projectId ? "changed" : "standing");
+					}));
+					return refuse("changed");
+				}
 				if (run.claimed) return refuse("running");
 				if (stopped) { await finish(run); return refuse("unavailable"); }
-				const claim = await checked(run.ticket.id, () => commit(async (tx) => {
+				const claim = await checked(run.ticket.id, () => gateCommit(run.permit !== undefined, async (tx, onSettled) => {
 					const ready = await launchIn(tx, run.req, true, run.ticket);
 					if (!ready.ok) return ready;
-					const refusal = await run.permit?.claimIn(tx, ready.wake, ready.target);
-					if (refusal !== undefined) return refusal;
+					if (run.permit) {
+						const refusal = await run.permit.claimIn(tx, ready.wake, ready.target, onSettled);
+						const denial = await lastPersonGate(tx, run.req.now!, ready.wake);
+						if (denial) return denial;
+						if (stopped) return refuse("changed");
+						if (refusal !== undefined) return refusal;
+					}
 					ready.slots![ticket.id]!.phase = "claimed";
 					return { ok: true, kind: ready.kind, generation: ready.wake.generation } as const;
 				}));
 				if (!claim.ok) { await finish(run); return claim; }
+				const budget = budgetRefusal(run.req.now?.overBudget?.());
+				if (budget) { await finish(run); return budget; }
 				// No yield between this gate and invocation. Claim's generation stays current under serial().
 				if (stopped || run.abort.signal.aborted || claim.generation !== run.ticket.generation) {
 					await finish(run);

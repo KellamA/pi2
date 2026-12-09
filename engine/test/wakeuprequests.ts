@@ -6,15 +6,15 @@ import { SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
 import { Needs, needsIn, putNeed, withdrawNeed } from "../src/needs.ts";
 import { nextInputModelIn } from "../src/followmodel.ts";
-import { admit, wireProjectSpend } from "../src/projectlimits.ts";
+import { holdLimitConfirmation, projectLimits, wireProjectSpend } from "../src/projectlimits.ts";
 import { Projects, PROJECT_ARCHIVED, type LimitReading } from "../src/projects.ts";
 import { refusal } from "../src/requesterror.ts";
 import { deleteWakeup, runWakeupNow, saveWakeup, turnOffWakeup, type WakeupSettings, type WakeupRequester, type WakeupNow } from "../src/wakeuprequests.ts";
 import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
 import { allowWakeup, askWakeupIn, defineWakeKind, saveWakeupIn, shownOf, type WakeCard, WakeKindRefusal, Wakeups } from "../src/wakeups.ts";
-import { arriveIn, Wakes } from "../src/wakes.ts";
-import { lead, otherScope, otherTeamFixture, projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
-import { Agents } from "../src/state.ts";
+import { arriveIn, WAKES_PER_HOUR, Wakes } from "../src/wakes.ts";
+import { lead, otherLead, otherScope, otherTeamFixture, projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
+import { Agents, Library } from "../src/state.ts";
 import { deviceSeesIn, putTeam, Teams, wireWakeupTeam } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
 
@@ -320,33 +320,46 @@ let testKind = 0;
 async function nowFixture({ commit, read, restart, preview }: Parameters<Parameters<typeof withWakeStore>[0]>[0]) {
 	const ids = await commit(projectIn);
 	await preview();
-	await commit((tx) => teamIn(tx, ids));
+	await commit(async (tx) => { await teamIn(tx, ids); await tx.doc(Wakes); });
 	const settings: { dailyBudget?: number } = {};
 	const wire = () => wireUsage({ harness: read(), context, settings, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
 	wire(); wireProjectSpend(async () => 10);
 	let calls = 0, finds: string[] = [], hold: Promise<void> | undefined;
-	let digest = "bound", broken = false;
+	let digest = "bound", broken = false, failure = false;
+	let rollback: "reserve" | "complete" | undefined, staged = false, notifications = 0;
+	const logs: string[] = [];
 	let started = deferred<void>();
 	const kindId = `run-now-${++testKind}`;
 	defineWakeKind(kindId, { ...kind, isCheck: true,
 		binding: async () => { if (broken) throw new Error(privateMarker); return { digest, handle: null }; },
-		run: async () => { calls++; started.resolve(); await hold; return { found: finds }; },
+		run: async () => { calls++; started.resolve(); await hold; return failure ? { failed: "Fixed kind reason." } : { found: finds }; },
 	});
-	const saved = await commit((tx) => saveWakeupIn(tx, { ...draft, kind: kindId, spec: {}, tell: "fired" }));
+	const make = () => commit((tx) => saveWakeupIn(tx, { ...draft, kind: kindId, spec: {}, tell: "fired" }));
+	const saved = await make();
 	const { id } = saved.wakeup;
 	const change = (fn: (wake: typeof saved.wakeup) => void) => commit(async (tx) => fn((await tx.doc(Wakeups)).items[id]!));
 	const snapshot = () => read().snapshot(Wakeups, context);
 	const row = async () => (await snapshot())!.items[id]!;
-	const approve = async () => {
-		const wake = await row();
+	const approve = async (id = saved.wakeup.id) => {
+		const wake = (await snapshot())!.items[id]!;
 		const card = { ...scope, id: "card", wakeupId: id, lead, revision: wake.revision, shown: shownOf(wake), binding: wake.lastBinding };
 		await commit(async (tx) => {
 			assert.ok(await askWakeupIn(tx, id, card, card.revision));
 			assert.ok(await allowWakeup(tx, id, card, card.revision));
 		});
 	};
-	const runner = createWakeRunner({ commit, snapshot: (doc) => read().snapshot(doc, context) }, assert.fail, finishRunIn);
-	const deps: WakeupNow = { ...runner, commit, admit, nextInputModelIn, overBudget: () => settings.dailyBudget === 0 ? budget : undefined };
+	const runner = createWakeRunner({ snapshot: (doc) => read().snapshot(doc, context), commit: (fn) => commit(async (tx) => {
+		const result = await fn(tx);
+		const fail = rollback === "reserve" ? result && typeof result === "object" && "ticket" in result : rollback === "complete" && staged;
+		staged = false;
+		if (fail) { rollback = undefined; throw new Error("test rollback"); }
+		return result;
+	}) }, (line) => logs.push(line), async (...args) => {
+		const result = await finishRunIn(...args);
+		staged = result !== undefined;
+		return result?.notify ? { ...result, notify: () => { notifications++; } } : result;
+	});
+	const deps: WakeupNow = { ...runner, commit, holdLimitConfirmation, nextInputModelIn, overBudget: () => settings.dailyBudget === 0 ? budget : undefined };
 	const run = (params: Record<string, unknown> = {}, who: WakeupRequester = mac) => runWakeupNow(deps, who, { id, ...params });
 	const slots = () => read().snapshot(Slots, context);
 	const wakes = () => read().snapshot(Wakes, context);
@@ -357,10 +370,10 @@ async function nowFixture({ commit, read, restart, preview }: Parameters<Paramet
 		});
 		assert.deepEqual(await Promise.all([drift ? before[0] : snapshot(), slots(), wakes(), calls]), before);
 	};
-	const limit = async (confirmLimit?: string, max = 5) => {
+	const limit = async (confirmLimit?: string, max = 5, id = saved.wakeup.id) => {
 		const before = await Promise.all([snapshot(), slots(), wakes(), calls]);
 		let reading!: LimitReading;
-		await assert.rejects(async () => run(confirmLimit === undefined ? {} : { confirmLimit }), (error) => {
+		await assert.rejects(async () => run({ id, ...(confirmLimit === undefined ? {} : { confirmLimit }) }), (error) => {
 			const envelope = refusal(error);
 			reading = envelope.data?.limit as LimitReading;
 			assert.deepEqual(envelope, { error: past(max), data: { limit: reading } });
@@ -374,8 +387,9 @@ async function nowFixture({ commit, read, restart, preview }: Parameters<Paramet
 	wireDefaultModel({ settings: {}, saveSettings() {}, providers: { models: { getModel: () => ({}) } } as never,
 		host: {} as never, log() {}, followersChanged() {} });
 	await commit(async (tx) => { (await tx.doc(AgentDoc, ids.current as unknown as ConversationId)).model = { provider: "demo", modelId: "stored" }; });
-	const model = (id: string) => commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.model = { provider: "demo", modelId: id }; });
-	return { id, ids, run, denied, limit, change, approve, row, deps, runner, spend, model, settings, commit, wakes, slots,
+	const model = (id: string, provider = "demo", agent = lead) => commit(async (tx) => { (await tx.doc(Agents)).agents[agent]!.model = { provider, modelId: id }; });
+	return { id, ids, run, denied, limit, change, approve, row, deps, runner, spend, model, settings, commit, wakes, slots, make, logs,
+		notifications: () => notifications, rollback: (point: typeof rollback) => { rollback = point; }, failKind: () => { failure = true; },
 		restart: async () => { await restart(); wire(); await runner.recover(); },
 		target: (extra?: Parameters<typeof teamIn>[2]) => commit((tx) => teamIn(tx, ids, extra)),
 		bind: (value: string) => { digest = value; }, broken: (value: boolean) => { broken = value; },
@@ -498,4 +512,112 @@ await runNowTest("Run Now waits for its committed count and carries only confirm
 		await f.change((wake) => { wake.generation++; });
 	} finally { discard.resolve(); await refused; }
 	assert.deepEqual((await f.wakes())!.arrived[f.ids.current], [item]);
+});
+
+await runNowTest("Run Now refuses at the hourly cap or on a hidden entry without spending", async (f) => {
+	await f.approve(); await f.spend(5);
+	const confirmLimit = await f.limit();
+	await f.denied(unknown(f.id), { confirmLimit }, { ...mac, device: { standingIn: () => undefined, seesIn: () => false } });
+	const fill = (count: number) => f.commit(async (tx) => { (await tx.doc(Wakes)).woken[f.ids.current] = Array(count).fill(Date.now()); });
+	await fill(WAKES_PER_HOUR);
+	await f.denied("This lead has been woken 30 times this hour. Try again later.", { confirmLimit });
+	await fill(WAKES_PER_HOUR - 1);
+	assert.deepEqual(await f.run({ confirmLimit }), { ran: true, found: 0 });
+});
+
+await runNowTest("Run Now binds the wake-up, lead and provider independently", async (f) => {
+	await f.approve(); await f.spend(5); await f.model("same");
+	const token = await f.limit(), other = (await f.make()).wakeup.id;
+	await f.approve(other); await f.limit(token, 5, other);
+	await f.model("same", "another-provider"); await f.limit(token); await f.model("same");
+	await f.model("same", "demo", otherLead);
+	const swap = (agentId: string) => f.commit(async (tx) => {
+		(await tx.doc(Library)).conversations[f.ids.current]!.agentId = agentId;
+		await teamIn(tx, f.ids, { lead: agentId });
+	});
+	await swap(otherLead); await f.limit(token); await swap(lead);
+	assert.deepEqual(await f.run({ confirmLimit: token }), { ran: true, found: 0 });
+});
+
+for (const changed of ["proof", "device standing", "budget"] as const) await runNowTest(`Run Now rechecks ${changed} after awaited claim work`, async (f) => {
+	await f.approve(); await f.spend(5);
+	const confirmLimit = await f.limit();
+	let claim = false, lost = false;
+	f.deps.dispatch = async (...args) => { claim = true; return f.runner.dispatch(...args); };
+	const who = { provePerson: () => !lost || changed !== "proof", device: {
+		standingIn: () => lost && changed === "device standing" ? "revoked" : undefined, seesIn: () => true,
+	} };
+	f.deps.holdLimitConfirmation = async (...args) => {
+		const held = await holdLimitConfirmation(...args);
+		if (claim) { lost = true; if (changed === "budget") f.settings.dailyBudget = 0; }
+		return held;
+	};
+	await assert.rejects(f.run({ confirmLimit }, who), { message: changed === "budget" ? `${budget} Raise it in Usage to carry on.` : unknown(f.id) });
+	assert.equal((await f.row()).lastRun, null);
+	assert.deepEqual((await f.slots())?.items, {});
+});
+
+await runNowTest("Run Now reports a deleted reservation as unknown", async (f) => {
+	await f.approve();
+	f.deps.dispatch = async (...args) => {
+		await f.runner.changeAndCancel(async (tx) => { delete (await tx.doc(Wakeups)).items[f.id]; });
+		return f.runner.dispatch(...args);
+	};
+	await assert.rejects(f.run(), { message: unknown(f.id) });
+	assert.deepEqual((await f.slots())?.items, {});
+});
+
+await runNowTest("Run Now rolls back its reserve token and its completion, and records a kind failure as zero", async (f) => {
+	await f.approve(); await f.spend(5);
+	const confirmLimit = await f.limit();
+	f.rollback("reserve");
+	await f.denied(unavailable, { confirmLimit });
+	f.setResult(["uncommitted"]); f.rollback("complete");
+	await assert.rejects(f.run({ confirmLimit }), { message: unavailable });
+	assert.equal((await f.row()).lastRun, null);
+	assert.equal(f.notifications(), 0);
+	assert.deepEqual((await f.wakes())!.arrived, {});
+	f.failKind();
+	assert.deepEqual(await f.run({ confirmLimit: await f.limit() }), { ran: true, found: 0 });
+	assert.equal((await f.row()).lastRun?.outcome, "failed");
+	assert.equal(f.notifications(), 0);
+	assert.deepEqual(f.logs, [`Wake-up ${f.id} could not be checked.`, `Wake-up ${f.id} could not record its run.`]);
+});
+
+await runNowTest("Run Now stop during admission leaves no slot and releases the held token", async (f) => {
+	await f.approve(); await f.spend(5);
+	const confirmLimit = await f.limit();
+	let stopped!: Promise<void>;
+	f.deps.holdLimitConfirmation = async (...args) => {
+		const held = await holdLimitConfirmation(...args);
+		stopped = f.runner.stop();
+		return held;
+	};
+	await assert.rejects(f.run({ confirmLimit }), { message: unavailable });
+	await stopped;
+	assert.deepEqual((await f.slots())?.items ?? {}, {});
+	assert.equal((await f.row()).lastRun, null);
+	Object.assign(f.deps, createWakeRunner({ commit: f.commit, snapshot: async () => undefined }, assert.fail, finishRunIn), { holdLimitConfirmation });
+	assert.deepEqual(await f.run({ confirmLimit }), { ran: true, found: 0 });
+});
+
+await runNowTest("A claim retry keeps an already covered plan limit", async (f) => {
+	await f.approve(); await f.model("one"); await f.spend(5);
+	projectLimits({ features: [{ planLimits: () => [{ id: "demo", name: "Stand-in", plan: null, reports: "usage",
+		fetchedAt: Date.now(), windows: [{ id: "weekly", label: "This week", usedPercent: 90, resetsAt: null }] }] }] } as never, {} as never);
+	await f.commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.planShare = 80; });
+	const reading = async (run: Promise<unknown>, kind: string, max: number) => {
+		let got!: LimitReading;
+		await assert.rejects(run, (error) => {
+			got = refusal(error).data?.limit as LimitReading;
+			assert.equal(got?.limit, kind); assert.equal(got.max, max); return true;
+		});
+		return got.id;
+	};
+	const plan = await reading(f.run(), "planShare", 80);
+	const both = await reading(f.run({ confirmLimit: plan }), "dailySpend", 5);
+	f.deps.dispatch = async (...args) => { await f.spend(4); return f.runner.dispatch(...args); };
+	const retry = await reading(f.run({ confirmLimit: both }), "dailySpend", 4);
+	f.deps.dispatch = f.runner.dispatch;
+	assert.deepEqual(await f.run({ confirmLimit: retry }), { ran: true, found: 0 });
 });

@@ -308,6 +308,29 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	console.log("ok  exclusive run, pinned launch outside commit, typed completion, committed cancellation and restart recovery without replay");
 });
 
+await withWakeStore(async ({ commit, read, preview }) => {
+	const ids = await commit(projectIn);
+	await preview(); await commit((tx) => teamIn(tx, ids));
+	wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
+	defineWakeKind("stop-due-test", { isCheck: false, carriesOutsideText: false, check: async () => {},
+		binding: async () => ({ digest: "bound", handle: null }), run: async () => assert.fail("stopped timer invoked") });
+	const { wakeup } = await commit((tx) => saveWakeupIn(tx, { ...draft, kind: "stop-due-test" }));
+	let stopped!: Promise<void>;
+	const r = createWakeRunner({ snapshot: (doc) => read().snapshot(doc, context), commit: (fn) => commit(async (tx) => {
+		const doc = tx.doc.bind(tx);
+		const hook = mock.method(tx, "doc", async (...args: unknown[]) => {
+			const result = await Reflect.apply(doc, tx, args);
+			if ((args[0] as typeof Slots).definition?.kind === "pi2.wakeRunSlots" && !stopped) stopped = r.stop();
+			return result;
+		});
+		try { return await fn(tx); } finally { hook.mock.restore(); }
+	}) }, assert.fail);
+	assert.deepEqual(await r.reserve({ ...scope, id: wakeup.id, revision: wakeup.revision }), { ok: false, why: "unavailable" });
+	assert.ok(stopped); await stopped;
+	assert.deepEqual((await read().snapshot(Slots, context))?.items ?? {}, {});
+	console.log("ok  stop during first due slot read cannot report a reservation");
+});
+
 await withWakeStore(async ({ commit, read, restart, preview }) => {
 	const ids = await commit(projectIn);
 	await preview();
