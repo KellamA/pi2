@@ -17,9 +17,9 @@ if (installedState(join(import.meta.dirname, "..")) !== "current") {
 }
 
 const linux = new Set([
-	"addedmodels", "appattest", "cache", "chat", "codemode", "credentialsplatform", "earlystop", "everything", "exec", "github", "heed", "latepath", "limits",
-	"limitwait", "localmodels", "log", "look", "mcppath", "mcpreconnect", "modellists", "offered", "opening", "orchestrator", "pictures", "projectnotes",
-	"projectrules", "reading", "rules", "runcode", "sections", "shellpath", "socket", "testcopies", "versions", "wakes", "work",
+	"addedmodels", "appattest", "cache", "carryover", "chat", "codemode", "credentialsplatform", "earlystop", "everything", "exec", "github", "heed", "latepath", "limits",
+	"limitwait", "localmodels", "log", "look", "mcppath", "mcpreconnect", "modellists", "offered", "opening", "orchestrator", "pictures", "planwindows", "projectnotes",
+	"projectrules", "reading", "rules", "runcode", "sections", "shellpath", "sidechat", "socket", "testcopies", "versions", "wakes", "work",
 ]);
 // The one test "worker" leaves out: it tests Keychain items directly, which is a job for CI and for a Mac that is not
 // in real use (#1337). Named here so that the file it leaves out is counted, and said at the end of a run.
