@@ -55,7 +55,12 @@ func checkTeams(fixture: URL) async {
     // The wire normally excludes removed rows from `teams`. Check the sidebar excludes one even if received here.
     project["teams"] = teams + [removed]
     for part in ["handoffs", "reports", "proposals", "answered", "lookOvers"] { project[part] = [] as [String] }
-    project["wakeups"] = [["kind": "future-check", "pending": 1]]
+    let wake: [String: Any] = ["id": "u1", "projectId": "p1", "team": ids[0], "title": "Check", "words": "It fired", "kind": "future-check",
+                               "every": 5, "tell": "fired", "on": false, "allowed": false, "asking": NSNull(), "revision": 1, "nextRunAt": NSNull(),
+                               "lastRun": NSNull(), "failures": 0, "found": [], "pending": 1, "wokenThisHour": 0, "createdAt": 1, "updatedAt": 2,
+                               "createdBy": ["kind": "person"]]
+    let macCommand: [String: Any] = ["id": "u2", "kind": "command", "spec": ["command": "printf fixture", "variables": ["LABEL"], "when": "changed"]]
+    project["wakeups"] = [wake, ["id": "broken"], wake.merging(macCommand) { _, field in field }]
     project["topPaused"] = false
     project["releases"] = [["id": "r1", "teamId": ids[0], "ref": ["list": "pi2:p1", "number": 7], "state": "future-state"], ["id": "broken"]]
     project["loops"] = [["id": "l1", "kind": "future-loop", "teams": [ids[0], ids[1]], "since": 50, "count": 10], ["id": "broken"]]
@@ -65,7 +70,7 @@ func checkTeams(fixture: URL) async {
     let spend: [String: Any] = ["day": "2026-12-07", "agents": ["web": amount, "broken": ["tokens": 4]], "leads": ["web": amount],
                                "teams": [ids[0]: ["own": amount, "total": teamTotal], "broken": ["own": amount]], "unattributed": ["cost": 0, "tokens": 2]]
     project["spend"] = spend
-    project["data"] = [ids[0]: ["notes": ["note"]]]
+    project["data"] = [ids[0]: ["notes": ["revision": 0, "items": [] as [String]]]]
     project["futurePart"] = ["ignored": true]
     projects["p1"] = project
     laterEvent["projects"] = projects
@@ -74,11 +79,15 @@ func checkTeams(fixture: URL) async {
         fail("Teams: later parts did not decode as a new event")
     }
     expect(later.teams[1].madeBy.kind == "future-origin" && later.teams[1].paused?.by == "future-pause"
-           && later.wakeups?.first?["kind"] == .string("future-check"), "new kinds remain text")
+           && later.wakeups?.first?.kind == "future-check" && later.wakeups?.first?.spec == nil, "new kinds remain text")
+    if case .command(let spec) = later.wakeups?.last?.spec {
+        expect(later.wakeups?.map(\.id) == ["u1", "u2"] && spec.command == "printf fixture" && spec.variables == ["LABEL"] && spec.when == "changed",
+               "Mac receive path keeps the Mac spec and both ordered siblings")
+    } else { failures.append("Mac receive path needs explicit Mac context") }
     expect(later.teams[0].lookOverActive == "person" && later.teams[0].sharedWithYou?.first?.ownerTeam == ids[1]
            && later.teams[1].folderNow == nil, "later team fields and null folders")
     expect(later.handoffs == [] && later.reports == [] && later.proposals == [] && later.answered == []
-           && later.lookOvers == [] && later.data?[ids[0]]?["notes"] == .array([.string("note")]), "later raw parts survive unchanged")
+           && later.lookOvers == [] && later.data?[ids[0]]?.notes?.items == [] && later.data?[ids[0]]?.rules == nil, "sent-empty parts stay empty, missing rules stay absent")
     expect(later.topPaused == false && later.teams[1].paused?.at == 51 && later.removed?.first?.removedAt == 50,
            "top pause is independent of a paused child, and tombstones retain their removal timestamp")
     expect(later.releases?.map(\.id) == ["r1"] && later.releases?.first?.teamId == ids[0] && later.releases?.first?.ref.list == "pi2:p1"
@@ -148,7 +157,7 @@ func checkTeams(fixture: URL) async {
     project["topPaused"] = true
     let result: [String: Any] = ["preview": true, "projects": ["p1": project, "broken": ["depth": 3]]]
     transport.play(line(result.merging(["event": "teams"]) { before, _ in before }))
-    let decoded = try? JSONDecoder().decode(TeamsEvent.self, from: Data(line(result).utf8))
+    let decoded = try? TeamWireAudience.mac.decoder().decode(TeamsEvent.self, from: Data(line(result).utf8))
     expect(decoded != nil && session.teams == decoded, "teams.list and the event drop only broken project and team rows")
     expect(decoded?.projects.keys.sorted() == ["p1"] && decoded?.projects["p1"]?.teams.map(\.id) == [ids[1], ids[2]],
            "missing required keys, including required nullable ones, do not remove ordered siblings")
@@ -203,6 +212,18 @@ func checkTeams(fixture: URL) async {
     await change(true)
     await change(false, refusal: "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.")
     await change(false)
+
+    let wakes = #"{"event":"wakes","items":[{"key":"one","conversationId":21,"kind":"team","ref":"m1","label":"Report","startedAt":51,"state":"arrived"},{"key":"bad"},{"key":"two","conversationId":21,"kind":"future-kind","ref":"u1","label":"Check","startedAt":52,"state":"arrived"}],"held":[{"conversationId":21,"why":"limit","until":60},{"conversationId":21},{"conversationId":21,"why":"paused"},{"conversationId":21,"why":"future-hold"}],"leadCounts":{"21":{"thisHour":0,"today":4},"40":{"thisHour":-1,"today":0},"51":{"thisHour":1,"today":0},"not-an-id":{"thisHour":0,"today":0}}}"#
+    transport.play(wakes)
+    expect(session.wakes.map(\.kind) == ["team", "future-kind"] && session.wakeHolds.map(\.why) == ["limit", "paused", "future-hold"]
+           && session.wakeHolds.map(\.until) == [60, nil, nil], "wake items and multiple holds keep order, time and future tags")
+    expect(session.leadWakeCounts?.keys.sorted() == ["21", "51"] && session.leadWakeCounts?["21"]?.thisHour == 0
+           && session.leadWakeCounts?["21"]?.today == 4 && session.leadWakeCounts?["51"]?.today == 0, "only valid counts, including explicit zero")
+    transport.play(#"{"event":"wakes","items":[],"held":[]}"#)
+    expect(session.wakes.isEmpty && session.wakeHolds.isEmpty && session.leadWakeCounts == nil, "replacement without counts forgets old counts")
+    transport.play(wakes)
+    session.connect(Loopback())
+    expect(session.leadWakeCounts == nil, "new session does not inherit counts")
     if !failures.isEmpty { fail("Teams:\n  " + failures.joined(separator: "\n  ")) }
     print("pi2-client-check: Teams wire event, later parts, tree, names, marks, counts, and preview request and refusal")
 }
