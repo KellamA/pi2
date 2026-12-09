@@ -66,6 +66,46 @@ type HandoffRowMessage = Pick<TeamMessage, "id" | "kind" | "text" | "outcome" | 
 export type HandoffRow = Handoff & { messages: HandoffRowMessage[] };
 type DeviceSees = (target: DeviceTarget) => boolean;
 
+// Check required and nested fields before consulting device visibility. The projection still strips extra fields.
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const isText = (value: unknown): value is string => typeof value === "string";
+const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+
+function arrayOf<T>(value: unknown, valid: (item: unknown) => item is T): value is T[] {
+	if (!Array.isArray(value)) return false;
+	for (const item of value) if (!valid(item)) return false;
+	return true;
+}
+
+function isWorkRef(value: unknown): value is WorkRef {
+	return isObject(value) && isText(value.list) && isNumber(value.number);
+}
+
+function isHandoffMessage(value: unknown): value is HandoffRowMessage {
+	if (!isObject(value)) return false;
+	const { id, kind, text, at, given, outcome } = value;
+	return isText(id) && isText(text) && isNumber(at) && (kind === "message" || kind === "report" || kind === "ask" || kind === "cancel") &&
+		(outcome === undefined || outcome === "done" || outcome === "failed" || outcome === "blocked" || outcome === "progress") &&
+		(given === null || (isObject(given) && (given.by === "wake" || given.by === "read") && isNumber(given.at) && isNumber(given.conversationId)));
+}
+
+function isHandoffRow(value: unknown): value is HandoffRow {
+	if (!isObject(value)) return false;
+	const { id, projectId, from, to, title, state, createdAt, updatedAt, closedAt, refs, thread, messages } = value;
+	return isText(id) && isText(projectId) && isText(from) && isText(to) && isText(title) &&
+		(state === "open" || state === "done" || state === "failed" || state === "blocked" || state === "cancelled" || state === "ended") &&
+		isNumber(createdAt) && isNumber(updatedAt) && (closedAt === null || isNumber(closedAt)) &&
+		arrayOf(refs, isWorkRef) && arrayOf(thread, isText) && arrayOf(messages, isHandoffMessage);
+}
+
+function isTeamMessage(value: unknown): value is TeamMessage {
+	if (!isObject(value)) return false;
+	const { from, projectId, to, handoff } = value;
+	return isText(projectId) && isText(to) && (handoff === null || isText(handoff)) &&
+		isObject(from) && isText(from.team) && isText(from.agentId) && isNumber(from.conversationId) && isText(from.callId) &&
+		isHandoffMessage(value);
+}
+
 function messageFields({ id, kind, text, outcome, at, given }: HandoffRowMessage): HandoffRowMessage {
 	const row: HandoffRowMessage = { id, kind, text, at,
 		given: given === null ? null : { by: given.by, at: given.at, conversationId: given.conversationId } };
@@ -98,7 +138,7 @@ export function readHandoffRows(doc: Readonly<HandoffsDoc> | undefined, projectI
 /** Takes this part's own Mac value; the device applies its usual masking after visibility. */
 export function handoffRowsForDevice(value: unknown, sees: DeviceSees): HandoffRow[] | undefined {
 	if (!Array.isArray(value)) return undefined;
-	return (value as HandoffRow[]).filter(({ from, to }) => sees({ team: from }) && sees({ team: to }))
+	return value.filter(isHandoffRow).filter(({ from, to }) => sees({ team: from }) && sees({ team: to }))
 		.map((row) => handoffRow(row, row.refs.filter(({ list }) => sees({ list })), row.messages));
 }
 
@@ -118,7 +158,7 @@ export function readWatcherReports(doc: Readonly<HandoffsDoc> | undefined, proje
 
 export function watcherReportsForDevice(value: unknown, sees: DeviceSees): TeamMessage[] | undefined {
 	if (!Array.isArray(value)) return undefined;
-	return (value as TeamMessage[]).filter(({ from }) => sees({ team: from.team })).map(watcherReportRow);
+	return value.filter(isTeamMessage).filter(({ from }) => sees({ team: from.team })).map(watcherReportRow);
 }
 
 /** Keep the hand-off's title for unread messages. Never rewind the shared counter. */
@@ -492,7 +532,8 @@ async function teamTreeIn(tx: Tx, projectId: string, caller?: string) {
 
 type TeamTree = Awaited<ReturnType<typeof teamTreeIn>>;
 
-/** Pass admitted destination candidates in the commit that gives them. A foreign id is ignored, never discarded. */
+/** Pass admitted destination candidates in the commit that gives them. A foreign id is ignored, never discarded;
+ * messages for a still-related team wait even with no current conversation. */
 export async function giveTeamItems(tx: Tx, items: TeamItemsToGive, conversationId: number) {
 	const projectId = (await tx.doc(Library)).conversations[String(conversationId)]?.projectId;
 	if (projectId === undefined || items.ids.length === 0) return { given: [], letGo: [] };
