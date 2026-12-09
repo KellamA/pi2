@@ -50,9 +50,13 @@ const teamSpeaker = (asker: NeedAsker): string => {
  */
 export function leadNeedRefusal(id: string | undefined, by: NeedAnswerSite | undefined, need: LeadNeed | undefined): string | undefined {
 	if (id === undefined || id.trim() === "") return "Name the item to answer: need, as n12.";
-	if (need === undefined) return "This is no longer waiting: it was answered or withdrawn.";
 	const notYours = `${id} was not asked in your team: only the person answers it.`;
 	if (by === undefined || !by.current) return notYours;
+	const callerTeam = by.team?.id;
+	if (need === undefined || need.projectId !== by.projectId || (callerTeam !== undefined &&
+		(need.asker?.projectId !== by.projectId || !need.asker.path.some((team) => team.id === callerTeam)))) {
+		return "This is no longer waiting: it was answered or withdrawn.";
+	}
 	if (!by.answerQuestions) return `Answering for the person is off for ${by.team === null ? "Orchestrator" : shownName(by.team)}: ${id} waits for the person.`;
 
 	const asker = need.asker;
