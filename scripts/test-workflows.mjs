@@ -1652,6 +1652,7 @@ const SETUP_NODE = 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'
 const KEY_HOLDER_ACTIONS = {
 	'ci.yml': {
 		changes: [{ uses: CHECKOUT, with: ['fetch-depth: 2', 'persist-credentials: false'] }],
+		'engine-second-route': [],
 	},
 	'relay.yml': {
 		development: [{ uses: CHECKOUT, with: ['persist-credentials: false'] }, { uses: SETUP_NODE, with: ['node-version: 26'] }],
@@ -2996,7 +2997,7 @@ test('every action is pinned to a full commit, with its version beside it', () =
  * change, where a reviewer reads why; a job not listed may have at most the longest of its workflow's. Every job says how
  * long, since a job with none waits six hours, GitHub's default. */
 const TIMEOUT_CEILINGS = {
-	'ci.yml': { changes: 5, engine: 30, 'engine-linux': 20, transcript: 10, scripts: 10, relay: 10, 'relay-protocol': 30, app: 45, 'app-relay': 75, 'app-result': 5, 'relay-result': 5, iphone: 60 },
+	'ci.yml': { changes: 5, engine: 30, 'engine-second': 30, 'engine-second-route': 70, 'engine-linux': 20, transcript: 10, scripts: 10, relay: 10, 'relay-protocol': 30, app: 45, 'app-relay': 75, 'app-result': 5, 'relay-result': 5, iphone: 60 },
 	'release.yml': { test: 30, release: 60, draft: 10 },
 };
 
@@ -3168,6 +3169,7 @@ function routingFaults(text) {
 	const faults = [];
 	const expressions = new Map();
 	for (const [name, j] of jobs(text)) {
+		if (name === 'engine-second') continue; // Its separate gate is evaluated by the continuation tests.
 		const line = j.body.find(line => /^ {4}runs-on:/.test(line)) ?? '';
 		if (!/\bvars\./i.test(line)) {
 			if (ROUTED.has(name)) faults.push(`the job ${name} no longer reads a variable in its runs-on: take it off ROUTED`);
@@ -3482,6 +3484,140 @@ for (const { part, work, check, notNeeded } of CI_PARTS) test(`ci.yml: ${check} 
 			probe('invalid classifier cannot skip or pair', { ...passPair, plan, classifier, separate: 'skipped' }, 1);
 			probe('invalid classifier uses a successful standalone', { ...passPair, plan, classifier, separate: 'success' }, 0);
 		}
+	}
+});
+
+const secondRoute = 'engine-second-route';
+const planKey = 'needs.changes.outputs.engine_second';
+const routeResult = 'needs.engine-second-route.result';
+const routeFree = 'needs.engine-second-route.outputs.free';
+const secondContext = {
+	'github.event_name': 'pull_request', 'github.repository': 'owner/pi2', 'github.repository_owner': 'owner',
+	'github.event.pull_request.head.repo.full_name': 'owner/pi2', 'github.event.pull_request.user.login': 'owner',
+	'github.actor': 'owner', 'github.run_attempt': '1', 'vars.CI_MAC_RUNNER': 'pi2-mini',
+	'vars.CI_MAC_RUNNER_MORE': 'pi2-mini', 'vars.CI_MAC_RUNNER_SECOND': 'true',
+	'needs.changes.result': 'success', 'needs.changes.outputs.engine': 'true', [planKey]: 'iphone',
+	'needs.changes.outputs.runner': 'iphone', [routeResult]: 'success', [routeFree]: 'true',
+};
+const engineOn = (job, c) => ciEval(ciScalar(job.text, 4, 'runs-on').slice(1, -1), c);
+function secondProbe(step, env, answer = '') {
+	const run = spawnSync('/bin/bash', ['-e', '-o', 'pipefail', '-c', 'curl() { printf "%s" "$ANSWER"; return "${CURL_STATUS:-0}"; }\n' + step.code], {
+		env: { PATH: process.env.PATH, GITHUB_OUTPUT: '/dev/stdout', ANSWER: answer, ...env }, encoding: 'utf8', timeout: 3000,
+	});
+	assert.ifError(run.error);
+	assert.equal(run.status, 0, run.stderr);
+	return run.stdout.trim();
+}
+
+test('Engine continuation: opt-in only, one actual producer with the required name, no new ordinary dependency', () => {
+	const all = ciJobs();
+	const ordinary = all.get('engine');
+	const next = all.get('engine-second');
+	assert.deepEqual(ordinary.needs, ['changes'], 'ordinary Engine must not wait for routing or macOS siblings');
+	assert.deepEqual(next.needs, ['changes', secondRoute]);
+	assert.deepEqual(all.get(secondRoute).needs, ['changes']);
+	assert.equal(ciScalar(next.text, 8, 'working-directory'), ciScalar(ordinary.text, 8, 'working-directory'));
+	const engineSteps = j => hostedCISteps(j).map(s => s.replace(/^\s*#.*\n/gm, ''));
+	assert.deepEqual(engineSteps(next), engineSteps(ordinary), 'same Engine work and mini cleanup');
+	const step = ciStatusStep(all.get('changes'), 'engine-second');
+	assert.equal(ciScalar(all.get('changes').text, 6, 'engine_second'), '${{ steps.engine-second.outputs.primary }}');
+	for (const sw of ['', 'no', 'TRUE', 'true']) for (const primary of ['', 'engine', 'app', 'iphone', 'relay', 'other']) {
+		for (const [needed, label, more] of [['true', 'pi2-mini', 'pi2-mini'], ['false', 'pi2-mini', 'pi2-mini'],
+			['', 'pi2-mini', 'pi2-mini'], ['true', '', 'pi2-mini'], ['true', 'pi2-mini', 'other']]) {
+			const runs = ciEval(ciScalar(step.text, 8, 'if'), { 'vars.CI_MAC_RUNNER_SECOND': sw,
+				'steps.runner.outputs.runner': primary, 'steps.files.outputs.engine': needed });
+			assert.equal(runs, sw.toLowerCase() === 'true' && primary !== '' && primary !== 'engine' && needed !== 'false', 'skip opt-in step on the ordinary path');
+			const result = runs ? secondProbe(step, { SECOND: sw, PRIMARY: primary, ENGINE: needed, RUNNER_LABEL: label, MORE_LABEL: more }) : '';
+			const delayed = sw === 'true' && needed !== 'false' && label === 'pi2-mini' &&
+				(primary === 'app' || (more === label && ['iphone', 'relay'].includes(primary)));
+			assert.equal(result, delayed ? `primary=${primary}` : '', `switch=${sw}, primary=${primary}, needed=${needed}, labels=${label}/${more}`);
+			const c = { ...secondContext, [planKey]: delayed ? primary : '', 'needs.changes.outputs.runner': primary,
+				'needs.changes.outputs.engine': needed, 'vars.CI_MAC_RUNNER': label, 'vars.CI_MAC_RUNNER_MORE': more, 'vars.CI_MAC_RUNNER_SECOND': sw };
+			const names = [ordinary, next].map(j => ciEval(ciScalar(j.text, 4, 'name'), c));
+			assert.deepEqual(names.map(n => n === 'Engine (type-check and tests)'), [!delayed, delayed], 'exactly one required name');
+			assert.deepEqual([ordinary, next].map(j => jobCondition(j, c)), [needed !== 'false' && !delayed, delayed], 'exactly one needed producer');
+			assert.equal(jobCondition(all.get(secondRoute), c), delayed, 'no route job without an eligible primary');
+			if (!delayed) assert.equal(engineOn(ordinary, c), primary === 'engine' && label ? label : 'macos-26', 'switch off preserves ordinary routing');
+		}
+	}
+	const failed = { ...secondContext, 'needs.changes.result': 'failure', 'needs.changes.outputs.engine': '' };
+	assert.ok(jobCondition(ordinary, failed), 'unreadable plan still runs ordinary Engine');
+	assert.equal(jobCondition(next, failed), false);
+});
+
+test('Engine continuation: every trust gate and attempt limit applies to the probe and mini allocation', () => {
+	const all = ciJobs();
+	const route = all.get(secondRoute);
+	const next = all.get('engine-second');
+	for (const [key, bad] of Object.entries({
+		'github.event_name': 'push', 'github.event.pull_request.head.repo.full_name': 'fork/pi2',
+		'github.event.pull_request.user.login': 'someone', 'github.actor': 'someone', 'github.run_attempt': '2',
+		'vars.CI_MAC_RUNNER_SECOND': '', 'vars.CI_MAC_RUNNER': '',
+	})) {
+		const c = { ...secondContext, [key]: bad };
+		assert.equal(jobCondition(route, c), false, `${key}: no probe`);
+		assert.equal(engineOn(next, c), 'macos-26', `${key}: hosted despite carried free result`);
+	}
+	assert.equal(jobCondition(route, { ...secondContext, 'vars.CI_MAC_RUNNER_MORE': 'other' }), false, 'different primary label');
+	assert.equal(engineOn(next, secondContext), 'pi2-mini');
+	for (const state of ['failure', 'cancelled', 'skipped', '']) {
+		const c = { ...secondContext, [routeResult]: state };
+		assert.ok(jobCondition(next, c), `Engine still runs after route ${state}`);
+		assert.equal(engineOn(next, c), 'macos-26', state);
+	}
+	assert.equal(engineOn(next, { ...secondContext, [routeFree]: '' }), 'macos-26', 'no free result');
+});
+
+test('Engine continuation: the exact primary must succeed on the mini and exactly one matching runner must be free', () => {
+	const route = ciJobs().get(secondRoute);
+	const primary = ciStatusStep(route, 'primary');
+	const free = ciStatusStep(route, 'free');
+	assert.equal(ciScalar(route.text, 6, 'free'), '${{ steps.free.outputs.free }}');
+	assert.equal(free.key('if')?.value, "steps.primary.outputs.runner_id != ''", 'no status fetch without primary success');
+	const completed = { name: 'App (standalone)', status: 'completed', conclusion: 'success', runner_name: 'pi2-mini', runner_id: 7 };
+	const listing = jobs => JSON.stringify({ total_count: jobs.length, jobs });
+	const primaryState = data => secondProbe(primary, { PRIMARY: 'app' }, data);
+	assert.equal(primaryState(listing([completed])), 'runner_id=7');
+	for (const [key, value] of [['conclusion', 'failure'], ['conclusion', 'cancelled'], ['conclusion', 'skipped'],
+		['conclusion', null], ['runner_name', 'GitHub Actions'], ['runner_id', null], ['name', 'App (build)']]) {
+		assert.equal(primaryState(listing([{ ...completed, [key]: value }])), '', `primary ${key}=${value}`);
+	}
+	assert.equal(primaryState(listing([completed, completed])), '', 'ambiguous primary');
+	assert.equal(primaryState('invalid JSON'), '', 'unreadable primary');
+	for (const [word, name] of [['iphone', 'iPhone app (tests and Release build)'], ['relay', 'Relay protocol (standalone)']]) {
+		assert.equal(secondProbe(primary, { PRIMARY: word }, listing([completed, { ...completed, name }])), 'runner_id=7', word);
+	}
+	assert.equal(secondProbe(primary, { PRIMARY: 'app', CURL_STATUS: '28' }, listing([completed])), '', 'primary request timed out');
+	assert.match(primary.code, /\/runs\/\$GITHUB_RUN_ID\/attempts\/\$GITHUB_RUN_ATTEMPT\/jobs\?/);
+	const idle = { id: 7, status: 'online', busy: false, labels: [{ name: 'pi2-mini' }] };
+	const states = runners => JSON.stringify({ total_count: runners.length, runners });
+	const freeState = (data, token = 'fixture') => secondProbe(free,
+		{ RUNNER_LABEL: 'pi2-mini', PRIMARY_RUNNER_ID: '7', CI_RUNNER_STATUS_TOKEN: token }, data);
+	assert.equal(freeState(states([idle])), 'free=true');
+	for (const [why, data] of Object.entries({ busy: states([{ ...idle, busy: true }]), offline: states([{ ...idle, status: 'offline' }]),
+		duplicate: states([idle, { ...idle, id: 8, labels: [{ name: 'PI2-MINI' }] }]), different: states([{ ...idle, id: 8 }]), malformed: 'invalid JSON',
+		truncated: JSON.stringify({ total_count: 101, runners: [idle] }), missing: states([{ ...idle, busy: null }]) })) {
+		assert.equal(freeState(data), '', why);
+	}
+	assert.equal(freeState(states([idle]), ''), '', 'no status token');
+	assert.equal(secondProbe(free, { RUNNER_LABEL: 'pi2-mini', PRIMARY_RUNNER_ID: '7',
+		CI_RUNNER_STATUS_TOKEN: 'fixture', CURL_STATUS: '28' }, states([idle])), '', 'free request timed out');
+});
+
+test('Engine continuation: two status-fetch steps only; no checkout or PR code in the continuation decision', () => {
+	const all = ciJobs();
+	const route = all.get(secondRoute);
+	assert.equal(ciScalar(route.text, 4, 'runs-on'), 'ubuntu-latest');
+	assert.deepEqual(route.permissions, { actions: 'read' });
+	assert.deepEqual([...all].flatMap(([id, j]) => steps(j).filter(namesSecrets).map(s => `${id}/${/id: ([\w-]+)/.exec(s)?.[1]}`)),
+		['changes/runners', `${secondRoute}/free`]);
+	assert.deepEqual(actionSteps(route), [], 'no checkout or action at all');
+	assert.equal(steps(route).length, 2);
+	for (const id of ['primary', 'free']) {
+		const code = ciStatusStep(route, id).code;
+		const programs = readShell(code).filter(unit => !unit.data).flatMap(unit => commandsOf(unit.tokens))
+			.map(cmd => cmd.words.find(w => !/^[A-Za-z_]\w*=/.test(w.text))?.text).filter(Boolean);
+		for (const program of programs) assert.ok(['printf', 'curl', 'jq', 'exit', 'sleep'].includes(program), `${id}: unexpected program ${program}`);
 	}
 });
 
