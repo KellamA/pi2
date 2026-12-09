@@ -23,6 +23,7 @@ import { Agents, Library } from "../src/state.ts";
 import { pinnedTeamOf, putMember, putTeam, scheduleLead, STANDING_UNREADABLE, Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
 import { checkQueuedWakeInput, leadSubmitGate } from "../src/wakeadmission.ts";
+import { leadCountsIn, wakePlacementsIn, wokenThisHour } from "../src/wakeuprows.ts";
 import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
 import { defineWakeKind, saveWakeupIn } from "../src/wakeups.ts";
 import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeCapIn, wakeUp, Wakes, wakes as wakesFeature, watch } from "../src/wakes.ts";
@@ -810,6 +811,7 @@ for (const receipt of [false, true]) await fixture(async (store) => {
 		const lookup = mock.method(read(), "conversation", async () => conv);
 		await commit((tx) => arriveIn(tx, f.current, wake, from)); await arrivedIn(f.current);
 		const plain = await given();
+		assert.deepEqual(plain.data, { items: [{ kind: wake.kind, ref: wake.ref, label: wake.label, ended: wake.ended }] });
 		assert.equal(captured.mock.callCount(), 1);
 		lookup.mock.restore(); captured.mock.restore();
 		const first = await see(f.current);
@@ -830,7 +832,9 @@ for (const receipt of [false, true]) await fixture(async (store) => {
 			await arrivedIn(b.current);
 			const placed = (await eventually(() => b.entry(b.current, key), Boolean, "provenance places the wake behind wholly held input"))!;
 			const { id: _old, ...plainEntry } = plain, { id: _new, ...placedEntry } = placed;
-			assert.equal(comparable(placedEntry), comparable(plainEntry), "the stored entry is unchanged by queued provenance");
+			assert.equal(comparable(placedEntry), comparable({ ...plainEntry, data: receipt ? { ...(plain.data as object), automatic: true } : plain.data }),
+				"only an automatic gated batch marks its transcript entry");
+			assert.equal((await fresh.commit((tx) => leadCountsIn(tx, Date.now())))?.[b.current]?.today, receipt ? 1 : 0);
 			wireConversationEvents({ providers: { models: {} } as never, host: { features: [] } as never, context, log() {}, conversation: async () => to,
 				followedModel: () => undefined, chatWeb: () => false });
 			const event = await see(b.current);
@@ -845,6 +849,58 @@ for (const receipt of [false, true]) await fixture(async (store) => {
 		await conv.abort(context);
 	} finally { setLibrary({ conversations: {} }); }
 }, receipt ? "receipt wake queued provenance" : "person wake queued provenance");
+
+await fixture(async (store) => {
+	const { commit } = store;
+	const f = await placement(store, true, Date.now(), () => true);
+	const counts = () => commit((tx) => leadCountsIn(tx, Date.now()));
+	await commit(async (tx) => {
+		(await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = 11;
+		await arriveIn(tx, f.current, item("automatic", "wakeup"));
+		await arriveIn(tx, f.current, item("person", "answer"), { person: true });
+	});
+	await arrivedIn(f.current);
+	const entry = await f.given(f.current, "automatic", "give automatic and personal items together");
+	assert.deepEqual(entry.data, { automatic: true, items: [
+		{ kind: "wakeup", ref: "automatic", label: "automatic", ended: "arrived" },
+		{ kind: "answer", ref: "person", label: "person", ended: "arrived" },
+	] });
+	assert.deepEqual((await counts())?.[f.current], { thisHour: 1, today: 1 });
+	assert.equal(await commit(async (tx) => wokenThisHour("automatic", (await wakePlacementsIn(tx, f.current))!, Date.now())), 1);
+	const { conversation: fresh } = await f.fresh.handlers!["teams.startFresh"]!({ teamId: team }, undefined as never) as { conversation: number };
+	await store.restart();
+	assert.deepEqual((await counts())?.[fresh], { thisHour: 1, today: 0 }, "Start fresh inherits cap stamps, not the day");
+	assert.ok(!Object.hasOwn((await counts())!, f.current));
+	assert.equal(await commit(async (tx) => wokenThisHour("automatic", (await wakePlacementsIn(tx, fresh))!, Date.now())), 0);
+}, "mixed gated wake counts and Start fresh", { checkQueuedInput: queuedWakeGate });
+
+for (const gated of [false, true]) await fixture(async ({ commit, read, ...store }) => {
+	const f = await placement({ commit, read, ...store }, true, Date.now(), () => gated);
+	const conv = (await read().conversation(chat(f.other), context))!;
+	const key = "steered";
+	await commit(async (tx) => {
+		(await tx.doc(Library)).conversations[f.other]!.parent = f.root;
+		(await tx.doc(LiveDoc, conv.id)).compactions = [{ taskId: "test-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+		await arriveIn(tx, f.other, item(key, "wakeup"));
+	});
+	await f.refresh(); f.busy(true);
+	await arrivedIn(f.other);
+	await eventually(() => read().snapshot(InboxDoc, conv.id, context), (doc) => doc?.items.length === 1, "the steer waits in the inbox");
+	assert.deepEqual(await commit((tx) => wakePlacementsIn(tx, f.other)), [], "a queued steer is not yet a wake placement");
+	await commit(async (tx) => {
+		delete (await tx.doc(LiveDoc, conv.id)).compactions;
+		await conv.submit(tx, { type: "continue" });
+	});
+	const got = await commit(async (tx) => {
+		const submission = await tx.submissionByRequest(conv.id, `steer:${f.other}:${key}`);
+		assert.ok(submission?.entry !== undefined);
+		return tx.entry(submission.entry);
+	});
+	assert.deepEqual(got?.data, { items: [{ kind: "wakeup", ref: key, label: key, ended: "arrived" }], steered: true,
+		...(gated ? { automatic: true } : {}) });
+	assert.equal((await commit((tx) => wakePlacementsIn(tx, f.other)))?.[0]?.automatic, gated);
+	await conv.abort(context);
+}, gated ? "gated steer marks its placed entry" : "ungated steer keeps its entry data");
 
 await fixture(async (store) => {
 	const f = await placement(store);
