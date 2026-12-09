@@ -31,7 +31,7 @@ func checkTeams(fixture: URL) async {
     } else { failures.append("repository list choice missing") }
     expect(original.teams.allSatisfy { $0.watcher == nil && $0.confirmedName == nil && $0.paused == nil && $0.lookOverActive == nil && $0.sharedWithYou == nil }, "absent or null team fields stay absent")
     expect(original.handoffs == nil && original.reports == nil && original.wakeups == nil && original.proposals == nil
-           && original.answered == nil && original.lookOvers == nil && original.removed == nil && original.releases == nil
+           && original.answered == nil && original.lookOvers == nil && original.topPaused == nil && original.removed == nil && original.releases == nil
            && original.loops == nil && original.spend == nil && original.data == nil && original.adoptions == nil,
            "absent later parts stay absent")
 
@@ -54,9 +54,16 @@ func checkTeams(fixture: URL) async {
     project["removed"] = [removed]
     // The wire normally excludes removed rows from `teams`. Check the sidebar excludes one even if received here.
     project["teams"] = teams + [removed]
-    for part in ["handoffs", "reports", "proposals", "answered", "lookOvers", "releases", "loops", "adoptions"] { project[part] = [] as [String] }
+    for part in ["handoffs", "reports", "proposals", "answered", "lookOvers"] { project[part] = [] as [String] }
     project["wakeups"] = [["kind": "future-check", "pending": 1]]
-    project["spend"] = ["anything": 1]
+    project["topPaused"] = false
+    project["releases"] = [["id": "r1", "teamId": ids[0], "ref": ["list": "pi2:p1", "number": 7], "state": "future-state"], ["id": "broken"]]
+    project["loops"] = [["id": "l1", "kind": "future-loop", "teams": [ids[0], ids[1]], "since": 50, "count": 10], ["id": "broken"]]
+    project["adoptions"] = [["teamId": ids[0], "formerProject": "source", "canReverse": false], ["teamId": "broken"]]
+    let amount = ["cost": 1.25, "tokens": 10] as [String: Any]
+    let spend: [String: Any] = ["day": "2026-12-07", "agents": ["web": amount, "broken": ["tokens": 4]], "leads": ["web": amount],
+                               "teams": [ids[0]: ["own": amount, "total": amount], "broken": ["own": amount]], "unattributed": ["cost": 0, "tokens": 2]]
+    project["spend"] = spend
     project["data"] = [ids[0]: ["notes": ["note"]]]
     project["futurePart"] = ["ignored": true]
     projects["p1"] = project
@@ -70,9 +77,24 @@ func checkTeams(fixture: URL) async {
     expect(later.teams[0].lookOverActive == "person" && later.teams[0].sharedWithYou?.first?.ownerTeam == ids[1]
            && later.teams[1].folderNow == nil, "later team fields and null folders")
     expect(later.handoffs == [] && later.reports == [] && later.proposals == [] && later.answered == []
-           && later.lookOvers == [] && later.releases == [] && later.loops == [] && later.adoptions == []
-           && later.spend?["anything"] == .number(1) && later.data?[ids[0]]?["notes"] == .array([.string("note")])
-           && later.removed?.first?.removedAt == 50, "present later parts keep empty and nonempty payloads")
+           && later.lookOvers == [] && later.data?[ids[0]]?["notes"] == .array([.string("note")]), "later raw parts survive unchanged")
+    expect(later.topPaused == false && later.teams[1].paused?.at == 51 && later.removed?.first?.removedAt == 50,
+           "top pause is independent of a paused child, and tombstones retain their removal timestamp")
+    expect(later.releases?.map(\.id) == ["r1"] && later.releases?.first?.teamId == ids[0] && later.releases?.first?.ref.list == "pi2:p1"
+           && later.releases?.first?.ref.number == 7 && later.releases?.first?.state == "future-state", "release state, reference and row isolation")
+    expect(later.loops?.map(\.id) == ["l1"] && later.loops?.first?.kind == "future-loop" && later.loops?.first?.wakeup == nil
+           && later.loops?.first?.teams == [ids[0], ids[1]] && later.loops?.first?.count == 10 && later.loops?.first?.since == 50,
+           "an unknown loop stays typed but is not treated as a check or exchange")
+    expect(later.adoptions?.map(\.id) == [ids[0]] && later.adoptions?.first?.formerProject == "source"
+           && later.adoptions?.first?.canReverse == false, "adoption keeps its source and explicit reversal status")
+    expect(later.spend?.day == "2026-12-07" && later.spend?.agents.keys.sorted() == ["web"] && later.spend?.leads["web"]?.cost == 1.25
+           && later.spend?.teams.keys.sorted() == [ids[0]] && later.spend?.teams[ids[0]]?.own.tokens == 10
+           && later.spend?.teams[ids[0]]?.total.cost == 1.25 && later.spend?.unattributed.tokens == 2, "spend preserves measured values and drops only broken rows")
+    transport.play(line(["event": "usage", "models": [], "agents": [], "conversations": [], "days": [],
+                         "total": amount, "today": amount, "budget": [:], "overBudget": false,
+                         "teamSpend": ["p1": spend, "broken": ["day": "2026-12-07"]]]))
+    expect(session.usage?.teamSpend?.keys.sorted() == ["p1"] && session.usage?.teamSpend?["p1"] == later.spend,
+           "usage hands on the same spending projection and drops a broken project alone")
 
     transport.play(#"{"event":"activity","runs":[{"conversationId":21,"rootConversationId":21,"title":"","status":"working","since":1},{"conversationId":40,"rootConversationId":40,"title":"","status":"waiting","since":2},{"conversationId":51,"rootConversationId":21,"title":"","status":"working","since":3}]}"#)
     transport.play(#"{"event":"needs","items":[{"id":"n1","kind":"question","conversationId":21,"rootConversationId":21,"title":"","rootTitle":"","blocking":false,"createdAt":1},{"id":"n2","kind":"decision","conversationId":21,"rootConversationId":21,"title":"","rootTitle":"","blocking":false,"createdAt":2},{"id":"n3","kind":"question","conversationId":51,"rootConversationId":21,"title":"","rootTitle":"","blocking":true,"createdAt":3}]}"#)
@@ -106,6 +128,33 @@ func checkTeams(fixture: URL) async {
     transport.play(#"{"event":"teams","preview":false,"projects":{}}"#)
     expect(session.teams?.projects.isEmpty == true, "the next event replaces the whole snapshot")
 
+    // The event and a teams.list result share the same content, with no event tag in a result.
+    var missingLead = teams[0]
+    missingLead.removeValue(forKey: "lead")
+    var missingConversation = teams[0]
+    missingConversation.removeValue(forKey: "conversation")
+    var missingOrigin = teams[0]
+    missingOrigin["madeBy"] = ["kind": "joined"]
+    var joined = teams[2]
+    joined["madeBy"] = ["kind": "joined", "project": "source"]
+    joined["ownedListId"] = "pi2:source"
+    joined["sharedFiles"] = [["path": "README.md", "readers": [ids[0]]], ["path": "broken"]]
+    project["teams"] = [missingLead, teams[1], missingConversation, missingOrigin, joined]
+    project["removed"] = [missingLead, removed]
+    project["topPaused"] = true
+    let result: [String: Any] = ["preview": true, "projects": ["p1": project, "broken": ["depth": 3]]]
+    transport.play(line(result.merging(["event": "teams"]) { before, _ in before }))
+    let decoded = try? JSONDecoder().decode(TeamsEvent.self, from: Data(line(result).utf8))
+    expect(decoded != nil && session.teams == decoded, "teams.list and the event drop only broken project and team rows")
+    expect(decoded?.projects.keys.sorted() == ["p1"] && decoded?.projects["p1"]?.teams.map(\.id) == [ids[1], ids[2]],
+           "missing required keys, including required nullable ones, do not remove ordered siblings")
+    let listed = decoded?.projects["p1"]
+    expect(listed?.topPaused == true && listed?.removed?.map(\.id) == [ids[3]], "list result carries top pause and isolated tombstones")
+    expect(listed?.teams.last?.madeBy.project == "source" && listed?.teams.last?.ownedListId == "pi2:source"
+           && listed?.teams.last?.sharedFiles?.map(\.path) == ["README.md"]
+           && listed?.teams.last?.sharedFiles?.first?.readers == [ids[0]], "Mac row keeps adoption origin, owned list and valid outgoing shares")
+
+    transport.play(#"{"event":"teams","preview":false,"projects":{}}"#)
     // The Settings binding uses this exact request and reads only session.teams.preview back. The reply alone is not
     // a snapshot. Test success and refusal through the session's real request/answer path.
     func change(_ on: Bool, refusal: String? = nil) async {
