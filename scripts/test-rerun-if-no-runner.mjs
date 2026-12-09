@@ -156,7 +156,7 @@ const appResult = { ...app, id: 5, labels: ['ubuntu-latest'], runner_name: 'GitH
 const relayResult = { ...appResult, id: 6, name: 'Relay (protocol test)' };
 const sourceNote = (source, result = 'cancelled') => annotation(`CI result source: ${source} (${result})`);
 // GitHub's runner annotates the reporter's exit 1 in addition to the reporter's own error.
-const reporterNotes = source => [sourceNote(source), annotation('Process completed with exit code 1.')];
+const reporterNotes = (source, result) => [sourceNote(source, result), annotation('Process completed with exit code 1.')];
 const pairedNotes = { 4: [annotation(missedHosted)], 5: reporterNotes('app-relay'), 6: reporterNotes('app-relay') };
 const pairedMiss = { jobs: [appResult, relayResult, pair], annotations: pairedNotes };
 const refused = { output: /^Not every failed job ended for want of a hosted runner/m };
@@ -177,14 +177,29 @@ fixture('an unacquired hosted pair retries even though both required reporters f
 fixture('a hosted retry counts the producer, not its two failed reporters', pairedMiss, {
 	dry: true, output: /Would rerun 1 checks that no hosted runner took/,
 });
+const abandonedPair = {
+	...pairedMiss, annotations: { ...pairedNotes, 5: reporterNotes('app-relay', 'abandoned'),
+		6: reporterNotes('app-relay', 'abandoned') },
+};
+fixture('an unacquired hosted pair retries when both reporters say abandoned', abandonedPair, { post: true });
 for (const [work, key, reporter] of [
 	['App (standalone)', 'app', appResult], ['Relay protocol (standalone)', 'relay-protocol', relayResult],
 ]) {
-	fixture(`unacquired ${work} retries with its failed reporter`, {
-		jobs: [{ ...hosted, name: work }, reporter],
-		annotations: { 4: [annotation(missedHosted)], [reporter.id]: reporterNotes(key) },
-	}, { post: true });
+	for (const result of ['cancelled', 'abandoned']) {
+		fixture(`unacquired ${work} retries when its reporter says ${result}`, {
+			jobs: [{ ...hosted, name: work }, reporter],
+			annotations: { 4: [annotation(missedHosted)], [reporter.id]: reporterNotes(key, result) },
+		}, { post: true });
+	}
 }
+fixture('an abandoned report is not excused by an unrelated hosted miss', {
+	jobs: [appResult, relayResult, { ...pair, conclusion: 'success', runner_id: 42, runner_name: 'GitHub Actions',
+		steps: [{ conclusion: 'success' }] }, { ...hosted, id: 7, name: 'Other hosted check' }],
+	annotations: { ...abandonedPair.annotations, 4: [], 7: [annotation(missedHosted)] },
+}, refused);
+fixture('a skipped report is not excused even for an unacquired hosted pair', {
+	...pairedMiss, annotations: { ...pairedNotes, 5: reporterNotes('app-relay', 'skipped') },
+}, refused);
 fixture('the paired controller leaves ordinary build/test failures alone', {
 	...pairedMiss, jobs: [appResult, relayResult, { ...pair, conclusion: 'failure', runner_id: 42, steps: [resultStep] }],
 }, refused);
