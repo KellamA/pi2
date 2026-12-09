@@ -1497,7 +1497,7 @@ private struct DeviceLogRow: View {
             .foregroundStyle(Theme.tx2)
             Text(verbatim: outcome)
                 .font(.caption)
-                .foregroundStyle(entry.outcome == "done" ? Theme.tx3 : Theme.bad)
+                .foregroundStyle(DeviceLogWords.outcome(entry.outcome, why: entry.why).isNeutral ? Theme.tx3 : Theme.bad)
                 .lineLimit(3)
                 .help(Text(verbatim: outcome))
             if let original = entry.originalWording {
@@ -1523,10 +1523,11 @@ private struct DeviceLogRow: View {
     }
 
     private var outcome: String {
-        switch entry.outcome {
-        case "refused": "refused" + (entry.why.map { ": \($0)" } ?? "")
-        case "failed": "failed" + (entry.why.map { ": \($0)" } ?? "")
-        default: entry.why ?? entry.outcome
+        switch DeviceLogWords.outcome(entry.outcome, why: entry.why) {
+        case .done: entry.why ?? "done"
+        case .refused: "refused" + (entry.why.map { ": \($0)" } ?? "")
+        case .failed: "failed" + (entry.why.map { ": \($0)" } ?? "")
+        case .waiting(let words), .notKnown(let words): words
         }
     }
 

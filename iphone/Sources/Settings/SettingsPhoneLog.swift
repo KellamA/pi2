@@ -11,7 +11,7 @@ struct PhoneLogEntry: Decodable, Equatable {
     let method: String
     /// The session or item was opened under Face ID.
     let presence: Bool
-    /// `done`, `refused` or `failed`.
+    /// The request may still be waiting or its outcome may not be known.
     let outcome: String
     let why: String?
     /// Refusals of the same request for the same reason within a minute, made one entry: how many, and the last's time.
@@ -19,7 +19,7 @@ struct PhoneLogEntry: Decodable, Equatable {
     let lastAt: Double?
     /// A request that widened what agents may do, of which the Mac told the person.
     let widens: Bool?
-    let logFormat: Int?
+    let logFormat: DeviceLogFormat?
     let action: String?
     let labels: [DeviceLogLabel]?
 }
@@ -30,10 +30,11 @@ enum PhoneLogWords {
     /// How an entry ended, with the words the iPhone was answered where it was refused or failed.
     static func outcome(_ entry: PhoneLogEntry) -> String {
         let why = entry.why?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
-        switch entry.outcome {
-        case "refused": return "Refused" + (why.map { ": \($0)" } ?? "")
-        case "failed": return "Failed" + (why.map { ": \($0)" } ?? "")
-        default: return why ?? "Done"
+        switch DeviceLogWords.outcome(entry.outcome, why: entry.why) {
+        case .done: return why ?? "Done"
+        case .refused: return "Refused" + (why.map { ": \($0)" } ?? "")
+        case .failed: return "Failed" + (why.map { ": \($0)" } ?? "")
+        case .waiting(let words), .notKnown(let words): return words
         }
     }
 
@@ -258,7 +259,7 @@ struct SettingsPhoneLog: View {
     }
 }
 
-/// One entry: what it was, when and how, and how it ended, red where it was refused or failed.
+/// One entry: what it was, when and how, and how it ended, red for refusals, failures and unknown outcomes.
 private struct SettingsPhoneLogRow: View {
     let entry: PhoneLogEntry
 
@@ -278,7 +279,7 @@ private struct SettingsPhoneLogRow: View {
                 .monospacedDigit()
             Text(PhoneLogWords.outcome(entry))
                 .font(.footnote)
-                .foregroundStyle(entry.outcome == "done" ? Color.secondary : Color.red)
+                .foregroundStyle(DeviceLogWords.outcome(entry.outcome, why: entry.why).isNeutral ? Color.secondary : Color.red)
         }
         .accessibilityElement(children: .combine)
     }
