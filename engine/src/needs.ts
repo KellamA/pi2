@@ -98,6 +98,7 @@ export type NeedsDoc = {
 	/** Kept apart from the built-in store's readers. Absent until the first registered card is put. */
 	registeredItems?: Record<string, RegisteredStoredNeed>;
 	origins?: Record<string, NeedOrigin>;
+	leadReceipts?: Record<string, LeadReceipt>;
 };
 
 const emptyNeeds = (): NeedsDoc => ({ items: {}, next: 1 });
@@ -521,16 +522,20 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 		// Until the issue that puts this kind registers what its answer does (12.1), nothing could act on it: the answer is
 		// refused rather than lost, and the item stays.
 		if (handler === undefined) throw new Error(`pi² cannot act on an answer to ${NAMED[need.kind]} yet`);
-		const taken = JSON.parse(JSON.stringify(need)) as AnyStoredNeed;
-		delete items[id];
-		const outcome = await handler(tx, taken as never, answer as never);
-		if (outcome?.keep === true) items[id] = taken;
-		else if (doc.origins !== undefined) clearNeedOrigin(doc, id);
-		return outcome;
+		return takeStoredIn(doc, items, id, need, (taken) => handler(tx, taken as never, answer as never));
 	}, engine.context());
 	await reload();
 	await outcome?.after?.();
 	return outcome?.held === undefined ? {} : { held: true, limit: outcome.held };
+}
+
+async function takeStoredIn<N extends AnyStoredNeed>(doc: NeedsDoc, items: Record<string, AnyStoredNeed>, id: string, need: N, act: (taken: N) => Promise<AnswerOutcome | undefined>): Promise<AnswerOutcome | undefined> {
+	const taken = JSON.parse(JSON.stringify(need)) as N;
+	delete items[id];
+	const outcome = await act(taken);
+	if (outcome?.keep === true) items[id] = taken;
+	else if (doc.origins !== undefined) clearNeedOrigin(doc, id);
+	return outcome;
 }
 
 // ---- Questions and decisions: the answer wakes the conversation that asked
@@ -651,6 +656,7 @@ export async function askedInFor(conversationId: number, tx?: Tx): Promise<WireB
 export async function leadAnswerSiteIn(tx: Tx, conversationId: number): Promise<NeedAnswerSite | undefined> {
 	const by = await askingSite(conversationId, tx);
 	if (by?.source.kind !== "lead" || !by.source.current) return;
+	if ((await tx.doc(Projects)).projects[by.projectId]?.archivedAt !== undefined) return;
 	const team = by.path.at(-1) ?? null;
 	return { projectId: by.projectId, team, current: true, answerQuestions: !by.watcher && (await effectiveSwitches(team?.id ?? by.projectId, tx)).answerQuestions };
 }
@@ -708,7 +714,133 @@ async function recordNeedNews(tx: Tx, doc: NeedsDoc, need: AnyStoredNeed, ask?: 
 			await addTeamNews(tx, recipient, { kind: "need", text: status, ref: need.id, at: need.createdAt });
 		}
 	}
-	if (origin.asked !== undefined || origin.news !== undefined) (doc.origins ??= {})[need.id] = origin;
+	if (origin.asked !== undefined || origin.news !== undefined) {
+		// Assign the first entry with the bucket; a durable draft copies the object assigned to it.
+		if (doc.origins === undefined) doc.origins = { [need.id]: origin };
+		else doc.origins[need.id] = origin;
+	}
+}
+
+// ---- Lead list, claim and receipts (no production caller until cutover)
+
+/** Identity from the tool execution, not its arguments or a previous list. */
+export type LeadNeedCaller = { conversationId: number; taskId: TaskId; callId: string };
+export type LeadNeedListRow = {
+	id: string; kind: "question" | "decision"; question: string; askedBy: string;
+	conversationId: number; source: "lead" | "subchat"; choices: Choice[]; words: boolean;
+};
+export type AnsweredRow = {
+	need: string; kind: "question" | "decision"; question: string; askedBy: string;
+	lead: string; team?: string; confirmedName?: string; answer: string; at: number;
+};
+type LeadReceipt = { status: string; row: AnsweredRow; refs: { projectId: string; asker: number; answerer: number } };
+export type ArriveLeadAnswerIn = (tx: Tx, input: {
+	needId: string; conversationId: number; submissionId?: number; label: string; text: string; relay?: { label: string; text: string };
+}) => Promise<void>;
+
+type QuestionOrDecision = Extract<StoredNeed, { kind: "question" | "decision" }>;
+const questionOrDecision = (need: AnyStoredNeed): need is QuestionOrDecision => need.kind === "question" || need.kind === "decision";
+const askingName = (asker: NeedAsker) => {
+	if (asker.source.kind === "subchat") return asker.agentName || "An agent";
+	const team = asker.path.at(-1);
+	return team === undefined ? "Orchestrator" : team.confirmedName || team.id;
+};
+
+export async function listLeadNeedsIn(tx: Tx, by: Pick<LeadNeedCaller, "conversationId">): Promise<LeadNeedListRow[]> {
+	const site = await leadAnswerSiteIn(tx, by.conversationId);
+	const rows: LeadNeedListRow[] = [];
+	for (const need of Object.values((await needsIn(tx)).items).sort(oldestFirst)) {
+		const facts = await leadNeedIn(tx, need.id);
+		if (leadNeedRefusal(need.id, site, facts) !== undefined || !questionOrDecision(need)) continue;
+		const asker = facts!.asker!;
+		rows.push({ id: need.id, kind: need.kind, question: need.question, askedBy: askingName(asker), conversationId: need.conversationId,
+			source: asker.source.kind === "subchat" ? "subchat" : "lead",
+			choices: need.kind === "decision" ? need.choices.map(({ id, label }) => ({ id, label })) : [], words: need.kind === "question" || need.words });
+	}
+	return rows;
+}
+
+function leadAnswer(need: QuestionOrDecision, answer: { text?: string; choice?: string }): { said: string; choice: boolean } {
+	const { text, choice } = answer;
+	if (text !== undefined && choice !== undefined) throw new Error("Give either text or choice, not both.");
+	if (need.kind === "decision") {
+		if (choice !== undefined || (!need.words && text === undefined)) {
+			const found = need.choices.find(({ id }) => id === choice);
+			if (found === undefined) throw new Error(`Choose one of ${need.id}'s choices by its id: ${need.choices.map(({ id }) => id).join(", ")}.`);
+			return { said: found.label, choice: true };
+		}
+		if (!need.words) throw new Error(`${need.id} takes one of its choices, not words.`);
+	}
+	if (typeof text !== "string" || text.trim() === "" || text.length > MAX_ANSWER) throw new Error("An answer must be 1 to 20,000 characters.");
+	return { said: text, choice: false };
+}
+
+const displayAnswer = (answer: string) => answer.length <= 2_000 ? answer : `${answer.slice(0, 1_999)}…`;
+
+/** Cutover supplies live reference visibility for the recipient; a stored label does not establish visibility. */
+export async function leadAnsweredIn(tx: Tx, visible: (tx: Tx, refs: Readonly<LeadReceipt["refs"]>, row: Readonly<AnsweredRow>) => Promise<boolean>, now = Date.now()): Promise<AnsweredRow[]> {
+	const day = 24 * 60 * 60 * 1000;
+	const receipts = Object.values((await needsIn(tx)).leadReceipts ?? {}).filter(({ row }) => row.at >= now - 7 * day && row.at <= now);
+	const rows: AnsweredRow[] = [];
+	for (const { row, refs } of receipts.sort((a, b) => b.row.at - a.row.at || Number(b.row.need.slice(1)) - Number(a.row.need.slice(1)))) {
+		if (!(await visible(tx, refs, row))) continue;
+		const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = row;
+		rows.push({ need, kind, question, askedBy, lead, ...(team === undefined ? {} : { team }),
+			...(confirmedName === undefined ? {} : { confirmedName }), answer, at });
+		if (rows.length === 100) break;
+	}
+	return rows;
+}
+
+/** The wake intent and replay receipt are committed with the same stored take the person uses. */
+export async function claimAsLead(id: string | undefined, answer: { text?: string; choice?: string }, by: LeadNeedCaller, arriveLeadAnswerIn: ArriveLeadAnswerIn): Promise<string> {
+	if (running === undefined) throw new Error("Needs you is not running");
+	const engine = running;
+	const key = JSON.stringify([by.conversationId, by.taskId, by.callId]);
+	const result = await engine.harness().commit(async (tx) => {
+		const doc = await needsIn(tx);
+		const receipt = doc.leadReceipts?.[key];
+		if (receipt !== undefined && receipt.row.need === id) return { status: receipt.status };
+		const site = await leadAnswerSiteIn(tx, by.conversationId);
+		const facts = id === undefined ? undefined : await leadNeedIn(tx, id);
+		const refusal = leadNeedRefusal(id, site, facts);
+		if (refusal !== undefined) throw new Error(refusal);
+		// Success from the predicate proves this is a waiting stored question/decision with a live, eligible asker.
+		const need = doc.items[id!];
+		if (receipt !== undefined || need === undefined || !questionOrDecision(need)) throw new Error(GONE);
+		const { said, choice } = leadAnswer(need, answer);
+		const { projectId, team } = site!;
+		const lead = team === null ? (await tx.doc(Projects)).projects[projectId]?.orchestratorId : (await storedTeamIn(tx, team.id))?.lead;
+		if (lead == null) throw new Error(GONE);
+		const asker = facts!.asker!;
+		const askedBy = askingName(asker);
+		const sub = asker.source.kind === "subchat";
+		const willRead = sub ? `Sub-chat ${need.conversationId}` : askedBy;
+		const status = `Answered ${need.id} for the person. ${willRead} is told it was you, not the person; the person sees it in the card's history.`;
+		const name = team === null ? "Orchestrator" : team.confirmedName || team.id;
+		const label = `Answer to ${need.id}`;
+		await takeStoredIn(doc, doc.items, need.id, need, async (taken) => {
+			const end = /[.!?…)”"']$/.test(said.trimEnd()) ? "" : ".";
+			const text = `Answered by ${name}, your lead, not by the person. Your question: “${taken.question}” Its ${choice ? "choice" : "answer"}: ${said}${end}`;
+			const conversationId = taken.conversationId;
+			const relay = sub ? { label, text: `Answer for sub-chat ${conversationId}${taken.work === undefined ? "" : ` (on #${taken.work})`}:\n\n${text}\n\nSub-chat ${conversationId}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${conversationId}.` } : undefined;
+			await arriveLeadAnswerIn(tx, { needId: taken.id, conversationId, label, text, ...(relay === undefined ? {} : { relay, submissionId: facts!.submissionId! }) });
+			const saved: LeadReceipt = { status, refs: { projectId, asker: conversationId, answerer: by.conversationId }, row: {
+				need: taken.id, kind: taken.kind, question: taken.question, askedBy, lead,
+				...(team === null ? {} : { team: team.id, ...(team.confirmedName ? { confirmedName: team.confirmedName } : {}) }),
+				answer: displayAnswer(said), at: Date.now(),
+			} };
+			if (doc.leadReceipts === undefined) doc.leadReceipts = { [key]: saved };
+			else doc.leadReceipts[key] = saved;
+			return undefined;
+		});
+		return { status, conversationId: need.conversationId };
+	}, engine.context());
+	if (result.conversationId !== undefined) {
+		await reload();
+		await arrivedIn(result.conversationId);
+	}
+	return result.status;
 }
 
 // ---- The list, as sent

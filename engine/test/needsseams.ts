@@ -8,14 +8,17 @@
 
 import assert from "node:assert/strict";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Tx } from "@earendil-works/pi-durable";
+import { test } from "node:test";
+import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, checkAnswer, claim, defineNeedKind, GONE, type NeedItem, type NeedKindDefinition, needItems, needs, needsIn, onAnswer, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, withdrawNeed } from "../src/needs.ts";
-import { defaultProjectSettings, type Project, projects, type Start } from "../src/projects.ts";
-import { Inbox, type InboxItem, type Meta } from "../src/state.ts";
-import { teams } from "../src/teams.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnsweredIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, needsIn, onAnswer, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
+import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
+import { putMember, putTeam, teams, Teams, type TeamsDoc, wireWatcher } from "../src/teams.ts";
+import { Wakes } from "../src/wakes.ts";
 import { until } from "./patience.ts";
+import { lead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, withWakeStore } from "./wakefixtures.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -565,3 +568,269 @@ assert.notEqual(builtinFirst.id, registeredFirst.id);
 assert.deepEqual(await harness.commit((tx) => putNeed(tx, { ...builtin, question: "Built-in replay" })), builtinFirst);
 assert.deepEqual(await harness.commit((tx) => putNeed(tx, { ...registered, data: { ...data, label: "Registered replay" } })), registeredFirst);
 step("a built-in and registered card sharing one call id each replay to their own first card");
+
+// Only the relay is substituted. Takes, rolls back, concurrent claims and reopened receipts use SQLite.
+const LeadWakes = defineDoc({ kind: "test.leadWakes", version: 1, scope: "session", initial: () => ({ queued: [] as Parameters<ArriveLeadAnswerIn>[1][] }), checkpointWhen: () => true });
+await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, read, preview, restart }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	const { current: web, other: apiLead, root: top, earlier } = ids;
+	const worker = await commit(async (tx) => {
+		const { agents } = await tx.doc(Agents);
+		agents.forge = { ...agents[lead]!, id: "forge", name: "Forge" };
+		const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+		(await tx.doc(Library)).conversations[id] = meta("Untrusted title", { projectId, agentId: "forge", parent: web, subChatTask: 902 });
+		await putTeam(tx, teamFixture(ids, { withoutAsking: { ...teamFixture(ids).withoutAsking, answerQuestions: true } }));
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team, withoutAsking: { ...otherTeamFixture(ids).withoutAsking, answerQuestions: true } });
+		await putMember(tx, projectId, "forge", team);
+		return id;
+	});
+	let watcher: string | undefined;
+	wireWatcher((id) => id === watcher);
+	const changeTree = (fn: (tree: NonNullable<TeamsDoc["projects"][string]>) => void) =>
+		commit(async (tx) => fn((await tx.doc(Teams)).projects[projectId]!));
+	await changeTree(({ teams }) => Object.assign(teams[team]!, { confirmedName: "Web" }));
+	await preview();
+	const waitingInbox = new Inbox();
+	const boot = async () => {
+		const library = (await read().snapshot(Library, ctx))!;
+		const agents = (await read().snapshot(Agents, ctx))!.agents;
+		const host = { inbox: waitingInbox, conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+		const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} } as unknown as Engine;
+		await projects(host, engine).start!();
+		await needs(host, engine).start!();
+	};
+	await boot();
+	const tool = teamsNeedsYouTool();
+	let nextAsk = 0;
+	const ask = async (conversationId = worker, more: object = {}, taskId = 71) => {
+		const result = await tool.execute({ action: "ask", question: "Merge now?", ...more } as never, { conversationId, taskId, callId: `ask-${++nextAsk}` } as never, ctx);
+		assert.equal(result.isError, undefined);
+		return (result.details as { need: string }).need;
+	};
+	const run = (inputs?: number[], nested = false) => commit(async (tx) => {
+		const live = await tx.doc(LiveDoc, worker as ConversationId);
+		if (inputs === undefined) delete live.run;
+		else live.run = { inputs } as never;
+		live.tools = inputs !== undefined && !nested ? [{ taskId: 71 }] as never : [];
+		live.nestedTools = inputs !== undefined && nested ? [{ taskId: 71 }] as never : [];
+	});
+	const caller = (callId: string, conversationId = web, taskId = 100 as TaskId) => ({ conversationId, taskId, callId });
+	const list = (conversationId = web) => commit((tx) => listLeadNeedsIn(tx, { conversationId }));
+	const queue = async () => (await read().snapshot(LeadWakes, ctx))?.queued ?? [];
+	const receipts = async () => Object.values((await read().snapshot(Needs, ctx) as unknown as NeedsDoc).leadReceipts ?? {});
+	const relay: ArriveLeadAnswerIn = async (tx, input) => { (await tx.doc(LeadWakes)).queued.push(input); };
+	const take = (id: string | undefined, callId: string, answer: { text?: string; choice?: string } = { text: "Later" }, conversation = web) =>
+		claimAsLead(id, answer, caller(callId, conversation), relay);
+	const unread = { get text(): string { throw new Error("a refusal read the answer"); } };
+	const forbidden = (id: string) => `${id} was not asked in your team: only the person answers it.`;
+	const refuse = async (id: string, message: string, from = web) => {
+		assert.ok(!(await list(from)).some((row) => row.id === id));
+		await assert.rejects(take(id, "refused", unread, from), { message });
+	};
+	await run([901, 903]); // The latest recorded hand-off (902) is not the run's first input.
+
+	await t.test("lists attributed words and duplicate labels by ID, then commits the exact run, take and receipt", async () => {
+		const id = await ask(worker, { choices: ["Later", "Later"], words: false });
+		assert.deepEqual(await list(), [{ id, kind: "decision", question: "Merge now?", askedBy: "Forge", conversationId: worker,
+			source: "subchat", choices: [{ id: "c1", label: "Later" }, { id: "c2", label: "Later" }], words: false }]);
+		for (const [answer, message] of [
+			[{ text: "Later", choice: "c2" }, "Give either text or choice, not both."],
+			[{ choice: "Later" }, `Choose one of ${id}'s choices by its id: c1, c2.`],
+			[{ text: "Later" }, `${id} takes one of its choices, not words.`],
+		] as const) await assert.rejects(take(id, "decision", answer), { message });
+		const status = await take(id, "decision", { choice: "c2" });
+		assert.equal(status, `Answered ${id} for the person. Sub-chat ${worker} is told it was you, not the person; the person sees it in the card's history.`);
+		const text = "Answered by Web, your lead, not by the person. Your question: “Merge now?” Its choice: Later.";
+		const label = `Answer to ${id}`;
+		assert.deepEqual(await queue(), [{ needId: id, conversationId: worker, submissionId: 901, label, text,
+			relay: { label, text: `Answer for sub-chat ${worker}:\n\n${text}\n\nSub-chat ${worker}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${worker}.` } }]);
+		assert.deepEqual(await list(), []);
+		await commit(async (tx) => { const doc = await needsIn(tx); assert.equal(doc.items[id], undefined); assert.equal(doc.origins, undefined); });
+		await assert.rejects(claim(id, { kind: "decision", choice: "c1" }), { message: GONE });
+		await changeTree(({ teams }) => Object.assign(teams[team]!, { confirmedName: "Renamed" }));
+		await restart();
+		await boot();
+		assert.equal(await take(id, "decision", unread), status);
+		await assert.rejects(take(id, "different", { choice: "c1" }), { message: GONE });
+		await assert.rejects(claimAsLead(id, unread, caller("decision", web, 101 as TaskId), relay), { message: GONE });
+		const history = await commit((tx) => leadAnsweredIn(tx, async () => true));
+		assert.deepEqual(history, [{ need: id, kind: "decision", question: "Merge now?", askedBy: "Forge", lead, team, confirmedName: "Web", answer: "Later", at: history[0]?.at }]);
+		assert.equal((await queue()).length, 1);
+	});
+
+	await t.test("rolls back the take, origin, receipt and fixture wake together; delivery isn't clipped", async () => {
+		await run([910], true); // A nested tool, with no hand-off matching this first input.
+		const id = await ask();
+		const start = [(await queue()).length, (await receipts()).length];
+		const broken: ArriveLeadAnswerIn = async (tx, item) => { await relay(tx, item); throw new Error("relay failure"); };
+		await assert.rejects(claimAsLead(id, { text: "not taken" }, caller("rollback"), broken), { message: "relay failure" });
+		assert.ok((await list()).some((row) => row.id === id));
+		assert.deepEqual([(await queue()).length, (await receipts()).length], start);
+		for (const text of ["", " ", "x".repeat(20_001)]) await assert.rejects(take(id, "rollback", { text }), { message: "An answer must be 1 to 20,000 characters." });
+		const text = "x".repeat(20_000);
+		await take(id, "rollback", { text });
+		const wake = (await queue()).at(-1)!;
+		assert.equal(wake.submissionId, 910);
+		assert.ok(wake.text.endsWith(text + "."));
+		assert.equal((await receipts()).find(({ row }) => row.need === id)?.row.answer, "x".repeat(1_999) + "…");
+	});
+
+	await t.test("person/lead, lead/lead and withdraw have one durable winner", async () => {
+		const person = (id: string) => claim(id, { kind: "question", text: "Person answer" });
+		for (const winner of ["person", "lead", "another lead"] as const) {
+			const id = await ask();
+			const start = (await queue()).length;
+			const leadCall = () => take(id, `race-${winner}`);
+			const otherCall = () => winner === "another lead" ? take(id, "other-lead-call") : person(id);
+			const order = winner === "person" ? [otherCall, leadCall] : [leadCall, otherCall];
+			const [won, lost] = await Promise.allSettled(order.map((call) => call()));
+			assert.equal(won?.status, "fulfilled");
+			assert.deepEqual(lost, { status: "rejected", reason: new Error(GONE) });
+			const leadWakes = (await queue()).filter((item) => item.needId === id);
+			const personWakes = (await read().snapshot(Wakes, ctx))?.arrived[String(worker)]?.filter((item) => item.ref === id) ?? [];
+			assert.equal(leadWakes.length + personWakes.length, 1);
+			assert.equal((await queue()).length - start, winner === "person" ? 0 : 1);
+			assert.equal((await receipts()).filter(({ row }) => row.need === id).length, leadWakes.length);
+		}
+		const withdrawn = await ask();
+		assert.ok((await list()).some((row) => row.id === withdrawn));
+		await Promise.all([commit((tx) => withdrawNeed(tx, withdrawn)), assert.rejects(take(withdrawn, "withdrawn", unread), { message: GONE })]);
+		assert.ok(!(await queue()).some((item) => item.needId === withdrawn));
+		await assert.rejects(take(undefined, "missing", unread), { message: "Name the item to answer: need, as n12." });
+	});
+
+	await t.test("both readers apply inherited switches and reject wrong scope, moves, rotation and archived projects", async () => {
+		await changeTree(({ teams }) => Object.assign(teams[otherTeam]!, { confirmedName: "API" }));
+		const id = await ask(apiLead);
+		assert.equal((await list()).find((row) => row.id === id)?.askedBy, "API");
+		await changeTree(({ teams }) => { teams[team]!.withoutAsking.answerQuestions = false; });
+		await refuse(id, `Answering for the person is off for Renamed: ${id} waits for the person.`);
+		await changeTree((entry) => { entry.teams[team]!.withoutAsking.answerQuestions = true; entry.answerQuestions = true; });
+		await refuse(id, `${id} was asked by a lead under you: only the person answers it.`, top);
+		await changeTree(({ teams }) => { teams[otherTeam]!.above = projectId; });
+		await refuse(id, forbidden(id));
+		await changeTree(({ teams }) => { teams[otherTeam]!.above = team; teams[team]!.conversation = earlier; teams[team]!.earlier = [web]; });
+		await refuse(id, forbidden(id));
+		assert.ok((await list(earlier)).some((row) => row.id === id));
+		await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.archivedAt = 1; });
+		await refuse(id, forbidden(id), earlier);
+		await commit(async (tx) => { delete (await tx.doc(Projects)).projects[projectId]!.archivedAt; });
+		assert.equal(await take(id, "lead-recipient", { text: "Yes" }, earlier),
+			`Answered ${id} for the person. API is told it was you, not the person; the person sees it in the card's history.`);
+		assert.equal((await queue()).at(-1)?.conversationId, apiLead);
+		assert.equal((await queue()).at(-1)?.submissionId, undefined);
+		assert.equal((await queue()).at(-1)?.relay, undefined);
+		const nestedWorker = await commit(async (tx) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			const library = (await tx.doc(Library)).conversations;
+			library[id] = { ...library[apiLead]!, parent: apiLead };
+			Object.assign(await tx.doc(LiveDoc, id as ConversationId), { run: { inputs: [920] }, tools: [{ taskId: 71 }] });
+			return id;
+		});
+		await boot();
+		const deeper = await ask(nestedWorker);
+		await refuse(deeper, `${deeper} was asked under API: API answers it, if the person allowed it, or the person.`, earlier);
+		await changeTree((entry) => { entry.answerQuestions = false; });
+		assert.ok((await list(apiLead)).some((row) => row.id === deeper), "the top switch doesn't cap a lead");
+		await changeTree(({ teams }) => { teams[team]!.withoutAsking.answerQuestions = false; });
+		await refuse(deeper, `Answering for the person is off for API: ${deeper} waits for the person.`, apiLead);
+		await changeTree(({ teams }) => { teams[team]!.withoutAsking.answerQuestions = true; });
+		await take(deeper, "nested-team", { text: "Yes" }, apiLead);
+		await changeTree(({ teams }) => { teams[team]!.conversation = web; teams[team]!.earlier = [earlier]; });
+	});
+
+	await t.test("an ended or replaced run is not eligible, even if a newer tool or hand-off exists", async () => {
+		const id = await ask();
+		assert.ok((await list()).some((row) => row.id === id));
+		const message = `Sub-chat ${worker}'s run has ended, so your answer would come back to you: continue the sub-chat with delegate, or leave ${id} for the person.`;
+		await run();
+		await refuse(id, message);
+		await run([902]);
+		await refuse(id, message);
+		const noSlot = await ask(worker, {}, 99);
+		await refuse(noSlot, message.replace(id, noSlot));
+		assert.ok(!(await queue()).some((item) => item.needId === id || item.needId === noSlot));
+	});
+
+	await t.test("forbidden kinds, provenance, watcher and forPerson are refused before reading the answer", async () => {
+		const privateId = await ask(worker, { for_person: true });
+		await refuse(privateId, `${privateId} is for the person alone, as its asker said.`);
+		const watch = await ask(apiLead);
+		watcher = otherTeam;
+		await refuse(watch, `${watch} was asked by API, which reads outside text: only the person answers it.`);
+		watcher = undefined;
+		const base = { projectId, conversationId: worker, callId: null };
+		const forbiddenCards = await commit(async (tx) => {
+			const put = (data: object) => putNeed(tx, { ...base, ...data } as never);
+			const doc = await needsIn(tx);
+			// Retained registered rows stand in for the nine owners, which are not wired here.
+			doc.registeredItems = {};
+			const cards = [];
+			for (const kind of personOnlyKinds) {
+				const named = `a ${kind} fixture`;
+				defineNeedKind(kind as typeof TEST_KIND, { ...definition, named });
+				cards.push({ id: (await put({ kind, data })).id, reason: `is ${named}` });
+			}
+			for (const [fields, reason] of [
+				[{ kind: "question", question: "legacy" }, "was not put with needs_you"],
+				[{ kind: "decision", question: "present", choices: [], words: true, presentation: { conversationId: worker, presentation: "p", version: 1 } }, "was not put with needs_you"],
+				[{ kind: "reach", change: {} }, "is a request for more reach"],
+				[{ kind: "rule", text: "rule", binds: "everyone" }, "is a proposed rule"],
+				[{ kind: "limit", start, limit: {} }, "is a start held back by a limit"],
+			]) cards.push({ id: (await put(fields as object)).id, reason });
+			return cards;
+		});
+		for (const { id, reason } of forbiddenCards) await refuse(id, `${id} ${reason}: only the person answers it.`);
+		for (const [id, kind, choices, reason] of [
+			["90", "approval", undefined, "is a request for approval"], ["91", "question", undefined, "is a question its agent waits on"],
+			["92", "question", [{ id: "c1", label: "Present" }], "was not put with needs_you"],
+		] as const) {
+			const answered = waitingInbox.ask({ id, kind, conversationId: worker, callId: id, tool: choices === undefined ? "ask_user" : "present",
+				arguments: {}, question: "Inbox words", createdAt: 1, ...(choices === undefined ? {} : { choices: [...choices] }) }, { memo: async () => undefined } as never, ctx);
+			await until("the blocking card is still waiting", () => waitingInbox.get(id) !== undefined);
+			await refuse(id, `${id} ${reason}: only the person answers it.`);
+			assert.ok(waitingInbox.get(id));
+			await claim(id, kind === "approval" ? { kind, decision: "deny" } : choices === undefined ? { kind, text: "person" } : { kind: "decision", choice: "c1" });
+			await answered;
+		}
+	});
+
+	await t.test("preview and the top's own switch gate its own worker, with attribution by role", async () => {
+		const topWorker = await commit(async (tx) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			const library = (await tx.doc(Library)).conversations;
+			library[id] = { ...library[top]!, parent: top };
+			Object.assign(await tx.doc(LiveDoc, id as ConversationId), { run: { inputs: [930] }, tools: [{ taskId: 71 }] });
+			return id;
+		});
+		await boot();
+		const id = await ask(topWorker);
+		await refuse(id, `Answering for the person is off for Orchestrator: ${id} waits for the person.`, top);
+		await changeTree((entry) => { entry.answerQuestions = true; });
+		assert.ok((await list(top)).some((row) => row.id === id));
+		await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		await refuse(id, forbidden(id), top);
+		await preview();
+		await take(id, "top", { text: "Yes" }, top);
+		assert.match((await queue()).at(-1)!.text, /^Answered by Orchestrator, your lead, not by the person\./);
+		const row = (await receipts()).find(({ row }) => row.need === id)!.row;
+		assert.ok(!Object.hasOwn(row, "team") && !Object.hasOwn(row, "confirmedName"));
+		assert.notEqual(row.lead, "Orchestrator");
+	});
+
+	await t.test("history is newest first, capped after visibility, and leaves out old or invisible references", async () => {
+		const now = Date.now() + 10_000;
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			const receipt = Object.values(doc.leadReceipts ?? {})[0]!;
+			for (let i = 0; i < 103; i++) doc.leadReceipts![`fixture-${i}`] = { ...receipt,
+				refs: { ...receipt.refs, asker: i === 102 ? -1 : worker }, row: { ...receipt.row, need: `n${i + 200}`, at: now - 103 + i } };
+			doc.leadReceipts!.old = { ...receipt, refs: { ...receipt.refs, asker: -2 }, row: { ...receipt.row, at: now - 8 * 86_400_000 } };
+		});
+		const history = (visible: number) => commit((tx) => leadAnsweredIn(tx, async (_tx, refs) => refs.asker === visible, now));
+		assert.deepEqual((await history(worker)).map(({ need }) => need), Array.from({ length: 100 }, (_, i) => `n${301 - i}`));
+		assert.deepEqual(await history(0), []);
+		assert.deepEqual(await history(-2), []);
+	});
+}));
