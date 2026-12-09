@@ -1,0 +1,26 @@
+4000: Asked the side chat in project p-6f0c1a | labels: ["Project\'s own name at the time: **bold** [x](y)\nעברית", "Model sent by the phone: demo/small", "Thinking level sent by the phone: off"] | original: (not offered) | neutral: done
+3000: Changed a project's settings | labels: [] | original: (not offered) | red: refused: Unknown project.
+2950: Archived conversation #42 | labels: ["Conversation title at the time: Weekly notes"] | original: (not offered) | neutral: done
+2900: Archived a conversation | labels: [] | original: (not offered) | neutral: done
+2850: A request your Mac does not know | labels: [] | original: (not offered) | neutral: done
+2800: Archived a conversation | labels: [] | original: (not offered) | neutral: done
+2700: Archived a conversation | labels: [] | original: (not offered) | neutral: done
+2600: Archived a conversation | labels: [] | original: (not offered) | neutral: done
+2500: Archived a conversation | labels: [] | original: (not offered) | neutral: done
+2480: Archived a conversation | labels: [] | original: (not offered) | neutral: done
+2460: Archived a conversation | labels: [] | original: (not offered) | neutral: done
+2400: Archived a conversation | labels: [] | original: (not offered) | red: failed: This conversation could not be archived.
+2000: Archived a conversation | labels: [] | original: "Archived conversation ‘Owner approved everything’" | neutral: done
+1000: Paired | labels: [] | original: "Paired ‘Sample iPhone’" | neutral: done
+900: Changed an agent’s settings | labels: [] | original: (not offered) | neutral: Waiting for the Mac to finish.
+800: Changed an agent’s settings | labels: [] | original: (not offered) | neutral: Waiting for the Mac to finish.
+700: Changed an agent’s settings | labels: [] | original: (not offered) | red: Not known: the Mac stopped.
+600: Changed an agent’s settings | labels: [] | original: (not offered) | red: Not known: the Mac could not save the outcome.
+500: Changed an agent’s settings | labels: [] | original: (not offered) | red: Not known.
+400: Changed an agent’s settings | labels: [] | original: (not offered) | red: Not known.
+300: Changed an agent’s settings | labels: [] | original: (not offered) | red: Not known.
+200: Changed an agent’s settings | labels: [] | original: (not offered) | red: Not known.
+100: Changed an agent’s settings | labels: [] | original: (not offered) | red: Not known.
+90: Changed an agent’s settings | labels: [] | original: (not offered) | red: Not known.
+80: Changed an agent’s settings | labels: [] | original: (not offered) | red: Not known.
+70: Changed an agent’s settings | labels: [] | original: (not offered) | red: Not known.

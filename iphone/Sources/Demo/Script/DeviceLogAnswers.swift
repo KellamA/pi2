@@ -4,8 +4,9 @@ import Foundation
 /// first, a page at a time by time (`before`), each entry in the shape the engine sends a device (`toldTheDevice`). The
 /// demo keeps no log of what was done in it, so it answers with a few entries of a phone paired three days ago, dated
 /// from now, of each kind the screen draws: done, refused in the words the phone was told, failed, a repeat counted, one
-/// that widened, and the pairing. New rows send the action and its marked labels; the legacy pairing has no format
-/// marker. The projected summary is still the method for requests and fixed words for lifecycle rows.
+/// that widened, a recovered request with no saved outcome, and the pairing. New rows send the action and its marked
+/// labels; the legacy pairing has no format marker. The projected summary is still the method for requests and fixed
+/// words for lifecycle rows.
 extension DemoScript {
     static let phoneLog: [String: DemoAnswer] = [
         "devices.selfLog": { request, world in
@@ -46,6 +47,8 @@ enum DemoPhoneLog {
         return [
             entry(2, "submit", action: "Asked the side chat in project p-6f0c1a", labels: [("projectName", "Harbor")]),
             entry(16, "conversation.export", action: "Exported conversation #42", labels: [("conversationTitle", "Weekly notes")]),
+            entry(30, "agents.save", action: "Changed an agent's settings", outcome: "unknown",
+                  why: "Not known: the Mac stopped.", widens: true),
             entry(50, "submit", action: "Sent a message", path: "mailbox", outcome: "refused", why: "Unknown conversation.", count: 2),
             entry(52, "agents.save", action: "Changed an agent's settings",
                   labels: [("foldersAdded", "Handbooks"), ("foldersRemoved", "Old drafts")], widens: true),

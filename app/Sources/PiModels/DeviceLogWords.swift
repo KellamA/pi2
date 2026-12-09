@@ -6,6 +6,15 @@ public struct DeviceLogLabel: Decodable, Equatable, Sendable {
     let value: String
 }
 
+/// An absent or null marker decodes as nil; a present marker must not fall back to legacy wording.
+public enum DeviceLogFormat: Decodable, Equatable, Sendable {
+    case v1, unknown
+
+    public init(from decoder: Decoder) throws {
+        self = (try? decoder.singleValueContainer().decode(Int.self)) == 1 ? .v1 : .unknown
+    }
+}
+
 /// The Mac's row from `devices.log` (4.4). The phone has its own projection and never needs this row's stored summary.
 public struct DeviceLogEntry: Decodable, Equatable, Sendable {
     public let at: Double
@@ -18,24 +27,50 @@ public struct DeviceLogEntry: Decodable, Equatable, Sendable {
     /// Refusals of the same request for the same reason within a minute: how many, and the last one's time (#776).
     public let count: Int?
     public let lastAt: Double?
-    private let logFormat: Int?
+    private let logFormat: DeviceLogFormat?
     private let action: String?
     private let labels: [DeviceLogLabel]?
 
     public var actionLine: String { DeviceLogWords.action(format: logFormat, action: action, method: method) }
     public var labelLines: [String] { DeviceLogWords.markedLines(format: logFormat, labels: labels) }
-    public var originalWording: String? { logFormat == 1 ? nil : summary }
+    public var originalWording: String? { logFormat == nil ? summary : nil }
 }
 
 /// The words both apps show for an audit row. Neither uses the legacy summary as pi²'s action.
 public enum DeviceLogWords {
-    public static func action(format: Int?, action: String?, method: String) -> String {
-        if format == 1, let action { return action }
-        return legacyActions[method] ?? method
+    public enum Outcome {
+        case done, refused, failed, waiting(String), notKnown(String)
+
+        public var isNeutral: Bool {
+            switch self {
+            case .done, .waiting: true
+            case .refused, .failed, .notKnown: false
+            }
+        }
     }
 
-    public static func markedLines(format: Int?, labels: [DeviceLogLabel]?) -> [String] {
-        guard format == 1, let labels else { return [] }
+    public static func outcome(_ outcome: String, why: String?) -> Outcome {
+        switch outcome {
+        case "done": return .done
+        case "refused": return .refused
+        case "failed": return .failed
+        case "asked": return .waiting("Waiting for the Mac to finish.")
+        case "unknown":
+            if let why, ["Not known: the Mac stopped.", "Not known: the Mac could not save the outcome."].contains(why) {
+                return .notKnown(why)
+            }
+            return .notKnown("Not known.")
+        default: return .notKnown("Not known.")
+        }
+    }
+
+    public static func action(format: DeviceLogFormat?, action: String?, method: String) -> String {
+        if format == .v1, let action { return action }
+        return legacyActions[method] ?? (format == .unknown ? unknownAction : method)
+    }
+
+    public static func markedLines(format: DeviceLogFormat?, labels: [DeviceLogLabel]?) -> [String] {
+        guard format == .v1, let labels else { return [] }
         return labels.prefix(4).compactMap { label in
             headings[label.kind].map { "\($0): \(label.value)" }
         }
@@ -54,6 +89,8 @@ public enum DeviceLogWords {
         "device": "Device name",
         "replacedDevice": "Replaced device name",
     ]
+
+    private static let unknownAction = "A request your Mac does not know"
 
     /// The phone's existing words for requests and for lifecycle rows as the engine projects them (4.4).
     private static let legacyActions = [
@@ -91,7 +128,7 @@ public enum DeviceLogWords {
         "pushes.follow": "Changed a Live Activity",
         "settings.setAgentDefault": "Chose the default model for new agents",
         "devices.forgetSelf": "Unpaired itself",
-        "unknown": "A request your Mac does not know",
+        "unknown": unknownAction,
         "pair": "Paired",
         "attach": "Attached",
         "resume": "Resumed",

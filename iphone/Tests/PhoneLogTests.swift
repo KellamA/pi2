@@ -74,6 +74,44 @@ struct PhoneLogTests {
         #expect(page.allSatisfy { PhoneLogWords.labels($0).isEmpty })
     }
 
+    @Test func aStringFormatMarkerDoesNotLoseThePage() throws {
+        let page = try entries(#"""
+        {"entries":[
+          {"at":3000,"path":"home","method":"submit","presence":true,"outcome":"done","logFormat":1,"action":"Sent a message to conversation #42"},
+          {"at":2000,"path":"home","method":"conversation.archive","presence":true,"outcome":"done",
+           "logFormat":"1","action":"Unrecognised action","labels":[{"kind":"conversationTitle","value":"Not shown"}]},
+          {"at":1000,"path":"home","method":"pair","presence":false,"outcome":"done"}
+        ]}
+        """#)
+        #expect(page.map(\.at) == [3000, 2000, 1000])
+        #expect(page.map { PhoneLogWords.what($0) } == ["Sent a message to conversation #42", "Archived a conversation", "Paired"])
+        #expect(page.allSatisfy { PhoneLogWords.labels($0).isEmpty })
+    }
+
+    @Test func unfinishedOutcomesUseOnlyFixedWords() throws {
+        let page = try entries(#"""
+        {"entries":[
+          {"at":9000,"path":"home","method":"agents.save","presence":true,"outcome":"asked"},
+          {"at":8000,"path":"home","method":"agents.save","presence":true,"outcome":"asked","why":"Supplied name"},
+          {"at":7000,"path":"home","method":"agents.save","presence":true,"outcome":"unknown","why":"Not known: the Mac stopped."},
+          {"at":6000,"path":"home","method":"agents.save","presence":true,"outcome":"unknown","why":"Not known: the Mac could not save the outcome."},
+          {"at":5000,"path":"home","method":"agents.save","presence":true,"outcome":"unknown"},
+          {"at":4000,"path":"home","method":"agents.save","presence":true,"outcome":"unknown","why":"Supplied name"},
+          {"at":3000,"path":"home","method":"agents.save","presence":true,"outcome":"unknown","why":" Not known: the Mac stopped."},
+          {"at":2000,"path":"home","method":"agents.save","presence":true,"outcome":"future"},
+          {"at":1000,"path":"home","method":"agents.save","presence":true,"outcome":"future","why":"Not known: the Mac stopped."}
+        ]}
+        """#)
+        #expect(page.map { PhoneLogWords.outcome($0) } == [
+            "Waiting for the Mac to finish.", "Waiting for the Mac to finish.",
+            "Not known: the Mac stopped.", "Not known: the Mac could not save the outcome.",
+            "Not known.", "Not known.", "Not known.", "Not known.", "Not known.",
+        ])
+        #expect(page.flatMap {
+            [PhoneLogWords.what($0), PhoneLogWords.detail($0), PhoneLogWords.outcome($0)] + PhoneLogWords.labels($0)
+        }.allSatisfy { !$0.contains("Supplied name") })
+    }
+
     @Test func eachEntryIsSaidAsTheMacSaysIt() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let at = now.timeIntervalSince1970 * 1000 - 60_000
@@ -88,7 +126,7 @@ struct PhoneLogTests {
         #expect(PhoneLogWords.what(failed, now: now) == "Sent a message")
         #expect(PhoneLogWords.detail(failed, now: now).hasSuffix(" · from the relay’s mailbox"))
         let merged = PhoneLogEntry(at: at, path: "home", method: "github.merge", presence: true, outcome: "done",
-                                   why: nil, count: 1, lastAt: nil, widens: true, logFormat: 1, action: "Merged pull request #4", labels: nil)
+                                   why: nil, count: 1, lastAt: nil, widens: true, logFormat: .v1, action: "Merged pull request #4", labels: nil)
         #expect(PhoneLogWords.outcome(merged) == "Done")
         #expect(PhoneLogWords.what(merged, now: now) == "Merged pull request #4", "a count of one is not said")
         #expect(PhoneLogWords.detail(merged, now: now).hasSuffix(" · at home · under Face ID · your Mac told you"))
@@ -178,7 +216,10 @@ struct PhoneLogTests {
         await book.load(session.engine)
         #expect(book.problem == nil && book.entries.count > 5)
         #expect(book.entries.map(\.at) == book.entries.map(\.at).sorted(by: >), "newest first")
-        #expect(Set(book.entries.map(\.outcome)) == ["done", "refused", "failed"])
+        #expect(Set(book.entries.map(\.outcome)) == ["done", "refused", "failed", "unknown"])
+        let recovered = try #require(book.entries.first { $0.outcome == "unknown" })
+        #expect(recovered.widens == true && recovered.logFormat == .v1 && PhoneLogWords.labels(recovered).isEmpty)
+        #expect(PhoneLogWords.outcome(recovered) == "Not known: the Mac stopped.")
         #expect(book.entries.contains { $0.method == "pair" && $0.logFormat == nil && PhoneLogWords.what($0) == "Paired" })
         #expect(book.entries.contains { ($0.count ?? 1) > 1 } && book.entries.contains { $0.widens == true })
         await book.load(session.engine, older: true)
