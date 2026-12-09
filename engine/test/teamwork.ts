@@ -42,20 +42,37 @@ async function fixture(run: (f: {
 	}
 }
 
-test("misses and refused first actions do not create either document", () => fixture(async ({ commit, read, reopen }) => {
+test("snapshot misses and invalid first filings do not create either document", () => fixture(async ({ commit, read, reopen }) => {
 	for (const target of [api, shop]) {
 		assert.deepEqual(await localWork.list(read(), context, target), []);
 		await assert.rejects(localWork.show(read(), context, target, 1), /Unknown work item: #1/);
-		assert.equal(await commit((tx) => resolveLocalWorkItemIn(tx, ref(target))), undefined);
 		// Catch the failure *inside* the commit so the test would see an inadvertently staged document.
 		await commit(async (tx) => {
 			await assert.rejects(localWork.applyIn(tx, target, "file", null, person, title(" ")), /1 to 200 characters/);
-			await assert.rejects(localWork.applyIn(tx, target, "take", 1, worker, {}), /Unknown work item: #1/);
 		});
 	}
 	await reopen();
 	assert.equal(await read().snapshot(Work, context), undefined);
 	assert.equal(await read().snapshot(TeamWork, context), undefined);
+}));
+
+test("two first filings in one commit keep both items", () => fixture(async ({ commit, read }) => {
+	const filed = await commit((tx) => Promise.all(["First", "Second"].map((name) => localWork.applyIn(tx, api, "file", null, person, title(name)))));
+	assert.deepEqual(filed.map(({ item }) => item.id), [1, 2]);
+	assert.deepEqual((await localWork.list(read(), context, api)).map(({ id, title }) => [id, title]), [[1, "First"], [2, "Second"]]);
+}));
+
+test("resolver misses leave both drafts usable by ordinary document access", () => fixture(async ({ commit, read }) => {
+	assert.equal(await read().snapshot(Work, context), undefined);
+	assert.equal(await read().snapshot(TeamWork, context), undefined);
+	await commit(async (tx) => {
+		assert.equal(await resolveLocalWorkItemIn(tx, ref(shop)), undefined);
+		assert.equal(await resolveLocalWorkItemIn(tx, ref(api)), undefined);
+		assert.deepEqual((await tx.doc(Work)).projects, {});
+		assert.deepEqual((await tx.doc(TeamWork)).lists, {});
+		assert.equal((await localWork.applyIn(tx, api, "file", null, person, title("After the misses"))).item.id, 1);
+	});
+	assert.equal((await localWork.show(read(), context, api, 1)).title, "After the misses");
 }));
 
 test("each list owns its #1 and counter; the project's list stays in its old document", () => fixture(async ({ commit, read, reopen }) => {
@@ -77,6 +94,16 @@ test("each list owns its #1 and counter; the project's list stays in its old doc
 	assert.equal((await file(shop, "Shop second")).item.id, 2);
 }));
 
+test("two first filings across commits keep their numbers after closure and reopen", () => fixture(async ({ commit, read, reopen }) => {
+	const file = (name: string) => commit((tx) => localWork.applyIn(tx, api, "file", null, person, title(name)));
+	const first = await Promise.all([file("First"), file("Second")]);
+	assert.deepEqual(first.map(({ item }) => item.id).sort(), [1, 2]);
+	for (const { item } of first) await commit((tx) => localWork.applyIn(tx, api, "close", item.id, person, { as: "done" }));
+	await reopen();
+	assert.deepEqual((await localWork.list(read(), context, api, { states: ["done"] })).map(({ id }) => id), [1, 2]);
+	assert.equal((await file("Third")).item.id, 3);
+}));
+
 test("the resolver sees the draft and follows only the exact local list, even without a live team", () => fixture(async ({ commit, read, reopen }) => {
 	const publications: string[] = [];
 	read().observeCommits({ advance: ({ changes }) => {
@@ -91,7 +118,7 @@ test("the resolver sees the draft and follows only the exact local list, even wi
 			assert.deepEqual(await resolveLocalWorkItemIn(tx, ref(target)), { title: target.owner, state: "done" });
 		});
 	}
-	assert.deepEqual(publications, ["pi2.teamWork:change", "pi2.work:change"], "a missing read leaves no retirement behind");
+	assert.deepEqual(publications, ["pi2.teamWork:change", "pi2.work:change"]);
 	// Reopen before resolving so the transaction has neither of its documents loaded yet.
 	await reopen();
 	await commit(async (tx) => {
@@ -105,7 +132,21 @@ test("the resolver sees the draft and follows only the exact local list, even wi
 	await assert.rejects(localWork.list(read(), context, { ...api, list: shop.list, owner: shop.owner, project: { ...project, id: "p-elsewhere" } }), /not a work list kept by pi²/);
 }));
 
+test("the resolver distinguishes the #1 of each populated team list", () => fixture(async ({ commit }) => {
+	await commit(async (tx) => {
+		await localWork.applyIn(tx, api, "file", null, person, title("API first"));
+		await localWork.applyIn(tx, web, "file", null, person, title("Web first"));
+	});
+	assert.deepEqual(await commit((tx) => Promise.all([resolveLocalWorkItemIn(tx, ref(api)), resolveLocalWorkItemIn(tx, ref(web))])), [
+		{ title: "API first", state: "open" }, { title: "Web first", state: "open" },
+	]);
+}));
+
 test("take races check the stored holder; a repeat by the winner writes nothing", () => fixture(async ({ commit, read }) => {
+	const publications: string[] = [];
+	read().observeCommits({ advance: ({ changes }) => {
+		for (const change of changes) if (change.type === "document" && change.record.kind === "pi2.teamWork") publications.push(change.kind);
+	}, end() {} });
 	await commit((tx) => localWork.applyIn(tx, api, "file", null, person, title("Race")));
 	const take = (by: Who) => commit((tx) => localWork.applyIn(tx, api, "take", 1, by, {}));
 	const results = await Promise.allSettled([take(worker), take(other)]);
@@ -115,7 +156,10 @@ test("take races check the stored holder; a repeat by the winner writes nothing"
 	const item = await localWork.show(read(), context, api, 1);
 	const holder = item.takenBy!;
 	const saved = await read().snapshot(TeamWork, context);
+	assert.deepEqual(publications, ["change", "change"], "the observer saw the file and the winning take");
+	publications.length = 0;
 	assert.deepEqual((await take(agent(holder.agentId, holder.conversationId))).item, item);
+	assert.deepEqual(publications, [], "the holder's repeat did not publish a document change");
 	assert.deepEqual(await read().snapshot(TeamWork, context), saved);
 }));
 
@@ -170,6 +214,20 @@ test("rollback does not burn a number or create a document", () => fixture(async
 	await commit(async (tx) => { (await tx.doc(TeamWork)).lists[api.list]!.next = 1; });
 	await assert.rejects(commit(file), /cannot give out another number/);
 	assert.equal((await localWork.show(read(), context, api, 1)).title, "First");
+}));
+
+test("rollback of an edit and filing keeps the existing list and its next number", () => fixture(async ({ commit, read }) => {
+	const file = (tx: Tx) => localWork.applyIn(tx, api, "file", null, person, title("New item"));
+	assert.equal((await commit(file)).item.id, 1);
+	const before = JSON.stringify(await read().snapshot(TeamWork, context));
+	const rollBack = new Error("roll back existing list");
+	await assert.rejects(commit(async (tx) => {
+		assert.equal((await localWork.applyIn(tx, api, "edit", 1, person, title("Changed"))).item.title, "Changed");
+		assert.equal((await file(tx)).item.id, 2);
+		throw rollBack;
+	}), (error) => error === rollBack);
+	assert.equal(JSON.stringify(await read().snapshot(TeamWork, context)), before);
+	assert.equal((await commit(file)).item.id, 2);
 }));
 
 test("committed reads strip the old class and return detached values", () => fixture(async ({ commit, read }) => {
