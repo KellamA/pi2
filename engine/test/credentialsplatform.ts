@@ -12,6 +12,7 @@ import { variablesAccount } from "../src/variables.ts";
 import { variableEngineArgs, variableObjects, VARIABLE_STORE_FILE } from "./fixtures/variable-store.ts";
 import { aProject, EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
+const fixture = new URL("./fixtures/variable-store.ts", import.meta.url);
 const home = realpathSync(mkdtempSync(join(tmpdir(), "pi2-credential-platform-")));
 try {
 	const store = credentialStore(home);
@@ -40,7 +41,6 @@ try {
 		writeFileSync(join(home, "test-credentials.json"), "broken");
 		await assert.rejects(store.read("test"), SyntaxError, "a broken file is not silently overwritten");
 	}
-	const fixture = new URL("./fixtures/variable-store.ts", import.meta.url);
 	const release = join(home, "release");
 	const copied = join(release, "test", "fixtures", "variable-store.ts");
 	mkdirSync(join(release, "src"), { recursive: true });
@@ -64,16 +64,22 @@ try {
 	}
 	if (process.platform !== "linux") assert.throws(() => variableObjects(home), /only on Linux/);
 	console.log("ok  the variable fixture refuses a release BUILD, a symlink or non-private folder, and every platform but Linux");
+} finally {
+	rmSync(home, { recursive: true, force: true });
+}
 
-	const path = join(home, VARIABLE_STORE_FILE);
+// A fresh engine home: the provider fixture above deliberately left its credential file unreadable.
+const variableHome = realpathSync(mkdtempSync(join(tmpdir(), "pi2-credential-platform-")));
+try {
+	const path = join(variableHome, VARIABLE_STORE_FILE);
 	const service = testKeychain(`dev.pi2.credentials.test-variables-platform-${process.pid}`);
-	const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: service, PI2_APP_BUNDLE: standInApp(), PI2_LOGIN_SHELL: "off" };
+	const env = { ...process.env, PI2_HOME: variableHome, PI2_KEYCHAIN_SERVICE: service, PI2_APP_BUNDLE: standInApp(), PI2_LOGIN_SHELL: "off" };
 	const bare = [fileURLToPath(new URL("../src/main.ts", import.meta.url))];
 	async function withEngine(args: string[], action: (client: EngineClient) => Promise<void>, preload = false): Promise<void> {
 		const child = spawn(process.execPath, args, { env: { ...env, NODE_OPTIONS: preload ? `--import=${fixture.href}` : undefined }, stdio: ["ignore", "ignore", "inherit"] });
 		let client: EngineClient | undefined;
 		try {
-			client = await EngineClient.connect(child, home);
+			client = await EngineClient.connect(child, variableHome);
 			await action(client);
 		} finally {
 			client?.close();
@@ -96,14 +102,14 @@ try {
 	assert.equal(readFileSync(path, "utf8"), planted, "bare main with a preload and a planted file cannot use the fixture");
 	if (process.platform === "linux") {
 		rmSync(path);
-		await withEngine(variableEngineArgs(home), async (client) => {
+		await withEngine(variableEngineArgs(variableHome), async (client) => {
 			await client.call("variables.set", { agentId, name: variable, value });
 		});
 		assert.equal(statSync(path).mode & 0o777, 0o600);
 	}
-	const objects = process.platform === "linux" ? variableObjects(home) : new KeychainObjects(service);
+	const objects = process.platform === "linux" ? variableObjects(variableHome) : new KeychainObjects(service);
 	assert.deepEqual(await objects.read(variablesAccount(agentId!)), { [variable]: value });
-	await withEngine(variableEngineArgs(home), async (client) => {
+	await withEngine(variableEngineArgs(variableHome), async (client) => {
 		const { id } = await client.call("conversation.create", { agentId, model: { provider: "demo", modelId: "demo-1" } });
 		await client.call("conversation.open", { id });
 		await client.call("submit", { id, text: `/bash printf '%s' "$${variable}"` });
@@ -117,5 +123,5 @@ try {
 	console.log("ok  agent variable values use their selected store to set, read after an engine restart, and delete");
 	console.log("PASS credentialsplatform");
 } finally {
-	rmSync(home, { recursive: true, force: true });
+	rmSync(variableHome, { recursive: true, force: true });
 }
