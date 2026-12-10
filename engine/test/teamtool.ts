@@ -1075,8 +1075,9 @@ await test("device watcher reports drop malformed members instead of throwing or
 
 await test("message result links exactly one committed hand-off, including replay and no other call", () => calls(async ({ run, task, receipts, reopen, doc }) => {
 	const receipt = async (call: string) => (await receipts(task))?.results[teamCallKey(call)];
-	await run(1, "open", msg);
+	const opened = await run(1, "open", msg);
 	const pair = projections.readTeamResultDetails(await receipt("open"));
+	assert.deepEqual(opened.details, pair, "the tool write returns the committed receipt's pair");
 	assert.deepEqual(pair, { handoff: "h1", message: "m2" });
 	assert.deepEqual((await doc())?.handoffs[pair!.handoff]?.thread, [pair!.message]);
 	await reopen();
@@ -1425,10 +1426,16 @@ await test("device previews mask whole words before the character and byte caps"
 
 await test("the preview offers the tool only to current leads; calls replay and event sends are coalesced", (t) => calls(async (f) => {
 	const broadcasts: TeamsEvent[] = [];
-	let sendStarts = 0;
+	let sendStarts = 0, holdReads = false;
+	const reads: (() => void)[] = [];
 	const snapshot = ((...args: unknown[]) => {
 		if (args[0] === Projects) sendStarts++;
-		return Reflect.apply(f.snapshot, f, args);
+		const read = Reflect.apply(f.snapshot, f, args);
+		if (args[0] === Handoffs && holdReads) return read.then(async (found: unknown) => {
+			await new Promise<void>((release) => reads.push(release));
+			return found;
+		});
+		return read;
 	}) as Harness["snapshot"];
 	const host = { inbox: { list: () => [] } } as unknown as Host;
 	const engine = { harness: () => ({ ...f, snapshot }), context: () => context, busy: (id: number) => id === 2, agents: () => ({}),
@@ -1484,8 +1491,16 @@ await test("the preview offers the tool only to current leads; calls replay and 
 		advance();
 		const before = broadcasts.length;
 		const first = await invoke(conversation, id, args);
-		if (words !== undefined) assert.deepEqual(first, result(words));
-		else assert.match(JSON.stringify(first), /Orchestrator cancelled.*Superseded/u);
+		if (id === "open") {
+			const pair = projections.readTeamResultDetails((await f.receipts(f.task))?.results[teamCallKey(id)]);
+			assert.deepEqual(first, { ...result(words!), details: { handoff: "h1", message: "m2" } }, "only the actual tool result's details carry the pair");
+			assert.deepEqual(first.details, pair, "from this call's receipt, not its text");
+			assert.deepEqual(projections.teamResultDetailsForDevice(pair, () => true), pair, "the committed opener is readable before execute returns");
+		} else if (words !== undefined) assert.deepEqual(first, result(words));
+		else {
+			assert.match(JSON.stringify(first), /Orchestrator cancelled.*Superseded/u);
+			assert.equal(first.details, undefined, "list has no opening link");
+		}
 		await waitForSend(`teams event after ${id}`, () => broadcasts.slice(before).find((event) => {
 			const part = event.projects[root.team]?.handoffs as ReturnType<typeof projections.readHandoffRows> | undefined;
 			return part?.rows[0]?.messages.some((message) => message.id === shown && (id !== "list" || message.given?.by === "read"));
@@ -1516,12 +1531,38 @@ await test("the preview offers the tool only to current leads; calls replay and 
 	assert.equal((await burst(11)).isError, undefined);
 	await waitForSend("a new leading send after an idle interval", () => broadcasts.slice(beforeInform + 2).some((event) => latest(event) === "Burst 11"));
 	assert.equal((await burst(12)).isError, undefined);
+	assert.deepEqual((await f.doc())?.handoffs.h1?.refs, [ownRef]);
+	assert.deepEqual((await f.doc())?.messages.m2?.from, root);
+	await f.change(async (tx) => {
+		const doc = await tx.doc(Handoffs);
+		const row = doc.handoffs.h1!;
+		row.closedAt = 1;
+		for (const id of row.thread) doc.messages[id]!.given = { by: "read", at: 1, conversationId: 2 };
+	});
+	assert.equal((await invoke(1, "pruning-inform", { ...msg, inform: true })).isError, undefined);
+	assert.equal((await f.doc())?.handoffs.h1, undefined, "the unlinked write pruned the old hand-off");
+	assert.equal(projections.teamResultDetailsForDevice({ handoff: "h1", message: "m2" }, () => true), undefined, "a pruned hand-off no longer resolves");
+	// The opening refresh can be overtaken by another write, even one that does not publish an event.
+	holdReads = true;
+	let returned = false;
+	const opening = invoke(1, "overlapped-opening", msg).then((result) => { returned = true; return result; });
+	await waitForSend("the opening read is held", () => reads.length === 1);
+	const other = invoke(1, "overlapped-inform", { ...msg, inform: true });
+	await waitForSend("the second read is held", () => reads.length === 2);
+	reads[0]!();
+	await nextTurn();
+	const returnedEarly = returned;
+	reads[1]!();
+	holdReads = false;
+	const [opened, informed] = await Promise.all([opening, other]);
+	assert.equal(returnedEarly, false, "the opening cannot return before its commit is available to the device projection");
+	assert.equal(informed.isError, undefined);
+	assert.ok(opened.details);
+	assert.deepEqual(projections.teamResultDetailsForDevice(opened.details, () => true), opened.details);
 	const beforeStop = sendStarts;
 	await feature.stopping!();
 	advance();
 	assert.equal(sendStarts, beforeStop, "stopping clears the pending send");
-	assert.deepEqual((await f.doc())?.handoffs.h1?.refs, [ownRef]);
-	assert.deepEqual((await f.doc())?.messages.m2?.from, root);
 	let ran = 0;
 	const handler: projections.TeamActionHandler = async (caller, args, site) => {
 		ran++;
