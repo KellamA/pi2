@@ -975,7 +975,7 @@ const eventMessages = [
 ];
 const agentWords = { textBy: "agent" as const };
 const eventRow = { ...eventHandoff, titleBy: "agent", earlierMessages: 0, messages: eventMessages.map((message) => ({ ...message, ...agentWords })) };
-const eventDoc = (rows: projections.Handoff[] = [eventHandoff]): HandoffsDoc => ({ next: 1000, handoffs: Object.fromEntries(rows.map((row) => [row.id, row])), messages: {
+const eventDoc = (rows: projections.Handoff[] = [eventHandoff]): HandoffsDoc => ({ next: 1000, handoffs: Object.fromEntries(rows.map((row) => [row.id, { ...row, titleGiven: true }])), messages: {
 	m2: { ...eventMessages[0]!, from: root, to: lead.team, projectId: root.team, handoff: "h1" },
 	m3: { ...eventMessages[1]!, from: lead, to: root.team, projectId: root.team, handoff: "h1" },
 } });
@@ -1234,6 +1234,45 @@ await test("a device masks a default title before the opener's first line is cut
 	const device = (source: Readonly<HandoffsDoc>) => projections.handoffRowsForDevice(source, root.team, now, () => true).rows[0]?.title;
 	assert.equal(device(stored), prefix + KEY_HIDDEN.slice(0, 2));
 	assert.equal(device({ ...stored, messages: {} }), "", "no title without evidence of its whole source");
+}));
+
+await test("a default device title masks a known secret across lines of the opener", () => calls(async ({ run, doc }) => {
+	const secret = "Q5x&Z\nremaining-fixture-words";
+	knowSecrets("teams multiline title test", [secret]);
+	await run(1, "open", { ...msg, text: `Result: ${secret}\nconclusion` });
+	const stored = (await doc())!, now = Date.now();
+	assert.equal(projections.readHandoffRows(stored, root.team, now).rows[0]?.title, "Result: Q5x&Z");
+	assert.equal(projections.handoffRowsForDevice(stored, root.team, now, () => true).rows[0]?.title, `Result:${SECRET_HIDDEN}`);
+}));
+
+await test("the default device title does not mistake a second home scrub for a supplied title", () => calls(async ({ run, doc }) => {
+	const home = process.env.HOME;
+	const tail = "x".repeat(197), key = `sk-ant-${"W".repeat(24)}`;
+	try {
+		process.env.HOME = "/~"; // Synthetic home: //~ leaves /~ after the first scrub, then ~ after the second.
+		await run(1, "open", { ...msg, text: `//~${tail}${key}` });
+	} finally {
+		if (home === undefined) delete process.env.HOME;
+		else process.env.HOME = home;
+	}
+	const stored = (await doc())!;
+	assert.equal(stored.messages.m2?.text, `/~${tail}${key}`);
+	assert.equal(stored.handoffs.h1?.title, `~${tail}sk`);
+	assert.equal(projections.handoffRowsForDevice(stored, root.team, Date.now(), () => true).rows[0]?.title, `/~${tail}${KEY_HIDDEN[0]}`);
+}));
+
+await test("a supplied hand-off title is stored with private provenance and masked whole for the device", () => calls(async ({ run, doc }) => {
+	const title = `Supplied: sk-ant-${"V".repeat(24)}`;
+	await run(1, "given", { ...msg, title: ` ${title} ` });
+	await run(1, "inferred", msg);
+	const stored = (await doc())!, now = Date.now();
+	assert.equal(stored.handoffs.h1?.titleGiven, true);
+	assert.equal(Object.hasOwn(stored.handoffs.h3!, "titleGiven"), false);
+	const mac = projections.readHandoffRows(stored, root.team, now).rows;
+	const device = projections.handoffRowsForDevice(stored, root.team, now, () => true).rows;
+	assert.deepEqual(mac.map(({ title }) => title), [title, "Saved carts"]);
+	assert.deepEqual(device.map(({ title }) => title), [`Supplied: ${KEY_HIDDEN}`, "Saved carts"]);
+	assert.ok([...mac, ...device].every((row) => !Object.hasOwn(row, "titleGiven")));
 }));
 
 await test("device previews mask whole words before the character and byte caps", () => {

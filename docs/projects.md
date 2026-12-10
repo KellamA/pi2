@@ -2402,6 +2402,7 @@ type Handoff = {
 	to: string;
 	/** 1 to 200 characters: `message`'s `title`, or its text's first line cut to 200. */
 	title: string;
+	titleGiven?: true; // Set for a supplied non-empty title; never sent in HandoffRow.
 	/** The work items it names, by list (15.6): from `message`'s `refs` and any later report's; at most 100 distinct items. */
 	refs: WorkRef[];
 	state: "open" | "done" | "failed" | "blocked" | "cancelled" | "ended";

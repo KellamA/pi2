@@ -18,6 +18,7 @@ export type Handoff = {
 	from: string;
 	to: string;
 	title: string;
+	titleGiven?: true;
 	refs: WorkRef[];
 	state: "open" | "done" | "failed" | "blocked" | "cancelled" | "ended";
 	thread: string[];
@@ -68,7 +69,7 @@ const byIdNumber = (a: { id: string }, b: { id: string }) => Number(a.id.slice(1
 
 type MessageFields = Pick<TeamMessage, "id" | "kind" | "text" | "outcome" | "at" | "given">;
 type HandoffRowMessage = MessageFields & { textBy: "agent"; textCut?: true };
-export type HandoffRow = Handoff & { titleBy: "agent"; messages: HandoffRowMessage[]; earlierMessages: number };
+export type HandoffRow = Omit<Handoff, "titleGiven"> & { titleBy: "agent"; messages: HandoffRowMessage[]; earlierMessages: number };
 export type WatcherReportRow = TeamMessage & Pick<HandoffRowMessage, "textBy" | "textCut">;
 export type TeamEventRows<T> = { rows: T[]; omitted: number };
 type DeviceSees = (target: DeviceTarget) => boolean;
@@ -82,8 +83,8 @@ function cutText(text: string, limit: number): string {
 	return text.slice(0, high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff ? limit - 1 : limit);
 }
 
-function previewText(source: string, limit: number, device: boolean): Pick<HandoffRowMessage, "text" | "textBy" | "textCut"> {
-	const whole = wellFormed(device ? maskKeys(source) : source);
+function previewText(source: string, limit: number, device: boolean | "masked"): Pick<HandoffRowMessage, "text" | "textBy" | "textCut"> {
+	const whole = wellFormed(device === true ? maskKeys(source) : source);
 	let text = cutText(whole, limit);
 	if (device) {
 		// Cutting can itself expose a new end-of-string match. Keep the transport's second mask from expanding the preview.
@@ -158,12 +159,11 @@ function messageFields({ id, kind, text, outcome, at, given }: MessageFields, li
 const firstLine = (text: string) => text.trim().split(/\r?\n/u, 1)[0]!;
 
 function deviceTitle(row: Readonly<Handoff>, opener: TeamMessage | undefined): string {
-	// Without the original visible opener we cannot tell a supplied title from the cut end of a secret.
 	if (opener === undefined || opener.id !== row.thread[0] || opener.kind !== "message" ||
-		opener.from.team !== row.from || opener.to !== row.to) return "";
-	const line = firstLine(opener.text);
-	if (line === "") return "";
-	return previewText(row.title === cutText(line, 200) ? line : row.title, 200, true).text;
+		opener.from.team !== row.from || opener.to !== row.to || opener.text.trim() === "") return "";
+	if (row.titleGiven === true) return previewText(row.title, 200, true).text;
+	// A secret can span lines, so mask before taking even the first line.
+	return previewText(firstLine(maskKeys(opener.text)), 200, "masked").text;
 }
 
 function handoffRow(row: Readonly<Handoff>, refs: readonly WorkRef[], messages: readonly TeamMessage[], device: boolean): HandoffRow {
@@ -302,8 +302,10 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	const outcome = old !== undefined && kind === "report" ? call.outcome ?? "progress" : undefined;
 	let handoff: Handoff | undefined;
 	if (opening) {
-		const title = cutText(hideHome(call.title?.trim() || firstLine(text)), 200);
-		handoff = { id: `h${doc.next}`, projectId, from: from.team, to, title, refs: union([], refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
+		const supplied = call.title?.trim();
+		const title = cutText(hideHome(supplied || firstLine(text)), 200);
+		handoff = { id: `h${doc.next}`, projectId, from: from.team, to, title, ...(supplied ? { titleGiven: true } : {}),
+			refs: union([], refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
 	} else if (old !== undefined) {
 		const joined = union(old.refs, refs);
 		if (kind === "report" && joined.length > 100) throw new Error(`${old.id} already names 100 work items: it takes no more.`);
