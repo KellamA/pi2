@@ -9,10 +9,16 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, Harness, ToolTask } from "@earendil-works/pi-durable";
+import { createRegistry, defineTask, Harness, ToolTask, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { Projects } from "../src/projects.ts";
+import { Changes } from "../src/changes.ts";
+import type { Host } from "../src/extensions.ts";
+import type { Engine } from "../src/features.ts";
+import { Github, github, pull, readListing } from "../src/github.ts";
+import { defaultProjectSettings, type Project, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
+import { Agents, Library } from "../src/state.ts";
+import { type Call, type PullAction, workReceiptOf } from "../src/work.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
@@ -1206,6 +1212,83 @@ try {
 	changeStandIn((whole) => delete whole.fail);
 	assert.ok(!widgets().issues.find((one) => one.number === 4).comments.some((one: any) => one.body.includes("Fails before it writes")), "nothing was written");
 	step("a Mac request that fails after a write started says pi² could not tell and to look, with gh's line after; before a write it keeps gh's line alone");
+
+	// Test the callback seam against the real intent writer and SQLite, not a fake gh backend or a new engine process.
+	await stop(engine);
+	gitIn("checkout", "-qb", "intent-guard-fixture");
+	gitIn("config", "branch.intent-guard-fixture.remote", "origin");
+	gitIn("config", "branch.intent-guard-fixture.merge", "refs/heads/intent-guard-fixture");
+	const previousGh = process.env.PI2_GH;
+	process.env.PI2_GH = shim;
+	const harness = await Harness.open(await openNodeSqliteStorage(join(home, "pr-seam.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	const commit = <T>(edit: (tx: Tx) => Promise<T>) => harness.commit(edit, context);
+	const settings = defaultProjectSettings("new");
+	settings.withoutAsking.merge = true;
+	const project: Project = { id: "p-intent-fixture", name: "Intent fixture", folder, repository: { owner: "example", name: "widgets" }, orchestratorId: "intent-lead", conversation: null, earlier: [], settings, createdAt: 1, updatedAt: 1 };
+	const task = defineTask({ name: "test.intentReceipt", version: 1, initial: () => ({ phase: "held" as const }),
+		phases: { held: async () => assert.fail("fixture task must not be scheduled") }, abort: async () => assert.fail("fixture task must not be aborted") });
+	const engineFixture = { home, harness: () => harness, context: () => context, agents: () => ({}), library: () => ({ conversations: {} }), broadcast() {}, log() {} } as unknown as Engine;
+	github({} as Host, engineFixture);
+	try {
+		const { conversationId, taskId } = await commit(async (tx) => {
+			const { id: conversationId } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+			project.conversation = Number(conversationId);
+			(await tx.doc(Projects)).projects[project.id] = project;
+			(await tx.doc(Agents)).agents[project.orchestratorId] = { id: project.orchestratorId, name: "Lead", projectId: project.id } as never;
+			(await tx.doc(Library)).conversations[String(conversationId)] = { title: "Lead", projectId: project.id, agentId: project.orchestratorId, access: "full", createdAt: 1, updatedAt: 1 };
+			return { conversationId, taskId: await tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }) };
+		});
+		const by = { kind: "agent", agentId: project.orchestratorId, conversationId: Number(conversationId) } as const;
+		const callFor = (callId: string) => ({ context, api: { taskId, conversationId, callId, snapshot: harness.snapshot.bind(harness), commit } }) as unknown as Call;
+		const intentWrites = () => calls().filter(({ args: [first, verb] }) => first === "pr" && ["create", "edit", "comment", "merge"].includes(verb!));
+		const stored = async () => JSON.stringify([await harness.snapshot(Github, context), await harness.snapshot(Projects, context), await harness.snapshot(Changes, context)]);
+		let number!: number;
+		for (const action of ["pull_request", "review", "update_pull_request", "send_back", "merge"] satisfies PullAction[]) {
+			const call = callFor(`test-intent:${action}`);
+			const args = action === "pull_request" ? { title: "Intent check", base: "main" } : { id: number, ...(action === "update_pull_request" ? { title: "Intent check edited" } : { text: `Test ${action}` }) };
+			const writes = intentWrites().length;
+			const before = await stored();
+			const prior = JSON.parse(before)[0]?.projects[project.id];
+			const intentsBefore = Object.keys(prior?.intents ?? {}).length;
+			const refused = new Error(`Intent guard refused ${action}`);
+			let checks = 0;
+			const guard = async (tx: Tx) => {
+				checks++;
+				assert.equal(intentWrites().length, writes, "the external write has not happened");
+				const ledger = (await tx.doc(Github)).projects as Record<string, { intents: Record<string, unknown> }>;
+				assert.equal(Object.keys(ledger[project.id]?.intents ?? {}).length, intentsBefore, "the new intent is not staged yet");
+				// A side effect through the very same transaction must roll back with a refused intent.
+				const found = (await tx.doc(Projects)).projects[project.id]!;
+				found.updatedAt++;
+				// This would fail merge's legacy check if the added check ran first.
+				if (action === "merge") found.settings.withoutAsking.merge = false;
+			};
+			await assert.rejects(pull(project, action, by, args, call, async (tx) => { await guard(tx); throw refused; }), (error) => error === refused);
+			assert.equal(checks, 1, action);
+			assert.equal(await stored(), before, action);
+			assert.equal(await workReceiptOf(call), undefined, action);
+			assert.equal(intentWrites().length, writes, action);
+			const result = await pull(project, action, by, args, call, guard);
+			assert.equal(checks, 2, action);
+			assert.equal(intentWrites().length, writes + 1, action);
+			if (action === "pull_request") number = Number(/^Opened pull request #(\d+)/.exec(result.text)![1]);
+			assert.deepEqual(await pull(project, action, by, args, call, async () => assert.fail("replay must not check again")), result);
+			assert.equal(intentWrites().length, writes + 1, action);
+			await readListing(project); // Let the refresh kicked off by the write finish before the next case.
+			step(`${action}: checked before writing its intent, refusal rolls back, receipt replay does not check again`);
+		}
+		// A review replay that found its intent but hasn't recovered its receipt yet doesn't recheck either.
+		const received = callFor("test-intent:review");
+		const withoutReceipt = { ...received, api: { ...received.api, snapshot: async () => undefined } } as Call;
+		const writes = intentWrites().length;
+		await pull(project, "review", by, { id: number, text: "Test review" }, withoutReceipt, async () => assert.fail("existing intent must not check again"));
+		assert.equal(intentWrites().length, writes);
+		await readListing(project);
+	} finally {
+		await harness.close(context);
+		if (previousGh === undefined) delete process.env.PI2_GH;
+		else process.env.PI2_GH = previousGh;
+	}
 } finally {
 	client.close();
 	await stop(engine);

@@ -2,9 +2,8 @@
 // as sent, against a stand-in engine and host with a real Inbox and a stand-in harness whose commits run one at a time,
 // as pi durable's do, and change nothing when they throw. needs.ts (the test) drives the same through a real engine.
 //
-// What an answer to a reach request, a proposed rule or a limit card does is registered with `onAnswer` by changes.ts
-// and projectlimitstarts.ts, which this test leaves out: until a kind has its handler, an answer to it is refused and
-// the item stays waiting.
+// Until a stored kind has its handler, an answer is refused and the item stays waiting. Stand-in handlers exercise
+// claim's preparation seam; the real limit handler tests that a prepared assignment stays bound to its exact card.
 
 import assert from "node:assert/strict";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -12,8 +11,9 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnsweredIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, needsIn, onAnswer, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnsweredIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
+import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
 import { putMember, putTeam, teams, Teams, type TeamsDoc, wireWatcher } from "../src/teams.ts";
 import { Wakes } from "../src/wakes.ts";
@@ -33,10 +33,18 @@ step("the needs feature comes after projects in FEATURES");
 const docs = new Map<string, any>();
 const observers: { advance: (observation: any) => void }[] = [];
 let commits = 0;
+let opened = 0;
+let storeFailure: Error | undefined;
+let claimTrace: string[] | undefined;
+let notifying = false;
 let chain: Promise<unknown> = Promise.resolve();
 const harness = {
-	snapshot: async (token: any) => (docs.has(token.definition.kind) ? structuredClone(docs.get(token.definition.kind)) : undefined),
+	snapshot: async (token: any) => {
+		if (!notifying && token === Needs) claimTrace?.push("reload");
+		return docs.has(token.definition.kind) ? structuredClone(docs.get(token.definition.kind)) : undefined;
+	},
 	commit: <T>(edit: (tx: Tx) => Promise<T>): Promise<T> => {
+		opened++;
 		const run = chain.then(async () => {
 			const working = new Map<string, any>();
 			const tx = {
@@ -47,9 +55,18 @@ const harness = {
 				},
 			} as unknown as Tx;
 			const value = await edit(tx);
+			if (storeFailure !== undefined) {
+				const error = storeFailure;
+				storeFailure = undefined;
+				throw error;
+			}
 			for (const [kind, doc] of working) docs.set(kind, doc);
 			commits += 1;
-			for (const observer of observers) observer.advance({ changes: [...working.keys()].map((kind) => ({ type: "document", record: { kind } })) });
+			claimTrace?.push("stored");
+			notifying = true;
+			try {
+				for (const observer of observers) observer.advance({ changes: [...working.keys()].map((kind) => ({ type: "document", record: { kind } })) });
+			} finally { notifying = false; }
 			return value;
 		});
 		chain = run.catch(() => {});
@@ -91,13 +108,14 @@ const agents = { "orchestrator-p1": { id: "orchestrator-p1", name: "Orchestrator
 
 const saved: Record<string, unknown> = {};
 const broadcasts: any[] = [];
+const logged: unknown[][] = [];
 const engine = {
 	harness: () => harness,
 	context: () => BACKGROUND_CONTEXT,
 	setting: (key: string) => saved[key],
 	saveSetting: (key: string, value: unknown) => void (saved[key] = value),
 	broadcast: (message: unknown) => void broadcasts.push(message),
-	log: () => {},
+	log: (...words: unknown[]) => void logged.push(words),
 	agents: () => agents,
 	library: () => ({ conversations }),
 } as unknown as Engine;
@@ -175,6 +193,8 @@ await assert.rejects(claim("11", { kind: "approval", decision: "rule" }), { mess
 await assert.rejects(claim("11", { kind: "question", text: "yes" }), { message: "This is a request for approval, not a question" });
 await assert.rejects(claim("10", { kind: "approval", decision: "once" }), { message: "This is a question, not a request for approval" });
 assert.equal(inbox.list().length, 2, "a refused answer leaves the item waiting");
+// A stored question's preparer must not see an answer to an Inbox question.
+onPrepare("question", () => assert.fail("the Inbox does not use stored-need preparation"));
 // Two answers at once, by two routes: the first is taken, the second finds it gone and changes nothing.
 const both = await Promise.allSettled([claim("11", { kind: "approval", decision: "deny" }), claim("11", { kind: "approval", decision: "once" })]);
 assert.equal(both[0].status, "fulfilled");
@@ -184,6 +204,7 @@ assert.equal(await approval, "deny");
 await claim("10", { kind: "question", text: "main" });
 assert.equal(await question, "main");
 await assert.rejects(claim("10", { kind: "question", text: "again" }), { message: GONE });
+onPrepare("question", () => undefined);
 await until("the list empty again", () => inbox.list().length === 0 && lastNeeds().length === 0);
 step("claim answers the Inbox's calls once, with the old routes' checks, and refuses the wrong kind");
 
@@ -568,6 +589,263 @@ assert.notEqual(builtinFirst.id, registeredFirst.id);
 assert.deepEqual(await harness.commit((tx) => putNeed(tx, { ...builtin, question: "Built-in replay" })), builtinFirst);
 assert.deepEqual(await harness.commit((tx) => putNeed(tx, { ...registered, data: { ...data, label: "Registered replay" } })), registeredFirst);
 step("a built-in and registered card sharing one call id each replay to their own first card");
+
+// ---- Preparation before a stored claim, and settlement with its outcome
+
+const putCard = async () => {
+	const row = await harness.commit((tx) => putNeed(tx, { ...given, callId: null }));
+	await until("prepared card read back", () => registeredNeedItems().some(({ id }) => id === row.id));
+	return row;
+};
+const savedCard = (id: string) => docs.get("pi2.needs").registeredItems[id];
+const shownLabel = (id: string) => {
+	const row = registeredNeedItems().find((item) => item.id === id);
+	return row?.kind === TEST_KIND ? row.label : undefined;
+};
+function gate() {
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => { resolve = done; });
+	return { promise, resolve };
+}
+
+await test("prepare a stored answer outside the claim commit", async (t) => {
+	await t.test("pass a copy, the answer and device; settle after storage, before reload and after-work", async () => {
+		const row = await putCard();
+		const value = { prepared: "not stored" };
+		const thrown = new Error("success cleanup failed");
+		const initial = opened;
+		const trace: string[] = claimTrace = [];
+		onPrepare(TEST_KIND, async (seen, checked, device) => {
+			assert.equal(opened, initial);
+			assert.deepEqual(seen, row);
+			assert.deepEqual(checked, answer);
+			assert.equal(device, "test-device");
+			seen.data.label = "only the preparer sees this";
+			assert.deepEqual(savedCard(row.id), row);
+			assert.equal(shownLabel(row.id), data.label);
+			trace.push("prepare");
+			await harness.commit(async () => { trace.push("prepare's own commit"); });
+			return { value, async settle(committed) {
+				assert.equal(savedCard(row.id), undefined);
+				trace.push(`settle:${committed}`);
+				throw thrown;
+			} };
+		});
+		onAnswer(TEST_KIND, async (_tx, taken, checked, prepared) => {
+			assert.deepEqual(taken, row);
+			assert.deepEqual(checked, answer);
+			assert.equal(prepared, value);
+			trace.push("handler");
+			return { after: async () => void trace.push("after") };
+		});
+		try {
+			assert.deepEqual(await claim(row.id, answer, "test-device"), {});
+			assert.deepEqual(trace, ["prepare", "prepare's own commit", "stored", "handler", "stored", "settle:true", "reload", "after"]);
+			assert.equal(logged.at(-1)?.[1], thrown);
+		} finally { claimTrace = undefined; }
+	});
+
+	await t.test("a preparer rejection never opens a claim commit", async () => {
+		const row = await putCard();
+		const initial = opened;
+		const refusal = new Error("could not prepare");
+		let calls = 0;
+		onPrepare(TEST_KIND, async (seen) => { calls++; seen.data.label = "changed a copy"; throw refusal; });
+		await assert.rejects(claim(row.id, answer), (error) => error === refusal);
+		assert.equal(calls, 1, "a second registration replaced the first");
+		assert.equal(opened, initial);
+		assert.deepEqual(savedCard(row.id), row);
+		assert.equal(shownLabel(row.id), data.label);
+	});
+
+	for (const road of ["withdrawn", "checkStored", "handler", "store"] as const) await t.test(`settle a failed claim once: ${road}`, async () => {
+		const row = await putCard();
+		const failure = new Error(`${road} failed`);
+		const cleanup = new Error("rollback cleanup failed");
+		const settlements: boolean[] = [];
+		const refused = road === "withdrawn" ? { message: GONE } : road === "checkStored"
+			? { message: "This is a test card, not a question" } : (error: unknown) => error === failure;
+		onPrepare(TEST_KIND, async () => {
+			if (road === "withdrawn") await harness.commit((tx) => withdrawNeed(tx, row.id));
+			return { value: null, async settle(committed) { settlements.push(committed); throw cleanup; } };
+		});
+		let handling = 0;
+		onAnswer(TEST_KIND, async () => {
+			handling++;
+			if (road === "handler") throw failure;
+			if (road === "store") storeFailure = failure;
+			return { after: async () => assert.fail("a rolled-back claim did not commit") };
+		});
+		await assert.rejects(claim(row.id, road === "checkStored" ? { kind: "question", text: "wrong kind" } : answer), refused);
+		assert.deepEqual(settlements, [false]);
+		assert.equal(logged.at(-1)?.[1], cleanup);
+		assert.equal(handling, Number(road === "handler" || road === "store"));
+		assert.deepEqual(savedCard(row.id), road === "withdrawn" ? undefined : row);
+	});
+
+	await t.test("another claim of the same id waits through preparation and settlement, not another id", async () => {
+		const row = await putCard(), other = await putCard();
+		const ready = gate(), launch = gate();
+		const stored = gate(), release = gate();
+		const seen: string[] = [];
+		onPrepare(TEST_KIND, async ({ id }) => {
+			seen.push(id);
+			if (id !== row.id) return undefined;
+			ready.resolve();
+			await launch.promise;
+			return { value: id, async settle(committed) { assert.ok(committed); stored.resolve(); await release.promise; } };
+		});
+		onAnswer(TEST_KIND, async () => undefined);
+		const first = claim(row.id, answer);
+		await ready.promise;
+		let replies = 0;
+		const refused = () => assert.rejects(claim(row.id, answer).catch((error) => { replies++; throw error; }), { message: GONE });
+		const second = refused();
+		await claim(other.id, answer);
+		assert.deepEqual(seen, [row.id, other.id]);
+		launch.resolve();
+		await stored.promise;
+		assert.equal(savedCard(row.id), undefined);
+		const third = refused(); // The cache may already know it is gone; it still waits for cleanup.
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.equal(replies, 0);
+		release.resolve();
+		await Promise.all([first, second, third]);
+		assert.equal(replies, 2);
+		assert.deepEqual(seen, [row.id, other.id]);
+	});
+
+	await t.test("no registered preparer adds no tick and preserves the claim order", async () => {
+		const initial = opened;
+		const trace: string[] = claimTrace = [];
+		onAnswer("rule", async (_tx, _card, _answer, prepared) => {
+			assert.equal(prepared, undefined);
+			trace.push("handler");
+			return { after: async () => void trace.push("after") };
+		});
+		const row = await put({ kind: "rule", projectId: "p1", conversationId: 1, callId: null, text: "Kept", binds: "everyone", why: null });
+		trace.length = 0;
+		try {
+			const taken = claim(row.id, { kind: "rule", accept: false });
+			assert.equal(opened, initial + 2, "the original claim opens its commit before yielding");
+			assert.deepEqual(await taken, {});
+			assert.deepEqual(trace, ["handler", "stored", "reload", "after"]);
+		} finally { claimTrace = undefined; }
+	});
+});
+
+await test("prepare only Start Anyway on an assignment, bound to the whole card", async (t) => {
+	installLimitAnswers(host, engine);
+	type LimitCard = Extract<StoredNeed, { kind: "limit" }>;
+	assert.ok(limit.kind === "limit");
+	const later = { ...limit.limit, id: "r2" };
+	const readingChanged = { message: "The limit reading changed. Look at it again before allowing this start." };
+	const allow = { kind: "limit", start: true } as const;
+	const putLimit = async (kind: Start["kind"] = "assign") => await put({
+		kind: "limit", projectId: "p1", conversationId: 1, callId: null,
+		start: { ...start, kind, work: kind === "assign" ? 1 : null, chat: kind === "continue" ? 3 : null }, limit: limit.limit,
+	}) as LimitCard;
+	const savedLimit = (id: string): LimitCard | undefined => docs.get("pi2.needs").items[id];
+	const changeLimit = (id: string, edit: (card: LimitCard) => void) => harness.commit(async (tx) => {
+		edit((await needsIn(tx)).items[id] as LimitCard);
+	});
+
+	await t.test("without a preparer the existing assignment commits immediately", async () => {
+		const row = await putLimit();
+		onLimitAssignment(async (_tx, card, value) => {
+			assert.deepEqual(card, row);
+			assert.equal(value, undefined);
+			return { child: 3 };
+		});
+		const initial = opened;
+		const taken = claim(row.id, allow);
+		assert.equal(opened, initial + 1);
+		assert.deepEqual(await taken, {});
+		assert.equal(savedLimit(row.id), undefined);
+	});
+
+	await t.test("a flat assignment opens its commit immediately even with a preparer installed", async () => {
+		const row = await putLimit();
+		let skipped = false;
+		onLimitAssignment(async (_tx, card, value) => {
+			assert.deepEqual(card, row);
+			assert.equal(value, undefined);
+			return { child: 3 };
+		}, (card) => {
+			assert.equal(card.start.list, undefined);
+			skipped = true;
+			return undefined;
+		});
+		const initial = opened;
+		const taken = claim(row.id, allow);
+		assert.equal(skipped, true);
+		assert.equal(opened, initial + 1);
+		assert.deepEqual(await taken, {});
+		assert.equal(savedLimit(row.id), undefined);
+	});
+
+	await t.test("Leave and non-assignment starts do not call the assignment preparer", async () => {
+		onLimitAssignment(async () => assert.fail("not an assignment answer"), async () => assert.fail("not a start to prepare"));
+		const leave = await putLimit();
+		assert.deepEqual(await claim(leave.id, { ...allow, start: false }), {});
+		assert.equal(savedLimit(leave.id), undefined);
+		for (const kind of ["new", "continue"] as const) {
+			const row = await putLimit(kind);
+			await assert.rejects(claim(row.id, allow), { message: "The parent conversation was put away." });
+			assert.deepEqual(savedLimit(row.id), row);
+		}
+	});
+
+	await t.test("a kept card settles true and a queued answer cannot accept its new reading", async () => {
+		const row = await putLimit();
+		const prepare = gate();
+		const value = { ready: true };
+		const settled: boolean[] = [];
+		let starts = 0, preparations = 0;
+		onLimitAssignment(async (_tx, card, prepared) => {
+			starts++;
+			assert.deepEqual(card, row);
+			assert.equal(prepared, value);
+			return { limit: later };
+		}, async (card, device) => {
+			preparations++;
+			assert.deepEqual(card, row);
+			assert.equal(device, "test-device");
+			card.start.task = "edited only the copy";
+			await prepare.promise;
+			return { value, async settle(committed) {
+				assert.deepEqual(savedLimit(row.id), { ...row, limit: later, confirmed: [row.limit] });
+				settled.push(committed);
+			} };
+		});
+		const first = claim(row.id, allow, "test-device");
+		const raced = assert.rejects(claim(row.id, allow), readingChanged);
+		prepare.resolve();
+		assert.deepEqual(await first, { held: true, limit: later });
+		await raced;
+		assert.deepEqual([starts, preparations, ...settled], [1, 1, true]);
+	});
+
+	for (const [field, edit] of [
+		["reading id", (card) => { card.limit.id = later.id; }],
+		["same reading id, different limit", (card) => { card.limit.used++; }],
+		["start", (card) => { card.start.task = "edited in the store"; }],
+		["confirmed", (card) => { card.confirmed = [later]; }],
+	] satisfies [string, (card: LimitCard) => void][]) await t.test(`refuse and settle false if ${field} changes during preparation`, async () => {
+		const row = await putLimit();
+		const settled: boolean[] = [];
+		onLimitAssignment(async () => assert.fail("the changed card must not start"), async () => {
+			await changeLimit(row.id, edit);
+			return { value: undefined, async settle(committed) { settled.push(committed); } };
+		});
+		await assert.rejects(claim(row.id, allow), readingChanged);
+		const changed = structuredClone(row);
+		edit(changed);
+		assert.deepEqual(savedLimit(row.id), changed);
+		assert.deepEqual(settled, [false]);
+	});
+});
 
 // Only the relay is substituted. Takes, rolls back, concurrent claims and reopened receipts use SQLite.
 const LeadWakes = defineDoc({ kind: "test.leadWakes", version: 1, scope: "session", initial: () => ({ queued: [] as Parameters<ArriveLeadAnswerIn>[1][] }), checkpointWhen: () => true });
