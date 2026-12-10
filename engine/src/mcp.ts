@@ -2,8 +2,9 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Context } from "@earendil-works/chord/context";
 import type { CredentialStore } from "@earendil-works/pi-ai";
-import { defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, type Extension, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import {
 	createMcpToolName,
 	limitMcpContent,
@@ -78,7 +79,24 @@ type Live = {
 };
 type Opened = { connection: Connection; tools: McpToolInfo[]; registrations: ToolRegistration[] };
 
+/** Compare by identity, not by name: two registrations across a reconnect never share a receipt. */
+export type McpToolReceipt = Readonly<{ serverId: string; name: string; readOnly: boolean }>;
+const receipts = new WeakMap<ToolRegistration, McpToolReceipt>();
+const byHome = new Map<string, McpServers>();
+const withReceipt = (registration: ToolRegistration, receipt: McpToolReceipt): ToolRegistration => {
+	receipts.set(registration, receipt);
+	return registration;
+};
+
 export class McpServers {
+	static forHome(home: string): McpServers | undefined { return byHome.get(home); }
+
+	/** Piece 11's optional gate. The answer, if any, is the refusal to use on connection drift. */
+	beforeDispatch?: (receipt: McpToolReceipt, api: ToolExecutionApi, context: Context) => Promise<string | undefined>;
+
+	toolReceipts(): readonly McpToolReceipt[] {
+		return [...this.#live.values()].flatMap(({ registrations }) => registrations.map((registration) => receipts.get(registration)!));
+	}
 	readonly #path: string;
 	readonly #credentials: CredentialStore;
 	readonly #values: VariableValues;
@@ -98,6 +116,7 @@ export class McpServers {
 	lingerMs = LINGER_MS;
 
 	constructor(home: string, credentials: CredentialStore, values = new VariableValues()) {
+		byHome.set(home, this);
 		this.#path = join(home, "mcp.json");
 		this.#credentials = credentials;
 		this.#values = values;
@@ -293,6 +312,7 @@ export class McpServers {
 	}
 
 	async stop(): Promise<void> {
+		for (const [home, servers] of byHome) if (servers === this) byHome.delete(home);
 		this.#stopped = true;
 		await Promise.all([...this.#connections].map((connection) => this.#close(connection, "pi² stopped while this call was running, so the call was stopped.")));
 	}
@@ -534,8 +554,9 @@ export class McpServers {
 			taken.add(toolName);
 			const readOnly = tool.annotations?.readOnlyHint === true;
 			opened.tools.push({ name: tool.name, toolName, description: tool.description ?? tool.title ?? tool.name, readOnly });
+			const receipt = Object.freeze({ serverId: config.id, name: toolName, readOnly });
 			opened.registrations.push(
-				defineTool({
+				withReceipt(defineTool({
 					name: toolName,
 					description: `[${config.name}] ${tool.description ?? tool.title ?? tool.name}`,
 					parameters: normalizeMcpInputSchema(tool.inputSchema) as never,
@@ -543,11 +564,12 @@ export class McpServers {
 					// answer with a call to one runs its calls in order (src/order.ts, #190): a read of what it wrote,
 					// through the same server or another tool, comes after it. Read-only ones still run side by side.
 					...(readOnly ? {} : { executionMode: "sequential" as const }),
-					execute: async (args, _api, context) => {
-						// The server as it is when the call runs, not as it was when this tool was listed: a call
-						// that was waiting (for an approval, say) while the server was started again goes to the new
-						// one rather than to one that has been closed.
+					execute: async (args, api, context) => {
+						const check = this.beforeDispatch;
+						const drift = check === undefined ? undefined : await check(receipt, api, context);
+						// With no gate, a call waiting on approval still goes to the new connection, as before.
 						const current = this.#live.get(config.id)?.connection;
+						if (drift !== undefined && current !== connection) throw new Error(drift);
 						if (current === undefined) throw new Error(`${config.name} is not connected`);
 						// Counted, so that a server started again is closed only once no call is running on it.
 						current.calls++;
@@ -566,7 +588,7 @@ export class McpServers {
 							if (current.retired && current.calls === 0) void this.#close(current);
 						}
 					},
-				}) as ToolRegistration,
+				}) as ToolRegistration, receipt),
 			);
 		}
 		return opened;

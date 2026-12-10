@@ -123,6 +123,14 @@ export type Host = {
 	working(conversationId: number): boolean;
 };
 
+// A watcher MCP call already checked read-only by a feature must not be sent for generic approval if the catalogue
+// changes while the hooks are running. The feature's dispatch fence still rechecks that exact registration.
+const checkedReadOnly = new WeakMap<Host, (call: ToolHookCall, api: HookApi) => boolean>();
+export function wireReadOnlyApprovalCheck(host: Host, check: (call: ToolHookCall, api: HookApi) => boolean): void {
+	if (checkedReadOnly.has(host)) throw new Error("A read-only approval check is wired already.");
+	checkedReadOnly.set(host, check);
+}
+
 const text = (value: string) => [{ type: "text" as const, text: value }];
 
 /** What the model is told when the person says no. */
@@ -1062,6 +1070,7 @@ export function pi2Extension(host: Host): Extension {
 			hook(ToolTask, {
 				beforeTool: async (call, api, context) => {
 					await awaitWithContext(host.ready, context);
+					if (checkedReadOnly.get(host)?.(call, api) === true) return undefined;
 					if (call.name === "browser") return approveBrowser(call, api, context);
 					if (call.name === "delegate") {
 						const args = call.arguments as { agent?: unknown; chat?: unknown };

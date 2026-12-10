@@ -573,6 +573,17 @@ export async function putTeam(tx: Tx, team: Team): Promise<void> {
 	await runChecks(tx, owner.id);
 }
 
+/** Write piece 11's mark on the current lead, without replacing the tree or dropping any earlier mark. */
+export async function recordOutsideTextIn(tx: Tx, teamId: string, conversationId: number): Promise<boolean> {
+	const doc = await storedIn(tx);
+	const team = recordIn(doc, teamId);
+	if (team === undefined || team.removedAt !== undefined || team.conversation !== conversationId) return false;
+	if (team.outsideTextIn?.includes(conversationId)) return true;
+	const draft = (await writable(tx)).projects[team.projectId]!.teams[teamId]!;
+	draft.outsideTextIn = [...(team.outsideTextIn ?? []), conversationId];
+	return true;
+}
+
 /** A copy of the team as stored in this commit, regardless of preview or removal. This is not a standing check. */
 export async function storedTeamIn(tx: Tx, teamId: string): Promise<Team | undefined> {
 	// Kept under its own key and of the project it is kept under (piece 3, #1373): the one read of a record in a commit.
