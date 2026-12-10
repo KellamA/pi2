@@ -99,6 +99,7 @@ import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
 import { Library, type Meta } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
+import { Handoffs, type HandoffsDoc } from "../src/teamtool.ts";
 import { TeamWork, type TeamWorkDoc } from "../src/teamwork.ts";
 import { Wakeups, type WakeUp } from "../src/wakeups.ts";
 import { holdFirstConversationLookup } from "./heldconversation.ts";
@@ -5025,7 +5026,9 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 import { FEATURES } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "features.ts")).href)};
 FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind, phase) => { if (phase === "accept") appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n"); } }));
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
-FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piece 9's tool (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "Handed to Web." }], details: { handoff: "h1", message: "m1" } }) }], toolNames: () => ["team"] }));
+import { teamTool } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teamtool.ts")).href)};
+// Keep piece 9's event parts, but leave the transcript-slot fixture in place until part 6 supplies details.
+FEATURES[FEATURES.indexOf(teamTool)] = (host, engine) => ({ ...teamTool(host, engine), tools: [{ name: "team", description: "A stand-in for the team result slot (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "Handed to Web." }], details: { handoff: "h1", message: "m1" } }) }], toolNames: () => ["team"] });
 FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results, more than the first part of a conversation holds (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "More." }] }) }], toolNames: () => ["bulk"] }));
 import { defineWakeKind, Wakeups, wakeups } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
 import { Devices } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "devices.ts")).href)};
@@ -5123,7 +5126,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		if (child !== undefined) await stop(child);
 	};
 	/** Write `pi2.teams` with the engine stopped, in place of what it holds. */
-	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[], work?: TeamWorkDoc) => {
+	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[], work?: TeamWorkDoc, handoffs?: HandoffsDoc) => {
 		const store = await Harness.open(await openNodeSqliteStorage(join(teamsHome, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 		await store.commit(async (tx) => {
 			const stored = (await tx.doc(Teams)) as unknown as Record<string, unknown>;
@@ -5131,6 +5134,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			Object.assign(stored, structuredClone(doc));
 			if (wakes !== undefined) (await tx.doc(Wakeups)).items = Object.fromEntries(wakes.map((wake) => [wake.id, wake]));
 			if (work !== undefined) (await tx.doc(TeamWork)).lists = work.lists;
+			if (handoffs !== undefined) Object.assign(await tx.doc(Handoffs), handoffs);
 		}, context);
 		await store.close(context);
 	};
@@ -5232,11 +5236,37 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			asking: null, lastBinding: "private-binding-marker", generation: 1, revision: 1, nextRunAt: null,
 			lastRun: { at: 1, outcome: "failed", why: command }, failures: 1, offBecause: command, found: [], pending: [],
 			createdAt: 1, updatedAt: 1, createdBy: { kind: "person" } };
+		const at = Date.now() - 60_000;
+		const refs = [{ list: `pi2:${web}`, number: 1 }, { list: `pi2:${gone}`, number: 7 }];
+		const key = `sk-ant-${"Z".repeat(24)}`; // Synthetic, not from credentials.
+		const crossing = (limit: number, mark: string) => `${mark} ${"\u0000".repeat(limit - key.length - 3)}${mark}${"\u0000".repeat(50)}`;
+		const visibleThread = [...Array.from({ length: 20 }, (_, i) => `m${310 + i}`), "m301"];
+		const handoff = { id: "h202", projectId: shop, from: shop, to: web, title: `Agent's title: ${key}`, titleGiven: true as const, refs,
+			state: "open" as const, thread: [...visibleThread, "m330"], createdAt: at, updatedAt: at, closedAt: null };
+		const from = { team: web, agentId: scout, conversationId: scoutChat, callId: "report-test" };
+		const visibleReport = { id: "m302", projectId: shop, from, to: "person", handoff: null,
+			kind: "report" as const, at, text: crossing(1_000, key), given: null };
+		const handoffs: HandoffsDoc = { next: 500, handoffs: { h202: handoff }, messages: { m302: visibleReport } };
+		Object.assign(handoff, { unlisted: "omit me" });
+		Object.assign(from, { unlisted: "omit me" });
+		const linked = { ...visibleReport, id: "m301", from: { ...from, team: shop }, to: web,
+			kind: "message" as const, handoff: handoff.id, text: crossing(200, key), unlisted: "omit me" };
+		handoffs.messages.m301 = linked;
+		for (const id of visibleThread.slice(0, -1)) handoffs.messages[id] = { ...linked, id, text: `Word ${id}` };
+		handoffs.messages.m330 = { ...linked, id: "m330", from: { ...from, team: gone }, text: "Hidden linked words" };
+		for (let i = 1; i <= 201; i++) {
+			const id = `h${i}`;
+			handoffs.handoffs[id] = { ...handoff, id, thread: [], title: "Hidden title", createdAt: at - i, ...(i % 2 ? { to: gone } : { from: gone }) };
+		}
+		for (let i = 1; i <= 51; i++) {
+			const id = `m${i}`;
+			handoffs.messages[id] = { ...visibleReport, id, from: { ...from, team: gone }, at: at + i, text: "Hidden report" };
+		}
 		await storeTeams(stored, [wake, { ...wake, id: "u13", team: gone },
 			{ ...wake, id: "u14", kind: "work", spec: { list: `pi2:${gone}`, events: ["itemOpened"] } }], { lists: { [`pi2:${web}`]: { next: 2, items: {
 			1: { id: 1, title: "An unseen agent filed this", text: "Hidden author marker", state: "open", tier: null,
 				filedBy: { kind: "agent", agentId: hidden, conversationId: hiddenChat }, takenBy: null, notes: [], result: null, createdAt: 1, updatedAt: 1, closedAt: null },
-		} } } });
+		} } } }, handoffs);
 		itsMac = await startIt();
 		const second = await until("the teams engine's second pi² Remote", () => (itsRemotes[1] !== undefined && itsRemotes[1].standIn !== null ? itsRemotes[1] : undefined), { over: ended });
 		await second.event("start");
@@ -5260,6 +5290,23 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const { event: __, ...content } = toPhone;
 		assert.deepEqual(listed, content, "teams.list answers the phone through the same projection");
 		assert.ok(!JSON.stringify(listed).includes("secretly"));
+		// Hidden rows cannot displace visible rows or leave a count, even when they fill the Mac's entire prefix.
+		assert.equal(macEvent.handoffs.omitted, 2);
+		assert.equal(macEvent.reports.omitted, 2);
+		assert.deepEqual(row.handoffs, { omitted: 0, rows: [{ id: "h202", projectId: shop, from: shop, to: web,
+			title: `Agent's title: ${KEY_HIDDEN}`, titleBy: "agent", refs: [{ list: `pi2:${web}`, number: 1 }], state: "open", thread: visibleThread,
+			createdAt: at, updatedAt: at, closedAt: null, earlierMessages: 1, messages: [
+				...visibleThread.slice(1, -1).map((id) => ({ id, kind: "message", text: `Word ${id}`, textBy: "agent", at, given: null })),
+				{ id: "m301", kind: "message", text: crossing(200, KEY_HIDDEN).slice(0, 200), textBy: "agent", textCut: true, at, given: null },
+			] }] });
+		assert.deepEqual(row.reports, { omitted: 0, rows: [{ id: "m302", projectId: shop, from: { team: web, agentId: scout,
+			conversationId: scoutChat, callId: "report-test" }, to: "person", handoff: null, kind: "report", at,
+			text: crossing(1_000, KEY_HIDDEN).slice(0, 1_000), textBy: "agent", textCut: true, given: null }] });
+		for (const [part, limit] of [[row.handoffs, 192 * 1024], [row.reports, 64 * 1024]] as const) {
+			const json = JSON.stringify(part);
+			assert.ok(json.includes(KEY_HIDDEN) && !json.includes("sk-ant-") && !json.includes("Z".repeat(12)) && Buffer.byteLength(json) <= limit);
+		}
+		step("teams from a phone: bounded hand-offs and watcher reports are projected before counting");
 		const safeWake = { ...macEvent.wakeups[0] };
 		const safeWork = macEvent.wakeups[1];
 		assert.equal(safeWork.id, "u14", "the socket may see a wake-up tied to a list hidden from the phone");
@@ -5416,7 +5463,8 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		phone = await attachVia(hiddenRemote);
 		assert.deepEqual((await phone.teamsEvent(true)).projects[shop].teams, [], "none of them sent");
 		assert.deepEqual((await phone.ask("teams.setPreview", { on: false })).result, {}, "off taken");
-		await phone.teamsEvent(false);
+		assert.deepEqual(await phone.teamsEvent(false), { event: "teams", preview: false, projects: {} }, "no hand-offs or watcher reports with preview off");
+		assert.deepEqual((await phone.ask("teams.list")).result, { preview: false, projects: {} });
 		step("teams from a phone: with only leads it is not sent, turning the preview off is taken");
 
 		// A stored team that cannot be read: the phone is told the fixed sentences, never the cause.

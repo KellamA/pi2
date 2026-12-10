@@ -1,11 +1,15 @@
-// The unwired team calls and hand-off store (docs/projects.md 15.3, 15.5).
+// The team tool, hand-off store and teams event parts (docs/projects.md 15.3–15.5).
 import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import { defineDoc, type Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { defineDoc, defineTool, type Harness, type TaskId, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
+import { arr, bool, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
 import { isPutAway } from "./archive.ts";
+import { maskKeys } from "./devices.ts";
+import type { Engine, Feature } from "./features.ts";
+import { Needs, type NeedsDoc } from "./needs.ts";
 import { checkSwitchIn, PERMISSION_CHANGED, Projects, requireSwitch, type SwitchAsk, switchSiteIn } from "./projects.ts";
 import { Agents, Library, runsAs } from "./state.ts";
-import { aboveOf, directlyUnder, isWatcher, listNow, pathOf, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, type DeviceTarget, type Team, type WorkRef } from "./teams.ts";
+import { aboveOf, directlyUnder, isWatcher, listNow, listOwner, listsOf, parseRef, pathOf, resolveItem, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, wireTeamsPart, type DeviceTarget, type Team, type WorkRef } from "./teams.ts";
 import { Wakes } from "./wakes.ts";
 
 export type Handoff = {
@@ -14,6 +18,9 @@ export type Handoff = {
 	from: string;
 	to: string;
 	title: string;
+	titleGiven?: true;
+	titleHomeAt?: number[];
+	titleTrim?: [string, string];
 	refs: WorkRef[];
 	state: "open" | "done" | "failed" | "blocked" | "cancelled" | "ended";
 	thread: string[];
@@ -30,6 +37,7 @@ export type TeamMessage = {
 	kind: "message" | "report" | "ask" | "cancel";
 	handoff: string | null;
 	text: string;
+	homeAt?: number[];
 	outcome?: "done" | "failed" | "blocked" | "progress";
 	at: number;
 	given: { by: "wake" | "read"; at: number; conversationId: number } | null;
@@ -62,9 +70,79 @@ const liveHandoff = ({ state }: Handoff) => state === "open" || state === "block
 const keptForEvent = (at: number, now: number) => at >= now - KEEP && at <= now;
 const byIdNumber = (a: { id: string }, b: { id: string }) => Number(a.id.slice(1)) - Number(b.id.slice(1));
 
-type HandoffRowMessage = Pick<TeamMessage, "id" | "kind" | "text" | "outcome" | "at" | "given">;
-export type HandoffRow = Handoff & { messages: HandoffRowMessage[] };
+type MessageFields = Pick<TeamMessage, "id" | "kind" | "text" | "outcome" | "at" | "given">;
+type HandoffRowMessage = MessageFields & { textBy: "agent"; textCut?: true };
+export type HandoffRow = Omit<Handoff, "titleGiven" | "titleHomeAt" | "titleTrim"> & { titleBy: "agent"; messages: HandoffRowMessage[]; earlierMessages: number };
+export type WatcherReportRow = Omit<TeamMessage, "homeAt"> & Pick<HandoffRowMessage, "textBy" | "textCut">;
+export type TeamEventRows<T> = { rows: T[]; omitted: number };
 type DeviceSees = (target: DeviceTarget) => boolean;
+const HANDOFF_BYTES = 192 * 1024, REPORT_BYTES = 64 * 1024;
+// Node supplies the ES2024 method even though the engine's TypeScript library target is older.
+const wellFormed = (text: string) => (text as string & { toWellFormed(): string }).toWellFormed();
+
+function cutText(text: string, limit: number): string {
+	if (text.length <= limit) return text;
+	const high = text.charCodeAt(limit - 1), low = text.charCodeAt(limit);
+	return text.slice(0, high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff ? limit - 1 : limit);
+}
+
+const homeFolder = () => (process.env.HOME || homedir()).replace(/\/+$/, "");
+
+// A default title may already contain replacements from its opener before its own scrub.
+function scrubHome(source: string, home: string, prior: readonly number[] = []) {
+	const parts = home === "" ? [source] : source.split(home), homeAt: number[] = [];
+	let from = 0, written = 0, i = 0;
+	for (const [index, part] of parts.entries()) {
+		const end = from + part.length;
+		for (; i < prior.length && prior[i]! < end; i++) if (prior[i]! >= from) homeAt.push(written + prior[i]! - from);
+		written += part.length;
+		if (index + 1 < parts.length) homeAt.push(written++);
+		from = end + home.length;
+	}
+	return { text: parts.join("~"), homeAt };
+}
+
+export function maskForDevice(text: string, homeAt?: readonly number[], trim?: readonly [string, string]): string {
+	const home = homeFolder();
+	const pad = Array.isArray(trim) && trim.length === 2 && [trim[0], trim[1]].every((s) => typeof s === "string" && !/\S/u.test(s)) ? trim : undefined;
+	const mask = (source: string) => maskKeys((pad?.[0] ?? "") + source + (pad?.[1] ?? ""));
+	const offsets = Array.isArray(homeAt) ? homeAt : [];
+	if (home === "" || (offsets.length === 0 && pad === undefined)) return mask(text);
+	let from = 0, original = "";
+	for (const at of offsets) {
+		if (!Number.isInteger(at) || at < from || text[at] !== "~") return mask(text);
+		original += text.slice(from, at) + home;
+		from = at + 1;
+	}
+	return mask(original + text.slice(from)).split(home).join("~");
+}
+
+function previewText(source: string, limit: number, device: boolean | "masked", homeAt?: readonly number[]): Pick<HandoffRowMessage, "text" | "textBy" | "textCut"> {
+	const whole = wellFormed(device === true ? maskForDevice(source, homeAt) : source);
+	let text = cutText(whole, limit);
+	if (device) {
+		// Cutting can itself expose a new end-of-string match. Keep the transport's second mask from expanding the preview.
+		text = cutText(maskKeys(text), limit);
+		if (maskKeys(text) !== text) text = "";
+	}
+	return { text, textBy: "agent", ...(whole.length > limit || (text === "" && whole !== "") ? { textCut: true } : {}) };
+}
+
+/** Keep a priority prefix, charging exactly as JSON encodes it, including omission counts and punctuation. */
+function boundedRows<T, U>(candidates: readonly T[], limit: number, bytes: number, rowOf: (value: T) => U): TeamEventRows<U> {
+	const rows: U[] = [];
+	const envelope = Buffer.byteLength(JSON.stringify({ rows: [], omitted: 0 })) - 1;
+	let length = 0;
+	for (const candidate of candidates) {
+		if (rows.length === limit) break;
+		const row = rowOf(candidate);
+		const next = length + (rows.length === 0 ? 0 : 1) + Buffer.byteLength(JSON.stringify(row));
+		if (envelope + next + String(candidates.length - rows.length - 1).length > bytes) break;
+		length = next;
+		rows.push(row);
+	}
+	return { rows, omitted: candidates.length - rows.length };
+}
 
 // Check required and nested fields before consulting device visibility. The projection still strips extra fields.
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -81,7 +159,7 @@ function isWorkRef(value: unknown): value is WorkRef {
 	return isObject(value) && isText(value.list) && isNumber(value.number);
 }
 
-function isHandoffMessage(value: unknown): value is HandoffRowMessage {
+function isMessage(value: unknown): value is MessageFields {
 	if (!isObject(value)) return false;
 	const { id, kind, text, at, given, outcome } = value;
 	return isText(id) && isText(text) && isNumber(at) && (kind === "message" || kind === "report" || kind === "ask" || kind === "cancel") &&
@@ -89,13 +167,13 @@ function isHandoffMessage(value: unknown): value is HandoffRowMessage {
 		(given === null || (isObject(given) && (given.by === "wake" || given.by === "read") && isNumber(given.at) && isNumber(given.conversationId)));
 }
 
-function isHandoffRow(value: unknown): value is HandoffRow {
+function isHandoff(value: unknown): value is Handoff {
 	if (!isObject(value)) return false;
-	const { id, projectId, from, to, title, state, createdAt, updatedAt, closedAt, refs, thread, messages } = value;
+	const { id, projectId, from, to, title, state, createdAt, updatedAt, closedAt, refs, thread } = value;
 	return isText(id) && isText(projectId) && isText(from) && isText(to) && isText(title) &&
 		(state === "open" || state === "done" || state === "failed" || state === "blocked" || state === "cancelled" || state === "ended") &&
 		isNumber(createdAt) && isNumber(updatedAt) && (closedAt === null || isNumber(closedAt)) &&
-		arrayOf(refs, isWorkRef) && arrayOf(thread, isText) && arrayOf(messages, isHandoffMessage);
+		arrayOf(refs, isWorkRef) && arrayOf(thread, isText);
 }
 
 function isTeamMessage(value: unknown): value is TeamMessage {
@@ -103,62 +181,79 @@ function isTeamMessage(value: unknown): value is TeamMessage {
 	const { from, projectId, to, handoff } = value;
 	return isText(projectId) && isText(to) && (handoff === null || isText(handoff)) &&
 		isObject(from) && isText(from.team) && isText(from.agentId) && isNumber(from.conversationId) && isText(from.callId) &&
-		isHandoffMessage(value);
+		isMessage(value);
 }
 
-function messageFields({ id, kind, text, outcome, at, given }: HandoffRowMessage): HandoffRowMessage {
-	const row: HandoffRowMessage = { id, kind, text, at,
-		given: given === null ? null : { by: given.by, at: given.at, conversationId: given.conversationId } };
-	if (outcome !== undefined) row.outcome = outcome;
-	return row;
+function messageFields({ id, kind, text, outcome, at, given, homeAt }: Readonly<TeamMessage>, limit: number, device: boolean): HandoffRowMessage {
+	return { id, kind, ...previewText(text, limit, device, homeAt), at,
+		given: given === null ? null : { by: given.by, at: given.at, conversationId: given.conversationId },
+		...(outcome === undefined ? {} : { outcome }) };
 }
 
-function handoffRow(row: Readonly<Handoff>, refs: readonly WorkRef[], messages: readonly HandoffRowMessage[]): HandoffRow {
+const firstLine = (text: string) => text.trim().split(/\r?\n/u, 1)[0]!;
+
+function deviceTitle(row: Readonly<Handoff>, opener: TeamMessage | undefined): string {
+	if (opener === undefined || opener.id !== row.thread[0] || opener.kind !== "message" ||
+		opener.from.team !== row.from || opener.to !== row.to || opener.text.trim() === "") return "";
+	if (row.titleGiven === true) return previewText(maskForDevice(row.title, row.titleHomeAt, row.titleTrim).trim(), 200, "masked").text;
+	// A secret can span lines, so mask before taking even the first line.
+	return previewText(firstLine(maskForDevice(opener.text, opener.homeAt)), 200, "masked").text;
+}
+
+function handoffRow(row: Readonly<Handoff>, refs: readonly WorkRef[], messages: readonly TeamMessage[], device: boolean): HandoffRow {
 	const { id, projectId, from, to, title, state, thread, createdAt, updatedAt, closedAt } = row;
-	return { id, projectId, from, to, title, refs: refs.map(({ list, number }) => ({ list, number })), state,
-		thread: thread.slice(), createdAt, updatedAt, closedAt, messages: messages.map(messageFields) };
+	return { id, projectId, from, to, title: device ? deviceTitle(row, messages[0]) : wellFormed(title), titleBy: "agent",
+		refs: refs.map(({ list, number }) => ({ list, number })), state,
+		// Thread ids, like the message count, must not name messages the device cannot see.
+		thread: device ? messages.map(({ id }) => id) : thread.slice(), createdAt, updatedAt, closedAt, earlierMessages: Math.max(0, messages.length - 20),
+		messages: messages.slice(-20).map((message) => messageFields(message, 200, device)) };
 }
 
 /** The person's app view (15.4), not the model's list. History keeps the stored team ids after removal. */
-export function readHandoffRows(doc: Readonly<HandoffsDoc> | undefined, projectId: string, now: number): HandoffRow[] {
-	if (doc === undefined) return [];
-	return Object.values(doc.handoffs)
-		.filter((row) => row.projectId === projectId && (liveHandoff(row) || (row.closedAt !== null && keptForEvent(row.closedAt, now))))
-		.sort((a, b) => a.createdAt - b.createdAt || byIdNumber(a, b))
-		.map((row) => {
-			const messages: TeamMessage[] = [];
-			for (const id of row.thread) {
+export function readHandoffRows(doc: Readonly<HandoffsDoc> | undefined, projectId: string, now: number, sees?: DeviceSees): TeamEventRows<HandoffRow> {
+	if (doc === undefined) return { rows: [], omitted: 0 };
+	const belongs = (message: unknown, row: Handoff) => isObject(message) && message.projectId === projectId && message.handoff === row.id;
+	const candidates = Object.values(doc.handoffs)
+		.filter((row) => isHandoff(row) && row.projectId === projectId && (liveHandoff(row) || (row.closedAt !== null && keptForEvent(row.closedAt, now))) &&
+			(sees === undefined || (sees({ team: row.from }) && sees({ team: row.to }) && row.thread.every((id) => {
 				const message = doc.messages[id];
-				if (message?.projectId === projectId && message.handoff === row.id) messages.push(message);
-			}
-			return handoffRow(row, row.refs, messages);
+				return !belongs(message, row) || isTeamMessage(message);
+			}))))
+		.sort((a, b) => Number(liveHandoff(b)) - Number(liveHandoff(a)) ||
+			(liveHandoff(a) ? a.createdAt - b.createdAt || byIdNumber(a, b) : b.closedAt! - a.closedAt! || byIdNumber(b, a)));
+	return boundedRows(candidates, 200, HANDOFF_BYTES, (row) => {
+		const messages = row.thread.flatMap((id) => {
+			const message = doc.messages[id];
+			return belongs(message, row) && isTeamMessage(message) &&
+				(sees === undefined || (sees({ team: message.from.team }) && sees({ team: message.to }))) ? [message] : [];
 		});
+		const refs = sees === undefined ? row.refs : row.refs.filter(({ list }) => sees({ list }));
+		return handoffRow(row, refs, messages, sees !== undefined);
+	});
 }
 
-/** Takes this part's own Mac value; the device applies its usual masking after visibility. */
-export function handoffRowsForDevice(value: unknown, sees: DeviceSees): HandoffRow[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	return value.filter(isHandoffRow).filter(({ from, to }) => sees({ team: from }) && sees({ team: to }))
-		.map((row) => handoffRow(row, row.refs.filter(({ list }) => sees({ list })), row.messages));
+/** Filter the committed candidates before either cap, never count rows that did not pass visibility. */
+export function handoffRowsForDevice(doc: Readonly<HandoffsDoc> | undefined, projectId: string, now: number, sees: DeviceSees): TeamEventRows<HandoffRow> {
+	return readHandoffRows(doc, projectId, now, sees);
 }
 
-function watcherReportRow(row: Readonly<TeamMessage>): TeamMessage {
+function watcherReportRow(row: Readonly<TeamMessage>, device: boolean): WatcherReportRow {
 	const { projectId, from, to, handoff } = row;
-	return Object.assign(messageFields(row), { projectId, from: { team: from.team, agentId: from.agentId,
+	return Object.assign(messageFields(row, 1_000, device), { projectId, from: { team: from.team, agentId: from.agentId,
 		conversationId: from.conversationId, callId: from.callId }, to, handoff });
 }
 
 /** In this store, only a watcher's unasked report is addressed to the person. */
-export function readWatcherReports(doc: Readonly<HandoffsDoc> | undefined, projectId: string, now: number): TeamMessage[] {
-	if (doc === undefined) return [];
-	return Object.values(doc.messages)
-		.filter((row) => row.projectId === projectId && row.kind === "report" && row.to === "person" && keptForEvent(row.at, now))
-		.sort((a, b) => a.at - b.at || byIdNumber(a, b)).map(watcherReportRow);
+export function readWatcherReports(doc: Readonly<HandoffsDoc> | undefined, projectId: string, now: number, sees?: DeviceSees): TeamEventRows<WatcherReportRow> {
+	const candidates = Object.values(doc?.messages ?? {})
+		.filter((row) => isTeamMessage(row) && row.projectId === projectId && row.kind === "report" && row.to === "person" && row.handoff === null &&
+			keptForEvent(row.at, now) && (sees === undefined || sees({ team: row.from.team })))
+		.sort((a, b) => b.at - a.at || byIdNumber(b, a));
+	return boundedRows(candidates, 50, REPORT_BYTES, (row) => watcherReportRow(row, sees !== undefined));
 }
 
-export function watcherReportsForDevice(value: unknown, sees: DeviceSees): TeamMessage[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	return value.filter(isTeamMessage).filter(({ from }) => sees({ team: from.team })).map(watcherReportRow);
+export function watcherReportsForDevice(doc: Readonly<HandoffsDoc> | undefined, projectId: string, now: number, sees: DeviceSees): TeamEventRows<WatcherReportRow> {
+	return readWatcherReports(doc, projectId, now, sees);
 }
 
 /** Keep the hand-off's title for unread messages. Never rewind the shared counter. */
@@ -224,11 +319,10 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 
 	const { kind, projectId, from, to } = call;
 	if (to === "person" && (kind !== "report" || call.handoff !== undefined)) throw new Error("Only an unasked report goes to the person.");
-	const home = (process.env.HOME || homedir()).replace(/\/+$/, "");
-	const hideHome = (value: string) => home === "" ? value : value.split(home).join("~");
+	const home = homeFolder();
 	const words = call.text ?? "";
 	checkWords(kind, words, kind === "message" ? call.title : undefined);
-	const text = hideHome(words);
+	const { text, homeAt } = scrubHome(words, home);
 	const opening = kind === "message" && call.inform !== true;
 	const refs = kind === "message" || kind === "report" ? call.refs : undefined;
 	if ((refs?.length ?? 0) > 20) throw new Error("Name at most 20 work items in one call.");
@@ -241,8 +335,14 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	const outcome = old !== undefined && kind === "report" ? call.outcome ?? "progress" : undefined;
 	let handoff: Handoff | undefined;
 	if (opening) {
-		const title = hideHome(call.title?.trim() || text.trim().split(/\r?\n/u, 1)[0]!).slice(0, 200);
-		handoff = { id: `h${doc.next}`, projectId, from: from.team, to, title, refs: union([], refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
+		const rawTitle = call.title ?? "", supplied = rawTitle.trim();
+		const titleTrim: [string, string] = [rawTitle.slice(0, rawTitle.length - rawTitle.trimStart().length), rawTitle.slice(rawTitle.trimEnd().length)];
+		const line = supplied || firstLine(text), start = text.length - text.trimStart().length;
+		const prior = supplied ? [] : homeAt.filter((at) => start <= at && at < start + line.length).map((at) => at - start);
+		const scrubbed = scrubHome(line, home, prior), title = cutText(scrubbed.text, 200);
+		const titleHomeAt = scrubbed.homeAt.filter((at) => at < title.length);
+		handoff = { id: `h${doc.next}`, projectId, from: from.team, to, title, ...(supplied ? { titleGiven: true } : {}),
+			...(supplied && (titleTrim[0] || titleTrim[1]) ? { titleTrim } : {}), ...(titleHomeAt.length ? { titleHomeAt } : {}), refs: union([], refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
 	} else if (old !== undefined) {
 		const joined = union(old.refs, refs);
 		if (kind === "report" && joined.length > 100) throw new Error(`${old.id} already names 100 work items: it takes no more.`);
@@ -252,7 +352,7 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	}
 	const { team, agentId, conversationId, callId } = from;
 	const message: TeamMessage = { id, projectId, from: { team, agentId, conversationId, callId }, to, kind, handoff: handoff?.id ?? null, text,
-		...(outcome === undefined ? {} : { outcome }), at, given: null };
+		...(homeAt.length ? { homeAt } : {}), ...(outcome === undefined ? {} : { outcome }), at, given: null };
 	// Keep the sender in the receipt so ownership can still be proved after pruning the message.
 	const receipt = { text: answer(message, handoff), message: id, handoff: message.handoff, opened: opening, from: { ...message.from } };
 	if (handoff !== undefined) doc.handoffs[handoff.id] = handoff;
@@ -301,9 +401,8 @@ export type TeamWriteArgs =
 export type TeamWriteSite = Pick<SwitchAsk, "conversationId" | "callId" | "context"> & {
 	task: TaskId;
 	api: Pick<Harness, "commit" | "snapshot"> & SwitchAsk["api"];
+	changed?(force?: boolean): Promise<void>;
 };
-
-// Piece 6's teamwork.ts (#1540) is not on main. Its adapter must resolve with the caller's current read authority.
 export type ResolveTeamRef = (tx: Tx, caller: Readonly<TeamCaller>, text: string) => Promise<WorkRef | undefined>;
 export type TeamWriteResult = { text: string; details?: { handoff: string; message: string } };
 
@@ -473,24 +572,29 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 		const caller = await checkTeamCallerIn(tx, conversationId, action);
 		if (action === "report" || action === "cancel") {
 			const replay = (await tx.doc(TeamCallReceipts, task)).results[key];
-			return { receipt: replay !== undefined ? ownedReceipt(replay, fromFor(caller, site)) : await writePrepared(tx, task, await prepare(tx, caller, site, frozen, resolve)) };
+			return { watcher: caller.watcher, wrote: replay === undefined, receipt: replay !== undefined ? ownedReceipt(replay, fromFor(caller, site)) : await writePrepared(tx, task, await prepare(tx, caller, site, frozen, resolve)) };
 		}
 		const prepared = await prepare(tx, caller, site, frozen, resolve);
 		return { question: startQuestion(prepared.call), call: prepared.call, site: await startSiteIn(tx, caller, site, prepared.call) };
 	}, context);
-	if (plan.receipt !== undefined) return resultOf(plan.receipt);
+	if (plan.receipt !== undefined) {
+		if (plan.wrote && (plan.receipt.handoff !== null || plan.watcher)) await site.changed?.(true);
+		return resultOf(plan.receipt);
+	}
 	const permission = await askSwitch({ conversationId, id: String(task), callId, tool: "team", arguments: frozen, api, context }, "startAgents", plan.question);
 	if (!permission.ok) throw new Error(permission.reason);
-	return api.commit(async (tx) => {
+	const { receipt, wrote } = await api.commit(async (tx) => {
 		const caller = await checkTeamCallerIn(tx, conversationId, action).catch(() => { throw new Error(PERMISSION_CHANGED); });
 		const replay = (await tx.doc(TeamCallReceipts, task)).results[key];
-		if (replay !== undefined) return resultOf(ownedReceipt(replay, fromFor(caller, site)));
+		if (replay !== undefined) return { receipt: ownedReceipt(replay, fromFor(caller, site)), wrote: false };
 		if (await startSiteIn(tx, caller, site, plan.call) !== plan.site) throw new Error(PERMISSION_CHANGED);
 		await checkSwitchIn(tx, { conversationId, task: String(task), call: callId }, "startAgents", permission);
 		const prepared = await prepare(tx, caller, site, frozen, resolve, true);
 		if (!isDeepStrictEqual(prepared.call, plan.call)) throw new Error(PERMISSION_CHANGED);
-		return resultOf(await writePrepared(tx, task, { ...prepared, call: plan.call }));
+		return { receipt: await writePrepared(tx, task, { ...prepared, call: plan.call }), wrote: true };
 	}, context);
+	if (wrote && receipt.handoff !== null) await site.changed?.(true);
+	return resultOf(receipt);
 }
 
 export type GivenTeamItem = { message: Readonly<TeamMessage>; handoff?: Readonly<HandoffLabel>; sender: string };
@@ -616,7 +720,7 @@ export type TeamListReaders = {
 	/** Piece 13 supplies the effective-switch and scope checks, and returns only eligible lines. */
 	answerQuestions?: (tx: Tx, caller: Readonly<TeamCaller>) => Promise<readonly string[]>;
 };
-export type TeamListSite = Pick<TeamWriteSite, "conversationId" | "callId" | "context" | "task"> & { api: Pick<Harness, "commit"> };
+export type TeamListSite = Pick<TeamWriteSite, "conversationId" | "callId" | "context" | "task" | "changed"> & { api: Pick<Harness, "commit"> };
 const TeamListReceipts = defineDoc<{ results: Record<string, Pick<TeamCallReceipt, "from" | "text">> }>({
 	kind: "pi2.teamListCall", scope: "task", version: 1, initial: () => ({ results: {} }), checkpointWhen: () => true,
 });
@@ -650,12 +754,12 @@ function outgoingLine(row: Handoff, name: string, doc: HandoffsDoc, now: number)
 /** The arguments are deliberately opaque: list takes no information from them, including caller identity. */
 export async function runTeamList(site: TeamListSite, _args: unknown, readers: TeamListReaders, now = Date.now()): Promise<{ text: string }> {
 	const { api, context, conversationId, task, callId } = site;
-	return api.commit(async (tx) => {
+	const { text, changed } = await api.commit(async (tx) => {
 		const caller = await checkTeamCallerIn(tx, conversationId, "list");
 		const from = { team: caller.team, agentId: caller.agentId, conversationId, callId };
 		const { results } = await tx.doc(TeamListReceipts, task);
 		const key = teamCallKey(callId), prior = results[key];
-		if (prior !== undefined) return { text: ownedReceipt(prior, from).text };
+		if (prior !== undefined) return { text: ownedReceipt(prior, from).text, changed: false };
 		const { projectId, team } = caller;
 		const tree = await teamTreeIn(tx, projectId, team), { name, children, levels, below } = tree;
 		const above = tree.rows.get(team)?.above, direct = new Set(children.get(team)?.map(({ id }) => id));
@@ -671,10 +775,11 @@ export async function runTeamList(site: TeamListSite, _args: unknown, readers: T
 				else closedIds.add(row.id);
 			}
 		}
-		const ids = Object.values(doc.messages).filter((row) => row.projectId === projectId && row.to === team && row.given === null).map((row) => row.id);
+		const waiting = Object.values(doc.messages).filter((row) => row.projectId === projectId && row.to === team && row.given === null);
+		const ids = waiting.map(({ id }) => id), linkedIds = new Set(waiting.filter(({ handoff }) => handoff !== null).map(({ id }) => id));
 		const incoming = new Map<string, Handoff>();
 		let reports = 0, informs = 0, closedMessages = 0;
-		const { given } = await giveIn(tx, doc, { ids, by: "read", at: now, select: (eligible) => {
+		const { given, letGo } = await giveIn(tx, doc, { ids, by: "read", at: now, select: (eligible) => {
 			// Eligibility is checked before a waiting message can give its hand-off priority.
 			for (const { message: m } of eligible) {
 				if (incoming.size === LIST_LIMIT) break;
@@ -722,6 +827,167 @@ export async function runTeamList(site: TeamListSite, _args: unknown, readers: T
 		await section(await readers.answerQuestions?.(tx, caller) ?? [], (line) => line);
 		const text = lines.join("\n") || "Nothing to list: no teams under or beside you, no hand-offs, messages or reports.";
 		results[key] = { from, text };
-		return { text };
+		return { text, changed: given.some(({ message }) => linkedIds.has(message.id)) || letGo.some((id) => linkedIds.has(id)) };
 	}, context);
+	if (changed) await site.changed?.(true);
+	return { text };
 }
+
+const parameters = obj({
+	action: oneOf(["list", "message", "report", "ask", "cancel", "answer", "propose"]),
+	lead: opt(str({ description: "message: the name of a lead directly under you" })),
+	text: opt(str({ description: "message, report; answer in words: 1 to 20,000 characters" })),
+	title: opt(str({ description: "message: the hand-off's title, up to 200 characters; default its text's first line" })),
+	inform: opt(bool({ description: "message: true to tell, opening no hand-off; default false" })),
+	handoff: opt(str({ description: 'report, ask, cancel: a hand-off\'s id, "h12"' })),
+	outcome: opt(oneOf(["done", "failed", "blocked", "progress"], { description: 'report on a hand-off; default "progress"' })),
+	refs: opt(arr(str(), { description: 'message, report: "#45" on your list, "API #45" or "acme/shop-api #45" on another.' })),
+	need: opt(str({ description: 'answer: a Needs you item\'s id, "n12"' })),
+	choice: opt(str({ description: 'answer a decision: a choice\'s id, "c2" (labels can repeat; ids are by position)' })),
+	proposal: opt(obj({ kind: str() }, { open: true, description: "propose: its kind's fields (15.7 lead and settings, 15.8 wakeup, 15.10 rule, 15.12 removal)" })),
+	why: opt(str({ description: "propose: shown to the person as your words" })),
+});
+const DESCRIPTION = "Speak to the leads of this project's tree: list the teams under you and your hand-offs; message a lead directly under you, which gives it a hand-off; report to the lead above you; ask how a hand-off you gave stands, or cancel it; answer a question from your team for the person, where the person allowed it; or propose a change, which the person accepts or refuses.";
+
+type TeamArguments = Static<typeof parameters>;
+export type TeamActionHandler = (caller: Readonly<TeamCaller>, args: Readonly<TeamArguments>, site: Readonly<TeamWriteSite>) => Promise<{ text: string }>;
+export type TeamProposalRules = { run: TeamActionHandler };
+const actions = new Map<string, TeamActionHandler>();
+const proposals = new Map<string, TeamProposalRules>();
+
+/** A registered writer owns its receipt and checks standing again in its writing commit. */
+export function registerTeamAction(action: "answer", handler: TeamActionHandler): void {
+	if (actions.has(action)) throw new Error(`team action ${action} is already registered.`);
+	actions.set(action, handler);
+}
+
+export function registerProposal(kind: string, rules: TeamProposalRules): void {
+	if (proposals.has(kind)) throw new Error(`team proposal ${kind} is already registered.`);
+	proposals.set(kind, rules);
+}
+
+const resolveRefIn: ResolveTeamRef = async (tx, { projectId, team }, text) => {
+	let ref: WorkRef;
+	try {
+		const own = /^\s*#([0-9]{1,15})\s*$/u.exec(text);
+		ref = own === null ? parseRef(projectId, team, text) : { list: await listNow(team, tx), number: Number(own[1]) };
+	} catch { return undefined; }
+	// Parsing a list name uses the committed view. Authority and item existence are checked in this commit.
+	if (!(await listsOf(projectId, tx)).includes(ref.list)) return undefined;
+	if (team !== projectId && ref.list !== await listNow(team, tx) && !(await teamsUnder(team, tx)).includes(await listOwner(ref.list, tx) ?? "")) return undefined;
+	return await resolveItem(tx, ref) === undefined ? undefined : ref;
+};
+
+function listReaders(host: Parameters<Feature>[0], engine: Engine, needs: NeedsDoc | undefined): TeamListReaders {
+	const conversation = async (tx: Tx, team: string) => (await storedTeamIn(tx, team))?.conversation;
+	const onTeam = async (tx: Tx, ids: readonly number[], team: string) => {
+		let total = 0;
+		const row = await storedTeamIn(tx, team);
+		if (row === undefined) return total;
+		const { conversations } = await tx.doc(Library);
+		for (const id of ids) if (conversations[String(id)]?.projectId === row.projectId && !isPutAway(conversations[String(id)]!) &&
+			await teamOf(id, tx) === team) total++;
+		return total;
+	};
+	const needsIds = Object.values(needs?.items ?? {}).map(({ conversationId }) => conversationId);
+	return {
+		leadState: async (tx, team) => { const id = await conversation(tx, team); return id != null && engine.busy(id) ? "working" : "idle"; },
+		needsPerson: (tx, team) => onTeam(tx, [...needsIds, ...host.inbox.list().map(({ conversationId }) => conversationId)], team),
+		listName: async (tx, list) => {
+			if (list.startsWith("gh:")) return list.slice(3);
+			const id = list.slice(4), project = (await tx.doc(Projects)).projects[id];
+			return project?.name ?? teamName(id, tx);
+		},
+		// Piece 11 supplies proposals. Only count questions under Needs you, not tool approvals.
+		watcherCounts: async (tx, team) => ({ proposals: 0, questions: await onTeam(tx, Object.values(needs?.items ?? {})
+			.filter(({ kind }) => kind === "question" || kind === "decision").map(({ conversationId }) => conversationId), team) }),
+	};
+}
+
+const TEAM_EVENT_INTERVAL = 1_000;
+export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval = TEAM_EVENT_INTERVAL): ReturnType<Feature> => {
+	let committed: Readonly<HandoffsDoc> | undefined, revision = 0, stopped = false;
+	let timer: ReturnType<typeof setTimeout> | undefined, pending: boolean | undefined, refreshForce = false;
+	const readSites = new WeakMap<object, Readonly<HandoffsDoc> | undefined>();
+	const snapshotAt = (site: object) => {
+		if (!readSites.has(site)) readSites.set(site, committed);
+		return readSites.get(site);
+	};
+	const announceHandoffs = wireTeamsPart("handoffs", (id, site) => readHandoffRows(snapshotAt(site), id, site.now),
+		(_value, sees, site) => handoffRowsForDevice(snapshotAt(site), site.projectId, site.now, sees));
+	wireTeamsPart("reports", (id, site) => readWatcherReports(snapshotAt(site), id, site.now),
+		(_value, sees, site) => watcherReportsForDevice(snapshotAt(site), site.projectId, site.now, sees));
+	const send = (force: boolean) => {
+		announceHandoffs(force);
+		timer = setTimeout(() => {
+			timer = undefined;
+			const next = pending;
+			pending = undefined;
+			if (!stopped && next !== undefined) send(next);
+		}, interval);
+		timer.unref?.();
+	};
+	const refresh = async (force?: boolean) => {
+		if (stopped) return;
+		refreshForce ||= force === true;
+		const turn = ++revision;
+		const found = await engine.harness().snapshot(Handoffs, engine.context());
+		if (stopped || turn !== revision) return;
+		committed = found;
+		const next = refreshForce;
+		refreshForce = false;
+		if (force === undefined) announceHandoffs();
+		else if (timer === undefined) send(next);
+		else pending = next || pending === true;
+	};
+	const tool = defineTool({
+		name: "team", description: DESCRIPTION, parameters, replay: "safe",
+		execute: async (args, api, context): Promise<ToolExecutionResult> => {
+			const site: TeamWriteSite = { api, context, conversationId: Number(api.conversationId), task: api.taskId, callId: api.callId,
+				changed: (force = false) => refresh(force).catch((error) => engine.log("could not refresh team hand-offs and reports:", error instanceof Error ? error.message : String(error))) };
+			const textResult = (text: string, isError?: true) => ({ output: [{ type: "text" as const, text }], ...(isError ? { isError } : {}) });
+			try {
+				const { action } = args;
+				const caller = Object.freeze(await api.commit((tx) => checkTeamCallerIn(tx, site.conversationId, action), context));
+					let result: { text: string };
+					switch (action) {
+						case "list": result = await runTeamList(site, args, listReaders(host, engine,
+							await api.snapshot(Needs, context) as NeedsDoc | undefined)); break;
+						case "message": case "report": case "ask": case "cancel":
+							result = await runTeamWrite(site, { ...args, action }, resolveRefIn); break;
+						case "answer": {
+							const handler = actions.get(action);
+							if (handler === undefined) throw new Error("pi² cannot answer questions with team yet.");
+							result = await handler(caller, args, site);
+							break;
+						}
+						case "propose": {
+							const rules = proposals.get(args.proposal?.kind ?? "");
+							if (rules === undefined) throw new Error("pi² cannot take this proposal yet.");
+							result = await rules.run(caller, args, site);
+							break;
+						}
+						default: throw new Error("Unknown team action.");
+					}
+					return textResult(result.text);
+			} catch (error) {
+				return textResult(error instanceof Error ? error.message : String(error), true);
+			}
+		},
+	});
+	return {
+		tools: [tool],
+		toolNames: async (_access, _agent, { subChat, conversationId, projectId }) => {
+			if (subChat || conversationId === undefined) return [];
+			try {
+				const caller = await engine.harness().commit((tx) => currentTeamCallerIn(tx, conversationId), engine.context());
+				return projectId === undefined || caller.projectId === projectId ? ["team"] : [];
+			} catch (error) {
+				if (error instanceof Error && error.message === NOT_LEAD) return [];
+				throw error;
+			}
+		},
+		start: () => refresh(),
+		stopping: async () => { stopped = true; clearTimeout(timer); },
+	};
+};

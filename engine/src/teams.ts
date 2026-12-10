@@ -688,12 +688,13 @@ export type TeamsRow = {
 export type TeamsEvent = { event: "teams"; preview: boolean; projects: Record<string, TeamsRow> };
 
 /** A part's value for a project (a list of rows, or `spend`'s and `data`'s record), or undefined to leave it out. */
-type PartRead = (projectId: string) => Promise<unknown> | unknown;
+type PartSite = Readonly<{ projectId: string; now: number }>;
+type PartRead = (projectId: string, site: PartSite) => Promise<unknown> | unknown;
 /**
  * What a device is sent of a part (15.13): built from the Mac's value field by field, never a spread of it, with every
  * reference it carries filtered through `sees` (`deviceSees`); undefined leaves the part out.
  */
-export type PartForDevice = (value: unknown, sees: (target: DeviceTarget) => boolean) => unknown;
+export type PartForDevice = (value: unknown, sees: (target: DeviceTarget) => boolean, site: PartSite) => unknown;
 /** The fields of a team's row a later piece works out (15.4): `watcher` (11), `sharedWithYou` (16), `lookOverActive` (20). */
 export const TEAM_ROW_FIELDS = ["watcher", "sharedWithYou", "lookOverActive"] as const;
 export type TeamRowField = (typeof TEAM_ROW_FIELDS)[number];
@@ -733,17 +734,18 @@ export function wirePreviewWrite(write: PreviewWrite): () => void {
 	previewWrite = write;
 	return () => { if (previewWrite === write) previewWrite = undefined; };
 }
-let announce = async (): Promise<void> => {};
+let announce = async (_force?: boolean): Promise<void> => {};
 
 /**
  * A part of each project's row of the `teams` event (15.4), from the piece that keeps it: `read(projectId)` answers it,
  * or undefined to leave it out. A device is sent what `forDevice(value, deviceSees)` makes of it, and nothing of a part
  * wired without one. Answers what sends the event again, for when what it reads changes.
  */
-export function wireTeamsPart(name: TeamsPart, read: PartRead, forDevice?: PartForDevice): () => void {
+export function wireTeamsPart(name: TeamsPart, read: PartRead, forDevice?: PartForDevice): (force?: boolean) => void {
 	if (parts.has(name) || snapshotParts.has(name)) throw wiredAlready(`The teams event's part ${name}`);
 	parts.set(name, { read, ...(forDevice === undefined ? {} : { forDevice }) });
-	return () => void announce();
+	// A separately bounded device part can change even when the Mac's prefix and omitted count do not.
+	return (force) => void announce(force);
 }
 
 /**
@@ -854,8 +856,9 @@ async function teamsEventOf(view: View): Promise<TeamsEvent> {
 				if (value !== undefined) (one.row as Record<string, unknown>)[name] = value;
 			}
 		}
+		const site = { projectId, now: Date.now() };
 		for (const name of TEAMS_PARTS) {
-			const value = await parts.get(name)?.read(projectId);
+			const value = await parts.get(name)?.read(projectId, site);
 			if (value !== undefined) row[name] = value;
 		}
 		projects[projectId] = row;
@@ -1119,11 +1122,12 @@ function projectRowForDevice(projectId: string, given: unknown, sees: (target: D
 	const members: Record<string, string> = {};
 	for (const [agentId, team] of Object.entries(recordOf(row.members) ?? {})) if (isText(team) && seen.has(team)) members[agentId] = team;
 	const shown: Record<string, unknown> = { depth: isWhole(row.depth) ? row.depth : DEFAULT_DEPTH, answerQuestions: row.answerQuestions === true, teams, members };
+	const site = { projectId, now: Date.now() };
 	for (const name of TEAMS_PARTS) {
 		const forDevice = parts.get(name)?.forDevice;
 		if (forDevice === undefined || row[name] === undefined) continue;
 		try {
-			const value = forDevice(row[name], sees);
+			const value = forDevice(row[name], sees, site);
 			if (value !== undefined) shown[name] = value;
 		} catch {
 			// Unresolved is unseen: the part is left out.
@@ -1867,18 +1871,22 @@ export const teams: Feature = (host, engine) => {
 		logged = undefined;
 		return { event: await teamsEventOf({ teams: current, projects: JSON.parse(JSON.stringify(projects)) as Record<string, Project>, agents: {}, conversations: {} }) };
 	};
-	const send = async () => {
+	let forceSend = false;
+	const send = async (force = false) => {
+		forceSend ||= force;
 		const read = ++reads;
 		const { event: next } = await build();
 		if (read !== reads) return;
 		event = next;
 		updateShown(next);
 		const line = JSON.stringify(next);
-		if (line === sent) return;
+		const changed = line !== sent || (next.preview && forceSend);
+		forceSend = false;
+		if (!changed) return;
 		sent = line;
 		engine.broadcast(next);
 	};
-	announce = () => send().catch((error) => engine.log("could not send the teams event:", error instanceof Error ? error.message : error));
+	announce = (force) => send(force).catch((error) => engine.log("could not send the teams event:", error instanceof Error ? error.message : error));
 	/** Read `pi2.teams` again, as stored, and tell the apps if what they are sent changed. */
 	const reload = async () => {
 		const found = await engine.harness().snapshot(Teams, engine.context());

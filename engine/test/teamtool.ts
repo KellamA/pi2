@@ -3,13 +3,18 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineTask, Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { KEY_HIDDEN } from "../src/devices.ts";
+import { type Host } from "../src/extensions.ts";
+import { type Engine } from "../src/features.ts";
 import { PERMISSION_CHANGED, Projects, type Project, type requireSwitch } from "../src/projects.ts";
+import { knowSecrets, SECRET_HIDDEN } from "../src/secrets.ts";
 import { Agents, Library, type AgentProfile, type Meta } from "../src/state.ts";
-import { putTeam, Teams, wireWatcher, type Team } from "../src/teams.ts";
+import { putTeam, teams, Teams, wireItemResolver, wireWatcher, type Team, type TeamsEvent } from "../src/teams.ts";
 import { checkTeamCallerIn, giveTeamItems, Handoffs, type HandoffsDoc, pruneHandoffs, recordTeamCallIn, runTeamList, runTeamWrite, type ResolveTeamRef, type TeamCall,
 	teamCallKey, type TeamCallReceipt, TeamCallReceipts, teamItemText, type TeamListReaders, type TeamWriteArgs } from "../src/teamtool.ts";
 import * as projections from "../src/teamtool.ts";
@@ -31,6 +36,7 @@ const answer: Parameters<typeof recordTeamCallIn>[3] = (_message, handoff) => ha
 type Fixture = {
 	commit: Harness["commit"];
 	snapshot: Harness["snapshot"];
+	observeCommits: Harness["observeCommits"];
 	task: () => Promise<TaskId>;
 	reopen: () => Promise<void>;
 	doc: () => Promise<Readonly<HandoffsDoc> | undefined>;
@@ -53,7 +59,7 @@ async function store(check: (f: Fixture) => Promise<void>) {
 			const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
 			return tx.createTask(contextTask, null, { ownership: { kind: "conversation" }, conversationId: id });
 		}, context);
-		return { commit, task, reopen, get snapshot() { return db!.snapshot.bind(db); }, doc: () => db!.snapshot(Handoffs, context),
+		return { commit, task, reopen, get snapshot() { return db!.snapshot.bind(db); }, get observeCommits() { return db!.observeCommits.bind(db); }, doc: () => db!.snapshot(Handoffs, context),
 			receipts: (id: TaskId) => db!.snapshot(TeamCallReceipts, id, context),
 			observeDocuments: (kinds: string[]) => db!.observeCommits({
 				advance({ changes }) {
@@ -288,7 +294,7 @@ async function teamFixture(f: Fixture) {
 	const task = await f.task();
 	const change = (mutate: (tx: Tx) => Promise<void>) => f.commit(mutate, context);
 	await change(async (tx) => {
-		const project = { id: root.team, orchestratorId: root.agentId, conversation: 1, earlier: [6], repository: null,
+		const project = { id: root.team, name: "Shop", folder: null, orchestratorId: root.agentId, conversation: 1, earlier: [6], repository: null,
 			settings: { withoutAsking: { startAgents: true } } } as Project;
 		(await tx.doc(Projects)).projects[project.id] = project;
 		for (const [conversation, id, name, agentId] of teamRows) {
@@ -967,7 +973,12 @@ const eventMessages = [
 	{ id: "m2", kind: "message" as const, text: "Agent's own words", at: 2, given: eventGiven },
 	{ id: "m3", kind: "report" as const, text: "Lead's own words", outcome: "blocked" as const, at: 1, given: null },
 ];
-const eventRow = { ...eventHandoff, messages: eventMessages };
+const agentWords = { textBy: "agent" as const };
+const eventRow = { ...eventHandoff, titleBy: "agent", earlierMessages: 0, messages: eventMessages.map((message) => ({ ...message, ...agentWords })) };
+const eventDoc = (rows: projections.Handoff[] = [eventHandoff]): HandoffsDoc => ({ next: 1000, handoffs: Object.fromEntries(rows.map((row) => [row.id, { ...row, titleGiven: true }])), messages: {
+	m2: { ...eventMessages[0]!, from: root, to: lead.team, projectId: root.team, handoff: "h1" },
+	m3: { ...eventMessages[1]!, from: lead, to: root.team, projectId: root.team, handoff: "h1" },
+} });
 const retention = 30 * 86_400_000, eventNow = retention + 10;
 
 await test("Mac hand-off rows keep thread order but don't project messages from another project or hand-off", () => {
@@ -979,10 +990,10 @@ await test("Mac hand-off rows keep thread order but don't project messages from 
 		m4: { ...opener, id: "m4", projectId: "p-other", text: "Another project's text" },
 		m5: { ...opener, id: "m5", handoff: "h6", text: "Another hand-off's text" },
 	} };
-	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow), [{ ...handoff, messages: eventMessages }]);
+	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow), { rows: [{ ...eventRow, thread: handoff.thread }], omitted: 0 });
 });
 
-await test("Mac hand-off rows are project scoped, include live and recent closures, and sort by age then numeric id", () => {
+await test("Mac hand-off rows are project scoped: oldest live first, then recent closures newest first", () => {
 	const other = "p-other";
 	const closed = { ...eventHandoff, thread: [], state: "done" as const };
 	const doc: HandoffsDoc = { next: 21, messages: {}, handoffs: {
@@ -996,37 +1007,41 @@ await test("Mac hand-off rows are project scoped, include live and recent closur
 		h19: { ...closed, id: "h19", createdAt: 3, closedAt: eventNow + 1 },
 	} };
 	// “In the last 30 days” includes both endpoints; the future closure enters only once the clock reaches it.
-	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow).map(({ id }) => id), ["h15", "h9", "h11", "h3", "h17"]);
-	assert.deepEqual(projections.readHandoffRows(doc, other, eventNow).map(({ id }) => id), ["h13"]);
-	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow + 1).map(({ id }) => id), ["h15", "h9", "h3", "h17", "h19"]);
+	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow).rows.map(({ id }) => id), ["h15", "h3", "h17", "h9", "h11"]);
+	assert.deepEqual(projections.readHandoffRows(doc, other, eventNow).rows.map(({ id }) => id), ["h13"]);
+	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow + 1).rows.map(({ id }) => id), ["h15", "h3", "h19", "h17", "h9"]);
 });
 
 await test("a device must see both teams and receives only visible refs and declared hand-off fields", () => {
-	const row = { ...eventRow, evidence: ["not part 9"], refs: [ownRef, { ...leadRef, extra: true }],
-		messages: eventMessages.map((msg) => ({ ...msg, from: root, given: msg.given && { ...msg.given, extra: true } })) };
+	const row = { ...eventHandoff, evidence: ["not part 9"], refs: [ownRef, { ...leadRef, extra: true }] };
+	const doc = eventDoc([row]);
+	Object.assign(doc.messages.m2!, { given: { ...eventGiven, extra: true } });
 	for (const teams of [[], [root.team], [lead.team], [root.team, lead.team]]) {
-		assert.deepEqual(projections.handoffRowsForDevice([row], (target) => "team" in target ? teams.includes(target.team)
-			: "list" in target && target.list === leadRef.list), teams.length === 2 ? [{ ...eventRow, refs: [leadRef] }] : []);
+		assert.deepEqual(projections.handoffRowsForDevice(doc, root.team, eventNow, (target) => "team" in target ? teams.includes(target.team)
+			: "list" in target && target.list === leadRef.list), { rows: teams.length === 2 ? [{ ...eventRow, refs: [leadRef] }] : [], omitted: 0 });
 	}
 	assert.equal(row.refs.length, 2);
 });
 
 await test("device hand-off rows drop malformed members instead of throwing or sending them", () => {
-	const { title: _title, ...noTitle } = eventRow;
-	const { refs: _refs, ...noRefs } = eventRow;
-	const { given: _given, ...noGiven } = eventMessages[0]!;
-	const sees = () => true;
-	assert.equal(projections.handoffRowsForDevice({}, sees), undefined);
-	assert.deepEqual(projections.handoffRowsForDevice([noTitle, noRefs, eventRow, { ...eventRow, refs: [{ list: ownRef.list }] },
-		{ ...eventRow, messages: [noGiven] }, { ...eventRow, messages: [{ ...eventMessages[1], at: "1" }] }], sees), [eventRow]);
+	const doc = eventDoc();
+	const { title: _title, ...noTitle } = eventHandoff;
+	const { refs: _refs, ...noRefs } = eventHandoff;
+	Object.assign(doc.handoffs, { h2: noTitle, h3: noRefs, h4: { ...eventHandoff, refs: [{ list: ownRef.list }] } });
+	Object.assign(doc.messages, { m4: { ...doc.messages.m2, given: undefined }, m5: { ...doc.messages.m3, at: "1" } });
+	doc.handoffs.h5 = { ...eventHandoff, id: "h5", thread: ["m4"] };
+	doc.handoffs.h6 = { ...eventHandoff, id: "h6", thread: ["m5"] };
+	doc.messages.m4!.handoff = "h5";
+	doc.messages.m5!.handoff = "h6";
+	assert.deepEqual(projections.handoffRowsForDevice(doc, root.team, eventNow, () => true), { rows: [eventRow], omitted: 0 });
 });
 
 const watcher = { team: watcherTeam, agentId: "feedback", conversationId: 5, callId: "report" };
 const watcherReport = { id: "m1", projectId: root.team, from: watcher, to: "person", kind: "report" as const,
 	handoff: null, text: "Watcher's words", at: 10, given: null };
 
-await test("watcher reports to the person are recent, oldest first and project scoped; devices must see the watcher", () => {
-	const older = watcherReport;
+await test("watcher reports to the person are recent, newest first and project scoped; devices must see the watcher", () => {
+	const older = { ...watcherReport };
 	const newer = { ...older, id: "m2", from: { ...watcher, team: webTeam }, at: 12 };
 	const atNow = { ...older, id: "m7", at: eventNow };
 	const future = { ...older, id: "m8", at: eventNow + 1 };
@@ -1034,26 +1049,28 @@ await test("watcher reports to the person are recent, oldest first and project s
 		m3: { ...older, id: "m3", at: 9 }, m4: { ...older, id: "m4", to: root.team },
 		m5: { ...older, id: "m5", kind: "message" }, m6: { ...older, id: "m6", projectId: "p-other" }, m7: atNow, m8: future } };
 	// The report window, too, is inclusive from 30 days ago through the supplied now, not into the future.
-	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow), [older, newer, atNow]);
-	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow + 1), [newer, atNow, future]);
-	assert.deepEqual(projections.watcherReportsForDevice([newer, { ...older, extra: true, from: { ...watcher, extra: true } }],
-		(target) => "team" in target && target.team === watcher.team), [older]);
+	const reports = (rows: typeof older[]) => ({ rows: rows.map((row) => ({ ...row, ...agentWords })), omitted: 0 });
+	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow), reports([atNow, newer, older]));
+	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow + 1), reports([future, atNow, newer]));
+	Object.assign(older, { extra: true, from: { ...watcher, extra: true } });
+	assert.deepEqual(projections.watcherReportsForDevice(doc, root.team, eventNow,
+		(target) => "team" in target && target.team === watcher.team), reports([atNow, watcherReport]));
 });
 
 await test("same-time watcher reports sort by the numeric id rather than insertion or string order", () => {
 	const m9 = { ...watcherReport, id: "m9" }, m11 = { ...watcherReport, id: "m11" };
-	const doc: HandoffsDoc = { next: 12, handoffs: {}, messages: { m11, m9 } };
-	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow), [m9, m11]);
+	const doc: HandoffsDoc = { next: 12, handoffs: {}, messages: { m9, m11 } };
+	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow).rows.map(({ id }) => id), ["m11", "m9"]);
 });
 
 await test("device watcher reports drop malformed members instead of throwing or sending them", () => {
 	const { from: _from, ...noSender } = watcherReport;
 	const { text: _text, ...noText } = watcherReport;
 	const { callId: _call, ...noCall } = watcher;
-	const sees = () => true;
-	assert.equal(projections.watcherReportsForDevice({}, sees), undefined);
-	assert.deepEqual(projections.watcherReportsForDevice([noText, noSender, watcherReport, { ...watcherReport, from: noCall },
-		{ ...watcherReport, from: { ...watcher, conversationId: "5" } }], sees), [watcherReport]);
+	const doc = eventDoc();
+	Object.assign(doc.messages, { m1: watcherReport, m4: noText, m5: noSender, m6: { ...watcherReport, from: noCall },
+		m7: { ...watcherReport, from: { ...watcher, conversationId: "5" } } });
+	assert.deepEqual(projections.watcherReportsForDevice(doc, root.team, eventNow, () => true), { rows: [{ ...watcherReport, ...agentWords }], omitted: 0 });
 });
 
 await test("message result links exactly one committed hand-off, including replay and no other call", () => calls(async ({ run, task, receipts, reopen, doc }) => {
@@ -1091,4 +1108,439 @@ await test("list ignores arguments, checks standing and watcher first, and accep
 	await assert.rejects(list(5, "watcher", unread, args), { message: watcherOnly });
 	assert.equal(await doc(), undefined);
 	assert.equal(await list(4, "read-only", {}, args), emptyList);
+}));
+
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+const numbered = (n: number, make: (i: number) => unknown) => Array.from({ length: n }, (_, i) => make(i));
+
+// Each preview code unit costs six JSON bytes as a NUL, one as ASCII, two as é, three as €.
+function shrinkEscapes(messages: projections.TeamMessage[], limit: number, bytes: number) {
+	let ascii = Math.floor(bytes / 5), rem = bytes % 5;
+	if (rem === 1 || rem === 2) { ascii--; rem += 5; }
+	const replacement = "a".repeat(ascii) + ({ 0: "", 3: "€", 4: "é", 6: "€€", 7: "€é" })[rem as 0 | 3 | 4 | 6 | 7];
+	assert.ok(replacement.length <= messages.length * limit);
+	messages.forEach((message, i) => {
+		const kept = replacement.slice(i * limit, (i + 1) * limit);
+		message.text = kept + "\u0000".repeat(limit + 1 - kept.length);
+	});
+}
+
+await test("event limits hand-off threads and rows, including escaped UTF-8 JSON", () => {
+	const doc = eventDoc();
+	const handoff = doc.handoffs.h1!;
+	const modelMessage = doc.messages.m2!;
+	handoff.thread = [];
+	for (let i = 0; i < 21; i++) {
+		const id = `m${i + 2}`;
+		handoff.thread.push(id);
+		if (i === 20) assert.equal(projections.readHandoffRows(doc, root.team, eventNow).rows[0]!.earlierMessages, 0);
+		doc.messages[id] = { ...modelMessage, id, text: i === 20 ? "x".repeat(199) + "😀" : "x".repeat(200) };
+	}
+	const row = projections.readHandoffRows(doc, root.team, eventNow).rows[0]!;
+	assert.equal(row.earlierMessages, 1);
+	assert.deepEqual(row.messages.map(({ id }) => id), numbered(20, (i) => `m${i + 3}`));
+	assert.equal(row.messages[0]?.text.length, 200);
+	assert.equal(row.messages[0]?.textCut, undefined);
+	assert.equal(row.messages[19]?.text, "x".repeat(199));
+	assert.equal(row.messages[19]?.textCut, true);
+	for (let i = 1; i <= 201; i++) doc.handoffs[`h${i}`] = { ...eventHandoff, id: `h${i}`, thread: [], createdAt: i };
+	const read = () => projections.readHandoffRows(doc, root.team, eventNow);
+	const last = doc.handoffs.h201!;
+	delete doc.handoffs.h201;
+	assert.deepEqual([read().rows.length, read().omitted], [200, 0]);
+	doc.handoffs.h201 = last;
+	assert.deepEqual([read().rows.length, read().omitted, read().rows.at(-1)?.id], [200, 1, "h200"]);
+	for (const handoff of Object.values(doc.handoffs)) {
+		handoff.title = "\u0000".repeat(200);
+		for (let i = 0; i < 20; i++) {
+			const id = `m${Number(handoff.id.slice(1)) * 100 + i}`;
+			handoff.thread.push(id);
+			doc.messages[id] = { ...modelMessage, id, handoff: handoff.id, text: "\u0000".repeat(201) };
+		}
+	}
+	const bounded = read();
+	assert.ok(bounded.omitted > 1);
+	assert.ok(jsonBytes(bounded) <= 192 * 1024);
+	const firstOmitted = doc.handoffs[`h${bounded.rows.length + 1}`]!;
+	const extra = projections.readHandoffRows(eventDocWith(doc, firstOmitted), root.team, eventNow).rows[0]!;
+	const excess = jsonBytes({ rows: [...bounded.rows, extra], omitted: bounded.omitted - 1 }) - 192 * 1024;
+	assert.ok(excess > 0);
+	shrinkEscapes(firstOmitted.thread.map((id) => doc.messages[id]!), 200, excess);
+	const atLimit = read();
+	assert.equal(jsonBytes(atLimit), 192 * 1024);
+	assert.equal(atLimit.rows.length, bounded.rows.length + 1);
+	console.log(`handoffs stress value: ${jsonBytes(atLimit)} bytes`);
+});
+
+function eventDocWith(doc: HandoffsDoc, row: projections.Handoff): HandoffsDoc {
+	return { ...doc, handoffs: { [row.id]: row } };
+}
+
+await test("event keeps the newest fifty reports, with marked cuts and an escaped JSON budget", () => {
+	const doc = eventDoc([]);
+	doc.messages = {};
+	const read = () => projections.readWatcherReports(doc, root.team, eventNow);
+	for (let i = 1; i <= 51; i++) {
+		if (i === 51) assert.deepEqual([read().rows.length, read().omitted], [50, 0]);
+		const id = `m${i}`;
+		doc.messages[id] = { ...watcherReport, id, at: 10 + i, text: i === 51 ? "é".repeat(999) + "😀" : i === 50 ? "a".repeat(1_001) : "x".repeat(1_000) };
+	}
+	const { rows, omitted } = read();
+	assert.deepEqual([rows.length, omitted, rows.at(-1)?.id], [50, 1, "m2"]);
+	assert.deepEqual(rows.slice(0, 3).map(({ text, textCut }) => [text.length, textCut]), [[999, true], [1_000, true], [1_000, undefined]]);
+	assert.equal(rows[0]?.text, "é".repeat(999));
+	for (const report of Object.values(doc.messages)) report.text = "\u0000".repeat(1_001);
+	const bounded = read();
+	assert.ok(bounded.omitted > 1);
+	assert.ok(jsonBytes(bounded) <= 64 * 1024);
+	const id = `m${51 - bounded.rows.length}`;
+	const extra = projections.readWatcherReports({ ...doc, messages: { [id]: doc.messages[id]! } }, root.team, eventNow).rows[0]!;
+	const excess = jsonBytes({ rows: [...bounded.rows, extra], omitted: bounded.omitted - 1 }) - 64 * 1024;
+	assert.ok(excess > 0);
+	shrinkEscapes([doc.messages[id]!], 1_000, excess);
+	const atLimit = read();
+	assert.equal(jsonBytes(atLimit), 64 * 1024);
+	assert.equal(atLimit.rows.length, bounded.rows.length + 1);
+	console.log(`reports stress value: ${jsonBytes(atLimit)} bytes`);
+});
+
+await test("published titles and text are well-formed without rewriting the store or list", () => lists(async ({ list, write, doc }) => {
+	const malformed = "one\uD800 two\uDC00";
+	const opener = await write("unicode", { ...opening, text: `${"x".repeat(199)}😀\n${malformed}` });
+	const custom = await write("custom", { ...opening, title: malformed, text: malformed });
+	await write("watcher", { ...report, from: watcher, to: "person", handoff: undefined, text: malformed });
+	const stored = (await doc())!;
+	assert.equal(stored.handoffs[opener.handoff!]?.title, "x".repeat(199));
+	assert.equal(stored.handoffs[custom.handoff!]?.title, malformed);
+	assert.equal(stored.messages[custom.message]?.text, malformed);
+	const clean = "one\uFFFD two\uFFFD";
+	for (const sees of [undefined, () => true]) {
+		const { rows } = projections.readHandoffRows(stored, root.team, dec7(14, 2), sees);
+		assert.equal(rows[1]?.title, clean);
+		assert.equal(rows[1]?.messages[0]?.text, clean);
+		assert.equal(projections.readWatcherReports(stored, root.team, dec7(14, 2), sees).rows[0]?.text, clean);
+	}
+	assert.ok((await list(2, "unicode-list")).includes(malformed));
+}));
+
+await test("a device masks a default title before the opener's first line is cut", () => calls(async ({ run, doc }) => {
+	const prefix = "x".repeat(198);
+	const key = `sk-ant-${"Q".repeat(24)}`;
+	await run(1, "open", { ...msg, text: `${prefix}${key}\nNot in the title` });
+	const stored = (await doc())!;
+	const now = Date.now();
+	assert.equal(stored.handoffs.h1?.title, `${prefix}sk`);
+	assert.equal(projections.readHandoffRows(stored, root.team, now).rows[0]?.title, `${prefix}sk`);
+	const device = (source: Readonly<HandoffsDoc>) => projections.handoffRowsForDevice(source, root.team, now, () => true).rows[0]?.title;
+	assert.equal(device(stored), prefix + KEY_HIDDEN.slice(0, 2));
+	assert.equal(device({ ...stored, messages: {} }), "", "no title without evidence of its whole source");
+}));
+
+await test("a default device title masks a known secret across lines of the opener", () => calls(async ({ run, doc }) => {
+	const secret = "Q5x&Z\nremaining-fixture-words";
+	knowSecrets("teams multiline title test", [secret]);
+	await run(1, "open", { ...msg, text: `Result: ${secret}\nconclusion` });
+	const stored = (await doc())!, now = Date.now();
+	assert.equal(projections.readHandoffRows(stored, root.team, now).rows[0]?.title, "Result: Q5x&Z");
+	assert.equal(projections.handoffRowsForDevice(stored, root.team, now, () => true).rows[0]?.title, `Result:${SECRET_HIDDEN}`);
+}));
+
+await test("the default device title does not mistake a second home scrub for a supplied title", () => calls(async ({ run, doc }) => {
+	const home = process.env.HOME;
+	const tail = "x".repeat(197), key = `sk-ant-${"W".repeat(24)}`;
+	try {
+		process.env.HOME = "/~"; // Synthetic home: //~ leaves /~ after the first scrub, then ~ after the second.
+		await run(1, "open", { ...msg, text: `//~${tail}${key}` });
+	} finally {
+		if (home === undefined) delete process.env.HOME;
+		else process.env.HOME = home;
+	}
+	const stored = (await doc())!;
+	assert.equal(stored.messages.m2?.text, `/~${tail}${key}`);
+	assert.equal(stored.handoffs.h1?.title, `~${tail}sk`);
+	assert.equal(projections.handoffRowsForDevice(stored, root.team, Date.now(), () => true).rows[0]?.title, `/~${tail}${KEY_HIDDEN[0]}`);
+}));
+
+await test("a supplied hand-off title is stored with private provenance and masked whole for the device", () => calls(async ({ run, doc }) => {
+	const title = `Supplied: sk-ant-${"V".repeat(24)}`;
+	await run(1, "given", { ...msg, title: ` ${title} ` });
+	await run(1, "inferred", msg);
+	const stored = (await doc())!, now = Date.now();
+	assert.equal(stored.handoffs.h1?.titleGiven, true);
+	assert.equal(Object.hasOwn(stored.handoffs.h3!, "titleGiven"), false);
+	const mac = projections.readHandoffRows(stored, root.team, now).rows;
+	const device = projections.handoffRowsForDevice(stored, root.team, now, () => true).rows;
+	assert.deepEqual(mac.map(({ title }) => title), [title, "Saved carts"]);
+	assert.deepEqual(device.map(({ title }) => title), [`Supplied: ${KEY_HIDDEN}`, "Saved carts"]);
+	assert.ok([...mac, ...device].every((row) => !Object.hasOwn(row, "titleGiven")));
+}));
+
+await test("device masking restores both ends of a supplied title before matching known values", () => lists(async ({ run, list, doc }) => {
+	knowSecrets("teams title trim fixture", ["https:// Q7x!zK9-middle-TAIL9876", "https://M3v!jS2 payload-and-distinct-end"]);
+	const leading = await run(1, "leading-space", { ...msg, title: " Q7x!zK9-middle" });
+	// Known values are trimmed at registration, so a trailing space can complete a head, but never a foot.
+	const trailing = await run(1, "trailing-space", { ...msg, title: "M3v!jS2 " });
+	await run(1, "no-space", { ...msg, title: "No trim" });
+	const stored = (await doc())!, now = Date.now();
+	assert.deepEqual(stored.handoffs.h1?.titleTrim, [" ", ""]);
+	assert.deepEqual(stored.handoffs.h3?.titleTrim, ["", " "]);
+	assert.equal(Object.hasOwn(stored.handoffs.h5!, "titleTrim"), false);
+	const mac = projections.readHandoffRows(stored, root.team, now).rows;
+	const shown = (source: Readonly<HandoffsDoc>) => projections.handoffRowsForDevice(source, root.team, now, () => true).rows;
+	const phone = shown(stored);
+	assert.deepEqual(mac.map(({ title }) => title), ["Q7x!zK9-middle", "M3v!jS2", "No trim"]);
+	assert.deepEqual(phone.map(({ title }) => title), [SECRET_HIDDEN, SECRET_HIDDEN, "No trim"]);
+	const edited = structuredClone(stored);
+	Object.assign(edited.handoffs.h5!, { titleTrim: ["Not whitespace", ""] });
+	assert.deepEqual(shown(edited), phone, "an invalid trim tuple is ignored");
+	const read = await list(2, "trim-read", {}, {}, now);
+	assert.doesNotMatch(JSON.stringify({ mac, phone, leading, trailing, read }), /titleTrim/u);
+}));
+
+await test("device titles, messages and reports mask known values after the store scrubs home", () => calls(async ({ run, doc }) => {
+	const oldHome = process.env.HOME, home = "/fixture-accounts/team-home";
+	const long = `${home}/middle-fixture-words${home}`, short = `${home}/k9`;
+	knowSecrets("teams home scrub fixture", [long, short]);
+	try {
+		process.env.HOME = `${home}/`;
+		await run(1, "home-default", { ...msg, text: long });
+		await run(5, "home-report", { action: "report", text: long });
+		await run(1, "home-supplied", { ...msg, title: short, text: short });
+		await run(1, "ordinary-tilde", { ...msg, text: "~/notes" });
+		const stored = (await doc())!, now = Date.now(), sees = () => true;
+		const mac = projections.readHandoffRows(stored, root.team, now).rows;
+		const device = projections.handoffRowsForDevice(stored, root.team, now, sees).rows;
+		const words = ({ title, messages }: projections.HandoffRow) => [title, messages[0]?.text];
+		assert.deepEqual(mac.map(words), [["~/middle-fixture-words~", "~/middle-fixture-words~"], ["~/k9", "~/k9"], ["~/notes", "~/notes"]]);
+		assert.equal(projections.readWatcherReports(stored, root.team, now).rows[0]?.text, "~/middle-fixture-words~");
+		assert.deepEqual(device.slice(0, 2).map(words), [[SECRET_HIDDEN, SECRET_HIDDEN], [SECRET_HIDDEN, SECRET_HIDDEN]]);
+		assert.equal(projections.watcherReportsForDevice(stored, root.team, now, sees).rows[0]?.text, SECRET_HIDDEN);
+		assert.deepEqual(words(device[2]!), ["~/notes", "~/notes"], "an agent's own tilde is not restored, even with a matching home anchor");
+	} finally {
+		if (oldHome === undefined) delete process.env.HOME;
+		else process.env.HOME = oldHome;
+	}
+}));
+
+await test("a scrubbed path component does not break device masking of a synthetic webhook", () => calls(async ({ run, doc }) => {
+	const oldHome = process.env.HOME;
+	try {
+		process.env.HOME = "/B0TEST00000";
+		const prefix = "https://hooks.slack.com/services/", token = "FakeWebhookToken12345678";
+		await run(1, "webhook", { ...msg, text: `${prefix}T0TEST00000/B0TEST00000/${token}` });
+		const row = projections.handoffRowsForDevice(await doc(), root.team, Date.now(), () => true).rows[0]!;
+		assert.equal(row.title, prefix + KEY_HIDDEN);
+		assert.equal(row.messages[0]?.text, prefix + KEY_HIDDEN);
+	} finally {
+		if (oldHome === undefined) delete process.env.HOME;
+		else process.env.HOME = oldHome;
+	}
+}));
+
+await test("device masking restores only recorded tildes, preserving literal tildes in a known value", () => calls(async ({ run, doc }) => {
+	const oldHome = process.env.HOME, home = "/fixture-brand/tilde-ends";
+	const secret = `~${home}/middle-fixture-words${home}~`;
+	knowSecrets("teams literal tilde fixture", [secret]);
+	try {
+		process.env.HOME = home;
+		await run(1, "tilde-secret", { ...msg, text: secret });
+		const stored = (await doc())!;
+		assert.equal(stored.messages.m2?.text, "~~/middle-fixture-words~~");
+		const row = projections.handoffRowsForDevice(stored, root.team, Date.now(), () => true).rows[0]!;
+		assert.equal(row.title, SECRET_HIDDEN);
+		assert.equal(row.messages[0]?.text, SECRET_HIDDEN);
+	} finally {
+		if (oldHome === undefined) delete process.env.HOME;
+		else process.env.HOME = oldHome;
+	}
+}));
+
+await test("home offsets follow trimming and the title cut, but never appear in a published row or answer", () => lists(async ({ run, list, doc }) => {
+	const oldHome = process.env.HOME, home = "/mockbox/ordinary";
+	try {
+		process.env.HOME = home;
+		const words = `  ~/notes ${home} ${"x".repeat(195)}${home}`;
+		const args = { ...msg, text: words };
+		const result = await run(1, "offsets", args);
+		await run(5, "offset-report", { action: "report", text: words });
+		const stored = (await doc())!, now = Date.now(), sees = () => true;
+		assert.deepEqual(stored.messages.m2?.homeAt, [10, 207]);
+		assert.deepEqual(stored.messages.m3?.homeAt, [10, 207]);
+		assert.deepEqual(stored.handoffs.h1?.titleHomeAt, [8]);
+		const mac = projections.readHandoffRows(stored, root.team, now), phone = projections.handoffRowsForDevice(stored, root.team, now, sees);
+		const reports = projections.readWatcherReports(stored, root.team, now), phoneReports = projections.watcherReportsForDevice(stored, root.team, now, sees);
+		assert.deepEqual(phone, mac);
+		assert.deepEqual(phoneReports, reports);
+		assert.deepEqual(await run(1, "offsets", args), result, "replay uses the receipt, not the new stored fields");
+		const read = await list(2, "offset-read", {}, {}, now);
+		assert.match(read, /~\/notes ~/u);
+		assert.doesNotMatch(JSON.stringify({ mac, phone, reports, phoneReports, result, read }), /homeAt|titleHomeAt/u);
+	} finally {
+		if (oldHome === undefined) delete process.env.HOME;
+		else process.env.HOME = oldHome;
+	}
+}));
+
+await test("bad stored home offsets leave ordinary masking in effect for the entire text", () => {
+	const key = `sk-ant-${"J".repeat(24)}`, text = `~/notes ${key}`;
+	const doc = eventDoc();
+	Object.assign(doc.messages.m2!, { text, homeAt: [0, 2] }); // The second offset is not on a tilde.
+	const row = projections.handoffRowsForDevice(doc, root.team, eventNow, () => true).rows[0]!;
+	assert.equal(row.messages[0]?.text, `~/notes ${KEY_HIDDEN}`);
+	for (const bad of [[2, 0], [0, 0], [-1], [text.length], [0.5]]) assert.equal(projections.maskForDevice(text, bad), `~/notes ${KEY_HIDDEN}`);
+});
+
+await test("device previews mask whole words before the character and byte caps", () => {
+	const key = `sk-ant-${"X".repeat(24)}`;
+	const known = "sample-token-from-a-fixture";
+	knowSecrets("teams test", [known]);
+	const crossing = (limit: number, hidden: string) => `${key} ${"\u0000".repeat(limit - key.length - 3)}${hidden}${"\u0000".repeat(50)}`;
+	const doc = eventDoc([{ ...eventHandoff, title: `${key} title` }]);
+	doc.messages.m2!.text = crossing(200, key);
+	doc.messages.m3!.text = "x".repeat(195) + " sk-x"; // A short key at the end grows when replaced by the mark.
+	doc.messages.m50 = { ...watcherReport, id: "m50", text: crossing(1_000, key) };
+	doc.messages.m51 = { ...watcherReport, id: "m51", text: crossing(1_000, known) };
+	const handoffs = () => projections.handoffRowsForDevice(doc, root.team, eventNow, () => true);
+	const reports = () => projections.watcherReportsForDevice(doc, root.team, eventNow, () => true);
+	assert.match(projections.readHandoffRows(doc, root.team, eventNow).rows[0]!.title, /sk-ant-/u);
+	const first = handoffs().rows[0]!;
+	assert.equal(first.title, `${KEY_HIDDEN} title`);
+	assert.equal(first.messages[0]?.text.split(KEY_HIDDEN).length, 3, "the key across the cut was found whole");
+	assert.deepEqual(first.messages.map(({ text, textCut }) => [text.length, textCut]), [[200, true], [200, true]]);
+	assert.equal(reports().rows[0]?.text.includes(SECRET_HIDDEN), true);
+	assert.equal(reports().rows[1]?.text.split(KEY_HIDDEN).length, 3);
+	for (let i = 1; i <= 201; i++) {
+		const id = `h${i + 1}`;
+		const thread = Array.from({ length: 20 }, (_, n) => `m${100 + i * 20 + n}`);
+		doc.handoffs[id] = { ...doc.handoffs.h1!, id, thread };
+		for (const message of thread) doc.messages[message] = { ...doc.messages.m2!, id: message, handoff: id };
+		if (i < 50) doc.messages[`m${i + 5000}`] = { ...doc.messages.m50, id: `m${i + 5000}` };
+	}
+	for (const [part, limit] of [[handoffs(), 192 * 1024], [reports(), 64 * 1024]] as const) {
+		const json = JSON.stringify(part);
+		assert.ok(!json.includes("sk-ant-") && !json.includes(known) && !json.includes("X".repeat(12)));
+		assert.ok(json.includes(KEY_HIDDEN) && jsonBytes(part) <= limit && part.omitted > 0);
+	}
+});
+
+await test("the preview offers the tool only to current leads; calls replay and event sends are coalesced", (t) => calls(async (f) => {
+	const broadcasts: TeamsEvent[] = [];
+	let sendStarts = 0;
+	const snapshot = ((...args: unknown[]) => {
+		if (args[0] === Projects) sendStarts++;
+		return Reflect.apply(f.snapshot, f, args);
+	}) as Harness["snapshot"];
+	const host = { inbox: { list: () => [] } } as unknown as Host;
+	const engine = { harness: () => ({ ...f, snapshot }), context: () => context, busy: (id: number) => id === 2, agents: () => ({}),
+		broadcast: (event: TeamsEvent) => broadcasts.push(event), log: (...args: unknown[]) => assert.fail(args.join(" ")) } as unknown as Engine;
+	const teamsFeature = teams(host, engine);
+	const interval = 50;
+	const feature = projections.teamTool(host, engine, interval);
+	t.after(() => feature.stopping!());
+	await teamsFeature.start!();
+	await feature.start!();
+	const [tool] = feature.tools!;
+	assert.equal(tool!.name, "team");
+	const offer = (conversationId?: number, subChat = false) => feature.toolNames!("read", undefined, { subChat, conversationId });
+	await f.change(async (tx) => {
+		const entry = (await tx.doc(Teams)).projects[root.team]!;
+		entry.teams[apiTeam]!.earlier = [8];
+		const library = (await tx.doc(Library)).conversations;
+		library["8"] = { ...library["2"]! };
+		library["9"] = { access: "full" } as Meta;
+	});
+	for (const id of [1, 2, 5]) assert.deepEqual(await offer(id), ["team"]);
+	for (const id of [6, 7, 8, 9, undefined]) assert.deepEqual(await offer(id), []);
+	assert.deepEqual(await offer(7, true), []);
+	assert.equal(feature.chatToolNames, undefined);
+	const invoke = (conversationId: number, callId: string, args: object) => tool!.execute(args, { conversationId, callId, taskId: f.task,
+		commit: f.commit, snapshot: f.snapshot, memo: async () => assert.fail("unexpected approval") } as never, context);
+	const result = (text: string, error = false) => ({ output: [{ type: "text", text }], ...(error ? { isError: true } : {}) });
+	const unread = (action: string) => new Proxy({ action }, { get(target, key) { assert.equal(key, "action"); return target.action; } });
+	await f.change(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+	for (const id of [1, 2, 5]) assert.deepEqual(await offer(id), []);
+	assert.deepEqual(await invoke(1, "off", unread("message")), result(notLead, true));
+	await f.change(async (tx) => { (await tx.doc(Teams)).preview!.on = true; });
+	assert.deepEqual(await invoke(1, "test-answer", { action: "answer" }), result("pi² cannot answer questions with team yet.", true));
+	assert.deepEqual(await invoke(1, "test-propose", { action: "propose", proposal: { kind: "unregistered" } }), result("pi² cannot take this proposal yet.", true));
+	wireItemResolver(async (_tx, ref) => ref.list === ownRef.list && ref.number === 1 ? { title: "Found", state: "open" } : undefined);
+	assert.deepEqual(await invoke(1, "bad-ref", { ...msg, refs: ["#2"] }), result("#2 is not on a list you can read.", true));
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const advance = () => t.mock.timers.tick(interval);
+	const waitForSend = async (label: string, sent: () => unknown) => {
+		for (let turn = 0; turn < 1_000; turn++) {
+			if (sent()) return;
+			await nextTurn();
+		}
+		assert.fail(label);
+	};
+	for (const [id, conversation, args, words, shown] of [
+		["open", 1, { ...msg, refs: ["#1"] }, "Opened h1 “Saved carts” for API. API reads it with team list: pi² does not wake it for this yet.", "m2"],
+		["report", 2, update, "Reported progress on h1 “Saved carts” to Orchestrator.", "m3"],
+		["ask", 1, ask, "Asked API how h1 stands; its report will come back to you.", "m4"],
+		["cancel", 1, cancel, "Orchestrator cancelled h1 “Saved carts”: stop work on it.", "m5"],
+		["list", 2, { action: "list" }, undefined, "m5"],
+	] as const) {
+		advance();
+		const before = broadcasts.length;
+		const first = await invoke(conversation, id, args);
+		if (words !== undefined) assert.deepEqual(first, result(words));
+		else assert.match(JSON.stringify(first), /Orchestrator cancelled.*Superseded/u);
+		await waitForSend(`teams event after ${id}`, () => broadcasts.slice(before).find((event) => {
+			const part = event.projects[root.team]?.handoffs as ReturnType<typeof projections.readHandoffRows> | undefined;
+			return part?.rows[0]?.messages.some((message) => message.id === shown && (id !== "list" || message.given?.by === "read"));
+		}));
+		const doc = await f.doc();
+		assert.deepEqual(await invoke(conversation, id, { action: args.action }), first);
+		assert.deepEqual(await f.doc(), doc);
+	}
+	advance();
+	const beforeInform = broadcasts.length;
+	assert.deepEqual(await invoke(1, "inform", { ...msg, inform: true }), result("Told API. API reads it with team list: pi² does not wake it for this yet."));
+	advance();
+	assert.equal(broadcasts.length, beforeInform, "an unlinked inform changes neither projection");
+	const burst = (i: number) => invoke(5, `burst-${i}`, { action: "report", text: `Burst ${i}` });
+	const latest = (event: TeamsEvent) => (event.projects[root.team]?.reports as ReturnType<typeof projections.readWatcherReports> | undefined)?.rows[0]?.text;
+	assert.equal((await burst(1)).isError, undefined);
+	await waitForSend("the first burst report sent before a timer tick", () => broadcasts.slice(beforeInform).some((event) => latest(event) === "Burst 1"));
+	for (let i = 2; i <= 10; i++) assert.equal((await burst(i)).isError, undefined);
+	assert.equal(broadcasts.length, beforeInform + 1, "no further sends during the first second");
+	advance();
+	await waitForSend("the tenth report in the trailing send", () => broadcasts.slice(beforeInform).some((event) => latest(event) === "Burst 10"));
+	assert.equal(broadcasts.length, beforeInform + 2);
+	const afterBurst = sendStarts;
+	const replay = await burst(10);
+	assert.equal(replay.isError, undefined);
+	advance();
+	assert.equal(sendStarts, afterBurst, "replay schedules no trailing send");
+	assert.equal((await burst(11)).isError, undefined);
+	await waitForSend("a new leading send after an idle interval", () => broadcasts.slice(beforeInform + 2).some((event) => latest(event) === "Burst 11"));
+	assert.equal((await burst(12)).isError, undefined);
+	const beforeStop = sendStarts;
+	await feature.stopping!();
+	advance();
+	assert.equal(sendStarts, beforeStop, "stopping clears the pending send");
+	assert.deepEqual((await f.doc())?.handoffs.h1?.refs, [ownRef]);
+	assert.deepEqual((await f.doc())?.messages.m2?.from, root);
+	let ran = 0;
+	const handler: projections.TeamActionHandler = async (caller, args, site) => {
+		ran++;
+		assert.deepEqual(caller, { projectId: root.team, team: root.team, agentId: root.agentId, watcher: false });
+		assert.deepEqual([site.conversationId, site.task, site.callId], [1, f.task, `registered-${args.action}`]);
+		assert.equal(args.action === "answer" ? args.need : (args.proposal as Record<string, unknown>).extra, "raw words");
+		return { text: `ran ${args.action}` };
+	};
+	projections.registerTeamAction("answer", handler);
+	projections.registerProposal("test", { run: handler });
+	assert.throws(() => projections.registerTeamAction("answer", handler), /already registered/);
+	assert.throws(() => projections.registerProposal("test", { run: handler }), /already registered/);
+	for (const args of [{ action: "answer", need: "raw words" }, { action: "propose", proposal: { kind: "test", extra: "raw words" } }]) {
+		assert.deepEqual(await invoke(8, "earlier", unread(args.action)), result(notLead, true));
+		assert.deepEqual(await invoke(5, "watcher", unread(args.action)), result(watcherOnly, true));
+		await f.change(async (tx) => { (await tx.doc(Library)).conversations["1"]!.access = "read"; });
+		assert.deepEqual(await invoke(1, "read-only", unread(args.action)), result(notAccess, true));
+		await f.change(async (tx) => { (await tx.doc(Library)).conversations["1"]!.access = "full"; });
+		assert.deepEqual(await invoke(1, `registered-${args.action}`, args), result(`ran ${args.action}`));
+	}
+	assert.equal(ran, 2);
 }));
