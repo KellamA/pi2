@@ -5238,16 +5238,22 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			createdAt: 1, updatedAt: 1, createdBy: { kind: "person" } };
 		const at = Date.now() - 60_000;
 		const refs = [{ list: `pi2:${web}`, number: 1 }, { list: `pi2:${gone}`, number: 7 }];
-		const handoff = { id: "h202", projectId: shop, from: shop, to: web, title: "Agent's title", refs,
-			state: "open" as const, thread: ["m301"], createdAt: at, updatedAt: at, closedAt: null };
+		const key = `sk-ant-${"Z".repeat(24)}`; // Synthetic, not from credentials.
+		const crossing = (limit: number, mark: string) => `${mark} ${"\u0000".repeat(limit - key.length - 3)}${mark}${"\u0000".repeat(50)}`;
+		const visibleThread = [...Array.from({ length: 20 }, (_, i) => `m${310 + i}`), "m301"];
+		const handoff = { id: "h202", projectId: shop, from: shop, to: web, title: `Agent's title: ${key}`, refs,
+			state: "open" as const, thread: [...visibleThread, "m330"], createdAt: at, updatedAt: at, closedAt: null };
 		const from = { team: web, agentId: scout, conversationId: scoutChat, callId: "report-test" };
 		const visibleReport = { id: "m302", projectId: shop, from, to: "person", handoff: null,
-			kind: "report" as const, at, text: "Words from the watcher", given: null };
+			kind: "report" as const, at, text: crossing(1_000, key), given: null };
 		const handoffs: HandoffsDoc = { next: 500, handoffs: { h202: handoff }, messages: { m302: visibleReport } };
 		Object.assign(handoff, { unlisted: "omit me" });
 		Object.assign(from, { unlisted: "omit me" });
-		Object.assign(handoffs.messages, { m301: { ...visibleReport, id: "m301", from: { ...from, team: shop }, to: web,
-			kind: "message", handoff: handoff.id, text: "x".repeat(201), unlisted: "omit me" } });
+		const linked = { ...visibleReport, id: "m301", from: { ...from, team: shop }, to: web,
+			kind: "message" as const, handoff: handoff.id, text: crossing(200, key), unlisted: "omit me" };
+		handoffs.messages.m301 = linked;
+		for (const id of visibleThread.slice(0, -1)) handoffs.messages[id] = { ...linked, id, text: `Word ${id}` };
+		handoffs.messages.m330 = { ...linked, id: "m330", from: { ...from, team: gone }, text: "Hidden linked words" };
 		for (let i = 1; i <= 201; i++) {
 			const id = `h${i}`;
 			handoffs.handoffs[id] = { ...handoff, id, thread: [], title: "Hidden title", createdAt: at - i, ...(i % 2 ? { to: gone } : { from: gone }) };
@@ -5288,11 +5294,18 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.equal(macEvent.handoffs.omitted, 2);
 		assert.equal(macEvent.reports.omitted, 2);
 		assert.deepEqual(row.handoffs, { omitted: 0, rows: [{ id: "h202", projectId: shop, from: shop, to: web,
-			title: "Agent's title", titleBy: "agent", refs: [{ list: `pi2:${web}`, number: 1 }], state: "open", thread: ["m301"],
-			createdAt: at, updatedAt: at, closedAt: null, earlierMessages: 0,
-			messages: [{ id: "m301", kind: "message", text: "x".repeat(200), textBy: "agent", textCut: true, at, given: null }] }] });
+			title: `Agent's title: ${KEY_HIDDEN}`, titleBy: "agent", refs: [{ list: `pi2:${web}`, number: 1 }], state: "open", thread: visibleThread,
+			createdAt: at, updatedAt: at, closedAt: null, earlierMessages: 1, messages: [
+				...visibleThread.slice(1, -1).map((id) => ({ id, kind: "message", text: `Word ${id}`, textBy: "agent", at, given: null })),
+				{ id: "m301", kind: "message", text: crossing(200, KEY_HIDDEN).slice(0, 200), textBy: "agent", textCut: true, at, given: null },
+			] }] });
 		assert.deepEqual(row.reports, { omitted: 0, rows: [{ id: "m302", projectId: shop, from: { team: web, agentId: scout,
-			conversationId: scoutChat, callId: "report-test" }, to: "person", handoff: null, kind: "report", at, text: "Words from the watcher", textBy: "agent", given: null }] });
+			conversationId: scoutChat, callId: "report-test" }, to: "person", handoff: null, kind: "report", at,
+			text: crossing(1_000, KEY_HIDDEN).slice(0, 1_000), textBy: "agent", textCut: true, given: null }] });
+		for (const [part, limit] of [[row.handoffs, 192 * 1024], [row.reports, 64 * 1024]] as const) {
+			const json = JSON.stringify(part);
+			assert.ok(json.includes(KEY_HIDDEN) && !json.includes("sk-ant-") && !json.includes("Z".repeat(12)) && Buffer.byteLength(json) <= limit);
+		}
 		step("teams from a phone: bounded hand-offs and watcher reports are projected before counting");
 		const safeWake = { ...macEvent.wakeups[0] };
 		const safeWork = macEvent.wakeups[1];
