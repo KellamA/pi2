@@ -34,10 +34,10 @@ import { projectTools, TOOL_NAMES } from "./projecttools.ts";
 import { agentFieldWidens, agentValues, actingForDevice, copy, deviceActedForIn, readFolderOffersIn, type Field, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
 import { type ReportWake, setWakeChoicesIn, wakeChoicesIn } from "./reports.ts";
 import type { CommandRule } from "./rules.ts";
-import { Work, type WorkAction, type WorkItem, type WorkOperation } from "./work.ts";
+import { itemProjectionIn, Work, workItemForDevice, type WorkAction, type WorkItem, type WorkOperation } from "./work.ts";
 import { type AgentProfile, Agents, Library, runsAs } from "./state.ts";
 import { arrivedIn, arriveIn, reloadWakes } from "./wakes.ts";
-import { deviceListRefused, deviceSeesWorkListIn, leadRefusal, putTeam, storedTeamIn, storedTeamOfAgentIn, TEAM_SWITCHES, type Team, type TeamSwitch, teamsOn } from "./teams.ts";
+import { activeIn, deviceListRefused, deviceSeesWorkListIn, leadRefusal, putTeam, storedTeamIn, storedTeamOfAgentIn, TEAM_SWITCHES, type Team, type TeamSwitch, teamsOn } from "./teams.ts";
 import { TeamWork } from "./teamwork.ts";
 
 export type { Field } from "./reach.ts";
@@ -514,7 +514,7 @@ defineOp("note.remove", {
 async function teamWorkListForUndoIn(tx: Tx, projectId: string, list: string) {
 	if (typeof list !== "string" || !/^pi2:t-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(list)) return undefined;
 	const team = await storedTeamIn(tx, list.slice(4));
-	if (team?.projectId !== projectId || team.removedAt !== undefined || team.list !== "own") return undefined;
+	if (team?.list !== "own" || !await activeIn(tx, projectId, team.id)) return undefined;
 	return (await tx.doc(TeamWork)).lists[list];
 }
 
@@ -686,12 +686,20 @@ export function undoRefusal(found: { change: Change } | undefined, id: number): 
  */
 export async function undoIn(tx: Tx, id: number, by: ChangeBy, who: Who, device?: string): Promise<Change> {
 	const found = await changeIn(tx, id);
+	if (device !== undefined && found !== undefined) {
+		const { projectId, change } = found;
+		const ops = taggedWorkOps(change);
+		if (ops.length > 0) {
+			const unknown = () => new Error(undoRefusal(undefined, id));
+			if (!seesChange(projectId, change)) throw unknown();
+			for (const { list } of ops) if (list !== undefined && !await deviceSeesWorkListIn(tx, projectId, list)) throw unknown();
+			if (!seesWorkRows(ops, await itemProjectionIn(tx))) throw unknown();
+		}
+	}
 	const refused = undoRefusal(found, id);
 	if (refused !== undefined) throw new Error(refused);
 	const { projectId, change } = found!;
 	const inverse = change.inverse!;
-	const list = workListOf(inverse);
-	if (device !== undefined && list !== undefined && !await deviceSeesWorkListIn(tx, projectId, list)) throw new Error(CHANGED_SINCE);
 	if (who.kind === "agent" && inverse.kind === "team.change" && opWidens(inverse)) throw new Error("The person must allow this Undo first.");
 	// From a paired device: the agent's save the Undo makes holds a folder it puts back for the agent to read to what that
 	// device may add, at the write itself (agentrequests.ts, #1464).
@@ -866,8 +874,18 @@ async function answerRule(tx: Tx, need: Extract<StoredNeed, { kind: "rule" }>, a
 // ---- What the conversation is sent (projectChanges)
 
 const workListOf = (op: Op) => op.kind === "work.local" ? op.list : undefined;
-const seesChange = (projectId: string, change: Change) => [workListOf(change.op), change.inverse === null ? undefined : workListOf(change.inverse)]
-	.every((list) => list === undefined || !deviceListRefused("work.list", { projectId, list }));
+type WorkOp = Extract<Op, { kind: "work.local" }>;
+function taggedWorkOps(change: Change): WorkOp[] {
+	const ops = [change.op, change.inverse].filter((op): op is WorkOp => op?.kind === "work.local");
+	return ops.some(({ list }) => list !== undefined) ? ops : [];
+}
+function seesWorkRows(ops: WorkOp[], show: (row: WorkItem) => WorkItem | undefined): boolean {
+	return ops.every(({ before, after }) => [before, after].every((row) => Object.keys(row).length === 0 || show(row as WorkItem) !== undefined));
+}
+function seesChange(projectId: string, change: Change): boolean {
+	const ops = taggedWorkOps(change);
+	return ops.every(({ list }) => list === undefined || !deviceListRefused("work.list", { projectId, list })) && seesWorkRows(ops, workItemForDevice);
+}
 
 /** A conversation's state repeats its change summaries; filter them before masking, as for changes.list. */
 export function workChangeLinesForDevice(state: Record<string, unknown>): void {

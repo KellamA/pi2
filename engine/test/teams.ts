@@ -1353,6 +1353,13 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	const answer: any = { items: [asked(GONE)] };
 	teamsFieldsForDevice(answer);
 	assert.equal("askedIn" in answer.items[0], false, "needs.list's answer, as the event");
+	for (const event of [undefined, "needs"]) {
+		const card = (id: string, list: string) => ({ id, kind: "limit", projectId: "p1", start: { list, task: "Copied work text" } });
+		const visible = [card("n6", `pi2:${T1}`), card("n7", "pi2:p1")];
+		const message = { event, items: [...visible, card("n8", `pi2:${GONE}`), card("n9", "pi2:t-nowhere")] };
+		teamsFieldsForDevice(message);
+		assert.deepEqual(message.items, visible, "a hidden team-list limit card is omitted whole from both readings");
+	}
 	// `lists` reach a device only through piece 6's or 7's projection: until one is wired, none, whatever they hold.
 	const listsOf = (event: string) => ({ event, projects: { p1: [] }, lists: { "pi2:p1": [{ id: 1, extra: "x" }], [`pi2:${T1}`]: [2], [`pi2:${GONE}`]: [3], "gh:acme/pixel": { projectId: "p2", items: [] }, "gh:nobody/x": [5] } });
 	for (const event of ["work", "github"]) {

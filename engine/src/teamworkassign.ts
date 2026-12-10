@@ -161,7 +161,6 @@ export async function prepareTeamAssignment(site: TeamWorkSite, by: Who, item: W
 		async launchIn(tx) {
 			if (attempted || settled) throw new Error(PERMISSION_CHANGED);
 			attempted = true;
-			if (outcome !== undefined) return outcome;
 			const { live } = await check(tx);
 			const library = (await tx.doc(Library)).conversations;
 			if (child !== undefined) {
@@ -170,6 +169,7 @@ export async function prepareTeamAssignment(site: TeamWorkSite, by: Who, item: W
 			}
 			// Start Anyway approves the stored task, not an edited version with a warning added later.
 			if (held !== undefined && deps.outside(item) && !held.task.split("\n\n").includes(warning)) throw changed();
+			if (outcome !== undefined) return outcome;
 			const admitted = await admission(tx, false);
 			if (!admitted.ok) return outcome = { limit: admitted.limit };
 			const budget = deps.overBudget();

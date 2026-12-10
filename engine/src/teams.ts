@@ -1325,7 +1325,15 @@ export function teamsFieldsForDevice(message: Record<string, unknown>): void {
 			return;
 		default:
 			// `needs`, and `needs.list`'s answer, which has no event: their items.
-			if ((message.event === "needs" || message.event === undefined) && Array.isArray(message.items)) for (const item of message.items) askedInForDevice(item);
+			if ((message.event === "needs" || message.event === undefined) && Array.isArray(message.items)) {
+				message.items = message.items.filter((item) => {
+					const row = recordOf(item);
+					const list = row?.kind === "limit" ? recordOf(row.start)?.list : undefined;
+					if (typeof list === "string" && list.startsWith("pi2:t-") && deviceListRefused("work.list", { projectId: row?.projectId, list })) return false;
+					askedInForDevice(item);
+					return true;
+				});
+			}
 	}
 }
 

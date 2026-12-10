@@ -20,11 +20,12 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { applyOp, ASKED_CHANGED, checkOp, CHANGED_SINCE, Changes, changes, type ChangesDoc, linesOf, type Op, undoIn } from "../src/changes.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { defaultProjectSettings, Projects, projects, type Project } from "../src/projects.ts";
+import { DEFAULT_ORCHESTRATOR, defaultProjectSettings, Projects, projects, type Project } from "../src/projects.ts";
 import { forDevice } from "../src/remote.ts";
 import { Teams, teams, TEAM_SWITCHES, type Team } from "../src/teams.ts";
 import { localWork, TeamWork } from "../src/teamwork.ts";
-import { recordWork, Work, type WorkItem } from "../src/work.ts";
+import { Agents, Library } from "../src/state.ts";
+import { recordWork, teamWorkFeature, Work, type WorkItem } from "../src/work.ts";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-changes-"));
@@ -189,6 +190,7 @@ await withWorkUndo("list-undo", async (read, commit) => {
 	const names = [undefined, "Api", undefined];
 	const ids = await commit(async (tx) => {
 		(await tx.doc(Work)).projects[projectId] = saved;
+		(await tx.doc(Teams)).preview = { on: true, at: 1 };
 		for (const team of [apiTeam, webTeam]) {
 			await seedUndoTeam(tx, team, projectId);
 			(await tx.doc(TeamWork)).lists[teamList(team)] = saved;
@@ -230,24 +232,49 @@ await withWorkUndo("list-undo", async (read, commit) => {
 	}
 	step("Undo and redo bind three identical #1s to their own lists; file numbers are not reused and the summary uses only the supplied name");
 
-	await commit(async (tx) => {
+	const hidden = await commit(async (tx) => {
 		const tree = await tx.doc(Teams);
-		tree.preview = { on: true, at: 1 };
 		tree.projects[projectId]!.teams[webTeam]!.removedAt = 2;
+		const { memory: _, ...settings } = DEFAULT_ORCHESTRATOR;
+		const agents = (await tx.doc(Agents)).agents, conversations = (await tx.doc(Library)).conversations;
+		agents.shop = { ...settings, id: "shop", projectId, cwd: null, createdAt: 1 };
+		agents.hidden = { ...settings, id: "hidden", projectId, cwd: null, createdAt: 1 };
+		conversations[11] = { title: "Shop", agentId: "shop", projectId, access: "full", createdAt: 1, updatedAt: 1 };
+		conversations[12] = { ...conversations[11], agentId: "hidden" };
+		tree.projects[projectId]!.members.hidden = webTeam;
+		const filer: WorkItem = { ...undoItem, filedBy: { kind: "agent", agentId: "unseen", conversationId: 999 } };
+		const holder: WorkItem = { ...undoItem, takenBy: { agentId: "hidden", conversationId: 12 } };
+		const result: number[] = [];
+		for (const [before, after] of [[filer, undoItem], [undoItem, holder], [undoItem, { ...undoItem, title: "Inverse" }]] as const) {
+			result.push((await recordWork(tx, { projectId, action: "edit", by: undoAgent, before, after, list: teamList(apiTeam) }))!);
+		}
+		const doc = await tx.doc(Changes) as unknown as ChangesDoc;
+		const record = doc.projects[projectId]!.find(({ id }) => id === result.at(-1))!;
+		if (record.inverse?.kind === "work.local") record.inverse.after = filer;
+		// Record-specific refusal would disclose the state of the record.
+		record.undone = { at: 1, by: undoPerson, change: 123 };
+		return result;
 	});
 	const fixture = { harness: () => read, context: () => context, broadcast() {}, stateChanged() {}, log() {} } as unknown as Engine;
 	await projects({} as Host, fixture).start!();
 	await loadUndoTeams(read);
+	await teamWorkFeature({} as Host, fixture).start!();
 	const feature = changes({} as Host, fixture);
 	await feature.start!();
 	const macLines = linesOf(undoAgent.conversationId);
-	assert.deepEqual(macLines.map(({ id }) => id), ids);
+	assert.deepEqual(macLines.map(({ id }) => id), [...ids, ...hidden]);
 	const sent = JSON.parse(forDevice(JSON.stringify({ event: "conversation", state: { projectChanges: macLines } }))!);
 	assert.deepEqual(sent.state.projectChanges, macLines.slice(0, 2));
-	const listed = await feature.handlers!["changes.list"]!({ projectId }, { device: { id: "phone" } }) as { changes: { id: number }[] };
-	assert.ok(listed.changes.some(({ id }) => id === ids[1]));
-	assert.ok(!listed.changes.some(({ id }) => id === ids[2]));
-	step("a hidden list's changes are absent from both device readings, including conversation state");
+	const phone = { device: { id: "phone" } };
+	const list = async (params: Record<string, unknown>) => (await feature.handlers!["changes.list"]!({ projectId, ...params }, phone) as { changes: { id: number }[] }).changes.map(({ id }) => id);
+	const concealed = [ids[2]!, ...hidden];
+	assert.deepEqual(await list({}), (await ledger()).filter(({ id, op }) => !concealed.includes(id) && (op.kind !== "work.local" || op.list !== teamList(webTeam))).map(({ id }) => id).reverse());
+	assert.equal((await list({ limit: 2 })).length, 2, "filter before paging: hidden newest rows don't shorten a full page");
+	assert.deepEqual(await list({ before: hidden[0], limit: 2 }), (await list({ limit: 2 })), "an explicit boundary doesn't reveal a hidden row");
+	const beforeUndo = JSON.stringify(await Promise.all([ledger(), read.snapshot(Work, context), read.snapshot(TeamWork, context)]));
+	for (const id of [9999, ...concealed]) await refused(feature.handlers!["changes.undo"]!({ id }, phone), `Unknown change: ${id}`);
+	assert.equal(JSON.stringify(await Promise.all([ledger(), read.snapshot(Work, context), read.snapshot(TeamWork, context)])), beforeUndo);
+	step("hidden lists and hidden filers or holders are omitted before paging and cannot be undone from a phone");
 });
 
 await withWorkUndo("refused-list-undo", async (read, commit) => {
@@ -255,12 +282,19 @@ await withWorkUndo("refused-list-undo", async (read, commit) => {
 	await commit((tx) => seedUndoTeam(tx, apiTeam, projectId));
 	await loadUndoTeams(read);
 	const bytes = async () => JSON.stringify(await Promise.all([read.snapshot(Work, context), read.snapshot(TeamWork, context), read.snapshot(Changes, context)]));
-	for (const reason of ["edited", "removed", "detached", "foreign", "malformed", "missing"] as const) {
+	for (const reason of ["edited", "removed", "removed ancestor", "detached", "foreign", "malformed", "missing"] as const) {
 		const team = reason === "malformed" ? "t-not-a-uuid" : reason === "foreign" ? webTeam : apiTeam;
 		const owner = reason === "foreign" ? "p-elsewhere" : projectId;
 		const list = teamList(team);
 		const id = await commit(async (tx) => {
 			await seedUndoTeam(tx, team, owner);
+			const tree = await tx.doc(Teams);
+			tree.preview = { on: true, at: 1 };
+			if (reason === "removed ancestor") {
+				await seedUndoTeam(tx, webTeam, owner);
+				tree.projects[owner]!.teams[webTeam]!.removedAt = 3;
+				tree.projects[owner]!.teams[team]!.above = webTeam;
+			}
 			const lists = (await tx.doc(TeamWork)).lists;
 			const teams = (await tx.doc(Teams)).projects[owner]!.teams;
 			if (reason === "removed") teams[team]!.removedAt = 3;

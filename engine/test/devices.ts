@@ -5068,13 +5068,26 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
     const store = engine.harness(), context = engine.context();
     const snapshot = async () => JSON.stringify(await store.snapshot(TeamWork, context));
     const before = await snapshot();
-    const flip = (away) => store.commit(async (tx) => {
+    const commit = store.commit.bind(store);
+    const flip = (away) => commit(async (tx) => {
       if (mode === "revokedAt") (await tx.doc(Devices)).devices.find((row) => row.id === client.device.id).revokedAt = away ? Date.now() : null;
       else (await tx.doc(Teams)).projects[params.projectId].teams[params.list.slice(4)].list = away ? "above" : "own";
     }, context);
-    await flip(true);
+    let checked = false;
+    store.commit = async (...args) => {
+      const site = await commit(...args);
+      if (!checked && site?.action === "file" && site.target?.list === params.list) {
+        checked = true;
+        await flip(true);
+      }
+      return site;
+    };
     try { return await file(params, client); }
-    finally { await flip(false); writeFileSync(${JSON.stringify(standingResult)}, String(before === await snapshot())); }
+    finally {
+      store.commit = commit;
+      if (checked) await flip(false);
+      writeFileSync(${JSON.stringify(standingResult)}, JSON.stringify({ checked, unchanged: before === await snapshot() }));
+    }
   };
   return feature;
 };
@@ -5382,7 +5395,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		for (const [mode, error] of [["detached", `Unknown list: ${target.list}`], ["revokedAt", "No such device is paired with this Mac."]]) {
 			writeFileSync(standingMode, mode!);
 			assert.equal((await phone.ask("work.create", { ...target, title: "Must not be filed" })).error, error);
-			assert.equal(readFileSync(standingResult, "utf8"), "true");
+			assert.deepEqual(JSON.parse(readFileSync(standingResult, "utf8")), { checked: true, unchanged: true });
 			rmSync(standingResult);
 		}
 		const refused = await phone.ask("teams.setPreview", { on: false });

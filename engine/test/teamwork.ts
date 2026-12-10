@@ -1062,6 +1062,30 @@ for (const by of [person, apiLead]) test(`assignment admits before making a work
 	} finally { wireProjectSpend(async () => 0); }
 }));
 
+for (const drift of ["list", "lead"] as const) test(`an early breach cannot replace a card after losing its ${drift}`, () => withAssignment(async ({ prepare, launch, commit, budget, children, read }) => {
+	const never = async () => { assert.fail("a limit-held assignment must not prepare a worktree"); };
+	const worktree = { give: never, drop: never };
+	wireProjectSpend(async () => 6);
+	try {
+		await budget(5);
+		assert.ok("limit" in await launch(await prepare(apiLead, { worktree: "branch" }, { worktree })));
+		const before = await read().snapshot(Needs, context) as unknown as NeedsDoc;
+		const card = Object.values(before.items).find((need) => need.kind === "limit");
+		assert.ok(card?.kind === "limit");
+		await budget(4);
+		const operation = await prepare(person, {}, { card, worktree });
+		await commit(async (tx) => {
+			const team = (await storedEntry(tx)).teams[api.owner]!;
+			if (drift === "list") team.list = "above";
+			else team.conversation = null;
+		});
+		await assert.rejects(launch(operation), assignChanged);
+		assert.deepEqual((await read().snapshot(Needs, context) as unknown as NeedsDoc).items[card.id], card);
+		assert.deepEqual(await children(), []);
+		assert.equal((await localWork.show(read(), context, api, 1)).takenBy, null);
+	} finally { wireProjectSpend(async () => 0); }
+}));
+
 for (const wasOutside of [false, true]) test(`Start Anyway ${wasOutside ? "preserves the stored warning after the mark is gone" : "refuses an unwarned task after an outside mark appears"}`, () => withAssignment(async ({ prepare, launch, commit, budget, children, read }) => {
 	await budget(0);
 	const worktree = { give: async () => undefined, drop: async () => {} };

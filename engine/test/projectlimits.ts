@@ -27,6 +27,7 @@ const setup = `import { existsSync, readFileSync, renameSync, rmSync, writeFileS
 import { defineDoc } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
 import { FEATURES } from ${source("features.ts")};
 import { Teams, putMember, putTeam } from ${source("teams.ts")};
+import { TeamWork } from ${source("teamwork.ts")};
 import { leadConversationMade, makeLeadConversation } from ${source("orchestrator.ts")};
 import { Library } from ${source("state.ts")};
 import { Projects } from ${source("projects.ts")};
@@ -47,6 +48,18 @@ FEATURES.push((host, engine) => {
 		return send(child, task, ...rest);
 	};
 	const ops = {
+		disablePreviewAfterPrepare: async () => {
+			const harness = engine.harness(), original = harness.commit;
+			harness.commit = async (...args) => {
+				const prepared = await original.call(harness, ...args);
+				if (prepared?.ok !== false || prepared.limit?.limit !== 'planShare') return prepared;
+				// The early admission is the last preparation commit on a new breach, before a child exists.
+				harness.commit = original;
+				await commit(async (tx) => { (await tx.doc(Teams)).preview.on = false; });
+				return prepared;
+			};
+		},
+		teamItems: async ({ list }) => (await engine.harness().snapshot(TeamWork, engine.context())).lists[list].items,
 		team: async ({ id, projectId, lead, worker }) => {
 			const conversation = await commit(async (tx) => {
 				await putTeam(tx, { id, projectId, lead, above: projectId, conversation: null, earlier: [], list: 'own', withoutAsking: { startAgents: true }, madeBy: { kind: 'person' }, createdAt: Date.now(), updatedAt: Date.now() });
@@ -457,6 +470,23 @@ try {
 	assert.ok(!c.cards().some((row) => row.id === teamCard.id));
 	plan(95);
 	console.log("ok  Start Anyway on team #1 holds on a new reading, then starts beneath the owning lead once without touching project #1");
+
+	const { id: unclaimed } = await c.call("work.create", { projectId: project, list: ownList, title: "Preview race" });
+	assert.match((await c.tool(parent, "work", { action: "assign", id: unclaimed, agent: "Worker", title: "Preview race", worktree: "must-not-appear" })).text, /Not started:/);
+	const stale = await c.until("card for the preview race", () => c.cards().find((row) => row.start.list === ownList && row.start.work === unclaimed));
+	const beforePreviewRace = checkouts();
+	plan(95, reset, 96);
+	await fixture("disablePreviewAfterPrepare", {});
+	await assert.rejects(answer(c, stale.id), { message: "The list changed while this was being started. Look at it again." });
+	assert.equal((await c.call("teams.list")).preview, false);
+	assert.deepEqual((await c.call("needs.list")).items.find((row: any) => row.id === stale.id)?.limit, stale.limit);
+	assert.equal((await fixture("pending", { card: stale.id, projectId: project, title: "Preview race" })).child, undefined);
+	assert.equal((await fixture("teamItems", { list: ownList }))[unclaimed].takenBy, null);
+	assert.equal(checkouts(), beforePreviewRace);
+	await c.call("needs.answer", { id: stale.id, answer: { kind: "limit", start: false } });
+	await c.call("teams.setPreview", { on: true });
+	plan(95);
+	console.log("ok  preview-off after preparation refuses Start Anyway and preserves the card, with no child, worktree or claim");
 	for (const step of ["input", "worktree"]) {
 		const title = `Fenced after restart at ${step}`;
 		const taskToFence = "Never submit this pending start";

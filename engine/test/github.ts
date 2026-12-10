@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineTask, Harness, ToolTask, type Tx } from "@earendil-works/pi-durable";
@@ -18,6 +19,7 @@ import { Github, github, pull, readListing } from "../src/github.ts";
 import { defaultProjectSettings, type Project, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
+import { TEAM_SWITCHES, Teams, type Team } from "../src/teams.ts";
 import { type Call, type PullAction, workReceiptOf } from "../src/work.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -30,6 +32,7 @@ const shim = join(ghFolder, "gh");
 // Each says its process id first, which `exec` keeps, so that the test can wait for the last of them to end (#707).
 const mergeGate = join(ghFolder, "merge-check");
 const finishGate = join(ghFolder, "finish-check");
+const reviewGate = join(ghFolder, "review-standing");
 writeFileSync(shim, `#!/bin/sh
 echo $$ >> '${state}.started'
 if [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 2 ] && [ -d '${mergeGate}' ]; then
@@ -46,6 +49,10 @@ if [ "$1" = issue ] && [ "$2" = view ] && [ -f '${finishGate}/number' ] && [ "$3
         if [ -f '${finishGate}/restart' ]; then echo $$ > '${state}.blocked'; fi
         while [ -d '${finishGate}' ] && [ ! -f '${finishGate}/go' ]; do sleep 0.05; done
     fi
+fi
+if [ "$1" = pr ] && [ "$2" = view ] && [ -f '${reviewGate}/number' ] && [ "$3" = "$(cat '${reviewGate}/number')" ]; then
+    touch '${reviewGate}/reading'
+    while [ -d '${reviewGate}' ] && [ ! -f '${reviewGate}/go' ]; do sleep 0.05; done
 fi
 GH_STAND_IN_STATE='${state}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
 `, { mode: 0o755 });
@@ -71,7 +78,8 @@ const env = {
 	PI2_APP_BUNDLE: standInApp(),
 	PI2_GH: shim,
 };
-const start = () => spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts")], { env, stdio: ["ignore", "ignore", "inherit"] });
+let reviewFixture: string | undefined;
+const start = () => spawn(process.execPath, [...(reviewFixture === undefined ? [] : ["--import", reviewFixture]), join(import.meta.dirname, "../src/main.ts")], { env, stdio: ["ignore", "ignore", "inherit"] });
 let engine = start();
 const blockedPids: number[] = [];
 process.on("exit", () => {
@@ -1212,6 +1220,54 @@ try {
 	changeStandIn((whole) => delete whole.fail);
 	assert.ok(!widgets().issues.find((one) => one.number === 4).comments.some((one: any) => one.body.includes("Fails before it writes")), "nothing was written");
 	step("a Mac request that fails after a write started says pi² could not tell and to look, with gh's line after; before a write it keeps gh's line alone");
+
+	const team = "t-20000000-0000-4000-8000-000000000001";
+	let beforeReview!: string;
+	const source = (module: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", module)).href);
+	const reviewPreload = join(ghFolder, "review-stand-in.mjs");
+	writeFileSync(reviewPreload, `
+import { existsSync, writeFileSync } from 'node:fs';
+import { FEATURES } from ${source("features.ts")};
+import { Teams } from ${source("teams.ts")};
+FEATURES.push((_host, engine) => ({ start: async () => {
+  const timer = setInterval(async () => {
+    if (!existsSync(${JSON.stringify(join(reviewGate, "reading"))})) return;
+    clearInterval(timer);
+    await engine.harness().commit(async (tx) => {
+      (await tx.doc(Teams)).projects[${JSON.stringify(projectId)}].teams[${JSON.stringify(team)}].list = 'own';
+    }, engine.context());
+    writeFileSync(${JSON.stringify(join(reviewGate, "go"))}, '');
+  }, 10).unref();
+} }));`);
+	reviewFixture = pathToFileURL(reviewPreload).href;
+	await offline(async (harness) => {
+		beforeReview = JSON.stringify(await harness.snapshot(Github, context));
+		await harness.commit(async (tx) => {
+			const tree = await tx.doc(Teams);
+			tree.preview = { on: true, at: 1 };
+			tree.projects[projectId] = { members: { [workerId]: team, [reviewerId]: team }, news: {}, teams: {
+				[team]: { id: team, projectId, above: projectId, lead: reviewerId, conversation: reviewer, earlier: [], list: "above",
+					withoutAsking: Object.fromEntries(TEAM_SWITCHES.map((key) => [key, true])) as Team["withoutAsking"], madeBy: { kind: "person" }, createdAt: 1, updatedAt: 1 },
+			} };
+		}, context);
+	});
+	const { id: teamReviewer } = await client.call("conversation.create", { agentId: workerId });
+	await client.call("conversation.open", { id: teamReviewer });
+	const reviewNumber = widgets().pulls[0]!.number;
+	const writesBeforeReview = calls().filter(({ args }) => args[0] === "pr" && args[1] === "comment").length;
+	mkdirSync(reviewGate);
+	writeFileSync(join(reviewGate, "number"), String(reviewNumber));
+	try {
+		const drift = await client.work(teamReviewer, "review", { id: reviewNumber, text: "Must not post", verdict: "comment" });
+		assert.equal(existsSync(join(reviewGate, "go")), true, "the team changed during the read, after the tool's standing check");
+		refusal(drift, /Unknown list: gh:example\/widgets|permission changed/);
+		assert.equal(calls().filter(({ args }) => args[0] === "pr" && args[1] === "comment").length, writesBeforeReview);
+	} finally { rmSync(reviewGate, { recursive: true, force: true }); }
+	reviewFixture = undefined;
+	await offline(async (harness) => {
+		assert.equal(JSON.stringify(await harness.snapshot(Github, context)), beforeReview, "made no intent");
+	});
+	step("a team member who loses the attached list during the PR read leaves no comment or intent");
 
 	// Test the callback seam against the real intent writer and SQLite, not a fake gh backend or a new engine process.
 	await stop(engine);

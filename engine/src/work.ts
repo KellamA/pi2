@@ -19,7 +19,7 @@ import { locate, rootOf } from "./look.ts";
 import { handOffWords, reportRun, stageReportRun } from "./reports.ts";
 import { conversationScratch, SCRATCH_VARIABLE } from "./scratch.ts";
 import { Agents, type Access, type AgentProfile, Library, type Meta, runsAs } from "./state.ts";
-import { addTeamNews, deviceSeesWorkListIn, listsOf, storedTeamIn, teamName, teamWorkOnNow, Teams, teamsEventIn, teamsOn, wireItemResolver, wireListsForDevice, type ItemResolver, type ListsForDevice, type WorkRef } from "./teams.ts";
+import { addTeamNews, deviceSees, deviceSeesWorkListIn, listsOf, storedTeamIn, teamName, teamWorkOnNow, Teams, teamsEventIn, teamsOn, wireItemResolver, wireListsForDevice, type ItemResolver, type ListsForDevice, type WorkRef } from "./teams.ts";
 import type { TeamAssignArgs, TeamAssignDeps } from "./teamworkassign.ts";
 import type { ResolveTeamRef } from "./teamtool.ts";
 import { localWork, resolveLocalWorkItemIn, TeamWork } from "./teamwork.ts";
@@ -267,8 +267,15 @@ function workWho(value: unknown): Who | undefined {
 type WorkActor = NonNullable<WorkItem["takenBy"]>;
 type WorkActorTeam = (conversationId: number) => string | undefined;
 
+function actorVisibility(sees: Parameters<ListsForDevice>[1], teamOfActor?: WorkActorTeam) {
+	return ({ conversationId }: WorkActor) => {
+		const team = teamOfActor?.(conversationId);
+		return team !== undefined && sees({ team });
+	};
+}
+
 // Rebuild the known row and nested fields; do not trust arbitrary additions from a stored document or an event.
-function workItemForDevice(value: unknown, seesActor: (actor: WorkActor) => boolean): WorkItem | undefined {
+export function workItemForDevice(value: unknown, seesActor = actorVisibility(deviceSees, actorTeam)): WorkItem | undefined {
 	const fields = workFields(value);
 	if (fields === undefined) return undefined;
 	const { id, title, text, state, tier, takenBy, notes, result, filedBy, createdAt, updatedAt, closedAt } = fields;
@@ -292,10 +299,7 @@ function workItemForDevice(value: unknown, seesActor: (actor: WorkActor) => bool
 
 function projectWorkLists(outside: WorkOutside, teamOfActor?: WorkActorTeam): ListsForDevice {
 	return (lists, sees) => {
-		const seesActor = ({ conversationId }: WorkActor) => {
-			const team = teamOfActor?.(conversationId);
-			return team !== undefined && sees({ team });
-		};
+		const seesActor = actorVisibility(sees, teamOfActor);
 		return Object.fromEntries(Object.entries(lists).flatMap(([list, items]) => {
 			if (!/^pi2:t-[^\p{C}\s]+$/u.test(list) || !sees({ list }) || !Array.isArray(items)) return [];
 			return [[list, items.flatMap((value) => {
@@ -1051,7 +1055,7 @@ async function workActorsIn(tx: Tx, projects: Awaited<ReturnType<typeof teamsEve
 	}
 	return actors;
 }
-async function itemProjectionIn(tx: Tx) {
+export async function itemProjectionIn(tx: Tx) {
 	const { projects } = await teamsEventIn(tx, "device", false);
 	const actors = await workActorsIn(tx, projects);
 	const teams = new Set(Object.entries(projects).flatMap(([top, row]) => [top, ...row.teams.map(({ id }) => id)]));
