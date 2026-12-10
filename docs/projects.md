@@ -2648,8 +2648,8 @@ type TeamsRow = {
 	teams: TeamRow[];
 	members: Record<string, string>;
 	/** Parts added by later pieces through `wireTeamsPart` (15.14), each absent until its piece is built. */
-	handoffs?: HandoffRow[];   // 9: open, and closed in the last 30 days
-	reports?: TeamMessage[];   // 9: watchers' reports to the person, the last 30 days (15.9)
+	handoffs?: TeamEventRows<HandoffRow>;       // 9: open or blocked, and closed in the last 30 days
+	reports?: TeamEventRows<WatcherReportRow>; // 9: watchers' reports to the person, the last 30 days (15.9)
 	wakeups?: WakeUpRow[];     // 10
 	proposals?: ProposalRow[]; // 11
 	answered?: AnsweredRow[];  // 13
@@ -2677,10 +2677,15 @@ type TeamRow = Omit<Team, "outsideTextIn" | "lookOverAllowed"> & {
 	watcher: { why: string[] } | null;
 };
 
+type TeamEventRows<T> = { rows: T[]; omitted: number };
+type AgentTextPreview = { textBy: "agent"; textCut?: true };
 type HandoffRow = Handoff & {
-	messages: Pick<TeamMessage, "id" | "kind" | "text" | "outcome" | "at" | "given">[];
+	titleBy: "agent";
+	messages: (Pick<TeamMessage, "id" | "kind" | "text" | "outcome" | "at" | "given"> & AgentTextPreview)[];
+	earlierMessages: number;
 	evidence?: HandOffEvidence[]; // 22: independent of the lead's claim
 };
+type WatcherReportRow = TeamMessage & AgentTextPreview;
 type CommandRowSpec = CommandSpec; // Mac: { command, variables, when }
 type ToolRowSpec = { serverId: string; tool: string; argumentCount: number; wakeForExisting: boolean };
 type DeviceCommandSpec = { when: "nonempty" | "changed"; variableCount: number }; // integer 0–32
@@ -2698,7 +2703,7 @@ type AnsweredRow = { need: string; kind: "question" | "decision"; question: stri
 `WakeUpRow.kind` and the connection's client distinguish the `spec` types, not a guess from their fields: a device gets `DeviceCommandSpec` or `DeviceToolSpec` where that kind supplies its projection, and both get `WorkWakeSpec` (`{ list, events }`); the work kind omits the row, not just its spec, if the list is hidden (15.8). In the `teams` event a Mac's row of a command or tool check has no `spec` and has the fixed words for `lastRun.why` and `offBecause`; `teams.list` answered to the Mac's own app adds the row's `spec` (`CommandRowSpec`, `ToolRowSpec`) and stored reasons, so the app asks `teams.list` when a `teams` event arrives and it shows them. For every other client the event and `teams.list`'s answer are the same projection.
 
 - Who is working, and what waits for the person, are not in it: the app reads them from `activity` and `needs` by conversation, as the `projects` event leaves them out (#446). So it changes at the pace of the person and the leads, and is sent at once, as `projects` is.
-- A watcher's report to the person is a message whose `to` is "person", with no hand-off, sent in `reports`.
+- **Bounded hand-offs and reports (piece 9).** `handoffs` keeps open or blocked rows first, oldest opening first, then rows closed in the last 30 days by newest closing. Keep at most 200 rows and 192 KiB of UTF-8 JSON for the whole value, including `omitted`. Each row's `messages` is the newest 20 in thread order, with the first 200 characters of each `text` and an `earlierMessages` count. `reports` contains only unlinked watcher reports to `"person"`, newest first: at most 50 of the last 30 days and 64 KiB of UTF-8 JSON for the whole value; leave the oldest out first. Its previews keep the first 1,000 characters. These text limits count UTF-16 code units, backing up before a split surrogate pair; `textCut: true` marks each cut. The title and text are attributed agent words, not pi²'s or the person's. The view renders `omitted` as “and <n> more”. A device applies visibility before either cap: omit a hand-off when either team is hidden, and never count hidden rows or messages. These bounds do not change `team` `list` or the stored thread. Show All is a later read, not part of the event.
 - **To a paired device**, the `teams` event and `teams.list`'s answer are sent through one projection (`teamsForDevice` in `remote.ts`'s `forDevice`, piece 2b), not only masked: a wake-up's `spec` is replaced by what its kind's `forDevice(spec)` gives (never an argument, a command line, an endpoint or a path; until a kind gives a projection, omit the spec; 15.8 gives the exact allowed fields), `lastRun.why` and `offBecause` by fixed words of their kind ("The command failed.", "It failed three times in a row."), and a watcher's `why` names servers by name only. Generic masking hides key shapes and known secrets; it is no such projection, and is applied after it. What a device may see of a team, a list or a wake-up is decided by one lookup ([15.13](#1513-the-phone)).
 - A watcher's words (a proposal's title and text, its report) and every other word an agent supplied are sent as that agent's words ([15.9](#159-watchers-and-text-from-outside)).
 - `TeamsRow.answered`'s `answer` is the lead's words, shown as the lead's.
@@ -2843,7 +2848,7 @@ Its description: "Speak to the leads of this project's tree: list the teams unde
 - **`report`** (piece 9): to the lead directly above the caller. With `handoff`, on a hand-off given to the caller's team, which must be open or blocked; `outcome` sets its state (`done` and `failed` close it, `blocked` blocks it, `progress` leaves it open, or opens a blocked one again) and `refs` join its own. Without, an unasked report. Answers "Reported done on h12 “Saved carts endpoint” to Orchestrator." or "Reported to Orchestrator." A watcher's report goes to the person only (`to: "person"`): "Reported to the person. Orchestrator is told only that you reported." A report is not a start for its sender and needs no switch; it wakes the lead above at once, through admission (15.8), unless the person has turned `wakeAbove` off for the sender's team, and then waits for its next `team` `list`, or, below the top, its catch-up (piece 14). Refused: the orchestrator ("The orchestrator reports to nobody: the person reads this conversation."); a hand-off not given to the caller's team ("h12 was not given to your team."); one closed ("h12 is done: it takes no more reports.", or "cancelled by Orchestrator", or "ended"); a text missing or too long, as `message`.
 - **`ask`** (piece 9): how a hand-off the caller gave stands. It is a message of the kind `ask` to the lead it was given to, a start as `message` is, asked as "Ask a lead directly under this one how hand-off h12 stands.", the rest shown as the call's arguments. Answers "Asked API how h12 stands; its report will come back to you." Refused: a hand-off another team gave ("h12 was not given by your team."); one closed ("h12 is done: there is nothing to ask.").
 - **`cancel`** (piece 9): a hand-off the caller gave, open or blocked, becomes `cancelled`, and the lead it was given to is told, as a message of the kind `cancel`: "Orchestrator cancelled h12 “…”: stop work on it.", with the caller's `text` if any. Cancelling narrows, so it needs no switch; the message passes the admission check as any input to a lead does. Refused as `ask` is.
-- **`answer`** (piece 13): [15.10](#1510-questions-who-asks-and-who-may-answer).
+- **`answer`** (piece 13): [15.10](#1510-questions-who-asks-and-who-may-answer). Until registered: "pi² cannot answer questions with team yet."
 - **`propose`** (piece 9 makes the action; each kind is registered by its piece, 15.14): `proposal.kind` is one of "lead" (piece 16), "settings" (piece 16), "wakeup" (pieces 17 to 19), "rule" (piece 23) and "removal" (piece 21). Each kind puts a card under Needs you for the person, and answers as the kind's piece says. A kind no piece has registered: "pi² cannot take this proposal yet."
 
 ### 15.6 Work lists in a tree

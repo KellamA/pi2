@@ -7,9 +7,12 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineTask, Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { type Host } from "../src/extensions.ts";
+import { type Engine } from "../src/features.ts";
 import { PERMISSION_CHANGED, Projects, type Project, type requireSwitch } from "../src/projects.ts";
 import { Agents, Library, type AgentProfile, type Meta } from "../src/state.ts";
-import { putTeam, Teams, wireWatcher, type Team } from "../src/teams.ts";
+import { putTeam, teams, Teams, wireItemResolver, wireWatcher, type Team, type TeamsEvent } from "../src/teams.ts";
+import { until } from "./patience.ts";
 import { checkTeamCallerIn, giveTeamItems, Handoffs, type HandoffsDoc, pruneHandoffs, recordTeamCallIn, runTeamList, runTeamWrite, type ResolveTeamRef, type TeamCall,
 	teamCallKey, type TeamCallReceipt, TeamCallReceipts, teamItemText, type TeamListReaders, type TeamWriteArgs } from "../src/teamtool.ts";
 import * as projections from "../src/teamtool.ts";
@@ -31,6 +34,7 @@ const answer: Parameters<typeof recordTeamCallIn>[3] = (_message, handoff) => ha
 type Fixture = {
 	commit: Harness["commit"];
 	snapshot: Harness["snapshot"];
+	observeCommits: Harness["observeCommits"];
 	task: () => Promise<TaskId>;
 	reopen: () => Promise<void>;
 	doc: () => Promise<Readonly<HandoffsDoc> | undefined>;
@@ -53,7 +57,7 @@ async function store(check: (f: Fixture) => Promise<void>) {
 			const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
 			return tx.createTask(contextTask, null, { ownership: { kind: "conversation" }, conversationId: id });
 		}, context);
-		return { commit, task, reopen, get snapshot() { return db!.snapshot.bind(db); }, doc: () => db!.snapshot(Handoffs, context),
+		return { commit, task, reopen, get snapshot() { return db!.snapshot.bind(db); }, get observeCommits() { return db!.observeCommits.bind(db); }, doc: () => db!.snapshot(Handoffs, context),
 			receipts: (id: TaskId) => db!.snapshot(TeamCallReceipts, id, context),
 			observeDocuments: (kinds: string[]) => db!.observeCommits({
 				advance({ changes }) {
@@ -288,7 +292,7 @@ async function teamFixture(f: Fixture) {
 	const task = await f.task();
 	const change = (mutate: (tx: Tx) => Promise<void>) => f.commit(mutate, context);
 	await change(async (tx) => {
-		const project = { id: root.team, orchestratorId: root.agentId, conversation: 1, earlier: [6], repository: null,
+		const project = { id: root.team, name: "Shop", folder: null, orchestratorId: root.agentId, conversation: 1, earlier: [6], repository: null,
 			settings: { withoutAsking: { startAgents: true } } } as Project;
 		(await tx.doc(Projects)).projects[project.id] = project;
 		for (const [conversation, id, name, agentId] of teamRows) {
@@ -967,7 +971,12 @@ const eventMessages = [
 	{ id: "m2", kind: "message" as const, text: "Agent's own words", at: 2, given: eventGiven },
 	{ id: "m3", kind: "report" as const, text: "Lead's own words", outcome: "blocked" as const, at: 1, given: null },
 ];
-const eventRow = { ...eventHandoff, messages: eventMessages };
+const agentWords = { textBy: "agent" as const };
+const eventRow = { ...eventHandoff, titleBy: "agent", earlierMessages: 0, messages: eventMessages.map((message) => ({ ...message, ...agentWords })) };
+const eventDoc = (rows: projections.Handoff[] = [eventHandoff]): HandoffsDoc => ({ next: 1000, handoffs: Object.fromEntries(rows.map((row) => [row.id, row])), messages: {
+	m2: { ...eventMessages[0]!, from: root, to: lead.team, projectId: root.team, handoff: "h1" },
+	m3: { ...eventMessages[1]!, from: lead, to: root.team, projectId: root.team, handoff: "h1" },
+} });
 const retention = 30 * 86_400_000, eventNow = retention + 10;
 
 await test("Mac hand-off rows keep thread order but don't project messages from another project or hand-off", () => {
@@ -979,10 +988,10 @@ await test("Mac hand-off rows keep thread order but don't project messages from 
 		m4: { ...opener, id: "m4", projectId: "p-other", text: "Another project's text" },
 		m5: { ...opener, id: "m5", handoff: "h6", text: "Another hand-off's text" },
 	} };
-	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow), [{ ...handoff, messages: eventMessages }]);
+	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow), { rows: [{ ...eventRow, thread: handoff.thread }], omitted: 0 });
 });
 
-await test("Mac hand-off rows are project scoped, include live and recent closures, and sort by age then numeric id", () => {
+await test("Mac hand-off rows are project scoped: oldest live first, then recent closures newest first", () => {
 	const other = "p-other";
 	const closed = { ...eventHandoff, thread: [], state: "done" as const };
 	const doc: HandoffsDoc = { next: 21, messages: {}, handoffs: {
@@ -996,37 +1005,41 @@ await test("Mac hand-off rows are project scoped, include live and recent closur
 		h19: { ...closed, id: "h19", createdAt: 3, closedAt: eventNow + 1 },
 	} };
 	// “In the last 30 days” includes both endpoints; the future closure enters only once the clock reaches it.
-	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow).map(({ id }) => id), ["h15", "h9", "h11", "h3", "h17"]);
-	assert.deepEqual(projections.readHandoffRows(doc, other, eventNow).map(({ id }) => id), ["h13"]);
-	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow + 1).map(({ id }) => id), ["h15", "h9", "h3", "h17", "h19"]);
+	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow).rows.map(({ id }) => id), ["h15", "h3", "h17", "h9", "h11"]);
+	assert.deepEqual(projections.readHandoffRows(doc, other, eventNow).rows.map(({ id }) => id), ["h13"]);
+	assert.deepEqual(projections.readHandoffRows(doc, root.team, eventNow + 1).rows.map(({ id }) => id), ["h15", "h3", "h19", "h17", "h9"]);
 });
 
 await test("a device must see both teams and receives only visible refs and declared hand-off fields", () => {
-	const row = { ...eventRow, evidence: ["not part 9"], refs: [ownRef, { ...leadRef, extra: true }],
-		messages: eventMessages.map((msg) => ({ ...msg, from: root, given: msg.given && { ...msg.given, extra: true } })) };
+	const row = { ...eventHandoff, evidence: ["not part 9"], refs: [ownRef, { ...leadRef, extra: true }] };
+	const doc = eventDoc([row]);
+	Object.assign(doc.messages.m2!, { given: { ...eventGiven, extra: true } });
 	for (const teams of [[], [root.team], [lead.team], [root.team, lead.team]]) {
-		assert.deepEqual(projections.handoffRowsForDevice([row], (target) => "team" in target ? teams.includes(target.team)
-			: "list" in target && target.list === leadRef.list), teams.length === 2 ? [{ ...eventRow, refs: [leadRef] }] : []);
+		assert.deepEqual(projections.handoffRowsForDevice(doc, root.team, eventNow, (target) => "team" in target ? teams.includes(target.team)
+			: "list" in target && target.list === leadRef.list), { rows: teams.length === 2 ? [{ ...eventRow, refs: [leadRef] }] : [], omitted: 0 });
 	}
 	assert.equal(row.refs.length, 2);
 });
 
 await test("device hand-off rows drop malformed members instead of throwing or sending them", () => {
-	const { title: _title, ...noTitle } = eventRow;
-	const { refs: _refs, ...noRefs } = eventRow;
-	const { given: _given, ...noGiven } = eventMessages[0]!;
-	const sees = () => true;
-	assert.equal(projections.handoffRowsForDevice({}, sees), undefined);
-	assert.deepEqual(projections.handoffRowsForDevice([noTitle, noRefs, eventRow, { ...eventRow, refs: [{ list: ownRef.list }] },
-		{ ...eventRow, messages: [noGiven] }, { ...eventRow, messages: [{ ...eventMessages[1], at: "1" }] }], sees), [eventRow]);
+	const doc = eventDoc();
+	const { title: _title, ...noTitle } = eventHandoff;
+	const { refs: _refs, ...noRefs } = eventHandoff;
+	Object.assign(doc.handoffs, { h2: noTitle, h3: noRefs, h4: { ...eventHandoff, refs: [{ list: ownRef.list }] } });
+	Object.assign(doc.messages, { m4: { ...doc.messages.m2, given: undefined }, m5: { ...doc.messages.m3, at: "1" } });
+	doc.handoffs.h5 = { ...eventHandoff, id: "h5", thread: ["m4"] };
+	doc.handoffs.h6 = { ...eventHandoff, id: "h6", thread: ["m5"] };
+	doc.messages.m4!.handoff = "h5";
+	doc.messages.m5!.handoff = "h6";
+	assert.deepEqual(projections.handoffRowsForDevice(doc, root.team, eventNow, () => true), { rows: [eventRow], omitted: 0 });
 });
 
 const watcher = { team: watcherTeam, agentId: "feedback", conversationId: 5, callId: "report" };
 const watcherReport = { id: "m1", projectId: root.team, from: watcher, to: "person", kind: "report" as const,
 	handoff: null, text: "Watcher's words", at: 10, given: null };
 
-await test("watcher reports to the person are recent, oldest first and project scoped; devices must see the watcher", () => {
-	const older = watcherReport;
+await test("watcher reports to the person are recent, newest first and project scoped; devices must see the watcher", () => {
+	const older = { ...watcherReport };
 	const newer = { ...older, id: "m2", from: { ...watcher, team: webTeam }, at: 12 };
 	const atNow = { ...older, id: "m7", at: eventNow };
 	const future = { ...older, id: "m8", at: eventNow + 1 };
@@ -1034,26 +1047,28 @@ await test("watcher reports to the person are recent, oldest first and project s
 		m3: { ...older, id: "m3", at: 9 }, m4: { ...older, id: "m4", to: root.team },
 		m5: { ...older, id: "m5", kind: "message" }, m6: { ...older, id: "m6", projectId: "p-other" }, m7: atNow, m8: future } };
 	// The report window, too, is inclusive from 30 days ago through the supplied now, not into the future.
-	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow), [older, newer, atNow]);
-	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow + 1), [newer, atNow, future]);
-	assert.deepEqual(projections.watcherReportsForDevice([newer, { ...older, extra: true, from: { ...watcher, extra: true } }],
-		(target) => "team" in target && target.team === watcher.team), [older]);
+	const reports = (rows: typeof older[]) => ({ rows: rows.map((row) => ({ ...row, ...agentWords })), omitted: 0 });
+	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow), reports([atNow, newer, older]));
+	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow + 1), reports([future, atNow, newer]));
+	Object.assign(older, { extra: true, from: { ...watcher, extra: true } });
+	assert.deepEqual(projections.watcherReportsForDevice(doc, root.team, eventNow,
+		(target) => "team" in target && target.team === watcher.team), reports([atNow, watcherReport]));
 });
 
 await test("same-time watcher reports sort by the numeric id rather than insertion or string order", () => {
 	const m9 = { ...watcherReport, id: "m9" }, m11 = { ...watcherReport, id: "m11" };
 	const doc: HandoffsDoc = { next: 12, handoffs: {}, messages: { m11, m9 } };
-	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow), [m9, m11]);
+	assert.deepEqual(projections.readWatcherReports(doc, root.team, eventNow).rows.map(({ id }) => id), ["m11", "m9"]);
 });
 
 await test("device watcher reports drop malformed members instead of throwing or sending them", () => {
 	const { from: _from, ...noSender } = watcherReport;
 	const { text: _text, ...noText } = watcherReport;
 	const { callId: _call, ...noCall } = watcher;
-	const sees = () => true;
-	assert.equal(projections.watcherReportsForDevice({}, sees), undefined);
-	assert.deepEqual(projections.watcherReportsForDevice([noText, noSender, watcherReport, { ...watcherReport, from: noCall },
-		{ ...watcherReport, from: { ...watcher, conversationId: "5" } }], sees), [watcherReport]);
+	const doc = eventDoc();
+	Object.assign(doc.messages, { m1: watcherReport, m4: noText, m5: noSender, m6: { ...watcherReport, from: noCall },
+		m7: { ...watcherReport, from: { ...watcher, conversationId: "5" } } });
+	assert.deepEqual(projections.watcherReportsForDevice(doc, root.team, eventNow, () => true), { rows: [{ ...watcherReport, ...agentWords }], omitted: 0 });
 });
 
 await test("message result links exactly one committed hand-off, including replay and no other call", () => calls(async ({ run, task, receipts, reopen, doc }) => {
@@ -1091,4 +1106,182 @@ await test("list ignores arguments, checks standing and watcher first, and accep
 	await assert.rejects(list(5, "watcher", unread, args), { message: watcherOnly });
 	assert.equal(await doc(), undefined);
 	assert.equal(await list(4, "read-only", {}, args), emptyList);
+}));
+
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+const numbered = (n: number, make: (i: number) => unknown) => Array.from({ length: n }, (_, i) => make(i));
+
+// Each preview code unit costs six JSON bytes as a NUL, one as ASCII, two as é, three as €.
+function shrinkEscapes(messages: projections.TeamMessage[], limit: number, bytes: number) {
+	let ascii = Math.floor(bytes / 5), rem = bytes % 5;
+	if (rem === 1 || rem === 2) { ascii--; rem += 5; }
+	const replacement = "a".repeat(ascii) + ({ 0: "", 3: "€", 4: "é", 6: "€€", 7: "€é" })[rem as 0 | 3 | 4 | 6 | 7];
+	assert.ok(replacement.length <= messages.length * limit);
+	messages.forEach((message, i) => {
+		const kept = replacement.slice(i * limit, (i + 1) * limit);
+		message.text = kept + "\u0000".repeat(limit + 1 - kept.length);
+	});
+}
+
+await test("event limits hand-off threads and rows, including escaped UTF-8 JSON", () => {
+	const doc = eventDoc();
+	const handoff = doc.handoffs.h1!;
+	const modelMessage = doc.messages.m2!;
+	handoff.thread = [];
+	for (let i = 0; i < 21; i++) {
+		const id = `m${i + 2}`;
+		handoff.thread.push(id);
+		if (i === 20) assert.equal(projections.readHandoffRows(doc, root.team, eventNow).rows[0]!.earlierMessages, 0);
+		doc.messages[id] = { ...modelMessage, id, text: i === 20 ? "x".repeat(199) + "😀" : "x".repeat(200) };
+	}
+	const row = projections.readHandoffRows(doc, root.team, eventNow).rows[0]!;
+	assert.equal(row.earlierMessages, 1);
+	assert.deepEqual(row.messages.map(({ id }) => id), numbered(20, (i) => `m${i + 3}`));
+	assert.equal(row.messages[0]?.text.length, 200);
+	assert.equal(row.messages[0]?.textCut, undefined);
+	assert.equal(row.messages[19]?.text, "x".repeat(199));
+	assert.equal(row.messages[19]?.textCut, true);
+	for (let i = 1; i <= 201; i++) doc.handoffs[`h${i}`] = { ...eventHandoff, id: `h${i}`, thread: [], createdAt: i };
+	const read = () => projections.readHandoffRows(doc, root.team, eventNow);
+	const last = doc.handoffs.h201!;
+	delete doc.handoffs.h201;
+	assert.deepEqual([read().rows.length, read().omitted], [200, 0]);
+	doc.handoffs.h201 = last;
+	assert.deepEqual([read().rows.length, read().omitted, read().rows.at(-1)?.id], [200, 1, "h200"]);
+	for (const handoff of Object.values(doc.handoffs)) {
+		handoff.title = "\u0000".repeat(200);
+		for (let i = 0; i < 20; i++) {
+			const id = `m${Number(handoff.id.slice(1)) * 100 + i}`;
+			handoff.thread.push(id);
+			doc.messages[id] = { ...modelMessage, id, handoff: handoff.id, text: "\u0000".repeat(201) };
+		}
+	}
+	const bounded = read();
+	assert.ok(bounded.omitted > 1);
+	assert.ok(jsonBytes(bounded) <= 192 * 1024);
+	const firstOmitted = doc.handoffs[`h${bounded.rows.length + 1}`]!;
+	const extra = projections.readHandoffRows(eventDocWith(doc, firstOmitted), root.team, eventNow).rows[0]!;
+	const excess = jsonBytes({ rows: [...bounded.rows, extra], omitted: bounded.omitted - 1 }) - 192 * 1024;
+	assert.ok(excess > 0);
+	shrinkEscapes(firstOmitted.thread.map((id) => doc.messages[id]!), 200, excess);
+	const atLimit = read();
+	assert.equal(jsonBytes(atLimit), 192 * 1024);
+	assert.equal(atLimit.rows.length, bounded.rows.length + 1);
+	console.log(`handoffs stress value: ${jsonBytes(atLimit)} bytes`);
+});
+
+function eventDocWith(doc: HandoffsDoc, row: projections.Handoff): HandoffsDoc {
+	return { ...doc, handoffs: { [row.id]: row } };
+}
+
+await test("event keeps the newest fifty reports, with marked cuts and an escaped JSON budget", () => {
+	const doc = eventDoc([]);
+	doc.messages = {};
+	const read = () => projections.readWatcherReports(doc, root.team, eventNow);
+	for (let i = 1; i <= 51; i++) {
+		if (i === 51) assert.deepEqual([read().rows.length, read().omitted], [50, 0]);
+		const id = `m${i}`;
+		doc.messages[id] = { ...watcherReport, id, at: 10 + i, text: i === 51 ? "é".repeat(999) + "😀" : i === 50 ? "a".repeat(1_001) : "x".repeat(1_000) };
+	}
+	const { rows, omitted } = read();
+	assert.deepEqual([rows.length, omitted, rows.at(-1)?.id], [50, 1, "m2"]);
+	assert.deepEqual(rows.slice(0, 3).map(({ text, textCut }) => [text.length, textCut]), [[999, true], [1_000, true], [1_000, undefined]]);
+	assert.equal(rows[0]?.text, "é".repeat(999));
+	for (const report of Object.values(doc.messages)) report.text = "\u0000".repeat(1_001);
+	const bounded = read();
+	assert.ok(bounded.omitted > 1);
+	assert.ok(jsonBytes(bounded) <= 64 * 1024);
+	const id = `m${51 - bounded.rows.length}`;
+	const extra = projections.readWatcherReports({ ...doc, messages: { [id]: doc.messages[id]! } }, root.team, eventNow).rows[0]!;
+	const excess = jsonBytes({ rows: [...bounded.rows, extra], omitted: bounded.omitted - 1 }) - 64 * 1024;
+	assert.ok(excess > 0);
+	shrinkEscapes([doc.messages[id]!], 1_000, excess);
+	const atLimit = read();
+	assert.equal(jsonBytes(atLimit), 64 * 1024);
+	assert.equal(atLimit.rows.length, bounded.rows.length + 1);
+	console.log(`reports stress value: ${jsonBytes(atLimit)} bytes`);
+});
+
+await test("the preview offers the tool only to current leads; its calls commit and announce once", () => calls(async (f) => {
+	const broadcasts: TeamsEvent[] = [];
+	const host = { inbox: { list: () => [] } } as unknown as Host;
+	const engine = { harness: () => f, context: () => context, busy: (id: number) => id === 2, agents: () => ({}),
+		broadcast: (event: TeamsEvent) => broadcasts.push(event), log: (...args: unknown[]) => assert.fail(args.join(" ")) } as unknown as Engine;
+	const teamsFeature = teams(host, engine);
+	const feature = projections.teamTool(host, engine);
+	await teamsFeature.start!();
+	await feature.start!();
+	const [tool] = feature.tools!;
+	assert.equal(tool!.name, "team");
+	const offer = (conversationId?: number, subChat = false) => feature.toolNames!("read", undefined, { subChat, conversationId });
+	await f.change(async (tx) => {
+		const entry = (await tx.doc(Teams)).projects[root.team]!;
+		entry.teams[apiTeam]!.earlier = [8];
+		const library = (await tx.doc(Library)).conversations;
+		library["8"] = { ...library["2"]! };
+		library["9"] = { access: "full" } as Meta;
+	});
+	for (const id of [1, 2, 5]) assert.deepEqual(await offer(id), ["team"]);
+	for (const id of [6, 7, 8, 9, undefined]) assert.deepEqual(await offer(id), []);
+	assert.deepEqual(await offer(7, true), []);
+	assert.equal(feature.chatToolNames, undefined);
+	const invoke = (conversationId: number, callId: string, args: object) => tool!.execute(args, { conversationId, callId, taskId: f.task,
+		commit: f.commit, snapshot: f.snapshot, memo: async () => assert.fail("unexpected approval") } as never, context);
+	const result = (text: string, error = false) => ({ output: [{ type: "text", text }], ...(error ? { isError: true } : {}) });
+	const unread = (action: string) => new Proxy({ action }, { get(target, key) { assert.equal(key, "action"); return target.action; } });
+	await f.change(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+	for (const id of [1, 2, 5]) assert.deepEqual(await offer(id), []);
+	assert.deepEqual(await invoke(1, "off", unread("message")), result(notLead, true));
+	await f.change(async (tx) => { (await tx.doc(Teams)).preview!.on = true; });
+	assert.deepEqual(await invoke(1, "test-answer", { action: "answer" }), result("pi² cannot answer questions with team yet.", true));
+	assert.deepEqual(await invoke(1, "test-propose", { action: "propose", proposal: { kind: "unregistered" } }), result("pi² cannot take this proposal yet.", true));
+	wireItemResolver(async (_tx, ref) => ref.list === ownRef.list && ref.number === 1 ? { title: "Found", state: "open" } : undefined);
+	assert.deepEqual(await invoke(1, "bad-ref", { ...msg, refs: ["#2"] }), result("#2 is not on a list you can read.", true));
+	for (const [id, conversation, args, words, shown] of [
+		["open", 1, { ...msg, refs: ["#1"] }, "Opened h1 “Saved carts” for API. API reads it with team list: pi² does not wake it for this yet.", "m2"],
+		["report", 2, update, "Reported progress on h1 “Saved carts” to Orchestrator.", "m3"],
+		["ask", 1, ask, "Asked API how h1 stands; its report will come back to you.", "m4"],
+		["cancel", 1, cancel, "Orchestrator cancelled h1 “Saved carts”: stop work on it.", "m5"],
+		["list", 2, { action: "list" }, undefined, "m5"],
+	] as const) {
+		const before = broadcasts.length;
+		const first = await invoke(conversation, id, args);
+		if (words !== undefined) assert.deepEqual(first, result(words));
+		else assert.match(JSON.stringify(first), /Orchestrator cancelled.*Superseded/u);
+		await until(`teams event after ${id}`, () => broadcasts.slice(before).find((event) => {
+			const part = event.projects[root.team]?.handoffs as ReturnType<typeof projections.readHandoffRows> | undefined;
+			return part?.rows[0]?.messages.some((message) => message.id === shown && (id !== "list" || message.given?.by === "read"));
+		}));
+		const doc = await f.doc();
+		assert.deepEqual(await invoke(conversation, id, { action: args.action }), first);
+		assert.deepEqual(await f.doc(), doc);
+	}
+	// An inform changes no hand-off/report JSON. The registered part can still request the post-commit event.
+	const beforeInform = broadcasts.length;
+	assert.deepEqual(await invoke(1, "inform", { ...msg, inform: true }), result("Told API. API reads it with team list: pi² does not wake it for this yet."));
+	await until("teams event requested even when the Mac's parts are unchanged", () => broadcasts.length > beforeInform);
+	assert.deepEqual(broadcasts[beforeInform], broadcasts[beforeInform - 1]);
+	assert.deepEqual((await f.doc())?.handoffs.h1?.refs, [ownRef]);
+	assert.deepEqual((await f.doc())?.messages.m2?.from, root);
+	let ran = 0;
+	const handler: projections.TeamActionHandler = async (caller, args, site) => {
+		ran++;
+		assert.deepEqual(caller, { projectId: root.team, team: root.team, agentId: root.agentId, watcher: false });
+		assert.deepEqual([site.conversationId, site.task, site.callId], [1, f.task, `registered-${args.action}`]);
+		assert.equal(args.action === "answer" ? args.need : (args.proposal as Record<string, unknown>).extra, "raw words");
+		return { text: `ran ${args.action}` };
+	};
+	projections.registerTeamAction("answer", handler);
+	projections.registerProposal("test", { run: handler });
+	assert.throws(() => projections.registerTeamAction("answer", handler), /already registered/);
+	assert.throws(() => projections.registerProposal("test", { run: handler }), /already registered/);
+	for (const args of [{ action: "answer", need: "raw words" }, { action: "propose", proposal: { kind: "test", extra: "raw words" } }]) {
+		assert.deepEqual(await invoke(8, "earlier", unread(args.action)), result(notLead, true));
+		assert.deepEqual(await invoke(5, "watcher", unread(args.action)), result(watcherOnly, true));
+		await f.change(async (tx) => { (await tx.doc(Library)).conversations["1"]!.access = "read"; });
+		assert.deepEqual(await invoke(1, "read-only", unread(args.action)), result(notAccess, true));
+		await f.change(async (tx) => { (await tx.doc(Library)).conversations["1"]!.access = "full"; });
+		assert.deepEqual(await invoke(1, `registered-${args.action}`, args), result(`ran ${args.action}`));
+	}
+	assert.equal(ran, 2);
 }));
