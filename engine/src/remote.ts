@@ -124,6 +124,7 @@ import { type Params, repeated } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
 import { isStorageCommitFailure } from "./storagecommit.ts";
 import { testSwitch } from "./testswitches.ts";
+import { teamResultDetailsForDevice } from "./teamtool.ts";
 import { deviceListRefused, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
 import { type DeviceTarget, deviceSees, teamForLogLine, type TeamsEvent } from "./teams.ts";
 import { wireWakeupDelivery, type WakeViews } from "./wakeups.ts";
@@ -1011,7 +1012,7 @@ export function checkEntryParts(list: readonly EntryPart[]): ReadonlyMap<EntrySl
  * case in engine/test/devices.ts and a second agent's read. None is registered yet, so a device is sent none of them.
  */
 const ENTRY_PARTS = checkEntryParts([
-	// Piece 9 (#1379): wireEntryPart("details", …), a `team` result's `details.{handoff,message}`.
+	wireEntryPart("details", teamResultDetailsForDevice), // Piece 9 (#1379).
 	// Piece 11 (#1381): wireEntryPart("outsideText", …).
 	// Piece 12 (#1382): wireEntryPart("data.items[].team", …).
 	// Piece 22 (#1392): wireEntryPart("data.loop", …).

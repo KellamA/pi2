@@ -14,7 +14,7 @@ import { type Engine } from "../src/features.ts";
 import { PERMISSION_CHANGED, Projects, type Project, type requireSwitch } from "../src/projects.ts";
 import { knowSecrets, SECRET_HIDDEN } from "../src/secrets.ts";
 import { Agents, Library, type AgentProfile, type Meta } from "../src/state.ts";
-import { putTeam, teams, Teams, wireItemResolver, wireWatcher, type Team, type TeamsEvent } from "../src/teams.ts";
+import { deviceSeesIn, putTeam, teams, Teams, wireItemResolver, wireWatcher, type DeviceTarget, type Team, type TeamsEvent } from "../src/teams.ts";
 import { checkTeamCallerIn, giveTeamItems, Handoffs, type HandoffsDoc, pruneHandoffs, recordTeamCallIn, runTeamList, runTeamWrite, type ResolveTeamRef, type TeamCall,
 	teamCallKey, type TeamCallReceipt, TeamCallReceipts, teamItemText, type TeamListReaders, type TeamWriteArgs } from "../src/teamtool.ts";
 import * as projections from "../src/teamtool.ts";
@@ -1075,8 +1075,9 @@ await test("device watcher reports drop malformed members instead of throwing or
 
 await test("message result links exactly one committed hand-off, including replay and no other call", () => calls(async ({ run, task, receipts, reopen, doc }) => {
 	const receipt = async (call: string) => (await receipts(task))?.results[teamCallKey(call)];
-	await run(1, "open", msg);
+	const opened = await run(1, "open", msg);
 	const pair = projections.readTeamResultDetails(await receipt("open"));
+	assert.deepEqual(opened.details, pair, "the tool write returns the committed receipt's pair");
 	assert.deepEqual(pair, { handoff: "h1", message: "m2" });
 	assert.deepEqual((await doc())?.handoffs[pair!.handoff]?.thread, [pair!.message]);
 	await reopen();
@@ -1425,14 +1426,26 @@ await test("device previews mask whole words before the character and byte caps"
 
 await test("the preview offers the tool only to current leads; calls replay and event sends are coalesced", (t) => calls(async (f) => {
 	const broadcasts: TeamsEvent[] = [];
-	let sendStarts = 0;
+	let sendStarts = 0, holdReads = false, readsToFailure = 0;
+	const reads: (() => void)[] = [], logs: unknown[][] = [];
 	const snapshot = ((...args: unknown[]) => {
 		if (args[0] === Projects) sendStarts++;
-		return Reflect.apply(f.snapshot, f, args);
+		if (args[0] === Handoffs && readsToFailure > 0 && --readsToFailure === 0) {
+			return Promise.reject(new Error("fixture read failure"));
+		}
+		const read = Reflect.apply(f.snapshot, f, args);
+		if (args[0] === Handoffs && holdReads) return read.then(async (found: unknown) => {
+			await new Promise<void>((release) => reads.push(release));
+			return found;
+		});
+		return read;
 	}) as Harness["snapshot"];
 	const host = { inbox: { list: () => [] } } as unknown as Host;
 	const engine = { harness: () => ({ ...f, snapshot }), context: () => context, busy: (id: number) => id === 2, agents: () => ({}),
-		broadcast: (event: TeamsEvent) => broadcasts.push(event), log: (...args: unknown[]) => assert.fail(args.join(" ")) } as unknown as Engine;
+		broadcast: (event: TeamsEvent) => broadcasts.push(event), log: (...args: unknown[]) => {
+			if (args[0] === "could not refresh team hand-offs and reports:" && args[1] === "fixture read failure") logs.push(args);
+			else assert.fail(args.join(" "));
+		} } as unknown as Engine;
 	const teamsFeature = teams(host, engine);
 	const interval = 50;
 	const feature = projections.teamTool(host, engine, interval);
@@ -1484,8 +1497,16 @@ await test("the preview offers the tool only to current leads; calls replay and 
 		advance();
 		const before = broadcasts.length;
 		const first = await invoke(conversation, id, args);
-		if (words !== undefined) assert.deepEqual(first, result(words));
-		else assert.match(JSON.stringify(first), /Orchestrator cancelled.*Superseded/u);
+		if (id === "open") {
+			const pair = projections.readTeamResultDetails((await f.receipts(f.task))?.results[teamCallKey(id)]);
+			assert.deepEqual(first, { ...result(words!), details: { handoff: "h1", message: "m2" } }, "only the actual tool result's details carry the pair");
+			assert.deepEqual(first.details, pair, "from this call's receipt, not its text");
+			assert.deepEqual(projections.teamResultDetailsForDevice(pair, () => true), pair, "the committed opener is readable before execute returns");
+		} else if (words !== undefined) assert.deepEqual(first, result(words));
+		else {
+			assert.match(JSON.stringify(first), /Orchestrator cancelled.*Superseded/u);
+			assert.equal(first.details, undefined, "list has no opening link");
+		}
 		await waitForSend(`teams event after ${id}`, () => broadcasts.slice(before).find((event) => {
 			const part = event.projects[root.team]?.handoffs as ReturnType<typeof projections.readHandoffRows> | undefined;
 			return part?.rows[0]?.messages.some((message) => message.id === shown && (id !== "list" || message.given?.by === "read"));
@@ -1516,12 +1537,135 @@ await test("the preview offers the tool only to current leads; calls replay and 
 	assert.equal((await burst(11)).isError, undefined);
 	await waitForSend("a new leading send after an idle interval", () => broadcasts.slice(beforeInform + 2).some((event) => latest(event) === "Burst 11"));
 	assert.equal((await burst(12)).isError, undefined);
+	assert.deepEqual((await f.doc())?.handoffs.h1?.refs, [ownRef]);
+	assert.deepEqual((await f.doc())?.messages.m2?.from, root);
+	await f.change(async (tx) => {
+		const doc = await tx.doc(Handoffs);
+		const row = doc.handoffs.h1!;
+		row.closedAt = 1;
+		for (const id of row.thread) doc.messages[id]!.given = { by: "read", at: 1, conversationId: 2 };
+	});
+	assert.equal((await invoke(1, "pruning-inform", { ...msg, inform: true })).isError, undefined);
+	assert.equal((await f.doc())?.handoffs.h1, undefined, "the unlinked write pruned the old hand-off");
+	assert.equal(projections.teamResultDetailsForDevice({ handoff: "h1", message: "m2" }, () => true), undefined, "a pruned hand-off no longer resolves");
+	// The opening refresh can be overtaken by another write, even one that does not publish an event.
+	holdReads = true;
+	let returned = false;
+	const opening = invoke(1, "overlapped-opening", msg).then((result) => { returned = true; return result; });
+	await waitForSend("the opening's observer and writer reads are held", () => reads.length === 2);
+	const other = invoke(1, "overlapped-inform", { ...msg, inform: true });
+	await waitForSend("the inform's observer and writer reads are held", () => reads.length === 4);
+	for (const release of reads.slice(0, 2)) release();
+	await nextTurn();
+	const returnedEarly = returned;
+	for (const release of reads.slice(2)) release();
+	holdReads = false;
+	const [opened, informed] = await Promise.all([opening, other]);
+	assert.equal(returnedEarly, false, "the opening cannot return before its commit is available to the device projection");
+	assert.equal(informed.isError, undefined);
+	assert.ok(opened.details);
+	assert.deepEqual(projections.teamResultDetailsForDevice(opened.details, () => true), opened.details);
+	await t.test("a rejected newest read hides links, keeps published lists and leaves the event owed", async () => {
+		advance();
+		await waitForSend("the earlier trailing send has arrived", () => latest(broadcasts.at(-1)!) === "Burst 12");
+		advance();
+		const parts = async () => {
+			const { projects } = await teamsFeature.handlers!["teams.list"]!({}) as Omit<TeamsEvent, "event">;
+			return { handoffs: projects[root.team]?.handoffs, reports: projects[root.team]?.reports };
+		};
+		const oldParts = broadcasts.at(-1)!.projects[root.team]!;
+		const lastPublished = { handoffs: oldParts.handoffs, reports: oldParts.reports };
+		assert.deepEqual(await parts(), lastPublished);
+		assert.ok((oldParts.handoffs as ReturnType<typeof projections.readHandoffRows>).rows.some((row) => row.id === opened.details!.handoff));
+		const before = broadcasts.length, held = reads.length;
+		// Hold the observer's earlier read; reject the writer's newest read of the same commit.
+		holdReads = true;
+		readsToFailure = 2;
+		const failed = burst(13);
+		await waitForSend("the earlier observer read is held", () => reads.length > held);
+		assert.equal((await failed).isError, undefined, "the write had already committed");
+		assert.deepEqual(logs, [["could not refresh team hand-offs and reports:", "fixture read failure"]]);
+		const failedLink = projections.teamResultDetailsForDevice(opened.details, () => true);
+		const failedParts = await parts();
+		const afterFailure = broadcasts.length;
+		holdReads = false;
+		assert.equal((await invoke(1, "refresh-after-error", { ...msg, inform: true })).isError, undefined);
+		reads[held]!();
+		await waitForSend("the next successful, link-only read pays the owed event", () => broadcasts.slice(afterFailure).some((event) => latest(event) === "Burst 13"));
+		assert.deepEqual(projections.teamResultDetailsForDevice(opened.details, () => true), opened.details, "the next successful read restores links");
+		assert.equal(failedLink, undefined, "only links fail closed");
+		assert.deepEqual(failedParts, lastPublished, "a new teams read uses the last good hand-offs and reports");
+		assert.equal(afterFailure, before, "a failed read sends no new event");
+	});
+	await t.test("a refused second feature leaves the first feature's link reader in place", () => {
+		assert.deepEqual(projections.teamResultDetailsForDevice(opened.details, () => true), opened.details);
+		assert.throws(() => projections.teamTool(host, engine, interval), /part handoffs is wired already/u);
+		assert.deepEqual(projections.teamResultDetailsForDevice(opened.details, () => true), opened.details);
+	});
+	const withHeldReads = async (check: (first: number) => Promise<void>) => {
+		const first = reads.length;
+		holdReads = true;
+		try { await check(first); }
+		finally {
+			holdReads = false;
+			for (const release of reads.slice(first)) release();
+		}
+	};
+	await t.test("letting go an unread opener hides the link at publication, before the list's read lands", async () => {
+		const pending = await invoke(2, "to-payments", { ...msg, lead: "Payments" });
+		assert.ok(pending.details);
+		const pair = pending.details as NonNullable<projections.TeamWriteResult["details"]>;
+		await f.change(async (tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[paymentsTeam]!.above = webTeam; });
+		const visible = await f.commit(async (tx) => {
+			const seen = new Set<string>();
+			for (const team of [apiTeam, paymentsTeam]) if (await deviceSeesIn(tx, { team })) seen.add(team);
+			return seen;
+		}, context);
+		assert.deepEqual([...visible], [apiTeam, paymentsTeam], "both endpoints are still visible after the move");
+		const project = () => projections.teamResultDetailsForDevice(pair, (target: DeviceTarget) => "team" in target && visible.has(target.team));
+		assert.deepEqual(project(), pair);
+		await withHeldReads(async (first) => {
+			const list = invoke(4, "let-go-opener", { action: "list" });
+			await waitForSend("the list committed and both reads are held", () => reads.length >= first + 2);
+			const during = project();
+			const stored = await f.doc();
+			assert.deepEqual(stored?.handoffs[pair.handoff]?.thread, [], "only the opener was removed");
+			assert.equal(stored?.messages[pair.message], undefined);
+			for (const release of reads.slice(first)) release();
+			assert.equal((await list).isError, undefined);
+			assert.equal(project(), undefined, "the landed snapshot has no opener");
+			assert.equal(during, undefined, "the stale opener was already withheld during the read");
+		});
+	});
+	const untouched = () => projections.teamResultDetailsForDevice(opened.details, () => true);
+	const outsideWrite = () => f.change(async (tx) => { (await tx.doc(Handoffs)).next++; });
+	await t.test("a direct store commit withholds even an untouched link until its observer read lands", () => withHeldReads(async (first) => {
+		assert.deepEqual(untouched(), opened.details);
+		await outsideWrite();
+		assert.equal(untouched(), undefined, "the commit invalidates synchronously, without a tool hook");
+		await waitForSend("the observer's read is held", () => reads.length > first);
+		reads[first]!();
+		await waitForSend("the observer's read restores the untouched link", untouched);
+		assert.deepEqual(untouched(), opened.details);
+	}));
+	await t.test("a read overtaken by a second publication cannot restore links", () => withHeldReads(async (first) => {
+		assert.deepEqual(untouched(), opened.details);
+		await outsideWrite();
+		await waitForSend("the first commit's read is held", () => reads.length > first);
+		await outsideWrite();
+		await waitForSend("the second commit's read is held", () => reads.length > first + 1);
+		reads[first]!();
+		await nextTurn();
+		assert.equal(untouched(), undefined, "the older read cannot reopen links after the second commit");
+		reads[first + 1]!();
+		await waitForSend("the latest read restores the untouched link", untouched);
+		assert.deepEqual(untouched(), opened.details);
+	}));
+	assert.equal((await burst(14)).isError, undefined, "queue another event before testing stop");
 	const beforeStop = sendStarts;
 	await feature.stopping!();
 	advance();
 	assert.equal(sendStarts, beforeStop, "stopping clears the pending send");
-	assert.deepEqual((await f.doc())?.handoffs.h1?.refs, [ownRef]);
-	assert.deepEqual((await f.doc())?.messages.m2?.from, root);
 	let ran = 0;
 	const handler: projections.TeamActionHandler = async (caller, args, site) => {
 		ran++;

@@ -76,6 +76,20 @@ export type HandoffRow = Omit<Handoff, "titleGiven" | "titleHomeAt" | "titleTrim
 export type WatcherReportRow = Omit<TeamMessage, "homeAt"> & Pick<HandoffRowMessage, "textBy" | "textCut">;
 export type TeamEventRows<T> = { rows: T[]; omitted: number };
 type DeviceSees = (target: DeviceTarget) => boolean;
+let committedHandoffs: (() => Readonly<HandoffsDoc> | undefined) | undefined;
+
+/** Only live device-visible references on an already visible tool-result entry. */
+export function teamResultDetailsForDevice(value: unknown, sees: DeviceSees): TeamWriteResult["details"] {
+	if (typeof value !== "object" || value === null || Array.isArray(value) || !Object.hasOwn(value, "handoff") || !Object.hasOwn(value, "message")) return undefined;
+	const { handoff, message } = value as Record<string, unknown>;
+	if (typeof handoff !== "string" || !/^h[1-9][0-9]{0,14}$/u.test(handoff) ||
+		typeof message !== "string" || !/^m[1-9][0-9]{0,15}$/u.test(message) || Number(message.slice(1)) > MAX_OPENING_MESSAGE) return undefined;
+	const doc = committedHandoffs?.();
+	const row = doc?.handoffs?.[handoff], opener = doc?.messages?.[message];
+	if (row?.id !== handoff || !Array.isArray(row.thread) || row.thread[0] !== message ||
+		opener?.id !== message || opener.handoff !== row.id || !sees({ team: row.from }) || !sees({ team: row.to })) return undefined;
+	return { handoff, message };
+}
 const HANDOFF_BYTES = 192 * 1024, REPORT_BYTES = 64 * 1024;
 // Node supplies the ES2024 method even though the engine's TypeScript library target is older.
 const wellFormed = (text: string) => (text as string & { toWellFormed(): string }).toWellFormed();
@@ -276,6 +290,8 @@ function union(before: readonly WorkRef[], more: readonly WorkRef[] = []): WorkR
 
 type LinkedAction = "report" | "ask" | "cancel";
 const HANDOFF_ID = /^h[0-9]{1,15}$/u;
+const MAX_OPENING_HANDOFF = 999_999_999_999_999;
+const MAX_OPENING_MESSAGE = MAX_OPENING_HANDOFF + 1;
 const MAX_THREAD = 200;
 
 function notGiven(action: LinkedAction, id = "That hand-off"): never {
@@ -330,7 +346,7 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	const old = kind !== "message" && call.handoff !== undefined ? linked(doc, call, call.handoff) : undefined;
 	const count = opening ? 2 : 1;
 	if (!Number.isSafeInteger(doc.next) || doc.next < 1 || doc.next > Number.MAX_SAFE_INTEGER - count ||
-		(opening && doc.next > 999_999_999_999_999)) throw new Error("Hand-off ids are exhausted.");
+		(opening && doc.next > MAX_OPENING_HANDOFF)) throw new Error("Hand-off ids are exhausted.");
 	const id = `m${doc.next + count - 1}`;
 	const outcome = old !== undefined && kind === "report" ? call.outcome ?? "progress" : undefined;
 	let handoff: Handoff | undefined;
@@ -402,6 +418,7 @@ export type TeamWriteSite = Pick<SwitchAsk, "conversationId" | "callId" | "conte
 	task: TaskId;
 	api: Pick<Harness, "commit" | "snapshot"> & SwitchAsk["api"];
 	changed?(force?: boolean): Promise<void>;
+	linksChanged?(): Promise<void>;
 };
 export type ResolveTeamRef = (tx: Tx, caller: Readonly<TeamCaller>, text: string) => Promise<WorkRef | undefined>;
 export type TeamWriteResult = { text: string; details?: { handoff: string; message: string } };
@@ -528,18 +545,14 @@ async function writePrepared(tx: Tx, task: TaskId, { call, name }: Awaited<Retur
 	});
 }
 
-function detailsOf(receipt?: Readonly<TeamCallReceipt>): TeamWriteResult["details"] {
+/** Pass the committed receipt of this successful call, or none for a failure or an old entry. */
+export function readTeamResultDetails(receipt?: Readonly<TeamCallReceipt>): TeamWriteResult["details"] {
 	if (receipt?.opened !== true || receipt.handoff === null) return undefined;
 	return { handoff: receipt.handoff, message: receipt.message };
 }
 
-/** Pass the committed receipt of this successful call, or none for a failure or an old entry. */
-export function readTeamResultDetails(receipt?: Readonly<TeamCallReceipt>): TeamWriteResult["details"] {
-	return detailsOf(receipt);
-}
-
 function resultOf(receipt: TeamCallReceipt): TeamWriteResult {
-	const details = detailsOf(receipt);
+	const details = readTeamResultDetails(receipt);
 	return details === undefined ? { text: receipt.text } : { text: receipt.text, details };
 }
 
@@ -578,7 +591,10 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 		return { question: startQuestion(prepared.call), call: prepared.call, site: await startSiteIn(tx, caller, site, prepared.call) };
 	}, context);
 	if (plan.receipt !== undefined) {
-		if (plan.wrote && (plan.receipt.handoff !== null || plan.watcher)) await site.changed?.(true);
+		if (plan.wrote) {
+			if (plan.receipt.handoff !== null || plan.watcher) await site.changed?.(true);
+			else await site.linksChanged?.();
+		}
 		return resultOf(plan.receipt);
 	}
 	const permission = await askSwitch({ conversationId, id: String(task), callId, tool: "team", arguments: frozen, api, context }, "startAgents", plan.question);
@@ -593,7 +609,10 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 		if (!isDeepStrictEqual(prepared.call, plan.call)) throw new Error(PERMISSION_CHANGED);
 		return { receipt: await writePrepared(tx, task, { ...prepared, call: plan.call }), wrote: true };
 	}, context);
-	if (wrote && receipt.handoff !== null) await site.changed?.(true);
+	if (wrote) {
+		if (receipt.handoff !== null) await site.changed?.(true);
+		else await site.linksChanged?.();
+	}
 	return resultOf(receipt);
 }
 
@@ -907,7 +926,12 @@ function listReaders(host: Parameters<Feature>[0], engine: Engine, needs: NeedsD
 const TEAM_EVENT_INTERVAL = 1_000;
 export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval = TEAM_EVENT_INTERVAL): ReturnType<Feature> => {
 	let committed: Readonly<HandoffsDoc> | undefined, revision = 0, stopped = false;
-	let timer: ReturnType<typeof setTimeout> | undefined, pending: boolean | undefined, refreshForce = false;
+	let timer: ReturnType<typeof setTimeout> | undefined, pending: boolean | undefined;
+	let refreshing: Promise<void> | undefined, refreshEvent: boolean | undefined;
+	// Keep the last lists usable while transcript links wait for a read of the newest publication.
+	let publication = 0, linksReadable = false;
+	let observer: ReturnType<Harness["observeCommits"]> | undefined;
+	const readCommitted = () => linksReadable ? committed : undefined;
 	const readSites = new WeakMap<object, Readonly<HandoffsDoc> | undefined>();
 	const snapshotAt = (site: object) => {
 		if (!readSites.has(site)) readSites.set(site, committed);
@@ -927,24 +951,38 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 		}, interval);
 		timer.unref?.();
 	};
-	const refresh = async (force?: boolean) => {
+	const refresh = async (force?: boolean | "links"): Promise<void> => {
 		if (stopped) return;
-		refreshForce ||= force === true;
-		const turn = ++revision;
-		const found = await engine.harness().snapshot(Handoffs, engine.context());
-		if (stopped || turn !== revision) return;
-		committed = found;
-		const next = refreshForce;
-		refreshForce = false;
-		if (force === undefined) announceHandoffs();
-		else if (timer === undefined) send(next);
-		else pending = next || pending === true;
+		if (typeof force === "boolean") refreshEvent = force || refreshEvent === true;
+		const turn = ++revision, publishedAtStart = publication;
+		const reading = engine.harness().snapshot(Handoffs, engine.context());
+		refreshing = reading.then((found) => {
+			if (stopped) return;
+			// If a later read supersedes this one, the opening result must still wait for publication.
+			if (turn !== revision) return refreshing;
+			committed = found;
+			linksReadable = observer !== undefined && publishedAtStart === publication;
+			const next = refreshEvent;
+			refreshEvent = undefined;
+			if (force === undefined) announceHandoffs();
+			else if (next !== undefined) {
+				if (timer === undefined) send(next);
+				else pending = next || pending === true;
+			}
+		}, (error) => {
+			if (turn !== revision) return refreshing;
+			linksReadable = false;
+			throw error;
+		});
+		return refreshing;
 	};
+	const refreshed = (force: boolean | "links") => refresh(force).catch((error) =>
+		engine.log("could not refresh team hand-offs and reports:", error instanceof Error ? error.message : String(error)));
 	const tool = defineTool({
 		name: "team", description: DESCRIPTION, parameters, replay: "safe",
 		execute: async (args, api, context): Promise<ToolExecutionResult> => {
 			const site: TeamWriteSite = { api, context, conversationId: Number(api.conversationId), task: api.taskId, callId: api.callId,
-				changed: (force = false) => refresh(force).catch((error) => engine.log("could not refresh team hand-offs and reports:", error instanceof Error ? error.message : String(error))) };
+				changed: (force = false) => refreshed(force), linksChanged: () => refreshed("links") };
 			const textResult = (text: string, isError?: true) => ({ output: [{ type: "text" as const, text }], ...(isError ? { isError } : {}) });
 			try {
 				const { action } = args;
@@ -953,8 +991,10 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 					switch (action) {
 						case "list": result = await runTeamList(site, args, listReaders(host, engine,
 							await api.snapshot(Needs, context) as NeedsDoc | undefined)); break;
-						case "message": case "report": case "ask": case "cancel":
-							result = await runTeamWrite(site, { ...args, action }, resolveRefIn); break;
+						case "message": case "report": case "ask": case "cancel": {
+							const { text, details } = await runTeamWrite(site, { ...args, action }, resolveRefIn);
+							return details === undefined ? textResult(text) : { ...textResult(text), details };
+						}
 						case "answer": {
 							const handler = actions.get(action);
 							if (handler === undefined) throw new Error("pi² cannot answer questions with team yet.");
@@ -975,6 +1015,7 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 			}
 		},
 	});
+	committedHandoffs = readCommitted;
 	return {
 		tools: [tool],
 		toolNames: async (_access, _agent, { subChat, conversationId, projectId }) => {
@@ -987,7 +1028,24 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 				throw error;
 			}
 		},
-		start: () => refresh(),
-		stopping: async () => { stopped = true; clearTimeout(timer); },
+		start: () => {
+			observer = engine.harness().observeCommits({
+				advance: ({ changes }) => {
+					if (!changes.some((change) => (change.type === "document" || change.type === "document.copy") && change.record.kind === Handoffs.definition.kind)) return;
+					publication++;
+					linksReadable = false;
+					void refreshed("links");
+				},
+				end: () => { observer = undefined; linksReadable = false; },
+			});
+			return refresh();
+		},
+		stopping: async () => {
+			stopped = true;
+			observer?.detach();
+			linksReadable = false;
+			clearTimeout(timer);
+			if (committedHandoffs === readCommitted) committedHandoffs = undefined;
+		},
 	};
 };

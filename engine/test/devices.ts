@@ -707,8 +707,8 @@ const channels1363 = ["relay", "home", "direct"] as const;
 }
 
 // ---- What teams add to a transcript's entries (#1485; projects.md 15.14, iphone.md 4.6): four slots, each one piece's,
-// reach a device only through that piece's registration in remote.ts's list, which is empty, and never an ordinary local
-// connection. The real engine's feeds are checked in the teams block below.
+// reach a device only through that piece's registration in remote.ts's list, and never an ordinary local connection.
+// The real engine's feeds are checked in the teams block below.
 
 {
 	const withSlots = () => [
@@ -726,7 +726,7 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	assert.deepEqual(ENTRY_SLOTS, ["details", "outsideText", "data.items[].team", "data.loop"], "the four reserved slots");
 	for (const event of ["conversation", "conversation.older"]) {
 		const sent = JSON.parse(forDevice(JSON.stringify({ event, id: 9, items: withSlots() }))!);
-		assert.deepEqual(sent.items, without, `${event}: no slot registered, none sent; the rest of each entry as it was`);
+		assert.deepEqual(sent.items, without, `${event}: unresolved details and the three unregistered slots are omitted; the rest is unchanged`);
 	}
 	// The client-only envelope: an ordinary local connection is sent each entry without them, and no other is changed.
 	const given = withSlots();
@@ -744,7 +744,7 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	// A registration is one piece's: a slot not reserved, or one registered twice, stops the engine as remote.ts loads.
 	assert.throws(() => checkEntryParts([wireEntryPart("outsideText", () => true), wireEntryPart("outsideText", () => true)]), { message: "The transcript's slot outsideText is registered already: one piece owns it." });
 	assert.throws(() => checkEntryParts([wireEntryPart("data.items[].text" as never, () => true)]), { message: "A transcript entry has no slot data.items[].text for teams to fill." });
-	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst ENTRY_PARTS = checkEntryParts\(\[\n(\t\/\/ [^\n]*\n)*\]\);\n/, "remote.ts's list is checked as it loads, and registers nothing yet");
+	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst ENTRY_PARTS = checkEntryParts\(\[\n\twireEntryPart\("details", teamResultDetailsForDevice\),[^\n]*\n(\t\/\/ [^\n]*\n)*\]\);\n/, "remote.ts's list is checked as it loads, and registers only team details");
 	// What a registration does, through a list of this test's own: its own slot's value alone, with the lookup, before the
 	// masks; a projection that says nothing, or throws, leaves its slot out.
 	const handed: unknown[] = [];
@@ -759,7 +759,7 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	entryPartsForDevice(fields, parts);
 	assert.deepEqual(handed, [[true, "function"], (withSlots()[2] as any).data.items[0].team]);
 	assert.deepEqual(fields.items, [without[0], { ...without[1], outsideText: true }, { ...without[2], data: { items: [{ kind: "team", ref: "h1", team: { message: "m1" } }, { kind: "answer", ref: "n1" }, 7] } }, without[3]]);
-	step("transcript slots teams add: none registered, so none reaches a device on conversation or conversation.older, nor an ordinary local connection; a slot registered twice, or not reserved, stops the engine at its start");
+	step("transcript slots teams add: unresolved team details and unregistered slots stay off the device; none reaches an ordinary local connection; invalid or duplicate registrations stop the engine at its start");
 }
 
 // ---- The values of the secrets the engine knows (#894): masked wherever they stand, as a key's shape is
@@ -5019,6 +5019,8 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	const gates = join(teamsHome, "gates.jsonl");
 	const standingMode = join(teamsHome, "standing-mode");
 	const standingResult = join(teamsHome, "standing-result");
+	const transcriptFixtures = join(teamsHome, "transcript-fixtures");
+	const peerRestoreFails = join(teamsHome, "peer-restore-fails");
 	const gate = join(teamsHome, "gate.mjs");
 	writeFileSync(
 		gate,
@@ -5026,9 +5028,33 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 import { FEATURES } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "features.ts")).href)};
 FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind, phase) => { if (phase === "accept") appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n"); } }));
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
-import { teamTool } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teamtool.ts")).href)};
-// Keep piece 9's event parts, but leave the transcript-slot fixture in place until part 6 supplies details.
-FEATURES[FEATURES.indexOf(teamTool)] = (host, engine) => ({ ...teamTool(host, engine), tools: [{ name: "team", description: "A stand-in for the team result slot (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "Handed to Web." }], details: { handoff: "h1", message: "m1" } }) }], toolNames: () => ["team"] });
+import { ToolResultEntry } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
+import { Server } from "node:net";
+const emit = Server.prototype.emit;
+Server.prototype.emit = function (event, ...args) {
+  const flag = ${JSON.stringify(peerRestoreFails)};
+  if (event === "connection" && this.address() === ${JSON.stringify(join(teamsHome, "engine.sock"))} && existsSync(flag)) {
+    rmSync(flag);
+    // This one test socket fails the restoration in answers.ts. Nothing about the peer's verdict changes.
+    args[0]._handle.setBlocking = (blocking) => {
+      writeFileSync(flag + ".called", JSON.stringify(blocking));
+      return -1;
+    };
+  }
+  return emit.call(this, event, ...args);
+};
+// Seed edge cases a genuine team call cannot produce; the successful opening below uses the untouched team tool.
+FEATURES.push(() => ({ tools: [{ name: "transcript_fixture", description: "Add transcript projection fixtures.", parameters: obj({}), replay: "safe",
+  execute: async (_args, api, context) => {
+    const rows = JSON.parse(readFileSync(${JSON.stringify(transcriptFixtures)}, "utf8"));
+    await api.commit(async (tx) => {
+      for (const [callId, toolName, details] of rows) await tx.appendEntry(ToolResultEntry, api.conversationId, { model: [{
+        role: "toolResult", toolCallId: callId, toolName, content: [{ type: "text", text: callId }], details, timestamp: Date.now(), isError: false,
+      }], data: {} });
+    }, context);
+    return { output: [{ type: "text", text: "Transcript fixtures added." }] };
+  },
+}], toolNames: () => ["transcript_fixture"] }));
 FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results, more than the first part of a conversation holds (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "More." }] }) }], toolNames: () => ["bulk"] }));
 import { defineWakeKind, Wakeups, wakeups } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
 import { Devices } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "devices.ts")).href)};
@@ -5209,7 +5235,8 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		step("teams from a phone: the preview turned on widens, the Mac told and the log line kept apart, and off narrows; neither taken by the mailbox; the list unlogged");
 
 		// A lead, a member, a removed team and its member, and a property no projection names, stored with the engine stopped.
-		const { id: shop } = await itsMac.call("projects.create", { folder: null });
+		const { id: shop, conversation: teamChat } = await itsMac.call("projects.create", { folder: null });
+		await itsMac.call("projects.set", { id: shop, settings: { withoutAsking: { startAgents: true } } });
 		const scout = (await itsMac.call("projects.addAgent", { projectId: shop, template: "scout" })).id as string;
 		const forge = (await itsMac.call("projects.addAgent", { projectId: shop, template: "forge" })).id as string;
 		const hidden = (await itsMac.call("agents.duplicate", { id: forge })).id as string;
@@ -5258,6 +5285,27 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			const id = `h${i}`;
 			handoffs.handoffs[id] = { ...handoff, id, thread: [], title: "Hidden title", createdAt: at - i, ...(i % 2 ? { to: gone } : { from: gone }) };
 		}
+		const opener = (row: HandoffsDoc["handoffs"][string], id: string) => ({
+			...linked, id, handoff: row.id, from: { ...linked.from, team: row.from }, to: row.to, text: "Fixture opener",
+		});
+		for (const [id, first] of [["h1", "m331"], ["h2", "m332"]] as const) {
+			const row = handoffs.handoffs[id]!;
+			row.thread = [first];
+			handoffs.messages[first] = opener(row, first);
+		}
+		const dangling = { handoff: "h203", message: "m333" };
+		const badHandoffShape = { handoff: "h0204", message: "m334" };
+		const badMessageShape = { handoff: "h205", message: "m0335" };
+		const wrongOwner = { handoff: "h206", message: "m336" };
+		const wrongOpenerId = { handoff: "h207", message: "m337" };
+		for (const pair of [dangling, badHandoffShape, badMessageShape, wrongOwner, wrongOpenerId]) {
+			// Only the transcript fixture exercises these damaged records. Keep the closed rows outside the Teams event window and pruning.
+			const row = { ...handoff, id: pair.handoff, thread: [pair.message], state: "done" as const, closedAt: at + 86_400_000 };
+			handoffs.handoffs[row.id] = row;
+			if (pair !== dangling) handoffs.messages[pair.message] = opener(row, pair.message);
+		}
+		handoffs.messages[wrongOwner.message]!.handoff = handoff.id;
+		handoffs.messages[wrongOpenerId.message]!.id = "m338";
 		for (let i = 1; i <= 51; i++) {
 			const id = `m${i}`;
 			handoffs.messages[id] = { ...visibleReport, id, from: { ...from, team: gone }, at: at + i, text: "Hidden report" };
@@ -5449,6 +5497,81 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
 		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names only admitted lists by id; off refused while a lead is there");
 
+		// Team result transcript projection, on the first live line and on an older page of the same real conversation.
+		const isTeam = (item: any) => item.kind === "tool" && item.name === "team" && !String(item.callId).startsWith("fixture-");
+		const teamResult = (items: any[] | undefined) => items?.find(isTeam);
+		const openedPair = { handoff: "h500", message: "m501" };
+		const rows = [
+			["both", "team", { handoff: "h202", message: "m310", extra: "not projected" }, { handoff: "h202", message: "m310" }],
+			["from-hidden", "team", { handoff: "h2", message: "m332" }, null],
+			["to-hidden", "team", { handoff: "h1", message: "m331" }, null],
+			["missing", "team", { handoff: "h999", message: "m1000" }, null],
+			["dangling-opener", "team", dangling, null],
+			["opener-of-another-handoff", "team", wrongOwner, null],
+			["mismatched-opener-id", "team", wrongOpenerId, null],
+			["bad-handoff-shape", "team", badHandoffShape, null],
+			["bad-message-shape", "team", badMessageShape, null],
+			["not-first", "team", { handoff: "h202", message: "m311" }, null],
+			["bad-message", "team", { handoff: "h202", message: 310 }, null],
+			["bad-handoff", "team", { handoff: 202, message: "m310" }, null],
+			["not-object", "team", "h202 m310", null],
+			["other-tool", "bash", { handoff: "h2", message: "m332", extra: "not a team slot" }, { handoff: "h2", message: "m332", extra: "not a team slot" }],
+		] as const;
+		const assertFixtures = (items: any[], where: string) => {
+			for (const [key, name, , expected] of rows) {
+				const item = items.find((one) => one.kind === "tool" && one.callId === `fixture-${key}`);
+				assert.deepEqual([item?.name, item?.details], [name, expected], `${where}: ${key}`);
+			}
+		};
+		const fromSecond = () => (second.sessionLines.get(phone.session) ?? []).filter((line: any) => line.id === teamChat && (line.event === "conversation" || line.event === "conversation.older"));
+		const liveMac = await App.connect(child!, teamsHome);
+		let openingEntry: { id: number; callId: string };
+		try {
+			await liveMac.call("conversation.open", { id: teamChat });
+			assert.ok("result" in (await phone.ask("conversation.open", { id: teamChat })));
+			const visibleName = await itsMac.until("the visible lead's name", () => itsMac.events.agents?.agents?.find((agent: any) => agent.id === scout)?.name);
+			const askedBefore = timesAsked();
+			writeFileSync(peerHeld, "");
+			await itsMac.call("submit", { id: teamChat, text: `/tool team ${JSON.stringify({ action: "message", lead: visibleName, text: "Hand over the work." })}` });
+			const onMacFirst = await liveMac.until("the first local team result during the app check", () => teamResult(liveMac.conversations.get(teamChat)?.items));
+			assert.equal(onMacFirst.details, null, "the unverified Mac socket gets no link");
+			await until("the local app check is held", () => timesAsked() > askedBefore || undefined, { over: ended });
+			const onPhoneLive = await until("the first real team result on the phone", () => fromSecond().find((line: any) => line.event === "conversation" && teamResult(line.items)), { over: ended });
+			assert.deepEqual(teamResult(onPhoneLive.items), { ...onMacFirst, details: openedPair }, "the commit resolves on the phone's first live line while the local app check is held");
+			rmSync(peerHeld);
+			const onMacLive = await liveMac.until("the app's whole reset after its check", () => liveMac.conversationText.map((line) => JSON.parse(line))
+				.find((line) => line.id === teamChat && line.reset && teamResult(line.items)?.details != null));
+			assert.deepEqual(teamResult(onMacLive.items), { ...onMacFirst, details: openedPair }, "the verified Mac app gets the same entry with its link");
+			openingEntry = onMacFirst;
+		} finally {
+			rmSync(peerHeld, { force: true });
+			liveMac.close();
+		}
+		await itsMac.call("conversation.open", { id: teamChat });
+		const phoneExport = (await phone.ask("conversation.export", { id: teamChat, format: "json" })).result;
+		assert.equal(teamResult(JSON.parse(phoneExport.text).items).details, null, "even a visible link never reaches a device export");
+		await itsMac.until("the opening turn finished", () => !itsMac.conversations.get(teamChat).state.busy || undefined);
+		const tools = fromSecond().flatMap((line: any) => line.state?.tools ?? []).filter((slot: any) => slot.callId === openingEntry.callId);
+		assert.ok(tools.length > 0, "the phone saw live progress for the real team call");
+		for (const slot of tools) assert.equal(slot.details, null, "the result's metadata is never live progress");
+		writeFileSync(transcriptFixtures, JSON.stringify(rows.map(([key, name, details]) => [`fixture-${key}`, name, details])));
+		await itsMac.call("submit", { id: teamChat, text: "/tool transcript_fixture {}" });
+		const fixtureItems = () => fromSecond().filter((line: any) => line.event === "conversation").flatMap((line: any) => line.items);
+		await until("the projection fixtures on the live line", () => fixtureItems().some((item: any) => item.callId === "fixture-other-tool") || undefined, { over: ended });
+		assertFixtures(fixtureItems(), "live");
+		await itsMac.until("the fixture turn finished", () => !itsMac.conversations.get(teamChat).state.busy || undefined);
+		const calls = Array.from({ length: FIRST_COUNT + 5 }, () => ({ name: "bulk", arguments: {} }));
+		await itsMac.call("submit", { id: teamChat, text: `/tools ${JSON.stringify(calls)}` });
+		await itsMac.until("the bulk results", () => itsMac.conversations.get(teamChat)?.items.filter((item: any) => item.name === "bulk").length === FIRST_COUNT + 5 && !itsMac.conversations.get(teamChat).state.busy);
+		assert.ok("result" in (await phone.ask("conversation.close", { id: teamChat })));
+		assert.ok("result" in (await phone.ask("conversation.open", { id: teamChat, newestFirst: true, tail: true })));
+		const added = fromSecond().length;
+		assert.equal((await phone.ask("conversation.older", { id: teamChat })).result?.more !== undefined, true);
+		const older = await until("the team result and fixtures in the older page", () => fromSecond().slice(added).find((line: any) => line.event === "conversation.older" && teamResult(line.items)), { over: ended });
+		assert.deepEqual(teamResult(older.items).details, openedPair);
+		assertFixtures(older.items, "older");
+		step("team result transcript projection: only the first message of a committed hand-off between visible teams, on a live result and on an older page, not in live tools");
+
 		// Only leads the phone is not sent (a team under a removed one): turning the preview off is taken, and its refusal
 		// can tell the phone nothing of them.
 		await stopIt();
@@ -5485,10 +5608,8 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.deepEqual([failed.summary, failed.outcome, failed.why], ["Changed the teams preview", "failed", unreadable], "the log keeps the fixed sentence, not the cause");
 		step("teams from a phone: a stored team that cannot be read is told in fixed sentences, never its cause: the list refused, off taken, on refused");
 
-		// A slot teams add to a transcript entry (#1485), made by a stand-in of piece 9's `team` tool: the Mac's app is sent it
-		// as it is; the phone, with no piece's registration, and an ordinary local connection are sent the entry without it.
+		// With preview off, the older lead is unseen on a device; the Mac app's saved transcript still has the pair.
 		assert.equal((await itsMac.call("connection.mayAnswer")).mayAnswer, true, "the Mac's own connection is the app's");
-		const { id: teamChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
 		await itsMac.call("conversation.open", { id: teamChat });
 		assert.ok("result" in (await phone.ask("conversation.open", { id: teamChat })));
 		writeFileSync(notTheApp, "");
@@ -5496,21 +5617,18 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		try {
 			assert.equal((await ordinary.call("connection.mayAnswer")).mayAnswer, false, "an ordinary local connection");
 			await ordinary.call("conversation.open", { id: teamChat });
-			await itsMac.call("submit", { id: teamChat, text: "/tool team {}" });
-			const teamResult = (items: any[] | undefined) => items?.find((item) => item.kind === "tool" && item.name === "team");
-			// Sent first without the slot, while the engine asks whether this connection is the app's, then the list again whole.
 			const onMac = await itsMac.until("the team result on the Mac, whole", () => {
 				const one = teamResult(itsMac.conversations.get(teamChat)?.items);
 				return one?.details !== null && one?.details !== undefined ? one : undefined;
 			});
-			assert.deepEqual(onMac.details, { handoff: "h1", message: "m1" }, "the Mac's app: the slot as it is");
+			assert.deepEqual(onMac.details, openedPair, "the Mac's app: the slot as it is");
 			const onOrdinary = await ordinary.until("the team result on an ordinary connection", () => teamResult(ordinary.conversations.get(teamChat)?.items));
 			const onPhone = await until("the team result on the phone", () => teamResult((third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.event === "conversation" && line.id === teamChat).flatMap((line: any) => line.items)), { over: ended });
 			const { details: _, ...rest } = onMac;
 			assert.deepEqual(onOrdinary, { ...rest, details: null }, "an ordinary local connection: the entry without the slot");
-			assert.deepEqual(onPhone, { ...rest, details: null }, "the phone, no piece's registration: the entry without the slot");
+			assert.deepEqual(onPhone, { ...rest, details: null }, "the phone with an unseen endpoint: the entry without the slot");
 			const everything = JSON.stringify([(third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.id === teamChat), ordinary.conversations.get(teamChat)]);
-			assert.ok(!everything.includes('"h1"') && !everything.includes('"m1"'), "no part of the slot in anything either was sent of the conversation");
+			assert.ok(!everything.includes(`"${openedPair.handoff}"`) && !everything.includes(`"${openedPair.message}"`), "no structured opening link in anything either was sent of the conversation");
 			// The export (#1485): its JSON has the slot for the Mac's app alone, as the feeds; its Markdown shows none, to anyone.
 			const exportedBy = {
 				mac: (format: string) => itsMac.call("conversation.export", { id: teamChat, format }),
@@ -5519,15 +5637,47 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			};
 			for (const [who, exported] of Object.entries(exportedBy)) {
 				const inJson = teamResult(JSON.parse((await exported("json")).text).items);
-				assert.deepEqual(inJson.details, who === "mac" ? { handoff: "h1", message: "m1" } : null, `the JSON export to ${who}`);
+				assert.deepEqual(inJson.details, who === "mac" ? openedPair : null, `the JSON export to ${who}`);
 				const inMarkdown = (await exported("markdown")).text as string;
-				assert.ok(inMarkdown.includes("Tool: team") && !inMarkdown.includes("h1") && !inMarkdown.includes("m1"), `the Markdown export to ${who} shows no slot`);
+				assert.ok(inMarkdown.includes("Tool: team") && !inMarkdown.includes(openedPair.message), `the Markdown export to ${who} shows no slot`);
 			}
 		} finally {
 			ordinary.close();
 			rmSync(notTheApp, { force: true });
 		}
-		step("teams from a phone: a slot teams add to a transcript entry reaches the Mac's app as it is, and neither the phone, with no piece's registration, nor an ordinary local connection");
+		step("teams from a phone: the Mac app still sees a stored link when the phone cannot resolve it; an ordinary local connection never gets it");
+
+		// A failure to restore non-blocking mode drops just this socket while it asks for the slot lazily.
+		writeFileSync(peerRestoreFails, "");
+		const dropped = await App.connect(child!, teamsHome);
+		try {
+			await dropped.call("conversation.open", { id: teamChat }).catch((error: unknown) =>
+				assert.match(String(error), /connection to the engine closed/u));
+			await until("the fail-closed drop", () => dropped.closed || undefined, { over: ended });
+			assert.equal(readFileSync(`${peerRestoreFails}.called`, "utf8"), "false", "the engine tried to restore non-blocking mode");
+			assert.ok(!dropped.conversationText.some((line) => line.includes(openedPair.message)), "the dropped socket never got the pair");
+		} finally {
+			dropped.close();
+			rmSync(peerRestoreFails, { force: true });
+		}
+		for (const app of [true, false]) {
+			if (!app) writeFileSync(notTheApp, "");
+			const reconnected = await App.connect(child!, teamsHome);
+			try {
+				await reconnected.call("conversation.open", { id: teamChat });
+				assert.equal((await reconnected.call("connection.mayAnswer")).mayAnswer, app);
+				const result = await reconnected.until("the entry after reconnect", () => {
+					const row = teamResult(reconnected.conversations.get(teamChat)?.items);
+					return row && (!app || row.details !== null) ? row : undefined;
+				});
+				assert.equal(result.id, openingEntry.id, "the same stored entry after reconnect");
+				assert.deepEqual(result.details, app ? openedPair : null);
+			} finally {
+				reconnected.close();
+				rmSync(notTheApp, { force: true });
+			}
+		}
+		step("the failed app check drops its socket; after reconnect only the app gets the stored link");
 
 		// No open waits on the app check where there is nothing to leave out (#1485): with pi2-peer held, a new ordinary
 		// connection opens a conversation of a project with no teams and one of a project whose teams the preview leaves off,
@@ -5556,7 +5706,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			}
 			assert.equal(timesAsked(), askedBefore, "pi2-peer never asked for an open with nothing to leave out");
 			await cold.call("conversation.open", { id: teamChat });
-			const held = await cold.until("the team result, the check held", () => cold.conversations.get(teamChat)?.items.find((item: any) => item.kind === "tool" && item.name === "team"));
+			const held = await cold.until("the team result, the check held", () => teamResult(cold.conversations.get(teamChat)?.items));
 			assert.equal(held.details, null, "while the check is held, the entry goes without its slot");
 			await until("the check asked", () => timesAsked() > askedBefore || undefined, { over: ended });
 			assert.equal(timesAsked(), askedBefore + 1, "the check asked once, for the entry with a slot");
@@ -5567,24 +5717,16 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		}
 		step("teams from a phone: an ordinary connection's open of a conversation with nothing to leave out never waits on the app check; an entry with a slot goes without it while the check is held");
 
-		// An older part (#1485): a team result, then more results than the first part holds, so that the team result is sent in
-		// a `conversation.older` part: to the phone when it asks for it (`tail`), and to an ordinary connection after the first
-		// part, each without the slot; the first list of each a reset.
-		const { id: pagedChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
-		await itsMac.call("conversation.open", { id: pagedChat });
-		// Two answers: a part never begins with a tool result, so the team result is in an answer before the many results.
-		await itsMac.call("submit", { id: pagedChat, text: "/tool team {}" });
-		await itsMac.until("the team result", () => itsMac.conversations.get(pagedChat)?.items.some((item: any) => item.name === "team") && !itsMac.conversations.get(pagedChat).state.busy);
-		const calls = Array.from({ length: FIRST_COUNT + 5 }, () => ({ name: "bulk", arguments: {} }));
-		await itsMac.call("submit", { id: pagedChat, text: `/tools ${JSON.stringify(calls)}` });
-		await itsMac.until("the results", () => itsMac.conversations.get(pagedChat)?.items.filter((item: any) => item.name === "bulk").length === FIRST_COUNT + 5 && !itsMac.conversations.get(pagedChat).state.busy);
-		const isTeam = (item: any) => item.kind === "tool" && item.name === "team";
+		// The same older page after restart, with the endpoint unseen on the phone and unchanged app-check/resend behaviour.
+		const pagedChat = teamChat;
 		const phoneLines = () => (third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.id === pagedChat && (line.event === "conversation" || line.event === "conversation.older"));
+		assert.ok("result" in (await phone.ask("conversation.close", { id: pagedChat })));
+		const beforePaging = phoneLines().length;
 		assert.ok("result" in (await phone.ask("conversation.open", { id: pagedChat, newestFirst: true, tail: true })));
-		const phoneFirst = await until("the phone's first part", () => phoneLines().find((line: any) => line.event === "conversation"), { over: ended });
+		const phoneFirst = await until("the phone's first part", () => phoneLines().slice(beforePaging).find((line: any) => line.event === "conversation"), { over: ended });
 		assert.ok(phoneFirst.reset === true && !phoneFirst.items.some(isTeam), `the team result is not in the phone's first part: ${JSON.stringify({ items: phoneFirst.items.length, kinds: phoneFirst.items.map((item: any) => item.name ?? item.kind).join(" "), earlier: phoneFirst.earlier, more: phoneFirst.more, lines: phoneLines().length })}`);
 		assert.equal((await phone.ask("conversation.older", { id: pagedChat })).result?.more !== undefined, true);
-		const phoneOlder = await until("the phone's older part", () => phoneLines().find((line: any) => line.event === "conversation.older" && line.items.some(isTeam)), { over: ended });
+		const phoneOlder = await until("the phone's older part", () => phoneLines().slice(beforePaging).find((line: any) => line.event === "conversation.older" && line.items.some(isTeam)), { over: ended });
 		assert.equal(phoneOlder.items.find(isTeam).details, null, "the phone's older part: the entry without the slot");
 		class Collecting extends EngineClient {
 			readonly all: any[] = [];
@@ -5607,7 +5749,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 				assert.ok(first.reset === true && !first.items.some(isTeam), `the team result is not in its first part (tail ${tail})`);
 				assert.equal(older.items.find(isTeam).details, null, `an ordinary connection's older part: the entry without the slot (tail ${tail})`);
 			}
-			assert.ok(!JSON.stringify(paging.all.filter((line) => line.id === pagedChat)).includes('"h1"'));
+			assert.ok(!JSON.stringify(paging.all.filter((line) => line.id === pagedChat)).includes(`"${openedPair.message}"`));
 		} finally {
 			paging.close();
 			rmSync(notTheApp, { force: true });
@@ -5634,14 +5776,14 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 				await upgrading.call("engine.info");
 				if (isApp) {
 					const whole = await upgrading.until("the older part again, whole", () => upgrading.all.slice(before).find((line) => line.event === "conversation.older" && line.id === pagedChat && line.items.some((item: any) => isTeam(item) && item.details !== null)));
-					assert.deepEqual(whole.items.find(isTeam).details, { handoff: "h1", message: "m1" }, "the app's: the older part again, with its slot");
+					assert.deepEqual(whole.items.find(isTeam).details, openedPair, "the app's: the older part again, with its slot");
 					const again = sentOfIt(upgrading.all.slice(before));
 					assert.ok(again[0]?.event === "conversation" && again[0].reset === true, "sent again from the start");
 					const kept = new Set(again.flatMap((line) => line.items.map((item: any) => item.id)));
 					assert.deepEqual([...had].filter((entry) => !kept.has(entry)), [], "nothing it had is lost");
 				} else {
 					assert.deepEqual(sentOfIt(upgrading.all.slice(before)), [], "not the app's: nothing sent again");
-					assert.ok(!JSON.stringify(sentOfIt(upgrading.all)).includes('"h1"'));
+					assert.ok(!JSON.stringify(sentOfIt(upgrading.all)).includes(`"${openedPair.message}"`));
 				}
 			} finally {
 				upgrading.close();
