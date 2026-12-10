@@ -5241,7 +5241,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const key = `sk-ant-${"Z".repeat(24)}`; // Synthetic, not from credentials.
 		const crossing = (limit: number, mark: string) => `${mark} ${"\u0000".repeat(limit - key.length - 3)}${mark}${"\u0000".repeat(50)}`;
 		const visibleThread = [...Array.from({ length: 20 }, (_, i) => `m${310 + i}`), "m301"];
-		const handoff = { id: "h202", projectId: shop, from: shop, to: web, title: `Agent's title: ${key}`, refs,
+		const handoff = { id: "h202", projectId: shop, from: shop, to: web, title: `Agent's title: ${key}`, titleGiven: true as const, refs,
 			state: "open" as const, thread: [...visibleThread, "m330"], createdAt: at, updatedAt: at, closedAt: null };
 		const from = { team: web, agentId: scout, conversationId: scoutChat, callId: "report-test" };
 		const visibleReport = { id: "m302", projectId: shop, from, to: "person", handoff: null,
