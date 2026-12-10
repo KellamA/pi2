@@ -155,11 +155,23 @@ function messageFields({ id, kind, text, outcome, at, given }: MessageFields, li
 		...(outcome === undefined ? {} : { outcome }) };
 }
 
-function handoffRow(row: Readonly<Handoff>, refs: readonly WorkRef[], messages: readonly MessageFields[], device: boolean): HandoffRow {
+const firstLine = (text: string) => text.trim().split(/\r?\n/u, 1)[0]!;
+
+function deviceTitle(row: Readonly<Handoff>, opener: TeamMessage | undefined): string {
+	// Without the original visible opener we cannot tell a supplied title from the cut end of a secret.
+	if (opener === undefined || opener.id !== row.thread[0] || opener.kind !== "message" ||
+		opener.from.team !== row.from || opener.to !== row.to) return "";
+	const line = firstLine(opener.text);
+	if (line === "") return "";
+	return previewText(row.title === cutText(line, 200) ? line : row.title, 200, true).text;
+}
+
+function handoffRow(row: Readonly<Handoff>, refs: readonly WorkRef[], messages: readonly TeamMessage[], device: boolean): HandoffRow {
 	const { id, projectId, from, to, title, state, thread, createdAt, updatedAt, closedAt } = row;
-	return { id, projectId, from, to, title: device ? previewText(title, 200, true).text : wellFormed(title), titleBy: "agent",
+	return { id, projectId, from, to, title: device ? deviceTitle(row, messages[0]) : wellFormed(title), titleBy: "agent",
 		refs: refs.map(({ list, number }) => ({ list, number })), state,
-		thread: thread.slice(), createdAt, updatedAt, closedAt, earlierMessages: Math.max(0, messages.length - 20),
+		// Thread ids, like the message count, must not name messages the device cannot see.
+		thread: device ? messages.map(({ id }) => id) : thread.slice(), createdAt, updatedAt, closedAt, earlierMessages: Math.max(0, messages.length - 20),
 		messages: messages.slice(-20).map((message) => messageFields(message, 200, device)) };
 }
 
@@ -182,8 +194,7 @@ export function readHandoffRows(doc: Readonly<HandoffsDoc> | undefined, projectI
 				(sees === undefined || (sees({ team: message.from.team }) && sees({ team: message.to }))) ? [message] : [];
 		});
 		const refs = sees === undefined ? row.refs : row.refs.filter(({ list }) => sees({ list }));
-		// Thread ids, like the message count, must not name messages the device cannot see.
-		return handoffRow(sees === undefined ? row : { ...row, thread: messages.map(({ id }) => id) }, refs, messages, sees !== undefined);
+		return handoffRow(row, refs, messages, sees !== undefined);
 	});
 }
 
@@ -291,7 +302,7 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	const outcome = old !== undefined && kind === "report" ? call.outcome ?? "progress" : undefined;
 	let handoff: Handoff | undefined;
 	if (opening) {
-		const title = cutText(hideHome(call.title?.trim() || text.trim().split(/\r?\n/u, 1)[0]!), 200);
+		const title = cutText(hideHome(call.title?.trim() || firstLine(text)), 200);
 		handoff = { id: `h${doc.next}`, projectId, from: from.team, to, title, refs: union([], refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
 	} else if (old !== undefined) {
 		const joined = union(old.refs, refs);

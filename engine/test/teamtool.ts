@@ -1223,6 +1223,19 @@ await test("published titles and text are well-formed without rewriting the stor
 	assert.ok((await list(2, "unicode-list")).includes(malformed));
 }));
 
+await test("a device masks a default title before the opener's first line is cut", () => calls(async ({ run, doc }) => {
+	const prefix = "x".repeat(198);
+	const key = `sk-ant-${"Q".repeat(24)}`;
+	await run(1, "open", { ...msg, text: `${prefix}${key}\nNot in the title` });
+	const stored = (await doc())!;
+	const now = Date.now();
+	assert.equal(stored.handoffs.h1?.title, `${prefix}sk`);
+	assert.equal(projections.readHandoffRows(stored, root.team, now).rows[0]?.title, `${prefix}sk`);
+	const device = (source: Readonly<HandoffsDoc>) => projections.handoffRowsForDevice(source, root.team, now, () => true).rows[0]?.title;
+	assert.equal(device(stored), prefix + KEY_HIDDEN.slice(0, 2));
+	assert.equal(device({ ...stored, messages: {} }), "", "no title without evidence of its whole source");
+}));
+
 await test("device previews mask whole words before the character and byte caps", () => {
 	const key = `sk-ant-${"X".repeat(24)}`;
 	const known = "sample-token-from-a-fixture";
