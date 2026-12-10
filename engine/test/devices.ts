@@ -5524,18 +5524,34 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			}
 		};
 		const fromSecond = () => (second.sessionLines.get(phone.session) ?? []).filter((line: any) => line.id === teamChat && (line.event === "conversation" || line.event === "conversation.older"));
+		const liveMac = await App.connect(child!, teamsHome);
+		let openingEntry: { id: number; callId: string };
+		try {
+			await liveMac.call("conversation.open", { id: teamChat });
+			assert.ok("result" in (await phone.ask("conversation.open", { id: teamChat })));
+			const visibleName = await itsMac.until("the visible lead's name", () => itsMac.events.agents?.agents?.find((agent: any) => agent.id === scout)?.name);
+			const askedBefore = timesAsked();
+			writeFileSync(peerHeld, "");
+			await itsMac.call("submit", { id: teamChat, text: `/tool team ${JSON.stringify({ action: "message", lead: visibleName, text: "Hand over the work." })}` });
+			const onMacFirst = await liveMac.until("the first local team result during the app check", () => teamResult(liveMac.conversations.get(teamChat)?.items));
+			assert.equal(onMacFirst.details, null, "the unverified Mac socket gets no link");
+			await until("the local app check is held", () => timesAsked() > askedBefore || undefined, { over: ended });
+			const onPhoneLive = await until("the first real team result on the phone", () => fromSecond().find((line: any) => line.event === "conversation" && teamResult(line.items)), { over: ended });
+			assert.deepEqual(teamResult(onPhoneLive.items), { ...onMacFirst, details: openedPair }, "the commit resolves on the phone's first live line while the local app check is held");
+			rmSync(peerHeld);
+			const onMacLive = await liveMac.until("the app's whole reset after its check", () => liveMac.conversationText.map((line) => JSON.parse(line))
+				.find((line) => line.id === teamChat && line.reset && teamResult(line.items)?.details != null));
+			assert.deepEqual(teamResult(onMacLive.items), { ...onMacFirst, details: openedPair }, "the verified Mac app gets the same entry with its link");
+			openingEntry = onMacFirst;
+		} finally {
+			rmSync(peerHeld, { force: true });
+			liveMac.close();
+		}
 		await itsMac.call("conversation.open", { id: teamChat });
-		assert.ok("result" in (await phone.ask("conversation.open", { id: teamChat })));
-		const visibleName = await itsMac.until("the visible lead's name", () => itsMac.events.agents?.agents?.find((agent: any) => agent.id === scout)?.name);
-		await itsMac.call("submit", { id: teamChat, text: `/tool team ${JSON.stringify({ action: "message", lead: visibleName, text: "Hand over the work." })}` });
-		const onMacLive = await itsMac.until("the real team result", () => teamResult(itsMac.conversations.get(teamChat)?.items));
-		assert.deepEqual(onMacLive.details, openedPair, onMacLive.text);
-		const onPhoneLive = await until("the first real team result on the phone", () => fromSecond().find((line: any) => line.event === "conversation" && teamResult(line.items)), { over: ended });
-		assert.deepEqual(teamResult(onPhoneLive.items).details, openedPair, "the commit resolves on the first live line");
 		const phoneExport = (await phone.ask("conversation.export", { id: teamChat, format: "json" })).result;
 		assert.equal(teamResult(JSON.parse(phoneExport.text).items).details, null, "even a visible link never reaches a device export");
 		await itsMac.until("the opening turn finished", () => !itsMac.conversations.get(teamChat).state.busy || undefined);
-		const tools = fromSecond().flatMap((line: any) => line.state?.tools ?? []).filter((slot: any) => slot.callId === onMacLive.callId);
+		const tools = fromSecond().flatMap((line: any) => line.state?.tools ?? []).filter((slot: any) => slot.callId === openingEntry.callId);
 		assert.ok(tools.length > 0, "the phone saw live progress for the real team call");
 		for (const slot of tools) assert.equal(slot.details, null, "the result's metadata is never live progress");
 		writeFileSync(transcriptFixtures, JSON.stringify(rows.map(([key, name, details]) => [`fixture-${key}`, name, details])));
@@ -5654,7 +5670,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 					const row = teamResult(reconnected.conversations.get(teamChat)?.items);
 					return row && (!app || row.details !== null) ? row : undefined;
 				});
-				assert.equal(result.id, onMacLive.id, "the same stored entry after reconnect");
+				assert.equal(result.id, openingEntry.id, "the same stored entry after reconnect");
 				assert.deepEqual(result.details, app ? openedPair : null);
 			} finally {
 				reconnected.close();
