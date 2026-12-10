@@ -19,6 +19,7 @@ export type Handoff = {
 	to: string;
 	title: string;
 	titleGiven?: true;
+	titleHomeAt?: number[];
 	refs: WorkRef[];
 	state: "open" | "done" | "failed" | "blocked" | "cancelled" | "ended";
 	thread: string[];
@@ -35,6 +36,7 @@ export type TeamMessage = {
 	kind: "message" | "report" | "ask" | "cancel";
 	handoff: string | null;
 	text: string;
+	homeAt?: number[];
 	outcome?: "done" | "failed" | "blocked" | "progress";
 	at: number;
 	given: { by: "wake" | "read"; at: number; conversationId: number } | null;
@@ -69,8 +71,8 @@ const byIdNumber = (a: { id: string }, b: { id: string }) => Number(a.id.slice(1
 
 type MessageFields = Pick<TeamMessage, "id" | "kind" | "text" | "outcome" | "at" | "given">;
 type HandoffRowMessage = MessageFields & { textBy: "agent"; textCut?: true };
-export type HandoffRow = Omit<Handoff, "titleGiven"> & { titleBy: "agent"; messages: HandoffRowMessage[]; earlierMessages: number };
-export type WatcherReportRow = TeamMessage & Pick<HandoffRowMessage, "textBy" | "textCut">;
+export type HandoffRow = Omit<Handoff, "titleGiven" | "titleHomeAt"> & { titleBy: "agent"; messages: HandoffRowMessage[]; earlierMessages: number };
+export type WatcherReportRow = Omit<TeamMessage, "homeAt"> & Pick<HandoffRowMessage, "textBy" | "textCut">;
 export type TeamEventRows<T> = { rows: T[]; omitted: number };
 type DeviceSees = (target: DeviceTarget) => boolean;
 const HANDOFF_BYTES = 192 * 1024, REPORT_BYTES = 64 * 1024;
@@ -85,20 +87,39 @@ function cutText(text: string, limit: number): string {
 
 const homeFolder = () => (process.env.HOME || homedir()).replace(/\/+$/, "");
 
-function maskForDevice(text: string): string {
-	const first = maskKeys(text), home = homeFolder();
-	if (home === "" || !first.includes("~")) return first;
-	const whole = first.split("~").join(home), second = maskKeys(whole);
-	return second === whole ? first : second.split(home).join("~");
+// A default title may already contain replacements from its opener before its own scrub.
+function scrubHome(source: string, home: string, prior: readonly number[] = []) {
+	const parts = home === "" ? [source] : source.split(home), homeAt: number[] = [];
+	let from = 0, written = 0, i = 0;
+	for (const [index, part] of parts.entries()) {
+		const end = from + part.length;
+		for (; i < prior.length && prior[i]! < end; i++) if (prior[i]! >= from) homeAt.push(written + prior[i]! - from);
+		written += part.length;
+		if (index + 1 < parts.length) homeAt.push(written++);
+		from = end + home.length;
+	}
+	return { text: parts.join("~"), homeAt };
 }
 
-function previewText(source: string, limit: number, device: boolean | "masked"): Pick<HandoffRowMessage, "text" | "textBy" | "textCut"> {
-	const whole = wellFormed(device === true ? maskForDevice(source) : source);
+export function maskForDevice(text: string, homeAt?: readonly number[]): string {
+	const home = homeFolder();
+	if (home === "" || !Array.isArray(homeAt) || homeAt.length === 0) return maskKeys(text);
+	let from = 0, original = "";
+	for (const at of homeAt) {
+		if (!Number.isInteger(at) || at < from || text[at] !== "~") return maskKeys(text);
+		original += text.slice(from, at) + home;
+		from = at + 1;
+	}
+	return maskKeys(original + text.slice(from)).split(home).join("~");
+}
+
+function previewText(source: string, limit: number, device: boolean | "masked", homeAt?: readonly number[]): Pick<HandoffRowMessage, "text" | "textBy" | "textCut"> {
+	const whole = wellFormed(device === true ? maskForDevice(source, homeAt) : source);
 	let text = cutText(whole, limit);
 	if (device) {
 		// Cutting can itself expose a new end-of-string match. Keep the transport's second mask from expanding the preview.
-		text = cutText(maskForDevice(text), limit);
-		if (maskForDevice(text) !== text) text = "";
+		text = cutText(maskKeys(text), limit);
+		if (maskKeys(text) !== text) text = "";
 	}
 	return { text, textBy: "agent", ...(whole.length > limit || (text === "" && whole !== "") ? { textCut: true } : {}) };
 }
@@ -159,8 +180,8 @@ function isTeamMessage(value: unknown): value is TeamMessage {
 		isMessage(value);
 }
 
-function messageFields({ id, kind, text, outcome, at, given }: MessageFields, limit: number, device: boolean): HandoffRowMessage {
-	return { id, kind, ...previewText(text, limit, device), at,
+function messageFields({ id, kind, text, outcome, at, given, homeAt }: Readonly<TeamMessage>, limit: number, device: boolean): HandoffRowMessage {
+	return { id, kind, ...previewText(text, limit, device, homeAt), at,
 		given: given === null ? null : { by: given.by, at: given.at, conversationId: given.conversationId },
 		...(outcome === undefined ? {} : { outcome }) };
 }
@@ -170,9 +191,9 @@ const firstLine = (text: string) => text.trim().split(/\r?\n/u, 1)[0]!;
 function deviceTitle(row: Readonly<Handoff>, opener: TeamMessage | undefined): string {
 	if (opener === undefined || opener.id !== row.thread[0] || opener.kind !== "message" ||
 		opener.from.team !== row.from || opener.to !== row.to || opener.text.trim() === "") return "";
-	if (row.titleGiven === true) return previewText(row.title, 200, true).text;
+	if (row.titleGiven === true) return previewText(row.title, 200, true, row.titleHomeAt).text;
 	// A secret can span lines, so mask before taking even the first line.
-	return previewText(firstLine(maskForDevice(opener.text)), 200, "masked").text;
+	return previewText(firstLine(maskForDevice(opener.text, opener.homeAt)), 200, "masked").text;
 }
 
 function handoffRow(row: Readonly<Handoff>, refs: readonly WorkRef[], messages: readonly TeamMessage[], device: boolean): HandoffRow {
@@ -295,10 +316,9 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	const { kind, projectId, from, to } = call;
 	if (to === "person" && (kind !== "report" || call.handoff !== undefined)) throw new Error("Only an unasked report goes to the person.");
 	const home = homeFolder();
-	const hideHome = (value: string) => home === "" ? value : value.split(home).join("~");
 	const words = call.text ?? "";
 	checkWords(kind, words, kind === "message" ? call.title : undefined);
-	const text = hideHome(words);
+	const { text, homeAt } = scrubHome(words, home);
 	const opening = kind === "message" && call.inform !== true;
 	const refs = kind === "message" || kind === "report" ? call.refs : undefined;
 	if ((refs?.length ?? 0) > 20) throw new Error("Name at most 20 work items in one call.");
@@ -312,9 +332,12 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	let handoff: Handoff | undefined;
 	if (opening) {
 		const supplied = call.title?.trim();
-		const title = cutText(hideHome(supplied || firstLine(text)), 200);
+		const line = supplied || firstLine(text), start = text.length - text.trimStart().length;
+		const prior = supplied ? [] : homeAt.filter((at) => start <= at && at < start + line.length).map((at) => at - start);
+		const scrubbed = scrubHome(line, home, prior), title = cutText(scrubbed.text, 200);
+		const titleHomeAt = scrubbed.homeAt.filter((at) => at < title.length);
 		handoff = { id: `h${doc.next}`, projectId, from: from.team, to, title, ...(supplied ? { titleGiven: true } : {}),
-			refs: union([], refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
+			...(titleHomeAt.length ? { titleHomeAt } : {}), refs: union([], refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
 	} else if (old !== undefined) {
 		const joined = union(old.refs, refs);
 		if (kind === "report" && joined.length > 100) throw new Error(`${old.id} already names 100 work items: it takes no more.`);
@@ -324,7 +347,7 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	}
 	const { team, agentId, conversationId, callId } = from;
 	const message: TeamMessage = { id, projectId, from: { team, agentId, conversationId, callId }, to, kind, handoff: handoff?.id ?? null, text,
-		...(outcome === undefined ? {} : { outcome }), at, given: null };
+		...(homeAt.length ? { homeAt } : {}), ...(outcome === undefined ? {} : { outcome }), at, given: null };
 	// Keep the sender in the receipt so ownership can still be proved after pruning the message.
 	const receipt = { text: answer(message, handoff), message: id, handoff: message.handoff, opened: opening, from: { ...message.from } };
 	if (handoff !== undefined) doc.handoffs[handoff.id] = handoff;

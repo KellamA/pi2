@@ -1293,14 +1293,80 @@ await test("device titles, messages and reports mask known values after the stor
 		assert.equal(projections.readWatcherReports(stored, root.team, now).rows[0]?.text, "~/middle-fixture-words~");
 		assert.deepEqual(device.slice(0, 2).map(words), [[SECRET_HIDDEN, SECRET_HIDDEN], [SECRET_HIDDEN, SECRET_HIDDEN]]);
 		assert.equal(projections.watcherReportsForDevice(stored, root.team, now, sees).rows[0]?.text, SECRET_HIDDEN);
-		// This home shares no anchor with the known values above, so expansion finds nothing to hide.
-		process.env.HOME = "/other-fixture/unrelated-home";
-		assert.deepEqual(words(projections.handoffRowsForDevice(stored, root.team, now, sees).rows[2]!), ["~/notes", "~/notes"]);
+		assert.deepEqual(words(device[2]!), ["~/notes", "~/notes"], "an agent's own tilde is not restored, even with a matching home anchor");
 	} finally {
 		if (oldHome === undefined) delete process.env.HOME;
 		else process.env.HOME = oldHome;
 	}
 }));
+
+await test("a scrubbed path component does not break device masking of a synthetic webhook", () => calls(async ({ run, doc }) => {
+	const oldHome = process.env.HOME;
+	try {
+		process.env.HOME = "/B0TEST00000";
+		const prefix = "https://hooks.slack.com/services/", token = "FakeWebhookToken12345678";
+		await run(1, "webhook", { ...msg, text: `${prefix}T0TEST00000/B0TEST00000/${token}` });
+		const row = projections.handoffRowsForDevice(await doc(), root.team, Date.now(), () => true).rows[0]!;
+		assert.equal(row.title, prefix + KEY_HIDDEN);
+		assert.equal(row.messages[0]?.text, prefix + KEY_HIDDEN);
+	} finally {
+		if (oldHome === undefined) delete process.env.HOME;
+		else process.env.HOME = oldHome;
+	}
+}));
+
+await test("device masking restores only recorded tildes, preserving literal tildes in a known value", () => calls(async ({ run, doc }) => {
+	const oldHome = process.env.HOME, home = "/fixture-brand/tilde-ends";
+	const secret = `~${home}/middle-fixture-words${home}~`;
+	knowSecrets("teams literal tilde fixture", [secret]);
+	try {
+		process.env.HOME = home;
+		await run(1, "tilde-secret", { ...msg, text: secret });
+		const stored = (await doc())!;
+		assert.equal(stored.messages.m2?.text, "~~/middle-fixture-words~~");
+		const row = projections.handoffRowsForDevice(stored, root.team, Date.now(), () => true).rows[0]!;
+		assert.equal(row.title, SECRET_HIDDEN);
+		assert.equal(row.messages[0]?.text, SECRET_HIDDEN);
+	} finally {
+		if (oldHome === undefined) delete process.env.HOME;
+		else process.env.HOME = oldHome;
+	}
+}));
+
+await test("home offsets follow trimming and the title cut, but never appear in a published row or answer", () => lists(async ({ run, list, doc }) => {
+	const oldHome = process.env.HOME, home = "/mockbox/ordinary";
+	try {
+		process.env.HOME = home;
+		const words = `  ~/notes ${home} ${"x".repeat(195)}${home}`;
+		const args = { ...msg, text: words };
+		const result = await run(1, "offsets", args);
+		await run(5, "offset-report", { action: "report", text: words });
+		const stored = (await doc())!, now = Date.now(), sees = () => true;
+		assert.deepEqual(stored.messages.m2?.homeAt, [10, 207]);
+		assert.deepEqual(stored.messages.m3?.homeAt, [10, 207]);
+		assert.deepEqual(stored.handoffs.h1?.titleHomeAt, [8]);
+		const mac = projections.readHandoffRows(stored, root.team, now), phone = projections.handoffRowsForDevice(stored, root.team, now, sees);
+		const reports = projections.readWatcherReports(stored, root.team, now), phoneReports = projections.watcherReportsForDevice(stored, root.team, now, sees);
+		assert.deepEqual(phone, mac);
+		assert.deepEqual(phoneReports, reports);
+		assert.deepEqual(await run(1, "offsets", args), result, "replay uses the receipt, not the new stored fields");
+		const read = await list(2, "offset-read", {}, {}, now);
+		assert.match(read, /~\/notes ~/u);
+		assert.doesNotMatch(JSON.stringify({ mac, phone, reports, phoneReports, result, read }), /homeAt|titleHomeAt/u);
+	} finally {
+		if (oldHome === undefined) delete process.env.HOME;
+		else process.env.HOME = oldHome;
+	}
+}));
+
+await test("bad stored home offsets leave ordinary masking in effect for the entire text", () => {
+	const key = `sk-ant-${"J".repeat(24)}`, text = `~/notes ${key}`;
+	const doc = eventDoc();
+	Object.assign(doc.messages.m2!, { text, homeAt: [0, 2] }); // The second offset is not on a tilde.
+	const row = projections.handoffRowsForDevice(doc, root.team, eventNow, () => true).rows[0]!;
+	assert.equal(row.messages[0]?.text, `~/notes ${KEY_HIDDEN}`);
+	for (const bad of [[2, 0], [0, 0], [-1], [text.length], [0.5]]) assert.equal(projections.maskForDevice(text, bad), `~/notes ${KEY_HIDDEN}`);
+});
 
 await test("device previews mask whole words before the character and byte caps", () => {
 	const key = `sk-ant-${"X".repeat(24)}`;
