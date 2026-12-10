@@ -83,13 +83,22 @@ function cutText(text: string, limit: number): string {
 	return text.slice(0, high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff ? limit - 1 : limit);
 }
 
+const homeFolder = () => (process.env.HOME || homedir()).replace(/\/+$/, "");
+
+function maskForDevice(text: string): string {
+	const first = maskKeys(text), home = homeFolder();
+	if (home === "" || !first.includes("~")) return first;
+	const whole = first.split("~").join(home), second = maskKeys(whole);
+	return second === whole ? first : second.split(home).join("~");
+}
+
 function previewText(source: string, limit: number, device: boolean | "masked"): Pick<HandoffRowMessage, "text" | "textBy" | "textCut"> {
-	const whole = wellFormed(device === true ? maskKeys(source) : source);
+	const whole = wellFormed(device === true ? maskForDevice(source) : source);
 	let text = cutText(whole, limit);
 	if (device) {
 		// Cutting can itself expose a new end-of-string match. Keep the transport's second mask from expanding the preview.
-		text = cutText(maskKeys(text), limit);
-		if (maskKeys(text) !== text) text = "";
+		text = cutText(maskForDevice(text), limit);
+		if (maskForDevice(text) !== text) text = "";
 	}
 	return { text, textBy: "agent", ...(whole.length > limit || (text === "" && whole !== "") ? { textCut: true } : {}) };
 }
@@ -163,7 +172,7 @@ function deviceTitle(row: Readonly<Handoff>, opener: TeamMessage | undefined): s
 		opener.from.team !== row.from || opener.to !== row.to || opener.text.trim() === "") return "";
 	if (row.titleGiven === true) return previewText(row.title, 200, true).text;
 	// A secret can span lines, so mask before taking even the first line.
-	return previewText(firstLine(maskKeys(opener.text)), 200, "masked").text;
+	return previewText(firstLine(maskForDevice(opener.text)), 200, "masked").text;
 }
 
 function handoffRow(row: Readonly<Handoff>, refs: readonly WorkRef[], messages: readonly TeamMessage[], device: boolean): HandoffRow {
@@ -285,7 +294,7 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 
 	const { kind, projectId, from, to } = call;
 	if (to === "person" && (kind !== "report" || call.handoff !== undefined)) throw new Error("Only an unasked report goes to the person.");
-	const home = (process.env.HOME || homedir()).replace(/\/+$/, "");
+	const home = homeFolder();
 	const hideHome = (value: string) => home === "" ? value : value.split(home).join("~");
 	const words = call.text ?? "";
 	checkWords(kind, words, kind === "message" ? call.title : undefined);

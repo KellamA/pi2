@@ -1275,6 +1275,33 @@ await test("a supplied hand-off title is stored with private provenance and mask
 	assert.ok([...mac, ...device].every((row) => !Object.hasOwn(row, "titleGiven")));
 }));
 
+await test("device titles, messages and reports mask known values after the store scrubs home", () => calls(async ({ run, doc }) => {
+	const oldHome = process.env.HOME, home = "/fixture-accounts/team-home";
+	const long = `${home}/middle-fixture-words${home}`, short = `${home}/k9`;
+	knowSecrets("teams home scrub fixture", [long, short]);
+	try {
+		process.env.HOME = `${home}/`;
+		await run(1, "home-default", { ...msg, text: long });
+		await run(5, "home-report", { action: "report", text: long });
+		await run(1, "home-supplied", { ...msg, title: short, text: short });
+		await run(1, "ordinary-tilde", { ...msg, text: "~/notes" });
+		const stored = (await doc())!, now = Date.now(), sees = () => true;
+		const mac = projections.readHandoffRows(stored, root.team, now).rows;
+		const device = projections.handoffRowsForDevice(stored, root.team, now, sees).rows;
+		const words = ({ title, messages }: projections.HandoffRow) => [title, messages[0]?.text];
+		assert.deepEqual(mac.map(words), [["~/middle-fixture-words~", "~/middle-fixture-words~"], ["~/k9", "~/k9"], ["~/notes", "~/notes"]]);
+		assert.equal(projections.readWatcherReports(stored, root.team, now).rows[0]?.text, "~/middle-fixture-words~");
+		assert.deepEqual(device.slice(0, 2).map(words), [[SECRET_HIDDEN, SECRET_HIDDEN], [SECRET_HIDDEN, SECRET_HIDDEN]]);
+		assert.equal(projections.watcherReportsForDevice(stored, root.team, now, sees).rows[0]?.text, SECRET_HIDDEN);
+		// This home shares no anchor with the known values above, so expansion finds nothing to hide.
+		process.env.HOME = "/other-fixture/unrelated-home";
+		assert.deepEqual(words(projections.handoffRowsForDevice(stored, root.team, now, sees).rows[2]!), ["~/notes", "~/notes"]);
+	} finally {
+		if (oldHome === undefined) delete process.env.HOME;
+		else process.env.HOME = oldHome;
+	}
+}));
+
 await test("device previews mask whole words before the character and byte caps", () => {
 	const key = `sk-ant-${"X".repeat(24)}`;
 	const known = "sample-token-from-a-fixture";
