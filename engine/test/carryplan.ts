@@ -611,12 +611,14 @@ step("only memory's and variables' agentDuplicated hooks exist, whose part carry
 
 // The checks inside an agent's own commits (docs/projects.md 15.14, T22, T25; #1462): carrying over asks none of them.
 // It copies only templates, which belong to no team, into projects it makes, which have none, so teams' checks (a copy
-// put in its source's team, a lead's delete refused) have nothing to do there. A new one fails here until its reason is
-// written beside these.
+// put in its source's team, a lead's delete refused) have nothing to do there. Watchers' check of a save (piece 11,
+// #1381; 15.9, "Adding a source") refuses a new tool server only for the orchestrator or a lead of a project that has
+// live teams: a project carrying over makes has none, so it answers nothing there either. A new one fails here until its
+// reason is written beside these.
 for (const hook of ["agentSavingIn", "agentDuplicatingIn", "agentDeletingIn"]) {
 	const defined = readdirSync(sources)
 		.filter((name) => name.endsWith(".ts") && new RegExp(`^\\s*${hook}[,:(]`, "m").test(readFileSync(new URL(name, sources), "utf8")))
 		.sort();
-	assert.deepEqual(defined, hook === "agentSavingIn" ? [] : ["teams.ts"], `a new ${hook} check: say why carrying over has nothing to do for it, or do it there`);
+	assert.deepEqual(defined, hook === "agentSavingIn" ? ["watchers.ts"] : ["teams.ts"], `a new ${hook} check: say why carrying over has nothing to do for it, or do it there`);
 }
-step("the checks in an agent's commits are teams' alone, which have nothing to do for the templates carrying over copies");
+step("the checks in an agent's commits are teams' and watchers' alone, which have nothing to do for the templates carrying over copies");
