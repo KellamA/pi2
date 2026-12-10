@@ -5285,8 +5285,27 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			const id = `h${i}`;
 			handoffs.handoffs[id] = { ...handoff, id, thread: [], title: "Hidden title", createdAt: at - i, ...(i % 2 ? { to: gone } : { from: gone }) };
 		}
-		handoffs.handoffs.h1!.thread = ["m331"];
-		handoffs.handoffs.h2!.thread = ["m332"];
+		const opener = (row: HandoffsDoc["handoffs"][string], id: string) => ({
+			...linked, id, handoff: row.id, from: { ...linked.from, team: row.from }, to: row.to, text: "Fixture opener",
+		});
+		for (const [id, first] of [["h1", "m331"], ["h2", "m332"]] as const) {
+			const row = handoffs.handoffs[id]!;
+			row.thread = [first];
+			handoffs.messages[first] = opener(row, first);
+		}
+		const dangling = { handoff: "h203", message: "m333" };
+		const badHandoffShape = { handoff: "h0204", message: "m334" };
+		const badMessageShape = { handoff: "h205", message: "m0335" };
+		const wrongOwner = { handoff: "h206", message: "m336" };
+		const wrongOpenerId = { handoff: "h207", message: "m337" };
+		for (const pair of [dangling, badHandoffShape, badMessageShape, wrongOwner, wrongOpenerId]) {
+			// Only the transcript fixture exercises these damaged records. Keep the closed rows outside the Teams event window and pruning.
+			const row = { ...handoff, id: pair.handoff, thread: [pair.message], state: "done" as const, closedAt: at + 86_400_000 };
+			handoffs.handoffs[row.id] = row;
+			if (pair !== dangling) handoffs.messages[pair.message] = opener(row, pair.message);
+		}
+		handoffs.messages[wrongOwner.message]!.handoff = handoff.id;
+		handoffs.messages[wrongOpenerId.message]!.id = "m338";
 		for (let i = 1; i <= 51; i++) {
 			const id = `m${i}`;
 			handoffs.messages[id] = { ...visibleReport, id, from: { ...from, team: gone }, at: at + i, text: "Hidden report" };
@@ -5487,6 +5506,11 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			["from-hidden", "team", { handoff: "h2", message: "m332" }, null],
 			["to-hidden", "team", { handoff: "h1", message: "m331" }, null],
 			["missing", "team", { handoff: "h999", message: "m1000" }, null],
+			["dangling-opener", "team", dangling, null],
+			["opener-of-another-handoff", "team", wrongOwner, null],
+			["mismatched-opener-id", "team", wrongOpenerId, null],
+			["bad-handoff-shape", "team", badHandoffShape, null],
+			["bad-message-shape", "team", badMessageShape, null],
 			["not-first", "team", { handoff: "h202", message: "m311" }, null],
 			["bad-message", "team", { handoff: "h202", message: 310 }, null],
 			["bad-handoff", "team", { handoff: 202, message: "m310" }, null],

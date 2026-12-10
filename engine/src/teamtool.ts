@@ -85,9 +85,9 @@ export function teamResultDetailsForDevice(value: unknown, sees: DeviceSees): Te
 	if (typeof handoff !== "string" || !/^h[1-9][0-9]{0,14}$/u.test(handoff) ||
 		typeof message !== "string" || !/^m[1-9][0-9]{0,15}$/u.test(message) || Number(message.slice(1)) > MAX_OPENING_MESSAGE) return undefined;
 	const doc = committedHandoffs?.();
-	const row = doc?.handoffs?.[handoff];
+	const row = doc?.handoffs?.[handoff], opener = doc?.messages?.[message];
 	if (row?.id !== handoff || !Array.isArray(row.thread) || row.thread[0] !== message ||
-		!sees({ team: row.from }) || !sees({ team: row.to })) return undefined;
+		opener?.id !== message || opener.handoff !== row.id || !sees({ team: row.from }) || !sees({ team: row.to })) return undefined;
 	return { handoff, message };
 }
 const HANDOFF_BYTES = 192 * 1024, REPORT_BYTES = 64 * 1024;
@@ -928,8 +928,9 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 	let committed: Readonly<HandoffsDoc> | undefined, revision = 0, stopped = false;
 	let timer: ReturnType<typeof setTimeout> | undefined, pending: boolean | undefined;
 	let refreshing: Promise<void> | undefined, refreshEvent: boolean | undefined;
-	const readCommitted = () => committed;
-	committedHandoffs = readCommitted;
+	// Keep the last lists usable on a read failure without resolving transcript links from them.
+	let linksReadable = false;
+	const readCommitted = () => linksReadable ? committed : undefined;
 	const readSites = new WeakMap<object, Readonly<HandoffsDoc> | undefined>();
 	const snapshotAt = (site: object) => {
 		if (!readSites.has(site)) readSites.set(site, committed);
@@ -959,6 +960,7 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 			// If a later read supersedes this one, the opening result must still wait for publication.
 			if (turn !== revision) return refreshing;
 			committed = found;
+			linksReadable = true;
 			const next = refreshEvent;
 			refreshEvent = undefined;
 			if (force === undefined) announceHandoffs();
@@ -968,7 +970,7 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 			}
 		}, (error) => {
 			if (turn !== revision) return refreshing;
-			committed = undefined;
+			linksReadable = false;
 			throw error;
 		});
 		return refreshing;
@@ -1012,6 +1014,7 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 			}
 		},
 	});
+	committedHandoffs = readCommitted;
 	return {
 		tools: [tool],
 		toolNames: async (_access, _agent, { subChat, conversationId, projectId }) => {

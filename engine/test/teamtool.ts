@@ -1426,10 +1426,14 @@ await test("device previews mask whole words before the character and byte caps"
 
 await test("the preview offers the tool only to current leads; calls replay and event sends are coalesced", (t) => calls(async (f) => {
 	const broadcasts: TeamsEvent[] = [];
-	let sendStarts = 0, holdReads = false;
-	const reads: (() => void)[] = [];
+	let sendStarts = 0, holdReads = false, rejectRead = false;
+	const reads: (() => void)[] = [], logs: unknown[][] = [];
 	const snapshot = ((...args: unknown[]) => {
 		if (args[0] === Projects) sendStarts++;
+		if (args[0] === Handoffs && rejectRead) {
+			rejectRead = false;
+			return Promise.reject(new Error("fixture read failure"));
+		}
 		const read = Reflect.apply(f.snapshot, f, args);
 		if (args[0] === Handoffs && holdReads) return read.then(async (found: unknown) => {
 			await new Promise<void>((release) => reads.push(release));
@@ -1439,7 +1443,10 @@ await test("the preview offers the tool only to current leads; calls replay and 
 	}) as Harness["snapshot"];
 	const host = { inbox: { list: () => [] } } as unknown as Host;
 	const engine = { harness: () => ({ ...f, snapshot }), context: () => context, busy: (id: number) => id === 2, agents: () => ({}),
-		broadcast: (event: TeamsEvent) => broadcasts.push(event), log: (...args: unknown[]) => assert.fail(args.join(" ")) } as unknown as Engine;
+		broadcast: (event: TeamsEvent) => broadcasts.push(event), log: (...args: unknown[]) => {
+			if (args[0] === "could not refresh team hand-offs and reports:" && args[1] === "fixture read failure") logs.push(args);
+			else assert.fail(args.join(" "));
+		} } as unknown as Engine;
 	const teamsFeature = teams(host, engine);
 	const interval = 50;
 	const feature = projections.teamTool(host, engine, interval);
@@ -1559,6 +1566,38 @@ await test("the preview offers the tool only to current leads; calls replay and 
 	assert.equal(informed.isError, undefined);
 	assert.ok(opened.details);
 	assert.deepEqual(projections.teamResultDetailsForDevice(opened.details, () => true), opened.details);
+	await t.test("a rejected newest read hides links, keeps published lists and leaves the event owed", async () => {
+		advance();
+		await waitForSend("the earlier trailing send has arrived", () => latest(broadcasts.at(-1)!) === "Burst 12");
+		advance();
+		const parts = async () => {
+			const { projects } = await teamsFeature.handlers!["teams.list"]!({}) as Omit<TeamsEvent, "event">;
+			return { handoffs: projects[root.team]?.handoffs, reports: projects[root.team]?.reports };
+		};
+		const oldParts = broadcasts.at(-1)!.projects[root.team]!;
+		const lastPublished = { handoffs: oldParts.handoffs, reports: oldParts.reports };
+		assert.deepEqual(await parts(), lastPublished);
+		assert.ok((oldParts.handoffs as ReturnType<typeof projections.readHandoffRows>).rows.some((row) => row.id === opened.details!.handoff));
+		const before = broadcasts.length;
+		rejectRead = true;
+		assert.equal((await burst(13)).isError, undefined, "the write had already committed");
+		assert.deepEqual(logs, [["could not refresh team hand-offs and reports:", "fixture read failure"]]);
+		const failedLink = projections.teamResultDetailsForDevice(opened.details, () => true);
+		const failedParts = await parts();
+		const afterFailure = broadcasts.length;
+		assert.equal((await invoke(1, "refresh-after-error", { ...msg, inform: true })).isError, undefined);
+		await waitForSend("the next successful, link-only read pays the owed event", () => broadcasts.slice(afterFailure).some((event) => latest(event) === "Burst 13"));
+		assert.deepEqual(projections.teamResultDetailsForDevice(opened.details, () => true), opened.details, "the next successful read restores links");
+		assert.equal(failedLink, undefined, "only links fail closed");
+		assert.deepEqual(failedParts, lastPublished, "a new teams read uses the last good hand-offs and reports");
+		assert.equal(afterFailure, before, "a failed read sends no new event");
+	});
+	await t.test("a refused second feature leaves the first feature's link reader in place", () => {
+		assert.deepEqual(projections.teamResultDetailsForDevice(opened.details, () => true), opened.details);
+		assert.throws(() => projections.teamTool(host, engine, interval), /part handoffs is wired already/u);
+		assert.deepEqual(projections.teamResultDetailsForDevice(opened.details, () => true), opened.details);
+	});
+	assert.equal((await burst(14)).isError, undefined, "queue another event before testing stop");
 	const beforeStop = sendStarts;
 	await feature.stopping!();
 	advance();
