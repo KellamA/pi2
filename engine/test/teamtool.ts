@@ -1275,6 +1275,28 @@ await test("a supplied hand-off title is stored with private provenance and mask
 	assert.ok([...mac, ...device].every((row) => !Object.hasOwn(row, "titleGiven")));
 }));
 
+await test("device masking restores both ends of a supplied title before matching known values", () => lists(async ({ run, list, doc }) => {
+	knowSecrets("teams title trim fixture", ["https:// Q7x!zK9-middle-TAIL9876", "https://M3v!jS2 payload-and-distinct-end"]);
+	const leading = await run(1, "leading-space", { ...msg, title: " Q7x!zK9-middle" });
+	// Known values are trimmed at registration, so a trailing space can complete a head, but never a foot.
+	const trailing = await run(1, "trailing-space", { ...msg, title: "M3v!jS2 " });
+	await run(1, "no-space", { ...msg, title: "No trim" });
+	const stored = (await doc())!, now = Date.now();
+	assert.deepEqual(stored.handoffs.h1?.titleTrim, [" ", ""]);
+	assert.deepEqual(stored.handoffs.h3?.titleTrim, ["", " "]);
+	assert.equal(Object.hasOwn(stored.handoffs.h5!, "titleTrim"), false);
+	const mac = projections.readHandoffRows(stored, root.team, now).rows;
+	const shown = (source: Readonly<HandoffsDoc>) => projections.handoffRowsForDevice(source, root.team, now, () => true).rows;
+	const phone = shown(stored);
+	assert.deepEqual(mac.map(({ title }) => title), ["Q7x!zK9-middle", "M3v!jS2", "No trim"]);
+	assert.deepEqual(phone.map(({ title }) => title), [SECRET_HIDDEN, SECRET_HIDDEN, "No trim"]);
+	const edited = structuredClone(stored);
+	Object.assign(edited.handoffs.h5!, { titleTrim: ["Not whitespace", ""] });
+	assert.deepEqual(shown(edited), phone, "an invalid trim tuple is ignored");
+	const read = await list(2, "trim-read", {}, {}, now);
+	assert.doesNotMatch(JSON.stringify({ mac, phone, leading, trailing, read }), /titleTrim/u);
+}));
+
 await test("device titles, messages and reports mask known values after the store scrubs home", () => calls(async ({ run, doc }) => {
 	const oldHome = process.env.HOME, home = "/fixture-accounts/team-home";
 	const long = `${home}/middle-fixture-words${home}`, short = `${home}/k9`;

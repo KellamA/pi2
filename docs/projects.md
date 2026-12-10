@@ -2404,6 +2404,7 @@ type Handoff = {
 	title: string;
 	titleGiven?: true; // Set for a supplied non-empty title; never sent in HandoffRow.
 	titleHomeAt?: number[]; // Offsets of the store's `~` replacements in the retained title.
+	titleTrim?: [string, string]; // The leading and trailing whitespace trimmed from a supplied title.
 	/** The work items it names, by list (15.6): from `message`'s `refs` and any later report's; at most 100 distinct items. */
 	refs: WorkRef[];
 	state: "open" | "done" | "failed" | "blocked" | "cancelled" | "ended";
@@ -2682,7 +2683,7 @@ type TeamRow = Omit<Team, "outsideTextIn" | "lookOverAllowed"> & {
 
 type TeamEventRows<T> = { rows: T[]; omitted: number };
 type AgentTextPreview = { textBy: "agent"; textCut?: true };
-type HandoffRow = Omit<Handoff, "titleGiven" | "titleHomeAt"> & {
+type HandoffRow = Omit<Handoff, "titleGiven" | "titleHomeAt" | "titleTrim"> & {
 	titleBy: "agent";
 	messages: (Pick<TeamMessage, "id" | "kind" | "text" | "outcome" | "at" | "given"> & AgentTextPreview)[];
 	earlierMessages: number;

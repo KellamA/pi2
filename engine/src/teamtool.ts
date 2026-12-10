@@ -20,6 +20,7 @@ export type Handoff = {
 	title: string;
 	titleGiven?: true;
 	titleHomeAt?: number[];
+	titleTrim?: [string, string];
 	refs: WorkRef[];
 	state: "open" | "done" | "failed" | "blocked" | "cancelled" | "ended";
 	thread: string[];
@@ -71,7 +72,7 @@ const byIdNumber = (a: { id: string }, b: { id: string }) => Number(a.id.slice(1
 
 type MessageFields = Pick<TeamMessage, "id" | "kind" | "text" | "outcome" | "at" | "given">;
 type HandoffRowMessage = MessageFields & { textBy: "agent"; textCut?: true };
-export type HandoffRow = Omit<Handoff, "titleGiven" | "titleHomeAt"> & { titleBy: "agent"; messages: HandoffRowMessage[]; earlierMessages: number };
+export type HandoffRow = Omit<Handoff, "titleGiven" | "titleHomeAt" | "titleTrim"> & { titleBy: "agent"; messages: HandoffRowMessage[]; earlierMessages: number };
 export type WatcherReportRow = Omit<TeamMessage, "homeAt"> & Pick<HandoffRowMessage, "textBy" | "textCut">;
 export type TeamEventRows<T> = { rows: T[]; omitted: number };
 type DeviceSees = (target: DeviceTarget) => boolean;
@@ -101,16 +102,19 @@ function scrubHome(source: string, home: string, prior: readonly number[] = []) 
 	return { text: parts.join("~"), homeAt };
 }
 
-export function maskForDevice(text: string, homeAt?: readonly number[]): string {
+export function maskForDevice(text: string, homeAt?: readonly number[], trim?: readonly [string, string]): string {
 	const home = homeFolder();
-	if (home === "" || !Array.isArray(homeAt) || homeAt.length === 0) return maskKeys(text);
+	const pad = Array.isArray(trim) && trim.length === 2 && [trim[0], trim[1]].every((s) => typeof s === "string" && !/\S/u.test(s)) ? trim : undefined;
+	const mask = (source: string) => maskKeys((pad?.[0] ?? "") + source + (pad?.[1] ?? ""));
+	const offsets = Array.isArray(homeAt) ? homeAt : [];
+	if (home === "" || (offsets.length === 0 && pad === undefined)) return mask(text);
 	let from = 0, original = "";
-	for (const at of homeAt) {
-		if (!Number.isInteger(at) || at < from || text[at] !== "~") return maskKeys(text);
+	for (const at of offsets) {
+		if (!Number.isInteger(at) || at < from || text[at] !== "~") return mask(text);
 		original += text.slice(from, at) + home;
 		from = at + 1;
 	}
-	return maskKeys(original + text.slice(from)).split(home).join("~");
+	return mask(original + text.slice(from)).split(home).join("~");
 }
 
 function previewText(source: string, limit: number, device: boolean | "masked", homeAt?: readonly number[]): Pick<HandoffRowMessage, "text" | "textBy" | "textCut"> {
@@ -191,7 +195,7 @@ const firstLine = (text: string) => text.trim().split(/\r?\n/u, 1)[0]!;
 function deviceTitle(row: Readonly<Handoff>, opener: TeamMessage | undefined): string {
 	if (opener === undefined || opener.id !== row.thread[0] || opener.kind !== "message" ||
 		opener.from.team !== row.from || opener.to !== row.to || opener.text.trim() === "") return "";
-	if (row.titleGiven === true) return previewText(row.title, 200, true, row.titleHomeAt).text;
+	if (row.titleGiven === true) return previewText(maskForDevice(row.title, row.titleHomeAt, row.titleTrim).trim(), 200, "masked").text;
 	// A secret can span lines, so mask before taking even the first line.
 	return previewText(firstLine(maskForDevice(opener.text, opener.homeAt)), 200, "masked").text;
 }
@@ -331,13 +335,14 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	const outcome = old !== undefined && kind === "report" ? call.outcome ?? "progress" : undefined;
 	let handoff: Handoff | undefined;
 	if (opening) {
-		const supplied = call.title?.trim();
+		const rawTitle = call.title ?? "", supplied = rawTitle.trim();
+		const titleTrim: [string, string] = [rawTitle.slice(0, rawTitle.length - rawTitle.trimStart().length), rawTitle.slice(rawTitle.trimEnd().length)];
 		const line = supplied || firstLine(text), start = text.length - text.trimStart().length;
 		const prior = supplied ? [] : homeAt.filter((at) => start <= at && at < start + line.length).map((at) => at - start);
 		const scrubbed = scrubHome(line, home, prior), title = cutText(scrubbed.text, 200);
 		const titleHomeAt = scrubbed.homeAt.filter((at) => at < title.length);
 		handoff = { id: `h${doc.next}`, projectId, from: from.team, to, title, ...(supplied ? { titleGiven: true } : {}),
-			...(titleHomeAt.length ? { titleHomeAt } : {}), refs: union([], refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
+			...(supplied && (titleTrim[0] || titleTrim[1]) ? { titleTrim } : {}), ...(titleHomeAt.length ? { titleHomeAt } : {}), refs: union([], refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
 	} else if (old !== undefined) {
 		const joined = union(old.refs, refs);
 		if (kind === "report" && joined.length > 100) throw new Error(`${old.id} already names 100 work items: it takes no more.`);
