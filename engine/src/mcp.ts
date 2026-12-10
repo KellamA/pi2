@@ -81,6 +81,7 @@ type Opened = { connection: Connection; tools: McpToolInfo[]; registrations: Too
 
 /** Compare by identity, not by name: two registrations across a reconnect never share a receipt. */
 export type McpToolReceipt = Readonly<{ serverId: string; name: string; readOnly: boolean }>;
+type DispatchCheck = (receipt: McpToolReceipt, api: ToolExecutionApi, context: Context) => Promise<string | undefined>;
 const receipts = new WeakMap<ToolRegistration, McpToolReceipt>();
 const byHome = new Map<string, McpServers>();
 const withReceipt = (registration: ToolRegistration, receipt: McpToolReceipt): ToolRegistration => {
@@ -91,8 +92,13 @@ const withReceipt = (registration: ToolRegistration, receipt: McpToolReceipt): T
 export class McpServers {
 	static forHome(home: string): McpServers | undefined { return byHome.get(home); }
 
+	#beforeDispatch?: DispatchCheck;
+
 	/** Piece 11's optional gate. The answer, if any, is the refusal to use on connection drift. */
-	beforeDispatch?: (receipt: McpToolReceipt, api: ToolExecutionApi, context: Context) => Promise<string | undefined>;
+	wireBeforeDispatch(check: DispatchCheck): void {
+		if (this.#beforeDispatch !== undefined) throw new Error("An MCP dispatch check is wired already.");
+		this.#beforeDispatch = check;
+	}
 
 	toolReceipts(): readonly McpToolReceipt[] {
 		return [...this.#live.values()].flatMap(({ registrations }) => registrations.map((registration) => receipts.get(registration)!));
@@ -315,6 +321,7 @@ export class McpServers {
 		for (const [home, servers] of byHome) if (servers === this) byHome.delete(home);
 		this.#stopped = true;
 		await Promise.all([...this.#connections].map((connection) => this.#close(connection, "pi² stopped while this call was running, so the call was stopped.")));
+		this.#beforeDispatch = undefined;
 	}
 
 	/** The variables a new server is added with, checked as `setVariable` checks one, before anything is kept. */
@@ -565,7 +572,7 @@ export class McpServers {
 					// through the same server or another tool, comes after it. Read-only ones still run side by side.
 					...(readOnly ? {} : { executionMode: "sequential" as const }),
 					execute: async (args, api, context) => {
-						const check = this.beforeDispatch;
+						const check = this.#beforeDispatch;
 						const drift = check === undefined ? undefined : await check(receipt, api, context);
 						// With no gate, a call waiting on approval still goes to the new connection, as before.
 						const current = this.#live.get(config.id)?.connection;

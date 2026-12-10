@@ -88,6 +88,11 @@ const stringList = (values: string[] | undefined): string[] => {
 };
 const serversOf = (agent: AgentProfile) => stringList(agent.mcpServers);
 const firstSource = (agent: AgentProfile, ownData: TeamsDoc["ownData"]) => serversOf(agent).find((id) => !Object.hasOwn(ownData === undefined ? {} : record(ownData), id));
+type ServerName = (serverId: string) => string | undefined;
+function topSourceRefusal(agent: AgentProfile, ownData: TeamsDoc["ownData"], serverName?: ServerName): string | undefined {
+	const source = firstSource(agent, ownData);
+	return source === undefined ? undefined : topSourceWords(agent.name, serverName?.(source) ?? source);
+}
 
 /** Walk only stored live records that reach the top. A pin is never part of this decision. */
 function liveTeams(projectId: string, entry: ProjectTeams): Team[] {
@@ -127,7 +132,7 @@ export async function markOutsideText(tx: Tx, teamId: string, conversationId: nu
 }
 
 /** Check a prospective source (wake-up or own-data setting), in the commit that would give it to the lead. */
-export async function sourceRefusal(tx: Tx, teamId: string): Promise<string | undefined> {
+export async function sourceRefusal(tx: Tx, teamId: string, serverName?: ServerName): Promise<string | undefined> {
 	const team = await storedTeamIn(tx, teamId);
 	const projectId = team?.projectId ?? teamId;
 	const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
@@ -139,8 +144,7 @@ export async function sourceRefusal(tx: Tx, teamId: string): Promise<string | un
 		const top = own((await tx.doc(Projects)).projects, projectId)?.orchestratorId;
 		const agent = top === undefined ? undefined : own((await tx.doc(Agents)).agents, top);
 		if (agent === undefined) return CHECK_FAILED;
-		const source = firstSource(agent, (await tx.doc(Teams) as TeamsDoc).ownData);
-		return source === undefined ? undefined : topSourceWords(agent.name, source);
+		return topSourceRefusal(agent, (await tx.doc(Teams) as TeamsDoc).ownData, serverName);
 	}
 	if (!live.some((one) => one.id === teamId) || !hasUnder(team, entry, live)) return undefined;
 	const agent = own((await tx.doc(Agents)).agents, team.lead);
@@ -190,7 +194,7 @@ const scope = (facts: Facts, id: number, retained: RetainedConversation) => {
 	const site = conversationSite(facts, id);
 	if (site?.current !== true) return retained.marked || retained.lead ? { block: CHECK_FAILED } : {};
 	if (retained.marked && site.team === undefined) return { block: CHECK_FAILED };
-	return whyOf(site.agent, site.team, site.project.id, facts.doc, facts.wakes, retained.marked).length > 0 ? { site } : {};
+	return { site, watching: whyOf(site.agent, site.team, site.project.id, facts.doc, facts.wakes, retained.marked).length > 0 };
 };
 
 const emptyDoc: TeamsDoc = { projects: {} };
@@ -226,17 +230,12 @@ export const watchers: Feature = (host, engine) => {
 		const tool = matching.length === 1 ? matching[0] : undefined;
 		return tool?.readOnly === true && serversOf(site.agent).includes(tool.serverId) ? tool : undefined;
 	};
-	const topCheck = (agent: AgentProfile, doc: TeamsDoc) => {
-		const id = firstSource(agent, doc.ownData);
-		if (id === undefined) return undefined;
-		const server = servers?.list().find((one) => one.id === id)?.name ?? id;
-		return topSourceWords(agent.name, server);
-	};
+	const serverName: ServerName = (id) => servers?.list().find((one) => one.id === id)?.name;
 	const topRefusal = async (tx: Tx, projectId: string, agentId: string) => {
 		const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
 		if (!preview || entry === undefined || liveTeams(projectId, entry).length === 0) return undefined;
 		const agent = own((await tx.doc(Agents)).agents, agentId);
-		return agent === undefined ? CHECK_FAILED : topCheck(agent, await tx.doc(Teams) as TeamsDoc);
+		return agent === undefined ? CHECK_FAILED : topSourceRefusal(agent, (await tx.doc(Teams) as TeamsDoc).ownData, serverName);
 	};
 	wireWatcher(async (teamId, tx) => {
 		// The teams store is live before any team can have standing. Do not make a document for a flat project.
@@ -288,6 +287,21 @@ export const watchers: Feature = (host, engine) => {
 		announce();
 	};
 
+	// HookApi and DocumentReader expose no read-only transaction. Bracket the reads with the session's synchronous
+	// publication stamp: even an A → B → A change to a policy document invalidates the sample. A second drift closes it.
+	let policyRevision: number | undefined;
+	const policyKinds = new Set([Teams.definition.kind, Projects.definition.kind, Agents.definition.kind, Wakeups.definition.kind]);
+	const committedScope = async (id: number, read: DocumentReader, context: Context) => {
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const revision = policyRevision;
+			if (revision === undefined) break;
+			const facts = await committedFacts(read, context);
+			const retained = await retainedTeamConversation(id, read);
+			if (revision === policyRevision) return scope(facts, id, retained);
+		}
+		throw new Error(CHECK_FAILED);
+	};
+
 	const checked = new Map<string, { callId: string; team: string; receipt: McpToolReceipt }>();
 	const checkedCall = (call: ToolHookCall, api: HookApi) => {
 		const prior = checked.get(String(api.taskId));
@@ -297,11 +311,10 @@ export const watchers: Feature = (host, engine) => {
 	const refusal = async (call: ToolHookCall, api: HookApi, context: Context, bind: boolean) => {
 		try {
 			const id = Number(api.conversationId);
-			const facts = await committedFacts(api, context);
-			const { block, site } = scope(facts, id, await retainedTeamConversation(id, api));
+			const { block, site, watching } = await committedScope(id, api, context);
 			if (block !== undefined) return block;
 			const prior = checked.get(String(api.taskId));
-			if (site === undefined) return prior === undefined ? undefined : CHECK_FAILED;
+			if (site === undefined || !watching) return prior === undefined ? undefined : CHECK_FAILED;
 			const action = (call.arguments as { action?: unknown } | undefined)?.action;
 			if (call.name === "work") return action === "list" || action === "show" ? undefined : WORK;
 			if (call.name === "team") return action === "report" ? undefined : REPORT;
@@ -316,22 +329,29 @@ export const watchers: Feature = (host, engine) => {
 			return `${call.name} is not open to ${site.agent.name}: it reads text from outside the project, so pi² lets it only list and show its lead's work, propose, report to the person and ask the person.`;
 		} catch { return CHECK_FAILED; }
 	};
-	if (servers !== undefined) servers.beforeDispatch = async (receipt, api, context) => {
+	servers?.wireBeforeDispatch(async (receipt, api, context) => {
 		try {
 			const prior = checked.get(String(api.taskId));
 			const id = Number(api.conversationId);
 			return await api.commit(async (tx) => {
 				const retained = await retainedTeamConversationIn(tx, id);
 				const facts = retained.preview ? await factsIn(tx, id) : { doc: emptyDoc, ...emptyFacts };
-				const { block, site } = scope(facts, id, retained);
+				const { block, site, watching } = scope(facts, id, retained);
 				if (block !== undefined) throw new DispatchRefusal(block);
 				if (site === undefined) {
 					if (prior !== undefined) throw new DispatchRefusal(CHECK_FAILED);
 					return undefined;
 				}
 				const denied = mcpRefusal(receipt.name, site.agent.name);
+				// Empty watcher reasons do not authorize a registration left over from an earlier agent configuration.
+				if (!serversOf(site.agent).includes(receipt.serverId)) throw new DispatchRefusal(denied);
+				const ownData = Object.hasOwn(facts.doc.ownData ?? {}, receipt.serverId);
+				if (!watching && ownData) {
+					if (prior !== undefined) throw new DispatchRefusal(CHECK_FAILED);
+					return undefined;
+				}
 				if (site.team === undefined || prior?.callId !== api.callId || prior.team !== site.team.id || prior.receipt !== receipt || selected(site, receipt.name) !== receipt) throw new DispatchRefusal(denied);
-				if (!Object.hasOwn(facts.doc.ownData ?? {}, receipt.serverId)) await markOutsideText(tx, site.team.id, id);
+				if (!ownData) await markOutsideText(tx, site.team.id, id);
 				return denied;
 			}, context);
 		} catch (error) {
@@ -339,26 +359,27 @@ export const watchers: Feature = (host, engine) => {
 			if (error instanceof DispatchRefusal) throw error;
 			throw new Error(CHECK_FAILED);
 		}
-	};
+	});
 
 	return {
 		start: async () => {
+			policyRevision = 0;
 			engine.harness().observeCommits({
 				advance: ({ changes }) => {
-					if (changes.some((one) => (one.type === "document" || one.type === "document.copy") && [Teams.definition.kind, Agents.definition.kind, Wakeups.definition.kind].includes(one.record.kind))) {
+					if (policyRevision !== undefined && changes.some((one) => (one.type === "document" || one.type === "document.copy") && policyKinds.has(one.record.kind))) {
+						policyRevision++;
 						void refreshRows().catch(() => engine.log(CHECK_FAILED));
 					}
 				},
-				end: () => {},
+				end: () => { policyRevision = undefined; },
 			});
 			await refreshRows();
 		},
 		narrowTools: async (names, id, read) => {
 			try {
-				const facts = await committedFacts(read, engine.context());
-				const { block, site } = scope(facts, id, await retainedTeamConversation(id, read));
+				const { block, site, watching } = await committedScope(id, read, engine.context());
 				if (block !== undefined) return new Set();
-				if (site === undefined) return undefined;
+				if (site === undefined || !watching) return undefined;
 				const tools = names.flatMap((name) => selected(site, name) ?? []);
 				return watcherToolNames(names, new Set(tools.map((tool) => tool.name)), tools);
 			} catch { return new Set(); }

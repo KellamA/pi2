@@ -265,9 +265,9 @@ test("watcher feature installed only in the fixture", async (t) => {
 	defineWakeKind("test-work", { carriesOutsideText: false } as Parameters<typeof defineWakeKind>[1]);
 	const ext = pi2Extension(host);
 	let nextTask = 0;
-	const invocation = (name: string, args: object = {}, id = 42, nested = false) => {
+	const invocation = (name: string, args: object = {}, id = 42, nested = false, read = snapshot) => {
 		const taskId = String(++nextTask), callId = `call-${taskId}`;
-		const api = { snapshot, commit, conversationId: id, taskId, callId, memo: async () => undefined } as unknown as HookApi & ToolExecutionApi;
+		const api = { snapshot: read, commit, conversationId: id, taskId, callId, memo: async () => undefined } as unknown as HookApi & ToolExecutionApi;
 		const call = { id: callId, name, arguments: args, ...(nested ? { parent: { taskId: "parent", callId: "script" } } : {}) } as ToolHookCall;
 		const gates = ext.hooks!.map(({ handlers }) => handlers as Partial<ToolHooks>).filter((hook) => hook.beforeTool !== undefined);
 		const check = (index: number) => gates[index]?.beforeTool?.(call, api, context);
@@ -280,7 +280,7 @@ test("watcher feature installed only in the fixture", async (t) => {
 		};
 		return { api, call, checkPolicy: () => check(1), checkApproval: () => check(2), before };
 	};
-	const keptByFeature = (id: number, names = [...watcherBuiltins, ...otherTools, mcpName]) => feature.narrowTools!(names, id, store as never);
+	const keptByFeature = (id: number, names = [...watcherBuiltins, ...otherTools, mcpName], read = snapshot) => feature.narrowTools!(names, id, { snapshot: read } as never);
 	const fork = (id: number) => commit((tx) => feature.forkRefusalIn!(tx, id));
 	const watcherIn = (id = WEB) => commit((tx) => isWatcher(id, tx));
 	const registration = () => servers.extension().tools!.find((one) => one.name === mcpName)!;
@@ -329,6 +329,39 @@ test("watcher feature installed only in the fixture", async (t) => {
 		assert.match(result!.diagnostics![0]!.message, /not open to Web/);
 		assert.equal(flags.approvals, 0);
 		assert.equal(calls, 0);
+	});
+
+	await t.test("offering and pre-approval retry once on any policy revision, and fail closed on a second drift", async () => {
+		// Change a committed document just after it was captured. Background row refreshes use the ordinary reader.
+		const during = (trigger: unknown, ...edits: (() => Promise<unknown>)[]) => async (token: unknown) => {
+			const value = await snapshot(token);
+			if (token === trigger) await edits.shift()?.();
+			return value;
+		};
+		for (const [doc, addSource] of [
+			[Teams, () => stage((value) => { delete value.ownData; })],
+			[Agents, () => commit((tx) => saveServers(tx, "web", ["mail"]))],
+			[Wakeups, () => commit((tx) => saveWake(tx))],
+		] as const) {
+			const ordinary = async () => {
+				reset(doc === Teams ? ["mail"] : []);
+				if (doc === Teams) await stage((value) => { value.ownData = { mail: 0 }; });
+			};
+			await ordinary();
+			assert.deepEqual([...(await keptByFeature(42, undefined, during(doc, addSource)))!], watcherBuiltins);
+			await ordinary();
+			const verdict = await invocation("read", {}, 42, false, during(doc, addSource)).checkPolicy();
+			assert.match(verdict?.block ?? "", /read is not open to Web/);
+		}
+		const add = () => commit((tx) => saveServers(tx, "web", ["mail"]));
+		const remove = () => commit((tx) => saveServers(tx, "web", []));
+		reset([]);
+		assert.deepEqual([...(await keptByFeature(42, undefined, during(Agents, add, remove)))!], []);
+		assert.deepEqual((await snapshot(Agents)).agents.web.mcpServers, [], "both sampled revisions changed, even though the original value returned");
+		reset([]);
+		await mustRefuse(invocation("read", {}, 42, false, during(Agents, add, remove)), CHECK_FAILED);
+		assert.deepEqual((await snapshot(Agents)).agents.web.mcpServers, []);
+		assert.equal(flags.approvals, 0);
 	});
 
 	await t.test("dispatchers refuse writes even if an alternate route bypasses the tool hook", async () => {
@@ -405,6 +438,57 @@ test("watcher feature installed only in the fixture", async (t) => {
 		assert.equal(calls, 3);
 	});
 
+	await t.test("unbound MCP dispatch rechecks a current lead, even with no watcher reasons", async (dispatchTest) => {
+		const ownData = async () => {
+			reset();
+			await stage((doc) => { doc.ownData = { mail: 0 }; });
+			await select(mcpName);
+			assert.equal(await watcherIn(), false);
+			const request = invocation(mcpName);
+			assert.equal(await request.before(), undefined);
+			return request;
+		};
+		const clearDeclaration = () => stage((doc) => { delete doc.ownData; });
+		const marks = async () => (await snapshot(Teams)).projects[PROJECT].teams[WEB].outsideTextIn;
+		const transitions = [
+			["standing gained by a newly external server", clearDeclaration, denied, undefined],
+			["standing gained by a committed mark", () => commit((tx) => markOutsideText(tx, WEB, 42)), denied, [42]],
+			["the lead's last source removed", async () => {
+				await clearDeclaration();
+				assert.equal(await watcherIn(), true);
+				await commit((tx) => saveServers(tx, "web", []));
+				assert.equal(await watcherIn(), false);
+			}, denied, undefined],
+			["preview switched off", () => stage((doc) => { doc.preview!.on = false; }), PREVIEW_OFF, undefined],
+		] as const;
+		for (const [reason, change, message, expected] of transitions) {
+			await dispatchTest.test(reason, async () => {
+				const request = await ownData();
+				const resolved = registration(), called = calls;
+				await change();
+				await assert.rejects(resolved.execute({}, request.api, context), { message });
+				assert.equal(calls, called, "no invocation and therefore no result, even to an unmarked lead");
+				assert.deepEqual(await marks(), expected, "no outside mark is written for a denied call");
+				assert.equal(flags.approvals, 0);
+			});
+		}
+		const request = await ownData();
+		const called = calls;
+		await registration().execute({}, request.api, context);
+		assert.equal(calls, called + 1, "the still-configured own-data server is ordinary");
+		assert.equal(await marks(), undefined);
+	});
+
+	await t.test("the MCP dispatch seam refuses a replacement and retains the first check", async () => {
+		reset();
+		let replacement = 0;
+		assert.throws(() => servers.wireBeforeDispatch(async () => { replacement++; return undefined; }), /MCP dispatch check is wired already/);
+		const called = calls;
+		await assert.rejects(registration().execute({}, invocation(mcpName).api, context), { message: denied });
+		assert.equal(calls, called);
+		assert.equal(replacement, 0);
+	});
+
 	await t.test("current, own, earlier, removed and look-over conversations; preview and fork fences", async () => {
 		reset();
 		assert.equal(await fork(42), FORK);
@@ -456,6 +540,21 @@ test("watcher feature installed only in the fixture", async (t) => {
 		await assert.rejects(commit((tx) => saveServers(tx, "top", ["mail", "other"], feature.agentSavingIn)), /Orchestrator has the tool server Other/);
 	});
 
+	await t.test("clearing top-team own data gives the configured server name, or the id without a resolver", async () => {
+		reset([]);
+		await commit((tx) => saveServers(tx, "top", ["mail"]));
+		await stage((doc) => { doc.ownData = { mail: 0 }; });
+		const name = (id: string) => servers.list().find((server) => server.id === id)?.name;
+		const words = (server: string) => `Orchestrator has the tool server ${server}, which brings in outside text: say on the Mac that it reads only your data, or take it from Orchestrator, before making a lead.`;
+		await commit(async (tx) => {
+			assert.equal(await sourceRefusal(tx, PROJECT, name), undefined);
+			await editTeams(tx, (doc) => { delete doc.ownData; });
+			assert.equal(await sourceRefusal(tx, PROJECT, name), words("Mail"));
+			assert.equal(await topRefusalIn(tx, PROJECT, "top"), words("Mail"));
+			assert.equal(await sourceRefusal(tx, PROJECT), words("mail"));
+		});
+	});
+
 	await t.test("source, tree, save, duplicate and restore retries refuse the whole commit", async () => {
 		reset([]);
 		flags.beforePublish = () => commit((tx) => putMember(tx, PROJECT, "member", WEB));
@@ -496,5 +595,10 @@ test("watcher feature installed only in the fixture", async (t) => {
 		}), { message: FORK });
 		assert.equal((await snapshot(Library)).conversations[92], undefined);
 		assert.deepEqual((await snapshot(Teams)).projects[PROJECT].teams[WEB].outsideTextIn, [42]);
+	});
+
+	await t.test("stopping clears the MCP dispatch check", async () => {
+		await servers.stop();
+		assert.doesNotThrow(() => servers.wireBeforeDispatch(async () => undefined));
 	});
 });
