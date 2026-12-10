@@ -1446,8 +1446,10 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 		[false, false, false, false],
 		"no list, the project's own, its repository's, and anything but work.* and github.*",
 	);
+	assert.equal(refused("work.act", { projectId: "p1", list: `pi2:${T1}` }), false, "a team's own visible list, work only");
 	for (const [method, params, what] of [
-		["work.act", { projectId: "p1", list: `pi2:${T1}` }, "a team's, which it may see"],
+		["github.refresh", { projectId: "p1", list: `pi2:${T1}` }, "GitHub still does not route by team"],
+		["work.act", { projectId: "p2", list: `pi2:${T1}` }, "a visible team list of another project"],
 		["work.list", { projectId: "p1", list: "gh:acme/other" }, "another project's"],
 		["work.act", { projectId: "p3", list: "pi2:p3" }, "a deleted project's"],
 		["work.act", { projectId: "p1", list: ["pi2:p1"] }, "not text"],

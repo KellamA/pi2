@@ -26,7 +26,7 @@ const bundle = standInApp();
 const setup = `import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { defineDoc } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
 import { FEATURES } from ${source("features.ts")};
-import { putMember, putTeam } from ${source("teams.ts")};
+import { Teams, putMember, putTeam } from ${source("teams.ts")};
 import { leadConversationMade, makeLeadConversation } from ${source("orchestrator.ts")};
 import { Library } from ${source("state.ts")};
 import { Projects } from ${source("projects.ts")};
@@ -56,11 +56,12 @@ FEATURES.push((host, engine) => {
 			await leadConversationMade(conversation);
 			return conversation;
 		},
-		pending: async ({ card, projectId, title }) => {
+		pending: async ({ card, projectId, title, team }) => {
 			const snapshot = (token) => engine.harness().snapshot(token, engine.context());
 			return { pending: (await snapshot(allowed))?.starts[card] ?? null,
 				child: Object.entries((await snapshot(Library)).conversations).find(([, meta]) => meta.title === title),
-				news: (await snapshot(Projects)).news[projectId] ?? [] };
+				news: (await snapshot(Projects)).news[projectId] ?? [],
+				...(team === undefined ? {} : { teamNews: (await snapshot(Teams))?.projects[projectId]?.news?.[team] }) };
 		},
 	};
 	const query = ${JSON.stringify(query)}, response = ${JSON.stringify(response)};
@@ -418,6 +419,44 @@ try {
 		} finally { db.close(); }
 	};
 	const checkouts = () => execFileSync("git", ["-C", repo, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+	const ownList = `pi2:${team}`;
+	await c.call("work.create", { projectId: project, title: "Legacy counter" });
+	const list = async (list?: string) => (await c.call("work.list", { projectId: project, list })).items;
+	const topBefore = await list();
+	assert.ok(topBefore.some((row: any) => row.id === 1));
+	assert.deepEqual(await c.call("work.create", { projectId: project, list: ownList, title: "Team counter" }), { id: 1 });
+	assert.equal((await c.call("work.act", { projectId: project, list: ownList, id: 1, action: "note", text: "Team note" })).item.notes[0].text, "Team note");
+	const newsBefore = await fixture("pending", { projectId: project, team });
+	assert.ok(newsBefore.teamNews.some((row: any) => row.kind === "work" && row.text === `Item ${ownList} #1 is open.`));
+	assert.ok(!newsBefore.news.some((row: any) => row.text.includes("Team counter") || row.text.includes(ownList)));
+	await c.call("conversation.open", { id: parent });
+	const branch = "team-start-anyway";
+	const beforeTeamChildren = c.children(parent).length;
+	const beforeTeamTrees = checkouts();
+	plan(95);
+	assert.match((await c.tool(parent, "work", { action: "assign", id: 1, agent: "Worker", title: "Team card", worktree: branch })).text, /Not started:/);
+	const teamCard = await c.until("the team assignment card", () => c.cards().find((row) => row.start.list === ownList && row.start.work === 1));
+	plan(95, reset, 96);
+	const teamHeld = await answer(c, teamCard.id);
+	assert.equal(teamHeld.held, true);
+	assert.notEqual(teamHeld.limit.id, teamCard.limit.id);
+	assert.equal(c.children(parent).length, beforeTeamChildren);
+	assert.equal((await fixture("pending", { card: teamCard.id, projectId: project, title: "Team card" })).child, undefined);
+	assert.equal(checkouts(), beforeTeamTrees);
+	assert.equal((await list(ownList))[0].takenBy, null);
+	assert.deepEqual(await list(), topBefore);
+	assert.deepEqual(await answer(c, teamCard.id), {});
+	await assert.rejects(answer(c, teamCard.id), { message: GONE });
+	const claimed = (await list(ownList))[0];
+	assert.equal(claimed.state, "in_progress");
+	assert.equal(claimed.takenBy.agentId, worker);
+	await c.until("the owning lead's assigned child", () => c.children(parent).length === beforeTeamChildren + 1);
+	assert.equal(Number((await fixture("pending", { card: teamCard.id, projectId: project, title: "Team card" })).child[0]), claimed.takenBy.conversationId);
+	assert.deepEqual(await list(), topBefore);
+	assert.match(checkouts(), /refs\/heads\/team-start-anyway/);
+	assert.ok(!c.cards().some((row) => row.id === teamCard.id));
+	plan(95);
+	console.log("ok  Start Anyway on team #1 holds on a new reading, then starts beneath the owning lead once without touching project #1");
 	for (const step of ["input", "worktree"]) {
 		const title = `Fenced after restart at ${step}`;
 		const taskToFence = "Never submit this pending start";

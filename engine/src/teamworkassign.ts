@@ -27,6 +27,7 @@ export type TeamAssignDeps = {
 	read: Reader; context: Context;
 	agentChange(target: AgentProfile): Promise<AgentChange>;
 	invocation?: TeamWorkInvocation;
+	checkIn?(tx: Tx): Promise<void>;
 	authorize?(): Promise<TeamWorkAuthorization>;
 	// A claimed, engine-stored card only. A request cannot supply readings.
 	card?: Card;
@@ -76,6 +77,7 @@ export async function prepareTeamAssignment(site: TeamWorkSite, by: Who, item: W
 		const binding = JSON.stringify([target, folder, ownerFolder, await pathOf(owner, tx)]);
 		if (!first && binding !== placement) throw changed();
 		placement = binding;
+		if (deps.checkIn !== undefined) await deps.checkIn(tx);
 		const live = first ? site : await recheckTeamWorkWriteIn(tx, project.id, by, "assign", list, site, invocation, authorization);
 		return { target: copy(target), folder, ownerFolder, live };
 	}

@@ -17,10 +17,11 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { applyOp, ASKED_CHANGED, checkOp, CHANGED_SINCE, Changes, type ChangesDoc, type Op, undoIn } from "../src/changes.ts";
+import { applyOp, ASKED_CHANGED, checkOp, CHANGED_SINCE, Changes, changes, type ChangesDoc, linesOf, type Op, undoIn } from "../src/changes.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { defaultProjectSettings, Projects, type Project } from "../src/projects.ts";
+import { defaultProjectSettings, Projects, projects, type Project } from "../src/projects.ts";
+import { forDevice } from "../src/remote.ts";
 import { Teams, teams, TEAM_SWITCHES, type Team } from "../src/teams.ts";
 import { localWork, TeamWork } from "../src/teamwork.ts";
 import { recordWork, Work, type WorkItem } from "../src/work.ts";
@@ -228,6 +229,25 @@ await withWorkUndo("list-undo", async (read, commit) => {
 		assert.deepEqual(await reads(), expectedRedo, `redo: ${list}`);
 	}
 	step("Undo and redo bind three identical #1s to their own lists; file numbers are not reused and the summary uses only the supplied name");
+
+	await commit(async (tx) => {
+		const tree = await tx.doc(Teams);
+		tree.preview = { on: true, at: 1 };
+		tree.projects[projectId]!.teams[webTeam]!.removedAt = 2;
+	});
+	const fixture = { harness: () => read, context: () => context, broadcast() {}, stateChanged() {}, log() {} } as unknown as Engine;
+	await projects({} as Host, fixture).start!();
+	await loadUndoTeams(read);
+	const feature = changes({} as Host, fixture);
+	await feature.start!();
+	const macLines = linesOf(undoAgent.conversationId);
+	assert.deepEqual(macLines.map(({ id }) => id), ids);
+	const sent = JSON.parse(forDevice(JSON.stringify({ event: "conversation", state: { projectChanges: macLines } }))!);
+	assert.deepEqual(sent.state.projectChanges, macLines.slice(0, 2));
+	const listed = await feature.handlers!["changes.list"]!({ projectId }, { device: { id: "phone" } }) as { changes: { id: number }[] };
+	assert.ok(listed.changes.some(({ id }) => id === ids[1]));
+	assert.ok(!listed.changes.some(({ id }) => id === ids[2]));
+	step("a hidden list's changes are absent from both device readings, including conversation state");
 });
 
 await withWorkUndo("refused-list-undo", async (read, commit) => {

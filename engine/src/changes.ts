@@ -37,7 +37,7 @@ import type { CommandRule } from "./rules.ts";
 import { Work, type WorkAction, type WorkItem, type WorkOperation } from "./work.ts";
 import { type AgentProfile, Agents, Library, runsAs } from "./state.ts";
 import { arrivedIn, arriveIn, reloadWakes } from "./wakes.ts";
-import { leadRefusal, putTeam, storedTeamIn, storedTeamOfAgentIn, TEAM_SWITCHES, type Team, type TeamSwitch, teamsOn } from "./teams.ts";
+import { deviceListRefused, deviceSeesWorkListIn, leadRefusal, putTeam, storedTeamIn, storedTeamOfAgentIn, TEAM_SWITCHES, type Team, type TeamSwitch, teamsOn } from "./teams.ts";
 import { TeamWork } from "./teamwork.ts";
 
 export type { Field } from "./reach.ts";
@@ -657,7 +657,7 @@ export async function record(tx: Tx, projectId: string, given: { by: ChangeBy; o
 	if (list.length > KEEP) list.splice(0, list.length - KEEP);
 	const project = (await tx.doc(Projects)).projects[projectId];
 	const own = given.by.kind === "agent" && project?.conversation === given.by.conversationId;
-	if (project !== undefined && !own && given.by.kind !== "allowed") await addNews(tx, projectId, { kind: "change", text: given.by.kind === "person" ? `${given.summary} (by the person)` : given.summary, ref: `change:${change.id}` });
+	if (project !== undefined && !own && given.by.kind !== "allowed" && workListOf(given.op) === undefined) await addNews(tx, projectId, { kind: "change", text: given.by.kind === "person" ? `${given.summary} (by the person)` : given.summary, ref: `change:${change.id}` });
 	return copy(change);
 }
 
@@ -690,6 +690,8 @@ export async function undoIn(tx: Tx, id: number, by: ChangeBy, who: Who, device?
 	if (refused !== undefined) throw new Error(refused);
 	const { projectId, change } = found!;
 	const inverse = change.inverse!;
+	const list = workListOf(inverse);
+	if (device !== undefined && list !== undefined && !await deviceSeesWorkListIn(tx, projectId, list)) throw new Error(CHANGED_SINCE);
 	if (who.kind === "agent" && inverse.kind === "team.change" && opWidens(inverse)) throw new Error("The person must allow this Undo first.");
 	// From a paired device: the agent's save the Undo makes holds a folder it puts back for the agent to read to what that
 	// device may add, at the write itself (agentrequests.ts, #1464).
@@ -863,6 +865,17 @@ async function answerRule(tx: Tx, need: Extract<StoredNeed, { kind: "rule" }>, a
 
 // ---- What the conversation is sent (projectChanges)
 
+const workListOf = (op: Op) => op.kind === "work.local" ? op.list : undefined;
+const seesChange = (projectId: string, change: Change) => [workListOf(change.op), change.inverse === null ? undefined : workListOf(change.inverse)]
+	.every((list) => list === undefined || !deviceListRefused("work.list", { projectId, list }));
+
+/** A conversation's state repeats its change summaries; filter them before masking, as for changes.list. */
+export function workChangeLinesForDevice(state: Record<string, unknown>): void {
+	if (!Array.isArray(state.projectChanges)) return;
+	const visible = new Set(Object.entries(current.projects).flatMap(([projectId, list]) => list.filter((change) => seesChange(projectId, change)).map(({ id }) => id)));
+	state.projectChanges = state.projectChanges.filter((line) => visible.has(line?.id));
+}
+
 /** One line of the conversation's record (3.12), as its state carries it. `need` is the request whose allowing made it (a change with no call of its own), `undoneAt` when it was undone; both null otherwise. */
 export type ChangeLine = { id: number; summary: string; undone: boolean; canUndo: boolean; noUndo: string | null; undoneAt: number | null; need: string | null };
 
@@ -940,7 +953,7 @@ export const changes: Feature = (host, engine) => {
 		state: (view, meta) => (meta?.projectId === undefined ? {} : { projectChanges: linesOf(view.conversation.id as unknown as number) }),
 		handlers: {
 			/** `{ projectId, before?, limit? }`: the project's changes, newest first, 50 by default. */
-			"changes.list": async (params) => {
+			"changes.list": async (params, connection) => {
 				if (typeof params.projectId !== "string") throw new Error("projectId must be a project's id");
 				const project = allProjects()[params.projectId];
 				if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${params.projectId}`);
@@ -948,7 +961,8 @@ export const changes: Feature = (host, engine) => {
 				if (params.limit !== undefined && !(Number.isInteger(params.limit) && (params.limit as number) >= 1 && (params.limit as number) <= KEEP)) throw new Error(`limit must be a whole number from 1 to ${KEEP}`);
 				const before = (params.before as number | undefined) ?? Number.POSITIVE_INFINITY;
 				const limit = (params.limit as number | undefined) ?? 50;
-				return { changes: changesOf(params.projectId).filter((change) => change.id < before).reverse().slice(0, limit) };
+				const device = (connection as Client | undefined)?.device;
+				return { changes: changesOf(params.projectId).filter((change) => change.id < before && (device === undefined || seesChange(params.projectId as string, change))).reverse().slice(0, limit) };
 			},
 			/** `{ id }`: the person's Undo of a change (3.12). Never checked against reach: the person's own. */
 			"changes.undo": async (params, connection) => {

@@ -99,6 +99,7 @@ import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
 import { Library, type Meta } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
+import { TeamWork, type TeamWorkDoc } from "../src/teamwork.ts";
 import { Wakeups, type WakeUp } from "../src/wakeups.ts";
 import { holdFirstConversationLookup } from "./heldconversation.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
@@ -5055,6 +5056,28 @@ FEATURES[pos] = (host, engine) => {
   };
   return feature;
 };
+import { work } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "work.ts")).href)};
+import { TeamWork } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teamwork.ts")).href)};
+import { Teams } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teams.ts")).href)};
+FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
+  const feature = work(host, engine), file = feature.handlers["work.create"];
+  feature.handlers["work.create"] = async (params, client) => {
+    const flag = ${JSON.stringify(standingMode)};
+    if (!client?.device || !existsSync(flag)) return file(params, client);
+    const mode = readFileSync(flag, "utf8"); rmSync(flag);
+    const store = engine.harness(), context = engine.context();
+    const snapshot = async () => JSON.stringify(await store.snapshot(TeamWork, context));
+    const before = await snapshot();
+    const flip = (away) => store.commit(async (tx) => {
+      if (mode === "revokedAt") (await tx.doc(Devices)).devices.find((row) => row.id === client.device.id).revokedAt = away ? Date.now() : null;
+      else (await tx.doc(Teams)).projects[params.projectId].teams[params.list.slice(4)].list = away ? "above" : "own";
+    }, context);
+    await flip(true);
+    try { return await file(params, client); }
+    finally { await flip(false); writeFileSync(${JSON.stringify(standingResult)}, String(before === await snapshot())); }
+  };
+  return feature;
+};
 const inert = { isCheck: false, carriesOutsideText: false, check: async () => {}, binding: async () => ({ digest: "test", handle: null }), run: async () => ({ found: [] }) };
 defineWakeKind("test-empty", inert);
 defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ when: spec.when, variableCount: spec.variables.length }) });
@@ -5087,13 +5110,14 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		if (child !== undefined) await stop(child);
 	};
 	/** Write `pi2.teams` with the engine stopped, in place of what it holds. */
-	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[]) => {
+	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[], work?: TeamWorkDoc) => {
 		const store = await Harness.open(await openNodeSqliteStorage(join(teamsHome, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 		await store.commit(async (tx) => {
 			const stored = (await tx.doc(Teams)) as unknown as Record<string, unknown>;
 			for (const key of Object.keys(stored)) delete stored[key];
 			Object.assign(stored, structuredClone(doc));
 			if (wakes !== undefined) (await tx.doc(Wakeups)).items = Object.fromEntries(wakes.map((wake) => [wake.id, wake]));
+			if (work !== undefined) (await tx.doc(TeamWork)).lists = work.lists;
 		}, context);
 		await store.close(context);
 	};
@@ -5173,6 +5197,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const forge = (await itsMac.call("projects.addAgent", { projectId: shop, template: "forge" })).id as string;
 		const hidden = (await itsMac.call("agents.duplicate", { id: forge })).id as string;
 		const { id: scoutChat } = await itsMac.call("conversation.create", { agentId: scout, model: { provider: "demo", modelId: "demo-1" } });
+		const { id: hiddenChat } = await itsMac.call("conversation.create", { agentId: hidden, model: { provider: "demo", modelId: "demo-1" } });
 		await stopIt();
 		const web = `t-${randomUUID()}`;
 		const gone = `t-${randomUUID()}`;
@@ -5195,7 +5220,10 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			lastRun: { at: 1, outcome: "failed", why: command }, failures: 1, offBecause: command, found: [], pending: [],
 			createdAt: 1, updatedAt: 1, createdBy: { kind: "person" } };
 		await storeTeams(stored, [wake, { ...wake, id: "u13", team: gone },
-			{ ...wake, id: "u14", kind: "work", spec: { list: `pi2:${gone}`, events: ["itemOpened"] } }]);
+			{ ...wake, id: "u14", kind: "work", spec: { list: `pi2:${gone}`, events: ["itemOpened"] } }], { lists: { [`pi2:${web}`]: { next: 2, items: {
+			1: { id: 1, title: "An unseen agent filed this", text: "Hidden author marker", state: "open", tier: null,
+				filedBy: { kind: "agent", agentId: hidden, conversationId: hiddenChat }, takenBy: null, notes: [], result: null, createdAt: 1, updatedAt: 1, closedAt: null },
+		} } } });
 		itsMac = await startIt();
 		const second = await until("the teams engine's second pi² Remote", () => (itsRemotes[1] !== undefined && itsRemotes[1].standIn !== null ? itsRemotes[1] : undefined), { over: ended });
 		await second.event("start");
@@ -5305,16 +5333,14 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		for (const [method, summary] of [["wakeups.turnOff", `Turned wake-up u12 of team ${web.slice(0, 8)} off (project ${shop.slice(0, 8)})`],
 			["wakeups.delete", `Deleted wake-up u12 of team ${web.slice(0, 8)} (project ${shop.slice(0, 8)})`]])
 			assert.ok((await logOf(method!)).some((entry) => entry.outcome === "done" && entry.summary === summary && entry.labels === undefined));
-		// Until pieces 6 and 7 route by list, a phone names only its project's own: a write with none, or that one, acts and
-		// is logged as today or by ids; any other list, seen or hidden, or a forged one, is refused before its handler as a
-		// list that does not exist, and logged as refused, never as done.
+		// Piece 6 opens the existing work rows for a visible team list only, not the GitHub rows.
 		const shopName = itsMac.events.projects.projects.find((one: any) => one.id === shop).name as string;
 		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, title: "Filed from the phone" })), "a legacy write");
 		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, list: `pi2:${shop}`, title: "Filed on the project's own list" })), "on the project's own list");
 		const forged = `pi2:${"f".repeat(90)}\n) (project ${shop}, list t-${"g".repeat(100)}`;
 		// A key that spans the 60th character: masked whole before the cut, in the answer and in the log's `why` alike.
 		const spanning = `pi2:${"s".repeat(40)} sk-ant-api03-${"k".repeat(40)}`;
-		for (const list of [`pi2:${web}`, `pi2:${gone}`]) assert.equal((await phone.ask("work.act", { projectId: shop, list, id: 1, action: "close" })).error, `Unknown list: ${list}`);
+		for (const list of [`pi2:t-${randomUUID()}`, `pi2:${gone}`]) assert.equal((await phone.ask("work.act", { projectId: shop, list, id: 1, action: "close" })).error, `Unknown list: ${list}`);
 		for (const list of [forged, spanning]) {
 			const refusal = (await phone.ask("work.act", { projectId: shop, list, id: 1, action: "close" })).error as string;
 			assert.ok(refusal.startsWith("Unknown list: pi2:") && [...refusal.slice("Unknown list: ".length)].length <= 60 && !/[\n]|sk-ant|kkk/.test(refusal), refusal);
@@ -5332,6 +5358,33 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			assert.deepEqual({ action, summary, why, outcome, logFormat, labels }, { action: "Acted on work", summary: "Acted on work", why: "Unknown list.", outcome: "refused", logFormat: 1, labels: undefined });
 		}
 		assert.ok(!onDiskIn(teamsHome, (entry) => typeof entry.why === "string" && /sk-ant|kkkk/.test(entry.why)), "and on disk");
+		const target = { projectId: shop, list: `pi2:${web}` };
+		const wireWork = () => second.sessionLines.get(phone.session)?.findLast((line) => line.event === "work" && line.lists !== undefined);
+		assert.deepEqual((await until("work greeting with lists", wireWork, { over: ended })).lists[target.list], []);
+		assert.equal((await itsMac.call("work.list", target)).items[0].filedBy.conversationId, hiddenChat);
+		assert.deepEqual((await phone.ask("work.list", target)).result, { items: [], readAt: null });
+		assert.equal((await phone.ask("work.act", { ...target, action: "close", id: 1 })).error, "Unknown work item: #1");
+		assert.equal((await itsMac.call("work.list", target)).items[0].state, "open");
+		assert.deepEqual((await phone.ask("work.create", { ...target, title: "Phone team item" })).result, { id: 2 });
+		const noted = await phone.ask("work.act", { ...target, action: "note", id: 2, text: "Phone note" });
+		assert.equal(noted.result?.item?.notes[0]?.text, "Phone note");
+		const assignment = { ...target, action: "assign", id: 2, agentId: forge, worktree: false };
+		assert.deepEqual(await mailbox(second, "work.act", assignment), { outcome: "refused", why: ONLY_ON_THE_MAC });
+		assert.ok((await phone.ask("work.act", { ...assignment, confirmLimit: "old-reading" })).result?.conversation);
+		const delivered = await until("team work broadcast", () => {
+			const items = wireWork()?.lists?.[target.list];
+			return items?.[0]?.state === "in_progress" ? items : undefined;
+		}, { over: ended });
+		assert.deepEqual(delivered.map((item: any) => item.id), [2]);
+		assert.equal((await itsMac.call("work.list", { projectId: shop })).items[0].state, "open");
+		assert.equal((await phone.ask("github.refresh", target)).error, `Unknown list: ${target.list}`);
+		assert.equal((await phone.ask("work.create", { projectId: "p-does-not-own-it", list: target.list, title: "Foreign" })).error, `Unknown list: ${target.list}`);
+		for (const [mode, error] of [["detached", `Unknown list: ${target.list}`], ["revokedAt", "No such device is paired with this Mac."]]) {
+			writeFileSync(standingMode, mode!);
+			assert.equal((await phone.ask("work.create", { ...target, title: "Must not be filed" })).error, error);
+			assert.equal(readFileSync(standingResult, "utf8"), "true");
+			rmSync(standingResult);
+		}
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
 		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names only admitted lists by id; off refused while a lead is there");

@@ -452,9 +452,13 @@ async function startSiteIn(tx: Tx, caller: TeamCaller, site: TeamWriteSite, call
 }
 
 /** No offering, admission, delivery or projection. The tool task supplies identity, never the model. */
-export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, resolveRef: ResolveTeamRef,
+let prepareWorkRefs: ((site: TeamWriteSite) => Promise<ResolveTeamRef>) | undefined;
+export function wireWorkRefPreparation(prepare: NonNullable<typeof prepareWorkRefs>): void { prepareWorkRefs = prepare; }
+
+export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, resolveRef?: ResolveTeamRef,
 	askSwitch: typeof requireSwitch = requireSwitch): Promise<TeamWriteResult> {
 	const { api, context, conversationId, task, callId } = site;
+	const resolve = resolveRef ?? (prepareWorkRefs === undefined ? async () => undefined : await prepareWorkRefs(site));
 	const { action } = args;
 	const key = teamCallKey(callId);
 	await api.commit((tx) => checkTeamCallerIn(tx, conversationId, action), context);
@@ -469,9 +473,9 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 		const caller = await checkTeamCallerIn(tx, conversationId, action);
 		if (action === "report" || action === "cancel") {
 			const replay = (await tx.doc(TeamCallReceipts, task)).results[key];
-			return { receipt: replay !== undefined ? ownedReceipt(replay, fromFor(caller, site)) : await writePrepared(tx, task, await prepare(tx, caller, site, frozen, resolveRef)) };
+			return { receipt: replay !== undefined ? ownedReceipt(replay, fromFor(caller, site)) : await writePrepared(tx, task, await prepare(tx, caller, site, frozen, resolve)) };
 		}
-		const prepared = await prepare(tx, caller, site, frozen, resolveRef);
+		const prepared = await prepare(tx, caller, site, frozen, resolve);
 		return { question: startQuestion(prepared.call), call: prepared.call, site: await startSiteIn(tx, caller, site, prepared.call) };
 	}, context);
 	if (plan.receipt !== undefined) return resultOf(plan.receipt);
@@ -483,7 +487,7 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 		if (replay !== undefined) return resultOf(ownedReceipt(replay, fromFor(caller, site)));
 		if (await startSiteIn(tx, caller, site, plan.call) !== plan.site) throw new Error(PERMISSION_CHANGED);
 		await checkSwitchIn(tx, { conversationId, task: String(task), call: callId }, "startAgents", permission);
-		const prepared = await prepare(tx, caller, site, frozen, resolveRef, true);
+		const prepared = await prepare(tx, caller, site, frozen, resolve, true);
 		if (!isDeepStrictEqual(prepared.call, plan.call)) throw new Error(PERMISSION_CHANGED);
 		return resultOf(await writePrepared(tx, task, { ...prepared, call: plan.call }));
 	}, context);
