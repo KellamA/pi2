@@ -928,8 +928,9 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 	let committed: Readonly<HandoffsDoc> | undefined, revision = 0, stopped = false;
 	let timer: ReturnType<typeof setTimeout> | undefined, pending: boolean | undefined;
 	let refreshing: Promise<void> | undefined, refreshEvent: boolean | undefined;
-	// Keep the last lists usable on a read failure without resolving transcript links from them.
-	let linksReadable = false;
+	// Keep the last lists usable while transcript links wait for a read of the newest publication.
+	let publication = 0, linksReadable = false;
+	let observer: ReturnType<Harness["observeCommits"]> | undefined;
 	const readCommitted = () => linksReadable ? committed : undefined;
 	const readSites = new WeakMap<object, Readonly<HandoffsDoc> | undefined>();
 	const snapshotAt = (site: object) => {
@@ -953,14 +954,14 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 	const refresh = async (force?: boolean | "links"): Promise<void> => {
 		if (stopped) return;
 		if (typeof force === "boolean") refreshEvent = force || refreshEvent === true;
-		const turn = ++revision;
+		const turn = ++revision, publishedAtStart = publication;
 		const reading = engine.harness().snapshot(Handoffs, engine.context());
 		refreshing = reading.then((found) => {
 			if (stopped) return;
 			// If a later read supersedes this one, the opening result must still wait for publication.
 			if (turn !== revision) return refreshing;
 			committed = found;
-			linksReadable = true;
+			linksReadable = observer !== undefined && publishedAtStart === publication;
 			const next = refreshEvent;
 			refreshEvent = undefined;
 			if (force === undefined) announceHandoffs();
@@ -1027,9 +1028,22 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 				throw error;
 			}
 		},
-		start: () => refresh(),
+		start: () => {
+			observer = engine.harness().observeCommits({
+				advance: ({ changes }) => {
+					if (!changes.some((change) => (change.type === "document" || change.type === "document.copy") && change.record.kind === Handoffs.definition.kind)) return;
+					publication++;
+					linksReadable = false;
+					void refreshed("links");
+				},
+				end: () => { observer = undefined; linksReadable = false; },
+			});
+			return refresh();
+		},
 		stopping: async () => {
 			stopped = true;
+			observer?.detach();
+			linksReadable = false;
 			clearTimeout(timer);
 			if (committedHandoffs === readCommitted) committedHandoffs = undefined;
 		},
