@@ -59,6 +59,7 @@ import {
 	pinTeamIn,
 	refLine,
 	resolveItem,
+	recordOutsideTextIn,
 	retainedTeamConversation,
 	retainedTeamConversationIn,
 	TEAMS_PARTS,
@@ -4043,4 +4044,21 @@ FEATURES.push((host, engine) => {
 		app.close();
 		if (engine !== undefined) await stop(engine);
 	}
+}
+
+// The mark writer is a separate seam from replacing a team. It preserves the history, under preview off too.
+{
+	docs = fixture();
+	const id = `t-${randomUUID()}`;
+	const team = { id, projectId: "p1", lead: "web", conversation: 21, earlier: [17], outsideTextIn: [17] };
+	docs.set(Teams, { projects: { p1: { teams: { [id]: team }, members: { web: id }, news: {} } } });
+	const tx = commitOver(docs);
+	assert.equal(await recordOutsideTextIn(tx, id, 22), false);
+	assert.equal(await recordOutsideTextIn(tx, id, 21), true);
+	assert.equal(await recordOutsideTextIn(tx, id, 21), true);
+	assert.deepEqual(team.outsideTextIn, [17, 21]);
+	assert.equal((await retainedTeamConversationIn(tx, 17)).marked, true);
+	assert.equal((await retainedTeamConversationIn(tx, 21)).marked, true);
+	assert.equal((await retainedTeamConversationIn(tx, 22)).marked, false);
+	step("the outside-text mark writer is current-only and idempotent, without dropping earlier marks");
 }
