@@ -9,6 +9,8 @@ import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { DEFAULT_ORCHESTRATOR, PROJECT_ARCHIVED, Projects } from "../src/projects.ts";
+import { TEAM_SWITCHES, Teams, type Team } from "../src/teams.ts";
+import { TeamWork } from "../src/teamwork.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents } from "../src/state.ts";
 import { recordWork, Work, type WorkItem } from "../src/work.ts";
@@ -49,12 +51,15 @@ class Client extends EngineClient {
 		await this.call("submit", { id, text: `/tool work ${JSON.stringify({ action, ...args })}` });
 		return this.until(`work ${action} in ${id}`, () => !this.conversations.get(id)?.state.busy && results().length > before && results().at(-1));
 	}
-	async offered(id: number) {
+	async fullPrompt(id: number): Promise<string> {
 		const answers = () => this.conversations.get(id)?.items.filter((item: any) => item.kind === "assistant") ?? [];
 		const before = answers().length;
 		await this.call("submit", { id, text: "/system full" });
 		const answer = await this.until(`tools in ${id}`, () => !this.conversations.get(id)?.state.busy && answers().length > before && answers().at(-1).text);
-		return JSON.parse(answer.slice(5)).tools.some((tool: { name: string }) => tool.name === "work");
+		return answer;
+	}
+	async offered(id: number) {
+		return JSON.parse((await this.fullPrompt(id)).slice(5)).tools.some((tool: { name: string }) => tool.name === "work");
 	}
 }
 
@@ -459,6 +464,38 @@ try {
 	await client.call("projects.delete", { id: projectId });
 	await assert.rejects(client.call("work.list", { projectId }), /Unknown project/);
 	step("work and news survive restart, and archived/deleted projects cannot change work");
+
+	const { id: compatible, conversation } = await client.call("projects.create", { folder: null, name: "Compatibility" });
+	await client.call("work.create", { projectId: compatible, title: "Compatibility item" });
+	await client.call("conversation.open", { id: conversation });
+	const beforePrompt = await client.fullPrompt(conversation);
+	const greeting = async (connection: Client) => JSON.stringify(await connection.until("compatibility greeting", () => connection.events.work?.projects[compatible] && connection.events.work));
+	const beforeGreeting = await greeting(client);
+	await client.call("teams.setPreview", { on: true });
+	assert.equal(await client.fullPrompt(conversation), beforePrompt, "preview on, project never teamed: prompt and tool definitions");
+	const flat = await Client.connect(engine, home);
+	try { assert.equal(await greeting(flat), beforeGreeting, "preview on, project never teamed: work wire bytes"); }
+	finally { flat.close(); }
+	let workBytes!: string;
+	await offline(async (harness) => {
+		workBytes = JSON.stringify(await harness.snapshot(Work, context));
+		await harness.commit(async (tx) => {
+			const doc = await tx.doc(Teams), id = "t-10000000-0000-4000-8000-000000000001";
+			const project = (await tx.doc(Projects)).projects[compatible]!;
+			doc.preview = { on: false, at: 1 };
+			doc.projects[compatible] = { members: {}, news: {}, teams: { [id]: { id, projectId: compatible, lead: project.orchestratorId,
+				above: compatible, conversation: null, earlier: [], list: "own", madeBy: { kind: "person" }, createdAt: 1, updatedAt: 1,
+				withoutAsking: Object.fromEntries(TEAM_SWITCHES.map((key) => [key, false])) as Team["withoutAsking"] } } };
+		}, context);
+	});
+	assert.equal(await greeting(client), beforeGreeting, "preview off with retained teams: work wire bytes");
+	await client.call("conversation.open", { id: conversation });
+	assert.equal(await client.fullPrompt(conversation), beforePrompt, "preview off with retained teams: prompt and tool definitions");
+	await offline(async (harness) => {
+		assert.equal(JSON.stringify(await harness.snapshot(Work, context)), workBytes, "stored work bytes unchanged");
+		assert.equal(await harness.snapshot(TeamWork, context), undefined);
+	});
+	step("flat and preview-off work greetings, prompts and stored bytes are unchanged");
 } finally {
 	peer?.close();
 	client?.close();

@@ -8,7 +8,8 @@ import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import { isPutAway } from "./archive.ts";
-import { giveWorktree, startedWords, titleOf } from "./extensions.ts";
+import type { Client } from "./clients.ts";
+import { giveWorktree, startedWords, titleOf, type Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { addNews, allProjects, inProject, type LimitReading, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type SwitchName, type SwitchPermission, type Who } from "./projects.ts";
 import { admit, limitError, limitRefusal, rememberReading } from "./projectlimits.ts";
@@ -18,10 +19,11 @@ import { locate, rootOf } from "./look.ts";
 import { handOffWords, reportRun, stageReportRun } from "./reports.ts";
 import { conversationScratch, SCRATCH_VARIABLE } from "./scratch.ts";
 import { Agents, type Access, type AgentProfile, Library, type Meta, runsAs } from "./state.ts";
-import { listsOf, storedTeamIn, teamName, teamsOn, type ItemResolver, type ListsForDevice, type WorkRef } from "./teams.ts";
+import { addTeamNews, deviceSees, deviceSeesWorkListIn, listsOf, storedTeamIn, teamName, teamWorkOnNow, Teams, teamsEventIn, teamsOn, wireItemResolver, wireListsForDevice, type ItemResolver, type ListsForDevice, type WorkRef } from "./teams.ts";
+import type { TeamAssignArgs, TeamAssignDeps } from "./teamworkassign.ts";
 import type { ResolveTeamRef } from "./teamtool.ts";
 import { localWork, resolveLocalWorkItemIn, TeamWork } from "./teamwork.ts";
-import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAuthorization, type TeamWorkSite } from "./teamworkpolicy.ts";
+import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAction, type TeamWorkAuthorization, type TeamWorkSite } from "./teamworkpolicy.ts";
 import { Wakes, watch } from "./wakes.ts";
 import { branchSlug, removeWorktree, repoOf, subChatBranch, subChatFolder, worktreeOf } from "./worktrees.ts";
 
@@ -128,7 +130,8 @@ export type GithubAssign = {
 export type WorkGate = { site: string; list: string; permission?: SwitchPermission };
 
 const legacyList = (project: Project) => project.repository === null ? `pi2:${project.id}` : `gh:${project.repository.owner}/${project.repository.name}`;
-export type GithubWriting = { call?: Call; gate?: WorkGate; assign?: GithubAssign };
+type WorkCheck = (tx: Tx) => Promise<void>;
+export type GithubWriting = { call?: Call; gate?: WorkGate; assign?: GithubAssign; checkIn?: WorkCheck };
 
 /** What github.ts (#468) supplies for a project with a repository attached. */
 export type GithubWork = {
@@ -193,6 +196,7 @@ export function listWorkBackend(engine: Engine, writing: ListWorkWriting = {}): 
 			if (site === undefined || target.owner !== site.target.owner) throw new Error(PERMISSION_CHANGED);
 			const invocation = call === undefined ? undefined : { task: String(call.api.taskId), call: call.api.callId };
 			const apply = async (tx: Tx) => {
+				if (writing.checkIn !== undefined) await writing.checkIn(tx);
 				const checked = await recheckTeamWorkWriteIn(tx, target.project.id, by, action, target.list, site, invocation, authorization);
 				const { lead } = checked;
 				const payload = action === "file" && !checked.canSetTier ? { ...args, tier: undefined } : args;
@@ -209,7 +213,7 @@ export function listWorkBackend(engine: Engine, writing: ListWorkWriting = {}): 
 }
 
 /** Take only presence out of the store before the commits. Neither resolver snapshots or awaits GitHub in a commit. */
-export async function prepareWorkResolvers(read: DocumentReader, context: Context): Promise<{ resolveWorkRefForTeamIn: ResolveTeamRef; resolveWorkItemIn: ItemResolver }> {
+export async function prepareWorkResolvers(read: Pick<DocumentReader, "snapshot">, context: Context): Promise<{ resolveWorkRefForTeamIn: ResolveTeamRef; resolveWorkItemIn: ItemResolver }> {
 	const projectDoc = (await read.snapshot(Work, context)) !== undefined;
 	const teamDoc = (await read.snapshot(TeamWork, context)) !== undefined;
 	const resolveWorkItemIn: ItemResolver = (tx, ref) => {
@@ -263,8 +267,15 @@ function workWho(value: unknown): Who | undefined {
 type WorkActor = NonNullable<WorkItem["takenBy"]>;
 type WorkActorTeam = (conversationId: number) => string | undefined;
 
+function actorVisibility(sees: Parameters<ListsForDevice>[1], teamOfActor?: WorkActorTeam) {
+	return ({ conversationId }: WorkActor) => {
+		const team = teamOfActor?.(conversationId);
+		return team !== undefined && sees({ team });
+	};
+}
+
 // Rebuild the known row and nested fields; do not trust arbitrary additions from a stored document or an event.
-function workItemForDevice(value: unknown, seesActor: (actor: WorkActor) => boolean): WorkItem | undefined {
+export function workItemForDevice(value: unknown, seesActor = actorVisibility(deviceSees, actorTeam)): WorkItem | undefined {
 	const fields = workFields(value);
 	if (fields === undefined) return undefined;
 	const { id, title, text, state, tier, takenBy, notes, result, filedBy, createdAt, updatedAt, closedAt } = fields;
@@ -288,10 +299,7 @@ function workItemForDevice(value: unknown, seesActor: (actor: WorkActor) => bool
 
 function projectWorkLists(outside: WorkOutside, teamOfActor?: WorkActorTeam): ListsForDevice {
 	return (lists, sees) => {
-		const seesActor = ({ conversationId }: WorkActor) => {
-			const team = teamOfActor?.(conversationId);
-			return team !== undefined && sees({ team });
-		};
+		const seesActor = actorVisibility(sees, teamOfActor);
 		return Object.fromEntries(Object.entries(lists).flatMap(([list, items]) => {
 			if (!/^pi2:t-[^\p{C}\s]+$/u.test(list) || !sees({ list }) || !Array.isArray(items)) return [];
 			return [[list, items.flatMap((value) => {
@@ -588,7 +596,7 @@ export function workTransition(before: WorkItem | null, id: number, action: Work
 type Launched = { holder: NonNullable<WorkItem["takenBy"]>; note?: string };
 type Runner = (tx: Tx, project: Project, item: WorkItem) => Promise<Launched | { limit: LimitReading }>;
 export type Call = { api: ToolExecutionApi; context: Context };
-type Write = { call?: Call; launch?: Runner; gate?: WorkGate; assign?: GithubAssign };
+type Write = GithubWriting & { launch?: Runner };
 
 /** The line of news for a change to a work item. */
 export const workNewsText = (item: Pick<WorkItem, "id" | "title">, action: string, display?: WorkDisplay) =>
@@ -857,7 +865,7 @@ export function actedAnswer(action: Exclude<WorkAction, "assign">, item: WorkIte
  * kind of list expected; for an agent, its conversation current in the project, its access, its role, and the switch it
  * was asked about still the one that holds. Answers the project and the agents as stored.
  */
-export async function checkWriterIn(tx: Tx, projectId: string, by: Who, action: WorkAction, writing: { call?: Call; gate?: WorkGate }, onGithub: boolean): Promise<{ project: Project; agents: Record<string, AgentProfile> }> {
+export async function checkWriterIn(tx: Tx, projectId: string, by: Who, action: WorkAction, writing: { call?: Call; gate?: WorkGate; checkIn?: WorkCheck }, onGithub: boolean): Promise<{ project: Project; agents: Record<string, AgentProfile> }> {
 	const current = liveProject((await tx.doc(Projects)).projects[projectId], projectId, true);
 	if ((current.repository !== null) !== onGithub) throw new Error("The project's work list changed. Look at it again.");
 	const meta = by.kind === "agent" ? (await tx.doc(Library)).conversations[String(by.conversationId)] : undefined;
@@ -877,6 +885,7 @@ export async function checkWriterIn(tx: Tx, projectId: string, by: Who, action: 
 		}
 	}
 	if (by.kind === "agent" && (agents[by.agentId] === undefined || agents[by.agentId]?.removedAt !== undefined)) throw new Error(`Unknown agent: ${by.agentId}`);
+	if (writing.checkIn !== undefined) await writing.checkIn(tx);
 	return { project: current, agents };
 }
 
@@ -895,7 +904,7 @@ export async function syncWorkForInput(tx: Tx, id: ConversationId, meta: Meta | 
 
 function backendFor(engine: Engine, project: Project, writing: Write = {}): LegacyWorkBackend {
 	if (project.repository === null) return localWorkBackend(engine, writing);
-	const backend = githubWorkBackend(project, { call: writing.call, gate: writing.gate, assign: writing.assign });
+	const backend = githubWorkBackend(project, { call: writing.call, gate: writing.gate, assign: writing.assign, checkIn: writing.checkIn });
 	if (backend === undefined) throw new Error("GitHub work is not available yet.");
 	return backend;
 }
@@ -1018,21 +1027,284 @@ const toolText = (text: string) => [{ type: "text" as const, text }];
 const NO_SUBMIT = "This project has no current orchestrator conversation. Start one before assigning work.";
 const watchKey = (id: number) => `work:assign:${id}`;
 
+const otherRepository = "This team's GitHub work list is not available yet.";
+const startChanged = "The list changed while this was being started. Look at it again.";
+const teamOwned = (list: unknown): list is string => typeof list === "string" && list.startsWith("pi2:t-");
+const noOutside: WorkOutside = () => false;
+let teamRouting: ReturnType<typeof teamWorkParts> | undefined;
+let publishWork: ((force?: boolean) => void) | undefined;
+type LegacyMutate = (project: Project, by: Who, action: WorkAction, id: number | null, args: Record<string, unknown>, call?: Call,
+	onStarted?: (note: string | undefined) => void, check?: WorkCheck) => Promise<WorkItem>;
+let legacyMutation: LegacyMutate;
+let followLegacyAssignment: (item: WorkItem) => Promise<void>;
+let teamLists: Record<string, WorkItem[]> | undefined;
+let deviceStandingIn: typeof import("./remote.ts").liveDeviceStandingIn;
+let unknownListWords: typeof import("./devices.ts").unknownListWords;
+let actorTeams: ReadonlyMap<number, string> | undefined;
+const actorTeam: WorkActorTeam = (id) => actorTeams?.get(id);
+async function workActorsIn(tx: Tx, projects: Awaited<ReturnType<typeof teamsEventIn>>["projects"]) {
+	const agents = (await tx.doc(Agents)).agents, library = (await tx.doc(Library)).conversations;
+	const memberships = (await tx.doc(Teams)).projects;
+	const actors = new Map<number, string>();
+	for (const [id, meta] of Object.entries(library)) {
+		const projectId = meta.projectId, agent = runsAs(meta, agents);
+		if (projectId === undefined || projects[projectId] === undefined || agent === undefined || agents[agent]?.projectId !== projectId || agents[agent]?.removedAt !== undefined) continue;
+		const entry = memberships[projectId]!;
+		const team = Object.hasOwn(entry.members, agent) ? entry.members[agent] : Object.values(entry.teams).find((row) => row.lead === agent)?.id ?? projectId;
+		if (typeof team === "string") actors.set(Number(id), team);
+	}
+	return actors;
+}
+export async function itemProjectionIn(tx: Tx) {
+	const { projects } = await teamsEventIn(tx, "device", false);
+	const actors = await workActorsIn(tx, projects);
+	const teams = new Set(Object.entries(projects).flatMap(([top, row]) => [top, ...row.teams.map(({ id }) => id)]));
+	return (item: WorkItem) => workItemForDevice(item, (actor) => teams.has(actors.get(actor.conversationId) ?? ""));
+}
+
+function teamWorkParts(host: Host, engine: Engine) {
+	const context = engine.context();
+	const read = engine.harness();
+	const commit = <T>(edit: (tx: Tx) => Promise<T>, call?: Call) => call === undefined ? read.commit(edit, context) : call.api.commit(edit, call.context);
+	const names = (id: string) => host.agent(id)?.name ?? id;
+	const invocationOf = (call?: Call) => call === undefined ? undefined : { task: String(call.api.taskId), call: call.api.callId };
+	const siteIn = async (tx: Tx, project: Project, by: Who, action: TeamWorkAction, requested: unknown, call?: Call, client?: Client) => {
+		if (client?.device !== undefined) {
+			const gone = await deviceStandingIn(tx, client);
+			if (gone !== undefined) throw new Error(gone);
+			const list = requested === undefined ? legacyList(project) : requested;
+			if (!await deviceSeesWorkListIn(tx, project.id, list)) throw new Error(unknownListWords(list));
+		}
+		return checkTeamWorkIn(tx, project.id, by, action, requested, invocationOf(call));
+	};
+	const again = (site: TeamWorkSite, call?: Call, client?: Client): WorkCheck => async (tx) => {
+		const now = await siteIn(tx, site.target.project, site.by, site.action, site.target.list, call, client);
+		if (now.binding !== site.binding) throw new Error(PERMISSION_CHANGED);
+	};
+	const stage = async (tx: Tx, site: TeamWorkSite, result: { before: WorkItem | null; item: WorkItem; note?: string }, call?: Call) => {
+		const { by, target, action } = site, { project, owner, list } = target, { before, item, note } = result;
+		const label = await workListLabelIn(tx, target);
+		let change: number | undefined;
+		if (JSON.stringify(before) !== JSON.stringify(item)) {
+			change = await recordWork(tx, { projectId: project.id, action: action as WorkAction, by, before, after: item, callId: call?.api.callId,
+				...(teamOwned(list) ? { list } : {}), listName: label.listName });
+			if (owner === project.id) await workNews(tx, project, by, workNewsText(item, action, { label, outside: noOutside }), String(item.id));
+			else if (by.kind !== "agent" || by.conversationId !== site.lead.conversationId) {
+				await addTeamNews(tx, owner, { kind: "work", ...teamWorkNewsLine(item, { label, outside: noOutside }) });
+			}
+		}
+		if (call !== undefined) await workReceipt(tx, call, { item, change, note, ...label });
+	};
+	const prepareAssign = async (site: TeamWorkSite, item: WorkItem, args: Record<string, unknown>, call?: Call,
+		authorize?: TeamAssignDeps["authorize"], card?: TeamAssignDeps["card"], checkIn?: WorkCheck) =>
+		(await import("./teamworkassign.ts")).prepareTeamAssignment(site, site.by, item, args as TeamAssignArgs, {
+			read: call?.api ?? read, context: call?.context ?? context, invocation: invocationOf(call), authorize, card, checkIn,
+			agentChange: (target) => host.agentChange(target, { subChat: true }), outside: () => false,
+			overBudget: () => engine.overBudget(), log: (...words) => engine.log(...words),
+		});
+	const run = async (site: TeamWorkSite, action: WorkAction, id: number | null, args: Record<string, unknown>, call?: Call, client?: Client) => {
+		const { target, by } = site;
+		const check = again(site, call, client);
+		const recheck: WorkCheck = client?.device === undefined || id === null || !teamOwned(target.list) ? check : async (tx) => {
+			await check(tx);
+			if (!(await itemProjectionIn(tx))(await localWork.showIn(tx, target, id))) throw unknownItem(id);
+		};
+		let note: string | undefined;
+		if (target.list.startsWith("gh:")) {
+			if (target.list !== legacyList(target.project) || target.owner !== target.project.id) throw new Error(otherRepository);
+			const item = await legacyMutation(target.project, by, action, id, args, call, (value) => { note = value; }, recheck);
+			if (action === "assign") await followLegacyAssignment(item);
+			return { item, note };
+		}
+		if (action === "assign" && site.lead.conversationId === null) throw new Error("This list's lead has no current conversation. It needs one before work can be assigned there.");
+		const before = id === null || table[action].switch === undefined ? undefined : await commit(async (tx) => {
+			await recheck(tx);
+			return localWork.showIn(tx, target, id);
+		}, call);
+		const authorize = async (): Promise<TeamWorkAuthorization> => {
+			if (site.switchName === undefined) return { site, permission: { ok: true, by: "switch" } };
+			const label = workNumber(id ?? 0, await commit((tx) => workListLabelIn(tx, target), call));
+			const who = typeof args.agentId === "string" ? names(args.agentId) : "";
+			const what = action === "assign" ? `Start ${who} on work ${label} “${before!.title}”?` : action === "file" ? `File work “${workTitle(stringOf(args, "title"))}”?` : `${action === "finish" ? "Finish" : "Close"} work ${label} “${before!.title}”?`;
+			const permission = await requireSwitch({ conversationId: by.kind === "agent" ? by.conversationId : 0, id: String(call!.api.taskId), callId: call!.api.callId,
+				tool: "work", arguments: { action, id, ...args }, ...call! }, site.switchName, what);
+			if (!permission.ok) throw new Error(permission.reason);
+			return { site, permission };
+		};
+		if (action !== "assign") {
+			const authorization = by.kind === "agent" ? await authorize() : undefined;
+			return { item: await listWorkBackend(engine, { call, site, authorization, checkIn: recheck, appliedIn: (tx, checked, done) => stage(tx, checked, done, call) }).apply(target, action, id, by, args) };
+		}
+		const assignment = await prepareAssign(site, before!, args, call, authorize, undefined, recheck);
+		let committed = false;
+		try {
+			const launched = await commit(async (tx) => {
+				const result = await assignment.launchIn(tx);
+				if (!("limit" in result)) await stage(tx, site, result, call);
+				else if (call !== undefined) await workReceipt(tx, call, { item: null, list: target.list, refused: limitRefusal(result.limit, true) });
+				return result;
+			}, call);
+			committed = true;
+			if ("limit" in launched) throw by.kind === "person" ? limitError(launched.limit) : new Error(limitRefusal(launched.limit, true));
+			return launched;
+		} finally { await assignment.settle(committed); }
+	};
+	const card = async (need: NonNullable<TeamAssignDeps["card"]>, device?: string) => {
+		if (device !== undefined) throw new Error(startChanged); // This seam has no authenticated live session proof.
+		const project = allProjects()[need.projectId];
+		if (project === undefined) throw new Error(startChanged);
+		const site = await commit((tx) => siteIn(tx, project, whoPerson, "assign", need.start.list)).catch(() => { throw new Error(startChanged); });
+		const item = await commit((tx) => localWork.showIn(tx, site.target, need.start.work!));
+		const assignment = await prepareAssign(site, item, { agentId: need.start.agentId }, undefined, undefined, need);
+		return { value: { site, assignment }, settle: (committed: boolean) => assignment.settle(committed) };
+	};
+	return { read, context, commit, siteIn, again, stage, card, run, names };
+}
+
+const routed = (projectId: unknown, list: unknown) => teamRouting !== undefined && (teamOwned(list) || (typeof projectId === "string" && teamWorkOnNow(projectId)));
+
+async function personWork(project: Project, action: WorkAction | "list", args: Record<string, unknown>, client?: Client) {
+	const { commit, siteIn, again, run } = teamRouting!;
+	const requested = args.list;
+	if (!teamWorkOnNow(project.id)) throw new Error(unknownListWords(requested));
+	const site = await commit((tx) => siteIn(tx, project, whoPerson, action, requested, undefined, client));
+	if (action === "list") {
+		const states = filtered(args.states), target = site.target;
+		const check = again(site, undefined, client);
+		const onGithub = target.list.startsWith("gh:");
+		let items: WorkItem[];
+		if (!onGithub) items = await commit(async (tx) => {
+			await check(tx);
+			const raw = await localWork.listIn(tx, target, { states });
+						if (!teamOwned(target.list) || client?.device === undefined) return raw;
+			const show = await itemProjectionIn(tx);
+			return raw.flatMap((item) => show(item) ?? []);
+		});
+		else {
+			try { items = await githubListShim(githubWorkBackend).list(target, { states }); }
+			finally { await commit(check).catch(() => { throw new Error(PERMISSION_CHANGED); }); }
+		}
+		return { items, readAt: onGithub ? github?.readAt(project) ?? null : null };
+	}
+	const id = action === "file" ? null : numberId(args.id);
+	const result = await run(site, action, id, args, undefined, client);
+	if (action === "file") return { id: result.item.id };
+	const item = client?.device !== undefined && teamOwned(site.target.list) ? await commit(async (tx) => {
+		if (!await deviceSeesWorkListIn(tx, project.id, site.target.list)) return;
+		return (await itemProjectionIn(tx))(result.item);
+	}) : result.item;
+	if (item === undefined) return {};
+	return action !== "assign" ? { item } : { item, conversation: item.takenBy!.conversationId, ...(result.note === undefined ? {} : { note: result.note }) };
+}
+
+export const teamWorkFeature: Feature = (host, engine) => {
+	const variant = createTeamWorkAdapters(async ({ action, id, list, ...args }, api, context) => {
+		try {
+			const route = teamRouting!;
+			const number = Number(api.conversationId), call = { api, context };
+			const project = inProject(number), agentId = runsAs(host.meta(api.conversationId), engine.agents());
+			if (project === undefined || agentId === undefined) throw new Error("Use work from a current conversation in this project.");
+			const by = { kind: "agent", agentId, conversationId: number } as const;
+			const selected = action === "list" || action === "show" || pullActions.includes(action) ? action as TeamWorkAction : actionOf(action);
+			const site = await route.commit((tx) => route.siteIn(tx, project, by, selected, list, call), call);
+			const { target, canSetTier } = site;
+			if (selected === "list" || selected === "show") return { output: toolText(await readWork(engine, project, selected, { ...args, id }, (text) => text, site, noOutside)) };
+			if (target.list.startsWith("gh:") && (target.owner !== project.id || target.list !== legacyList(project))) throw new Error(otherRepository);
+			const recheck = route.again(site, call);
+			if (target.list.startsWith("gh:")) await route.commit(async (tx) => {
+				await recheck(tx);
+				const receipt = await tx.doc(WorkCall, api.taskId), bound = receipt.finishTarget;
+				if (bound?.call === api.callId && (bound.project !== project.id || bound.list !== target.list)) throw new Error(PERMISSION_CHANGED);
+				receipt.finishTarget = { call: api.callId, project: project.id, list: target.list };
+			}, call);
+			const receipt = await workReceiptOf(call);
+			if (receipt !== undefined && (receipt.list ?? legacyList(project)) !== target.list) throw new Error(PERMISSION_CHANGED);
+			if (receipt?.refused !== undefined) throw new Error(receipt.refused);
+			if (receipt === undefined) await readTextFile(args, () => rootOf(api, host.scratchFolder(), context), () => conversationScratch(api.conversationId));
+			if (pullActions.includes(action)) {
+				if (github === undefined) throw new Error("GitHub work is not available yet.");
+				const done = await github.pull(project, action as PullAction, by, { id, ...args }, call, recheck);
+				return { output: toolText(done.text), ...(done.change === undefined ? {} : { details: { change: done.change } }) };
+			}
+			const act = selected as WorkAction;
+			const tierOmitted = act === "file" && !canSetTier && args.tier !== undefined;
+			if (tierOmitted) delete args.tier;
+			if (args.tier !== undefined && !isWorkTier(args.tier)) throw new Error("tier must be 1, 2, 3, or 4");
+			const assignmentArgs = act === "assign" && !target.list.startsWith("gh:") && receipt?.item == null ? { ...args, agentId: Object.values(engine.agents()).find((agent) => agent.projectId === project.id && agent.removedAt === undefined && (agent.id === args.agent || agent.name.toLowerCase() === args.agent?.toLowerCase()))?.id ?? args.agent ?? "" } : args;
+			const item = receipt?.item ?? (await route.run(site, act, act === "file" ? null : numberId(id), assignmentArgs, call)).item;
+			const done = await workReceiptOf(call), change = done?.change;
+			const label = done?.list === undefined ? await route.commit((tx) => workListLabelIn(tx, target), call) : { list: done.list, listName: done.listName };
+			const recorded: { change?: number } = change === undefined ? {} : { change };
+			if (act !== "assign") {
+				const text = actedAnswer(act, item, by, args, route.names, label);
+				return { output: toolText(text + (tierOmitted ? "\nFiled without a tier: only the list's lead sets tiers." : "")), details: { id: item.id, state: item.state, ...recorded } };
+			}
+			const holder = item.takenBy!, name = route.names(holder.agentId);
+			const title = host.meta(conversationId(holder.conversationId))?.title ?? titleOf(args.title) ?? titleOf(item.title)!;
+			const own = await worktreeOf(api, holder.conversationId, context);
+			const place = own === undefined ? undefined : `The sub-chat works in a worktree of its own at ${own.path}, on the branch ${own.branch}.`;
+			return { output: toolText([startedWords(holder.conversationId, name, title, handOffWords(number)), place, done?.note].filter(Boolean).join("\n\n")), details: { conversationId: holder.conversationId, agentId: holder.agentId, agentName: name, ...recorded } };
+		} catch (error) { return { output: toolText(error instanceof Error ? error.message : String(error)), isError: true }; }
+	}, noOutside, actorTeam);
+	return { get teamTools() { return Object.keys(allProjects()).some(teamWorkOnNow) ? [variant.variant] : []; }, start: async () => {
+		const route = teamRouting = teamWorkParts(host, engine);
+		wireListsForDevice("work", variant.listsForDevice);
+		deviceStandingIn = (await import("./remote.ts")).liveDeviceStandingIn;
+		unknownListWords = (await import("./devices.ts")).unknownListWords;
+		const { wireWorkRefPreparation } = await import("./teamtool.ts");
+		wireWorkRefPreparation(async ({ api, context }) => (await prepareWorkResolvers(api, context)).resolveWorkRefForTeamIn);
+		let resolve: ItemResolver | undefined, revision = 0;
+		wireItemResolver((tx, ref) => resolve?.(tx, ref) ?? Promise.resolve(undefined));
+		const refresh = async () => {
+			const turn = ++revision;
+			const { read, context, commit } = route;
+			const presence = await prepareWorkResolvers(read, context);
+			const tree = await read.snapshot(Teams, context);
+			const haveItems = tree?.preview?.on === true && await read.snapshot(TeamWork, context) !== undefined;
+			const projection = tree?.preview?.on !== true || Object.keys(tree.projects).length === 0 ? undefined : await commit(async (tx) => {
+				const { projects } = await teamsEventIn(tx, "socket", false);
+				const actors = await workActorsIn(tx, projects);
+				const stored = haveItems ? await tx.doc(TeamWork) : undefined;
+				const lists = Object.fromEntries(Object.values(projects).flatMap((row) => row.teams.filter((team) => team.list === "own")
+					.map((team) => [team.listNow, Object.values(stored?.lists[team.listNow]?.items ?? {}).map((item) => readItem(retained(item)))] as const)));
+				return { lists: Object.keys(lists).length ? lists : undefined, actors };
+			}).catch((error) => { engine.log("could not project the team work lists:", error); return undefined; });
+			if (turn !== revision) return;
+			resolve = presence.resolveWorkItemIn;
+			actorTeams = projection?.actors;
+			const before = teamLists;
+			teamLists = projection?.lists;
+			if (before !== undefined || teamLists !== undefined) publishWork?.(actorTeams !== undefined);
+		};
+		await refresh();
+		route.read.observeCommits({ advance: ({ changes }) => {
+			if (changes.some((change) => (change.type === "document" || change.type === "document.copy") && ["pi2.teamWork", "pi2.work", "pi2.teams", "pi2.projects", "pi2.library", "pi2.agents"].includes(change.record.kind))) {
+				actorTeams = undefined;
+				void refresh().catch((error) => engine.log("could not read team work again:", error));
+			}
+		}, end: () => {} });
+	} };
+};
+
 export const work: Feature = (host, engine) => {
 	let current: WorkDoc = { projects: {} };
 	let last = "";
 	let reads = 0;
-	const event = () => ({ event: "work", projects: Object.fromEntries(Object.entries(current.projects).map(([id, list]) => [id, Object.values(list.items).map(readItem)])) });
+	const event = () => ({ event: "work", projects: Object.fromEntries(Object.entries(current.projects).map(([id, list]) => [id, Object.values(list.items).map(readItem)])), ...(teamLists === undefined ? {} : { lists: teamLists }) });
+	const publish = (force = false) => {
+		const next = event();
+		const line = JSON.stringify(next);
+		if (!force && line === last) return;
+		last = line;
+		engine.broadcast(next);
+	};
+	publishWork = publish;
 	const reload = async () => {
 		const seq = ++reads;
 		const stored = await engine.harness().snapshot(Work, engine.context());
 		if (seq !== reads) return;
 		current = stored === undefined ? { projects: {} } : retained(stored);
-		const next = event();
-		const line = JSON.stringify(next);
-		if (line === last) return;
-		last = line;
-		engine.broadcast(next);
+		publish();
 	};
 
 	const getProject = (id: string, write = false) => {
@@ -1046,7 +1318,7 @@ export const work: Feature = (host, engine) => {
 		return target;
 	};
 
-	const mutate = async (project: Project, by: Who, action: WorkAction, id: number | null, args: Record<string, unknown>, call?: Call, onStarted?: (note: string | undefined) => void): Promise<WorkItem> => {
+	const mutate = async (project: Project, by: Who, action: WorkAction, id: number | null, args: Record<string, unknown>, call?: Call, onStarted?: (note: string | undefined) => void, checkIn?: WorkCheck): Promise<WorkItem> => {
 		const access = by.kind === "agent" ? host.meta(conversationId(by.conversationId))?.access : undefined;
 		actor(project, by, action, access);
 		const backend = backendFor(engine, project);
@@ -1085,7 +1357,7 @@ export const work: Feature = (host, engine) => {
 			if (!answer.ok) throw new Error(answer.reason);
 			gate!.permission = answer;
 		}
-		if (target === undefined) return backendFor(engine, project, { call, gate }).apply(project, action, id, by, args);
+		if (target === undefined) return backendFor(engine, project, { call, gate, checkIn }).apply(project, action, id, by, args);
 		const parent = project.conversation;
 		if (parent === null) throw new Error(NO_SUBMIT);
 		const context = call?.context ?? engine.context();
@@ -1107,7 +1379,7 @@ export const work: Feature = (host, engine) => {
 		let admittedEarly: { note?: string } | undefined;
 		if (plan !== undefined) {
 			const outcome = await writer.commit(async (tx: Tx): Promise<{ note?: string } | { limit: LimitReading } | { refused: string }> => {
-				await checkWriterIn(tx, project.id, by, action, { call, gate }, project.repository !== null);
+				await checkWriterIn(tx, project.id, by, action, { call, gate, checkIn }, project.repository !== null);
 				const admitted = await admit(startOf(before!), confirm, { tx, model: agent.model, callId: call?.api.callId });
 				if (admitted.ok) return admitted.note === undefined ? {} : { note: admitted.note };
 				if (by.kind === "person") return { limit: admitted.limit };
@@ -1120,7 +1392,7 @@ export const work: Feature = (host, engine) => {
 			admittedEarly = outcome;
 		}
 		const child = plan === undefined ? undefined : await writer.commit(async (tx: Tx) => {
-			await checkWriterIn(tx, project.id, by, action, { call, gate }, project.repository !== null);
+			await checkWriterIn(tx, project.id, by, action, { call, gate, checkIn }, project.repository !== null);
 			return newSubChat(tx, project, target, agent, named, parent);
 		}, context);
 		if (plan !== undefined && child !== undefined) {
@@ -1147,7 +1419,7 @@ export const work: Feature = (host, engine) => {
 			},
 		};
 		try {
-			return await backendFor(engine, project, { launch, call, gate, assign }).apply(project, action, id, by, args);
+			return await backendFor(engine, project, { launch, call, gate, assign, checkIn }).apply(project, action, id, by, args);
 		} catch (error) {
 			// The claim was refused, or the item was taken meanwhile: the sub-chat made for it is put away again (#596).
 			if (child !== undefined) await dropSubChat(reader as Reader, child, context);
@@ -1207,8 +1479,17 @@ export const work: Feature = (host, engine) => {
 			return { holder: { agentId: target.id, conversationId: id }, note: admitted.note };
 	}
 
-	onLimitAssignment(async (tx, need) => {
+	legacyMutation = mutate;
+	onLimitAssignment(async (tx, need, prepared) => {
 		const { start, projectId } = need;
+		if (teamOwned(start.list)) {
+			if (prepared === undefined || !await teamsOn(projectId, tx)) throw new Error(startChanged);
+			const { site, assignment } = prepared as Awaited<ReturnType<NonNullable<typeof teamRouting>["card"]>>["value"];
+			const result = await assignment.launchIn(tx);
+			if ("limit" in result) return result;
+			await teamRouting!.stage(tx, site, result);
+			return { child: result.item.takenBy!.conversationId };
+		}
 		const current = liveProject((await tx.doc(Projects)).projects[projectId], projectId, true);
 		if (current.repository !== null) {
 			// On GitHub: the card's readings are checked in this commit; the claim and the start follow it (github.ts).
@@ -1256,7 +1537,7 @@ export const work: Feature = (host, engine) => {
 		list!.items[key] = assigned;
 		// The sub-chat was made in this commit, so its worktree comes after it (#596).
 		return { child: result.holder.conversationId, after: async () => { await placeWorktreeLater(projectId, result.holder.conversationId, plan); await followAssignment(assigned); } };
-	});
+	}, (need, device) => teamOwned(need.start.list) && teamWorkOnNow(need.projectId) ? teamRouting?.card(need, device) : undefined);
 
 	/**
 	 * A worktree for an assignment the person allowed from a limit card (#596). Its sub-chat is made in the card's commit,
@@ -1288,6 +1569,7 @@ export const work: Feature = (host, engine) => {
 		}
 	};
 
+	followLegacyAssignment = followAssignment;
 	const tool = defineTool({
 		name: "work",
 		description: workDescription,
@@ -1385,18 +1667,21 @@ export const work: Feature = (host, engine) => {
 		},
 		greeting: () => [event()],
 		handlers: {
-			"work.list": async (params) => {
+			"work.list": async (params, connection) => {
+				if (routed(params.projectId, params.list)) return personWork(getProject(projectId(params.projectId)), "list", params, connection as Client | undefined);
 				const project = getProject(projectId(params.projectId));
 				const items = await backendFor(engine, project).list(project, { states: filtered(params.states) });
 				return { items, readAt: project.repository === null || github === undefined ? null : github.readAt(project) };
 			},
-			"work.create": async ({ projectId: id, title, text, tier }) => {
+			"work.create": async ({ projectId: id, title, text, tier, list }, connection) => {
+				if (routed(id, list)) return personWork(getProject(projectId(id), true), "file", { title, text, tier, list }, connection as Client | undefined);
 				const item = await mutate(getProject(projectId(id), true), whoPerson, "file", null, { title, text, tier });
 				return { id: item.id };
 			},
-			"work.act": async ({ projectId: project, id, action: given, text, title, tier, agentId, task, as, confirmLimit, worktree, from }) => {
+			"work.act": async ({ projectId: project, id, action: given, text, title, tier, agentId, task, as, confirmLimit, worktree, from, list }, connection) => {
 				const action = actionOf(given);
 				if (action === "file") throw new Error("Use work.create to file work.");
+				if (routed(project, list)) return personWork(getProject(projectId(project), true), action, { id, text, title, tier, agentId, task, as, confirmLimit, worktree, from, list }, connection as Client | undefined);
 				let note: string | undefined;
 				// No `worktree` from the app's Give to: the same default an agent's `assign` gets (#596).
 				const item = await mutate(getProject(projectId(project), true), whoPerson, action, numberId(id), { text, title, tier, agentId, task, as, confirmLimit, ...(worktree === undefined ? {} : { worktree }), ...(from === undefined ? {} : { from }) }, undefined, (value) => { note = value; });

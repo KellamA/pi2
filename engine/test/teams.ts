@@ -1353,6 +1353,13 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	const answer: any = { items: [asked(GONE)] };
 	teamsFieldsForDevice(answer);
 	assert.equal("askedIn" in answer.items[0], false, "needs.list's answer, as the event");
+	for (const event of [undefined, "needs"]) {
+		const card = (id: string, list: string) => ({ id, kind: "limit", projectId: "p1", start: { list, task: "Copied work text" } });
+		const visible = [card("n6", `pi2:${T1}`), card("n7", "pi2:p1")];
+		const message = { event, items: [...visible, card("n8", `pi2:${GONE}`), card("n9", "pi2:t-nowhere")] };
+		teamsFieldsForDevice(message);
+		assert.deepEqual(message.items, visible, "a hidden team-list limit card is omitted whole from both readings");
+	}
 	// `lists` reach a device only through piece 6's or 7's projection: until one is wired, none, whatever they hold.
 	const listsOf = (event: string) => ({ event, projects: { p1: [] }, lists: { "pi2:p1": [{ id: 1, extra: "x" }], [`pi2:${T1}`]: [2], [`pi2:${GONE}`]: [3], "gh:acme/pixel": { projectId: "p2", items: [] }, "gh:nobody/x": [5] } });
 	for (const event of ["work", "github"]) {
@@ -1446,8 +1453,10 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 		[false, false, false, false],
 		"no list, the project's own, its repository's, and anything but work.* and github.*",
 	);
+	assert.equal(refused("work.act", { projectId: "p1", list: `pi2:${T1}` }), false, "a team's own visible list, work only");
 	for (const [method, params, what] of [
-		["work.act", { projectId: "p1", list: `pi2:${T1}` }, "a team's, which it may see"],
+		["github.refresh", { projectId: "p1", list: `pi2:${T1}` }, "GitHub still does not route by team"],
+		["work.act", { projectId: "p2", list: `pi2:${T1}` }, "a visible team list of another project"],
 		["work.list", { projectId: "p1", list: "gh:acme/other" }, "another project's"],
 		["work.act", { projectId: "p3", list: "pi2:p3" }, "a deleted project's"],
 		["work.act", { projectId: "p1", list: ["pi2:p1"] }, "not text"],

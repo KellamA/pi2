@@ -973,12 +973,28 @@ export function deviceSees(target: DeviceTarget): boolean {
  * refused as a list that does not exist (devices.ts's `unknownListWords` says so). A request with no `list` is not this
  * check's.
  */
+const workView = (): View => ({ teams: current, projects: allProjects(), agents: {}, conversations: {} });
+
+export const teamWorkOnNow = (projectId: string): boolean => on(workView(), projectId);
+
+function seesWorkList(view: View, projectId: unknown, list: unknown): boolean {
+	if (typeof projectId !== "string" || typeof list !== "string" || !seesIn(view, { list })) return false;
+	const owner = ownerOf(view, list);
+	return owner !== undefined && resolve(view, owner).projectId === projectId && listOf(view, owner) === list;
+}
+
+export async function deviceSeesWorkListIn(tx: Tx, projectId: string, list: unknown): Promise<boolean> {
+	try { return seesWorkList(await viewOf(tx), projectId, list); }
+	catch { return false; }
+}
+
 export function deviceListRefused(method: string, params: Record<string, unknown>): boolean {
 	if (!(method.startsWith("work.") || method.startsWith("github.")) || !Object.hasOwn(params, "list")) return false;
 	const list = params.list;
 	const projectId = params.projectId;
 	try {
-		const view: View = { teams: current, projects: allProjects(), agents: {}, conversations: {} };
+		const view = workView();
+		if (method.startsWith("work.") && typeof projectId === "string" && on(view, projectId)) return !seesWorkList(view, projectId, list);
 		const owner = typeof projectId === "string" && Object.hasOwn(view.projects, projectId) ? view.projects[projectId] : undefined;
 		return !(typeof list === "string" && owner !== undefined && owner.deletedAt === undefined && listOf(view, owner.id) === list && seesIn(view, { list }));
 	} catch {
@@ -1309,7 +1325,15 @@ export function teamsFieldsForDevice(message: Record<string, unknown>): void {
 			return;
 		default:
 			// `needs`, and `needs.list`'s answer, which has no event: their items.
-			if ((message.event === "needs" || message.event === undefined) && Array.isArray(message.items)) for (const item of message.items) askedInForDevice(item);
+			if ((message.event === "needs" || message.event === undefined) && Array.isArray(message.items)) {
+				message.items = message.items.filter((item) => {
+					const row = recordOf(item);
+					const list = row?.kind === "limit" ? recordOf(row.start)?.list : undefined;
+					if (typeof list === "string" && list.startsWith("pi2:t-") && deviceListRefused("work.list", { projectId: row?.projectId, list })) return false;
+					askedInForDevice(item);
+					return true;
+				});
+			}
 	}
 }
 

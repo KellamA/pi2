@@ -34,10 +34,10 @@ import { projectTools, TOOL_NAMES } from "./projecttools.ts";
 import { agentFieldWidens, agentValues, actingForDevice, copy, deviceActedForIn, readFolderOffersIn, type Field, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
 import { type ReportWake, setWakeChoicesIn, wakeChoicesIn } from "./reports.ts";
 import type { CommandRule } from "./rules.ts";
-import { Work, type WorkAction, type WorkItem, type WorkOperation } from "./work.ts";
+import { itemProjectionIn, Work, workItemForDevice, type WorkAction, type WorkItem, type WorkOperation } from "./work.ts";
 import { type AgentProfile, Agents, Library, runsAs } from "./state.ts";
 import { arrivedIn, arriveIn, reloadWakes } from "./wakes.ts";
-import { leadRefusal, putTeam, storedTeamIn, storedTeamOfAgentIn, TEAM_SWITCHES, type Team, type TeamSwitch, teamsOn } from "./teams.ts";
+import { activeIn, deviceListRefused, deviceSeesWorkListIn, leadRefusal, putTeam, storedTeamIn, storedTeamOfAgentIn, TEAM_SWITCHES, type Team, type TeamSwitch, teamsOn } from "./teams.ts";
 import { TeamWork } from "./teamwork.ts";
 
 export type { Field } from "./reach.ts";
@@ -514,7 +514,7 @@ defineOp("note.remove", {
 async function teamWorkListForUndoIn(tx: Tx, projectId: string, list: string) {
 	if (typeof list !== "string" || !/^pi2:t-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(list)) return undefined;
 	const team = await storedTeamIn(tx, list.slice(4));
-	if (team?.projectId !== projectId || team.removedAt !== undefined || team.list !== "own") return undefined;
+	if (team?.list !== "own" || !await activeIn(tx, projectId, team.id)) return undefined;
 	return (await tx.doc(TeamWork)).lists[list];
 }
 
@@ -657,7 +657,7 @@ export async function record(tx: Tx, projectId: string, given: { by: ChangeBy; o
 	if (list.length > KEEP) list.splice(0, list.length - KEEP);
 	const project = (await tx.doc(Projects)).projects[projectId];
 	const own = given.by.kind === "agent" && project?.conversation === given.by.conversationId;
-	if (project !== undefined && !own && given.by.kind !== "allowed") await addNews(tx, projectId, { kind: "change", text: given.by.kind === "person" ? `${given.summary} (by the person)` : given.summary, ref: `change:${change.id}` });
+	if (project !== undefined && !own && given.by.kind !== "allowed" && workListOf(given.op) === undefined) await addNews(tx, projectId, { kind: "change", text: given.by.kind === "person" ? `${given.summary} (by the person)` : given.summary, ref: `change:${change.id}` });
 	return copy(change);
 }
 
@@ -686,6 +686,16 @@ export function undoRefusal(found: { change: Change } | undefined, id: number): 
  */
 export async function undoIn(tx: Tx, id: number, by: ChangeBy, who: Who, device?: string): Promise<Change> {
 	const found = await changeIn(tx, id);
+	if (device !== undefined && found !== undefined) {
+		const { projectId, change } = found;
+		const ops = taggedWorkOps(change);
+		if (ops.length > 0) {
+			const unknown = () => new Error(undoRefusal(undefined, id));
+			if (!seesChange(projectId, change)) throw unknown();
+			for (const { list } of ops) if (list !== undefined && !await deviceSeesWorkListIn(tx, projectId, list)) throw unknown();
+			if (!seesWorkRows(ops, await itemProjectionIn(tx))) throw unknown();
+		}
+	}
 	const refused = undoRefusal(found, id);
 	if (refused !== undefined) throw new Error(refused);
 	const { projectId, change } = found!;
@@ -863,6 +873,27 @@ async function answerRule(tx: Tx, need: Extract<StoredNeed, { kind: "rule" }>, a
 
 // ---- What the conversation is sent (projectChanges)
 
+const workListOf = (op: Op) => op.kind === "work.local" ? op.list : undefined;
+type WorkOp = Extract<Op, { kind: "work.local" }>;
+function taggedWorkOps(change: Change): WorkOp[] {
+	const ops = [change.op, change.inverse].filter((op): op is WorkOp => op?.kind === "work.local");
+	return ops.some(({ list }) => list !== undefined) ? ops : [];
+}
+function seesWorkRows(ops: WorkOp[], show: (row: WorkItem) => WorkItem | undefined): boolean {
+	return ops.every(({ before, after }) => [before, after].every((row) => Object.keys(row).length === 0 || show(row as WorkItem) !== undefined));
+}
+function seesChange(projectId: string, change: Change): boolean {
+	const ops = taggedWorkOps(change);
+	return ops.every(({ list }) => list === undefined || !deviceListRefused("work.list", { projectId, list })) && seesWorkRows(ops, workItemForDevice);
+}
+
+/** A conversation's state repeats its change summaries; filter them before masking, as for changes.list. */
+export function workChangeLinesForDevice(state: Record<string, unknown>): void {
+	if (!Array.isArray(state.projectChanges)) return;
+	const visible = new Set(Object.entries(current.projects).flatMap(([projectId, list]) => list.filter((change) => seesChange(projectId, change)).map(({ id }) => id)));
+	state.projectChanges = state.projectChanges.filter((line) => visible.has(line?.id));
+}
+
 /** One line of the conversation's record (3.12), as its state carries it. `need` is the request whose allowing made it (a change with no call of its own), `undoneAt` when it was undone; both null otherwise. */
 export type ChangeLine = { id: number; summary: string; undone: boolean; canUndo: boolean; noUndo: string | null; undoneAt: number | null; need: string | null };
 
@@ -940,7 +971,7 @@ export const changes: Feature = (host, engine) => {
 		state: (view, meta) => (meta?.projectId === undefined ? {} : { projectChanges: linesOf(view.conversation.id as unknown as number) }),
 		handlers: {
 			/** `{ projectId, before?, limit? }`: the project's changes, newest first, 50 by default. */
-			"changes.list": async (params) => {
+			"changes.list": async (params, connection) => {
 				if (typeof params.projectId !== "string") throw new Error("projectId must be a project's id");
 				const project = allProjects()[params.projectId];
 				if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${params.projectId}`);
@@ -948,7 +979,8 @@ export const changes: Feature = (host, engine) => {
 				if (params.limit !== undefined && !(Number.isInteger(params.limit) && (params.limit as number) >= 1 && (params.limit as number) <= KEEP)) throw new Error(`limit must be a whole number from 1 to ${KEEP}`);
 				const before = (params.before as number | undefined) ?? Number.POSITIVE_INFINITY;
 				const limit = (params.limit as number | undefined) ?? 50;
-				return { changes: changesOf(params.projectId).filter((change) => change.id < before).reverse().slice(0, limit) };
+				const device = (connection as Client | undefined)?.device;
+				return { changes: changesOf(params.projectId).filter((change) => change.id < before && (device === undefined || seesChange(params.projectId as string, change))).reverse().slice(0, limit) };
 			},
 			/** `{ id }`: the person's Undo of a change (3.12). Never checked against reach: the person's own. */
 			"changes.undo": async (params, connection) => {

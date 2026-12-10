@@ -27,6 +27,7 @@ export type TeamAssignDeps = {
 	read: Reader; context: Context;
 	agentChange(target: AgentProfile): Promise<AgentChange>;
 	invocation?: TeamWorkInvocation;
+	checkIn?(tx: Tx): Promise<void>;
 	authorize?(): Promise<TeamWorkAuthorization>;
 	// A claimed, engine-stored card only. A request cannot supply readings.
 	card?: Card;
@@ -76,6 +77,7 @@ export async function prepareTeamAssignment(site: TeamWorkSite, by: Who, item: W
 		const binding = JSON.stringify([target, folder, ownerFolder, await pathOf(owner, tx)]);
 		if (!first && binding !== placement) throw changed();
 		placement = binding;
+		if (deps.checkIn !== undefined) await deps.checkIn(tx);
 		const live = first ? site : await recheckTeamWorkWriteIn(tx, project.id, by, "assign", list, site, invocation, authorization);
 		return { target: copy(target), folder, ownerFolder, live };
 	}
@@ -159,7 +161,6 @@ export async function prepareTeamAssignment(site: TeamWorkSite, by: Who, item: W
 		async launchIn(tx) {
 			if (attempted || settled) throw new Error(PERMISSION_CHANGED);
 			attempted = true;
-			if (outcome !== undefined) return outcome;
 			const { live } = await check(tx);
 			const library = (await tx.doc(Library)).conversations;
 			if (child !== undefined) {
@@ -168,6 +169,7 @@ export async function prepareTeamAssignment(site: TeamWorkSite, by: Who, item: W
 			}
 			// Start Anyway approves the stored task, not an edited version with a warning added later.
 			if (held !== undefined && deps.outside(item) && !held.task.split("\n\n").includes(warning)) throw changed();
+			if (outcome !== undefined) return outcome;
 			const admitted = await admission(tx, false);
 			if (!admitted.ok) return outcome = { limit: admitted.limit };
 			const budget = deps.overBudget();

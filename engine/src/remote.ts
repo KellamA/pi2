@@ -116,6 +116,7 @@ import {
 	DEVICE_FAULT_AFTER,
 } from "./devices.ts";
 import { allProjects, type SwitchName } from "./projects.ts";
+import { workChangeLinesForDevice } from "./changes.ts";
 import { type NeedItem, needItems } from "./needs.ts";
 import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
@@ -181,7 +182,7 @@ type Session = { id: string; device: string; path: Exclude<DevicePath, "mailbox"
 const sessions = new Map<string, Session>();
 let wakeView: WakeViews | undefined;
 
-async function wakeDeviceStandingIn(tx: Tx, client: Client): Promise<string | undefined> {
+export async function liveDeviceStandingIn(tx: Tx, client: Client): Promise<string | undefined> {
 	const proof = client.device;
 	const live = () => proof !== undefined && sessions.get(proof.session)?.client === client && !client.socket.destroyed && !stopping && helper?.stopping === false;
 	if (!live()) return OPEN_WITH_FACE_ID;
@@ -215,7 +216,7 @@ function bound(session: Session): void {
 
 export function wireRemote(parts: RemoteParts): void {
 	({ log, bundle, handlers, greet, drop, approvalSwitch } = parts);
-	wireWakeupDelivery({ deviceStandingIn: wakeDeviceStandingIn, invalidate: () => { wakeView = undefined; }, publish(view) {
+	wireWakeupDelivery({ deviceStandingIn: liveDeviceStandingIn, invalidate: () => { wakeView = undefined; }, publish(view) {
 		wakeView = view;
 		if (view !== undefined) for (const session of sessions.values()) send(session.client, view.socket);
 	} });
@@ -1239,6 +1240,8 @@ export function forDevice(line: string, view?: WakeViews): string | null {
 			teamsFieldsForDevice(fields);
 			// What teams add to a transcript's entries, each slot only through its piece's registration (#1485).
 			if (fields.event === "conversation" || fields.event === "conversation.older") entryPartsForDevice(fields);
+			const state = fields.event === "conversation" ? recordOf(fields.state) : undefined;
+			if (state !== undefined) workChangeLinesForDevice(state);
 			if (fields.event === "providers") endpointsByName(fields);
 			else if (fields.event === "library") hideLegacySideChatArchive(fields);
 			else if (fields.event === "limits") hideSideChatLimits(fields);
