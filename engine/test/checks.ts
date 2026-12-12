@@ -76,6 +76,14 @@ test("counts command bounds in UTF-16 units and accepts both modes and 32 names"
 	assert.throws(() => parseCommandSpec({ ...exact, command: "x".repeat(19_999) + "\u{1F50E}" }, catalogue), { message: commandError });
 });
 
+test("refuses a reserved variable even if it belongs to the lead", () => {
+	for (const name of ["__PRIVATE", "__proto__"]) {
+		assert.throws(() => parseCommandSpec({ ...exact, variables: [name] }, new Set([name])), {
+			message: "A command check cannot use a variable whose name begins with two underscores.",
+		});
+	}
+});
+
 test("refuses 33 distinct names even if all belong to the lead", () => {
 	const variables = Array.from({ length: 33 }, (_, n) => `VAR_${n}`);
 	assert.throws(() => parseCommandSpec({ ...exact, variables }, new Set(variables)), { message: selectionError });

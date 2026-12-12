@@ -55,7 +55,9 @@ export function parseCommandSpec(input: unknown, leadNames: ReadonlySet<string>)
 	const names = new Set<string>();
 	for (let index = 0; index < selection.length; index++) {
 		const name: unknown = Object.getOwnPropertyDescriptor(selection, String(index))?.value;
-		if (typeof name !== "string" || names.has(name) || !leadNames.has(name)) throw new Error(badSelection);
+		if (typeof name !== "string") throw new Error(badSelection);
+		if (name.startsWith("__")) throw new Error("A command check cannot use a variable whose name begins with two underscores.");
+		if (names.has(name) || !leadNames.has(name)) throw new Error(badSelection);
 		names.add(name);
 	}
 	return { command, variables: [...names], when };
