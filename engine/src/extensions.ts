@@ -53,7 +53,7 @@ import { PERMISSION_CHANGED, PROJECT_DELETED, projectDeleted, projectOf, require
 import { checkDelegateIn, delegateAgentNamed, type DelegateGate, delegatePlacementRefusal, delegateStartFence, delegateSwitchSite, delegateTeamHint, durableProjectAgentIds } from "./projectagents.ts";
 import { admit, limitRefusal } from "./projectlimits.ts";
 import { createDelegateChild, holdDelegateIn } from "./projectlimitstarts.ts";
-import { teamsOn } from "./teams.ts";
+import { teamsOn, type WorkRef } from "./teams.ts";
 import { ownsSubChat } from "./orchestrator.ts";
 import { foldsPromptChanges } from "./promptchanges.ts";
 import { identifyModelCalls, replayModelCalls } from "./modelcalls.ts";
@@ -158,12 +158,17 @@ export async function giveWorktree(
 	from: string | undefined,
 	context: Context,
 	beforeStep?: BeforeWorktreeStep,
+	work?: WorkRef,
 ): Promise<string | undefined> {
 	const meta = (await read.snapshot(Library, context))?.conversations[String(child)];
 	if (meta?.deleted === true) return "it failed before, and the sub-chat was removed.";
-	if ((await worktreeOf(read, child, context)) !== undefined) return undefined;
+	const existing = await worktreeOf(read, child, context);
+	if (existing !== undefined) {
+		if (work === undefined || (existing.work?.list === work.list && existing.work.number === work.number)) return undefined;
+		return "the sub-chat already has a worktree that was not made for this work item.";
+	}
 	try {
-		await makeWorktree(child, branch.trim(), from, beforeStep);
+		await makeWorktree(child, branch.trim(), from, beforeStep, work);
 		return undefined;
 	} catch (error) {
 		if (error instanceof WorktreeStepRefused) throw error;
