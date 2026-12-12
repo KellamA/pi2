@@ -10,6 +10,7 @@ struct LeadPageWakeUps: View {
 
     @State private var prompt: Prompt?
     @State private var pending: UUID?
+    @State private var editor: WakeUpEditor.Selection?
 
     private var engine: EngineClient { model.engine }
     private var picture: LeadWakePicture.Sample? { LeadWakePicture.sample(team.projectId, in: engine.dataFolder) }
@@ -29,6 +30,7 @@ struct LeadPageWakeUps: View {
                 if !rows.contains(where: LeadWakeWords.isCheck) {
                     Text("No check details in this reading.").foregroundStyle(Theme.tx2)
                 }
+                Button("Add Wake-up…") { editor = .add }.disabled(pending != nil || team.paused != nil)
                 Text(verbatim: LeadWakeWords.builtIn(above: above))
                 Text(verbatim: LeadWakeWords.cost).foregroundStyle(Theme.tx2)
             }
@@ -49,6 +51,9 @@ struct LeadPageWakeUps: View {
                 }
             } message: { prompt in
                 Text(verbatim: prompt.message)
+            }
+            .sheet(item: WakeUpEditor.presentation($editor, model: model, team: team, rows: rows)) { selection in
+                WakeUpEditor(model: model, project: project, team: team, original: selection.original)
             }
             .onAppear { if let picture { prompt = picturePrompt(picture, rows: rows) } }
             .onDisappear { prompt = nil; pending = nil }
@@ -114,7 +119,8 @@ struct LeadPageWakeUps: View {
             Button("Run Now") { act(.run(confirmLimit: nil), on: row) }
                 .disabled(disabled != nil || pending != nil)
                 .help(disabled ?? "Runs this wake-up now.")
-            Button("Edit…") {}.disabled(true)
+            Button("Edit…") { if picture != nil || live(row) != nil { editor = .edit(row) } }
+                .disabled(pending != nil || team.paused != nil || !LeadWakeDraft.canEdit(row))
             Button("Delete…") {
                 guard picture != nil || live(row) != nil else { return }
                 prompt = .delete(row, teamName(team))

@@ -1,0 +1,207 @@
+#if PI2_DEVELOPMENT
+import PiModels
+import SwiftUI
+
+@MainActor
+struct WakeUpEditor: View {
+    let model: AppModel
+    let project: TeamsRow
+    let team: TeamRow
+    let original: WakeUpRow?
+    @State private var draft: LeadWakeDraft
+    @State private var saveState: LeadWakeSave = .editing
+    @State private var sending: Task<Void, Never>?
+    @Environment(\.dismiss) private var dismiss
+
+    init(model: AppModel, project: TeamsRow, team: TeamRow, original: WakeUpRow?) {
+        self.model = model
+        self.project = project
+        self.team = team
+        self.original = original
+        let sample = Self.picture(model, team)
+        var draft = LeadWakeDraft(team: team, original: original, lead: sample?.lead ?? model.engine.agent(team.lead))
+        if let kind = sample?.kind.flatMap(LeadWakeDraft.Kind.init(rawValue:)) { draft.newKind = kind }
+        _draft = State(initialValue: draft)
+    }
+
+    private var engine: EngineClient { model.engine }
+    private var picture: Picture? { Self.picture(model, team) }
+    private var name: String { TeamWords.name(of: team, leadName: engine.agent(team.lead)?.name) }
+    private var lead: AgentProfile? { picture?.lead ?? engine.agent(team.lead) }
+    private var connection: ObjectIdentifier? { engine.session.transport.map(ObjectIdentifier.init) }
+    private var liveTeam: TeamRow? {
+        guard model.shownProject == team.projectId, model.hubs.tab(team.projectId) == .teams,
+              let event = engine.session.teams, event.preview else { return nil }
+        let source = picture == nil ? event.visibleProject(team.projectId) : project
+        let route = LeadPageRoute(projectID: team.projectId, teamID: team.id)
+        guard case .page(let current) = route.destination(preview: true, in: source), current.lead == team.lead else { return nil }
+        return current
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    if original == nil {
+                        Picker("Kind", selection: $draft.newKind) {
+                            ForEach(LeadWakeDraft.Kind.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                    } else {
+                        LabeledContent("Kind", value: draft.kind?.title ?? "—")
+                    }
+                    if original?.createdBy.kind == "proposal" {
+                        Text("in an agent's words").italic().foregroundStyle(Theme.tx2)
+                    }
+                    TextField("Title", text: $draft.title)
+                    LabeledContent("Every") {
+                        TextField("Every", text: $draft.minutes).labelsHidden().multilineTextAlignment(.trailing).frame(width: 70)
+                            .accessibilityHint("1 to 10,080 minutes")
+                        Text(Int(draft.minutes) == 1 ? "minute" : "minutes")
+                    }
+                    if draft.kind != .work {
+                        Picker("When it finds something", selection: $draft.tell) {
+                            Text("Only say it fired").tag("fired")
+                            Text("Pass on what it found").tag("found")
+                        }
+                    }
+                }
+                Section(wordsLabel) {
+                    TextEditor(text: $draft.words).font(.body).frame(minHeight: 60).accessibilityLabel(wordsLabel)
+                }
+                switch draft.kind {
+                case .command: commandFields
+                case .tool: Text("Tool check settings are not available yet.").foregroundStyle(Theme.tx2)
+                case .work: Text("Work-list wake-up settings are not available yet.").foregroundStyle(Theme.tx2)
+                case nil: EmptyView()
+                }
+                if draft.kind != .work {
+                    Text("pi² asks you to allow this check on a card of its own before it runs, and again whenever you change it.")
+                        .font(.callout).foregroundStyle(Theme.tx2)
+                }
+            }
+            .formStyle(.grouped)
+            .disabled(saveState == .saving)
+            if case .refusal(let words) = saveState {
+                Text(verbatim: words).font(.callout).foregroundStyle(.red).padding(.horizontal, 20)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { saveState.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save", action: save).keyboardShortcut(.defaultAction)
+                    .disabled(saveState == .saving || liveTeam == nil || liveTeam?.paused != nil || draft.parameters() == nil)
+            }
+            .padding(16)
+        }
+        .frame(width: 580, height: 660)
+        .onChange(of: lead) { _, lead in draft.refreshVariables(lead) }
+        .onChange(of: liveTeam == nil, initial: true) { _, gone in if gone { dismiss() } }
+        .onChange(of: connection) { _, _ in if saveState == .saving { dismiss() } }
+        .onDisappear { sending?.cancel(); saveState.cancel() }
+        .task { if picture?.result != nil { save() } }
+    }
+
+    private var wordsLabel: String {
+        if draft.kind == .work {
+            "Your note (not given to \(name): a work-list wake-up tells it only the kind of event, the list and the number)"
+        } else {
+            "What it tells \(name)"
+        }
+    }
+
+    @ViewBuilder private var commandFields: some View {
+        Section {
+            TextField("Command", text: $draft.command, axis: .vertical).fontDesign(.monospaced).lineLimit(2...4)
+            Picker("Wake it when", selection: $draft.when) {
+                if draft.when == nil { Text("—").tag(nil as String?) }
+                Text("its output is not empty").tag("nonempty" as String?)
+                Text("its output changes").tag("changed" as String?)
+            }
+            if draft.team.folderNow == nil { Text("This check needs a folder.").foregroundStyle(Theme.tx2) }
+        }
+        Section("Variables it gets") {
+            let names = draft.variableNames ?? []
+            if draft.variableNames == nil { Text("Variable names are not available.").foregroundStyle(Theme.tx2) }
+            if !names.isEmpty || !draft.variables.isEmpty {
+                ForEach(Set(names).union(draft.variables).sorted(), id: \.self) { name in
+                    Toggle(isOn: Binding(get: { draft.variables.contains(name) }, set: { chosen in
+                        if chosen { draft.variables.insert(name) } else { draft.variables.remove(name) }
+                    })) { Text(verbatim: name) }
+                    .disabled(!draft.variables.contains(name) && (draft.variables.count >= 32 || !names.contains(name)))
+                }
+            } else if draft.variableNames != nil { Text("No variables.").foregroundStyle(Theme.tx2) }
+        }
+    }
+
+    private func save() {
+        guard sending == nil else { return }
+        let link = connection
+        sending = Task {
+            defer { sending = nil }
+            guard !Task.isCancelled, connection == link, let live = liveTeam, live.paused == nil else { return }
+            guard live.folderNow == draft.team.folderNow else {
+                saveState = .refusal("The lead's folder changed. Open this editor again.")
+                return
+            }
+            if let original, picture == nil {
+                let rows = engine.session.teams?.visibleProject(team.projectId)?.wakeups
+                guard rows?.contains(where: { $0.id == original.id && $0.revision == original.revision && $0.team == live.id }) == true else {
+                    saveState = .refusal("This wake-up changed. Open it again to edit it.")
+                    return
+                }
+            }
+            draft.refreshVariables(lead)
+            guard let request = saveState.begin(draft, live: true) else { return }
+            if picture?.result?.pending == true { return }
+            let outcome: Result<JSONValue, any Error>
+            if let picture {
+                if let error = picture.result?.error { outcome = .failure(EngineError(message: error)) }
+                else { outcome = .success(picture.result?.reply ?? .null) }
+            } else {
+                do { outcome = .success(try await engine.call(request.method, request.params)) }
+                catch { outcome = .failure(error) }
+            }
+            guard !Task.isCancelled, liveTeam != nil, connection == link else { return }
+            saveState.finish(outcome)
+            if saveState == .closed { dismiss() }
+        }
+    }
+
+    enum Selection: Identifiable {
+        case add, edit(WakeUpRow), closed
+        var original: WakeUpRow? { if case .edit(let row) = self { row } else { nil } }
+        var id: String { original.map { "edit:\($0.id)" } ?? "add" }
+    }
+
+    static func presentation(_ selection: Binding<Selection?>, model: AppModel, team: TeamRow,
+                             rows: [WakeUpRow]) -> Binding<Selection?> {
+        Binding {
+            guard model.engine.session.teams?.preview == true else { return nil }
+            if case .closed = selection.wrappedValue { return nil }
+            if let chosen = selection.wrappedValue { return chosen }
+            guard let sample = picture(model, team) else { return nil }
+            if let id = sample.wakeID { return rows.first { $0.id == id }.map(Selection.edit) }
+            return .add
+        } set: { selection.wrappedValue = $0 ?? .closed }
+    }
+
+    private struct Picture: Decodable {
+        struct Reply: Decodable { let reply: JSONValue?; let error: String?; let pending: Bool? }
+        let teamID: String
+        let wakeID, kind: String?
+        let lead: AgentProfile
+        let result: Reply?
+    }
+
+    private static var pictures: [URL: Picture?] = [:]
+
+    private static func picture(_ model: AppModel, _ team: TeamRow) -> Picture? {
+        guard Bundle.main.bundleIdentifier?.hasPrefix("dev.pi2.app.test-1399-") == true else { return nil }
+        let url = model.engine.dataFolder.appendingPathComponent("lead-page-p13.json")
+        if pictures[url] == nil {
+            pictures[url] = .some((try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(Picture.self, from: $0) })
+        }
+        let sample = pictures[url] ?? nil
+        return sample?.teamID == team.id ? sample : nil
+    }
+}
+#endif
