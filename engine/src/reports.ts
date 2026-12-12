@@ -30,7 +30,7 @@ import { projectAgentsTeam } from "./projectagents.ts";
 import { allProjects, inProject, PERMISSION_CHANGED, type Project, PROJECT_ARCHIVED, Projects } from "./projects.ts";
 import { Agents, Library, type Meta, runsAs } from "./state.ts";
 import { retainedTeamConversation, storedProjectTeamsIn, storedTeamIn, teamOfConversation, teamRecord, teamsOn } from "./teams.ts";
-import { type Arrived, commitWakes, heard, reloadWakes, reportArrival, resultText, wakeUp, type Watch, watchedRuns, Wakes } from "./wakes.ts";
+import { type Arrived, commitWakes, heard, reloadWakes, reportArrival, resultText, wakeUp, type Watch, watchedRuns, Wakes, type WakesDoc } from "./wakes.ts";
 import { type ChangeBy, inverseOf, type Op, record } from "./changes.ts";
 
 // ---- The document (3.10)
@@ -278,7 +278,8 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 		return { give: true, wake: [] };
 	}
 	if (ask.by === "wake") {
-		if (report.delivered !== null || (await reportPastLimit(tx, projectId, ask.conversationId))) return { give: false, wake: [] };
+		// Below the top, placement has already checked the receiving lead's next model. Do not veto it on the stored model.
+		if (report.delivered !== null || (report.team === undefined ? await reportPastLimit(tx, projectId, ask.conversationId) : waited.has(submissionId))) return { give: false, wake: [] };
 		await deliver("wake", ask.conversationId);
 		return { give: true, wake: [] };
 	}
@@ -298,7 +299,8 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 	const list = doc.projects[projectId] as Report[];
 	let give: Report[] = [];
 	const to = report.team === undefined ? watch?.conversationId : lead?.conversation;
-	if (watch !== undefined && to !== undefined && !(await reportPastLimit(tx, projectId, to))) {
+	// A lead's report enters the queue even past a limit: placement keeps it for a retry. The top stays as before.
+	if (watch !== undefined && to !== undefined && (report.team !== undefined || !(await reportPastLimit(tx, projectId, to)))) {
 		const project = lead?.project ?? inProject(watch.conversationId);
 		const mode: ReportWake = project === undefined ? "each" : (watch.wake ?? (project.settings.wakeOnReports ? "each" : "never"));
 		const batch = report.batch === null ? [report] : list.filter((each) => each.team === report.team && each.batch === report.batch);
@@ -472,6 +474,17 @@ function follow(report: Report): void {
 	})();
 }
 
+function queueLeadReports(wakes: WakesDoc, to: number, items: Arrived[]): void {
+	// Start fresh can move an already queued run, and the late splice can race with another end.
+	const queued = new Set(Object.values(wakes.arrived).flatMap((list) => list.map((item) => item.report)));
+	const fresh = items.filter(({ report }) => {
+		if (queued.has(report) || waited.has(report!)) return false;
+		queued.add(report);
+		return true;
+	});
+	if (fresh.length > 0) wakes.arrived[String(to)] = [...(wakes.arrived[String(to)] ?? []), ...fresh];
+}
+
 /**
  * Run `submissionId` ended (`settled`), or, with no `settled`, something about it changed since it ended (a watch made
  * for it late): `settle` decides, and the wake it asks for is put where wakes.ts hands it over.
@@ -495,7 +508,8 @@ async function ended(submissionId: number, settled?: SettledSubmissionRecord | "
 		// The run's own text carries the time it ended, as stored.
 		const stored = locate((await tx.doc(Reports)) as ReportsDoc, submissionId)?.report;
 		for (const item of items) if (item.report === submissionId && stored?.ended) item.at = stored.ended.at;
-		if (items.length > 0) wakes.arrived[String(result.to)] = [...(wakes.arrived[String(result.to)] ?? []), ...items];
+		if (report.team !== undefined) queueLeadReports(wakes, result.to, items);
+		else if (items.length > 0) wakes.arrived[String(result.to)] = [...(wakes.arrived[String(result.to)] ?? []), ...items];
 		return { ...result, missing: result.wake.filter((id) => !texts.has(id)) };
 	});
 	await reload();
@@ -521,7 +535,10 @@ async function ended(submissionId: number, settled?: SettledSubmissionRecord | "
 				to = recipient;
 				still.push(item);
 			}
-			if (to !== undefined) wakes.arrived[String(to)] = [...(wakes.arrived[String(to)] ?? []), ...still];
+			if (to !== undefined) {
+				if (report.team !== undefined) queueLeadReports(wakes, to, still);
+				else wakes.arrived[String(to)] = [...(wakes.arrived[String(to)] ?? []), ...still];
+			}
 			return to;
 		});
 	}
@@ -716,11 +733,25 @@ function reportsTool() {
 					.filter((each) => each.ended !== null && each.delivered === null)
 					.sort((a, b) => a.ended!.at - b.ended!.at);
 				const runs = mine().filter((each) => each.ended === null);
+				const labels = new Map<number, string>();
+				if (site.team !== undefined && !await api.commit(async (tx) => {
+					if (!await stillHere(tx)) return false;
+					const wakes = await tx.doc(Wakes);
+					for (const [origin, items] of Object.entries(wakes.arrived)) for (const item of items) {
+						if (item.report === undefined) continue;
+						labels.set(item.report, item.placementHold?.why === "limit" ? "; wake held by a project limit"
+							: item.placementHold !== undefined || wakes.held[origin] !== undefined || wakes.held[String(caller)] !== undefined ? "; wake held" : "; wake queued");
+					}
+					return true;
+				}, context)) return changed();
 				const watches = watchedRuns();
 				const lines: string[] = [];
 				if (unread.length > 0) {
 					lines.push(`Reports not read yet (${unread.length}):`);
-					for (const report of unread) lines.push(`- ${capital(describe(report))} ${outcomeWords(report.ended!.outcome)} at ${clock(report.ended!.at)}.`);
+					for (const report of unread) {
+						const state = site.team === undefined ? "" : labels.get(report.submissionId) ?? "; no wake queued";
+						lines.push(`- ${capital(describe(report))} ${outcomeWords(report.ended!.outcome)} at ${clock(report.ended!.at)}${state}.`);
+					}
 					lines.push("reports with action read gives them.");
 				} else lines.push("No report is waiting to be read.");
 				if (runs.length > 0) {
@@ -745,9 +776,11 @@ function reportsTool() {
 						lines.push(`- ${capital(describe(report))}: ${how}.`);
 					}
 				}
-				const past = await api.commit(async (tx) => await stillHere(tx) ? reportPastLimit(tx, site.project.id, caller) : undefined, context);
-				if (past === undefined) return changed();
-				if (past) lines.push("", "The project is past one of its limits, so no report wakes you now: they wait for you unread.");
+				if (site.team === undefined) {
+					const past = await api.commit(async (tx) => await stillHere(tx) ? reportPastLimit(tx, site.project.id, caller) : undefined, context);
+					if (past === undefined) return changed();
+					if (past) lines.push("", "The project is past one of its limits, so no report wakes you now: they wait for you unread.");
+				}
 				return { output: text(lines.join("\n")), details: { action, unread: unread.length, working: runs.length } };
 			}
 

@@ -20,6 +20,7 @@ import type { Engine } from "../src/features.ts";
 import { defaultProjectSettings, type Project, type ProjectsDoc, projects } from "../src/projects.ts";
 import { type Report, type ReportsDoc, type ReportWake, reports, settle } from "../src/reports.ts";
 import { Inbox, type Meta } from "../src/state.ts";
+import type { Team, TeamsDoc } from "../src/teams.ts";
 import type { Watch, WakesDoc } from "../src/wakes.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
@@ -32,7 +33,7 @@ const main = join(import.meta.dirname, "..", "src", "main.ts");
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-reports-${process.pid}`);
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
-const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE };
+const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_DEMO_COST: "10000" };
 const engineLog = join(home, "engine.log");
 
 function step(name: string): void {
@@ -86,7 +87,11 @@ function step(name: string): void {
 		projects: structuredClone(stored),
 	};
 	for (const each of [watch(101, 11), watch(102, 12, "all", "b"), watch(103, 13, "all", "b"), watch(104, 14, "all", "b")]) docs.wakes.watching[each.key] = each;
-	const tx = { doc: async (token: { definition: { kind: string } }) => ({ "pi2.reports": docs.reports, "pi2.wakes": docs.wakes, "pi2.projects": docs.projects })[token.definition.kind] } as never;
+	const trace: string[] = [];
+	const tx = { doc: async ({ definition: { kind } }: { definition: { kind: string } }) => {
+		trace.push(kind);
+		return ({ "pi2.reports": docs.reports, "pi2.wakes": docs.wakes, "pi2.projects": docs.projects })[kind];
+	} } as never;
 	const news = () => docs.projects.news.p1 ?? [];
 
 	// The project's default (off): an end wakes nobody, and is news once.
@@ -134,6 +139,19 @@ function step(name: string): void {
 	await projects(host, { ...standIn, harness: () => ({ snapshot: async () => ({ ...structuredClone(stored), projects: { p1: { ...project, settings: { ...project.settings, wakeOnReports: true } } } }), observeCommits: () => ({ detach() {} }) }) } as unknown as Engine).start!();
 	assert.deepEqual(await settle(tx, 301, { by: "end", outcome: "answered" }), { give: false, to: 1, wake: [301] });
 	step("settle: each end, read, wait and wake decided in one place; each report given once; news added and taken away");
+
+	// Main's flat end checks the limit before queuing and leaves news; placement checks it again.
+	docs.projects.projects.p1!.settings.limits.dailySpend = 0;
+	docs.reports.projects.p1!.push(report(302, 11));
+	docs.wakes.watching["delegate:302"] = watch(302, 11, "each");
+	trace.length = 0;
+	assert.deepEqual(await settle(tx, 302, { by: "end", outcome: "answered" }), { give: false, wake: [] });
+	assert.deepEqual(trace, ["pi2.reports", "pi2.wakes", "pi2.projects", "pi2.projects"]);
+	trace.length = 0;
+	assert.deepEqual(await settle(tx, 302, { by: "wake", conversationId: 1 }), { give: false, wake: [] });
+	assert.deepEqual(trace, ["pi2.reports", "pi2.projects", "pi2.wakes", "pi2.projects"]);
+	assert.equal(docs.reports.projects.p1!.at(-1)!.delivered, null);
+	step("flat settle at a limit keeps main's document awaits and decisions");
 }
 
 type Event = Record<string, any>;
@@ -464,6 +482,149 @@ try {
 	try { assert.equal(sqlite.prepare("SELECT 1 FROM documents WHERE kind = ?").get(JSON.stringify("pi2.teams")), undefined); }
 	finally { sqlite.close(); }
 	step("a project that never had a team keeps the original reports wire shape and writes no Teams document");
+
+	// ---- Real tracked runs, a seeded team, and a never-teamed neighbor.
+	const stored = <T>(kind: string): T => {
+		const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+		try {
+			const row = db.prepare("SELECT r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.seq DESC LIMIT 1").get(JSON.stringify(kind));
+			return JSON.parse(String(row!.content));
+		} finally { db.close(); }
+	};
+	const restartWith = async (kind: string, value: unknown, open: number[]) => {
+		c().close();
+		engine.kill("SIGTERM");
+		await exited(engine);
+		const seed = new DatabaseSync(join(home, "session.sqlite"));
+		try {
+			const result = seed.prepare("UPDATE document_revisions SET content = ? WHERE kind = 'base' AND (document_id, seq) = (SELECT r.document_id, max(r.seq) FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL)").run(JSON.stringify(value), JSON.stringify(kind));
+			assert.equal(result.changes, 1);
+		} finally { seed.close(); }
+		engine = boot();
+		client = await Client.attach(engine);
+		for (const id of open) await c().call("conversation.open", { id });
+	};
+	const queue = () => stored<WakesDoc>("pi2.wakes").arrived;
+	const list = (id: number) => c().tool(id, '/tool reports {"action":"list"}');
+	const prepare = async (id: number, title: string) => {
+		const result = await c().tool(id, `/tools ${JSON.stringify([handOffCall(`/ask Release ${title}?`, title)])}`);
+		assert.equal(result.isError, false, result.text);
+		const chat = result.details.conversationId as number;
+		const ask = await c().until(`question from ${title}`, () => c().events.inbox?.items.find((row: Event) => row.kind === "question" && row.conversationId === chat));
+		return { chat, release: () => c().call("inbox.answer", { id: ask.id, text: `original-${title}` }) };
+	};
+	const limit = (id: string, dailySpend: number | null) => c().call("projects.set", { id, settings: { limits: { dailySpend, planShare: null } } });
+	await c().call("projects.set", { id: projectId, settings: { wakeOnReports: true } });
+	const flat = await prepare(oc, "FlatLimited");
+	await limit(projectId, 0.01);
+	await flat.release();
+	await c().until("flat report ends unread", () => c().ended(projectId, flat.chat));
+	assert.equal(c().reportOf(projectId, flat.chat)!.delivered, null);
+	assert.equal(queue()[oc], undefined);
+	const flatEvent = JSON.stringify(c().events.reports);
+	const flatList = (await list(oc)).text;
+	assert.match(flatList, /^Reports not read yet \(1\):\n- Sub-chat \d+ “FlatLimited” \(Worker\) answered at \d\d:\d\d\.\nreports with action read gives them\.\n\nThe project is past one of its limits, so no report wakes you now: they wait for you unread\.$/);
+
+	const teamFolder = join(scratch, "teamed-project");
+	mkdirSync(teamFolder);
+	const { id: teamed, conversation: top } = await c().call("projects.create", { folder: teamFolder });
+	const add = async (template: string) => (await c().call("projects.addAgent", { projectId: teamed, template })).id as string;
+	const leadAgent = await add(lead), workerAgent = await add(worker);
+	const { id: local } = await c().call("conversation.create", { agentId: leadAgent });
+	await c().call("teams.setPreview", { on: true });
+	const team = "t-00000000-0000-4000-8000-000000000001";
+	const stalePin = "t-00000000-0000-4000-8000-000000000002";
+	const row: Team = { id: team, projectId: teamed, above: teamed, lead: leadAgent, conversation: local, earlier: [], list: "above",
+		withoutAsking: { ...defaultProjectSettings("new").withoutAsking, answerQuestions: false }, wakeAbove: false, madeBy: { kind: "person" }, createdAt: 1, updatedAt: 1 };
+	const teams: TeamsDoc = { preview: { on: true, at: 1 }, projects: { [teamed]: {
+		teams: { [team]: row, [stalePin]: { ...row, id: stalePin, conversation: null, removedAt: 1 } },
+		members: { [leadAgent]: team, [workerAgent]: team }, news: {}, conversationTeams: { [local]: stalePin },
+	} } };
+	// As in teams.ts's fixture: no request makes a team yet. The lead's pin and its committed standing disagree.
+	await restartWith("pi2.teams", teams, [oc, local, top]);
+	await c().call("projects.set", { id: teamed, settings: { wakeOnReports: true } });
+	const saved = (chat: number) => stored<ReportsDoc>("pi2.reports").projects[teamed]?.find((row) => row.conversationId === chat);
+	const held = async (chat: number, owner: number, batched = false) => {
+		const report = await c().until(`ended report for ${chat}`, () => saved(chat)?.ended ? saved(chat) : undefined);
+		assert.equal(report.team, team);
+		assert.equal(report.delivered, null);
+		const queued = () => queue()[owner]?.filter((item) => item.report === report.submissionId);
+		if (!batched) assert.equal(queued()?.length, 1, "the end commit queues the run once for its current lead");
+		await c().until(`report ${chat} held by the limit`, () => queued()?.some((item) => item.placementHold?.why === "limit"));
+		assert.equal(queued()?.length, 1, "the queue has only one copy of this run");
+		return report;
+	};
+	const verifyWake = async (owner: number, n: number, chat: number, title: string) => {
+		assert.equal(await c().woken(owner, n), `pi² woke the agent: sub-chat ${chat} “${title}” answered`);
+		assert.match(c().items(owner, "assistant").at(-1)!.text, new RegExp(`original-${title}`));
+		assert.equal(saved(chat)!.delivered?.by, "wake");
+		assert.equal(saved(chat)!.delivered?.conversationId, owner);
+		assert.equal(queue()[owner], undefined);
+	};
+	const run = await prepare(local, "LeadLimited");
+	await limit(teamed, 0.01);
+	await run.release();
+	await held(run.chat, local);
+	assert.equal(c().wakes(local).length, 0);
+	assert.match((await list(local)).text, /“LeadLimited”.*; wake held by a project limit\./);
+	// A later turn in the worker must not replace the tracked submission's answer.
+	await c().call("conversation.open", { id: run.chat });
+	await c().call("submit", { id: run.chat, text: "later-untracked-answer" });
+	await c().until("the worker answered a later turn", () => c().idle(run.chat) && c().items(run.chat, "assistant").at(-1)?.text.includes("later-untracked-answer"));
+	assert.equal(JSON.stringify(c().events.reports), flatEvent);
+	assert.equal((await list(oc)).text, flatList);
+	assert.equal(queue()[oc], undefined);
+	await limit(teamed, null);
+	await verifyWake(local, 1, run.chat, "LeadLimited");
+	step("real delegated sub-chat ends past limit; clearing it wakes its current lead once with that run's text");
+	step("a never-teamed project's report event and limited list are byte-for-byte unchanged with a teamed neighbor");
+
+	const readRun = await prepare(local, "LeadRead");
+	const waitRun = await prepare(local, "LeadWait");
+	const quietRun = await prepare(local, "NotQueued");
+	await c().tool(local, `/tool reports ${JSON.stringify({ action: "wake", when: "all", chats: [readRun.chat, waitRun.chat] })}`);
+	await c().tool(local, `/tool reports ${JSON.stringify({ action: "wake", when: "never", chats: [quietRun.chat] })}`);
+	await limit(teamed, 0.01);
+	await readRun.release();
+	await c().until("the first of the batch ended", () => saved(readRun.chat)?.ended);
+	assert.equal(queue()[local], undefined, "all waits for the rest of the batch even past a limit");
+	await waitRun.release();
+	await quietRun.release();
+	await held(readRun.chat, local, true);
+	await held(waitRun.chat, local, true);
+	await c().until("report that chose never", () => saved(quietRun.chat)?.ended);
+	assert.match((await list(local)).text, /“NotQueued”.*; no wake queued\./);
+	for (const [run, by, call] of [[readRun, "read", "reports"], [waitRun, "wait", "sub_chats"]] as const) {
+		const tool = `/tool ${call} ${JSON.stringify({ action: by, chats: [run.chat] })}`;
+		assert.match((await c().tool(local, tool)).text, /original-Lead(Read|Wait)/);
+		assert.equal(saved(run.chat)!.delivered?.by, by);
+		assert.doesNotMatch((await c().tool(local, tool)).text, /original-Lead(Read|Wait)/);
+	}
+	assert.equal(queue()[local], undefined);
+	await limit(teamed, null);
+	assert.equal(c().wakes(local).length, 1);
+	step("read or wait takes held report before release, no later wake");
+
+	const earlier = await prepare(local, "EarlierOwner");
+	assert.equal(stored<TeamsDoc>("pi2.teams").projects[teamed]?.conversationTeams?.[earlier.chat], stalePin);
+	const { conversation: fresh } = await c().call("teams.startFresh", { teamId: team, conversation: local, lead: leadAgent });
+	await limit(teamed, 0.01);
+	// Start fresh normally moves the watch too. Restore its earlier target to test that the watch isn't authority.
+	const wakes = stored<WakesDoc>("pi2.wakes");
+	const oldWatch = Object.values(wakes.watching).find((watch) => watch.submissionId === saved(earlier.chat)!.submissionId)!;
+	oldWatch.conversationId = local;
+	await restartWith("pi2.wakes", wakes, [local, fresh, top]);
+	await earlier.release();
+	await held(earlier.chat, fresh);
+	assert.equal(queue()[local], undefined);
+	assert.equal(queue()[top], undefined);
+	await limit(teamed, null);
+	await verifyWake(fresh, 1, earlier.chat, "EarlierOwner");
+	assert.equal(c().wakes(local).length, 1);
+	assert.deepEqual(c().wakes(top), []);
+	assert.deepEqual(c().reports(teamed), []);
+	assert.ok(!(stored<ProjectsDoc>("pi2.projects").news[teamed] ?? []).some((item) => item.kind === "report"));
+	step("earlier owner routes to current, not pin or top");
 
 	console.log("PASS");
 	passed = true;
