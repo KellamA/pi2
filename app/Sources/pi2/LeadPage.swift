@@ -72,6 +72,7 @@ struct LeadPage: View {
                 TeamLoops.notices(model: model, project: project, team: team)
                 TeamsReportsToYou.section(engine: engine, project: project, team: team)
                 LeadPageWakeUps(model: model, project: project, team: team)
+                LeadPageConversation(model: model, team: team, isSelected: { Self.selection(model).route == route })
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
