@@ -153,4 +153,5 @@ func checkTeams29() {
     guard session.teams?.visibleProject("p2") == nil, transport.sent.count == sent else { fail("Teams 29: P2 flat and zero sends") }
     print("pi2-client-check: Teams 29 P2 — Edit no save; grandparent/carried list owner; inherited/no folder; no watcher agents; incoming share absent/named")
     checkTeams29Plans()
+    checkTeams29WakeUps()
 }

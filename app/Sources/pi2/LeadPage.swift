@@ -71,6 +71,7 @@ struct LeadPage: View {
                 TeamRulesNotes.summary(model: model, project: project, team: team)
                 TeamLoops.notices(model: model, project: project, team: team)
                 TeamsReportsToYou.section(engine: engine, project: project, team: team)
+                LeadPageWakeUps(model: model, project: project, team: team)
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
