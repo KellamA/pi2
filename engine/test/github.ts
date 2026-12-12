@@ -1316,6 +1316,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 	const task = defineTask({ name: "test.intentReceipt", version: 1, initial: () => ({ phase: "held" as const }),
 		phases: { held: async () => assert.fail("fixture task must not be scheduled") }, abort: async () => assert.fail("fixture task must not be aborted") });
 	let afterListingCommit: (() => void | Promise<void>) | undefined;
+	let afterGithubSnapshot: (() => Promise<void>) | undefined;
 	const listingHarness = new Proxy(harness, { get(_target, key) {
 		const target = harness;
 		if (key === "commit" && afterListingCommit !== undefined) return async <T>(edit: (tx: Tx) => Promise<T>): Promise<T> => {
@@ -1324,11 +1325,20 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			await observe(); // Before the publisher receives the commit's result, but after the mutation line is free.
 			return result;
 		};
+		if (key === "snapshot" && afterGithubSnapshot !== undefined) return async (...args: Parameters<typeof target.snapshot>) => {
+			const value = await target.snapshot(...args);
+			if (Object.is(args[0], Github) && afterGithubSnapshot !== undefined) {
+				const hold = afterGithubSnapshot;
+				afterGithubSnapshot = undefined;
+				await hold();
+			}
+			return value;
+		};
 		const value = Reflect.get(target, key, target);
 		return typeof value === "function" ? value.bind(target) : value;
 	} });
 	const engineFixture = { home, harness: () => listingHarness, context: () => context, agents: () => ({}), library: () => ({ conversations: {} }), broadcast() {}, log() {} } as unknown as Engine;
-	const listingFeature = github({} as Host, engineFixture);
+	const listingFeature = github({ ready: new Promise(() => {}) } as Host, engineFixture);
 	try {
 		const { conversationId, taskId } = await commit(async (tx) => {
 			const { id: conversationId } = await tx.createConversation({ ownership: { kind: "ownerless" } });
@@ -1717,6 +1727,48 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.equal(disk(), JSON.stringify(flatBytes));
 		step("pruning uses the save-time attachment; the flat case-only rename keeps main's exact bytes");
 
+		await setProject((row) => { row.repository = attached.repository; });
+		for (const newerFails of [false, true]) {
+			const gate = newerFails ? "reverse-failure" : "reverse-success";
+			holdIssue(gate, aName);
+			const older = readGithubList(a, true);
+			void older.catch(() => {});
+			try {
+				await held(gate);
+				clearGh();
+				const before = disk();
+				if (newerFails) {
+					changeStandIn((whole) => { whole.fail = { match: `pr list --repo ${aName} --state open`, kind: "rate_limited" }; });
+					await assert.rejects(readListing(attached, true), { kind: "rate_limited" });
+					assert.equal(disk(), before);
+				} else {
+					await readListing(attached, true);
+				}
+				const bytes = disk();
+				clearGh();
+				letGo(gate);
+				await older;
+				if (newerFails) assert.notEqual(disk(), bytes, "a failed newer batch did not claim the floor");
+				else assert.equal(disk(), bytes, "the older checked batch did not replace the flat row");
+			} finally { clearGh(); letGo(gate); await older; }
+		}
+		assert.deepEqual([buckets()[aName].issues[0].filedBy, buckets()[aName].pulls[0].openedBy], [agent, { conversationId: 101 }]);
+		let gotShow!: () => void, releaseShow!: () => void;
+		const showHeld = new Promise<void>((resolve) => { gotShow = resolve; });
+		const showRelease = new Promise<void>((resolve) => { releaseShow = resolve; });
+		afterGithubSnapshot = async () => { gotShow(); await showRelease; };
+		const showing = listingFeature.handlers!["github.show"]!({ projectId: top, number: 7 }, undefined as never);
+		const removed = repos()[aName]!.issues[0];
+		try {
+			await Promise.race([showHeld, Promise.resolve(showing).then(() => assert.fail("show was not held"))]);
+			changeStandIn((whole) => { whole.repos[aName].issues = []; });
+			await readGithubList(a, true);
+			assert.deepEqual(buckets()[aName].issues, [], "full fallback removed the issue");
+		} finally { releaseShow(); await showing; }
+		assert.deepEqual(aReply().issues, [], "the older show cannot reinsert a removed row");
+		changeStandIn((whole) => { whole.repos[aName].issues = [removed]; });
+		step("reverse ordinals, failed newer batches, and full refresh removal beat no newer row");
+
 		// Run the actual writer in a killable SQLite fixture. Expose its internals in that process only, not in the engine.
 		const githubUrl = import.meta.resolve("../src/github.ts");
 		const writerSource = `
@@ -1726,13 +1778,13 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			import { createModels } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
 			import { openNodeSqliteStorage } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable/storage/sqlite/node"))};
 			import { BACKGROUND_CONTEXT as context } from ${JSON.stringify(import.meta.resolve("@earendil-works/chord/context"))};
-			const { db, home, projectId, list, action, args, seed, admission } = JSON.parse(process.argv[2]);
+			const { db, home, projectId, list, action, args, seed, admission, taskId } = JSON.parse(process.argv[2]);
 			const githubUrl = ${JSON.stringify(githubUrl)};
 			registerHooks({ load(url, options, next) {
 				return url === githubUrl ? {format: "module-typescript", shortCircuit: true,
-					source: readFileSync(new URL(url), "utf8") + "\\nexport { write, keysOf };"} : next(url, options);
+					source: readFileSync(new URL(url), "utf8") + "\\nexport { write, keysOf, admitGithubCreateIn, checkedWorkReceiptIn };"} : next(url, options);
 			}});
-			const { github, resolveGithubListIn, write, keysOf } = await import(githubUrl);
+			const { github, resolveGithubListIn, write, keysOf, admitGithubCreateIn, checkedWorkReceiptIn } = await import(githubUrl);
 			const { Teams, teams } = await import(${JSON.stringify(import.meta.resolve("../src/teams.ts"))});
 			const { projects } = await import(${JSON.stringify(import.meta.resolve("../src/projects.ts"))});
 			const harness = await Harness.open(await openNodeSqliteStorage(db), { registry: createRegistry(), models: createModels() }, context);
@@ -1744,9 +1796,16 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				const site = await harness.commit(tx => resolveGithubListIn(tx, projectId, list), context);
 				const keys = keysOf(site, seed), id = keys.step(action);
 				if (action.endsWith(".create")) args.body += "\\n\\n<!-- pi2:" + id + " -->";
-				await write(site, id, action, {...args, call: keys.call}, admission === "none" ? undefined : async tx => {
+				args.call = keys.call;
+				const check = async tx => {
 					if (admission === "drift") (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own";
-				});
+					if (admission === "refuse") throw new Error("not public: old lead");
+				};
+				if (admission === "receipt") await harness.commit(tx => checkedWorkReceiptIn(tx, site, {api: {taskId, callId: seed}, context}, {item: null, text: "Done"}), context);
+				else if (admission === "original" || admission === "drift") {
+					const dispatch = await harness.commit(tx => admitGithubCreateIn(tx, site, id, action, args, check), context);
+					await dispatch();
+				} else await write(site, id, action, args, admission === "none" ? undefined : check);
 				process.send("done");
 			} catch (error) { process.send(error.message); }
 			finally { await harness.close(context); process.disconnect(); }
@@ -1754,13 +1813,18 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const writerFile = join(ghFolder, "journal-writer.mjs");
 		writeFileSync(writerFile, writerSource);
 		writeFileSync(`${state}.capture-argv`, "");
-		const startWriter = (action: string, args: object, seed: string, admission = "allow") => spawn(process.execPath, [writerFile,
-			JSON.stringify({ db: join(home, "pr-seam.sqlite"), home, projectId: top, list: bList, action, args, seed, admission })],
+		const startWriter = (action: string, args: object, seed: string, admission = "allow", list = bList) => spawn(process.execPath, [writerFile,
+			JSON.stringify({ db: join(home, "pr-seam.sqlite"), home, projectId: top, list, action, args, seed, admission, taskId })],
 			{ env, stdio: ["ignore", "ignore", "inherit", "ipc"] });
 		const writerReply = (writer: ReturnType<typeof startWriter>) => {
 			let reply: string | undefined;
 			writer.on("message", (message) => { reply = String(message); });
 			return () => reply;
+		};
+		const reopenWriterHarness = async () => {
+			harness = await openHarness();
+			await projects({} as Host, engineFixture).start!();
+			await teams({} as Host, engineFixture).start!();
 		};
 		const writeResult = async (...args: Parameters<typeof startWriter>) => {
 			await harness.close(context);
@@ -1768,7 +1832,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				const writer = startWriter(...args), reply = writerReply(writer);
 				assert.deepEqual(await once(writer, "close"), [0, null]);
 				return reply();
-			} finally { harness = await openHarness(); }
+			} finally { await reopenWriterHarness(); }
 		};
 		const interrupted = async (when: "before" | "after", argv: string[], ...args: Parameters<typeof startWriter>) => {
 			await harness.close(context);
@@ -1785,7 +1849,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			} finally {
 				await stop(writer, "SIGKILL");
 				clearGh();
-				harness = await openHarness();
+				await reopenWriterHarness();
 			}
 		};
 		const journal = async () => await harness.snapshot(Github, context) as unknown as GithubDoc;
@@ -1817,7 +1881,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const bAuthor = { kind: "agent", agentId: "list-b-agent", conversationId: 202 };
 		const create = async (when: "after" | "before", title: string, seed: string) => {
 			await interrupted(when, ["issue", "create", "--repo", bName, "--title", title, "--body", bodyFor(title, seed, "issue.create")],
-				"issue.create", { title, body: title, by: bAuthor }, seed);
+				"issue.create", { title, body: title, by: bAuthor }, seed, "original");
 			assert.equal((await bEntry())?.intents[intentId(seed, "issue.create")]?.state, "pending");
 		};
 		const issueLook = ["issue", "list", "--repo", bName, "--state", "all", "--limit", "30", "--json", "number,body,url"];
@@ -1855,22 +1919,29 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args, cwd]), [issueLook, view, view, editArgs("Retried in B")].map((args) => [args, ownerFolder]));
 		assert.deepEqual(repos()[bName]!.issues[0].body, "Retried in B");
 		const beforeFinishReplay = started();
-		assert.equal(await writeResult("issue.edit", { ...finish, finish: false }, "finish", "none"), `Unknown list: ${bList}`);
+		assert.match(String(await writeResult("issue.edit", { ...finish, finish: false }, "finish", "none")), /permission changed/);
 		assert.equal(started(), beforeFinishReplay);
+		await interrupted("before", editArgs(finish.title), "issue.edit", finish, "finish-guard");
+		from = calls().length;
+		assert.match(String(await writeResult("issue.edit", finish, "finish-guard", "refuse")), /permission changed/);
+		assertCommands(from, [view], ownerFolder);
+		assert.equal((await bEntry())?.intents[intentId("finish-guard", "issue.edit")]?.state, "failed");
+		assert.deepEqual(repos()[bName]!.issues[0].body, "Retried in B");
+		await interrupted("before", editArgs(finish.title), "issue.edit", finish, "finish-trim");
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
-		step("state replay finds or repeats only the admitted state in B");
+		step("state replay finds or repeats only the admitted state in B, and finish rechecks after looking");
 
 		changeStandIn((whole) => { whole.repos[bName].pulls = []; whole.repos[bName].next = 8; });
 		const pr = { title: "Opened in B", body: "Fixes #70", head: "feature-b", base: "main", openedBy: 202 };
 		await interrupted("after", ["pr", "create", "--repo", bName, "--head", pr.head, "--base", pr.base, "--title", pr.title,
-			"--body", bodyFor(pr.body, "opener", "pr.create")], "pr.create", pr, "opener");
+			"--body", bodyFor(pr.body, "opener", "pr.create")], "pr.create", pr, "opener", "original");
 		from = calls().length;
 		await reconcileGithubList(liveB, "active");
 		assertCommands(from, [issueLook, ["pr", "list", "--repo", bName, "--state", "all", "--head", pr.head, "--limit", "30", "--json", "number,body,url"]], ownerFolder);
 		assert.deepEqual([repos()[bName]!.pulls[0].number, repos()[bName]!.pulls[0].title], [8, pr.title]);
 		const review = { number: 8, body: bodyFor("**Approve.** B's review", "finding", "pr.comment"), role: "review", agentName: "B Reviewer", verdict: "approve" };
 		from = calls().length;
-		assert.equal(await writeResult("pr.comment", review, "finding"), "done");
+		assert.equal(await writeResult("pr.comment", review, "finding", "original"), "done");
 		assertCommands(from, [["pr", "comment", "8", "--repo", bName, "--body", review.body]], ownerFolder);
 		assert.deepEqual(repos()[bName]!.pulls[0].comments.map(({ body }: { body: string }) => body), [review.body]);
 		await readGithubList(liveB, true);
@@ -1883,19 +1954,58 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.deepEqual(aReply().unknown.map(({ intent }: { intent: string }) => intent), ["oldUnknown"]);
 		step("old pending/unknown and opener still read from the untouched project bucket");
 
-		await commit(async (tx) => {
-			const intents = (await tx.doc(Github) as unknown as GithubDoc).lists![bList]!.intents;
-			for (let i = 0; i < 2000; i++) intents[`trim${i}`] = { id: `trim${i}`, action: "issue.edit", args: {}, at: 0, state: "done" };
-			intents[intentId("finish", "issue.edit")]!.at = intents[lostId]!.at = 0;
+		const merge = ["pr", "merge", "8", "--repo", bName, "--merge"];
+		const mergeLook = ["pr", "view", "8", "--repo", bName, "--json", "state"];
+		await interrupted("before", merge, "pr.merge", { number: 8 }, "merge-missing");
+		from = calls().length;
+		await reconcileGithubList(liveB, "active");
+		assertCommands(from, [issueLook, mergeLook], ownerFolder);
+		assert.equal(repos()[bName]!.pulls[0].state, "OPEN");
+		const mergeId = intentId("merge-missing", "pr.merge");
+		assert.equal((await bEntry())?.intents[mergeId]?.state, "unknown");
+		await interrupted("before", merge, "pr.merge", { number: 8 }, "merge-replay");
+		from = calls().length;
+		assert.match(String(await writeResult("pr.merge", { number: 8 }, "merge-replay", "refuse")), /permission changed/);
+		assertCommands(from, [mergeLook], ownerFolder);
+		assert.equal(repos()[bName]!.pulls[0].state, "OPEN");
+		step("a pending merge is never retried at startup and a live replay needs fresh authority");
+
+		const madeId = intentId("once", "issue.create"), trimFinish = intentId("finish-trim", "issue.edit");
+		const seedLedger = async (edit: (entry: NonNullable<GithubDoc["lists"]>[string]) => void) => commit(async (tx) => {
+			edit((await tx.doc(Github) as unknown as GithubDoc).lists![bList]!);
+		});
+		await seedLedger((entry) => {
+			delete entry.intents[mergeId];
+			for (let i = 0; i < 2000; i++) entry.intents[`trim${i}`] = { id: `trim${i}`, action: "issue.edit", args: {}, at: 0, state: "done", settled: entry.settledThrough = (entry.settledThrough ?? 0) + 1 };
+			entry.intents[trimFinish]!.at = entry.intents[lostId]!.at = 0;
 		});
 		from = calls().length;
 		assert.equal(await writeResult("issue.edit", { number: 7, title: "Trim", body: "Trim" }, "trim"), "done");
 		assertCommands(from, [editArgs("Trim")], ownerFolder);
 		const trimmed = (await bEntry())!.intents;
-		assert.equal(Object.values(trimmed).filter((intent) => intent.state === "done").length, 2000);
-		assert.deepEqual([trimmed[lostId]?.state, trimmed[intentId("finish", "issue.edit")]?.state], ["unknown", "pending"]);
+		assert.equal(Object.values(trimmed).filter((intent) => intent.state === "done" && intent.action === "issue.edit").length, 2000);
+		assert.deepEqual([trimmed[lostId]?.state, trimmed[trimFinish]?.state, trimmed[madeId]?.state], ["unknown", "pending", "done"]);
+		assert.equal(trimmed.trim0, undefined);
+		assert.equal(trimmed[intentId("trim", "issue.edit")]?.state, "done", "the intent settled in this commit survived");
+		assert.equal(await workReceiptOf(callFor("once")), undefined);
+		// Simulate the journal an older build left after a later settlement evicted the recovered create too soon.
+		await seedLedger((entry) => { delete entry.intents[madeId]; });
+		changeStandIn((whole) => { whole.repos[bName].issues[1].body = "marker removed"; });
+		const beforeMiss = JSON.stringify(repos()[bName]);
+		from = calls().length;
+		assert.match(String(await writeResult("issue.create", { title: "Made in B", body: "Made in B" }, "once")), /could not tell whether GitHub took this/);
+		assertCommands(from, [issueLook], ownerFolder);
+		assert.equal((await bEntry())?.intents[madeId]?.state, "unknown");
+		assert.equal(JSON.stringify(repos()[bName]), beforeMiss);
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
-		step("settled team intents trim without dropping pending or unknown");
+		await seedLedger((entry) => { entry.intents[madeId] = trimmed[madeId]!; });
+		assert.equal(await writeResult("issue.create", { body: "" }, "once", "receipt"), "done");
+		assert.equal((await workReceiptOf(callFor("once")))?.list, bList);
+		assert.equal((await bEntry())?.intents[madeId]?.receipted, true);
+		assert.equal(await writeResult("issue.edit", { number: 7, title: "Trim later", body: "Trim later" }, "later-trim"), "done");
+		assert.equal((await bEntry())?.intents[madeId], undefined, "later settlement evicts the oldest once receipted");
+		const bBeforeMiss = JSON.stringify(repos()[bName]);
+		step("a recovered create survives until its receipt; a later marker miss cannot recreate it");
 
 		await commit(async (tx) => {
 			const entry = (await tx.doc(Github) as unknown as GithubDoc).projects[top]!;
@@ -1918,6 +2028,105 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.equal(JSON.stringify((await journal()).projects), legacy);
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
 		step("the same intent id can be observed in A while B's observation is held");
+
+		const bLedger = JSON.stringify(await bEntry());
+		await setTeam((row) => { row.list = "own"; });
+		await setTeam((row) => { row.list = bRepo; }, inherits);
+		const transferred = await resolve(bList);
+		await readGithubList(transferred, true);
+		assert.equal(buckets()[bName].pulls[0].openedBy, null);
+		assert.deepEqual(buckets()[bName].pulls[0].findings, []);
+		from = calls().length;
+		const noCommands = started();
+		await reconcileGithubList(transferred, "active");
+		assert.equal(await writeResult("issue.edit", { number: 7, title: "Refused", body: "Refused" }, "populated"), `Unknown list: ${bList}`);
+		assert.equal(started(), noCommands);
+		assert.equal(JSON.stringify(await bEntry()), bLedger);
+		assert.equal(JSON.stringify(repos()[bName]), bBeforeMiss);
+		await setTeam((row) => { row.list = "above"; }, inherits);
+		await setTeam((row) => { row.list = bRepo; });
+		const alias = { owner: "Example", name: "List-A" }, aliasList = "gh:Example/List-A";
+		await setProject((row) => { row.repository = alias; });
+		const aliasSite = await resolve(aliasList);
+		await readGithubList(aliasSite, true);
+		assert.deepEqual([buckets()["Example/List-A"].issues[0].filedBy, buckets()["Example/List-A"].pulls[0].openedBy], [person, null]);
+		await refusedWithoutGh(aliasList, async () => {
+			await reconcileGithubList(aliasSite, "active");
+			const result = await writeResult("issue.edit", { number: 7, title: "Refused" }, "old-top", "allow", aliasList);
+			if (result === `Unknown list: ${aliasList}`) throw new GithubListRefusal(aliasList);
+		});
+		assert.equal(JSON.stringify((await journal()).projects), legacy);
+		await setProject((row) => { row.repository = attached.repository; });
+		step("a transferred journal and a case-different top journal cannot be borrowed or reset");
+
+		const preview = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview = { on, at: 1 }; });
+		const pendingEdit = "live-retry";
+		await seedLedger((entry) => { entry.intents[pendingEdit] = { id: pendingEdit, action: "issue.edit", args: { number: 7, title: "Never retry", body: "Never retry" }, at: 1, state: "pending" }; });
+		const beforeLiveCheck = started();
+		afterListingCommit = async () => { afterListingCommit = undefined; await preview(false); };
+		try { await reconcileGithubList(liveB, "active"); }
+		finally { afterListingCommit = undefined; await preview(true); }
+		assert.equal(started(), beforeLiveCheck, "standing was lost after entry but before the per-intent look");
+		for (const change of ["rebind", "preview-off"]) {
+			changeStandIn((whole) => { whole.block = { match: view.join(" "), when: "before", name: change }; });
+			from = calls().length;
+			const retry = reconcileGithubList(liveB, "active");
+			void retry.catch(() => {});
+			try {
+				await held(change);
+				if (change === "rebind") await setTeam((row) => { row.list = "own"; });
+				else await preview(false);
+			} finally {
+				letGo(change);
+				await retry;
+				clearGh();
+			}
+			assertCommands(from, [issueLook, view], ownerFolder);
+			assert.equal((await bEntry())?.intents[pendingEdit]?.state, "pending");
+			assert.equal(JSON.stringify(repos()[bName]), bBeforeMiss);
+			await setTeam((row) => { row.list = bRepo; });
+			await preview(true);
+		}
+		await seedLedger((entry) => { delete entry.intents[pendingEdit]; });
+		step("checked recovery revalidates before each look and again before retrying it");
+
+		await setProject((row) => { row.repository = null; });
+		await setTeam((row) => { row.list = attached.repository; }, inherits);
+		await commit(async (tx) => {
+			const doc = await tx.doc(Github) as unknown as GithubDoc;
+			doc.lists![aList] = { repository: attached.repository!, projectId: top, owner: inherits, openedBy: {},
+				intents: { [lostId]: { id: lostId, action: "issue.create", args: {}, at: 1, state: "unknown" } } };
+		});
+		const otherTeam = await resolve(aList);
+		holdIssue("team-lock", bName, "all");
+		const heldTeam = reconcileGithubList(liveB, "active");
+		void heldTeam.catch(() => {});
+		try {
+			await held("team-lock");
+			from = calls().length;
+			await reconcileGithubList(otherTeam, "observation");
+			assertCommands(from, [issueLook.map((arg) => arg === bName ? aName : arg)], childFolder);
+		} finally { letGo("team-lock"); await heldTeam; clearGh(); }
+		assert.equal((await journal()).lists![aList]!.intents[lostId]?.state, "unknown");
+		changeStandIn((whole) => { whole.repos[bName].issues[1].body = bodyFor("Now seen in B", "lost", "issue.create"); });
+		from = calls().length;
+		await reconcileGithubList(liveB, "observation");
+		assertCommands(from, [issueLook, view], ownerFolder); // A held finish state can be observed, never retried.
+		assert.equal((await bEntry())?.intents[lostId]?.state, "done");
+		assert.equal(JSON.stringify(repos()[aName]), aRepo);
+		step("team locks do not collide, and observation can recover a previously unknown marker");
+
+		await listingFeature.start!();
+		holdIssue("detach-reattach", bName);
+		const beforeDetach = disk(), oldBatch = readGithubList(liveB, true);
+		void oldBatch.catch(() => {});
+		try {
+			await held("detach-reattach");
+			await setTeam((row) => { row.list = "own"; });
+			await setTeam((row) => { row.list = bRepo; });
+		} finally { letGo("detach-reattach"); await oldBatch; clearGh(); }
+		assert.equal(disk(), beforeDetach, "detach retired the older batch even after identical reattachment");
+		step("detach advances the publication floor even when reattached identically");
 	} finally {
 		await harness.close(context);
 		if (previousGh === undefined) delete process.env.PI2_GH;

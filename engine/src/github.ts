@@ -44,7 +44,7 @@ import { earlierLeadIn, earlierLeadNow, SENT_BACK_TO_EARLIER, wireWorkState } fr
 import { limitError, limitRefusal } from "./projectlimits.ts";
 import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type Who } from "./projects.ts";
 import { Library } from "./state.ts";
-import { folderNow, listsOf, Teams, teamsUnder } from "./teams.ts";
+import { folderNow, listsOf, Teams, type TeamsDoc, teamsUnder } from "./teams.ts";
 import {
 	type Call,
 	checkWorkTransition,
@@ -74,12 +74,13 @@ import { git } from "./worktrees.ts";
 
 export type Repository = { owner: string; name: string };
 type IntentState = "pending" | "done" | "failed" | "unknown";
-export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown };
+export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown; settled?: number; receipted?: true };
 type GithubEntry = {
 	repository: Repository;
 	intents: Record<string, Intent>;
 	/** Pull requests pi² opened, by number: which conversation, for Send back. Durable: GitHub does not know it. */
 	openedBy: Record<string, { conversationId: number; at: number }>;
+	settledThrough?: number;
 };
 export type GithubDoc = {
 	projects: Record<string, GithubEntry>;
@@ -339,9 +340,31 @@ let engine: Engine | undefined;
 let mirror: GithubDoc = { projects: {} };
 /** The listings, by project and repository (`github.json`). */
 let listings: Record<string, Record<string, Listing>> = {};
-// The cache's wall clock is for display and changed-since reads, not for ordering concurrent producers.
-const listingStarts = new WeakMap<Listing, number>();
+// A batch decides even absent rows. Only single-row decisions newer than that floor need their own stamps.
+type ListingClock = { name: string; owner?: string; batch: number; rows: Map<string, number> };
+const listingClocks = new Map<string, Map<string, ListingClock>>();
 let listingStart = 0;
+
+function startListingRow(projectId: string, name: string, owner?: string) {
+	let clocks = listingClocks.get(projectId);
+	if (clocks === undefined) listingClocks.set(projectId, clocks = new Map());
+	const key = owner === undefined ? name : JSON.stringify([name, owner]);
+	let clock = clocks.get(key);
+	if (clock === undefined) clocks.set(key, clock = { name, owner, batch: 0, rows: new Map() });
+	return { clock, ordinal: ++listingStart, current: () => clocks.get(key) === clock };
+}
+
+function forgetListingClocks(attached: (id: string, name: string, owner?: string) => boolean): void {
+	for (const [id, clocks] of listingClocks) {
+		// Retiring the clock invalidates every stamp issued before this detach without a persistent tombstone.
+		for (const [key, clock] of clocks) if (!attached(id, clock.name, clock.owner)) clocks.delete(key);
+		if (clocks.size === 0) listingClocks.delete(id);
+	}
+}
+
+function startProjectRow(project: Project) {
+	return startListingRow(project.id, repoName(repositoryOf(project)));
+}
 /** How each project's last look went, while it went wrong; "loading" while the first is under way. */
 type ListingStatus = { state: ListingState; error: string | null };
 const states = new Map<string, ListingStatus>();
@@ -373,7 +396,7 @@ function entryOf(doc: GithubDoc, site: JournalSite): GithubEntry | undefined {
 	if (!isChecked(site)) return doc.projects[projectId];
 	if (site.scope === "project") {
 		const entry = doc.projects[projectId];
-		return sameRepository(entry?.repository, site.repository) ? entry : undefined;
+		return entry !== undefined && `gh:${repoName(entry.repository)}` === site.target.list ? entry : undefined;
 	}
 	const entry = doc.lists?.[site.target.list];
 	return entry?.projectId === projectId && entry.owner === site.target.owner && repoName(entry.repository) === repoName(site.repository) ? entry : undefined;
@@ -427,6 +450,7 @@ async function entryIn(tx: Tx, site: JournalSite): Promise<GithubEntry> {
 	if (sameRepository(entry?.repository, repository)) return entry!;
 	const made = { repository: copy(repository), intents: {}, openedBy: {} };
 	if (!isChecked(site) || site.scope === "project") {
+		if (isChecked(site) && doc.projects[projectId] !== undefined) throw new GithubListRefusal(site.target.list);
 		doc.projects[projectId] = made;
 		return doc.projects[projectId]!;
 	}
@@ -644,11 +668,15 @@ async function viewPull(project: Project, number: number): Promise<GhPull> {
 }
 
 /** Put a fresh reading of one issue or pull request into the listing, so what the apps are sent shows it at once. */
-function keepInListing(project: Project, item?: WorkItem, pull?: PullRequest): void {
+function keepInListing(project: Project, stamp: ReturnType<typeof startProjectRow>, item?: WorkItem, pull?: PullRequest): void {
 	const listing = listingOf(project);
-	if (listing === undefined) return;
-	if (item !== undefined) listing.issues = [...listing.issues.filter((one) => one.id !== item.id), item].sort((a, b) => b.id - a.id);
-	if (pull !== undefined) listing.pulls = [...listing.pulls.filter((one) => one.number !== pull.number), pull].sort((a, b) => b.number - a.number);
+	if (listing === undefined || !stamp.current()) return;
+	const key = item !== undefined ? `i${item.id}` : `p${pull!.number}`;
+	const { clock, ordinal } = stamp;
+	if (ordinal <= Math.max(clock.batch, clock.rows.get(key) ?? 0)) return;
+	clock.rows.set(key, ordinal);
+	if (item !== undefined) listing.issues = [...listing.issues.filter((one) => one.id !== item.id), item].sort(byNumber.issues);
+	if (pull !== undefined) listing.pulls = [...listing.pulls.filter((one) => one.number !== pull.number), pull].sort(byNumber.pulls);
 	announce();
 }
 
@@ -663,10 +691,11 @@ const PULL_COMMENTS_SHOWN = 5;
  * Its text and each comment are given `mask` before they are cut, so that a key across a cut is masked whole.
  */
 export async function pullLines(project: Project, number: number, mask: (text: string) => string): Promise<string> {
+	const stamp = startProjectRow(project);
 	const read = await noting(project, viewPull(project, number));
 	await readMirror();
 	const pull = projectedPull(project, read);
-	keepInListing(project, undefined, pull);
+	keepInListing(project, stamp, undefined, pull);
 	const clip = (text: string, most: number) => (text.length <= most ? text : `${text.slice(0, most).trimEnd()} … (${text.length - most} more characters)`);
 	const state = pull.state === "open" ? (pull.draft ? "open, a draft" : "open") : pull.state;
 	const checks = pull.checks === "none" ? "no checks" : `checks ${pull.checks}`;
@@ -796,21 +825,28 @@ function loadListings(): void {
 }
 
 function pruneListings(projects: Record<string, Project>, claims = new Map<string, GithubClaim[]>()): void {
-	const kept: typeof listings = {};
-	for (const [id, buckets] of Object.entries(listings)) {
+	const attached = (id: string, name: string, owner?: string) => {
 		const project = projects[id];
 		const teams = claims.get(id) ?? [];
-		const attached = Object.entries(buckets).filter(([name, row]) => row.projectionOwner === undefined
+		return owner === undefined
 			? project?.repository != null && project.deletedAt === undefined && name === repoName(project.repository)
-			: teams.some(({ owner, repository }) => owner === row.projectionOwner && name === repoName(repository)
-				&& teams.filter((other) => sameRepository(other.repository, repository)).length === 1));
-		if (attached.length !== 0) kept[id] = Object.fromEntries(attached);
+			: teams.some((claim) => claim.owner === owner && name === repoName(claim.repository)
+				&& teams.filter((other) => sameRepository(other.repository, claim.repository)).length === 1);
+	};
+	const kept: typeof listings = {};
+	for (const [id, buckets] of Object.entries(listings)) {
+		const rows = Object.entries(buckets).filter(([name, row]) => attached(id, name, row.projectionOwner));
+		if (rows.length !== 0) kept[id] = Object.fromEntries(rows);
 	}
+	forgetListingClocks(attached);
 	listings = kept;
 }
 
 function saveListings(): void | Promise<void> {
-	const teamProjects = () => Object.keys(listings).filter((id) => Object.values(listings[id]!).some((row) => row.projectionOwner !== undefined));
+	const teamProjects = () => [...new Set([
+		...Object.keys(listings).filter((id) => Object.values(listings[id]!).some((row) => row.projectionOwner !== undefined)),
+		...[...listingClocks].filter(([, clocks]) => [...clocks.values()].some((clock) => clock.owner !== undefined)).map(([id]) => id),
+	])];
 	if (teamProjects().length === 0) {
 		pruneListings(allProjects()); // The flat cache keeps only the exact current spelling, as before.
 		writeListings();
@@ -997,7 +1033,7 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 		if (checked === undefined && listing === undefined) states.set(key, { state: "loading", error: null });
 		// When the read began is when it was read: what changes while it runs is asked for by the next one.
 		const began = Date.now();
-		const started = ++listingStart;
+		const { clock, ordinal, current } = startListingRow(project.id, name, owner);
 		try {
 			const partly = listing?.readAt != null && listing.fullAt !== undefined && began - listing.fullAt < FULL_EVERY_MS;
 			const changes = partly ? await readChanges(source, listing!.readAt!, began) : undefined;
@@ -1006,10 +1042,17 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 			const fullAt = changes === undefined ? began : listing!.fullAt!;
 			const publish = () => {
 				status.delete(key);
-				const previous = listings[project.id]?.[name];
-				if (previous !== undefined && (listingStarts.get(previous) ?? 0) > started) return false;
-				const row = { readAt: began, fullAt, ...read, ...(owner === undefined ? {} : { projectionOwner: owner }) };
-				listingStarts.set(row, started);
+				if (!current() || ordinal <= clock.batch) return false;
+				const previous = source.current();
+				const keepNewer = <T>(rows: T[], old: T[] | undefined, keyOf: (row: T) => string, order: (a: T, b: T) => number) => {
+					const newer = (row: T) => (clock.rows.get(keyOf(row)) ?? 0) > ordinal;
+					return old === undefined || clock.rows.size === 0 ? rows : [...rows.filter((one) => !newer(one)), ...old.filter(newer)].sort(order);
+				};
+				const issues = keepNewer(read.issues, previous?.issues, (issue) => `i${issue.id}`, byNumber.issues);
+				const pulls = keepNewer(read.pulls, previous?.pulls, (pull) => `p${pull.number}`, byNumber.pulls);
+				clock.batch = ordinal;
+				for (const [key, stamp] of clock.rows) if (stamp <= ordinal) clock.rows.delete(key);
+				const row = { readAt: began, fullAt, issues, pulls, ...(owner === undefined ? {} : { projectionOwner: owner }) };
 				listings[project.id] = { ...(listings[project.id] ?? {}), [name]: row };
 				return true;
 			};
@@ -1019,7 +1062,7 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 				if (saving !== undefined) await saving;
 			}
 			// A listing can reconcile unrelated pending intents; none belongs to the request that triggered the read.
-			if (owner === undefined) writeAttempt.exit(() => void reconcileAll(project));
+			if (owner === undefined) writeAttempt.exit(() => void reconcileAll(checked?.site ?? project));
 		} catch (error) {
 			if (checked !== undefined) {
 				if (!(error instanceof GithubListRefusal)) await checked.apply(() => { failed(error); });
@@ -1069,6 +1112,9 @@ function listingWords(name: string, listing: Listing | undefined, status: Listin
 
 type WriteKind = "issue.create" | "issue.comment" | "issue.labels" | "issue.edit" | "issue.close" | "issue.reopen" | "pr.create" | "pr.comment" | "pr.edit" | "pr.merge";
 const CREATING = new Set<WriteKind>(["issue.create", "issue.comment", "pr.create", "pr.comment"]);
+const prAuthority = (intent: Intent) => intent.action === "pr.merge" || intent.action === "pr.edit";
+const replayNeedsGuard = (intent: Intent) => prAuthority(intent) || intent.args.finish === true;
+type WriteCheck = (tx: Tx, entry: GithubEntry) => Promise<void>;
 
 /** A write pi² could not tell GitHub took. */
 export class UnknownWrite extends Error {}
@@ -1150,8 +1196,15 @@ async function perform(site: JournalSite, kind: WriteKind, args: Record<string, 
 }
 
 /** Look on GitHub for what intent `intent` would have made: what it found, or undefined. Throws when GitHub cannot be asked. */
+async function checkedIntentIn(tx: Tx, site: GithubListSite, id: string, dispatch = false, check?: WriteCheck): Promise<void> {
+	const entry = entryOf(await githubIn(tx), site);
+	if (entry?.intents[id] === undefined || (dispatch && entry.intents[id]!.state !== "pending")) throw new GithubListRefusal(site.target.list);
+	await check?.(tx, entry);
+	checkedFolder((await checkListBindingIn(tx, site)).cwd);
+}
+
 async function look(site: JournalSite, intent: Intent): Promise<{ result: unknown } | undefined> {
-	if (isChecked(site)) await inListBinding(site, () => {});
+	if (isChecked(site)) await commit((tx) => checkedIntentIn(tx, site, intent.id));
 	const { repo, cwd } = journalCommand(site);
 	const args = intent.args;
 	const has = (body: string | undefined) => body?.includes(marker(intent.id)) === true;
@@ -1210,8 +1263,14 @@ async function mark(site: JournalSite, id: string, state: IntentState, result?: 
 			const number = (result as { number?: number } | undefined)?.number;
 			if (typeof number === "number" && Number.isSafeInteger(number)) entry.openedBy[String(number)] = { conversationId: intent.args.openedBy, at: Date.now() };
 		}
-		const settled = Object.values(entry.intents).filter((one) => one.state === "done" || one.state === "failed").sort((a, b) => a.at - b.at);
-		for (const old of settled.slice(0, Math.max(0, settled.length - KEPT_INTENTS))) delete entry.intents[old.id];
+		const checked = isChecked(site);
+		if (checked && (state === "done" || state === "failed")) intent.settled = entry.settledThrough = (entry.settledThrough ?? 0) + 1;
+		const settled = Object.values(entry.intents).filter((one) => (one.state === "done" || one.state === "failed")
+			&& (!checked || !CREATING.has(one.action) || one.receipted === true))
+			.sort((a, b) => checked ? (a.settled ?? 0) - (b.settled ?? 0) : a.at - b.at);
+		for (const old of settled.slice(0, Math.max(0, settled.length - KEPT_INTENTS))) {
+			if (!checked || old.id !== id) delete entry.intents[old.id];
+		}
 	});
 	await readMirror();
 	if ((!isChecked(site) || site.scope === "project") && (state === "unknown" || state === "done")) announce();
@@ -1221,14 +1280,15 @@ async function mark(site: JournalSite, id: string, state: IntentState, result?: 
  * An intent found pending: look for what it made. Found, it is done. A state not set is written now. A creating write
  * not found, or not looked for, is unknown. `ended`: this engine's own `gh` for it has ended, with `failure`.
  */
-async function settlePending(site: JournalSite, intent: Intent, failure?: GhError): Promise<unknown> {
+async function settlePending(site: JournalSite, intent: Intent, failure?: GhError, check?: WriteCheck): Promise<unknown> {
+	const observePR = isChecked(site) && prAuthority(intent) && check === undefined;
 	let found: { result: unknown } | undefined;
 	try {
 		found = await look(site, intent);
 	} catch (error) {
 		if (error instanceof GithubListRefusal) throw error;
 		if (!isChecked(site)) noteFailure(site, error);
-		if (!CREATING.has(intent.action)) {
+		if (!CREATING.has(intent.action) && !observePR) {
 			await mark(site, intent.id, "failed");
 			throw failure ?? error;
 		}
@@ -1239,21 +1299,30 @@ async function settlePending(site: JournalSite, intent: Intent, failure?: GhErro
 		await mark(site, intent.id, "done", found.result);
 		return found.result;
 	}
-	if (!CREATING.has(intent.action)) {
+	if (!CREATING.has(intent.action) && !observePR) {
 		if (failure !== undefined) {
 			await mark(site, intent.id, "failed");
 			throw failure;
 		}
 		// Not set, after a restart: writing a state again cannot make anything twice.
-		return run(site, intent);
+		return run(site, intent, isChecked(site) && replayNeedsGuard(intent) ? check : undefined);
 	}
 	await mark(site, intent.id, "unknown");
 	throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)), { cause: failure });
 }
 
 /** Make the intent's write, and mark it by how it went. */
-async function run(site: JournalSite, intent: Intent): Promise<unknown> {
-	if (isChecked(site)) await inListBinding(site, () => {});
+async function refuseReplay(site: GithubListSite, id: string): Promise<never> {
+	await mark(site, id, "failed", { error: PERMISSION_CHANGED });
+	throw new Error(PERMISSION_CHANGED);
+}
+
+async function run(site: JournalSite, intent: Intent, check?: WriteCheck): Promise<unknown> {
+	if (isChecked(site)) {
+		try { await commit((tx) => checkedIntentIn(tx, site, intent.id, true, check)); }
+		catch (error) { if (check !== undefined) return refuseReplay(site, intent.id); throw error; }
+	}
+	// The guard/binding transaction is the last await before dispatch.
 	try {
 		const result = await perform(site, intent.action, intent.args);
 		await mark(site, intent.id, "done", result);
@@ -1271,22 +1340,18 @@ async function run(site: JournalSite, intent: Intent): Promise<unknown> {
  * Write to GitHub through intent `id` (3.11): recorded, made, marked. Found done already, it answers what it made; found
  * pending, it is looked for first; found unknown, nothing is written and the call is told so.
  */
-async function write(site: JournalSite, id: string, kind: WriteKind, args: Record<string, unknown>, check?: (tx: Tx, entry: GithubEntry) => Promise<void>): Promise<unknown> {
-	return locked(intentLock(site, id), async () => {
+async function write(site: JournalSite, id: string, kind: WriteKind, args: Record<string, unknown>, check?: WriteCheck): Promise<unknown> {
+	if (isChecked(site)) return checkedWrites.write(site, id, kind, args, check);
+	return locked(id, async () => {
 		const prior = await commit(async (tx) => {
 			const entry = await entryIn(tx, site);
 			const intent = entry.intents[id];
-			const fresh = intent === undefined || intent.state === "failed";
-			const finish = isChecked(site) && !fresh ? intent.args.finish === true && !CREATING.has(intent.action) : args.finish === true && !CREATING.has(kind);
-			if (fresh || (intent.state === "pending" && finish)) {
-				if (isChecked(site) && check === undefined) throw new GithubListRefusal(site.target.list);
+			if (intent === undefined || intent.state === "failed") {
 				await check?.(tx, entry);
-				if (isChecked(site)) checkedFolder((await checkListBindingIn(tx, site)).cwd);
-			}
-			if (fresh) {
 				entry.intents[id] = { id, action: kind, args: copy(args), at: Date.now(), state: "pending" };
 				return undefined;
 			}
+			if (intent.state === "pending" && args.finish === true && !CREATING.has(kind)) await check?.(tx, entry);
 			return copy(intent);
 		});
 		await readMirror();
@@ -1296,6 +1361,59 @@ async function write(site: JournalSite, id: string, kind: WriteKind, args: Recor
 		return run(site, entryOf(mirror, site)!.intents[id]!);
 	});
 }
+
+async function writeChecked(site: GithubListSite, id: string, kind: WriteKind, args: Record<string, unknown>, check?: WriteCheck): Promise<unknown> {
+	return locked(intentLock(site, id), async () => {
+		const [intent, fresh] = await commit(async (tx) => {
+			const doc = await githubIn(tx);
+			const prior = entryOf(doc, site)?.intents[id];
+			if (prior !== undefined && (prior.state !== "failed" || (prior.result as { error?: string } | undefined)?.error === PERMISSION_CHANGED)) return [copy(prior), false] as const;
+			if (check === undefined) throw new GithubListRefusal(site.target.list);
+			const entry = await entryIn(tx, site);
+			await check(tx, entry);
+			checkedFolder((await checkListBindingIn(tx, site)).cwd);
+			const intent: Intent = { id, action: kind, args: copy(args), at: Date.now(), state: "pending" };
+			entry.intents[id] = intent;
+			return [intent, true] as const;
+		});
+		if (intent.state === "done") return intent.result;
+		if (intent.state === "unknown") throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)));
+		if (intent.state === "failed") throw new Error(PERMISSION_CHANGED);
+		if (fresh && !CREATING.has(kind)) return run(site, intent);
+		if (!fresh && !CREATING.has(intent.action) && replayNeedsGuard(intent) && check === undefined) return refuseReplay(site, id);
+		return settlePending(site, intent, undefined, check);
+	});
+}
+
+/** Original durable admission only, not the replay entry point. A crash loses the dispatch, not the marker. */
+async function admitGithubCreateIn(tx: Tx, site: GithubListSite, id: string, kind: WriteKind, args: Record<string, unknown>, check: WriteCheck): Promise<() => Promise<unknown>> {
+	const entry = await entryIn(tx, site);
+	if (!CREATING.has(kind) || entry.intents[id] !== undefined) throw new GithubListRefusal(site.target.list);
+	await check(tx, entry);
+	checkedFolder((await checkListBindingIn(tx, site)).cwd);
+	const intent: Intent = { id, action: kind, args: copy(args), at: Date.now(), state: "pending" };
+	entry.intents[id] = intent;
+	let dispatched = false;
+	return () => locked(intentLock(site, id), async () => {
+		if (dispatched) throw new GithubListRefusal(site.target.list);
+		dispatched = true;
+		return run(site, intent);
+	});
+}
+
+/** Tools must record receipt and trim eligibility together, while the task's WorkCall is still accessible. */
+async function checkedWorkReceiptIn(tx: Tx, site: GithubListSite, call: Call, receipt: Parameters<typeof workReceipt>[2]): Promise<void> {
+	const entry = entryOf(await githubIn(tx), site);
+	if (entry === undefined) throw new GithubListRefusal(site.target.list);
+	const key = keysOf(site, call.api.callId).call;
+	await workReceipt(tx, call, { ...receipt, list: site.target.list });
+	for (const intent of Object.values(entry.intents)) {
+		if (intent.args.call === key && CREATING.has(intent.action) && (intent.state === "done" || intent.state === "failed")) intent.receipted = true;
+	}
+}
+
+// The future checked actions share the same admission, replay and receipt seams.
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, receiptIn: checkedWorkReceiptIn };
 
 type ReconcileMode = "active" | "observation";
 
@@ -1428,10 +1546,11 @@ function backend(writing: GithubWriting) {
 		show: async (current: Project, id: number, finishing?: { by: Who; call: Call }) => {
 			try {
 				await readMirror();
+				const stamp = startProjectRow(current);
 				const issue = await viewIssue(current, id);
 				const intents = intentsOf(current);
 				const item = issueItem(issue, intents);
-				keepInListing(current, item);
+				keepInListing(current, stamp, item);
 				return finishing === undefined ? item : beforeFinish(current, issue, finishing.by, finishing.call, intents);
 			} catch (error) {
 				noteFailure(current, error);
@@ -1623,10 +1742,11 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	}
 
 	await readMirror();
+	const stamp = startProjectRow(project);
 	issue = await viewIssue(project, number!);
 	const item = issueItem(issue, intentsOf(project));
 	before = before ?? null;
-	keepInListing(project, item);
+	keepInListing(project, stamp, item);
 	// A take is told it took the issue only when the issue, read back, says it holds it (#928): anything else is a refusal.
 	if (action === "take" && by.kind === "agent" && (item.takenBy?.agentId !== by.agentId || item.takenBy.conversationId !== by.conversationId)) {
 		const refused =
@@ -1695,8 +1815,9 @@ async function mergePull(project: Project, number: number, key: string, by: Who,
 		}
 	}
 	await readMirror();
+	const stamp = startProjectRow(project);
 	const merged = projectedPull(project, await viewPull(project, number));
-	keepInListing(project, undefined, merged);
+	keepInListing(project, stamp, undefined, merged);
 	readSoon(project);
 	return merged;
 }
@@ -1824,7 +1945,8 @@ async function updatePull(project: Project, number: number, by: Who, args: Recor
 	if (title === pr.title && edited === body) return { text: `Pull request #${number} “${title}” already says that: nothing changed.`, title };
 	await write(project, key, "pr.edit", { call, by, number, role: "update_pull_request", title, body: edited, summary: `updating pull request #${number}` }, check);
 	await readMirror();
-	keepInListing(project, undefined, projectedPull(project, await viewPull(project, number)));
+	const stamp = startProjectRow(project);
+	keepInListing(project, stamp, undefined, projectedPull(project, await viewPull(project, number)));
 	const what = [title !== pr.title ? "title" : null, edited !== body ? "text" : null].filter((one) => one !== null).join(" and ");
 	const keeping = kept.length === 0 ? "" : `, keeping ${kept.length === 1 ? kept[0] : `${kept.slice(0, -1).join(", ")} and ${kept.at(-1)}`}`;
 	let told = `Updated the ${what} of pull request #${number} “${title}”${keeping}: ${pr.url}`;
@@ -2093,6 +2215,36 @@ export const github: Feature = (host, running) => {
 			await readMirror();
 			running.harness().observeCommits({
 				advance: ({ changes }) => {
+					for (const one of changes) {
+						if (one.type !== "document" || one.kind !== "change") continue;
+						// Use the adopted revision, not an async snapshot that can miss a detach followed by a reattach.
+						if (one.record.kind === "pi2.projects") {
+							const projects = (one.value as unknown as { projects: Record<string, Project> }).projects;
+							forgetListingClocks((id, name, owner) => {
+								const project = projects[id];
+								return project !== undefined && project.deletedAt === undefined &&
+									(owner !== undefined || (project.repository !== null && repoName(project.repository) === name));
+							});
+						} else if (one.record.kind === "pi2.teams") {
+							const tree = one.value as unknown as TeamsDoc;
+							forgetListingClocks((id, name, owner) => {
+								if (owner === undefined) return true;
+								if (tree.preview?.on !== true) return false;
+								const rows = tree.projects[id]?.teams;
+								const list = rows?.[owner]?.list;
+								if (list === null || typeof list !== "object" || repoName(list) !== name) return false;
+								const seen = new Set<string>();
+								let ancestor: string = owner;
+								while (ancestor !== id) {
+									const row = rows?.[ancestor];
+									if (row === undefined || row.removedAt !== undefined || seen.has(ancestor)) return false;
+									seen.add(ancestor);
+									ancestor = row.above;
+								}
+								return true;
+							});
+						}
+					}
 					const kinds = new Set(changes.filter((one) => one.type === "document" || one.type === "document.copy").map((one) => one.record.kind));
 					if (kinds.has("pi2.github")) void readMirror().then(announce, (error) => running.log("could not read pi2.github again:", error));
 					// A repository attached by an agent's allowed request (changes.ts) is read at once.
@@ -2194,17 +2346,18 @@ export const github: Feature = (host, running) => {
 			"github.show": async (params) => {
 				const project = attached(params.projectId);
 				const n = numberOf(params.number);
+				const stamp = startProjectRow(project);
 				if (params.pull === true) {
 					const read = await noting(project, viewPull(project, n));
 					await readMirror();
 					const pull = projectedPull(project, read);
-					keepInListing(project, undefined, pull);
+					keepInListing(project, stamp, undefined, pull);
 					return { pull };
 				}
 				const read = await noting(project, viewIssue(project, n));
 				await readMirror();
 				const item = issueItem(read, intentsOf(project));
-				keepInListing(project, item);
+				keepInListing(project, stamp, item);
 				return { item };
 			},
 			"github.diff": async (params) => {
