@@ -24,7 +24,7 @@ import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
 import { isLegacySideChat, modelShown, noModelWords, UNKNOWN_DEVICE_CONVERSATION } from "./sidechat.ts";
 import { agentOf, type Meta, type ModelRef } from "./state.ts";
-import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, textOf, toItem, wakeLabel } from "./transcript.ts";
+import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, textOf, toItem, wakeLabel, withOutsideText } from "./transcript.ts";
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
 import { points, versionsAllowed } from "./versions.ts";
 import { WAKE_ENTRY } from "./wakes.ts";
@@ -178,8 +178,8 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	// (remote.ts's `forDevice`). Where the app check is asked for an entry this connection is sent, and answers that it is
 	// the app's, everything it was sent of the conversation is sent again, whole, once (`sendAgain`).
 	let sentAgain = false;
-	const itemOf = (entry: EntryRecord, marks?: OutsideCallLookup) => {
-		const item = toItem(entry, client.device === undefined ? "mac" : "device", marks);
+	const itemOf = (entry: EntryRecord) => {
+		const item = toItem(entry);
 		if (item === undefined || client.device !== undefined) return item;
 		return slotsFor(client, item, (asked) => {
 			if (sentAgain) return;
@@ -197,7 +197,8 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	 */
 	const sendAgain = async () => {
 		const down = oldestRead, conv = source;
-		await push(true);
+		const sent = push(true);
+		if (sent !== undefined) await sent;
 		const list = lists;
 		while (down !== undefined && conv === source && list === lists && client.subscriptions.get(id) === subscription && !client.socket.destroyed) {
 			if (older.length > 0 || sending !== undefined || reading !== undefined) {
@@ -218,66 +219,94 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	/** Counts the lists sent from the start, so a part read for one is not sent after the next. */
 	let lists = 0;
 	let reading: Promise<unknown> | undefined;
+	const outside = outsideCallsReader();
+	type Entries = ReadonlyMap<number, EntryRecord>;
+	const entriesById = (entries: readonly EntryRecord[]): Entries => new Map(entries.map((entry) => [Number(entry.id), entry]));
+	// Only the items already chosen for this page are looked up and decorated. The original items and their JSON
+	// continue to determine its boundaries, including the boundaries a device can observe before slot projection.
+	const markPage = (items: Item[], entries?: Entries): Item[] | Promise<Item[]> => {
+		if (outside === undefined || entries === undefined) return items;
+		const raw = items.map(({ id }) => entries.get(id)!);
+		const mark = (calls?: OutsideCallLookup) => {
+			const device = client.device !== undefined;
+			const marked = items.map((item, index) => withOutsideText(raw[index]!, item, device, calls));
+			if (device || marked.every((item, index) => item === items[index])) return marked;
+			const verdict = slotVerdict(client);
+			if (verdict.known !== undefined) return verdict.known ? marked : items;
+			return verdict.asked.then((app) => app ? marked : items);
+		};
+		const read = outside(raw);
+		return read === undefined ? mark() : read.then(mark);
+	};
 	/** The entries of the list sent last that the app has still to be sent, oldest first, and their JSON. */
 	let older: Item[] = [];
+	let olderEntries: Entries | undefined;
 	let olderJSON = new ItemJSON<Item>();
 	let sending: NodeJS.Immediate | undefined;
 	const sendOlder = () => {
 		if (sending !== undefined || older.length === 0) return;
 		sending = setImmediate(() => {
-			sending = undefined;
-			// Closed, or the app gone: nothing more of it is wanted.
-			if (client.subscriptions.get(id) !== subscription || client.socket.destroyed) {
-				older = [];
-				return;
-			}
-			const start = partStart(older, olderJSON.size, OLDER_BYTES);
-			const part = older.slice(start);
-			older = older.slice(0, start);
-			client.socket.write(`${olderJSON.line({ event: "conversation.older", id, earlier: older.length }, part)}\n`);
-			if (older.length === 0) olderJSON = new ItemJSON<Item>();
-			sendOlder();
+			const list = lists, json = olderJSON;
+			const gone = () => client.subscriptions.get(id) !== subscription || client.socket.destroyed;
+			if (gone()) { sending = undefined; older = []; olderEntries = undefined; return; }
+			const start = partStart(older, json.size, OLDER_BYTES);
+			const deliver = (part: Item[]) => {
+				sending = undefined;
+				if (list === lists && !gone()) {
+					older = older.slice(0, start);
+					client.socket.write(`${json.line({ event: "conversation.older", id, earlier: older.length }, part)}\n`);
+					if (older.length === 0) { olderJSON = new ItemJSON<Item>(); olderEntries = undefined; }
+				}
+				sendOlder();
+			};
+			const part = markPage(older.slice(start), olderEntries);
+			if (part instanceof Promise) void part.then(deliver).catch((error) => {
+				sending = undefined;
+				log("could not send older conversation entries", id, error instanceof Error ? error.message : "");
+			});
+			else deliver(part);
 		});
 	};
-	const pushNow = async (fromStart: boolean) => {
-		const shown = view;
-		if (shown === undefined || client.subscriptions.get(id) !== subscription) return;
+	const pushView = (shown: ConversationView, active: typeof watch, forceReset: boolean) => {
+		if (watch !== active || client.subscriptions.get(id) !== subscription) return;
 		// Entries never change once committed, so the app is only sent the ones it does not have yet.
-		const index = fromStart || lastSent === undefined ? -1 : shown.entries.findIndex((entry) => entry.id === lastSent);
+		const index = forceReset || lastSent === undefined ? -1 : shown.entries.findIndex((entry) => entry.id === lastSent);
 		const reset = index === -1;
 		const fresh = reset ? shown.entries : shown.entries.slice(index + 1);
-		const read = outsideCallsReader()(fresh);
-		const marks = read === undefined ? undefined : await read;
-		if (view?.conversation.id !== shown.conversation.id || client.subscriptions.get(id) !== subscription) return;
-		lastSent = shown.entries.at(-1)?.id;
-		const items = fresh.map((entry) => itemOf(entry, marks)).filter((item) => item !== undefined);
+		const items = fresh.map(itemOf).filter((item) => item !== undefined);
 		const state = stateOf(shown, library.conversations[String(id)]);
-		if (reset) {
-			below = shown.before;
-			lists++;
-		}
-		if (!(reset && newestFirst)) {
-			send(client, { event: "conversation", id, reset, items, state });
-			return;
-		}
-		olderJSON = new ItemJSON<Item>();
-		const start = partStart(items, olderJSON.size, FIRST_BYTES, FIRST_COUNT);
-		if (tail) {
-			// The rest is read from the store when asked, from the newest entry not sent (`readOlder`).
-			older = [];
-			if (start > 0) below = items[start - 1]!.id as unknown as EntryRecord["id"];
-		} else older = items.slice(0, start);
-		const more = below !== undefined;
-		if (!client.socket.destroyed) client.socket.write(`${olderJSON.line({ event: "conversation", id, reset, state, earlier: older.length, more }, items.slice(start))}\n`);
-		sendOlder();
+		const entries = outside === undefined ? undefined : entriesById(fresh);
+		const split = reset && newestFirst;
+		const json = split ? new ItemJSON<Item>() : undefined;
+		const start = json === undefined ? 0 : partStart(items, json.size, FIRST_BYTES, FIRST_COUNT);
+		const rest = split && !tail ? items.slice(0, start) : [];
+		const oldest = split && tail && start > 0 ? items[start - 1]!.id as unknown as EntryRecord["id"] : shown.before;
+		const deliver = (page: Item[]) => {
+			if (watch !== active || client.subscriptions.get(id) !== subscription) return;
+			if (json === undefined) send(client, { event: "conversation", id, reset, items: page, state });
+			else if (!client.socket.destroyed) client.socket.write(`${json.line({ event: "conversation", id, reset, state, earlier: rest.length, more: oldest !== undefined }, page)}\n`);
+			if (shown.entries.length > 0 || forceReset) lastSent = shown.entries.at(-1)?.id;
+			if (reset) { below = oldest; lists++; }
+			if (json !== undefined) {
+				olderJSON = json;
+				older = rest;
+				olderEntries = rest.length > 0 ? entries : undefined;
+				sendOlder();
+			}
+		};
+		const page = markPage(split ? items.slice(start) : items, entries);
+		if (page instanceof Promise) return page.then(deliver);
+		deliver(page);
 	};
-	// A page can wait on its side records; a later push must not advance its cursor first.
+	// Only a page that actually waits needs ordering. Capture the view now, not after a preceding page settles.
 	let pushing: Promise<void> | undefined;
-	const push = (fromStart = false): Promise<void> => {
-		const next = pushing === undefined ? pushNow(fromStart) : pushing.then(() => pushNow(fromStart));
-		const done = next.catch((error) => log("could not send conversation", id, error instanceof Error ? error.message : "")).finally(() => {
-			if (pushing === done) pushing = undefined;
-		});
+	const push = (forceReset = false): void | Promise<void> => {
+		const shown = view, active = watch;
+		if (shown === undefined) return;
+		const run = () => pushView(shown, active, forceReset);
+		const sent = pushing === undefined ? run() : pushing.then(run, run);
+		if (sent === undefined) return;
+		const done = sent.finally(() => { if (pushing === done) pushing = undefined; });
 		return pushing = done;
 	};
 	/**
@@ -295,27 +324,34 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		if (from === undefined || conv === undefined) return { more: false };
 		const list = lists;
 		const json = new ItemJSON<Item>();
-		const outside = outsideCallsReader();
-		let marks: OutsideCallLookup | undefined;
+		const entries = outside === undefined ? undefined : new Map<number, EntryRecord>();
 		const read = olderPart(
-			async (cursor) => {
-				const page = await conv.entries({ maxEntryId: from, order: "descending" }, 100, cursor as never, context);
-				marks = await outside(page.items);
-				return page;
+			(cursor) => conv.entries({ maxEntryId: from, order: "descending" }, 100, cursor as never, context),
+			entries === undefined ? itemOf : (entry) => {
+				const item = itemOf(entry);
+				if (item !== undefined) entries.set(item.id, entry);
+				return item;
 			},
-			(entry) => itemOf(entry, marks),
 			json.size,
 			OLDER_BYTES,
 		);
 		reading = read;
 		try {
 			const part = await read;
+			const current = () => list === lists && client.subscriptions.get(id) === subscription;
 			// Started over meanwhile, or closed: the new list says what is older than it.
-			if (list !== lists || client.subscriptions.get(id) !== subscription) return { more: below !== undefined };
+			if (!current()) return { more: below !== undefined };
+			const marked = markPage(part.items, entries);
+			let items: Item[];
+			if (marked instanceof Promise) {
+				reading = marked;
+				items = await marked;
+				if (!current()) return { more: below !== undefined };
+			} else items = marked;
+			const more = part.next !== undefined;
+			if (!client.socket.destroyed) client.socket.write(`${json.line({ event: "conversation.older", id, earlier: 0, more }, items)}\n`);
 			below = part.next;
-			const more = below !== undefined;
-			for (const item of part.items) oldestRead = Math.min(oldestRead ?? item.id, item.id);
-			if (!client.socket.destroyed) client.socket.write(`${json.line({ event: "conversation.older", id, earlier: 0, more }, part.items)}\n`);
+			for (const item of items) oldestRead = Math.min(oldestRead ?? item.id, item.id);
 			return { more };
 		} finally {
 			reading = undefined;
@@ -342,23 +378,33 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		const previous = watch;
 		watch = next;
 		view = next.value;
-		// Invalidate the old version's pages before the new version can wait on its marks.
 		source = conv;
-		lists++;
-		below = undefined;
-		older = [];
+		lastSent = undefined;
 		oldestRead = undefined;
-		await push(true);
+		if (outside !== undefined) {
+			// Invalidate the old version's pages before the new version can wait on its marks.
+			pushing = undefined;
+			lists++;
+			below = undefined;
+			older = [];
+			olderEntries = undefined;
+		}
+		const sent = push();
+		if (sent !== undefined) await sent;
 		if (client.subscriptions.get(id) === subscription) next.start(async (call) => {
 			if (call.kind !== "value" || watch !== next) return;
 			view = call.value;
-			await push();
+			const sent = push();
+			if (sent !== undefined) await sent;
 		});
 		await previous?.stop();
 	};
 	// One at a time, so two quick changes of version never leave two watches.
 	const follow = () => (following = following.then(attach).catch((error) => log("could not follow conversation", id, error instanceof Error ? error.message : "")));
-	const subscription: Subscription = { push: () => { void push(); }, stop: async () => watch?.stop(), follow, older: readOlder };
+	const subscription: Subscription = { push: () => {
+		const sent = push();
+		if (sent !== undefined) void sent.catch((error) => log("could not send conversation", id, error instanceof Error ? error.message : ""));
+	}, stop: async () => watch?.stop(), follow, older: readOlder };
 	// Reserve before the first lookup so Close can cancel even an Open that has not found its conversation yet.
 	client.subscriptions.set(id, subscription);
 	try {
@@ -532,7 +578,7 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 						if (label !== undefined) answered.set(answer.need, { label, ended: answer.ended });
 					}
 				}
-				const item = toItem(entry, "export");
+				const item = toItem(entry);
 				if (item !== undefined) items.push(item);
 			}
 			cursor = (batch as { next?: unknown }).next;

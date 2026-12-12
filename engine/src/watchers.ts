@@ -48,28 +48,50 @@ const OutsideCalls = defineDoc<{ calls: Record<string, OutsideOwner> }>({
 	kind: "pi2.outsideCalls", version: 1, scope: "conversation", history: "latest", fork: "initial",
 	initial: () => ({ calls: {} }), checkpointWhen: () => true,
 });
-type CallMarks = Readonly<Record<string, OutsideOwner>>;
-export type OutsideCallLookup = (conversation: ConversationId, call: string) => OutsideEntryMark | undefined;
-let readOutsideCalls: ((id: ConversationId) => Promise<CallMarks | undefined>) | undefined;
+type CallMarks = ReadonlyMap<string, OutsideOwner>;
+// `true` is a warning with no resolved scope: only the authenticated Mac app gets it.
+export type OutsideCallLookup = (conversation: ConversationId, call: string) => OutsideEntryMark | true | undefined;
+export type OutsideCallsReader = (entries: readonly EntryRecord[]) => Promise<OutsideCallLookup> | undefined;
+let readOutsideCalls: ((id: ConversationId) => Promise<unknown>) | undefined;
 
-/** At most one document read per owning conversation per page (including a page assembled from several scans). */
-export function outsideCallsReader(): (entries: readonly EntryRecord[]) => Promise<OutsideCallLookup> | undefined {
+const plain = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" &&
+	(Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+const field = (value: object, key: PropertyKey): unknown => Object.getOwnPropertyDescriptor(value, key)?.value;
+const ref = (id: unknown): id is string => typeof id === "string" && id.length > 0;
+function callMarks(doc: unknown): CallMarks | true | undefined {
+	if (doc === undefined) return;
+	const calls = plain(doc) ? field(doc, "calls") : undefined;
+	if (!plain(calls)) return true;
+	const marks = new Map<string, OutsideOwner>();
+	for (const key of Reflect.ownKeys(calls)) {
+		if (typeof key !== "string" || !key.startsWith("call:") || key.length === 5) return true;
+		const owner = field(calls, key);
+		if (!plain(owner) || Reflect.ownKeys(owner).length !== 2) return true;
+		const projectId = field(owner, "projectId"), team = field(owner, "team");
+		if (!ref(projectId) || !ref(team)) return true;
+		marks.set(key, { projectId, team });
+	}
+	return marks;
+}
+
+/** Read the owners of the actual page, after its scans and boundaries, never across two pages. */
+export function outsideCallsReader(): OutsideCallsReader | undefined {
 	const read = readOutsideCalls;
-	const reads = new Map<ConversationId, Promise<CallMarks | undefined>>();
+	if (read === undefined) return;
 	return (entries) => {
-		if (read === undefined) return;
-		const ids = new Set(entries.filter((entry) => {
-			const message = entry.model?.[0];
-			return entry.kind === "pi.tool-result" && message?.role === "toolResult" && typeof message.toolName === "string" && message.toolName.startsWith("mcp__");
-		}).map((entry) => entry.conversationId));
+		const ids = new Set(entries.filter((entry) => entry.model?.[0]?.role === "toolResult").map((entry) => entry.conversationId));
 		if (ids.size === 0) return;
 		return Promise.all([...ids].map(async (id) => {
-			if (!reads.has(id)) reads.set(id, read(id).catch(() => undefined));
-			return [id, await reads.get(id)] as const;
+			let marks: CallMarks | true | undefined;
+			try { marks = callMarks(await read(id)); }
+			catch { marks = true; }
+			return [id, marks] as const;
 		})).then((pairs) => {
 			const byConversation = new Map(pairs);
 			return (id, call) => {
-				const owner = byConversation.get(id)?.[`call:${call}`];
+				const marks = byConversation.get(id);
+				if (marks === true) return true;
+				const owner = marks?.get(`call:${call}`);
 				return owner === undefined ? undefined : { ...owner, kind: "mcp" };
 			};
 		});
@@ -80,7 +102,6 @@ export function outsideCallsReader(): (entries: readonly EntryRecord[]) => Promi
 export function outsideTextForDevice(value: unknown, sees: (target: DeviceTarget) => boolean): true | undefined {
 	if (value === null || typeof value !== "object") return;
 	const mark = value as Partial<OutsideEntryMark>;
-	const ref = (id: unknown): id is string => typeof id === "string" && id.length > 0;
 	if ((mark.kind !== "wake" && mark.kind !== "mcp") || !ref(mark.projectId) || !ref(mark.team) ||
 		!sees({ team: mark.team, projectId: mark.projectId })) return;
 	if (mark.kind === "wake" && (!ref(mark.wakeup) || !sees({ wakeup: mark.wakeup }))) return;
@@ -530,7 +551,7 @@ function proposalRows(doc: StoredProposalsDoc, projectId: string, sees?: (target
 /** Inert until installed: contract checks, connected tool identity, and the last gate before MCP dispatch. */
 export const watchers: Feature = (host, engine) => {
 	const servers = McpServers.forHome(engine.home);
-	readOutsideCalls = async (id) => (await engine.harness().snapshot(OutsideCalls, id, engine.context()))?.calls;
+	readOutsideCalls = (id) => engine.harness().snapshot(OutsideCalls, id, engine.context());
 	const selected = (site: Site, name: string): McpToolReceipt | undefined => {
 		if (!stringList(site.team?.watcherTools).includes(name)) return undefined;
 		const matching = servers?.toolReceipts().filter((tool) => tool.name === name) ?? [];
@@ -706,7 +727,7 @@ export const watchers: Feature = (host, engine) => {
 			throw new Error(CHECK_FAILED);
 		}
 	});
-	servers?.wireBeforeResult(async (api, context) => {
+	servers?.wireBeforeSource(async (api, context) => {
 		const owner = outsideDispatch.get(api);
 		if (owner === undefined) return;
 		outsideDispatch.delete(api);

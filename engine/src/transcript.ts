@@ -78,16 +78,31 @@ export function wakeLabel(data: unknown, need: string): string | undefined {
 	return typeof item?.label === "string" ? item.label : undefined;
 }
 
-type EntryAudience = "mac" | "device" | "export";
-
-/** Only the private device line needs the receipt, not the authenticated app's entry or any export. */
-function outsideSlot(mark: OutsideEntryMark | undefined, audience: EntryAudience, payloadShown: boolean): Pick<Item, "outsideText"> {
-	if (mark === undefined || audience === "export") return {};
-	if (audience === "mac") return { outsideText: true };
-	return payloadShown ? { outsideText: mark } : {};
+/** Decorate only a transcript page, after its boundaries are fixed. Exports and unregistered readers use `toItem` alone. */
+export function withOutsideText(entry: EntryRecord, item: Item, device: boolean, calls?: OutsideCallLookup): Item {
+	let mark: OutsideEntryMark | true | undefined;
+	let payload = false;
+	if (entry.kind === WAKE_ENTRY) {
+		const outside = (entry.data as { outside?: OutsideEntryMark } | undefined)?.outside;
+		if (outside?.kind !== "wake") return item;
+		mark = outside;
+		if (device) {
+			const blocks = entry.model?.[0]?.content;
+			payload = Array.isArray(blocks) && textOf([blocks[outside.block]], false) !== "";
+		}
+	} else if (item.kind === "tool") {
+		const message = entry.model?.[0];
+		const found = calls?.(entry.conversationId, item.callId);
+		// A failed read marks all results locally; only an exact MCP receipt can prove device visibility.
+		if (found === true || (entry.kind === "pi.tool-result" && item.name.startsWith("mcp__") &&
+			message?.role === "toolResult" && typeof message.toolCallId === "string")) mark = found;
+		payload = item.text !== ""; // Images are fetched separately, not sent in a transcript line.
+	}
+	if (mark === undefined || (device && (!payload || mark === true))) return item;
+	return { ...item, outsideText: device ? mark : true };
 }
 
-export function toItem(entry: EntryRecord, audience: EntryAudience = "mac", calls?: OutsideCallLookup): Item | undefined {
+export function toItem(entry: EntryRecord): Item | undefined {
 	const id = entry.id as unknown as number;
 	if (entry.kind === "pi.reset") return { id, kind: "marker", text: "Context reset" };
 	if (entry.kind === "pi.compaction") return { id, kind: "marker", ...compactionMarker(entry) };
@@ -102,13 +117,10 @@ export function toItem(entry: EntryRecord, audience: EntryAudience = "mac", call
 	if (entry.kind === SUBCHATS_ENTRY) return { id, kind: "marker", text: subChatsMarker(entry.data) };
 	// Show the same model input behind the line, including wakes stored before the row could open (#318).
 	if (entry.kind === WAKE_ENTRY) {
-		const blocks = (entry.model?.[0] as { content?: unknown } | undefined)?.content;
+		const content = textOf((entry.model?.[0] as { content?: unknown } | undefined)?.content);
 		const answers = answeredNeeds(entry.data);
-		const details = { ...wakeMarkerDetails(entry.data), ...(answers.length > 0 ? { answers } : {}), wake: { text: textOf(blocks) } };
-		const mark = (entry.data as { outside?: OutsideEntryMark } | undefined)?.outside;
-		const outside = mark?.kind === "wake" ? mark : undefined;
-		const payloadShown = outside !== undefined && Array.isArray(blocks) && textOf([blocks[outside.block]], false) !== "";
-		return { id, kind: "marker", text: wakeMarker(entry.data), details, ...outsideSlot(outside, audience, payloadShown) };
+		const details = { ...wakeMarkerDetails(entry.data), ...(answers.length > 0 ? { answers } : {}), wake: { text: content } };
+		return { id, kind: "marker", text: wakeMarker(entry.data), details };
 	}
 	if (entry.kind === WAKE_NOTE) return { id, kind: "marker", text: wakeNoteMarker(entry.data) };
 	// What a project's orchestrator is told, and the line in a conversation the person wrote to (orchestrator.ts); a side
@@ -126,18 +138,9 @@ export function toItem(entry: EntryRecord, audience: EntryAudience = "mac", call
 		}
 		case "assistant":
 			return { id, kind: "assistant", ...assistantParts(message), stop: message.stopReason ?? "stop", error: message.errorMessage ?? null, model: message.model ?? null };
-		case "toolResult": {
-			const name = String(message.toolName), callId = String(message.toolCallId), text = textOf(message.content, false);
-			// After a crash the harness can append its own error for the same call, not the returned MCP result.
-			// MCP returns its errors as output, without an error diagnostic from the harness.
-			const diagnostics = (entry.data as { diagnostics?: unknown } | undefined)?.diagnostics;
-			const harnessError = message.isError === true && Array.isArray(diagnostics) && diagnostics.some((diagnostic) => diagnostic?.severity === "error");
-			const outside = entry.kind === "pi.tool-result" && name.startsWith("mcp__") && typeof message.toolCallId === "string" && !harnessError
-				? calls?.(entry.conversationId, callId) : undefined;
-			// Pictures are fetched apart from the transcript: an image-only payload has no marker on the device's row.
-			return { id, kind: "tool", callId, name, text, isError: message.isError === true, details: detailsOf(entry), images: imagesOf(message.content).length,
-				...outsideSlot(outside?.kind === "mcp" ? outside : undefined, audience, text !== "") };
-		}
+		case "toolResult":
+			// Pictures are not sent with the transcript: the app is told how many there are and fetches one when it shows it.
+			return { id, kind: "tool", callId: String(message.toolCallId), name: String(message.toolName), text: textOf(message.content, false), isError: message.isError === true, details: detailsOf(entry), images: imagesOf(message.content).length };
 		default:
 			return undefined;
 	}
