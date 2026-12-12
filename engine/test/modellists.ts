@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { test } from "node:test";
 import { type Api, createModels, type CreateModelsOptions, createProvider, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { CODEX_CLIENT_VERSION } from "../src/modellists.ts";
@@ -24,16 +25,30 @@ const token = ["e30", Buffer.from(JSON.stringify({ "https://api.openai.com/auth"
 
 type Asked = { path: string; headers: Record<string, string | string[] | undefined> };
 const asked: Asked[] = [];
+const codexPath = "/backend-api/codex/models?client_version=";
+const astra = { slug: "gpt-6.3-astra", display_name: "GPT-6.3 Astra", minimal_client_version: "0.177.0", supported_reasoning_levels: [{ effort: "high" }, { effort: "ultra" }, { effort: "persistent" }] };
+let codexReply: "list" | "refuse-ceiling" | "not-json" | "no-models" | "refuse-both" = "list";
 const json = (response: import("node:http").ServerResponse, status: number, body: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 const standIn = createServer((request, response) => {
 	const path = request.url ?? "";
 	asked.push({ path, headers: request.headers });
-	if (path === `/backend-api/codex/models?client_version=${CODEX_CLIENT_VERSION}`) {
+	if (path.startsWith(codexPath)) {
+		const version = path.slice(codexPath.length);
+		if (version !== CODEX_CLIENT_VERSION) {
+			if (codexReply === "refuse-ceiling" || codexReply === "refuse-both") return json(response, 400, { error: { message: "Unrecognized client version" } });
+			if (codexReply === "not-json") return response.writeHead(200, { "content-type": "text/plain" }).end("No list here");
+			if (codexReply === "no-models") return json(response, 200, {});
+		} else if (codexReply === "refuse-both") {
+			return json(response, 403, { error: { message: "This account cannot list models" } });
+		} else if (codexReply !== "list") {
+			return json(response, 200, { models: [{ slug: "fallback-model" }] });
+		}
 		return json(response, 200, {
 			models: [
 				{ slug: "gpt-6.1-sol", display_name: "GPT-6.1 Sol", visibility: "list" },
 				{ slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol", context_window: 600_000, input_modalities: ["text", "image"], supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }, { effort: "high" }, { effort: "xhigh" }], visibility: "list" },
 				{ slug: "codex-internal", display_name: "Internal", visibility: "hide" },
+				...(version.localeCompare(astra.minimal_client_version, "en", { numeric: true }) >= 0 ? [astra] : []),
 			],
 		});
 	}
@@ -111,35 +126,56 @@ assert.equal(info.get("anthropic"), null, "not signed in and no key: nothing to 
 assert.equal(info.get("demo"), null);
 step("settings are told which providers can be asked, where, and why not");
 
-// ChatGPT's Codex service, with the sign-in.
-asked.length = 0;
-let listing = await providers.askProvider("openai-codex");
-assert.deepEqual(listing, {
-	provider: "openai-codex",
-	providerName: "OpenAI Codex",
-	asked: origin,
-	refreshed: false,
-	catalogCount: 1,
-	models: [
-		{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol", known: false, addedByHand: false },
-		{ id: "gpt-6.1-sol", name: "GPT-6.1 Sol", known: true, addedByHand: false },
-	],
+await test("Codex lists a model that requires a newer release, leaving out unknown thinking levels", async () => {
+	asked.length = 0;
+	assert.deepEqual(await providers.askProvider("openai-codex"), {
+		provider: "openai-codex",
+		providerName: "OpenAI Codex",
+		asked: origin,
+		refreshed: false,
+		catalogCount: 1,
+		models: [
+			{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra", known: false, addedByHand: false },
+			{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol", known: false, addedByHand: false },
+			{ id: "gpt-6.1-sol", name: "GPT-6.1 Sol", known: true, addedByHand: false },
+		],
+	});
+	assert.deepEqual(asked.map((a) => a.path), [`${codexPath}999.0.0`]);
+	assert.equal(asked[0]!.headers.authorization, `Bearer ${token}`);
+	assert.equal(asked[0]!.headers["chatgpt-account-id"], "acct-1");
+	assert.deepEqual(providers.draftModel("openai-codex", "gpt-6.3-astra").thinkingLevels, ["off", "high"]);
+	// What it said of the new model comes before what the newest of its family has.
+	const draft = providers.draftModel("openai-codex", "gpt-6.2-sol");
+	assert.deepEqual(
+		{ name: draft.name, contextWindow: draft.contextWindow, maxTokens: draft.maxTokens, vision: draft.vision, thinkingLevels: draft.thinkingLevels, told: draft.told, basedOn: draft.basedOn },
+		{ name: "GPT-6.2 Sol", contextWindow: 600_000, maxTokens: 64_000, vision: true, thinkingLevels: ["off", "low", "medium", "high", "xhigh"], told: ["context size", "name", "pictures", "thinking levels"], basedOn: "gpt-6.1-sol" },
+	);
 });
-assert.equal(asked.length, 1);
-assert.equal(asked[0]!.headers.authorization, `Bearer ${token}`);
-assert.equal(asked[0]!.headers["chatgpt-account-id"], "acct-1");
-// What it said of the new model comes before what the newest of its family has.
-const draft = providers.draftModel("openai-codex", "gpt-6.2-sol");
-assert.deepEqual(
-	{ name: draft.name, contextWindow: draft.contextWindow, maxTokens: draft.maxTokens, vision: draft.vision, thinkingLevels: draft.thinkingLevels, told: draft.told, basedOn: draft.basedOn },
-	{ name: "GPT-6.2 Sol", contextWindow: 600_000, maxTokens: 64_000, vision: true, thinkingLevels: ["off", "low", "medium", "high", "xhigh"], told: ["context size", "name", "pictures", "thinking levels"], basedOn: "gpt-6.1-sol" },
-);
-step("ChatGPT's Codex service is asked with the sign-in, and what it says of a new model is used to add it");
+
+await test("Codex falls back to the real release when the ceiling does not yield a list", async () => {
+	for (const reply of ["refuse-ceiling", "not-json", "no-models"] as const) {
+		codexReply = reply;
+		asked.length = 0;
+		const listing = await providers.askProvider("openai-codex");
+		assert.deepEqual(asked.map((a) => a.path), [`${codexPath}999.0.0`, `${codexPath}0.177.3`], reply);
+		assert.equal(listing.asked, origin);
+		assert.deepEqual(listing.models.map((m) => m.id), ["fallback-model"]);
+	}
+});
+
+await test("Codex reports only the second answer when both requests are refused", async () => {
+	codexReply = "refuse-both";
+	asked.length = 0;
+	await assert.rejects(providers.askProvider("openai-codex"), {
+		message: "OpenAI Codex answered 403: This account cannot list models. It may not let this key or sign-in list its models: add a model by its id instead.",
+	});
+	assert.deepEqual(asked.map((a) => a.path), [`${codexPath}999.0.0`, `${codexPath}0.177.3`]);
+});
 
 // Anthropic with a key, two pages; retired models left out.
 await credentials.modify("anthropic", async () => ({ type: "api_key", key: "sk-ant-key" }));
 asked.length = 0;
-listing = await providers.askProvider("anthropic");
+let listing = await providers.askProvider("anthropic");
 assert.deepEqual(listing.models.map((m) => [m.id, m.known]), [["claude-opus-6", false], ["claude-opus-5-5", true]]);
 assert.deepEqual(asked.map((a) => [a.path, a.headers["x-api-key"], a.headers["anthropic-version"], a.headers.authorization]), [
 	["/anthropic/v1/models?limit=1000", "sk-ant-key", "2023-06-01", undefined],

@@ -38,12 +38,14 @@ pi² takes its context size, longest answer, thinking levels, whether it sees pi
 
 | Provider | With | What is asked |
 | --- | --- | --- |
-| OpenAI Codex | ChatGPT sign-in | `chatgpt.com/backend-api/codex/models`, the list the Codex CLI shows |
+| OpenAI Codex | ChatGPT sign-in | `chatgpt.com/backend-api/codex/models` |
 | OpenAI | API key, or ChatGPT sign-in | `GET /v1/models` on api.openai.com |
 | Anthropic | API key, or Claude sign-in | `GET /v1/models` on api.anthropic.com |
 | Google | API key | `GET /v1beta/models` on generativelanguage.googleapis.com |
 | Mistral, Groq, DeepSeek, xAI and the others that speak OpenAI's API | API key | `GET /models` at the provider's address |
 | Radius | key or sign-in | its own list, which pi² also fetches at each start |
+
+For OpenAI Codex, pi² asks for every model your ChatGPT sign-in can use, whatever Codex release it needs.
 
 GitHub Copilot, Amazon Bedrock, Vertex AI, Azure OpenAI and sign-ins other than those above cannot be asked: the window says so, and a model is added by its id. Whether a subscription sign-in may list models is up to the provider; if it refuses, the window shows its answer.
 

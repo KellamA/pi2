@@ -19,20 +19,24 @@ export type Lister = {
 	list: (auth: ListingAuth, signal: AbortSignal) => Promise<ListedModel[]>;
 };
 
-/**
- * The Codex release whose model list pi² asks for. ChatGPT's Codex service lists the models a client of that version
- * can use (`client_version`, as the Codex CLI sends it), so an old version could be shown fewer.
- */
-export const CODEX_CLIENT_VERSION = "0.169.0";
+/** The newest real Codex release pi² knows, used if the service will not list models for the ceiling. */
+export const CODEX_CLIENT_VERSION = "0.177.3";
+
+// Ask past any Codex release gate: pi² does not use the CLI tools or modes the gate protects.
+const CODEX_CLIENT_VERSION_CEILING = "999.0.0";
 
 const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const ASK_TIMEOUT_MS = 20_000;
+const askSignal = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.timeout(ASK_TIMEOUT_MS)]);
+
+/** The provider answered, but did not give a model list. */
+class ModelListAnswerError extends Error {}
 
 /** A GET to `url` that is answered as JSON, or an error saying plainly what the provider answered. */
 async function getJson(url: string, headers: Record<string, string>, signal: AbortSignal, who: string): Promise<unknown> {
 	let response: Response;
 	try {
-		response = await fetch(url, { headers: { accept: "application/json", ...headers }, redirect: "manual", signal: AbortSignal.any([signal, AbortSignal.timeout(ASK_TIMEOUT_MS)]) });
+		response = await fetch(url, { headers: { accept: "application/json", ...headers }, redirect: "manual", signal });
 	} catch (error) {
 		throw new Error(`Could not reach ${who} at ${new URL(url).host}: ${error instanceof Error ? error.message : String(error)}`);
 	}
@@ -43,18 +47,18 @@ async function getJson(url: string, headers: Record<string, string>, signal: Abo
 		try {
 			where = new URL(location, url).host;
 		} catch {}
-		throw new Error(`${who} sent pi² on to ${where}, which pi² does not follow: only ${new URL(url).host} is asked.`);
+		throw new ModelListAnswerError(`${who} sent pi² on to ${where}, which pi² does not follow: only ${new URL(url).host} is asked.`);
 	}
 	if (!response.ok) {
 		const said = plainProviderError(await response.text().catch(() => ""), 240);
 		const refused = response.status === 401 || response.status === 403 || response.status === 404;
 		const hint = refused ? ". It may not let this key or sign-in list its models: add a model by its id instead." : "";
-		throw new Error(`${who} answered ${response.status}${said === "" ? "" : `: ${said.replace(/[.\s]+$/, "")}`}${hint}`);
+		throw new ModelListAnswerError(`${who} answered ${response.status}${said === "" ? "" : `: ${said.replace(/[.\s]+$/, "")}`}${hint}`);
 	}
 	try {
 		return await response.json();
 	} catch {
-		throw new Error(`${who} did not answer with a list of models`);
+		throw new ModelListAnswerError(`${who} did not answer with a list of models`);
 	}
 }
 
@@ -65,11 +69,11 @@ const levels = (efforts: readonly unknown[], off: boolean) => {
 	return known.length === 0 ? undefined : THINKING.filter((level) => (level === "off" && off) || known.includes(level));
 };
 
-/** ChatGPT's Codex service, with a ChatGPT sign-in: the models the Codex CLI's picker shows. */
+/** ChatGPT's Codex service, with a ChatGPT sign-in: the models it lists for the account. */
 function codexLister(baseUrl: string, who: string): Lister {
-	const url = `${baseUrl.replace(/\/+$/, "")}/codex/models?client_version=${CODEX_CLIENT_VERSION}`;
+	const url = (version: string) => `${baseUrl.replace(/\/+$/, "")}/codex/models?client_version=${version}`;
 	return {
-		url,
+		url: url(CODEX_CLIENT_VERSION_CEILING),
 		list: async (auth, signal) => {
 			const token = auth.apiKey ?? "";
 			const headers: Record<string, string> = { authorization: `Bearer ${token}`, originator: "pi" };
@@ -80,9 +84,18 @@ function codexLister(baseUrl: string, who: string): Lister {
 			} catch {
 				// A token that is not a JWT is sent as it is; the service says what it thinks of it.
 			}
-			const body = (await getJson(url, headers, signal, who)) as { models?: unknown };
-			if (!Array.isArray(body?.models)) throw new Error(`${who} did not answer with a list of models`);
-			return (body.models as Record<string, unknown>[])
+			// Both requests share the same deadline; a refusal does not buy a second 20 seconds.
+			const deadline = askSignal(signal);
+			const ask = async (version: string): Promise<Record<string, unknown>[]> => {
+				const body = (await getJson(url(version), headers, deadline, who)) as { models?: unknown };
+				if (!Array.isArray(body?.models)) throw new ModelListAnswerError(`${who} did not answer with a list of models`);
+				return body.models;
+			};
+			const models = await ask(CODEX_CLIENT_VERSION_CEILING).catch((error: unknown) => {
+				if (deadline.aborted || !(error instanceof ModelListAnswerError)) throw error;
+				return ask(CODEX_CLIENT_VERSION);
+			});
+			return models
 				.filter((model) => typeof model.slug === "string" && (model.visibility === undefined || model.visibility === "list"))
 				.map((model) => ({
 					id: model.slug as string,
@@ -108,7 +121,7 @@ function anthropicLister(baseUrl: string, who: string, signedIn: boolean): Liste
 			} else if (auth.apiKey !== undefined) headers["x-api-key"] = auth.apiKey;
 			const found: ListedModel[] = [];
 			for (let after: string | undefined, page = 0; page < 20; page++) {
-				const body = (await getJson(`${base}?limit=1000${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`, headers, signal, who)) as { data?: unknown; has_more?: unknown; last_id?: unknown };
+				const body = (await getJson(`${base}?limit=1000${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`, headers, askSignal(signal), who)) as { data?: unknown; has_more?: unknown; last_id?: unknown };
 				if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
 				for (const model of body.data as Record<string, unknown>[]) {
 					if (typeof model.id !== "string" || model.lifecycle === "retired") continue;
@@ -139,7 +152,7 @@ function googleLister(baseUrl: string, who: string): Lister {
 		list: async (auth, signal) => {
 			const found: ListedModel[] = [];
 			for (let token: string | undefined, page = 0; page < 20; page++) {
-				const body = (await getJson(`${base}?pageSize=1000${token === undefined ? "" : `&pageToken=${encodeURIComponent(token)}`}`, { "x-goog-api-key": auth.apiKey ?? "", ...auth.headers }, signal, who)) as {
+				const body = (await getJson(`${base}?pageSize=1000${token === undefined ? "" : `&pageToken=${encodeURIComponent(token)}`}`, { "x-goog-api-key": auth.apiKey ?? "", ...auth.headers }, askSignal(signal), who)) as {
 					models?: unknown;
 					nextPageToken?: unknown;
 				};
@@ -165,7 +178,7 @@ function openAILister(url: string, who: string): Lister {
 	return {
 		url,
 		list: async (auth, signal) => {
-			const body = (await getJson(url, { authorization: `Bearer ${auth.apiKey ?? ""}`, ...auth.headers }, signal, who)) as { data?: unknown };
+			const body = (await getJson(url, { authorization: `Bearer ${auth.apiKey ?? ""}`, ...auth.headers }, askSignal(signal), who)) as { data?: unknown };
 			if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
 			return (body.data as Record<string, unknown>[])
 				.filter((model) => typeof model.id === "string" && !NOT_CHAT.test(model.id))
