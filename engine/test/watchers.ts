@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { HookApi, ToolExecutionApi, ToolHookCall, ToolHooks, Tx } from "@earendil-works/pi-durable";
 import { McpClient } from "@earendil-works/pi-mcp";
@@ -662,7 +663,7 @@ test("watcher feature installed only in the fixture", async (t) => {
 		try {
 			const titleError = "A proposal's title must be 1 to 200 characters.";
 			const textError = "A proposal's text must be 1 to 20,000 characters.";
-			for (const title of [undefined, "", 7, "split\nline", "split\u2028line", "🙂".repeat(201), process.env.HOME.repeat(17)]) {
+			for (const title of [undefined, "", 7, "split\nline", "split\vline", "split\fline", "split\u2028line", "🙂".repeat(201), process.env.HOME.repeat(17)]) {
 				await rejected({ ...input, title }, titleError);
 			}
 			for (const text of [undefined, "", ["attachment"], "🙂".repeat(20_001)]) await rejected({ ...input, text }, textError);
@@ -738,6 +739,36 @@ test("watcher feature installed only in the fixture", async (t) => {
 		assert.deepEqual((await snapshot(Teams)).projects[PROJECT].news, before);
 	});
 
+	await t.test("two drafts of the same proposal call race to one row and one news entry", async () => {
+		reset();
+		await putUnderChild();
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => { release = resolve; });
+		let drafts = 0;
+		const hold = () => {
+			if (++drafts === 1) flags.beforePublish = hold;
+			return held;
+		};
+		flags.beforePublish = hold;
+		const call = "racing-call";
+		const replies = Promise.all([writeProposal(input, 42, call), writeProposal(input, 42, call)]);
+		await setImmediate(); // Both in-memory drafts have reached the gate, without publishing.
+		const ready = drafts;
+		flags.beforePublish = undefined;
+		release();
+		const [first, second] = await replies;
+		assert.equal(ready, 2, "both drafts reached the barrier before either could publish");
+		assert.equal(first.isError, undefined);
+		assert.deepEqual(second, first);
+		const { items, next } = await proposalDoc();
+		assert.deepEqual(Object.keys(items), ["q1"]);
+		assert.equal(items.q1!.callId, call);
+		assert.equal(next, 2);
+		const { news } = (await snapshot(Teams)).projects[PROJECT];
+		assert.deepEqual(Object.keys(news), [CHILD]);
+		assert.deepEqual(news[CHILD].map((one: { ref: string }) => one.ref), ["q1"]);
+	});
+
 	await t.test("a retry cannot move the draft onto another list; news is status only and wakes nothing", async () => {
 		reset();
 		await putUnderChild();
@@ -762,7 +793,6 @@ test("watcher feature installed only in the fixture", async (t) => {
 	await t.test("the event sends 20 attributed whole rows oldest first, and ignores unseen refs before counting", async () => {
 		reset();
 		await putUnderChild();
-		const before = events.length;
 		for (let i = 1; i <= 24; i++) assert.equal((await writeProposal({ title: `Title ${i}`, text: `Body ${i}` })).isError, undefined);
 		await commit(async (tx) => {
 			const { items } = await proposalsIn(tx);
@@ -790,7 +820,37 @@ test("watcher feature installed only in the fixture", async (t) => {
 			assert.equal(Object.hasOwn(row, "receipt"), false);
 		}
 		assert.equal(Object.keys((await proposalDoc()).items).length, 24);
-		assert.ok(events.slice(before).some((value) => JSON.stringify(value).includes('"proposals":[{')), "a proposal commit publishes the teams event");
+	});
+
+	await t.test("a proposal-only commit republishes when only the device's prefix changes", async () => {
+		reset();
+		for (let i = 1; i <= 21; i++) assert.equal((await writeProposal({ title: `Title ${i}`, text: `Body ${i}` })).isError, undefined);
+		await commit(async (tx) => { (await proposalsIn(tx)).items.q1!.list = "pi2:missing"; });
+		const mac = await event("mac"), device = await event("device");
+		assert.equal(mac.length, 20);
+		assert.equal(mac.at(-1)?.id, "q20");
+		assert.equal(device.length, 20);
+		assert.equal(device.at(-1)?.id, "q21");
+		await setImmediate(); // Drain the setup broadcasts before changing only the proposal.
+		const previous = events.at(-1), count = events.length;
+		const teamsBefore = await snapshot(Teams), projectsBefore = await snapshot(Projects);
+		await commit(async (tx) => { (await proposalsIn(tx)).items.q21!.text = "A changed device row"; });
+		await setImmediate();
+		assert.deepEqual(await snapshot(Teams), teamsBefore);
+		assert.deepEqual(await snapshot(Projects), projectsBefore);
+		assert.deepEqual(await event("mac"), mac);
+		assert.deepEqual(await event("device"), [...device.slice(0, -1), { ...device.at(-1), text: "A changed device row" }]);
+		assert.equal(events.length, count + 1, "the proposal change alone sends the event");
+		assert.deepEqual(events.at(-1), previous, "the Mac's event did not change");
+	});
+
+	await t.test("a row too large even for an empty part leaves room for the next row", async () => {
+		reset();
+		assert.equal((await writeProposal(input)).isError, undefined);
+		await commit(async (tx) => { (await proposalsIn(tx)).items.q1!.callId = "x".repeat(256 * 1024); });
+		assert.equal((await writeProposal({ title: "Second", text: "It fits." })).isError, undefined);
+		for (const viewer of ["mac", "device"] as const) assert.deepEqual((await event(viewer)).map(({ id, text }) => [id, text]), [["q2", "It fits."]]);
+		assert.equal(Object.keys((await proposalDoc()).items).length, 2, "a row omitted from the event is still kept");
 	});
 
 	await t.test("a device masks whole words before its exact UTF-8 budget, including a match split by home scrubbing", async () => {
@@ -811,7 +871,8 @@ test("watcher feature installed only in the fixture", async (t) => {
 		assert.equal(bytes(device), budget);
 		assert.equal(device[4]?.text, padding + masked, "cutting to the remaining budget first would split the key");
 		await commit(async (tx) => { (await proposalsIn(tx)).items.q5!.text = padding + "a" + key; });
-		assert.equal((await event("device")).length, 4, "even one encoded byte over leaves out the whole row");
+		assert.equal((await writeProposal({ title: "Later", text: "Short" })).isError, undefined);
+		assert.deepEqual((await event("device")).map(({ id }) => id), ["q1", "q2", "q3", "q4"], "a displayable row one byte over ends the prefix, even if a later row fits");
 
 		reset();
 		const saved = process.env.HOME;

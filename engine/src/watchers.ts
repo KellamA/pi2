@@ -289,7 +289,7 @@ function proposalArgs(value: unknown) {
 	if (value === null || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some((key) => !["title", "text", "same_as"].includes(key))) throw new ProposalRefusal(PROPOSE_ARGS);
 	const { title, text, same_as } = value as Record<string, unknown>;
 	const fits = (word: unknown, max: number): word is string => typeof word === "string" && word.length > 0 && word.length <= 2 * max && [...word].length <= max;
-	if (!fits(title, 200) || /[\r\n\u0085\u2028\u2029]/u.test(title)) throw new ProposalRefusal(PROPOSE_TITLE);
+	if (!fits(title, 200) || /[\n\r\v\f\u0085\u2028\u2029]/u.test(title)) throw new ProposalRefusal(PROPOSE_TITLE);
 	if (!fits(text, 20_000)) throw new ProposalRefusal(PROPOSE_TEXT);
 	if (same_as !== undefined && (typeof same_as !== "number" || !Number.isSafeInteger(same_as) || same_as < 1)) throw new ProposalRefusal(PROPOSE_NUMBER);
 	return { title, text, ...(same_as === undefined ? {} : { same_as }) };
@@ -365,7 +365,8 @@ function proposalRows(doc: StoredProposalsDoc, projectId: string, sees?: (target
 		(sees === undefined || (sees({ team: one.watcher }) && sees({ list: one.list }))));
 	waiting.sort((a, b) => a.at - b.at || Number(a.id.slice(1)) - Number(b.id.slice(1)));
 	const rows: ProposalRow[] = [];
-	let bytes = 2; // The array's brackets, even when it has no rows.
+	const budget = 256 * 1024, brackets = 2;
+	let bytes = brackets;
 	for (const one of waiting) {
 		if (rows.length === 20) break;
 		const { id, watcher, agentId, conversationId, callId, list, sameAs, at, state } = one;
@@ -373,8 +374,12 @@ function proposalRows(doc: StoredProposalsDoc, projectId: string, sees?: (target
 		const words = (source: string, homeAt?: readonly number[]) => (sees === undefined ? source : maskForDevice(source, homeAt)).replace(/[\ud800-\udfff]/gu, "\ufffd");
 		const row: ProposalRow = { id, projectId, watcher, agentId, conversationId, callId, list, sameAs, at, state,
 			title: words(one.title, one.titleHomeAt), titleBy: "agent", text: words(one.text, one.textHomeAt), textBy: "agent" };
-		bytes += Buffer.byteLength(JSON.stringify(row)) + (rows.length > 0 ? 1 : 0);
-		if (bytes > 256 * 1024) break;
+		const size = Buffer.byteLength(JSON.stringify(row));
+		// A row that can never fit must not block the queue; otherwise keep the oldest prefix.
+		if (brackets + size > budget) continue;
+		const next = bytes + size + (rows.length > 0 ? 1 : 0);
+		if (next > budget) break;
+		bytes = next;
 		rows.push(row);
 	}
 	return rows;
