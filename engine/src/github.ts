@@ -29,7 +29,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { AgentDoc, type ConversationId, defineDoc, type EntryRecord, type JsonObject, type Tx } from "@earendil-works/pi-durable";
@@ -44,7 +44,7 @@ import { earlierLeadIn, earlierLeadNow, SENT_BACK_TO_EARLIER, wireWorkState } fr
 import { limitError, limitRefusal } from "./projectlimits.ts";
 import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type Who } from "./projects.ts";
 import { Library } from "./state.ts";
-import { deviceSeesWorkListIn, folderNow, listNow, listOwner, listsOf, Teams } from "./teams.ts";
+import { folderNow, listsOf, Teams, teamsUnder } from "./teams.ts";
 import {
 	type Call,
 	checkWorkTransition,
@@ -123,7 +123,7 @@ type ListingState = "ok" | "loading" | "signed_out" | "unreachable" | "rate_limi
  * `readAt`: when the read that made it began, so the next one asks for what changed since then. `fullAt`: when the
  * last whole read began; between whole reads, a read asks only for what changed (#599).
  */
-type Listing = { readAt: number | null; fullAt?: number; issues: ListedItem[]; pulls: PullRequest[] };
+type Listing = { readAt: number | null; fullAt?: number; issues: ListedItem[]; pulls: PullRequest[]; projectionOwner?: string };
 
 /** How many intents done or failed are kept per project, newest; pending and unknown ones are always kept. */
 const KEPT_INTENTS = 2_000;
@@ -152,8 +152,8 @@ type FailureKind = "rate_limited" | "signed_out" | "unreachable" | "refused" | "
 export class GhError extends Error {
 	readonly kind: FailureKind;
 	readonly said: string;
-	constructor(kind: FailureKind, said: string) {
-		super(failureWords(kind, said));
+	constructor(kind: FailureKind, said: string, message = failureWords(kind, said)) {
+		super(message);
 		this.kind = kind;
 		this.said = said;
 	}
@@ -341,8 +341,11 @@ let mirror: GithubDoc = { projects: {} };
 /** The listings, by project and repository (`github.json`). */
 let listings: Record<string, Record<string, Listing>> = {};
 /** How each project's last look went, while it went wrong; "loading" while the first is under way. */
-const states = new Map<string, { state: ListingState; error: string | null }>();
+type ListingStatus = { state: ListingState; error: string | null };
+const states = new Map<string, ListingStatus>();
 const reading = new Map<string, Promise<void>>();
+const checkedStates = new Map<string, ListingStatus>();
+const checkedReading = new Map<string, Promise<void>>();
 const labelled = new Set<string>();
 const locks = new Map<string, Promise<unknown>>();
 let announce = () => {};
@@ -354,7 +357,11 @@ const repositoryOf = (project: Project): Repository => {
 	if (project.repository === null) throw new Error("This project's work is kept by pi², which has no pull requests.");
 	return project.repository;
 };
-const listingOf = (project: Project): Listing | undefined => (project.repository === null ? undefined : listings[project.id]?.[repoName(project.repository)]);
+function listingFor(projectId: string, name: string, owner?: string): Listing | undefined {
+	const listing = listings[projectId]?.[name];
+	return listing?.projectionOwner === owner ? listing : undefined;
+}
+const listingOf = (project: Project): Listing | undefined => project.repository === null ? undefined : listingFor(project.id, repoName(project.repository));
 const intentsOf = (project: Project): Record<string, Intent> => (sameRepository(mirror.projects[project.id]?.repository, project.repository) ? mirror.projects[project.id]!.intents : {});
 
 /** One at a time per key: two looks or writes of the same intent never overlap. */
@@ -652,54 +659,80 @@ export class GithubListRefusal extends Error {
 }
 
 // A structurally matching object is not a checked site. Keep the checked fields and device proof private.
-const checkedSites = new WeakMap<GithubListSite, { projectId: string; list: string; owner: string; cwd: string; folder: string | null; scope: GithubListSite["scope"]; client?: Client }>();
+type ListBinding = { projectId: string; list: string; key: string; client?: Client };
+const checkedSites = new WeakMap<GithubListSite, ListBinding>();
+type GithubClaim = { owner: string; repository: Repository };
+
+/** Exact offered ids, with every active owner from this project, before the list view's duplicate collapse. */
+async function githubClaimsIn(tx: Tx, project: Project): Promise<GithubClaim[]> {
+	const offered = new Set(await listsOf(project.id, tx));
+	const claims: GithubClaim[] = [];
+	const tree = await tx.doc(Teams);
+	if (project.repository !== null) claims.push({ owner: project.id, repository: project.repository });
+	if (tree.preview?.on !== true) return claims;
+	const rows = tree.projects[project.id]?.teams;
+	if (rows === undefined) return claims;
+	const reached = new Set([project.id]);
+	for (const owner of await teamsUnder(project.id, tx)) {
+		const row = rows[owner];
+		if (row?.id !== owner || row.projectId !== project.id || !reached.has(row.above) || row.removedAt !== undefined) continue;
+		reached.add(owner);
+		if (row.list !== null && typeof row.list === "object" && offered.has(`gh:${repoName(row.list)}`)) claims.push({ owner, repository: row.list });
+	}
+	return claims;
+}
 
 /** Resolve the active binding, not a repository or folder supplied by the caller. */
 export async function resolveGithubListIn(tx: Tx, projectId: string, list: unknown, client?: Client): Promise<GithubListSite> {
 	try {
-		if (typeof list !== "string") throw new GithubListRefusal(list);
 		const device = client?.device === undefined ? undefined : client;
 		const projects = (await tx.doc(Projects)).projects;
 		const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
-		if (project === undefined || project.deletedAt !== undefined || !(await listsOf(projectId, tx)).includes(list)) throw new GithubListRefusal(list);
-		const owner = await listOwner(list, tx);
-		if (owner === undefined || (await listNow(owner, tx)) !== list) throw new GithubListRefusal(list);
+		if (typeof list !== "string" || project === undefined || project.deletedAt !== undefined) throw new GithubListRefusal(list);
+		const claims = await githubClaimsIn(tx, project);
+		const match = claims.find(({ repository }) => list === `gh:${repoName(repository)}`);
+		if (match === undefined || claims.some((other) => other !== match && sameRepository(match.repository, other.repository))) throw new GithubListRefusal(list);
+		const { owner, repository } = match;
 		const scope = owner === projectId ? "project" : "team";
-		const team = scope === "team" ? (await tx.doc(Teams)).projects[projectId]?.teams[owner] : undefined;
-		const repo = scope === "project" ? project.repository : team?.projectId === projectId ? team.list : undefined;
-		if (repo == null || typeof repo !== "object" || list !== `gh:${repoName(repo)}`) throw new GithubListRefusal(list);
 		const folder = await folderNow(owner, tx);
 		const cwd = folder ?? engine!.home;
 		if (device !== undefined) {
-			// remote.ts itself uses GitHub's write runner. Take its standing check only when asked for it.
+			// Exact-project visibility is the local, reachable claim above. The first global claim is not a visibility check.
 			const { liveDeviceStandingIn } = await import("./remote.ts");
-			if (!(await deviceSeesWorkListIn(tx, projectId, list)) || (await liveDeviceStandingIn(tx, device)) !== undefined) throw new GithubListRefusal(list);
+			if ((await liveDeviceStandingIn(tx, device)) !== undefined) throw new GithubListRefusal(list);
 		}
 		const target = Object.freeze({ project: copy(project), list, owner });
-		const site: GithubListSite = Object.freeze({ target, repository: Object.freeze(copy(repo)), cwd, scope });
-		checkedSites.set(site, { projectId, list, owner, cwd, folder, scope, client: device });
+		const site: GithubListSite = Object.freeze({ target, repository: Object.freeze(copy(repository)), cwd, scope });
+		checkedSites.set(site, { projectId, list, key: JSON.stringify([projectId, owner, list, repoName(repository), folder, cwd]), client: device });
 		return site;
 	} catch (error) {
 		throw error instanceof GithubListRefusal ? error : new GithubListRefusal(list);
 	}
 }
 
+function inListBinding<T>(site: GithubListSite, apply: (current: GithubListSite, key: string) => T): Promise<T> {
+	const binding = checkedSites.get(site);
+	return commit(async (tx) => {
+		if (binding === undefined) throw new GithubListRefusal(site?.target?.list);
+		if (binding.client !== undefined && binding.client.device === undefined) throw new GithubListRefusal(binding.list);
+		const current = await resolveGithubListIn(tx, binding.projectId, binding.list, binding.client);
+		if (checkedSites.get(current)!.key !== binding.key) throw new GithubListRefusal(binding.list);
+		return apply(current, binding.key);
+	});
+}
+
 /** No caller on the shipped paths opts in to a checked list yet. */
 export async function readGithubList(site: GithubListSite, force = false): Promise<void> {
-	const binding = checkedSites.get(site);
-	if (binding === undefined) throw new GithubListRefusal(site?.target?.list);
-	const check = async () => {
-		const current = await commit((tx) => {
-			if (binding.client !== undefined && binding.client.device === undefined) throw new GithubListRefusal(binding.list);
-			return resolveGithubListIn(tx, binding.projectId, binding.list, binding.client);
-		});
-		if (current.target.owner !== binding.owner || current.scope !== binding.scope || current.cwd !== binding.cwd || checkedSites.get(current)!.folder !== binding.folder) {
-			throw new GithubListRefusal(binding.list);
-		}
-		return current;
-	};
-	const current = await check();
-	return readRepositoryListing(current.target.project, force, { site: current, check, repeat: () => readGithubList(site, true) });
+	const [current, key] = await inListBinding(site, (current, key) => [current, key] as const);
+	return readRepositoryListing(current.target.project, force, { site: current, key, apply: (update) => inListBinding(site, update), repeat: () => readGithubList(site, true) });
+}
+
+/** The checked note, for a later list consumer. No flat event or note reads checked status. */
+export function githubListNote(site: GithubListSite): Promise<string> {
+	return inListBinding(site, ({ target, scope, repository }, key) => {
+		const name = repoName(repository);
+		return listingWords(name, listingFor(target.project.id, name, scope === "team" ? target.owner : undefined), checkedStates.get(key));
+	});
 }
 
 let listingFile = "";
@@ -713,41 +746,67 @@ function loadListings(): void {
 	}
 }
 
-/** Prune only the cached objects we examined; another repository may finish its own read while we check. */
-function detachedListings(): Promise<Set<Listing>> | undefined {
-	const checks = Object.entries(listings).flatMap(([id, byRepository]) => {
-		const repo = allProjects()[id]?.repository;
-		const others = Object.entries(byRepository).filter(([name]) => repo == null || name !== repoName(repo));
-		return others.length === 0 ? [] : [listsOf(id).catch((): string[] => []).then((active) => others.filter(([name]) => !active.includes(`gh:${name}`)).map(([, listing]) => listing))];
-	});
-	if (checks.length !== 0) return Promise.all(checks).then((groups) => new Set(groups.flat()));
-}
-
-function saveListings(detached: Set<Listing> | undefined): void {
+function pruneListings(projects: Record<string, Project>, claims = new Map<string, GithubClaim[]>()): void {
 	const kept: typeof listings = {};
-	const projects = allProjects();
-	for (const [id, byRepository] of Object.entries(listings)) {
+	for (const [id, buckets] of Object.entries(listings)) {
 		const project = projects[id];
-		if (project === undefined || project.deletedAt !== undefined) continue;
-		const attached = Object.entries(byRepository).filter(([name, listing]) =>
-			(project.repository != null && name === repoName(project.repository)) || !detached?.has(listing));
+		const teams = claims.get(id) ?? [];
+		const attached = Object.entries(buckets).filter(([name, row]) => row.projectionOwner === undefined
+			? project?.repository != null && project.deletedAt === undefined && name === repoName(project.repository)
+			: teams.some(({ owner, repository }) => owner === row.projectionOwner && name === repoName(repository)
+				&& teams.filter((other) => sameRepository(other.repository, repository)).length === 1));
 		if (attached.length !== 0) kept[id] = Object.fromEntries(attached);
 	}
 	listings = kept;
+}
+
+function saveListings(): void | Promise<void> {
+	const teamProjects = () => Object.keys(listings).filter((id) => Object.values(listings[id]!).some((row) => row.projectionOwner !== undefined));
+	if (teamProjects().length === 0) {
+		pruneListings(allProjects()); // The flat cache keeps only the exact current spelling, as before.
+		writeListings();
+		return;
+	}
+	return commit(async (tx) => {
+		const projects = (await tx.doc(Projects)).projects;
+		const claims = new Map<string, GithubClaim[]>();
+		for (const id of teamProjects()) {
+			const project = projects[id];
+			if (project !== undefined && project.deletedAt === undefined) claims.set(id, await githubClaimsIn(tx, project).catch(() => []));
+		}
+		// Checked publishers share this mutation line. Prune the rows here now, not the ones seen before the read.
+		pruneListings(allProjects(), claims);
+	}).then(writeListings);
+}
+
+function writeListings(): void {
 	try {
 		const temporary = `${listingFile}.${process.pid}.tmp`;
-		writeFileSync(temporary, JSON.stringify(kept));
+		writeFileSync(temporary, JSON.stringify(listings));
 		renameSync(temporary, listingFile);
 	} catch (error) {
 		engine?.log("could not keep the GitHub listing:", error instanceof Error ? error.message : error);
 	}
 }
 
-function noteFailure(project: Project, error: unknown, key = project.id): void {
+function listingFailure(error: unknown): ListingStatus {
+	const kind = error instanceof GhError ? error.kind : undefined;
+	const state = kind === "rate_limited" || kind === "signed_out" ? kind : "unreachable";
+	return { state, error: error instanceof Error ? error.message : String(error) };
+}
+
+function noteFailure(project: Project, error: unknown): void {
 	if (!(error instanceof GhError) || error.kind === "refused") return;
-	const state: ListingState = error.kind === "rate_limited" ? "rate_limited" : error.kind === "signed_out" ? "signed_out" : "unreachable";
-	states.set(key, { state, error: error.message });
+	states.set(project.id, listingFailure(error));
 	announce();
+}
+
+function checkedFolder(cwd: string): string {
+	try {
+		if (statSync(cwd).isDirectory()) return cwd;
+	} catch { /* A missing or inaccessible path is not a missing gh executable. */ }
+	const words = "pi² cannot find this list's folder.";
+	throw new GhError("unreachable", words, words);
 }
 
 type ListingLedger = { intents?: Record<string, Intent>; openedBy?: GithubDoc["projects"][string]["openedBy"] };
@@ -853,27 +912,34 @@ export function readListing(project: Project, force = false): Promise<void> {
 	return readRepositoryListing(project, force);
 }
 
-type CheckedRead = { site: GithubListSite; check: () => Promise<GithubListSite>; repeat: () => Promise<void> };
+type CheckedRead = { site: GithubListSite; key: string; apply: <T>(update: () => T) => Promise<T>; repeat: () => Promise<void> };
 
 function readRepositoryListing(project: Project, force: boolean, checked?: CheckedRead): Promise<void> {
 	const repository = checked?.site.repository ?? project.repository;
 	if (repository === null) return Promise.resolve();
 	const name = repoName(repository);
-	const team = checked?.site.scope === "team";
-	const key = team ? JSON.stringify([project.id, name.toLowerCase()]) : project.id;
-	const already = reading.get(key);
+	const owner = checked?.site.scope === "team" ? checked.site.target.owner : undefined;
+	const key = checked?.key ?? project.id;
+	const reads = checked === undefined ? reading : checkedReading;
+	const status = checked === undefined ? states : checkedStates;
+	const failed = (error: unknown) => status.set(key, listingFailure(error));
+	if (checked !== undefined) {
+		try { checkedFolder(checked.site.cwd); }
+		catch (error) { return checked.apply(() => { failed(error); }).then(() => { throw error; }); }
+	}
+	const already = reads.get(key);
 	if (already !== undefined) {
 		const repeat = checked?.repeat ?? (() => readListing(project, true));
-		return force ? already.then(repeat, repeat) : checked === undefined ? already : already.finally(checked.check);
+		return force ? already.then(repeat, repeat) : checked === undefined ? already : already.finally(() => checked.apply(() => {}));
 	}
 	const source: ListingSource = {
 		name,
-		cwd: () => checked?.site.cwd ?? folderOf(project),
-		current: () => listings[project.id]?.[name],
+		cwd: () => checked === undefined ? folderOf(project) : checkedFolder(checked.site.cwd),
+		current: () => listingFor(project.id, name, owner),
 		checked: checked !== undefined,
 		ledger: async () => {
 			// P2 supplies the team journal. Never borrow an issue intent or a PR opener from the project.
-			if (team) return;
+			if (owner !== undefined) return;
 			await readMirror();
 			const entry = mirror.projects[project.id];
 			return { intents: intentsOf(project), openedBy: checked === undefined || sameRepository(entry?.repository, repository) ? entry?.openedBy : undefined };
@@ -882,46 +948,45 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 	const listing = source.current();
 	if (!force && listing?.readAt != null && Date.now() - listing.readAt < READ_EVERY_MS) return Promise.resolve();
 	const run = (async () => {
-		if (listing === undefined) states.set(key, { state: "loading", error: null });
+		if (checked === undefined && listing === undefined) states.set(key, { state: "loading", error: null });
 		// When the read began is when it was read: what changes while it runs is asked for by the next one.
 		const began = Date.now();
 		try {
 			const partly = listing?.readAt != null && listing.fullAt !== undefined && began - listing.fullAt < FULL_EVERY_MS;
 			const changes = partly ? await readChanges(source, listing!.readAt!, began) : undefined;
-			if (partly && changes === undefined && checked !== undefined) await checked.check();
+			if (partly && changes === undefined && checked !== undefined) await checked.apply(() => {});
 			const read = changes ?? (await readWhole(source, began));
-			const pruning = detachedListings();
-			const detached = pruning === undefined ? undefined : await pruning;
-			if (checked !== undefined) await checked.check();
-			else if (!sameRepository(allProjects()[project.id]?.repository, repository)) return;
 			const fullAt = changes === undefined ? began : listing!.fullAt!;
-			listings[project.id] = { ...(listings[project.id] ?? {}), [name]: { readAt: began, fullAt, ...read } };
-			states.delete(key);
-			saveListings(detached);
+			const publish = () => {
+				const row = { readAt: began, fullAt, ...read, ...(owner === undefined ? {} : { projectionOwner: owner }) };
+				listings[project.id] = { ...(listings[project.id] ?? {}), [name]: row };
+				status.delete(key);
+			};
+			if (checked !== undefined) await checked.apply(publish);
+			else {
+				if (!sameRepository(allProjects()[project.id]?.repository, repository)) return;
+				publish();
+			}
+			const saving = saveListings();
+			if (saving !== undefined) await saving;
 			// A listing can reconcile unrelated pending intents; none belongs to the request that triggered the read.
-			if (!team) writeAttempt.exit(() => void reconcileAll(project));
+			if (owner === undefined) writeAttempt.exit(() => void reconcileAll(project));
 		} catch (error) {
 			if (checked !== undefined) {
-				const refusal = error instanceof GithubListRefusal ? error : await checked.check().then(() => undefined, (refused) => refused);
-				if (refusal !== undefined) {
-					if (states.get(key)?.state === "loading") states.delete(key);
-					throw refusal;
-				}
-			}
-			engine?.log("could not read GitHub for project", project.id, error instanceof Error ? error.message : error);
-			if (error instanceof GhError && error.kind !== "refused") noteFailure(project, error, key);
-			else {
-				states.set(key, { state: "unreachable", error: error instanceof Error ? error.message : String(error) });
-				announce();
+				if (!(error instanceof GithubListRefusal)) await checked.apply(() => { failed(error); });
+			} else {
+				engine?.log("could not read GitHub for project", project.id, error instanceof Error ? error.message : error);
+				if (error instanceof GhError && error.kind !== "refused") noteFailure(project, error);
+				else { failed(error); announce(); }
 			}
 			throw error;
 		}
 	})().finally(() => {
-		reading.delete(key);
+		reads.delete(key);
 		announce();
 	});
-	reading.set(key, run);
-	announce();
+	reads.set(key, run);
+	if (checked === undefined) announce();
 	return run;
 }
 
@@ -942,11 +1007,13 @@ function readSoon(project: Project): void {
 
 /** When the listing was read and, when it is not newer, why: for an agent's `work` `list` and `show`. */
 function listingNote(project: Project): string {
-	const listing = listingOf(project);
-	const status = states.get(project.id);
+	return listingWords(repoName(repositoryOf(project)), listingOf(project), states.get(project.id));
+}
+
+function listingWords(name: string, listing: Listing | undefined, status: ListingStatus | undefined): string {
 	const when = listing?.readAt == null ? "never read" : `read ${new Date(listing.readAt).toISOString()}`;
-	if (status === undefined || status.state === "ok" || status.state === "loading") return `(GitHub's listing of ${repoName(repositoryOf(project))}, ${when}.)`;
-	return `(GitHub's listing of ${repoName(repositoryOf(project))}, ${when}. It is not newer: ${status.error ?? status.state})`;
+	if (status === undefined || status.state === "ok" || status.state === "loading") return `(GitHub's listing of ${name}, ${when}.)`;
+	return `(GitHub's listing of ${name}, ${when}. It is not newer: ${status.error ?? status.state})`;
 }
 
 // ---- Writes and their intents
