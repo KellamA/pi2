@@ -154,4 +154,5 @@ func checkTeams29() {
     print("pi2-client-check: Teams 29 P2 — Edit no save; grandparent/carried list owner; inherited/no folder; no watcher agents; incoming share absent/named")
     checkTeams29Plans()
     checkTeams29WakeUps()
+    checkTeams29WithoutAsking()
 }
