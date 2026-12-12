@@ -14,6 +14,7 @@ import { projectItem } from "./orchestrator.ts";
 import { sideChatItem } from "./sidechat.ts";
 import { SUBCHATS_ENTRY, subChatsMarker } from "./subchats.ts";
 import { THINKING_RETRY_ENTRY } from "./thinkingretry.ts";
+import type { OutsideCallLookup, OutsideEntryMark } from "./watchers.ts";
 import { WAKE_ENTRY, WAKE_NOTE, wakeMarker, wakeMarkerDetails, wakeNoteMarker } from "./wakes.ts";
 import { SETUP_ENTRY, setupItem } from "./worktrees.ts";
 
@@ -29,12 +30,13 @@ export function imagesOf(content: unknown): { data: string; mimeType: string }[]
 }
 
 type ToolCall = { callId: string; name: string; arguments: unknown };
-export type Item =
+export type Item = { outsideText?: true | OutsideEntryMark } & (
 	| { id: number; kind: "user"; text: string; attachments: AttachmentNote[]; images: number }
 	| { id: number; kind: "assistant"; text: string; thinking: string; toolCalls: ToolCall[]; stop: string; error: string | null; model: string | null }
 	| { id: number; kind: "tool"; callId: string; name: string; text: string; isError: boolean; details: unknown; images: number }
 	| { id: number; kind: "marker"; text: string; details?: { background?: { id: string }; wake?: { text: string }; answers?: { need: string; ended: string; label?: string }[]; compaction?: CompactionMarker } }
-	| ReturnType<typeof setupItem>;
+	| ReturnType<typeof setupItem>
+);
 
 export type AssistantLike = { content?: unknown; stopReason?: string; errorMessage?: string; model?: string };
 
@@ -76,7 +78,16 @@ export function wakeLabel(data: unknown, need: string): string | undefined {
 	return typeof item?.label === "string" ? item.label : undefined;
 }
 
-export function toItem(entry: EntryRecord): Item | undefined {
+type EntryAudience = "mac" | "device" | "export";
+
+/** Only the private device line needs the receipt, not the authenticated app's entry or any export. */
+function outsideSlot(mark: OutsideEntryMark | undefined, audience: EntryAudience, payloadShown: boolean): Pick<Item, "outsideText"> {
+	if (mark === undefined || audience === "export") return {};
+	if (audience === "mac") return { outsideText: true };
+	return payloadShown ? { outsideText: mark } : {};
+}
+
+export function toItem(entry: EntryRecord, audience: EntryAudience = "mac", calls?: OutsideCallLookup): Item | undefined {
 	const id = entry.id as unknown as number;
 	if (entry.kind === "pi.reset") return { id, kind: "marker", text: "Context reset" };
 	if (entry.kind === "pi.compaction") return { id, kind: "marker", ...compactionMarker(entry) };
@@ -91,10 +102,13 @@ export function toItem(entry: EntryRecord): Item | undefined {
 	if (entry.kind === SUBCHATS_ENTRY) return { id, kind: "marker", text: subChatsMarker(entry.data) };
 	// Show the same model input behind the line, including wakes stored before the row could open (#318).
 	if (entry.kind === WAKE_ENTRY) {
-		const content = textOf((entry.model?.[0] as { content?: unknown } | undefined)?.content);
+		const blocks = (entry.model?.[0] as { content?: unknown } | undefined)?.content;
 		const answers = answeredNeeds(entry.data);
-		const details = { ...wakeMarkerDetails(entry.data), ...(answers.length > 0 ? { answers } : {}), wake: { text: content } };
-		return { id, kind: "marker", text: wakeMarker(entry.data), details };
+		const details = { ...wakeMarkerDetails(entry.data), ...(answers.length > 0 ? { answers } : {}), wake: { text: textOf(blocks) } };
+		const mark = (entry.data as { outside?: OutsideEntryMark } | undefined)?.outside;
+		const outside = mark?.kind === "wake" ? mark : undefined;
+		const payloadShown = outside !== undefined && Array.isArray(blocks) && textOf([blocks[outside.block]], false) !== "";
+		return { id, kind: "marker", text: wakeMarker(entry.data), details, ...outsideSlot(outside, audience, payloadShown) };
 	}
 	if (entry.kind === WAKE_NOTE) return { id, kind: "marker", text: wakeNoteMarker(entry.data) };
 	// What a project's orchestrator is told, and the line in a conversation the person wrote to (orchestrator.ts); a side
@@ -112,9 +126,18 @@ export function toItem(entry: EntryRecord): Item | undefined {
 		}
 		case "assistant":
 			return { id, kind: "assistant", ...assistantParts(message), stop: message.stopReason ?? "stop", error: message.errorMessage ?? null, model: message.model ?? null };
-		case "toolResult":
-			// Pictures are not sent with the transcript: the app is told how many there are and fetches one when it shows it.
-			return { id, kind: "tool", callId: String(message.toolCallId), name: String(message.toolName), text: textOf(message.content, false), isError: message.isError === true, details: detailsOf(entry), images: imagesOf(message.content).length };
+		case "toolResult": {
+			const name = String(message.toolName), callId = String(message.toolCallId), text = textOf(message.content, false);
+			// After a crash the harness can append its own error for the same call, not the returned MCP result.
+			// MCP returns its errors as output, without an error diagnostic from the harness.
+			const diagnostics = (entry.data as { diagnostics?: unknown } | undefined)?.diagnostics;
+			const harnessError = message.isError === true && Array.isArray(diagnostics) && diagnostics.some((diagnostic) => diagnostic?.severity === "error");
+			const outside = entry.kind === "pi.tool-result" && name.startsWith("mcp__") && typeof message.toolCallId === "string" && !harnessError
+				? calls?.(entry.conversationId, callId) : undefined;
+			// Pictures are fetched apart from the transcript: an image-only payload has no marker on the device's row.
+			return { id, kind: "tool", callId, name, text, isError: message.isError === true, details: detailsOf(entry), images: imagesOf(message.content).length,
+				...outsideSlot(outside?.kind === "mcp" ? outside : undefined, audience, text !== "") };
+		}
 		default:
 			return undefined;
 	}

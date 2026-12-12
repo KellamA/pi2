@@ -28,6 +28,7 @@ import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item,
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
 import { points, versionsAllowed } from "./versions.ts";
 import { WAKE_ENTRY } from "./wakes.ts";
+import { type OutsideCallLookup, outsideCallsReader } from "./watchers.ts";
 import { mayAnswer } from "./mayanswer.ts";
 import { withoutEntryParts } from "./remote.ts";
 import { setupMarkdown } from "./worktrees.ts";
@@ -177,8 +178,8 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	// (remote.ts's `forDevice`). Where the app check is asked for an entry this connection is sent, and answers that it is
 	// the app's, everything it was sent of the conversation is sent again, whole, once (`sendAgain`).
 	let sentAgain = false;
-	const itemOf = (entry: EntryRecord) => {
-		const item = toItem(entry);
+	const itemOf = (entry: EntryRecord, marks?: OutsideCallLookup) => {
+		const item = toItem(entry, client.device === undefined ? "mac" : "device", marks);
 		if (item === undefined || client.device !== undefined) return item;
 		return slotsFor(client, item, (asked) => {
 			if (sentAgain) return;
@@ -195,11 +196,10 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	 * the list's own parts have gone: so the app, which starts over on a reset, keeps every page it had (#1485).
 	 */
 	const sendAgain = async () => {
-		const down = oldestRead;
-		lastSent = undefined;
-		push();
+		const down = oldestRead, conv = source;
+		await push(true);
 		const list = lists;
-		while (down !== undefined && list === lists && client.subscriptions.get(id) === subscription && !client.socket.destroyed) {
+		while (down !== undefined && conv === source && list === lists && client.subscriptions.get(id) === subscription && !client.socket.destroyed) {
 			if (older.length > 0 || sending !== undefined || reading !== undefined) {
 				await new Promise((resolve) => setImmediate(resolve));
 				continue;
@@ -239,17 +239,21 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 			sendOlder();
 		});
 	};
-	const push = () => {
-		if (view === undefined) return;
+	const pushNow = async (fromStart: boolean) => {
+		const shown = view;
+		if (shown === undefined || client.subscriptions.get(id) !== subscription) return;
 		// Entries never change once committed, so the app is only sent the ones it does not have yet.
-		const index = lastSent === undefined ? -1 : view.entries.findIndex((entry) => entry.id === lastSent);
-		const reset = lastSent === undefined || index === -1;
-		const fresh = reset ? view.entries : view.entries.slice(index + 1);
-		if (view.entries.length > 0) lastSent = view.entries.at(-1)!.id;
-		const items = fresh.map(itemOf).filter((item) => item !== undefined);
-		const state = stateOf(view, library.conversations[String(id)]);
+		const index = fromStart || lastSent === undefined ? -1 : shown.entries.findIndex((entry) => entry.id === lastSent);
+		const reset = index === -1;
+		const fresh = reset ? shown.entries : shown.entries.slice(index + 1);
+		const read = outsideCallsReader()(fresh);
+		const marks = read === undefined ? undefined : await read;
+		if (view?.conversation.id !== shown.conversation.id || client.subscriptions.get(id) !== subscription) return;
+		lastSent = shown.entries.at(-1)?.id;
+		const items = fresh.map((entry) => itemOf(entry, marks)).filter((item) => item !== undefined);
+		const state = stateOf(shown, library.conversations[String(id)]);
 		if (reset) {
-			below = view.before;
+			below = shown.before;
 			lists++;
 		}
 		if (!(reset && newestFirst)) {
@@ -267,6 +271,15 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		if (!client.socket.destroyed) client.socket.write(`${olderJSON.line({ event: "conversation", id, reset, state, earlier: older.length, more }, items.slice(start))}\n`);
 		sendOlder();
 	};
+	// A page can wait on its side records; a later push must not advance its cursor first.
+	let pushing: Promise<void> | undefined;
+	const push = (fromStart = false): Promise<void> => {
+		const next = pushing === undefined ? pushNow(fromStart) : pushing.then(() => pushNow(fromStart));
+		const done = next.catch((error) => log("could not send conversation", id, error instanceof Error ? error.message : "")).finally(() => {
+			if (pushing === done) pushing = undefined;
+		});
+		return pushing = done;
+	};
 	/**
 	 * Sends the app the part of entries just before the oldest it was sent, as `conversation.older`, and says whether any
 	 * are older still. Nothing while the list's own parts are still going, or while a part is being read already.
@@ -282,9 +295,15 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		if (from === undefined || conv === undefined) return { more: false };
 		const list = lists;
 		const json = new ItemJSON<Item>();
+		const outside = outsideCallsReader();
+		let marks: OutsideCallLookup | undefined;
 		const read = olderPart(
-			(cursor) => conv.entries({ maxEntryId: from, order: "descending" }, 100, cursor as never, context),
-			itemOf,
+			async (cursor) => {
+				const page = await conv.entries({ maxEntryId: from, order: "descending" }, 100, cursor as never, context);
+				marks = await outside(page.items);
+				return page;
+			},
+			(entry) => itemOf(entry, marks),
 			json.size,
 			OLDER_BYTES,
 		);
@@ -323,20 +342,23 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		const previous = watch;
 		watch = next;
 		view = next.value;
+		// Invalidate the old version's pages before the new version can wait on its marks.
 		source = conv;
-		lastSent = undefined;
+		lists++;
+		below = undefined;
+		older = [];
 		oldestRead = undefined;
-		push();
-		next.start(async (call) => {
+		await push(true);
+		if (client.subscriptions.get(id) === subscription) next.start(async (call) => {
 			if (call.kind !== "value" || watch !== next) return;
 			view = call.value;
-			push();
+			await push();
 		});
 		await previous?.stop();
 	};
 	// One at a time, so two quick changes of version never leave two watches.
 	const follow = () => (following = following.then(attach).catch((error) => log("could not follow conversation", id, error instanceof Error ? error.message : "")));
-	const subscription: Subscription = { push, stop: async () => watch?.stop(), follow, older: readOlder };
+	const subscription: Subscription = { push: () => { void push(); }, stop: async () => watch?.stop(), follow, older: readOlder };
 	// Reserve before the first lookup so Close can cancel even an Open that has not found its conversation yet.
 	client.subscriptions.set(id, subscription);
 	try {
@@ -510,7 +532,7 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 						if (label !== undefined) answered.set(answer.need, { label, ended: answer.ended });
 					}
 				}
-				const item = toItem(entry);
+				const item = toItem(entry, "export");
 				if (item !== undefined) items.push(item);
 			}
 			cursor = (batch as { next?: unknown }).next;

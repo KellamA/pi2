@@ -82,6 +82,7 @@ type Opened = { connection: Connection; tools: McpToolInfo[]; registrations: Too
 /** Compare by identity, not by name: two registrations across a reconnect never share a receipt. */
 export type McpToolReceipt = Readonly<{ serverId: string; name: string; readOnly: boolean }>;
 type DispatchCheck = (receipt: McpToolReceipt, api: ToolExecutionApi, context: Context) => Promise<string | undefined>;
+type KeepResult = (api: ToolExecutionApi, context: Context) => Promise<void>;
 const receipts = new WeakMap<ToolRegistration, McpToolReceipt>();
 const byHome = new Map<string, McpServers>();
 const withReceipt = (registration: ToolRegistration, receipt: McpToolReceipt): ToolRegistration => {
@@ -93,6 +94,13 @@ export class McpServers {
 	static forHome(home: string): McpServers | undefined { return byHome.get(home); }
 
 	#beforeDispatch?: DispatchCheck;
+	#beforeResult?: KeepResult;
+
+	/** Keep engine metadata before a returned result can reach the harness's append. */
+	wireBeforeResult(keep: KeepResult): void {
+		if (this.#beforeResult !== undefined) throw new Error("An MCP result hook is wired already.");
+		this.#beforeResult = keep;
+	}
 
 	/** Piece 11's optional gate. The answer, if any, is the refusal to use on connection drift. */
 	wireBeforeDispatch(check: DispatchCheck): void {
@@ -322,6 +330,7 @@ export class McpServers {
 		this.#stopped = true;
 		await Promise.all([...this.#connections].map((connection) => this.#close(connection, "pi² stopped while this call was running, so the call was stopped.")));
 		this.#beforeDispatch = undefined;
+		this.#beforeResult = undefined;
 	}
 
 	/** The variables a new server is added with, checked as `setVariable` checks one, before anything is kept. */
@@ -572,7 +581,7 @@ export class McpServers {
 					// through the same server or another tool, comes after it. Read-only ones still run side by side.
 					...(readOnly ? {} : { executionMode: "sequential" as const }),
 					execute: async (args, api, context) => {
-						const check = this.#beforeDispatch;
+						const check = this.#beforeDispatch, keep = this.#beforeResult;
 						const drift = check === undefined ? undefined : await check(receipt, api, context);
 						// With no gate, a call waiting on approval still goes to the new connection, as before.
 						const current = this.#live.get(config.id)?.connection;
@@ -583,6 +592,7 @@ export class McpServers {
 						try {
 							const result = await current.client.callTool(tool.name, args as Record<string, unknown>, { signal: context.abortSignal });
 							const limited = await limitMcpContent(toLlmContent(result));
+							if (keep !== undefined) await keep(api, context);
 							// MCP reports tool failures in the result, not as a protocol error.
 							return { output: limited.content as never, isError: result.isError === true };
 						} catch (error) {
