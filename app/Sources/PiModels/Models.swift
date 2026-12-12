@@ -1498,6 +1498,22 @@ public struct ModelInfo: Codable, Equatable, Identifiable, Sendable {
     public var listName: String { addedByHand == true ? "\(name) (added by hand)" : name }
 }
 
+/// A change to the menu settings of the models in the window when the person acted.
+public enum ModelVisibilityChange: Sendable {
+    case hidden(Set<String>)
+    case newest
+
+    public func parameters(provider: String, rows: [ModelInfo]) -> [String: Any] {
+        let known = rows.filter { $0.provider == provider }.map(\.id)
+        var params: [String: Any] = ["id": provider, "known": known]
+        switch self {
+        case .hidden(let ids): params["hidden"] = ids.intersection(known).sorted()
+        case .newest: params["newest"] = true
+        }
+        return params
+    }
+}
+
 /// What a manual `providers.refresh` found. The models and their menu settings arrive in the providers event.
 public struct ModelsRefresh: Decodable, Sendable {
     public struct Provider: Decodable, Identifiable, Sendable {
@@ -1506,8 +1522,6 @@ public struct ModelsRefresh: Decodable, Sendable {
         public struct Model: Decodable, Identifiable, Sendable {
             public let id: String
             public let name: String
-
-            public var unplacedLine: String { "pi² could not set up \(id) by itself." }
         }
 
         public let id: String
@@ -1519,14 +1533,14 @@ public struct ModelsRefresh: Decodable, Sendable {
         public let why: String?
         public let leftOut: Int?
 
-        public var line: String {
+        public var line: String? {
             switch outcome {
             case .new:
                 let count = added.count
+                guard count > 0 else { return nil }
                 let names = added.prefix(3).map(\.name).joined(separator: ", ")
                 let more = count > 3 ? " and \(count - 3) more" : ""
-                let details = count > 0 ? " (\(names)\(more))" : ""
-                return "\(name): \(count) new model\(count == 1 ? "" : "s")\(details)"
+                return "\(name): \(count) new model\(count == 1 ? "" : "s") (\(names)\(more))"
             case .same:
                 return "\(name): up to date"
             case .cannot:
@@ -1535,6 +1549,10 @@ public struct ModelsRefresh: Decodable, Sendable {
                 let why = why ?? "pi² could not refresh its list of models."
                 return why.hasPrefix("pi² ") ? "\(name): \(why)" : "\(name) could not be asked: \(why)"
             }
+        }
+
+        public func unplacedLine(for model: Model) -> String {
+            "\(name): pi² could not set up \(model.id) by itself."
         }
 
         public var leftOutLine: String? {

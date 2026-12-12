@@ -16,10 +16,10 @@ func checkModelsRefresh() {
           {"id":"radius","name":"Radius","asked":null,"outcome":"failed","added":[],"unplaced":[],"why":"pi² could not refresh its list of models."},
           {"id":"many","name":"Many","asked":null,"outcome":"new","added":[{"id":"a","name":"A"},{"id":"b","name":"B"},{"id":"c","name":"C"},{"id":"d","name":"D"},{"id":"e","name":"E"},{"id":"f","name":"F"},{"id":"g","name":"G"}],"unplaced":[{"id":"unknown-id","name":"Unknown Model"}],"leftOut":21},
           {"id":"three","name":"Three","asked":null,"outcome":"new","added":[{"id":"a","name":"A"},{"id":"b","name":"B"},{"id":"c","name":"C"}],"unplaced":[]},
-          {"id":"unplaced-only","name":"Unplaced Only","asked":null,"outcome":"new","added":[],"unplaced":[{"id":"embed","name":"Embeddings"}]}
+          {"id":"unplaced-only","name":"Unplaced Only","asked":null,"outcome":"new","added":[],"unplaced":[{"id":"embed","name":"Embeddings"},{"id":"speech","name":"Speech"}]}
         ]}
         """#.utf8))
-        let lines = [
+        let lines: [String?] = [
             "OpenAI Codex: 1 new model (GPT-6.3-Astra)",
             "Anthropic: up to date",
             "GitHub Copilot cannot be asked; add a model by its ID",
@@ -28,13 +28,19 @@ func checkModelsRefresh() {
             "Radius: pi² could not refresh its list of models.",
             "Many: 7 new models (A, B, C and 4 more)",
             "Three: 3 new models (A, B, C)",
-            "Unplaced Only: 0 new models",
+            nil,
         ]
         guard reply.providers.map(\.line) == lines else { fail("model refresh result wording") }
         guard reply.at == 1_796_995_200_000, reply.providers[0].asked == "https://chatgpt.com",
               reply.providers[2].asked == nil, reply.providers[6].leftOutLine == "21 more were left out.",
-              reply.providers[6].unplaced.map(\.unplacedLine) == ["pi² could not set up unknown-id by itself."],
-              reply.providers[0].leftOutLine == nil else { fail("model refresh date, origin or extra result lines") }
+              reply.providers[0].leftOutLine == nil else { fail("model refresh date, origin or left-out line") }
+        let many = reply.providers[6]
+        let unplacedOnly = reply.providers[8]
+        guard many.unplaced.map(many.unplacedLine(for:)) == ["Many: pi² could not set up unknown-id by itself."],
+              unplacedOnly.unplaced.map(unplacedOnly.unplacedLine(for:)) == [
+                "Unplaced Only: pi² could not set up embed by itself.",
+                "Unplaced Only: pi² could not set up speech by itself.",
+              ] else { fail("model refresh unplaced lines") }
 
         let session = EngineSession<NoDraft>()
         let transport = Loopback()
@@ -47,18 +53,30 @@ func checkModelsRefresh() {
         ],"models":[
           {"provider":"endpoint","providerName":"Endpoint","id":"a","name":"A","thinkingLevels":[],"found":"refresh","new":true,"unlisted":true,"hidden":true},
           {"provider":"endpoint","providerName":"Endpoint","id":"b","name":"B","thinkingLevels":[],"addedByHand":true},
-          {"provider":"demo","providerName":"Demo","id":"c","name":"C","thinkingLevels":[],"hidden":true}
+          {"provider":"demo","providerName":"Demo","id":"c","name":"C","thinkingLevels":[],"hidden":true},
+          {"provider":"endpoint","providerName":"Endpoint","id":"d","name":"D","thinkingLevels":[],"found":"refresh","hidden":true}
         ]}
         """#.replacingOccurrences(of: "\n", with: " "))
         let providers = session.providers
         guard providers.count == 2, providers[0].refreshedAt == reply.at, providers[0].refreshFailed == "Could not connect.",
               providers[1].refreshedAt == nil, providers[1].refreshFailed == nil else { fail("model refresh provider event fields") }
         let models = session.allModels
-        guard models.count == 3, models[0].found == "refresh", models[0].new == true, models[0].unlisted == true,
+        guard models.count == 4, models[0].found == "refresh", models[0].new == true, models[0].unlisted == true,
               models[0].hidden == true, models[0].listName == "A", models[1].listName == "B (added by hand)",
               models[2].found == nil, models[2].new == nil, models[2].unlisted == nil,
               models[2].hidden == true, models[2].listName == "C",
               session.models.map(\.id) == ["b"] else { fail("model refresh event marks, menu eligibility or naming") }
+
+        // The match might be only B, but both requests name every row of that provider in the snapshot.
+        let hidden = ModelVisibilityChange.hidden(["b", "d", "not-in-window"]).parameters(provider: "endpoint", rows: models)
+        let newest = ModelVisibilityChange.newest.parameters(provider: "endpoint", rows: models)
+        for params in [hidden, newest] {
+            guard params["id"] as? String == "endpoint", params["known"] as? [String] == ["a", "b", "d"] else {
+                fail("visibility changes must send all and only the provider's known model ids")
+            }
+        }
+        guard hidden["hidden"] as? [String] == ["b", "d"], hidden["newest"] == nil,
+              newest["newest"] as? Bool == true, newest["hidden"] == nil else { fail("model visibility change payloads") }
     } catch {
         fail("model refresh decoding: \(error)")
     }

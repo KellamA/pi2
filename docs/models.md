@@ -38,7 +38,7 @@ pi² adds models it can set up itself. It takes the name, context size, picture 
 
 ## Adding a model by its ID
 
-Use **Add a Model by ID…** for a provider that cannot be asked or for a model it did not list. In the provider's **Models…**, type the ID the provider gives it (`gpt-6.2-sol`, say), then choose **Look Up**. For an endpoint of your own, add models by editing the endpoint instead.
+Use **Add a Model by ID…** for a provider that cannot be asked or for a model it did not list. In the provider's **Models…**, type the ID the provider gives it (`gpt-6.2-sol`, say), then choose **Look Up**. To change a model a refresh added to a built-in provider, use **Remove**, then **Add a Model by ID…**. For an endpoint of your own, add models by editing the endpoint instead.
 
 pi² takes its context size, longest answer, thinking levels, whether it sees pictures and the API it speaks from the newest model of the same family it knows (**Based on**), shows them, and lets you change any of them before **Add Model**. The model is then in every model menu, marked "added by hand", and kept until you remove it or pi²'s own list comes to have it, which then takes its place.
 

@@ -389,10 +389,10 @@ private struct RefreshModelResults: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(providers) { provider in
-                Text(verbatim: provider.line)
+                if let line = provider.line { Text(verbatim: line) }
                 ForEach(provider.unplaced) { model in
                     HStack(alignment: .firstTextBaseline) {
-                        Text(verbatim: model.unplacedLine)
+                        Text(verbatim: provider.unplacedLine(for: model))
                         Button("Add by ID…") { add(provider.id, model.id) }
                             .accessibilityLabel("Add \(model.id) by ID")
                     }
@@ -592,9 +592,7 @@ private struct ModelsSheet: View {
         }
     }
     private func isShown(_ model: ModelInfo) -> Bool { model.unlisted != true && !hidden.contains(model.id) }
-    private var shown: Int { models.filter(isShown).count }
     private var filtering: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
-    private var matchChoices: [ModelInfo] { matches.filter { $0.unlisted != true } }
     private var modelChoices: Set<String> { Set(models.filter { $0.unlisted != true }.map(\.id)) }
     private var newIDs: Set<String> { Set(models.filter { $0.new == true }.map(\.id)) }
 
@@ -605,10 +603,10 @@ private struct ModelsSheet: View {
     }
 
     /// The models the search leaves: every word typed has to be in the model's name or its id.
-    private var matches: [ModelInfo] {
+    private func matching(_ rows: [ModelInfo]) -> [ModelInfo] {
         let words = query.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
-        guard !words.isEmpty else { return models }
-        return models.filter { model in
+        guard !words.isEmpty else { return rows }
+        return rows.filter { model in
             words.allSatisfy { word in
                 model.name.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) != nil
                     || model.id.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) != nil
@@ -661,7 +659,12 @@ private struct ModelsSheet: View {
     }
 
     private var list: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        // Send the same unfiltered snapshot the controls were drawn from, not a newer engine list.
+        let rows = models
+        let matches = matching(rows)
+        let matchChoices = matches.filter { $0.unlisted != true }
+        let shown = rows.filter(isShown).count
+        return VStack(alignment: .leading, spacing: 12) {
             Text("\(provider.name) models").font(.headline)
             Text("Ticked models appear in the model menus. A hidden model that a conversation or agent already uses keeps working.")
                 .font(.callout).foregroundStyle(.secondary)
@@ -683,18 +686,18 @@ private struct ModelsSheet: View {
             }
             HStack {
                 // With a search typed, the two buttons act on what it found and leave the rest as it is.
-                Button(filtering ? "Select Matches" : "Select All") { setShown(true) }
+                Button(filtering ? "Select Matches" : "Select All") { setShown(true, choices: matchChoices, rows: rows) }
                     .disabled(refresh.running || matchChoices.allSatisfy(isShown))
                     .help(filtering ? "Tick every model the search found" : "Tick every model")
-                Button(filtering ? "Deselect Matches" : "Deselect All") { setShown(false) }
+                Button(filtering ? "Deselect Matches" : "Deselect All") { setShown(false, choices: matchChoices, rows: rows) }
                     .disabled(refresh.running || matchChoices.allSatisfy { !isShown($0) })
                     .help(filtering ? "Untick every model the search found" : "Untick every model, to then pick the few you want")
                 Spacer()
-                Button("Newest Only") { apply(["id": provider.id, "newest": true]) }
-                    .disabled(refresh.running || modelChoices.isEmpty)
+                Button("Newest Only") { apply(.newest, rows: rows) }
+                    .disabled(refresh.running || rows.allSatisfy { $0.unlisted == true })
                     .help("Keep the newest version of each model family, such as one Opus, one Sonnet and one Haiku")
             }
-            List(matches) { model in modelRow(model) }
+            List(matches) { model in modelRow(model, rows: rows) }
             .listStyle(.bordered)
             .frame(minHeight: 150, maxHeight: .infinity)
             .layoutPriority(-1)
@@ -711,14 +714,14 @@ private struct ModelsSheet: View {
                 }
             }
             refreshRow
-            if shown == 0, !models.isEmpty {
+            if shown == 0, !rows.isEmpty {
                 Text("None are ticked, so \(provider.name) has no models in the model menus.")
                     .font(.callout).foregroundStyle(Theme.warn)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let error { Text(error).font(.callout).foregroundStyle(.red) }
             HStack {
-                Text(filtering ? "\(matches.count) found · \(shown) of \(models.count) showing" : "\(shown) of \(models.count) showing")
+                Text(filtering ? "\(matches.count) found · \(shown) of \(rows.count) showing" : "\(shown) of \(rows.count) showing")
                     .font(.callout).foregroundStyle(.secondary)
                     .monospacedDigit()
                 Spacer()
@@ -730,14 +733,14 @@ private struct ModelsSheet: View {
         .onAppear { searching = true }
     }
 
-    private func modelRow(_ model: ModelInfo) -> some View {
+    private func modelRow(_ model: ModelInfo, rows: [ModelInfo]) -> some View {
         HStack {
             Toggle(isOn: Binding(
                 get: { isShown(model) },
                 set: { show in
                     guard modelChoices.contains(model.id), !refresh.running else { return }
                     if show { hidden.remove(model.id) } else { hidden.insert(model.id) }
-                    apply(["id": provider.id, "hidden": hidden.sorted()])
+                    apply(.hidden(hidden), rows: rows)
                 }
             )) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -815,18 +818,19 @@ private struct ModelsSheet: View {
     }
 
     /// Ticks or unticks every model the search leaves (all of them when nothing is typed) in one step.
-    private func setShown(_ show: Bool) {
-        let ids = matchChoices.map(\.id)
+    private func setShown(_ show: Bool, choices: [ModelInfo], rows: [ModelInfo]) {
+        let ids = choices.map(\.id)
         if show { hidden.subtract(ids) } else { hidden.formUnion(ids) }
-        apply(["id": provider.id, "hidden": hidden.sorted()])
+        apply(.hidden(hidden), rows: rows)
     }
 
-    private func apply(_ params: [String: Any]) {
+    private func apply(_ change: ModelVisibilityChange, rows: [ModelInfo]) {
+        let params = change.parameters(provider: target.id, rows: rows)
         Task {
             do {
                 let result = try await engine.call("providers.setHiddenModels", params)
                 // "Newest only" is worked out by the engine; take its answer.
-                if params["newest"] != nil, let chosen = result["hidden"]?.arrayValue { hidden = Set(chosen.compactMap(\.stringValue)) }
+                if case .newest = change, let chosen = result["hidden"]?.arrayValue { hidden = Set(chosen.compactMap(\.stringValue)) }
                 error = nil
             } catch {
                 self.error = error.localizedDescription
