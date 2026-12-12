@@ -90,7 +90,73 @@ func checkTeams29Plans() {
                                             "Source → Orchestrator: folder files, /source → /destination",
                                             "Source → Orchestrator: list listA, source → p",
                                             "Source → Orchestrator: schedule s1, source → p (held)", "h1"])
+    checkTeams29MixedPlans(decoder: decoder)
     transport.play(#"{"event":"teams","preview":false,"projects":{}}"#)
-    guard transport.sent.count == sent, session.teams?.preview == false else { fail("Teams 29 P6: comparison must be inert") }
+    guard transport.sent.count == sent, session.teams?.preview == false else { fail("Teams 29 P6/P7: comparison must be inert") }
     #endif
 }
+
+#if PI2_DEVELOPMENT || DEBUG
+private func checkTeams29MixedPlans(decoder: JSONDecoder) {
+    let fixture = URL(fileURLWithPath: "Sources/pi2-client-check/Fixture/teams-29/p7.json")
+    guard let data = try? Data(contentsOf: fixture),
+          let cases = try? decoder.decode([String: [TeamPlanChange]].self, from: data) else { fail("Teams 29: read p7 fixture") }
+    let names = ["t": "Web", "t2": "Docs", "t3": "Test", "t4": "Reviews"]
+    let lists = ["listA": "Project list", "listB": "Docs · kept by pi²"]
+    typealias Line = TeamPlanChanges.Line
+    typealias Row = (String, TeamPlanChanges.Direction, String, String)
+    func lines(_ key: String) -> [Line] {
+        guard let changes = cases[key] else { fail("Teams 29: missing p7 \(key) fixture") }
+        return changes.flatMap { TeamPlanChanges.lines($0, name: { names[$0] }, listName: { lists[$0] }) }
+    }
+    func matches(_ lines: [Line], _ expected: [Row]) -> Bool {
+        lines.elementsEqual(expected) { ($0.label, $0.direction, $0.before, $0.after) == $1 }
+    }
+    func check(_ title: String, _ holds: Bool) {
+        guard holds else { fail("Teams 29 P7: \(title)") }
+        print("pi2-client-check: Teams 29 P7 — \(title)")
+    }
+
+    let mixed = lines("mixed")
+    check("shared-file reader gain and loss", matches(mixed, [
+        ("Shared files", .widens, "none", "README.md with Reviews, new.md with Reviews"),
+        ("Shared files", .narrows, "README.md with Docs, old.md with Docs", "none"),
+        ("Tools it may use as a watcher", .widens, "none", "new"),
+        ("Tools it may use as a watcher", .narrows, "old", "none"),
+        ("Tool servers", .widens, "none", "new"),
+        ("Tool servers", .narrows, "old", "none"),
+        ("Tools it may use as a watcher", .neutral, "none", "new"),
+        ("Tools it may use as a watcher", .narrows, "old", "none"),
+        ("Shared files", .neutral, "not sent", "README.md with Docs"),
+    ]) && mixed.allSatisfy { $0.target == "t" } && mixed.prefix(2).allSatisfy { $0.field == "sharedFiles" })
+
+    let move = lines("move")
+    check("two principals, including ancestor gaining owner action", matches(move, [
+        ("Answer its team's questions for you", .widens, "off", "on"),
+        ("Start agents", .narrows, "on", "off"),
+        ("Folder", .widens, "/work/web", "none"),
+        ("Work list", .widens, "Project list", "Docs · kept by pi²"),
+        ("Read", .widens, "none", "Docs · kept by pi²"),
+        ("Read", .narrows, "Project list", "none"),
+        ("Owner's actions", .widens, "none", "Docs · kept by pi²"),
+    ]) && move.map(\.target) == ["t", "t", "t", "t", "t", "t", "t2"] && move.allSatisfy { $0.field == "move" })
+
+    let absent = lines("absent")
+    check("read/file/note distinct; no invented delta", matches(lines("lists"), [
+        ("Read", .widens, "none", "listC"),
+        ("File on", .narrows, "Docs · kept by pi²", "none"),
+        ("Note on", .widens, "none", "Docs · kept by pi²"),
+        ("Merge pull requests", .narrows, "on", "off"),
+    ]) && matches(absent, [
+        ("File work", .neutral, "not sent", "on"),
+        ("Folder", .neutral, "not sent", "none"),
+        ("Work list", .neutral, "not sent", "Project list"),
+        ("Read", .neutral, "not sent", "Project list"),
+        ("File on", .neutral, "not sent", "none"),
+        ("Note on", .neutral, "not sent", "none"),
+        ("Owner's actions", .neutral, "not sent", "none"),
+        ("File work", .neutral, "on", "not sent"),
+        ("move", .neutral, "none", "not sent"),
+    ]))
+}
+#endif
