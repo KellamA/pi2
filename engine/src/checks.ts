@@ -4,12 +4,16 @@ import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import { defineDoc, type Tx } from "@earendil-works/pi-durable";
 import { commandCheckRunning, prepareCommandLaunch, runCommandCheck } from "./checkprocess.ts";
-import { Agents } from "./state.ts";
-import { folderNow } from "./teams.ts";
+import { defineNeedKind, GONE, needsIn, onAnswer, onPrepare, putNeed, type NeedAnswer } from "./needs.ts";
+import { Projects } from "./projects.ts";
+import { canonical, deviceActedForIn } from "./reach.ts";
+import { Agents, Library } from "./state.ts";
+import { folderNow, storedTeamIn, Teams } from "./teams.ts";
+import { checkTeamCallerIn, type TeamCaller, type TeamProposalRules } from "./teamtool.ts";
 import { prepareVariableValues, variableRevisionsIn, variableRevisionsNow } from "./variables.ts";
 import type { WakeTarget } from "./wakeadmission.ts";
 import type { BoundWake, FindResult, RunTicket } from "./wakeupruns.ts";
-import { defineWakeKind, type WakeKind, WakeKindRefusal } from "./wakeups.ts";
+import { allowWakeup, defineWakeKind, saveWakeupIn, shownOf, wakeSiteIn, Wakeups, type WakeCard, type WakeDraft, type WakeKind, WakeKindRefusal, type WakeUp } from "./wakeups.ts";
 import { markOutsideText } from "./watchers.ts";
 
 export type CommandSpec = { command: string; variables: string[]; when: "nonempty" | "changed" };
@@ -56,7 +60,7 @@ export function parseCommandSpec(input: unknown, leadNames: ReadonlySet<string>)
 	for (let index = 0; index < selection.length; index++) {
 		const name: unknown = Object.getOwnPropertyDescriptor(selection, String(index))?.value;
 		if (typeof name !== "string") throw new Error(badSelection);
-		if (name.startsWith("__")) throw new Error("A command check cannot use a variable whose name begins with two underscores.");
+		if (name.startsWith("__")) throw new WakeKindRefusal("A command check cannot use a variable whose name begins with two underscores.");
 		if (names.has(name) || !leadNames.has(name)) throw new Error(badSelection);
 		names.add(name);
 	}
@@ -162,6 +166,7 @@ function resetCommandSeen(seen: { commandDigest?: string; initialized: boolean }
 export const commandWakeKind = {
 	isCheck: true,
 	carriesOutsideText: true,
+	putCardIn: putCommandCardIn,
 	forDevice: (spec) => commandForDevice(spec as CommandSpec),
 	async check(tx, spec, team) { await commandSpecIn(tx, spec, team); },
 	binding: commandBindingIn,
@@ -224,6 +229,162 @@ export const commandWakeKind = {
 	async resetIn(tx, id) { resetCommandSeen((await tx.doc(CheckSeen)).items[id]); },
 	markFoundIn: (tx, team) => markOutsideText(tx, team.team, team.conversationId),
 } satisfies WakeKind;
+
+type CommandCard = {
+	revision: number; teamId: string; lead: string; wakeupId: string; wakeupTitle: string;
+	words: string; every: number; tell: WakeUp["tell"]; folder: string; spec: CommandSpec;
+};
+type CommandCardData = { card: CommandCard; shown: string; binding: string; target: number; draft?: { wake: WakeUp; from: TeamCaller } };
+declare module "./needs.ts" {
+	interface NeedKindTypes {
+		commandCheck: { data: CommandCardData; answer: { revision: number; allow: boolean }; item: CommandCard };
+	}
+}
+type CommandAnswer = Extract<NeedAnswer, { kind: "commandCheck" }>;
+type DeviceCardProof = (tx: Tx, device: string, need: Readonly<{ id: string; projectId: string; conversationId: number } & CommandCard>, allow: boolean) => Promise<() => boolean>;
+const commandAnswer = (a: Readonly<Record<string, unknown>>): a is CommandAnswer =>
+	a.kind === "commandCheck" && typeof a.allow === "boolean" && typeof a.revision === "number" &&
+	Number.isSafeInteger(a.revision) && a.revision >= 0 && Object.keys(a).length === 3;
+const changedCheck = () => new WakeKindRefusal(noLongerFits);
+
+function display(wake: Readonly<WakeUp>, { handle }: CommandBound): CommandCard {
+	const { command, when, variables } = handle.spec;
+	return { revision: wake.revision, teamId: wake.team, lead: handle.lead, wakeupId: wake.id, wakeupTitle: wake.title,
+		words: wake.words, every: wake.every, tell: wake.tell, folder: handle.directory.realPath, spec: { command, when, variables: [...variables] } };
+}
+
+async function putCommandCardIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget, proposal?: { from: TeamCaller; conversationId: number; callId: string }): Promise<WakeCard> {
+	const bound = await commandWakeKind.binding(tx, wake.spec, target);
+	if (wake.lastBinding !== bound.digest) throw changedCheck();
+	const card = display(wake, bound), shown = shownOf(wake), binding = bound.digest;
+	// Initialize the bucket before putNeed reads it: LiveDoc copies an assigned object.
+	(await needsIn(tx)).registeredItems ??= {};
+	const need = await putNeed(tx, { kind: "commandCheck", projectId: target.projectId,
+		conversationId: proposal?.conversationId ?? target.conversationId, callId: proposal?.callId ?? null,
+		data: { card, shown, binding, target: target.conversationId,
+			...(proposal === undefined ? {} : { draft: { wake: structuredClone(wake), from: proposal.from } }) } });
+	return { id: need.id, projectId: need.projectId, team: card.teamId, wakeupId: card.wakeupId, lead: card.lead, revision: card.revision, shown, binding } satisfies WakeCard;
+}
+
+/** Preparation stays outside a save or claim commit. False can mean a repair: read again before making a fresh card. */
+export async function prepareCommandCardVariables(lead: string, names: readonly string[]): Promise<boolean> {
+	try { return names.length === 0 || await prepareVariableValues(lead, names) !== undefined; }
+	catch { return false; }
+}
+
+// The standing reader can await several documents. Retain their relevant live bytes across those reads, not its copies.
+async function standingProofIn(tx: Tx, projectId: string, target: number, lead: string, author: number, proposer?: string) {
+	const checks: (() => boolean)[] = [];
+	const retain = (read: () => unknown) => { const before = canonical(read()); checks.push(() => canonical(read()) === before); };
+	const teams = await tx.doc(Teams);
+	retain(() => [teams.preview, teams.projects[projectId]]);
+	const projects = await tx.doc(Projects);
+	retain(() => [projects.projects[projectId]]);
+	const { conversations } = await tx.doc(Library);
+	retain(() => [conversations[target], conversations[author]]);
+	const { agents } = await tx.doc(Agents);
+	retain(() => [agents[lead], proposer === undefined ? null : agents[proposer]]);
+	return () => checks.every((holds) => holds());
+}
+
+/** Registered only at cutover, alongside the person's answer and projection routes. */
+export function registerCommandCheckCards(deviceProof?: DeviceCardProof): void {
+	defineNeedKind("commandCheck", { named: "a command check", check: commandAnswer, item: ({ card: {
+		revision, teamId, lead, wakeupId, wakeupTitle, words, every, tell, folder, spec: { command, when, variables },
+	} }) => ({ revision, teamId, lead, wakeupId, wakeupTitle, words, every, tell, folder, spec: { command, when, variables } }) });
+	onPrepare("commandCheck", (need, answer, device) => {
+		const { card } = need.data;
+		if ((device !== undefined && deviceProof === undefined) || !commandAnswer(answer) || !answer.allow || answer.revision !== card.revision) return;
+		return prepareCommandCardVariables(card.lead, card.spec.variables).then((ready) => ({ value: ready && canonical(need), async settle() {} }));
+	});
+	onAnswer("commandCheck", async (tx, need, answer, prepared) => {
+		const device = deviceActedForIn(tx);
+		const { card, shown, binding, target, draft } = need.data;
+		if (answer.revision !== card.revision || (device !== undefined && deviceProof === undefined)) throw new Error(GONE);
+		// The protected whole-card policy belongs to part 6. Its decision must remain live through our last read.
+		const visible = device === undefined ? () => true : await deviceProof!(tx, device, {
+			...card, id: need.id, projectId: need.projectId, conversationId: need.conversationId,
+		}, answer.allow);
+		const receipt: WakeCard = { id: need.id, projectId: need.projectId, team: card.teamId, wakeupId: card.wakeupId,
+			lead: card.lead, revision: card.revision, shown, binding };
+				if (draft && !answer.allow) {
+			if (!visible()) throw new Error(GONE);
+			return; // The draft has never been installed.
+		}
+		const doc = await tx.doc(Wakeups);
+		const stillWaiting = (wake: WakeUp | undefined): wake is WakeUp => wake?.kind === "command" &&
+			wake.on && wake.allowed === null && wake.asking === need.id && wake.revision === card.revision &&
+			wake.team === card.teamId && wake.projectId === need.projectId && wake.lastBinding === binding && shownOf(wake) === shown;
+		if (!answer.allow) {
+			const wake = doc.items[card.wakeupId];
+			if (!visible() || !stillWaiting(wake)) throw new Error(GONE);
+			Object.assign(wake, { on: false, asking: null, nextRunAt: null, updatedAt: Date.now(), revision: wake.revision + 1, generation: wake.generation + 1 });
+			return;
+		}
+		if (prepared !== canonical(need)) throw changedCheck();
+		const stable = await standingProofIn(tx, need.projectId, target, card.lead, need.conversationId, draft?.from.agentId);
+		const needs = await needsIn(tx);
+		if (draft) {
+			await proposalTargetIn(tx, draft.from, need.conversationId, card.teamId).catch(() => { throw changedCheck(); });
+			if (Object.hasOwn(doc.items, card.wakeupId) || draft.wake.id !== card.wakeupId || draft.wake.on || draft.wake.allowed !== null) throw new Error(GONE);
+			// The staged row is invisible outside this commit, which rolls back if the exact card cannot allow it.
+			doc.items[card.wakeupId] = { ...draft.wake, on: true, asking: need.id, createdBy: { kind: "proposal", need: need.id } };
+		}
+		const allowed = await allowWakeup(tx, card.wakeupId, receipt, answer.revision, (bound, live) => {
+			const wake = doc.items[card.wakeupId];
+			if (!visible() || !stable() || needs.registeredItems?.[need.id] !== undefined || live.conversationId !== target || !stillWaiting(wake) ||
+				proveFolder(bound) !== undefined || canonical(display(wake, bound as CommandBound)) !== canonical(card)) return false;
+			const { variableRevisions } = (bound as CommandBound).handle;
+			const current = card.spec.variables.length ? variableRevisionsNow(card.lead, card.spec.variables) : noRevisions;
+			return current !== undefined && variableRevisions.every(({ name, revision }) => current.get(name) === revision);
+		});
+		if (!allowed) throw changedCheck();
+	});
+}
+
+async function proposalTargetIn(tx: Tx, from: TeamCaller, conversationId: number, team: string): Promise<WakeTarget> {
+	const caller = await checkTeamCallerIn(tx, conversationId, "propose");
+	const row = await storedTeamIn(tx, team);
+	if (canonical(caller) !== canonical(from) || team === caller.projectId || row?.projectId !== caller.projectId ||
+		(team !== caller.team && row.above !== caller.team)) throw changedCheck();
+	const target = await wakeSiteIn(tx, { projectId: caller.projectId, team });
+	if (!target) throw changedCheck();
+	return target;
+}
+
+/** For the wake-up proposal dispatcher, not installed here. The reserved id lives only on the inert card until Allow. */
+export const commandCheckProposalRules: TeamProposalRules = {
+	async run(from, args, { api, context, conversationId, callId }) {
+		const proposal = args.proposal as Record<string, unknown> | undefined;
+		const team = proposal?.teamId, raw = proposal?.wakeup as Record<string, unknown> | undefined;
+		if (proposal?.kind !== "wakeup" || typeof team !== "string" || Object.keys(proposal).length !== 3 ||
+			!raw || raw.kind !== "command" || Object.keys(raw).some((key) => !["title", "words", "kind", "spec", "every", "tell", "on"].includes(key)) ||
+			typeof raw.on !== "boolean") throw changedCheck();
+		const draft = { ...raw, projectId: from.projectId, team, on: false } as WakeDraft;
+		const targetIn = (tx: Tx) => proposalTargetIn(tx, from, conversationId, team);
+		const { target, spec } = await api.commit(async (tx) => {
+			const target = await targetIn(tx);
+			return { target, spec: await commandSpecIn(tx, draft.spec, target) };
+		}, context);
+		if (!await prepareCommandCardVariables(target.lead, spec.variables)) throw changedCheck();
+		const id = await api.commit(async (tx) => {
+			const stable = await standingProofIn(tx, target.projectId, target.conversationId, target.lead, conversationId, from.agentId);
+			if (canonical(await targetIn(tx)) !== canonical(target)) throw changedCheck();
+			const earlier = Object.values((await needsIn(tx)).registeredItems ?? {}).find((need) => need.callId === callId && need.conversationId === conversationId);
+			if (earlier !== undefined) {
+				if (earlier.kind !== "commandCheck" || earlier.data.card.teamId !== team || earlier.data.shown !== shownOf(draft) || earlier.data.target !== target.conversationId) throw changedCheck();
+				return earlier.id;
+			}
+			const { items } = await tx.doc(Wakeups);
+			const { wakeup } = await saveWakeupIn(tx, draft);
+			const card = await putCommandCardIn(tx, wakeup, target, { from, conversationId, callId });
+			if (!stable() || items[wakeup.id]?.revision !== card.revision || shownOf(items[wakeup.id]!) !== card.shown) throw changedCheck();
+			delete items[wakeup.id];
+			return card.id;
+		}, context);
+		return { text: `Proposed wake-up: see card ${id}.` };
+	},
+};
 
 /** Cutover calls this only with the rest of command checks' preview fences in place. */
 export function registerCommandWakeKind(): void {

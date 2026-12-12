@@ -473,6 +473,10 @@ for (const state of ["set", "unset", "missing"] as const) {
 			const prepared = await prepareVariableValues(lead, names);
 			assert.deepEqual([...prepared!].map(([name, each]) => [name, each.value]), names.map((name) => [name, state === "set" ? values[name] : undefined]));
 			for (const name of names) {
+				if (name === "__proto__") {
+					await assert.rejects(f.save("nonempty", [name]), { message: "A command check cannot use a variable whose name begins with two underscores." });
+					continue; // checkprocess.ts separately tests the runner's own reserved-prefix refusal.
+				}
 				const req = await f.save("nonempty", [name]);
 				const n = f.invocations();
 				f.onSpawn((child, { env }) => {
@@ -482,14 +486,8 @@ for (const state of ["set", "unset", "missing"] as const) {
 					queueMicrotask(() => child.finish("found"));
 				});
 				const result = await f.runner().dispatch(await f.reserve(req));
-				// Part 2 reserves every __ prefix; do not silently drop or forward __proto__ on that runner.
-				if (name === "__proto__") {
-					assert.deepEqual(result, denied("unavailable"));
-					assert.equal(f.invocations(), n);
-				} else {
-					assert(result.ok);
-					assert.equal(f.invocations(), n + 1);
-				}
+				assert(result.ok);
+				assert.equal(f.invocations(), n + 1);
 			}
 		}, profile, state === "set" ? values : {});
 	});

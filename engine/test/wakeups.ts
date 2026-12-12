@@ -28,6 +28,30 @@ defineWakeKind(draft.kind, checkKind);
 defineWakeKind("test-work", { ...checkKind, isCheck: false, carriesOutsideText: false });
 const card = (wake: WakeUp, id: string): WakeCard => ({ ...scope, id, wakeupId: wake.id, lead, revision: wake.revision, shown: shownOf(wake), binding: wake.lastBinding });
 
+await withWakeStore(async ({ commit, preview }) => {
+	const ids = await commit(projectIn);
+	await preview();
+	await commit((tx) => teamIn(tx, ids));
+	await commit(async (tx) => {
+		const { wakeup } = await saveWakeupIn(tx, draft);
+		const need = card(wakeup, "proved-card");
+		const row = (await tx.doc(Wakeups)).items[wakeup.id]!;
+		assert.equal(await askWakeupIn(tx, wakeup.id, need, need.revision, false, () => false), false);
+		assert.equal(row.asking, null);
+		assert(await askWakeupIn(tx, wakeup.id, need, need.revision, false, () => true));
+		assert.equal(await allowWakeup(tx, wakeup.id, need, need.revision, (bound, live) => {
+			assert.equal(bound.digest, need.binding);
+			assert.equal(live.conversationId, ids.current);
+			assert.equal(row.allowed, null);
+			return false;
+		}), false);
+		assert.equal(row.allowed, null);
+		assert.equal(row.asking, need.id);
+		assert(await allowWakeup(tx, wakeup.id, need, need.revision, () => true));
+	});
+	console.log("ok  an optional final card proof gates both asking and allowing");
+});
+
 const ResetTest = defineDoc<{ ids: string[] }>({ kind: "test.wakeupReset", scope: "session", version: 1, initial: () => ({ ids: [] }), checkpointWhen: () => true });
 await withWakeStore(async ({ commit, read, preview }) => {
 	const ids = await commit(projectIn);
