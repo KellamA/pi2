@@ -1550,14 +1550,25 @@ export class Providers {
 				return { id, name, contextWindow, reasoning, vision, ...kept };
 			});
 			const key = input.key !== undefined && input.key.trim() !== "" ? input.key : undefined;
+			let cleanupFailed = false;
+			if (input.id === undefined && key === undefined) {
+				// A removed endpoint may have left a credential under this id. Never use it to refresh the new address.
+				this.#credentialChanged(endpointId);
+				try {
+					await this.#credentials.delete(endpointId);
+				} catch {
+					cleanupFailed = true;
+					try { this.#log("pi² could not clear a previous key for the new endpoint; refresh will skip it."); } catch {}
+				} finally { this.#credentialChanged(endpointId); }
+			}
 			const config: EndpointConfig = {
 				id: endpointId, name, baseUrl, api: input.api as EndpointApi, models,
-				...(key !== undefined || previous?.keyUnconfirmed === true ? { keyUnconfirmed: true } : {}),
+				...(key !== undefined || cleanupFailed || previous?.keyUnconfirmed === true ? { keyUnconfirmed: true } : {}),
 			};
 			this.#saveEndpoints([...this.#endpoints.filter((e) => e.id !== endpointId), config]);
-			if (key !== undefined) this.#unconfirmedEndpointKeys.add(endpointId);
+			if (key !== undefined || cleanupFailed) this.#unconfirmedEndpointKeys.add(endpointId);
 			this.models.setProvider(endpointProvider(config));
-			if (key === undefined) return config;
+			if (key === undefined) return endpointWithoutKeyMark(config);
 			// A rejected key write leaves the saved row and its mark in place, and propagates main's error.
 			await this.setKey(endpointId, key);
 			this.#unconfirmedEndpointKeys.delete(endpointId);

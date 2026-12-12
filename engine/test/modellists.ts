@@ -125,7 +125,7 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 		return json(response, 200, { data: bulk, has_more: bulkMore });
 	}
 	if (path === "/env/v1/models") return json(response, 200, { data: [{ id: "env-2" }] });
-	if (path === "/endpoint/v1/models" || path === "/endpoint-edited/v1/models") {
+	if (path === "/endpoint/v1/models" || path === "/endpoint-edited/v1/models" || path === "/reused/v1/models") {
 		if (endpointRefusal !== undefined) return json(response, 403, { error: { message: endpointRefusal } });
 		return json(response, 200, { models: endpointModels, has_more: endpointMore });
 	}
@@ -169,7 +169,14 @@ function standIns(options?: CreateModelsOptions) {
 	return models;
 }
 
+const reusedId = "custom-reused-endpoint";
+let failDeletingReusedKey = false;
 const credentials = new class extends InMemoryCredentialStore {
+	override async delete(...args: Parameters<InMemoryCredentialStore["delete"]>) {
+		if (args[0] === reusedId && failDeletingReusedKey) throw new Error("fixture key removal failed");
+		return super.delete(...args);
+	}
+
 	override async modify(...args: Parameters<InMemoryCredentialStore["modify"]>) {
 		const pending = keyWrite;
 		if (args[0] === "custom-endpoint" && pending !== undefined) {
@@ -702,6 +709,48 @@ try {
 	providers.removeModel(endpoint.id, "endpoint-fresh");
 	assert.equal(await row("endpoint-fresh"), undefined);
 	step("a round adds at most 500 per provider; a custom endpoint keeps its own additions and honors an empty list");
+
+	const newAddress = { name: "Reused Endpoint", baseUrl: `${origin}/reused/v1`, api: "openai-completions", models: [{ id: "already" }] };
+	const oldKeyValue = "old-endpoint-fixture-key";
+	for (const scenario of ["delete works on creation", "delete also fails on creation", "restart with a key but no row"]) {
+		if (scenario === "restart with a key but no row") {
+			await credentials.modify(reusedId, async () => ({ type: "api_key", key: oldKeyValue }));
+			providers = setup();
+			assert.equal((await providers.listProviders()).some((p) => p.id === reusedId), false);
+		} else {
+			const oldEndpoint = await providers.saveEndpoint({ ...newAddress, baseUrl: `${origin}/reused-old/v1`, key: oldKeyValue });
+			assert.equal(oldEndpoint.id, reusedId);
+			failDeletingReusedKey = true;
+			await assert.rejects(providers.removeEndpoint(reusedId), /fixture key removal failed/);
+		}
+		assert.deepEqual(await credentials.read(reusedId), { type: "api_key", key: oldKeyValue });
+		const failsAgain = scenario === "delete also fails on creation";
+		failDeletingReusedKey = failsAgain;
+		let created;
+		try { created = await providers.saveEndpoint(newAddress); } finally { failDeletingReusedKey = false; }
+		assert.equal(created.id, reusedId);
+		assert.equal(Object.hasOwn(created, "keyUnconfirmed"), false);
+		asked.length = 0;
+		const daily = resultOf(await providers.refreshStored(), reusedId);
+		const manual = resultOf(await providers.refresh({ id: reusedId }), reusedId);
+		const requests = asked.filter((a) => a.path === "/reused/v1/models");
+		if (failsAgain) {
+			const refusal = { ...skipped, id: reusedId, name: newAddress.name };
+			assert.deepEqual([daily, manual], [refusal, refusal]);
+			assert.equal(requests.length, 0);
+			const row = JSON.parse(readFileSync(endpointFile, "utf8")).find((e: { id: string }) => e.id === reusedId);
+			assert.equal(row.keyUnconfirmed, true);
+			assert.equal(lines.filter((line) => line === "pi² could not clear a previous key for the new endpoint; refresh will skip it.").length, 1);
+			assert.equal(lines.some((line) => line.includes(oldKeyValue)), false);
+		} else {
+			assert.equal(await credentials.read(reusedId), undefined);
+			assert.equal(daily, undefined, "a keyless endpoint is not asked by itself");
+			assert.equal(manual.outcome, "same");
+			assert.deepEqual(requests.map((a) => [a.headers.authorization, a.headers["x-api-key"]]), [[undefined, undefined]]);
+		}
+		await providers.removeEndpoint(reusedId);
+	}
+	step("a new keyless endpoint never refreshes with the key left under a reused id");
 
 	const day = 86_400_000;
 	let now = 0;
