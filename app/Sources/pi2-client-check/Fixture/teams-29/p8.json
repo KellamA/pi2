@@ -1,0 +1,27 @@
+{
+  "plan": {
+    "plan": "review-p8", "revision": 17, "action": "set", "projectId": "p8", "target": "t-api",
+    "expiresAt": 4102444800000, "ready": true,
+    "changes": [
+      {"target": "t-api", "field": "above", "before": "t-web", "after": "t-platform", "widens": true},
+      {"target": "t-api", "field": "move", "widens": true,
+       "before": {"switches": {"startAgents": true, "fileWork": false, "closeWork": false, "makeAgents": false, "addRules": false, "merge": false, "release": false, "passLimits": false, "answerQuestions": false},
+                  "folder": "/shop/web", "list": "web", "read": ["web", "api"], "file": [], "note": [], "ownerActions": []},
+       "after":  {"switches": {"startAgents": false, "fileWork": false, "closeWork": false, "makeAgents": false, "addRules": false, "merge": false, "release": false, "passLimits": false, "answerQuestions": false},
+                  "folder": "/shop/platform", "list": "platform", "read": ["api", "platform"], "file": [], "note": [], "ownerActions": []}},
+      {"target": "t-platform", "field": "move", "widens": true,
+       "before": {"switches": {"startAgents": false, "fileWork": false, "closeWork": false, "makeAgents": false, "addRules": false, "merge": false, "release": false, "passLimits": false, "answerQuestions": false},
+                  "folder": "/shop/platform", "list": "platform", "read": ["platform"], "file": [], "note": [], "ownerActions": []},
+       "after":  {"switches": {"startAgents": false, "fileWork": false, "closeWork": false, "makeAgents": false, "addRules": false, "merge": false, "release": false, "passLimits": false, "answerQuestions": false},
+                  "folder": "/shop/platform", "list": "platform", "read": ["platform", "api"], "file": ["api"], "note": ["api"], "ownerActions": []}},
+      {"target": "t-api", "field": "endedHandoff", "before": null, "after": "h-25", "widens": false}
+    ],
+    "items": [{"key": "Reports to", "need": "p8-item", "state": "allowed"}]
+  },
+  "needs": {"event": "needs", "items": [
+    {"kind": "teamPlanItem", "id": "p8-item", "revision": 41, "teamId": "t-api",
+     "projectId": "p8", "agentId": null, "agentName": null, "conversationId": 21, "rootConversationId": 21,
+     "title": "API", "rootTitle": "API", "blocking": false, "createdAt": 1796572800000,
+     "change": {"target": "t-api", "field": "above", "before": "t-web", "after": "t-platform", "widens": true}}
+  ]}
+}
