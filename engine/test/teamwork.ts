@@ -1,10 +1,12 @@
-// The unwired local work backend on its own SQLite session. No engine, sockets or Keychain.
+// Local work and feature seams on their own SQLite session. No engine process, sockets or Keychain.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { test } from "node:test";
-import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { AgentDoc, createRegistry, defineTask, Harness, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -16,7 +18,8 @@ import { prepareTeamAssignment, type TeamAssignArgs, type TeamAssignDeps } from 
 import { Wakes } from "../src/wakes.ts";
 import type { Engine } from "../src/features.ts";
 import { defaultProjectSettings, Projects, type Project, type Who } from "../src/projects.ts";
-import { Agents, Library } from "../src/state.ts";
+import { Agents, Library, type Meta } from "../src/state.ts";
+import { allWorktrees, listBranchSlug, madeWorktrees, makeWorktree, worktreeOf, worktrees } from "../src/worktrees.ts";
 import { pinnedTeamOf, pinTeamIn, Teams, teams, TEAM_SWITCHES, wireWatcher, type Team, type ProjectTeams } from "../src/teams.ts";
 import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAction, type TeamWorkAuthorization, type TeamWorkInvocation, type TeamWorkSite } from "../src/teamworkpolicy.ts";
 import { localWork, resolveLocalWorkItemIn, TeamWork, type LocalWorkTarget, type LocalWorkWrite } from "../src/teamwork.ts";
@@ -34,7 +37,7 @@ const ref = (target: LocalWorkTarget, number = 1) => ({ list: target.list, numbe
 
 async function fixture(run: (f: {
 	commit: <T>(edit: (tx: Tx) => Promise<T>) => Promise<T>;
-	read: () => Harness; reopen: () => Promise<void>;
+	read: () => Harness; reopen: () => Promise<void>; home: string;
 }) => Promise<void>): Promise<void> {
 	const home = mkdtempSync(join(tmpdir(), "pi2-team-work-"));
 	let harness: Harness | undefined;
@@ -46,7 +49,7 @@ async function fixture(run: (f: {
 	}
 	try {
 		await reopen();
-		await run({ commit: (edit) => read().commit(edit, context), read, reopen });
+		await run({ commit: (edit) => read().commit(edit, context), read, reopen, home });
 	} finally {
 		try { await harness?.close(context); }
 		finally { rmSync(home, { recursive: true, force: true }); }
@@ -269,9 +272,9 @@ function withPolicy(run: (f: {
 	check: PolicyCheck;
 	recheck: PolicyRecheck;
 	commit: <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
-	read: () => Harness;
+	read: () => Harness; reopen: () => Promise<void>; home: string;
 }) => Promise<void>) {
-	return fixture(async ({ commit, read }) => {
+	return fixture(async ({ commit, read, reopen, home }) => {
 		await commit(async (tx) => {
 			const projects = (await tx.doc(Projects)).projects;
 			projects[project.id] = project;
@@ -294,9 +297,186 @@ function withPolicy(run: (f: {
 		await teams({} as Host, { harness: read, context: () => context, broadcast() {}, log() {} } as unknown as Engine).start!();
 		const check: PolicyCheck = (by, action, list, ids = invocation) => commit((tx) => checkTeamWorkIn(tx, project.id, by, action, list, ids));
 		const recheck: PolicyRecheck = (by, action, list, site, authorization, ids = invocation) => commit((tx) => recheckTeamWorkWriteIn(tx, project.id, by, action, list, site, ids, authorization));
-		await run({ check, recheck, commit, read });
+		await run({ check, recheck, commit, read, reopen, home });
 	});
 }
+
+// A real checkout and the feature's own handlers, without an engine process. Trace Git at the
+// recording commit so the asynchronous branches scan can't be mistaken for creation work.
+async function withTrees(home: string, read: () => Harness, testTrees: (trees: ReturnType<typeof treeFixture>) => Promise<void>) {
+	const bin = join(home, "bin"), trace = join(home, "git-argv");
+	const git = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+	mkdirSync(bin);
+	writeFileSync(trace, "");
+	writeFileSync(join(bin, "git"), `#!/bin/sh
+set -eu
+{ printf '%s\\0' "$(/bin/pwd -P)" "$@"; printf '\\n'; } >> "$TREE_TEST_TRACE"
+exec "$TREE_TEST_GIT" "$@"
+`, { mode: 0o700 });
+	const env = {
+		PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, TREE_TEST_TRACE: trace, TREE_TEST_GIT: git,
+		GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+		GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+	};
+	const previous = Object.keys(env).map((key) => [key, process.env[key]] as const);
+	Object.assign(process.env, env);
+	try {
+		await testTrees(treeFixture(realpathSync(home), read, git, trace));
+	} finally {
+		for (const [key, value] of previous) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+}
+
+function treeFixture(home: string, read: () => Harness, git: string, trace: string) {
+	const conversations: Record<string, Meta> = {};
+	const events: unknown[] = [], errors: unknown[] = [];
+	const saves: string[][][] = [];
+	const load = () => ({
+		snapshot: read().snapshot.bind(read()),
+		conversation: read().conversation.bind(read()),
+		commit: <T>(edit: (tx: Tx) => Promise<T>, ctx: Context) => {
+			saves.push(readFileSync(trace, "utf8").split("\n").slice(0, -1).map((line) => line.split("\0").slice(0, -1)));
+			return read().commit(edit, ctx);
+		},
+	});
+	const feature = () => worktrees({} as Host, {
+		home, harness: load, context: () => context, library: () => ({ conversations }), agents: () => ({}), apps: () => 0,
+		broadcast: (event: unknown) => events.push(event),
+		log: (...args: unknown[]) => { if (args[0] !== "worktree made for conversation") errors.push(args); },
+	} as unknown as Engine);
+	const run = (cwd: string, ...args: string[]) => execFileSync(git, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	function repo(name: string) {
+		const dir = join(home, name);
+		mkdirSync(dir);
+		run(dir, "init", "-q", "-b", "main", "--template=");
+		run(dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "first");
+		return { dir, head: run(dir, "rev-parse", "HEAD") };
+	}
+	async function chat(cwd: string, title: string) {
+		const { id } = await read().createConversation({ ownership: { kind: "ownerless" }, agent: { cwd } }, context);
+		conversations[String(id)] = { title, access: "ask", createdAt: 1, updatedAt: 1 };
+		return Number(id);
+	}
+	const refresh = async (parts: ReturnType<typeof worktrees>) => {
+		await parts.handlers!["branches.refresh"]!({});
+		assert.deepEqual(errors, []);
+	};
+	function checkout(dir: string, stem: string) {
+		const hash = createHash("sha256").update(join(dir, ".git")).digest("hex").slice(0, 6);
+		return join(home, "worktrees", `${basename(dir)}-${hash}`, stem);
+	}
+	return { feature, repo, chat, checkout, run, refresh, conversations, events, saves, clearTrace: () => writeFileSync(trace, "") };
+}
+
+test("List labels have a bounded Git-safe slug, including a label with no ASCII words", () => {
+	assert.equal(listBranchSlug(" -- API/Shop__4..Build -- "), "api-shop-4-build");
+	assert.equal(listBranchSlug("ABCDEF0123".repeat(5)), "abcdef0123".repeat(4));
+	assert.equal(listBranchSlug(`${"A".repeat(39)} / rest`), "a".repeat(39));
+	assert.equal(listBranchSlug("東京 🔧 --"), "list");
+});
+
+test("Exact list and item survive a worktree record reload independent of the branch spelling", () => withPolicy(async ({ check, commit, read, reopen, home }) => {
+	await commit(async (tx) => {
+		for (const target of [api, web]) await localWork.applyIn(tx, target, "file", null, person, { title: "First item" });
+	});
+	await withTrees(home, read, async (f) => {
+		const parts = f.feature();
+		const expected: Record<string, unknown> = {};
+		for (const [target, requested] of [[api, undefined], [web, "chosen/review"]] as const) {
+			const site = await check(person, "assign", target.list);
+			const item = await localWork.show(read(), context, target, 1);
+			const { dir, head } = f.repo(target.owner);
+			const id = await f.chat(dir, "First item");
+			const ref = { list: site.target.list, number: item.id, label: target.owner === api.owner ? "Api" : "Other" };
+			const branch = requested ?? "pi2/first-item";
+			const path = f.checkout(dir, requested === undefined ? "pi2-first-item" : "chosen-review");
+			let made: Awaited<ReturnType<typeof makeWorktree>>;
+			try { made = await makeWorktree(id, requested, undefined, undefined, ref); }
+			finally { await f.refresh(parts); }
+			assert.deepEqual(made, { path, branch });
+			assert.ok(f.run(dir, "worktree", "list", "--porcelain").split("\n\n").includes(`worktree ${path}\nHEAD ${head}\nbranch refs/heads/${branch}`));
+			expected[id] = { path, branch, repo: dir, work: { list: target.list, number: 1 } };
+			ref.list = "not-the-saved-list";
+		}
+		await reopen();
+		const restarted = f.feature();
+		await restarted.start!();
+		await f.refresh(restarted);
+		const saved = await allWorktrees(read(), context);
+		assert.deepEqual(Object.fromEntries(Object.entries(saved).map(([id, { path, branch, repo, work }]) => [id, { path, branch, repo, work }])), expected);
+		for (const id of Object.keys(expected)) {
+			assert.deepEqual(await worktreeOf(read(), Number(id), context), saved[id]);
+			await assert.rejects(makeWorktree(Number(id), "not-a-second-tree", undefined), /already has a worktree/);
+		}
+	});
+}));
+
+test("An untagged record retains its old bytes and tagged records do not project WorkRefs", () => fixture(async ({ home, read }) => {
+	await withTrees(home, read, async (f) => {
+		const { dir, head } = f.repo("shop");
+		const parts = f.feature();
+		const legacy = await f.chat(dir, "Legacy"), tagged = await f.chat(dir, "Tagged");
+		const ref = { list: "pi2:t-api", number: 1 };
+		const placed: { path: string; branch: string }[] = [];
+		for (const [id, branch, stem] of [[legacy, "pi2/legacy", "pi2-legacy"], [tagged, "explicit", "explicit"]] as const) {
+			const path = f.checkout(dir, stem);
+			const started = Date.now();
+			f.clearTrace();
+			let result: unknown;
+			try {
+				result = id === legacy ? await parts.handlers!["worktree.create"]!({ id }) : await makeWorktree(id, branch, undefined, undefined, ref);
+			} finally { await f.refresh(parts); }
+			assert.deepEqual(result, { path, branch });
+			assert.deepEqual(f.saves.splice(0), [[
+				[dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"],
+				[dir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+				[dir, "check-ref-format", "--branch", branch],
+				...(id === legacy ? [] : [[dir, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`]]),
+				[dir, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
+				[dir, "symbolic-ref", "--quiet", "--short", "HEAD"],
+				[dir, "worktree", "list", "--porcelain", "-z"],
+				[dir, "branch", "--no-track", "--", branch, head],
+				[dir, "worktree", "add", "--quiet", "--", path, branch],
+				[path, "rev-parse", "HEAD"],
+			]]);
+			const record = (await worktreeOf(read(), id, context))!;
+			const { createdAt } = record;
+			assert.ok(Number.isSafeInteger(createdAt) && createdAt >= started && createdAt <= Date.now());
+			const { dev, ino, birthtimeNs } = lstatSync(path, { bigint: true });
+			const old = { path, branch, repo: dir, origin: dir, base: "main", baseCommit: head, createdAt, checkoutId: `${dev}:${ino}:${birthtimeNs}` };
+			assert.equal(JSON.stringify(record), JSON.stringify(id === legacy ? old : { ...old, work: ref }));
+			assert.equal(Object.hasOwn(record, "work"), id === tagged);
+			const section = parts.sections!.find(({ key }) => key === "worktree")!;
+			const prompt = await section.render({ conversationId: id as unknown as ConversationId, read: read() } as unknown as Parameters<typeof section.render>[0], context);
+			assert.equal(prompt, [
+				`This conversation works in a git worktree of its own: ${path}, on the branch ${branch}, made from main.`,
+				`Other agents may be working in other worktrees of the same repository at the same time, so keep to this folder: commit your work to its branch, do not check out a branch another worktree has, and do not change the main checkout at ${dir}. Once ${branch} is merged, you may start a new branch here from main for your next piece of work.`,
+				"Do not use `git stash`: every worktree of the repository shares its stashes.",
+				"Files git ignores (installed packages, build output, local settings) are not copied into a new worktree; set them up here if the work needs them.",
+			].join(" "));
+			placed.push({ path, branch });
+		}
+		assert.deepEqual(await madeWorktrees(read(), context), placed.map(({ path }) => ({ path, repo: dir })));
+		const status = ({ path, branch }: typeof placed[number]) => ({
+			repo: "shop", root: path, branch, head: head.slice(0, 7), worktree: true, managed: true, upstream: null,
+			ahead: 0, behind: 0, base: "main", unmerged: 0, defaultBranch: null, unmergedDefault: null,
+			changes: 0, conflicts: 0, operation: null, added: 0, removed: 0, state: "clean",
+		});
+		const [first, second] = placed;
+		assert.ok(first && second);
+		const current = { event: "branches", conversations: { [legacy]: status(first), [tagged]: status(second) }, leftBehind: [] };
+		assert.equal(JSON.stringify(f.events.at(-1)), JSON.stringify(current));
+		assert.deepEqual(parts.greeting!(), [current]);
+		f.conversations[tagged]!.archivedAt = 1;
+		await f.refresh(parts);
+		assert.deepEqual(parts.greeting!(), [{ event: "branches", conversations: { [legacy]: status(first) }, leftBehind: [
+			{ id: tagged, title: "Tagged", reason: "archived", status: status(second) },
+		] }]);
+	});
+}));
 
 const readEngine = (read: () => Harness) => ({ harness: read, context: () => context, agents: () => ({}) }) as unknown as Engine;
 const apiCaller: TeamCaller = { projectId: project.id, agentId: apiLead.agentId, team: api.owner, watcher: false };
