@@ -610,8 +610,10 @@ try {
 	const why = resultOf(await providers.refresh({ id: mask.id }), mask.id).why!;
 	assert.match(why, /Alone \[hidden\]; \[hidden\]; \[hidden\]/);
 	assert.ok(!why.includes("right%tail") && !why.includes("opaque-right"));
-	endpointRefusal = `${"a".repeat(262)} ${precise}`;
-	assert.ok(!resultOf(await providers.refresh({ id: mask.id }), mask.id).why!.includes("opaque-fixture"));
+	endpointRefusal = `${"a".repeat(247)} ${precise}`;
+	const clipped = resultOf(await providers.refresh({ id: mask.id }), mask.id).why!;
+	assert.match(clipped, /a \[hidden\]/, "mask the full value even though its original end lies beyond the clip");
+	assert.ok(!clipped.includes("opaque-fixture"));
 	endpointRefusal = undefined;
 	endpointModels = [{ id: "clip-test", name: `${"a".repeat(299)}🙂` }];
 	assert.equal(resultOf(await providers.refresh({ id: mask.id }), mask.id).added[0]?.name, "a".repeat(299));
