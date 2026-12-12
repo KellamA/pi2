@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -535,7 +535,7 @@ try {
 
 	await client.call("providers.logout", { id: "openai" });
 	const endpoint = async (path: string) => (await client.call("endpoints.save", {
-		name: path, baseUrl: new URL(path, standInUrl).href, api: "openai-responses", models: [{ id: "initial" }], key: refreshKey,
+		name: path, baseUrl: new URL(path, standInUrl).href, api: "openai-responses", models: [{ id: "initial" }, { id: "next-model-0" }], key: refreshKey,
 	})).id as string;
 	const daily = await endpoint("/daily");
 	const failed = await endpoint("/failed");
@@ -564,6 +564,8 @@ try {
 	await assert.rejects(client.call("providers.seen"), /Missing id/);
 	await assert.rejects(client.call("providers.refresh", { id: "unknown" }), /Unknown provider: unknown/);
 	await assert.rejects(client.call("providers.seen", { id: "unknown" }), /Unknown provider: unknown/);
+	const sheet = client.models.filter((m) => m.provider === daily).map((m) => m.id);
+	assert.deepEqual(sheet.sort(), ["initial", "next-model-0"]);
 	const single = await client.call("providers.refresh", { id: daily });
 	assert.equal(typeof single.at, "number");
 	assert.deepEqual(single.providers, [{
@@ -572,6 +574,13 @@ try {
 	assert.deepEqual([next()?.found, next()?.new, next()?.hidden], ["refresh", true, true], "already announced when the request answers");
 	const settingsPath = join(home, "settings.json");
 	assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")).hiddenModels[daily], ["next-model"]);
+	chmodSync(settingsPath, 0o640);
+	assert.deepEqual(await client.call("providers.setHiddenModels", { id: daily, known: sheet, hidden: ["initial"] }), { hidden: ["next-model", "initial"] });
+	assert.deepEqual(await client.call("providers.setHiddenModels", { id: daily, known: sheet, newest: true }), { hidden: ["next-model"] },
+		"the newer model outside the old sheet cannot win the family's newest slot or become shown");
+	assert.equal(statSync(settingsPath).mode & 0o777, 0o640);
+	assert.deepEqual(await client.call("providers.setHiddenModels", { id: daily, hidden: [] }), { hidden: [] }, "without known, visibility is still replaced wholesale");
+	await client.call("providers.setHiddenModels", { id: daily, hidden: ["next-model"] });
 	await client.call("providers.seen", { id: daily });
 	assert.deepEqual([next()?.found, next()?.new, next()?.hidden], ["refresh", undefined, true]);
 	anotherModel = true;
@@ -672,6 +681,26 @@ try {
 	await stop(engine);
 	await until("the abort of the listing", () => log.includes("the daily listing was cancelled"));
 	step("stopping the engine cancels its in-flight startup listing");
+	finishDaily!();
+
+	finishDaily = undefined;
+	log = "";
+	anotherModel = true;
+	engine = startEngine();
+	client = await Client.connect(engine, home);
+	await client.until("the greeting before manual refresh", () => client.events.providers);
+	const beforeStop = [settingsPath, endpointsPath].map((path) => readFileSync(path, "utf8"));
+	const beforeEvent = client.events.providers;
+	const manual = assert.rejects(client.call("providers.refresh", { id: daily }), /closed|aborted/);
+	await client.until("manual listing in flight before stop", () => finishDaily);
+	const stopping = stop(engine);
+	await until("the manual listing was aborted", () => log.includes("the daily listing was cancelled"));
+	finishDaily!();
+	await stopping;
+	await manual;
+	assert.deepEqual([settingsPath, endpointsPath].map((path) => readFileSync(path, "utf8")), beforeStop);
+	assert.equal(client.events.providers, beforeEvent, "no provider event was announced after the held listing");
+	step("engine shutdown also cancels a Mac-started listing without writing or announcing");
 } finally {
 	await stop(engine);
 	standIn.close();

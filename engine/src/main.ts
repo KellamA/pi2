@@ -4,7 +4,7 @@
 // "library", "providers", "conversation" (for opened conversations) and "auth" (during a sign-in).
 
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -65,14 +65,14 @@ import { readForAgent, readForSideChat } from "./reading.ts";
 import { sideChatFileRoot } from "./look.ts";
 import { textOf } from "./transcript.ts";
 import { broadcast, type Client, clients, send } from "./clients.ts";
-import { dirtyUsage, overBudget, refreshUsage, scheduleUsageRefresh, Spend, type UsageDocShape, usageById, usageRowsChanged, usageSummary, usageTimer, usageTotals, wireUsage } from "./usage.ts";
+import { dirtyUsage, overBudget, refreshUsage, repriceUsage, scheduleUsageRefresh, Spend, type UsageDocShape, usageById, usageRowsChanged, usageSummary, usageTimer, usageTotals, wireUsage } from "./usage.ts";
 import { checkPersonStart, type Params, repeated, startConfirmation, text } from "./requests.ts";
 import { providerRequests, wireProviderRequests } from "./providerrequests.ts";
 import { addCommandRule, agentRequests, saveAgent, wireAgentRequests } from "./agentrequests.ts";
 import { conversationRequests, wireConversationEvents } from "./conversationevents.ts";
 import { activityEvent, agentsEvent, announceActivity, announceInbox, inboxEvent, libraryEvent, wireAppEvents } from "./appevents.ts";
 import { compactionSettingsEvent, settingsRequests, wireSettingsRequests } from "./settingsrequests.ts";
-import { agentDefaultEvent, announceProviders, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, providersEvent, rememberModel, sameModel, usable, wireDefaultModel } from "./defaultmodel.ts";
+import { agentDefaultEvent, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, providersEvent, rememberModel, sameModel, usable, wireDefaultModel } from "./defaultmodel.ts";
 import { followAgent, followedModel } from "./followmodel.ts";
 import { armSchedules, runScheduleNow, scheduleRequests, schedulesEvent, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "./scheduleruns.ts";
 import { agents, busyConversations, chatOf, conversationsWithWork, isSubChat, library, refreshBusy, rootOf, setAgents, setLibrary, setVersions, setWorking, versions, working } from "./indexes.ts";
@@ -177,6 +177,7 @@ let stopWhenStarted = false;
 /** Set by stop(), at the end of this file. Declared up here, since stop() can run before start-up has got that far. */
 let stopping = false;
 const stopLoginShell = new AbortController();
+const engineLifetime = new AbortController();
 function askToStop(signal: NodeJS.Signals): void {
 	if (phase === "running") return void stop();
 	if (phase === "probing") {
@@ -185,6 +186,7 @@ function askToStop(signal: NodeJS.Signals): void {
 	}
 	if (stopWhenStarted) return;
 	stopWhenStarted = true;
+	engineLifetime.abort();
 	log(`told to stop (${signal}) while starting: stopping as soon as start-up is done`);
 	stopLoginShell.abort();
 }
@@ -700,11 +702,21 @@ const settings: {
 		return {};
 	}
 })();
-const saveSettings = () => writeFileSync(settingsPath, JSON.stringify(settings, null, "\t"));
+const saveSettings = () => {
+	const temporary = `${settingsPath}.${randomUUID()}.new`;
+	const mode = (statSync(settingsPath, { throwIfNoEntry: false })?.mode ?? 0o600) & 0o777;
+	try {
+		writeFileSync(temporary, JSON.stringify(settings, null, "\t"), { flag: "wx", mode: 0o600 });
+		chmodSync(temporary, mode);
+		renameSync(temporary, settingsPath);
+	} finally {
+		rmSync(temporary, { force: true });
+	}
+};
 // What the files moved out of this one use of it (#753), handed over as soon as it all exists.
 wireUsage({ harness, context, settings, providers, host, log, stopping: () => stopping });
 wireSchedules({ harness, context, log, host, takeSwitch, syncTools, agentChange });
-wireProviderRequests({ providers, settings, saveSettings, announceProviders: providersMoved, log, changing: sideChatProvidersMoved });
+wireProviderRequests({ providers, settings, saveSettings, announceProviders: providersMoved, log, changing: sideChatProvidersMoved, signal: engineLifetime.signal });
 wireAgentRequests({ harness, context, log, host });
 wireConversationEvents({ providers, host, context, log, conversation, followedModel, chatWeb });
 wireAppEvents({ settings, inbox, host });
@@ -803,9 +815,19 @@ function sideChatOrchestrator(projectId: string): { model: ModelRef; thinkingLev
  * chat's count of changes moves at once, before the providers are asked anything, so that a check of what is offered
  * begun before it is dropped (sidechat.ts, #1347); then the apps are told, as before.
  */
-function providersMoved(): Promise<void> {
+async function providersMoved(): Promise<void> {
+	const signal = engineLifetime.signal;
+	if (signal.aborted) return;
 	sideChatProvidersMoved();
-	return announceProviders();
+	const event = await providersEvent();
+	if (signal.aborted) return;
+	broadcast(event);
+	const defaults = await agentDefaultEvent();
+	if (signal.aborted) return;
+	broadcast(defaults);
+	repriceUsage();
+	scheduleUsageRefresh();
+	for (const feature of host.features) feature.providersChanged?.();
 }
 
 /** A side chat's tool registrations, before narrowing for the orchestrator agent's access (sidechat.ts). */
@@ -815,6 +837,7 @@ wireSideChat({
 	orchestrator: sideChatOrchestrator,
 	workspace,
 	home,
+	isUnlisted: (model) => providers.isUnlisted(model.provider, model.modelId),
 	// Each provider asked by itself, so that one whose check fails does not hide the others' models.
 	offered: () =>
 		Promise.all(
@@ -844,6 +867,7 @@ async function takeModel(id: ConversationId): Promise<void> {
  * changed): the apps showing one of them are sent its state again, which says the model its next message runs on.
  */
 function followersChanged(): void {
+	if (engineLifetime.signal.aborted) return;
 	for (const client of clients) {
 		for (const [id, subscription] of client.subscriptions) if (followedModel(id, library.conversations[String(id)]) !== undefined) subscription.push();
 	}
@@ -1630,6 +1654,7 @@ Object.assign(
 			if (overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
 		},
 		modelExists: (model) => providers.models.getModel(model.provider, model.modelId) !== undefined,
+		isUnlisted: (model) => providers.isUnlisted(model.provider, model.modelId),
 		syncTools: (conv) => syncTools(conv).catch((error) => log("could not update the tools of conversation", conv.id, error instanceof Error ? error.message : "")),
 		touched: (id) => editMeta(id as unknown as ConversationId, (meta) => void (meta.updatedAt = Date.now())),
 	}),
@@ -1800,10 +1825,11 @@ await refreshUsage();
 
 // A development fixture can have stored stand-in credentials without expecting any model requests.
 const testSuffix = testCopySuffix();
-const stopDailyRefresh = build !== null || testSuffix !== undefined || testSwitch("PI2_MODEL_REFRESH") === "1"
-	? startDailyRefresh(providers, { log, onRefreshed: () => providersMoved() })
+const dailyRefreshEnabled = build !== null || testSuffix !== undefined || testSwitch("PI2_MODEL_REFRESH") === "1";
+const stopDailyRefresh = !stopWhenStarted && dailyRefreshEnabled
+	? startDailyRefresh(providers, { signal: engineLifetime.signal, log, onRefreshed: providersMoved })
 	: undefined;
-if (stopDailyRefresh === undefined) log("Automatic model refresh is off for this development engine.");
+if (!dailyRefreshEnabled) log("Automatic model refresh is off for this development engine.");
 
 // ---- Schedules
 
@@ -1996,6 +2022,7 @@ sweepOften.unref();
 async function stop(): Promise<void> {
 	if (stopping) return;
 	stopping = true;
+	engineLifetime.abort();
 	// Measure here, not around the signal in another process: that process may not get to run when this one exits.
 	// Scheduling delays inside this stop still count, just as they do toward the app's five-second restore deadline.
 	const began = performance.now();

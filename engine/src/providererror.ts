@@ -61,6 +61,11 @@ export function plainProviderError(text: string, max = MAX): string {
 	return own === "" ? plain : `${plain} ${own}`;
 }
 
+/** Keep provider text on one line and remove directional controls before masking it. */
+export function normalizeProviderText(text: string): string {
+	return text.replace(/\p{Cc}/gu, " ").replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu, "").replace(/\s+/gu, " ").trim();
+}
+
 /** Shorten text already decoded and scrubbed by the caller, without interpreting it again. */
 export function shortProviderError(text: string, max = MAX): string {
 	for (const [pattern, replacement] of HIDDEN) text = text.replace(pattern, replacement);

@@ -18,8 +18,10 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { KeychainCredentialStore } from "../src/credentials.ts";
 import { CATALOG, KEEP_FREE_BYTES } from "../src/localcatalog.ts";
 import { ignoredLine, TEST_SWITCHES } from "../src/testswitches.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
@@ -141,11 +143,12 @@ class Client extends EngineClient {
 	}
 }
 
-async function start(name: string, main: string, extra: Record<string, string> = {}): Promise<{ client: Client; engine: ChildProcess; home: string; log: () => string }> {
+async function start(name: string, main: string, extra: Record<string, string> = {}, prepare?: (home: string, service: string) => Promise<void>): Promise<{ client: Client; engine: ChildProcess; home: string; log: () => string }> {
 	const home = join(work, `${name}-home`);
 	mkdirSync(home);
 	const service = testKeychain(`dev.pi2.credentials.test-switches-${name}-${process.pid}`);
 	services.push(service);
+	await prepare?.(home, service);
 	const logPath = join(home, "engine.log");
 	const log = openSync(logPath, "a");
 	const engine = spawn(process.execPath, [main], {
@@ -206,11 +209,25 @@ async function start(name: string, main: string, extra: Record<string, string> =
 	symlinkSync(join(source, "..", "node_modules"), join(engineFolder, "node_modules"));
 	writeFileSync(join(engineFolder, "BUILD"), "test-release\n");
 	cpSync(join(standInApp(), "Contents", "MacOS"), join(bundle, "Contents", "MacOS"), { recursive: true });
-	const { client, engine, log } = await start("release", join(engineFolder, "src", "main.ts"), { PI2_MODEL_REFRESH: "0" });
+	const id = "custom-release-refresh";
+	const key = "release-refresh-fixture-key";
+	const requests: { url?: string; authorization?: string }[] = [];
+	const server = createServer((request, response) => {
+		requests.push({ url: request.url, authorization: request.headers.authorization });
+		response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "release-new" }] }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { client, engine, log } = await start("release", join(engineFolder, "src", "main.ts"), { PI2_MODEL_REFRESH: "0" }, async (home, service) => {
+		const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+		writeFileSync(join(home, "endpoints.json"), JSON.stringify([{ id, name: "Release Refresh", baseUrl, api: "openai-completions", models: [{ id: "original" }] }]));
+		await new KeychainCredentialStore(home, service).modify(id, async () => ({ type: "api_key", key }));
+	});
 	try {
 		const info = await client.call("engine.info");
 		assert.equal(info.build, "test-release", "a release engine");
 		assert.ok(!log().includes("Automatic model refresh is off"), "a test switch cannot disable the release round");
+		await client.until("the release round adds the loopback model", () => client.events.providers?.models.some((model: any) => model.provider === id && model.id === "release-new"));
+		assert.deepEqual(requests, [{ url: "/v1/models", authorization: `Bearer ${key}` }]);
 
 		const demo = await client.demoModels();
 		assert.deepEqual(demo.map((model) => model.id), ["demo-1"], "no text-only demo model");
@@ -235,6 +252,7 @@ async function start(name: string, main: string, extra: Record<string, string> =
 		]);
 		step(`a release engine ignores every test switch and says so once: ${lines[0]!.slice(lines[0]!.indexOf("[pi2-engine] ") + 13)}`);
 	} finally {
+		server.close();
 		client.close();
 		await stop(engine);
 	}

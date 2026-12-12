@@ -56,6 +56,13 @@ let held: (ReturnType<typeof gate> & { path: string }) | undefined;
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 let endpointModels: unknown[] = [{ id: "already" }, { id: "endpoint-fresh", name: "Fresh Endpoint", context_length: 4000, max_tokens: 500, vision: true, thinking_levels: ["off", "high"] }];
 let opusReply: "list" | "gone" | "partial" = "list";
+const pageSecret = "opaque-page-witness+cursor";
+const pathSecret = "opaqueLongListingPathWitness";
+const querySecret = "opaque-listing-query+witness";
+const oddWords = "First\u202e word\nsecond\u0007 word";
+const echoed = `${pathSecret} ${querySecret} ${pageSecret} ${oddWords}`;
+let checkPaging: "ok" | "fail" | undefined;
+let checkAddress: "ok" | "fail" = "ok";
 const json = (response: import("node:http").ServerResponse, status: number, body: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 const standIn = createServer((request, response) => {
 	const path = request.url ?? "";
@@ -88,6 +95,17 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 				...(version.localeCompare(astra.minimal_client_version, "en", { numeric: true }) >= 0 ? [astra] : []),
 			],
 		});
+	}
+	if (path === "/anthropic/v1/models?limit=1000" && checkPaging !== undefined)
+		return json(response, 200, { data: [{ id: "claude-opus-96", display_name: `Advance ${pageSecret} ${oddWords}` }], has_more: true, last_id: pageSecret });
+	if (path === `/anthropic/v1/models?limit=1000&after_id=${encodeURIComponent(pageSecret)}`) {
+		if (checkPaging === "fail") return json(response, 403, { error: { message: `Refused ${pageSecret} ${oddWords}` } });
+		return json(response, 200, { data: [{ id: `claude-opus-${pageSecret}` }, { id: "claude-opus-9\u2066" }] });
+	}
+	if (path === `/${pathSecret}/models?track=${encodeURIComponent(querySecret)}`) {
+		const words = echoed.replace(` ${pageSecret}`, "");
+		if (checkAddress === "fail") return json(response, 403, { error: { message: words } });
+		return json(response, 200, { data: [{ id: "new-safe", name: words }, ...[pathSecret, querySecret, "line\nbreak", "bi\u202edi"].map((id) => ({ id }))] });
 	}
 	if (path === "/anthropic/v1/models?limit=1000") {
 		if (opusReply === "gone") return json(response, 200, { data: [] });
@@ -562,6 +580,25 @@ try {
 	}
 	endpointModels = originalEndpointModels;
 	step("literal and URL-encoded keys are scrubbed before header names that occur inside them");
+
+	const address = await providers.saveEndpoint({ name: "Address Scrub", baseUrl: `${origin}/${pathSecret}?track=${encodeURIComponent(querySecret)}`, api: "openai-completions", models: [{ id: "original" }] });
+	const safeWords = "[hidden] [hidden] First word second word";
+	const listedAddress = resultOf(await providers.refresh({ id: address.id }), address.id);
+	assert.deepEqual(listedAddress.added, [{ id: "new-safe", name: safeWords }]);
+	assert.deepEqual(listedAddress.unplaced, []);
+	checkAddress = "fail";
+	const addressFailure = resultOf(await providers.refresh({ id: address.id }), address.id);
+	assert.ok(addressFailure.why?.includes(safeWords), addressFailure.why ?? "missing address refusal");
+	await providers.removeEndpoint(address.id);
+	checkPaging = "ok";
+	const listedPage = resultOf(await providers.refresh({ id: "anthropic" }), "anthropic");
+	assert.deepEqual(listedPage.added, [{ id: "claude-opus-96", name: "Advance [hidden] First word second word" }]);
+	assert.deepEqual(listedPage.unplaced, []);
+	checkPaging = "fail";
+	const pageFailure = resultOf(await providers.refresh({ id: "anthropic" }), "anthropic");
+	assert.ok(pageFailure.why?.includes("Refused [hidden] First word second word"), pageFailure.why ?? "missing paging refusal");
+	checkPaging = undefined;
+	step("URL components and sent cursors are masked in names and refusals; altered IDs are skipped");
 
 	const endpoint = await providers.saveEndpoint({ name: "Endpoint", baseUrl: `${origin}/endpoint/v1`, api: "openai-completions", models: [{ id: "already" }], key: "endpoint-fixture-key" });
 	const keyless = await providers.saveEndpoint({ name: "Keyless", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "already-keyless" }] });

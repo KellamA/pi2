@@ -8802,7 +8802,6 @@ try {
 				for (const field of ["refreshedAt", "refreshFailed", "found", "new", "unlisted", "keyUnconfirmed"]) assert.ok(!serialized.includes(`"${field}":`), field);
 				for (const value of [answer, device, provider]) for (const fragment of [key, "fixture-device", "private-value-1594"]) assert.ok(!JSON.stringify(value).includes(fragment));
 				await app.call("settings.setAgentDefault", { model: null });
-				await app.call("endpoints.remove", { id });
 			} finally {
 				standIn.close();
 			}
@@ -9299,6 +9298,12 @@ try {
 	// ---- The engine's own bound on a session (4.5, 5.2): a day after its last attach, here shortened
 	app.close();
 	await stop(engine);
+	const endpointsPath = join(home, "endpoints.json");
+	const endpoints = JSON.parse(readFileSync(endpointsPath, "utf8"));
+	const refreshBox = endpoints.find((row: any) => row.name === "Refresh Box");
+	assert.ok(refreshBox.models.some((m: any) => m.found === "refresh" && m.new && m.unlisted));
+	refreshBox.keyUnconfirmed = true;
+	writeFileSync(endpointsPath, JSON.stringify(endpoints));
 	const limited = spawn(process.execPath, [main], { env: { ...env, PI2_DEVICE_SESSION_MS: "2000" }, stdio: ["ignore", "ignore", "pipe"] });
 	engines.push(limited);
 	let limitedLog = "";
@@ -9310,10 +9315,22 @@ try {
 	try {
 		await macApp.call("devices.watch");
 		await macApp.call("devices.set", { on: true });
+		const refresh = await macApp.call("providers.refresh", { id: refreshBox.id });
+		assert.equal(refresh.providers[0].outcome, "failed");
+		assert.equal(refresh.providers[0].asked, null);
 		const fourth4 = await nextRemote(4);
 		const challenge4 = (await fourth4.call("remote.attachBegin")).result.challenge;
 		const channel4 = randomBytes(32);
 		const { result } = await fourth4.call("remote.attach", { attach: phone2.attach({ pairing: remote.pairing, challenge: challenge4, binding: channel4 }), binding: b64url(channel4), path: "relay" });
+		const menu = await until("the paired greeting includes the refresh box", () => fourth4.sessionLines.get(result.session)?.find((line) => line.event === "providers"));
+		const phoneBox = menu.providers.find((row: any) => row.id === refreshBox.id);
+		assert.deepEqual(phoneBox.endpoint, { id: refreshBox.id, name: refreshBox.name });
+		assert.deepEqual(menu.models.filter((row: any) => row.provider === refreshBox.id).map((row: any) => [row.id, row.hidden]).sort(),
+			[["first-new", true], ["original", false], ["second-new", true]]);
+		const projection = JSON.stringify(menu);
+		for (const field of ["refreshedAt", "refreshFailed", "found", "new", "unlisted", "keyUnconfirmed", "baseUrl"]) assert.ok(!projection.includes(`"${field}":`), field);
+		assert.ok(!projection.includes(refreshBox.baseUrl));
+		step("the reattached phone sees only the endpoint's name and its models, including hidden unlisted ones");
 		const over = await until("the session's bound", () => fourth4.events.find((event) => event.kind === "sessionClosed" && event.session === result.session));
 		assert.equal(over.why, SESSION_OVER, "the engine ended the session itself, with pi² Remote still connected");
 		assert.equal(fourth4.closed, false);
