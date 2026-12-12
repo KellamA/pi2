@@ -33,16 +33,20 @@ export function startDailyRefresh(providers: Pick<Providers, "refreshStored">, o
 		due = now + DAY;
 		void run();
 	};
+	async function log(line: string): Promise<void> {
+		try { await options.log(line); } catch { /* A report must not stop the next round. */ }
+	}
 	async function run() {
 		try {
 			const result = await providers.refreshStored(stop.signal);
 			if (stop.signal.aborted) return;
 			for (const provider of result.providers) {
-				if (provider.outcome === "failed") options.log(`refreshing ${provider.id}'s list of models failed: ${provider.why}`);
+				if (stop.signal.aborted) return;
+				if (provider.outcome === "failed") await log(`refreshing ${provider.id}'s list of models failed: ${provider.why}`);
 			}
-			await options.onRefreshed?.(result);
+			if (!stop.signal.aborted) await options.onRefreshed?.(result);
 		} catch {
-			if (!stop.signal.aborted) options.log("pi² could not finish refreshing the providers' lists of models.");
+			if (!stop.signal.aborted) await log("pi² could not finish refreshing the providers' lists of models.");
 		} finally {
 			if (!stop.signal.aborted) cancel = setTimer(wake, Math.max(0, due - clock()));
 		}

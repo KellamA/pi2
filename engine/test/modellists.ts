@@ -3,8 +3,8 @@
 // 127.0.0.1, answering as ChatGPT's Codex service, Anthropic, OpenAI and Google answer. No real provider is called.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -33,13 +33,37 @@ let codexReply: "list" | "refuse-ceiling" | "not-json" | "no-models" | "refuse-b
 const refreshKey = "opaque-fixture-secret";
 const refreshHeader = "private-header-value";
 const echoedKey = "sk-abcdefghijklmnopqrstuvwxyz123456";
-let bulk: unknown[] | "fail" = [];
+let bulk: unknown[] | "fail" | "escaped-fail" = [];
+let prefixError = false;
+let bulkMore = false;
+let codexOnlyAstra = false;
+let codexFallback = [{ slug: "fallback-model" }];
+let codexExtra: { slug: string; display_name?: string }[] = [];
+let endpointMore = false;
+let dynamicError = false;
+let dynamicId = "dyn-2";
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((done) => { resolve = done; });
+	return { promise, resolve };
+}
+const gate = () => ({ started: deferred<void>(), release: deferred<void>() });
+let keyWrite: ReturnType<typeof gate> | undefined;
+let held: (ReturnType<typeof gate> & { path: string }) | undefined;
+const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 let endpointModels: unknown[] = [{ id: "already" }, { id: "endpoint-fresh", name: "Fresh Endpoint", context_length: 4000, max_tokens: 500, vision: true, thinking_levels: ["off", "high"] }];
 let opusReply: "list" | "gone" | "partial" = "list";
 const json = (response: import("node:http").ServerResponse, status: number, body: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 const standIn = createServer((request, response) => {
 	const path = request.url ?? "";
 	asked.push({ path, headers: request.headers });
+	const pause = held;
+	if (pause?.path === path) {
+		pause.started.resolve();
+		void pause.release.promise.then(() => respond(path, request, response));
+	} else respond(path, request, response);
+});
+function respond(path: string, request: IncomingMessage, response: ServerResponse) {
 	if (path.startsWith(codexPath)) {
 		const version = path.slice(codexPath.length);
 		if (version !== CODEX_CLIENT_VERSION) {
@@ -49,10 +73,12 @@ const standIn = createServer((request, response) => {
 		} else if (codexReply === "refuse-both") {
 			return json(response, 403, { error: { message: "This account cannot list models" } });
 		} else if (codexReply !== "list") {
-			return json(response, 200, { models: [{ slug: "fallback-model" }] });
+			return json(response, 200, { models: codexFallback });
 		}
+		if (codexOnlyAstra) return json(response, 200, { models: [astra] });
 		return json(response, 200, {
 			models: [
+				...codexExtra,
 				{ slug: "gpt-6.1-sol", display_name: "GPT-6.1 Sol", visibility: "list" },
 				{ slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol", context_window: 600_000, input_modalities: ["text", "image"], supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }, { effort: "high" }, { effort: "xhigh" }], visibility: "list" },
 				{ slug: "codex-internal", display_name: "Internal", visibility: "hide" },
@@ -84,22 +110,26 @@ const standIn = createServer((request, response) => {
 	}
 	if (path === "/bulk/v1/models") {
 		if (bulk === "fail") return json(response, 403, { error: { message: `Subscription required. x-private-proof: ${request.headers["x-private-proof"]}; key ${refreshKey}; ${echoedKey}; https://service.invalid/private?access=no-peeking; /models?cursor=hidden-cursor` } });
-		return json(response, 200, { data: bulk });
+		if (bulk === "escaped-fail") {
+			const message = JSON.stringify({ error: { message: `${"word ".repeat(prefixError ? 44 : 46)}${refreshKey}` } }).replace(refreshKey, `\\u006f${refreshKey.slice(1)}`);
+			return response.writeHead(403, { "content-type": "application/json" }).end(prefixError ? `Error: ${message}` : message);
+		}
+		return json(response, 200, { data: bulk, has_more: bulkMore });
 	}
 	if (path === "/env/v1/models") return json(response, 200, { data: [{ id: "env-2" }] });
-	if (path === "/endpoint/v1/models") return json(response, 200, { models: endpointModels });
+	if (path === "/endpoint/v1/models" || path === "/endpoint-edited/v1/models") return json(response, 200, { models: endpointModels, has_more: endpointMore });
 	if (path === "/keyless/v1/models") return json(response, 200, { data: [] });
 	if (path === "/refuse/v1/models") return json(response, 401, { error: { message: "Incorrect API key provided: sk-abcdefghijklmnopqrstuvwxyz123456.", type: "invalid_request_error" } });
 	if (path === "/redirect/v1/models") return response.writeHead(302, { location: "http://elsewhere.invalid/v1/models" }).end();
 	json(response, 404, { error: { message: `No route ${path}` } });
-});
+}
 await new Promise<void>((resolve) => standIn.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${(standIn.address() as { port: number }).port}`;
 
 function chat(id: string, api: string, baseUrl: string, extra: Partial<Model<Api>> = {}): Model<Api> {
 	return { id, name: id, api, provider: "", baseUrl, reasoning: true, input: ["text", "image"], cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, contextWindow: 272_000, maxTokens: 64_000, ...extra } as Model<Api>;
 }
-const oauth = { name: "Sign-in", isSubscription: true, login: async () => Promise.reject(new Error("not in a test")), refresh: async (c: never) => c, toAuth: async (c: { access: string }) => ({ apiKey: c.access }) };
+const oauth = { name: "Sign-in", isSubscription: true, login: async () => Promise.reject(new Error("not in a test")), refresh: async (c: { access: string; refresh: string }) => ({ ...c, access: `${c.access}-renewed`, refresh: `${c.refresh}-renewed`, expires: Date.now() + 3_600_000, type: "oauth" }), toAuth: async (c: { access: string }) => ({ apiKey: c.access }) };
 const keyAuth = (name: string) => ({ name, resolve: async ({ credential }: { credential?: { key?: string } }) => (credential?.key ? { auth: { apiKey: credential.key } } : undefined) });
 let fetched = 0;
 
@@ -118,16 +148,26 @@ function standIns(options?: CreateModelsOptions) {
 	add("bulk", "Bulk", { apiKey: { name: "Bulk key", resolve: async ({ credential }: { credential?: { key?: string } }) => credential?.key ? { auth: { apiKey: credential.key, headers: { "x-private-proof": refreshHeader } } } : undefined } }, [chat("bulk-1", "openai-responses", `${origin}/bulk/v1`)]);
 	add("env", "Environment", { apiKey: { name: "Environment key", resolve: async () => process.env.PI2_TEST_MODELLISTS_KEY ? { auth: { apiKey: process.env.PI2_TEST_MODELLISTS_KEY } } : undefined } }, [chat("env-1", "openai-responses", `${origin}/env/v1`)]);
 	// A provider whose catalog the library refreshes itself, as pi-ai's Radius is.
-	add("dynamic", "Dynamic", { apiKey: keyAuth("Dynamic API key") }, [chat("dyn-1", "pi-messages", `${origin}/dynamic`)], {
+	add("dynamic", "Dynamic", { apiKey: keyAuth("Dynamic API key"), oauth: { ...oauth, toAuth: async () => { throw new Error("Library-only listings must not resolve this auth separately"); } } }, [chat("dyn-1", "pi-messages", `${origin}/dynamic`)], {
 		fetchModels: async () => {
 			fetched++;
-			return [{ ...chat("dyn-2", "pi-messages", `${origin}/dynamic`), provider: "dynamic" }];
+			if (dynamicError) throw new Error("opaque-library-error with an already shortened creden…");
+			return [{ ...chat(dynamicId, "pi-messages", `${origin}/dynamic`), provider: "dynamic" }];
 		},
 	});
 	return models;
 }
 
-const credentials = new InMemoryCredentialStore();
+const credentials = new class extends InMemoryCredentialStore {
+	override async modify(...args: Parameters<InMemoryCredentialStore["modify"]>) {
+		const pending = keyWrite;
+		if (args[0] === "custom-endpoint" && pending !== undefined) {
+			pending.started.resolve();
+			await pending.release.promise;
+		}
+		return super.modify(...args);
+	}
+}();
 const open = () => new Providers(home, credentials, () => "device", { builtins: standIns });
 let providers = open();
 
@@ -283,14 +323,21 @@ try {
 	const resultOf = (result: RefreshResult, id: string) => result.providers.find((p) => p.id === id)!;
 	const noSecrets = (value: unknown) => {
 		const serialized = JSON.stringify(value);
-		for (const secret of [refreshKey, refreshHeader, "x-private-proof", echoedKey, "service.invalid", "/private", "no-peeking", "hidden-cursor", "/bulk/v1/models", "client_version"]) assert.ok(!serialized.includes(secret), `refresh leaked ${secret}`);
+		for (const secret of [refreshKey, refreshHeader, "x-private-proof", "acct-1", echoedKey, "service.invalid", "/private", "no-peeking", "hidden-cursor", "/bulk/v1/models", "client_version"]) assert.ok(!serialized.includes(secret), `refresh leaked ${secret}`);
 	};
 	providers = setup();
 	await credentials.modify("bulk", async () => ({ type: "api_key", key: refreshKey }));
 	await credentials.modify("anthropic", async () => ({ type: "api_key", key: "anthropic-fixture-key" }));
 	await credentials.modify("dynamic", async () => ({ type: "api_key", key: "dyn-key" }));
 	codexReply = "list";
-	bulk = [{ id: "bulk-2", name: "Named by Bulk" }, { id: "unfamiliar-1", name: "Unfamiliar" }];
+	codexOnlyAstra = true;
+	const astraRound = await providers.refresh({ id: "openai-codex" });
+	assert.deepEqual(resultOf(astraRound, "openai-codex"), { id: "openai-codex", name: "OpenAI Codex", asked: origin, outcome: "new", added: [{ id: astra.slug, name: astra.display_name }], unplaced: [] });
+	const astraRow = (await providersEvent()).models.find((m) => m.id === astra.slug)!;
+	assert.deepEqual([astraRow.hidden, astraRow.new, astraRow.found, astraRow.thinkingLevels], [false, true, "refresh", ["off", "high"]]);
+	assert.equal(providers.draftModel("openai-codex", astra.slug).basedOn, "gpt-6.1-sol");
+	codexOnlyAstra = false;
+	bulk = [{ id: "bulk-2", name: "Named by Bulk" }, { id: astra.slug, name: astra.display_name }];
 	asked.length = 0;
 	const inFlight = providers.refresh();
 	assert.equal(providers.refresh({ id: "anthropic" }), inFlight, "even a request for one provider joins the same round");
@@ -300,22 +347,62 @@ try {
 	assert.equal(fetched, 3);
 	assert.deepEqual(resultOf(first, "dynamic"), { id: "dynamic", name: "Dynamic", asked: null, outcome: "same", added: [], unplaced: [] });
 	assert.deepEqual(resultOf(first, "github-copilot"), { id: "github-copilot", name: "GitHub Copilot", asked: null, outcome: "cannot", added: [], unplaced: [], why: "GitHub Copilot lists its models only to its own apps, so pi² cannot ask it which models you can use." });
-	assert.deepEqual(resultOf(first, "bulk"), { id: "bulk", name: "Bulk", asked: origin, outcome: "new", added: [{ id: "bulk-2", name: "Named by Bulk" }], unplaced: [{ id: "unfamiliar-1", name: "Unfamiliar" }] });
+	assert.deepEqual(resultOf(first, "bulk"), { id: "bulk", name: "Bulk", asked: origin, outcome: "new", added: [{ id: "bulk-2", name: "Named by Bulk" }], unplaced: [{ id: astra.slug, name: astra.display_name }] });
 	assert.equal(resultOf(first, "local"), undefined);
 	assert.equal(resultOf(first, "demo"), undefined);
-	assert.equal(providers.models.getModel("bulk", "unfamiliar-1"), undefined);
+	assert.equal(providers.models.getModel("bulk", astra.slug), undefined);
 	assert.deepEqual(await row("claude-opus-6"), { provider: "anthropic", providerName: "Anthropic", id: "claude-opus-6", name: "Claude Opus 6", contextWindow: 1_000_000, vision: true, thinkingLevels: ["off", "low", "high", "max"], found: "refresh", new: true });
 	const sol = providers.models.getModel("openai-codex", "gpt-6.2-sol")!;
 	assert.deepEqual([sol.maxTokens, sol.api, sol.baseUrl, sol.cost.input], [64_000, "openai-codex-responses", `${origin}/backend-api`, 0]);
 	assert.deepEqual((await providersEvent()).models.filter((m) => ["claude-opus-6", "gpt-6.2-sol", "bulk-2"].includes(m.id)).map((m) => [m.id, m.hidden, m.new]), [["gpt-6.2-sol", false, true], ["claude-opus-6", true, true], ["bulk-2", true, true]]);
 	assert.deepEqual(settings.hiddenModels.bulk, ["bulk-1", "bulk-2"]);
 	settings.hiddenModels["openai-codex"] = ["gpt-6.2-sol"]; // Unticked by the person.
-	const unplacedOnly = resultOf(await providers.refresh({ id: "openai-codex" }), "openai-codex");
-	assert.deepEqual([unplacedOnly.outcome, unplacedOnly.added, unplacedOnly.unplaced], ["new", [], [{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra" }]]);
+	const unplacedOnly = resultOf(await providers.refresh({ id: "bulk" }), "bulk");
+	assert.deepEqual([unplacedOnly.outcome, unplacedOnly.added, unplacedOnly.unplaced], ["new", [], [{ id: astra.slug, name: astra.display_name }]]);
 	assert.equal((await providersEvent()).models.find((m) => m.id === "gpt-6.2-sol")?.hidden, true);
-	step("one round answers with its origin, adds only a known family, and ticks only subscription models");
+	step("subscription additions can use the nearest family; the same id needs a known family on an API key");
+
+	// A fallback may add a model, but cannot retire (or restore) another one.
+	codexReply = "refuse-ceiling";
+	codexFallback = [{ slug: "gpt-6.4-sol" }];
+	assert.deepEqual(resultOf(await providers.refresh({ id: "openai-codex" }), "openai-codex").added, [{ id: "gpt-6.4-sol", name: "gpt-6.4-sol" }]);
+	assert.equal((await row(astra.slug))?.unlisted, undefined);
+	codexReply = "list";
+	codexExtra = [{ slug: "acct-1-private-model" }, { slug: "codex-clean", display_name: "Codex named acct-1 for the test" }];
+	const cleanCodex = await providers.refresh({ id: "openai-codex" });
+	assert.deepEqual(resultOf(cleanCodex, "openai-codex").added, [{ id: "codex-clean", name: "Codex named [hidden] for the test" }]);
+	assert.equal((await row("gpt-6.4-sol"))?.unlisted, true);
+	codexExtra = [];
+	codexReply = "refuse-ceiling";
+	await providers.refresh({ id: "openai-codex" });
+	assert.equal((await row("gpt-6.4-sol"))?.unlisted, true, "a fallback cannot clear an absence mark either");
+	codexReply = "list";
+	codexFallback = [{ slug: "fallback-model" }];
+	bulk = [{ id: `bulk-${refreshKey}` }, { id: `bulk-${refreshHeader}` }, { id: "bulk-2" }, { id: "bulk-990", name: `Echoed ${refreshKey} and ${refreshHeader}` }];
+	const cleanBulk = await providers.refresh({ id: "bulk" });
+	assert.deepEqual(resultOf(cleanBulk, "bulk").added, [{ id: "bulk-990", name: "Echoed [hidden] and [hidden]" }]);
+	assert.deepEqual(resultOf(cleanBulk, "bulk").unplaced, []);
+	noSecrets([cleanCodex, cleanBulk, await providersEvent(), JSON.parse(readFileSync(join(home, "added-models.json"), "utf8"))]);
+	providers.removeModel("bulk", "bulk-990");
+	bulk = "escaped-fail";
+	for (prefixError of [false, true]) {
+		const decodedError = resultOf(await providers.refresh({ id: "bulk" }), "bulk").why!;
+		assert.match(decodedError, /\[hidden\]/);
+		assert.doesNotMatch(decodedError, /opaque|fixture-secret/);
+	}
+	await credentials.modify("google", async () => ({ type: "api_key", key: "models/gemini-9-pro" }));
+	providers.removeModel("google", "gemini-9-pro");
+	assert.deepEqual(resultOf(await providers.refresh({ id: "google" }), "google").added, [], "scrub the raw id before dropping the Google models/ prefix");
+	await credentials.delete("google");
+	step("the request's actual header values are scrubbed from decoded errors and from result, event and saved models");
 
 	const before = await row("bulk-2");
+	bulkMore = true;
+	bulk = [{ id: "bulk-991" }];
+	assert.equal(resultOf(await providers.refresh({ id: "bulk" }), "bulk").added[0]?.id, "bulk-991");
+	assert.deepEqual(await row("bulk-2"), before, "a partial page adds rows but cannot retire a still-listed model");
+	providers.removeModel("bulk", "bulk-991");
+	bulkMore = false;
 	bulk = "fail";
 	opusReply = "gone";
 	const failedRound = await providers.refresh();
@@ -343,6 +430,61 @@ try {
 	assert.equal((await providers.listProviders()).find((p) => p.id === "anthropic")?.refreshFailed, undefined);
 	step("a refusal leaves its own models alone and does not stop other providers from refreshing");
 
+	await credentials.modify("dynamic", async () => ({ type: "oauth", access: "dynamic-access", refresh: "dynamic-renewal", expires: Date.now() + 3_600_000 }));
+	assert.equal(resultOf(await providers.refresh({ id: "dynamic" }), "dynamic").outcome, "same", "a library-only refresh does not derive request auth eagerly");
+	dynamicError = true;
+	assert.equal(resultOf(await providers.refresh({ id: "dynamic" }), "dynamic").why, "pi² could not refresh its list of models.");
+	assert.equal((await providersEvent()).providers.find((p) => p.id === "dynamic")?.refreshFailed, "pi² could not refresh its list of models.");
+	dynamicError = false;
+	await providers.addModel({ provider: "dynamic", id: "dyn-3", basedOn: "dyn-1", contextWindow: 200, maxTokens: 100, vision: false, thinkingLevels: [] });
+	const addedFile = join(home, "added-models.json");
+	const savedAdded = readFileSync(addedFile, "utf8");
+	dynamicId = "dyn-3";
+	mkdirSync(`${addedFile}.new`);
+	try {
+		await assert.rejects(providers.askProvider("dynamic"));
+		assert.equal(readFileSync(addedFile, "utf8"), savedAdded);
+	} finally {
+		rmSync(`${addedFile}.new`, { recursive: true });
+	}
+	assert.deepEqual(providers.giveWay(), [{ provider: "dynamic", id: "dyn-3" }], "a failed takeover write retains the row in memory for retry");
+	step("library-only listing does not resolve auth eagerly or publish library errors; a failed takeover can be retried");
+
+	bulk = [{ id: "bulk-992" }];
+	const oldKey = { path: "/bulk/v1/models", ...gate() };
+	held = oldKey;
+	const staleKey = providers.refresh({ id: "bulk" });
+	try {
+		await oldKey.started.promise;
+		await credentials.modify("bulk", async () => ({ type: "api_key", key: "replacement-fixture-key" }));
+	} finally { held = undefined; oldKey.release.resolve(); }
+	assert.deepEqual((await staleKey).providers, []);
+	assert.deepEqual(await row("bulk-2"), before);
+	assert.equal(await row("bulk-992"), undefined);
+	await credentials.modify("bulk", async () => ({ type: "api_key", key: refreshKey }));
+	const oldSignIn = { path: `${codexPath}999.0.0`, ...gate() };
+	codexExtra = [{ slug: "another-family" }];
+	held = oldSignIn;
+	const staleSignIn = providers.refresh({ id: "openai-codex" });
+	try {
+		await oldSignIn.started.promise;
+		await providers.logout("openai-codex");
+	} finally { held = undefined; oldSignIn.release.resolve(); }
+	assert.deepEqual((await staleSignIn).providers, []);
+	await credentials.modify("openai-codex", async () => ({ type: "oauth", access: token, refresh: "r", expires: Date.now() + 3_600_000 }));
+	assert.equal(await row("another-family"), undefined);
+	const renewal = { path: `${codexPath}999.0.0`, ...gate() };
+	held = renewal;
+	const renewedSignIn = providers.refresh({ id: "openai-codex" });
+	try {
+		await renewal.started.promise;
+		await credentials.modify("openai-codex", async (current) => current?.type === "oauth" ? { ...current, expires: 0 } : undefined);
+		assert.equal((await providers.models.getAuth("openai-codex"))?.auth.apiKey, `${token}-renewed`);
+	} finally { held = undefined; renewal.release.resolve(); }
+	assert.deepEqual(resultOf(await renewedSignIn, "openai-codex").added, [{ id: "another-family", name: "another-family" }]);
+	codexExtra = [];
+	step("a changed key or sign-out discards a pending list, while pi-ai renewal of the same sign-in still accepts it");
+
 	bulk = Array.from({ length: 503 }, (_, index) => ({ id: `bulk-${index + 3}` }));
 	const limited = resultOf(await providers.refresh({ id: "bulk" }), "bulk");
 	assert.equal(limited.added.length, 500);
@@ -366,10 +508,50 @@ try {
 	assert.equal(providers.models.getModel(endpoint.id, "endpoint-fresh")?.maxTokens, 500);
 	providers.seen(endpoint.id);
 	assert.equal((await row("endpoint-fresh"))?.new, undefined);
+	endpointMore = true;
+	endpointModels = [{ id: "endpoint-partial" }];
+	assert.equal(resultOf(await providers.refresh({ id: endpoint.id }), endpoint.id).added[0]?.id, "endpoint-partial");
+	assert.equal((await row("endpoint-fresh"))?.unlisted, undefined);
+	providers.removeModel(endpoint.id, "endpoint-partial");
+	endpointMore = false;
 	endpointModels = [];
 	assert.equal(resultOf(await providers.refresh({ id: endpoint.id }), endpoint.id).outcome, "same");
 	assert.equal((await row("endpoint-fresh"))?.unlisted, true);
 	assert.equal((await row("already"))?.unlisted, undefined);
+	const changedEndpoint = {
+		...endpoint,
+		baseUrl: `${origin}/endpoint-edited/v1`,
+		key: "endpoint-new-fixture-key",
+		models: [
+			{ id: "already", found: "refresh" as const, new: true as const, unlisted: true as const, maxTokens: 7, reasoning: true, thinkingLevels: ["high"] },
+			{ id: "endpoint-fresh", name: "Edited endpoint model", contextWindow: 4000, reasoning: true, vision: true, maxTokens: 42, new: true as const, thinkingLevels: ["low"] },
+		],
+	};
+	const endpointFile = join(home, "endpoints.json");
+	const savedEndpoints = readFileSync(endpointFile, "utf8");
+	mkdirSync(`${endpointFile}.new`);
+	try {
+		await assert.rejects(providers.saveEndpoint(changedEndpoint));
+		assert.equal(readFileSync(endpointFile, "utf8"), savedEndpoints);
+		assert.equal(providers.models.getModel(endpoint.id, "endpoint-fresh")?.baseUrl, endpoint.baseUrl);
+	} finally { rmSync(`${endpointFile}.new`, { recursive: true }); }
+	asked.length = 0;
+	const pendingKey = gate();
+	keyWrite = pendingKey;
+	const save = providers.saveEndpoint(changedEndpoint);
+	let duringSave: Promise<RefreshResult>;
+	try {
+		await pendingKey.started.promise;
+		duringSave = providers.refresh({ id: endpoint.id });
+		await turn();
+		assert.equal(asked.length, 0, "refresh must not ask while the paired config and key are being saved");
+	} finally { keyWrite = undefined; pendingKey.release.resolve(); }
+	const saved = await save;
+	await duringSave!;
+	assert.deepEqual(asked.map((a) => [a.path, a.headers.authorization]), [["/endpoint-edited/v1/models", "Bearer endpoint-new-fixture-key"]]);
+	assert.deepEqual(saved.models.map((m) => [m.found, m.new, m.unlisted, m.maxTokens, m.thinkingLevels]), [[undefined, undefined, undefined, undefined, undefined], ["refresh", undefined, true, 500, ["off", "high"]]]);
+	assert.equal((await row("endpoint-fresh"))?.name, "Edited endpoint model");
+	assert.throws(() => providers.removeModel(endpoint.id, "already"), /was not added by hand/);
 	providers.removeModel(endpoint.id, "endpoint-fresh");
 	assert.equal(await row("endpoint-fresh"), undefined);
 	step("a round adds at most 500 per provider; a custom endpoint keeps its own additions and honors an empty list");
@@ -386,6 +568,7 @@ try {
 	let rounds = 0;
 	process.env.PI2_TEST_MODELLISTS_KEY = "environment-fixture-key";
 	asked.length = 0;
+	dynamicError = true;
 	const started = nextTimer();
 	const stop = startDailyRefresh(providers, {
 		clock: () => now,
@@ -421,6 +604,8 @@ try {
 		assert.equal(asked.some((a) => a.path === "/env/v1/models" || a.path === "/keyless/v1/models"), false);
 		assert.equal(log.filter((line) => line.startsWith("refreshing bulk's list")).length, 3);
 		assert.ok(log.some((line) => line.includes(failed.why!)));
+		assert.ok(log.includes("refreshing dynamic's list of models failed: pi² could not refresh its list of models."));
+		assert.doesNotMatch(log.join("\n"), /opaque-library-error|shortened creden/);
 		noSecrets(log);
 		stop();
 		assert.equal(timer, undefined);
@@ -432,6 +617,38 @@ try {
 		delete process.env.PI2_TEST_MODELLISTS_KEY;
 	}
 	step("the daily round starts once, runs when due after sleep, stops cleanly, and uses stored credentials only");
+
+	const pendingRound = deferred<RefreshResult>();
+	let ownedSignal: AbortSignal | undefined;
+	let published = 0, armed = 0;
+	const stopPending = startDailyRefresh({ refreshStored: (signal) => {
+		ownedSignal = signal;
+		return pendingRound.promise;
+	} }, { setTimer: () => { armed++; return () => {}; }, log: () => {}, onRefreshed: () => { published++; } });
+	stopPending();
+	assert.equal(ownedSignal?.aborted, true);
+	pendingRound.resolve({ at: 0, providers: [] });
+	await turn();
+	assert.deepEqual([published, armed], [0, 0]);
+
+	let wakeAgain: (() => void) | undefined;
+	let clock = 0, reports = 0, logCalls = 0;
+	const stopThrowing = startDailyRefresh({ refreshStored: async () => ({ at: clock, providers: [failed] }) }, {
+		clock: () => clock,
+		setTimer: (wake) => { wakeAgain = wake; return () => {}; },
+		log: async () => { logCalls++; throw new Error("test logger failure"); },
+		onRefreshed: () => { reports++; throw new Error("test publication failure"); },
+	});
+	try {
+		await turn();
+		assert.deepEqual([reports, logCalls], [1, 2]);
+		clock += day;
+		assert.ok(wakeAgain);
+		wakeAgain();
+		await turn();
+		assert.deepEqual([reports, logCalls], [2, 4]);
+	} finally { stopThrowing(); }
+	step("stopping a pending daily round suppresses publication and rearm; throwing callbacks cannot stop the next round");
 } finally {
 	standIn.close();
 }

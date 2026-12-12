@@ -1,13 +1,15 @@
 // Model access: every built-in pi-ai provider, the user's own endpoints, and a scripted demo model.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
 	type AnyModel,
 	type Api,
 	type AuthInteraction,
+	type Credential,
 	createProvider,
 	type CredentialStore,
 	getSupportedThinkingLevels,
@@ -26,7 +28,7 @@ import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { isAttachmentBlock } from "./attachments.ts";
 import type { LocalSetup } from "./localengine.ts";
-import { endpointLister, FileModelsStore, type ListedModel, listerFor, scrubListingText } from "./modellists.ts";
+import { endpointLister, FileModelsStore, type ListedModel, type ListedModels, listerFor, scrubListingText } from "./modellists.ts";
 import { separateStreamingCalls } from "./modelcalls.ts";
 import { plainProviderError } from "./providererror.ts";
 import { placingPromptChanges } from "./promptchanges.ts";
@@ -94,6 +96,23 @@ type ProviderRefresh = {
 };
 export type RefreshResult = { at: number; providers: ProviderRefresh[] };
 const MAX_REFRESH_ADDITIONS = 500;
+const REFRESH_FAILED = "pi² could not refresh its list of models.";
+
+function saveModelsFile(path: string, value: unknown): void {
+	const temporary = `${path}.new`;
+	writeFileSync(temporary, JSON.stringify(value, null, "\t"), { mode: 0o600 });
+	renameSync(temporary, path);
+}
+
+function sameCredential(before: Credential | undefined, after: Credential | undefined): boolean {
+	if (before?.type === "oauth" && after?.type === "oauth") {
+		return before.access === after.access || (Boolean(before.refresh) && before.refresh === after.refresh)
+			|| (typeof before.accountId === "string" && before.accountId !== "" && before.accountId === after.accountId);
+	}
+	return isDeepStrictEqual(before, after);
+}
+
+type RefreshCredential = { accepted: (Credential | undefined)[]; changed: boolean };
 
 /** What a provider said when asked which models its credential can use. */
 export type Listing = {
@@ -762,6 +781,8 @@ export class Providers {
 	readonly #credentials: CredentialStore;
 	readonly #endpointsPath: string;
 	#endpoints: EndpointConfig[];
+	readonly #savingEndpoints = new Map<string, Promise<EndpointConfig>>();
+	readonly #refreshCredentials = new Map<string, RefreshCredential>();
 	readonly #deviceId: () => string;
 	/** Each built-in provider as the library made it, without the models added by hand: its catalog. */
 	readonly #catalogs = new Map<string, Provider>();
@@ -811,7 +832,19 @@ export class Providers {
 			// Every built-in provider is a plain object of functions; one that is not is left as it is, without added models.
 			if (typeof provider.getModels !== "function" || Object.getPrototypeOf(provider) !== Object.prototype) continue;
 			this.#catalogs.set(provider.id, provider);
-			this.models.setProvider(withAddedModels(provider, () => this.#builtModels(provider.id)));
+			const wrapped = withAddedModels(provider, () => this.#builtModels(provider.id));
+			const oauth = wrapped.auth.oauth;
+			if (oauth === undefined) this.models.setProvider(wrapped);
+			else {
+				// A renewal may rotate both tokens. Track pi-ai's renewals, not new sign-ins, while a list is in flight.
+				const refresh: typeof oauth.refresh = async (before, signal) => {
+					const renewed = await oauth.refresh(before, signal);
+					const check = this.#refreshCredentials.get(provider.id);
+					if (check?.accepted.some((credential) => sameCredential(credential, before))) check.accepted.push(renewed);
+					return renewed;
+				};
+				this.models.setProvider({ ...wrapped, auth: { ...wrapped.auth, oauth: { ...oauth, refresh } } });
+			}
 		}
 		this.giveWay();
 		this.models.setProvider(demoProvider());
@@ -886,14 +919,23 @@ export class Providers {
 			for (const entry of entries) if (known.has(entry.id)) forgotten.push({ provider: providerId, id: entry.id });
 		}
 		if (forgotten.length > 0) {
+			const before = this.#added;
+			this.#added = { ...before };
 			for (const { provider, id } of forgotten) {
-				const fromRefresh = this.#added[provider]!.find((entry) => entry.id === id)?.found === "refresh";
 				this.#added[provider] = this.#added[provider]!.filter((entry) => entry.id !== id);
 				if (this.#added[provider]!.length === 0) delete this.#added[provider];
+			}
+			try {
+				this.#persistAdded();
+			} catch (error) {
+				this.#added = before;
+				throw error;
+			}
+			for (const { provider, id } of forgotten) {
 				this.#built.delete(provider);
+				const fromRefresh = before[provider]!.find((entry) => entry.id === id)?.found === "refresh";
 				if (only === undefined) this.#log(`${provider}/${id} was ${fromRefresh ? "added by a refresh" : "added by hand"} and is now in the provider's own list, which takes its place`);
 			}
-			this.#persistAdded();
 		}
 		return forgotten;
 	}
@@ -1031,7 +1073,7 @@ export class Providers {
 			if ("cannot" in where) throw new Error(where.cannot);
 			asked = where.url;
 			const headers = Object.fromEntries(Object.entries(auth.auth.headers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
-			listed = await where.list({ apiKey: auth.auth.apiKey, headers }, signal);
+			({ models: listed } = await where.list({ apiKey: auth.auth.apiKey, headers }, signal));
 			this.#listed.set(providerId, new Map(listed.map((model) => [model.id, model])));
 			this.#log(`asked ${catalog.name} for its models at ${new URL(where.url).origin}: ${listed.length} listed`);
 		}
@@ -1083,80 +1125,97 @@ export class Providers {
 	async #runRefresh(id: string | undefined, storedOnly: boolean, signal: AbortSignal): Promise<RefreshResult> {
 		const at = Date.now();
 		if (storedOnly) await this.models.refresh({ allowNetwork: false, signal });
-		const providers = this.models.getProviders().filter((provider) => provider.id !== DEMO_PROVIDER && provider.id !== LOCAL_PROVIDER && (id === undefined || provider.id === id));
-		const results = await Promise.all(providers.map(async (provider) => {
-			const result = await this.#refreshOne(provider, storedOnly, signal);
+		const ids = new Set([...this.models.getProviders().map((provider) => provider.id), ...this.#savingEndpoints.keys()]);
+		const selected = [...ids].filter((one) => one !== DEMO_PROVIDER && one !== LOCAL_PROVIDER && (id === undefined || one === id));
+		const results = await Promise.all(selected.map(async (providerId) => {
+			const result = await this.#refreshOne(providerId, storedOnly, signal);
 			if (result !== undefined && !signal.aborted) {
-				this.#refreshed.set(provider.id, { refreshedAt: at, ...(result.outcome === "failed" ? { refreshFailed: result.why } : {}) });
+				this.#refreshed.set(providerId, { refreshedAt: at, ...(result.outcome === "failed" ? { refreshFailed: result.why } : {}) });
 			}
 			return result;
 		}));
 		return { at, providers: results.filter((result) => result !== undefined) };
 	}
 
-	async #refreshOne(provider: Provider, storedOnly: boolean, signal: AbortSignal): Promise<ProviderRefresh | undefined> {
-		const { id, name } = provider;
-		const endpoint = this.#endpoints.find((e) => e.id === id);
+	async #refreshOne(id: string, storedOnly: boolean, signal: AbortSignal): Promise<ProviderRefresh | undefined> {
+		const endpointNow = () => this.#endpoints.find((e) => e.id === id);
+		let endpoint: EndpointConfig | undefined, stored: Credential | undefined;
+		while (!signal.aborted) {
+			const saving = this.#savingEndpoints.get(id);
+			if (saving !== undefined) {
+				try { await saving; } catch { return; }
+				continue;
+			}
+			endpoint = endpointNow();
+			try { stored = await this.#credentials.read(id, { signal }); } catch { return; }
+			if (!this.#savingEndpoints.has(id) && endpointNow() === endpoint) break;
+		}
+		const provider = this.models.getProvider(id);
+		if (signal.aborted || provider === undefined || (storedOnly && stored === undefined)) return;
+		const { name } = provider;
 		const catalog = this.#catalogs.get(id);
 		const secrets: string[] = [];
 		const result: ProviderRefresh = { id, name, asked: null, outcome: "same", added: [], unplaced: [] };
+		const credential: RefreshCredential = { accepted: [stored], changed: false };
+		this.#refreshCredentials.set(id, credential);
+		const stillConnected = async () => {
+			const latest = await this.#credentials.read(id, { signal });
+			return !signal.aborted && !credential.changed && credential.accepted.some((prior) => sameCredential(prior, latest));
+		};
 		try {
-			const stored = await this.#credentials.read(id).catch(() => undefined);
-			if (signal.aborted || (storedOnly && stored === undefined)) return;
 			if (stored?.type === "api_key" && stored.key !== undefined) secrets.push(stored.key);
-			if (stored?.type === "oauth") secrets.push(stored.access, stored.refresh ?? "");
-			const check = await this.models.checkAuth(id, { signal });
+			if (stored?.type === "oauth") secrets.push(stored.access);
+			const check = endpoint === undefined ? await this.models.checkAuth(id, { signal }) : { type: "api_key" as const };
 			if (check === undefined) return;
 			const catalogModels = catalog?.getModels() ?? provider.getModels();
 			const lister = endpoint === undefined ? listerFor(id, name, catalogModels, check.type, undefined) : endpointLister(endpoint.baseUrl, name);
 			if ("cannot" in lister && provider.refreshModels === undefined) return { ...result, outcome: "cannot", why: lister.cannot };
-			const resolved = endpoint === undefined ? await this.models.getAuth(id, { signal }) : undefined;
-			if (endpoint === undefined && resolved === undefined) throw new Error(`Sign in to ${name} or add its key first.`);
+			const direct = !("cannot" in lister);
+			const resolved = direct && endpoint === undefined ? await this.models.getAuth(id, { signal }) : undefined;
+			if (direct && endpoint === undefined && resolved === undefined) throw new Error(`Sign in to ${name} or add its key first.`);
 			const auth = resolved?.auth;
 			const apiKey = endpoint === undefined ? auth?.apiKey : stored?.type === "api_key" ? stored.key : undefined;
 			// A stored but unusable credential must not let a daily round fall back to a key in the environment.
-			if (storedOnly && stored?.type === "api_key" && apiKey !== stored.key) return;
+			if (direct && storedOnly && stored?.type === "api_key" && apiKey !== stored.key) return;
 			const headers = Object.fromEntries(Object.entries(auth?.headers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
 			if (apiKey !== undefined) secrets.push(apiKey);
 			for (const [header, value] of Object.entries(headers)) secrets.push(header, value, value.replace(/^Bearer /i, ""));
 			const where = endpoint === undefined && auth?.baseUrl !== undefined && !("cannot" in lister) ? listerFor(id, name, catalogModels, check.type, auth.baseUrl) : lister;
-			let listed: ListedModel[] | undefined;
+			let listed: ListedModels | undefined;
 			if (!("cannot" in where)) {
+				if (endpoint === undefined && !(await stillConnected())) return;
 				result.asked = new URL(where.url).origin;
 				listed = await where.list({ apiKey, headers, forRefresh: true }, signal);
 			}
-			signal.throwIfAborted();
+			if (!(await stillConnected())) return;
 			// If a provider has both ways to list, don't publish a changed catalog when the direct request failed.
 			if (provider.refreshModels !== undefined) {
-				const refreshed = await this.models.refresh({ providers: [id], force: !storedOnly, signal });
-				const failed = refreshed.errors.get(id);
-				if (failed !== undefined) throw failed;
+				const refreshed = await this.models.refresh({ providers: [id], force: !storedOnly, signal }).catch(() => undefined);
+				// pi-ai may already have shortened or copied an opaque secret into its error.
+				if (refreshed === undefined || refreshed.errors.has(id)) throw new Error(REFRESH_FAILED);
+				if (!(await stillConnected())) return;
 			}
-			signal.throwIfAborted();
-			if (endpoint !== undefined && !this.#endpoints.includes(endpoint)) throw new Error("The endpoint changed while pi² was asking for its models.");
+			if (endpoint !== undefined && (this.#savingEndpoints.has(id) || !this.#endpoints.includes(endpoint))) throw new Error("The endpoint changed while pi² was asking for its models.");
 			if (provider.refreshModels !== undefined) this.#giveWay(id);
 			if (listed !== undefined) {
-				const safeList = new Map<string, ListedModel>();
-				for (const model of listed) {
-					const safeId = scrubListingText(model.id, secrets);
-					if (safeId !== model.id || /^(?:sk|pk|rk)-[\w-]{8,}$/i.test(safeId)) continue;
-					const safeName = model.name === undefined ? undefined : plainProviderError(scrubListingText(model.name, secrets));
-					safeList.set(safeId, { ...model, name: safeName || undefined });
-				}
-				if (endpoint !== undefined) this.#refreshEndpoint(endpoint, safeList, result);
-				else if (catalog !== undefined) this.#refreshAdded(catalog, safeList, result, provider.auth.oauth?.isSubscription === true && check.type === "oauth");
-				else for (const model of safeList.values()) if (!catalogModels.some((known) => known.id === model.id)) result.unplaced.push({ id: model.id, name: model.name ?? model.id });
+				const byId = new Map(listed.models.map((model) => [model.id, model]));
+				if (endpoint !== undefined) this.#refreshEndpoint(endpoint, byId, result, listed.complete);
+				else if (catalog !== undefined) this.#refreshAdded(catalog, byId, result, listed.complete, provider.auth.oauth?.isSubscription === true && check.type === "oauth");
+				else for (const model of byId.values()) if (!catalogModels.some((known) => known.id === model.id)) result.unplaced.push({ id: model.id, name: model.name ?? model.id });
 			}
 			if (result.added.length > 0 || result.unplaced.length > 0) result.outcome = "new";
 			return result;
 		} catch (error) {
-			if (signal.aborted) return;
-			const why = plainProviderError(scrubListingText(error instanceof Error ? error.message : "", secrets)) || "pi² could not refresh its list of models.";
+			if (signal.aborted || !(await stillConnected().catch(() => false))) return;
+			const why = error instanceof Error && error.message === REFRESH_FAILED ? REFRESH_FAILED
+				: plainProviderError(scrubListingText(error instanceof Error ? error.message : "", secrets)) || REFRESH_FAILED;
 			return { id, name, asked: result.asked, outcome: "failed", added: [], unplaced: [], why };
+		} finally {
+			this.#refreshCredentials.delete(id);
 		}
 	}
 
-	#refreshAdded(catalog: Provider, listed: Map<string, ListedModel>, result: ProviderRefresh, subscription: boolean): void {
+	#refreshAdded(catalog: Provider, listed: Map<string, ListedModel>, result: ProviderRefresh, complete: boolean, subscription: boolean): void {
 		const { id } = catalog;
 		const models = catalog.getModels();
 		const before = this.#added[id] ?? [];
@@ -1167,7 +1226,7 @@ export class Providers {
 			let valid = false;
 			try { valid = checkModelId(said.id) === said.id; } catch {}
 			const nearest = valid ? nearestModel(said.id, models) : undefined;
-			if (nearest?.sameFamily !== true) {
+			if (nearest === undefined || (!subscription && !nearest.sameFamily)) {
 				result.unplaced.push({ id: said.id, name: said.name ?? said.id });
 				continue;
 			}
@@ -1179,8 +1238,8 @@ export class Providers {
 			const choices = { id: said.id, ...settings };
 			entries.push({ ...choices, addedAt: Date.now(), model: buildAdded(nearest.model, choices, id), found: "refresh", new: true });
 		}
-		const updated = before.map((entry) => this.#withListingMark(entry, listed.has(entry.id)));
-		if (entries.length > 0 && !subscription) this.#hideNewModels(id, entries.map((entry) => entry.id));
+		const updated = complete ? before.map((entry) => this.#withListingMark(entry, listed.has(entry.id))) : before;
+		if (entries.length > 0 && !subscription) this.#hideRefreshAdditions(id, entries);
 		if (entries.length > 0 || updated.some((entry, index) => entry !== before[index])) this.#saveAdded(id, [...updated, ...entries], entries.length > 0);
 		this.#listed.set(id, listed);
 		result.added = entries.map(({ id, name }) => ({ id, name }));
@@ -1194,9 +1253,9 @@ export class Providers {
 		return updated;
 	}
 
-	#refreshEndpoint(endpoint: EndpointConfig, listed: Map<string, ListedModel>, result: ProviderRefresh): void {
+	#refreshEndpoint(endpoint: EndpointConfig, listed: Map<string, ListedModel>, result: ProviderRefresh, complete: boolean): void {
 		const known = new Set(endpoint.models.map((model) => model.id));
-		const models = endpoint.models.map((model) => this.#withListingMark(model, listed.has(model.id)));
+		const models = endpoint.models.map((model) => complete ? this.#withListingMark(model, listed.has(model.id)) : model);
 		for (const model of listed.values()) {
 			if (known.has(model.id)) continue;
 			if (result.added.length >= MAX_REFRESH_ADDITIONS) {
@@ -1207,8 +1266,14 @@ export class Providers {
 			models.push({ id, name, contextWindow, maxTokens, vision, thinkingLevels, reasoning: thinkingLevels?.some((level) => level !== "off"), found: "refresh", new: true });
 			result.added.push({ id, name: name ?? id });
 		}
-		if (result.added.length > 0) this.#hideNewModels(endpoint.id, result.added.map((model) => model.id));
+		if (result.added.length > 0) this.#hideRefreshAdditions(endpoint.id, result.added);
 		if (models.some((model, index) => model !== endpoint.models[index])) this.#updateEndpointModels(endpoint, models);
+	}
+
+	#hideRefreshAdditions(id: string, models: readonly { id: string }[]): void {
+		// Hide first, so new models are never offered before the preference is saved. If the model write fails,
+		// the unused ids stay hidden; the next successful refresh adds them with that same default.
+		this.#hideNewModels(id, models.map((model) => model.id));
 	}
 
 	/** Clear this provider's New badges, keeping the model and its menu setting. */
@@ -1270,9 +1335,7 @@ export class Providers {
 		const model = buildAdded(template, choices, input.provider);
 		const earlier = this.#added[input.provider]?.find((entry) => entry.id === id);
 		const entry: AddedModel = { ...choices, basedOn: template.id, addedAt: earlier?.addedAt ?? Date.now(), model };
-		this.#added[input.provider] = [...(this.#added[input.provider] ?? []).filter((e) => e.id !== id), entry];
-		this.#built.delete(input.provider);
-		this.#persistAdded();
+		this.#saveAdded(input.provider, [...(this.#added[input.provider] ?? []).filter((e) => e.id !== id), entry], true);
 		this.#log(`${earlier === undefined ? "added" : "changed"} ${input.provider}/${id} by hand, based on ${template.id}`);
 		return this.#info(this.#builtModels(input.provider).find((m) => m.id === id)!);
 	}
@@ -1329,7 +1392,7 @@ export class Providers {
 	}
 
 	#persistAdded(): void {
-		writeFileSync(this.#addedPath, JSON.stringify(this.#added, null, "\t"));
+		saveModelsFile(this.#addedPath, this.#added);
 	}
 
 	/** Whether absence from the provider's list keeps this model out of new picks, regardless of the person's setting. */
@@ -1405,18 +1468,29 @@ export class Providers {
 	async setKey(providerId: string, key: string): Promise<void> {
 		if (this.models.getProvider(providerId) === undefined) throw new Error(`Unknown provider: ${providerId}`);
 		if (key.trim() === "") throw new Error("The key is empty");
+		this.#credentialChanged(providerId);
 		await this.#credentials.modify(providerId, async () => ({ type: "api_key", key: key.trim() }));
+		this.#credentialChanged(providerId);
 	}
 
 	async logout(providerId: string): Promise<void> {
+		this.#credentialChanged(providerId);
 		await this.models.logout(providerId);
+		this.#credentialChanged(providerId);
+	}
+
+	#credentialChanged(providerId: string): void {
+		const check = this.#refreshCredentials.get(providerId);
+		if (check !== undefined) check.changed = true;
 	}
 
 	/** Subscription or OAuth sign-in. pi-ai drives the flow and stores the credential. */
 	async login(providerId: string, interaction: AuthInteraction): Promise<void> {
 		const provider = this.models.getProvider(providerId);
 		if (provider?.auth.oauth === undefined) throw new Error(`${providerId} has no sign-in flow`);
+		this.#credentialChanged(providerId);
 		await this.models.login(providerId, "oauth", interaction, { getDeviceId: this.#deviceId, agentName: "pi2" });
+		this.#credentialChanged(providerId);
 	}
 
 	// ---- The user's own endpoints
@@ -1427,28 +1501,52 @@ export class Providers {
 		if (name === "") throw new Error("Give the endpoint a name");
 		if (!/^https?:\/\/\S+$/.test(baseUrl)) throw new Error("The base URL must start with http:// or https://");
 		if (!ENDPOINT_APIS.includes(input.api as EndpointApi)) throw new Error(`Unknown API style: ${input.api}`);
-		const models = input.models.filter((m) => typeof m.id === "string" && m.id.trim() !== "");
-		if (models.length === 0) throw new Error("Add at least one model");
+		const askedModels = input.models.filter((m) => typeof m?.id === "string" && m.id.trim() !== "");
+		if (askedModels.length === 0) throw new Error("Add at least one model");
 		let id = input.id;
 		if (id === undefined) {
 			const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "endpoint";
 			id = `custom-${slug}`;
-			for (let n = 2; this.models.getProvider(id) !== undefined; n++) id = `custom-${slug}-${n}`;
-		} else if (!this.#endpoints.some((e) => e.id === id)) {
+			for (let n = 2; this.models.getProvider(id) !== undefined || this.#savingEndpoints.has(id); n++) id = `custom-${slug}-${n}`;
+		} else if (!this.#endpoints.some((e) => e.id === id) && !this.#savingEndpoints.has(id)) {
 			throw new Error(`Unknown endpoint: ${id}`);
 		}
-		const config: EndpointConfig = { id, name, baseUrl, api: input.api as EndpointApi, models };
-		this.#endpoints = [...this.#endpoints.filter((e) => e.id !== id), config];
-		this.#persist();
-		this.models.setProvider(endpointProvider(config));
-		if (input.key !== undefined && input.key.trim() !== "") await this.setKey(id, input.key);
-		return config;
+		const endpointId = id;
+		const prior = this.#savingEndpoints.get(endpointId);
+		const saving = Promise.resolve().then(async () => {
+			await prior?.catch(() => {});
+			const previous = this.#endpoints.find((e) => e.id === endpointId);
+			const models = askedModels.map(({ id, name, contextWindow, reasoning, vision }) => {
+				const known = previous?.models.find((m) => m.id === id);
+				const kept = known?.found === "refresh"
+					? { found: known.found, new: known.new, unlisted: known.unlisted, maxTokens: known.maxTokens, thinkingLevels: known.thinkingLevels }
+					: {};
+				return { id, name, contextWindow, reasoning, vision, ...kept };
+			});
+			const config: EndpointConfig = { id: endpointId, name, baseUrl, api: input.api as EndpointApi, models };
+			const provider = endpointProvider(config);
+			this.#saveEndpoints([...this.#endpoints.filter((e) => e.id !== endpointId), config]);
+			try {
+				if (input.key !== undefined && input.key.trim() !== "") {
+					await this.#credentials.modify(endpointId, async () => ({ type: "api_key", key: input.key!.trim() }));
+				}
+			} catch (error) {
+				this.#saveEndpoints(this.#endpoints.flatMap((e) => e !== config ? [e] : previous === undefined ? [] : [previous]));
+				throw error;
+			}
+			this.models.setProvider(provider);
+			return config;
+		}).finally(() => {
+			if (this.#savingEndpoints.get(endpointId) === saving) this.#savingEndpoints.delete(endpointId);
+		});
+		this.#savingEndpoints.set(endpointId, saving);
+		return saving;
 	}
 
 	async removeEndpoint(id: string): Promise<void> {
+		while (this.#savingEndpoints.has(id)) await this.#savingEndpoints.get(id)?.catch(() => {});
 		if (!this.#endpoints.some((e) => e.id === id)) throw new Error(`Unknown endpoint: ${id}`);
-		this.#endpoints = this.#endpoints.filter((e) => e.id !== id);
-		this.#persist();
+		this.#saveEndpoints(this.#endpoints.filter((e) => e.id !== id));
 		this.models.deleteProvider(id);
 		this.#refreshed.delete(id);
 		await this.#credentials.delete(id);
@@ -1479,18 +1577,12 @@ export class Providers {
 	#updateEndpointModels(endpoint: EndpointConfig, models: EndpointModel[]): void {
 		const updated = { ...endpoint, models };
 		const provider = endpointProvider(updated);
-		const before = this.#endpoints;
-		this.#endpoints = before.map((entry) => entry === endpoint ? updated : entry);
-		try {
-			this.#persist();
-		} catch (error) {
-			this.#endpoints = before;
-			throw error;
-		}
+		this.#saveEndpoints(this.#endpoints.map((entry) => entry === endpoint ? updated : entry));
 		this.models.setProvider(provider);
 	}
 
-	#persist(): void {
-		writeFileSync(this.#endpointsPath, JSON.stringify(this.#endpoints, null, "\t"));
+	#saveEndpoints(endpoints: EndpointConfig[]): void {
+		saveModelsFile(this.#endpointsPath, endpoints);
+		this.#endpoints = endpoints;
 	}
 }
