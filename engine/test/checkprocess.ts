@@ -36,7 +36,8 @@ function fixture(t: TestContext, names: string[] = []) {
 	const revisions = new Map(names.map((name) => [name, "v1"]));
 	const values = new Map<string, { revision: string; value: string | undefined }>(names.map((name) => [name, { revision: "v1", value: undefined }]));
 	const live = { lead: "fixture", folder: alias, revisions };
-	const spec = parseCommandSpec({ command, when: "changed", variables: names }, new Set(names));
+	const spec = names.includes("__CF_USER_TEXT_ENCODING") ? { command, when: "changed" as const, variables: names }
+		: parseCommandSpec({ command, when: "changed", variables: names }, new Set(names));
 	const binding = (dev = dir.dev) => bindCommand(spec, { lead: live.lead, directory: { realPath: folder, dev, ino: dir.ino }, variableRevisions: revisions }).handle;
 	const handle = binding();
 	const prepare = (prove: Parameters<typeof prepareCommandLaunch>[2] = () => live, bound = handle) => {

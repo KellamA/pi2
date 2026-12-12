@@ -125,7 +125,8 @@ export async function saveWakeup(deps: WakeupSettings, who: WakeupRequester, par
 		const { wakeup, withdrawn } = await saveWakeupIn(tx, draft!, undefined, { revision, binding: short ? old!.lastBinding : undefined, invalid });
 		if (withdrawn !== null) await withdrawNeed(tx, withdrawn);
 		const discarded = old !== undefined && revision !== wakeup.revision && await discardIn(tx, wakeup.id);
-		let asking = wakeup.asking;
+		let asking = wakeup.kind === "command" && wakeup.asking !== null
+			? await (await import("./checks.ts")).commandCheckAskingIn(tx, wakeup, await wakeSiteIn(tx, wakeup, true)) : wakeup.asking;
 		if (wakeup.revision !== revision && wakeup.on && wakeup.allowed === null) {
 			try {
 				const target = await wakeSiteIn(tx, wakeup, true);
@@ -175,10 +176,13 @@ async function narrow(deps: WakeupSettings, who: WakeupRequester, params: Record
 		if (deleting) {
 			if (!await deleteWakeupIn(tx, wake, id, revision, readGate)) throw unknownWake(id);
 		} else {
-			if (!await wakeSiteIn(tx, wake, true)) throw unknownWake(id);
+			const target = await wakeSiteIn(tx, wake, true);
+			if (target === undefined) throw unknownWake(id);
+			const waiting = wake.kind === "command" && wake.asking !== null
+				? await (await import("./checks.ts")).commandCheckAskingIn(tx, wake, target) : wake.asking;
 			(await readGate())();
 			if (items[id] !== wake || wake.revision !== revision) throw unknownWake(id);
-			if (wake.on || wake.asking !== null || wake.allowed !== null || wake.pending.length > 0) wake.revision++;
+			if (wake.on || waiting !== null || wake.allowed !== null || wake.pending.length > 0) wake.revision++;
 			Object.assign(wake, { on: false, allowed: null, asking: null, generation: wake.generation + 1,
 				nextRunAt: null, pending: [], updatedAt: Date.now() });
 		}
