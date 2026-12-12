@@ -9,7 +9,7 @@ import type { Engine, Feature } from "./features.ts";
 import { Needs, type NeedsDoc } from "./needs.ts";
 import { checkSwitchIn, PERMISSION_CHANGED, Projects, requireSwitch, type SwitchAsk, switchSiteIn } from "./projects.ts";
 import { Agents, Library, runsAs } from "./state.ts";
-import { aboveOf, directlyUnder, isWatcher, listNow, listOwner, listsOf, parseRef, pathOf, resolveItem, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, wireTeamsPart, type DeviceTarget, type Team, type WorkRef } from "./teams.ts";
+import { aboveOf, deviceSees, directlyUnder, isWatcher, listNow, listOwner, listsOf, parseRef, pathOf, resolveItem, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, wireTeamsPart, wireTeamsReport, type DeviceTarget, type Team, type WorkRef } from "./teams.ts";
 import { Wakes } from "./wakes.ts";
 
 export type Handoff = {
@@ -78,12 +78,16 @@ export type TeamEventRows<T> = { rows: T[]; omitted: number };
 type DeviceSees = (target: DeviceTarget) => boolean;
 let committedHandoffs: (() => Readonly<HandoffsDoc> | undefined) | undefined;
 
+function isMessageId(id: unknown): id is string {
+	return typeof id === "string" && /^m[1-9][0-9]{0,15}$/u.test(id) && Number(id.slice(1)) <= MAX_OPENING_MESSAGE;
+}
+
 /** Only live device-visible references on an already visible tool-result entry. */
 export function teamResultDetailsForDevice(value: unknown, sees: DeviceSees): TeamWriteResult["details"] {
 	if (typeof value !== "object" || value === null || Array.isArray(value) || !Object.hasOwn(value, "handoff") || !Object.hasOwn(value, "message")) return undefined;
 	const { handoff, message } = value as Record<string, unknown>;
 	if (typeof handoff !== "string" || !/^h[1-9][0-9]{0,14}$/u.test(handoff) ||
-		typeof message !== "string" || !/^m[1-9][0-9]{0,15}$/u.test(message) || Number(message.slice(1)) > MAX_OPENING_MESSAGE) return undefined;
+		!isMessageId(message)) return undefined;
 	const doc = committedHandoffs?.();
 	const row = doc?.handoffs?.[handoff], opener = doc?.messages?.[message];
 	if (row?.id !== handoff || !Array.isArray(row.thread) || row.thread[0] !== message ||
@@ -258,10 +262,14 @@ function watcherReportRow(row: Readonly<TeamMessage>, device: boolean): WatcherR
 }
 
 /** In this store, only a watcher's unasked report is addressed to the person. */
+function isWatcherReport(row: unknown): row is TeamMessage {
+	return isTeamMessage(row) && row.kind === "report" && row.to === "person" && row.handoff === null;
+}
+
 export function readWatcherReports(doc: Readonly<HandoffsDoc> | undefined, projectId: string, now: number, sees?: DeviceSees): TeamEventRows<WatcherReportRow> {
 	const candidates = Object.values(doc?.messages ?? {})
-		.filter((row) => isTeamMessage(row) && row.projectId === projectId && row.kind === "report" && row.to === "person" && row.handoff === null &&
-			keptForEvent(row.at, now) && (sees === undefined || sees({ team: row.from.team })))
+		.filter((row) => isWatcherReport(row) && row.projectId === projectId && keptForEvent(row.at, now) &&
+			(sees === undefined || sees({ team: row.from.team })))
 		.sort((a, b) => b.at - a.at || byIdNumber(b, a));
 	return boundedRows(candidates, 50, REPORT_BYTES, (row) => watcherReportRow(row, sees !== undefined));
 }
@@ -941,6 +949,16 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 		(_value, sees, site) => handoffRowsForDevice(snapshotAt(site), site.projectId, site.now, sees));
 	wireTeamsPart("reports", (id, site) => readWatcherReports(snapshotAt(site), id, site.now),
 		(_value, sees, site) => watcherReportsForDevice(snapshotAt(site), site.projectId, site.now, sees));
+	const unwireReport = wireTeamsReport(async (id, view, fromDevice) => {
+		if (!isMessageId(id)) return undefined;
+		// Read after the recipient's teams view. The event cache can deliberately keep the last good list after a failed refresh.
+		const doc = await engine.harness().snapshot(Handoffs, engine.context()).catch(() => undefined);
+		const messages = doc?.messages;
+		const row = messages !== undefined && messages !== null && Object.hasOwn(messages, id) ? messages[id] : undefined;
+		if (!isWatcherReport(row) || row.id !== id || !Object.hasOwn(view.projects, row.projectId) ||
+			(fromDevice && !deviceSees({ team: row.from.team, projectId: row.projectId }))) return undefined;
+		return { id, at: row.at, text: wellFormed(fromDevice ? maskForDevice(row.text, row.homeAt) : row.text), textBy: "agent" };
+	});
 	const send = (force: boolean) => {
 		announceHandoffs(force);
 		timer = setTimeout(() => {
@@ -1045,6 +1063,7 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 			observer?.detach();
 			linksReadable = false;
 			clearTimeout(timer);
+			unwireReport();
 			if (committedHandoffs === readCommitted) committedHandoffs = undefined;
 		},
 	};

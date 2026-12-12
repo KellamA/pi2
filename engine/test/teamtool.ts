@@ -1428,6 +1428,7 @@ await test("the preview offers the tool only to current leads; calls replay and 
 	const broadcasts: TeamsEvent[] = [];
 	let sendStarts = 0, holdReads = false, readsToFailure = 0;
 	const reads: (() => void)[] = [], logs: unknown[][] = [];
+	let unreadableLogs = 0;
 	const snapshot = ((...args: unknown[]) => {
 		if (args[0] === Projects) sendStarts++;
 		if (args[0] === Handoffs && readsToFailure > 0 && --readsToFailure === 0) {
@@ -1444,6 +1445,7 @@ await test("the preview offers the tool only to current leads; calls replay and 
 	const engine = { harness: () => ({ ...f, snapshot }), context: () => context, busy: (id: number) => id === 2, agents: () => ({}),
 		broadcast: (event: TeamsEvent) => broadcasts.push(event), log: (...args: unknown[]) => {
 			if (args[0] === "could not refresh team hand-offs and reports:" && args[1] === "fixture read failure") logs.push(args);
+			else if (String(args[0]).startsWith("the teams stored on this Mac cannot be read,")) unreadableLogs++;
 			else assert.fail(args.join(" "));
 		} } as unknown as Engine;
 	const teamsFeature = teams(host, engine);
@@ -1661,6 +1663,67 @@ await test("the preview offers the tool only to current leads; calls replay and 
 		await waitForSend("the latest read restores the untouched link", untouched);
 		assert.deepEqual(untouched(), opened.details);
 	}));
+	await t.test("teams.report reads whole committed watcher words, independent of the event's age and row caps", async () => {
+		const handlers = teamsFeature.handlers!;
+		const read = (params: Record<string, unknown>) => handlers["teams.report"]!(params);
+		const listTeams = () => handlers["teams.list"]!({}) as Promise<Omit<TeamsEvent, "event">>;
+		const absent = { message: "This report is no longer there." };
+		const now = Date.now(), at = now - 31 * 86_400_000;
+		const words = "x".repeat(19_995) + "😀\uD800 \uDC00";
+		assert.equal(words.length, 20_000);
+		const saved = { ...watcherReport, id: "m500", at: now, text: words };
+		await f.change(async (tx) => {
+			const doc = await tx.doc(Handoffs);
+			doc.messages[saved.id] = saved;
+			doc.messages.m501 = { ...saved, id: "m501", at, text: "Old but still stored" };
+			doc.messages.m502 = { ...saved, id: "m502", at: now - 60_000, text: "Beyond the newest fifty" };
+			doc.messages.m503 = { ...saved, id: "m503", handoff: "h1" };
+			doc.messages.m504 = { ...saved, id: "m504", to: root.team };
+			// Store a real candidate under a malformed id so the test does not only exercise lookup failure.
+			doc.messages.m0500 = { ...saved, id: "m0500" };
+			for (let i = 600; i < 650; i++) doc.messages[`m${i}`] = { ...watcherReport, id: `m${i}`, at: now - 1, text: "Newer" };
+		});
+		const preview = projections.readWatcherReports(await f.doc(), root.team, now);
+		assert.equal(preview.rows[0]?.textCut, true);
+		assert.equal(preview.rows.length, 50);
+		assert.ok(preview.rows.every(({ id }) => id !== "m501" && id !== "m502"));
+		const before = await f.doc();
+		assert.deepEqual(await read({ id: saved.id }), { id: saved.id, at: now, text: "x".repeat(19_995) + "😀\uFFFD \uFFFD", textBy: "agent" });
+		assert.deepEqual(await read({ id: "m501" }), { id: "m501", at, text: "Old but still stored", textBy: "agent" });
+		assert.deepEqual(await read({ id: "m502" }), { id: "m502", at: now - 60_000, text: "Beyond the newest fifty", textBy: "agent" });
+		for (const id of [opened.details!.message, "m503", "m504", "m9999", "m0500", "m12345678901234567", 500, null, undefined]) {
+			await assert.rejects(read({ id }), absent, JSON.stringify(id));
+		}
+		await assert.rejects(read({ id: saved.id, projectId: root.team }), { message: "teams.report takes only an id." });
+		assert.deepEqual(await f.doc(), before, "reading does not mark a report given or change storage");
+
+		const held = reads.length;
+		holdReads = true;
+		try {
+			await f.change(async (tx) => { delete (await tx.doc(Handoffs)).messages[saved.id]; });
+			await waitForSend("the event cache's read is held across the deletion", () => reads.length > held);
+		} finally { holdReads = false; }
+		try { await assert.rejects(read({ id: saved.id }), absent, "a committed deletion beats the event's kept snapshot"); }
+		finally { reads[held]!(); }
+
+		await f.change(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		await waitForSend("the preview is off", () => broadcasts.at(-1)?.preview === false);
+		assert.deepEqual(await read({ id: "m501" }), await listTeams());
+		const old = await f.snapshot(Teams, context);
+		try {
+			await f.change(async (tx) => {
+				const teams = await tx.doc(Teams);
+				teams.preview!.on = true;
+				Reflect.deleteProperty(teams.projects[root.team]!.teams[apiTeam]!, "withoutAsking");
+			});
+			await waitForSend("the unreadable teams were observed", () => unreadableLogs > 0);
+			const unreadable = { message: "The teams stored on this Mac cannot be read, so the teams preview stays off." };
+			await assert.rejects(listTeams(), unreadable);
+			await assert.rejects(read({ id: "m501" }), unreadable);
+		} finally {
+			await f.change(async (tx) => { Object.assign(await tx.doc(Teams), structuredClone(old), { preview: { on: true, at: now } }); });
+		}
+	});
 	assert.equal((await burst(14)).isError, undefined, "queue another event before testing stop");
 	const beforeStop = sendStarts;
 	await feature.stopping!();

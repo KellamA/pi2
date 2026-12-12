@@ -17,7 +17,7 @@ import { createHash, createHmac, generateKeyPairSync, type KeyObject, randomByte
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer, type Socket } from "node:net";
-import { tmpdir, totalmem } from "node:os";
+import { homedir, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
@@ -5021,12 +5021,17 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	const standingResult = join(teamsHome, "standing-result");
 	const transcriptFixtures = join(teamsHome, "transcript-fixtures");
 	const peerRestoreFails = join(teamsHome, "peer-restore-fails");
+	const reportHome = (process.env.HOME || homedir()).replace(/\/+$/, "");
+	// Plain ends make the masker compare the whole value: a scrubbed path cannot match without restoring homeAt.
+	const reportSecret = `aaaaaaaa${reportHome}/sensitive-report-endBBBBBBBB`;
 	const gate = join(teamsHome, "gate.mjs");
 	writeFileSync(
 		gate,
 		`import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { FEATURES } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "features.ts")).href)};
 FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind, phase) => { if (phase === "accept") appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n"); } }));
+import { knowSecrets } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "secrets.ts")).href)};
+knowSecrets("test:teams.report", [${JSON.stringify(reportSecret)}]);
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 import { ToolResultEntry } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
 import { Server } from "node:net";
@@ -5236,6 +5241,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 
 		// A lead, a member, a removed team and its member, and a property no projection names, stored with the engine stopped.
 		const { id: shop, conversation: teamChat } = await itsMac.call("projects.create", { folder: null });
+		const { id: otherProject } = await itsMac.call("projects.create", { folder: null });
 		await itsMac.call("projects.set", { id: shop, settings: { withoutAsking: { startAgents: true } } });
 		const scout = (await itsMac.call("projects.addAgent", { projectId: shop, template: "scout" })).id as string;
 		const forge = (await itsMac.call("projects.addAgent", { projectId: shop, template: "forge" })).id as string;
@@ -5274,6 +5280,15 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const visibleReport = { id: "m302", projectId: shop, from, to: "person", handoff: null,
 			kind: "report" as const, at, text: crossing(1_000, key), given: null };
 		const handoffs: HandoffsDoc = { next: 500, handoffs: { h202: handoff }, messages: { m302: visibleReport } };
+		const storedSecret = reportSecret.replace(reportHome, "~");
+		const firstWords = `${key}\n${storedSecret}\n~/notes\n`, filler = "p".repeat(1_000) + "\n";
+		const fullReport = { ...visibleReport, id: "m303", at: at - 31 * 86_400_000, text: firstWords + filler + firstWords,
+			homeAt: [firstWords.indexOf("~"), firstWords.lastIndexOf("~"), firstWords.length + filler.length + firstWords.indexOf("~"),
+				firstWords.length + filler.length + firstWords.lastIndexOf("~")] };
+		handoffs.messages[fullReport.id] = fullReport;
+		handoffs.messages.m304 = { ...fullReport, id: "m304", projectId: otherProject };
+		// A visible top team is not a visible sender for a report whose stored project is a different one.
+		handoffs.messages.m305 = { ...fullReport, id: "m305", from: { ...from, team: otherProject } };
 		Object.assign(handoff, { unlisted: "omit me" });
 		Object.assign(from, { unlisted: "omit me" });
 		const linked = { ...visibleReport, id: "m301", from: { ...from, team: shop }, to: web,
@@ -5355,6 +5370,22 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			assert.ok(json.includes(KEY_HIDDEN) && !json.includes("sk-ant-") && !json.includes("Z".repeat(12)) && Buffer.byteLength(json) <= limit);
 		}
 		step("teams from a phone: bounded hand-offs and watcher reports are projected before counting");
+		const fullParams = { id: fullReport.id };
+		const rawReport = { id: fullReport.id, at: fullReport.at, text: fullReport.text, textBy: "agent" };
+		const maskedWords = `${KEY_HIDDEN}\n${SECRET_HIDDEN}\n~/notes\n`;
+		assert.deepEqual((await phone.ask("teams.report", fullParams)).result, { ...rawReport, text: maskedWords + filler + maskedWords });
+		assert.deepEqual(await itsMac.call("teams.report", fullParams), rawReport);
+		const reportReply = ({ id: _id, ...reply }: Record<string, unknown>) => JSON.stringify(reply);
+		const missing = reportReply(await phone.ask("teams.report", { id: "m9999" }));
+		assert.equal(missing, JSON.stringify({ error: "This report is no longer there." }));
+		for (const id of ["m1", "m304", "m305", "m0303", "m12345678901234567", 303, null]) {
+			assert.equal(reportReply(await phone.ask("teams.report", { id })), missing, JSON.stringify(id));
+		}
+		assert.equal((await phone.ask("teams.report", { ...fullParams, projectId: shop })).error, "teams.report takes only an id.");
+		assert.equal((await second.inSession("s_no-such-session", "teams.report", fullParams)).error, OPEN_WITH_FACE_ID);
+		assert.deepEqual(await logOf("teams.report"), [], "neither accepted reads nor handler refusals enter the devices log");
+		assert.deepEqual(await mailbox(second, "teams.report", fullParams), { outcome: "refused", why: ONLY_ON_THE_MAC });
+		step("teams.report from a phone: masks whole watcher words and checks project and watcher, channel only; local app gets stored words");
 		const safeWake = { ...macEvent.wakeups[0] };
 		const safeWork = macEvent.wakeups[1];
 		assert.equal(safeWork.id, "u14", "the socket may see a wake-up tied to a list hidden from the phone");
@@ -5386,6 +5417,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			const greeted = await script.until("the script's safe greeting", () => script.events.teams?.projects?.[shop]);
 			assert.deepEqual(greeted, macEvent);
 			assert.deepEqual(await script.call("teams.list"), macListed);
+			assert.deepEqual(await script.call("teams.report", fullParams), rawReport, "the plain socket sees unmasked watcher words, like teams.list");
 			await assert.rejects(script.call("wakeups.runNow", { id: wake.id }), /Unknown wake-up: u12/);
 			await assert.rejects(script.call("schedules.runNow", { id: scheduleId }), /Only the person can answer this/);
 			assert.deepEqual((await phone.ask("wakeups.turnOff", { id: wake.id })).result, {});
@@ -5588,6 +5620,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.deepEqual((await phone.ask("teams.setPreview", { on: false })).result, {}, "off taken");
 		assert.deepEqual(await phone.teamsEvent(false), { event: "teams", preview: false, projects: {} }, "no hand-offs or watcher reports with preview off");
 		assert.deepEqual((await phone.ask("teams.list")).result, { preview: false, projects: {} });
+		assert.deepEqual((await phone.ask("teams.report", fullParams)).result, { preview: false, projects: {} });
 		step("teams from a phone: with only leads it is not sent, turning the preview off is taken");
 
 		// A stored team that cannot be read: the phone is told the fixed sentences, never the cause.
@@ -5602,6 +5635,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.deepEqual(await phone.teamsEvent(false), { event: "teams", preview: false, projects: {} }, "shown as if the preview were off");
 		const unreadable = "The teams stored on this Mac cannot be read, so the teams preview stays off.";
 		assert.equal((await phone.ask("teams.list")).error, unreadable);
+		assert.equal((await phone.ask("teams.report", fullParams)).error, unreadable);
 		assert.deepEqual((await phone.ask("teams.setPreview", { on: false })).result, {}, "turning it off is the way out");
 		assert.equal((await phone.ask("teams.setPreview", { on: true })).error, unreadable);
 		const failed = (await logOf("teams.setPreview"))[0]!;
