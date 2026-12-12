@@ -72,7 +72,7 @@ import { addCommandRule, agentRequests, saveAgent, wireAgentRequests } from "./a
 import { conversationRequests, wireConversationEvents } from "./conversationevents.ts";
 import { activityEvent, agentsEvent, announceActivity, announceInbox, inboxEvent, libraryEvent, wireAppEvents } from "./appevents.ts";
 import { compactionSettingsEvent, settingsRequests, wireSettingsRequests } from "./settingsrequests.ts";
-import { agentDefaultEvent, announceProviders, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, providersEvent, rememberModel, usable, wireDefaultModel } from "./defaultmodel.ts";
+import { agentDefaultEvent, announceProviders, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, providersEvent, rememberModel, sameModel, usable, wireDefaultModel } from "./defaultmodel.ts";
 import { followAgent, followedModel } from "./followmodel.ts";
 import { armSchedules, runScheduleNow, scheduleRequests, schedulesEvent, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "./scheduleruns.ts";
 import { agents, busyConversations, chatOf, conversationsWithWork, isSubChat, library, refreshBusy, rootOf, setAgents, setLibrary, setVersions, setWorking, versions, working } from "./indexes.ts";
@@ -951,7 +951,7 @@ async function createChat(given: unknown, client: Client): Promise<{ id: Convers
 	else {
 		const ref = given as Partial<ModelRef>;
 		if (typeof ref.provider !== "string" || typeof ref.modelId !== "string") throw new Error("model must be { provider, modelId }");
-		if (providers.models.getModel(ref.provider, ref.modelId) === undefined) throw new Error(`Unknown model: ${ref.provider}/${ref.modelId}`);
+		if (providers.models.getModel(ref.provider, ref.modelId) === undefined || providers.isUnlisted(ref.provider, ref.modelId)) throw new Error(`Unknown model: ${ref.provider}/${ref.modelId}`);
 		model = { provider: ref.provider, modelId: ref.modelId };
 		// A script may choose this chat's model, but may not change which model the person's next chat starts with.
 		if ((await mayAnswer(client)).allowed) rememberModel(model, true);
@@ -1394,7 +1394,10 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		// A model or a thinking level chosen for one conversation is its own from then on: in a project it no longer takes
 		// its agent's at each message (`ownModel`). The app chooses them for the agent there, never with this.
 		const chosen = params.model as ModelRef | undefined;
-		if (chosen !== undefined && providers.models.getModel(chosen.provider, chosen.modelId) === undefined) throw new Error(`Unknown model: ${chosen.provider}/${chosen.modelId}`);
+		if (chosen !== undefined && (providers.models.getModel(chosen.provider, chosen.modelId) === undefined ||
+			(providers.isUnlisted(chosen.provider, chosen.modelId) && !sameModel(chosen, (await harness.snapshot(AgentDoc, conv.id, context))?.model)))) {
+			throw new Error(`Unknown model: ${chosen.provider}/${chosen.modelId}`);
+		}
 		if (!chat && (chosen !== undefined || params.thinkingLevel !== undefined) && library.conversations[String(id)]?.ownModel !== true) {
 			await editMeta(conv.id, (meta) => void (meta.ownModel = true));
 		}
@@ -1795,8 +1798,12 @@ await harness.commit(async (tx) => {
 }, context);
 await refreshUsage();
 
-// Ask providers with stored credentials in the background; the first greeting need not wait for them.
-const stopDailyRefresh = startDailyRefresh(providers, { log, onRefreshed: () => providersMoved() });
+// A development fixture can have stored stand-in credentials without expecting any model requests.
+const testSuffix = testCopySuffix();
+const stopDailyRefresh = build !== null || testSuffix !== undefined || testSwitch("PI2_MODEL_REFRESH") === "1"
+	? startDailyRefresh(providers, { log, onRefreshed: () => providersMoved() })
+	: undefined;
+if (stopDailyRefresh === undefined) log("Automatic model refresh is off for this development engine.");
 
 // ---- Schedules
 
@@ -1815,7 +1822,6 @@ schedulesWatch.start(async (call) => {
 // Only test-copy starts an engine with this switch and the matching copy paths. The fixture implementation is
 // outside src, so an installed engine has neither the handler nor the module, even with the switch in its environment;
 // and a release engine never reads the switch (testswitches.ts).
-const testSuffix = testCopySuffix();
 const fixtureSource = new URL("../scripts/test-copy-fixture.ts", import.meta.url);
 if (testSuffix !== undefined && existsSync(fixtureSource)) {
 	const { fixtureSize, seedTranscript } = await import("../scripts/test-copy-fixture.ts");
@@ -1994,7 +2000,7 @@ async function stop(): Promise<void> {
 	// Scheduling delays inside this stop still count, just as they do toward the app's five-second restore deadline.
 	const began = performance.now();
 	stopLoginShell.abort(); // a shell too slow for start-up and still being listened to
-	stopDailyRefresh();
+	stopDailyRefresh?.();
 	stopRemote();
 	server.close();
 	for (const client of clients) client.socket.destroy();

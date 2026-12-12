@@ -401,7 +401,7 @@ writeFileSync(join(home, "added-models.json"), JSON.stringify({ openai: [storedE
 // Keys for real providers in the test's own environment are not passed on: nothing here may reach one.
 const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/(API_KEY|TOKEN|SECRET)/.test(name)));
 let log = "";
-function startEngine(): ChildProcess {
+function startEngine(modelRefresh = false): ChildProcess {
 	const loopbackOnly = `const original = globalThis.fetch;
 	globalThis.fetch = (input, init) => {
 		const url = new URL(input instanceof Request ? input.url : input);
@@ -412,7 +412,7 @@ function startEngine(): ChildProcess {
 		return original(input, init);
 	};`;
 	const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(loopbackOnly)}`, join(import.meta.dirname, "..", "src", "main.ts")], {
-		env: { ...environment, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "2000" },
+		env: { ...environment, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "2000", PI2_MODEL_REFRESH: modelRefresh ? "1" : undefined },
 		stdio: ["ignore", "ignore", "pipe"],
 	});
 	child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
@@ -423,7 +423,7 @@ function startEngine(): ChildProcess {
 }
 
 type Item = { kind: string; text: string; stop?: string; error?: string | null };
-type State = { busy: boolean; failure: { reason: string; detail: string | null } | null };
+type State = { busy: boolean; agent: { model: { provider: string; modelId: string }; thinkingLevel: string }; failure: { reason: string; detail: string | null } | null };
 type Shown = { provider: string; id: string; name: string; thinkingLevels: string[]; addedByHand?: boolean; hidden?: boolean; found?: string; new?: boolean; unlisted?: boolean };
 class Client extends EngineClient {
 	override conversations = new Map<number, { items: Item[]; state: State }>();
@@ -593,7 +593,10 @@ try {
 	await client.call("providers.setHiddenModels", { id: daily, hidden: [] });
 	const model = { provider: daily, modelId: "next-model" };
 	await client.call("settings.setAgentDefault", { model });
-	const { id: continuing } = await client.call("conversation.create", { model });
+	const { id: continuing } = await client.call("conversation.create", { chat: true, model });
+	const { id: pinned } = await client.call("agents.save", { agent: { name: "Pinned to the listed model", model } });
+	const demo = { provider: "demo", modelId: "demo-1" };
+	const { id: other } = await client.call("conversation.create", { chat: true, model: demo });
 	await client.call("conversation.open", { id: continuing });
 	giveRefreshList = false;
 	const all = await client.call("providers.refresh");
@@ -604,6 +607,14 @@ try {
 	assert.deepEqual(client.events.providers.defaultModel, { provider: "demo", modelId: "demo-1" });
 	await assert.rejects(client.call("settings.setAgentDefault", { model }), /Model is not available/);
 	await assert.rejects(client.call("chat.set", { defaultModel: model }), /Unknown model/);
+	const unknown = { message: `Unknown model: ${daily}/next-model` };
+	await assert.rejects(client.call("conversation.create", { chat: true, model }), unknown);
+	await assert.rejects(client.call("conversation.configure", { id: other, model }), unknown);
+	await client.call("conversation.configure", { id: continuing, model, thinkingLevel: "low" });
+	await client.until("the existing chat can keep its unlisted model while changing thinking", () => client.conversations.get(continuing)?.state.agent.thinkingLevel === "low");
+	const { id: started } = await client.call("conversation.create", { agentId: pinned });
+	await client.call("conversation.open", { id: started });
+	assert.deepEqual((await client.until("an agent starts on its saved model", () => client.conversations.get(started)?.state.agent.model)), model);
 	await client.call("submit", { id: continuing, text: "Continue on the unlisted model" });
 	assert.equal((await client.ended(continuing, 1)).state.failure, null);
 	assert.equal((await client.until("the refresh model's unpriced usage", () => client.usage.find((u) => u.key === `${daily}/next-model`))).unpriced, true);
@@ -620,8 +631,20 @@ try {
 	await store.modify("openai-codex", async () => ({ type: "oauth", access: "fixture-codex-access", refresh: "fixture-codex-refresh", accountId: "fixture-codex-id", expires: Date.now() + 86_400_000 }));
 	asked.length = 0;
 	log = "";
-	holdDaily = true;
 	engine = startEngine();
+	client = await Client.connect(engine, home);
+	await client.until("the stored endpoint in the development greeting", () => client.events.providers?.providers.some((p: any) => p.id === daily && p.status !== null));
+	client.close();
+	await stop(engine);
+	const offLine = "Automatic model refresh is off for this development engine.";
+	await until("the startup opt-out line", () => log.includes(offLine));
+	assert.equal(log.split(offLine).length - 1, 1);
+	assert.equal(asked.length, 0, "without the switch, no stand-in is asked at startup");
+	step("a development engine with stored credentials does not automatically ask providers without the switch");
+
+	log = "";
+	holdDaily = true;
+	engine = startEngine(true);
 	client = await Client.connect(engine, home);
 	await client.until("the Mac greeting while the startup round waits", () => client.events.providers);
 	assert.equal((await client.call("engine.info")).pid, engine.pid);
@@ -645,7 +668,7 @@ try {
 	await stop(engine);
 	finishDaily = undefined;
 	log = "";
-	engine = startEngine();
+	engine = startEngine(true);
 	client = await Client.connect(engine, home);
 	await client.until("startup listing in flight before stop", () => finishDaily);
 	client.close();
