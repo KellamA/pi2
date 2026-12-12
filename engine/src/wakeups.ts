@@ -16,7 +16,7 @@ import { leadSubmitGate, type WakeTarget, wakeTargetIn } from "./wakeadmission.t
 import { deleteWakeup, runWakeupNow, saveWakeup, turnOffWakeup, type WakeupRequester } from "./wakeuprequests.ts";
 import { wakeViewsIn } from "./wakeuprows.ts";
 import { Wakes, wakesEventOf } from "./wakes.ts";
-import { type BoundWake, createWakeRunner, type FindResult, finishRunIn, invalidateWakeRunsIn, type RunTicket } from "./wakeupruns.ts";
+import { type BoundWake, createWakeRunner, type FindResult, finishRunIn, invalidateWakeRunsIn, type RunRefusal, type RunTicket } from "./wakeupruns.ts";
 
 type Shown = { title: string; words: string; kind: string; spec: JsonObject; every: number; tell: "fired" | "found" };
 export type WakeScope = { projectId: string; team: string };
@@ -47,15 +47,24 @@ export const Wakeups = defineDoc<WakeupsDoc>({
 	kind: "pi2.wakeups", scope: "session", version: 1, initial: () => ({ items: {}, next: 1 }), checkpointWhen: () => true,
 });
 
-type WakeKind = {
+export type WakeKind = {
 	isCheck: boolean;
 	carriesOutsideText: boolean;
 	forDevice?(spec: WakeUp["spec"]): unknown;
 	putCardIn?(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget): Promise<WakeCard>;
 	check(tx: Tx, spec: WakeUp["spec"], team: WakeTarget): Promise<void>;
 	binding(tx: Tx, spec: WakeUp["spec"], team: WakeTarget): Promise<BoundWake>;
-	/** Recheck external identity against bound.handle immediately before spawning or calling; do not substitute a handle. */
-	run(ticket: RunTicket, bound: BoundWake, signal: AbortSignal): Promise<FindResult>;
+	/** Refuse before admission/claim if a kind-wide launch slot is busy. Must not yield. */
+	busy?(): boolean;
+	/** Private I/O before the claim, outside both the transaction and the generation gate. */
+	prepareRun?(ticket: RunTicket, bound: BoundWake, signal: AbortSignal): Promise<RunRefusal | { ok: true; prepared: unknown }>;
+	/** Recheck external identity synchronously before launching. `current` is proof, not a substitute for bound.handle. */
+	run(ticket: RunTicket, bound: BoundWake, signal: AbortSignal, launch?: { prepared: unknown; current: BoundWake }): Promise<FindResult>;
+	/** Only called for a complete success after the result transaction has rechecked the ticket. */
+	completeIn?(tx: Tx, ticket: RunTicket, result: Extract<FindResult, { found: string[] }>): Promise<FindResult>;
+	resetIn?(tx: Tx, wakeId: string): Promise<void>;
+	/** Opt in to staging bounded finds; the mark must succeed in the same commit as the queue write. */
+	markFoundIn?(tx: Tx, team: WakeTarget): Promise<void>;
 };
 /** A kind's deliberate, fixed refusal to show the person. Never put a spec or external diagnostic in it. */
 export class WakeKindRefusal extends Error {}
@@ -132,6 +141,7 @@ export async function saveWakeupIn(tx: Tx, draft: WakeDraft, by: WakeUp["created
 		lastRun: old?.lastRun ?? null, failures: 0, found: old === undefined ? [] : copy(old.found), pending: [],
 		createdAt: old?.createdAt ?? at, createdBy: old?.createdBy === undefined ? copy(by) : copy(old.createdBy), updatedAt: at,
 	};
+	if (old !== undefined) await kind.resetIn?.(tx, wakeup.id);
 	doc.items[wakeup.id] = wakeup;
 	return { wakeup: copy(wakeup), withdrawn: old?.asking ?? null };
 }

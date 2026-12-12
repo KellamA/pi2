@@ -28,6 +28,31 @@ defineWakeKind(draft.kind, checkKind);
 defineWakeKind("test-work", { ...checkKind, isCheck: false, carriesOutsideText: false });
 const card = (wake: WakeUp, id: string): WakeCard => ({ ...scope, id, wakeupId: wake.id, lead, revision: wake.revision, shown: shownOf(wake), binding: wake.lastBinding });
 
+const ResetTest = defineDoc<{ ids: string[] }>({ kind: "test.wakeupReset", scope: "session", version: 1, initial: () => ({ ids: [] }), checkpointWhen: () => true });
+await withWakeStore(async ({ commit, read, preview }) => {
+	const ids = await commit(projectIn);
+	await preview();
+	await commit((tx) => teamIn(tx, ids));
+	const kind = "checking-own-baseline";
+	let rejectReset = false;
+	defineWakeKind(kind, { ...checkKind, async resetIn(tx, id) {
+		(await tx.doc(ResetTest)).ids.push(id);
+		if (rejectReset) throw new Error("Cannot reset");
+	} });
+	const save = (fields: Partial<WakeDraft>) => commit((tx) => saveWakeupIn(tx, { ...draft, kind, ...fields }));
+	const { wakeup } = await save({});
+	await save({ id: wakeup.id });
+	assert.equal(await read().snapshot(ResetTest, BACKGROUND_CONTEXT), undefined, "no reset on create or no-op");
+	rejectReset = true;
+	await assert.rejects(save({ id: wakeup.id, title: "Edited" }), /Cannot reset/);
+	assert.equal(await read().snapshot(ResetTest, BACKGROUND_CONTEXT), undefined);
+	assert.equal((await read().snapshot(Wakeups, BACKGROUND_CONTEXT))?.items[wakeup.id]?.revision, wakeup.revision);
+	rejectReset = false;
+	await save({ id: wakeup.id, title: "Edited" });
+	assert.deepEqual((await read().snapshot(ResetTest, BACKGROUND_CONTEXT))?.ids, [wakeup.id]);
+	console.log("ok  revision changes reset a kind's baseline in the save transaction");
+});
+
 await withWakeStore(async ({ commit, read, restart, preview }) => {
 	const ids = await commit(projectIn);
 	await preview();
