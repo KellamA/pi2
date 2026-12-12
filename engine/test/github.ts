@@ -36,6 +36,7 @@ const shim = join(ghFolder, "gh");
 // Each says its process id first, which `exec` keeps, so that the test can wait for the last of them to end (#707).
 const mergeGate = join(ghFolder, "merge-check");
 const finishGate = join(ghFolder, "finish-check");
+const finishRestartGate = join(ghFolder, "finish-restart-check");
 const reviewGate = join(ghFolder, "review-standing");
 writeFileSync(shim, `#!/bin/sh
 echo $$ >> '${state}.started'
@@ -47,13 +48,16 @@ if [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 2 ] && [ -d '${mergeGate}' ]; th
         while [ -d '${mergeGate}' ] && [ ! -f '${mergeGate}/go' ]; do sleep 0.05; done
     fi
 fi
-if [ "$1" = issue ] && [ "$2" = view ] && [ -f '${finishGate}/number' ] && [ "$3" = "$(cat '${finishGate}/number')" ]; then
-    # Hold the backend's read after work has checked the switch and before its first intent.
-    if mkdir '${finishGate}/first' 2>/dev/null; then :
-    elif mkdir '${finishGate}/second' 2>/dev/null; then
-        if [ -f '${finishGate}/restart' ]; then echo $$ > '${state}.blocked'; fi
-        while [ -d '${finishGate}' ] && [ ! -f '${finishGate}/go' ]; do sleep 0.05; done
-    fi
+if [ "$1" = issue ] && [ "$2" = view ]; then
+    for gate in '${finishGate}' '${finishRestartGate}'; do
+        [ -f "$gate/number" ] && [ "$3" = "$(cat "$gate/number")" ] || continue
+        # Hold the backend's read after work has checked the switch and before its first intent.
+        if mkdir "$gate/first" 2>/dev/null; then :
+        elif mkdir "$gate/second" 2>/dev/null; then
+            if [ "$gate" = '${finishRestartGate}' ]; then echo $$ > '${state}.blocked'; fi
+            while [ -d "$gate" ] && [ ! -f "$gate/go" ]; do sleep 0.05; done
+        fi
+    done
 fi
 if [ "$1" = pr ] && [ "$2" = view ] && [ -f '${reviewGate}/number' ] && [ "$3" = "$(cat '${reviewGate}/number')" ]; then
     touch '${reviewGate}/reading'
@@ -1143,14 +1147,12 @@ try {
 	});
 
 	const unrecorded = await startFinish("Restart before the first finish intent", (number) => {
-		rmSync(finishGate, { recursive: true });
-		mkdirSync(finishGate);
-		writeFileSync(join(finishGate, "number"), String(number));
-		writeFileSync(join(finishGate, "restart"), "");
+		// Keep both gates until gh has drained; a child may still be creating a marker.
+		mkdirSync(finishRestartGate);
+		writeFileSync(join(finishRestartGate, "number"), String(number));
 	});
 	await closeWork(false);
 	await restartFinish();
-	rmSync(finishGate, { recursive: true });
 	const unadmitted = await denyResumedFinish(unrecorded);
 	assert.equal(unadmitted.asked, true);
 	refusal(unadmitted.result, /The person declined this action/);
