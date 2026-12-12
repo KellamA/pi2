@@ -1,0 +1,49 @@
+{
+  "event": "teams", "preview": true,
+  "projects": {
+    "p5": {
+      "depth": 2, "answerQuestions": false,
+      "members": {"inbox": "t-feedback", "reviews": "t-reviews", "editor": "t-reviews", "other": "t-other"},
+      "teams": [
+        {"id": "t-reviews", "projectId": "p5", "lead": "reviews", "above": "p5", "confirmedName": "Reviews",
+         "conversation": 53, "earlier": [], "list": "own", "ownedListId": "pi2:review-inbox",
+         "withoutAsking": {}, "madeBy": {"kind": "person"}, "createdAt": 1796515200000, "updatedAt": 1796601600000,
+         "level": 1, "listNow": "pi2:review-inbox", "folderNow": null, "effective": {}, "watcher": null, "sharedWithYou": []},
+        {"id": "t-feedback", "projectId": "p5", "lead": "inbox", "above": "t-reviews", "confirmedName": "Feedback",
+         "conversation": 51, "earlier": [49], "list": "above", "withoutAsking": {}, "madeBy": {"kind": "person"},
+         "createdAt": 1796515200000, "updatedAt": 1796601600000, "level": 2, "listNow": "pi2:review-inbox",
+         "folderNow": null, "effective": {}, "sharedWithYou": [], "watcherTools": ["Mail › Search"],
+         "watcher": {"why": ["The Mail server brings in outside text.", "Its conversation has read outside text."]},
+         "lookOver": "turn", "lookOverActive": "person"}
+      ],
+      "proposals": [
+        {"id": "q1", "projectId": "p5", "watcher": "t-feedback", "agentId": "inbox", "conversationId": 49,
+         "callId": "c1", "list": "pi2:review-inbox", "title": "Old feedback", "text": "A customer report.",
+         "at": 1796601599999, "state": "filed", "sameAs": null, "decision": {"by": "turn", "at": 1796601600000}},
+        {"id": "q2", "projectId": "p5", "watcher": "t-feedback", "agentId": "inbox", "conversationId": 51,
+         "callId": "c2", "list": "pi2:review-inbox", "title": "Today’s feedback", "text": "A customer report.",
+         "at": 1796601600000, "state": "dropped", "sameAs": null, "decision": {"by": "person", "at": 1796601605000}},
+        {"id": "q3", "projectId": "p5", "watcher": "t-feedback", "agentId": "inbox", "conversationId": 51,
+         "callId": "c3", "list": "pi2:review-inbox", "title": "Tomorrow’s feedback", "text": "A customer report.",
+         "at": 1796688000000, "state": "left", "sameAs": null, "decision": {"by": "turn", "at": 1796688000000}},
+        {"id": "q4", "projectId": "p5", "watcher": "t-other", "agentId": "other", "conversationId": 55,
+         "callId": "c4", "list": "pi2:p5", "title": "Other feedback", "text": "A customer report.",
+         "at": 1796601600000, "state": "left", "sameAs": null, "decision": {"by": "turn", "at": 1796601600000}}
+      ],
+      "lookOvers": [
+        {"watcher": "t-feedback", "conversation": 52, "proposals": ["q1"], "state": "finished", "at": 1796601600000},
+        {"watcher": "t-other", "conversation": 56, "proposals": ["q4"], "state": "finished", "at": 1796601600000}
+      ],
+      "spend": {
+        "day": "2026-12-07",
+        "agents": {"inbox": {"cost": 0.3, "tokens": 500}, "reviews": {"cost": 0.9, "tokens": 600},
+                   "editor": {"cost": 1, "tokens": 700}, "other": {"cost": 7, "tokens": 800}},
+        "leads": {"inbox": {"cost": 0.3, "tokens": 500}, "reviews": {"cost": 0.9, "tokens": 600}},
+        "teams": {"t-feedback": {"own": {"cost": 0.3, "tokens": 500}, "total": {"cost": 0.3, "tokens": 500}},
+                  "t-reviews": {"own": {"cost": 1.9, "tokens": 1300}, "total": {"cost": 2.2, "tokens": 1800}},
+                  "p5": {"own": {"cost": 10, "tokens": 1000}, "total": {"cost": 30, "tokens": 3000}}},
+        "unattributed": {"cost": 20, "tokens": 4000}
+      }
+    }
+  }
+}

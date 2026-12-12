@@ -74,6 +74,7 @@ struct LeadPage: View {
                 LeadPageWakeUps(model: model, project: project, team: team)
                 LeadPageWithoutAsking(model: model, project: project, team: team)
                 LeadPageConversation(model: model, team: team, isSelected: { Self.selection(model).route == route })
+                LeadPageOutside(model: model, project: project, team: team)
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
