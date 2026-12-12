@@ -1,5 +1,11 @@
 {
   "event": "teams", "preview": true,
+  "expectedDetails": {
+    "top": "Does not hold: the Orchestrator's is off",
+    "intermediate": "Does not hold: API's is off",
+    "unknownBlocker": "Does not hold: the reason is not available.",
+    "unknownEffective": "What holds is not available."
+  },
   "projects": {
     "p3": {
       "depth": 3, "answerQuestions": false,

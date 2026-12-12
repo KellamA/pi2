@@ -67,6 +67,8 @@ func checkTeams29Conversation() {
     let context = try! JSONDecoder().decode(ContextSize.self, from: JSONSerialization.data(withJSONObject: event["context"]!))
     guard opened == ["p4#19", "p4#39"], transport.sent.count == baseline,
           LeadConversationFacts.earlierLabel(web) == "2 earlier conversations ›",
+          LeadConversationFacts.earlierLabel(paused) == "1 earlier conversation ›",
+          LeadConversationFacts.earlierLabel(missing) == "No earlier conversations",
           LeadConversationFacts.tokens(team: web, context: { $0 == 21 ? context : nil }) == "\(12480.formatted()) tokens",
           LeadConversationFacts.tokens(team: web, context: { _ in nil }) == nil,
           LeadConversationFacts.tokens(team: missing, context: { _ in context }) == nil,

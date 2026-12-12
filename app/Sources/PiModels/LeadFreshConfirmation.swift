@@ -44,7 +44,11 @@ public enum LeadConversationFacts {
     }
 
     public static func earlierLabel(_ team: TeamRow) -> String {
-        "\(team.earlier.count) earlier conversations ›"
+        switch team.earlier.count {
+        case 0: "No earlier conversations"
+        case 1: "1 earlier conversation ›"
+        case let count: "\(count) earlier conversations ›"
+        }
     }
 
     /// Open a conversation the engine keeps read-only, not a draft or today's conversation.

@@ -4,15 +4,19 @@ import SwiftUI
 #if PI2_DEVELOPMENT
 @MainActor
 struct LeadPageOutside: View {
+    enum Section { case outside, today }
+
     let model: AppModel
     let project: TeamsRow
     let team: TeamRow
+    let section: Section
     @State private var pictureCounts: [String: LeadWakeCounts]?
 
-    init(model: AppModel, project: TeamsRow, team: TeamRow) {
+    init(model: AppModel, project: TeamsRow, team: TeamRow, section: Section) {
         self.model = model
         self.project = project
         self.team = team
+        self.section = section
     }
 
     var body: some View {
@@ -20,19 +24,23 @@ struct LeadPageOutside: View {
             TimelineView(.everyMinute) { context in
                 let calendar = Calendar.current
                 if let day = calendar.dateInterval(of: .day, for: context.date) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let outside = LeadPageToday.outside(team: team, project: project) {
-                            outsideSection(outside, day: day)
+                    Group {
+                        switch section {
+                        case .outside:
+                            if let outside = LeadPageToday.outside(team: team, project: project) {
+                                outsideSection(outside, day: day)
+                            }
+                        case .today:
+                            todaySection(day: day, localDay: context.date.formatted(Date.ISO8601FormatStyle(timeZone: calendar.timeZone)
+                                .year().month().day().dateSeparator(.dash)))
                         }
-                        todaySection(day: day, localDay: context.date.formatted(Date.ISO8601FormatStyle(timeZone: calendar.timeZone)
-                            .year().month().day().dateSeparator(.dash)))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .onAppear {
                 // The existing Teams picture fixture does not replay the separate wakes event.
-                guard Bundle.main.bundleIdentifier?.hasPrefix("dev.pi2.app.test-1399-") == true,
+                guard case .today = section, Bundle.main.bundleIdentifier?.hasPrefix("dev.pi2.app.test-1399-") == true,
                       let data = try? Data(contentsOf: model.engine.dataFolder.appendingPathComponent("lead-page-p5-wakes.json"))
                 else { return }
                 pictureCounts = (try? JSONDecoder().decode(WakesEvent.self, from: data))?.leadCounts

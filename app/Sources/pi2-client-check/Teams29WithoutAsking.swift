@@ -8,7 +8,11 @@ func checkTeams29WithoutAsking() {
     guard let data = try? Data(contentsOf: fixture),
           var event = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           var wire = (event["projects"] as? [String: [String: Any]])?["p3"],
-          let rows = wire["teams"] as? [[String: Any]] else { fail("Teams 29: read p3 fixture") }
+          let rows = wire["teams"] as? [[String: Any]],
+          let expected = event["expectedDetails"] as? [String: String],
+          let topDetail = expected["top"], let intermediateDetail = expected["intermediate"],
+          let unknownBlocker = expected["unknownBlocker"], let unknownEffective = expected["unknownEffective"]
+    else { fail("Teams 29: read p3 fixture") }
     let transport = Loopback()
     let session = EngineSession<NoDraft>()
     session.connect(transport)
@@ -46,15 +50,16 @@ func checkTeams29WithoutAsking() {
     let answer = "Answer its team's questions for you: on"
     func line(_ title: String, _ lines: [TeamSwitches.Line]) -> TeamSwitches.Line? { lines.first { $0.text == title } }
     guard blocker("merge", web, project, top: top) == "the Orchestrator",
-          line(merge, direct)?.detail == "Off: the Orchestrator's is off",
+          line(merge, direct)?.detail == topDetail,
           line(merge, direct)?.spoken == "Merge pull requests, on, does not hold: the Orchestrator's is off",
           blocker("merge", catalog, project, top: top) == "API", // API is nearer than the Orchestrator.
+          line(merge, nested)?.detail == intermediateDetail,
           blocker("merge", api, project, top: top) == nil,
           line("Merge pull requests: off", lines(api, project, top: top))?.spoken == "Merge pull requests, off"
     else { fail("Teams 29: top blocks merge") }
     let questions = top.merging(["answerQuestions": project.answerQuestions]) { _, new in new }
     guard blocker("answerQuestions", catalog, project, top: questions) == "API",
-          line(answer, nested)?.detail == "Off: API's is off",
+          line(answer, nested)?.detail == intermediateDetail,
           line(answer, nested)?.spoken == "Answer its team's questions for you, on, does not hold: API's is off"
     else { fail("Teams 29: intermediate blocks answerQuestions") }
 
@@ -86,8 +91,8 @@ func checkTeams29WithoutAsking() {
     sparse.remove(at: 1)
     replay(sparse)
     guard let (sparseWeb, sparseProject) = page(web.id), let (orphan, _) = page(catalog.id),
-          line(merge, lines(sparseWeb, sparseProject, top: [:]))?.detail == "Off: the reason is not available.",
-          line("Start agents: on", lines(sparseWeb, sparseProject, top: top))?.detail == "What holds is not available.",
+          line(merge, lines(sparseWeb, sparseProject, top: [:]))?.detail == unknownBlocker,
+          line("Start agents: on", lines(sparseWeb, sparseProject, top: top))?.detail == unknownEffective,
           line("Release: not available", lines(sparseWeb, sparseProject, top: top)) != nil,
           blocker("merge", orphan, sparseProject, top: top) == nil,
           lines(orphan, sparseProject, top: top).last?.text == "The name of the lead above is not available."

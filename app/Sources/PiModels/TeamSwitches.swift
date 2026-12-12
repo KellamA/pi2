@@ -41,9 +41,9 @@ public enum TeamSwitches {
             let spoken = "\(title), \(value)"
             guard own, team.effective[key] != true else { return Line(text, spoken: spoken) }
             if let name = blocker(for: key, team: team, in: project, top: top) {
-                return Line(text, detail: "Off: \(name)'s is off", spoken: "\(spoken), does not hold: \(name)'s is off")
+                return Line(text, detail: "Does not hold: \(name)'s is off", spoken: "\(spoken), does not hold: \(name)'s is off")
             }
-            let detail = team.effective[key] == false ? "Off: the reason is not available." : "What holds is not available."
+            let detail = team.effective[key] == false ? "Does not hold: the reason is not available." : "What holds is not available."
             return Line(text, detail: detail, spoken: "\(spoken), \(detail)")
         }
         let above = team.above == team.projectId ? TeamWords.orchestrator

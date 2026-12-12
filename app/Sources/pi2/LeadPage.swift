@@ -65,16 +65,22 @@ struct LeadPage: View {
         #if PI2_DEVELOPMENT
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                let watcher = team.watcher != nil
                 header
                 jobSection
-                teamSection
-                TeamRulesNotes.summary(model: model, project: project, team: team)
+                if !watcher { teamSection }
+                LeadPageWakeUps(model: model, project: project, team: team)
+                LeadPageConversation(model: model, team: team, isSelected: { Self.selection(model).route == route })
+                if watcher { LeadPageOutside(model: model, project: project, team: team, section: .outside) }
+                LeadPageWithoutAsking(model: model, project: project, team: team)
+                if !watcher { TeamRulesNotes.summary(model: model, project: project, team: team) }
+                LeadPageOutside(model: model, project: project, team: team, section: .today)
+                if watcher {
+                    TeamRulesNotes.summary(model: model, project: project, team: team)
+                    teamSection
+                }
                 TeamLoops.notices(model: model, project: project, team: team)
                 TeamsReportsToYou.section(engine: engine, project: project, team: team)
-                LeadPageWakeUps(model: model, project: project, team: team)
-                LeadPageWithoutAsking(model: model, project: project, team: team)
-                LeadPageConversation(model: model, team: team, isSelected: { Self.selection(model).route == route })
-                LeadPageOutside(model: model, project: project, team: team)
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
