@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,13 +14,14 @@ import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineTask, Harness, ToolTask, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { Changes } from "../src/changes.ts";
+import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { Github, github, pull, readListing } from "../src/github.ts";
-import { defaultProjectSettings, type Project, Projects } from "../src/projects.ts";
+import { Github, github, githubListNote, GithubListRefusal, pull, readGithubList, readListing, resolveGithubListIn } from "../src/github.ts";
+import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
-import { TEAM_SWITCHES, Teams, type Team } from "../src/teams.ts";
+import { listNow, TEAM_SWITCHES, teams, Teams, type Team } from "../src/teams.ts";
 import { type Call, type PullAction, workReceiptOf } from "../src/work.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -124,7 +126,28 @@ function changeStandIn(edit: (whole: any) => void): void {
 		rmSync(lock, { recursive: true, force: true });
 	}
 }
-const calls = (): { args: string[] }[] => readFileSync(`${state}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+const calls = (): { args: string[]; cwd: string }[] => readFileSync(`${state}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+const listingFile = join(home, "github.json");
+const issueFields = "number,title,body,state,stateReason,labels,url,createdAt,updatedAt,closedAt,comments";
+const pullFields = "number,title,url,headRefName,headRepositoryOwner,isCrossRepository,baseRefName,author,state,isDraft,statusCheckRollup,mergeable,body,comments";
+const listArgs = (readAt: number, name: string) => {
+	const since = `closed:>=${new Date(readAt - 7 * 86_400_000).toISOString().slice(0, 10)}`;
+	return [
+		["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", issueFields],
+		["issue", "list", "--repo", name, "--state", "closed", "--search", since, "--limit", "200", "--json", "number,title,state,stateReason,labels,url,createdAt,updatedAt,closedAt"],
+		["pr", "list", "--repo", name, "--state", "open", "--limit", "200", "--json", pullFields],
+		["pr", "list", "--repo", name, "--state", "closed", "--search", since, "--limit", "200", "--json", "number,title,url,headRefName,headRepositoryOwner,isCrossRepository,baseRefName,author,state,isDraft"],
+	];
+};
+const changeArgs = (readAt: number, name: string) => {
+	const since = `updated:>=${new Date(readAt - 10 * 60_000).toISOString().replace(/\.\d{3}Z$/, "+00:00")}`;
+	return [
+		["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", "number"],
+		["issue", "list", "--repo", name, "--state", "all", "--search", since, "--limit", "200", "--json", issueFields],
+		listArgs(readAt, name)[2]!,
+		["pr", "list", "--repo", name, "--state", "closed", "--search", since, "--limit", "200", "--json", pullFields],
+	];
+};
 
 class Client extends EngineClient {
 	order: string[] = [];
@@ -221,11 +244,16 @@ try {
 	assert.match(asked.text, /put to the person as n\d+/);
 	const need = await client.until("the reach request", () => client.events.needs?.items?.find((item: any) => item.kind === "reach" && item.projectId === projectId));
 	assert.match(need.change.summary, /repository example\/widgets \(now none\)/);
+	const beforeAttach = calls().length;
 	await client.call("needs.answer", { id: need.id, answer: { kind: "reach", allow: true } });
 	await client.until("the repository attached", () => client.events.projects.projects.find((row: any) => row.id === projectId)?.repository?.name === "widgets");
 	const listed = await client.until("the first listing", () => client.github(projectId)?.state === "ok" && client.github(projectId));
 	assert.deepEqual([listed.repository, listed.issues, listed.pulls, listed.unknown, listed.error], [{ owner: "example", name: "widgets" }, [], [], [], null]);
 	assert.equal(typeof listed.readAt, "number");
+	// The list queries run in parallel; their order of exit is not part of the sequence.
+	assert.deepEqual(calls().slice(beforeAttach).map(({ args }) => args).sort(), listArgs(listed.readAt, "example/widgets").sort());
+	assert.equal(readFileSync(listingFile, "utf8"), `{"${projectId}":{"example/widgets":{"readAt":${listed.readAt},"fullAt":${listed.readAt},"issues":[],"pulls":[]}}}`);
+	step("flat attach and listing: exact argv and github.json bytes");
 	await client.call("projects.watch", { projectId, tabs: ["work"] });
 	await assert.rejects(client.call("projects.watch", { projectId, tabs: ["board"] }), /tabs must be/);
 	await client.call("projects.watch", { projectId: null, tabs: [] });
@@ -1283,8 +1311,19 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 	const project: Project = { id: "p-intent-fixture", name: "Intent fixture", folder, repository: { owner: "example", name: "widgets" }, orchestratorId: "intent-lead", conversation: null, earlier: [], settings, createdAt: 1, updatedAt: 1 };
 	const task = defineTask({ name: "test.intentReceipt", version: 1, initial: () => ({ phase: "held" as const }),
 		phases: { held: async () => assert.fail("fixture task must not be scheduled") }, abort: async () => assert.fail("fixture task must not be aborted") });
-	const engineFixture = { home, harness: () => harness, context: () => context, agents: () => ({}), library: () => ({ conversations: {} }), broadcast() {}, log() {} } as unknown as Engine;
-	github({} as Host, engineFixture);
+	let afterListingCommit: (() => void | Promise<void>) | undefined;
+	const listingHarness = new Proxy(harness, { get(target, key) {
+		if (key === "commit" && afterListingCommit !== undefined) return async <T>(edit: (tx: Tx) => Promise<T>): Promise<T> => {
+			const observe = afterListingCommit!;
+			const result = await commit(edit);
+			await observe(); // Before the publisher receives the commit's result, but after the mutation line is free.
+			return result;
+		};
+		const value = Reflect.get(target, key, target);
+		return typeof value === "function" ? value.bind(target) : value;
+	} });
+	const engineFixture = { home, harness: () => listingHarness, context: () => context, agents: () => ({}), library: () => ({ conversations: {} }), broadcast() {}, log() {} } as unknown as Engine;
+	const listingFeature = github({} as Host, engineFixture);
 	try {
 		const { conversationId, taskId } = await commit(async (tx) => {
 			const { id: conversationId } = await tx.createConversation({ ownership: { kind: "ownerless" } });
@@ -1339,7 +1378,336 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const writes = intentWrites().length;
 		await pull(project, "review", by, { id: number, text: "Test review" }, withoutReceipt, async () => assert.fail("existing intent must not check again"));
 		assert.equal(intentWrites().length, writes);
-		await readListing(project);
+		await readListing(project, true); // Also wait behind any forced refreshes queued by the intent fixture.
+
+		// Use the same SQLite fixture, with a real committed team tree. No engine handler calls this seam yet.
+		const top = "p-list-fixture", foreign = "p-wrong-project";
+		const attached = { ...project, id: top, repository: { owner: "example", name: "list-a" } };
+		const owner = "t-20000000-0000-4000-8000-000000000002", inherits = "t-20000000-0000-4000-8000-000000000003";
+		const aName = "example/list-a", bName = "example/list-b", aList = `gh:${aName}`, bList = `gh:${bName}`;
+		const bRepo = { owner: "example", name: "list-b" }, marker = "0000111122223333";
+		const person = { kind: "person" }, agent = { kind: "agent", agentId: "list-a-agent", conversationId: 101 };
+		const ownerFolder = join(folder, "owner"), childFolder = join(folder, "child");
+		mkdirSync(ownerFolder);
+		mkdirSync(childFolder);
+		const teamRow = (id: string, above: string, ownFolder: string, list: Team["list"]): Team => ({
+			id, above, projectId: top, lead: id, conversation: null, earlier: [], folder: ownFolder, list,
+			withoutAsking: Object.fromEntries(TEAM_SWITCHES.map((key) => [key, true])) as Team["withoutAsking"], madeBy: { kind: "person" }, createdAt: 1, updatedAt: 1,
+		});
+		await commit(async (tx) => {
+			const rows = (await tx.doc(Projects)).projects;
+			rows[top] = attached;
+			rows[foreign] = { ...project, id: foreign, repository: null };
+			const tree = await tx.doc(Teams);
+			tree.preview = { on: true, at: 1 };
+			tree.projects[top] = { teams: {
+				[owner]: teamRow(owner, top, ownerFolder, bRepo),
+				[inherits]: teamRow(inherits, owner, childFolder, "above"),
+			}, members: {}, news: {} };
+			const journal = await tx.doc(Github);
+			journal.projects = { ...(journal.projects as object), [top]: { repository: attached.repository,
+				intents: { [marker]: { id: marker, action: "issue.create", args: { by: agent }, at: 1, state: "done" } },
+				openedBy: { 8: { conversationId: 101, at: 1 } } } };
+		});
+		await projects({} as Host, engineFixture).start!();
+		await teams({} as Host, engineFixture).start!();
+		changeStandIn((whole) => {
+			for (const [name, text, fixes] of [[aName, "A", 7], [bName, "B", 70]] as const) {
+				const repo: Repo = whole.repos[name] = empty();
+				const stamped = new Date().toISOString();
+				repo.issues = [{ number: 7, title: text, body: `${text} issue text\n\n<!-- pi2:${marker} -->`, state: "OPEN", labels: [], url: `https://github.com/${name}/issues/7`, createdAt: stamped, updatedAt: stamped }];
+				repo.pulls = [{ number: 8, title: text, body: `Fixes #${fixes}`, state: "OPEN", url: `https://github.com/${name}/pull/8`, headRefName: "feature", baseRefName: "main", updatedAt: stamped }];
+			}
+		});
+		const resolve = (list: unknown, id = top, connection?: Connection) => commit((tx) => resolveGithubListIn(tx, id, list, connection));
+		const a = await resolve(aList);
+		const b = await resolve(bList);
+		const inherited = await commit(async (tx) => resolveGithubListIn(tx, top, await listNow(inherits, tx)));
+		assert.deepEqual([a.scope, a.target.owner, a.cwd], ["project", top, folder]);
+		for (const site of [b, inherited]) assert.deepEqual([site.scope, site.target.owner, site.cwd], ["team", owner, ownerFolder]);
+		const disk = () => readFileSync(listingFile, "utf8");
+		const buckets = () => JSON.parse(disk())[top];
+		const aReply = () => (listingFeature.greeting!()[0] as any).projects[top];
+		const assertCommands = (from: number, argv: string[][], cwd: string) =>
+			assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args, cwd]).sort(), argv.map((args) => [args, cwd]).sort());
+		const started = () => readFileSync(`${state}.started`, "utf8");
+		const held = (name: string) => until(`the stand-in holds ${name}`, () => existsSync(`${state}.blocked.${name}`));
+		const repositories = JSON.stringify(repos());
+		const holdIssue = (name: string, repo: string, state = "open") => changeStandIn((whole) => {
+			whole.block = { match: `issue list --repo ${repo} --state ${state}`, when: "before", name };
+		});
+		const clearGh = () => changeStandIn((whole) => { delete whole.fail; delete whole.block; });
+		const setProject = async (edit: (row: Project) => void, id = top) => {
+			const next = await commit(async (tx) => { const row = (await tx.doc(Projects)).projects[id]!; edit(row); return JSON.parse(JSON.stringify(row)) as Project; });
+			await until(`project ${id} read back`, () => JSON.stringify(allProjects()[id]) === JSON.stringify(next));
+			return next;
+		};
+		const setTeam = (edit: (row: Team) => void, id = owner) => commit(async (tx) => edit((await tx.doc(Teams)).projects[top]!.teams[id]!));
+
+		// Without an independent checked slot the checked read waits for this held, unchecked producer.
+		holdIssue("flat-reading", aName);
+		const flat = readListing(attached, true);
+		let checked: Promise<void> | undefined;
+		try {
+			await held("flat-reading");
+			clearGh();
+			let checks = 0, answered = false;
+			const before = disk();
+			afterListingCommit = () => {
+				if (++checks !== 2) return;
+				assert.equal(aReply().reading, true, "the checked read did not take the flat slot");
+				assert.equal(aReply().issues[0]?.text, "A issue text", "checked publication was already in memory on the mutation line");
+				assert.equal(disk(), before, "disk follows the in-memory commit");
+			};
+			checked = readGithubList(a).finally(() => { answered = true; });
+			void checked.catch(() => {});
+			await until("the checked listing while the flat one is held", () => answered);
+			await checked;
+			assert.equal(checks, 2);
+		} finally {
+			afterListingCommit = undefined;
+			letGo("flat-reading");
+			await Promise.all([checked, flat]);
+		}
+		const aCached = buckets()[aName];
+		assert.ok(!Object.hasOwn(aCached, "projectionOwner"));
+		step("a checked top read is independent of an unchecked read and publishes in memory on the mutation line");
+
+		const refusedWithoutGh = async (list: string, run: () => Promise<unknown>) => {
+			const before = started(), bytes = disk();
+			await assert.rejects(run, { constructor: GithubListRefusal, message: `Unknown list: ${list}` });
+			assert.equal(started(), before, "no command started, even a read");
+			assert.equal(disk(), bytes);
+		};
+		await refusedWithoutGh("gh:example/unseen", () => resolve("gh:example/unseen"));
+		await refusedWithoutGh("gh:Example/list-b", () => resolve("gh:Example/list-b"));
+		step("unknown list never starts gh");
+		const device = { device: { id: "fixture", session: "live" } } as Connection;
+		// Stand in only for the protected module's lazy standing check, not for the resolver's list visibility.
+		const standing = registerHooks({ resolve(specifier, ctx, next) {
+			if (specifier !== "./remote.ts" || ctx.parentURL !== JSON.parse(source("github.ts"))) return next(specifier, ctx);
+			return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent("export const liveDeviceStandingIn = async (_, client) => client.device.session === 'live' ? undefined : 'No live session';")}` };
+		} });
+		try {
+			assert.equal((await resolve(bList, top, device)).target.owner, owner, "the fixture has standing for a visible list");
+			await refusedWithoutGh("gh:example/unseen", () => resolve("gh:example/unseen", top, device));
+			await refusedWithoutGh(bList, () => resolve(bList, foreign, device));
+			await refusedWithoutGh(bList, () => resolve(bList, top, { device: { id: "fixture", session: "unseen" } } as Connection));
+		} finally { standing.deregister(); }
+		await refusedWithoutGh(bList, () => readGithubList(structuredClone(b), true));
+		await setTeam((row) => { row.folder = childFolder; });
+		await refusedWithoutGh(bList, () => readGithubList(b, true));
+		await setTeam((row) => { row.folder = ownerFolder; });
+		step("unseen/wrong-project or stale binding never starts gh");
+		await setProject((row) => { row.repository = attached.repository; }, foreign);
+		assert.equal((await resolve(aList, foreign)).target.owner, foreign, "an earlier project's claim is not this project's owner");
+		await setTeam((row) => { row.list = { owner: "Example", name: "LIST-A" }; });
+		await refusedWithoutGh(aList, () => resolve(aList));
+		await setTeam((row) => { row.list = bRepo; });
+		await setTeam((row) => { row.list = bRepo; }, inherits);
+		await refusedWithoutGh(bList, () => resolve(bList));
+		await setTeam((row) => { row.list = "above"; }, inherits);
+		await setProject((row) => { row.repository = null; }, foreign);
+		step("same-project duplicate claims refuse; another project's claim does not affect the exact local owner");
+
+		const beforeB = calls().length;
+		const replyBeforeB = JSON.stringify(aReply());
+		changeStandIn((whole) => { whole.block = { match: `issue list --repo ${bName} --state open`, when: "before", name: "team-list" }; });
+		const blocked = readGithubList(inherited);
+		let shared: Promise<void> | undefined;
+		try {
+			await held("team-list");
+			shared = readGithubList(b);
+			let aAnswered = false;
+			void readGithubList(a).then(() => { aAnswered = true; });
+			await until("A answers from cache while B is held", () => aAnswered);
+			assert.equal(JSON.stringify(aReply()), replyBeforeB);
+			assert.deepEqual(buckets()[aName], aCached);
+		} finally {
+			letGo("team-list");
+			await Promise.all([blocked, shared]);
+		}
+		const bCached = buckets()[bName];
+		assertCommands(beforeB, listArgs(bCached.readAt, bName), ownerFolder);
+		step("owner cwd and explicit --repo, including an inherited list");
+		assert.deepEqual(Object.keys(buckets()).sort(), [bName, aName].sort());
+		assert.deepEqual([aCached, bCached].map(({ issues, pulls }) => [issues[0].id, issues[0].text, issues[0].filedBy, pulls[0].number, pulls[0].work, pulls[0].openedBy]),
+			[[7, "A issue text", agent, 8, 7, { conversationId: 101 }], [7, "B issue text", person, 8, 70, null]]);
+		const afterB = started();
+		await readGithubList(b);
+		assert.equal(started(), afterB, "the inherited list warmed its owner's cache");
+		step("same # in two repositories reads into two buckets");
+
+		const failPull = (gate: string) => {
+			holdIssue(gate, bName, "all");
+			changeStandIn((whole) => { whole.fail = { match: `pr list --repo ${bName} --state open`, kind: "rate_limited" }; });
+		};
+		const failedPullExited = (from: number) => until("B's failed query exited", () => calls().slice(from).some(({ args }) => args.slice(0, 6).join(" ") === `pr list --repo ${bName} --state open`));
+		failPull("failure-sibling");
+		const beforeFailure = calls().length, bytesBeforeFailure = disk();
+		const failure = assert.rejects(readGithubList(b, true), { kind: "rate_limited" });
+		void failure.catch(() => {});
+		let joined: Promise<void> | undefined;
+		try {
+			await held("failure-sibling");
+			await failedPullExited(beforeFailure);
+			joined = assert.rejects(readGithubList(inherited), { kind: "rate_limited" });
+			void joined.catch(() => {});
+			assert.doesNotMatch(await githubListNote(b), /rate limit/);
+			assert.equal(disk(), bytesBeforeFailure);
+			assert.equal(JSON.stringify(aReply()), replyBeforeB);
+		} finally {
+			letGo("failure-sibling");
+			await Promise.all([failure, joined]);
+		}
+		assertCommands(beforeFailure, changeArgs(bCached.readAt, bName), ownerFolder);
+		const rateNote = await githubListNote(b);
+		assert.match(rateNote, /It is not newer: GitHub's rate limit is reached/);
+		assert.equal(await githubListNote(inherited), rateNote);
+		assert.doesNotMatch(await githubListNote(a), /rate limit/);
+		await setTeam((row) => { row.folder = childFolder; });
+		assert.doesNotMatch(await githubListNote(await resolve(bList)), /rate limit/, "a new folder does not inherit the old binding's failure");
+		await setTeam((row) => { row.folder = ownerFolder; });
+		assert.equal(JSON.stringify(aReply()), replyBeforeB);
+		const beforeA = calls().length;
+		await readListing(attached, true);
+		assertCommands(beforeA, changeArgs(aCached.readAt, aName), folder);
+		assert.deepEqual(buckets()[bName], bCached, "a flat save keeps an attached team's bucket");
+		assert.equal(JSON.stringify(repos()), repositories, "listing never changes either repository");
+		step("a blocked or rate-limited read in B neither replaces nor throttles A; its lease and note are B's");
+
+		clearGh();
+		const missing = join(folder, "missing");
+		renameSync(ownerFolder, missing);
+		try {
+			const before = started();
+			await assert.rejects(readGithubList(b), { kind: "unreachable", message: "pi² cannot find this list's folder." });
+			assert.equal(started(), before);
+			assert.match(await githubListNote(b), /pi² cannot find this list's folder/);
+		} finally { renameSync(missing, ownerFolder); }
+		const oldA = buckets()[aName];
+		const noFolder = await setProject((row) => { row.folder = missing; });
+		const beforeFallback = calls().length;
+		await readListing(noFolder, true);
+		assertCommands(beforeFallback, changeArgs(oldA.readAt, aName), realpathSync(home));
+		await setProject((row) => { row.folder = folder; });
+		await readGithubList(b, true);
+		const cleanNote = await githubListNote(b), cleanReadAt = buckets()[bName].readAt;
+		assert.doesNotMatch(cleanNote, /not newer/);
+		step("a missing owner folder refuses checked reads without gh; flat reads still use engine home");
+
+		const detachWhile = async (gate: string) => {
+			const before = calls().length, bytes = disk();
+			const stale = assert.rejects(readGithubList(b, true), { constructor: GithubListRefusal, message: `Unknown list: ${bList}` });
+			void stale.catch(() => {});
+			try {
+				await held(gate);
+				await setTeam((row) => { row.list = "own"; });
+			} finally {
+				letGo(gate);
+				await stale;
+			}
+			assertCommands(before, changeArgs(cleanReadAt, bName), ownerFolder);
+			assert.equal(disk(), bytes);
+			await setTeam((row) => { row.list = bRepo; });
+			assert.equal(await githubListNote(b), cleanNote, "restoring the binding reveals no uncommitted read or failure");
+			const count = started();
+			await readGithubList(b);
+			assert.equal(started(), count, "restoring the binding finds the original warm cache");
+		};
+		holdIssue("detach-success", bName, "all");
+		await detachWhile("detach-success");
+		failPull("detach-failed");
+		await detachWhile("detach-failed");
+		clearGh();
+		// An open number older than the incremental horizon makes the incremental read inconclusive.
+		changeStandIn((whole) => whole.repos[bName].issues.push({ ...whole.repos[bName].issues[0], number: 9, updatedAt: new Date(0).toISOString() }));
+		holdIssue("detach-fallback", bName, "all");
+		await detachWhile("detach-fallback");
+		clearGh();
+		step("a stale read publishes neither a success nor a failure and never starts a full fallback");
+
+		// A new owner cannot inherit freshness or unchanged closed rows, even with the exact same repo spelling.
+		changeStandIn((whole) => {
+			const rows = whole.repos[bName].issues;
+			rows.pop();
+			const stamp = new Date().toISOString();
+			rows.push({ ...rows[0], number: 9, state: "CLOSED", closedAt: stamp, updatedAt: stamp });
+		});
+		await readGithubList(b, true);
+		assert.equal(buckets()[bName].issues[0].id, 9);
+		changeStandIn((whole) => whole.repos[bName].issues.pop());
+		await setTeam((row) => { row.list = "own"; });
+		await setTeam((row) => { row.list = bRepo; }, inherits);
+		const otherOwner = await resolve(bList);
+		assert.match(await githubListNote(otherOwner), /never read/);
+		let from = calls().length;
+		await readGithubList(otherOwner);
+		assertCommands(from, listArgs(buckets()[bName].readAt, bName), childFolder);
+		assert.deepEqual(buckets()[bName].issues.map((row: any) => row.id), [7]);
+		await setTeam((row) => { row.list = "above"; }, inherits);
+		const topB = await setProject((row) => { row.repository = bRepo; });
+		assert.equal(aReply().readAt, null, "the flat event does not expose a team's cache after a transfer");
+		from = calls().length;
+		await readListing(topB);
+		assertCommands(from, listArgs(buckets()[bName].readAt, bName), folder);
+		assert.ok(!Object.hasOwn(buckets()[bName], "projectionOwner"));
+		await setProject((row) => { row.repository = attached.repository; });
+		await setTeam((row) => { row.list = bRepo; });
+		assert.match(await githubListNote(b), /never read/);
+		from = calls().length;
+		await readGithubList(b);
+		assertCommands(from, listArgs(buckets()[bName].readAt, bName), ownerFolder);
+		assert.equal(buckets()[bName].projectionOwner, owner);
+		assert.equal(buckets()[bName].pulls[0].openedBy, null);
+		step("transfer between team owners, team to top and top to team each rebuilds the projection whole");
+
+		let saves = 0;
+		afterListingCommit = async () => {
+			if (++saves === 2) await setTeam((row) => { row.list = "own"; });
+		};
+		try { await readGithubList(b, true); }
+		finally { afterListingCommit = undefined; }
+		assert.ok(!Object.hasOwn(buckets() ?? {}, bName), "the save sees the detach after the successful in-memory publish");
+		await setTeam((row) => { row.list = bRepo; });
+		assert.match(await githubListNote(b), /never read/);
+
+		holdIssue("old-folder", bName);
+		const oldFolder = assert.rejects(readGithubList(b), GithubListRefusal);
+		void oldFolder.catch(() => {});
+		let moved: Promise<void> | undefined;
+		try {
+			await held("old-folder");
+			await setTeam((row) => { row.folder = childFolder; });
+			clearGh();
+			const newSite = await resolve(bList);
+			let answered = false;
+			moved = readGithubList(newSite).finally(() => { answered = true; });
+			void moved.catch(() => {});
+			await until("the new binding reads while the former cwd is held", () => answered);
+			await moved;
+			assert.equal(buckets()[bName].projectionOwner, owner);
+		} finally {
+			letGo("old-folder");
+			await Promise.all([oldFolder, moved]);
+		}
+		await setTeam((row) => { row.list = "own"; });
+
+		// A flat read started under the old spelling is accepted by sameRepository, but main saves only the exact key.
+		await readListing(attached, true);
+		const flatBytes = JSON.parse(disk());
+		delete flatBytes[top];
+		holdIssue("flat-case", aName, "all");
+		const oldSpelling = readListing(attached, true);
+		try {
+			await held("flat-case");
+			await setProject((row) => { row.repository = { owner: "Example", name: "List-A" }; });
+		} finally {
+			letGo("flat-case");
+			await oldSpelling;
+		}
+		assert.equal(disk(), JSON.stringify(flatBytes));
+		step("pruning uses the save-time attachment; the flat case-only rename keeps main's exact bytes");
 	} finally {
 		await harness.close(context);
 		if (previousGh === undefined) delete process.env.PI2_GH;
