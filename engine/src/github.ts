@@ -1109,12 +1109,10 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 					&& [...changes.fetched].every((key) => (clock.rows.get(key) ?? 0) > ordinal)) return false;
 				const previous = source.current();
 				const merge = <T>(rows: T[], old: T[] | undefined, keyOf: (row: T) => string, order: (a: T, b: T) => number) => {
-					const newer = (key: string) => (clock.rows.get(key) ?? 0) > ordinal;
-					const fetched = (key: string) => changes === undefined || changes.fetched.has(key);
-					return [...rows.filter((row) => fetched(keyOf(row)) && !newer(keyOf(row))), ...((old ?? []).filter((row) => {
-						const key = keyOf(row);
-						return newer(key) || (!fetched(key) && !changes?.expired.has(key));
-					}))].sort(order);
+					const newer = (row: T) => (clock.rows.get(keyOf(row)) ?? 0) > ordinal;
+					// readChanges has already deduplicated the carries with main's precedence. Only overlay newer decisions.
+					const kept = new Map((old ?? []).filter(newer).map((row) => [keyOf(row), row]));
+					return [...rows.filter((row) => !newer(row)), ...kept.values()].sort(order);
 				};
 				const { issues, pulls } = projectRows({ issues: merge(read.issues, previous?.issues, issueKey, byNumber.issues),
 					pulls: merge(read.pulls, previous?.pulls, pullKey, byNumber.pulls) });
@@ -1305,16 +1303,22 @@ async function look(site: JournalSite, intent: Intent): Promise<{ result: unknow
 		}
 		case "pr.edit": {
 			const now = json<{ title: string; body?: string }>(await gh(["pr", "view", String(args.number), ...repo, "--json", "title,body"], cwd));
+			if (isChecked(site) && (typeof now.title !== "string" || (now.body !== null && typeof now.body !== "string"))) throw new GhOutputError("GitHub did not give the pull request's title and body.");
 			return now.title === args.title && (now.body ?? "") === args.body ? { result: {} } : undefined;
 		}
 		case "pr.merge": {
 			const { state } = json<{ state: string }>(await gh(["pr", "view", String(args.number), ...repo, "--json", "state"], cwd));
+			if (isChecked(site) && !["OPEN", "CLOSED", "MERGED"].includes(state?.toUpperCase())) throw new GhOutputError("GitHub did not give the pull request's state.");
 			return state.toUpperCase() === "MERGED" ? { result: {} } : undefined;
 		}
 		default: {
 			const issue = json<GhIssue>(await gh(["issue", "view", String(args.number), ...repo, "--json", "title,body,state,stateReason,labels"], cwd));
-			const labels = (issue.labels ?? []).map((label) => label.name);
 			const closed = issue.state.toUpperCase() === "CLOSED";
+			if (isChecked(site) && (!closed && issue.state.toUpperCase() !== "OPEN"
+				|| intent.action === "issue.labels" && (!Array.isArray(issue.labels) || issue.labels.some((label) => typeof label?.name !== "string"))
+				|| intent.action === "issue.edit" && (typeof issue.title !== "string" || (issue.body !== null && typeof issue.body !== "string"))
+				|| intent.action === "issue.close" && closed && typeof issue.stateReason !== "string")) throw new GhOutputError("GitHub did not give the issue's current state.");
+			const labels = (issue.labels ?? []).map((label) => label.name);
 			const holds =
 				intent.action === "issue.labels"
 					? ((args.add as string[] | undefined) ?? []).every((label) => labels.includes(label)) && !((args.remove as string[] | undefined) ?? []).some((label) => labels.includes(label))
@@ -1371,7 +1375,8 @@ async function settlePending(site: JournalSite, intent: Intent, failure?: GhErro
 		if (error instanceof GithubListRefusal) throw error;
 		if (!isChecked(site)) noteFailure(site, error);
 		if (!CREATING.has(intent.action) && !observeOnly) {
-			await mark(site, intent.id, "failed");
+			// A failed observation cannot turn an admitted checked write into a retryable refusal.
+			if (!isChecked(site)) await mark(site, intent.id, "failed");
 			throw failure ?? error;
 		}
 		await mark(site, intent.id, "unknown");
@@ -1383,7 +1388,7 @@ async function settlePending(site: JournalSite, intent: Intent, failure?: GhErro
 	}
 	if (!CREATING.has(intent.action) && !observeOnly) {
 		if (failure !== undefined) {
-			await mark(site, intent.id, "failed");
+			if (!isChecked(site)) await mark(site, intent.id, "failed");
 			throw failure;
 		}
 		// Not set, after a restart: writing a state again cannot make anything twice.
@@ -1394,8 +1399,11 @@ async function settlePending(site: JournalSite, intent: Intent, failure?: GhErro
 }
 
 /** Make the intent's write, and mark it by how it went. */
+const permissionRefused = (intent?: Intent) => (intent?.result as { error?: string } | undefined)?.error === PERMISSION_CHANGED;
+
 async function refuseReplay(site: GithubListSite, id: string): Promise<never> {
-	await mark(site, id, "failed", { error: PERMISSION_CHANGED });
+	// This dispatch was refused locally; it says nothing about a previous attempt's effect on GitHub.
+	await mark(site, id, "unknown", { error: PERMISSION_CHANGED });
 	throw new Error(PERMISSION_CHANGED);
 }
 
@@ -1405,15 +1413,19 @@ async function run(site: JournalSite, intent: Intent, check?: WriteCheck): Promi
 		catch (error) { if (check !== undefined) return refuseReplay(site, intent.id); throw error; }
 	}
 	// The guard/binding transaction is the last await before dispatch.
+	let wrote = false;
 	try {
 		const result = await perform(site, intent.action, intent.args);
+		wrote = true;
 		await mark(site, intent.id, "done", result);
 		return result;
 	} catch (error) {
+		const checked = isChecked(site);
+		if (checked && wrote) throw error; // Journal settlement is not the write's answer.
 		const failure = error instanceof GhError ? error : new GhError("unclear", error instanceof Error ? error.message : String(error));
 		if (failure.kind === "unclear") return settlePending(site, intent, failure);
-		if (!isChecked(site)) noteFailure(site, failure);
-		await mark(site, intent.id, "failed", { error: failure.said });
+		if (!checked) noteFailure(site, failure);
+		if (!checked || failure.kind === "refused") await mark(site, intent.id, "failed", { error: failure.said });
 		throw failure;
 	}
 }
@@ -1455,7 +1467,7 @@ async function writeChecked(site: GithubListSite, id: string, kind: WriteKind, a
 				const live = admissions.get(key);
 				if (live !== undefined) return live;
 				const prior = intentOf(entryOf(doc, site), site, id);
-				if (prior !== undefined && (prior.state !== "failed" || (prior.result as { error?: string } | undefined)?.error === PERMISSION_CHANGED)) return { intent: copy(prior), retry: false };
+				if (prior !== undefined && (prior.state !== "failed" || permissionRefused(prior))) return { intent: copy(prior), retry: false };
 				if (check === undefined) throw new GithubListRefusal(site.target.list);
 				const entry = await entryIn(tx, site);
 				if (prior === undefined && entry.intents[id] !== undefined) throw new GithubListRefusal(site.target.list);
@@ -1470,6 +1482,7 @@ async function writeChecked(site: GithubListSite, id: string, kind: WriteKind, a
 			if ("released" in prepared) return prepared; // Wait outside the lock: the admission must take it to dispatch.
 			const { intent, retry } = prepared;
 			if (intent.state === "done") return { result: intent.result };
+			if (permissionRefused(intent)) throw new Error(PERMISSION_CHANGED);
 			if (intent.state === "unknown") throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)));
 			if (intent.state === "failed") throw new Error(PERMISSION_CHANGED);
 			if (retry && !intent.observationOnly && !CREATING.has(intent.action)) return { result: await run(site, intent, check) };
@@ -1541,7 +1554,7 @@ type ReconcileMode = "active" | "observation";
 
 /** Look for pending writes; a checked reconciliation can also recover evidence for an unknown intent. */
 async function reconcileAll(site: JournalSite, mode: ReconcileMode = "active"): Promise<void> {
-	const unresolved = (intent?: Intent) => intent?.state === "pending" || (isChecked(site) && intent?.state === "unknown");
+	const unresolved = (intent?: Intent) => intent?.state === "pending" || (isChecked(site) && intent?.state === "unknown" && !permissionRefused(intent));
 	for (const intent of Object.values(intentsOf(site))) {
 		const key = intentLock(site, intent.id);
 		if (!unresolved(intent) || locks.has(key) || admissions.has(key)) continue;

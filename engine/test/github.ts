@@ -19,7 +19,7 @@ import { Changes } from "../src/changes.ts";
 import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { Github, type GithubDoc, github, githubListNote, GithubListRefusal, pull, readGithubList, readListing, reconcileGithubList, resolveGithubListIn } from "../src/github.ts";
+import { Github, type GithubDoc, github, githubListNote, GithubListRefusal, issueItem, pull, readGithubList, readListing, reconcileGithubList, resolveGithubListIn } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -1728,6 +1728,53 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		step("pruning uses the save-time attachment; the flat case-only rename keeps main's exact bytes");
 
 		await setProject((row) => { row.repository = attached.repository; });
+		const originalIssue = repos()[aName]!.issues[0];
+		const closedDate = new Date(Date.now() - 3_600_000).toISOString();
+		const closedBeforeIndex = { ...originalIssue, title: "Closed projection", state: "CLOSED", stateReason: "COMPLETED", closedAt: closedDate, updatedAt: closedDate };
+		holdIssue("close-during-list", aName, "closed");
+		let first = calls().length;
+		const split = readListing(attached, true);
+		void split.catch(() => {});
+		try {
+			await held("close-during-list");
+			await until("the open query returned before the close", () => calls().slice(first).some(({ args }) => args.join(" ").startsWith(`issue list --repo ${aName} --state open `)));
+			changeStandIn((whole) => { whole.repos[aName].issues[0] = closedBeforeIndex; });
+		} finally { letGo("close-during-list"); await split; clearGh(); }
+		assert.deepEqual(buckets()[aName].issues.map(({ title }: { title: string }) => title), [originalIssue.title, closedBeforeIndex.title]);
+
+		const incrementalLikeMain = async (changed: Parameters<typeof issueItem>[0][]) => {
+			const before = buckets()[aName];
+			first = calls().length;
+			await readListing(attached, true);
+			assertCommands(first, changeArgs(before.readAt, aName), folder);
+			const after = buckets()[aName];
+			// The issue half of main's incremental merge, before any publication ordering is applied.
+			const issues = new Map<number, ReturnType<typeof issueItem>>(before.issues.map((item: ReturnType<typeof issueItem>) => [item.id, item]));
+			for (const issue of changed) issues.set(issue.number, issueItem(issue, {}));
+			for (const [id, item] of issues) {
+				if ((item.state === "done" || item.state === "dropped") && (item.closedAt ?? 0) < after.readAt - 7 * 86_400_000) issues.delete(id);
+			}
+			const expected = [...issues.values()].sort((a, b) => b.id - a.id);
+			assert.equal(JSON.stringify(after.issues), JSON.stringify(expected));
+			assert.equal(JSON.stringify(aReply().issues), JSON.stringify(expected));
+		};
+		await incrementalLikeMain([]); // No indexed change; main keeps the last (closed) projection of #7.
+		assert.deepEqual(buckets()[aName].issues.map(({ title }: { title: string }) => title), [closedBeforeIndex.title]);
+		const indexed = { ...originalIssue, title: "Reopened", body: "Reopened without a marker", closedAt: null, updatedAt: new Date().toISOString() };
+		const another = { ...indexed, number: 9, title: "Second issue" };
+		changeStandIn((whole) => { whole.repos[aName].issues = [indexed, another]; });
+		await incrementalLikeMain([indexed, another]);
+		const expiring = { ...indexed, title: "Closed and indexed", state: "CLOSED", stateReason: "COMPLETED", closedAt: new Date(Date.now() - 7 * 86_400_000 + 60_000).toISOString() };
+		changeStandIn((whole) => { whole.repos[aName].issues[0] = expiring; });
+		await incrementalLikeMain([expiring, another]);
+		const realNow = Date.now;
+		try { Date.now = () => realNow() + 120_000; await incrementalLikeMain([expiring, another]); }
+		finally { Date.now = realNow; }
+		assert.deepEqual(buckets()[aName].issues.map(({ id }: { id: number }) => id), [9]);
+		changeStandIn((whole) => { whole.repos[aName].issues = [originalIssue]; });
+		await readListing(attached, true);
+		step("flat incremental bytes and order match main across duplicate projections, reopen, indexed close and expiry");
+
 		const holdProjection = () => {
 			let got!: () => void, release!: () => void;
 			const held = new Promise<void>((resolve) => { got = resolve; });
@@ -1979,7 +2026,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		from = calls().length;
 		assert.match(String(await writeResult("issue.edit", finish, "finish-guard", "refuse")), /permission changed/);
 		assertCommands(from, [view], ownerFolder);
-		assert.equal((await bEntry())?.intents[intentId("finish-guard", "issue.edit")]?.state, "failed");
+		assert.equal((await bEntry())?.intents[intentId("finish-guard", "issue.edit")]?.state, "unknown");
 		assert.deepEqual(repos()[bName]!.issues[0].body, "Retried in B");
 		await interrupted("before", editArgs(finish.title), "issue.edit", finish, "finish-trim");
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
@@ -2178,13 +2225,40 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		from = calls().length;
 		assert.match(String(await writeResult("pr.edit", newPr, "pr-edit-guard", "refuse")), /permission changed/);
 		assertCommands(from, [lookPr], ownerFolder);
-		await seedLedger((entry) => { entry.intents[intentId("pr-edit-guard", "pr.edit")]!.result = { error: "GitHub refused it" }; });
+		await seedLedger((entry) => {
+			const old = entry.intents[intentId("pr-edit-guard", "pr.edit")]!;
+			old.state = "failed"; // Stand-in for a definitive write refusal, not the guard refusal above.
+			old.result = { error: "GitHub refused it" };
+		});
 		const beforeRevoked = started();
 		assert.match(String(await writeResult("pr.edit", newPr, "pr-edit-guard", "revoke")), /permission changed/);
 		assert.match(String(await writeResult("pr.edit", newPr, "pr-edit-fresh", "revoke-original")), /permission changed/);
 		assert.equal(started(), beforeRevoked);
 		assert.equal(JSON.stringify(repos()[bName]), unchangedB);
 		step("PR edit live, ordinary failed, and fresh dispatch refuse with the last guard");
+
+		for (const action of ["pr.edit", "issue.edit"] as const) {
+			const prEdit = action === "pr.edit", seed = `failed-look:${action}`;
+			const want = { number: prEdit ? 8 : 7, title: `Applied ${action}`, body: "Applied before crash" };
+			const argv = prEdit ? ["pr", "edit", "8", "--repo", bName, "--title", want.title, "--body", want.body]
+				: ["issue", "edit", "7", "--repo", bName, "--title", want.title, "--body", want.body];
+			await interrupted("after", argv, action, want, seed);
+			const lookup = prEdit ? lookPr : view;
+			const applied = JSON.stringify(repos()[bName]);
+			from = calls().length;
+			if (prEdit) changeStandIn((whole) => { whole.fail = { kind: "unreachable", match: lookup.join(" ") }; });
+			else changeStandIn((whole) => { whole.repos[bName].issues[0].state = "unreadable"; });
+			try {
+				assert.match(String(await writeResult(action, want, seed)), prEdit ? /cannot be reached/ : /did not give the issue's current state/);
+				assert.equal((await bEntry())?.intents[intentId(seed, action)]?.state, "pending");
+			} finally { changeStandIn((whole) => { delete whole.fail; whole.repos[bName] = JSON.parse(applied); }); }
+			assert.equal(await writeResult(action, want, seed), "done");
+			assertCommands(from, [lookup, lookup], ownerFolder);
+			assert.equal((await bEntry())?.intents[intentId(seed, action)]?.state, "done");
+			assert.equal(JSON.stringify(repos()[bName]), applied);
+		}
+		step("checked PR and issue edits look again after a failed observation, without writing twice");
+		changeStandIn((whole) => { whole.repos[bName] = JSON.parse(unchangedB); });
 
 		const missingState = { number: 7, title: "Never observed", body: "Never observed" };
 		from = calls().length;
