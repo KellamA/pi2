@@ -2099,34 +2099,43 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		await reconcileGithubList(liveB, "observation");
 		assert.equal((await bEntry())?.intents[lostId]?.state, "pending");
 		await reconcileGithubList(liveB, "active");
-		assert.equal((await bEntry())?.intents[lostId]?.state, "unknown");
+		assert.equal((await bEntry())?.intents[lostId]?.state, "pending");
 		assert.match(String(await writeResult("issue.create", { title: "Lost in B", body: "Lost in B" }, "lost", "none")), /could not tell whether GitHub took this/);
 		assertCommands(from, [issueLook, issueLook, issueLook], ownerFolder);
 		assert.deepEqual(repos()[bName]!.issues.map((issue) => issue.title), ["B", "Made in B"]);
-		step("crash before B creates records unknown, never repeats the create");
+		step("a missing create marker leaves the first attempt pending without repeating it");
 
 		const editArgs = (title: string) => ["issue", "edit", "7", "--repo", bName, "--title", title, "--body", title];
-		await interrupted("after", editArgs("Found in B"), "issue.edit", { number: 7, title: "Found in B", body: "Found in B" }, "found");
-		await interrupted("before", editArgs("Retried in B"), "issue.edit", { number: 7, title: "Retried in B", body: "Retried in B" }, "retry");
-		const finish = { number: 7, title: "Finish state", body: "Finish state", finish: true };
-		await interrupted("before", editArgs(finish.title), "issue.edit", finish, "finish");
-		from = calls().length;
-		await reconcileGithubList(liveB, "active");
 		const view = ["issue", "view", "7", "--repo", bName, "--json", "title,body,state,stateReason,labels"];
-		assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args, cwd]), [issueLook, view, view, editArgs("Retried in B")].map((args) => [args, ownerFolder]));
-		assert.deepEqual(repos()[bName]!.issues[0].body, "Retried in B");
-		const beforeFinishReplay = calls().length;
-		assert.match(String(await writeResult("issue.edit", { ...finish, finish: false }, "finish", "none")), /permission changed/);
-		assertCommands(beforeFinishReplay, [view], ownerFolder);
-		await interrupted("before", editArgs(finish.title), "issue.edit", finish, "finish-guard");
-		from = calls().length;
-		assert.match(String(await writeResult("issue.edit", finish, "finish-guard", "refuse")), /permission changed/);
-		assertCommands(from, [view], ownerFolder);
-		assert.equal((await bEntry())?.intents[intentId("finish-guard", "issue.edit")]?.state, "unknown");
-		assert.deepEqual(repos()[bName]!.issues[0].body, "Retried in B");
+		const lookPr = ["pr", "view", "8", "--repo", bName, "--json", "title,body"];
+		for (const action of ["issue.edit", "pr.edit"] as const) {
+			const isPR = action === "pr.edit", seed = `late:${action}`, title = `Landed late: ${action}`;
+			const change = { number: isPR ? 8 : 7, title, body: title };
+			const lookup = isPR ? lookPr : view;
+			const before = JSON.stringify(repos()[bName]);
+			await interrupted("before", isPR ? ["pr", "edit", "8", "--repo", bName, "--title", title, "--body", title] : editArgs(title), action, change, seed);
+			const pending = (await bEntry())?.intents[intentId(seed, action)];
+			assert.equal(pending?.state, "pending");
+			from = calls().length;
+			await reconcileGithubList(liveB, "active");
+			assertCommands(from, [issueLook, lookup], ownerFolder);
+			assert.deepEqual((await bEntry())?.intents[intentId(seed, action)], pending);
+			from = calls().length;
+			assert.match(String(await writeResult(action, change, seed)), /could not tell whether GitHub took this/);
+			assertCommands(from, [lookup], ownerFolder);
+			assert.equal(JSON.stringify(repos()[bName]), before);
+			assert.deepEqual((await bEntry())?.intents[intentId(seed, action)], pending);
+			// Model the first gh surviving the crash and landing after both misses.
+			changeStandIn((whole) => Object.assign((isPR ? whole.repos[bName].pulls : whole.repos[bName].issues)[0], { title, body: title }));
+			from = calls().length;
+			await reconcileGithubList(liveB, "active");
+			assertCommands(from, [issueLook, lookup], ownerFolder);
+			assert.equal((await bEntry())?.intents[intentId(seed, action)]?.state, "done");
+		}
+		const finish = { number: 7, title: "Finish state", body: "Finish state", finish: true };
 		await interrupted("before", editArgs(finish.title), "issue.edit", finish, "finish-trim");
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
-		step("state replay finds or repeats only the admitted state in B, and finish rechecks after looking");
+		step("restart and same-call replay observe late issue and PR edits without repeating them");
 
 		changeStandIn((whole) => { whole.repos[bName].pulls = []; whole.repos[bName].next = 8; });
 		const pr = { title: "Opened in B", body: "Fixes #70", head: "feature-b", base: "main", openedBy: 202 };
@@ -2159,13 +2168,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assertCommands(from, [issueLook, mergeLook], ownerFolder);
 		assert.equal(repos()[bName]!.pulls[0].state, "OPEN");
 		const mergeId = intentId("merge-missing", "pr.merge");
-		assert.equal((await bEntry())?.intents[mergeId]?.state, "unknown");
-		await interrupted("before", merge, "pr.merge", { number: 8 }, "merge-replay");
-		from = calls().length;
-		assert.match(String(await writeResult("pr.merge", { number: 8 }, "merge-replay", "refuse")), /permission changed/);
-		assertCommands(from, [mergeLook], ownerFolder);
-		assert.equal(repos()[bName]!.pulls[0].state, "OPEN");
-		step("a pending merge is never retried at startup and a live replay needs fresh authority");
+		assert.equal((await bEntry())?.intents[mergeId]?.state, "pending");
+		step("a pending merge is observed but never retried at startup");
 
 		const madeId = intentId("once", "issue.create"), trimFinish = intentId("finish-trim", "issue.edit");
 		const seedLedger = async (edit: (entry: NonNullable<GithubDoc["lists"]>[string]) => void) => commit(async (tx) => {
@@ -2181,7 +2185,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assertCommands(from, [editArgs("Trim")], ownerFolder);
 		const trimmed = (await bEntry())!.intents;
 		assert.equal(Object.values(trimmed).filter((intent) => intent.state === "done" && intent.action === "issue.edit").length, 2000);
-		assert.deepEqual([trimmed[lostId]?.state, trimmed[trimFinish]?.state, trimmed[madeId]?.state], ["unknown", "pending", "done"]);
+		assert.deepEqual([trimmed[lostId]?.state, trimmed[trimFinish]?.state, trimmed[madeId]?.state], ["pending", "pending", "done"]);
 		assert.equal(trimmed.trim0, undefined);
 		assert.equal(trimmed[intentId("trim", "issue.edit")]?.state, "done", "the intent settled in this commit survived");
 		assert.equal(await workReceiptOf(callFor("once")), undefined);
@@ -2192,7 +2196,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		from = calls().length;
 		assert.match(String(await writeResult("issue.create", { title: "Made in B", body: "Made in B" }, "once")), /could not tell whether GitHub took this/);
 		assertCommands(from, [issueLook], ownerFolder);
-		assert.equal((await bEntry())?.intents[madeId]?.state, "unknown");
+		assert.equal((await bEntry())?.intents[madeId]?.state, "pending");
 		assert.equal(JSON.stringify(repos()[bName]), beforeMiss);
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
 		await seedLedger((entry) => { entry.intents[madeId] = trimmed[madeId]!; });
@@ -2285,7 +2289,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			await preview(true);
 		}
 		await seedLedger((entry) => { delete entry.intents[pendingEdit]; });
-		step("checked recovery revalidates before each look and again before retrying it");
+		step("checked recovery revalidates before each look and never writes");
 
 		await setProject((row) => { row.repository = null; });
 		await setTeam((row) => { row.list = attached.repository; }, inherits);
@@ -2313,25 +2317,12 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
 		step("team locks do not collide, and observation can recover a previously unknown marker");
 
-		const newPr = { number: 8, title: "Forbidden edit", body: "Forbidden edit" };
-		const editPr = ["pr", "edit", "8", "--repo", bName, "--title", newPr.title, "--body", newPr.body];
-		const lookPr = ["pr", "view", "8", "--repo", bName, "--json", "title,body"];
 		const unchangedB = JSON.stringify(repos()[bName]);
-		await interrupted("before", editPr, "pr.edit", newPr, "pr-edit-guard");
-		from = calls().length;
-		assert.match(String(await writeResult("pr.edit", newPr, "pr-edit-guard", "refuse")), /permission changed/);
-		assertCommands(from, [lookPr], ownerFolder);
-		await seedLedger((entry) => {
-			const old = entry.intents[intentId("pr-edit-guard", "pr.edit")]!;
-			old.state = "failed"; // Stand-in for a definitive write refusal, not the guard refusal above.
-			old.result = { error: "GitHub refused it" };
-		});
-		const beforeRevoked = calls().length;
-		assert.match(String(await writeResult("pr.edit", newPr, "pr-edit-guard", "refuse")), /permission changed/);
-		assert.match(String(await writeResult("pr.edit", newPr, "pr-edit-fresh", "revoke-original")), /permission changed/);
-		assertCommands(beforeRevoked, [lookPr], ownerFolder);
+		const beforeRevoked = started();
+		assert.match(String(await writeResult("pr.edit", { number: 8, title: "Forbidden edit", body: "Forbidden edit" }, "pr-edit-fresh", "revoke-original")), /permission changed/);
+		assert.equal(started(), beforeRevoked);
 		assert.equal(JSON.stringify(repos()[bName]), unchangedB);
-		step("PR edit live, ordinary failed, and fresh dispatch refuse with the last guard");
+		step("first PR edit dispatch still rechecks the guard");
 
 		for (const action of ["pr.edit", "issue.edit"] as const) {
 			const prEdit = action === "pr.edit", seed = `failed-look:${action}`;
@@ -2345,7 +2336,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			if (prEdit) changeStandIn((whole) => { whole.fail = { kind: "unreachable", match: lookup.join(" ") }; });
 			else changeStandIn((whole) => { whole.repos[bName].issues[0].state = "unreadable"; });
 			try {
-				assert.match(String(await writeResult(action, want, seed)), prEdit ? /cannot be reached/ : /did not give the issue's current state/);
+				assert.match(String(await writeResult(action, want, seed)), /could not tell whether GitHub took this/);
 				assert.equal((await bEntry())?.intents[intentId(seed, action)]?.state, "pending");
 			} finally { changeStandIn((whole) => { delete whole.fail; whole.repos[bName] = JSON.parse(applied); }); }
 			assert.equal(await writeResult(action, want, seed), "done");
@@ -2382,13 +2373,18 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.equal((await bEntry())?.intents[intentId(seed, action)]?.state, "failed");
 			const applied = repos()[bName]!;
 			assert.equal((prEdit ? applied.pulls : applied.issues)[0].title, want.title);
-			if (absent) changeStandIn((whole) => { whole.repos[bName] = JSON.parse(before); });
-			assert.equal(await writeResult(action, want, seed), "done");
-			assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args, cwd]), (absent ? [argv, lookup, argv] : [argv, lookup]).map((args) => [args, ownerFolder]));
-			assert.equal((await bEntry())?.intents[intentId(seed, action)]?.state, "done");
-			assert.equal((prEdit ? repos()[bName]!.pulls : repos()[bName]!.issues)[0].title, want.title);
+			if (absent) {
+				changeStandIn((whole) => { whole.repos[bName] = JSON.parse(before); });
+				assert.match(String(await writeResult(action, want, seed)), /could not tell whether GitHub took this/);
+				assert.equal((await bEntry())?.intents[intentId(seed, action)]?.state, "failed");
+				assert.equal(JSON.stringify(repos()[bName]), before);
+			} else {
+				assert.equal(await writeResult(action, want, seed), "done");
+				assert.equal((await bEntry())?.intents[intentId(seed, action)]?.state, "done");
+			}
+			assertCommands(from, [argv, lookup], ownerFolder);
 		}
-		step("a failed checked edit always looks, writing once after a miss and never after a hit");
+		step("a failed checked edit only observes, even when its effect is absent");
 		changeStandIn((whole) => { whole.repos[bName] = JSON.parse(unchangedB); });
 
 		const missingState = { number: 7, title: "Never observed", body: "Never observed" };
@@ -2396,14 +2392,14 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.match(String(await writeResult("issue.edit", missingState, "missing-state")), /could not tell whether GitHub took this/);
 		assertCommands(from, [view], ownerFolder);
 		const missingId = intentId("missing-state", "issue.edit"), observationId = intentId("crash-observation", "issue.edit");
-		assert.equal((await bEntry())?.intents[missingId]?.state, "unknown");
+		assert.equal((await bEntry())?.intents[missingId]?.state, "pending");
 		await seedLedger((entry) => { delete entry.intents[missingId]; });
 		await interrupted("before", view, "issue.edit", missingState, "crash-observation", "allow");
 		assert.deepEqual([(await bEntry())?.intents[observationId]?.state, (await bEntry())?.intents[observationId]?.observationOnly], ["pending", true]);
 		from = calls().length;
 		await reconcileGithubList(liveB, "active");
 		assertCommands(from, [view], ownerFolder);
-		assert.equal((await bEntry())?.intents[observationId]?.state, "unknown");
+		assert.equal((await bEntry())?.intents[observationId]?.state, "pending");
 		await seedLedger((entry) => { delete entry.intents[observationId]; });
 		assert.equal(JSON.stringify(repos()[bName]), unchangedB);
 		step("missing state intent only observes, including after a crash during that observation");
@@ -2412,7 +2408,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		from = calls().length;
 		assert.match(String(await writeResult("issue.create", { title: "Made in B", body: "Made in B" }, "once", "original")), /could not tell whether GitHub took this/);
 		assertCommands(from, [issueLook], ownerFolder);
-		assert.equal((await bEntry())?.intents[madeId]?.state, "unknown");
+		assert.equal((await bEntry())?.intents[madeId]?.state, "pending");
 		await seedLedger((entry) => { delete entry.intents[madeId]; });
 		assert.equal(JSON.stringify(repos()[bName]), unchangedB);
 		step("original caller claim survives a restart and journal trim");
@@ -2460,11 +2456,11 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		from = calls().length;
 		await reconcileGithubList(a, "active");
 		assertCommands(from, [mergeLook.map((arg) => arg === bName ? aName : arg)], folder);
-		assert.deepEqual([(await topEntry()).intents[topMerge]?.state, (await topEntry()).intents[topMerge]?.origin], ["unknown", aOrigin]);
+		assert.deepEqual([(await topEntry()).intents[topMerge]?.state, (await topEntry()).intents[topMerge]?.origin], ["pending", aOrigin]);
 		const beforeFlatSettle = started();
 		await assert.rejects(async () => listingFeature.handlers!["github.settle"]!({ projectId: top, intent: topMerge, happened: true }, undefined as never), /not waiting/);
 		assert.equal(started(), beforeFlatSettle);
-		assert.equal((await topEntry()).intents[topMerge]?.state, "unknown");
+		assert.equal((await topEntry()).intents[topMerge]?.state, "pending");
 		const beforeWarm = started();
 		await readGithubList(a);
 		assert.equal(started(), beforeWarm);

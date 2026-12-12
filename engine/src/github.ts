@@ -1216,8 +1216,6 @@ function listingWords(name: string, listing: Listing | undefined, status: Listin
 
 type WriteKind = "issue.create" | "issue.comment" | "issue.labels" | "issue.edit" | "issue.close" | "issue.reopen" | "pr.create" | "pr.comment" | "pr.edit" | "pr.merge";
 const CREATING = new Set<WriteKind>(["issue.create", "issue.comment", "pr.create", "pr.comment"]);
-const prAuthority = (intent: Intent) => intent.action === "pr.merge" || intent.action === "pr.edit";
-const replayNeedsGuard = (intent: Intent) => prAuthority(intent) || intent.args.finish === true;
 type WriteCheck = (tx: Tx, entry: GithubEntry) => Promise<void>;
 
 /** A write pi² could not tell GitHub took. */
@@ -1300,16 +1298,12 @@ async function perform(site: JournalSite, kind: WriteKind, args: Record<string, 
 }
 
 /** Look on GitHub for what intent `intent` would have made: what it found, or undefined. Throws when GitHub cannot be asked. */
-async function checkedIntentIn(tx: Tx, site: GithubListSite, id: string, dispatch = false, check?: WriteCheck): Promise<void> {
+async function checkedIntentIn(tx: Tx, site: GithubListSite, id: string, check?: WriteCheck): Promise<void> {
 	const entry = entryOf(await githubIn(tx), site);
 	const intent = intentOf(entry, site, id);
-	if (entry === undefined || intent === undefined || (dispatch && (intent.state === "done" || intent.observationOnly || (replayNeedsGuard(intent) && check === undefined)))) throw new GithubListRefusal(site.target.list);
+	if (entry === undefined || intent === undefined || (check !== undefined && (intent.state !== "pending" || intent.observationOnly))) throw new GithubListRefusal(site.target.list);
 	await check?.(tx, entry);
 	checkedFolder((await checkListBindingIn(tx, site)).cwd);
-	if (dispatch && intent.state !== "pending") {
-		intent.state = "pending";
-		delete intent.result;
-	}
 }
 
 async function look(site: JournalSite, intent: Intent): Promise<{ result: unknown } | undefined> {
@@ -1426,27 +1420,19 @@ async function settlePending(site: Project, intent: Intent, failure?: GhError): 
 	throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)), { cause: failure });
 }
 
-/** A checked replay never takes a previous exit or journal state as evidence that a write did not happen. */
-async function replayChecked(site: GithubListSite, intent: Intent, mode: ReconcileMode | "caller", check?: WriteCheck): Promise<unknown> {
-	const found = await look(site, intent); // Failure leaves the record untouched.
-	if (found !== undefined) {
-		await mark(site, intent.id, "done", found.result);
-		return found.result;
-	}
-	if (mode === "observation") return;
-	if (permissionRefused(intent)) throw new Error(PERMISSION_CHANGED);
-	if (!intent.observationOnly && !CREATING.has(intent.action)) {
-		if (!replayNeedsGuard(intent) || check !== undefined) return run(site, intent, check);
-		if (mode === "caller") return refuseReplay(site, intent.id);
-	}
-	if (intent.state !== "unknown") await mark(site, intent.id, "unknown");
-	throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)));
+/** A miss cannot tell whether the first command is still in flight. Only positive evidence changes the record. */
+async function replayChecked(site: GithubListSite, intent: Intent): Promise<unknown> {
+	const words = unknownWords(String(intent.args.summary ?? intent.action));
+	const found = await look(site, intent).catch((cause) => { throw new UnknownWrite(words, { cause }); });
+	if (found === undefined) throw new UnknownWrite(words);
+	await mark(site, intent.id, "done", found.result);
+	return found.result;
 }
 
 /** Make the intent's write, and mark it by how it went. */
 const permissionRefused = (intent?: Intent) => (intent?.result as { error?: string } | undefined)?.error === PERMISSION_CHANGED;
 
-async function refuseReplay(site: GithubListSite, id: string): Promise<never> {
+async function refuseDispatch(site: GithubListSite, id: string): Promise<never> {
 	// This dispatch was refused locally; it says nothing about a previous attempt's effect on GitHub.
 	await mark(site, id, "unknown", { error: PERMISSION_CHANGED });
 	throw new Error(PERMISSION_CHANGED);
@@ -1454,8 +1440,9 @@ async function refuseReplay(site: GithubListSite, id: string): Promise<never> {
 
 async function run(site: JournalSite, intent: Intent, check?: WriteCheck): Promise<unknown> {
 	if (isChecked(site)) {
-		try { await commit((tx) => checkedIntentIn(tx, site, intent.id, true, check)); }
-		catch (error) { if (check !== undefined) return refuseReplay(site, intent.id); throw error; }
+		if (check === undefined) throw new GithubListRefusal(site.target.list);
+		try { await commit((tx) => checkedIntentIn(tx, site, intent.id, check)); }
+		catch { return refuseDispatch(site, intent.id); }
 	}
 	// The guard/binding transaction is the last await before dispatch.
 	let wrote = false;
@@ -1529,7 +1516,7 @@ async function writeChecked(site: GithubListSite, id: string, kind: WriteKind, a
 			});
 			if ("released" in prepared) return prepared; // Wait outside the lock: the admission must take it to dispatch.
 			const { intent } = prepared;
-			return { result: intent.state === "done" ? intent.result : await replayChecked(site, intent, "caller", check) };
+			return { result: intent.state === "done" ? intent.result : await replayChecked(site, intent) };
 		});
 		if ("result" in answer) return answer.result;
 		await answer.released;
@@ -1607,7 +1594,7 @@ async function reconcileAll(site: JournalSite, mode: ReconcileMode = "active"): 
 			const observes = mode === "observation" || now.state === "unknown";
 			// A finish's remaining state writes need the tool call to check its permission again after restart.
 			if (!observes && !now.observationOnly && now.args.finish === true && !CREATING.has(now.action)) return;
-			if (isChecked(site)) await replayChecked(site, now, observes ? "observation" : "active");
+			if (isChecked(site)) await replayChecked(site, now);
 			else await settlePending(site, now);
 		}).catch((error) => engine?.log("could not settle a GitHub write:", error instanceof Error ? error.message : error));
 	}
