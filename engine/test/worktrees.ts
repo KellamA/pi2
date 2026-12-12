@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import childProcess, { type ChildProcess, execFileSync, spawn, spawnSync, type StdioOptions } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -195,6 +196,7 @@ class Client extends EngineClient {
 const project = repo("project");
 // Count each engine git call without bypassing the interrupted-worktree cases below.
 const gitCalls = join(scratch, "git-calls.tsv");
+writeFileSync(gitCalls, "");
 const gitBin = join(scratch, "bin");
 mkdirSync(gitBin);
 const realGit = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
@@ -287,12 +289,175 @@ const leakedFile = join(home, "runs", leakedMarker);
 closeSync(openSync(leakedFile, constants.O_RDONLY | constants.O_CREAT | constants.O_EXCL, 0o000));
 let engine = startEngine();
 try {
-	const client = await Client.connect(engine, home);
+	let client = await Client.connect(engine, home);
 	await client.until("agents", () => client.events.providers);
 	await until("startup removes an unheld run file with no record", () => !existsSync(leakedFile));
 	assert.ok(existsSync(join(home, "runs", activeRun.marker)), "another engine's live run with no record here is kept");
 	forgetRun(activeRun.marker);
 	step("startup sweeps an unrecorded dead run's file, never another engine's live run");
+
+	{
+		const aRepo = repo("a/shared-repo");
+		const bRepo = repo("b/shared-repo");
+		const aOrigin = join(scratch, "linked-a");
+		const bOrigin = join(bRepo, "sub");
+		run(aRepo, "worktree", "add", "-q", "-b", "linked-base", aOrigin);
+		// A starts from a linked checkout's HEAD, neither repository's main; B starts in a tracked subfolder.
+		writeFileSync(join(aOrigin, "sub", "notes.txt"), "notes from A\n");
+		writeFileSync(join(bOrigin, "notes.txt"), "notes from B\n");
+		run(aOrigin, "commit", "-qam", "in A's linked checkout");
+		run(bOrigin, "commit", "-qam", "in B's main checkout");
+		const aTip = run(aOrigin, "rev-parse", "HEAD");
+		const bTip = run(bOrigin, "rev-parse", "HEAD");
+		assert.notEqual(aTip, bTip);
+		assert.notEqual(aTip, run(aRepo, "rev-parse", "HEAD"));
+
+		const branch = "shared-branch";
+		const ref = `refs/heads/${branch}`;
+		const pathFor = (repo: string) => {
+			const hash = createHash("sha256").update(realpathSync(join(repo, ".git"))).digest("hex").slice(0, 6);
+			return join(home, "worktrees", `shared-repo-${hash}`, branch);
+		};
+		const registered = (repo: string) => run(repo, "worktree", "list", "--porcelain", "-z").split("\0\0").filter(Boolean).sort();
+		const entryFor = (path: string, tip: string) => `worktree ${path}\0HEAD ${tip}\0branch ${ref}`;
+		const cwdOf = (id: number) => client.conversations.get(id)?.state.agent.cwd;
+		const openIn = async (cwd: string): Promise<number> => {
+			const { id } = await client.call("conversation.create");
+			await client.call("conversation.open", { id });
+			await client.call("conversation.configure", { id, cwd, access: "full" });
+			return id;
+		};
+		const restart = async () => {
+			await stop(engine);
+			engine = startEngine();
+			client = await Client.connect(engine, home);
+		};
+		const mark = () => readFileSync(gitCalls, "utf8").length;
+		const mutationsSince = (offset: number) => readFileSync(gitCalls, "utf8").slice(offset).split("\n").filter((line) =>
+			/\t(?:worktree (?!list(?: |$))|branch |update-ref |config --remove-section )/.test(line),
+		);
+		const aBefore = registered(aRepo);
+		const bBefore = registered(bRepo);
+		const aId = await openIn(aOrigin);
+		const bId = await openIn(bOrigin);
+		const aPath = pathFor(aRepo);
+		const bPath = pathFor(bRepo);
+		const bCwd = join(bPath, "sub");
+		assert.notEqual(aPath, bPath);
+		const beforeCreate = mark();
+		assert.deepEqual(await client.call("worktree.create", { id: aId, branch }), { path: aPath, branch });
+		assert.deepEqual(await client.call("worktree.create", { id: bId, branch }), { path: bCwd, branch });
+		const aRoot = realpathSync(aPath);
+		const bRoot = realpathSync(bPath);
+		assert.deepEqual(mutationsSince(beforeCreate), [
+			`${aOrigin}\tbranch --no-track -- ${branch} ${aTip}`,
+			`${aOrigin}\tworktree add --quiet -- ${aPath} ${branch}`,
+			`${bRepo}\tbranch --no-track -- ${branch} ${bTip}`,
+			`${bRepo}\tworktree add --quiet -- ${bPath} ${branch}`,
+		]);
+		for (const [repo, root, tip, before] of [[aRepo, aRoot, aTip, aBefore], [bRepo, bRoot, bTip, bBefore]] as const) {
+			assert.equal(run(repo, "rev-parse", "--verify", ref), tip);
+			assert.equal(run(root, "rev-parse", "HEAD"), tip);
+			assert.deepEqual(registered(repo), [...before, entryFor(root, tip)].sort());
+		}
+		await client.call("branches.refresh");
+		const aRow: BranchInfo = client.branch(aId);
+		const bRow: BranchInfo = client.branch(bId);
+		for (const [row, root, tip] of [[aRow, aRoot, aTip], [bRow, bRoot, bTip]] as const) {
+			assert.equal(row.root, root);
+			assert.equal(row.repo, "shared-repo");
+			assert.equal(row.branch, branch);
+			assert.equal(row.head, tip.slice(0, 7));
+			assert.equal(row.worktree, true);
+			assert.equal(row.managed, true);
+		}
+		await client.until("both conversations in their managed checkouts", () => cwdOf(aId) === aPath && cwdOf(bId) === bCwd);
+		step("Same branch and repository basename in A and B get distinct managed paths and correct tips");
+
+		const aAdmin = run(aRoot, "rev-parse", "--absolute-git-dir");
+		const bRegistration = registered(bRepo);
+		const bInode = lstatSync(bRoot, { bigint: true }).ino;
+		const beforeRestart = mark();
+		await restart();
+		for (const id of [aId, bId]) await client.call("conversation.open", { id });
+		await client.call("branches.refresh");
+		assert.deepEqual([client.branch(aId), client.branch(bId)], [aRow, bRow]);
+		await client.until("both original worktree folders restored", () => cwdOf(aId) === aPath && cwdOf(bId) === bCwd);
+		const leftB = () => client.events.branches?.leftBehind?.find((entry: Event) => entry.id === bId);
+		await client.call("conversation.archive", { id: bId });
+		await client.call("branches.refresh");
+		assert.equal(client.branch(bId), undefined);
+		assert.equal(leftB()?.reason, "archived");
+		assert.deepEqual(leftB()?.status, bRow);
+		assert.deepEqual(client.branch(aId), aRow);
+		await client.call("conversation.unarchive", { id: bId });
+		await client.call("conversation.open", { id: bId });
+		await client.call("branches.refresh");
+		assert.equal(leftB(), undefined);
+		assert.deepEqual([client.branch(aId), client.branch(bId)], [aRow, bRow]);
+		await client.until("unarchived B still works in its subfolder", () => cwdOf(bId) === bCwd);
+		assert.equal(lstatSync(bRoot, { bigint: true }).ino, bInode);
+		assert.deepEqual(registered(bRepo), bRegistration);
+		assert.deepEqual(mutationsSince(beforeRestart), [], "restart and archive/unarchive do not remake checkouts");
+		step("Restart remembers both checkouts and their original folders");
+
+		// Broad pruning would also delete this unrelated missing registration in A.
+		const missing = join(scratch, "unrelated-missing");
+		run(aRepo, "worktree", "add", "-q", "--detach", missing);
+		rmSync(missing, { recursive: true });
+		const aRemaining = registered(aRepo).filter((entry) => entry !== entryFor(aRoot, aTip));
+		assert.ok(aRemaining.some((entry) => entry.startsWith(`worktree ${missing}\0`)));
+		writeFileSync(join(aRepo, ".git", "info", "exclude"), "ignored-cut-off\n");
+		writeFileSync(join(aRoot, "ignored-cut-off"), "interrupt");
+		const beforeRemove = mark();
+		const removeA = () => client.call("worktree.remove", { id: aId, deleteBranch: true });
+		await assert.rejects(removeA(), /Could not finish removing the worktree: EIO\. Retry removal in Branches/);
+		assert.equal(existsSync(aRoot), false);
+		assert.equal(run(aRepo, "rev-parse", "--verify", ref), aTip);
+		const moved = registered(aRepo).find((entry) => entry.split("\0").includes(`branch ${ref}`));
+		assert.ok(moved, "A's exact registration remains for retry");
+		const isolated = moved.split("\0")[0]!.slice("worktree ".length);
+		const holding = dirname(isolated);
+		assert.equal(dirname(holding), dirname(aRoot));
+		assert.equal(isolated, join(holding, "checkout"));
+		assert.equal(existsSync(join(isolated, ".git")), false, "cutRm removed only part of the checkout");
+		assert.equal(readFileSync(join(isolated, "ignored-cut-off"), "utf8"), "left behind");
+
+		await restart();
+		for (const id of [aId, bId]) await client.call("conversation.open", { id });
+		// The owner now points into B. Removal must still use A's recorded checkout and repository.
+		await client.call("conversation.configure", { id: aId, cwd: bOrigin });
+		await client.until("A's owner now points into B", () => cwdOf(aId) === bOrigin);
+		await client.call("branches.refresh");
+		assert.equal(client.branch(aId)?.state, "unavailable");
+		assert.deepEqual(client.branch(bId), bRow);
+		run(aRepo, "worktree", "lock", "--", isolated);
+		await assert.rejects(removeA(), /The worktree registration changed or is locked/);
+		assert.equal(readFileSync(join(isolated, "ignored-cut-off"), "utf8"), "left behind");
+		assert.equal(run(aRepo, "rev-parse", "--verify", ref), aTip);
+		run(aRepo, "worktree", "unlock", "--", isolated);
+		assert.deepEqual(await removeA(), { branchDeleted: true, note: null, branch, keptBecause: null, squashed: null });
+		assert.deepEqual(mutationsSince(beforeRemove), [
+			`${aRepo}\tworktree move -- ${aPath} ${isolated}`,
+			`${aRepo}\tworktree remove -- ${isolated}`,
+			`${aRepo}\tupdate-ref -d ${ref} ${aTip}`,
+			`${aRepo}\tconfig --remove-section branch.${branch}`,
+		]);
+		assert.deepEqual(registered(aRepo), aRemaining);
+		assert.equal(spawnSync(realGit, ["show-ref", "--verify", "--quiet", ref], { cwd: aRepo }).status, 1);
+		for (const path of [aPath, holding, aAdmin]) assert.equal(existsSync(path), false, path);
+		await client.until("A back where it started; B still in its managed subfolder", () => cwdOf(aId) === aOrigin && cwdOf(bId) === bCwd);
+		await client.call("branches.refresh");
+		assert.equal(client.branch(aId)?.root, aOrigin);
+		assert.equal(client.branch(aId)?.managed, false);
+		assert.deepEqual(client.branch(bId), bRow);
+		assert.equal(run(bRepo, "rev-parse", "--verify", ref), bTip);
+		assert.deepEqual(registered(bRepo), bRegistration);
+		assert.equal(lstatSync(bRoot, { bigint: true }).ino, bInode);
+		assert.ok((await client.bash(bId, "printf '%s|%s|%s|%s\\n' \"$(pwd -P)\" \"$(git branch --show-current)\" \"$(git rev-parse HEAD)\" \"$(cat notes.txt)\""))
+			.includes(`${join(bRoot, "sub")}|${branch}|${bTip}|notes from B`), "B can still run in the same checkout and tracked subfolder");
+		step("Retry A’s interrupted removal after restart; B’s same ref, registration, cwd and checkout survive");
+	}
 
 	const { id: a } = await client.call("conversation.create");
 	await client.call("conversation.open", { id: a });
