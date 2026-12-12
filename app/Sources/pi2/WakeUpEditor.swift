@@ -21,9 +21,12 @@ struct WakeUpEditor: View {
         self.original = original
         let sample = Self.picture(model, team)
         let fixtureRead = sample?.tool.map { fixture -> ToolDefinitionRead in { try fixture.definition($0, $1) } }
+        let work = sample?.work.map {
+            LeadWakeDraft.WorkDraft(team: team, in: project, local: WorkLists($0.local), github: GitHubWorkLists($0.github))
+        }
         var draft = LeadWakeDraft(team: team, original: original, lead: sample?.lead ?? model.engine.agent(team.lead),
                                  servers: sample?.tool?.servers ?? model.engine.mcpServers,
-                                 toolDefinition: fixtureRead ?? toolDefinition)
+                                 toolDefinition: fixtureRead ?? toolDefinition, work: work)
         if let kind = sample?.kind.flatMap(LeadWakeDraft.Kind.init(rawValue:)) { draft.newKind = kind }
         if original == nil, let tool = sample?.tool {
             draft.title = "Release queue"
@@ -31,6 +34,12 @@ struct WakeUpEditor: View {
             draft.tool?.selectServer(tool.serverId)
             draft.tool?.selectTool(tool.toolName)
             draft.tool?.arguments = tool.tooDeep == true ? #"{"tags":[[[[[[[[]]]]]]]]}"# : "{}"
+        }
+        if original == nil, let work = sample?.work {
+            draft.title = "Release queue"
+            draft.words = "Keep track of new issues and releases."
+            draft.work?.selectList(work.list)
+            for event in work.events ?? [] { draft.work?.setEvent(event, selected: true) }
         }
         _draft = State(initialValue: draft)
     }
@@ -78,6 +87,8 @@ struct WakeUpEditor: View {
                             Text("Only say it fired").tag("fired")
                             Text("Pass on what it found").tag("found")
                         }
+                    } else if draft.work != nil {
+                        LabeledContent("When it finds something", value: "Only say it fired")
                     }
                 }
                 Section(wordsLabel) {
@@ -88,11 +99,16 @@ struct WakeUpEditor: View {
                 case .tool:
                     if let tool = draft.tool { toolFields(tool) }
                     else { Text("Tool check settings are not available yet.").foregroundStyle(Theme.tx2) }
-                case .work: Text("Work-list wake-up settings are not available yet.").foregroundStyle(Theme.tx2)
+                case .work:
+                    if let work = draft.work { workFields(work) }
+                    else { Text("Work-list wake-up settings are not available yet.").foregroundStyle(Theme.tx2) }
                 case nil: EmptyView()
                 }
                 if draft.kind != .work {
                     Text("pi² asks you to allow this check on a card of its own before it runs, and again whenever you change it.")
+                        .font(.callout).foregroundStyle(Theme.tx2)
+                } else if draft.work != nil {
+                    Text("It is on once you save it: it runs nothing of yours and tells \(name) only pi²'s own words.")
                         .font(.callout).foregroundStyle(Theme.tx2)
                 }
             }
@@ -191,6 +207,38 @@ struct WakeUpEditor: View {
         }
     }
 
+    @ViewBuilder private func workFields(_ work: LeadWakeDraft.WorkDraft) -> some View {
+        Section {
+            Picker("Work list", selection: Binding(get: { draft.work?.list }, set: { draft.work?.selectList($0) })) {
+                Text("—").tag(nil as String?)
+                ForEach(work.lists) { list in workListName(list).tag(list.id as String?) }
+            }
+            .disabled(work.lists.isEmpty)
+            if work.lists.isEmpty { Text("No work lists are available.").foregroundStyle(Theme.tx2) }
+            else if work.missingLists { Text("Some work lists are not available.").foregroundStyle(Theme.tx2) }
+            if case .work(let saved) = original?.spec, work.list == nil, !work.lists.contains(where: { $0.id == saved.list }) {
+                Text("The saved work list is not available.").foregroundStyle(Theme.tx2)
+            }
+        }
+        if !work.availableEvents.isEmpty {
+            Section("When") {
+                ForEach(work.availableEvents, id: \.self) { event in
+                    Toggle(isOn: Binding(get: { draft.work?.events.contains(event.rawValue) == true },
+                                         set: { draft.work?.setEvent(event, selected: $0) })) { Text(event.title) }
+                }
+            }
+        }
+    }
+
+    private func workListName(_ list: LeadWakeDraft.WorkDraft.List) -> Text {
+        if let repository = list.repository { return Text(verbatim: repository) }
+        if list.owner.id == team.id { return Text("Kept by pi²") }
+        let agentName = engine.agent(list.owner.lead)?.name
+        let owner = Text(verbatim: TeamWords.name(of: list.owner, leadName: agentName))
+        let attributed = list.owner.confirmedName == nil && agentName != nil ? owner.italic() : owner
+        return Text("\(attributed) · kept by pi²")
+    }
+
     private func refreshTools() {
         guard draft.tool != nil else { return }
         draft.tool?.refresh(lead?.id == team.lead ? lead : nil, servers: picture?.tool?.servers ?? engine.mcpServers)
@@ -209,8 +257,9 @@ struct WakeUpEditor: View {
     }
 
     private func save() {
-        // P17t wires the live tool-save path. A fixture never sends a request.
-        guard sending == nil, draft.kind != .tool || picture?.tool != nil else { return }
+        // P17t/P17w wire the live saves after registration. A fixture never sends a request.
+        guard sending == nil, draft.kind != .tool || picture?.tool != nil,
+              draft.kind != .work || picture?.work != nil else { return }
         let link = connection
         sending = Task {
             defer { sending = nil }
@@ -275,11 +324,17 @@ struct WakeUpEditor: View {
                 return try ToolDefinitionReply.decode(from: JSONEncoder().encode(wire), audience: .mac)
             }
         }
+        struct Work: Decodable {
+            let local, github: JSONValue?
+            let list: String?
+            let events: [LeadWakeDraft.WorkDraft.Event]?
+        }
         let teamID: String
         let wakeID, kind: String?
         let lead: AgentProfile
         let result: Reply?
         let tool: Tool?
+        let work: Work?
     }
 
     private static var pictures: [URL: Picture?] = [:]
@@ -287,7 +342,7 @@ struct WakeUpEditor: View {
     private static func picture(_ model: AppModel, _ team: TeamRow) -> Picture? {
         guard model.engine.session.teams?.preview == true,
               Bundle.main.bundleIdentifier?.hasPrefix("dev.pi2.app.test-1399-") == true else { return nil }
-        for file in ["lead-page-p14.json", "lead-page-p13.json"] {
+        for file in ["lead-page-p15.json", "lead-page-p14.json", "lead-page-p13.json"] {
             let url = model.engine.dataFolder.appendingPathComponent(file)
             if pictures[url] == nil {
                 pictures[url] = .some((try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(Picture.self, from: $0) })

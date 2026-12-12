@@ -161,4 +161,5 @@ func checkTeams29() {
     checkTeams29Schedules()
     checkTeams29Review()
     checkTeams29ToolEditor()
+    checkTeams29WorkEditor()
 }

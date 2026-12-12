@@ -26,11 +26,14 @@ public struct LeadWakeDraft {
     public var variables: Set<String> = []
     public private(set) var variableNames: [String]?
     public var tool: ToolDraft?
+    public var work: WorkDraft?
 
     public init(team: TeamRow, original: WakeUpRow? = nil, lead: AgentProfile? = nil,
-                servers: [McpServer] = [], toolDefinition: ToolDefinitionRead? = nil) {
+                servers: [McpServer] = [], toolDefinition: ToolDefinitionRead? = nil, work: WorkDraft? = nil) {
         self.team = team
         self.original = original
+        self.work = work
+        if case .work(let spec) = original?.spec { self.work?.restore(spec) }
         refreshVariables(lead)
         if let toolDefinition {
             var picker = ToolDraft(fetch: toolDefinition)
@@ -60,18 +63,20 @@ public struct LeadWakeDraft {
         variableNames = lead?.id == team.lead ? lead?.variables.map { Set($0.map(\.name)).sorted() } : nil
     }
 
-    public static func canEdit(_ row: WakeUpRow, toolEnabled: Bool = false) -> Bool {
+    public static func canEdit(_ row: WakeUpRow, toolEnabled: Bool = false, workEnabled: Bool = false) -> Bool {
         if case .command = row.spec { return row.kind == Kind.command.rawValue }
         if case .tool = row.spec { return toolEnabled && row.kind == Kind.tool.rawValue }
+        if case .work = row.spec { return workEnabled && row.kind == Kind.work.rawValue }
         return false
     }
 
     public func parameters() -> [String: Any]? {
         guard let kind, team.projectId != team.id, team.removedAt == nil, team.paused == nil,
               let every = Int(minutes.trimmingCharacters(in: .whitespaces)), (1...10_080).contains(every),
-              Self.fits(title, max: 200), Self.fits(words, max: 20_000), ["fired", "found"].contains(tell) else { return nil }
+              Self.fits(title, max: 200), Self.fits(words, max: 20_000),
+              kind == .work || ["fired", "found"].contains(tell) else { return nil }
         if let original, (original.projectId != team.projectId || original.team != team.id ||
-                          !Self.canEdit(original, toolEnabled: tool != nil)) { return nil }
+                          !Self.canEdit(original, toolEnabled: tool != nil, workEnabled: work != nil)) { return nil }
         let spec: [String: Any]
         switch kind {
         case .command:
@@ -83,11 +88,13 @@ public struct LeadWakeDraft {
                   let data = try? JSONEncoder().encode(arguments),
                   let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
             spec = ["serverId": serverId, "tool": tool, "arguments": object, "wakeForExisting": wakeForExisting]
-        case .work: return nil
+        case .work:
+            guard case .work(let list, let events) = work?.spec else { return nil }
+            spec = ["list": list, "events": events]
         }
         var wakeup: [String: Any] = [
             "projectId": team.projectId, "team": team.id, "title": title, "words": words,
-            "kind": kind.rawValue, "every": every, "tell": tell, "on": true, "spec": spec,
+            "kind": kind.rawValue, "every": every, "tell": kind == .work ? "fired" : tell, "on": true, "spec": spec,
         ]
         if let original { wakeup["id"] = original.id }
         return ["wakeup": wakeup]
@@ -201,6 +208,99 @@ extension LeadWakeDraft {
             case .array(let items): levels > 0 && items.allSatisfy { fitsDepth($0, levels: levels - 1) }
             default: true
             }
+        }
+    }
+}
+
+extension LeadWakeDraft {
+    public struct WorkDraft {
+        public enum Spec: Equatable { case work(list: String, events: [String]) }
+
+        public enum Event: String, CaseIterable, Decodable {
+            case itemOpened, pullOpened, labelAdded
+
+            public var title: String {
+                switch self {
+                case .itemOpened: "an issue is opened"
+                case .pullOpened: "a pull request is opened"
+                case .labelAdded: "a label is added"
+                }
+            }
+        }
+
+        public struct List: Identifiable {
+            public let id: String
+            public let owner: TeamRow
+            public let repository: String?
+        }
+
+        public let lists: [List]
+        public let missingLists: Bool
+        public private(set) var list: String?
+        public private(set) var events: [String] = []
+
+        public init(team: TeamRow, in project: TeamsRow, local: WorkLists, github: GitHubWorkLists) {
+            let rows = project.activeTeams.filter { $0.projectId == team.projectId && $0.id != team.projectId }
+            let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            func isUnder(_ row: TeamRow) -> Bool {
+                var cursor = row
+                var seen: Set<String> = []
+                while seen.insert(cursor.id).inserted {
+                    if cursor.id == team.id { return true }
+                    guard let parent = byID[cursor.above] else { break }
+                    cursor = parent
+                }
+                return false
+            }
+            var seen: Set<String> = []
+            var missing = false
+            lists = rows.filter(isUnder).compactMap { owner in
+                let id = owner.listNow
+                let repository: String?
+                let projected: Bool
+                switch owner.list {
+                case .named("own") where id.hasPrefix("pi2:") && id == (owner.ownedListId ?? "pi2:\(owner.id)"):
+                    repository = nil
+                    projected = local.lists?[id] != nil
+                case .repository(let repo) where id.lowercased() == "gh:\(repo.owner)/\(repo.name)".lowercased():
+                    repository = "\(repo.owner)/\(repo.name)"
+                    projected = github.lists?[id]?.projectId == team.projectId
+                default: return nil  // Inherited lists are not owned here.
+                }
+                guard projected else { missing = true; return nil }
+                guard seen.insert(id).inserted else { return nil }
+                return List(id: id, owner: owner, repository: repository)
+            }
+            missingLists = missing
+        }
+
+        public var availableEvents: [Event] {
+            guard let selected = lists.first(where: { $0.id == list }) else { return [] }
+            return selected.repository == nil ? [.itemOpened] : Event.allCases
+        }
+
+        public mutating func selectList(_ id: String?) {
+            list = lists.first { $0.id == id }?.id
+            let allowed = availableEvents.map(\.rawValue)
+            events = events.filter { allowed.contains($0) }
+        }
+
+        public mutating func setEvent(_ event: Event, selected: Bool) {
+            guard availableEvents.contains(event) else { return }
+            events.removeAll { $0 == event.rawValue }
+            if selected { events.append(event.rawValue) }
+        }
+
+        fileprivate mutating func restore(_ spec: WorkWakeSpec) {
+            selectList(spec.list)
+            if list != nil { events = spec.events }
+        }
+
+        public var spec: Spec? {
+            let allowed = availableEvents.map(\.rawValue)
+            guard let list, !events.isEmpty, Set(events).count == events.count,
+                  events.allSatisfy(allowed.contains) else { return nil }
+            return .work(list: list, events: allowed.filter(events.contains))
         }
     }
 }
