@@ -6,6 +6,17 @@ What changed in each version, newest first. “For contributors” stays here bu
 
 What the next version will have is in [changelog.d](changelog.d/), a file for each entry, until a release gathers them here.
 
+## 0.8.19
+
+### Changed
+- Refresh Models checks all connected providers from Settings, or just one from its Models window. pi² adds models it can set up and refreshes on its own daily for saved sign-ins and keys. Refresh Models replaces Ask; adding a model by its ID is still available.
+
+### Fixed
+- A Stop from the phone that went unanswered and was sent again no longer runs twice on your Mac.
+- Sending a Stop again from the iPhone’s Outbox after an unanswered attempt keeps the same request. When your Mac says it already took the Stop, the Outbox shows that without claiming it succeeded or offering to send it again.
+- What It Did… on Mac and iPhone no longer shows a request still waiting on the Mac in red or says it was done when the outcome is unknown.
+- OpenAI Codex’s newest models were missing from pi²’s list of models. pi² now asks for the whole list.
+
 ## 0.8.18
 
 ### Added
