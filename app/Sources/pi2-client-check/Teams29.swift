@@ -157,4 +157,5 @@ func checkTeams29() {
     checkTeams29WithoutAsking()
     checkTeams29Conversation()
     checkTeams29Today()
+    checkTeams29Review()
 }
