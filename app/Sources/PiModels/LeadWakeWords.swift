@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS) && (PI2_DEVELOPMENT || DEBUG)
+import Observation
+#endif
 
 /// The read-only words of 29.4. None of these labels confer authority to run a wake-up.
 public enum LeadWakeWords {
@@ -12,6 +15,21 @@ public enum LeadWakeWords {
     public static func rows(in project: TeamsRow, team: TeamRow) -> [WakeUpRow] {
         (project.wakeups ?? []).filter { $0.projectId == team.projectId && $0.team == team.id }
     }
+
+    #if os(macOS) && (PI2_DEVELOPMENT || DEBUG)
+    public static func detailRows(in reply: TeamsEvent, project: String, team: String) -> [WakeUpRow] {
+        let route = LeadPageRoute(projectID: project, teamID: team)
+        guard let project = reply.visibleProject(project),
+              case .page(let lead) = route.destination(preview: reply.preview, in: project) else { return [] }
+        return rows(in: project, team: lead).filter {
+            switch ($0.kind, $0.spec) {
+            case ("command", .command), ("tool", .tool): true
+            default: false
+            }
+        }
+    }
+
+    #endif
 
     public static func isCheck(_ row: WakeUpRow) -> Bool { row.kind == "command" || row.kind == "tool" }
 
@@ -37,8 +55,10 @@ public enum LeadWakeWords {
         "\(row.every) \(row.every == 1 ? "minute" : "minutes")"
     }
 
-    public static func standing(_ row: WakeUpRow) -> String {
-        if let reason = row.offBecause { return "Off: \(reason)" }
+    public static func standing(_ row: WakeUpRow) -> String { standing(row, details: nil) }
+
+    public static func standing(_ row: WakeUpRow, details: WakeUpRow?) -> String {
+        if let reason = row.offBecause { return "Off: \(details?.offBecause ?? reason)" }
         if !row.on { return "Off" }
         if row.asking != nil { return "Waits for your Allow under Needs you" }
         if !row.allowed { return "Not allowed: turn it off and on to be asked again" }
@@ -75,12 +95,19 @@ public enum LeadWakeWords {
     }
 
     public static func lastLook(_ row: WakeUpRow, timeZone: TimeZone = .current) -> String? {
+        lastLook(row, timeZone: timeZone, details: nil)
+    }
+
+    public static func lastLook(_ row: WakeUpRow, timeZone: TimeZone = .current, details: WakeUpRow?) -> String? {
         guard let run = row.lastRun else { return nil }
         let outcome: String
         switch run.outcome {
         case "nothing": outcome = "nothing new"
         case "found": outcome = "found something"
-        case "failed": outcome = run.why.map { "failed: \($0)" } ?? "failed"
+        case "failed":
+            let stored = details?.lastRun
+            let why = stored?.at == run.at && stored?.outcome == run.outcome ? stored?.why ?? run.why : run.why
+            outcome = why.map { "failed: \($0)" } ?? "failed"
         default: return nil
         }
         let clock = DateFormatter()
@@ -97,3 +124,50 @@ public enum LeadWakeWords {
         row.pending > 0 ? "\(row.pending) finds wait for \(lead)" : nil
     }
 }
+
+#if os(macOS) && (PI2_DEVELOPMENT || DEBUG)
+// PiModels' debug target is shared with the client check, which has no development define.
+/// A single page reading. Invalidate on mutation (not on the next redraw) so that
+/// an intervening change cannot make an older reply current again.
+@MainActor
+public final class LeadWakeDetailRead {
+    public static let method = "teams.list"
+    public static let params: [String: String] = [:]
+
+    public struct Input: Equatable, Sendable {
+        public let route: LeadPageRoute
+        private let event: TeamsEvent
+        private let connection: ObjectIdentifier
+
+        public init?(route: LeadPageRoute, event: TeamsEvent?, connection: ObjectIdentifier?, selected: Bool) {
+            guard selected, let connection, let event,
+                  case .page = route.destination(preview: event.preview, in: event.visibleProject(route.projectID))
+            else { return nil }
+            self.route = route
+            self.event = event
+            self.connection = connection
+        }
+    }
+
+    public private(set) var input: Input?
+    private var changed = false
+
+    public init(watching current: () -> Input?, onChange: @escaping @MainActor @Sendable () -> Void) {
+        input = withObservationTracking(current) { [weak self] in
+            // The sources of a page reading are all main-actor observable properties.
+            MainActor.assumeIsolated { self?.changed = true }
+            Task { @MainActor [weak self] in
+                if self != nil { onChange() }
+            }
+        }
+    }
+
+    public func accepts(_ current: Input?) -> Bool { !changed && input != nil && input == current }
+
+    public static func decode(_ reply: JSONValue, for route: LeadPageRoute) -> [WakeUpRow] {
+        guard let data = try? JSONEncoder().encode(reply),
+              let event = try? TeamWireAudience.mac.decoder().decode(TeamsEvent.self, from: data) else { return [] }
+        return LeadWakeWords.detailRows(in: event, project: route.projectID, team: route.teamID)
+    }
+}
+#endif

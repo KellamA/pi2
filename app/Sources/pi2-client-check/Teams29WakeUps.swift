@@ -179,4 +179,74 @@ private func checkTeams29WakeControls() {
           session.teams?.visibleProject("flat") == nil, transport.sent.count == sent
     else { fail("Teams 29 P10: \(test) (limit and refusal)") }
     print("pi2-client-check: Teams 29 P10 — \(test)")
+    #if os(macOS) && (PI2_DEVELOPMENT || DEBUG)
+    checkTeams29WakeDetails()
+    #endif
 }
+
+#if os(macOS) && (PI2_DEVELOPMENT || DEBUG)
+@MainActor
+private func checkTeams29WakeDetails() {
+    let data = try! Data(contentsOf: URL(fileURLWithPath: "Sources/pi2-client-check/Fixture/teams-29/p12.json"))
+    let fixture = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+    let summary = fixture["summary"] as! [String: Any]
+    let reply = try! JSONDecoder().decode(JSONValue.self, from: JSONSerialization.data(withJSONObject: fixture["reply"]!))
+    let transport = Loopback()
+    let session = EngineSession<NoDraft>()
+    session.connect(transport)
+    let sent = transport.sent.count
+    let route = LeadPageRoute(projectID: "p12", teamID: "t-web")
+    func play(_ event: [String: Any]) {
+        transport.play(String(decoding: try! JSONSerialization.data(withJSONObject: event), as: UTF8.self))
+    }
+    func input(_ route: LeadPageRoute, selected: Bool = true) -> LeadWakeDetailRead.Input? {
+        LeadWakeDetailRead.Input(route: route, event: session.teams,
+                                 connection: session.transport.map(ObjectIdentifier.init), selected: selected)
+    }
+    func watch() -> LeadWakeDetailRead { LeadWakeDetailRead(watching: { input(route) }, onChange: {}) }
+
+    play(summary)
+    let read = watch()
+    play(summary)
+    play(summary)
+    let rows = LeadWakeDetailRead.decode(reply, for: route)
+    let utc = TimeZone(secondsFromGMT: 0)!
+    guard let source = session.teams?.visibleProject("p12"), let summaryRows = source.wakeups,
+          summaryRows.map(\.id).contains("work"), summaryRows.filter(LeadWakeWords.isCheck).allSatisfy({ $0.spec == nil }),
+          read.accepts(input(route)), rows.map(\.id) == ["command", "tool"],
+          LeadWakeWords.detail(rows[0], folder: "/work/web", name: { _ in nil }) == "Runs “printf fixture” in /work/web, with REGION, when its output changes",
+          LeadWakeWords.standing(rows[0]) == "Off: It failed three times in a row: The command timed out.",
+          LeadWakeWords.lastLook(rows[0], timeZone: utc) == "Last looked 00:00: failed: The command timed out.",
+          LeadWakeWords.detail(rows[1], folder: nil, name: { _ in nil }) == "Calls Service › list with 2 arguments",
+          LeadWakeDetailRead.decode(.null, for: route).isEmpty,
+          LeadWakeDetailRead.decode(reply, for: LeadPageRoute(projectID: "p12", teamID: "t-other")).isEmpty
+    else { fail("Teams 29 P12: spec-free/equal events read once") }
+    print("pi2-client-check: Teams 29 P12 — spec-free/equal events read once")
+
+    let removed: [String: Any] = ["event": "teams", "preview": true, "projects": [:]]
+    let off: [String: Any] = ["event": "teams", "preview": false, "projects": summary["projects"]!]
+    var changed = summary
+    var projects = summary["projects"] as! [String: [String: Any]]
+    projects["p12"]?["depth"] = 4
+    changed["projects"] = projects
+    for event in [changed, off, removed] {
+        let old = watch()
+        play(event)
+        let rejects = !old.accepts(input(route))
+        play(summary)
+        guard rejects, !old.accepts(input(route)), watch().accepts(input(route)) else {
+            fail("Teams 29 P12: stale/off/removal dropped")
+        }
+    }
+    let beforeReconnect = watch()
+    session.connect(Loopback())
+    guard !read.accepts(input(route, selected: false)), !beforeReconnect.accepts(input(route)),
+          watch().accepts(input(route)) else { fail("Teams 29 P12: stale/off/removal dropped (selection/session)") }
+    print("pi2-client-check: Teams 29 P12 — stale/off/removal dropped")
+
+    let flat = LeadPageRoute(projectID: "flat", teamID: "t-web")
+    guard LeadWakeDetailRead.method == "teams.list", LeadWakeDetailRead.params.isEmpty,
+          input(flat) == nil, transport.sent.count == sent else { fail("Teams 29 P12: no args") }
+    print("pi2-client-check: Teams 29 P12 — no args")
+}
+#endif
