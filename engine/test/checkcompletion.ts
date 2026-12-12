@@ -194,9 +194,11 @@ test("changed: first baseline, exact bytes before decoding, no stderr, persisted
 	const hit = await f.finish(req, b, 0, "another private stderr");
 	assert.equal(hit.lastRun?.outcome, "found");
 	assert.notEqual((await f.seen(req.id))?.commandDigest, first?.commandDigest);
-	assert.deepEqual(hit.pending, [{ at: hit.lastRun!.at, text: b.toString() }]);
+	const [notice, ...otherNotices] = await f.arrivals();
+	assert(notice?.find);
+	assert.deepEqual(otherNotices, []);
+	assert.deepEqual(hit.pending, [{ at: hit.lastRun!.at, text: b.toString(), run: notice.find }]);
 	assert.deepEqual(await f.mark(), [f.ids.current]);
-	assert.equal((await f.arrivals()).length, 1);
 	const empty = await f.finish(req, "", 0, "only stderr");
 	assert.equal(empty.lastRun?.outcome, "found");
 	assert.equal(f.completion()?.found, 1);
