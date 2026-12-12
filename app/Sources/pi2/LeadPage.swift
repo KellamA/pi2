@@ -70,6 +70,7 @@ struct LeadPage: View {
                 jobSection
                 if !watcher { teamSection }
                 LeadPageWakeUps(model: model, project: project, team: team)
+                LeadPageSchedules(model: model, project: project, team: team, isSelected: { Self.selection(model).route == route })
                 LeadPageConversation(model: model, team: team, isSelected: { Self.selection(model).route == route })
                 if watcher { LeadPageOutside(model: model, project: project, team: team, section: .outside) }
                 LeadPageWithoutAsking(model: model, project: project, team: team)
