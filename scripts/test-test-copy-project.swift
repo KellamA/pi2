@@ -36,12 +36,12 @@ struct CheckProjectCopyView {
         try checkLiveLeadSelectors()
     }
 
-    /// Run the live handler up to project routing, with a recording stand-in for ShowAsked and no app window.
-    /// Compiling those lines verbatim lets this check see publication even if the project parser would later refuse.
+    /// Compile the live parser and show case verbatim, with stand-ins for publishing and opening but no app window.
     private static func checkLiveLeadSelectors() throws {
-        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("app/Sources/pi2/TestCopyControl.swift")
-        let source = try String(contentsOf: file, encoding: .utf8)
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("app/Sources/pi2")
+        let source = try String(contentsOf: app.appendingPathComponent("TestCopyControl.swift"), encoding: .utf8)
+        let projectView = try String(contentsOf: app.appendingPathComponent("ProjectCopyView.swift"), encoding: .utf8)
         func between(_ start: String, and end: String) throws -> Substring {
             guard let first = source.range(of: start),
                   let last = source.range(of: end, range: first.upperBound..<source.endIndex) else {
@@ -49,29 +49,43 @@ struct CheckProjectCopyView {
             }
             return source[first.upperBound..<last.lowerBound]
         }
-        let parse = try between("        // #teams keeps using ProjectCopyView's existing tab. A lead page has no route until the finish.\n",
-                                and: "        /// The answer to a request")
-        let show = try between("            case \"show\":\n", and: "                if request.show != nil || request.hub != nil {")
+        let parse = try between("\n\n        private enum LeadSelector {\n", and: "        private func leadPageResponse(")
+        let show = try between("            case \"show\":\n", and: "            case \"expose\":")
         let driver = #"""
-        import Foundation
+        \#(projectView)
         final class ShowAsked {
             static let shared = ShowAsked()
-            var published: [String] = []
-            func ask(_ value: String) { published.append(value) }
+            var calls: [String] = []
+            func ask(_ value: String) { calls.append("publish: \(value)") }
         }
         enum AgentSection { static func refusal(_ page: String) -> String? { nil } }
         enum SettingsLaunch { static func refusal(_ page: String) -> String? { nil } }
         struct Request {
             let show: String?
+            var hub: String? = nil
             let page: String? = nil
             let id: Int? = nil
         }
-        enum Control {
+        struct Control {
+            private enum LeadSelector {
         \#(parse)
-            static func beginShow(_ request: Request) -> [String: String]? {
+            func show(_ request: Request, dir: URL = URL(fileURLWithPath: "/")) -> [String: String]? {
         \#(show)
+            }
+            func recordProjectView(_ view: ProjectCopyView, source: String) -> [String: String] {
+                ShowAsked.shared.calls.append("record: \(view.show ?? "") via \(source)")
+                return [:]
+            }
+            func showProject(_ view: ProjectCopyView, dir: URL) -> [String: String]? {
+                ShowAsked.shared.calls.append("project: \(view.project ?? "") #\(view.tab?.rawValue ?? "")")
                 return nil
             }
+            func leadPageResponse(project: String, name: String, hub: String?, dir: URL) -> [String: String]? {
+                ShowAsked.shared.calls.append("lead: \(project) / \(name) / \(hub ?? "")")
+                return nil
+            }
+            func showPage(_ page: String, dir: URL) -> [String: String]? { fatalError("unexpected page route") }
+            func showConversation(_ id: Int, dir: URL) -> [String: String]? { fatalError("unexpected conversation route") }
         }
         func check(_ holds: Bool, _ message: String) {
             guard holds else {
@@ -79,23 +93,27 @@ struct CheckProjectCopyView {
                 exit(1)
             }
         }
+        let control = Control(), recorded = ShowAsked.shared
         let teams = "project:p-123#teams"
-        check(Control.beginShow(Request(show: teams)) == nil, "#teams must continue to project routing")
-        check(ShowAsked.shared.published == [teams], "#teams must still be published")
-        let lead = Control.beginShow(Request(show: "project:p-123#lead:Sample Lead"))
-        check(lead?["result"] == "Parsed a lead page selector; nothing opened", "a valid lead selector must be parse-only")
-        check(ShowAsked.shared.published == [teams], "the valid lead selector was published")
-        for selector in ["project:#lead:Atlas", "project: #lead:Atlas", "project:p-123#lead:", "project:p-123#lead:  "] {
-            let response = Control.beginShow(Request(show: selector))
-            check(ShowAsked.shared.published == [teams], "malformed lead selector \(selector.debugDescription) was published")
-            check(response?["error"] != nil, "malformed lead selector \(selector.debugDescription) was not refused before routing")
+        check(control.show(Request(show: teams)) == nil, "#teams must wait for project routing")
+        check(recorded.calls == ["publish: \(teams)", "record: \(teams) via show", "project: p-123 #teams"],
+              "#teams must be published, recorded and routed as a Teams tab")
+        recorded.calls = []
+        let badProject = "Give a project name or id before #lead:."
+        let badLead = "Give a lead name after #lead:."
+        for (selector, error) in [("project:#lead:Atlas", badProject), ("project: #lead:Atlas", badProject),
+                                  ("project:p-123#lead:", badLead), ("project:p-123#lead:  ", badLead)] {
+            check(control.show(Request(show: selector)) == ["error": error], "malformed lead selector \(selector.debugDescription) was not refused")
+            check(recorded.calls.isEmpty, "malformed lead selector \(selector.debugDescription) was published or routed")
         }
-        print("ok: live #teams reaches routing; valid and malformed #lead selectors never publish")
+        check(control.show(Request(show: "project:p-123#lead: Sample Lead ", hub: "both")) == nil, "a valid lead selector must wait for lead routing")
+        check(recorded.calls == ["lead: p-123 / Sample Lead / both"], "a valid lead selector must route only to leadPageResponse")
+        print("ok: live #teams publishes and routes; malformed #lead refuses before either; valid #lead routes only to the lead")
         """#
         let input = Pipe()
         let swift = Process()
         swift.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
-        swift.arguments = ["-"]
+        swift.arguments = ["-D", "PI2_DEVELOPMENT", "-"]
         swift.standardInput = input
         try swift.run()
         input.fileHandleForWriting.write(Data(driver.utf8))

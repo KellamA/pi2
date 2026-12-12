@@ -76,6 +76,14 @@ private struct TeamBoardRow: View {
             view
             #endif
         }
+        func rowDetail<V: View>(_ view: V) -> some View {
+            #if PI2_DEVELOPMENT
+            // The name control already speaks these details; the click targets remain separate.
+            rowArea(view).accessibilityHidden(true)
+            #else
+            view
+            #endif
+        }
         return Group {
             GridRow(alignment: .top) {
                 HStack(alignment: .top, spacing: 6) {
@@ -100,7 +108,7 @@ private struct TeamBoardRow: View {
                         #else
                         name
                         #endif
-                        rowArea(VStack(alignment: .leading, spacing: 2) {
+                        rowDetail(VStack(alignment: .leading, spacing: 2) {
                             if row.leadName != row.name { Text(row.leadName).foregroundStyle(Theme.tx2) }
                             Text("Level \(row.team.level)").foregroundStyle(Theme.tx3)
                             if !row.markWords.isEmpty { Text(row.markWords).foregroundStyle(Theme.tx2) }
@@ -111,11 +119,16 @@ private struct TeamBoardRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .gridCellAnchor(.leading)
-                rowArea(number(row.agentCount))
-                rowArea(number(row.working, color: row.working > 0 ? Theme.acc : Theme.tx2))
-                rowArea(number(row.needs, color: row.needs > 0 ? Theme.warn : Theme.tx2))
+                rowDetail(number(row.agentCount))
+                rowDetail(number(row.working, color: row.working > 0 ? Theme.acc : Theme.tx2))
+                rowDetail(number(row.needs, color: row.needs > 0 ? Theme.warn : Theme.tx2))
             }
             .gridCellAnchor(.trailing)
+            #if !PI2_DEVELOPMENT
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(row.name)
+            .accessibilityValue("\(row.stateWords), \(row.agentCount) agents" + (row.leadName == row.name ? "" : ", Lead: \(row.leadName)"))
+            #endif
             rowArea(VStack(alignment: .leading, spacing: 3) {
                 detail("List", list)
                 detail("Folder", folder)

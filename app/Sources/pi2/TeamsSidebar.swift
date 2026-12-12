@@ -71,6 +71,16 @@ struct TeamsSidebarRows: View {
             .contextMenu(previewAs: row.name, row.id) {
                 Button("Open \(row.name)'s Page") { LeadPage.follow(.menu, model: model, route: route) }
             }
+            #else
+            if let conversation = row.team.conversation {
+                Button { model.openAgent(conversation, in: project) } label: {
+                    label.contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .tag(Selection.projectAgent(project: project, conversation: conversation))
+            } else {
+                label.selectionDisabled()
+            }
             #endif
         }
     }

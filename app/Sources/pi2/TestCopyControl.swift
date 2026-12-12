@@ -469,11 +469,23 @@ struct TestCopyControl: NSViewRepresentable {
             return nil
         }
 
-        private func leadPageResponse(project: Substring, lead: Substring, hub: String?, dir: URL) -> [String: String]? {
-            let project = project.trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = lead.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !project.isEmpty else { return ["error": "Give a project name or id before #lead:."] }
-            guard !name.isEmpty else { return ["error": "Give a lead name after #lead:."] }
+        private enum LeadSelector {
+            case lead(project: String, name: String)
+            case invalid(String)
+        }
+
+        private static func parseLeadSelector(_ show: String?) -> LeadSelector? {
+            guard let show, show.hasPrefix("project:"), let hash = show.firstIndex(of: "#") else { return nil }
+            let selector = show[show.index(after: hash)...]
+            guard selector.hasPrefix("lead:") else { return nil }
+            let project = show.dropFirst("project:".count)[..<hash].trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = selector.dropFirst("lead:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !project.isEmpty else { return .invalid("Give a project name or id before #lead:.") }
+            guard !name.isEmpty else { return .invalid("Give a lead name after #lead:.") }
+            return .lead(project: project, name: name)
+        }
+
+        private func leadPageResponse(project: String, name: String, hub: String?, dir: URL) -> [String: String]? {
             let engine = model.engine
             guard engine.session.teams?.preview == true else { return ["error": "Teams (Preview) is off."] }
             guard let id = projectID(project) else { return ["error": "no project called \(project) in the copy"] }
@@ -519,12 +531,10 @@ struct TestCopyControl: NSViewRepresentable {
                 guard let paths = request.paths else { return ["error": "missing panel answer"] }
                 return TestCopyPanels.choose(paths)
             case "show":
-                if let show = request.show, show.hasPrefix("project:"), let hash = show.firstIndex(of: "#") {
-                    let selector = show[show.index(after: hash)...]
-                    if selector.hasPrefix("lead:") {
-                        return leadPageResponse(project: show.dropFirst("project:".count)[..<hash],
-                                                lead: selector.dropFirst("lead:".count), hub: request.hub, dir: dir)
-                    }
+                switch Self.parseLeadSelector(request.show) {
+                case .lead(let project, let name): return leadPageResponse(project: project, name: name, hub: request.hub, dir: dir)
+                case .invalid(let error): return ["error": error]
+                case nil: break
                 }
                 // A section the page does not have is refused, with those it has.
                 if let page = request.page, let refusal = AgentSection.refusal(page) ?? SettingsLaunch.refusal(page) {
