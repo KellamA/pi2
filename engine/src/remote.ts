@@ -1243,7 +1243,7 @@ export function forDevice(line: string, view?: WakeViews): string | null {
 			if (fields.event === "conversation" || fields.event === "conversation.older") entryPartsForDevice(fields);
 			const state = fields.event === "conversation" ? recordOf(fields.state) : undefined;
 			if (state !== undefined) workChangeLinesForDevice(state);
-			if (fields.event === "providers") endpointsByName(fields);
+			if (fields.event === "providers") providersForDevice(fields);
 			else if (fields.event === "library") hideLegacySideChatArchive(fields);
 			else if (fields.event === "limits") hideSideChatLimits(fields);
 			else if (fields.event === "branches") hideSideChatBranches(fields);
@@ -1499,13 +1499,23 @@ function foldersSent(result: unknown): string[] {
 	return folders.flatMap((folder) => (typeof (folder as { path?: unknown })?.path === "string" ? [maskKeys((folder as { path: string }).path)] : []));
 }
 
-/** Endpoints by name only: their addresses often carry a token typed outside the secret fields (5.7). */
-function endpointsByName(message: Record<string, unknown>): void {
-	const providers = Array.isArray(message.providers) ? (message.providers as { endpoint?: { id?: unknown; name?: unknown } | null; ask?: { can?: boolean; url?: unknown } | null }[]) : [];
+/** Endpoints by name only and no refresh details: the phone needs the resulting menus, not provider settings (5.7). */
+function providersForDevice(message: Record<string, unknown>): void {
+	type ProviderRow = { endpoint?: { id?: unknown; name?: unknown } | null; ask?: { can?: boolean; url?: unknown } | null; refreshedAt?: unknown; refreshFailed?: unknown };
+	const providers = Array.isArray(message.providers) ? message.providers as ProviderRow[] : [];
 	for (const provider of providers) {
 		if (typeof provider !== "object" || provider === null) continue;
 		if (provider.endpoint != null) provider.endpoint = { id: provider.endpoint.id, name: provider.endpoint.name };
 		if (provider.ask?.can === true) provider.ask = { can: true, url: null };
+		delete provider.refreshedAt;
+		delete provider.refreshFailed;
+	}
+	const models = Array.isArray(message.models) ? message.models as Record<string, unknown>[] : [];
+	for (const model of models) {
+		if (typeof model !== "object" || model === null) continue;
+		delete model.found;
+		delete model.new;
+		delete model.unlisted;
 	}
 }
 
