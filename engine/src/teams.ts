@@ -31,6 +31,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { DocumentReader, Tx } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
+import type { Client } from "./clients.ts";
 import type { Engine, Feature } from "./features.ts";
 import type { Host } from "./extensions.ts";
 import { addNews, allProjects, type News, type Project, Projects, type ProjectsDoc, SWITCH_NAMES, type SwitchName } from "./projects.ts";
@@ -152,7 +153,8 @@ export const PREVIEW_STAYS_ON = "Leads cannot be put away in this version, so th
 /** `teams.list` with any parameter, and `teams.setPreview` with any but `on`: refused, nothing read or written (#1462). */
 export const TEAMS_LIST_TAKES_NOTHING = "teams.list takes no parameters.";
 export const SET_PREVIEW_TAKES_ON = "teams.setPreview takes on alone, true or false.";
-/** Turning the preview on, or `teams.list`, while the teams stored cannot be read (a restored or damaged document). */
+const TEAMS_REPORT_TAKES_ID = "teams.report takes only an id.";
+/** Turning the preview on, or a teams read, while the teams stored cannot be read (a restored or damaged document). */
 export const PREVIEW_UNREADABLE = "The teams stored on this Mac cannot be read, so the teams preview stays off.";
 const unknownTeam = (id: string) => `Unknown team: ${id}`;
 const unknownProject = (id: string) => `Unknown project: ${id}`;
@@ -726,6 +728,16 @@ export function wireTeamsReadFor(read: TeamsReadFor): () => void {
 	return () => { if (readFor === read) readFor = undefined; };
 }
 
+type TeamsReportRead = (id: unknown, view: TeamsEvent, fromDevice: boolean) => Promise<{ id: string; at: number; text: string; textBy: "agent" } | undefined>;
+let reportRead: TeamsReportRead | undefined;
+
+/** The hand-offs store owns the full report read; teams owns the recipient view and preview fence. */
+export function wireTeamsReport(read: TeamsReportRead): () => void {
+	if (reportRead !== undefined) throw wiredAlready("The watcher report read");
+	reportRead = read;
+	return () => { if (reportRead === read) reportRead = undefined; };
+}
+
 /** A stored part is built for its recipient, after the recipient's tree projection, not from a Mac payload. */
 export function wireTeamsPartIn(name: TeamsPart, read: SnapshotPart): () => void {
 	if (snapshotParts.has(name) || parts.has(name)) throw wiredAlready(`The teams event's part ${name}`);
@@ -904,7 +916,7 @@ export async function teamsEventIn(tx: Tx, viewer: TeamsViewer, withParts = true
 // ---- What a paired device may see (15.13; piece 2b)
 
 /** A team (the project's id for the top team), a list by its id, or a wake-up by its id. */
-export type DeviceTarget = { team: string } | { list: string } | { wakeup: string };
+export type DeviceTarget = { team: string; projectId?: string } | { list: string } | { wakeup: string };
 
 /**
  * The team a wake-up is of, from piece 10, which keeps them (`wireWakeupTeam`): without `tx` as committed, and then
@@ -951,7 +963,8 @@ function teamSeen(view: View, id: unknown): boolean {
 function seesIn(view: View, target: DeviceTarget, ofWakeup?: string): boolean {
 	try {
 		if (typeof target !== "object" || target === null) return false;
-		if ("team" in target) return teamSeen(view, target.team);
+		if ("team" in target) return teamSeen(view, target.team) &&
+			(target.projectId === undefined || resolve(view, target.team).projectId === target.projectId);
 		if ("list" in target) return typeof target.list === "string" && teamSeen(view, ownerOf(view, target.list));
 		if ("wakeup" in target) return typeof target.wakeup === "string" && teamSeen(view, ofWakeup);
 		return false;
@@ -1882,6 +1895,12 @@ export const teams: Feature = (host, engine) => {
 		logged = undefined;
 		return { event: await teamsEventOf({ teams: current, projects: JSON.parse(JSON.stringify(projects)) as Record<string, Project>, agents: {}, conversations: {} }) };
 	};
+	const readTeams = async (connection?: object) => {
+		const forThis = readFor === undefined ? undefined : await readFor(connection);
+		const built = forThis === undefined ? await build() : { event: forThis };
+		if (built.unreadable !== undefined) throw new Error(PREVIEW_UNREADABLE);
+		return built.event;
+	};
 	let forceSend = false;
 	const send = async (force = false) => {
 		forceSend ||= force;
@@ -1928,11 +1947,19 @@ export const teams: Feature = (host, engine) => {
 			"teams.list": async (params, connection) => {
 				// Parameters given as null are none at both doors (mayanswer.ts, remote.ts), for every request, by their convention.
 				if (Object.keys(params).length > 0) throw new Error(TEAMS_LIST_TAKES_NOTHING);
-				const forThis = readFor === undefined ? undefined : await readFor(connection);
-				const built = forThis === undefined ? await build() : { event: forThis };
-				if (built.unreadable !== undefined) throw new Error(PREVIEW_UNREADABLE);
-				const { event: _, ...content } = built.event;
+				const { event: _, ...content } = await readTeams(connection);
 				return content;
+			},
+			"teams.report": async (params, connection) => {
+				if (Object.keys(params).some((key) => key !== "id")) throw new Error(TEAMS_REPORT_TAKES_ID);
+				const view = await readTeams(connection);
+				if (!view.preview) {
+					const { event: _, ...content } = view;
+					return content;
+				}
+				const report = await reportRead?.(params.id, view, (connection as Client | undefined)?.device !== undefined);
+				if (report === undefined) throw new Error("This report is no longer there.");
+				return report;
 			},
 			/** `{ on }`: the preview switch (15.2), the person's both ways (T4). The same value again changes nothing. */
 			"teams.setPreview": async (params) => {

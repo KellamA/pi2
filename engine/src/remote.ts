@@ -2037,7 +2037,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			finally { turn?.[Symbol.dispose](); }
 		};
 		const handled = method === "github.show" ? await githubShowFor(deviceId, run) : writeAttempt === undefined ? await run() : await trackGithubWrites(writeAttempt, run);
-		if (method === "teams.list") {
+		if (method === "teams.list" || method === "teams.report") {
 			const gone = stillHere();
 			if (gone !== null) { answerOnce({ error: gone }); return "refused"; }
 		}
