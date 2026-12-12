@@ -1818,6 +1818,48 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.deepEqual(aReply().issues, [], "the older show cannot reinsert a removed row");
 		const openA = repos()[aName]!.pulls[0];
 		const staleDate = new Date(Date.now() - 3_600_000).toISOString();
+		const heldSeven = () => {
+			const gate = holdProjection(), result = show(7);
+			return { ...gate, result, ready: Promise.race([gate.held, result.then(() => assert.fail("show #7 was not held"))]) };
+		};
+		for (const showAfter of [false, true]) {
+			changeStandIn((whole) => {
+				whole.repos[aName].issues = [removed];
+				whole.repos[aName].pulls[0] = { ...openA, state: "CLOSED", closedAt: staleDate, updatedAt: staleDate };
+			});
+			await readListing(attached, true);
+			let seven = showAfter ? undefined : heldSeven();
+			let full: Promise<void> | undefined;
+			const gate = `full-absence-${showAfter}`;
+			try {
+				await seven?.ready;
+				changeStandIn((whole) => { whole.repos[aName].issues = []; });
+				holdIssue(gate, aName, "closed");
+				const from = calls().length;
+				full = readGithubList(a, true);
+				await Promise.race([held(gate), full.then(() => assert.fail("full refresh was not held"))]);
+				await until("full open query returned without #7", () => calls().slice(from).some(({ args }) => args.join(" ").startsWith(`issue list --repo ${aName} --state open --limit 1000 --json number,title`)));
+				await show(8, true); // A newer single-row publication overtakes the full refresh.
+				if (showAfter) {
+					changeStandIn((whole) => { whole.repos[aName].issues = [{ ...removed, title: "New show of #7" }]; });
+					seven = heldSeven();
+					await seven.ready;
+				}
+				letGo(gate);
+				await full;
+				assert.deepEqual(buckets()[aName].issues, [], "an overtaken full refresh still publishes absence");
+				assert.equal(buckets()[aName].pulls[0].work, 7, "the newer full detail of #8 survived");
+			} finally {
+				letGo(gate);
+				seven?.release();
+				await Promise.all([full, seven?.result]);
+				clearGh();
+			}
+			assert.deepEqual(aReply().issues.map(({ title }: { title: string }) => title), showAfter ? ["New show of #7"] : []);
+		}
+		step("overtaken full refresh fences an older show of #7, not a newer one");
+		changeStandIn((whole) => { whole.repos[aName].issues = [removed]; whole.repos[aName].pulls[0] = openA; });
+		await readListing(attached, true);
 		changeStandIn((whole) => {
 			whole.repos[aName].issues = [removed];
 			whole.repos[aName].pulls[0] = { ...openA, state: "CLOSED", closedAt: staleDate, updatedAt: staleDate };
@@ -1852,10 +1894,15 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			registerHooks({ load(url, options, next) {
 				if (url !== githubUrl) return next(url, options);
 				let source = readFileSync(new URL(url), "utf8");
-				if (admission === "lost-worker") source = source.replace('import { runOffThread } from "./offthread.ts";',
-					'import { runOffThread as actual } from "./offthread.ts";\\n' +
-					'async function runOffThread(...args) { const result = await actual(...args); ' +
-					'return args[1][1] === "edit" && result.error === null ? { error: { code: null, signal: null, killed: false, message: "the engine\\\'s worker for programs stopped" }, stdout: "", stderr: "" } : result; }');
+				if (admission === "lost-worker" || admission === "bad-answer") {
+					const error = admission === "lost-worker"
+						? { code: null, signal: null, killed: false, message: "the engine's worker for programs stopped" }
+						: { code: 1, signal: null, killed: false, message: "invalid character x looking for beginning of value" };
+					source = source.replace('import { runOffThread } from "./offthread.ts";',
+						'import { runOffThread as actual } from "./offthread.ts";\\n' +
+						'async function runOffThread(...args) { const result = await actual(...args); ' +
+						'return args[1][1] === "edit" && result.error === null ? { error: ' + JSON.stringify(error) + ', stdout: "", stderr: "" } : result; }');
+				}
 				if (admission.startsWith("rebase-")) source = source.replace('return { issues: [...issues.values()].sort(byNumber.issues),',
 					'await globalThis.afterIncrementalSnapshot(); return { issues: [...issues.values()].sort(byNumber.issues),');
 				return {format: "module-typescript", shortCircuit: true,
@@ -1924,7 +1971,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						assertSame(current.issues, []);
 					} finally { release(); await older; }
 				}
-				else if (["original", "drift", "race", "revoke-original", "lost-worker"].includes(admission)) {
+				else if (["original", "drift", "race", "revoke-original", "lost-worker", "bad-answer"].includes(admission)) {
 					const admit = ["issue.create", "pr.create", "issue.comment", "pr.comment"].includes(action) ? checkedWrites.admitCreateIn : checkedWrites.admitWriteIn;
 					const ticket = await admit(site, id, action, args, check, claim);
 					try {
@@ -2053,10 +2100,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.equal((await bEntry())?.intents[lostId]?.state, "pending");
 		await reconcileGithubList(liveB, "active");
 		assert.equal((await bEntry())?.intents[lostId]?.state, "unknown");
-		const beforeReplay = started();
 		assert.match(String(await writeResult("issue.create", { title: "Lost in B", body: "Lost in B" }, "lost", "none")), /could not tell whether GitHub took this/);
-		assert.equal(started(), beforeReplay);
-		assertCommands(from, [issueLook, issueLook], ownerFolder);
+		assertCommands(from, [issueLook, issueLook, issueLook], ownerFolder);
 		assert.deepEqual(repos()[bName]!.issues.map((issue) => issue.title), ["B", "Made in B"]);
 		step("crash before B creates records unknown, never repeats the create");
 
@@ -2070,9 +2115,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const view = ["issue", "view", "7", "--repo", bName, "--json", "title,body,state,stateReason,labels"];
 		assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args, cwd]), [issueLook, view, view, editArgs("Retried in B")].map((args) => [args, ownerFolder]));
 		assert.deepEqual(repos()[bName]!.issues[0].body, "Retried in B");
-		const beforeFinishReplay = started();
+		const beforeFinishReplay = calls().length;
 		assert.match(String(await writeResult("issue.edit", { ...finish, finish: false }, "finish", "none")), /permission changed/);
-		assert.equal(started(), beforeFinishReplay);
+		assertCommands(beforeFinishReplay, [view], ownerFolder);
 		await interrupted("before", editArgs(finish.title), "issue.edit", finish, "finish-guard");
 		from = calls().length;
 		assert.match(String(await writeResult("issue.edit", finish, "finish-guard", "refuse")), /permission changed/);
@@ -2281,10 +2326,10 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			old.state = "failed"; // Stand-in for a definitive write refusal, not the guard refusal above.
 			old.result = { error: "GitHub refused it" };
 		});
-		const beforeRevoked = started();
-		assert.match(String(await writeResult("pr.edit", newPr, "pr-edit-guard", "revoke")), /permission changed/);
+		const beforeRevoked = calls().length;
+		assert.match(String(await writeResult("pr.edit", newPr, "pr-edit-guard", "refuse")), /permission changed/);
 		assert.match(String(await writeResult("pr.edit", newPr, "pr-edit-fresh", "revoke-original")), /permission changed/);
-		assert.equal(started(), beforeRevoked);
+		assertCommands(beforeRevoked, [lookPr], ownerFolder);
 		assert.equal(JSON.stringify(repos()[bName]), unchangedB);
 		step("PR edit live, ordinary failed, and fresh dispatch refuse with the last guard");
 
@@ -2325,6 +2370,25 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.equal(JSON.stringify(repos()[bName]), JSON.stringify(applied));
 		}
 		step("checked PR and issue edits keep a lost command outcome pending and look before replay");
+		for (const [action, absent] of [["pr.edit", false], ["issue.edit", false], ["issue.edit", true]] as const) {
+			const prEdit = action === "pr.edit", seed = `bad-answer:${action}:${absent}`;
+			const want = { number: prEdit ? 8 : 7, title: seed, body: "Applied before the decode error" };
+			const argv = prEdit ? ["pr", "edit", "8", "--repo", bName, "--title", want.title, "--body", want.body]
+				: ["issue", "edit", "7", "--repo", bName, "--title", want.title, "--body", want.body];
+			const lookup = prEdit ? lookPr : view;
+			const before = JSON.stringify(repos()[bName]);
+			from = calls().length;
+			assert.match(String(await writeResult(action, want, seed, "bad-answer")), /invalid character.*looking for beginning of value/);
+			assert.equal((await bEntry())?.intents[intentId(seed, action)]?.state, "failed");
+			const applied = repos()[bName]!;
+			assert.equal((prEdit ? applied.pulls : applied.issues)[0].title, want.title);
+			if (absent) changeStandIn((whole) => { whole.repos[bName] = JSON.parse(before); });
+			assert.equal(await writeResult(action, want, seed), "done");
+			assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args, cwd]), (absent ? [argv, lookup, argv] : [argv, lookup]).map((args) => [args, ownerFolder]));
+			assert.equal((await bEntry())?.intents[intentId(seed, action)]?.state, "done");
+			assert.equal((prEdit ? repos()[bName]!.pulls : repos()[bName]!.issues)[0].title, want.title);
+		}
+		step("a failed checked edit always looks, writing once after a miss and never after a hit");
 		changeStandIn((whole) => { whole.repos[bName] = JSON.parse(unchangedB); });
 
 		const missingState = { number: 7, title: "Never observed", body: "Never observed" };

@@ -1121,6 +1121,7 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 			const publish = () => {
 				status.delete(key);
 				if (!current() || ordinal <= clock.full) return false;
+				const full = changes === undefined;
 				const rebased = snapshot !== clock.published;
 				const newer = (key: string) => (clock.rows.get(key) ?? 0) > ordinal;
 				const fetched = (key: string) => changes === undefined || changes.fetched.has(key);
@@ -1128,8 +1129,8 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 				const previous = source.current();
 				const merge = <T>(rows: T[], old: T[] | undefined, keyOf: (row: T) => string, order: (a: T, b: T) => number) => {
 					if (rebased) {
-						// Carries and expiry were decided against the old snapshot, not these rows.
-						const current = new Map((old ?? []).map((row) => [keyOf(row), row]));
+						// A full observation also decides absences. Only newer rows can survive its omissions.
+						const current = new Map((old ?? []).filter((row) => !full || newer(keyOf(row))).map((row) => [keyOf(row), row]));
 						for (const row of rows) {
 							const key = keyOf(row);
 							if (fetched(key) && !newer(key)) { current.set(key, row); applied.add(key); }
@@ -1142,13 +1143,12 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 				};
 				const issuesRead = merge(read.issues, previous?.issues, issueKey, byNumber.issues);
 				const pullsRead = merge(read.pulls, previous?.pulls, pullKey, byNumber.pulls);
-				if (ordinal < clock.batch && (rebased ? applied.size === 0 : changes !== undefined && changes.expired.size === 0 && [...changes.fetched].every(newer))) return false;
+				if (!full && ordinal < clock.batch && (rebased ? applied.size === 0 : changes.expired.size === 0 && [...changes.fetched].every(newer))) return false;
 				const { issues, pulls } = projectRows({ issues: issuesRead, pulls: pullsRead });
-				if (rebased) for (const key of applied) clock.rows.set(key, ordinal);
-				else if (changes === undefined) {
+				if (full) {
 					clock.full = ordinal;
 					for (const [key, stamp] of clock.rows) if (stamp <= ordinal) clock.rows.delete(key);
-				} else for (const key of changes.fetched) if (!newer(key)) clock.rows.set(key, ordinal);
+				} else for (const key of rebased ? applied : [...changes.fetched, ...changes.expired]) if (!newer(key)) clock.rows.set(key, ordinal);
 				const newest = ordinal > clock.batch;
 				clock.batch = Math.max(clock.batch, ordinal);
 				const row = { readAt: newest ? began : previous?.readAt ?? began, fullAt: changes === undefined ? fullAt : previous?.fullAt ?? fullAt,
@@ -1303,9 +1303,13 @@ async function perform(site: JournalSite, kind: WriteKind, args: Record<string, 
 async function checkedIntentIn(tx: Tx, site: GithubListSite, id: string, dispatch = false, check?: WriteCheck): Promise<void> {
 	const entry = entryOf(await githubIn(tx), site);
 	const intent = intentOf(entry, site, id);
-	if (entry === undefined || intent === undefined || (dispatch && (intent.state !== "pending" || intent.observationOnly || (replayNeedsGuard(intent) && check === undefined)))) throw new GithubListRefusal(site.target.list);
+	if (entry === undefined || intent === undefined || (dispatch && (intent.state === "done" || intent.observationOnly || (replayNeedsGuard(intent) && check === undefined)))) throw new GithubListRefusal(site.target.list);
 	await check?.(tx, entry);
 	checkedFolder((await checkListBindingIn(tx, site)).cwd);
+	if (dispatch && intent.state !== "pending") {
+		intent.state = "pending";
+		delete intent.result;
+	}
 }
 
 async function look(site: JournalSite, intent: Intent): Promise<{ result: unknown } | undefined> {
@@ -1392,21 +1396,16 @@ async function mark(site: JournalSite, id: string, state: IntentState, result?: 
 	if ((!isChecked(site) || site.scope === "project") && (state === "unknown" || state === "done")) announce();
 }
 
-/**
- * An intent found pending: look for what it made. Found, it is done. A state not set is written now. A creating write
- * not found, or not looked for, is unknown. `ended`: this engine's own `gh` for it has ended, with `failure`.
- */
-async function settlePending(site: JournalSite, intent: Intent, failure?: GhError, check?: WriteCheck): Promise<unknown> {
-	const observeOnly = isChecked(site) && (intent.observationOnly === true || (prAuthority(intent) && check === undefined));
+/** The flat pending-write protocol (3.11), including failure of this engine's own gh. */
+async function settlePending(site: Project, intent: Intent, failure?: GhError): Promise<unknown> {
 	let found: { result: unknown } | undefined;
 	try {
 		found = await look(site, intent);
 	} catch (error) {
 		if (error instanceof GithubListRefusal) throw error;
-		if (!isChecked(site)) noteFailure(site, error);
-		if (!CREATING.has(intent.action) && !observeOnly) {
-			// A failed observation cannot turn an admitted checked write into a retryable refusal.
-			if (!isChecked(site)) await mark(site, intent.id, "failed");
+		noteFailure(site, error);
+		if (!CREATING.has(intent.action)) {
+			await mark(site, intent.id, "failed");
 			throw failure ?? error;
 		}
 		await mark(site, intent.id, "unknown");
@@ -1416,16 +1415,32 @@ async function settlePending(site: JournalSite, intent: Intent, failure?: GhErro
 		await mark(site, intent.id, "done", found.result);
 		return found.result;
 	}
-	if (!CREATING.has(intent.action) && !observeOnly) {
+	if (!CREATING.has(intent.action)) {
 		if (failure !== undefined) {
-			if (!isChecked(site)) await mark(site, intent.id, "failed");
+			await mark(site, intent.id, "failed");
 			throw failure;
 		}
-		// Not set, after a restart: writing a state again cannot make anything twice.
-		return run(site, intent, check);
+		return run(site, intent);
 	}
 	await mark(site, intent.id, "unknown");
 	throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)), { cause: failure });
+}
+
+/** A checked replay never takes a previous exit or journal state as evidence that a write did not happen. */
+async function replayChecked(site: GithubListSite, intent: Intent, mode: ReconcileMode | "caller", check?: WriteCheck): Promise<unknown> {
+	const found = await look(site, intent); // Failure leaves the record untouched.
+	if (found !== undefined) {
+		await mark(site, intent.id, "done", found.result);
+		return found.result;
+	}
+	if (mode === "observation") return;
+	if (permissionRefused(intent)) throw new Error(PERMISSION_CHANGED);
+	if (!intent.observationOnly && !CREATING.has(intent.action)) {
+		if (!replayNeedsGuard(intent) || check !== undefined) return run(site, intent, check);
+		if (mode === "caller") return refuseReplay(site, intent.id);
+	}
+	if (intent.state !== "unknown") await mark(site, intent.id, "unknown");
+	throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)));
 }
 
 /** Make the intent's write, and mark it by how it went. */
@@ -1453,13 +1468,14 @@ async function run(site: JournalSite, intent: Intent, check?: WriteCheck): Promi
 		const checked = isChecked(site);
 		if (checked && wrote) throw error; // Journal settlement is not the write's answer.
 		const failure = error instanceof GhError ? error : new GhError("unclear", error instanceof Error ? error.message : String(error));
-		if (checked && !exitedWriteRefusals.has(failure)) {
-			// Keep pending: a lost outcome is neither a refusal nor proof that the write did not reach GitHub.
-			throw failure.kind === "refused" ? new GhError("unclear", failure.said) : failure;
+		if (checked) {
+			if (exitedWriteRefusals.has(failure)) await mark(site, intent.id, "failed", { error: failure.said });
+			else if (failure.kind === "refused") throw new GhError("unclear", failure.said);
+		} else {
+			if (failure.kind === "unclear") return settlePending(site, intent, failure);
+			noteFailure(site, failure);
+			await mark(site, intent.id, "failed", { error: failure.said });
 		}
-		if (failure.kind === "unclear") return settlePending(site, intent, failure);
-		if (!checked) noteFailure(site, failure);
-		await mark(site, intent.id, "failed", { error: failure.said });
 		throw failure;
 	}
 }
@@ -1501,27 +1517,19 @@ async function writeChecked(site: GithubListSite, id: string, kind: WriteKind, a
 				const live = admissions.get(key);
 				if (live !== undefined) return live;
 				const prior = intentOf(entryOf(doc, site), site, id);
-				if (prior !== undefined && (prior.state !== "failed" || permissionRefused(prior))) return { intent: copy(prior), retry: false };
+				if (prior !== undefined) return { intent: copy(prior) };
 				if (check === undefined) throw new GithubListRefusal(site.target.list);
 				const entry = await entryIn(tx, site);
-				if (prior === undefined && entry.intents[id] !== undefined) throw new GithubListRefusal(site.target.list);
+				if (entry.intents[id] !== undefined) throw new GithubListRefusal(site.target.list);
 				await check(tx, entry);
 				checkedFolder((await checkListBindingIn(tx, site)).cwd);
-				const intent: Intent = prior === undefined
-					? { id, action: kind, args: copy(args), at: Date.now(), state: "pending", origin: originOf(site), observationOnly: true }
-					: { ...copy(prior), state: "pending" };
+				const intent: Intent = { id, action: kind, args: copy(args), at: Date.now(), state: "pending", origin: originOf(site), observationOnly: true };
 				entry.intents[id] = intent;
-				return { intent, retry: prior !== undefined };
+				return { intent };
 			});
 			if ("released" in prepared) return prepared; // Wait outside the lock: the admission must take it to dispatch.
-			const { intent, retry } = prepared;
-			if (intent.state === "done") return { result: intent.result };
-			if (permissionRefused(intent)) throw new Error(PERMISSION_CHANGED);
-			if (intent.state === "unknown") throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)));
-			if (intent.state === "failed") throw new Error(PERMISSION_CHANGED);
-			if (retry && !intent.observationOnly && !CREATING.has(intent.action)) return { result: await run(site, intent, check) };
-			if (!intent.observationOnly && !CREATING.has(intent.action) && replayNeedsGuard(intent) && check === undefined) return refuseReplay(site, id);
-			return { result: await settlePending(site, intent, undefined, check) };
+			const { intent } = prepared;
+			return { result: intent.state === "done" ? intent.result : await replayChecked(site, intent, "caller", check) };
 		});
 		if ("result" in answer) return answer.result;
 		await answer.released;
@@ -1596,13 +1604,11 @@ async function reconcileAll(site: JournalSite, mode: ReconcileMode = "active"): 
 			if (admissions.has(key)) return;
 			const now = intentOf(entryOf(mirror, site), site, intent.id);
 			if (now === undefined || !unresolved(now)) return;
-			if (mode === "observation" || now.state === "unknown") {
-				const found = await look(site, now);
-				if (found !== undefined) await mark(site, now.id, "done", found.result);
-				return;
-			}
+			const observes = mode === "observation" || now.state === "unknown";
 			// A finish's remaining state writes need the tool call to check its permission again after restart.
-			if (now.observationOnly || now.args.finish !== true || CREATING.has(now.action)) await settlePending(site, now);
+			if (!observes && !now.observationOnly && now.args.finish === true && !CREATING.has(now.action)) return;
+			if (isChecked(site)) await replayChecked(site, now, observes ? "observation" : "active");
+			else await settlePending(site, now);
 		}).catch((error) => engine?.log("could not settle a GitHub write:", error instanceof Error ? error.message : error));
 	}
 }
