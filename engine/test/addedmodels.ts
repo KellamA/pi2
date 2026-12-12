@@ -522,13 +522,10 @@ try {
 	assert.equal(draft.editing, false);
 	await client.call("providers.addModel", { provider: "openai", id: "gpt-99-test", name: "GPT-99 Test", basedOn: draft.basedOn, contextWindow: draft.contextWindow, maxTokens: draft.maxTokens, vision: draft.vision, thinkingLevels: draft.thinkingLevels });
 	await client.until("the new model offered", () => client.models.some((m) => m.id === "gpt-99-test" && m.addedByHand === true));
-	// This test's OpenAI credential is for its stored loopback chat fixture, not the built-in listing route.
-	await client.call("providers.logout", { id: "openai" });
 	client.close();
 	await stop(engine);
 	engine = startEngine();
 	client = await Client.connect(engine, home);
-	await client.call("providers.setKey", { id: "openai", key: "sk-test-not-real" });
 	await client.until("the added models offered after a restart", () => {
 		const ids = client.models.filter((m) => m.addedByHand === true).map((m) => m.id).sort();
 		return ids.join(" ") === "gpt-99-test gpt-test-thinking gpt-test-works";

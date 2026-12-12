@@ -8784,10 +8784,12 @@ try {
 				await app.call("providers.setHiddenModels", { id, hidden: [] });
 				assert.equal((await lineAfter(shownAfter)).models.find((m: any) => m.provider === id && m.id === shown.modelId).hidden, false);
 				assert.equal((await ask("settings.setAgentDefault", { model: shown })).result.model.modelId, shown.modelId);
+				assert.equal(typeof (await ask("conversation.create", { chat: true, model: shown })).result.id, "number");
 				omit = true;
 				await app.call("providers.refresh", { id });
 				assert.deepEqual([macModel(shown.modelId).found, macModel(shown.modelId).new, macModel(shown.modelId).unlisted, macModel(shown.modelId).hidden], ["refresh", true, true, true]);
 				assert.equal((await ask("settings.setAgentDefault", { model: shown })).error, MODEL_NOT_OFFERED);
+				assert.equal((await ask("conversation.create", { chat: true, model: shown })).error, `Unknown model: ${id}/${shown.modelId}`);
 				refuse = true;
 				const failedAfter = remote.sessionLines.get(session)!.length;
 				const answer = await app.call("providers.refresh", { id });
@@ -9295,9 +9297,6 @@ try {
 	}
 
 	// ---- The engine's own bound on a session (4.5, 5.2): a day after its last attach, here shortened
-	// These keys were for text masking only; do not let the startup listing send them to the built-in providers.
-	await app.call("providers.logout", { id: "groq" });
-	await app.call("providers.logout", { id: "cerebras" });
 	app.close();
 	await stop(engine);
 	const limited = spawn(process.execPath, [main], { env: { ...env, PI2_DEVICE_SESSION_MS: "2000" }, stdio: ["ignore", "ignore", "pipe"] });
