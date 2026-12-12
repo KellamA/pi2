@@ -1,0 +1,47 @@
+{
+  "event": "teams", "preview": true, "projects": {"p10": {
+    "depth": 3, "answerQuestions": false, "members": {"web": "t-web", "watch": "t-watch", "review": "t-review"},
+    "teams": [
+      {"id": "t-web", "projectId": "p10", "lead": "web", "above": "p10", "conversation": null, "earlier": [], "confirmedName": "Web platform",
+       "level": 1, "watcher": null, "list": "own", "listNow": "pi2:t-web", "folderNow": "/work/web", "withoutAsking": {}, "effective": {},
+       "madeBy": {"kind": "person"}, "createdAt": 0, "updatedAt": 0},
+      {"id": "t-watch", "projectId": "p10", "lead": "watch", "above": "t-web", "conversation": null, "earlier": [], "confirmedName": "Inbox",
+       "level": 2, "watcher": {"why": ["Reads outside text"]}, "list": "above", "listNow": "pi2:t-web", "folderNow": null, "withoutAsking": {}, "effective": {},
+       "madeBy": {"kind": "person"}, "createdAt": 0, "updatedAt": 0},
+      {"id": "t-review", "projectId": "p10", "lead": "review", "above": "p10", "conversation": null, "earlier": [], "confirmedName": "Release review",
+       "level": 1, "watcher": null, "list": "above", "listNow": "pi2:p10", "folderNow": null, "withoutAsking": {}, "effective": {},
+       "paused": {"by": "person", "at": 0}, "madeBy": {"kind": "person"}, "createdAt": 0, "updatedAt": 0}
+    ],
+    "wakeups": [
+      {"id": "build", "projectId": "p10", "team": "t-web", "title": "Build status", "words": "Look at the build.", "kind": "command",
+       "spec": {"command": "printf fixture", "variables": ["LABEL"], "when": "nonempty"}, "every": 1, "tell": "fired", "on": true,
+       "allowed": true, "asking": null, "revision": 3, "nextRunAt": 1796630760000, "lastRun": {"at": 1796630700000, "outcome": "nothing"},
+       "failures": 0, "found": [], "pending": 0, "wokenThisHour": 0, "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "person"}},
+      {"id": "deploy", "projectId": "p10", "team": "t-web", "title": "Deploy status", "words": "Look at the deploy.", "kind": "command",
+       "spec": {"command": "printf fixture", "variables": [], "when": "changed"}, "every": 5, "tell": "fired", "on": false,
+       "allowed": false, "asking": null, "revision": 1, "nextRunAt": null, "lastRun": {"at": 1796630760000, "outcome": "failed", "why": "The command timed out."},
+       "offBecause": "It failed three times in a row: The command timed out.", "failures": 3, "found": [], "pending": 0, "wokenThisHour": 0,
+       "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "person"}},
+      {"id": "work", "projectId": "p10", "team": "t-web", "title": "Review changes", "words": "A note for the person.", "kind": "work",
+       "spec": {"list": "gh:example/web", "events": ["itemOpened", "pullOpened", "labelAdded"]}, "every": 5, "tell": "fired", "on": false,
+       "allowed": false, "asking": null, "revision": 1, "nextRunAt": null, "lastRun": null, "failures": 0, "found": [], "pending": 0,
+       "wokenThisHour": 0, "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "proposal", "need": "n1"}},
+      {"id": "mail", "projectId": "p10", "team": "t-watch", "title": "New mail", "words": "Look at the inbox.", "kind": "tool",
+       "spec": {"serverId": "Mail", "tool": "list", "argumentCount": 2, "wakeForExisting": false}, "every": 10, "tell": "found", "on": true,
+       "allowed": false, "asking": "n-new", "revision": 2, "nextRunAt": null, "lastRun": null, "failures": 0, "found": [], "pending": 0,
+       "wokenThisHour": 0, "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "person"}},
+      {"id": "labels", "projectId": "p10", "team": "t-watch", "title": "New labels", "words": "Look for labels.", "kind": "tool",
+       "spec": {"serverId": "Mail", "tool": "labels", "argumentCount": 0, "wakeForExisting": false}, "every": 15, "tell": "fired", "on": true,
+       "allowed": false, "asking": null, "revision": 1, "nextRunAt": null, "lastRun": null, "failures": 0, "found": [], "pending": 0,
+       "wokenThisHour": 0, "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "person"}},
+      {"id": "alerts", "projectId": "p10", "team": "t-watch", "title": "New alerts", "words": "Look for alerts.", "kind": "tool",
+       "spec": {"serverId": "Mail", "tool": "alerts", "argumentCount": 1, "wakeForExisting": false}, "every": 20, "tell": "fired", "on": false,
+       "allowed": false, "asking": null, "revision": 1, "nextRunAt": null, "lastRun": null, "failures": 0, "found": [], "pending": 0,
+       "wokenThisHour": 0, "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "person"}},
+      {"id": "review", "projectId": "p10", "team": "t-review", "title": "New work", "words": "A note for the person.", "kind": "work",
+       "spec": {"list": "pi2:p10", "events": ["itemOpened"]}, "every": 20, "tell": "fired", "on": true,
+       "allowed": true, "asking": null, "revision": 1, "nextRunAt": 1796630760000, "lastRun": null, "failures": 0, "found": [], "pending": 0,
+       "wokenThisHour": 0, "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "person"}}
+    ]
+  }}
+}
