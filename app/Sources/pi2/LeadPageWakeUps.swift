@@ -19,26 +19,27 @@ struct LeadPageWakeUps: View {
     private var engine: EngineClient { model.engine }
     private var route: LeadPageRoute { LeadPageRoute(projectID: team.projectId, teamID: team.id) }
     private var picture: LeadWakePicture.Sample? { LeadWakePicture.sample(team.projectId, in: engine.dataFolder) }
+    private var currentDetails: [WakeUpRow] { reading?.accepts(input) == true ? details : [] }
 
     var body: some View {
         if engine.session.teams?.preview == true {
             let source = picture?.project ?? project
             let rows = LeadWakeWords.rows(in: source, team: team)
-            let detailed = reading?.accepts(input) == true ? details : []
+            let detailed = currentDetails
             // Older Mac decoders drop spec-free checks. A list-only row is for reading, not acting.
             let listOnly = detailed.filter { row in !rows.contains { $0.id == row.id } }
             let displayed = rows + listOnly
             VStack(alignment: .leading, spacing: 8) {
                 Text("Wake-ups").sectionLabel().accessibilityAddTraits(.isHeader)
                 ForEach(displayed) { row in
-                    let detail = detailed.first { $0.id == row.id && $0.kind == row.kind &&
-                        $0.revision == row.revision && $0.updatedAt == row.updatedAt && $0.on == row.on }
+                    let detail = matchingDetail(for: row, in: detailed)
                     Divider()
                     wake(row, details: detail, actionable: !listOnly.contains { $0.id == row.id })
                 }
                 if !displayed.contains(where: LeadWakeWords.isCheck) {
                     Text("No check details in this reading.").foregroundStyle(Theme.tx2)
                 }
+                LeadPageSchedules(model: model, project: project, team: team, isSelected: isSelected)
                 Button("Add Wake-up…") { editor = .add }.disabled(pending != nil || team.paused != nil)
                 Text(verbatim: LeadWakeWords.builtIn(above: above))
                 Text(verbatim: LeadWakeWords.cost).foregroundStyle(Theme.tx2)
@@ -99,6 +100,11 @@ struct LeadPageWakeUps: View {
         details = LeadWakeDetailRead.decode(reply, for: target.route)
     }
 
+    private func matchingDetail(for row: WakeUpRow, in detailed: [WakeUpRow]) -> WakeUpRow? {
+        detailed.first { $0.id == row.id && $0.kind == row.kind && $0.revision == row.revision &&
+            $0.updatedAt == row.updatedAt && $0.on == row.on }
+    }
+
     private func wake(_ row: WakeUpRow, details: WakeUpRow?, actionable: Bool) -> some View {
         let kind = LeadWakeWords.kind(row)
         let author = row.createdBy.kind == "proposal" ? "in an agent's words" : nil
@@ -134,7 +140,7 @@ struct LeadPageWakeUps: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: spoken))
             }
-            wakeButtons(row).disabled(!actionable)
+            wakeButtons(row, detail: details).disabled(!actionable)
         }
         .accessibilityElement(children: .contain)
     }
@@ -153,14 +159,18 @@ struct LeadPageWakeUps: View {
                     row.on ? "Turn off" : pausedName.map { "\($0) is paused: resume it first." } ?? "Turn on")
     }
 
-    private func wakeButtons(_ row: WakeUpRow) -> some View {
+    private func wakeButtons(_ row: WakeUpRow, detail: WakeUpRow?) -> some View {
         let disabled = LeadWakeActions.runHelp(row, paused: pausedName)
         return HStack {
             Button("Run Now") { act(.run(confirmLimit: nil), on: row) }
                 .disabled(disabled != nil || pending != nil)
                 .help(disabled ?? "Runs this wake-up now.")
-            Button("Edit…") { if picture != nil || live(row) != nil { editor = .edit(row) } }
-                .disabled(pending != nil || team.paused != nil || !LeadWakeDraft.canEdit(row))
+            Button("Edit…") {
+                guard let current = picture != nil ? row : live(row)?.1 else { return }
+                let original = matchingDetail(for: current, in: currentDetails) ?? current
+                if LeadWakeDraft.canEdit(original) { editor = .edit(original) }
+            }
+            .disabled(pending != nil || team.paused != nil || !LeadWakeDraft.canEdit(detail ?? row))
             Button("Delete…") {
                 guard picture != nil || live(row) != nil else { return }
                 prompt = .delete(row, teamName(team))

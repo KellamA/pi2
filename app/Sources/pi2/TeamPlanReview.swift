@@ -230,7 +230,7 @@ extension LeadPage {
             if let live = TeamCards.card(model: model, need: need, compact: false, answer: { _, _ in }) { live }
             else if case .teamPlanItem(let team?, let change) = need.teamPayload?.details {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Allow this setting for team \(team)?").font(.headline)
+                    Text("Allow this setting for team \(name(team) ?? team)?").font(.headline)
                     if let change, let line = TeamPlanChanges.lines(change, name: name, listName: name).first {
                         Text("\(line.label): \(line.before) → \(line.after)")
                     }
