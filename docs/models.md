@@ -22,32 +22,29 @@ Each agent can use a different model, and so can each chat.
 
 A provider can offer dozens of models. **Models…** on its row (it shows how many are ticked, as in **Models (4 of 18)…**) lists them, and only the ticked ones appear in the model menus. Search the list by name or id, then **Select Matches** or **Deselect Matches**; **Select All** and **Deselect All** work on the whole list; **Newest Only** keeps one of each family. A hidden model that a conversation or agent already uses keeps working.
 
+## Refreshing the lists
+
+**Refresh Models** at the top of **Settings › Providers** checks every connected provider. The same button in a provider's **Models…** checks just that provider. The button shows when the list was last refreshed and what the refresh found. pi² also refreshes at start and once a day while it runs, for providers whose sign-in or key is stored in pi². A failure in that round is shown in the provider's **Models…** window, without an alert.
+
+<p align="center"><img src="images/models.png" alt="Anthropic's Models window with Refresh Models and Add a Model by ID" width="400"></p>
+
+pi² updates its own lists where it can and asks each provider which models are available. It sends the list request to the provider's own address or the endpoint you saved, using your own sign-in or key. It sends no conversations, files or other personal data. If a provider cannot be asked, such as GitHub Copilot, you can still add a model by its ID. If a provider refuses, the result shows its answer.
+
+pi² adds models it can set up itself. It takes the name, context size, picture support and thinking levels from the provider where given, and the rest from a model it knows. If it cannot set up a listed model, **Add by ID…** opens the form with the ID filled in. Additions from the provider's list have no known price, and pi²'s own entry takes their place when it has one.
+
+- With a subscription sign-in, new models are ticked and appear in the menus at once. With an API key or an endpoint, they arrive unticked so you can choose which to show.
+- **New** marks models you have not yet seen in **Models…**. The badge stays while that window is open, including on models added during a refresh there.
+- If a successful refresh no longer finds a model it added, the model leaves the menus. It stays in **Models…** marked **No longer listed by** the provider, with a **Remove** button. Like any hidden model, it keeps working for a conversation or agent already set to it as long as the provider still accepts it.
+
 ## Adding a model by its ID
 
-A model released after your copy of pi² can be added by its id, on the sign-in or key you already have. In the provider's **Models…**, choose **Add a Model by ID…** and type the id the provider gives it (`gpt-6.2-sol`, say), then **Look Up**.
+Use **Add a Model by ID…** for a provider that cannot be asked or for a model it did not list. In the provider's **Models…**, type the ID the provider gives it (`gpt-6.2-sol`, say), then choose **Look Up**. For an endpoint of your own, add models by editing the endpoint instead.
 
 pi² takes its context size, longest answer, thinking levels, whether it sees pictures and the API it speaks from the newest model of the same family it knows (**Based on**), shows them, and lets you change any of them before **Add Model**. The model is then in every model menu, marked "added by hand", and kept until you remove it or pi²'s own list comes to have it, which then takes its place.
 
 - **Its price is not known**, so Usage counts its tokens without a cost, and it does not count towards the daily budget.
 - **If the provider does not offer the model** to your sign-in or key, a conversation that uses it stops with the provider's message, and says the model was added by hand.
 - **Remove it** in the same list. A conversation still set to it stops at its next turn and asks you to choose another model.
-
-## Asking the provider
-
-**Ask** the provider instead, in the same window (**Ask Anthropic…**, say), and pi² asks it which models your sign-in or key can use, then lists the ones pi² does not know, to add as above with what the provider says of each (its name, context size, pictures and thinking levels, where it says them). It asks only the provider's own address, with your own credential, and the window says which address. What can be asked:
-
-| Provider | With | What is asked |
-| --- | --- | --- |
-| OpenAI Codex | ChatGPT sign-in | `chatgpt.com/backend-api/codex/models` |
-| OpenAI | API key, or ChatGPT sign-in | `GET /v1/models` on api.openai.com |
-| Anthropic | API key, or Claude sign-in | `GET /v1/models` on api.anthropic.com |
-| Google | API key | `GET /v1beta/models` on generativelanguage.googleapis.com |
-| Mistral, Groq, DeepSeek, xAI and the others that speak OpenAI's API | API key | `GET /models` at the provider's address |
-| Radius | key or sign-in | its own list, which pi² also fetches at each start |
-
-For OpenAI Codex, pi² asks for every model your ChatGPT sign-in can use, whatever Codex release it needs.
-
-GitHub Copilot, Amazon Bedrock, Vertex AI, Azure OpenAI and sign-ins other than those above cannot be asked: the window says so, and a model is added by its id. Whether a subscription sign-in may list models is up to the provider; if it refuses, the window shows its answer.
 
 ## The model new agents start on
 

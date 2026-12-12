@@ -1457,13 +1457,14 @@ public struct ProviderInfo: Codable, Identifiable, Equatable, Sendable {
     public let status: Status?
     public let modelCount: Int
     public let endpoint: EndpointConfig?
-    /// Whether a signed-in or keyed built-in provider can be asked which models it offers, where, or why not.
+    /// Whether a signed-in or keyed built-in provider can be asked which models it offers, or why not.
     public var ask: Ask? = nil
+    /// When the last refresh began, in milliseconds since the epoch, and its failure if any (Mac only).
+    public var refreshedAt: Double? = nil
+    public var refreshFailed: String? = nil
 
     public struct Ask: Codable, Equatable, Sendable {
         public let can: Bool
-        /// The address asked; nil for a provider whose list the library refreshes itself.
-        public var url: String? = nil
         public var why: String? = nil
     }
 
@@ -1487,24 +1488,62 @@ public struct ModelInfo: Codable, Equatable, Identifiable, Sendable {
     public var vision: Bool? = nil
     /// Added by its id to a built-in provider whose list pi² has does not have it yet (Settings › Providers › Models…).
     public var addedByHand: Bool? = nil
+    /// Provenance and marks from model refreshes (Mac only).
+    public var found: String? = nil
+    public var new: Bool? = nil
+    public var unlisted: Bool? = nil
 
     public var ref: ModelRef { ModelRef(provider: provider, modelId: id) }
     /// The name as a model menu lists it, marked when it was added by hand.
     public var listName: String { addedByHand == true ? "\(name) (added by hand)" : name }
 }
 
-/// What a provider said when asked which models its key or sign-in can use (`providers.ask`).
-public struct ProviderListing: Codable, Equatable, Sendable {
-    public struct Listed: Codable, Equatable, Identifiable, Sendable {
+/// What a manual `providers.refresh` found. The models and their menu settings arrive in the providers event.
+public struct ModelsRefresh: Decodable, Sendable {
+    public struct Provider: Decodable, Identifiable, Sendable {
+        public enum Outcome: String, Decodable, Sendable { case new, same, cannot, failed }
+
+        public struct Model: Decodable, Identifiable, Sendable {
+            public let id: String
+            public let name: String
+
+            public var unplacedLine: String { "pi² could not set up \(id) by itself." }
+        }
+
         public let id: String
         public let name: String
-        /// In pi²'s own list of the provider's models.
-        public let known: Bool
+        public let asked: String?
+        public let outcome: Outcome
+        public let added: [Model]
+        public let unplaced: [Model]
+        public let why: String?
+        public let leftOut: Int?
+
+        public var line: String {
+            switch outcome {
+            case .new:
+                let count = added.count
+                let names = added.prefix(3).map(\.name).joined(separator: ", ")
+                let more = count > 3 ? " and \(count - 3) more" : ""
+                let details = count > 0 ? " (\(names)\(more))" : ""
+                return "\(name): \(count) new model\(count == 1 ? "" : "s")\(details)"
+            case .same:
+                return "\(name): up to date"
+            case .cannot:
+                return "\(name) cannot be asked; add a model by its ID"
+            case .failed:
+                let why = why ?? "pi² could not refresh its list of models."
+                return why.hasPrefix("pi² ") ? "\(name): \(why)" : "\(name) could not be asked: \(why)"
+            }
+        }
+
+        public var leftOutLine: String? {
+            leftOut.map { "\($0) more were left out." }
+        }
     }
-    public let providerName: String
-    public let asked: String?
-    public let catalogCount: Int
-    public let models: [Listed]
+
+    public let at: Double
+    public let providers: [Provider]
 }
 
 /// What the engine's `providers.draftModel` proposes for a model added by its id: settings taken from a model it knows.
