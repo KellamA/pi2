@@ -14,6 +14,11 @@ struct TeamsTab: View {
     private var board: some View {
         let rows = engine.teamOverviews(project)
         return ScrollView {
+            #if PI2_DEVELOPMENT
+            if let notice = LeadPage.removalNotice(model: model, projectID: model.shownProject ?? "") {
+                Text(verbatim: notice).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            }
+            #endif
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                 GridRow {
                     Text("Lead").sectionLabel().frame(maxWidth: .infinity, alignment: .leading)
@@ -25,7 +30,7 @@ struct TeamsTab: View {
                 .gridCellAnchor(.trailing)
                 .accessibilityHidden(true)
                 ForEach(rows) { row in
-                    TeamBoardRow(row: row, color: engine.agent(row.team.lead)?.color,
+                    TeamBoardRow(model: model, row: row, color: engine.agent(row.team.lead)?.color,
                                  list: listName(row, in: rows), folder: row.team.folderNow.map(engine.folderName) ?? "No folder")
                 }
             }
@@ -50,6 +55,7 @@ struct TeamsTab: View {
 }
 
 private struct TeamBoardRow: View {
+    let model: AppModel
     let row: TeamOverview
     let color: String?
     let list: String
@@ -58,41 +64,85 @@ private struct TeamBoardRow: View {
     @ScaledMetric(relativeTo: .caption) private var detailSize = 11.0
 
     var body: some View {
-        GridRow(alignment: .top) {
-            HStack(alignment: .top, spacing: 6) {
-                ProjectMark(name: row.name, color: color, size: 16)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(row.name).font(.system(size: nameSize, weight: .semibold))
-                    if row.leadName != row.name { Text(row.leadName).foregroundStyle(Theme.tx2) }
-                    Text("Level \(row.team.level)").foregroundStyle(Theme.tx3)
-                    if !row.markWords.isEmpty { Text(row.markWords).foregroundStyle(Theme.tx2) }
+        let name = Text(row.name).font(.system(size: nameSize, weight: .semibold))
+        #if PI2_DEVELOPMENT
+        let route = LeadPageRoute(projectID: row.team.projectId, teamID: row.id)
+        let openConversation = { _ = LeadPage.follow(.row, model: model, route: route) }
+        #endif
+        func rowArea<V: View>(_ view: V) -> some View {
+            #if PI2_DEVELOPMENT
+            view.contentShape(.rect).onTapGesture(perform: openConversation)
+            #else
+            view
+            #endif
+        }
+        func rowDetail<V: View>(_ view: V) -> some View {
+            #if PI2_DEVELOPMENT
+            // The name control already speaks these details; the click targets remain separate.
+            rowArea(view).accessibilityHidden(true)
+            #else
+            view
+            #endif
+        }
+        return Group {
+            GridRow(alignment: .top) {
+                HStack(alignment: .top, spacing: 6) {
+                    #if PI2_DEVELOPMENT
+                    Button(action: openConversation) { ProjectMark(name: row.name, color: color, size: 16) }
+                        .buttonStyle(.plain)
+                        .disabled(row.team.conversation == nil)
+                        .accessibilityLabel("Open Conversation")
+                        .help("Open Conversation")
+                    #else
+                    ProjectMark(name: row.name, color: color, size: 16)
+                    #endif
+                    VStack(alignment: .leading, spacing: 2) {
+                        #if PI2_DEVELOPMENT
+                        HStack(spacing: 0) {
+                            Button { LeadPage.follow(.name, model: model, route: route) } label: { name }
+                                .buttonStyle(.link)
+                                .help("Open \(row.name)'s Page")
+                                .accessibilityValue("\(row.stateWords), \(row.agentCount) agents" + (row.leadName == row.name ? "" : ", Lead: \(row.leadName)"))
+                            rowArea(Spacer(minLength: 0))
+                        }
+                        #else
+                        name
+                        #endif
+                        rowDetail(VStack(alignment: .leading, spacing: 2) {
+                            if row.leadName != row.name { Text(row.leadName).foregroundStyle(Theme.tx2) }
+                            Text("Level \(row.team.level)").foregroundStyle(Theme.tx3)
+                            if !row.markWords.isEmpty { Text(row.markWords).foregroundStyle(Theme.tx2) }
+                        }.frame(maxWidth: .infinity, alignment: .leading))
+                    }
+                    .font(.system(size: detailSize))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .font(.system(size: detailSize))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .gridCellAnchor(.leading)
+                rowDetail(number(row.agentCount))
+                rowDetail(number(row.working, color: row.working > 0 ? Theme.acc : Theme.tx2))
+                rowDetail(number(row.needs, color: row.needs > 0 ? Theme.warn : Theme.tx2))
             }
-            .gridCellAnchor(.leading)
-            number(row.agentCount)
-            number(row.working, color: row.working > 0 ? Theme.acc : Theme.tx2)
-            number(row.needs, color: row.needs > 0 ? Theme.warn : Theme.tx2)
-        }
-        .gridCellAnchor(.trailing)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(row.name)
-        .accessibilityValue("\(row.stateWords), \(row.agentCount) agents" + (row.leadName == row.name ? "" : ", Lead: \(row.leadName)"))
-        VStack(alignment: .leading, spacing: 3) {
-            detail("List", list)
-            detail("Folder", folder)
-            if !row.team.effective.isEmpty {
-                detail("Switches", switchWords)
+            .gridCellAnchor(.trailing)
+            #if !PI2_DEVELOPMENT
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(row.name)
+            .accessibilityValue("\(row.stateWords), \(row.agentCount) agents" + (row.leadName == row.name ? "" : ", Lead: \(row.leadName)"))
+            #endif
+            rowArea(VStack(alignment: .leading, spacing: 3) {
+                detail("List", list)
+                detail("Folder", folder)
+                if !row.team.effective.isEmpty {
+                    detail("Switches", switchWords)
+                }
             }
+            .font(.system(size: detailSize))
+            .foregroundStyle(Theme.tx2)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading))
+            .gridCellColumns(4)
+            Divider().padding(.vertical, 4)
         }
-        .font(.system(size: detailSize))
-        .foregroundStyle(Theme.tx2)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .gridCellColumns(4)
-        Divider().padding(.vertical, 4)
     }
 
     private var switchWords: String {

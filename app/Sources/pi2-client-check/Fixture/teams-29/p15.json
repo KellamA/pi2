@@ -1,0 +1,33 @@
+{
+  "teamID":"t-releases", "kind":"work",
+  "lead":{"id":"releases","name":"Release agent","description":"","color":"blue","instructions":"","access":"ask","delegates":[],"createdAt":0},
+  "work":{
+    "list":"pi2:former-releases", "events":["itemOpened"],
+    "local":{"event":"work","projects":{"p15":[]},"lists":{"pi2:former-releases":[],"pi2:t-docs":[],"pi2:t-peer":[],"pi2:t-removed":[],"pi2:t-orphan":[]}},
+    "github":{"event":"github","lists":{
+      "gh:acme/releases":{"projectId":"p15","state":"ok","reading":false,"issues":[],"pulls":[],"unknown":[]}
+    }}
+  },
+  "event":"teams", "preview":true, "projects":{"p15":{
+    "depth":3,"answerQuestions":false,"members":{"releases":"t-releases"},
+    "teams":[
+      {"id":"t-releases","projectId":"p15","above":"p15","lead":"releases","confirmedName":"Releases","level":1,"conversation":null,"earlier":[],
+        "watcher":null,"list":"own","ownedListId":"pi2:former-releases","listNow":"pi2:former-releases","folderNow":null,"withoutAsking":{},"effective":{},"madeBy":{"kind":"person"},"createdAt":0,"updatedAt":0},
+      {"id":"t-docs","projectId":"p15","above":"t-releases","lead":"docs","confirmedName":"Docs","level":2,"conversation":null,"earlier":[],
+        "watcher":null,"list":"own","listNow":"pi2:t-docs","folderNow":null,"withoutAsking":{},"effective":{},"madeBy":{"kind":"person"},"createdAt":0,"updatedAt":0},
+      {"id":"t-repo","projectId":"p15","above":"t-docs","lead":"repo","confirmedName":"Repository","level":3,"conversation":null,"earlier":[],
+        "watcher":null,"list":{"owner":"acme","name":"releases"},"listNow":"gh:acme/releases","folderNow":null,"withoutAsking":{},"effective":{},"madeBy":{"kind":"person"},"createdAt":0,"updatedAt":0},
+      {"id":"t-shares","projectId":"p15","above":"t-releases","lead":"shares","confirmedName":"Shares","level":2,"conversation":null,"earlier":[],
+        "watcher":null,"list":"above","listNow":"pi2:former-releases","folderNow":null,"withoutAsking":{},"effective":{},"madeBy":{"kind":"person"},"createdAt":0,"updatedAt":0},
+      {"id":"t-peer","projectId":"p15","above":"p15","lead":"peer","confirmedName":"Peer","level":1,"conversation":null,"earlier":[],
+        "watcher":null,"list":"own","listNow":"pi2:t-peer","folderNow":null,"withoutAsking":{},"effective":{},"madeBy":{"kind":"person"},"createdAt":0,"updatedAt":0},
+      {"id":"t-removed","projectId":"p15","above":"t-releases","lead":"removed","level":2,"conversation":null,"earlier":[],"removedAt":1,
+        "watcher":null,"list":"own","listNow":"pi2:t-removed","folderNow":null,"withoutAsking":{},"effective":{},"madeBy":{"kind":"person"},"createdAt":0,"updatedAt":0},
+      {"id":"t-orphan","projectId":"p15","above":"t-removed","lead":"orphan","level":3,"conversation":null,"earlier":[],
+        "watcher":null,"list":"own","listNow":"pi2:t-orphan","folderNow":null,"withoutAsking":{},"effective":{},"madeBy":{"kind":"person"},"createdAt":0,"updatedAt":0}
+    ],
+    "wakeups":[{"id":"release-wake","projectId":"p15","team":"t-releases","kind":"work","title":"Release queue","words":"Keep a note of PRs and labels.",
+      "spec":{"list":"gh:acme/releases","events":["pullOpened","labelAdded"]},"every":15,"tell":"fired","on":false,"allowed":false,"asking":null,"revision":2,
+      "nextRunAt":null,"lastRun":null,"failures":0,"found":[],"pending":0,"wokenThisHour":0,"createdAt":0,"updatedAt":0,"createdBy":{"kind":"person"}}]
+  }}
+}

@@ -1,0 +1,60 @@
+{
+  "event": "teams",
+  "preview": true,
+  "projects": {
+    "p2": {
+      "depth": 3,
+      "answerQuestions": false,
+      "members": {
+        "platform": "t-platform", "review": "t-review", "api": "t-api", "tester": "t-api",
+        "watch": "t-watch", "docs": "t-docs", "index": "t-index"
+      },
+      "teams": [
+        {
+          "id": "t-platform", "projectId": "p2", "lead": "platform", "above": "p2", "confirmedName": "Platform",
+          "conversation": 21, "earlier": [], "list": "own", "ownedListId": "pi2:former-platform",
+          "withoutAsking": {}, "madeBy": {"kind": "joined", "project": "former-platform"},
+          "createdAt": 1796572800000, "updatedAt": 1796572800000,
+          "level": 1, "listNow": "pi2:former-platform", "folder": "/work/shop", "folderNow": "/work/shop",
+          "effective": {}, "watcher": null,
+          "sharedFiles": [{"path": "platform.md", "readers": ["t-api"]}]
+        },
+        {
+          "id": "t-review", "projectId": "p2", "lead": "review", "above": "t-platform", "confirmedName": "Reviews",
+          "conversation": 22, "earlier": [], "list": "above", "withoutAsking": {}, "madeBy": {"kind": "person"},
+          "createdAt": 1796572800000, "updatedAt": 1796572800000,
+          "level": 2, "listNow": "pi2:former-platform", "folderNow": "/work/shop", "effective": {}, "watcher": null
+        },
+        {
+          "id": "t-api", "projectId": "p2", "lead": "api", "above": "t-review", "confirmedName": "API",
+          "conversation": 23, "earlier": [], "list": "above", "withoutAsking": {}, "madeBy": {"kind": "person"},
+          "createdAt": 1796572800000, "updatedAt": 1796572800000,
+          "level": 3, "listNow": "pi2:former-platform", "folderNow": "/work/shop", "effective": {}, "watcher": null,
+          "sharedFiles": [{"path": "api.md", "readers": ["t-review", "t-docs"]}],
+          "sharedWithYou": [{"path": "platform.md", "ownerTeam": "t-platform"}]
+        },
+        {
+          "id": "t-watch", "projectId": "p2", "lead": "watch", "above": "p2", "confirmedName": "Mailbox",
+          "conversation": 24, "earlier": [], "list": "above", "withoutAsking": {}, "madeBy": {"kind": "person"},
+          "createdAt": 1796572800000, "updatedAt": 1796572800000,
+          "level": 1, "listNow": "pi2:p2", "folderNow": null, "effective": {}, "watcher": {"why": ["it has the tool server Mail"]}
+        },
+        {
+          "id": "t-docs", "projectId": "p2", "lead": "docs", "above": "p2", "confirmedName": "Docs",
+          "conversation": 25, "earlier": [], "list": {"owner": "acme", "name": "docs"},
+          "withoutAsking": {}, "madeBy": {"kind": "person"}, "paused": {"at": 1796572800000, "by": "person"},
+          "createdAt": 1796572800000, "updatedAt": 1796572800000,
+          "level": 1, "listNow": "gh:acme/docs", "folder": "/work/docs", "folderNow": "/work/docs",
+          "effective": {}, "watcher": null, "sharedWithYou": [{"path": "api.md", "ownerTeam": "t-api"}]
+        },
+        {
+          "id": "t-index", "projectId": "p2", "lead": "index", "above": "t-docs", "confirmedName": "Index",
+          "conversation": 26, "earlier": [], "list": "above", "withoutAsking": {}, "madeBy": {"kind": "person"},
+          "createdAt": 1796572800000, "updatedAt": 1796572800000,
+          "level": 2, "listNow": "gh:acme/docs", "folderNow": "/work/docs", "effective": {}, "watcher": null,
+          "sharedWithYou": []
+        }
+      ]
+    }
+  }
+}
