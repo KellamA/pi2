@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { mock } from "node:test";
+import { setTimeout as waitFor } from "node:timers/promises";
 import { defineDoc } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commandWakeKind, registerCommandCheckCards, registerCommandWakeKind } from "../src/checks.ts";
 import type { Engine } from "../src/features.ts";
+import { withdrawNeed } from "../src/needs.ts";
 import type { Host } from "../src/extensions.ts";
 import { setAgents } from "../src/indexes.ts";
 import { wireProjectSpend } from "../src/projectlimits.ts";
@@ -15,6 +18,7 @@ import { createWakeRunner, finishRunIn, type FindResult, type RunTicket } from "
 import { wireUsage } from "../src/usage.ts";
 import { Wakes } from "../src/wakes.ts";
 import { allowWakeup, askWakeupIn, createWakeupRuntime, defineWakeKind, deleteWakeupIn, shownOf, type WakeCard, type WakeDraft, type WakeUp, Wakeups, saveWakeupIn, wireWakeupDelivery } from "../src/wakeups.ts";
+import type { WakeUpRow } from "../src/wakeuprows.ts";
 import { lead, otherLead, otherScope, otherTeamFixture, projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const draft = { ...scope, title: "Look", words: "Take a look", kind: "test-check", spec: { a: 1, b: 2 }, every: 5, tell: "fired", on: true } as const;
@@ -419,7 +423,7 @@ await withWakeStore(async ({ commit, read, preview }) => {
 await withWakeStore(async ({ commit, read, preview }) => {
 	const context = BACKGROUND_CONTEXT, ids = await commit(projectIn);
 	await preview();
-	await commit((tx) => teamIn(tx, ids));
+	await commit((tx) => teamIn(tx, ids, { folder: process.env.PI2_HOME! }));
 	let now = Date.now(), fail = false;
 	const engineLog: string[] = [];
 	const engine = { harness: read, context: () => context, broadcast() {}, log: (line: string) => engineLog.push(line) } as unknown as Engine;
@@ -447,6 +451,23 @@ await withWakeStore(async ({ commit, read, preview }) => {
 		await runtime.start();
 		await runtime.ready();
 		assert.ok(runtime.views());
+		registerCommandWakeKind();
+		registerCommandCheckCards();
+		const card = await commit(async (tx) => {
+			const { wakeup } = await saveWakeupIn(tx, { ...draft, kind: "command", spec: { command: "stand-in", when: "changed" } });
+			const card = await commandWakeKind.putCardIn(tx, wakeup, { ...scope, lead, conversationId: ids.current });
+			assert(await askWakeupIn(tx, wakeup.id, card, card.revision));
+			return card;
+		});
+		await runtime.refresh();
+		const asking = (viewer: "socket" | "device") =>
+			(runtime.views()?.[viewer].projects[projectId]?.wakeups as WakeUpRow[] | undefined)?.find(({ id }) => id === card.wakeupId)?.asking;
+		assert.deepEqual([asking("socket"), asking("device")], [card.id, card.id]);
+		await commit((tx) => withdrawNeed(tx, card.id)); // Only pi2.needs changes.
+		const deadline = Date.now() + 5_000;
+		while ((asking("socket") !== null || asking("device") !== null) && Date.now() < deadline) await waitFor(20);
+		assert.deepEqual([asking("socket"), asking("device")], [null, null]);
+		assert.equal((await read().snapshot(Wakeups, context))?.items[card.wakeupId]?.asking, card.id);
 		fail = true;
 		await runtime.refresh();
 		await runtime.refresh();

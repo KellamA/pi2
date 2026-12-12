@@ -341,7 +341,11 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		if (wake.revision !== req.revision || (ticket && wake.generation !== ticket.generation) ||
 			(req.due !== undefined && (wake.nextRunAt !== req.due || req.due > clock()))) return refuse("changed");
 		if (!wake.on) return refuse("off");
-		if (wake.allowed === null) return refuse(wake.asking === null ? "off" : "asking");
+		if (wake.allowed === null) {
+			const asking = wake.kind === "command" && wake.asking !== null
+				? await (await import("./checks.ts")).commandCheckAskingIn(tx, wake, admission.target) : wake.asking;
+			return refuse(asking === null ? "off" : "asking");
+		}
 		if (admission.kind === "hold") return { ok: false, why: "limit", limit: admission.limit } as const;
 		const slots = hasSlots ? (await tx.doc(Slots)).items : undefined;
 		const slot = slots?.[wake.id];

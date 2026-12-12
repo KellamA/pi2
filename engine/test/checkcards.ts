@@ -6,18 +6,19 @@ import { join } from "node:path";
 import test from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
-import { commandCheckAskingOf, commandCheckProposalRules, commandWakeKind, prepareCommandCardVariables, registerCommandCheckCards, registerCommandWakeKind } from "../src/checks.ts";
+import { commandCheckProposalRules, commandWakeKind, prepareCommandCardVariables, registerCommandCheckCards, registerCommandWakeKind } from "../src/checks.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { claim, claimAsLead, GONE, needs, needsIn, registeredNeedItems, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { projects } from "../src/projects.ts";
 import { Agents, Inbox, Library } from "../src/state.ts";
-import { putTeam, Teams } from "../src/teams.ts";
+import { putTeam, Teams, wireWakeupTeam, type TeamsEvent } from "../src/teams.ts";
 import type { TeamWriteSite } from "../src/teamtool.ts";
 import { VariableValues, variableRevisionsNow, variables } from "../src/variables.ts";
-import { wakeUpRowFor } from "../src/wakeuprows.ts";
-import { saveWakeup, turnOffWakeup, type WakeupSettings } from "../src/wakeuprequests.ts";
-import { askWakeupIn, deleteWakeupIn, disallowWakeups, saveWakeupIn, wakeKind, wakeSiteIn, Wakeups, type WakeCard, type WakeUp } from "../src/wakeups.ts";
+import { wakeUpRowFor, wakeViewsIn, type WakeUpRow } from "../src/wakeuprows.ts";
+import { runWakeupNow, saveWakeup, turnOffWakeup, type WakeupSettings } from "../src/wakeuprequests.ts";
+import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
+import { askWakeupIn, defineWakeKind, deleteWakeupIn, disallowWakeups, saveWakeupIn, wakeKind, wakeSiteIn, Wakeups, type WakeCard, type WakeUp } from "../src/wakeups.ts";
 import { arriveIn, Wakes } from "../src/wakes.ts";
 import { until } from "./patience.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, scope, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
@@ -27,9 +28,11 @@ const input = { title: "Poll", words: "Read the result", every: 3, tell: "fired"
 	spec: { command: "  printf stand-in\n", variables: ["UNSET", "SET"], when: "changed" } } as const;
 const spec = { ...input.spec, variables: [...input.spec.variables] };
 const value = "variable-value-not-on-card";
+const viewRows = (view: TeamsEvent | undefined) => view?.projects[projectId]?.wakeups as WakeUpRow[] | undefined;
 assert.equal(wakeKind("command"), undefined);
 registerCommandWakeKind();
 registerCommandCheckCards();
+wireWakeupTeam((id, tx) => tx?.doc(Wakeups).then(({ items }) => items[id]?.team));
 
 function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
 	return withWakeStore(async (store) => {
@@ -91,12 +94,17 @@ async function setup({ read, commit, preview, restart }: Parameters<Parameters<t
 			await until("generic withdrawal", () => !registeredNeedItems().some(({ id }) => id === withdrawn), { patience: 10_000 });
 			assert.equal(await waiting(withdrawn), false);
 		},
-		readAsking: (id: string) => commit(async (tx) => {
-			const wake = (await tx.doc(Wakeups)).items[id]!;
-			const target = await wakeSiteIn(tx, wake, true);
-			const asking = commandCheckAskingOf(wake, target, await needsIn(tx));
-			return wakeUpRowFor({ ...wake, asking }, { kind: "mac", authenticated: true }, 0)?.asking;
-		}),
+		views: () => commit((tx) => wakeViewsIn(tx, Date.now(), true)),
+		readAsking: (id: string) => commit(async (tx) => viewRows((await wakeViewsIn(tx, Date.now(), true))?.mac)?.find((wake) => wake.id === id)?.asking ?? null),
+		async runNow(id: string) {
+			const runner = createWakeRunner({ commit, snapshot: (token) => read().snapshot(token, context) }, () => {}, finishRunIn);
+			try {
+				return await runWakeupNow({ ...runner, commit, overBudget: () => undefined,
+					holdLimitConfirmation: async () => assert.fail("an unallowed wake-up must not reach its limit"),
+					nextInputModelIn: async () => assert.fail("an unallowed wake-up must not reach its model"),
+				}, person, { id });
+			} finally { await runner.stop(); }
+		},
 		reask: (id: string) => commit(async (tx) => {
 			const wake = JSON.parse(JSON.stringify((await tx.doc(Wakeups)).items[id]!)) as WakeUp;
 			const target = await wakeSiteIn(tx, wake, true); assert(target);
@@ -418,19 +426,56 @@ test("removing a proposer after a move cannot withdraw the target's fresh card",
 
 for (const kind of ["archive", "delete"] as const) test(`generic ${kind} leaves no effective wait; the next ask can attach`, () => fixture(async (f) => {
 	const original = await f.save(); await f.wire(original.id);
-	assert.equal(await f.readAsking(original.wakeupId), original.id);
+	const checkRows = async (asking: string | null) => {
+		const views = await f.views();
+		for (const view of [views?.mac, views?.device]) {
+			const row = viewRows(view)?.find(({ id }) => id === original.wakeupId);
+			assert(row, "the target's row is visible");
+			assert.equal(row.asking, asking);
+			assert.equal(row.allowed, false);
+		}
+	};
+	await checkRows(original.id);
+	await assert.rejects(f.runNow(original.wakeupId), { message: "Allow this wake-up first: its card is under Needs you." });
 	await f.putAway(f.ids.current, kind, original.id);
 	assert.equal((await f.row(original.wakeupId))?.asking, original.id, "generic Needs has no atomic withdrawal hook yet");
-	assert.equal(await f.readAsking(original.wakeupId), null);
-	if (kind === "archive") await f.restart(); // Restart between generic withdrawal and the next write.
+	// An archived current conversation has no active row; give the same lead a current conversation again.
 	await f.commit((tx) => teamIn(tx, f.ids, { folder: f.alias, conversation: f.ids.earlier, earlier: [f.ids.current] }));
-	assert.equal(await f.readAsking(original.wakeupId), null);
+	const notWaiting = async () => {
+		await checkRows(null);
+		await assert.rejects(f.runNow(original.wakeupId), { message: "Turn this wake-up on first: it is off." });
+		assert.equal((await f.row(original.wakeupId))?.allowed, null);
+		assert.deepEqual(await f.saveSettings({ ...input, ...scope, id: original.wakeupId, spec: { ...spec, variables: [] } }),
+			{ id: original.wakeupId, asking: null }, "an unchanged save never returns a dead asking id");
+	};
+	await notWaiting();
+	if (kind === "archive") {
+		await f.restart(); // Restart between generic withdrawal and the next write.
+		await notWaiting();
+	}
 	await assert.rejects(f.answer(original), { message: GONE });
 	const newCard = await f.reask(original.wakeupId);
 	assert.notEqual(newCard.id, original.id);
 	assert.equal((await f.wire(newCard.id)).conversationId, f.ids.earlier);
 	assert.equal(await f.readAsking(original.wakeupId), newCard.id);
 	assert.deepEqual(await f.answer(newCard), {});
+}));
+
+test("without a stored command check, other kinds keep their existing row bytes", () => fixture(async (f) => {
+	const kind = "ordinary-comparison";
+	defineWakeKind(kind, { isCheck: true, carriesOutsideText: false, check: async () => {},
+		binding: async () => ({ digest: "fixture", handle: null }), run: async () => assert.fail("only projecting") });
+	const id = await f.commit(async (tx) => {
+		const { wakeup } = await saveWakeupIn(tx, { ...scope, ...input, kind, spec: {} });
+		(await tx.doc(Wakeups)).items[wakeup.id]!.asking = "existing-other-kind-card";
+		return wakeup.id;
+	});
+	const wake = (await f.row(id))!, views = await f.views();
+	assert.equal(wake.asking, "existing-other-kind-card");
+	assert.equal(JSON.stringify(viewRows(views?.mac)), JSON.stringify([wakeUpRowFor(wake, { kind: "mac", authenticated: true }, 0)]));
+	assert.equal(JSON.stringify(viewRows(views?.device)), JSON.stringify([wakeUpRowFor(wake, { kind: "device", seesList: () => true }, 0)]));
+	assert.equal(viewRows(views?.mac)?.[0]?.asking, wake.asking);
+	assert.equal(viewRows(views?.device)?.[0]?.asking, wake.asking);
 }));
 
 test("Start fresh keeps earlier history, not the earlier conversation's waiting link", () => fixture(async (f) => {

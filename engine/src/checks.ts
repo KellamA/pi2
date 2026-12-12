@@ -270,6 +270,11 @@ export function commandCheckAskingOf(wake: Readonly<WakeUp>, target: WakeTarget 
 		need.data.shown === shownOf(wake) && need.data.binding === wake.lastBinding ? need.id : null;
 }
 
+/** Only command readers with a raw link need to read Needs. */
+export async function commandCheckAskingIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget | undefined): Promise<string | null> {
+	return wake.kind === "command" && wake.asking !== null ? commandCheckAskingOf(wake, target, await needsIn(tx)) : wake.asking;
+}
+
 async function putCommandCardIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget, proposal?: { from: TeamCaller; conversationId: number; callId: string }): Promise<WakeCard> {
 	const proposer = proposal === undefined ? (wake.createdBy.kind === "proposal" ? wake.createdBy.proposer : undefined) : {
 		team: proposal.from.team, agentId: proposal.from.agentId, conversationId: proposal.conversationId,

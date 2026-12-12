@@ -410,7 +410,7 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			await runner.recover();
 			engine.harness().observeCommits({ advance({ changes }) {
 				if (changes.some((one) => one.type === "entry" ? one.value.kind === "pi2.wake" :
-					(one.type === "document" || one.type === "document.copy") && ["pi2.wakeups", "pi2.wakes", "pi2.teams", "pi2.projects", "pi2.library", "pi2.agents"].includes(one.record.kind))) requestRefresh();
+					(one.type === "document" || one.type === "document.copy") && ["pi2.wakeups", "pi2.wakes", "pi2.teams", "pi2.projects", "pi2.library", "pi2.agents", "pi2.needs"].includes(one.record.kind))) requestRefresh();
 			}, end() {} });
 			await refresh();
 		},
