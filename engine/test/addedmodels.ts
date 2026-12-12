@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +21,7 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { KeychainCredentialStore } from "../src/credentials.ts";
+import { credentialStore, KeychainCredentialStore } from "../src/credentials.ts";
 import { nameLike, nearestModel, Providers } from "../src/providers.ts";
 import { reportedThinking } from "../src/thinkingretry.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
@@ -33,6 +33,7 @@ const temporary: string[] = [];
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-addedmodels-${process.pid}`);
 process.on("exit", () => {
 	for (const folder of temporary) rmSync(folder, { recursive: true, force: true });
+	if (process.platform !== "darwin") return;
 	for (let i = 0; i < 100; i++) {
 		try {
 			execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
@@ -48,6 +49,7 @@ const asked: Asked[] = [];
 const REFUSED = new Set(["gpt-6.2-sol", "gpt-test-next"]);
 const refreshKey = "fixture-refresh-private-value-1594";
 let giveRefreshList = true;
+const shortCode = "%7a";
 let anotherModel = false;
 let finishDaily: (() => void) | undefined;
 let holdDaily = false;
@@ -64,8 +66,9 @@ const standIn = createServer((request: IncomingMessage, response) => {
 			] }));
 			return;
 		}
-		if (request.method === "GET" && request.url === "/failed/models") {
-			response.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: `Refused Bearer ${refreshKey}` } }));
+		if (request.method === "GET" && (request.url === `/failed-echo/models?code=${shortCode}` || request.url === `/failed-plain/models?code=${shortCode}`)) {
+			const message = request.url.startsWith("/failed-echo/") ? "Unknown access code %7A" : `Refused Bearer ${refreshKey}`;
+			response.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message } }));
 			return;
 		}
 		if (request.method === "GET" && (request.url === "/daily/models" || request.url === "/unconfirmed/models")) {
@@ -402,7 +405,22 @@ writeFileSync(join(home, "added-models.json"), JSON.stringify({ openai: [storedE
 const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/(API_KEY|TOKEN|SECRET)/.test(name)));
 let log = "";
 function startEngine(modelRefresh = false): ChildProcess {
-	const loopbackOnly = `const original = globalThis.fetch;
+	const loopbackOnly = `import fs from "node:fs";
+	import { syncBuiltinESMExports } from "node:module";
+	import { dirname } from "node:path";
+	const settings = ${JSON.stringify(join(home, "settings.json"))};
+	const check = ${JSON.stringify(join(home, "inspect-settings-rename"))};
+	const rename = fs.renameSync;
+	fs.renameSync = (from, to) => {
+		if (to === settings && fs.existsSync(check)) {
+			if ((fs.statSync(dirname(from)).mode & 0o777) !== 0o700) throw new Error("settings staging directory is not private");
+			if ((fs.statSync(from).mode & 0o777) !== (fs.statSync(to).mode & 0o777)) throw new Error("settings staged without the destination mode");
+			if (fs.readFileSync(check, "utf8") === "fail") throw new Error("fixture settings rename refused");
+		}
+		return rename(from, to);
+	};
+	syncBuiltinESMExports();
+	const original = globalThis.fetch;
 	globalThis.fetch = (input, init) => {
 		const url = new URL(input instanceof Request ? input.url : input);
 		if (url.origin === "https://chatgpt.com" && url.pathname === "/backend-api/codex/models")
@@ -535,10 +553,10 @@ try {
 
 	await client.call("providers.logout", { id: "openai" });
 	const endpoint = async (path: string) => (await client.call("endpoints.save", {
-		name: path, baseUrl: new URL(path, standInUrl).href, api: "openai-responses", models: [{ id: "initial" }], key: refreshKey,
+		name: new URL(path, standInUrl).pathname, baseUrl: new URL(path, standInUrl).href, api: "openai-responses", models: [{ id: "initial" }, { id: "next-model-0" }], key: refreshKey,
 	})).id as string;
 	const daily = await endpoint("/daily");
-	const failed = await endpoint("/failed");
+	const failures = [await endpoint(`/failed-echo?code=${shortCode}`), await endpoint(`/failed-plain?code=${shortCode}`)];
 	const unconfirmed = await endpoint("/unconfirmed");
 	const next = () => client.models.find((m) => m.provider === daily && m.id === "next-model");
 	const dailyHits = () => asked.filter((a) => a.url === "/daily/models");
@@ -564,6 +582,8 @@ try {
 	await assert.rejects(client.call("providers.seen"), /Missing id/);
 	await assert.rejects(client.call("providers.refresh", { id: "unknown" }), /Unknown provider: unknown/);
 	await assert.rejects(client.call("providers.seen", { id: "unknown" }), /Unknown provider: unknown/);
+	const sheet = client.models.filter((m) => m.provider === daily).map((m) => m.id);
+	assert.deepEqual(sheet.sort(), ["initial", "next-model-0"]);
 	const single = await client.call("providers.refresh", { id: daily });
 	assert.equal(typeof single.at, "number");
 	assert.deepEqual(single.providers, [{
@@ -572,6 +592,28 @@ try {
 	assert.deepEqual([next()?.found, next()?.new, next()?.hidden], ["refresh", true, true], "already announced when the request answers");
 	const settingsPath = join(home, "settings.json");
 	assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")).hiddenModels[daily], ["next-model"]);
+	const inspect = join(home, "inspect-settings-rename");
+	const stageLeft = () => readdirSync(home).filter((name) => name.startsWith("settings.json.") && name.includes(".new"));
+	writeFileSync(inspect, "check");
+	for (const mode of [0o600, 0o644]) {
+		chmodSync(settingsPath, mode);
+		await client.call("providers.setHiddenModels", { id: daily, known: sheet, hidden: [] });
+		assert.equal(statSync(settingsPath).mode & 0o777, mode);
+		assert.deepEqual(stageLeft(), []);
+	}
+	const oldSettings = readFileSync(settingsPath);
+	writeFileSync(inspect, "fail");
+	await assert.rejects(client.call("providers.setHiddenModels", { id: daily, known: sheet, hidden: ["initial"] }), /fixture settings rename refused/);
+	assert.deepEqual(readFileSync(settingsPath), oldSettings);
+	assert.deepEqual(stageLeft(), []);
+	rmSync(inspect);
+	assert.deepEqual(await client.call("providers.setHiddenModels", { id: daily, known: sheet, hidden: ["initial"] }), { hidden: ["next-model", "initial"] });
+	assert.deepEqual(await client.call("providers.setHiddenModels", { id: daily, known: sheet, newest: true }), { hidden: ["next-model"] },
+		"the newer model outside the old sheet cannot win the family's newest slot or become shown");
+	assert.equal(statSync(settingsPath).mode & 0o777, 0o644);
+	assert.deepEqual(await client.call("providers.setHiddenModels", { id: daily, known: [...sheet, "next-model", "next-model-999"], newest: true }), { hidden: ["next-model-0", "next-model-999"] });
+	assert.deepEqual(await client.call("providers.setHiddenModels", { id: daily, hidden: [] }), { hidden: [] }, "without known, visibility is still replaced wholesale");
+	await client.call("providers.setHiddenModels", { id: daily, hidden: ["next-model"] });
 	await client.call("providers.seen", { id: daily });
 	assert.deepEqual([next()?.found, next()?.new, next()?.hidden], ["refresh", undefined, true]);
 	anotherModel = true;
@@ -597,10 +639,16 @@ try {
 	await client.call("conversation.open", { id: continuing });
 	giveRefreshList = false;
 	const all = await client.call("providers.refresh");
-	assert.deepEqual(all.providers.map((p: any) => [p.id, p.outcome]).sort(), [[daily, "same"], [failed, "failed"], [unconfirmed, "same"]].sort());
+	assert.deepEqual(all.providers.map((p: any) => [p.id, p.outcome]).sort(), [[daily, "same"], ...failures.map((id) => [id, "failed"]), [unconfirmed, "same"]].sort());
 	assertScrubbed(all);
+	for (const id of failures) assert.equal(client.events.providers.providers.find((p: any) => p.id === id).refreshFailed, "pi² could not refresh its list of models.");
 	assertScrubbed(client.events.providers);
 	assert.deepEqual([next()?.found, next()?.unlisted, next()?.hidden], ["refresh", true, true]);
+	for (const known of [undefined, [...sheet, "next-model"]]) {
+		assert.deepEqual(await client.call("providers.setHiddenModels", { id: daily, newest: true, known }), { hidden: ["next-model"] });
+		assert.equal(client.models.find((m) => m.provider === daily && m.id === "next-model-0")?.hidden, false);
+	}
+	step("Newest Only keeps the older listed model shown when its family's newest is unlisted");
 	assert.deepEqual(client.events.providers.defaultModel, { provider: "demo", modelId: "demo-1" });
 	await assert.rejects(client.call("settings.setAgentDefault", { model }), /Model is not available/);
 	await assert.rejects(client.call("chat.set", { defaultModel: model }), /Unknown model/);
@@ -624,7 +672,8 @@ try {
 	const endpoints = JSON.parse(readFileSync(endpointsPath, "utf8"));
 	endpoints.find((one: any) => one.id === unconfirmed).keyUnconfirmed = true;
 	writeFileSync(endpointsPath, JSON.stringify(endpoints));
-	const store = new KeychainCredentialStore(home, KEYCHAIN_SERVICE);
+	// Match the child engine's store without using the default macOS Keychain service.
+	const store = process.platform === "darwin" ? new KeychainCredentialStore(home, KEYCHAIN_SERVICE) : credentialStore(home);
 	await store.modify("openai-codex", async () => ({ type: "oauth", access: "fixture-codex-access", refresh: "fixture-codex-refresh", accountId: "fixture-codex-id", expires: Date.now() + 86_400_000 }));
 	asked.length = 0;
 	log = "";
@@ -651,9 +700,13 @@ try {
 		client.events.providers.providers.some((p: any) => p.id === unconfirmed && /could not save this endpoint's key/.test(p.refreshFailed)));
 	assert.deepEqual(dailyHits().map((a) => a.authorization), [`Bearer ${refreshKey}`]);
 	assert.ok(!asked.some((a) => a.url === "/unconfirmed/models"));
-	const failureLines = () => log.split("\n").filter((line) => line.includes(`refreshing ${failed}'s list of models failed:`));
-	await until("the timer's log line", () => failureLines().length > 0);
-	assert.equal(failureLines().length, 1);
+	for (const id of failures) {
+		const failureLines = () => log.split("\n").filter((line) => line.includes(`refreshing ${id}'s list of models failed:`));
+		await until("the timer's log line", () => failureLines().length > 0);
+		assert.deepEqual(failureLines().map((line) => line.split("list of models failed: ")[1]), ["pi² could not refresh its list of models."]);
+		assert.equal(client.events.providers.providers.find((p: any) => p.id === id).refreshFailed, "pi² could not refresh its list of models.");
+	}
+	step("short endpoint values suppress refusal text in the event and log, whether echoed in another hex case or absent");
 	assertScrubbed(log);
 	assertScrubbed(client.events.providers);
 	assert.ok(!JSON.stringify(client.events.providers).includes('"keyUnconfirmed"'));
@@ -672,6 +725,26 @@ try {
 	await stop(engine);
 	await until("the abort of the listing", () => log.includes("the daily listing was cancelled"));
 	step("stopping the engine cancels its in-flight startup listing");
+	finishDaily!();
+
+	finishDaily = undefined;
+	log = "";
+	anotherModel = true;
+	engine = startEngine();
+	client = await Client.connect(engine, home);
+	await client.until("the greeting before manual refresh", () => client.events.providers);
+	const beforeStop = [settingsPath, endpointsPath].map((path) => readFileSync(path, "utf8"));
+	const beforeEvent = client.events.providers;
+	const manual = assert.rejects(client.call("providers.refresh", { id: daily }), /closed|aborted/);
+	await client.until("manual listing in flight before stop", () => finishDaily);
+	const stopping = stop(engine);
+	await until("the manual listing was aborted", () => log.includes("the daily listing was cancelled"));
+	finishDaily!();
+	await stopping;
+	await manual;
+	assert.deepEqual([settingsPath, endpointsPath].map((path) => readFileSync(path, "utf8")), beforeStop);
+	assert.equal(client.events.providers, beforeEvent, "no provider event was announced after the held listing");
+	step("engine shutdown also cancels a Mac-started listing without writing or announcing");
 } finally {
 	await stop(engine);
 	standIn.close();

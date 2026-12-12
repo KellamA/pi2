@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { Teams, wireWakeupTeam } from "../src/teams.ts";
-import { wakeUpRowFor, wakeViewsIn, type WakeUpRow } from "../src/wakeuprows.ts";
+import { wakePlacementsIn, wakeUpRowFor, wakeViewsIn, wokenThisHour, type WakeUpRow } from "../src/wakeuprows.ts";
 import { defineWakeKind, Wakeups, type WakeUp } from "../src/wakeups.ts";
-import { Wakes } from "../src/wakes.ts";
+import { WAKE_ENTRY, Wakes } from "../src/wakes.ts";
 import { projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const mac = { kind: "mac", authenticated: true } as const;
@@ -97,6 +98,14 @@ await withWakeStore(async ({ commit, preview }) => {
 		(await tx.doc(Wakeups)).items.u1 = { ...commandWake, ...scope };
 		(await tx.doc(Wakeups)).items.u2 = { ...commandWake, ...scope, id: "u2" };
 	});
+	const placed = (findDelivery: boolean) => commit((tx) => tx.appendEntry(ids.current as unknown as ConversationId, {
+		kind: WAKE_ENTRY, data: { ...(findDelivery ? { findDelivery } : { automatic: true }), items: [{ kind: "wakeup", ref: "u1" }] },
+		model: [{ role: "user", content: [{ type: "text", text: "fixture" }], timestamp: now - 100 }],
+	}));
+	await placed(false); await placed(true); await placed(true); // Notice, automatic find delivery, ordinary leftovers.
+	const placements = (await commit((tx) => wakePlacementsIn(tx, ids.current, now)))!;
+	assert.deepEqual(placements, [{ at: now - 100, automatic: true, wakeups: ["u1"] }]);
+	assert.equal(wokenThisHour("u1", placements, now), 1);
 	const seen: [number, number | undefined][] = [];
 	const views = () => commit((tx) => wakeViewsIn(tx, now, true, async (got, id, at) => {
 		assert.equal(got, tx);

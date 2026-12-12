@@ -14,11 +14,12 @@ let settings: { hiddenModels?: Record<string, string[]> };
 let saveSettings: () => void;
 let announceProviders: () => Promise<void>;
 let log: (...parts: unknown[]) => void;
+let lifetime: AbortSignal | undefined;
 /** A provider's change begins (a sign-in or out, a key, an endpoint or a model added or taken away): said before any of it is done. */
 let changing: () => void = () => {};
 
-export function wireProviderRequests(parts: { providers: Providers; settings: typeof settings; saveSettings: typeof saveSettings; announceProviders: typeof announceProviders; log: typeof log; changing: typeof changing }): void {
-	({ providers, settings, saveSettings, announceProviders, log, changing } = parts);
+export function wireProviderRequests(parts: { providers: Providers; settings: typeof settings; saveSettings: typeof saveSettings; announceProviders: typeof announceProviders; log: typeof log; changing: typeof changing; signal?: AbortSignal }): void {
+	({ providers, settings, saveSettings, announceProviders, log, changing, signal: lifetime } = parts);
 }
 
 const pendingPrompts = new Map<string, (answer: string) => void>();
@@ -36,11 +37,24 @@ export const providerRequests: Record<string, (params: Params, client: Client) =
 		const id = text(params, "id");
 		const available = (await providers.listModels()).filter((model) => model.provider === id).map((model) => model.id);
 		if (available.length === 0) throw new Error("That provider has no models to choose from yet");
-		const hidden = params.newest === true ? available.filter((model) => !newestOnly(available).has(model)) : params.hidden;
-		if (!Array.isArray(hidden) || hidden.some((model) => typeof model !== "string")) throw new Error("hidden must be a list of model ids");
-		settings.hiddenModels = { ...settings.hiddenModels, [id]: hidden as string[] };
+		const known = params.known;
+		if (known !== undefined && (!Array.isArray(known) || known.some((model) => typeof model !== "string"))) throw new Error("known must be a list of model ids");
+		const scope = known === undefined ? undefined : new Set<string>(known);
+		const choices = scope === undefined ? available : [...scope];
+		const newest = params.newest === true ? newestOnly(available.filter((model) => (scope === undefined || scope.has(model)) && !providers.isUnlisted(id, model))) : undefined;
+		const requested = newest === undefined ? params.hidden : choices.filter((model) => !newest.has(model));
+		if (!Array.isArray(requested) || requested.some((model) => typeof model !== "string")) throw new Error("hidden must be a list of model ids");
+		const before = settings.hiddenModels;
+		const hidden = scope === undefined ? requested as string[] : [...new Set([
+			...(before?.[id] ?? []).filter((model) => !scope.has(model)),
+			...requested.filter((model) => scope.has(model)),
+		])];
+		settings.hiddenModels = { ...before, [id]: hidden };
 		if (hidden.length === 0) delete settings.hiddenModels[id];
-		saveSettings();
+		try { saveSettings(); } catch (error) {
+			settings.hiddenModels = before;
+			throw error;
+		}
 		// Answer first: asking every provider about its sign-in takes a moment, and the sheet is waiting.
 		void announceProviders().catch((error) => log("announcing providers failed:", error));
 		return { hidden };
@@ -59,10 +73,13 @@ export const providerRequests: Record<string, (params: Params, client: Client) =
 	},
 	"providers.refresh": async (params) => {
 		const id = params.id === undefined ? undefined : providerId(params);
+		const signal = lifetime;
+		signal?.throwIfAborted();
 		changing();
-		const result = await providers.refresh({ id });
-		// Even a same or failed round updates the provider's refresh status.
-		await announceProviders();
+		const result = await providers.refresh({ id }, signal);
+		// Even a same or failed round updates the provider's refresh status, unless the engine is stopping.
+		if (!signal?.aborted) await announceProviders();
+		signal?.throwIfAborted();
 		return result;
 	},
 	"providers.seen": async (params) => {
