@@ -538,6 +538,7 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		assert.deepEqual((await committed())!.pending, [], "a seeded tell:found row cannot store raw text");
 		assert.deepEqual(await queue(), firstQueue, "a seeded tell:found row neither queues nor notifies");
 		assert.deepEqual(notifications, [keyOf(late.ticket)]);
+		await edit((w) => { w.tell = "invalid" as typeof w.tell; w.allowed!.shown = shownOf(w); }); await finish(await start(), result.result); assert.deepEqual(await queue(), firstQueue);
 		await edit((w) => { w.tell = "fired"; w.allowed!.shown = shownOf(w); });
 
 		const dead = await runner.reserve(req); assert.ok(dead.ok);
