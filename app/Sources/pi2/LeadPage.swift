@@ -1,5 +1,6 @@
 import PiModels
 import SwiftUI
+import WindowKit
 
 @MainActor
 struct LeadPage: View {
@@ -24,17 +25,34 @@ struct LeadPage: View {
 
     static func open(model: AppModel, projectID: String, teamID: String) -> Bool {
         #if PI2_DEVELOPMENT
-        let route = LeadPageRoute(projectID: projectID, teamID: teamID)
-        guard let project = model.engine.visibleTeams(in: projectID),
-              case .page = route.destination(preview: true, in: project),
-              model.engine.project(projectID) != nil else { return false }
-        selection(model).open(route, model: model)
-        model.showProject(projectID, tab: .teams)
-        return true
+        return follow(.name, model: model, route: LeadPageRoute(projectID: projectID, teamID: teamID))
         #else
         return false
         #endif
     }
+
+    #if PI2_DEVELOPMENT
+    @discardableResult
+    static func follow(_ entry: LeadPageRoute.Entry, model: AppModel, route: LeadPageRoute, fold: HubFold? = nil) -> Bool {
+        let id = route.projectID
+        guard model.engine.project(id) != nil,
+              let target = route.target(entry, preview: model.engine.session.teams?.preview == true,
+                                        in: model.engine.visibleTeams(in: id)) else { return false }
+        switch target {
+        case .page:
+            selection(model).open(route, model: model)
+            model.showProject(id, tab: .teams, fold: fold ?? (model.hubs.fold(id) == .boardFolded ? .conversationFolded : nil))
+        case .conversation(let id): model.openAgent(id, in: route.projectID)
+        }
+        return true
+    }
+
+    static func isDrawn(model: AppModel, route: LeadPageRoute) -> Bool {
+        model.shownProject == route.projectID && model.hubs.tab(route.projectID) == .teams
+            && route.isDrawn(selection(model).drawn, preview: model.engine.session.teams?.preview == true,
+                             in: model.engine.visibleTeams(in: route.projectID))
+    }
+    #endif
 
     static func selected(model: AppModel, project: TeamsRow) -> LeadPage? {
         #if PI2_DEVELOPMENT
@@ -49,17 +67,13 @@ struct LeadPage: View {
         #endif
     }
 
-    /// Piece 28 takes this on the board, which also exists when the last team has gone.
-    static func takeRemovalNotice(model: AppModel, projectID: String) -> String? {
-        #if PI2_DEVELOPMENT
+    #if PI2_DEVELOPMENT
+    static func removalNotice(model: AppModel, projectID: String) -> String? {
         guard model.engine.session.teams?.preview == true, let state = selections.object(forKey: model),
               state.removal?.projectID == projectID else { return nil }
-        defer { state.removal = nil }
         return state.removal?.words
-        #else
-        return nil
-        #endif
     }
+    #endif
 
     var body: some View {
         #if PI2_DEVELOPMENT
@@ -86,6 +100,14 @@ struct LeadPage: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Theme.window)
+        .onGeometryChange(for: Bool.self) { $0.size.width > 0 && $0.size.height > 0 } action: { laidOut in
+            let state = Self.selection(model)
+            if laidOut, state.route == route { state.drawn = route }
+        }
+        .onDisappear {
+            let state = Self.selection(model)
+            if state.drawn == route { state.drawn = nil }
+        }
         .id(route.teamID)
         #else
         EmptyView()
@@ -203,12 +225,15 @@ struct LeadPage: View {
 @MainActor @Observable
 private final class LeadPageSelection {
     private(set) var route: LeadPageRoute?
-    var removal: (projectID: String, words: String)?
+    private(set) var removal: (projectID: String, words: String)?
+    @ObservationIgnored var drawn: LeadPageRoute?
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var fixtureRead = false
 
     func open(_ route: LeadPageRoute, model: AppModel) {
+        guard self.route != route else { return }
         self.route = route
+        drawn = nil
         removal = nil
         revision += 1
         watch(route, model: model, revision: revision)
@@ -216,6 +241,7 @@ private final class LeadPageSelection {
 
     func back(_ route: LeadPageRoute) {
         self.route = route.back(from: self.route)
+        if drawn == route { drawn = nil }
     }
 
     // Keep watching an open selection even if its board was folded or another tab was shown.
@@ -224,25 +250,26 @@ private final class LeadPageSelection {
         let landing = withObservationTracking {
             let event = engine.session.teams
             let visible = engine.visibleTeams(in: route.projectID)
-            // visibleTeams hides the last tombstone. Read it only to give the board its removal notice.
-            let last = event?.projects[route.projectID].flatMap { $0.activeTeams.isEmpty ? $0 : nil }
-            return route.destination(preview: event?.preview == true, in: visible ?? last)
+            return route.returnFromPage(preview: event?.preview == true, visible: visible, record: event?.projects[route.projectID])
         } onChange: { [weak self, weak model] in
             Task { @MainActor in
-                guard let self, let model, self.revision == revision, self.route == route else { return }
+                guard let self, let model, self.revision == revision else { return }
                 self.watch(route, model: model, revision: revision)
             }
         }
-        switch landing {
-        case .page: break
-        case .now:
+        guard let landing else { return }
+        if self.route == route {
             back(route)
-            removal = nil
-            if model.hubs.tab(route.projectID) == .teams { model.hubs.setTab(.now, for: route.projectID) }
-        case .teams(let words):
-            back(route)
-            removal = words.map { (route.projectID, $0) }
+            removal = landing.notice.map { (route.projectID, $0) }
+            if removal != nil {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(8))
+                    if self?.revision == revision { self?.removal = nil }
+                }
+            }
         }
+        if engine.session.teams?.preview != true { removal = nil }
+        if landing.toNow, model.hubs.tab(route.projectID) == .teams { model.hubs.setTab(.now, for: route.projectID) }
     }
 
     private struct Fixture: Decodable {

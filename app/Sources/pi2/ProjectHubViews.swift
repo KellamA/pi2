@@ -492,6 +492,11 @@ struct HubBoard: View {
                         .help("Close the board's pane (⌃⌘W). The board comes back with Back to the Board, or in a new pane.")
                 }
             }
+            #if PI2_DEVELOPMENT
+            if selected == .now, teams == nil, let notice = LeadPage.removalNotice(model: model, projectID: project.id) {
+                Text(verbatim: notice).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            }
+            #endif
             switch selected {
             case .now: ProjectNowTab(model: model, project: project)
             case .teams:

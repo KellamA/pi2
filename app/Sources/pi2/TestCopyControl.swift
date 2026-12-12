@@ -1,4 +1,5 @@
 import ComputerKit
+import PiModels
 import SwiftUI
 import TranscriptKit
 import WindowKit
@@ -468,18 +469,47 @@ struct TestCopyControl: NSViewRepresentable {
             return nil
         }
 
-        // #teams keeps using ProjectCopyView's existing tab. A lead page has no route until the finish.
-        private static func leadPageResponse(_ show: String?) -> [String: String]? {
-            guard let show, show.hasPrefix("project:"), let hash = show.firstIndex(of: "#") else { return nil }
-            let selection = show[show.index(after: hash)...]
-            guard selection.hasPrefix("lead:") else { return nil }
-            let project = show[show.index(show.startIndex, offsetBy: "project:".count)..<hash]
-            guard !project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return ["error": "Give a project name or id before #lead:."]
-            }
-            let name = selection.dropFirst("lead:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        private func leadPageResponse(project: Substring, lead: Substring, hub: String?, dir: URL) -> [String: String]? {
+            let project = project.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = lead.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !project.isEmpty else { return ["error": "Give a project name or id before #lead:."] }
             guard !name.isEmpty else { return ["error": "Give a lead name after #lead:."] }
-            return ["result": "Parsed a lead page selector; nothing opened"]
+            let engine = model.engine
+            guard engine.session.teams?.preview == true else { return ["error": "Teams (Preview) is off."] }
+            guard let id = projectID(project) else { return ["error": "no project called \(project) in the copy"] }
+            if id != project, engine.projects.filter({ $0.deletedAt == nil && $0.name.lowercased() == project.lowercased() }).count > 1 {
+                return ["error": "more than one project is called \(project); use its id"]
+            }
+            let route: LeadPageRoute
+            switch LeadPageRoute.named(name, projectID: id, preview: true, in: engine.visibleTeams(in: id),
+                                       agentName: { engine.agent($0)?.name }) {
+            case .missing: return ["error": "no lead called \(name) in the project"]
+            case .ambiguous: return ["error": "more than one lead is called \(name) in the project"]
+            case .page(let found): route = found
+            }
+            let fold = hub.flatMap(HubFold.init(rawValue:)) ?? .conversationFolded
+            guard fold != .boardFolded else { return ["error": "A lead's page needs the board to be shown."] }
+            guard LeadPage.follow(.name, model: model, route: route, fold: fold) else {
+                return ["error": "The lead's page is no longer available."]
+            }
+            // Wait for the lead's own layout, not for an unrelated transcript or the Teams columns.
+            pressing.insert(dir)
+            Task { @MainActor [weak self] in
+                let until = ContinuousClock.now + .seconds(Self.limit)
+                while let self, self.isDirectory(dir) {
+                    if LeadPage.isDrawn(model: self.model, route: route) {
+                        self.answer(dir, ["result": "Showing the page of \(name) in project “\(project)”, drawn"])
+                        break
+                    }
+                    if ContinuousClock.now >= until || self.model.engine.session.teams?.preview != true {
+                        self.answer(dir, ["error": "The lead's page did not draw."])
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                self?.pressing.remove(dir)
+            }
+            return nil
         }
 
         /// The answer to a request, or nil when it is to wait.
@@ -489,7 +519,13 @@ struct TestCopyControl: NSViewRepresentable {
                 guard let paths = request.paths else { return ["error": "missing panel answer"] }
                 return TestCopyPanels.choose(paths)
             case "show":
-                if let response = Self.leadPageResponse(request.show) { return response }
+                if let show = request.show, show.hasPrefix("project:"), let hash = show.firstIndex(of: "#") {
+                    let selector = show[show.index(after: hash)...]
+                    if selector.hasPrefix("lead:") {
+                        return leadPageResponse(project: show.dropFirst("project:".count)[..<hash],
+                                                lead: selector.dropFirst("lead:".count), hub: request.hub, dir: dir)
+                    }
+                }
                 // A section the page does not have is refused, with those it has.
                 if let page = request.page, let refusal = AgentSection.refusal(page) ?? SettingsLaunch.refusal(page) {
                     return ["error": refusal]

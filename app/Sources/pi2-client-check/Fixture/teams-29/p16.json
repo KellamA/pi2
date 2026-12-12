@@ -1,0 +1,20 @@
+{
+  "event": "teams", "preview": true,
+  "projects": {
+    "p16": {
+      "depth": 3, "answerQuestions": false, "members": {},
+      "teams": [
+        {"id": "t-route1", "projectId": "p16", "lead": "build", "above": "p16", "conversation": 21, "earlier": [],
+         "confirmedName": "Build", "level": 1, "watcher": null, "list": "above", "listNow": "pi2:p16", "folderNow": null,
+         "withoutAsking": {}, "effective": {}, "madeBy": {"kind": "person"}, "createdAt": 1796572800000, "updatedAt": 1796572800000},
+        {"id": "t-route2", "projectId": "p16", "lead": "watch", "above": "p16", "conversation": null, "earlier": [],
+         "confirmedName": "Inbox", "level": 1, "watcher": {"why": ["Reads outside text"]}, "list": "above", "listNow": "pi2:p16", "folderNow": null,
+         "withoutAsking": {}, "effective": {}, "madeBy": {"kind": "person"}, "createdAt": 1796572800000, "updatedAt": 1796572800000},
+        {"id": "t-route3", "projectId": "p16", "lead": "release", "above": "p16", "conversation": null, "earlier": [],
+         "confirmedName": "Release review", "level": 1, "watcher": null, "paused": {"by": "person", "at": 1796659200000}, "list": "above",
+         "listNow": "pi2:p16", "folderNow": null, "withoutAsking": {}, "effective": {}, "madeBy": {"kind": "person"},
+         "createdAt": 1796572800000, "updatedAt": 1796659200000}
+      ]
+    }
+  }
+}
