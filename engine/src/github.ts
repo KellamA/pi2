@@ -190,6 +190,8 @@ export function classify(code: unknown, killed: boolean, stderr: string, message
 	return new GhError("refused", said);
 }
 
+// Only the command runner can attest that a classified refusal came back from an exited write.
+const exitedWriteRefusals = new WeakSet<GhError>();
 type WriteAttempt = { started: boolean };
 const writeAttempt = new AsyncLocalStorage<WriteAttempt>();
 
@@ -210,7 +212,11 @@ async function gh(args: string[], cwd: string, writes = false): Promise<string> 
 	if (writes) githubWriteStarted();
 	const { error, stdout, stderr } = await runOffThread(program, args, { cwd, env, timeout: GH_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
 	if (error === null) return stdout;
-	throw classify(error.code, error.killed || error.signal !== null, stderr, error.message);
+	const failure = classify(error.code, error.killed || error.signal !== null, stderr, error.message);
+	if (writes && failure.kind === "refused" && typeof error.code === "number" && Number.isInteger(error.code) && error.code > 0 && !error.killed && error.signal === null) {
+		exitedWriteRefusals.add(failure);
+	}
+	throw failure;
 }
 
 const repoName = (repository: Repository) => `${repository.owner}/${repository.name}`;
@@ -344,17 +350,21 @@ let mirror: GithubDoc = { projects: {} };
 /** The listings, by project and repository (`github.json`). */
 let listings: Record<string, Record<string, Listing>> = {};
 // A full refresh decides even absent rows. Singles and incremental fetches need stamps only above that floor.
-type ListingClock = { name: string; owner?: string; batch: number; full: number; rows: Map<string, number> };
+type ListingClock = { name: string; owner?: string; published: number; batch: number; full: number; rows: Map<string, number> };
 const listingClocks = new Map<string, Map<string, ListingClock>>();
 let listingStart = 0;
 
-function startListingRow(projectId: string, name: string, owner?: string) {
+function listingClock(projectId: string, name: string, owner?: string) {
 	let clocks = listingClocks.get(projectId);
 	if (clocks === undefined) listingClocks.set(projectId, clocks = new Map());
 	const key = owner === undefined ? name : JSON.stringify([name, owner]);
 	let clock = clocks.get(key);
-	if (clock === undefined) clocks.set(key, clock = { name, owner, batch: 0, full: 0, rows: new Map() });
-	return { clock, ordinal: ++listingStart, current: () => clocks.get(key) === clock };
+	if (clock === undefined) clocks.set(key, clock = { name, owner, published: 0, batch: 0, full: 0, rows: new Map() });
+	return { clock, current: () => clocks.get(key) === clock };
+}
+
+function startListingRow(projectId: string, name: string, owner?: string) {
+	return { ...listingClock(projectId, name, owner), ordinal: ++listingStart };
 }
 
 function forgetListingClocks(attached: (id: string, name: string, owner?: string) => boolean): void {
@@ -708,6 +718,7 @@ function keepInListing(project: Project, stamp: ReturnType<typeof startProjectRo
 	clock.rows.set(key, ordinal);
 	if (item !== undefined) listing.issues = [...listing.issues.filter((one) => one.id !== item.id), item].sort(byNumber.issues);
 	if (pull !== undefined) listing.pulls = [...listing.pulls.filter((one) => one.number !== pull.number), pull].sort(byNumber.pulls);
+	clock.published++;
 	announce();
 }
 
@@ -992,7 +1003,7 @@ async function readWhole(source: ListingSource, began: number): Promise<ListingR
  * Undefined when only a whole read can tell: more changed than one answer holds, GitHub would not take the question,
  * or an issue opened or closed that the question for changes has not seen yet.
  */
-async function readChanges(source: ListingSource, since: number, began: number): Promise<(ListingRows & { fetched: Set<string>; expired: Set<string> }) | undefined> {
+async function readChanges(source: ListingSource, since: number, began: number, clock: ListingClock): Promise<(ListingRows & { fetched: Set<string>; expired: Set<string>; snapshot: number }) | undefined> {
 	const { name } = source;
 	const cwd = source.cwd();
 	const changed = `updated:>=${searchTime(since - SEARCH_LAG_MS)}`;
@@ -1014,6 +1025,7 @@ async function readChanges(source: ListingSource, since: number, began: number):
 	const ledger = await source.ledger();
 	const current = source.current();
 	if (current === undefined) return undefined;
+	const snapshot = clock.published;
 	const { intents, openedBy, origin } = ledger;
 	const cutoff = began - CLOSED_FOR_MS;
 	const fetched = new Set(changedIssues.map((issue) => `i${issue.number}`));
@@ -1037,7 +1049,7 @@ async function readChanges(source: ListingSource, since: number, began: number):
 		fetched.add(`p${pull.number}`);
 		pulls.set(pull.number, checkedRow(pullOf(pull, intents, openedBy), origin));
 	}
-	return { issues: [...issues.values()].sort(byNumber.issues), pulls: [...pulls.values()].sort(byNumber.pulls), fetched, expired };
+	return { issues: [...issues.values()].sort(byNumber.issues), pulls: [...pulls.values()].sort(byNumber.pulls), fetched, expired, snapshot };
 }
 
 /**
@@ -1088,7 +1100,10 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 		if (checked === undefined) return Promise.resolve();
 		return readMirror().then(() => checked.apply(() => {
 			const warm = source.current();
-			if (warm !== undefined) Object.assign(warm, projectRows(warm));
+			if (warm !== undefined) {
+				Object.assign(warm, projectRows(warm));
+				listingClock(project.id, name, owner).clock.published++;
+			}
 		}));
 	}
 	const run = (async () => {
@@ -1098,33 +1113,48 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 		const { clock, ordinal, current } = startListingRow(project.id, name, owner);
 		try {
 			const partly = listing?.readAt != null && listing.fullAt !== undefined && began - listing.fullAt < FULL_EVERY_MS;
-			const changes = partly ? await readChanges(source, listing!.readAt!, began) : undefined;
+			const changes = partly ? await readChanges(source, listing!.readAt!, began, clock) : undefined;
 			if (partly && changes === undefined && checked !== undefined) await checked.apply(() => {});
+			const snapshot = changes?.snapshot ?? clock.published;
 			const read = changes ?? (await readWhole(source, began));
 			const fullAt = changes === undefined ? began : listing!.fullAt!;
 			const publish = () => {
 				status.delete(key);
 				if (!current() || ordinal <= clock.full) return false;
-				if (changes !== undefined && ordinal < clock.batch && changes.expired.size === 0
-					&& [...changes.fetched].every((key) => (clock.rows.get(key) ?? 0) > ordinal)) return false;
+				const rebased = snapshot !== clock.published;
+				const newer = (key: string) => (clock.rows.get(key) ?? 0) > ordinal;
+				const fetched = (key: string) => changes === undefined || changes.fetched.has(key);
+				const applied = new Set<string>();
 				const previous = source.current();
 				const merge = <T>(rows: T[], old: T[] | undefined, keyOf: (row: T) => string, order: (a: T, b: T) => number) => {
-					const newer = (row: T) => (clock.rows.get(keyOf(row)) ?? 0) > ordinal;
-					// readChanges has already deduplicated the carries with main's precedence. Only overlay newer decisions.
-					const kept = new Map((old ?? []).filter(newer).map((row) => [keyOf(row), row]));
-					return [...rows.filter((row) => !newer(row)), ...kept.values()].sort(order);
+					if (rebased) {
+						// Carries and expiry were decided against the old snapshot, not these rows.
+						const current = new Map((old ?? []).map((row) => [keyOf(row), row]));
+						for (const row of rows) {
+							const key = keyOf(row);
+							if (fetched(key) && !newer(key)) { current.set(key, row); applied.add(key); }
+						}
+						return [...current.values()].sort(order);
+					}
+					// readChanges already has main's Map precedence. Keep any newer per-row decisions.
+					const kept = new Map((old ?? []).filter((row) => newer(keyOf(row))).map((row) => [keyOf(row), row]));
+					return [...rows.filter((row) => !newer(keyOf(row))), ...kept.values()].sort(order);
 				};
-				const { issues, pulls } = projectRows({ issues: merge(read.issues, previous?.issues, issueKey, byNumber.issues),
-					pulls: merge(read.pulls, previous?.pulls, pullKey, byNumber.pulls) });
-				if (changes === undefined) {
+				const issuesRead = merge(read.issues, previous?.issues, issueKey, byNumber.issues);
+				const pullsRead = merge(read.pulls, previous?.pulls, pullKey, byNumber.pulls);
+				if (ordinal < clock.batch && (rebased ? applied.size === 0 : changes !== undefined && changes.expired.size === 0 && [...changes.fetched].every(newer))) return false;
+				const { issues, pulls } = projectRows({ issues: issuesRead, pulls: pullsRead });
+				if (rebased) for (const key of applied) clock.rows.set(key, ordinal);
+				else if (changes === undefined) {
 					clock.full = ordinal;
 					for (const [key, stamp] of clock.rows) if (stamp <= ordinal) clock.rows.delete(key);
-				} else for (const key of changes.fetched) if ((clock.rows.get(key) ?? 0) < ordinal) clock.rows.set(key, ordinal);
+				} else for (const key of changes.fetched) if (!newer(key)) clock.rows.set(key, ordinal);
 				const newest = ordinal > clock.batch;
 				clock.batch = Math.max(clock.batch, ordinal);
 				const row = { readAt: newest ? began : previous?.readAt ?? began, fullAt: changes === undefined ? fullAt : previous?.fullAt ?? fullAt,
 					issues, pulls, ...(owner === undefined ? {} : { projectionOwner: owner }) };
 				listings[project.id] = { ...(listings[project.id] ?? {}), [name]: row };
+				clock.published++;
 				return true;
 			};
 			const liveRepository = allProjects()[project.id]?.repository;
@@ -1423,9 +1453,13 @@ async function run(site: JournalSite, intent: Intent, check?: WriteCheck): Promi
 		const checked = isChecked(site);
 		if (checked && wrote) throw error; // Journal settlement is not the write's answer.
 		const failure = error instanceof GhError ? error : new GhError("unclear", error instanceof Error ? error.message : String(error));
+		if (checked && !exitedWriteRefusals.has(failure)) {
+			// Keep pending: a lost outcome is neither a refusal nor proof that the write did not reach GitHub.
+			throw failure.kind === "refused" ? new GhError("unclear", failure.said) : failure;
+		}
 		if (failure.kind === "unclear") return settlePending(site, intent, failure);
 		if (!checked) noteFailure(site, failure);
-		if (!checked || failure.kind === "refused") await mark(site, intent.id, "failed", { error: failure.said });
+		await mark(site, intent.id, "failed", { error: failure.said });
 		throw failure;
 	}
 }
