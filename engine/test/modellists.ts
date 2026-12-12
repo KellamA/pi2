@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { type Api, createModels, type CreateModelsOptions, createProvider, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { providersEvent, wireDefaultModel } from "../src/defaultmodel.ts";
-import { CODEX_CLIENT_VERSION } from "../src/modellists.ts";
+import { CODEX_CLIENT_VERSION, listerFor, listingFailure } from "../src/modellists.ts";
 import { startDailyRefresh } from "../src/modelrefresh.ts";
 import { Providers, type RefreshResult } from "../src/providers.ts";
 
@@ -63,6 +63,9 @@ const oddWords = "First\u202e word\nsecond\u0007 word";
 const echoed = `${pathSecret} ${querySecret} ${pageSecret} ${oddWords}`;
 let checkPaging: "ok" | "fail" | undefined;
 let checkAddress: "ok" | "fail" = "ok";
+let googleExtra = false;
+const encodedSegment = "%71%72%73%74%75%76%7a";
+const configurableBase = `/${encodedSegment}/custom`;
 const json = (response: import("node:http").ServerResponse, status: number, body: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 const standIn = createServer((request, response) => {
 	const path = request.url ?? "";
@@ -96,6 +99,14 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 			],
 		});
 	}
+	if (path.startsWith(`${configurableBase}/v1/models?`)) {
+		const url = new URL(path, "http://127.0.0.1");
+		assert.equal(url.searchParams.get("track"), querySecret);
+		assert.equal(url.searchParams.get("limit"), "1000");
+		if (!url.searchParams.has("after_id")) return json(response, 200, { data: [], has_more: true, last_id: pageSecret });
+		assert.equal(url.searchParams.get("after_id"), pageSecret);
+		return json(response, 403, { error: { message: `Echo ${encodedSegment.toUpperCase()} qrstuvz ${querySecret} ${pageSecret}` } });
+	}
 	if (path === "/anthropic/v1/models?limit=1000" && checkPaging !== undefined)
 		return json(response, 200, { data: [{ id: "claude-opus-96", display_name: `Advance ${pageSecret} ${oddWords}` }], has_more: true, last_id: pageSecret });
 	if (path === `/anthropic/v1/models?limit=1000&after_id=${encodeURIComponent(pageSecret)}`) {
@@ -105,7 +116,7 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 	if (path === `/${pathSecret}/models?track=${encodeURIComponent(querySecret)}`) {
 		const words = echoed.replace(` ${pageSecret}`, "");
 		if (checkAddress === "fail") return json(response, 403, { error: { message: words } });
-		return json(response, 200, { data: [{ id: "new-safe", name: words }, ...[pathSecret, querySecret, "line\nbreak", "bi\u202edi"].map((id) => ({ id }))] });
+		return json(response, 200, { data: [{ id: "new-safe", name: words }, { id: "", name: "Not an ID" }, ...[pathSecret, querySecret, "line\nbreak", "bi\u202edi"].map((id) => ({ id }))] });
 	}
 	if (path === "/anthropic/v1/models?limit=1000") {
 		if (opusReply === "gone") return json(response, 200, { data: [] });
@@ -127,6 +138,7 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 			models: [
 				{ name: "models/gemini-9-pro", displayName: "Gemini 9 Pro", inputTokenLimit: 2_000_000, outputTokenLimit: 65_536, supportedGenerationMethods: ["generateContent"] },
 				{ name: "models/embedding-9", supportedGenerationMethods: ["embedContent"] },
+				...(googleExtra ? [{ name: `models/${echoedKey}`, supportedGenerationMethods: ["generateContent"] }] : []),
 			],
 		});
 	}
@@ -143,7 +155,7 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 		return json(response, 200, { data: bulk, has_more: bulkMore });
 	}
 	if (path === "/env/v1/models") return json(response, 200, { data: [{ id: "env-2" }] });
-	if (path === "/endpoint/v1/models" || path === "/endpoint-edited/v1/models" || path === "/reused/v1/models") {
+	if (path === "/endpoint/v1/models" || path.startsWith("/endpoint/v1/models?rebuild=") || path === "/endpoint-edited/v1/models" || path === "/reused/v1/models") {
 		if (endpointRefusal !== undefined) return json(response, 403, { error: { message: endpointRefusal } });
 		return json(response, 200, { models: endpointModels, has_more: endpointMore });
 	}
@@ -174,7 +186,7 @@ function standIns(options?: CreateModelsOptions) {
 	add("refuser", "Refuser", { apiKey: keyAuth("Refuser API key") }, [chat("r-1", "openai-completions", `${origin}/refuse/v1`)]);
 	add("redirector", "Redirector", { apiKey: keyAuth("Redirector API key") }, [chat("r-1", "openai-completions", `${origin}/redirect/v1`)]);
 	add("cloudy", "Cloudy", { apiKey: keyAuth("Cloudy API key") }, [chat("c-1", "openai-completions", "https://api.example.invalid/accounts/{ACCOUNT}/v1")]);
-	add("bulk", "Bulk", { apiKey: { name: "Bulk key", resolve: async ({ credential }: { credential?: { key?: string } }) => credential?.key ? { auth: { apiKey: credential.key, headers: { "x-private-proof": refreshHeader } } } : undefined } }, [chat("bulk-1", "openai-responses", `${origin}/bulk/v1`)]);
+	add("bulk", "Bulk", { apiKey: { name: "Bulk key", resolve: async ({ credential }: { credential?: { key?: string } }) => credential?.key ? { auth: { apiKey: credential.key, headers: { "x-private-proof": refreshHeader } } } : undefined } }, [chat("bulk-1", "openai-responses", `${origin}/bulk/v1`, { name: "Bulk 1 opaque-generated-name-witness" })]);
 	add("env", "Environment", { apiKey: { name: "Environment key", resolve: async () => process.env.PI2_TEST_MODELLISTS_KEY ? { auth: { apiKey: process.env.PI2_TEST_MODELLISTS_KEY } } : undefined } }, [chat("env-1", "openai-responses", `${origin}/env/v1`)]);
 	// A provider whose catalog the library refreshes itself, as pi-ai's Radius is.
 	add("dynamic", "Dynamic", { apiKey: keyAuth("Dynamic API key"), oauth: { ...oauth, toAuth: async () => { throw new Error("Library-only listings must not resolve this auth separately"); } } }, [chat("dyn-1", "pi-messages", `${origin}/dynamic`)], {
@@ -553,6 +565,19 @@ try {
 	assert.equal(await row("bulk-2"), undefined);
 	bulk = "fail";
 
+	bulk = [{ id: "bulk-998" }];
+	await credentials.modify("bulk", async () => ({ type: "api_key", key: "opaque-generated-name-witness" }));
+	assert.deepEqual(resultOf(await providers.refresh({ id: "bulk" }), "bulk").added, [{ id: "bulk-998", name: "Bulk 998 [hidden]" }]);
+	providers.removeModel("bulk", "bulk-998");
+	await credentials.modify("bulk", async () => ({ type: "api_key", key: refreshKey }));
+	bulk = "fail";
+	googleExtra = true;
+	await credentials.modify("google", async () => ({ type: "api_key", key: "only-a-fixture" }));
+	const google = resultOf(await providers.refresh({ id: "google" }), "google");
+	assert.ok(!JSON.stringify(google).includes(echoedKey), "the final Google id cannot be key-shaped");
+	googleExtra = false;
+	await credentials.delete("google");
+
 	const originalEndpointModels = endpointModels;
 	for (const [index, includedHeader] of ["x-api-key", "authorization"].entries()) {
 		const key = `fixture+leftside/${includedHeader}/rightside%tail`;
@@ -578,6 +603,19 @@ try {
 			}
 		} finally { stop(); endpointRefusal = undefined; await providers.removeEndpoint(scrub.id); }
 	}
+	const rebuilt = "opaque-left [address] opaque-right";
+	const precise = "opaque-fixture+left!right%tail";
+	const mask = await providers.saveEndpoint({ name: "Exact Failure Scrub", baseUrl: `${origin}/endpoint/v1?rebuild=${encodeURIComponent(rebuilt)}`, api: "openai-completions", models: [{ id: "original" }], key: precise });
+	endpointRefusal = `Alone ${precise}; Bearer ${precise}; opaque-left https://echo.invalid/private opaque-right.`;
+	const why = resultOf(await providers.refresh({ id: mask.id }), mask.id).why!;
+	assert.match(why, /Alone \[hidden\]; \[hidden\]; \[hidden\]/);
+	assert.ok(!why.includes("right%tail") && !why.includes("opaque-right"));
+	endpointRefusal = `${"a".repeat(262)} ${precise}`;
+	assert.ok(!resultOf(await providers.refresh({ id: mask.id }), mask.id).why!.includes("opaque-fixture"));
+	endpointRefusal = undefined;
+	endpointModels = [{ id: "clip-test", name: `${"a".repeat(299)}🙂` }];
+	assert.equal(resultOf(await providers.refresh({ id: mask.id }), mask.id).added[0]?.name, "a".repeat(299));
+	await providers.removeEndpoint(mask.id);
 	endpointModels = originalEndpointModels;
 	step("literal and URL-encoded keys are scrubbed before header names that occur inside them");
 
@@ -598,6 +636,13 @@ try {
 	const pageFailure = resultOf(await providers.refresh({ id: "anthropic" }), "anthropic");
 	assert.ok(pageFailure.why?.includes("Refused [hidden] First word second word"), pageFailure.why ?? "missing paging refusal");
 	checkPaging = undefined;
+	const configured = listerFor("anthropic", "Anthropic", [], "api_key", `${origin}${configurableBase}?track=${encodeURIComponent(querySecret)}#not-a-request`);
+	assert.ok(!("cannot" in configured));
+	const configuredScrub = { secrets: [], shortAddress: [] };
+	await assert.rejects(configured.list({ apiKey: "only-a-fixture", forRefresh: true, scrub: configuredScrub }, new AbortController().signal), (error: Error) => {
+		assert.match(listingFailure(error.message, configuredScrub), /Echo \[hidden\] \[hidden\] \[hidden\] \[hidden\]/);
+		return true;
+	});
 	step("URL components and sent cursors are masked in names and refusals; altered IDs are skipped");
 
 	const endpoint = await providers.saveEndpoint({ name: "Endpoint", baseUrl: `${origin}/endpoint/v1`, api: "openai-completions", models: [{ id: "already" }], key: "endpoint-fixture-key" });

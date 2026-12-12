@@ -4,7 +4,7 @@
 // "library", "providers", "conversation" (for opened conversations) and "auth" (during a sign-in).
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -110,6 +110,7 @@ import {
 	sideChatTools,
 	wireSideChat,
 } from "./sidechat.ts";
+import { wireLimitsLifetime } from "./limits.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargetsNow } from "./projectagents.ts";
@@ -363,6 +364,7 @@ const engine: Engine = {
 	overBudget: () => (overBudget() ? `Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up.` : undefined),
 	providersChanged: () => void providersMoved(),
 };
+wireLimitsLifetime(engineLifetime.signal);
 host.features = FEATURES.map((feature) => feature(host, engine));
 const submitGates = host.features.flatMap((feature) => feature.submitGate === undefined ? [] : [{
 	check: feature.submitGate.bind(feature), applies: feature.submitGateAppliesIn?.bind(feature),
@@ -703,18 +705,23 @@ const settings: {
 	}
 })();
 const saveSettings = () => {
-	const temporary = `${settingsPath}.${randomUUID()}.new`;
 	const mode = (statSync(settingsPath, { throwIfNoEntry: false })?.mode ?? 0o600) & 0o777;
+	const stage = mkdtempSync(`${settingsPath}.new-`);
+	const temporary = join(stage, "settings.json");
 	try {
 		writeFileSync(temporary, JSON.stringify(settings, null, "\t"), { flag: "wx", mode: 0o600 });
-		chmodSync(temporary, mode);
+		if ((mode & 0o077) === 0) chmodSync(temporary, mode);
 		renameSync(temporary, settingsPath);
+		// Broader permissions belong only on the destination, never on a stray temporary file.
+		if ((mode & 0o077) !== 0) {
+			try { chmodSync(settingsPath, mode); } catch { log("Settings were saved, but their previous permissions could not be restored."); }
+		}
 	} finally {
-		rmSync(temporary, { force: true });
+		try { rmSync(stage, { recursive: true, force: true }); } catch { /* Cleanup does not undo a completed save. */ }
 	}
 };
 // What the files moved out of this one use of it (#753), handed over as soon as it all exists.
-wireUsage({ harness, context, settings, providers, host, log, stopping: () => stopping });
+wireUsage({ harness, context, settings, providers, host, log, stopping: () => engineLifetime.signal.aborted });
 wireSchedules({ harness, context, log, host, takeSwitch, syncTools, agentChange });
 wireProviderRequests({ providers, settings, saveSettings, announceProviders: providersMoved, log, changing: sideChatProvidersMoved, signal: engineLifetime.signal });
 wireAgentRequests({ harness, context, log, host });

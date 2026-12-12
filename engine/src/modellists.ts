@@ -4,13 +4,13 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import type { Api, Model, ModelsStore, ModelsStoreEntry } from "@earendil-works/pi-ai";
-import { normalizeProviderText, plainProviderError, shortProviderError } from "./providererror.ts";
+import { clipProviderText, normalizeProviderText, plainProviderError, redactProviderError } from "./providererror.ts";
 
 /** A model as a provider lists it: its id, and what the provider says about it, when it does. */
 export type ListedModel = { id: string; name?: string; contextWindow?: number; maxTokens?: number; vision?: boolean; thinkingLevels?: string[] };
 
 /** The credential a listing is asked with, as pi-ai resolves it for the provider's own requests. */
-export type ListingAuth = { apiKey?: string; headers?: Record<string, string>; baseUrl?: string; forRefresh?: true };
+export type ListingAuth = { apiKey?: string; headers?: Record<string, string>; baseUrl?: string; forRefresh?: true; scrub?: ListingScrub };
 export type ListedModels = { models: ListedModel[]; complete: boolean };
 
 /** How a provider can be asked: where, and how its answer is read. */
@@ -33,35 +33,54 @@ const askSignal = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.
 /** The provider answered, but did not give a model list. */
 class ModelListAnswerError extends Error {}
 
-/** Take secrets and request addresses out before shortening the provider's words or publishing its model names. */
-export function scrubListingText(value: string, secrets: readonly string[]): string {
+export const REFRESH_FAILED = "pi² could not refresh its list of models.";
+export type ListingScrub = { secrets: string[]; shortAddress: string[] };
+const fold = (text: string) => text.replace(/\s+/gu, " ").trim();
+
+/** Mask known spellings before and after other substitutions. */
+function maskKnown(value: string, secrets: readonly string[]): string {
 	const variants = new Set(secrets.flatMap((secret) => {
 		if (secret === "") return [];
 		let encoded = secret;
 		try { encoded = encodeURIComponent(secret); } catch {}
-		return [secret, normalizeProviderText(secret), encoded, JSON.stringify(secret).slice(1, -1)].filter(Boolean);
+		const forms = [secret, normalizeProviderText(secret), fold(normalizeProviderText(secret)), encoded, JSON.stringify(secret).slice(1, -1)];
+		return forms.filter(Boolean);
 	}));
-	let masked = normalizeProviderText(value);
+	let masked = value;
 	// A header name can be part of its value. Always mask the longest spelling first, even in text with Unicode escapes.
 	for (const spelling of [...variants].sort((a, b) => b.length - a.length)) {
-		if (!masked.includes("\\u")) {
+		const unicode = masked.includes("\\u");
+		if (!unicode && !/%[0-9a-f]{2}/i.test(spelling)) {
 			masked = masked.replaceAll(spelling, "[hidden]");
 			continue;
 		}
-		const escaped = spelling.split("").map((char) => {
+		const escaped = (part: string) => part.split("").map((char) => {
 			const literal = char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			if (!unicode) return literal;
 			const hex = char.charCodeAt(0).toString(16).padStart(4, "0").replace(/[a-f]/g, (digit) => `[${digit}${digit.toUpperCase()}]`);
 			return `(?:${literal}|\\\\u${hex})`;
 		}).join("");
+		const pattern = spelling.split(/(%[0-9a-f]{2})/i).map((part, i) => i % 2 === 0 ? escaped(part) :
+			escaped(part[0]!) + [...part.slice(1)].map((digit) => `(?:${escaped(digit.toLowerCase())}|${escaped(digit.toUpperCase())})`).join("")).join("");
 		try {
-			masked = masked.replace(new RegExp(escaped, "g"), "[hidden]");
+			masked = masked.replace(new RegExp(pattern, "g"), "[hidden]");
 		} catch {
 			// An unusually large escaped value must not escape in the regex engine's own error.
 			return "[hidden]";
 		}
 	}
-	return masked.replace(/https?:\/\/[^\s"'<>`\\]+/gi, "[address]").replace(/\?[^\s"'<>`\\]+|\b\w[\w.-]*=[^\s"'<>`\\]+/g, "[query]");
+	return masked;
 }
+
+function scrubListingText(value: string, scrub: ListingScrub, error = false): string {
+	const masked = maskKnown(normalizeProviderText(value), scrub.secrets);
+	const general = masked.replace(/https?:\/\/[^\s"'<>`\\]+/gi, "[address]").replace(/\?[^\s"'<>`\\]+|\b\w[\w.-]*=[^\s"'<>`\\]+/g, "[query]");
+	return maskKnown(fold(error ? redactProviderError(general) : general), scrub.secrets);
+}
+
+export const listingFailure = (value: string, scrub: ListingScrub): string =>
+	value === REFRESH_FAILED ? value : clipProviderText(scrubListingText(value, scrub, true), 300, "…") || REFRESH_FAILED;
+export const listingLabel = (value: string, scrub: ListingScrub): string => clipProviderText(scrubListingText(value, scrub), 300);
 
 const headerSecrets = (headers: Record<string, string>): string[] => Object.entries(headers).flatMap(([name, value]) =>
 	// Codex's fixed client name is public; "pi" is also part of legitimate names and pi²'s own errors.
@@ -95,12 +114,21 @@ function decodeErrorBody(body: string): string {
 	return [...head, body].filter(Boolean).join(" ");
 }
 
-function rememberAddress(secrets: string[], address: string): void {
+function contextFor(auth: ListingAuth, headers: Record<string, string>, base: string, endpoint = false): ListingScrub | undefined {
+	if (!auth.forRefresh) return;
+	const scrub = auth.scrub ?? { secrets: [], shortAddress: [] };
+	scrub.secrets.push(...headerSecrets(headers));
+	rememberAddress(scrub, base, endpoint);
+	return scrub;
+}
+
+function rememberAddress(scrub: ListingScrub, address: string, collectShort = false): void {
 	const url = new URL(address);
 	const remember = (spelling: string, minimum = 8) => {
 		let decoded = spelling;
 		try { decoded = decodeURIComponent(spelling); } catch {}
-		if (decoded.length >= 8 && Math.max(spelling.length, decoded.length) >= minimum) secrets.push(decoded, spelling);
+		if (minimum === 20 ? Math.max(spelling.length, decoded.length) >= 20 : decoded.length >= 8) scrub.secrets.push(decoded, spelling);
+		if (collectShort && minimum === 8 && decoded.length > 0 && decoded.length < 8) scrub.shortAddress.push(decoded, spelling);
 	};
 	remember(url.username);
 	remember(url.password);
@@ -110,39 +138,43 @@ function rememberAddress(secrets: string[], address: string): void {
 		if (equals === -1) continue;
 		const spelling = field.slice(equals + 1);
 		const decoded = new URLSearchParams(field).values().next().value ?? "";
-		if (decoded.length >= 8) secrets.push(decoded, spelling);
+		if (decoded.length >= 8) scrub.secrets.push(decoded, spelling);
+		else if (collectShort && decoded.length > 0) scrub.shortAddress.push(decoded, spelling);
 	}
 }
 
-function listing(models: ListedModel[], secrets?: string[], complete = true): ListedModels {
-	if (secrets === undefined) return { models, complete };
+const keyShaped = /^(?:(?:sk|pk|rk)-[\w-]{8,}|(?:xai|gsk|ghp|gho|ghu|github_pat|AIza)[\w-]{10,})$/i;
+
+function listing(models: ListedModel[], scrub?: ListingScrub, complete = true, finalId = (id: string) => id): ListedModels {
+	if (scrub === undefined) return { models: models.map((model) => ({ ...model, id: finalId(model.id) })), complete };
+	const safe = (id: string) => id !== "" && id.length <= 300 && !keyShaped.test(id) && scrubListingText(id, scrub) === id;
 	const accepted = models.flatMap((model) => {
-		const id = model.id;
-		if (secrets.includes(id)) {
+		const id = finalId(model.id);
+		if (scrub.secrets.includes(model.id) || scrub.secrets.includes(id)) {
 			// A paging value can itself be a legitimate ID; its omission is not evidence of absence.
 			complete = false;
 			return [];
 		}
-		if (scrubListingText(id, secrets) !== id || id.length > 300 || /^(?:sk|pk|rk)-[\w-]{8,}$/i.test(id)) return [];
-		const name = model.name === undefined ? undefined : scrubListingText(model.name, secrets).slice(0, 300);
-		return [{ ...model, name: name || undefined }];
+		if (!safe(model.id) || !safe(id)) return [];
+		const name = model.name === undefined ? undefined : listingLabel(model.name, scrub);
+		return [{ ...model, id, name: name || undefined }];
 	});
 	return { models: accepted, complete };
 }
 
 /** A GET to `url` that is answered as JSON, or an error saying plainly what the provider answered. */
-async function getJson(url: string, headers: Record<string, string>, signal: AbortSignal, who: string, secrets?: string[]): Promise<unknown> {
-	if (secrets !== undefined) rememberAddress(secrets, url);
+async function getJson(url: string, headers: Record<string, string>, signal: AbortSignal, who: string, scrub?: ListingScrub): Promise<unknown> {
+	if (scrub !== undefined) rememberAddress(scrub, url);
 	let response: Response;
 	try {
 		response = await fetch(url, { headers: { accept: "application/json", ...headers }, redirect: "manual", signal });
 	} catch (error) {
-		if (secrets !== undefined) throw new Error(`Could not reach ${who}.`);
+		if (scrub !== undefined) throw new Error(`Could not reach ${who}.`);
 		throw new Error(`Could not reach ${who} at ${new URL(url).host}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	// The credential goes to the provider's own address only, never where an answer points.
 	if (response.status >= 300 && response.status < 400) {
-		if (secrets !== undefined) throw new ModelListAnswerError(`${who} sent pi² to another address, which pi² does not follow.`);
+		if (scrub !== undefined) throw new ModelListAnswerError(`${who} sent pi² to another address, which pi² does not follow.`);
 		const location = response.headers.get("location") ?? "";
 		let where = "another address";
 		try {
@@ -152,10 +184,14 @@ async function getJson(url: string, headers: Record<string, string>, signal: Abo
 	}
 	if (!response.ok) {
 		const body = await response.text().catch(() => "");
-		const said = secrets !== undefined ? shortProviderError(scrubListingText(decodeErrorBody(body), secrets), 240) : plainProviderError(body, 240);
+		const said = scrub === undefined ? plainProviderError(body, 240) : decodeErrorBody(body);
+		if (scrub !== undefined && scrub.shortAddress.some((part) => {
+			const normal = fold(normalizeProviderText(part));
+			return normal !== "" && fold(normalizeProviderText(said)).includes(normal);
+		})) throw new ModelListAnswerError(REFRESH_FAILED);
 		const refused = response.status === 401 || response.status === 403 || response.status === 404;
 		const hint = refused ? ". It may not let this key or sign-in list its models: add a model by its id instead." : "";
-		throw new ModelListAnswerError(`${who} answered ${response.status}${said === "" ? "" : `: ${said.replace(/[.\s]+$/, "")}`}${hint}`);
+		throw new ModelListAnswerError(`${who} answered ${response.status}${said === "" ? "" : `: ${scrub === undefined ? said.replace(/[.\s]+$/, "") : said}`}${hint}`);
 	}
 	try {
 		return await response.json();
@@ -171,9 +207,18 @@ const levels = (efforts: readonly unknown[], off: boolean) => {
 	return known.length === 0 ? undefined : THINKING.filter((level) => (level === "off" && off) || known.includes(level));
 };
 
+/** Append to the path without folding a base query or fragment into the path or a paging value. */
+function listingUrl(base: string, path: string, query: Record<string, string> = {}): string {
+	const url = new URL(base);
+	url.pathname = `${url.pathname.replace(/\/+$/, "")}${path}`;
+	for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+	url.hash = "";
+	return url.href;
+}
+
 /** ChatGPT's Codex service, with a ChatGPT sign-in: the models it lists for the account. */
-function codexLister(baseUrl: string, who: string): Lister {
-	const url = (version: string) => `${baseUrl.replace(/\/+$/, "")}/codex/models?client_version=${version}`;
+function codexLister(baseUrl: string, who: string, fixed = false): Lister {
+	const url = (version: string) => fixed ? `${baseUrl}/codex/models?client_version=${version}` : listingUrl(baseUrl, "/codex/models", { client_version: version });
 	return {
 		url: url(CODEX_CLIENT_VERSION_CEILING),
 		list: async (auth, signal) => {
@@ -188,9 +233,9 @@ function codexLister(baseUrl: string, who: string): Lister {
 			}
 			// Both requests share the same deadline; a refusal does not buy a second 20 seconds.
 			const deadline = askSignal(signal);
-			const secrets = auth.forRefresh ? headerSecrets(headers) : undefined;
+			const scrub = contextFor(auth, headers, baseUrl);
 			const ask = async (version: string): Promise<Record<string, unknown>[]> => {
-				const body = (await getJson(url(version), headers, deadline, who, secrets)) as { models?: unknown };
+				const body = (await getJson(url(version), headers, deadline, who, scrub)) as { models?: unknown };
 				if (!Array.isArray(body?.models)) throw new ModelListAnswerError(`${who} did not answer with a list of models`);
 				return body.models;
 			};
@@ -210,14 +255,14 @@ function codexLister(baseUrl: string, who: string): Lister {
 					...(Array.isArray(model.input_modalities) ? { vision: model.input_modalities.includes("image") } : {}),
 					thinkingLevels: auth.forRefresh && Array.isArray(model.supported_reasoning_levels) && model.supported_reasoning_levels.length === 0 ? []
 						: Array.isArray(model.supported_reasoning_levels) ? levels(model.supported_reasoning_levels.map((level) => (level as { effort?: unknown })?.effort), true) : undefined,
-				})), secrets, complete);
+				})), scrub, complete);
 		},
 	};
 }
 
 /** Anthropic's `GET /v1/models`, with an API key or a Claude sign-in, a page of up to 1000 at a time. */
-function anthropicLister(baseUrl: string, who: string, signedIn: boolean): Lister {
-	const base = `${baseUrl.replace(/\/+$/, "")}/v1/models`;
+function anthropicLister(baseUrl: string, who: string, signedIn: boolean, fixed = false): Lister {
+	const base = fixed ? `${baseUrl}/v1/models` : listingUrl(baseUrl, "/v1/models");
 	return {
 		url: base,
 		list: async (auth, signal) => {
@@ -226,10 +271,12 @@ function anthropicLister(baseUrl: string, who: string, signedIn: boolean): Liste
 				headers.authorization = `Bearer ${auth.apiKey ?? ""}`;
 				headers["anthropic-beta"] = "oauth-2025-04-20";
 			} else if (auth.apiKey !== undefined) headers["x-api-key"] = auth.apiKey;
-			const secrets = auth.forRefresh ? headerSecrets(headers) : undefined;
+			const scrub = contextFor(auth, headers, baseUrl);
 			const found: ListedModel[] = [];
 			for (let after: string | undefined, page = 0; page < 20; page++) {
-				const body = (await getJson(`${base}?limit=1000${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`, headers, askSignal(signal), who, secrets)) as { data?: unknown; has_more?: unknown; last_id?: unknown };
+				const url = fixed ? `${base}?limit=1000${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`
+					: listingUrl(base, "", { limit: "1000", ...(after === undefined ? {} : { after_id: after }) });
+				const body = (await getJson(url, headers, askSignal(signal), who, scrub)) as { data?: unknown; has_more?: unknown; last_id?: unknown };
 				if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
 				for (const model of body.data as Record<string, unknown>[]) {
 					if (typeof model.id !== "string" || (model.type !== undefined && model.type !== "model") || model.lifecycle === "retired") continue;
@@ -250,22 +297,23 @@ function anthropicLister(baseUrl: string, who: string, signedIn: boolean): Liste
 				if (typeof body.last_id !== "string") break;
 				after = body.last_id;
 			}
-			return listing(found, secrets);
+			return listing(found, scrub);
 		},
 	};
 }
 
 /** Google's Gemini API, `GET /models` with an API key, a page at a time. */
 function googleLister(baseUrl: string, who: string): Lister {
-	const base = `${baseUrl.replace(/\/+$/, "")}/models`;
+	const base = listingUrl(baseUrl, "/models");
 	return {
 		url: base,
 		list: async (auth, signal) => {
 			const found: ListedModel[] = [];
 			const headers = { "x-goog-api-key": auth.apiKey ?? "", ...auth.headers };
-			const secrets = auth.forRefresh ? headerSecrets(headers) : undefined;
+			const scrub = contextFor(auth, headers, baseUrl);
 			for (let token: string | undefined, page = 0; page < 20; page++) {
-				const body = (await getJson(`${base}?pageSize=1000${token === undefined ? "" : `&pageToken=${encodeURIComponent(token)}`}`, headers, askSignal(signal), who, secrets)) as {
+				const url = listingUrl(base, "", { pageSize: "1000", ...(token === undefined ? {} : { pageToken: token }) });
+				const body = (await getJson(url, headers, askSignal(signal), who, scrub)) as {
 					models?: unknown;
 					nextPageToken?: unknown;
 				};
@@ -279,8 +327,7 @@ function googleLister(baseUrl: string, who: string): Lister {
 				if (auth.forRefresh && (page === 19 || body.nextPageToken === token)) throw new Error(`${who} did not give a complete list of models.`);
 				token = body.nextPageToken;
 			}
-			const answer = listing(found, secrets);
-			return { ...answer, models: answer.models.map((model) => ({ ...model, id: model.id.replace(/^models\//, "") })) };
+			return listing(found, scrub, true, (id) => id.replace(/^models\//, ""));
 		},
 	};
 }
@@ -289,17 +336,18 @@ function googleLister(baseUrl: string, who: string): Lister {
 const NOT_CHAT = /(embed|tts|whisper|transcribe|dall-e|gpt-image|sora|moderation|realtime|audio|speech|rerank|^babbage|^davinci)/i;
 
 /** An OpenAI-style `GET /models` (OpenAI, and the many services that copy its API), with a key or a token. */
-function openAILister(url: string, who: string): Lister {
+function openAILister(baseUrl: string, path: string, who: string): Lister {
+	const url = listingUrl(baseUrl, path);
 	return {
 		url,
 		list: async (auth, signal) => {
 			const headers = { authorization: `Bearer ${auth.apiKey ?? ""}`, ...auth.headers };
-			const secrets = auth.forRefresh ? headerSecrets(headers) : undefined;
-			const body = (await getJson(url, headers, askSignal(signal), who, secrets)) as { data?: unknown } & OpenAIListPage;
+			const scrub = contextFor(auth, headers, baseUrl);
+			const body = (await getJson(url, headers, askSignal(signal), who, scrub)) as { data?: unknown } & OpenAIListPage;
 			if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
 			return listing((body.data as Record<string, unknown>[])
 				.filter((model) => typeof model.id === "string" && !NOT_CHAT.test(model.id))
-				.map((model) => ({ id: model.id as string, name: text(model.name, auth.forRefresh), contextWindow: positive(model.context_window) ?? positive(model.context_length), ...(auth.forRefresh ? extraSettings(model) : {}) })), secrets, completePage(body));
+				.map((model) => ({ id: model.id as string, name: text(model.name, auth.forRefresh), contextWindow: positive(model.context_window) ?? positive(model.context_length), ...(auth.forRefresh ? extraSettings(model) : {}) })), scrub, completePage(body));
 		},
 	};
 }
@@ -318,22 +366,21 @@ function extraSettings(model: Record<string, unknown>): Omit<ListedModel, "id" |
 
 /** The same GET and credential headers as Probe Endpoint, without following a redirect or requiring a nonempty list. */
 export function endpointLister(baseUrl: string, who: string): Lister {
-	const address = new URL(baseUrl);
-	address.pathname = `${address.pathname.replace(/\/+$/, "")}/models`;
-	const url = address.href;
+	const url = listingUrl(baseUrl, "/models");
 	return {
 		url,
-		list: async ({ apiKey }, signal) => {
+		list: async (auth, signal) => {
+			const { apiKey } = auth;
 			const headers: Record<string, string> = apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}`, "x-api-key": apiKey };
-			const secrets = headerSecrets(headers);
-			const body = await getJson(url, headers, AbortSignal.any([signal, AbortSignal.timeout(6_000)]), who, secrets) as { data?: unknown; models?: unknown } & OpenAIListPage;
+			const scrub = contextFor({ ...auth, forRefresh: true }, headers, baseUrl, true)!;
+			const body = await getJson(url, headers, AbortSignal.any([signal, AbortSignal.timeout(6_000)]), who, scrub) as { data?: unknown; models?: unknown } & OpenAIListPage;
 			const list = body?.data ?? body?.models;
 			if (!Array.isArray(list)) throw new Error(`${who} did not answer with a list of models`);
 			return listing(list.map((model: Record<string, unknown> | null) => {
-				const id = text(model?.id, true) ?? text(model?.name, true);
-				if (model == null || id === undefined) throw new Error(`${who} did not answer with a list of models`);
+				const id = model?.id === undefined ? model?.name : model.id;
+				if (model == null || typeof id !== "string") throw new Error(`${who} did not answer with a list of models`);
 				return { id, name: text(model.name, true), contextWindow: positive(model.context_window) ?? positive(model.context_length), ...extraSettings(model) };
-			}), secrets, completePage(body));
+			}), scrub, completePage(body));
 		},
 	};
 }
@@ -356,16 +403,22 @@ export function listerFor(providerId: string, providerName: string, models: read
 	const reason = UNASKABLE[providerId];
 	if (reason !== undefined) return { cannot: `${reason}, so pi² cannot ask it which models you can use.` };
 	const base = (api: string) => models.find((model) => model.api === api && /^https?:\/\/[^{}]+$/.test(model.baseUrl))?.baseUrl;
-	if (providerId === "openai-codex") return credential === "oauth" ? codexLister(providerBaseUrl ?? base("openai-codex-responses") ?? "https://chatgpt.com/backend-api", who) : { cannot: `${who} is used with a ChatGPT sign-in.` };
-	if (providerId === "anthropic") return anthropicLister(providerBaseUrl ?? base("anthropic-messages") ?? "https://api.anthropic.com", who, credential === "oauth");
+	if (providerId === "openai-codex") {
+		const address = providerBaseUrl ?? base("openai-codex-responses");
+		return credential === "oauth" ? codexLister(address ?? "https://chatgpt.com/backend-api", who, address === undefined) : { cannot: `${who} is used with a ChatGPT sign-in.` };
+	}
+	if (providerId === "anthropic") {
+		const address = providerBaseUrl ?? base("anthropic-messages");
+		return anthropicLister(address ?? "https://api.anthropic.com", who, credential === "oauth", address === undefined);
+	}
 	// Signed in to OpenAI with ChatGPT, the token is for api.openai.com, as a key is.
 	if (credential === "oauth" && providerId !== "openai") return { cannot: `pi² does not know how to ask ${who} which models a sign-in can use.` };
 	const google = base("google-generative-ai");
 	if (google !== undefined && models.every((model) => model.api === "google-generative-ai")) return googleLister(google, who);
 	const mistral = base("mistral-conversations");
-	if (mistral !== undefined) return openAILister(`${mistral.replace(/\/+$/, "")}/v1/models`, who);
+	if (mistral !== undefined) return openAILister(mistral, "/v1/models", who);
 	const openai = base("openai-responses") ?? base("openai-completions");
-	if (openai !== undefined) return openAILister(`${openai.replace(/\/+$/, "")}/models`, who);
+	if (openai !== undefined) return openAILister(openai, "/models", who);
 	return { cannot: `pi² does not know how to ask ${who} which models it serves.` };
 }
 

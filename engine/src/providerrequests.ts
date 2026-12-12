@@ -41,7 +41,7 @@ export const providerRequests: Record<string, (params: Params, client: Client) =
 		if (known !== undefined && (!Array.isArray(known) || known.some((model) => typeof model !== "string"))) throw new Error("known must be a list of model ids");
 		const scope = known === undefined ? undefined : new Set<string>(known);
 		const choices = scope === undefined ? available : [...scope];
-		const newest = params.newest === true ? newestOnly(choices.filter((model) => !providers.isUnlisted(id, model))) : undefined;
+		const newest = params.newest === true ? newestOnly(available.filter((model) => (scope === undefined || scope.has(model)) && !providers.isUnlisted(id, model))) : undefined;
 		const requested = newest === undefined ? params.hidden : choices.filter((model) => !newest.has(model));
 		if (!Array.isArray(requested) || requested.some((model) => typeof model !== "string")) throw new Error("hidden must be a list of model ids");
 		const before = settings.hiddenModels;

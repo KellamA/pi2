@@ -28,9 +28,8 @@ import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { isAttachmentBlock } from "./attachments.ts";
 import type { LocalSetup } from "./localengine.ts";
-import { endpointLister, FileModelsStore, type ListedModel, type ListedModels, listerFor, scrubListingText } from "./modellists.ts";
+import { endpointLister, FileModelsStore, type ListedModel, type ListedModels, listerFor, listingFailure, listingLabel, type ListingScrub, REFRESH_FAILED } from "./modellists.ts";
 import { separateStreamingCalls } from "./modelcalls.ts";
-import { shortProviderError } from "./providererror.ts";
 import { placingPromptChanges } from "./promptchanges.ts";
 import { testSwitch } from "./testswitches.ts";
 import { THINKING_LEVELS } from "./thinkingretry.ts";
@@ -100,7 +99,6 @@ type ProviderRefresh = {
 };
 export type RefreshResult = { at: number; providers: ProviderRefresh[] };
 const MAX_REFRESH_ADDITIONS = 500;
-const REFRESH_FAILED = "pi² could not refresh its list of models.";
 const ENDPOINT_CHANGED = "The endpoint changed while pi² was asking for its models.";
 const ENDPOINT_KEY_UNCONFIRMED = "pi² could not save this endpoint's key. Save the endpoint with its key again.";
 const ENDPOINT_SAVE_WAIT_MS = 20_000;
@@ -1182,7 +1180,8 @@ export class Providers {
 		if (signal.aborted || provider === undefined || (storedOnly && stored === undefined)) return;
 		const { name } = provider;
 		const catalog = this.#catalogs.get(id);
-		const secrets: string[] = [];
+		const scrub: ListingScrub = { secrets: [], shortAddress: [] };
+		const { secrets } = scrub;
 		const result: ProviderRefresh = { id, name, asked: null, outcome: "same", added: [], unplaced: [] };
 		const credential: RefreshCredential = { accepted: [stored], changed: false };
 		this.#refreshCredentials.set(id, credential);
@@ -1214,7 +1213,7 @@ export class Providers {
 			if (!("cannot" in where)) {
 				if ((endpoint === undefined && !(await stillConnected())) || signal.aborted) return;
 				result.asked = new URL(where.url).origin;
-				listed = await where.list({ apiKey, headers, forRefresh: true }, signal);
+				listed = await where.list({ apiKey, headers, forRefresh: true, scrub }, signal);
 			}
 			if (!(await stillConnected()) || signal.aborted) return;
 			// If a provider has both ways to list, don't publish a changed catalog when the direct request failed.
@@ -1229,7 +1228,7 @@ export class Providers {
 			if (listed !== undefined) {
 				const byId = new Map(listed.models.map((model) => [model.id, model]));
 				if (endpoint !== undefined) this.#refreshEndpoint(endpoint, byId, result, listed.complete, signal);
-				else if (catalog !== undefined) this.#refreshAdded(catalog, byId, result, listed.complete, provider.auth.oauth?.isSubscription === true && check.type === "oauth", signal);
+				else if (catalog !== undefined) this.#refreshAdded(catalog, byId, result, listed.complete, provider.auth.oauth?.isSubscription === true && check.type === "oauth", signal, scrub);
 				else for (const model of byId.values()) if (!catalogModels.some((known) => known.id === model.id)) result.unplaced.push({ id: model.id, name: model.name ?? model.id });
 			}
 			if (result.added.length > 0 || result.unplaced.length > 0) result.outcome = "new";
@@ -1237,15 +1236,14 @@ export class Providers {
 		} catch (error) {
 			if (signal.aborted) return;
 			if (!(await stillConnected().catch(() => false)) || signal.aborted) return;
-			const why = error instanceof Error && error.message === REFRESH_FAILED ? REFRESH_FAILED
-				: shortProviderError(scrubListingText(error instanceof Error ? error.message : "", secrets)) || REFRESH_FAILED;
+			const why = listingFailure(error instanceof Error ? error.message : "", scrub);
 			return { id, name, asked: result.asked, outcome: "failed", added: [], unplaced: [], why };
 		} finally {
 			this.#refreshCredentials.delete(id);
 		}
 	}
 
-	#refreshAdded(catalog: Provider, listed: Map<string, ListedModel>, result: ProviderRefresh, complete: boolean, subscription: boolean, signal: AbortSignal): void {
+	#refreshAdded(catalog: Provider, listed: Map<string, ListedModel>, result: ProviderRefresh, complete: boolean, subscription: boolean, signal: AbortSignal, scrub: ListingScrub): void {
 		const { id } = catalog;
 		const models = catalog.getModels();
 		const before = this.#added[id] ?? [];
@@ -1265,7 +1263,7 @@ export class Providers {
 				continue;
 			}
 			const { told: _told, api: _api, ...settings } = this.#modelSettings(said.id, nearest.model, said);
-			const choices = { id: said.id, ...settings };
+			const choices = { id: said.id, ...settings, name: said.name ?? (listingLabel(settings.name, scrub) || said.id) };
 			entries.push({ ...choices, addedAt: Date.now(), model: buildAdded(nearest.model, choices, id), found: "refresh", new: true });
 		}
 		const updated = complete ? before.map((entry) => this.#withListingMark(entry, listed.has(entry.id))) : before;

@@ -799,16 +799,17 @@ function retryAfterMs(value: string | null): number {
 }
 
 /** Asks one usage address. Throws a LimitsError with a message fit for the person; never one that holds a token. */
-async function askUsage(engine: Engine, id: string, address: UsageAddress): Promise<Reading> {
+async function askUsage(engine: Engine, id: string, address: UsageAddress, signal: AbortSignal): Promise<Reading> {
 	let auth: ModelAuth;
 	try {
-		const result = await engine.providers().models.getAuth(id, { signal: AbortSignal.timeout(AUTH_TIMEOUT_MS) });
+		const result = await engine.providers().models.getAuth(id, { signal: AbortSignal.any([signal, AbortSignal.timeout(AUTH_TIMEOUT_MS)]) });
 		if (result === undefined || result.source !== "OAuth") throw new LimitsError("Not signed in with a subscription.");
 		auth = result.auth;
 	} catch (error) {
 		if (error instanceof LimitsError) throw error;
 		throw new LimitsError("The sign-in could not be renewed. Signing in again in Settings › Providers should fix it.");
 	}
+	signal.throwIfAborted();
 	const url = address.url();
 	let response: Response;
 	let body: string;
@@ -817,8 +818,9 @@ async function askUsage(engine: Engine, id: string, address: UsageAddress): Prom
 			headers: { accept: "application/json", "user-agent": "pi2", ...address.headers(auth) },
 			// The token is for this address only: never follow it somewhere else.
 			redirect: "error",
-			signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+			signal: AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]),
 		});
+		signal.throwIfAborted();
 		if (!response.ok) {
 			// What a refusal says is not needed (and could quote the request): let the connection go.
 			void response.body?.cancel().catch(() => {});
@@ -835,6 +837,7 @@ async function askUsage(engine: Engine, id: string, address: UsageAddress): Prom
 		const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 		throw new LimitsError(timedOut ? `${address.name} did not answer within ${FETCH_TIMEOUT_MS / 1000} seconds.` : `Could not reach ${new URL(url).host}.`);
 	}
+	signal.throwIfAborted();
 	if (body.length > 1_000_000) throw new LimitsError(UNREADABLE);
 	let parsed: unknown;
 	try {
@@ -847,9 +850,14 @@ async function askUsage(engine: Engine, id: string, address: UsageAddress): Prom
 	return reading;
 }
 
+let engineLifetime: AbortSignal | undefined;
+export function wireLimitsLifetime(signal: AbortSignal): void { engineLifetime = signal; }
+
 class LimitsTracker {
 	readonly #engine: Engine;
 	readonly #path: string;
+	readonly #lifetime = new AbortController();
+	readonly #signal = engineLifetime === undefined ? this.#lifetime.signal : AbortSignal.any([this.#lifetime.signal, engineLifetime]);
 	readonly #states = new Map<string, State>();
 	/** Signed-in subscriptions, in the providers' order. */
 	#signedIn: string[] = [];
@@ -1030,9 +1038,10 @@ class LimitsTracker {
 	async refresh(params: Record<string, unknown>): Promise<unknown> {
 		const id = typeof params.id === "string" ? params.id : undefined;
 		await this.#updateSignedIn();
+		if (this.#signal.aborted) return this.event();
 		if (id !== undefined && !this.#signedIn.includes(id)) throw new Error("That subscription is not signed in.");
 		await Promise.all((id === undefined ? this.#signedIn : [id]).map((each) => this.#ask(each)));
-		this.#broadcastNow();
+		if (!this.#signal.aborted) this.#broadcastNow();
 		return this.event();
 	}
 
@@ -1040,12 +1049,14 @@ class LimitsTracker {
 	async providersChanged(): Promise<void> {
 		const before = new Set(this.#signedIn);
 		await this.#updateSignedIn();
+		if (this.#signal.aborted) return;
 		for (const id of this.#signedIn) if (!before.has(id)) void this.#ask(id);
 		this.#broadcastSoon();
 	}
 
 	async #start(): Promise<void> {
 		await this.#updateSignedIn();
+		if (this.#signal.aborted) return;
 		for (const id of this.#signedIn) {
 			const reading = this.#states.get(id)?.reading;
 			if (reading === undefined || Date.now() - reading.fetchedAt > STALE_MS) void this.#ask(id);
@@ -1063,10 +1074,11 @@ class LimitsTracker {
 	}
 
 	async #updateSignedIn(): Promise<void> {
+		if (this.#signal.aborted) return;
 		const providers = this.#engine.providers();
 		const ids = await providers.subscriptionProviders().catch(() => undefined);
 		// The Keychain could not be read: keep what was known rather than forget every reading.
-		if (ids === undefined) return;
+		if (ids === undefined || this.#signal.aborted) return;
 		this.#signedIn = providers.models
 			.getProviders()
 			.map((provider) => provider.id)
@@ -1230,7 +1242,7 @@ class LimitsTracker {
 	/** What an answer to a request said, if anything. A run on a subscription also leads to asking, once it is over. */
 	#answered(id: string, reading: Reading | undefined): void {
 		// Only for a subscription sign-in: the same provider used with a key has no plan windows to show.
-		if (!this.#signedIn.includes(id)) return;
+		if (this.#signal.aborted || !this.#signedIn.includes(id)) return;
 		if (reading !== undefined) this.#record(id, reading, "responses");
 		if (SOURCES[id]?.usage === undefined) return;
 		const state = this.#state(id);
@@ -1270,7 +1282,7 @@ class LimitsTracker {
 	/** Asks the provider's usage address, unless it was asked within the minute, asked to be left alone, or is being asked. */
 	#ask(id: string): Promise<void> {
 		const address = SOURCES[id]?.usage;
-		if (address === undefined) return Promise.resolve();
+		if (address === undefined || this.#signal.aborted) return Promise.resolve();
 		const state = this.#state(id);
 		if (state.inFlight !== undefined) return state.inFlight;
 		const now = Date.now();
@@ -1279,9 +1291,10 @@ class LimitsTracker {
 		state.inFlight = (async () => {
 			try {
 				this.#broadcastSoon();
-				const reading = await askUsage(this.#engine, id, address);
-				if (this.#states.get(id) === state) this.#record(id, reading, "usage");
+				const reading = await askUsage(this.#engine, id, address, this.#signal);
+				if (!this.#signal.aborted && this.#states.get(id) === state) this.#record(id, reading, "usage");
 			} catch (error) {
+				if (this.#signal.aborted) return;
 				const message = error instanceof LimitsError ? error.message : UNREADABLE;
 				if (error instanceof LimitsError) state.backoffUntil = Date.now() + error.backoffMs;
 				state.error = { message, at: Date.now() };
@@ -1315,7 +1328,7 @@ class LimitsTracker {
 	}
 
 	#broadcastSoon(): void {
-		if (this.#broadcastTimer !== undefined) return;
+		if (this.#signal.aborted || this.#broadcastTimer !== undefined) return;
 		this.#broadcastTimer = setTimeout(() => this.#broadcastNow(), 150);
 		this.#broadcastTimer.unref();
 	}
@@ -1323,6 +1336,7 @@ class LimitsTracker {
 	#broadcastNow(): void {
 		clearTimeout(this.#broadcastTimer);
 		this.#broadcastTimer = undefined;
+		if (this.#signal.aborted) return;
 		try {
 			this.#engine.broadcast(this.event());
 		} catch {
@@ -1361,7 +1375,7 @@ class LimitsTracker {
 	}
 
 	#saveSoon(): void {
-		if (this.#saveTimer !== undefined) return;
+		if (this.#signal.aborted || this.#saveTimer !== undefined) return;
 		this.#saveTimer = setTimeout(() => this.#save(), 1_000);
 		this.#saveTimer.unref();
 	}
@@ -1372,6 +1386,8 @@ class LimitsTracker {
 	 * the file as it was saved before (#638).
 	 */
 	stopping(): void {
+		this.#lifetime.abort();
+		clearTimeout(this.#broadcastTimer);
 		if (this.#saveTimer !== undefined) this.#save();
 	}
 

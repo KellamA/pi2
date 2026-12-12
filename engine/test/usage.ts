@@ -8,7 +8,37 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, UsageDoc, type ConversationId, type UsageState } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { refreshUsage, repriceUsage, Spend, wireUsage } from "../src/usage.ts";
 import { aProject, EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
+
+// The fixture owns the ledger and decides exactly when the sign-in read returns.
+{
+	let announce!: () => void;
+	const entered = new Promise<void>((resolve) => { announce = resolve; });
+	let release!: (value: Set<string>) => void;
+	const answer = new Promise<Set<string>>((resolve) => { release = resolve; });
+	const spend = { ...Spend.definition.initial(), lastCost: 9 };
+	const original = structuredClone(spend);
+	let stopping = false;
+	let commits = 0;
+	wireUsage({ context, settings: {}, log: () => {}, stopping: () => stopping,
+		host: { features: [] } as never,
+		providers: { subscriptionProviders: () => { announce(); return answer; } } as never,
+		harness: { commit: async (fn: (tx: { doc: () => Promise<typeof spend> }) => unknown) => {
+			commits++;
+			return fn({ doc: async () => spend });
+		} } as never,
+	});
+	repriceUsage();
+	const repricing = refreshUsage();
+	await entered;
+	stopping = true;
+	release(new Set());
+	await repricing;
+	assert.equal(commits, 0);
+	assert.deepEqual(spend, original);
+	console.log("ok  a repricing released after stop does not commit Spend");
+}
 
 const home = mkdtempSync(join(tmpdir(), "pi2-usage-"));
 const price = 5;
