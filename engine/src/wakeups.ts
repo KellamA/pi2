@@ -42,7 +42,9 @@ export type WakeUp = Shown & WakeScope & {
 	pending: WatcherFind[];
 	createdAt: number;
 	updatedAt: number;
-	createdBy: { kind: "person" } | { kind: "proposal"; need: string };
+	createdBy: { kind: "person" } | { kind: "proposal"; need: string;
+		/** Private: copied with the creator on replacement; the row projects only kind and need. */
+		proposer?: { team: string; agentId: string; agentName: string; conversationId: number } };
 };
 export type WakeupsDoc = { items: Record<string, WakeUp>; next: number };
 export const Wakeups = defineDoc<WakeupsDoc>({
@@ -195,6 +197,41 @@ export async function allowWakeup(tx: Tx, id: string, need: WakeCard, revision: 
 	wakeup.nextRunAt = at + wakeup.every * 60_000;
 	wakeup.updatedAt = at;
 	return true;
+}
+
+/** Lifecycle writers use this in their own commit, under changeAndCancel when the runner is live. */
+export async function disallowWakeups(tx: Tx, teamId: string, why: string, options?: { cancelOnly?: boolean }): Promise<void> {
+	const { items } = await tx.doc(Wakeups);
+	const rows = Object.values(items).filter((wake) => wake.team === teamId);
+	if (options?.cancelOnly) {
+		for (const wake of rows) wake.generation++;
+		return;
+	}
+	const { needsIn, withdrawNeed } = await import("./needs.ts");
+	const { registeredItems } = await needsIn(tx);
+	const ids = new Set(rows.map((wake) => wake.id));
+	const asking = new Set(rows.map((wake) => wake.asking));
+	for (const need of Object.values(registeredItems ?? {})) {
+		// Match the stored target too: an inert or orphaned wake card has no `asking` link.
+		const card = (need.data as { card?: { teamId?: string; wakeupId?: string } } | undefined)?.card;
+		if (asking.has(need.id) || (card?.teamId === teamId && typeof card.wakeupId === "string")) {
+			await withdrawNeed(tx, need.id);
+		}
+	}
+	if (ids.size === 0) return;
+	const { arrived } = await tx.doc(Wakes);
+	for (const [conversation, waiting] of Object.entries(arrived)) {
+		const kept = waiting.filter((item) => !(item.kind === "wakeup" && item.ref !== undefined && ids.has(item.ref) && item.key.startsWith(`wakeup:${item.ref}:`)));
+		if (kept.length === waiting.length) continue;
+		if (kept.length) arrived[conversation] = kept;
+		else delete arrived[conversation];
+	}
+	const at = Date.now();
+	for (const wake of rows) {
+		Object.assign(wake, { on: false, allowed: null, asking: null, nextRunAt: null, pending: [], offBecause: why,
+			generation: wake.generation + 1, revision: wake.revision + 1, updatedAt: at });
+		delete wake.heldDue;
+	}
 }
 
 /** Delete just the inspected revision. Its card id goes back to the caller for withdrawal in this commit. */

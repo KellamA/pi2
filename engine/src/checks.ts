@@ -7,7 +7,7 @@ import { commandCheckRunning, prepareCommandLaunch, runCommandCheck } from "./ch
 import { defineNeedKind, GONE, needsIn, onAnswer, onPrepare, putNeed, type NeedAnswer } from "./needs.ts";
 import { Projects } from "./projects.ts";
 import { canonical, deviceActedForIn } from "./reach.ts";
-import { Agents, Library } from "./state.ts";
+import { Agents, Library, runsAs } from "./state.ts";
 import { folderNow, storedTeamIn, Teams } from "./teams.ts";
 import { checkTeamCallerIn, type TeamCaller, type TeamProposalRules } from "./teamtool.ts";
 import { prepareVariableValues, variableRevisionsIn, variableRevisionsNow } from "./variables.ts";
@@ -234,14 +234,16 @@ type CommandCard = {
 	revision: number; teamId: string; lead: string; wakeupId: string; wakeupTitle: string;
 	words: string; every: number; tell: WakeUp["tell"]; folder: string; spec: CommandSpec;
 };
-type CommandCardData = { card: CommandCard; shown: string; binding: string; target: number; draft?: { wake: WakeUp; from: TeamCaller } };
+type Proposer = NonNullable<Extract<WakeUp["createdBy"], { kind: "proposal" }>["proposer"]>;
+type CommandCardData = { card: CommandCard; shown: string; binding: string; target: number; standing: string;
+	proposer?: Proposer; draft?: { wake: WakeUp; from: TeamCaller } };
 declare module "./needs.ts" {
 	interface NeedKindTypes {
 		commandCheck: { data: CommandCardData; answer: { revision: number; allow: boolean }; item: CommandCard };
 	}
 }
 type CommandAnswer = Extract<NeedAnswer, { kind: "commandCheck" }>;
-type DeviceCardProof = (tx: Tx, device: string, need: Readonly<{ id: string; projectId: string; conversationId: number } & CommandCard>, allow: boolean) => Promise<() => boolean>;
+type DeviceCardProof = (tx: Tx, device: string, need: Readonly<{ id: string; projectId: string; conversationId: number; agentId?: string; agentName?: string } & CommandCard>, allow: boolean) => Promise<() => boolean>;
 const commandAnswer = (a: Readonly<Record<string, unknown>>): a is CommandAnswer =>
 	a.kind === "commandCheck" && typeof a.allow === "boolean" && typeof a.revision === "number" &&
 	Number.isSafeInteger(a.revision) && a.revision >= 0 && Object.keys(a).length === 3;
@@ -254,15 +256,27 @@ function display(wake: Readonly<WakeUp>, { handle }: CommandBound): CommandCard 
 }
 
 async function putCommandCardIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget, proposal?: { from: TeamCaller; conversationId: number; callId: string }): Promise<WakeCard> {
+	const proposer = proposal === undefined ? (wake.createdBy.kind === "proposal" ? wake.createdBy.proposer : undefined) : {
+		team: proposal.from.team, agentId: proposal.from.agentId, conversationId: proposal.conversationId,
+		agentName: (await tx.doc(Agents)).agents[proposal.from.agentId]!.name,
+	};
+	if (wake.createdBy.kind === "proposal" && proposer === undefined) throw changedCheck(); // Never attribute legacy proposal text to the target.
+	const readStanding = await standingIn(tx, target.projectId, target.team, proposal === undefined ? undefined : proposer);
+	const standing = readStanding();
+	if (standing === undefined) throw changedCheck();
+	if (proposal && canonical(await proposalTargetIn(tx, proposal.from, proposal.conversationId, target.team)) !== canonical(target)) throw changedCheck();
 	const bound = await commandWakeKind.binding(tx, wake.spec, target);
-	if (wake.lastBinding !== bound.digest) throw changedCheck();
+	if (wake.lastBinding !== bound.digest || standing.lead !== target.lead || standing.conversation !== target.conversationId ||
+		canonical(standing.folder) !== canonical(folderStamp(bound.handle.directory))) throw changedCheck();
 	const card = display(wake, bound), shown = shownOf(wake), binding = bound.digest;
 	// Initialize the bucket before putNeed reads it: LiveDoc copies an assigned object.
 	(await needsIn(tx)).registeredItems ??= {};
 	const need = await putNeed(tx, { kind: "commandCheck", projectId: target.projectId,
-		conversationId: proposal?.conversationId ?? target.conversationId, callId: proposal?.callId ?? null,
-		data: { card, shown, binding, target: target.conversationId,
+		conversationId: proposer?.conversationId ?? target.conversationId, callId: proposal?.callId ?? null,
+		data: { card, shown, binding, target: target.conversationId, standing: canonical(standing),
+			...(proposer === undefined ? {} : { proposer }),
 			...(proposal === undefined ? {} : { draft: { wake: structuredClone(wake), from: proposal.from } }) } });
+	if (canonical(standing) !== canonical(readStanding())) throw changedCheck();
 	return { id: need.id, projectId: need.projectId, team: card.teamId, wakeupId: card.wakeupId, lead: card.lead, revision: card.revision, shown, binding } satisfies WakeCard;
 }
 
@@ -272,26 +286,54 @@ export async function prepareCommandCardVariables(lead: string, names: readonly 
 	catch { return false; }
 }
 
-// The standing reader can await several documents. Retain their relevant live bytes across those reads, not its copies.
-async function standingProofIn(tx: Tx, projectId: string, target: number, lead: string, author: number, proposer?: string) {
-	const checks: (() => boolean)[] = [];
-	const retain = (read: () => unknown) => { const before = canonical(read()); checks.push(() => canonical(read()) === before); };
-	const teams = await tx.doc(Teams);
-	retain(() => [teams.preview, teams.projects[projectId]]);
-	const projects = await tx.doc(Projects);
-	retain(() => [projects.projects[projectId]]);
-	const { conversations } = await tx.doc(Library);
-	retain(() => [conversations[target], conversations[author]]);
-	const { agents } = await tx.doc(Agents);
-	retain(() => [agents[lead], proposer === undefined ? null : agents[proposer]]);
-	return () => checks.every((holds) => holds());
+const folderStamp = ({ realPath, dev, ino }: DirectoryIdentity) => [realPath, dev.toString(), ino.toString()];
+
+// Keep the live document references, then extract only the approval's standing after the last read.
+async function standingIn(tx: Tx, projectId: string, team: string, proposer?: Proposer) {
+	const teams = await tx.doc(Teams), projects = await tx.doc(Projects);
+	const library = await tx.doc(Library), profiles = await tx.doc(Agents);
+	return () => {
+		const project = projects.projects[projectId], tree = teams.projects[projectId];
+		if (!teams.preview?.on || !project || project.archivedAt !== undefined || project.deletedAt !== undefined || !tree) return;
+		const target = tree.teams[team];
+		if (!target || target.conversation === null) return;
+		const agentAt = (id: number, agentId: string) => {
+			const meta = library.conversations[id], agent = profiles.agents[agentId];
+			return meta?.projectId === projectId && meta.parent === undefined && !meta.deleted && meta.archivedAt === undefined &&
+				agent?.projectId === projectId && agent.removedAt === undefined && runsAs(meta, profiles.agents, () => false) === agentId;
+		};
+		if (tree.members[target.lead] !== team || !agentAt(target.conversation, target.lead)) return;
+		const chain = [], seen = new Set<string>();
+		let logical: string | undefined;
+		for (let id = team; id !== projectId;) {
+			const row = tree.teams[id];
+			if (seen.has(id) || row?.id !== id || row.projectId !== projectId) return;
+			seen.add(id);
+			chain.push([id, row.removedAt ?? null, row.paused ? { ...row.paused } : null]);
+			logical ??= row.folder;
+			id = row.above;
+		}
+		if (proposer) {
+			const origin = tree.teams[proposer.team], atTop = proposer.team === projectId;
+			if ((atTop ? project.orchestratorId : origin?.lead) !== proposer.agentId ||
+				(atTop ? project.conversation : origin?.conversation) !== proposer.conversationId ||
+				(!atTop && tree.members[proposer.agentId] !== proposer.team) || !agentAt(proposer.conversationId, proposer.agentId)) return;
+		}
+		const path = logical ?? project.folder;
+		let directory: DirectoryIdentity | null;
+		try { directory = path && isAbsolute(path) ? directoryAt(path) : null; } catch { return; }
+		if (!directory) return;
+		return { chain, top: projectId, lead: target.lead, conversation: target.conversation, folder: folderStamp(directory),
+			...(proposer ? { proposer: { team: proposer.team, agentId: proposer.agentId } } : {}) };
+	};
 }
 
 /** Registered only at cutover, alongside the person's answer and projection routes. */
 export function registerCommandCheckCards(deviceProof?: DeviceCardProof): void {
-	defineNeedKind("commandCheck", { named: "a command check", check: commandAnswer, item: ({ card: {
+	defineNeedKind("commandCheck", { named: "a command check", check: commandAnswer, item: ({ proposer, card: {
 		revision, teamId, lead, wakeupId, wakeupTitle, words, every, tell, folder, spec: { command, when, variables },
-	} }) => ({ revision, teamId, lead, wakeupId, wakeupTitle, words, every, tell, folder, spec: { command, when, variables } }) });
+	} }) => ({ revision, teamId, lead, wakeupId, wakeupTitle, words, every, tell, folder, spec: { command, when, variables },
+		...(proposer === undefined ? {} : { agentId: proposer.agentId, agentName: proposer.agentName }) }) });
 	onPrepare("commandCheck", (need, answer, device) => {
 		const { card } = need.data;
 		if ((device !== undefined && deviceProof === undefined) || !commandAnswer(answer) || !answer.allow || answer.revision !== card.revision) return;
@@ -299,46 +341,65 @@ export function registerCommandCheckCards(deviceProof?: DeviceCardProof): void {
 	});
 	onAnswer("commandCheck", async (tx, need, answer, prepared) => {
 		const device = deviceActedForIn(tx);
-		const { card, shown, binding, target, draft } = need.data;
+		const { card, shown, binding, target, standing, proposer, draft } = need.data;
 		if (answer.revision !== card.revision || (device !== undefined && deviceProof === undefined)) throw new Error(GONE);
 		// The protected whole-card policy belongs to part 6. Its decision must remain live through our last read.
 		const visible = device === undefined ? () => true : await deviceProof!(tx, device, {
 			...card, id: need.id, projectId: need.projectId, conversationId: need.conversationId,
+			...(proposer === undefined ? {} : { agentId: proposer.agentId, agentName: proposer.agentName }),
 		}, answer.allow);
-		const receipt: WakeCard = { id: need.id, projectId: need.projectId, team: card.teamId, wakeupId: card.wakeupId,
-			lead: card.lead, revision: card.revision, shown, binding };
-				if (draft && !answer.allow) {
+		if (draft && !answer.allow) {
 			if (!visible()) throw new Error(GONE);
 			return; // The draft has never been installed.
 		}
-		const doc = await tx.doc(Wakeups);
+		const doc = await tx.doc(Wakeups), id = card.wakeupId;
 		const stillWaiting = (wake: WakeUp | undefined): wake is WakeUp => wake?.kind === "command" &&
 			wake.on && wake.allowed === null && wake.asking === need.id && wake.revision === card.revision &&
 			wake.team === card.teamId && wake.projectId === need.projectId && wake.lastBinding === binding && shownOf(wake) === shown;
+		const turnOff = (wake: WakeUp) => Object.assign(wake, { on: false, asking: null, nextRunAt: null,
+			updatedAt: Date.now(), revision: wake.revision + 1, generation: wake.generation + 1 });
 		if (!answer.allow) {
-			const wake = doc.items[card.wakeupId];
+			const wake = doc.items[id];
 			if (!visible() || !stillWaiting(wake)) throw new Error(GONE);
-			Object.assign(wake, { on: false, asking: null, nextRunAt: null, updatedAt: Date.now(), revision: wake.revision + 1, generation: wake.generation + 1 });
+			turnOff(wake);
 			return;
 		}
-		if (prepared !== canonical(need)) throw changedCheck();
-		const stable = await standingProofIn(tx, need.projectId, target, card.lead, need.conversationId, draft?.from.agentId);
+		const readStanding = await standingIn(tx, need.projectId, card.teamId, draft ? proposer : undefined);
 		const needs = await needsIn(tx);
+		let stale = false, staged = false;
+		const sameStanding = () => !(stale ||= standing !== canonical(readStanding()));
+		const withdrawStale = () => {
+			if (!visible()) throw new Error(GONE);
+			const wake = doc.items[id];
+			if (staged) delete doc.items[id];
+			else if (!draft && stillWaiting(wake)) turnOff(wake);
+			// Needs commits the withdrawal, then refuses the answer to the now-gone card.
+			return { async after() { throw changedCheck(); } };
+		};
+		if (!sameStanding()) return withdrawStale();
+		if (prepared !== canonical(need)) throw changedCheck();
 		if (draft) {
-			await proposalTargetIn(tx, draft.from, need.conversationId, card.teamId).catch(() => { throw changedCheck(); });
-			if (Object.hasOwn(doc.items, card.wakeupId) || draft.wake.id !== card.wakeupId || draft.wake.on || draft.wake.allowed !== null) throw new Error(GONE);
-			// The staged row is invisible outside this commit, which rolls back if the exact card cannot allow it.
-			doc.items[card.wakeupId] = { ...draft.wake, on: true, asking: need.id, createdBy: { kind: "proposal", need: need.id } };
+			const live = await proposalTargetIn(tx, draft.from, need.conversationId, card.teamId).catch(() => undefined);
+			if (!live || !sameStanding()) return withdrawStale();
+			if (!proposer || Object.hasOwn(doc.items, id) || draft.wake.id !== id || draft.wake.on || draft.wake.allowed !== null) throw new Error(GONE);
+			doc.items[id] = { ...draft.wake, on: true, asking: need.id, createdBy: { kind: "proposal", need: need.id, proposer } };
+			staged = true;
 		}
-		const allowed = await allowWakeup(tx, card.wakeupId, receipt, answer.revision, (bound, live) => {
-			const wake = doc.items[card.wakeupId];
-			if (!visible() || !stable() || needs.registeredItems?.[need.id] !== undefined || live.conversationId !== target || !stillWaiting(wake) ||
-				proveFolder(bound) !== undefined || canonical(display(wake, bound as CommandBound)) !== canonical(card)) return false;
+		const receipt: WakeCard = { id: need.id, projectId: need.projectId, team: card.teamId, wakeupId: id,
+			lead: card.lead, revision: card.revision, shown, binding };
+		const allowed = await allowWakeup(tx, id, receipt, answer.revision, (bound, live) => {
+			const wake = doc.items[id];
+			if (!sameStanding() || !visible() || needs.registeredItems?.[need.id] !== undefined || live.conversationId !== target || !stillWaiting(wake) ||
+				proveFolder(bound) !== undefined || canonical(display(wake, bound as CommandBound)) !== canonical(card) ||
+				canonical(wake.createdBy.kind === "proposal" ? wake.createdBy.proposer : undefined) !== canonical(proposer)) return false;
 			const { variableRevisions } = (bound as CommandBound).handle;
 			const current = card.spec.variables.length ? variableRevisionsNow(card.lead, card.spec.variables) : noRevisions;
 			return current !== undefined && variableRevisions.every(({ name, revision }) => current.get(name) === revision);
-		});
-		if (!allowed) throw changedCheck();
+		}).catch((error: unknown) => { if (error instanceof WakeKindRefusal || !sameStanding()) return false; throw error; });
+		if (!allowed) {
+			if (!sameStanding()) return withdrawStale();
+			throw changedCheck();
+		}
 	});
 }
 
@@ -368,17 +429,17 @@ export const commandCheckProposalRules: TeamProposalRules = {
 		}, context);
 		if (!await prepareCommandCardVariables(target.lead, spec.variables)) throw changedCheck();
 		const id = await api.commit(async (tx) => {
-			const stable = await standingProofIn(tx, target.projectId, target.conversationId, target.lead, conversationId, from.agentId);
 			if (canonical(await targetIn(tx)) !== canonical(target)) throw changedCheck();
 			const earlier = Object.values((await needsIn(tx)).registeredItems ?? {}).find((need) => need.callId === callId && need.conversationId === conversationId);
 			if (earlier !== undefined) {
-				if (earlier.kind !== "commandCheck" || earlier.data.card.teamId !== team || earlier.data.shown !== shownOf(draft) || earlier.data.target !== target.conversationId) throw changedCheck();
+				if (earlier.kind !== "commandCheck" || earlier.data.card.teamId !== team || earlier.data.shown !== shownOf(draft) || earlier.data.target !== target.conversationId ||
+					canonical((await standingIn(tx, target.projectId, team, earlier.data.proposer))()) !== earlier.data.standing) throw changedCheck();
 				return earlier.id;
 			}
 			const { items } = await tx.doc(Wakeups);
 			const { wakeup } = await saveWakeupIn(tx, draft);
 			const card = await putCommandCardIn(tx, wakeup, target, { from, conversationId, callId });
-			if (!stable() || items[wakeup.id]?.revision !== card.revision || shownOf(items[wakeup.id]!) !== card.shown) throw changedCheck();
+			if (items[wakeup.id]?.revision !== card.revision || shownOf(items[wakeup.id]!) !== card.shown) throw changedCheck();
 			delete items[wakeup.id];
 			return card.id;
 		}, context);

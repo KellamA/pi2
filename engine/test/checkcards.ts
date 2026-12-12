@@ -14,8 +14,11 @@ import { projects } from "../src/projects.ts";
 import { Agents, Inbox, Library } from "../src/state.ts";
 import { putTeam, Teams } from "../src/teams.ts";
 import type { TeamWriteSite } from "../src/teamtool.ts";
-import { VariableValues, variables } from "../src/variables.ts";
-import { askWakeupIn, deleteWakeupIn, saveWakeupIn, wakeKind, Wakeups, type WakeCard } from "../src/wakeups.ts";
+import { VariableValues, variableRevisionsNow, variables } from "../src/variables.ts";
+import { wakeUpRowFor } from "../src/wakeuprows.ts";
+import { saveWakeup, turnOffWakeup, type WakeupSettings } from "../src/wakeuprequests.ts";
+import { askWakeupIn, deleteWakeupIn, disallowWakeups, saveWakeupIn, wakeKind, Wakeups, type WakeCard } from "../src/wakeups.ts";
+import { arriveIn, Wakes } from "../src/wakes.ts";
 import { until } from "./patience.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, scope, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
 
@@ -50,10 +53,14 @@ async function setup({ read, commit, preview }: Parameters<Parameters<typeof wit
 	const events: unknown[] = [];
 	const engine = { harness: read, context: () => context, library: () => library, agents: () => agents,
 		broadcast(event: unknown) { events.push(event); }, log(...line: unknown[]) { events.push(line); } } as unknown as Engine;
-	let raw: unknown = { SET: value };
-	const values = new VariableValues({ async read() { return structuredClone(raw) as Record<string, unknown>; },
-		async write(_, item) { raw = structuredClone(item); }, async delete() { raw = undefined; }, exclusive: async (_, change) => change() });
-	await variables(host, engine, values).start!();
+	let raw: unknown = { SET: value }, onRead: (() => Promise<void>) | undefined;
+	const values = new VariableValues({ async read() {
+		const hook = onRead; onRead = undefined;
+		await hook?.();
+		return structuredClone(raw) as Record<string, unknown>;
+	}, async write(_, item) { raw = structuredClone(item); }, async delete() { raw = undefined; }, exclusive: async (_, change) => change() });
+	const variablesFeature = variables(host, engine, values);
+	await variablesFeature.start!();
 	await projects(host, engine).start!();
 	await needs(host, engine).start!();
 	const row = async (id: string) => (await read().snapshot(Wakeups, context))?.items[id];
@@ -70,7 +77,14 @@ async function setup({ read, commit, preview }: Parameters<Parameters<typeof wit
 	});
 	const answer = (card: Pick<WakeCard, "id" | "revision">, allow = true, device?: string) =>
 		claim(card.id, { kind: "commandCheck", revision: card.revision, allow }, device);
+	const settings: WakeupSettings = { putCardIn: commandWakeKind.putCardIn, async changeAndCancel(fn) { return commit(fn); } };
+	const person = { provePerson: () => true };
 	return { answer, ids, commit, row, save, wire, alias, events, replaceAccount: () => { raw = { SET: value }; },
+		frameRecords: { agents, library }, beforeVariableRead: (hook: () => Promise<void>) => { onRead = hook; },
+		changeValue: () => variablesFeature.handlers!["variables.set"]!({ agentId: lead, name: "SET", value: "fresh stand-in value" }, undefined as never),
+		saveSettings: (wakeup: Record<string, unknown>) => saveWakeup(settings, person, { wakeup }),
+		off: (id: string) => turnOffWakeup(settings, person, { id }),
+		waiting: (id: string) => commit(async (tx) => Object.hasOwn((await needsIn(tx)).registeredItems ?? {}, id)),
 		propose: (target: string, callId: string, agent = lead) => commandCheckProposalRules.run(
 			{ projectId, team: agent === top ? projectId : team, agentId: agent, watcher: false },
 			{ action: "propose", proposal: { kind: "wakeup", teamId: target, wakeup: { ...input, spec: { ...spec, variables: [] } } } } as never,
@@ -115,12 +129,12 @@ test("off, replacement, removal, paused standing and a stale answer cannot allow
 	await f.commit((tx) => teamIn(tx, f.ids, { folder: f.alias, paused: { at: 1, by: "person" } }));
 	await assert.rejects(f.answer(b), changed);
 	assert.equal((await f.row(b.wakeupId))?.allowed, null);
-	await f.commit(async (tx) => {
-		await teamIn(tx, f.ids, { folder: f.alias });
-		assert(await deleteWakeupIn(tx, scope, b.wakeupId, b.revision)); // Even a leftover card cannot approve a deleted row.
-	});
-	await assert.rejects(f.answer(b), changed);
-	assert.equal(await f.row(b.wakeupId), undefined);
+	assert.equal(await f.waiting(b.id), false);
+	await f.commit((tx) => teamIn(tx, f.ids, { folder: f.alias }));
+	const c = await f.save(); await f.wire(c.id);
+	await f.commit(async (tx) => { assert(await deleteWakeupIn(tx, scope, c.wakeupId, c.revision)); });
+	await assert.rejects(f.answer(c), changed); // A leftover card cannot approve a deleted row.
+	assert.equal(await f.row(c.wakeupId), undefined);
 }));
 
 for (const race of ["folder", "selected name", "revision", "standing"] as const) test(`claim refuses a late change to ${race}`, (t) => fixture(async (f) => {
@@ -185,16 +199,170 @@ test("proposal is attributed to its author; only the exact, currently eligible t
 	assert.equal(card.agentId, lead); assert.equal(card.conversationId, f.ids.current);
 	assert.equal(card.teamId, otherTeam); assert.equal(card.lead, otherLead);
 	assert.equal(await f.row(card.wakeupId), undefined);
-	await f.commit((tx) => putTeam(tx, otherTeamFixture(f.ids)));
+	const move = (above: string) => f.commit(async (tx) => {
+		await putTeam(tx, { ...otherTeamFixture(f.ids), above });
+		await disallowWakeups(tx, otherTeam, "The team moved: allow this wake-up again.");
+	});
+	await move(projectId);
 	await assert.rejects(f.propose(otherTeam, "sibling"), changed);
-	await assert.rejects(f.answer(card), changed);
+	await move(team);
+	await assert.rejects(f.answer(card), { message: GONE });
+	assert.equal(await f.waiting(id), false);
 	assert.equal(await f.row(card.wakeupId), undefined);
-	await f.commit((tx) => putTeam(tx, { ...otherTeamFixture(f.ids), above: team }));
-	assert.deepEqual(await f.answer(card), {});
-	assert.equal((await f.row(card.wakeupId))?.allowed?.need, id);
-	assert.equal((await f.row(card.wakeupId))?.team, otherTeam);
 	const denied = await f.propose(team, "deny");
 	const own = await f.wire(denied.text.match(/n\d+/)![0]); assert.equal(own.kind, "commandCheck");
 	assert.deepEqual(await f.answer(own, false), {});
 	assert.equal(await f.row(own.wakeupId), undefined);
+}));
+
+test("lifecycle disallow withdraws saved cards and kills receipts, only in the affected team", () => fixture(async (f) => {
+	const approved = await f.save(), waiting = await f.save();
+	const other = await f.saveSettings({ ...input, projectId, team: otherTeam, spec: { ...spec, variables: [] } });
+	await f.wire(approved.id); await f.wire(waiting.id); await f.wire(other.asking!);
+	await f.answer(approved);
+	const before = (await f.row(approved.wakeupId))!, why = "The team's folder moved: allow this wake-up again.";
+	const keys = [approved.wakeupId, other.id].map((ref) => `wakeup:${ref}:fixture`);
+	await f.commit(async (tx) => {
+		for (const [i, ref] of [approved.wakeupId, other.id].entries()) {
+			await arriveIn(tx, f.ids.current, { key: keys[i]!, kind: "wakeup", label: "fixture", ended: "fired", ref });
+		}
+	});
+	const queued = () => f.commit(async (tx) => (await tx.doc(Wakes)).arrived[f.ids.current]?.map(({ key }) => key));
+	await f.commit((tx) => disallowWakeups(tx, team, why, { cancelOnly: true }));
+	assert.deepEqual(await queued(), keys);
+	assert.deepEqual(await f.row(approved.wakeupId), { ...before, generation: before.generation + 1 });
+	assert.equal(await f.waiting(waiting.id), true);
+	await f.commit((tx) => disallowWakeups(tx, team, why));
+	for (const card of [approved, waiting]) {
+		const { on, allowed, asking, offBecause, nextRunAt } = (await f.row(card.wakeupId))!;
+		assert.deepEqual({ on, allowed, asking, offBecause, nextRunAt }, { on: false, allowed: null, asking: null, offBecause: why, nextRunAt: null });
+	}
+	assert.equal((await f.row(approved.wakeupId))?.generation, before.generation + 2);
+	assert.equal(await f.waiting(waiting.id), false);
+	assert.equal(await f.waiting(other.asking!), true);
+	assert.deepEqual(await queued(), [keys[1]]);
+	await assert.rejects(f.answer(waiting), { message: GONE });
+}));
+
+test("a saved card does not survive a reparent with the same lead, folder and binding", () => fixture(async (f) => {
+	const put = (above: string) => f.commit((tx) => putTeam(tx, { ...otherTeamFixture(f.ids), above, folder: f.alias }));
+	await put(team);
+	const { id, asking } = await f.saveSettings({ ...input, projectId, team: otherTeam, spec: { ...spec, variables: [] } });
+	const card = await f.wire(asking!); assert.equal(card.kind, "commandCheck");
+	const before = (await f.row(id))!.lastBinding;
+	await put(projectId); // Deliberately omit the lifecycle hook. The card snapshot must catch this on its own.
+	const bound = await f.commit((tx) => commandWakeKind.binding(tx, card.spec, { projectId, team: otherTeam, lead: otherLead, conversationId: f.ids.other }));
+	assert.equal(bound.digest, before);
+	await assert.rejects(f.answer(card), changed);
+	assert.equal(await f.waiting(card.id), false);
+	assert.equal((await f.row(id))?.allowed, null);
+}));
+
+test("a same-lead replacement conversation withdraws the original card", () => fixture(async (f) => {
+	const card = await f.save(); await f.wire(card.id);
+	await f.commit((tx) => teamIn(tx, f.ids, { folder: f.alias, conversation: f.ids.earlier, earlier: [f.ids.current] }));
+	await assert.rejects(f.answer(card), changed);
+	assert.equal(await f.waiting(card.id), false);
+	assert.equal((await f.row(card.wakeupId))?.allowed, null);
+}));
+
+test("unrelated team and proposal changes do not stale a command card", () => fixture(async (f) => {
+	const card = await f.save(); await f.wire(card.id);
+	await f.propose(otherTeam, "unrelated");
+	await f.saveSettings({ ...input, projectId, team: otherTeam, spec: { ...spec, variables: [] } });
+	await f.commit((tx) => putTeam(tx, { ...otherTeamFixture(f.ids), above: team, paused: { at: 1, by: "person" } }));
+	assert.deepEqual(await f.answer(card), {});
+}));
+
+test("a selected value revision changing after binding cannot be allowed", (t) => fixture(async (f) => {
+	await prepareCommandCardVariables(lead, spec.variables);
+	assert(await prepareCommandCardVariables(lead, spec.variables));
+	const card = await f.save(spec.variables); await f.wire(card.id);
+	const binding = commandWakeKind.binding;
+	let old: string | undefined, writing: Promise<unknown> | undefined;
+	t.mock.method(commandWakeKind, "binding", async (...args: Parameters<typeof binding>) => {
+		const bound = await binding(...args);
+		old = bound.handle.variableRevisions.find(({ name }) => name === "SET")?.revision;
+		assert(old && variableRevisionsNow(lead, spec.variables)?.get("SET") === old);
+		writing = f.changeValue(); // The private proof is held while the real variables seam writes the new value.
+		assert.equal(variableRevisionsNow(lead, spec.variables), undefined);
+		return bound;
+	});
+	try { await assert.rejects(f.answer(card), changed); }
+	finally { await writing; }
+	assert(old && writing);
+	assert(await prepareCommandCardVariables(lead, spec.variables));
+	assert.notEqual(variableRevisionsNow(lead, spec.variables)?.get("SET"), old);
+	assert.equal((await f.row(card.wakeupId))?.allowed, null);
+}));
+
+test("a card changed between preparation and take is not allowed", () => fixture(async (f) => {
+	await prepareCommandCardVariables(lead, spec.variables);
+	assert(await prepareCommandCardVariables(lead, spec.variables));
+	const card = await f.save(spec.variables); await f.wire(card.id);
+	f.beforeVariableRead(() => f.commit(async (tx) => {
+		(await needsIn(tx)).registeredItems![card.id]!.createdAt++; // Same revision, binding and exact check display.
+	}));
+	await assert.rejects(f.answer(card), changed);
+	assert.equal((await f.row(card.wakeupId))?.allowed, null);
+	assert.equal(await f.waiting(card.id), true);
+	assert.deepEqual(await f.answer(card), {}, "a fresh reading of the unchanged check can allow");
+}));
+
+test("failure after a proposal row is staged leaves no row or receipt", (t) => fixture(async (f) => {
+	const { text } = await f.propose(otherTeam, "late-failure");
+	const card = await f.wire(text.match(/n\d+/)![0]); assert.equal(card.kind, "commandCheck");
+	const binding = commandWakeKind.binding;
+	let staged = false;
+	t.mock.method(commandWakeKind, "binding", async (tx: Tx, ...args: [Parameters<typeof binding>[1], Parameters<typeof binding>[2]]) => {
+		const bound = await binding(tx, ...args);
+		const row = (await tx.doc(Wakeups)).items[card.wakeupId];
+		assert(row?.on && row.asking === card.id && row.allowed === null);
+		staged = true;
+		row.title = "Not the title that was shown";
+		return bound;
+	});
+	await assert.rejects(f.answer(card), changed);
+	assert(staged);
+	assert.equal(await f.row(card.wakeupId), undefined);
+	assert.equal(await f.waiting(card.id), true);
+}));
+
+test("id-only turn-on asks the real command card with the exact stored selected names", () => fixture(async (f) => {
+	await prepareCommandCardVariables(lead, spec.variables);
+	assert(await prepareCommandCardVariables(lead, spec.variables));
+	const { id } = await f.saveSettings({ ...input, ...scope, on: false, spec });
+	assert.equal((await f.row(id))?.on, false);
+	const { asking } = await f.saveSettings({ id, on: true });
+	const card = await f.wire(asking!); assert.equal(card.kind, "commandCheck");
+	assert.deepEqual(card.spec, spec);
+	assert.equal((await f.row(id))?.allowed, null);
+	assert.deepEqual(await f.answer(card), {});
+	assert.equal((await f.row(id))?.allowed?.need, card.id);
+}));
+
+test("proposal author is fixed on the first card, id-only turn-on and later edit", () => fixture(async (f) => {
+	const { text } = await f.propose(otherTeam, "fixed-author");
+	f.frameRecords.agents[lead]!.name = "A later name";
+	f.frameRecords.library.conversations[f.ids.current]!.agentId = otherLead;
+	const id = text.match(/n\d+/)![0];
+	const author = { team, agentId: lead, agentName: lead, conversationId: f.ids.current };
+	const attributed = async (id: string) => {
+		const card = await f.wire(id); assert.equal(card.kind, "commandCheck");
+		assert.equal(card.agentId, author.agentId); assert.equal(card.agentName, author.agentName);
+		assert.equal(card.conversationId, author.conversationId); assert.equal(card.lead, otherLead);
+		return card;
+	};
+	const card = await attributed(id), wakeupId = card.wakeupId;
+	assert.deepEqual(await f.answer(card), {});
+	const installed = (await f.row(wakeupId))!;
+	assert.deepEqual(installed.createdBy, { kind: "proposal", need: id, proposer: author });
+	assert.deepEqual(wakeUpRowFor(installed, { kind: "mac", authenticated: true }, 0)?.createdBy, { kind: "proposal", need: id });
+	await f.off(wakeupId);
+	const turnedOn = await f.saveSettings({ id: wakeupId, on: true });
+	await attributed(turnedOn.asking!);
+	const edited = await f.saveSettings({ ...input, id: wakeupId, projectId, team: otherTeam, title: "Edited", spec: { ...spec, variables: [] } });
+	const recard = await attributed(edited.asking!);
+	assert.equal(recard.wakeupTitle, "Edited");
+	assert.deepEqual(await f.answer(recard), {});
 }));
