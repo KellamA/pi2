@@ -66,7 +66,8 @@ struct LeadPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 header
-                LeadPageEditing.controls(model: model, project: project, team: team)
+                jobSection
+                teamSection
                 TeamRulesNotes.summary(model: model, project: project, team: team)
                 TeamLoops.notices(model: model, project: project, team: team)
                 TeamsReportsToYou.section(engine: engine, project: project, team: team)
@@ -134,6 +135,50 @@ struct LeadPage: View {
                     }
                 }
             }
+        }
+    }
+
+    private var jobSection: some View {
+        let lead = engine.agent(team.lead)
+        let job = LeadTeamFacts.job(team: team, lead: lead)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Its job").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                if let lead, job != nil {
+                    Button("Edit…") {
+                        guard Self.selection(model).route == route, model.shownProject == route.projectID,
+                              model.hubs.tab(route.projectID) == .teams else { return }
+                        LeadTeamFacts.edit(preview: engine.session.teams?.preview == true, route: route,
+                                           in: engine.visibleTeams(in: route.projectID), agent: { engine.agent($0) },
+                                           open: model.showAgentPage(_:in:))
+                    }
+                    .help("The instructions of the agent \(lead.name)")
+                }
+            }
+            Text(verbatim: job.map { $0.isEmpty ? "No instructions yet." : $0 } ?? "The lead’s instructions are not available.")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var teamSection: some View {
+        let lines = LeadTeamFacts.lines(team: team, project: project, name: { engine.agent($0)?.name },
+                                        folderName: engine.folderName)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Its team").font(.headline).accessibilityAddTraits(.isHeader)
+            ForEach(lines.indices, id: \.self) { i in
+                let line = lines[i]
+                line.parts.reduce(Text(verbatim: "")) { text, part in
+                    let words = Text(verbatim: part.text)
+                    switch part {
+                    case .plain: return Text("\(text)\(words)")
+                    case .agentName: return Text("\(text)\(words.italic())")
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(line.spoken)
+            }
+            LeadPageEditing.controls(model: model, project: project, team: team)
         }
     }
 

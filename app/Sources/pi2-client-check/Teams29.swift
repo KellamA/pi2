@@ -80,4 +80,76 @@ func checkTeams29() {
           !web.canReverse(in: project), !watch.canReverse(in: project), joined.canReverse(in: project),
           transport.sent.count == sent else { fail("Teams 29: model/level/origin; Open needs conversation (zero new sends)") }
     print("pi2-client-check: Teams 29 P1 — same name exact id; off/back/removal; model/level/origin; Open needs conversation")
+
+    let p2Fixture = URL(fileURLWithPath: "Sources/pi2-client-check/Fixture/teams-29/p2.json")
+    guard let p2Data = try? Data(contentsOf: p2Fixture),
+          let p2Event = (try? JSONSerialization.jsonObject(with: p2Data)) as? [String: Any] else { fail("Teams 29: read p2 fixture") }
+    play(p2Event)
+    guard let p2 = session.teams?.visibleProject("p2"),
+          let platform = LeadPageRoute.resolve("t-platform", in: p2), let api = LeadPageRoute.resolve("t-api", in: p2),
+          let mailbox = LeadPageRoute.resolve("t-watch", in: p2), let review = LeadPageRoute.resolve("t-review", in: p2),
+          let docs = LeadPageRoute.resolve("t-docs", in: p2), let index = LeadPageRoute.resolve("t-index", in: p2)
+    else { fail("Teams 29: read p2 rows") }
+    let apiProfile = try! JSONDecoder().decode(AgentProfile.self, from: Data(#"{"id":"api","projectId":"p2","name":"API agent","description":"","color":"blue","instructions":"Review endpoint changes.","access":"ask","delegates":[],"createdAt":0}"#.utf8))
+    func profileFor(_ id: String) -> AgentProfile? { id == apiProfile.id ? apiProfile : nil }
+    let editRoute = LeadPageRoute(projectID: "p2", teamID: api.id)
+    var openings: [[String]] = []
+    func open(_ agent: String, _ project: String) { openings.append([agent, project]) }
+    LeadTeamFacts.edit(preview: true, route: editRoute, in: p2, agent: profileFor, open: open)
+    LeadTeamFacts.edit(preview: false, route: editRoute, in: p2, agent: profileFor, open: open)
+    LeadTeamFacts.edit(preview: true, route: editRoute, in: nil, agent: profileFor, open: open)
+    LeadTeamFacts.edit(preview: true, route: editRoute, in: p2, agent: { _ in nil }, open: open)
+    LeadTeamFacts.edit(preview: true, route: other, in: p2, agent: profileFor, open: open)
+    guard openings == [[api.lead, "p2"]], LeadTeamFacts.job(team: api, lead: apiProfile) == "Review endpoint changes.",
+          LeadTeamFacts.job(team: platform, lead: apiProfile) == nil, transport.sent.count == sent
+    else { fail("Teams 29: Edit no save") }
+
+    func name(_ id: String) -> String? { ["api": "API agent", "tester": "Test agent", "review": "Review agent"][id] }
+    func facts(_ team: TeamRow, in project: TeamsRow = p2) -> [String] {
+        LeadTeamFacts.rows(team: team, project: project, name: name)
+    }
+    guard facts(api)[1] == "Work list: Platform · kept by pi² (Platform's)",
+          facts(platform)[1] == "Work list: Kept by pi² (Platform's)",
+          facts(docs)[1] == "Work list: acme/docs (Docs's)", facts(index)[1] == "Work list: acme/docs (Docs's)",
+          facts(mailbox)[1] == "Work list: Project list (Orchestrator's)"
+    else { fail("Teams 29: grandparent/carried list owner") }
+
+    var p2Wire = (p2Event["projects"] as! [String: [String: Any]])["p2"]!
+    let newRows = p2Wire["teams"] as! [[String: Any]]
+    func replay(_ rows: [[String: Any]], members: [String: String] = p2.members) -> TeamsRow {
+        p2Wire["teams"] = rows
+        p2Wire["members"] = members
+        play(p2Event.merging(["projects": ["p2": p2Wire]]) { _, new in new })
+        guard let project = session.teams?.visibleProject("p2") else { fail("Teams 29: replay p2 wire") }
+        return project
+    }
+    var oldRows = newRows
+    oldRows[0].removeValue(forKey: "ownedListId")
+    oldRows[2].removeValue(forKey: "sharedWithYou")
+    // The same id on an unrelated row is not evidence that it owns this team's list.
+    let unrelated = newRows[0].merging(["id": "t-other-list", "confirmedName": "Unrelated"]) { _, new in new }
+    let old = replay(oldRows + [unrelated])
+    guard let oldAPI = LeadPageRoute.resolve(api.id, in: old),
+          facts(oldAPI, in: old)[1] == "Work list: Kept by pi² (owner unavailable)"
+    else { fail("Teams 29: grandparent/carried list owner (missing ownership)") }
+    for i in 0...2 { oldRows[i]["listNow"] = "pi2:t-platform" }
+    let local = replay(oldRows)
+    guard let localAPI = LeadPageRoute.resolve(api.id, in: local), facts(localAPI, in: local)[1] == facts(api)[1]
+    else { fail("Teams 29: grandparent/carried list owner (ordinary older local list)") }
+
+    let noisyWatcher = replay(newRows, members: p2.members.merging(["tester": mailbox.id]) { _, new in new })
+    let formatted = LeadTeamFacts.lines(team: api, project: p2, name: name, folderName: { "~" + $0 })
+    guard facts(platform)[0] == "Folder: /work/shop", facts(api)[0] == "Folder: /work/shop (the folder above)",
+          facts(mailbox, in: noisyWatcher)[0] == "Folder: No folder", formatted[0].text == "Folder: ~/work/shop (the folder above)",
+          facts(mailbox, in: noisyWatcher)[2] == "A watcher has no agents.", facts(api)[2] == "Agents: Test agent",
+          facts(review)[2] == "Agents: none yet", formatted[2].parts == [.plain("Agents: "), .agentName("Test agent")],
+          formatted[2].spoken == "Agents: in Test agent's words, Test agent"
+    else { fail("Teams 29: inherited/no folder; no watcher agents") }
+    guard facts(api).dropFirst(3) == ["Shared files: api.md with Reviews, Docs", "platform.md, shared by Platform"],
+          facts(oldAPI, in: old).dropFirst(3) == ["Shared files: api.md with Reviews, Docs", "Incoming shared files are not available."],
+          facts(index).count == 3, transport.sent.count == sent
+    else { fail("Teams 29: incoming share absent/named") }
+    play(["event": "teams", "preview": true, "projects": [:]])
+    guard session.teams?.visibleProject("p2") == nil, transport.sent.count == sent else { fail("Teams 29: P2 flat and zero sends") }
+    print("pi2-client-check: Teams 29 P2 — Edit no save; grandparent/carried list owner; inherited/no folder; no watcher agents; incoming share absent/named")
 }
