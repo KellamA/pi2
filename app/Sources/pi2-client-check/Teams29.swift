@@ -80,4 +80,5 @@ func checkTeams29() {
           !web.canReverse(in: project), !watch.canReverse(in: project), joined.canReverse(in: project),
           transport.sent.count == sent else { fail("Teams 29: model/level/origin; Open needs conversation (zero new sends)") }
     print("pi2-client-check: Teams 29 P1 — same name exact id; off/back/removal; model/level/origin; Open needs conversation")
+    checkTeams29WakeUps()
 }
