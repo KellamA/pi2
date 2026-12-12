@@ -30,7 +30,7 @@ import { isAttachmentBlock } from "./attachments.ts";
 import type { LocalSetup } from "./localengine.ts";
 import { endpointLister, FileModelsStore, type ListedModel, type ListedModels, listerFor, scrubListingText } from "./modellists.ts";
 import { separateStreamingCalls } from "./modelcalls.ts";
-import { plainProviderError } from "./providererror.ts";
+import { shortProviderError } from "./providererror.ts";
 import { placingPromptChanges } from "./promptchanges.ts";
 import { testSwitch } from "./testswitches.ts";
 import { THINKING_LEVELS } from "./thinkingretry.ts";
@@ -97,6 +97,8 @@ type ProviderRefresh = {
 export type RefreshResult = { at: number; providers: ProviderRefresh[] };
 const MAX_REFRESH_ADDITIONS = 500;
 const REFRESH_FAILED = "pi² could not refresh its list of models.";
+const ENDPOINT_CHANGED = "The endpoint changed while pi² was asking for its models.";
+const ENDPOINT_SAVE_WAIT_MS = 20_000;
 
 function saveModelsFile(path: string, value: unknown): void {
 	const temporary = `${path}.new`;
@@ -782,6 +784,8 @@ export class Providers {
 	readonly #endpointsPath: string;
 	#endpoints: EndpointConfig[];
 	readonly #savingEndpoints = new Map<string, Promise<EndpointConfig>>();
+	readonly #unconfirmedEndpointKeys = new Set<string>();
+	readonly #endpointSaveWaitMs: number;
 	readonly #refreshCredentials = new Map<string, RefreshCredential>();
 	readonly #deviceId: () => string;
 	/** Each built-in provider as the library made it, without the models added by hand: its catalog. */
@@ -808,9 +812,10 @@ export class Providers {
 		home: string,
 		credentials: CredentialStore,
 		deviceId: () => string,
-		options: { builtins?: typeof builtinModels; log?: (...parts: unknown[]) => void; hideNewModels?: (providerId: string, ids: readonly string[]) => void } = {},
+		options: { builtins?: typeof builtinModels; log?: (...parts: unknown[]) => void; hideNewModels?: (providerId: string, ids: readonly string[]) => void; endpointSaveWaitMs?: number } = {},
 	) {
 		this.#credentials = credentials;
+		this.#endpointSaveWaitMs = Math.min(ENDPOINT_SAVE_WAIT_MS, options.endpointSaveWaitMs ?? ENDPOINT_SAVE_WAIT_MS);
 		this.#deviceId = deviceId;
 		this.#log = options.log ?? (() => {});
 		this.#hideNewModels = options.hideNewModels ?? (() => { throw new Error("pi² could not save which new models to hide."); });
@@ -1139,13 +1144,26 @@ export class Providers {
 
 	async #refreshOne(id: string, storedOnly: boolean, signal: AbortSignal): Promise<ProviderRefresh | undefined> {
 		const endpointNow = () => this.#endpoints.find((e) => e.id === id);
+		const endpointFailed = (): ProviderRefresh => ({ id, name: endpointNow()?.name ?? id, asked: null, outcome: "failed", added: [], unplaced: [], why: ENDPOINT_CHANGED });
+		let deadline: number | undefined;
 		let endpoint: EndpointConfig | undefined, stored: Credential | undefined;
 		while (!signal.aborted) {
 			const saving = this.#savingEndpoints.get(id);
 			if (saving !== undefined) {
-				try { await saving; } catch { return; }
+				deadline ??= performance.now() + this.#endpointSaveWaitMs;
+				const remaining = deadline - performance.now();
+				if (remaining <= 0) return endpointFailed();
+				const cancelWait = new AbortController();
+				try {
+					const completed = await Promise.race([
+						saving.then(() => true, () => true),
+						pause(remaining, false, { signal: AbortSignal.any([signal, cancelWait.signal]), ref: false }).catch(() => false),
+					]);
+					if (!completed || signal.aborted || performance.now() >= deadline) return endpointFailed();
+				} finally { cancelWait.abort(); }
 				continue;
 			}
+			if (this.#unconfirmedEndpointKeys.has(id)) return endpointFailed();
 			endpoint = endpointNow();
 			try { stored = await this.#credentials.read(id, { signal }); } catch { return; }
 			if (!this.#savingEndpoints.has(id) && endpointNow() === endpoint) break;
@@ -1195,7 +1213,7 @@ export class Providers {
 				if (refreshed === undefined || refreshed.errors.has(id)) throw new Error(REFRESH_FAILED);
 				if (!(await stillConnected())) return;
 			}
-			if (endpoint !== undefined && (this.#savingEndpoints.has(id) || !this.#endpoints.includes(endpoint))) throw new Error("The endpoint changed while pi² was asking for its models.");
+			if (endpoint !== undefined && (this.#savingEndpoints.has(id) || !this.#endpoints.includes(endpoint))) throw new Error(ENDPOINT_CHANGED);
 			if (provider.refreshModels !== undefined) this.#giveWay(id);
 			if (listed !== undefined) {
 				const byId = new Map(listed.models.map((model) => [model.id, model]));
@@ -1208,7 +1226,7 @@ export class Providers {
 		} catch (error) {
 			if (signal.aborted || !(await stillConnected().catch(() => false))) return;
 			const why = error instanceof Error && error.message === REFRESH_FAILED ? REFRESH_FAILED
-				: plainProviderError(scrubListingText(error instanceof Error ? error.message : "", secrets)) || REFRESH_FAILED;
+				: shortProviderError(scrubListingText(error instanceof Error ? error.message : "", secrets)) || REFRESH_FAILED;
 			return { id, name, asked: result.asked, outcome: "failed", added: [], unplaced: [], why };
 		} finally {
 			this.#refreshCredentials.delete(id);
@@ -1501,14 +1519,14 @@ export class Providers {
 		if (name === "") throw new Error("Give the endpoint a name");
 		if (!/^https?:\/\/\S+$/.test(baseUrl)) throw new Error("The base URL must start with http:// or https://");
 		if (!ENDPOINT_APIS.includes(input.api as EndpointApi)) throw new Error(`Unknown API style: ${input.api}`);
-		const askedModels = input.models.filter((m) => typeof m?.id === "string" && m.id.trim() !== "");
+		const askedModels = input.models.filter((m) => typeof m.id === "string" && m.id.trim() !== "");
 		if (askedModels.length === 0) throw new Error("Add at least one model");
 		let id = input.id;
 		if (id === undefined) {
 			const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "endpoint";
 			id = `custom-${slug}`;
 			for (let n = 2; this.models.getProvider(id) !== undefined || this.#savingEndpoints.has(id); n++) id = `custom-${slug}-${n}`;
-		} else if (!this.#endpoints.some((e) => e.id === id) && !this.#savingEndpoints.has(id)) {
+		} else if (!this.#endpoints.some((e) => e.id === id)) {
 			throw new Error(`Unknown endpoint: ${id}`);
 		}
 		const endpointId = id;
@@ -1524,17 +1542,16 @@ export class Providers {
 				return { id, name, contextWindow, reasoning, vision, ...kept };
 			});
 			const config: EndpointConfig = { id: endpointId, name, baseUrl, api: input.api as EndpointApi, models };
-			const provider = endpointProvider(config);
 			this.#saveEndpoints([...this.#endpoints.filter((e) => e.id !== endpointId), config]);
+			this.models.setProvider(endpointProvider(config));
 			try {
-				if (input.key !== undefined && input.key.trim() !== "") {
-					await this.#credentials.modify(endpointId, async () => ({ type: "api_key", key: input.key!.trim() }));
-				}
+				if (input.key !== undefined && input.key.trim() !== "") await this.setKey(endpointId, input.key);
 			} catch (error) {
-				this.#saveEndpoints(this.#endpoints.flatMap((e) => e !== config ? [e] : previous === undefined ? [] : [previous]));
+				// A rejected write may have installed the key before failing. Don't ask with an unconfirmed pair.
+				this.#unconfirmedEndpointKeys.add(endpointId);
 				throw error;
 			}
-			this.models.setProvider(provider);
+			this.#unconfirmedEndpointKeys.delete(endpointId);
 			return config;
 		}).finally(() => {
 			if (this.#savingEndpoints.get(endpointId) === saving) this.#savingEndpoints.delete(endpointId);
@@ -1548,6 +1565,7 @@ export class Providers {
 		if (!this.#endpoints.some((e) => e.id === id)) throw new Error(`Unknown endpoint: ${id}`);
 		this.#saveEndpoints(this.#endpoints.filter((e) => e.id !== id));
 		this.models.deleteProvider(id);
+		this.#unconfirmedEndpointKeys.delete(id);
 		this.#refreshed.delete(id);
 		await this.#credentials.delete(id);
 	}

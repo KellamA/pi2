@@ -4,7 +4,7 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import type { Api, Model, ModelsStore, ModelsStoreEntry } from "@earendil-works/pi-ai";
-import { plainProviderError } from "./providererror.ts";
+import { plainProviderError, shortProviderError } from "./providererror.ts";
 
 /** A model as a provider lists it: its id, and what the provider says about it, when it does. */
 export type ListedModel = { id: string; name?: string; contextWindow?: number; maxTokens?: number; vision?: boolean; thinkingLevels?: string[] };
@@ -41,7 +41,20 @@ export function scrubListingText(value: string, secrets: readonly string[]): str
 		try { encoded = encodeURIComponent(secret); } catch {}
 		return [secret, encoded, JSON.stringify(secret).slice(1, -1)];
 	}));
-	const masked = [...variants].sort((a, b) => b.length - a.length).reduce((text, secret) => text.replaceAll(secret, "[hidden]"), value);
+	let masked = value;
+	if (masked.includes("\\u")) {
+		// Match mixed literal and escaped spellings without decoding model text. Mask the whole value, not its visible tail.
+		for (const secret of secrets) {
+			if (secret === "") continue;
+			const escaped = secret.split("").map((char) => {
+				const literal = char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+				const hex = char.charCodeAt(0).toString(16).padStart(4, "0").replace(/[a-f]/g, (digit) => `[${digit}${digit.toUpperCase()}]`);
+				return `(?:${literal}|\\\\u${hex})`;
+			}).join("");
+			masked = masked.replace(new RegExp(escaped, "g"), "[hidden]");
+		}
+	}
+	masked = [...variants].sort((a, b) => b.length - a.length).reduce((text, secret) => text.replaceAll(secret, "[hidden]"), masked);
 	return masked.replace(/https?:\/\/[^\s"'<>`\\]+/gi, "[address]").replace(/\?[^\s"'<>`\\]+|\b\w[\w.-]*=[^\s"'<>`\\]+/g, "[query]");
 }
 
@@ -49,22 +62,32 @@ const headerSecrets = (headers: Record<string, string>): string[] => Object.entr
 	// Codex's fixed client name is public; "pi" is also part of legitimate names and pi²'s own errors.
 	name === "originator" && value === "pi" ? [name] : [name, value.trim(), value.trim().replace(/^Bearer\s+/i, "")]);
 
-function scrubErrorBody(body: string, headers: Record<string, string>): string {
-	const secrets = headerSecrets(headers);
-	// Some bodies include a status line before the JSON. Decode it here, not in the formatter after the scrub.
-	for (const start of new Set([0, body.indexOf("{")])) {
-		if (start < 0) continue;
-		try {
-			const parsed = JSON.parse(body.slice(start));
-			const error = parsed?.error !== null && typeof parsed?.error === "object" ? parsed.error : parsed;
-			const type = typeof error?.type === "string" && error.type !== "error" ? error.type : typeof error?.code === "string" ? error.code : "";
-			const message = typeof error?.message === "string" ? error.message : "";
-			const decoded = typeof parsed === "string" ? parsed : [type, message].filter(Boolean).join(": ");
-			// If the JSON has no provider sentence, don't quote its arbitrary fields.
-			return scrubListingText(`${body.slice(0, start)}${decoded}`, secrets);
-		} catch {}
+function decodeErrorBody(body: string): string {
+	const head: string[] = [];
+	// Providers can wrap a JSON error in another message, with a status line before either object.
+	for (;;) {
+		body = body.trim();
+		let start = 0;
+		let parsed: unknown;
+		try { parsed = JSON.parse(body); } catch {
+			start = body.indexOf("{");
+			if (start <= 0) break;
+			try { parsed = JSON.parse(body.slice(start)); } catch { break; }
+		}
+		if (start > 0) head.push(body.slice(0, start).trimEnd());
+		if (typeof parsed === "string") {
+			body = parsed;
+			continue;
+		}
+		const record = parsed as { error?: unknown; type?: unknown; code?: unknown; message?: unknown } | null;
+		const error = record?.error !== null && typeof record?.error === "object" ? record.error as typeof record : record;
+		const type = typeof error?.type === "string" && error.type !== "error" ? error.type : typeof error?.code === "string" ? error.code : "";
+		if (type !== "") head.push(`${type}:`);
+		// If the JSON has no provider sentence, don't quote its arbitrary fields.
+		body = typeof error?.message === "string" ? error.message : "";
+		if (body === "") break;
 	}
-	return scrubListingText(body, secrets);
+	return [...head, body].filter(Boolean).join(" ");
 }
 
 function listing(models: ListedModel[], headers: Record<string, string>, forRefresh?: true, complete = true): ListedModels {
@@ -72,9 +95,11 @@ function listing(models: ListedModel[], headers: Record<string, string>, forRefr
 	const secrets = headerSecrets(headers);
 	return {
 		models: models.flatMap((model) => {
-			if (scrubListingText(model.id, secrets) !== model.id || /^(?:sk|pk|rk)-[\w-]{8,}$/i.test(model.id)) return [];
-			const name = model.name === undefined ? undefined : plainProviderError(scrubListingText(model.name, secrets));
-			return [{ ...model, name: name || undefined }];
+			const withoutControls = (value: string) => value.replace(/\p{Cc}/gu, "");
+			const id = withoutControls(model.id);
+			if (scrubListingText(model.id, secrets) !== model.id || scrubListingText(id, secrets) !== id || /^(?:sk|pk|rk)-[\w-]{8,}$/i.test(id)) return [];
+			const name = model.name === undefined ? undefined : scrubListingText(withoutControls(scrubListingText(model.name, secrets)), secrets).trim().slice(0, 300);
+			return [{ ...model, id: id.slice(0, 300), name: name || undefined }];
 		}),
 		complete,
 	};
@@ -101,7 +126,7 @@ async function getJson(url: string, headers: Record<string, string>, signal: Abo
 	}
 	if (!response.ok) {
 		const body = await response.text().catch(() => "");
-		const said = plainProviderError(forRefresh ? scrubErrorBody(body, headers) : body, 240);
+		const said = forRefresh ? shortProviderError(scrubListingText(decodeErrorBody(body), headerSecrets(headers)), 240) : plainProviderError(body, 240);
 		const refused = response.status === 401 || response.status === 403 || response.status === 404;
 		const hint = refused ? ". It may not let this key or sign-in list its models: add a model by its id instead." : "";
 		throw new ModelListAnswerError(`${who} answered ${response.status}${said === "" ? "" : `: ${said.replace(/[.\s]+$/, "")}`}${hint}`);
@@ -179,7 +204,7 @@ function anthropicLister(baseUrl: string, who: string, signedIn: boolean): Liste
 				const body = (await getJson(`${base}?limit=1000${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`, headers, askSignal(signal), who, auth.forRefresh)) as { data?: unknown; has_more?: unknown; last_id?: unknown };
 				if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
 				for (const model of body.data as Record<string, unknown>[]) {
-					if (typeof model.id !== "string" || model.lifecycle === "retired") continue;
+					if (typeof model.id !== "string" || (model.type !== undefined && model.type !== "model") || model.lifecycle === "retired") continue;
 					const capabilities = (model.capabilities ?? {}) as { image_input?: { supported?: unknown }; effort?: Record<string, unknown>; thinking?: { supported?: unknown } };
 					const efforts = capabilities.effort === undefined ? [] : Object.keys(capabilities.effort).filter((key) => (capabilities.effort![key] as { supported?: unknown })?.supported === true);
 					found.push({

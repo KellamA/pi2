@@ -33,7 +33,7 @@ let codexReply: "list" | "refuse-ceiling" | "not-json" | "no-models" | "refuse-b
 const refreshKey = "opaque-fixture-secret";
 const refreshHeader = "private-header-value";
 const echoedKey = "sk-abcdefghijklmnopqrstuvwxyz123456";
-let bulk: unknown[] | "fail" | "escaped-fail" = [];
+let bulk: unknown[] | "fail" | "escaped-fail" | "nested-fail" = [];
 let prefixError = false;
 let bulkMore = false;
 let codexOnlyAstra = false;
@@ -49,6 +49,7 @@ function deferred<T>() {
 }
 const gate = () => ({ started: deferred<void>(), release: deferred<void>() });
 let keyWrite: ReturnType<typeof gate> | undefined;
+let keyWriteError: Error | undefined;
 let held: (ReturnType<typeof gate> & { path: string }) | undefined;
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 let endpointModels: unknown[] = [{ id: "already" }, { id: "endpoint-fresh", name: "Fresh Endpoint", context_length: 4000, max_tokens: 500, vision: true, thinking_levels: ["off", "high"] }];
@@ -93,6 +94,7 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 			data: [
 				{ type: "model", id: "claude-opus-6", display_name: "Claude Opus 6", max_input_tokens: 1_000_000, max_tokens: 128_000, capabilities: { image_input: { supported: true }, thinking: { supported: true }, effort: { low: { supported: true }, high: { supported: true }, max: { supported: true } } }, lifecycle: "active" },
 				{ type: "model", id: "claude-opus-1", display_name: "Claude Opus 1", lifecycle: "retired" },
+				{ type: "not-a-model", id: "claude-opus-99" },
 			],
 			has_more: true,
 			last_id: "claude-opus-1",
@@ -113,6 +115,10 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 		if (bulk === "escaped-fail") {
 			const message = JSON.stringify({ error: { message: `${"word ".repeat(prefixError ? 44 : 46)}${refreshKey}` } }).replace(refreshKey, `\\u006f${refreshKey.slice(1)}`);
 			return response.writeHead(403, { "content-type": "application/json" }).end(prefixError ? `Error: ${message}` : message);
+		}
+		if (bulk === "nested-fail") {
+			const nested = JSON.stringify({ message: `${"word ".repeat(46)}${refreshKey}` }).replace(refreshKey, `\\u006f${refreshKey.slice(1)}`);
+			return json(response, 403, { error: { message: nested } });
 		}
 		return json(response, 200, { data: bulk, has_more: bulkMore });
 	}
@@ -165,7 +171,9 @@ const credentials = new class extends InMemoryCredentialStore {
 			pending.started.resolve();
 			await pending.release.promise;
 		}
-		return super.modify(...args);
+		const result = await super.modify(...args);
+		if (args[0] === "custom-endpoint" && keyWriteError !== undefined) throw keyWriteError;
+		return result;
 	}
 }();
 const open = () => new Providers(home, credentials, () => "device", { builtins: standIns });
@@ -235,7 +243,7 @@ await test("Codex reports only the second answer when both requests are refused"
 await credentials.modify("anthropic", async () => ({ type: "api_key", key: "sk-ant-key" }));
 asked.length = 0;
 let listing = await providers.askProvider("anthropic");
-assert.deepEqual(listing.models.map((m) => [m.id, m.known]), [["claude-opus-6", false], ["claude-opus-5-5", true]]);
+assert.deepEqual(listing.models.map((m) => [m.id, m.known]), [["claude-opus-6", false], ["claude-opus-5-5", true]], "retired models and entries explicitly not of type model are omitted");
 assert.deepEqual(asked.map((a) => [a.path, a.headers["x-api-key"], a.headers["anthropic-version"], a.headers.authorization]), [
 	["/anthropic/v1/models?limit=1000", "sk-ant-key", "2023-06-01", undefined],
 	["/anthropic/v1/models?limit=1000&after_id=claude-opus-1", "sk-ant-key", "2023-06-01", undefined],
@@ -310,9 +318,10 @@ step("the catalogs the library refreshes itself are refreshed at start and on as
 try {
 	const settings: { hiddenModels: Record<string, string[]> } = { hiddenModels: { bulk: ["bulk-1"] } };
 	const lines: string[] = [];
-	const setup = () => {
+	const setup = (endpointSaveWaitMs?: number) => {
 		const p = new Providers(home, credentials, () => "device", {
 			builtins: standIns,
+			endpointSaveWaitMs,
 			log: (...parts) => lines.push(parts.join(" ")),
 			hideNewModels: (id, ids) => { settings.hiddenModels[id] = [...new Set([...settings.hiddenModels[id] ?? [], ...ids])]; },
 		});
@@ -394,6 +403,24 @@ try {
 	providers.removeModel("google", "gemini-9-pro");
 	assert.deepEqual(resultOf(await providers.refresh({ id: "google" }), "google").added, [], "scrub the raw id before dropping the Google models/ prefix");
 	await credentials.delete("google");
+	bulk = [{ id: "bulk-990", name: `{"message":"\\u0070${refreshHeader.slice(1)}"}\u0001` }];
+	const literalName = await providers.refresh({ id: "bulk" });
+	assert.deepEqual(resultOf(literalName, "bulk").added, [{ id: "bulk-990", name: '{"message":"[hidden]"}' }]);
+	bulk = "nested-fail";
+	const checked = deferred<RefreshResult>();
+	const nestedLogs: string[] = [];
+	const stopNested = startDailyRefresh({ refreshStored: (signal) => providers.refresh({ id: "bulk" }, signal) }, {
+		log: (line) => nestedLogs.push(line), onRefreshed: checked.resolve,
+	});
+	try {
+		const nestedRefusal = await checked.promise;
+		assert.match(resultOf(nestedRefusal, "bulk").why!, /\[hidden\]/);
+		const output = JSON.stringify([literalName, nestedRefusal, await providersEvent(), nestedLogs, JSON.parse(readFileSync(join(home, "added-models.json"), "utf8"))]);
+		for (const secret of [refreshKey, refreshHeader]) {
+			for (let i = 0; i + 8 <= secret.length; i++) assert.ok(!output.includes(secret.slice(i, i + 8)), "a decoded secret fragment was published or saved");
+		}
+	} finally { stopNested(); }
+	providers.removeModel("bulk", "bulk-990");
 	step("the request's actual header values are scrubbed from decoded errors and from result, event and saved models");
 
 	const before = await row("bulk-2");
@@ -552,6 +579,42 @@ try {
 	assert.deepEqual(saved.models.map((m) => [m.found, m.new, m.unlisted, m.maxTokens, m.thinkingLevels]), [[undefined, undefined, undefined, undefined, undefined], ["refresh", undefined, true, 500, ["off", "high"]]]);
 	assert.equal((await row("endpoint-fresh"))?.name, "Edited endpoint model");
 	assert.throws(() => providers.removeModel(endpoint.id, "already"), /was not added by hand/);
+
+	const failure = new Error("credential index fixture write failed after replacing the key");
+	keyWriteError = failure;
+	const unconfirmed = { ...changedEndpoint, baseUrl: endpoint.baseUrl, key: "possibly-written-fixture-key" };
+	try {
+		await assert.rejects(providers.saveEndpoint(unconfirmed), (error) => error === failure);
+	} finally { keyWriteError = undefined; }
+	assert.equal(providers.models.getModel(endpoint.id, "already")?.baseUrl, endpoint.baseUrl);
+	assert.equal(JSON.parse(readFileSync(endpointFile, "utf8")).find((e: { id: string }) => e.id === endpoint.id).baseUrl, endpoint.baseUrl);
+	const skipped = { id: endpoint.id, name: endpoint.name, asked: null, outcome: "failed", added: [], unplaced: [], why: "The endpoint changed while pi² was asking for its models." };
+	asked.length = 0;
+	assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
+	assert.equal(asked.length, 0);
+	await providers.saveEndpoint(changedEndpoint);
+	assert.equal(resultOf(await providers.refresh({ id: endpoint.id }), endpoint.id).outcome, "same");
+	assert.deepEqual(asked.map((a) => [a.path, a.headers.authorization]), [["/endpoint-edited/v1/models", "Bearer endpoint-new-fixture-key"]]);
+
+	providers = setup(10);
+	const stuck = gate();
+	keyWrite = stuck;
+	asked.length = 0;
+	const stuckSave = providers.saveEndpoint(changedEndpoint);
+	try {
+		await stuck.started.promise;
+		const abort = new AbortController();
+		let guard: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const tooLong = new Promise<never>((_, reject) => { guard = setTimeout(() => reject(new Error("a stuck save pinned the round")), 1000); });
+			const cancelled = providers.refresh({ id: endpoint.id }, abort.signal);
+			abort.abort();
+			assert.deepEqual((await Promise.race([cancelled, tooLong])).providers, [skipped]);
+			const expired = providers.refresh({ id: endpoint.id });
+			assert.deepEqual((await Promise.race([expired, tooLong])).providers, [skipped]);
+		} finally { clearTimeout(guard); }
+		assert.equal(asked.length, 0);
+	} finally { keyWrite = undefined; stuck.release.resolve(); await stuckSave; }
 	providers.removeModel(endpoint.id, "endpoint-fresh");
 	assert.equal(await row("endpoint-fresh"), undefined);
 	step("a round adds at most 500 per provider; a custom endpoint keeps its own additions and honors an empty list");
