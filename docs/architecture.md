@@ -272,6 +272,7 @@ A development build measures this when asked: see [Measuring the app's speed](de
 | `src/teamplans.ts` | The inert team-plan wire types, widening marks from the engine's reach rules, and omission of hidden entries from already visible plans ([projects.md](projects.md#157-checks-and-when-each-is-made), 15.7). No plan store or feature registration in part 1 of #1386. |
 | `src/teamplanstore.ts` | The unwired `pi2.teamPlans` store: deduplicates inert drafts, keeps exact item receipts, withdraws invalid drafts and retains compact results for visible replay ([projects.md](projects.md#153-documents), 15.3 and 15.7). |
 | `src/teamtool.ts` | The unwired `pi2.handoffs` store: one commit for a hand-off, its message and the tool task's replay receipt, with retention and never-reused ids ([projects.md](projects.md#153-documents), 15.3). |
+| `src/teamwake.ts` | Unwired team wake envelopes and receipt-based entry assembly, with attributed wake text separate from the apps' metadata ([projects.md](projects.md#delivering-messages-asks-and-reports-piece-12), 15.8). |
 | `src/teamtemplates.ts` | Expands Watcher, Team lead and Blank to inert drafts, without reading settings, copying reach or registering a feature ([projects.md](projects.md#157-checks-and-when-each-is-made), 15.7). |
 | `src/archive.ts` | Archiving and deleting conversations, and archiving what has gone unused. See [archive.md](archive.md) |
 | `src/knowledge.ts` | A project's instructions file, an agent's memory, and chat mode's |
