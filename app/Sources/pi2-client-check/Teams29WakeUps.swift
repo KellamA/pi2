@@ -92,4 +92,91 @@ func checkTeams29WakeUps() {
     transport.play(#"{"event":"teams","preview":false,"projects":{}}"#)
     guard session.teams?.visibleProject("p9") == nil, transport.sent.count == sent else { fail("Teams 29 P9: preview off / zero sends") }
     print("pi2-client-check: Teams 29 P9 — each kind/standing, reason first; third failure/pending/hour; count not arg sentinel, absent spec")
+    checkTeams29WakeControls()
+}
+
+@MainActor
+private func checkTeams29WakeControls() {
+    let data = try! Data(contentsOf: URL(fileURLWithPath: "Sources/pi2-client-check/Fixture/teams-29/p10.json"))
+    let transport = Loopback()
+    let session = EngineSession<NoDraft>()
+    session.connect(transport)
+    let sent = transport.sent.count
+    var wire = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+    func play() { transport.play(String(decoding: try! JSONSerialization.data(withJSONObject: wire), as: UTF8.self)) }
+    play()
+    guard let project = session.teams?.visibleProject("p10"), let rows = project.wakeups, rows.count == 7 else {
+        fail("Teams 29 P10: read fixture")
+    }
+    let (build, command, work, asking, unallowed, tool, review) = (rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6])
+    func exact(_ actual: [String: Any]?, _ expected: String) -> Bool {
+        guard let actual, let expected = try? JSONSerialization.jsonObject(with: Data(expected.utf8)) as? [String: Any]
+        else { return false }
+        return NSDictionary(dictionary: actual).isEqual(to: expected)
+    }
+    let on = LeadWakeActions.Intent.toggle(true)
+    let run = LeadWakeActions.Intent.run(confirmLimit: nil)
+    let cmd = on.request(for: command, paused: nil)
+    let tls = on.request(for: tool, paused: nil)
+    guard cmd?.method == "wakeups.save", tls?.method == "wakeups.save",
+          exact(cmd?.params, #"{"wakeup":{"id":"deploy","on":true}}"#),
+          exact(tls?.params, #"{"wakeup":{"id":"alerts","on":true}}"#), on.request(for: build, paused: nil) == nil
+    else { fail("Teams 29 P10: both short shapes/fresh card (request)") }
+    var p10 = (wire["projects"] as! [String: [String: Any]])["p10"]!
+    var wakes = p10["wakeups"] as! [[String: Any]]
+    for (index, card) in [(1, "n-command"), (5, "n-tool")] {
+        wakes[index].merge(["on": true, "asking": card, "revision": 2, "offBecause": NSNull()]) { _, new in new }
+    }
+    p10["wakeups"] = wakes
+    wire["projects"] = ["p10": p10]
+    play()
+    for (index, card) in [(1, "n-command"), (5, "n-tool")] {
+        guard let fresh = session.teams?.visibleProject("p10")?.wakeups?[index], fresh.asking == card,
+              !fresh.allowed, LeadWakeWords.standing(fresh) == "Waits for your Allow under Needs you",
+              run.request(for: fresh, paused: nil) == nil else { fail("Teams 29 P10: both short shapes/fresh card (committed event)") }
+    }
+    print("pi2-client-check: Teams 29 P10 — both short shapes/fresh card")
+
+    let old = on.request(for: command, paused: nil, shortSave: false)
+    guard old?.method == "wakeups.save", exact(old?.params,
+        #"{"wakeup":{"id":"deploy","projectId":"p10","team":"t-web","title":"Deploy status","words":"Look at the deploy.","kind":"command","spec":{"command":"printf fixture","variables":[],"when":"changed"},"every":5,"tell":"fired","on":true}}"#),
+        LeadWakeActions.needsToolEditor(tool, shortSave: false), !LeadWakeActions.needsToolEditor(tool, shortSave: true),
+        on.request(for: tool, paused: nil, shortSave: false) == nil
+    else { fail("Teams 29 P10: old full command vs tool opens with no save") }
+    print("pi2-client-check: Teams 29 P10 — old full command vs tool opens with no save")
+
+    let saved = on.request(for: work, paused: nil)
+    guard saved?.method == "wakeups.save", exact(saved?.params,
+        #"{"wakeup":{"id":"work","projectId":"p10","team":"t-web","title":"Review changes","words":"A note for the person.","kind":"work","spec":{"list":"gh:example/web","events":["itemOpened","pullOpened","labelAdded"]},"every":5,"tell":"fired","on":true}}"#)
+    else { fail("Teams 29 P10: work exact spec") }
+    print("pi2-client-check: Teams 29 P10 — work exact spec")
+
+    let deleting = LeadWakeActions.Intent.delete(confirmed: true).request(for: work, paused: nil)
+    let off = LeadWakeActions.Intent.toggle(false).request(for: asking, paused: nil)
+    let name = project.activeTeams.first { $0.id == review.team && $0.paused != nil }?.confirmedName
+    let test = "delete cancel; off/asking/unallowed/paused no run; exact confirmLimit retry/error"
+    guard LeadWakeActions.Intent.delete(confirmed: false).request(for: work, paused: nil) == nil,
+          deleting?.method == "wakeups.delete", exact(deleting?.params, #"{"id":"work"}"#),
+          off?.method == "wakeups.turnOff", exact(off?.params, #"{"id":"mail"}"#),
+          [command, asking, unallowed].allSatisfy({ run.request(for: $0, paused: nil) == nil }),
+          name == "Release review", run.request(for: review, paused: name) == nil,
+          LeadWakeActions.runHelp(review, paused: name) == "Release review is paused: resume it first.",
+          LeadWakeActions.runHelp(command, paused: nil) == "Turn it on and allow it first.",
+          LeadWakeActions.runHelp(asking, paused: nil) == "Allow it under Needs you first."
+    else { fail("Teams 29 P10: \(test) (action gates)") }
+    let error = EngineError(message: "Past the project's limit: Today’s spending.", data: ["limit": .object([
+        "id": .string("limit-1"), "limit": .string("dailySpend"), "reason": .string("Today’s spending")])])
+    let limit = run.limit(after: error)
+    let retry = LeadWakeActions.Intent.run(confirmLimit: limit?.id)
+    let first = run.request(for: build, paused: nil)
+    let second = retry.request(for: build, paused: nil)
+    let refusal = EngineError(message: "This wake-up is running now.")
+    transport.play(#"{"event":"teams","preview":false,"projects":{}}"#)
+    guard first?.method == "wakeups.runNow", exact(first?.params, #"{"id":"build"}"#),
+          second?.method == first?.method, exact(second?.params, #"{"id":"build","confirmLimit":"limit-1"}"#),
+          limit?.reason == "Today’s spending", retry.limit(after: error) == nil, run.limit(after: refusal) == nil,
+          retry.request(for: asking, paused: nil) == nil, session.teams?.visibleProject("p10") == nil,
+          session.teams?.visibleProject("flat") == nil, transport.sent.count == sent
+    else { fail("Teams 29 P10: \(test) (limit and refusal)") }
+    print("pi2-client-check: Teams 29 P10 — \(test)")
 }
