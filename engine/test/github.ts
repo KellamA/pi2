@@ -1415,6 +1415,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const assertCommands = (from: number, argv: string[][], cwd: string) =>
 			assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args, cwd]).sort(), argv.map((args) => [args, cwd]).sort());
 		const started = () => readFileSync(`${state}.started`, "utf8");
+		const held = (name: string) => until(`the stand-in holds ${name}`, () => existsSync(`${state}.blocked.${name}`));
 		const repositories = JSON.stringify(repos());
 		const count = calls().length;
 		await readGithubList(a, true);
@@ -1445,7 +1446,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const blocked = readGithubList(inherited);
 		let shared: Promise<void> | undefined;
 		try {
-			await hold("team-list");
+			await held("team-list");
 			shared = readGithubList(b);
 			let aAnswered = false;
 			void readGithubList(a).then(() => { aAnswered = true; });
@@ -1483,7 +1484,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const beforeDetach = calls().length, bytesBeforeDetach = disk();
 		const stale = assert.rejects(readGithubList(b, true), { constructor: GithubListRefusal, message: `Unknown list: ${bList}` });
 		try {
-			await hold("detach-list");
+			await held("detach-list");
 			await changeOwner((row) => { row.list = "own"; });
 		} finally {
 			letGo("detach-list");
