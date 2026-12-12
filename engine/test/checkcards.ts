@@ -224,7 +224,7 @@ test("lifecycle disallow withdraws saved cards and kills receipts, only in the a
 	const keys = [approved.wakeupId, other.id].map((ref) => `wakeup:${ref}:fixture`);
 	await f.commit(async (tx) => {
 		for (const [i, ref] of [approved.wakeupId, other.id].entries()) {
-			await arriveIn(tx, f.ids.current, { key: keys[i]!, kind: "wakeup", label: "fixture", ended: "fired", ref });
+			await arriveIn(tx, f.ids.current, { key: keys[i]!, kind: "wakeup", label: "fixture", ended: "fired", ref, text: "fixture" });
 		}
 	});
 	const queued = () => f.commit(async (tx) => (await tx.doc(Wakes)).arrived[f.ids.current]?.map(({ key }) => key));
@@ -354,6 +354,7 @@ test("proposal author is fixed on the first card, id-only turn-on and later edit
 		return card;
 	};
 	const card = await attributed(id), wakeupId = card.wakeupId;
+	f.frameRecords.library.conversations[f.ids.current]!.agentId = lead;
 	assert.deepEqual(await f.answer(card), {});
 	const installed = (await f.row(wakeupId))!;
 	assert.deepEqual(installed.createdBy, { kind: "proposal", need: id, proposer: author });
