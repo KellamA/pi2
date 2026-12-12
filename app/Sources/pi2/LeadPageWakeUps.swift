@@ -7,26 +7,35 @@ struct LeadPageWakeUps: View {
     let model: AppModel
     let project: TeamsRow
     let team: TeamRow
+    let isSelected: () -> Bool
 
     @State private var prompt: Prompt?
     @State private var pending: UUID?
+    @State private var generation = UUID()
+    @State private var reading: LeadWakeDetailRead?
+    @State private var details: [WakeUpRow] = []
 
     private var engine: EngineClient { model.engine }
+    private var route: LeadPageRoute { LeadPageRoute(projectID: team.projectId, teamID: team.id) }
     private var picture: LeadWakePicture.Sample? { LeadWakePicture.sample(team.projectId, in: engine.dataFolder) }
 
     var body: some View {
         if engine.session.teams?.preview == true {
             let source = picture?.project ?? project
             let rows = LeadWakeWords.rows(in: source, team: team)
+            let detailed = reading?.accepts(input) == true ? details : []
+            // Older Mac decoders drop spec-free checks. A list-only row is for reading, not acting.
+            let listOnly = detailed.filter { row in !rows.contains { $0.id == row.id } }
+            let displayed = rows + listOnly
             VStack(alignment: .leading, spacing: 8) {
                 Text("Wake-ups").sectionLabel().accessibilityAddTraits(.isHeader)
-                ForEach(rows) { row in
+                ForEach(displayed) { row in
+                    let detail = detailed.first { $0.id == row.id && $0.kind == row.kind &&
+                        $0.revision == row.revision && $0.updatedAt == row.updatedAt && $0.on == row.on }
                     Divider()
-                    wake(row)
+                    wake(row, details: detail, actionable: !listOnly.contains { $0.id == row.id })
                 }
-                // The current Mac decoder can drop check rows whose event omitted their spec.
-                // Don't say there are no checks when the event cannot establish that.
-                if !rows.contains(where: LeadWakeWords.isCheck) {
+                if !displayed.contains(where: LeadWakeWords.isCheck) {
                     Text("No check details in this reading.").foregroundStyle(Theme.tx2)
                 }
                 Text(verbatim: LeadWakeWords.builtIn(above: above))
@@ -35,6 +44,12 @@ struct LeadPageWakeUps: View {
             .font(.callout)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
+            .task(id: generation) { [generation] in await refresh(generation) }
+            .onDisappear {
+                generation = UUID()
+                reading = nil
+                details = []
+            }
             .alert(prompt?.title ?? "", isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } }),
                    presenting: prompt) { prompt in
                 switch prompt {
@@ -55,14 +70,38 @@ struct LeadPageWakeUps: View {
         }
     }
 
-    private func wake(_ row: WakeUpRow) -> some View {
+    private var input: LeadWakeDetailRead.Input? {
+        let event = engine.session.teams
+        guard event?.preview == true, engine.session.status == .connected,
+              let transport = engine.session.transport else { return nil }
+        return LeadWakeDetailRead.Input(route: route, event: picture?.event ?? event,
+                                       connection: ObjectIdentifier(transport), selected: isSelected() &&
+                                       model.shownProject == route.projectID && model.hubs.tab(route.projectID) == .teams)
+    }
+
+    private func refresh(_ generation: UUID) async {
+        guard generation == self.generation, !Task.isCancelled else { return }
+        let reading = LeadWakeDetailRead(watching: { input }) {
+            if self.generation == generation { self.generation = UUID() }
+        }
+        self.reading = reading
+        details = []
+        guard let target = reading.input else { return }
+        let reply: JSONValue?
+        if let picture { reply = picture.reply }
+        else { reply = try? await engine.call(LeadWakeDetailRead.method, LeadWakeDetailRead.params) }
+        guard let reply, !Task.isCancelled, generation == self.generation, reading.accepts(input) else { return }
+        details = LeadWakeDetailRead.decode(reply, for: target.route)
+    }
+
+    private func wake(_ row: WakeUpRow, details: WakeUpRow?, actionable: Bool) -> some View {
         let kind = LeadWakeWords.kind(row)
         let author = row.createdBy.kind == "proposal" ? "in an agent's words" : nil
         let every = LeadWakeWords.every(row)
-        let standing = LeadWakeWords.standing(row)
-        let last = LeadWakeWords.lastLook(row)
+        let standing = LeadWakeWords.standing(row, details: details)
+        let last = LeadWakeWords.lastLook(row, details: details)
         let tell = LeadWakeWords.tell(row)
-        let detail = LeadWakeWords.detail(row, folder: team.folderNow, name: { id in
+        let detail = LeadWakeWords.detail(details ?? row, folder: team.folderNow, name: { id in
             row.kind == "tool" ? engine.mcpServers.first { $0.id == id }?.name : listName(id)
         }) ?? (LeadWakeWords.isCheck(row) ? "Check details are not available here." : nil)
         let hour = LeadWakeWords.hour(row)
@@ -72,6 +111,7 @@ struct LeadPageWakeUps: View {
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .top, spacing: 8) {
                 wakeSwitch(row, label: [author, row.title].compactMap { $0 }.joined(separator: ", "))
+                    .disabled(!actionable)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(verbatim: row.title).italic(author != nil).fontWeight(.semibold)
@@ -89,7 +129,7 @@ struct LeadPageWakeUps: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: spoken))
             }
-            wakeButtons(row)
+            wakeButtons(row).disabled(!actionable)
         }
         .accessibilityElement(children: .contain)
     }
@@ -204,33 +244,41 @@ struct LeadPageWakeUps: View {
     }
 }
 
-/// P1's board fixture still lacks an audience. Read the detailed sample for these rows only,
-/// only in a throwaway copy. Live rows stay on the existing `teams` event path (no extra request).
+/// P1's board fixture still lacks an audience. Read this sample for these rows only,
+/// only in a throwaway copy. A sample never sends a list request or changes a wake-up.
 @MainActor
 private enum LeadWakePicture {
     struct Sample {
         let project: TeamsRow
+        let event: TeamsEvent
         let state: String?
         let wakeID: String?
+        let reply: JSONValue?
     }
 
     private struct Setting: Decodable { let state, wakeID: String? }
+    private struct DetailFixture: Decodable { let summary: TeamsEvent; let reply: JSONValue? }
     private static var read = false
     private static var event: TeamsEvent?
     private static var setting: Setting?
+    private static var reply: JSONValue?
 
     static func sample(_ id: String, in folder: URL) -> Sample? {
         guard Bundle.main.bundleIdentifier?.hasPrefix("dev.pi2.app.test-") == true else { return nil }
         if !read {
             read = true
-            let data = (try? Data(contentsOf: folder.appendingPathComponent("lead-page-p10.json"))) ??
-                (try? Data(contentsOf: folder.appendingPathComponent("lead-page-p9.json")))
-            if let data {
+            if let data = try? Data(contentsOf: folder.appendingPathComponent("lead-page-p12.json")),
+               let fixture = try? TeamWireAudience.mac.decoder().decode(DetailFixture.self, from: data) {
+                event = fixture.summary
+                reply = fixture.reply
+            } else if let data = (try? Data(contentsOf: folder.appendingPathComponent("lead-page-p10.json"))) ??
+                (try? Data(contentsOf: folder.appendingPathComponent("lead-page-p9.json"))) {
                 event = try? TeamWireAudience.mac.decoder().decode(TeamsEvent.self, from: data)
                 setting = try? JSONDecoder().decode(Setting.self, from: data)
             }
         }
-        return event?.visibleProject(id).map { Sample(project: $0, state: setting?.state, wakeID: setting?.wakeID) }
+        guard let event, let project = event.visibleProject(id) else { return nil }
+        return Sample(project: project, event: event, state: setting?.state, wakeID: setting?.wakeID, reply: reply)
     }
 }
 #endif
