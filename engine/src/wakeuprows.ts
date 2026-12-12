@@ -40,6 +40,7 @@ export async function wakePlacementsIn(tx: Tx, id: number, now = Date.now()): Pr
 				if (message !== undefined && Number.isSafeInteger(message.timestamp) && message.timestamp < cut) return placements;
 				if (entry.kind !== WAKE_ENTRY) continue;
 				const data = record(entry.data);
+				if (data?.findDelivery === true) continue;
 				const automatic = data?.automatic === true;
 				const wakeups = new Set<string>();
 				if (Array.isArray(data?.items)) for (const item of data.items) {

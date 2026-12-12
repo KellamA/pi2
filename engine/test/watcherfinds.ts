@@ -89,7 +89,7 @@ test("a 4,000-unit oldest find is given whole and followed by the singular line"
 	const whole = "😀".repeat(2_000);
 	const later = find(2, "later");
 	assert.deepEqual(takeWatcherFinds(Object.freeze([find(1, whole), later])), {
-		text: `${whole}\nand 1 more find, given at your next wake`, pending: [later],
+		text: `${whole}\nand 1 more find, given at your next wake`, pending: [later], given: [find(1, whole)],
 	});
 });
 
@@ -97,7 +97,7 @@ test("only entry text counts toward the limit, not the blank line or the plural 
 	const first = "x".repeat(3_996) + "😀";
 	const later = [find(2, "later"), find(2, "last")];
 	assert.deepEqual(takeWatcherFinds([find(1, first), find(1, " x"), ...later]), {
-		text: `${first}\n\n x\nand 2 more finds, given at your next wake`, pending: later,
+		text: `${first}\n\n x\nand 2 more finds, given at your next wake`, pending: later, given: [find(1, first), find(1, " x")],
 	});
 });
 
@@ -105,16 +105,16 @@ test("the first find that does not fit stops the wake; the next wake gives the r
 	const first = "x".repeat(3_999);
 	const rest = [find(2, "😀"), find(2, "z")];
 	const wake = takeWatcherFinds([find(1, first), ...rest]);
-	assert.deepEqual(wake, { text: `${first}\nand 2 more finds, given at your next wake`, pending: rest });
+	assert.deepEqual(wake, { text: `${first}\nand 2 more finds, given at your next wake`, pending: rest, given: [find(1, first)] });
 	const next = takeWatcherFinds(wake.pending);
-	assert.deepEqual(next, { text: "😀\n\nz", pending: [] });
-	assert.deepEqual(takeWatcherFinds(next.pending), { text: "", pending: [] });
+	assert.deepEqual(next, { text: "😀\n\nz", pending: [], given: rest });
+	assert.deepEqual(takeWatcherFinds(next.pending), { text: "", pending: [], given: [] });
 });
 
 test("a chunk's attribution counts when it is given, not just when it is queued", () => {
 	const queued = queueWatcherFind([], find(1, "x".repeat(4_001)), "Web");
 	assert.deepEqual(takeWatcherFinds([find(0, "y"), ...queued.pending]), {
-		text: "y\nand 2 more finds, given at your next wake", pending: queued.pending,
+		text: "y\nand 2 more finds, given at your next wake", pending: queued.pending, given: [find(0, "y")],
 	});
 });
 
