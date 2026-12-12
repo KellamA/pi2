@@ -2,6 +2,8 @@
 // model, and a stand-in gh (gh-stand-in.mjs) that keeps its repositories in a file and never reaches the network.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
@@ -17,7 +19,7 @@ import { Changes } from "../src/changes.ts";
 import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { Github, github, githubListNote, GithubListRefusal, pull, readGithubList, readListing, resolveGithubListIn } from "../src/github.ts";
+import { Github, type GithubDoc, github, githubListNote, GithubListRefusal, pull, readGithubList, readListing, reconcileGithubList, resolveGithubListIn } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -37,6 +39,7 @@ const finishGate = join(ghFolder, "finish-check");
 const reviewGate = join(ghFolder, "review-standing");
 writeFileSync(shim, `#!/bin/sh
 echo $$ >> '${state}.started'
+if [ -f '${state}.capture-argv' ]; then printf '%s\\0' "$PWD" "$@" > '${state}.argv.'$$; fi
 if [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 2 ] && [ -d '${mergeGate}' ]; then
     # The first view precedes requireSwitch; the second precedes the write intent.
     if mkdir '${mergeGate}/first' 2>/dev/null; then :
@@ -1304,7 +1307,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 	gitIn("config", "branch.intent-guard-fixture.merge", "refs/heads/intent-guard-fixture");
 	const previousGh = process.env.PI2_GH;
 	process.env.PI2_GH = shim;
-	const harness = await Harness.open(await openNodeSqliteStorage(join(home, "pr-seam.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	const openHarness = async () => Harness.open(await openNodeSqliteStorage(join(home, "pr-seam.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	let harness = await openHarness();
 	const commit = <T>(edit: (tx: Tx) => Promise<T>) => harness.commit(edit, context);
 	const settings = defaultProjectSettings("new");
 	settings.withoutAsking.merge = true;
@@ -1312,7 +1316,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 	const task = defineTask({ name: "test.intentReceipt", version: 1, initial: () => ({ phase: "held" as const }),
 		phases: { held: async () => assert.fail("fixture task must not be scheduled") }, abort: async () => assert.fail("fixture task must not be aborted") });
 	let afterListingCommit: (() => void | Promise<void>) | undefined;
-	const listingHarness = new Proxy(harness, { get(target, key) {
+	const listingHarness = new Proxy(harness, { get(_target, key) {
+		const target = harness;
 		if (key === "commit" && afterListingCommit !== undefined) return async <T>(edit: (tx: Tx) => Promise<T>): Promise<T> => {
 			const observe = afterListingCommit!;
 			const result = await commit(edit);
@@ -1448,6 +1453,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		holdIssue("flat-reading", aName);
 		const flat = readListing(attached, true);
 		let checked: Promise<void> | undefined;
+		let checkedBytes: string | undefined;
 		try {
 			await held("flat-reading");
 			clearGh();
@@ -1463,12 +1469,14 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			void checked.catch(() => {});
 			await until("the checked listing while the flat one is held", () => answered);
 			await checked;
+			checkedBytes = disk();
 			assert.equal(checks, 2);
 		} finally {
 			afterListingCommit = undefined;
 			letGo("flat-reading");
 			await Promise.all([checked, flat]);
 		}
+		assert.equal(disk(), checkedBytes, "the older flat read did not replace the newer checked row");
 		const aCached = buckets()[aName];
 		assert.ok(!Object.hasOwn(aCached, "projectionOwner"));
 		step("a checked top read is independent of an unchecked read and publishes in memory on the mutation line");
@@ -1708,6 +1716,208 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		}
 		assert.equal(disk(), JSON.stringify(flatBytes));
 		step("pruning uses the save-time attachment; the flat case-only rename keeps main's exact bytes");
+
+		// Run the actual writer in a killable SQLite fixture. Expose its internals in that process only, not in the engine.
+		const githubUrl = import.meta.resolve("../src/github.ts");
+		const writerSource = `
+			import { registerHooks } from "node:module";
+			import { readFileSync } from "node:fs";
+			import { Harness, createRegistry } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
+			import { createModels } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
+			import { openNodeSqliteStorage } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable/storage/sqlite/node"))};
+			import { BACKGROUND_CONTEXT as context } from ${JSON.stringify(import.meta.resolve("@earendil-works/chord/context"))};
+			const { db, home, projectId, list, action, args, seed, admission } = JSON.parse(process.argv[2]);
+			const githubUrl = ${JSON.stringify(githubUrl)};
+			registerHooks({ load(url, options, next) {
+				return url === githubUrl ? {format: "module-typescript", shortCircuit: true,
+					source: readFileSync(new URL(url), "utf8") + "\\nexport { write, keysOf };"} : next(url, options);
+			}});
+			const { github, resolveGithubListIn, write, keysOf } = await import(githubUrl);
+			const { Teams, teams } = await import(${JSON.stringify(import.meta.resolve("../src/teams.ts"))});
+			const { projects } = await import(${JSON.stringify(import.meta.resolve("../src/projects.ts"))});
+			const harness = await Harness.open(await openNodeSqliteStorage(db), { registry: createRegistry(), models: createModels() }, context);
+			const fixture = { home, harness: () => harness, context: () => context, agents: () => ({}), library: () => ({ conversations: {} }), broadcast() {}, log() {} };
+			github({}, fixture);
+			await projects({}, fixture).start();
+			await teams({}, fixture).start();
+			try {
+				const site = await harness.commit(tx => resolveGithubListIn(tx, projectId, list), context);
+				const keys = keysOf(site, seed), id = keys.step(action);
+				if (action.endsWith(".create")) args.body += "\\n\\n<!-- pi2:" + id + " -->";
+				await write(site, id, action, {...args, call: keys.call}, admission === "none" ? undefined : async tx => {
+					if (admission === "drift") (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own";
+				});
+				process.send("done");
+			} catch (error) { process.send(error.message); }
+			finally { await harness.close(context); process.disconnect(); }
+		`;
+		const writerFile = join(ghFolder, "journal-writer.mjs");
+		writeFileSync(writerFile, writerSource);
+		writeFileSync(`${state}.capture-argv`, "");
+		const startWriter = (action: string, args: object, seed: string, admission = "allow") => spawn(process.execPath, [writerFile,
+			JSON.stringify({ db: join(home, "pr-seam.sqlite"), home, projectId: top, list: bList, action, args, seed, admission })],
+			{ env, stdio: ["ignore", "ignore", "inherit", "ipc"] });
+		const writerReply = (writer: ReturnType<typeof startWriter>) => {
+			let reply: string | undefined;
+			writer.on("message", (message) => { reply = String(message); });
+			return () => reply;
+		};
+		const writeResult = async (...args: Parameters<typeof startWriter>) => {
+			await harness.close(context);
+			try {
+				const writer = startWriter(...args), reply = writerReply(writer);
+				assert.deepEqual(await once(writer, "close"), [0, null]);
+				return reply();
+			} finally { harness = await openHarness(); }
+		};
+		const interrupted = async (when: "before" | "after", argv: string[], ...args: Parameters<typeof startWriter>) => {
+			await harness.close(context);
+			const name = `journal-${args[2]}`;
+			changeStandIn((whole) => { whole.block = { match: argv.join(" "), when, name }; });
+			const writer = startWriter(...args), reply = writerReply(writer);
+			try {
+				await until(`the writer holds ${name}`, () => existsSync(`${state}.blocked.${name}`), {
+					over: () => writer.exitCode !== null || writer.signalCode !== null ? reply() ?? "writer exited without a reply" : undefined,
+				});
+				const pid = Number(readFileSync(`${state}.blocked.${name}`, "utf8"));
+				try { assert.deepEqual(readFileSync(`${state}.argv.${pid}`, "utf8").split("\0"), [ownerFolder, ...argv, ""]); }
+				finally { await stop(writer, "SIGKILL"); process.kill(pid, "SIGKILL"); }
+			} finally {
+				await stop(writer, "SIGKILL");
+				clearGh();
+				harness = await openHarness();
+			}
+		};
+		const journal = async () => await harness.snapshot(Github, context) as unknown as GithubDoc;
+		const bEntry = async () => (await journal()).lists?.[bList];
+		const hash = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
+		const intentId = (seed: string, action: string) => hash(`${hash(JSON.stringify([top, bList, seed]))}\n${action}`);
+		const bodyFor = (text: string, seed: string, action: string) => `${text}\n\n<!-- pi2:${intentId(seed, action)} -->`;
+		await setProject((row) => { row.repository = attached.repository; });
+		await setTeam((row) => { row.list = bRepo; row.folder = ownerFolder; });
+		await readListing(attached, true);
+		const liveB = await resolve(bList);
+		await commit(async (tx) => {
+			const doc = await tx.doc(Github) as unknown as GithubDoc;
+			Object.assign(doc.projects[top]!.intents, {
+				oldPending: { id: "oldPending", action: "issue.close", args: { finish: true, number: 7 }, state: "pending", at: 1 },
+				oldUnknown: { id: "oldUnknown", action: "issue.create", args: {}, state: "unknown", at: 1 },
+			});
+		});
+		const oldProject = JSON.stringify((await journal()).projects);
+		const aRepo = JSON.stringify(repos()[aName]);
+		assert.equal((await journal()).lists, undefined);
+		from = calls().length;
+		const beforeRefusal = started();
+		for (const admission of ["none", "drift"]) assert.equal(await writeResult("issue.create", { title: "Not admitted", body: "" }, admission, admission), `Unknown list: ${bList}`);
+		assert.equal(started(), beforeRefusal);
+		assert.equal((await journal()).lists, undefined);
+		assert.equal(JSON.stringify(repos()[bName]), JSON.stringify(JSON.parse(repositories)[bName]));
+		changeStandIn((whole) => { whole.repos[bName].next = 9; });
+		const bAuthor = { kind: "agent", agentId: "list-b-agent", conversationId: 202 };
+		const create = async (when: "after" | "before", title: string, seed: string) => {
+			await interrupted(when, ["issue", "create", "--repo", bName, "--title", title, "--body", bodyFor(title, seed, "issue.create")],
+				"issue.create", { title, body: title, by: bAuthor }, seed);
+			assert.equal((await bEntry())?.intents[intentId(seed, "issue.create")]?.state, "pending");
+		};
+		const issueLook = ["issue", "list", "--repo", bName, "--state", "all", "--limit", "30", "--json", "number,body,url"];
+		await create("after", "Made in B", "once");
+		await reconcileGithubList(liveB, "active");
+		await reconcileGithubList(liveB, "active");
+		assertCommands(from, [issueLook], ownerFolder);
+		assert.deepEqual((await bEntry())?.intents[intentId("once", "issue.create")]?.result, { number: 9, url: `https://github.com/${bName}/issues/9` });
+		assert.deepEqual(repos()[bName]!.issues.map((issue) => issue.title), ["B", "Made in B"]);
+		assert.equal(JSON.stringify(repos()[aName]), aRepo);
+		step("crash after B takes a write recovers its marker once, with no command against A");
+
+		await create("before", "Lost in B", "lost");
+		const lostId = intentId("lost", "issue.create");
+		from = calls().length;
+		await reconcileGithubList(liveB, "observation");
+		assert.equal((await bEntry())?.intents[lostId]?.state, "pending");
+		await reconcileGithubList(liveB, "active");
+		assert.equal((await bEntry())?.intents[lostId]?.state, "unknown");
+		const beforeReplay = started();
+		assert.match(String(await writeResult("issue.create", { title: "Lost in B", body: "Lost in B" }, "lost", "none")), /could not tell whether GitHub took this/);
+		assert.equal(started(), beforeReplay);
+		assertCommands(from, [issueLook, issueLook], ownerFolder);
+		assert.deepEqual(repos()[bName]!.issues.map((issue) => issue.title), ["B", "Made in B"]);
+		step("crash before B creates records unknown, never repeats the create");
+
+		const editArgs = (title: string) => ["issue", "edit", "7", "--repo", bName, "--title", title, "--body", title];
+		await interrupted("after", editArgs("Found in B"), "issue.edit", { number: 7, title: "Found in B", body: "Found in B" }, "found");
+		await interrupted("before", editArgs("Retried in B"), "issue.edit", { number: 7, title: "Retried in B", body: "Retried in B" }, "retry");
+		const finish = { number: 7, title: "Finish state", body: "Finish state", finish: true };
+		await interrupted("before", editArgs(finish.title), "issue.edit", finish, "finish");
+		from = calls().length;
+		await reconcileGithubList(liveB, "active");
+		const view = ["issue", "view", "7", "--repo", bName, "--json", "title,body,state,stateReason,labels"];
+		assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args, cwd]), [issueLook, view, view, editArgs("Retried in B")].map((args) => [args, ownerFolder]));
+		assert.deepEqual(repos()[bName]!.issues[0].body, "Retried in B");
+		const beforeFinishReplay = started();
+		assert.equal(await writeResult("issue.edit", { ...finish, finish: false }, "finish", "none"), `Unknown list: ${bList}`);
+		assert.equal(started(), beforeFinishReplay);
+		assert.equal(JSON.stringify(repos()[aName]), aRepo);
+		step("state replay finds or repeats only the admitted state in B");
+
+		changeStandIn((whole) => { whole.repos[bName].pulls = []; whole.repos[bName].next = 8; });
+		const pr = { title: "Opened in B", body: "Fixes #70", head: "feature-b", base: "main", openedBy: 202 };
+		await interrupted("after", ["pr", "create", "--repo", bName, "--head", pr.head, "--base", pr.base, "--title", pr.title,
+			"--body", bodyFor(pr.body, "opener", "pr.create")], "pr.create", pr, "opener");
+		from = calls().length;
+		await reconcileGithubList(liveB, "active");
+		assertCommands(from, [issueLook, ["pr", "list", "--repo", bName, "--state", "all", "--head", pr.head, "--limit", "30", "--json", "number,body,url"]], ownerFolder);
+		assert.deepEqual([repos()[bName]!.pulls[0].number, repos()[bName]!.pulls[0].title], [8, pr.title]);
+		const review = { number: 8, body: bodyFor("**Approve.** B's review", "finding", "pr.comment"), role: "review", agentName: "B Reviewer", verdict: "approve" };
+		from = calls().length;
+		assert.equal(await writeResult("pr.comment", review, "finding"), "done");
+		assertCommands(from, [["pr", "comment", "8", "--repo", bName, "--body", review.body]], ownerFolder);
+		assert.deepEqual(repos()[bName]!.pulls[0].comments.map(({ body }: { body: string }) => body), [review.body]);
+		await readGithubList(liveB, true);
+		assert.deepEqual(buckets()[bName].pulls[0].findings.map(({ agentName }: { agentName: string }) => agentName), [review.agentName]);
+		assert.deepEqual(buckets()[bName].pulls[0].openedBy, { conversationId: 202 });
+		assert.deepEqual(buckets()[bName].issues.find((issue: any) => issue.id === 9).filedBy, bAuthor);
+		assert.deepEqual(buckets()[aName].pulls[0].openedBy, { conversationId: 101 });
+		step("restart restores B's PR #n opener, never A's");
+		assert.equal(JSON.stringify((await journal()).projects), oldProject);
+		assert.deepEqual(aReply().unknown.map(({ intent }: { intent: string }) => intent), ["oldUnknown"]);
+		step("old pending/unknown and opener still read from the untouched project bucket");
+
+		await commit(async (tx) => {
+			const intents = (await tx.doc(Github) as unknown as GithubDoc).lists![bList]!.intents;
+			for (let i = 0; i < 2000; i++) intents[`trim${i}`] = { id: `trim${i}`, action: "issue.edit", args: {}, at: 0, state: "done" };
+			intents[intentId("finish", "issue.edit")]!.at = intents[lostId]!.at = 0;
+		});
+		from = calls().length;
+		assert.equal(await writeResult("issue.edit", { number: 7, title: "Trim", body: "Trim" }, "trim"), "done");
+		assertCommands(from, [editArgs("Trim")], ownerFolder);
+		const trimmed = (await bEntry())!.intents;
+		assert.equal(Object.values(trimmed).filter((intent) => intent.state === "done").length, 2000);
+		assert.deepEqual([trimmed[lostId]?.state, trimmed[intentId("finish", "issue.edit")]?.state], ["unknown", "pending"]);
+		assert.equal(JSON.stringify(repos()[aName]), aRepo);
+		step("settled team intents trim without dropping pending or unknown");
+
+		await commit(async (tx) => {
+			const entry = (await tx.doc(Github) as unknown as GithubDoc).projects[top]!;
+			entry.intents[lostId] = { id: lostId, action: "issue.close", args: { number: 7 }, at: 1, state: "pending" };
+		});
+		const legacy = JSON.stringify((await journal()).projects);
+		holdIssue("journal-lock", bName, "all");
+		const bLook = reconcileGithubList(liveB, "active");
+		void bLook.catch(() => {});
+		try {
+			await held("journal-lock");
+			from = calls().length;
+			await reconcileGithubList(a, "observation");
+			assertCommands(from, [issueLook, view, view].map((args) => args.map((arg) => arg === bName ? aName : arg)), folder);
+		} finally {
+			letGo("journal-lock");
+			await bLook;
+			clearGh();
+		}
+		assert.equal(JSON.stringify((await journal()).projects), legacy);
+		assert.equal(JSON.stringify(repos()[aName]), aRepo);
+		step("the same intent id can be observed in A while B's observation is held");
 	} finally {
 		await harness.close(context);
 		if (previousGh === undefined) delete process.env.PI2_GH;
