@@ -14,7 +14,67 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ownDataRow, selectTeamNotes, selectTeamRules, type TeamNote, type TeamRule } from "../src/teamdatareads.ts";
 import { aProject, EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
+
+function step(name: string): void {
+	console.log(`ok  ${name}`);
+}
+
+// The selectors take already resolved team data. No engine, stored membership, or prompt adapter is needed here.
+{
+	const rule = (id: string, text: string, binds: TeamRule["binds"] = "team"): TeamRule => ({
+		id, text, binds, addedBy: { kind: "person" }, createdAt: 12, updatedAt: 12,
+	});
+	const ancestor = rule("r4", "Ancestor before its adopted rule");
+	const adopted = rule("r1", "Adopted for the former orchestrator", { agentId: "forge" });
+	const otherAdopted = rule("r2", "Adopted for another agent", { agentId: "forge-old" });
+	const parent = rule("r1", "Parent rule");
+	const own = rule("r1", "Own rule");
+	const sibling = rule("r1", "Sibling rule");
+	const above = Object.freeze([ancestor, adopted, otherAdopted]);
+	const middle = Object.freeze([parent]);
+	const ownPath = Object.freeze([above, middle, Object.freeze([own])]);
+	const siblingPath = Object.freeze([above, middle, Object.freeze([sibling])]);
+	assert.deepEqual(selectTeamRules(ownPath, "forge"), [ancestor, adopted, parent, own]);
+	assert.deepEqual(selectTeamRules(ownPath, "forge-old"), [ancestor, otherAdopted, parent, own]);
+	assert.deepEqual(selectTeamRules(ownPath, "forg"), [ancestor, parent, own]);
+	assert.deepEqual(selectTeamRules(siblingPath, "sibling-agent"), [ancestor, parent, sibling]);
+	assert.deepEqual(selectTeamRules([], "forge"), []);
+	step("ancestor order, no sibling and exact adopted binding");
+
+	const note = (id: string, audience: TeamNote["audience"]): TeamNote => ({
+		id, audience, text: `Note ${id}`, createdAt: 17, conversation: 3, agentId: "forge-old",
+	});
+	const personal = note("n3", "forge");
+	const shared = note("n1", null);
+	const otherPersonal = note("n2", "forge-old");
+	const notes = Object.freeze([personal, shared, otherPersonal]);
+	const viewer = { agentId: "forge", direct: true, memory: true, watcher: false };
+	assert.deepEqual(selectTeamNotes(notes, viewer), [personal, shared]);
+	assert.deepEqual(selectTeamNotes(notes, { ...viewer, agentId: "forge-old" }), [shared, otherPersonal]);
+	assert.deepEqual(selectTeamNotes(notes, { ...viewer, agentId: "forg" }), [shared]);
+	assert.deepEqual(selectTeamNotes(notes, { ...viewer, direct: false }), []);
+	assert.deepEqual(selectTeamNotes(notes, { ...viewer, memory: false }), []);
+	step("direct notes require memory and exact audience");
+
+	assert.deepEqual(selectTeamNotes(notes, { ...viewer, watcher: true }), []);
+	const stored = {
+		rules: { revision: 8, next: 19, items: [ancestor, adopted], internal: "rule storage" },
+		notes: { revision: 3, next: 11, items: [...notes], internal: "note storage" },
+		internal: "team storage",
+	};
+	assert.deepEqual(ownDataRow(stored), {
+		rules: { revision: 8, items: [ancestor, adopted] },
+		notes: { revision: 3, items: [personal, shared, otherPersonal] },
+	});
+	assert.deepEqual(ownDataRow({ rules: stored.rules }), { rules: { revision: 8, items: [ancestor, adopted] } });
+	assert.deepEqual(ownDataRow({ rules: undefined, notes: { revision: 4, items: [] } }), { notes: { revision: 4, items: [] } });
+	assert.deepEqual(ownDataRow({}), {});
+	assert.equal(stored.rules.next, 19);
+	assert.equal(stored.notes.next, 11);
+	step("watcher has no notes; rows omit next");
+}
 
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
@@ -39,10 +99,6 @@ process.on("exit", () => {
 		// None left.
 	}
 });
-
-function step(name: string): void {
-	console.log(`ok  ${name}`);
-}
 
 class Client extends EngineClient {
 	/** What the demo model answers to `text`, once its run is over. */
