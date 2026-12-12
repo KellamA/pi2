@@ -224,11 +224,12 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 	if (count > 0 && tell === "found" && kind?.markFoundIn) {
 		if (arrivals!.seen[key] !== undefined) return;
 		receipt = { key, revision: ticket.revision, binding: ticket.binding, lead: target.lead, conversation: target.conversationId };
-		const old = wake.pendingFor;
-		if (old === undefined || !approvedFind(wake, old) || old.conversation !== receipt.conversation || old.lead !== receipt.lead) queued = [];
+		queued = wake.pending.filter(({ run }) => run !== undefined && run.conversation === target.conversationId &&
+			run.lead === target.lead && approvedFind(wake, run));
 		const before = queued.length;
+		const run = { ...receipt, ...(confirmed === undefined ? {} : { confirmed }) };
 		for (const text of finds) {
-			const queue = queueWatcherFind(queued, { at, text }, name);
+			const queue = queueWatcherFind(queued, { at, text, run }, name);
 			({ pending: queued, offBecause } = queue);
 			unqueued += queue.unqueued;
 		}
@@ -259,10 +260,8 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 	if (tell === "found") {
 		if (!receipt) return { found: count };
 		if (offBecause) turnOff(wake, at, offBecause);
-		if (added) {
-			wake.pending = queued;
-			wake.pendingFor = { ...receipt, ...(confirmed === undefined ? {} : { confirmed }) };
-		} else if (finds.length) return { found: count, unqueued };
+		if (added) wake.pending = queued;
+		else if (finds.length) return { found: count, unqueued };
 	} else if (tell === "fired") {
 		if (waiting >= 49) turnOff(wake, at, `50 finds are waiting for ${name}: it was turned off until they are given.`);
 		if (waiting >= 50) return { found: count };

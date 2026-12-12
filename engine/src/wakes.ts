@@ -239,6 +239,12 @@ const shown = (item: { key: string; conversationId: number; kind: WakeKind; ref:
 });
 const announce = () => engine?.broadcast(event());
 
+/** Age out deduplication keys only after their arrivals are no longer live. */
+export function pruneWakeSeen(doc: WakesDoc, now: number): void {
+	const pending = new Set(Object.values(doc.arrived).flatMap((list) => list.map((item) => item.key)));
+	for (const [seen, at] of Object.entries(doc.seen)) if (at < now - SEEN_MS && !pending.has(seen)) delete doc.seen[seen];
+}
+
 export const recentWakes = (doc: Pick<WakesDoc, "woken">, id: string, now: number) => (doc.woken[id] ?? []).filter((at) => at > now - HOUR);
 const capEnd = (recent: number[]) => recent.length < WAKES_PER_HOUR ? null : recent[recent.length - WAKES_PER_HOUR]! + HOUR;
 
@@ -848,8 +854,7 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 	for (const batch of batches.values()) for (const item of given) batch.placed.get(item.key)?.(to);
 	doc.woken[target] = [...(doc.woken[target] ?? []).filter((at) => at > Date.now() - HOUR), Date.now()];
 	delete doc.held[target];
-	const pending = new Set(Object.values(doc.arrived).flatMap((list) => list.map((item) => item.key)));
-	for (const [seen, at] of Object.entries(doc.seen)) if (at < Date.now() - SEEN_MS && !pending.has(seen)) delete doc.seen[seen];
+	pruneWakeSeen(doc, Date.now());
 	const meta = conversations[target];
 	if (meta !== undefined) meta.updatedAt = Date.now();
 	return { to, retry, woke: given.map((item) => item.label).join(", ") };

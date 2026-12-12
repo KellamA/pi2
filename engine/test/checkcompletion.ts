@@ -360,7 +360,7 @@ test("mark failure rolls back the baseline, pending find and arrival; the same h
 	fault.mock.restore();
 	f.rejectCompletion(true);
 	const rolledBack = await f.finish(req, "candidate");
-	assert.deepEqual([rolledBack.pending, rolledBack.pendingFor, await f.mark(), await f.arrivals()], [[], undefined, undefined, []]);
+	assert.deepEqual([rolledBack.pending, await f.mark(), await f.arrivals()], [[], undefined, []]);
 	f.rejectCompletion(false);
 	assert.equal((await f.finish(req, "candidate")).pending[0]?.text, "candidate");
 	assert.deepEqual(await f.mark(), [f.ids.current]);
@@ -386,7 +386,7 @@ test("pending ceiling uses bounded chunks and reports the parts that did not fit
 	assert.deepEqual(await f.mark(), [f.ids.current]);
 	const notices = await f.arrivals();
 	assert.deepEqual(notices.map(({ text }) => text), ["Check now", "Check now"]);
-	assert.equal(notices[1]?.find?.key, row.pendingFor?.key);
+	assert.equal(notices[1]?.find?.key, last.run?.key, "split chunks keep the producing run's receipt");
 	const conv = (await f.read().conversation(f.ids.current as unknown as ConversationId, context))!;
 	const entries = await conv.entries({}, 100, undefined, context);
 	assert.deepEqual(entries.items.filter((entry) => entry.kind === WAKE_NOTE).map((entry) => wakeNoteMarker(entry.data)),

@@ -14,7 +14,7 @@ import type { Engine } from "../src/features.ts";
 import { setAgents, setLibrary } from "../src/indexes.ts";
 import { claim, needs, putNeed } from "../src/needs.ts";
 import { orchestrator } from "../src/orchestrator.ts";
-import { projectLimits, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
+import { holdLimitConfirmation, projectLimits, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
 import { type LimitReading, Projects, projects } from "../src/projects.ts";
 import { settle, stageReportRun } from "../src/reports.ts";
 import { runScheduleNow, scheduleRequests, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "../src/scheduleruns.ts";
@@ -24,6 +24,7 @@ import { pinnedTeamOf, putMember, putTeam, scheduleLead, STANDING_UNREADABLE, Te
 import { wireUsage } from "../src/usage.ts";
 import { checkQueuedWakeInput, leadSubmitGate } from "../src/wakeadmission.ts";
 import { leadCountsIn, wakePlacementsIn, wokenThisHour } from "../src/wakeuprows.ts";
+import { runWakeupNow } from "../src/wakeuprequests.ts";
 import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
 import { defineWakeKind, saveWakeupIn, shownOf, Wakeups } from "../src/wakeups.ts";
 import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeCapIn, wakeUp, Wakes, wakes as wakesFeature, watch, wireWatcherCheck } from "../src/wakes.ts";
@@ -1177,10 +1178,12 @@ await fixture(async (store) => {
 	const { commit, read } = store;
 	wireUsage({ harness: read(), context, host: {} as never, settings: {}, providers: {} as never, log() {}, stopping: () => false });
 	const kind = "found-placement-test", secret = "outside fixture text";
-	let binding = "bound", output = [secret];
+	let binding = "bound", output = [secret], spent = 0;
+	let beforeResult: (() => Promise<void>) | undefined;
+	wireProjectSpend(async () => spent);
 	defineWakeKind(kind, {
 		isCheck: false, carriesOutsideText: true, check: async () => {}, binding: async () => ({ digest: binding, handle: null }),
-		run: async () => ({ found: output }), markFoundIn: (tx, target) => markOutsideText(tx, target.team, target.conversationId),
+		run: async () => { await beforeResult?.(); return { found: output }; }, markFoundIn: (tx, target) => markOutsideText(tx, target.team, target.conversationId),
 	});
 	const runner = createWakeRunner({ commit, snapshot: (doc) => read().snapshot(doc, context) }, (line) => f.logs.push(line), finishRunIn);
 	const make = () => commit(async (tx) => {
@@ -1205,29 +1208,79 @@ await fixture(async (store) => {
 		await current.abort(context);
 	};
 	const marks = async () => (await read().snapshot(Teams, context))!.projects[projectId]!.teams[team]!.outsideTextIn;
-	f.moveClock(); f.busy(true);
-	const first = await make(), key = await run(first);
-	const notice = (await f.queue(f.current))[0]!;
-	assert.equal(notice.text, "Allowed words");
-	assert(await commit((tx) => watcherCheckIn(tx, f.current, notice)), "the notice has a valid fence");
-	f.setClock(start); f.busy(false); await arrivedIn(f.current);
-	await f.held(f.current, "limit", [key], "limit holds the find notice");
-	assert.deepEqual(await finds(f.current), []);
-	await store.restart(); const restarted = await f.boot();
-	assert.equal((await row(first.id)).pending[0]?.text, secret);
-	await commit((tx) => teamIn(tx, f, { paused: { at: start, by: "person" } }));
+	f.busy(true);
+	const first = await make(), due = (await row(first.id)).nextRunAt!;
+	f.setClock(due);
+	const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+	beforeResult = () => { entered.resolve(); return release.promise; };
+	const a = await runner.reserve({ ...first, due });
+	assert(a.ok);
+	output = [secret + " from A"];
+	const pendingA = runner.dispatch(a.ticket), key = `wakeup:${first.id}:${a.ticket.runId}`;
+	await Promise.race([entered.promise, pendingA.then(() => assert.fail("scheduled run A did not start"))]);
+	spent = 10; release.resolve(); await pendingA; beforeResult = undefined;
+	const [notice] = await f.held(f.current, "limit", [key], "A finishes and is held when the limit is reached");
+	assert.equal(notice!.text, "Allowed words");
+	assert(await commit((tx) => watcherCheckIn(tx, f.current, notice!)), "the notice has a valid fence");
+	assert.deepEqual(await marks(), [f.current], "the committed arrival and mark are both present");
+
+	output = [secret + " from B"];
+	const runNow = (confirmLimit?: string) => runWakeupNow({ ...runner, commit, holdLimitConfirmation, nextInputModelIn, overBudget: () => undefined },
+		{ provePerson: () => true }, { id: first.id, ...(confirmLimit === undefined ? {} : { confirmLimit }) });
+	let confirmation = "";
+	await assert.rejects(runNow(), (error) => { confirmation = limitOf(error).id; return true; });
+	assert.deepEqual(await runNow(confirmation), { ran: true, found: 1 });
+	const b = (await f.queue(f.current)).find((item) => item.key !== key)!;
+	assert(b.confirmed?.length && !notice!.confirmed?.length);
+	await commit(async (tx) => {
+		const { seen } = await tx.doc(Wakes), old = Date.now() - 8 * 86_400_000;
+		seen[key] = seen[b.key] = seen.expired = old;
+		seen.recent = Date.now();
+	});
+	await ordinary(f.current);
+	const deliveredB = await finds(f.current);
+	assert.equal(deliveredB.length, 1);
+	assert.match(JSON.stringify(deliveredB), /from B/);
+	assert.doesNotMatch(JSON.stringify(deliveredB), /from A/);
+	assert.deepEqual((await row(first.id)).pending.map(({ text }) => text), [secret + " from A"]);
+	assert.deepEqual((await f.queue(f.current)).map(({ key }) => key), [key], "B's confirmation does not consume A's held notice");
+	const seen = (await f.doc()).seen;
+	assert.deepEqual(Object.keys(seen).sort(), [key, "recent"].sort(), "the ordinary drain expires old keys but protects a live arrival");
+	await commit((tx) => arriveIn(tx, f.current, notice!));
+	assert.equal((await f.queue(f.current)).length, 1, "an old live key still deduplicates");
+
+	await store.restart(); let restarted = await f.boot();
+	assert.deepEqual(await marks(), [f.current]);
+	const pause = (on: boolean) => commit(async (tx) => {
+		const lead = (await tx.doc(Teams)).projects[projectId]!.teams[team]!;
+		if (on) lead.paused = { at: Date.now(), by: "person" };
+		else delete lead.paused;
+	});
+	await pause(true);
 	await f.held(f.current, "paused", [key], "pause holds the reopened find queue");
 	await commit((tx) => placeWatcherFindsIn(tx, f.current, Date.now()));
-	assert.equal((await row(first.id)).pending[0]?.text, secret);
-	f.moveClock(); await commit((tx) => teamIn(tx, f));
-	await arrivedIn(f.current); await f.given(f.current, key, "the real wake places finds after Resume");
-	assert.equal((await finds(f.current)).length, 1);
+	assert.equal((await row(first.id)).pending[0]?.text, secret + " from A");
+	spent = 0; f.busy(false); await pause(false);
+	assert.deepEqual(await marks(), [f.current]);
+	await arrivedIn(f.current); await f.given(f.current, key, "the real wake places A after Resume");
+	assert.equal((await finds(f.current)).length, 2);
 	assert.deepEqual((await row(first.id)).pending, []);
+	assert.equal(await commit(async (tx) => wokenThisHour(first.id, (await wakePlacementsIn(tx, f.current))!, Date.now())), 1);
 	assert(!JSON.stringify([...f.logs, ...f.events, ...(await entries(f.current)).map((entry) => entry.data)]).includes(secret));
+	await store.restart(); restarted = await f.boot();
+	assert.deepEqual(await marks(), [f.current]);
+	await ordinary(f.current);
+	assert.equal((await finds(f.current)).length, 2, "reopening after delivery cannot replay the text");
+	assert.deepEqual(await f.queue(f.current), []);
 
 	f.busy(true);
-	const stale = await make(); await run(stale);
+	const stale = await make(), staleKey = await run(stale);
 	await commit(async (tx) => { (await tx.doc(Wakeups)).items[stale.id]!.allowed!.revision++; });
+	await ordinary(f.current);
+	assert.equal((await finds(f.current)).length, 2, "the actual input fence rejects stale approval at the same destination");
+	f.busy(false); await arrivedIn(f.current);
+	await eventually(() => f.queue(f.current), (queue) => queue.length === 0, "the stale notice is dropped");
+	assert.equal(await f.entry(f.current, staleKey), undefined, "the wake attempt cannot place a stale notice at the same destination");
 	const fresh = async () => {
 		const result = await restarted.fresh.handlers!["teams.startFresh"]!({ teamId: team }, undefined as never) as { conversation: number };
 		await f.refresh();
@@ -1246,12 +1299,12 @@ await fixture(async (store) => {
 		const wake = (await tx.doc(Wakeups)).items[good.id]!;
 		wake.on = false; wake.nextRunAt = null; wake.generation++; // The same approval survives the find cap.
 	});
-	f.busy(false); f.setClock(start); // Hold automatic wakes while Start Fresh moves them.
+	f.busy(false); spent = 10; // Hold automatic wakes while Start Fresh moves them.
 	const last = await fresh();
 	assert.deepEqual(await marks(), [f.current, next, last], "Start Fresh marks a moved valid queue in its own commit");
 	await ordinary(last);
 	assert.equal((await row(good.id)).pending.length, 2, "ordinary input cannot pass the find's limit");
-	f.busy(true); f.moveClock(); binding = "drift";
+	f.busy(true); spent = 0; binding = "drift";
 	await ordinary(last);
 	assert.deepEqual(await finds(last), [], "a changed live binding cannot give pending text");
 	binding = "bound";
