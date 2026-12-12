@@ -19,6 +19,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { AgentDoc, type Conversation, type ConversationId, defineDoc, type EntryId, type EntryRecord, type Harness, type Tx, UserEntry } from "@earendil-works/pi-durable";
 import { isAttachmentBlock, readUserEntryData, USER_ENTRY_KIND } from "./attachments.ts";
 import { isChat } from "./chat.ts";
+import { sameModel } from "./defaultmodel.ts";
 import { Library, type Meta, type ModelRef } from "./state.ts";
 
 /** One version of a chat: where it parts from the one it was made from (`at`, an entry of `from`), and when it was last shown. */
@@ -141,6 +142,7 @@ export type VersionsHost = {
 	mayStart(chatId: number): void;
 	/** Whether a model can be used. */
 	modelExists(model: ModelRef): boolean;
+	isUnlisted(model: ModelRef): boolean;
 	/** Brings a conversation's tools in line with its agent's settings, as before any message. */
 	syncTools(conv: Conversation): Promise<void>;
 	/** The chat was used now. */
@@ -234,7 +236,10 @@ export function versionRequests(host: VersionsHost): Record<string, (params: Rec
 			let model: ModelRef | undefined;
 			if (params.model !== undefined && params.model !== null) {
 				model = params.model as ModelRef;
-				if (typeof model?.provider !== "string" || typeof model.modelId !== "string" || !host.modelExists(model)) throw new Error(`Unknown model: ${String(model?.provider)}/${String(model?.modelId)}`);
+				if (typeof model?.provider !== "string" || typeof model.modelId !== "string" || !host.modelExists(model) ||
+					(host.isUnlisted(model) && !sameModel(model, (await harness.snapshot(AgentDoc, current.id, context))?.model))) {
+					throw new Error(`Unknown model: ${String(model?.provider)}/${String(model?.modelId)}`);
+				}
 			}
 			const message = await messageFor(current, integer(params.entryId, "entryId"));
 			await settle(current);

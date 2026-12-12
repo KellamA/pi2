@@ -54,7 +54,8 @@ export function deviceDefaultRefusal(device: string, model: ModelRef, available:
 	if (held !== null) return held;
 	const listed = available.some((one) => one.provider === model.provider && one.id === model.modelId);
 	const runnable = model.provider !== LOCAL_PROVIDER || providers.localRunnable();
-	return listed && runnable && settings.hiddenModels?.[model.provider]?.includes(model.modelId) !== true ? null : MODEL_NOT_OFFERED;
+	return listed && runnable && !providers.isUnlisted(model.provider, model.modelId) && settings.hiddenModels?.[model.provider]?.includes(model.modelId) !== true
+		? null : MODEL_NOT_OFFERED;
 }
 
 export const settingsRequests: Record<string, (params: Params, client?: Client) => Promise<unknown>> = {
@@ -105,7 +106,7 @@ export const settingsRequests: Record<string, (params: Params, client?: Client) 
 			if (device !== undefined) {
 				const why = deviceDefaultRefusal(device, { provider, modelId }, available);
 				if (why !== null) throw new Error(why);
-			}
+			} else if (providers.isUnlisted(provider, modelId)) throw new Error(`Model is not available: ${provider}/${modelId}`);
 			settings.agentDefault = { model: { provider, modelId }, thinkingLevel: level as string | null };
 		}
 		saveSettings();
@@ -123,7 +124,8 @@ export const settingsRequests: Record<string, (params: Params, client?: Client) 
 	},
 	/** Chat mode's settings (chat.ts): any of `instructions`, `defaultModel`, `web`, `memory`. Answers with all four. */
 	"chat.set": async (params) => {
-		const after = changeChatSettings(chatSettings(settings.chat), params, (model) => providers.models.getModel(model.provider, model.modelId) !== undefined);
+		const after = changeChatSettings(chatSettings(settings.chat), params, (model) =>
+			providers.models.getModel(model.provider, model.modelId) !== undefined && !providers.isUnlisted(model.provider, model.modelId));
 		settings.chat = after;
 		// A default chosen now counts from the next chat, over the model used last.
 		if (params.defaultModel !== undefined) delete settings.lastChatModel;
