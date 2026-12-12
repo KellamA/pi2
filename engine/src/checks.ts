@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import { defineDoc, type Tx } from "@earendil-works/pi-durable";
 import { commandCheckRunning, prepareCommandLaunch, runCommandCheck } from "./checkprocess.ts";
-import { defineNeedKind, GONE, needsIn, onAnswer, onPrepare, putNeed, type NeedAnswer } from "./needs.ts";
+import { defineNeedKind, GONE, needsIn, onAnswer, onPrepare, putNeed, withdrawNeed, type NeedAnswer, type NeedsDoc } from "./needs.ts";
 import { Projects } from "./projects.ts";
 import { canonical, deviceActedForIn } from "./reach.ts";
 import { Agents, Library, runsAs } from "./state.ts";
@@ -255,6 +255,21 @@ function display(wake: Readonly<WakeUp>, { handle }: CommandBound): CommandCard 
 		words: wake.words, every: wake.every, tell: wake.tell, folder: handle.directory.realPath, spec: { command, when, variables: [...variables] } };
 }
 
+function linkedCommandCard(wake: Readonly<WakeUp>, needs: Pick<NeedsDoc, "registeredItems">) {
+	const need = wake.asking === null ? undefined : needs.registeredItems?.[wake.asking];
+	return need?.kind === "commandCheck" && need.id === wake.asking && need.projectId === wake.projectId &&
+		need.data.draft === undefined && need.data.card.teamId === wake.team && need.data.card.wakeupId === wake.id ? need : undefined;
+}
+
+/** Project a command row's waiting state from the same transaction as its target and pending Needs. */
+export function commandCheckAskingOf(wake: Readonly<WakeUp>, target: WakeTarget | undefined, needs: Pick<NeedsDoc, "registeredItems">): string | null {
+	if (wake.kind !== "command" || wake.asking === null) return wake.asking;
+	const need = linkedCommandCard(wake, needs);
+	return need && target?.projectId === wake.projectId && target.team === wake.team && need.conversationId === target.conversationId &&
+		need.data.target === target.conversationId && need.data.card.lead === target.lead && need.data.card.revision === wake.revision &&
+		need.data.shown === shownOf(wake) && need.data.binding === wake.lastBinding ? need.id : null;
+}
+
 async function putCommandCardIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget, proposal?: { from: TeamCaller; conversationId: number; callId: string }): Promise<WakeCard> {
 	const proposer = proposal === undefined ? (wake.createdBy.kind === "proposal" ? wake.createdBy.proposer : undefined) : {
 		team: proposal.from.team, agentId: proposal.from.agentId, conversationId: proposal.conversationId,
@@ -269,10 +284,23 @@ async function putCommandCardIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarg
 	if (wake.lastBinding !== bound.digest || standing.lead !== target.lead || standing.conversation !== target.conversationId ||
 		canonical(standing.folder) !== canonical(folderStamp(bound.handle.directory))) throw changedCheck();
 	const card = display(wake, bound), shown = shownOf(wake), binding = bound.digest;
+	const needs = await needsIn(tx);
+	if (proposal === undefined && wake.asking !== null) {
+		const { items } = await tx.doc(Wakeups);
+		const live = items[wake.id];
+		if (!live || live.projectId !== wake.projectId || live.team !== wake.team || live.revision !== wake.revision ||
+			live.asking !== wake.asking || live.allowed !== null || live.lastBinding !== binding || shownOf(live) !== shown) throw changedCheck();
+		if (commandCheckAskingOf(live, target, needs) === null) {
+			const old = linkedCommandCard(live, needs);
+			if (old !== undefined) await withdrawNeed(tx, old.id);
+			if (items[wake.id] !== live || live.asking !== wake.asking) throw changedCheck();
+			live.asking = null; // The new card and its attachment commit together.
+		}
+	}
 	// Initialize the bucket before putNeed reads it: LiveDoc copies an assigned object.
-	(await needsIn(tx)).registeredItems ??= {};
+	needs.registeredItems ??= {};
 	const need = await putNeed(tx, { kind: "commandCheck", projectId: target.projectId,
-		conversationId: proposer?.conversationId ?? target.conversationId, callId: proposal?.callId ?? null,
+		conversationId: proposal?.conversationId ?? target.conversationId, callId: proposal?.callId ?? null,
 		data: { card, shown, binding, target: target.conversationId, standing: canonical(standing),
 			...(proposer === undefined ? {} : { proposer }),
 			...(proposal === undefined ? {} : { draft: { wake: structuredClone(wake), from: proposal.from } }) } });

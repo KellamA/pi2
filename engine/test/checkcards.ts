@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
-import { commandCheckProposalRules, commandWakeKind, prepareCommandCardVariables, registerCommandCheckCards, registerCommandWakeKind } from "../src/checks.ts";
+import { commandCheckAskingOf, commandCheckProposalRules, commandWakeKind, prepareCommandCardVariables, registerCommandCheckCards, registerCommandWakeKind } from "../src/checks.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { claim, claimAsLead, GONE, needs, needsIn, registeredNeedItems, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
@@ -17,7 +17,7 @@ import type { TeamWriteSite } from "../src/teamtool.ts";
 import { VariableValues, variableRevisionsNow, variables } from "../src/variables.ts";
 import { wakeUpRowFor } from "../src/wakeuprows.ts";
 import { saveWakeup, turnOffWakeup, type WakeupSettings } from "../src/wakeuprequests.ts";
-import { askWakeupIn, deleteWakeupIn, disallowWakeups, saveWakeupIn, wakeKind, Wakeups, type WakeCard } from "../src/wakeups.ts";
+import { askWakeupIn, deleteWakeupIn, disallowWakeups, saveWakeupIn, wakeKind, wakeSiteIn, Wakeups, type WakeCard, type WakeUp } from "../src/wakeups.ts";
 import { arriveIn, Wakes } from "../src/wakes.ts";
 import { until } from "./patience.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, scope, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
@@ -38,7 +38,7 @@ function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
 		finally { rmSync(folder, { recursive: true, force: true }); }
 	});
 }
-async function setup({ read, commit, preview }: Parameters<Parameters<typeof withWakeStore>[0]>[0], folder: string) {
+async function setup({ read, commit, preview, restart }: Parameters<Parameters<typeof withWakeStore>[0]>[0], folder: string) {
 	const ids = await commit(projectIn);
 	const alias = join(folder, "effective");
 	symlinkSync(folder, alias);
@@ -62,7 +62,8 @@ async function setup({ read, commit, preview }: Parameters<Parameters<typeof wit
 	const variablesFeature = variables(host, engine, values);
 	await variablesFeature.start!();
 	await projects(host, engine).start!();
-	await needs(host, engine).start!();
+	const needsFeature = needs(host, engine);
+	await needsFeature.start!();
 	const row = async (id: string) => (await read().snapshot(Wakeups, context))?.items[id];
 	const wire = async (id: string) => {
 		assert(await commit(async (tx) => Object.hasOwn((await needsIn(tx)).registeredItems ?? {}, id)), "card must be stored");
@@ -79,12 +80,34 @@ async function setup({ read, commit, preview }: Parameters<Parameters<typeof wit
 		claim(card.id, { kind: "commandCheck", revision: card.revision, allow }, device);
 	const settings: WakeupSettings = { putCardIn: commandWakeKind.putCardIn, async changeAndCancel(fn) { return commit(fn); } };
 	const person = { provePerson: () => true };
-	return { answer, ids, commit, row, save, wire, alias, events, replaceAccount: () => { raw = { SET: value }; },
+	const waiting = (id: string) => commit(async (tx) => Object.hasOwn((await needsIn(tx)).registeredItems ?? {}, id));
+	return { answer, ids, commit, row, save, wire, alias, events, waiting, replaceAccount: () => { raw = { SET: value }; },
+		restart: async () => { await restart(); await needsFeature.start!(); },
+		async putAway(owner: number, kind: "archive" | "delete", withdrawn: string) {
+			const mark = kind === "archive" ? { archivedAt: 1 } : { deleted: true };
+			await commit(async (tx) => { Object.assign((await tx.doc(Library)).conversations[owner]!, mark); });
+			Object.assign(library.conversations[owner]!, mark);
+			needsFeature.putAwayChanged!();
+			await until("generic withdrawal", () => !registeredNeedItems().some(({ id }) => id === withdrawn), { patience: 10_000 });
+			assert.equal(await waiting(withdrawn), false);
+		},
+		readAsking: (id: string) => commit(async (tx) => {
+			const wake = (await tx.doc(Wakeups)).items[id]!;
+			const target = await wakeSiteIn(tx, wake, true);
+			const asking = commandCheckAskingOf(wake, target, await needsIn(tx));
+			return wakeUpRowFor({ ...wake, asking }, { kind: "mac", authenticated: true }, 0)?.asking;
+		}),
+		reask: (id: string) => commit(async (tx) => {
+			const wake = JSON.parse(JSON.stringify((await tx.doc(Wakeups)).items[id]!)) as WakeUp;
+			const target = await wakeSiteIn(tx, wake, true); assert(target);
+			const card = await commandWakeKind.putCardIn(tx, wake, target);
+			assert(await askWakeupIn(tx, id, card, card.revision, true));
+			return card;
+		}),
 		frameRecords: { agents, library }, beforeVariableRead: (hook: () => Promise<void>) => { onRead = hook; },
 		changeValue: () => variablesFeature.handlers!["variables.set"]!({ agentId: lead, name: "SET", value: "fresh stand-in value" }, undefined as never),
 		saveSettings: (wakeup: Record<string, unknown>) => saveWakeup(settings, person, { wakeup }),
 		off: (id: string) => turnOffWakeup(settings, person, { id }),
-		waiting: (id: string) => commit(async (tx) => Object.hasOwn((await needsIn(tx)).registeredItems ?? {}, id)),
 		propose: (target: string, callId: string, agent = lead) => commandCheckProposalRules.run(
 			{ projectId, team: agent === top ? projectId : team, agentId: agent, watcher: false },
 			{ action: "propose", proposal: { kind: "wakeup", teamId: target, wakeup: { ...input, spec: { ...spec, variables: [] } } } } as never,
@@ -127,8 +150,10 @@ test("off, replacement, removal, paused standing and a stale answer cannot allow
 	const b = await f.save([], a.wakeupId); await f.wire(b.id);
 	await assert.rejects(f.answer(a), { message: GONE });
 	await f.commit((tx) => teamIn(tx, f.ids, { folder: f.alias, paused: { at: 1, by: "person" } }));
+	assert.equal(await f.waiting(b.id), true, "Pause alone does not withdraw the card");
 	await assert.rejects(f.answer(b), changed);
 	assert.equal((await f.row(b.wakeupId))?.allowed, null);
+	assert.equal((await f.row(b.wakeupId))?.asking, null);
 	assert.equal(await f.waiting(b.id), false);
 	await f.commit((tx) => teamIn(tx, f.ids, { folder: f.alias }));
 	const c = await f.save(); await f.wire(c.id);
@@ -263,6 +288,7 @@ test("a same-lead replacement conversation withdraws the original card", () => f
 	await f.commit((tx) => teamIn(tx, f.ids, { folder: f.alias, conversation: f.ids.earlier, earlier: [f.ids.current] }));
 	await assert.rejects(f.answer(card), changed);
 	assert.equal(await f.waiting(card.id), false);
+	assert.equal((await f.row(card.wakeupId))?.asking, null);
 	assert.equal((await f.row(card.wakeupId))?.allowed, null);
 }));
 
@@ -347,13 +373,13 @@ test("proposal author is fixed on the first card, id-only turn-on and later edit
 	f.frameRecords.library.conversations[f.ids.current]!.agentId = otherLead;
 	const id = text.match(/n\d+/)![0];
 	const author = { team, agentId: lead, agentName: lead, conversationId: f.ids.current };
-	const attributed = async (id: string) => {
+	const attributed = async (id: string, owner = f.ids.other) => {
 		const card = await f.wire(id); assert.equal(card.kind, "commandCheck");
 		assert.equal(card.agentId, author.agentId); assert.equal(card.agentName, author.agentName);
-		assert.equal(card.conversationId, author.conversationId); assert.equal(card.lead, otherLead);
+		assert.equal(card.conversationId, owner); assert.equal(card.lead, otherLead);
 		return card;
 	};
-	const card = await attributed(id), wakeupId = card.wakeupId;
+	const card = await attributed(id, author.conversationId), wakeupId = card.wakeupId;
 	f.frameRecords.library.conversations[f.ids.current]!.agentId = lead;
 	assert.deepEqual(await f.answer(card), {});
 	const installed = (await f.row(wakeupId))!;
@@ -366,4 +392,55 @@ test("proposal author is fixed on the first card, id-only turn-on and later edit
 	const recard = await attributed(edited.asking!);
 	assert.equal(recard.wakeupTitle, "Edited");
 	assert.deepEqual(await f.answer(recard), {});
+}));
+
+test("removing a proposer after a move cannot withdraw the target's fresh card", () => fixture(async (f) => {
+	const { text } = await f.propose(otherTeam, "moving-target");
+	const draft = await f.wire(text.match(/n\d+/)![0]); assert.equal(draft.kind, "commandCheck");
+	assert.equal(draft.conversationId, f.ids.current);
+	await f.answer(draft);
+	await f.commit(async (tx) => {
+		await putTeam(tx, { ...otherTeamFixture(f.ids), folder: f.alias });
+		await disallowWakeups(tx, otherTeam, "The team moved.");
+	});
+	const { asking } = await f.saveSettings({ id: draft.wakeupId, on: true });
+	const fresh = await f.wire(asking!); assert.equal(fresh.kind, "commandCheck");
+	// This independent own-team card witnesses that Needs actually ran its generic withdrawal.
+	const witness = await f.save(); await f.wire(witness.id);
+	await f.commit((tx) => teamIn(tx, f.ids, { folder: f.alias, removedAt: 1 }));
+	await f.putAway(f.ids.current, "archive", witness.id);
+	assert.equal(await f.waiting(fresh.id), true);
+	assert.equal(fresh.conversationId, f.ids.other);
+	assert.equal(fresh.agentId, lead);
+	assert.equal(await f.readAsking(draft.wakeupId), fresh.id);
+	assert.deepEqual(await f.answer(fresh), {});
+}));
+
+for (const kind of ["archive", "delete"] as const) test(`generic ${kind} leaves no effective wait; the next ask can attach`, () => fixture(async (f) => {
+	const original = await f.save(); await f.wire(original.id);
+	assert.equal(await f.readAsking(original.wakeupId), original.id);
+	await f.putAway(f.ids.current, kind, original.id);
+	assert.equal((await f.row(original.wakeupId))?.asking, original.id, "generic Needs has no atomic withdrawal hook yet");
+	assert.equal(await f.readAsking(original.wakeupId), null);
+	if (kind === "archive") await f.restart(); // Restart between generic withdrawal and the next write.
+	await f.commit((tx) => teamIn(tx, f.ids, { folder: f.alias, conversation: f.ids.earlier, earlier: [f.ids.current] }));
+	assert.equal(await f.readAsking(original.wakeupId), null);
+	await assert.rejects(f.answer(original), { message: GONE });
+	const newCard = await f.reask(original.wakeupId);
+	assert.notEqual(newCard.id, original.id);
+	assert.equal((await f.wire(newCard.id)).conversationId, f.ids.earlier);
+	assert.equal(await f.readAsking(original.wakeupId), newCard.id);
+	assert.deepEqual(await f.answer(newCard), {});
+}));
+
+test("Start fresh keeps earlier history, not the earlier conversation's waiting link", () => fixture(async (f) => {
+	const earlier = await f.save(); await f.wire(earlier.id);
+	await assert.rejects(f.reask(earlier.wakeupId), "a second card cannot replace a live card");
+	await f.commit((tx) => teamIn(tx, f.ids, { folder: f.alias, conversation: f.ids.earlier, earlier: [f.ids.current] }));
+	assert.equal(await f.waiting(earlier.id), true, "Start fresh does not archive or call generic Needs withdrawal");
+	assert.equal(await f.readAsking(earlier.wakeupId), null);
+	const current = await f.reask(earlier.wakeupId);
+	assert.equal(await f.waiting(earlier.id), false);
+	assert.equal((await f.row(earlier.wakeupId))?.asking, current.id);
+	await assert.rejects(f.answer(earlier), { message: GONE });
 }));
