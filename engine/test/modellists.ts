@@ -50,6 +50,8 @@ function deferred<T>() {
 const gate = () => ({ started: deferred<void>(), release: deferred<void>() });
 let keyWrite: ReturnType<typeof gate> | undefined;
 let keyWriteError: Error | undefined;
+let failBeforeReplacingKey = false;
+let endpointRefusal: string | undefined;
 let held: (ReturnType<typeof gate> & { path: string }) | undefined;
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 let endpointModels: unknown[] = [{ id: "already" }, { id: "endpoint-fresh", name: "Fresh Endpoint", context_length: 4000, max_tokens: 500, vision: true, thinking_levels: ["off", "high"] }];
@@ -123,7 +125,10 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 		return json(response, 200, { data: bulk, has_more: bulkMore });
 	}
 	if (path === "/env/v1/models") return json(response, 200, { data: [{ id: "env-2" }] });
-	if (path === "/endpoint/v1/models" || path === "/endpoint-edited/v1/models") return json(response, 200, { models: endpointModels, has_more: endpointMore });
+	if (path === "/endpoint/v1/models" || path === "/endpoint-edited/v1/models") {
+		if (endpointRefusal !== undefined) return json(response, 403, { error: { message: endpointRefusal } });
+		return json(response, 200, { models: endpointModels, has_more: endpointMore });
+	}
 	if (path === "/keyless/v1/models") return json(response, 200, { data: [] });
 	if (path === "/refuse/v1/models") return json(response, 401, { error: { message: "Incorrect API key provided: sk-abcdefghijklmnopqrstuvwxyz123456.", type: "invalid_request_error" } });
 	if (path === "/redirect/v1/models") return response.writeHead(302, { location: "http://elsewhere.invalid/v1/models" }).end();
@@ -171,6 +176,7 @@ const credentials = new class extends InMemoryCredentialStore {
 			pending.started.resolve();
 			await pending.release.promise;
 		}
+		if (args[0] === "custom-endpoint" && failBeforeReplacingKey && keyWriteError !== undefined) throw keyWriteError;
 		const result = await super.modify(...args);
 		if (args[0] === "custom-endpoint" && keyWriteError !== undefined) throw keyWriteError;
 		return result;
@@ -522,6 +528,34 @@ try {
 	assert.equal(await row("bulk-2"), undefined);
 	bulk = "fail";
 
+	const originalEndpointModels = endpointModels;
+	for (const [index, includedHeader] of ["x-api-key", "authorization"].entries()) {
+		const key = `fixture+leftside/${includedHeader}/rightside%tail`;
+		const encoded = encodeURIComponent(key);
+		const scrub = await providers.saveEndpoint({ name: "Scrub Check", baseUrl: `${origin}/endpoint/v1`, api: "openai-completions", models: [{ id: "original" }], key });
+		const echo = `Plain ${key} and encoded ${encoded} \\u00e9`;
+		endpointModels = [{ id: `scrub-${index}`, name: echo }];
+		const result = await providers.refresh({ id: scrub.id });
+		assert.deepEqual(resultOf(result, scrub.id).added, [{ id: `scrub-${index}`, name: "Plain [hidden] and encoded [hidden] \\u00e9" }]);
+		endpointRefusal = echo;
+		const done = deferred<RefreshResult>();
+		const logged: string[] = [];
+		const stop = startDailyRefresh({ refreshStored: (signal) => providers.refresh({ id: scrub.id }, signal) }, {
+			log: (line) => logged.push(line), onRefreshed: done.resolve,
+		});
+		try {
+			const failure = await done.promise;
+			assert.equal(resultOf(failure, scrub.id).outcome, "failed");
+			assert.equal(logged.length, 1);
+			const output = JSON.stringify([result, failure, await providersEvent(), logged, JSON.parse(readFileSync(join(home, "endpoints.json"), "utf8"))]);
+			for (const spelling of [key, encoded]) {
+				for (let i = 0; i + 8 <= spelling.length; i++) assert.ok(!output.includes(spelling.slice(i, i + 8)), "an overlapping key fragment survived redaction");
+			}
+		} finally { stop(); endpointRefusal = undefined; await providers.removeEndpoint(scrub.id); }
+	}
+	endpointModels = originalEndpointModels;
+	step("literal and URL-encoded keys are scrubbed before header names that occur inside them");
+
 	const endpoint = await providers.saveEndpoint({ name: "Endpoint", baseUrl: `${origin}/endpoint/v1`, api: "openai-completions", models: [{ id: "already" }], key: "endpoint-fixture-key" });
 	const keyless = await providers.saveEndpoint({ name: "Keyless", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "already-keyless" }] });
 	asked.length = 0;
@@ -580,21 +614,71 @@ try {
 	assert.equal((await row("endpoint-fresh"))?.name, "Edited endpoint model");
 	assert.throws(() => providers.removeModel(endpoint.id, "already"), /was not added by hand/);
 
-	const failure = new Error("credential index fixture write failed after replacing the key");
-	keyWriteError = failure;
-	const unconfirmed = { ...changedEndpoint, baseUrl: endpoint.baseUrl, key: "possibly-written-fixture-key" };
-	try {
-		await assert.rejects(providers.saveEndpoint(unconfirmed), (error) => error === failure);
-	} finally { keyWriteError = undefined; }
-	assert.equal(providers.models.getModel(endpoint.id, "already")?.baseUrl, endpoint.baseUrl);
-	assert.equal(JSON.parse(readFileSync(endpointFile, "utf8")).find((e: { id: string }) => e.id === endpoint.id).baseUrl, endpoint.baseUrl);
-	const skipped = { id: endpoint.id, name: endpoint.name, asked: null, outcome: "failed", added: [], unplaced: [], why: "The endpoint changed while pi² was asking for its models." };
+	const storedEndpoint = () => JSON.parse(readFileSync(endpointFile, "utf8")).find((e: { id: string }) => e.id === endpoint.id);
+	const failedPair = { ...changedEndpoint, baseUrl: endpoint.baseUrl, key: "possibly-written-fixture-key" };
+	const waitFailed = { id: endpoint.id, name: endpoint.name, asked: null, outcome: "failed", added: [], unplaced: [], why: "The endpoint changed while pi² was asking for its models." };
+	const skipped = { ...waitFailed, why: "pi² could not save this endpoint's key. Save the endpoint with its key again." };
+	for (failBeforeReplacingKey of [false, true]) {
+		await providers.saveEndpoint(changedEndpoint);
+		const failure = new Error("credential fixture write failed");
+		keyWriteError = failure;
+		try {
+			await assert.rejects(providers.saveEndpoint(failedPair), (error) => error === failure);
+		} finally { keyWriteError = undefined; }
+		if (failBeforeReplacingKey) assert.deepEqual(await credentials.read(endpoint.id), { type: "api_key", key: changedEndpoint.key });
+		assert.equal(providers.models.getModel(endpoint.id, "already")?.baseUrl, endpoint.baseUrl);
+		assert.equal(storedEndpoint().baseUrl, endpoint.baseUrl);
+		assert.equal(storedEndpoint().keyUnconfirmed, true);
+		providers = setup();
+		asked.length = 0;
+		assert.deepEqual(resultOf(await providers.refreshStored(), endpoint.id), skipped);
+		assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
+		assert.equal(asked.some((a) => a.path === "/endpoint/v1/models"), false);
+		const listed = (await providers.listProviders()).find((p) => p.id === endpoint.id)!;
+		assert.equal(Object.hasOwn(listed.endpoint!, "keyUnconfirmed"), false);
+	}
+	const forgedClear = { ...failedPair, key: undefined, keyUnconfirmed: false };
+	await providers.saveEndpoint(forgedClear);
+	await providers.setKey(endpoint.id, changedEndpoint.key);
 	asked.length = 0;
+	assert.equal(storedEndpoint().keyUnconfirmed, true);
 	assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
 	assert.equal(asked.length, 0);
 	await providers.saveEndpoint(changedEndpoint);
+	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
+	const forgedSet = { ...changedEndpoint, key: undefined, keyUnconfirmed: true };
+	await providers.saveEndpoint(forgedSet);
+	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
 	assert.equal(resultOf(await providers.refresh({ id: endpoint.id }), endpoint.id).outcome, "same");
 	assert.deepEqual(asked.map((a) => [a.path, a.headers.authorization]), [["/endpoint-edited/v1/models", "Bearer endpoint-new-fixture-key"]]);
+
+	const clearing = gate();
+	keyWrite = clearing;
+	const confirmedSave = providers.saveEndpoint(changedEndpoint);
+	try {
+		await clearing.started.promise;
+		assert.equal(storedEndpoint().keyUnconfirmed, true, "the disk guard precedes the key write");
+		mkdirSync(`${endpointFile}.new`);
+		keyWrite = undefined;
+		clearing.release.resolve();
+		await confirmedSave;
+	} finally {
+		keyWrite = undefined;
+		clearing.release.resolve();
+		rmSync(`${endpointFile}.new`, { force: true, recursive: true });
+	}
+	assert.equal(lines.filter((line) => line === "pi² saved the endpoint's key but could not clear its refresh mark on disk.").length, 1);
+	assert.equal(storedEndpoint().keyUnconfirmed, true);
+	endpointModels = [{ id: "keeps-guard" }];
+	assert.equal(resultOf(await providers.refresh({ id: endpoint.id }), endpoint.id).outcome, "new", "the key was confirmed for this run");
+	providers.removeModel(endpoint.id, "keeps-guard");
+	endpointModels = [];
+	assert.equal(storedEndpoint().keyUnconfirmed, true, "rewriting the models keeps the disk guard");
+	providers = setup();
+	assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
+	await providers.saveEndpoint(changedEndpoint);
+	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
+	step("endpoint keys stay unconfirmed after a restart until a key save succeeds");
 
 	providers = setup(10);
 	const stuck = gate();
@@ -609,9 +693,9 @@ try {
 			const tooLong = new Promise<never>((_, reject) => { guard = setTimeout(() => reject(new Error("a stuck save pinned the round")), 1000); });
 			const cancelled = providers.refresh({ id: endpoint.id }, abort.signal);
 			abort.abort();
-			assert.deepEqual((await Promise.race([cancelled, tooLong])).providers, [skipped]);
+			assert.deepEqual((await Promise.race([cancelled, tooLong])).providers, [waitFailed]);
 			const expired = providers.refresh({ id: endpoint.id });
-			assert.deepEqual((await Promise.race([expired, tooLong])).providers, [skipped]);
+			assert.deepEqual((await Promise.race([expired, tooLong])).providers, [waitFailed]);
 		} finally { clearTimeout(guard); }
 		assert.equal(asked.length, 0);
 	} finally { keyWrite = undefined; stuck.release.resolve(); await stuckSave; }

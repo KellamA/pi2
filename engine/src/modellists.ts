@@ -42,19 +42,19 @@ export function scrubListingText(value: string, secrets: readonly string[]): str
 		return [secret, encoded, JSON.stringify(secret).slice(1, -1)];
 	}));
 	let masked = value;
-	if (masked.includes("\\u")) {
-		// Match mixed literal and escaped spellings without decoding model text. Mask the whole value, not its visible tail.
-		for (const secret of secrets) {
-			if (secret === "") continue;
-			const escaped = secret.split("").map((char) => {
-				const literal = char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-				const hex = char.charCodeAt(0).toString(16).padStart(4, "0").replace(/[a-f]/g, (digit) => `[${digit}${digit.toUpperCase()}]`);
-				return `(?:${literal}|\\\\u${hex})`;
-			}).join("");
-			masked = masked.replace(new RegExp(escaped, "g"), "[hidden]");
+	// A header name can be part of its value. Always mask the longest spelling first, even in text with Unicode escapes.
+	for (const spelling of [...variants].sort((a, b) => b.length - a.length)) {
+		if (!masked.includes("\\u")) {
+			masked = masked.replaceAll(spelling, "[hidden]");
+			continue;
 		}
+		const escaped = spelling.split("").map((char) => {
+			const literal = char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const hex = char.charCodeAt(0).toString(16).padStart(4, "0").replace(/[a-f]/g, (digit) => `[${digit}${digit.toUpperCase()}]`);
+			return `(?:${literal}|\\\\u${hex})`;
+		}).join("");
+		masked = masked.replace(new RegExp(escaped, "g"), "[hidden]");
 	}
-	masked = [...variants].sort((a, b) => b.length - a.length).reduce((text, secret) => text.replaceAll(secret, "[hidden]"), masked);
 	return masked.replace(/https?:\/\/[^\s"'<>`\\]+/gi, "[address]").replace(/\?[^\s"'<>`\\]+|\b\w[\w.-]*=[^\s"'<>`\\]+/g, "[query]");
 }
 

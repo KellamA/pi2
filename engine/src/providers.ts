@@ -62,7 +62,11 @@ export type EndpointApi = "openai-completions" | "openai-responses" | "anthropic
 type RefreshMark = { found?: "refresh"; new?: true; unlisted?: true };
 /** `vision`: the model takes pictures. Off unless the person or the server says so. */
 export type EndpointModel = { id: string; name?: string; contextWindow?: number; reasoning?: boolean; vision?: boolean; maxTokens?: number; thinkingLevels?: string[] } & RefreshMark;
-export type EndpointConfig = { id: string; name: string; baseUrl: string; api: EndpointApi; models: EndpointModel[] };
+export type EndpointConfig = { id: string; name: string; baseUrl: string; api: EndpointApi; models: EndpointModel[]; keyUnconfirmed?: true };
+
+function endpointWithoutKeyMark({ keyUnconfirmed: _keyUnconfirmed, ...endpoint }: EndpointConfig): Omit<EndpointConfig, "keyUnconfirmed"> {
+	return endpoint;
+}
 
 export type ProviderInfo = {
 	id: string;
@@ -73,7 +77,7 @@ export type ProviderInfo = {
 	/** How the provider is configured right now, or null when it is not. */
 	status: { type: string; source: string | null } | null;
 	modelCount: number;
-	endpoint: EndpointConfig | null;
+	endpoint: Omit<EndpointConfig, "keyUnconfirmed"> | null;
 	/**
 	 * For a built-in provider that is signed in or has a key: whether it can be asked which models that credential can
 	 * use, and where (`url` is null for one whose list the library refreshes itself), or why not.
@@ -98,6 +102,7 @@ export type RefreshResult = { at: number; providers: ProviderRefresh[] };
 const MAX_REFRESH_ADDITIONS = 500;
 const REFRESH_FAILED = "pi² could not refresh its list of models.";
 const ENDPOINT_CHANGED = "The endpoint changed while pi² was asking for its models.";
+const ENDPOINT_KEY_UNCONFIRMED = "pi² could not save this endpoint's key. Save the endpoint with its key again.";
 const ENDPOINT_SAVE_WAIT_MS = 20_000;
 
 function saveModelsFile(path: string, value: unknown): void {
@@ -859,7 +864,10 @@ export class Providers {
 		} catch {
 			this.#endpoints = [];
 		}
-		for (const endpoint of this.#endpoints) this.models.setProvider(endpointProvider(endpoint));
+		for (const endpoint of this.#endpoints) {
+			if (endpoint.keyUnconfirmed === true) this.#unconfirmedEndpointKeys.add(endpoint.id);
+			this.models.setProvider(endpointProvider(endpoint));
+		}
 		this.models.setProvider(localProvider(() => this.#local));
 	}
 
@@ -1144,7 +1152,7 @@ export class Providers {
 
 	async #refreshOne(id: string, storedOnly: boolean, signal: AbortSignal): Promise<ProviderRefresh | undefined> {
 		const endpointNow = () => this.#endpoints.find((e) => e.id === id);
-		const endpointFailed = (): ProviderRefresh => ({ id, name: endpointNow()?.name ?? id, asked: null, outcome: "failed", added: [], unplaced: [], why: ENDPOINT_CHANGED });
+		const endpointFailed = (why = ENDPOINT_CHANGED): ProviderRefresh => ({ id, name: endpointNow()?.name ?? id, asked: null, outcome: "failed", added: [], unplaced: [], why });
 		let deadline: number | undefined;
 		let endpoint: EndpointConfig | undefined, stored: Credential | undefined;
 		while (!signal.aborted) {
@@ -1163,7 +1171,7 @@ export class Providers {
 				} finally { cancelWait.abort(); }
 				continue;
 			}
-			if (this.#unconfirmedEndpointKeys.has(id)) return endpointFailed();
+			if (this.#unconfirmedEndpointKeys.has(id)) return endpointFailed(ENDPOINT_KEY_UNCONFIRMED);
 			endpoint = endpointNow();
 			try { stored = await this.#credentials.read(id, { signal }); } catch { return; }
 			if (!this.#savingEndpoints.has(id) && endpointNow() === endpoint) break;
@@ -1457,7 +1465,7 @@ export class Providers {
 					oauth: provider.auth.oauth ? { name: provider.auth.oauth.name, subscription: provider.auth.oauth.isSubscription === true } : null,
 					status: check ? { type: check.type, source: check.source ?? null } : null,
 					modelCount: provider.getModels().length,
-					endpoint,
+					endpoint: endpoint === null ? null : endpointWithoutKeyMark(endpoint),
 					ask: kind === "builtin" && check !== undefined ? this.#askable(provider, check.type) : null,
 					...this.#refreshed.get(provider.id),
 				};
@@ -1541,18 +1549,25 @@ export class Providers {
 					: {};
 				return { id, name, contextWindow, reasoning, vision, ...kept };
 			});
-			const config: EndpointConfig = { id: endpointId, name, baseUrl, api: input.api as EndpointApi, models };
+			const key = input.key !== undefined && input.key.trim() !== "" ? input.key : undefined;
+			const config: EndpointConfig = {
+				id: endpointId, name, baseUrl, api: input.api as EndpointApi, models,
+				...(key !== undefined || previous?.keyUnconfirmed === true ? { keyUnconfirmed: true } : {}),
+			};
 			this.#saveEndpoints([...this.#endpoints.filter((e) => e.id !== endpointId), config]);
+			if (key !== undefined) this.#unconfirmedEndpointKeys.add(endpointId);
 			this.models.setProvider(endpointProvider(config));
-			try {
-				if (input.key !== undefined && input.key.trim() !== "") await this.setKey(endpointId, input.key);
-			} catch (error) {
-				// A rejected write may have installed the key before failing. Don't ask with an unconfirmed pair.
-				this.#unconfirmedEndpointKeys.add(endpointId);
-				throw error;
-			}
+			if (key === undefined) return config;
+			// A rejected key write leaves the saved row and its mark in place, and propagates main's error.
+			await this.setKey(endpointId, key);
 			this.#unconfirmedEndpointKeys.delete(endpointId);
-			return config;
+			try {
+				this.#saveEndpoints(this.#endpoints.map((e) => e.id === endpointId ? endpointWithoutKeyMark(e) : e));
+			} catch {
+				// Keep the marked row in the store's in-memory copy as well, so later writes don't clear it on disk.
+				try { this.#log("pi² saved the endpoint's key but could not clear its refresh mark on disk."); } catch {}
+			}
+			return endpointWithoutKeyMark(config);
 		}).finally(() => {
 			if (this.#savingEndpoints.get(endpointId) === saving) this.#savingEndpoints.delete(endpointId);
 		});
