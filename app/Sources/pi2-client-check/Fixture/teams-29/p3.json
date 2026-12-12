@@ -1,0 +1,50 @@
+{
+  "event": "teams", "preview": true,
+  "projects": {
+    "p3": {
+      "depth": 3, "answerQuestions": false,
+      "members": {"web": "t-web", "api": "t-api", "catalog": "t-catalog", "watch": "t-watch"},
+      "teams": [
+        {
+          "id": "t-web", "projectId": "p3", "lead": "web", "above": "p3",
+          "confirmedName": "Web platform", "conversation": null, "earlier": [],
+          "list": "above", "listNow": "pi2:p3", "folderNow": null, "level": 1,
+          "withoutAsking": {"startAgents": true, "fileWork": true, "closeWork": false, "makeAgents": false,
+            "addRules": false, "merge": true, "release": false, "passLimits": false, "answerQuestions": true},
+          "effective": {"startAgents": true, "fileWork": true, "closeWork": false, "makeAgents": false,
+            "addRules": false, "merge": false, "release": false, "passLimits": false, "answerQuestions": true},
+          "madeBy": {"kind": "person"}, "createdAt": 1796572800000, "updatedAt": 1796572800000, "watcher": null
+        },
+        {
+          "id": "t-api", "projectId": "p3", "lead": "api", "above": "t-web",
+          "confirmedName": "API", "conversation": null, "earlier": [],
+          "list": "above", "listNow": "pi2:p3", "folderNow": null, "level": 2,
+          "withoutAsking": {"startAgents": true, "fileWork": true, "closeWork": false, "makeAgents": false,
+            "addRules": false, "merge": false, "release": false, "passLimits": false, "answerQuestions": false},
+          "effective": {"startAgents": true, "fileWork": true, "closeWork": false, "makeAgents": false,
+            "addRules": false, "merge": false, "release": false, "passLimits": false, "answerQuestions": false},
+          "madeBy": {"kind": "person"}, "createdAt": 1796572800000, "updatedAt": 1796572800000, "watcher": null
+        },
+        {
+          "id": "t-catalog", "projectId": "p3", "lead": "catalog", "above": "t-api",
+          "confirmedName": "Catalog", "conversation": null, "earlier": [],
+          "list": "above", "listNow": "pi2:p3", "folderNow": null, "level": 3,
+          "withoutAsking": {"startAgents": true, "fileWork": true, "closeWork": false, "makeAgents": false,
+            "addRules": false, "merge": true, "release": false, "passLimits": false, "answerQuestions": true},
+          "effective": {"startAgents": true, "fileWork": true, "closeWork": false, "makeAgents": false,
+            "addRules": false, "merge": false, "release": false, "passLimits": false, "answerQuestions": false},
+          "wakeAbove": false, "paused": {"by": "person", "at": 1796572800000},
+          "madeBy": {"kind": "person"}, "createdAt": 1796572800000, "updatedAt": 1796572800000, "watcher": null
+        },
+        {
+          "id": "t-watch", "projectId": "p3", "lead": "watch", "above": "t-web",
+          "confirmedName": "Inbox watcher", "conversation": null, "earlier": [],
+          "list": "above", "listNow": "pi2:p3", "folderNow": null, "level": 2,
+          "withoutAsking": {"answerQuestions": true}, "effective": {"answerQuestions": true},
+          "wakeAbove": true, "madeBy": {"kind": "person"},
+          "createdAt": 1796572800000, "updatedAt": 1796572800000, "watcher": {"why": ["Reads an inbox"]}
+        }
+      ]
+    }
+  }
+}
