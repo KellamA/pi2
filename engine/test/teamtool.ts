@@ -1388,7 +1388,12 @@ await test("bad stored home offsets leave ordinary masking in effect for the ent
 	Object.assign(doc.messages.m2!, { text, homeAt: [0, 2] }); // The second offset is not on a tilde.
 	const row = projections.handoffRowsForDevice(doc, root.team, eventNow, () => true).rows[0]!;
 	assert.equal(row.messages[0]?.text, `~/notes ${KEY_HIDDEN}`);
-	for (const bad of [[2, 0], [0, 0], [-1], [text.length], [0.5]]) assert.equal(projections.maskForDevice(text, bad), `~/notes ${KEY_HIDDEN}`);
+	const home = (process.env.HOME || homedir()).replace(/\/+$/, "");
+	const literal = `${text} ${home}/literal`;
+	for (const bad of [[2, 0], [0, 0], [-1], [text.length], [0.5]]) {
+		assert.equal(projections.maskForDevice(text, bad), `~/notes ${KEY_HIDDEN}`);
+		assert.equal(projections.maskForDevice(literal, bad), `~/notes ${KEY_HIDDEN} ~/literal`);
+	}
 });
 
 await test("device previews mask whole words before the character and byte caps", () => {
@@ -1696,6 +1701,21 @@ await test("the preview offers the tool only to current leads; calls replay and 
 		}
 		await assert.rejects(read({ id: saved.id, projectId: root.team }), { message: "teams.report takes only an id." });
 		assert.deepEqual(await f.doc(), before, "reading does not mark a report given or change storage");
+
+		// Non-opening writes can still allocate ids long after the transcript-opener counter is exhausted.
+		const next = Number.MAX_SAFE_INTEGER - 20;
+		const beyond = `m${Number.MAX_SAFE_INTEGER + 1}`;
+		await f.change(async (tx) => {
+			const doc = await tx.doc(Handoffs);
+			doc.next = next;
+			doc.messages[beyond] = { ...saved, id: beyond, at, text: "Unsafe counter in a restored record" };
+		});
+		const text = "Report beyond the opener ceiling";
+		assert.equal((await invoke(5, "wide-report-id", { action: "report", text })).isError, undefined);
+		const id = `m${next}`, written = (await f.doc())?.messages[id];
+		assert.ok(written, "the report writer allocated the id");
+		assert.deepEqual(await read({ id }), { id, at: written.at, text, textBy: "agent" });
+		await assert.rejects(read({ id: beyond }), absent, "a matching stored row does not make an unsafe id readable");
 
 		const held = reads.length;
 		holdReads = true;

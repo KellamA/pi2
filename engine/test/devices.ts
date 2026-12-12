@@ -5286,9 +5286,15 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			homeAt: [firstWords.indexOf("~"), firstWords.lastIndexOf("~"), firstWords.length + filler.length + firstWords.indexOf("~"),
 				firstWords.length + filler.length + firstWords.lastIndexOf("~")] };
 		handoffs.messages[fullReport.id] = fullReport;
-		handoffs.messages.m304 = { ...fullReport, id: "m304", projectId: otherProject };
-		// A visible top team is not a visible sender for a report whose stored project is a different one.
-		handoffs.messages.m305 = { ...fullReport, id: "m305", from: { ...from, team: otherProject } };
+		// deviceSees allows the live top team of a flat project, which has no row in the recipient's teams view.
+		const otherSender = { ...from, team: otherProject };
+		handoffs.messages.m304 = { ...fullReport, id: "m304", projectId: otherProject, from: otherSender };
+		// The same visible top team does not belong to this project's report.
+		handoffs.messages.m305 = { ...fullReport, id: "m305", from: otherSender };
+		const literalHome = { ...visibleReport, id: "m306", at: at - 1, text: `Restored path: ${reportHome}/literal` };
+		const damagedOffsets = { ...fullReport, id: "m307", homeAt: [0] }; // Points into the key, not at a tilde.
+		handoffs.messages[literalHome.id] = literalHome;
+		handoffs.messages[damagedOffsets.id] = damagedOffsets;
 		Object.assign(handoff, { unlisted: "omit me" });
 		Object.assign(from, { unlisted: "omit me" });
 		const linked = { ...visibleReport, id: "m301", from: { ...from, team: shop }, to: web,
@@ -5353,18 +5359,21 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const { event: __, ...content } = toPhone;
 		assert.deepEqual(listed, content, "teams.list answers the phone through the same projection");
 		assert.ok(!JSON.stringify(listed).includes("secretly"));
+		assert.equal(Object.hasOwn(listed.projects, otherProject), false, "the flat project has no recipient teams row");
 		// Hidden rows cannot displace visible rows or leave a count, even when they fill the Mac's entire prefix.
 		assert.equal(macEvent.handoffs.omitted, 2);
-		assert.equal(macEvent.reports.omitted, 2);
+		assert.equal(macEvent.reports.omitted, 3);
 		assert.deepEqual(row.handoffs, { omitted: 0, rows: [{ id: "h202", projectId: shop, from: shop, to: web,
 			title: `Agent's title: ${KEY_HIDDEN}`, titleBy: "agent", refs: [{ list: `pi2:${web}`, number: 1 }], state: "open", thread: visibleThread,
 			createdAt: at, updatedAt: at, closedAt: null, earlierMessages: 1, messages: [
 				...visibleThread.slice(1, -1).map((id) => ({ id, kind: "message", text: `Word ${id}`, textBy: "agent", at, given: null })),
 				{ id: "m301", kind: "message", text: crossing(200, KEY_HIDDEN).slice(0, 200), textBy: "agent", textCut: true, at, given: null },
 			] }] });
-		assert.deepEqual(row.reports, { omitted: 0, rows: [{ id: "m302", projectId: shop, from: { team: web, agentId: scout,
-			conversationId: scoutChat, callId: "report-test" }, to: "person", handoff: null, kind: "report", at,
-			text: crossing(1_000, KEY_HIDDEN).slice(0, 1_000), textBy: "agent", textCut: true, given: null }] });
+		const reportSender = { team: web, agentId: scout, conversationId: scoutChat, callId: "report-test" };
+		const scrubbedHome = { id: literalHome.id, at: literalHome.at, text: "Restored path: ~/literal", textBy: "agent" };
+		assert.deepEqual(row.reports, { omitted: 0, rows: [{ id: "m302", projectId: shop, from: reportSender, to: "person",
+			handoff: null, kind: "report", at, text: crossing(1_000, KEY_HIDDEN).slice(0, 1_000), textBy: "agent", textCut: true, given: null },
+			{ ...scrubbedHome, projectId: shop, from: reportSender, to: "person", handoff: null, kind: "report", given: null }] });
 		for (const [part, limit] of [[row.handoffs, 192 * 1024], [row.reports, 64 * 1024]] as const) {
 			const json = JSON.stringify(part);
 			assert.ok(json.includes(KEY_HIDDEN) && !json.includes("sk-ant-") && !json.includes("Z".repeat(12)) && Buffer.byteLength(json) <= limit);
@@ -5375,10 +5384,13 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const maskedWords = `${KEY_HIDDEN}\n${SECRET_HIDDEN}\n~/notes\n`;
 		assert.deepEqual((await phone.ask("teams.report", fullParams)).result, { ...rawReport, text: maskedWords + filler + maskedWords });
 		assert.deepEqual(await itsMac.call("teams.report", fullParams), rawReport);
+		assert.deepEqual((await phone.ask("teams.report", { id: literalHome.id })).result, scrubbedHome, "a literal home is scrubbed even without offsets");
+		assert.deepEqual(await itsMac.call("teams.report", { id: damagedOffsets.id }), { ...rawReport, id: damagedOffsets.id }, "the Mac still reads the stored words");
 		const reportReply = ({ id: _id, ...reply }: Record<string, unknown>) => JSON.stringify(reply);
 		const missing = reportReply(await phone.ask("teams.report", { id: "m9999" }));
 		assert.equal(missing, JSON.stringify({ error: "This report is no longer there." }));
-		for (const id of ["m1", "m304", "m305", "m0303", "m12345678901234567", 303, null]) {
+		assert.equal(reportReply(await phone.ask("teams.report", { id: "m304" })), missing, "visible sender of the omitted project");
+		for (const id of ["m1", "m305", damagedOffsets.id, "m0303", "m12345678901234567", 303, null]) {
 			assert.equal(reportReply(await phone.ask("teams.report", { id })), missing, JSON.stringify(id));
 		}
 		assert.equal((await phone.ask("teams.report", { ...fullParams, projectId: shop })).error, "teams.report takes only an id.");

@@ -79,7 +79,7 @@ type DeviceSees = (target: DeviceTarget) => boolean;
 let committedHandoffs: (() => Readonly<HandoffsDoc> | undefined) | undefined;
 
 function isMessageId(id: unknown): id is string {
-	return typeof id === "string" && /^m[1-9][0-9]{0,15}$/u.test(id) && Number(id.slice(1)) <= MAX_OPENING_MESSAGE;
+	return typeof id === "string" && /^m[1-9][0-9]{0,15}$/u.test(id) && Number.isSafeInteger(Number(id.slice(1)));
 }
 
 /** Only live device-visible references on an already visible tool-result entry. */
@@ -87,7 +87,7 @@ export function teamResultDetailsForDevice(value: unknown, sees: DeviceSees): Te
 	if (typeof value !== "object" || value === null || Array.isArray(value) || !Object.hasOwn(value, "handoff") || !Object.hasOwn(value, "message")) return undefined;
 	const { handoff, message } = value as Record<string, unknown>;
 	if (typeof handoff !== "string" || !/^h[1-9][0-9]{0,14}$/u.test(handoff) ||
-		!isMessageId(message)) return undefined;
+		!isMessageId(message) || Number(message.slice(1)) > MAX_OPENING_MESSAGE) return undefined;
 	const doc = committedHandoffs?.();
 	const row = doc?.handoffs?.[handoff], opener = doc?.messages?.[message];
 	if (row?.id !== handoff || !Array.isArray(row.thread) || row.thread[0] !== message ||
@@ -120,19 +120,31 @@ function scrubHome(source: string, home: string, prior: readonly number[] = []) 
 	return { text: parts.join("~"), homeAt };
 }
 
+function validHomeOffsets(text: string, offsets: unknown): offsets is readonly number[] {
+	if (!Array.isArray(offsets)) return false;
+	let last = -1;
+	for (const at of offsets) {
+		if (!Number.isInteger(at) || at <= last || text[at] !== "~") return false;
+		last = at;
+	}
+	return true;
+}
+
 export function maskForDevice(text: string, homeAt?: readonly number[], trim?: readonly [string, string]): string {
 	const home = homeFolder();
 	const pad = Array.isArray(trim) && trim.length === 2 && [trim[0], trim[1]].every((s) => typeof s === "string" && !/\S/u.test(s)) ? trim : undefined;
-	const mask = (source: string) => maskKeys((pad?.[0] ?? "") + source + (pad?.[1] ?? ""));
-	const offsets = Array.isArray(homeAt) ? homeAt : [];
-	if (home === "" || (offsets.length === 0 && pad === undefined)) return mask(text);
-	let from = 0, original = "";
-	for (const at of offsets) {
-		if (!Number.isInteger(at) || at < from || text[at] !== "~") return mask(text);
-		original += text.slice(from, at) + home;
-		from = at + 1;
+	let source = text;
+	if (home !== "" && validHomeOffsets(text, homeAt) && homeAt.length > 0) {
+		let from = 0, original = "";
+		for (const at of homeAt) {
+			original += text.slice(from, at) + home;
+			from = at + 1;
+		}
+		source = original + text.slice(from);
 	}
-	return mask(original + text.slice(from)).split(home).join("~");
+	// Even a restored row with missing or damaged offsets can still contain this Mac's literal home.
+	const masked = maskKeys((pad?.[0] ?? "") + source + (pad?.[1] ?? ""));
+	return home === "" ? masked : masked.split(home).join("~");
 }
 
 function previewText(source: string, limit: number, device: boolean | "masked", homeAt?: readonly number[]): Pick<HandoffRowMessage, "text" | "textBy" | "textCut"> {
@@ -957,6 +969,8 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 		const row = messages !== undefined && messages !== null && Object.hasOwn(messages, id) ? messages[id] : undefined;
 		if (!isWatcherReport(row) || row.id !== id || !Object.hasOwn(view.projects, row.projectId) ||
 			(fromDevice && !deviceSees({ team: row.from.team, projectId: row.projectId }))) return undefined;
+		// Show All must not substitute a mask of the stored text when we cannot rebuild the words as written.
+		if (fromDevice && row.homeAt !== undefined && !validHomeOffsets(row.text, row.homeAt)) return undefined;
 		return { id, at: row.at, text: wellFormed(fromDevice ? maskForDevice(row.text, row.homeAt) : row.text), textBy: "agent" };
 	});
 	const send = (force: boolean) => {
