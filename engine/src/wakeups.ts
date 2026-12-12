@@ -17,6 +17,7 @@ import { deleteWakeup, runWakeupNow, saveWakeup, turnOffWakeup, type WakeupReque
 import { wakeViewsIn } from "./wakeuprows.ts";
 import { Wakes, wakesEventOf } from "./wakes.ts";
 import { type BoundWake, createWakeRunner, type FindResult, finishRunIn, invalidateWakeRunsIn, type RunRefusal, type RunTicket } from "./wakeupruns.ts";
+import type { FindReceipt } from "./watcherfinds.ts";
 
 type Shown = { title: string; words: string; kind: string; spec: JsonObject; every: number; tell: "fired" | "found" };
 export type WakeScope = { projectId: string; team: string };
@@ -38,6 +39,8 @@ export type WakeUp = Shown & WakeScope & {
 	failures: number;
 	found: number[];
 	pending: { at: number; text: string }[];
+	/** Private fence for this pending prefix. The arrival itself has no find text. */
+	pendingFor?: FindReceipt & { confirmed?: import("./projects.ts").LimitReading[] };
 	createdAt: number;
 	updatedAt: number;
 	createdBy: { kind: "person" } | { kind: "proposal"; need: string };
@@ -78,6 +81,12 @@ export const wakeKind = (kind: string): WakeKind | undefined => kinds.get(kind);
 
 export function shownOf({ title, words, kind, spec, every, tell }: Shown): string {
 	return createHash("sha256").update(canonical({ title, words, kind, spec, every, tell })).digest("hex");
+}
+
+export function approvedFind(wake: WakeUp, receipt: FindReceipt): boolean {
+	const { allowed } = wake;
+	return wake.tell === "found" && allowed != null && receipt.key.startsWith(`wakeup:${wake.id}:`) &&
+		wake.revision === receipt.revision && allowed.revision === receipt.revision && allowed.binding === receipt.binding && allowed.shown === shownOf(wake);
 }
 
 /** Settings can be edited while a lead is paused; launch and Allow keep their own standing checks. */

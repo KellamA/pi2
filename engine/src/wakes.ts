@@ -30,6 +30,7 @@ import { subChatActivity } from "./subchats.ts";
 import { STANDING_UNREADABLE, storedProjectTeamsIn, Teams } from "./teams.ts";
 import { testSwitch } from "./testswitches.ts";
 import { type WakeAdmission, wakeAdmissionIn, wakeTargetIn } from "./wakeadmission.ts";
+import type { FindReceipt } from "./watcherfinds.ts";
 import { syncWorkForInput } from "./work.ts";
 
 /** The message that wakes an agent: the model reads its content, and the transcript shows a line. */
@@ -93,8 +94,10 @@ export type Arrived = {
 	person?: true; confirmed?: LimitReading[];
 	/** Store-only: moves with the item at Start fresh and never replaces a Stop, budget or cap. */
 	placementHold?: PlacementHold;
+	/** Store only. No find text or binding goes into the notice, entry data or event. */
+	find?: FindReceipt;
 };
-type Arrival = Pick<Arrived, "key" | "kind" | "ref" | "label" | "ended" | "text" | "relay" | "confirmed">;
+type Arrival = Pick<Arrived, "key" | "kind" | "ref" | "label" | "ended" | "text" | "relay" | "confirmed" | "find">;
 /**
  * An answer to what a worker (a sub-chat) put under Needs you (#507): what goes to the conversation that handed it the
  * work in its place, if the worker's run has ended before it is given; and the line of news for the project's
@@ -556,6 +559,14 @@ export function wireWakePlacement(prefix: string, enabled: () => boolean, check:
 	reservedPlacement = { prefix, enabled, check };
 }
 
+type WatcherCheck = (tx: Tx, id: number, item: Arrived) => Promise<boolean>;
+let watcherCheck: WatcherCheck | undefined;
+
+export function wireWatcherCheck(check: WatcherCheck): void {
+	if (watcherCheck !== undefined) throw new Error("Watcher placement already wired");
+	watcherCheck = check;
+}
+
 function placementHook({ key }: Arrived) {
 	const hook = reservedPlacement;
 	return hook?.enabled() && key.startsWith(hook.prefix) ? hook.check : undefined;
@@ -567,7 +578,7 @@ async function wakePath(id: number, legacy: (projectId?: string) => Promise<void
 	const meta = engine?.library().conversations[String(id)];
 	const projectId = meta?.parent === undefined ? meta?.projectId : undefined;
 	const project = projectId !== undefined && Object.hasOwn(allProjects(), projectId) ? projectId : undefined;
-	if (mirror.arrived[String(id)]?.some((item) => item.placementHold !== undefined) ||
+	if (mirror.arrived[String(id)]?.some((item) => item.find !== undefined || item.placementHold !== undefined) ||
 		(project !== undefined && (teamEntries === undefined || teamEntries.has(project)))) return deliverTeamed(id);
 	try {
 		await legacy(project);
@@ -644,7 +655,7 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 	try {
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Wakes);
-			if (reservedPlacement?.enabled() && doc.arrived[String(id)]?.some(placementHook)) throw teamed;
+			if (doc.arrived[String(id)]?.some((item) => item.find !== undefined || placementHook(item))) throw teamed;
 			if (projectId !== undefined) await requireLegacyIn(tx, id);
 			const arrived = copy(doc.arrived[String(id)] ?? []);
 			// A report goes only if `settle` gives it in this commit (reports.ts): one a wait or a read took, or one past a
@@ -720,6 +731,10 @@ async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, lost
 	const placed = new Map<string, (id: number) => void>();
 	let target: number | undefined, retry: number | undefined;
 	for (const item of arrived) {
+		if (item.find !== undefined && await watcherCheck?.(tx, id, item) !== true) {
+			discarded.add(item.key);
+			continue;
+		}
 		const check = placementHook(item);
 		const result = check === undefined ? undefined : await check(tx, id, item);
 		if (result === "drop") { discarded.add(item.key); continue; }
@@ -981,6 +996,7 @@ export function wakeNoteMarker(data: unknown): string {
 		case "cap":
 			return `pi² has woken the agent ${typeof entry.perHour === "number" ? entry.perHour : WAKES_PER_HOUR} times in the last hour, the most it does. What ends now is kept for it, and given to it ${typeof entry.until === "number" ? `at ${clock(entry.until)}` : "within the hour"}, or after your next message.`;
 	}
+	if (typeof entry.findLimit === "string") return entry.findLimit;
 	if (entry.dropped !== undefined) {
 		const named = labels(entry.items);
 		return `The conversation was ${entry.dropped === "deleted" ? "deleted" : "archived"}, so pi² will not wake the agent${named.length === 0 ? "" : ` for ${named.join(", ")}`}.`;

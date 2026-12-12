@@ -2,6 +2,11 @@
 
 export type WatcherFind = { at: number; text: string };
 
+/** Private receipt for already admitted finds, not a launch ticket. Pause and the cap may advance generation. */
+export type FindReceipt = { key: string; revision: number; binding: string; lead: string; conversation: number };
+
+export const findKey = (id: string, runId: string) => `wakeup:${id}:${runId}`;
+
 const FIND_LIMIT = 4_000;
 const PENDING_LIMIT = 50;
 const partLine = (part: number, total: number): string => `Part ${part} of ${total} of one find:\n`;

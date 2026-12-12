@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { defineDoc, type Tx } from "@earendil-works/pi-durable";
+import { type ConversationId, defineDoc, type Tx } from "@earendil-works/pi-durable";
 import { CheckSeen, commandWakeKind, registerCommandWakeKind } from "../src/checks.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
@@ -20,7 +20,7 @@ import { wireUsage } from "../src/usage.ts";
 import { prepareVariableValues, VariableValues, variables, variablesAccount, type VariableObjects } from "../src/variables.ts";
 import { createWakeRunner, finishRunIn, type RunTicket } from "../src/wakeupruns.ts";
 import { allowWakeup, askWakeupIn, saveWakeupIn, shownOf, wakeKind, Wakeups, type WakeUp } from "../src/wakeups.ts";
-import { Wakes } from "../src/wakes.ts";
+import { WAKE_NOTE, wakeNoteMarker, Wakes } from "../src/wakes.ts";
 import { lead, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const denied = (why: string) => ({ ok: false, why });
@@ -105,7 +105,7 @@ async function setup(t: TestContext, store: Parameters<Parameters<typeof withWak
 	});
 	syncBuiltinESMExports();
 	t.after(() => { spawnMock.mock.restore(); syncBuiltinESMExports(); });
-	let partial = false, replay = false, afterClaim: (() => void) | undefined;
+	let partial = false, replay = false, rejectCompletion = false, afterClaim: (() => void) | undefined;
 	let completionRead: { token: typeof CheckSeen | typeof Wakes; action: () => void } | undefined;
 	let completion: Awaited<ReturnType<typeof finishRunIn>>;
 	const runner = () => createWakeRunner({ snapshot: (token) => read().snapshot(token, context), async commit(fn) {
@@ -128,6 +128,7 @@ async function setup(t: TestContext, store: Parameters<Parameters<typeof withWak
 		});
 		try {
 			completion = await finishRunIn(tx, ticket, outcome);
+			if (rejectCompletion) throw new Error("private diagnostic after staging");
 			if (replay) assert.equal(await finishRunIn(tx, ticket, outcome), undefined, "same live claim cannot complete twice");
 		} finally { hook?.mock.restore(); }
 		// Do not deliver the stored items to a model in this fixture.
@@ -162,7 +163,7 @@ async function setup(t: TestContext, store: Parameters<Parameters<typeof withWak
 		return row(req.id);
 	}
 	return { commit, read, ids, folder, alias, logs, reads, save, reserve, row, edit, plan, finish,
-		runner: () => r, completion: () => completion, invocations: () => invocations,
+		runner: () => r, completion: () => completion, invocations: () => invocations, rejectCompletion: (value: boolean) => { rejectCompletion = value; },
 		async restart() { await r.stop(); await store.restart(); startUsage(); await startVariables(); r = runner(); await r.recover(); },
 		async set(name: string, value: string) { await feature.handlers!["variables.set"]!({ agentId: lead, name, value }); agents = await refresh(); },
 		setReadFailure(value: boolean) { readFails = value; }, setPartial(value: boolean) { partial = value; }, setReplay(value: boolean) { replay = value; },
@@ -357,6 +358,10 @@ test("mark failure rolls back the baseline, pending find and arrival; the same h
 	assert.deepEqual(failed.pending, []);
 	assert.deepEqual(await f.arrivals(), []);
 	fault.mock.restore();
+	f.rejectCompletion(true);
+	const rolledBack = await f.finish(req, "candidate");
+	assert.deepEqual([rolledBack.pending, rolledBack.pendingFor, await f.mark(), await f.arrivals()], [[], undefined, undefined, []]);
+	f.rejectCompletion(false);
 	assert.equal((await f.finish(req, "candidate")).pending[0]?.text, "candidate");
 	assert.deepEqual(await f.mark(), [f.ids.current]);
 	assert.equal((await f.arrivals()).length, 1);
@@ -365,7 +370,9 @@ test("mark failure rolls back the baseline, pending find and arrival; the same h
 
 test("pending ceiling uses bounded chunks and reports the parts that did not fit", (t) => fixture(t, async (f) => {
 	const req = await f.save("nonempty", [], { found: true });
-	await f.edit(req.id, (wake) => { wake.pending = Array.from({ length: 49 }, () => ({ at: 1, text: "previous" })); });
+	await f.finish(req, "previous private find");
+	await f.edit(req.id, (wake) => { wake.pending = Array(49).fill(wake.pending[0]); });
+	f.setReplay(true);
 	const row = await f.finish(req, "🙂".repeat(4_000));
 	assert.equal(row.pending.length, 50);
 	const last = row.pending.at(-1)!;
@@ -375,9 +382,30 @@ test("pending ceiling uses bounded chunks and reports the parts that did not fit
 	assert.equal(last.at, row.lastRun?.at);
 	assert.equal(f.completion()?.unqueued, 2);
 	assert.equal(row.on, false);
-	assert.match(row.offBecause!, /^50 finds are waiting for /);
+	assert.equal(row.offBecause, `50 finds are waiting for ${lead}: it was turned off until they are given.`);
 	assert.deepEqual(await f.mark(), [f.ids.current]);
-	assert.equal((await f.arrivals()).length, 1);
+	const notices = await f.arrivals();
+	assert.deepEqual(notices.map(({ text }) => text), ["Check now", "Check now"]);
+	assert.equal(notices[1]?.find?.key, row.pendingFor?.key);
+	const conv = (await f.read().conversation(f.ids.current as unknown as ConversationId, context))!;
+	const entries = await conv.entries({}, 100, undefined, context);
+	assert.deepEqual(entries.items.filter((entry) => entry.kind === WAKE_NOTE).map((entry) => wakeNoteMarker(entry.data)),
+		["pi² could not keep 2 find chunks.", row.offBecause]);
+	assert(!JSON.stringify(f.logs).includes("previous private find"));
+}));
+
+test("a find completed after the claimed conversation changed cannot follow it", (t) => fixture(t, async (f) => {
+	const req = await f.save("nonempty", [], { found: true });
+	const entered = latch<Pipes>();
+	f.onSpawn((child) => entered.resolve(child));
+	const run = f.runner().dispatch(await f.reserve(req));
+	const child = await Promise.race([entered.promise, run.then(() => assert.fail("No launch"))]);
+	await f.commit((tx) => teamIn(tx, f.ids, { conversation: f.ids.earlier, earlier: [f.ids.current] }));
+	child.finish("outside text for the old conversation");
+	await run;
+	assert.deepEqual((await f.row(req.id)).pending, []);
+	assert.deepEqual((await f.read().snapshot(Wakes, context))?.arrived ?? {}, {});
+	assert.equal(await f.mark(), undefined);
 }));
 
 test("selected values and revisions stay private; final proof is synchronous; secret-bearing read failure is fixed", (t) => fixture(t, async (f) => {

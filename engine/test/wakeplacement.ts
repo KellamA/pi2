@@ -20,13 +20,14 @@ import { settle, stageReportRun } from "../src/reports.ts";
 import { runScheduleNow, scheduleRequests, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "../src/scheduleruns.ts";
 import { ScheduleWakeRuns, type Schedule, Schedules, wireScheduleLeadGate } from "../src/schedules.ts";
 import { Agents, Library } from "../src/state.ts";
-import { pinnedTeamOf, putMember, putTeam, scheduleLead, STANDING_UNREADABLE, Teams } from "../src/teams.ts";
+import { pinnedTeamOf, putMember, putTeam, scheduleLead, STANDING_UNREADABLE, Teams, wireFreshMoved } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
 import { checkQueuedWakeInput, leadSubmitGate } from "../src/wakeadmission.ts";
 import { leadCountsIn, wakePlacementsIn, wokenThisHour } from "../src/wakeuprows.ts";
 import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
-import { defineWakeKind, saveWakeupIn } from "../src/wakeups.ts";
-import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeCapIn, wakeUp, Wakes, wakes as wakesFeature, watch } from "../src/wakes.ts";
+import { defineWakeKind, saveWakeupIn, shownOf, Wakeups } from "../src/wakeups.ts";
+import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeCapIn, wakeUp, Wakes, wakes as wakesFeature, watch, wireWatcherCheck } from "../src/wakes.ts";
+import { markOutsideText, placeWatcherFindsIn, watcherCheckIn, watcherFindsMovedIn } from "../src/watchers.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, scope, team, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const chat = (id: number) => id as unknown as ConversationId;
@@ -55,7 +56,7 @@ async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 	const tomorrow = start + 86_400_000;
 	let now = start, busy = false, budget: number | undefined;
 	mock.method(Date, "now", () => now);
-	const logs: string[] = [];
+	const logs: string[] = [], events: unknown[] = [];
 	let people: Awaited<ReturnType<typeof loadPeople>>;
 	async function loadPeople() {
 		return { library: (await read().snapshot(Library, context))!, agents: (await read().snapshot(Agents, context))!.agents };
@@ -63,7 +64,7 @@ async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 	const host = { features: [], ready: Promise.resolve(), inbox: { list: () => [], get: () => undefined }, conversations: () => people.library.conversations,
 		agentChange: async () => ({}), working: () => busy } as unknown as Host;
 	const engine = { harness: read, context: () => context, library: () => people.library, agents: () => people.agents, busy: () => busy, hasSubmitGates,
-		log: (...args: unknown[]) => logs.push(args.join(" ")), overBudget: () => budget, broadcast() {}, libraryChanged() {}, stateChanged() {} } as unknown as Engine;
+		log: (...args: unknown[]) => logs.push(args.join(" ")), overBudget: () => budget, broadcast: (event: unknown) => events.push(event), libraryChanged() {}, stateChanged() {} } as unknown as Engine;
 	projectLimits(host, engine);
 	wireProjectSpend(async () => Date.now() < tomorrow ? 10 : 0);
 	await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = 5; });
@@ -103,7 +104,7 @@ async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 		await claim(need.id, rule ? { kind: "rule", accept: false } : { kind: "question", text: "Proceed" });
 		return `answer:${need.id}`;
 	};
-	return { ...feature, ...ids, boot, doc, queue, held, entry, given, background, answer, logs, moveClock: () => { now = tomorrow; }, tick: () => { now++; }, setClock: (at: number) => { now = at; }, busy: (value: boolean) => { busy = value; }, budget: (value: number | undefined) => { budget = value; }, refresh: async () => { people = await loadPeople(); } };
+	return { ...feature, ...ids, boot, doc, queue, held, entry, given, background, answer, logs, events, moveClock: () => { now = tomorrow; }, tick: () => { now++; }, setClock: (at: number) => { now = at; }, busy: (value: boolean) => { busy = value; }, budget: (value: number | undefined) => { budget = value; }, refresh: async () => { people = await loadPeople(); } };
 }
 
 await fixture(async (store) => {
@@ -1168,5 +1169,99 @@ await fixture(async (store) => {
 	await store.commit((tx) => arriveIn(tx, f.current, item("ageing")));
 	assert.equal((await f.queue(f.current)).length, 1);
 }, "seen");
+
+await fixture(async (store) => {
+	wireWatcherCheck(watcherCheckIn);
+	wireFreshMoved(watcherFindsMovedIn);
+	const start = Date.now(), f = await placement(store, true, start);
+	const { commit, read } = store;
+	wireUsage({ harness: read(), context, host: {} as never, settings: {}, providers: {} as never, log() {}, stopping: () => false });
+	const kind = "found-placement-test", secret = "outside fixture text";
+	let binding = "bound", output = [secret];
+	defineWakeKind(kind, {
+		isCheck: false, carriesOutsideText: true, check: async () => {}, binding: async () => ({ digest: binding, handle: null }),
+		run: async () => ({ found: output }), markFoundIn: (tx, target) => markOutsideText(tx, target.team, target.conversationId),
+	});
+	const runner = createWakeRunner({ commit, snapshot: (doc) => read().snapshot(doc, context) }, (line) => f.logs.push(line), finishRunIn);
+	const make = () => commit(async (tx) => {
+		const { wakeup } = await saveWakeupIn(tx, { ...scope, kind, title: "Check", words: "Allowed words", spec: {}, every: 1, tell: "fired", on: true });
+		const row = (await tx.doc(Wakeups)).items[wakeup.id]!;
+		row.tell = "found"; row.allowed!.shown = shownOf(row);
+		return { ...scope, id: row.id, revision: row.revision };
+	});
+	const run = async (req: Awaited<ReturnType<typeof make>>) => {
+		const reserved = await runner.reserve(req);
+		assert(reserved.ok, JSON.stringify(reserved));
+		assert((await runner.dispatch(reserved.ticket)).ok);
+		return `wakeup:${req.id}:${reserved.ticket.runId}`;
+	};
+	const row = async (id: string) => (await read().snapshot(Wakeups, context))!.items[id]!;
+	const conv = async (id: number) => (await read().conversation(chat(id), context))!;
+	const entries = async (id: number) => (await (await conv(id)).entries({}, 100, undefined, context)).items;
+	const finds = async (id: number) => (await entries(id)).filter((entry) => JSON.stringify(entry.model).includes(secret));
+	const ordinary = async (id: number) => {
+		const current = await conv(id);
+		await current.submit({ type: "input", content: "Ordinary input" }, context);
+		await current.abort(context);
+	};
+	const marks = async () => (await read().snapshot(Teams, context))!.projects[projectId]!.teams[team]!.outsideTextIn;
+	f.moveClock(); f.busy(true);
+	const first = await make(), key = await run(first);
+	const notice = (await f.queue(f.current))[0]!;
+	assert.equal(notice.text, "Allowed words");
+	assert(await commit((tx) => watcherCheckIn(tx, f.current, notice)), "the notice has a valid fence");
+	f.setClock(start); f.busy(false); await arrivedIn(f.current);
+	await f.held(f.current, "limit", [key], "limit holds the find notice");
+	assert.deepEqual(await finds(f.current), []);
+	await store.restart(); const restarted = await f.boot();
+	assert.equal((await row(first.id)).pending[0]?.text, secret);
+	await commit((tx) => teamIn(tx, f, { paused: { at: start, by: "person" } }));
+	await f.held(f.current, "paused", [key], "pause holds the reopened find queue");
+	await commit((tx) => placeWatcherFindsIn(tx, f.current, Date.now()));
+	assert.equal((await row(first.id)).pending[0]?.text, secret);
+	f.moveClock(); await commit((tx) => teamIn(tx, f));
+	await arrivedIn(f.current); await f.given(f.current, key, "the real wake places finds after Resume");
+	assert.equal((await finds(f.current)).length, 1);
+	assert.deepEqual((await row(first.id)).pending, []);
+	assert(!JSON.stringify([...f.logs, ...f.events, ...(await entries(f.current)).map((entry) => entry.data)]).includes(secret));
+
+	f.busy(true);
+	const stale = await make(); await run(stale);
+	await commit(async (tx) => { (await tx.doc(Wakeups)).items[stale.id]!.allowed!.revision++; });
+	const fresh = async () => {
+		const result = await restarted.fresh.handlers!["teams.startFresh"]!({ teamId: team }, undefined as never) as { conversation: number };
+		await f.refresh();
+		return result.conversation;
+	};
+	f.busy(false);
+	const next = await fresh();
+	assert.deepEqual(await marks(), [f.current], "a moved notice with stale approval does not mark Start Fresh");
+	await ordinary(next);
+	assert.deepEqual(await finds(next), []);
+
+	f.busy(true);
+	const good = await make(); output = [secret + " A" + "a".repeat(3900), secret + " B" + "b".repeat(3900)];
+	await run(good);
+	await commit(async (tx) => {
+		const wake = (await tx.doc(Wakeups)).items[good.id]!;
+		wake.on = false; wake.nextRunAt = null; wake.generation++; // The same approval survives the find cap.
+	});
+	f.busy(false); f.setClock(start); // Hold automatic wakes while Start Fresh moves them.
+	const last = await fresh();
+	assert.deepEqual(await marks(), [f.current, next, last], "Start Fresh marks a moved valid queue in its own commit");
+	await ordinary(last);
+	assert.equal((await row(good.id)).pending.length, 2, "ordinary input cannot pass the find's limit");
+	f.busy(true); f.moveClock(); binding = "drift";
+	await ordinary(last);
+	assert.deepEqual(await finds(last), [], "a changed live binding cannot give pending text");
+	binding = "bound";
+	await ordinary(last);
+	assert.equal((await row(good.id)).pending.length, 1);
+	assert.match(JSON.stringify(await finds(last)), /and 1 more find, given at your next wake/);
+	assert.deepEqual(await f.queue(last), [], "there is no wake just for leftovers");
+	await ordinary(last); await ordinary(last);
+	assert.deepEqual((await row(good.id)).pending, []);
+	assert.equal((await finds(last)).length, 2, "one bounded prefix per ordinary placement, with no replay");
+}, "outside finds at actual input placement", { placeInput: (tx, id, now) => placeWatcherFindsIn(tx, Number(id), now) });
 
 console.log("Wake placement checks passed.");
