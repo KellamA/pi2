@@ -610,6 +610,11 @@ try {
 	assertScrubbed(all);
 	assertScrubbed(client.events.providers);
 	assert.deepEqual([next()?.found, next()?.unlisted, next()?.hidden], ["refresh", true, true]);
+	for (const known of [undefined, [...sheet, "next-model"]]) {
+		assert.deepEqual(await client.call("providers.setHiddenModels", { id: daily, newest: true, known }), { hidden: ["next-model"] });
+		assert.equal(client.models.find((m) => m.provider === daily && m.id === "next-model-0")?.hidden, false);
+	}
+	step("Newest Only keeps the older listed model shown when its family's newest is unlisted");
 	assert.deepEqual(client.events.providers.defaultModel, { provider: "demo", modelId: "demo-1" });
 	await assert.rejects(client.call("settings.setAgentDefault", { model }), /Model is not available/);
 	await assert.rejects(client.call("chat.set", { defaultModel: model }), /Unknown model/);
