@@ -14,6 +14,7 @@ import { projectItem } from "./orchestrator.ts";
 import { sideChatItem } from "./sidechat.ts";
 import { SUBCHATS_ENTRY, subChatsMarker } from "./subchats.ts";
 import { THINKING_RETRY_ENTRY } from "./thinkingretry.ts";
+import type { OutsideCallLookup, OutsideEntryMark } from "./watchers.ts";
 import { WAKE_ENTRY, WAKE_NOTE, wakeMarker, wakeMarkerDetails, wakeNoteMarker } from "./wakes.ts";
 import { SETUP_ENTRY, setupItem } from "./worktrees.ts";
 
@@ -29,12 +30,13 @@ export function imagesOf(content: unknown): { data: string; mimeType: string }[]
 }
 
 type ToolCall = { callId: string; name: string; arguments: unknown };
-export type Item =
+export type Item = { outsideText?: true | OutsideEntryMark } & (
 	| { id: number; kind: "user"; text: string; attachments: AttachmentNote[]; images: number }
 	| { id: number; kind: "assistant"; text: string; thinking: string; toolCalls: ToolCall[]; stop: string; error: string | null; model: string | null }
 	| { id: number; kind: "tool"; callId: string; name: string; text: string; isError: boolean; details: unknown; images: number }
 	| { id: number; kind: "marker"; text: string; details?: { background?: { id: string }; wake?: { text: string }; answers?: { need: string; ended: string; label?: string }[]; compaction?: CompactionMarker } }
-	| ReturnType<typeof setupItem>;
+	| ReturnType<typeof setupItem>
+);
 
 export type AssistantLike = { content?: unknown; stopReason?: string; errorMessage?: string; model?: string };
 
@@ -74,6 +76,30 @@ function wakeAnswerItems(data: unknown): { ref: unknown; ended: unknown; label: 
 export function wakeLabel(data: unknown, need: string): string | undefined {
 	const item = wakeAnswerItems(data).find((one) => one.ref === need);
 	return typeof item?.label === "string" ? item.label : undefined;
+}
+
+/** Decorate only a transcript page, after its boundaries are fixed. Exports and unregistered readers use `toItem` alone. */
+export function withOutsideText(entry: EntryRecord, item: Item, device: boolean, calls?: OutsideCallLookup): Item {
+	let mark: OutsideEntryMark | true | undefined;
+	let payload = false;
+	if (entry.kind === WAKE_ENTRY) {
+		const outside = (entry.data as { outside?: OutsideEntryMark } | undefined)?.outside;
+		if (outside?.kind !== "wake") return item;
+		mark = outside;
+		if (device) {
+			const blocks = entry.model?.[0]?.content;
+			payload = Array.isArray(blocks) && textOf([blocks[outside.block]], false) !== "";
+		}
+	} else if (item.kind === "tool") {
+		const message = entry.model?.[0];
+		const found = calls?.(entry.conversationId, item.callId);
+		// A failed read marks all results locally; only an exact MCP receipt can prove device visibility.
+		if (found === true || (entry.kind === "pi.tool-result" && item.name.startsWith("mcp__") &&
+			message?.role === "toolResult" && typeof message.toolCallId === "string")) mark = found;
+		payload = item.text !== ""; // Images are fetched separately, not sent in a transcript line.
+	}
+	if (mark === undefined || (device && (!payload || mark === true))) return item;
+	return { ...item, outsideText: device ? mark : true };
 }
 
 export function toItem(entry: EntryRecord): Item | undefined {
