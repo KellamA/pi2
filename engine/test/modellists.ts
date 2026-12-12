@@ -99,6 +99,11 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 			],
 		});
 	}
+	if (path.startsWith("/short-gate/v1/models?")) {
+		const query = new URL(path, "http://127.0.0.1").searchParams;
+		assert.equal(query.get("limit"), "1000");
+		return json(response, 403, { error: { message: "Stand-in provider refused" } });
+	}
 	if (path.startsWith(`${configurableBase}/v1/models?`)) {
 		const url = new URL(path, "http://127.0.0.1");
 		assert.equal(url.searchParams.get("track"), querySecret);
@@ -640,11 +645,23 @@ try {
 	checkPaging = undefined;
 	const configured = listerFor("anthropic", "Anthropic", [], "api_key", `${origin}${configurableBase}?track=${encodeURIComponent(querySecret)}#not-a-request`);
 	assert.ok(!("cannot" in configured));
-	const configuredScrub = { secrets: [], shortAddress: [] };
+	const configuredScrub = { secrets: [] };
 	await assert.rejects(configured.list({ apiKey: "only-a-fixture", forRefresh: true, scrub: configuredScrub }, new AbortController().signal), (error: Error) => {
 		assert.match(listingFailure(error.message, configuredScrub), /Echo \[hidden\] \[hidden\] \[hidden\] \[hidden\]/);
 		return true;
 	});
+	for (const [query, gated] of [["?code=%7a", true], ["", false], ["?limit=1000", true]] as const) {
+		const lister = listerFor("anthropic", "Anthropic", [], "api_key", `${origin}/short-gate${query}`);
+		assert.ok(!("cannot" in lister));
+		const scrub = { secrets: [] };
+		await assert.rejects(lister.list({ apiKey: "only-a-fixture", forRefresh: true, scrub }, new AbortController().signal), (error: Error) => {
+			const sentence = listingFailure(error.message, scrub);
+			if (gated) assert.equal(sentence, "pi² could not refresh its list of models.", query);
+			else assert.match(sentence, /Stand-in provider refused/);
+			return true;
+		});
+	}
+	step("a configured short value gates provider text; a constant is exempt only if the base did not carry the pair");
 	step("URL components and sent cursors are masked in names and refusals; altered IDs are skipped");
 
 	const endpoint = await providers.saveEndpoint({ name: "Endpoint", baseUrl: `${origin}/endpoint/v1`, api: "openai-completions", models: [{ id: "already" }], key: "endpoint-fixture-key" });

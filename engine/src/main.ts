@@ -710,12 +710,9 @@ const saveSettings = () => {
 	const temporary = join(stage, "settings.json");
 	try {
 		writeFileSync(temporary, JSON.stringify(settings, null, "\t"), { flag: "wx", mode: 0o600 });
-		if ((mode & 0o077) === 0) chmodSync(temporary, mode);
+		// The private staging directory keeps the file private even with the destination's mode.
+		chmodSync(temporary, mode);
 		renameSync(temporary, settingsPath);
-		// Broader permissions belong only on the destination, never on a stray temporary file.
-		if ((mode & 0o077) !== 0) {
-			try { chmodSync(settingsPath, mode); } catch { log("Settings were saved, but their previous permissions could not be restored."); }
-		}
 	} finally {
 		try { rmSync(stage, { recursive: true, force: true }); } catch { /* Cleanup does not undo a completed save. */ }
 	}

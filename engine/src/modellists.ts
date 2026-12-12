@@ -34,7 +34,7 @@ const askSignal = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.
 class ModelListAnswerError extends Error {}
 
 export const REFRESH_FAILED = "pi² could not refresh its list of models.";
-export type ListingScrub = { secrets: string[]; shortAddress: string[] };
+export type ListingScrub = { secrets: string[] };
 const fold = (text: string) => text.replace(/\s+/gu, " ").trim();
 
 /** Mask known spellings before and after other substitutions. */
@@ -114,21 +114,20 @@ function decodeErrorBody(body: string): string {
 	return [...head, body].filter(Boolean).join(" ");
 }
 
-function contextFor(auth: ListingAuth, headers: Record<string, string>, base: string, endpoint = false): ListingScrub | undefined {
+function contextFor(auth: ListingAuth, headers: Record<string, string>, base: string): ListingScrub | undefined {
 	if (!auth.forRefresh) return;
-	const scrub = auth.scrub ?? { secrets: [], shortAddress: [] };
+	const scrub = auth.scrub ?? { secrets: [] };
 	scrub.secrets.push(...headerSecrets(headers));
-	rememberAddress(scrub, base, endpoint);
+	rememberAddress(scrub, base);
 	return scrub;
 }
 
-function rememberAddress(scrub: ListingScrub, address: string, collectShort = false): void {
+function rememberAddress(scrub: ListingScrub, address: string): void {
 	const url = new URL(address);
 	const remember = (spelling: string, minimum = 8) => {
 		let decoded = spelling;
 		try { decoded = decodeURIComponent(spelling); } catch {}
 		if (minimum === 20 ? Math.max(spelling.length, decoded.length) >= 20 : decoded.length >= 8) scrub.secrets.push(decoded, spelling);
-		if (collectShort && minimum === 8 && decoded.length > 0 && decoded.length < 8) scrub.shortAddress.push(decoded, spelling);
 	};
 	remember(url.username);
 	remember(url.password);
@@ -139,7 +138,6 @@ function rememberAddress(scrub: ListingScrub, address: string, collectShort = fa
 		const spelling = field.slice(equals + 1);
 		const decoded = new URLSearchParams(field).values().next().value ?? "";
 		if (decoded.length >= 8) scrub.secrets.push(decoded, spelling);
-		else if (collectShort && decoded.length > 0) scrub.shortAddress.push(decoded, spelling);
 	}
 }
 
@@ -162,8 +160,26 @@ function listing(models: ListedModel[], scrub?: ListingScrub, complete = true, f
 	return { models: accepted, complete };
 }
 
+type AddressParts = { base: string; constants?: Readonly<Record<string, string>>; cursor?: Readonly<Record<string, string>> };
+
+function hasShortAddressValue(url: URL, { base, constants, cursor }: AddressParts): boolean {
+	const short = (text: string) => text.length >= 1 && text.length <= 7;
+	const userPart = (part: string) => {
+		try { return short(decodeURIComponent(part)); } catch { return short(part); }
+	};
+	if (userPart(url.username) || userPart(url.password)) return true;
+	const original = new URL(base).searchParams;
+	for (const [name, value] of url.searchParams) {
+		if (!short(value)) continue;
+		// A pair already on the base is not ours, even when it equals a constant we add.
+		if (original.getAll(name).includes(value) || (constants?.[name] !== value && cursor?.[name] !== value)) return true;
+	}
+	return false;
+}
+
 /** A GET to `url` that is answered as JSON, or an error saying plainly what the provider answered. */
-async function getJson(url: string, headers: Record<string, string>, signal: AbortSignal, who: string, scrub?: ListingScrub): Promise<unknown> {
+async function getJson(url: string, headers: Record<string, string>, signal: AbortSignal, who: string, scrub: ListingScrub | undefined, address: AddressParts): Promise<unknown> {
+	const noProviderWords = scrub !== undefined && hasShortAddressValue(new URL(url), address);
 	if (scrub !== undefined) rememberAddress(scrub, url);
 	let response: Response;
 	try {
@@ -185,10 +201,7 @@ async function getJson(url: string, headers: Record<string, string>, signal: Abo
 	if (!response.ok) {
 		const body = await response.text().catch(() => "");
 		const said = scrub === undefined ? plainProviderError(body, 240) : decodeErrorBody(body);
-		if (scrub !== undefined && scrub.shortAddress.some((part) => {
-			const normal = fold(normalizeProviderText(part));
-			return normal !== "" && fold(normalizeProviderText(said)).includes(normal);
-		})) throw new ModelListAnswerError(REFRESH_FAILED);
+		if (noProviderWords && said !== "") throw new ModelListAnswerError(REFRESH_FAILED);
 		const refused = response.status === 401 || response.status === 403 || response.status === 404;
 		const hint = refused ? ". It may not let this key or sign-in list its models: add a model by its id instead." : "";
 		throw new ModelListAnswerError(`${who} answered ${response.status}${said === "" ? "" : `: ${scrub === undefined ? said.replace(/[.\s]+$/, "") : said}`}${hint}`);
@@ -218,7 +231,12 @@ function listingUrl(base: string, path: string, query: Record<string, string> = 
 
 /** ChatGPT's Codex service, with a ChatGPT sign-in: the models it lists for the account. */
 function codexLister(baseUrl: string, who: string, fixed = false): Lister {
-	const url = (version: string) => fixed ? `${baseUrl}/codex/models?client_version=${version}` : listingUrl(baseUrl, "/codex/models", { client_version: version });
+	const query = {
+		[CODEX_CLIENT_VERSION_CEILING]: { client_version: CODEX_CLIENT_VERSION_CEILING },
+		[CODEX_CLIENT_VERSION]: { client_version: CODEX_CLIENT_VERSION },
+	};
+	type Version = keyof typeof query;
+	const url = (version: Version) => fixed ? `${baseUrl}/codex/models?client_version=${query[version].client_version}` : listingUrl(baseUrl, "/codex/models", query[version]);
 	return {
 		url: url(CODEX_CLIENT_VERSION_CEILING),
 		list: async (auth, signal) => {
@@ -234,8 +252,8 @@ function codexLister(baseUrl: string, who: string, fixed = false): Lister {
 			// Both requests share the same deadline; a refusal does not buy a second 20 seconds.
 			const deadline = askSignal(signal);
 			const scrub = contextFor(auth, headers, baseUrl);
-			const ask = async (version: string): Promise<Record<string, unknown>[]> => {
-				const body = (await getJson(url(version), headers, deadline, who, scrub)) as { models?: unknown };
+			const ask = async (version: Version): Promise<Record<string, unknown>[]> => {
+				const body = (await getJson(url(version), headers, deadline, who, scrub, { base: baseUrl, constants: query[version] })) as { models?: unknown };
 				if (!Array.isArray(body?.models)) throw new ModelListAnswerError(`${who} did not answer with a list of models`);
 				return body.models;
 			};
@@ -274,9 +292,11 @@ function anthropicLister(baseUrl: string, who: string, signedIn: boolean, fixed 
 			const scrub = contextFor(auth, headers, baseUrl);
 			const found: ListedModel[] = [];
 			for (let after: string | undefined, page = 0; page < 20; page++) {
-				const url = fixed ? `${base}?limit=1000${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`
-					: listingUrl(base, "", { limit: "1000", ...(after === undefined ? {} : { after_id: after }) });
-				const body = (await getJson(url, headers, askSignal(signal), who, scrub)) as { data?: unknown; has_more?: unknown; last_id?: unknown };
+				const constants = { limit: "1000" };
+				const cursor = after === undefined ? undefined : { after_id: after };
+				const url = fixed ? `${base}?limit=${constants.limit}${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`
+					: listingUrl(base, "", { ...constants, ...cursor });
+				const body = (await getJson(url, headers, askSignal(signal), who, scrub, { base: baseUrl, constants, cursor })) as { data?: unknown; has_more?: unknown; last_id?: unknown };
 				if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
 				for (const model of body.data as Record<string, unknown>[]) {
 					if (typeof model.id !== "string" || (model.type !== undefined && model.type !== "model") || model.lifecycle === "retired") continue;
@@ -312,8 +332,10 @@ function googleLister(baseUrl: string, who: string): Lister {
 			const headers = { "x-goog-api-key": auth.apiKey ?? "", ...auth.headers };
 			const scrub = contextFor(auth, headers, baseUrl);
 			for (let token: string | undefined, page = 0; page < 20; page++) {
-				const url = listingUrl(base, "", { pageSize: "1000", ...(token === undefined ? {} : { pageToken: token }) });
-				const body = (await getJson(url, headers, askSignal(signal), who, scrub)) as {
+				const constants = { pageSize: "1000" };
+				const cursor = token === undefined ? undefined : { pageToken: token };
+				const url = listingUrl(base, "", { ...constants, ...cursor });
+				const body = (await getJson(url, headers, askSignal(signal), who, scrub, { base: baseUrl, constants, cursor })) as {
 					models?: unknown;
 					nextPageToken?: unknown;
 				};
@@ -343,7 +365,7 @@ function openAILister(baseUrl: string, path: string, who: string): Lister {
 		list: async (auth, signal) => {
 			const headers = { authorization: `Bearer ${auth.apiKey ?? ""}`, ...auth.headers };
 			const scrub = contextFor(auth, headers, baseUrl);
-			const body = (await getJson(url, headers, askSignal(signal), who, scrub)) as { data?: unknown } & OpenAIListPage;
+			const body = (await getJson(url, headers, askSignal(signal), who, scrub, { base: baseUrl })) as { data?: unknown } & OpenAIListPage;
 			if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
 			return listing((body.data as Record<string, unknown>[])
 				.filter((model) => typeof model.id === "string" && !NOT_CHAT.test(model.id))
@@ -372,8 +394,8 @@ export function endpointLister(baseUrl: string, who: string): Lister {
 		list: async (auth, signal) => {
 			const { apiKey } = auth;
 			const headers: Record<string, string> = apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}`, "x-api-key": apiKey };
-			const scrub = contextFor({ ...auth, forRefresh: true }, headers, baseUrl, true)!;
-			const body = await getJson(url, headers, AbortSignal.any([signal, AbortSignal.timeout(6_000)]), who, scrub) as { data?: unknown; models?: unknown } & OpenAIListPage;
+			const scrub = contextFor({ ...auth, forRefresh: true }, headers, baseUrl)!;
+			const body = await getJson(url, headers, AbortSignal.any([signal, AbortSignal.timeout(6_000)]), who, scrub, { base: baseUrl }) as { data?: unknown; models?: unknown } & OpenAIListPage;
 			const list = body?.data ?? body?.models;
 			if (!Array.isArray(list)) throw new Error(`${who} did not answer with a list of models`);
 			return listing(list.map((model: Record<string, unknown> | null) => {

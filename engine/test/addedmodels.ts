@@ -33,6 +33,7 @@ const temporary: string[] = [];
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-addedmodels-${process.pid}`);
 process.on("exit", () => {
 	for (const folder of temporary) rmSync(folder, { recursive: true, force: true });
+	if (process.platform !== "darwin") return;
 	for (let i = 0; i < 100; i++) {
 		try {
 			execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
@@ -48,8 +49,7 @@ const asked: Asked[] = [];
 const REFUSED = new Set(["gpt-6.2-sol", "gpt-test-next"]);
 const refreshKey = "fixture-refresh-private-value-1594";
 let giveRefreshList = true;
-const shortCode = "347291";
-let failureQuotesCode = false;
+const shortCode = "%7a";
 let anotherModel = false;
 let finishDaily: (() => void) | undefined;
 let holdDaily = false;
@@ -66,8 +66,9 @@ const standIn = createServer((request: IncomingMessage, response) => {
 			] }));
 			return;
 		}
-		if (request.method === "GET" && request.url === `/failed/models?code=${shortCode}`) {
-			response.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: failureQuotesCode ? `Unknown access code ${shortCode}` : `Refused Bearer ${refreshKey}` } }));
+		if (request.method === "GET" && (request.url === `/failed-echo/models?code=${shortCode}` || request.url === `/failed-plain/models?code=${shortCode}`)) {
+			const message = request.url.startsWith("/failed-echo/") ? "Unknown access code %7A" : `Refused Bearer ${refreshKey}`;
+			response.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message } }));
 			return;
 		}
 		if (request.method === "GET" && (request.url === "/daily/models" || request.url === "/unconfirmed/models")) {
@@ -406,13 +407,14 @@ let log = "";
 function startEngine(modelRefresh = false): ChildProcess {
 	const loopbackOnly = `import fs from "node:fs";
 	import { syncBuiltinESMExports } from "node:module";
+	import { dirname } from "node:path";
 	const settings = ${JSON.stringify(join(home, "settings.json"))};
 	const check = ${JSON.stringify(join(home, "inspect-settings-rename"))};
 	const rename = fs.renameSync;
 	fs.renameSync = (from, to) => {
 		if (to === settings && fs.existsSync(check)) {
-			const mode = fs.statSync(from).mode & 0o777;
-			if (mode !== 0o600) throw new Error("settings staged too broadly");
+			if ((fs.statSync(dirname(from)).mode & 0o777) !== 0o700) throw new Error("settings staging directory is not private");
+			if ((fs.statSync(from).mode & 0o777) !== (fs.statSync(to).mode & 0o777)) throw new Error("settings staged without the destination mode");
 			if (fs.readFileSync(check, "utf8") === "fail") throw new Error("fixture settings rename refused");
 		}
 		return rename(from, to);
@@ -554,7 +556,7 @@ try {
 		name: new URL(path, standInUrl).pathname, baseUrl: new URL(path, standInUrl).href, api: "openai-responses", models: [{ id: "initial" }, { id: "next-model-0" }], key: refreshKey,
 	})).id as string;
 	const daily = await endpoint("/daily");
-	const failed = await endpoint(`/failed?code=${shortCode}`);
+	const failures = [await endpoint(`/failed-echo?code=${shortCode}`), await endpoint(`/failed-plain?code=${shortCode}`)];
 	const unconfirmed = await endpoint("/unconfirmed");
 	const next = () => client.models.find((m) => m.provider === daily && m.id === "next-model");
 	const dailyHits = () => asked.filter((a) => a.url === "/daily/models");
@@ -637,9 +639,9 @@ try {
 	await client.call("conversation.open", { id: continuing });
 	giveRefreshList = false;
 	const all = await client.call("providers.refresh");
-	assert.deepEqual(all.providers.map((p: any) => [p.id, p.outcome]).sort(), [[daily, "same"], [failed, "failed"], [unconfirmed, "same"]].sort());
+	assert.deepEqual(all.providers.map((p: any) => [p.id, p.outcome]).sort(), [[daily, "same"], ...failures.map((id) => [id, "failed"]), [unconfirmed, "same"]].sort());
 	assertScrubbed(all);
-	assert.match(client.events.providers.providers.find((p: any) => p.id === failed).refreshFailed, /Refused/);
+	for (const id of failures) assert.equal(client.events.providers.providers.find((p: any) => p.id === id).refreshFailed, "pi² could not refresh its list of models.");
 	assertScrubbed(client.events.providers);
 	assert.deepEqual([next()?.found, next()?.unlisted, next()?.hidden], ["refresh", true, true]);
 	for (const known of [undefined, [...sheet, "next-model"]]) {
@@ -671,7 +673,6 @@ try {
 	endpoints.find((one: any) => one.id === unconfirmed).keyUnconfirmed = true;
 	writeFileSync(endpointsPath, JSON.stringify(endpoints));
 	// Match the child engine's store without using the default macOS Keychain service.
-	failureQuotesCode = true;
 	const store = process.platform === "darwin" ? new KeychainCredentialStore(home, KEYCHAIN_SERVICE) : credentialStore(home);
 	await store.modify("openai-codex", async () => ({ type: "oauth", access: "fixture-codex-access", refresh: "fixture-codex-refresh", accountId: "fixture-codex-id", expires: Date.now() + 86_400_000 }));
 	asked.length = 0;
@@ -699,10 +700,13 @@ try {
 		client.events.providers.providers.some((p: any) => p.id === unconfirmed && /could not save this endpoint's key/.test(p.refreshFailed)));
 	assert.deepEqual(dailyHits().map((a) => a.authorization), [`Bearer ${refreshKey}`]);
 	assert.ok(!asked.some((a) => a.url === "/unconfirmed/models"));
-	const failureLines = () => log.split("\n").filter((line) => line.includes(`refreshing ${failed}'s list of models failed:`));
-	await until("the timer's log line", () => failureLines().length > 0);
-	assert.deepEqual(failureLines().map((line) => line.split("list of models failed: ")[1]), ["pi² could not refresh its list of models."]);
-	assert.equal(client.events.providers.providers.find((p: any) => p.id === failed).refreshFailed, "pi² could not refresh its list of models.");
+	for (const id of failures) {
+		const failureLines = () => log.split("\n").filter((line) => line.includes(`refreshing ${id}'s list of models failed:`));
+		await until("the timer's log line", () => failureLines().length > 0);
+		assert.deepEqual(failureLines().map((line) => line.split("list of models failed: ")[1]), ["pi² could not refresh its list of models."]);
+		assert.equal(client.events.providers.providers.find((p: any) => p.id === id).refreshFailed, "pi² could not refresh its list of models.");
+	}
+	step("short endpoint values suppress refusal text in the event and log, whether echoed in another hex case or absent");
 	assertScrubbed(log);
 	assertScrubbed(client.events.providers);
 	assert.ok(!JSON.stringify(client.events.providers).includes('"keyUnconfirmed"'));

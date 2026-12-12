@@ -1180,7 +1180,7 @@ export class Providers {
 		if (signal.aborted || provider === undefined || (storedOnly && stored === undefined)) return;
 		const { name } = provider;
 		const catalog = this.#catalogs.get(id);
-		const scrub: ListingScrub = { secrets: [], shortAddress: [] };
+		const scrub: ListingScrub = { secrets: [] };
 		const { secrets } = scrub;
 		const result: ProviderRefresh = { id, name, asked: null, outcome: "same", added: [], unplaced: [] };
 		const credential: RefreshCredential = { accepted: [stored], changed: false };

@@ -11,33 +11,36 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { refreshUsage, repriceUsage, Spend, wireUsage } from "../src/usage.ts";
 import { aProject, EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
-// The fixture owns the ledger and decides exactly when the sign-in read returns.
-{
+// The fixture owns the ledger and decides when each read returns.
+for (const held of ["sign-in", "transaction"]) {
 	let announce!: () => void;
 	const entered = new Promise<void>((resolve) => { announce = resolve; });
-	let release!: (value: Set<string>) => void;
-	const answer = new Promise<Set<string>>((resolve) => { release = resolve; });
+	let release!: () => void;
+	const answer = new Promise<void>((resolve) => { release = resolve; });
+	const pause = async (read: string) => {
+		if (read === held) { announce(); await answer; }
+	};
 	const spend = { ...Spend.definition.initial(), lastCost: 9 };
 	const original = structuredClone(spend);
 	let stopping = false;
 	let commits = 0;
 	wireUsage({ context, settings: {}, log: () => {}, stopping: () => stopping,
 		host: { features: [] } as never,
-		providers: { subscriptionProviders: () => { announce(); return answer; } } as never,
+		providers: { subscriptionProviders: async () => { await pause("sign-in"); return new Set<string>(); } } as never,
 		harness: { commit: async (fn: (tx: { doc: () => Promise<typeof spend> }) => unknown) => {
 			commits++;
-			return fn({ doc: async () => spend });
+			return fn({ doc: async () => { await pause("transaction"); return spend; } });
 		} } as never,
 	});
 	repriceUsage();
 	const repricing = refreshUsage();
 	await entered;
 	stopping = true;
-	release(new Set());
+	release();
 	await repricing;
-	assert.equal(commits, 0);
+	assert.equal(commits, held === "sign-in" ? 0 : 1);
 	assert.deepEqual(spend, original);
-	console.log("ok  a repricing released after stop does not commit Spend");
+	console.log(`ok  stopping during the ${held} read leaves Spend unchanged`);
 }
 
 const home = mkdtempSync(join(tmpdir(), "pi2-usage-"));
