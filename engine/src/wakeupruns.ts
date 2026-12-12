@@ -7,11 +7,12 @@ import { storedProjectTeamsIn, teamName } from "./teams.ts";
 import { overBudget } from "./usage.ts";
 import { wakeAdmissionIn, type WakeOrigin, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
 import { arrivedIn, arriveIn, wakeCapIn, Wakes } from "./wakes.ts";
-import { shownOf, wakeKind, Wakeups, type WakeScope, type WakeUp } from "./wakeups.ts";
+import { queueWatcherFind } from "./watcherfinds.ts";
+import { shownOf, wakeKind, Wakeups, type WakeKind, type WakeScope, type WakeUp } from "./wakeups.ts";
 
 export type RunTicket = { id: string; revision: number; binding: string; generation: number; runId: string };
 export type BoundWake = { digest: string; handle: unknown };
-export type FindResult = { found: string[]; partial?: true } | { failed: string };
+export type FindResult = { found: string[]; partial?: true; hit?: true } | { failed: string } | { changed: true };
 export type RunOutcome = { kind: "finished"; result: FindResult } | { kind: "threw" | "aborted" | "uncertain" };
 export type RunRefusal = { ok: false; why: "off" | "asking" | "running" | "changed" | "standing" | "paused" | "preview" | "cap" | "unavailable" }
 	| { ok: false; why: "budget"; message?: string } | { ok: false; why: "limit"; limit: LimitReading };
@@ -52,7 +53,8 @@ export async function invalidateWakeRunsIn(tx: Tx, scope?: WakeScope, previewAt?
 }
 
 // Drift and leftover-claim settlement are pi²'s own narrowing acts, independent of the caller.
-function drift(wake: WakeUp): RunRefusal {
+async function drift(tx: Tx, wake: WakeUp, kind: WakeKind): Promise<RunRefusal> {
+	await kind.resetIn?.(tx, wake.id);
 	wake.on = false;
 	wake.allowed = null;
 	wake.nextRunAt = null;
@@ -62,7 +64,7 @@ function drift(wake: WakeUp): RunRefusal {
 	return refuse("changed");
 }
 
-type RecordedRun = { found: number; notify?: () => void | Promise<void> };
+type RecordedRun = { found: number; unqueued?: number; notify?: () => void | Promise<void> };
 const couldNotFinish = "The check could not finish.";
 
 function stillCurrent(wake: WakeUp | undefined, ticket: RunTicket, scope: Slot["scope"]): wake is WakeUp {
@@ -124,9 +126,7 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 		return;
 	}
 	const kind = wakeKind(kindId);
-	const result = outcome.kind === "finished" ? outcome.result : undefined;
-	const count = result !== undefined && "found" in result ? result.found.length : 0;
-	const fired = count > 0 && initial.tell === "fired";
+	let result = outcome.kind === "finished" ? outcome.result : undefined;
 	const resolveTarget = async () => {
 		const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
 		const conversation = entry?.teams[team]?.conversation;
@@ -134,28 +134,32 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 		const standing = await wakeTargetIn(tx, conversation);
 		return standing.kind === "lead" ? standing.target : undefined;
 	};
-	let target: WakeTarget | undefined, waiting = 0, name!: string;
+	let target: WakeTarget | undefined, sameBinding: boolean | undefined;
 	try {
 		const boundFor = kind === undefined ? undefined : await resolveTarget();
-		if (kind !== undefined && boundFor?.team === team && boundFor.projectId === projectId &&
-			(await kind.binding(tx, copy(initial.spec), { ...boundFor })).digest === ticket.binding) {
-			// Binding is handed this transaction; recheck standing before acting on the result.
+		if (kind !== undefined && boundFor?.team === team && boundFor.projectId === projectId) {
+			// A verified launch refusal can still turn the live check off, even if it cannot bind any longer.
+			try { sameBinding = (await kind.binding(tx, copy(initial.spec), { ...boundFor })).digest === ticket.binding; }
+			catch { /* An unreadable binding is not proof it changed. */ }
 			const current = await resolveTarget();
 			if (current?.team === team && current.projectId === projectId && current.lead === boundFor.lead &&
 				current.conversationId === boundFor.conversationId) target = current;
-		}
-		if (fired && target !== undefined) {
-			const { arrived } = await tx.doc(Wakes);
-			waiting = (arrived[target.conversationId] ?? []).filter((item) => item.kind === "wakeup" && item.ref === ticket.id).length;
-			if (waiting >= 49) name = await teamName(team, tx);
 		}
 	} catch { target = undefined; }
 	const wake = items[ticket.id];
 	if (!stillCurrent(wake, ticket, scope)) return;
 	const at = Date.now();
-	if (target === undefined) {
+	if (kind && target && result && "changed" in result) {
+		await drift(tx, wake, kind);
+		return;
+	}
+	if (target === undefined || !sameBinding) {
+		if (target && sameBinding === false) await kind?.resetIn?.(tx, wake.id);
 		failedRun(wake, at, couldNotFinish);
 		return;
+	}
+	if (result && "found" in result && kind?.completeIn) {
+		result = result.partial ? { failed: couldNotFinish } : await kind.completeIn(tx, ticket, result);
 	}
 	const why = outcome.kind === "threw" ? couldNotFinish
 		: result !== undefined && "failed" in result ? result.failed : undefined;
@@ -163,23 +167,43 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 		failedRun(wake, at, why);
 		return { found: 0 };
 	}
+	const finds = result && "found" in result ? result.found : [];
+	const count = finds.length || (result && "hit" in result && result.hit ? 1 : 0);
 	advance(wake, at);
 	wake.lastRun = { at, outcome: count > 0 ? "found" : "nothing" };
 	wake.failures = 0;
 	if (count === 0) return { found: 0 };
 	wake.found = [...wake.found.slice(-9), at]; // The newest ten timestamps (15.3), not the check's text.
-	if (!fired) return { found: count }; // Piece 11 owns outside text, including stored tell: "found" rows.
-	if (waiting >= 49) turnOff(wake, at, `50 finds are waiting for ${name}: it was turned off until they are given.`);
-	if (waiting >= 50) return { found: count };
+	let unqueued = 0;
+	if (wake.tell === "found") {
+		if (!kind?.markFoundIn) return { found: count };
+		const name = await teamName(team, tx);
+		let pending = wake.pending;
+		for (const text of finds) {
+			const queue = queueWatcherFind(pending, { at, text }, name);
+			pending = queue.pending;
+			unqueued += queue.unqueued;
+			if (queue.offBecause && wake.on) turnOff(wake, at, queue.offBecause);
+		}
+		if (pending.length > wake.pending.length) {
+			await kind.markFoundIn(tx, target);
+			wake.pending = pending;
+		} else if (finds.length) return { found: count, unqueued };
+	} else {
+		const { arrived } = await tx.doc(Wakes);
+		const waiting = (arrived[target.conversationId] ?? []).filter((item) => item.kind === "wakeup" && item.ref === ticket.id).length;
+		if (waiting >= 49) turnOff(wake, at, `50 finds are waiting for ${await teamName(team, tx)}: it was turned off until they are given.`);
+		if (waiting >= 50) return { found: count };
+	}
 	const confirmed = from?.person !== true && from?.confirmed !== undefined ? copy([...from.confirmed]) : undefined;
 	await arriveIn(tx, target.conversationId, { key: `wakeup:${ticket.id}:${ticket.runId}`, kind: "wakeup", ref: ticket.id,
 		label: `wake-up “${wake.title}”`, ended: "fired", text: missed === undefined ? wake.words : `${wake.words}\n\n${missedLine(missed)}`,
 		...(confirmed === undefined ? {} : { confirmed }) });
-	return { found: count, notify: () => arrivedIn(target.conversationId) };
+	return { found: count, ...(unqueued ? { unqueued } : {}), notify: () => arrivedIn(target.conversationId) };
 }
 
 type Commit = <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
-type Active = { ticket: RunTicket; req: RunRequest; bound: BoundWake; permit?: RunPermit; abort: AbortController; claimed: boolean; keepClaim?: true; missed?: Missed };
+type Active = { ticket: RunTicket; req: RunRequest; kind: WakeKind; bound: BoundWake; permit?: RunPermit; abort: AbortController; claimed: boolean; preparing?: true; keepClaim?: true; missed?: Missed };
 const kindUnavailable = Symbol("wake-up kind unavailable");
 class EmptyReservation extends Error {
 	readonly refusal: RunRefusal;
@@ -255,15 +279,16 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		const kind = wakeKind(wake.kind);
 		if (kind === undefined) return refuse("unavailable");
 		const { allowed } = wake;
-		if (allowed.revision !== wake.revision) return ticket ? refuse("changed") : drift(wake);
-		if (allowed.shown !== shownOf(wake)) return drift(wake);
+		if (allowed.revision !== wake.revision) return ticket ? refuse("changed") : drift(tx, wake, kind);
+		if (allowed.shown !== shownOf(wake)) return drift(tx, wake, kind);
 		const spec = copy(wake.spec);
 		try { await kind.check(tx, spec, admission.target); } catch { throw kindUnavailable; }
 		const bindingSpec = copy(wake.spec);
 		let bound: BoundWake;
 		try { bound = await kind.binding(tx, bindingSpec, admission.target); } catch { throw kindUnavailable; }
-		if (bound.digest !== allowed.binding) return drift(wake);
+		if (bound.digest !== allowed.binding) return drift(tx, wake, kind);
 		if (ticket && bound.digest !== ticket.binding) return refuse("changed");
+		if (kind.busy?.()) return refuse("running");
 		if (req.now?.overBudget) {
 			const budget = budgetRefusal(req.now.overBudget());
 			if (budget) return budget;
@@ -343,14 +368,22 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 				const ticket = Object.freeze({ id, revision, generation, binding: ready.bound.digest, runId: randomUUID() });
 				const { projectId, team, kind } = ready.wake;
 				slots![id] = { ticket: { ...ticket }, owner: incarnation, phase: "reserved", scope: { projectId, team, kind } };
-				return { ok: true, ticket, bound: ready.bound, permit: admission?.permit } as const;
+				return { ok: true, ticket, kind: ready.kind, bound: ready.bound, permit: admission?.permit } as const;
 			});
 			if (!prepared.ok) return prepared;
-			const { ticket, bound, permit } = prepared;
-			active.set(ticket.runId, { ticket, bound, permit, req, abort: new AbortController(), claimed: false });
+			const { ticket, kind, bound, permit } = prepared;
+			active.set(ticket.runId, { ticket, kind, bound, permit, req, abort: new AbortController(), claimed: false });
 			return { ok: true, ticket } as const;
 		}, request)),
 		async dispatch(ticket: RunTicket, request?: RunRequest): Promise<{ ok: true; found?: number } | RunRefusal> {
+			const pinned = active.get(ticket.runId);
+			let preparation: Awaited<ReturnType<NonNullable<WakeKind["prepareRun"]>>> | undefined;
+			if (pinned && matches(pinned.ticket, ticket) && pinned.kind.prepareRun && !stopped) {
+				if (pinned.preparing || pinned.claimed) return refuse("running");
+				pinned.preparing = true;
+				// A kind's value owner may need to commit a repair or take a gate of its own.
+				preparation = await checked(ticket.id, () => pinned.kind.prepareRun!(pinned.ticket, pinned.bound, pinned.abort.signal));
+			}
 			const start = await serial(async () => {
 				const run = active.get(ticket.runId);
 				if (!run || !matches(run.ticket, ticket)) {
@@ -371,6 +404,12 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 				const claim = await checked(run.ticket.id, () => gateCommit(run.permit !== undefined, async (tx, onSettled) => {
 					const ready = await launchIn(tx, run.req, true, run.ticket);
 					if (!ready.ok) { await rememberHold(tx, run.req); return ready; }
+					if (preparation?.ok === false) {
+						if (preparation.why === "changed") return drift(tx, ready.wake, ready.kind);
+						await rememberHold(tx, run.req);
+						return preparation;
+					}
+					if (ready.kind.prepareRun && (preparation === undefined || pinned !== run || ready.kind !== run.kind)) return refuse("changed");
 					if (run.permit) {
 						const refusal = await run.permit.claimIn(tx, ready.wake, ready.target, onSettled);
 						const denial = await lastPersonGate(tx, run.req.now!, ready.wake);
@@ -384,7 +423,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 					const pausedForRetry = backoff !== undefined && backoff.due === due && backoff.revision === ticket.revision;
 					const missed = due !== undefined && ready.wake.heldDue !== due && !pausedForRetry && started - due >= 5 * 60_000 ? { due, started } : undefined;
 					if (due !== undefined) ready.wake.heldDue = due; // A claimed occurrence is not a fresh missed timer on restart.
-					return { ok: true, kind: ready.kind, generation: ready.wake.generation, missed } as const;
+					return { ok: true, kind: ready.kind, bound: ready.bound, generation: ready.wake.generation, missed } as const;
 				}), run.req);
 				if (!claim.ok) { await finish(run); return claim; }
 				const budget = budgetRefusal(run.req.now?.overBudget?.());
@@ -398,7 +437,10 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 				backedOff.delete(ticket.id);
 				run.missed = claim.missed;
 				const result = (async (): Promise<RunOutcome> => {
-					try { return { kind: "finished", result: await claim.kind.run(run.ticket, run.bound, run.abort.signal) }; }
+					try {
+						const launch = preparation?.ok ? { prepared: preparation.prepared, current: claim.bound } : undefined;
+						return { kind: "finished", result: await claim.kind.run(run.ticket, run.bound, run.abort.signal, launch) };
+					}
 					catch { if (!run.abort.signal.aborted) log(`Wake-up ${run.ticket.id} threw during its run.`); return { kind: "threw" }; }
 				})();
 				return { ok: true, run, result } as const;

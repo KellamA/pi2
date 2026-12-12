@@ -1,6 +1,16 @@
 import { createHash } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
+import { defineDoc, type Tx } from "@earendil-works/pi-durable";
+import { commandCheckRunning, prepareCommandLaunch, runCommandCheck } from "./checkprocess.ts";
+import { Agents } from "./state.ts";
+import { folderNow } from "./teams.ts";
+import { prepareVariableValues, variableRevisionsIn, variableRevisionsNow } from "./variables.ts";
+import type { WakeTarget } from "./wakeadmission.ts";
+import type { BoundWake, FindResult, RunTicket } from "./wakeupruns.ts";
+import { defineWakeKind, type WakeKind, WakeKindRefusal } from "./wakeups.ts";
+import { markOutsideText } from "./watchers.ts";
 
 export type CommandSpec = { command: string; variables: string[]; when: "nonempty" | "changed" };
 export type DeviceCommandSpec = { when: CommandSpec["when"]; variableCount: number };
@@ -52,8 +62,10 @@ export function parseCommandSpec(input: unknown, leadNames: ReadonlySet<string>)
 }
 
 /** Bind a parsed spec to an identity snapshot, without resolving a path or obtaining any variable values. */
+const noLongerFits = "This check no longer fits its folder or variables: edit it, then allow it again.";
+
 export function bindCommand(spec: CommandSpec, identity: CommandIdentity): CommandBinding {
-	const changed = "This check no longer fits its folder or variables: edit it, then allow it again.";
+	const changed = noLongerFits;
 	const { directory, lead } = identity;
 	if (directory == null || typeof lead !== "string" || lead.length === 0) throw new Error(changed);
 	const { realPath, dev, ino } = directory;
@@ -79,4 +91,123 @@ export function bindCommand(spec: CommandSpec, identity: CommandIdentity): Comma
 /** A row is not an approval card. Keep only the two fields a device is allowed to read here. */
 export function commandForDevice(spec: CommandSpec): DeviceCommandSpec {
 	return { when: spec.when, variableCount: spec.variables.length };
+}
+
+export const CheckSeen = defineDoc<{ items: Record<string, {
+	revision: number;
+	commandDigest?: string;
+	toolSeen?: Record<string, number>;
+	workSeen?: { opened: string[]; labels: string[] };
+	initialized: boolean;
+}> }>({ kind: "pi2.checkSeen", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true });
+
+type CommandBound = BoundWake & { readonly handle: CommandBinding["handle"] };
+const folders = new WeakMap<BoundWake, string>();
+const noRevisions: ReadonlyMap<string, string> = new Map();
+const failures = {
+	failed: "The command failed.", timeout: "The command timed out.", overflow: "The command output was too large.",
+	interrupted: "The command was interrupted.", unavailable: "The check could not finish.", running: "The check could not finish.",
+} as const;
+
+async function commandSpecIn(tx: Tx, spec: unknown, { lead }: WakeTarget) {
+	const { agents } = await tx.doc(Agents);
+	const profile = Object.hasOwn(agents, lead) ? agents[lead] : undefined;
+	if (!profile) throw new WakeKindRefusal(noLongerFits);
+	return parseCommandSpec(spec, new Set(profile.variables?.map(({ name }) => name)));
+}
+
+async function commandBindingIn(tx: Tx, input: unknown, team: WakeTarget): Promise<CommandBound> {
+	try {
+		const spec = await commandSpecIn(tx, input, team);
+		const logical = await folderNow(team.team, tx);
+		const revisions = await variableRevisionsIn(tx, team.lead, spec.variables);
+		if (!logical || !isAbsolute(logical) || !revisions) throw new WakeKindRefusal(noLongerFits);
+		const realPath = realpathSync.native(logical);
+		const stat = lstatSync(realPath, { bigint: true });
+		if (!stat.isDirectory()) throw new WakeKindRefusal(noLongerFits);
+		const binding = bindCommand(spec, { lead: team.lead, directory: { realPath, dev: stat.dev, ino: stat.ino }, variableRevisions: revisions });
+		folders.set(binding, logical);
+		return binding;
+	} catch { throw new WakeKindRefusal(noLongerFits); }
+}
+
+// The value snapshot stays in the process runner's private launch token, never in the ticket or approval.
+const launches = new WeakMap<object, {
+	ticket: RunTicket; bound: BoundWake; signal: AbortSignal;
+	start(current: BoundWake): Promise<FindResult>;
+}>();
+const observed = new WeakMap<FindResult, { ticket: RunTicket; stdout: Buffer; when: CommandSpec["when"] }>();
+
+export const commandWakeKind = {
+	isCheck: true,
+	carriesOutsideText: true,
+	forDevice: (spec) => commandForDevice(spec as CommandSpec),
+	async check(tx, spec, team) { await commandSpecIn(tx, spec, team); },
+	binding: commandBindingIn,
+	busy: commandCheckRunning,
+	async prepareRun(ticket, bound, signal) {
+		if (!folders.has(bound) || ticket.binding !== bound.digest) return { ok: false, why: "unavailable" };
+		const handle = (bound as CommandBound).handle;
+		const names = handle.spec.variables;
+		// A repair is not proof for this ticket. Never retry it or combine a value with another read's revision.
+		let values: Awaited<ReturnType<typeof prepareVariableValues>>;
+		try { values = names.length ? await prepareVariableValues(handle.lead, names) : new Map(); }
+		catch { throw new Error("unavailable"); } // The wake runner logs a fixed category, not this read's native error.
+		if (signal.aborted) return { ok: false, why: "unavailable" };
+		if (!values) throw new Error("unavailable");
+		let current: BoundWake | undefined;
+		const launch = prepareCommandLaunch(handle, values, () => {
+			const folder = current === undefined ? undefined : folders.get(current);
+			const revisions = names.length ? variableRevisionsNow(handle.lead, names) : noRevisions;
+			return folder !== undefined && revisions !== undefined ? { lead: (current as CommandBound).handle.lead, folder, revisions } : undefined;
+		});
+		if (!launch.ok) return launch;
+		const prepared = Object.freeze({});
+		launches.set(prepared, { ticket, bound, signal, async start(live) {
+			current = live;
+			const process = await runCommandCheck(handle, launch.launch, signal);
+			if (!process.ok) return process.why === "changed" ? { changed: true } : { failed: failures[process.why] };
+			const result: FindResult = { found: [] };
+			observed.set(result, { ticket, stdout: process.stdout, when: handle.spec.when });
+			return result;
+		} });
+		return { ok: true, prepared };
+	},
+	run(ticket, bound, signal, launch) {
+		const key = launch?.prepared;
+		const prepared = typeof key === "object" && key !== null ? launches.get(key) : undefined;
+		if (!launch || !prepared || prepared.ticket !== ticket || prepared.bound !== bound || prepared.signal !== signal ||
+			launch.current.digest !== ticket.binding || !folders.has(launch.current)) return Promise.resolve({ failed: failures.unavailable });
+		launches.delete(key as object);
+		return prepared.start(launch.current);
+	},
+	async completeIn(tx, ticket, result) {
+		const observation = observed.get(result);
+		if (!observation || observation.ticket !== ticket) return { failed: failures.unavailable };
+		const { stdout, when } = observation;
+		const digest = createHash("sha256").update(stdout).digest("hex");
+		const { items } = await tx.doc(CheckSeen);
+		items[ticket.id] ??= { revision: ticket.revision, initialized: false };
+		const seen = items[ticket.id]!;
+		const previous = seen.revision === ticket.revision && seen.initialized ? seen.commandDigest : undefined;
+		seen.revision = ticket.revision;
+		seen.commandDigest = digest;
+		seen.initialized = true;
+		if (when === "changed" && (previous === undefined || previous === digest)) return { found: [] };
+		const text = stdout.toString("utf8");
+		if (when === "nonempty" && text.trim() === "") return { found: [] };
+		return text === "" ? { found: [], hit: true } : { found: [text] };
+	},
+	async resetIn(tx, id) {
+		const seen = (await tx.doc(CheckSeen)).items[id];
+		if (seen === undefined) return;
+		delete seen.commandDigest;
+		seen.initialized = false;
+	},
+	markFoundIn: (tx, team) => markOutsideText(tx, team.team, team.conversationId),
+} satisfies WakeKind;
+
+/** Cutover calls this only with the rest of command checks' preview fences in place. */
+export function registerCommandWakeKind(): void {
+	defineWakeKind("command", commandWakeKind);
 }
