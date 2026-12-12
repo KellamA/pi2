@@ -853,11 +853,19 @@ export async function prepareGithubItem(site: GithubListSite, number: number): P
 	let item: ItemFound | undefined;
 	try {
 		const issue = json<GhIssue>(await gh(["issue", "view", String(number), "--repo", repository, "--json", ISSUE_FIELDS], checkedFolder(current.cwd)));
-		if (issue?.number !== number || typeof issue.title !== "string" || !["OPEN", "CLOSED"].includes(issue.state?.toUpperCase())) {
-			throw new GhOutputError("GitHub did not give the requested issue's number, title and state.");
+		const url = typeof issue?.url === "string" ? URL.parse(issue.url) : null;
+		const link = url?.origin === "https://github.com" ? /^\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)$/.exec(url.pathname) : null;
+		if (issue?.number !== number || link?.[1]?.toLowerCase() !== repository.toLowerCase() || link?.[3] !== String(number)) {
+			throw new GhOutputError("GitHub did not give the requested issue or pull request's address and number.");
 		}
-		const { title, state } = issueItem(issue, {});
-		item = Object.freeze({ title, state });
+		// gh can return a pull request from issue view, even with state OPEN.
+		if (link[2] === "issues") {
+			if (typeof issue.title !== "string" || !["OPEN", "CLOSED"].includes(issue.state?.toUpperCase())) {
+				throw new GhOutputError("GitHub did not give the requested issue's title and state.");
+			}
+			const { title, state } = issueItem(issue, {});
+			item = Object.freeze({ title, state });
+		}
 	} catch (error) {
 		// A generic "not found" may be a failure to reach the repository, not an answer about this issue.
 		if (!(error instanceof GhError && error.kind === "refused" &&

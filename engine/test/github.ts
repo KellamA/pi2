@@ -1594,9 +1594,30 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			changeStandIn((whole) => { delete whole.repos[bName].issues[0].title; });
 			try { await assert.rejects(prepareGithubItem(b, 7), GhOutputError); }
 			finally { changeStandIn((whole) => { whole.repos[bName].issues = beforeRepos[bName]!.issues; }); }
+
+			// Real gh can return a PR as successful issue-view JSON; model those replies as issues in the stand-in.
+			const otherAnswers = [
+				{ number: 81, state: "OPEN", url: `https://github.com/${bName}/pull/81` },
+				{ number: 82, state: "MERGED", url: `https://github.com/${bName}/pull/82` },
+				{ number: 83, state: "OPEN", url: `https://github.com/${aName}/pull/83` },
+				{ number: 84, state: "OPEN", url: undefined },
+			];
+			changeStandIn((whole) => {
+				const issues = whole.repos[bName].issues;
+				issues.push(...otherAnswers.map((answer) => ({ ...issues[0], ...answer })));
+			});
+			try {
+				const seeded = repos();
+				assert.equal(await prepareGithubItem(b, 81), undefined, "an open pull request is not an issue");
+				assert.equal(await prepareGithubItem(b, 82), undefined, "a merged pull request is not an issue");
+				await assert.rejects(prepareGithubItem(b, 83), GhOutputError, "a foreign address is unreadable");
+				await assert.rejects(prepareGithubItem(b, 84), GhOutputError, "a missing address is unreadable");
+				assert.deepEqual(repos(), seeded);
+			} finally { changeStandIn((whole) => { whole.repos[bName].issues = beforeRepos[bName]!.issues; }); }
 			assert.deepEqual(calls().slice(before).map(({ args, cwd }) => [args, cwd]), [
 				[view(7), ownerFolder], [view(7, aName), folder], [view(7), ownerFolder],
 				[view(7), ownerFolder], [view(999), ownerFolder], [view(8), ownerFolder], [view(7), ownerFolder],
+				...otherAnswers.map(({ number }) => [view(number), ownerFolder]),
 			]);
 			assert.deepEqual(repos(), beforeRepos);
 			assert.equal(disk(), bytes);
