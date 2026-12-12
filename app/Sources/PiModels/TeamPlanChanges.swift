@@ -11,9 +11,9 @@ public enum TeamPlanChanges {
     }
 
     public static func lines(_ change: TeamPlanChange, name: (String) -> String?, listName: (String) -> String?) -> [Line] {
-        // P7 expands move snapshots by principal and splits mixed gains and losses.
-        guard change.field != "move" else { return [] }
         let field = change.field
+        func listed(_ id: String) -> String { listName(id) ?? id }
+        if field == "move" { return moveLines(change, listName: listed) }
         let title: String = switch field {
         case "name": "Name"
         case "folder": "Folder"
@@ -36,9 +36,6 @@ public enum TeamPlanChanges {
         default: field
         }
         func named(_ id: String) -> String { name(id) ?? id }
-        func listed(_ id: String) -> String { listName(id) ?? id }
-        func path(_ value: String) -> String { (value as NSString).abbreviatingWithTildeInPath }
-        func joined(_ words: [String]) -> String { words.isEmpty ? "none" : words.joined(separator: ", ") }
         func words(_ side: Side) -> String {
             switch side {
             case .omitted: "not sent"
@@ -77,11 +74,114 @@ public enum TeamPlanChanges {
                 adoptionWords(adoption, name: named, path: path)
             }
         }
-        return [Line(target: change.target, field: field, label: title,
-                     before: words(change.before), after: words(change.after), direction: direction(change))]
+        func line(_ before: String, _ after: String, _ direction: Direction) -> Line {
+            Line(target: change.target, field: field, label: title, before: before, after: after, direction: direction)
+        }
+        if let (added, taken) = mixedWords(change, name: named) {
+            return [line("none", added, gainDirection(change)), line(taken, "none", .narrows)]
+        }
+        return [line(words(change.before), words(change.after), direction(change))]
     }
 
     private typealias Side = TeamWireValue<TeamPlanChange.Value>
+    private typealias Move = TeamPlanChange.Move
+
+    private static func path(_ value: String) -> String { (value as NSString).abbreviatingWithTildeInPath }
+    private static func joined(_ words: [String]) -> String { words.isEmpty ? "none" : words.joined(separator: ", ") }
+
+    // Don't promote a record marked false to widening. Loss lines describe the
+    // actual losses even when the record as a whole is marked as widening.
+    private static func gainDirection(_ change: TeamPlanChange) -> Direction {
+        change.widens == false ? .neutral : .widens
+    }
+
+    private static func mixedWords(_ change: TeamPlanChange, name: (String) -> String) -> (String, String)? {
+        let added: [String], taken: [String]
+        switch (change.field, change.before, change.after) {
+        case ("sharedFiles", .value(.sharedFiles), .value(.sharedFiles)):
+            added = shareWords(change.after, minus: change.before, name: name)
+            taken = shareWords(change.before, minus: change.after, name: name)
+        case ("watcherTools", .value(.strings(let before)), .value(.strings(let after))),
+             ("mcpServers", .value(.strings(let before)), .value(.strings(let after))):
+            added = subtract(after, before)
+            taken = subtract(before, after)
+        default: return nil
+        }
+        guard !added.isEmpty, !taken.isEmpty else { return nil }
+        return (joined(added), joined(taken))
+    }
+
+    private static func subtract(_ values: [String], _ other: [String]) -> [String] {
+        let excluded = Set(other)
+        return values.filter { !excluded.contains($0) }
+    }
+
+    private static func shareWords(_ side: Side, minus other: Side, name: (String) -> String) -> [String] {
+        guard case .value(.sharedFiles(let files)) = side else { return [] }
+        let delta = shares(side).subtracting(shares(other))
+        return files.compactMap { file in
+            let readers = file.readers.filter { delta.contains(Share(path: file.path, reader: $0)) }
+            guard !readers.isEmpty || delta.contains(Share(path: file.path, reader: nil)) else { return nil }
+            return "\(path(file.path)) with \(joined(readers.map(name)))"
+        }
+    }
+
+    private static func moveLines(_ change: TeamPlanChange, listName: (String) -> String) -> [Line] {
+        func snapshot(_ side: Side) -> Move? {
+            if case .value(.move(let move)) = side { return move }
+            return nil
+        }
+        func missing(_ side: Side) -> String {
+            switch side {
+            case .omitted: "not sent"
+            case .null: "none"
+            case .value: "not available"
+            }
+        }
+        let before = snapshot(change.before), after = snapshot(change.after)
+        var lines: [Line] = []
+        func add(_ label: String, _ first: String, _ last: String, _ direction: Direction) {
+            lines.append(Line(target: change.target, field: change.field, label: label,
+                              before: first, after: last, direction: direction))
+        }
+        guard before != nil || after != nil else {
+            add(change.field, missing(change.before), missing(change.after), .neutral)
+            return lines
+        }
+        let gain = gainDirection(change)
+        func compare<T: Equatable>(_ label: String, _ first: T?, _ last: T?,
+                                   words: (T) -> String, direction: (T) -> Direction) {
+            guard first != last else { return }
+            let mark = first == nil ? .neutral : last.map(direction) ?? .neutral
+            add(label, first.map(words) ?? (before == nil ? missing(change.before) : "not sent"),
+                last.map(words) ?? (after == nil ? missing(change.after) : "not sent"), mark)
+        }
+        let keys = Set(before?.switches.keys.map { $0 } ?? []).union(after?.switches.keys.map { $0 } ?? [])
+        for key in keys.sorted() {
+            compare(TeamWords.switchTitle(key), before?.switches[key], after?.switches[key],
+                    words: { $0 ? "on" : "off" }, direction: { $0 ? gain : .narrows })
+        }
+        // Keep an explicit no-folder value distinct from a missing snapshot.
+        compare("Folder", before.map(\.folder), after.map(\.folder), words: { $0.map(path) ?? "none" }, direction: { _ in gain })
+        compare("Work list", before?.list, after?.list, words: listName, direction: { _ in gain })
+
+        func actions(_ label: String, _ key: KeyPath<Move, [String]>) {
+            let first = before?[keyPath: key], last = after?[keyPath: key]
+            func words(_ ids: [String]) -> String { joined(ids.map(listName)) }
+            guard let first, let last else {
+                compare(label, first, last, words: words, direction: { _ in .neutral })
+                return
+            }
+            let added = subtract(last, first), taken = subtract(first, last)
+            if !added.isEmpty { add(label, "none", words(added), gain) }
+            if !taken.isEmpty { add(label, words(taken), "none", .narrows) }
+        }
+        actions("Read", \.read)
+        actions("File on", \.file)
+        actions("Note on", \.note)
+        actions("Owner's actions", \.ownerActions)
+        return lines
+    }
 
     private static func switchTitle(_ field: String) -> String {
         let key = String(field.dropFirst("withoutAsking.".count))
