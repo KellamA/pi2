@@ -19,7 +19,7 @@ import { Changes } from "../src/changes.ts";
 import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { Github, type GithubDoc, github, githubListNote, GithubListRefusal, issueItem, pull, readGithubList, readListing, reconcileGithubList, resolveGithubListIn } from "../src/github.ts";
+import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, issueItem, observedGithubItemIn, prepareGithubItem, pull, readGithubList, readListing, reconcileGithubList, resolveGithubListIn } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -1319,8 +1319,10 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		phases: { held: async () => assert.fail("fixture task must not be scheduled") }, abort: async () => assert.fail("fixture task must not be aborted") });
 	let afterListingCommit: (() => void | Promise<void>) | undefined;
 	let afterGithubSnapshot: (() => Promise<void>) | undefined;
+	let observing = false;
 	const listingHarness = new Proxy(harness, { get(_target, key) {
 		const target = harness;
+		if (observing) assert.notEqual(key, "snapshot", "an exact observation takes no harness snapshot");
 		if (key === "commit" && afterListingCommit !== undefined) return async <T>(edit: (tx: Tx) => Promise<T>): Promise<T> => {
 			const observe = afterListingCommit!;
 			const result = await commit(edit);
@@ -1529,6 +1531,81 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		await setTeam((row) => { row.list = "above"; }, inherits);
 		await setProject((row) => { row.repository = null; }, foreign);
 		step("same-project duplicate claims refuse; another project's claim does not affect the exact local owner");
+
+		{
+			const before = calls().length, bytes = disk(), documents = await stored();
+			const note = await githubListNote(b), reply = JSON.stringify(aReply());
+			const view = (number: number, repository = bName) => ["issue", "view", String(number), "--repo", repository, "--json", issueFields];
+			const bIssues = repos()[bName]!.issues;
+			changeStandIn((whole) => { whole.repos[bName].issues[0].labels = [{ name: "waiting" }]; });
+			const beforeRepos = repos();
+			const resolveItem = (site: GithubListSite, observation: GithubItemObservation) => commit(async (tx) => {
+				const guarded = new Proxy(tx, { get(target, key) {
+					if (key === "doc") return new Proxy(target.doc, { apply(method, _self, args) {
+						assert.ok(args[0] === Projects || args[0] === Teams, "only live binding documents may be read");
+						return Reflect.apply(method, target, args);
+					} });
+					return Reflect.get(target, key, target);
+				} });
+				const commands = started();
+				observing = true;
+				try { return await observedGithubItemIn(guarded, site, observation); }
+				finally { observing = false; assert.equal(started(), commands, "no gh in the commit"); }
+			});
+			const observation = await prepareGithubItem(b, 7);
+			assert.ok(observation);
+			assert.deepEqual(observation, { projectId: top, list: bList, number: 7, item: { title: "B", state: "waiting" } });
+			assert.deepEqual(await resolveItem(inherited, observation), { title: "B", state: "waiting" });
+			assert.equal(await resolveItem(a, observation), undefined, "the project's list has its own #7");
+			await setProject((row) => { row.repository = bRepo; }, foreign);
+			assert.equal(await resolveItem(await resolve(bList, foreign), observation), undefined, "even the same repo in another project");
+			await setProject((row) => { row.repository = null; }, foreign);
+			const aObservation = await prepareGithubItem(a, 7);
+			assert.ok(aObservation);
+			assert.deepEqual(await resolveItem(a, aObservation), { title: "A", state: "open" });
+
+			for (const [key, value] of [["number", 8], ["list", aList], ["projectId", foreign]] as const) {
+				assert.equal(Reflect.set(observation, key, value), false);
+				assert.equal(await resolveItem(b, { ...observation, [key]: value }), undefined);
+			}
+			assert.equal(Reflect.set(observation.item, "title", "Not B"), false);
+			assert.equal(await resolveItem(b, { ...observation }), undefined);
+			step("exact item resolution in a commit never calls gh or creates a document on miss");
+
+			const detach = () => setTeam((row) => { row.list = "above"; });
+			const attach = () => setTeam((row) => { row.list = bRepo; });
+			await detach();
+			assert.equal(await resolveItem(b, observation), undefined);
+			await refusedWithoutGh(bList, () => prepareGithubItem(b, 7));
+			await attach();
+			await refusedWithoutGh(bList, () => prepareGithubItem(structuredClone(b), 7));
+			const name = "exact-item-binding";
+			changeStandIn((whole) => { whole.block = { match: view(7).join(" "), when: "before", name }; });
+			const pending = assert.rejects(prepareGithubItem(b, 7), GithubListRefusal);
+			try { await held(name); await detach(); }
+			finally { letGo(name); await pending; clearGh(); await attach(); }
+			step("an exact issue is refused if its live binding is lost before or during the read");
+
+			changeStandIn((whole) => { whole.fail = { kind: "unreachable", match: view(7).join(" ") }; });
+			try { await assert.rejects(prepareGithubItem(b, 7), { kind: "unreachable" }); }
+			finally { clearGh(); }
+			assert.equal(await prepareGithubItem(b, 999), undefined, "no such issue");
+			assert.equal(await prepareGithubItem(b, 8), undefined, "a pull request is not an issue");
+			changeStandIn((whole) => { delete whole.repos[bName].issues[0].title; });
+			try { await assert.rejects(prepareGithubItem(b, 7), GhOutputError); }
+			finally { changeStandIn((whole) => { whole.repos[bName].issues = beforeRepos[bName]!.issues; }); }
+			assert.deepEqual(calls().slice(before).map(({ args, cwd }) => [args, cwd]), [
+				[view(7), ownerFolder], [view(7, aName), folder], [view(7), ownerFolder],
+				[view(7), ownerFolder], [view(999), ownerFolder], [view(8), ownerFolder], [view(7), ownerFolder],
+			]);
+			assert.deepEqual(repos(), beforeRepos);
+			assert.equal(disk(), bytes);
+			assert.equal(JSON.stringify(aReply()), reply);
+			assert.equal(await githubListNote(b), note);
+			assert.equal(await stored(), documents);
+			changeStandIn((whole) => { whole.repos[bName].issues = bIssues; });
+			step("exact observation distinguishes failed, absent and PR-only answers without publishing");
+		}
 
 		const beforeB = calls().length;
 		const replyBeforeB = JSON.stringify(aReply());

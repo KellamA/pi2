@@ -44,7 +44,7 @@ import { earlierLeadIn, earlierLeadNow, SENT_BACK_TO_EARLIER, wireWorkState } fr
 import { limitError, limitRefusal } from "./projectlimits.ts";
 import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type Who } from "./projects.ts";
 import { Library } from "./state.ts";
-import { folderNow, listsOf, Teams, type TeamsDoc, teamsUnder } from "./teams.ts";
+import { folderNow, type ItemFound, listsOf, Teams, type TeamsDoc, teamsUnder } from "./teams.ts";
 import {
 	type Call,
 	checkWorkTransition,
@@ -839,6 +839,51 @@ async function checkListBindingIn(tx: Tx, site: GithubListSite): Promise<GithubL
 
 function inListBinding<T>(site: GithubListSite, apply: (current: GithubListSite, key: string) => T): Promise<T> {
 	return commit(async (tx) => apply(await checkListBindingIn(tx, site), bindingOf(site).key));
+}
+
+export type GithubItemObservation = Readonly<{ projectId: string; list: string; number: number; item: ItemFound }>;
+
+// Only an observation made here has a repository, and neither its identity nor its item can be edited.
+const observedRepositories = new WeakMap<GithubItemObservation, string>();
+
+/** Fetch one exact issue off the mutation line without publishing a listing row. */
+export async function prepareGithubItem(site: GithubListSite, number: number): Promise<GithubItemObservation | undefined> {
+	const current = await inListBinding(site, (current) => current);
+	const repository = repoName(current.repository);
+	let item: ItemFound | undefined;
+	try {
+		const issue = json<GhIssue>(await gh(["issue", "view", String(number), "--repo", repository, "--json", ISSUE_FIELDS], checkedFolder(current.cwd)));
+		if (issue?.number !== number || typeof issue.title !== "string" || !["OPEN", "CLOSED"].includes(issue.state?.toUpperCase())) {
+			throw new GhOutputError("GitHub did not give the requested issue's number, title and state.");
+		}
+		const { title, state } = issueItem(issue, {});
+		item = Object.freeze({ title, state });
+	} catch (error) {
+		// A generic "not found" may be a failure to reach the repository, not an answer about this issue.
+		if (!(error instanceof GhError && error.kind === "refused" &&
+			/^GraphQL: Could not resolve to an issue(?: or pull request)? with the number of (\d+)\.(?: \(repository\.issue\))?$/i.exec(error.said)?.[1] === String(number))) throw error;
+	}
+	await inListBinding(site, () => {});
+	if (item === undefined) return undefined;
+	const { projectId, list } = bindingOf(current);
+	const observation = Object.freeze({ projectId, list, number, item });
+	observedRepositories.set(observation, repository);
+	return observation;
+}
+
+/** A fact, not standing: it resolves only against the exact live site checked in this transaction. */
+export async function observedGithubItemIn(tx: Tx, site: GithubListSite, observation: GithubItemObservation): Promise<ItemFound | undefined> {
+	const repository = observedRepositories.get(observation);
+	if (repository === undefined) return undefined;
+	try {
+		const { projectId, list } = bindingOf(site);
+		if (observation.projectId !== projectId || observation.list !== list || repository !== repoName(site.repository)) return undefined;
+		await checkListBindingIn(tx, site);
+		return observation.item;
+	} catch (error) {
+		if (!(error instanceof GithubListRefusal)) throw error;
+		return undefined;
+	}
 }
 
 /** No caller on the shipped paths opts in to a checked list yet. */
