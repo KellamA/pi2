@@ -1315,7 +1315,8 @@ for await (const line of createInterface({ input: process.stdin })) {
 			})();
 			try {
 				if (marked && !device) {
-					assert.equal(await Promise.race([check.done.then(() => "asked"), setImmediate("missed")]), "asked");
+					// The automatic older page is scheduled by the initial open, after this task's first turn.
+					assert.equal(await Promise.race([check.done.then(() => "asked"), setImmediate().then(() => setImmediate("missed"))]), "asked", mode);
 					assert.equal(out.some(({ items }) => items.some(({ id }) => id === Number(before.id))), false, `${mode}: no first payload before verdict`);
 				}
 			} finally { verdict.release(); await doing; }
