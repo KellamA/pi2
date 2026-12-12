@@ -48,11 +48,16 @@ const OutsideCalls = defineDoc<{ calls: Record<string, OutsideOwner> }>({
 	kind: "pi2.outsideCalls", version: 1, scope: "conversation", history: "latest", fork: "initial",
 	initial: () => ({ calls: {} }), checkpointWhen: () => true,
 });
+// Updated in the receipt's own transaction, so opening a flat transcript needs no storage read.
+const OutsideOwners = defineDoc<{ owners: Record<string, true> }>({
+	kind: "pi2.outsideOwners", version: 1, scope: "session",
+	initial: () => ({ owners: {} }), checkpointWhen: () => true,
+});
 type CallMarks = ReadonlyMap<string, OutsideOwner>;
 // `true` is a warning with no resolved scope: only the authenticated Mac app gets it.
 export type OutsideCallLookup = (conversation: ConversationId, call: string) => OutsideEntryMark | true | undefined;
 export type OutsideCallsReader = (entries: readonly EntryRecord[]) => Promise<OutsideCallLookup> | undefined;
-let readOutsideCalls: ((id: ConversationId) => Promise<unknown>) | undefined;
+let readOutsideCalls: OutsideCallsReader | undefined;
 
 const plain = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" &&
 	(Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
@@ -74,12 +79,24 @@ function callMarks(doc: unknown): CallMarks | true | undefined {
 	return marks;
 }
 
-/** Read the owners of the actual page, after its scans and boundaries, never across two pages. */
-export function outsideCallsReader(): OutsideCallsReader | undefined {
-	const read = readOutsideCalls;
-	if (read === undefined) return;
+function ownerIds(doc: unknown): ConversationId[] {
+	if (doc === undefined) return [];
+	const owners = plain(doc) ? field(doc, "owners") : undefined;
+	if (!plain(owners)) throw new Error(CHECK_FAILED);
+	return Reflect.ownKeys(owners).map((key) => {
+		const id = Number(typeof key === "string" ? key : NaN);
+		if (!Number.isSafeInteger(id) || id <= 0 || String(id) !== key || field(owners, key) !== true) throw new Error(CHECK_FAILED);
+		return id as unknown as ConversationId;
+	});
+}
+
+/** Read only the owners of the actual page, after its scans and boundaries, never across two pages. */
+export function outsideCallsReader(): OutsideCallsReader | undefined { return readOutsideCalls; }
+
+function callsReader(read: (id: ConversationId) => Promise<unknown>, owners: ReadonlySet<ConversationId> | undefined): OutsideCallsReader {
 	return (entries) => {
-		const ids = new Set(entries.filter((entry) => entry.model?.[0]?.role === "toolResult").map((entry) => entry.conversationId));
+		const ids = new Set(entries.filter((entry) => entry.model?.[0]?.role === "toolResult" &&
+			(owners === undefined || owners.has(entry.conversationId))).map((entry) => entry.conversationId));
 		if (ids.size === 0) return;
 		return Promise.all([...ids].map(async (id) => {
 			let marks: CallMarks | true | undefined;
@@ -92,7 +109,7 @@ export function outsideCallsReader(): OutsideCallsReader | undefined {
 				const marks = byConversation.get(id);
 				if (marks === true) return true;
 				const owner = marks?.get(`call:${call}`);
-				return owner === undefined ? undefined : { ...owner, kind: "mcp" };
+				return owner === undefined ? (owners === undefined && byConversation.has(id) ? true : undefined) : { ...owner, kind: "mcp" };
 			};
 		});
 	};
@@ -551,7 +568,7 @@ function proposalRows(doc: StoredProposalsDoc, projectId: string, sees?: (target
 /** Inert until installed: contract checks, connected tool identity, and the last gate before MCP dispatch. */
 export const watchers: Feature = (host, engine) => {
 	const servers = McpServers.forHome(engine.home);
-	readOutsideCalls = (id) => engine.harness().snapshot(OutsideCalls, id, engine.context());
+	const outsideOwners = new Set<ConversationId>();
 	const selected = (site: Site, name: string): McpToolReceipt | undefined => {
 		if (!stringList(site.team?.watcherTools).includes(name)) return undefined;
 		const matching = servers?.toolReceipts().filter((tool) => tool.name === name) ?? [];
@@ -691,10 +708,8 @@ export const watchers: Feature = (host, engine) => {
 			return `${call.name} is not open to ${site.agent.name}: it reads text from outside the project, so pi² lets it only list and show its lead's work, propose, report to the person and ask the person.`;
 		} catch { return CHECK_FAILED; }
 	};
-	const outsideDispatch = new WeakMap<ToolExecutionApi, OutsideOwner>();
 	servers?.wireBeforeDispatch(async (receipt, api, context) => {
 		try {
-			outsideDispatch.delete(api);
 			const prior = checked.get(String(api.taskId));
 			const id = Number(api.conversationId);
 			const dispatch = await api.commit(async (tx) => {
@@ -717,25 +732,17 @@ export const watchers: Feature = (host, engine) => {
 				if (site.team === undefined || prior?.callId !== api.callId || prior.team !== site.team.id || prior.receipt !== receipt || selected(site, receipt.name) !== receipt) throw new DispatchRefusal(denied);
 				if (ownData) return { denied };
 				await markOutsideText(tx, site.team.id, id);
-				return { denied, owner: { projectId: site.project.id, team: site.team.id } };
+				(await tx.doc(OutsideCalls, api.conversationId)).calls[`call:${api.callId}`] = { projectId: site.project.id, team: site.team.id };
+				(await tx.doc(OutsideOwners)).owners[id] = true;
+				return { denied, outside: true };
 			}, context);
-			if (dispatch?.owner !== undefined) outsideDispatch.set(api, dispatch.owner);
+			if (dispatch?.outside) outsideOwners.add(api.conversationId);
 			return dispatch?.denied;
 		} catch (error) {
 			// Only fixed or confirmed watcher refusals at this boundary; storage diagnostics are not model input.
 			if (error instanceof DispatchRefusal) throw error;
 			throw new Error(CHECK_FAILED);
 		}
-	});
-	servers?.wireBeforeSource(async (api, context) => {
-		const owner = outsideDispatch.get(api);
-		if (owner === undefined) return;
-		outsideDispatch.delete(api);
-		try {
-			await api.commit(async (tx) => {
-				(await tx.doc(OutsideCalls, api.conversationId)).calls[`call:${api.callId}`] = owner;
-			}, context);
-		} catch { throw new Error(CHECK_FAILED); }
 	});
 
 	return {
@@ -748,6 +755,12 @@ export const watchers: Feature = (host, engine) => {
 			} catch { return []; }
 		},
 		start: async () => {
+			let owners: ReadonlySet<ConversationId> | undefined;
+			try {
+				for (const id of ownerIds(await engine.harness().snapshot(OutsideOwners, engine.context()))) outsideOwners.add(id);
+				owners = outsideOwners;
+			} catch { engine.log(CHECK_FAILED); } // Unknown index: every owner is looked up, never assumed safe.
+			readOutsideCalls = callsReader((id) => engine.harness().snapshot(OutsideCalls, id, engine.context()), owners);
 			policyRevision = 0;
 			engine.harness().observeCommits({
 				advance: ({ changes }) => {

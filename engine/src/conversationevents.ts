@@ -197,6 +197,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	 */
 	const sendAgain = async () => {
 		const down = oldestRead, conv = source;
+		if (outside === undefined) lastSent = undefined;
 		const sent = push(true);
 		if (sent !== undefined) await sent;
 		const list = lists;
@@ -246,6 +247,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	const sendOlder = () => {
 		if (sending !== undefined || older.length === 0) return;
 		sending = setImmediate(() => {
+			if (outside === undefined) sending = undefined;
 			const list = lists, json = olderJSON;
 			const gone = () => client.subscriptions.get(id) !== subscription || client.socket.destroyed;
 			if (gone()) { sending = undefined; older = []; olderEntries = undefined; return; }
@@ -273,26 +275,33 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		const index = forceReset || lastSent === undefined ? -1 : shown.entries.findIndex((entry) => entry.id === lastSent);
 		const reset = index === -1;
 		const fresh = reset ? shown.entries : shown.entries.slice(index + 1);
+		if (shown.entries.length > 0 || forceReset) lastSent = shown.entries.at(-1)?.id;
 		const items = fresh.map(itemOf).filter((item) => item !== undefined);
 		const state = stateOf(shown, library.conversations[String(id)]);
 		const entries = outside === undefined ? undefined : entriesById(fresh);
 		const split = reset && newestFirst;
 		const json = split ? new ItemJSON<Item>() : undefined;
+		const resetList = () => { below = shown.before; lists++; };
+		if (outside === undefined) {
+			if (reset) resetList();
+			if (json !== undefined) olderJSON = json;
+		}
 		const start = json === undefined ? 0 : partStart(items, json.size, FIRST_BYTES, FIRST_COUNT);
 		const rest = split && !tail ? items.slice(0, start) : [];
 		const oldest = split && tail && start > 0 ? items[start - 1]!.id as unknown as EntryRecord["id"] : shown.before;
 		const deliver = (page: Item[]) => {
 			if (watch !== active || client.subscriptions.get(id) !== subscription) return;
-			if (json === undefined) send(client, { event: "conversation", id, reset, items: page, state });
-			else if (!client.socket.destroyed) client.socket.write(`${json.line({ event: "conversation", id, reset, state, earlier: rest.length, more: oldest !== undefined }, page)}\n`);
-			if (shown.entries.length > 0 || forceReset) lastSent = shown.entries.at(-1)?.id;
-			if (reset) { below = oldest; lists++; }
-			if (json !== undefined) {
-				olderJSON = json;
-				older = rest;
-				olderEntries = rest.length > 0 ? entries : undefined;
-				sendOlder();
+			if (reset && outside !== undefined) resetList();
+			if (json === undefined) {
+				send(client, { event: "conversation", id, reset, items: page, state });
+				return;
 			}
+			below = oldest;
+			olderJSON = json;
+			older = rest;
+			olderEntries = rest.length > 0 ? entries : undefined;
+			if (!client.socket.destroyed) client.socket.write(`${json.line({ event: "conversation", id, reset, state, earlier: rest.length, more: below !== undefined }, page)}\n`);
+			sendOlder();
 		};
 		const page = markPage(split ? items.slice(start) : items, entries);
 		if (page instanceof Promise) return page.then(deliver);
@@ -348,10 +357,10 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 				items = await marked;
 				if (!current()) return { more: below !== undefined };
 			} else items = marked;
-			const more = part.next !== undefined;
-			if (!client.socket.destroyed) client.socket.write(`${json.line({ event: "conversation.older", id, earlier: 0, more }, items)}\n`);
 			below = part.next;
+			const more = below !== undefined;
 			for (const item of items) oldestRead = Math.min(oldestRead ?? item.id, item.id);
+			if (!client.socket.destroyed) client.socket.write(`${json.line({ event: "conversation.older", id, earlier: 0, more }, items)}\n`);
 			return { more };
 		} finally {
 			reading = undefined;

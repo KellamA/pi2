@@ -82,7 +82,6 @@ type Opened = { connection: Connection; tools: McpToolInfo[]; registrations: Too
 /** Compare by identity, not by name: two registrations across a reconnect never share a receipt. */
 export type McpToolReceipt = Readonly<{ serverId: string; name: string; readOnly: boolean }>;
 type DispatchCheck = (receipt: McpToolReceipt, api: ToolExecutionApi, context: Context) => Promise<string | undefined>;
-type BeforeSource = (api: ToolExecutionApi, context: Context) => Promise<void>;
 const receipts = new WeakMap<ToolRegistration, McpToolReceipt>();
 const byHome = new Map<string, McpServers>();
 const withReceipt = (registration: ToolRegistration, receipt: McpToolReceipt): ToolRegistration => {
@@ -94,13 +93,6 @@ export class McpServers {
 	static forHome(home: string): McpServers | undefined { return byHome.get(home); }
 
 	#beforeDispatch?: DispatchCheck;
-	#beforeSource?: BeforeSource;
-
-	/** Keep engine provenance before the request can reach the source. */
-	wireBeforeSource(keep: BeforeSource): void {
-		if (this.#beforeSource !== undefined) throw new Error("An MCP source hook is wired already.");
-		this.#beforeSource = keep;
-	}
 
 	/** Piece 11's optional gate. The answer, if any, is the refusal to use on connection drift. */
 	wireBeforeDispatch(check: DispatchCheck): void {
@@ -330,7 +322,6 @@ export class McpServers {
 		this.#stopped = true;
 		await Promise.all([...this.#connections].map((connection) => this.#close(connection, "pi² stopped while this call was running, so the call was stopped.")));
 		this.#beforeDispatch = undefined;
-		this.#beforeSource = undefined;
 	}
 
 	/** The variables a new server is added with, checked as `setVariable` checks one, before anything is kept. */
@@ -581,16 +572,12 @@ export class McpServers {
 					// through the same server or another tool, comes after it. Read-only ones still run side by side.
 					...(readOnly ? {} : { executionMode: "sequential" as const }),
 					execute: async (args, api, context) => {
-						const check = this.#beforeDispatch, keep = this.#beforeSource;
+						const check = this.#beforeDispatch;
 						const drift = check === undefined ? undefined : await check(receipt, api, context);
 						// With no gate, a call waiting on approval still goes to the new connection, as before.
 						const current = this.#live.get(config.id)?.connection;
 						if (drift !== undefined && current !== connection) throw new Error(drift);
 						if (current === undefined) throw new Error(`${config.name} is not connected`);
-						if (keep !== undefined) {
-							await keep(api, context);
-							if (drift !== undefined && this.#live.get(config.id)?.connection !== current) throw new Error(drift);
-						}
 						// Counted, so that a server started again is closed only once no call is running on it.
 						current.calls++;
 						try {

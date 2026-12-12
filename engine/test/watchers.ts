@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type Conversation, type ConversationId, type ConversationDocToken, createRegistry, type EntryDraft, type EntryRecord, Harness, type HookApi, type JsonObject, type ToolExecutionApi, type ToolExecutionResult, type ToolHookCall, type ToolHooks, type Tx } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type ConversationDocToken, createRegistry, type EntryDraft, type EntryRecord, Harness, type HookApi, type JsonObject, type SessionDocToken, type ToolExecutionApi, type ToolExecutionResult, type ToolHookCall, type ToolHooks, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { McpClient, StdioTransport, StreamableHttpTransport } from "@earendil-works/pi-mcp";
 import { AppCheck } from "../src/answers.ts";
@@ -187,6 +187,7 @@ function fixture() {
 	const observers: { advance(publication: unknown): void }[] = [];
 	const flags = { badRead: false, approvals: 0, beforePublish: undefined as (() => Promise<unknown>) | undefined,
 		outsideRead: undefined as ((id: unknown, value: unknown) => Promise<unknown>) | undefined,
+		outsideOwnerRead: undefined as ((value: unknown) => Promise<unknown>) | undefined,
 		outsideWrite: undefined as (() => Promise<void>) | undefined, outsideStore: undefined as Harness | undefined };
 	const reset = (source = ["mail"]) => {
 		docs = new Map<unknown, any>([
@@ -204,7 +205,10 @@ function fixture() {
 		if (kindOf(token) === "pi2.outsideCalls" && flags.outsideStore !== undefined) {
 			return flags.outsideStore.snapshot(token as ConversationDocToken<JsonObject>, id as ConversationId, context);
 		}
-		const value = structuredClone(docs.get(keyOf(token, typeof id === "number" ? id as unknown as ConversationId : undefined)));
+		const value = kindOf(token) === "pi2.outsideOwners" && flags.outsideStore !== undefined
+			? await flags.outsideStore.snapshot(token as SessionDocToken<JsonObject>, context)
+			: structuredClone(docs.get(keyOf(token, typeof id === "number" ? id as unknown as ConversationId : undefined)));
+		if (kindOf(token) === "pi2.outsideOwners" && flags.outsideOwnerRead !== undefined) return flags.outsideOwnerRead(value);
 		return kindOf(token) === "pi2.outsideCalls" && flags.outsideRead !== undefined ? flags.outsideRead(id, value) : value;
 	};
 	const commit = async <T,>(edit: (tx: Tx) => Promise<T>): Promise<T> => {
@@ -218,7 +222,7 @@ function fixture() {
 					const key = keyOf(token, id);
 					if (!draft.has(key)) {
 						const { definition } = token as { definition: { kind: string; initial(): unknown } };
-						assert.ok(["pi2.proposals", "pi2.outsideCalls", "pi2.wakes", "pi.live", "pi.agent"].includes(definition.kind), definition.kind);
+						assert.ok(["pi2.proposals", "pi2.outsideCalls", "pi2.outsideOwners", "pi2.wakes", "pi.live", "pi.agent"].includes(definition.kind), definition.kind);
 						draft.set(key, definition.initial());
 					}
 					return draft.get(key);
@@ -274,6 +278,10 @@ async function saveWake(tx: Tx, fields: Partial<WakeUp> = {}, check = false) {
 
 const idOf = (n: number) => n as unknown as ConversationId;
 const resetRow = (id: number): EntryRecord => ({ id: id as EntryRecord["id"], conversationId: idOf(42), kind: "pi.reset" });
+const resultRow = (id: number, owner: number, name: string, call: string): EntryRecord => ({
+	...resetRow(id), conversationId: idOf(owner), kind: "pi.tool-result",
+	model: [{ role: "toolResult", toolCallId: call, toolName: name, content: [{ type: "text", text: "kept" }], isError: false, timestamp: 1 }],
+});
 const markedItem = (entry: EntryRecord, device = false, marks?: OutsideCallLookup) => withOutsideText(entry, toItem(entry)!, device, marks);
 const waitPoint = () => {
 	let release!: () => void;
@@ -282,15 +290,19 @@ const waitPoint = () => {
 };
 
 async function ordinaryTrace(host: Host) {
-	const trace: string[] = [];
-	const view = { conversation: { id: idOf(42) }, entries: [resetRow(1)], docs: {} };
+	const trace: string[] = [], bytes: string[] = [];
+	const past = resetRow(1);
+	const view = { conversation: { id: idOf(42) }, entries: [resetRow(2)], docs: {}, before: past.id };
 	let update!: (call: object) => Promise<void>;
 	wireConversationEvents({ host, context, log: () => {}, followedModel: () => undefined, chatWeb: () => false, providers: {} as never,
 		conversation: async () => ({ id: idOf(42), watch: async () => ({ value: view, stop: async () => {},
-			start: (callback: typeof update) => { trace.push("watch"); update = callback; } }) } as unknown as Conversation),
+			start: (callback: typeof update) => { trace.push("watch"); update = callback; } }),
+			entries: async () => { trace.push("scan"); return { items: [past] }; },
+		} as unknown as Conversation),
 	});
 	let fail = true;
 	const client: Client = { subscriptions: new Map(), shown: new Set(), socket: { destroyed: false, destroy() {}, write: (line) => {
+		bytes.push(line);
 		if (fail) throw new Error("write failed");
 		trace.push(JSON.parse(line).items.map((item: Item) => item.id).join(","));
 	} } };
@@ -299,17 +311,24 @@ async function ordinaryTrace(host: Host) {
 	assert.equal(client.subscriptions.size, 0);
 	fail = false;
 	await conversationRequests["conversation.open"]!(params, client);
-	const next = { kind: "value", value: { ...view, entries: [...view.entries, resetRow(2)] } };
-	fail = true;
-	await assert.rejects(update(next), /write failed/);
-	fail = false;
+	const next = { kind: "value", value: { ...view, entries: [...view.entries, resultRow(3, 42, "read", "ordinary")] } };
 	const watching = update(next);
 	trace.push("before await");
 	await watching;
+	const latest = { kind: "value", value: { ...next.value, entries: [...next.value.entries, resetRow(4)] } };
+	fail = true;
+	await assert.rejects(update(latest), /write failed/);
+	await assert.rejects(conversationRequests["conversation.older"]!(params, client), /write failed/);
+	fail = false;
+	const retry = update(latest);
+	trace.push("before retry await");
+	await retry;
+	assert.deepEqual(await conversationRequests["conversation.older"]!(params, client), { more: false });
+	assert.equal(trace.filter((value) => value === "scan").length, 1, "the failed older send already consumed its page");
 	client.subscriptions.get(42)!.push();
 	trace.push("after push");
 	await conversationRequests["conversation.close"]!(params, client);
-	return trace;
+	return { trace, bytes };
 }
 
 test("watcher feature installed only in the fixture", async (t) => {
@@ -344,15 +363,30 @@ test("watcher feature installed only in the fixture", async (t) => {
 		changesThings: (name: string) => servers.changesThings(name), inbox: { ask: async () => { flags.approvals++; return "allow"; } },
 	} as unknown as Host;
 	const baseline = await ordinaryTrace(host);
-	assert.deepEqual(baseline, ["1", "watch", "2", "before await", "", "after push"]);
+	// On 35d0e063, failures consume both cursors before writing: the retry sends no fresh row or older page.
+	assert.deepEqual(baseline.trace, ["2", "watch", "3", "before await", "scan", "", "before retry await", "", "after push"]);
 	const teamFeature = teams(host, engine);
 	const feature = watchers(host, engine);
-	await t.test("ordinary pushes and failures match the unregistered sequence", async () => {
-		assert.deepEqual(await ordinaryTrace(host), baseline);
-	});
 	host.features.push(teamFeature, feature);
 	await teamFeature.start!();
-	await feature.start!();
+	await t.test("the reader installs after loading; flat tool rows and errors keep main's bytes and timing", async () => {
+		const reading = waitPoint(), allow = waitPoint();
+		flags.outsideOwnerRead = async () => { reading.release(); await allow.done; return { owners: { 99: true } }; };
+		const started = Promise.resolve(feature.start!());
+		try {
+			assert.equal(await Promise.race([reading.done.then(() => "reading"), started.then(() => "started")]), "reading");
+			assert.equal(outsideCallsReader(), undefined);
+		} finally { allow.release(); await started; flags.outsideOwnerRead = undefined; }
+		const reads: unknown[] = [];
+		flags.outsideRead = async (id) => { reads.push(id); throw new Error("no side document for this fixture"); };
+		try {
+			assert.deepEqual(await ordinaryTrace(host), baseline);
+			assert.deepEqual(reads, [], "a flat built-in result must not look up provenance");
+			const fromStore = resultRow(1, 99, "read", "loaded-owner");
+			assert.equal(markedItem(fromStore, false, await outsideCallsReader()!([fromStore])).outsideText, true);
+			assert.deepEqual(reads, [99], "the loaded owner is consulted before the first new receipt");
+		} finally { flags.outsideRead = undefined; }
+	});
 	wireRetainedLookOver((id) => id === 90);
 	defineWakeKind("test-outside", { isCheck: false, carriesOutsideText: true, markFoundIn: async () => {}, check: async () => {},
 		binding: async () => ({ digest: "bound", handle: null }), run: async () => { throw new Error("Fixture does not launch commands"); } });
@@ -1046,7 +1080,7 @@ test("watcher feature installed only in the fixture", async (t) => {
 		wireConversationEvents({ host, context, log: () => {}, followedModel: () => undefined, chatWeb: () => false,
 			providers: {} as never, conversation: async () => {
 				const id = version, ownEntries = () => store.entries().filter(({ conversationId }) => conversationId === id);
-				const value = id === idOf(42) ? { ...watch, before } : { conversation: { id }, entries: ownEntries(), docs: {} };
+				const value = id === idOf(42) ? { ...watch, before } : { conversation: { id }, entries: [oldTool, ...ownEntries()], docs: {} };
 				return { id,
 					watch: async () => ({ value, stop: async () => {}, start: (notify: typeof live) => { live = notify; } }),
 					entries: async ({ maxEntryId }: { maxEntryId?: number }) => ({ items: ownEntries().filter(({ id }) => maxEntryId === undefined || Number(id) <= maxEntryId).reverse() }),
@@ -1088,7 +1122,7 @@ test("watcher feature installed only in the fixture", async (t) => {
 		let begin!: () => void, release!: () => void;
 		const reading = new Promise<void>((resolve) => { begin = resolve; });
 		const released = new Promise<void>((resolve) => { release = resolve; });
-		flags.outsideRead = async (id, value) => { if (id === version) { begin(); await released; } return value; };
+		flags.outsideRead = async (id, value) => { if (id === idOf(42)) { begin(); await released; } return value; };
 		const following = app.subscriptions.get(42)!.follow();
 		try {
 			assert.equal(await Promise.race([reading.then(() => "reading"), following.then(() => "finished")]), "reading");
@@ -1209,6 +1243,73 @@ for await (const line of createInterface({ input: process.stdin })) {
 		}
 	});
 
+	await t.test("the same commit admits the source and writes its receipt, on either side of narrowing", async () => {
+		reset();
+		await select(mcpName);
+		const before = invocation(mcpName);
+		assert.equal(await before.before(), undefined);
+		const start = calls;
+		// A competing narrowing wins at the very point the dispatch would write its receipt.
+		flags.outsideWrite = async () => { flags.outsideWrite = undefined; await select(); };
+		try { await assert.rejects(registration().execute({}, before.api, context), { message: denied }); }
+		finally { flags.outsideWrite = undefined; }
+		assert.equal(calls, start);
+		const deniedRow = resultRow(1, 42, mcpName, before.call.id);
+		assert.equal(markedItem(deniedRow, false, await outsideCallsReader()!([deniedRow])).outsideText, undefined);
+		assert.equal((await snapshot(Teams)).projects[PROJECT].teams[WEB].outsideTextIn, undefined);
+
+		await select(mcpName);
+		const after = invocation(mcpName);
+		assert.equal(await after.before(), undefined);
+		let commits = 0;
+		const api: ToolExecutionApi = { ...after.api, commit: async (edit) => {
+			commits++;
+			const result = await commit(async (tx) => edit(tx));
+			if (commits === 1) await select(); // The admitted call has already passed the fence.
+			return result;
+		} };
+		beforeSource = async () => {
+			assert.equal(commits, 1);
+			assert.deepEqual((await snapshot(Teams)).projects[PROJECT].teams[WEB].watcherTools, []);
+			const row = resultRow(1, 42, mcpName, after.call.id);
+			assert.equal(markedItem(row, false, await outsideCallsReader()!([row])).outsideText, true);
+		};
+		try { await registration().execute({}, api, context); }
+		finally { beforeSource = async () => {}; }
+		assert.equal(calls, start + 1);
+	});
+
+	await t.test("an open flat transcript starts consulting its owner on the first receipt", async (pageTest) => {
+		reset();
+		const id = 142;
+		await commit(async (tx) => {
+			await editTeams(tx, (_, tree) => { tree.teams[WEB]!.conversation = id; tree.conversationTeams![id] = WEB; });
+			const { conversations } = await tx.doc(Library);
+			conversations[id] = { ...conversations[42]! };
+		});
+		const view = { conversation: { id: idOf(id) }, entries: [resultRow(1, id, "read", "ordinary")], docs: {} };
+		let update!: (call: object) => Promise<void>;
+		wireConversationEvents({ host, context, log: () => {}, followedModel: () => undefined, chatWeb: () => false, providers: {} as never,
+			conversation: async () => ({ id: idOf(id), watch: async () => ({ value: view, stop: async () => {},
+				start: (callback: typeof update) => { update = callback; } }) } as unknown as Conversation),
+		});
+		pageTest.mock.method(AppCheck.prototype, "verdict", async () => ({ app: true }));
+		const feed: Item[][] = [], reads: unknown[] = [];
+		const client: Client = { subscriptions: new Map(), shown: new Set(), socket: { destroyed: false, destroy() {}, write: (line) => feed.push(JSON.parse(line).items) } };
+		flags.outsideRead = async (owner, value) => { reads.push(owner); return value; };
+		try {
+			await conversationRequests["conversation.open"]!({ id }, client);
+			assert.deepEqual(reads, []);
+			await select(mcpName);
+			const first = invocation(mcpName, {}, id);
+			assert.equal(await first.before(), undefined);
+			await registration().execute({}, first.api, context);
+			await update({ kind: "value", value: { ...view, entries: [...view.entries, resultRow(2, id, mcpName, first.call.id)] } });
+			assert.deepEqual(reads, [id]);
+			assert.deepEqual(feed.map((page) => page.map((item) => item.outsideText)), [[undefined], [true]]);
+		} finally { flags.outsideRead = undefined; await conversationRequests["conversation.close"]!({ id }, client); }
+	});
+
 	await t.test("one call's pending receipt never binds another conversation's call", async () => {
 		reset();
 		await select(mcpName);
@@ -1251,12 +1352,17 @@ for await (const line of createInterface({ input: process.stdin })) {
 				const { conversations } = await tx.doc(Library);
 				conversations[id] = { ...conversations[42]! };
 			});
+			await harness.commit(async (tx) => {
+				Object.assign(await tx.doc(Teams), await snapshot(Teams));
+				Object.assign(await tx.doc(Projects), await snapshot(Projects));
+				Object.assign(await tx.doc(Agents), await snapshot(Agents));
+				Object.assign(await tx.doc(Library), await snapshot(Library));
+				Object.assign(await tx.doc(Wakeups), await snapshot(Wakeups));
+			}, context);
 			const retry = async (callId: string) => {
 				const request = invocation(mcpName, {}, id, false, snapshot, callId);
 				assert.equal(await request.before(), undefined);
-				let commits = 0;
-				const api: ToolExecutionApi = { ...request.api, commit: (edit, ctx) => ++commits === 1
-					? commit(async (tx) => edit(tx)) : harness.commit(edit, ctx) };
+				const api: ToolExecutionApi = { ...request.api, commit: (edit, ctx) => harness.commit(edit, ctx) };
 				return await registration().execute({}, api, context) as ToolExecutionResult;
 			};
 			const result = await retry("__proto__");
@@ -1266,6 +1372,10 @@ for await (const line of createInterface({ input: process.stdin })) {
 			await harness.close(context);
 			harness = await open();
 			flags.outsideStore = harness;
+			let storedOwners: unknown;
+			flags.outsideOwnerRead = async (value) => { storedOwners = value; return value; };
+			await feature.start!();
+			assert.deepEqual(storedOwners, { owners: { [id]: true } });
 			const reopened = await harness.conversation(conv.id, context);
 			const { items } = await reopened!.entries({}, 20, undefined, context);
 			assert.equal(items[0]?.id, row.id);
@@ -1276,7 +1386,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 			const again = await outsideCallsReader()!(items);
 			assert.deepEqual(again?.(conv.id, "__proto__"), retained?.(conv.id, "__proto__"));
 			assert.equal(again?.(conv.id, "toString"), undefined);
-		} finally { flags.outsideStore = undefined; await harness.close(context); }
+		} finally { flags.outsideStore = undefined; flags.outsideOwnerRead = undefined; await harness.close(context); }
 	});
 
 	await t.test("all marked page kinds wait for their first verdict and paginate on the original rows", async (pageTest) => {
@@ -1336,7 +1446,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 		const tool = (id: number, owner: number, toolName: string, isError: boolean): EntryRecord => ({ ...resetRow(id), conversationId: idOf(owner),
 			kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: `c${id}`, toolName, content: [{ type: "text", text: "kept" }], isError, timestamp: 1 }],
 		});
-		const raw = [tool(3, 42, mcpName, false), tool(2, 42, "ordinary", true), tool(1, 10, mcpName, true)];
+		const raw = [tool(4, 10, "ordinary", false), tool(3, 42, mcpName, false), tool(2, 42, "ordinary", true), tool(1, 99, mcpName, true)];
 		const reads: unknown[] = [];
 		pageTest.mock.method(AppCheck.prototype, "verdict", async () => ({ app: true }));
 		const bad = [null, {}, { calls: [] }, { calls: { proto: { projectId: PROJECT, team: WEB } } },
@@ -1356,12 +1466,12 @@ for await (const line of createInterface({ input: process.stdin })) {
 				await conversationRequests["conversation.open"]!({ id: 42 }, client);
 				await conversationRequests["conversation.older"]!({ id: 42 }, client);
 				await conversationRequests["conversation.close"]!({ id: 42 }, client);
-				assert.deepEqual(reads.splice(0).sort(), [10, 42]);
+				assert.deepEqual(reads.splice(0).sort(), [42, 99]);
 				return feed[1]!.filter((item) => item.outsideText).map(({ id }) => id);
 			};
 			wireConversationEvents({ host, context, log: () => {}, followedModel: () => undefined, chatWeb: () => false, providers: {} as never,
 				conversation: async () => ({ id: idOf(42), watch: async () => ({ value: { conversation: { id: idOf(42) }, entries: [], docs: {}, before: raw[0]!.id }, stop: async () => {}, start: () => {} }),
-					entries: async (_query: unknown, _count: number, cursor = 0) => ({ items: [raw[cursor]], next: cursor === 2 ? undefined : cursor + 1 }),
+					entries: async (_query: unknown, _count: number, cursor = 0) => ({ items: [raw[cursor]], next: cursor + 1 === raw.length ? undefined : cursor + 1 }),
 				} as unknown as Conversation),
 			});
 			assert.deepEqual(await attempt(), [2, 3]);
@@ -1373,10 +1483,24 @@ for await (const line of createInterface({ input: process.stdin })) {
 		} finally { flags.outsideRead = undefined; }
 	});
 
-	await t.test("the MCP source hook refuses a second wire and clears on stop", async () => {
-		assert.throws(() => servers.wireBeforeSource(async () => {}), /already/);
+	await t.test("an unreadable owner index looks up and warns even for previously unknown owners", async () => {
+		flags.outsideOwnerRead = async () => { throw new Error("unreadable index"); };
+		const reads: unknown[] = [];
+		flags.outsideRead = async (owner) => { reads.push(owner); return undefined; };
+		try {
+			await feature.start!();
+			const row = resultRow(1, 804, "read", "no-index");
+			const result = outsideCallsReader()!([row]);
+			assert.ok(result instanceof Promise);
+			const lookup = await result;
+			assert.deepEqual(reads, [804]);
+			assert.equal(markedItem(row, false, lookup).outsideText, true, "missing call document cannot vouch for the owner");
+			assert.equal(markedItem(row, true, lookup).outsideText, undefined, "unresolved scope is not a device receipt");
+		} finally { flags.outsideOwnerRead = undefined; flags.outsideRead = undefined; }
+	});
+
+	await t.test("the dispatch hook clears on stop", async () => {
 		await servers.stop();
-		assert.doesNotThrow(() => servers.wireBeforeSource(async () => {}));
 		assert.doesNotThrow(() => servers.wireBeforeDispatch(async () => undefined));
 	});
 });
