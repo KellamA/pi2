@@ -369,6 +369,7 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	let entered = deferred<AbortSignal>(), settled = deferred<FindResult>();
 	let runs = 0, failCommit = false, failNotify = false, repeat = false, staged = false, completionFaults = 0;
 	let breakStanding = false, standingReads = 0;
+	let ceilingRead: "queue" | "name" | "clock" | undefined, ceilingCommits = 0, ceilingReads = 0;
 	defineWakeKind(testDraft.kind, { isCheck: false, carriesOutsideText: true, check: async () => {},
 		binding: async (tx) => ({ digest: bindingIn ? await bindingIn(tx) : "approved", handle: null }),
 		run: async (_ticket, _bound, signal) => { runs++; entered.resolve(signal); return settled.promise; } });
@@ -381,9 +382,19 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	const keyOf = (t: RunTicket) => `wakeup:${t.id}:${t.runId}`;
 	const notifications: string[] = [], logs: string[] = [];
 	const makeRunner = () => createWakeRunner({ snapshot: (doc) => read().snapshot(doc, context), commit: (fn) => commit(async (tx) => {
+		if (ceilingRead && ++ceilingCommits > 1) throw new Error("private fallback write failure");
 		const doc = tx.doc.bind(tx);
-		const hook = breakStanding ? mock.method(tx, "doc", (...args: unknown[]) => {
-			if (args[0] === Teams) { standingReads++; throw new Error("private unreadable standing"); }
+		let readQueue = false;
+		const hook = breakStanding || ceilingRead ? mock.method(tx, "doc", (...args: unknown[]) => {
+			if (breakStanding && args[0] === Teams) { standingReads++; throw new Error("private unreadable standing"); }
+			if (ceilingRead && args[0] === Wakes) {
+				readQueue = true;
+				if (ceilingRead === "queue") { ceilingReads++; throw new Error("private ceiling queue read failure"); }
+			} else if (ceilingRead && readQueue && ceilingReads === 0) {
+				ceilingReads++;
+				if (ceilingRead === "name") throw new Error("private ceiling name read failure");
+				if (ceilingRead === "clock") at++;
+			}
 			return Reflect.apply(doc, tx, args);
 		}) : undefined;
 		const value = await fn(tx).finally(() => hook?.mock.restore());
@@ -569,7 +580,10 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 				await arriveIn(tx, ids.current, { ...item, key: `wrong-conversation:${waiting}`, kind: "wakeup" });
 			});
 			const before = await queue(), run = await start(), notified = notifications.length;
-			await finish(run, result.result);
+			if (waiting === 49) { ceilingRead = "clock"; ceilingCommits = ceilingReads = 0; }
+			try { await finish(run, result.result); }
+			finally { ceilingRead = undefined; }
+			if (waiting === 49) assert.equal(ceilingReads, 1, "clock advanced in the awaited team-name read");
 			const row = (await committed())!, after = await queue();
 			assert.deepEqual(row.lastRun, { at, outcome: "found" });
 			assert.equal(row.on, waiting < 49, `ceiling at ${waiting} waiting`);
@@ -580,6 +594,20 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 			assert.deepEqual(after[ids.current], before[ids.current]);
 			assert.deepEqual(after[ids.earlier]!.map((i) => i.key), [...before[ids.earlier]!.map((i) => i.key), ...(waiting < 50 ? [keyOf(run.ticket)] : [])], "keep existing items; never add a 51st");
 			assert.equal(notifications.length, notified + Number(waiting < 50));
+		}
+		for (const fault of ["queue", "name"] as const) {
+			await commit(async (tx) => { (await tx.doc(Wakeups)).items[base.id] = base; });
+			const before = (await committed())!, queued = await queue(), seen = notifications.length;
+			const run = await start();
+			ceilingRead = fault; ceilingCommits = ceilingReads = 0;
+			try { await finish(run, result.result); }
+			finally { ceilingRead = undefined; }
+			assert.equal(ceilingReads, 1, fault);
+			assert.equal(ceilingCommits, 1, `${fault}: spend the occurrence and release its claim without falling back`);
+			assert.deepEqual(await committed(), spent(before));
+			assert.deepEqual(await queue(), queued);
+			assert.equal(notifications.length, seen);
+			assert.deepEqual(logs, [], "read faults in the guard do not escape as commit faults");
 		}
 		for (const mode of ["fallback", "own", "restart"] as const) for (const mismatch of ["generation", "revision", "allowance", "team", "kind"] as const) {
 			if (mode === "restart" && mismatch !== "revision") continue;

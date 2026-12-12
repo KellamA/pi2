@@ -116,16 +116,29 @@ async function commandSpecIn(tx: Tx, spec: unknown, { lead }: WakeTarget) {
 	return parseCommandSpec(spec, new Set(profile.variables?.map(({ name }) => name)));
 }
 
+// Match checkprocess.ts's final launch proof: the resolved path and the directory's type, device and inode.
+function directoryAt(logical: string): DirectoryIdentity | null {
+	const realPath = realpathSync.native(logical);
+	const stat = lstatSync(realPath, { bigint: true });
+	return stat.isDirectory() ? { realPath, dev: stat.dev, ino: stat.ino } : null;
+}
+
+function proveFolder(bound: BoundWake) {
+	const folder = folders.get(bound);
+	if (folder === undefined) return "unavailable";
+	try {
+		const now = directoryAt(folder), then = (bound as CommandBound).handle.directory;
+		if (!now || now.realPath !== then.realPath || now.dev !== then.dev || now.ino !== then.ino) return "changed";
+	} catch { return "unavailable"; }
+}
+
 async function commandBindingIn(tx: Tx, input: unknown, team: WakeTarget): Promise<CommandBound> {
 	try {
 		const spec = await commandSpecIn(tx, input, team);
 		const logical = await folderNow(team.team, tx);
 		const revisions = await variableRevisionsIn(tx, team.lead, spec.variables);
 		if (!logical || !isAbsolute(logical) || !revisions) throw new WakeKindRefusal(noLongerFits);
-		const realPath = realpathSync.native(logical);
-		const stat = lstatSync(realPath, { bigint: true });
-		if (!stat.isDirectory()) throw new WakeKindRefusal(noLongerFits);
-		const binding = bindCommand(spec, { lead: team.lead, directory: { realPath, dev: stat.dev, ino: stat.ino }, variableRevisions: revisions });
+		const binding = bindCommand(spec, { lead: team.lead, directory: directoryAt(logical), variableRevisions: revisions });
 		folders.set(binding, logical);
 		return binding;
 	} catch { throw new WakeKindRefusal(noLongerFits); }
@@ -137,6 +150,12 @@ const launches = new WeakMap<object, {
 	start(current: BoundWake): Promise<FindResult>;
 }>();
 const observed = new WeakMap<FindResult, { ticket: RunTicket; stdout: Buffer; when: CommandSpec["when"] }>();
+
+function resetCommandSeen(seen: { commandDigest?: string; initialized: boolean } | undefined): void {
+	if (seen === undefined) return;
+	delete seen.commandDigest;
+	seen.initialized = false;
+}
 
 export const commandWakeKind = {
 	isCheck: true,
@@ -187,23 +206,20 @@ export const commandWakeKind = {
 		const { stdout, when } = observation;
 		const digest = createHash("sha256").update(stdout).digest("hex");
 		const { items } = await tx.doc(CheckSeen);
-		items[ticket.id] ??= { revision: ticket.revision, initialized: false };
-		const seen = items[ticket.id]!;
-		const previous = seen.revision === ticket.revision && seen.initialized ? seen.commandDigest : undefined;
-		seen.revision = ticket.revision;
-		seen.commandDigest = digest;
-		seen.initialized = true;
-		if (when === "changed" && (previous === undefined || previous === digest)) return { found: [] };
-		const text = stdout.toString("utf8");
-		if (when === "nonempty" && text.trim() === "") return { found: [] };
-		return text === "" ? { found: [], hit: true } : { found: [text] };
+		const seen = items[ticket.id];
+		const previous = seen?.revision === ticket.revision && seen.initialized ? seen.commandDigest : undefined;
+		const text = when === "changed" && (previous === undefined || previous === digest) ? undefined : stdout.toString("utf8");
+		const find = text === undefined || (when === "nonempty" && text.trim() === "") ? { found: [] }
+			: text === "" ? { found: [], hit: true as const } : { found: [text] };
+		return { prepared: { find, prove: proveFolder, reset: () => resetCommandSeen(seen), apply() {
+			items[ticket.id] ??= { revision: ticket.revision, initialized: false };
+			const current = items[ticket.id]!;
+			current.revision = ticket.revision;
+			current.commandDigest = digest;
+			current.initialized = true;
+		} } };
 	},
-	async resetIn(tx, id) {
-		const seen = (await tx.doc(CheckSeen)).items[id];
-		if (seen === undefined) return;
-		delete seen.commandDigest;
-		seen.initialized = false;
-	},
+	async resetIn(tx, id) { resetCommandSeen((await tx.doc(CheckSeen)).items[id]); },
 	markFoundIn: (tx, team) => markOutsideText(tx, team.team, team.conversationId),
 } satisfies WakeKind;
 

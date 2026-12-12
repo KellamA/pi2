@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import type { Tx } from "@earendil-works/pi-durable";
+import { defineDoc, type Tx } from "@earendil-works/pi-durable";
 import { CheckSeen, commandWakeKind, registerCommandWakeKind } from "../src/checks.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
@@ -18,7 +18,7 @@ import { Agents, type AgentVariable } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
 import { prepareVariableValues, VariableValues, variables, variablesAccount, type VariableObjects } from "../src/variables.ts";
-import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
+import { createWakeRunner, finishRunIn, type RunTicket } from "../src/wakeupruns.ts";
 import { allowWakeup, askWakeupIn, saveWakeupIn, shownOf, wakeKind, Wakeups, type WakeUp } from "../src/wakeups.ts";
 import { Wakes } from "../src/wakes.ts";
 import { lead, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
@@ -46,6 +46,9 @@ function latch<T>() {
 assert.equal(wakeKind("command"), undefined, "import must not register the kind");
 registerCommandWakeKind();
 
+const Slots = defineDoc<{ items: Record<string, { ticket: RunTicket }> }>({
+	kind: "pi2.wakeRunSlots", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true,
+});
 const account = variablesAccount(lead);
 const privateValue = "only-in-stand-in-variable";
 const nativeError = "private-native-diagnostic (only-in-stand-in-variable)";
@@ -103,6 +106,7 @@ async function setup(t: TestContext, store: Parameters<Parameters<typeof withWak
 	syncBuiltinESMExports();
 	t.after(() => { spawnMock.mock.restore(); syncBuiltinESMExports(); });
 	let partial = false, replay = false, afterClaim: (() => void) | undefined;
+	let completionRead: { token: typeof CheckSeen | typeof Wakes; action: () => void } | undefined;
 	let completion: Awaited<ReturnType<typeof finishRunIn>>;
 	const runner = () => createWakeRunner({ snapshot: (token) => read().snapshot(token, context), async commit(fn) {
 		const value = await commit(fn);
@@ -112,8 +116,20 @@ async function setup(t: TestContext, store: Parameters<Parameters<typeof withWak
 		return value;
 	} }, (log) => logs.push(log), async (tx, ticket, outcome) => {
 		if (partial && outcome.kind === "finished" && "found" in outcome.result) outcome.result.partial = true;
-		completion = await finishRunIn(tx, ticket, outcome);
-		if (replay) assert.equal(await finishRunIn(tx, ticket, outcome), undefined, "same live claim cannot complete twice");
+		const doc = tx.doc.bind(tx);
+		const hook = completionRead && t.mock.method(tx, "doc", async (...args: unknown[]) => {
+			const result = await Reflect.apply(doc, tx, args);
+			if (completionRead && args[0] === completionRead.token) {
+				const { action } = completionRead;
+				completionRead = undefined;
+				action();
+			}
+			return result;
+		});
+		try {
+			completion = await finishRunIn(tx, ticket, outcome);
+			if (replay) assert.equal(await finishRunIn(tx, ticket, outcome), undefined, "same live claim cannot complete twice");
+		} finally { hook?.mock.restore(); }
 		// Do not deliver the stored items to a model in this fixture.
 		return completion && { ...completion, notify: undefined };
 	});
@@ -151,6 +167,8 @@ async function setup(t: TestContext, store: Parameters<Parameters<typeof withWak
 		async set(name: string, value: string) { await feature.handlers!["variables.set"]!({ agentId: lead, name, value }); agents = await refresh(); },
 		setReadFailure(value: boolean) { readFails = value; }, setPartial(value: boolean) { partial = value; }, setReplay(value: boolean) { replay = value; },
 		atClaim(fn: () => void) { afterClaim = fn; }, onSpawn(fn: typeof spawn) { spawn = fn; },
+		atCompletionRead(token: typeof CheckSeen | typeof Wakes, action: () => void) { completionRead = { token, action }; },
+		slots: () => read().snapshot(Slots, context),
 		seen: async (id: string) => (await read().snapshot(CheckSeen, context))?.items[id],
 		arrivals: async () => (await read().snapshot(Wakes, context))?.arrived[ids.current] ?? [],
 		mark: async () => (await read().snapshot(Teams, context))?.projects[scope.projectId]?.teams[scope.team]?.outsideTextIn,
@@ -278,6 +296,52 @@ test("a verified binding change during the process clears the baseline without a
 	assert.equal((await f.finish(req, "new baseline in the old folder")).lastRun?.outcome, "nothing");
 }));
 
+test("recheck the folder after the binding read, including after a pending find's awaited mark", (t) => fixture(t, async (f) => {
+	for (const found of [false, true]) {
+		const req = await f.save("changed", [], { found });
+		await f.finish(req, "baseline");
+		const move = () => {
+			renameSync(f.folder, `${f.folder}-old`);
+			mkdirSync(f.folder);
+		};
+		const mark = commandWakeKind.markFoundIn;
+		// Fired: the guarded queue read follows binding and CheckSeen. Found: let the real mark finish its reads and write first.
+		const marked = found ? t.mock.method(commandWakeKind, "markFoundIn", async (...args: Parameters<typeof mark>) => {
+			await mark(...args);
+			assert((await args[0].doc(Teams)).projects[scope.projectId]?.teams[scope.team]?.outsideTextIn?.includes(f.ids.current));
+			move();
+		}) : undefined;
+		if (!found) f.atCompletionRead(Wakes, move);
+		const row = await f.finish(req, "must not stage");
+		marked?.mock.restore();
+		assert.equal(row.on, false);
+		assert.equal(row.offBecause, "This wake-up has changed since it was allowed: allow it again.");
+		assert.equal((await f.seen(req.id))?.commandDigest, undefined, "drift resets without accepting the output");
+		assert.deepEqual(row.pending, []);
+		assert.deepEqual(await f.arrivals(), []);
+		assert.equal(await f.mark(), undefined, "a mark staged before the final proof must roll back");
+		assert.deepEqual((await f.slots())?.items, {});
+		rmSync(f.folder, { recursive: true });
+		renameSync(`${f.folder}-old`, f.folder);
+	}
+}));
+
+test("completion read faults spend the occurrence without changing a prepared baseline", (t) => fixture(t, async (f) => {
+	const req = await f.save("changed");
+	await f.finish(req, "baseline");
+	const before = await f.seen(req.id);
+	for (const token of [CheckSeen, Wakes]) {
+		f.atCompletionRead(token, () => { throw new Error("private failed completion read"); });
+		const row = await f.finish(req, "not admitted");
+		assert.equal(row.lastRun?.why, "The check could not finish.");
+		assert.deepEqual(await f.seen(req.id), before);
+		assert.deepEqual(row.pending, []);
+		assert.deepEqual(await f.arrivals(), []);
+		assert.deepEqual((await f.slots())?.items, {});
+		assert.deepEqual(f.logs, [], "guarded read faults do not fall back to a second write");
+	}
+}));
+
 test("mark failure rolls back the baseline, pending find and arrival; the same hit can be observed later", (t) => fixture(t, async (f) => {
 	const req = await f.save("changed", [], { found: true });
 	await f.finish(req, "baseline");
@@ -323,13 +387,22 @@ test("selected values and revisions stay private; final proof is synchronous; se
 	const req = await f.save("changed", selected);
 	const ticket = await f.reserve(req);
 	assert.equal(f.reads.length, previousReads, "save, Allow and reserve read only metadata");
+	const rawRevision = (await prepareVariableValues(lead, selected))!.get(selected[0]!)!.revision;
+	assert.match(rawRevision, /^[0-9a-f-]{36}$/);
+	const stored = await f.row(req.id), slots = await f.slots();
+	assert.equal(slots?.items[req.id]?.ticket.binding, ticket.binding);
+	assert.equal(stored.allowed?.binding, ticket.binding);
+	for (const [place, value] of [["ticket", ticket], ["slot", slots], ["wake-up", stored]] as const) {
+		assert(!JSON.stringify(value).includes(rawRevision), `raw revision leaked in ${place}`);
+	}
+	const readsBeforeDispatch = f.reads.length;
 	f.onSpawn((child, { env }) => {
 		assert.deepEqual(Object.keys(env!).filter((name) => env![name] !== undefined).sort(), ["PATH", "SELECTED"]);
 		assert.equal(env!.SELECTED, privateValue);
 		queueMicrotask(() => child.finish("baseline"));
 	});
 	assert((await f.runner().dispatch(ticket)).ok);
-	assert.deepEqual(f.reads.slice(previousReads), [account], "one selected-value snapshot and no final store read");
+	assert.deepEqual(f.reads.slice(readsBeforeDispatch), [account], "one selected-value snapshot and no final store read");
 	const baseline = await f.seen(req.id), n = f.invocations();
 	f.setReadFailure(true);
 	const blocked = await f.runner().dispatch(await f.reserve(req));
