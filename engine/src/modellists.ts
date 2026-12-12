@@ -10,7 +10,7 @@ import { plainProviderError } from "./providererror.ts";
 export type ListedModel = { id: string; name?: string; contextWindow?: number; maxTokens?: number; vision?: boolean; thinkingLevels?: string[] };
 
 /** The credential a listing is asked with, as pi-ai resolves it for the provider's own requests. */
-export type ListingAuth = { apiKey?: string; headers?: Record<string, string>; baseUrl?: string };
+export type ListingAuth = { apiKey?: string; headers?: Record<string, string>; baseUrl?: string; forRefresh?: true };
 
 /** How a provider can be asked: where, and how its answer is read. */
 export type Lister = {
@@ -32,16 +32,33 @@ const askSignal = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.
 /** The provider answered, but did not give a model list. */
 class ModelListAnswerError extends Error {}
 
+/** Take secrets and request addresses out before shortening the provider's words or publishing its model names. */
+export function scrubListingText(value: string, secrets: readonly string[]): string {
+	const variants = new Set(secrets.flatMap((secret) => {
+		if (secret === "") return [];
+		let encoded = secret;
+		try { encoded = encodeURIComponent(secret); } catch {}
+		return [secret, encoded, JSON.stringify(secret).slice(1, -1)];
+	}));
+	const text = value.replace(/https?:\/\/[^\s"'<>`\\]+/gi, "[address]").replace(/\?[^\s"'<>`\\]+|\b\w[\w.-]*=[^\s"'<>`\\]+/g, "[query]");
+	return [...variants].sort((a, b) => b.length - a.length).reduce((text, secret) => {
+		if (/^\w{1,3}$/.test(secret)) return text.replace(new RegExp(`\\b${secret}\\b`, "g"), "[hidden]");
+		return text.replaceAll(secret, "[hidden]");
+	}, text);
+}
+
 /** A GET to `url` that is answered as JSON, or an error saying plainly what the provider answered. */
-async function getJson(url: string, headers: Record<string, string>, signal: AbortSignal, who: string): Promise<unknown> {
+async function getJson(url: string, headers: Record<string, string>, signal: AbortSignal, who: string, forRefresh?: true): Promise<unknown> {
 	let response: Response;
 	try {
 		response = await fetch(url, { headers: { accept: "application/json", ...headers }, redirect: "manual", signal });
 	} catch (error) {
+		if (forRefresh) throw new Error(`Could not reach ${who}.`);
 		throw new Error(`Could not reach ${who} at ${new URL(url).host}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	// The credential goes to the provider's own address only, never where an answer points.
 	if (response.status >= 300 && response.status < 400) {
+		if (forRefresh) throw new ModelListAnswerError(`${who} sent pi² to another address, which pi² does not follow.`);
 		const location = response.headers.get("location") ?? "";
 		let where = "another address";
 		try {
@@ -50,7 +67,8 @@ async function getJson(url: string, headers: Record<string, string>, signal: Abo
 		throw new ModelListAnswerError(`${who} sent pi² on to ${where}, which pi² does not follow: only ${new URL(url).host} is asked.`);
 	}
 	if (!response.ok) {
-		const said = plainProviderError(await response.text().catch(() => ""), 240);
+		const body = await response.text().catch(() => "");
+		const said = plainProviderError(forRefresh ? scrubListingText(body, Object.entries(headers).flatMap(([key, value]) => [key, value, value.replace(/^Bearer /i, "")])) : body, 240);
 		const refused = response.status === 401 || response.status === 403 || response.status === 404;
 		const hint = refused ? ". It may not let this key or sign-in list its models: add a model by its id instead." : "";
 		throw new ModelListAnswerError(`${who} answered ${response.status}${said === "" ? "" : `: ${said.replace(/[.\s]+$/, "")}`}${hint}`);
@@ -87,7 +105,7 @@ function codexLister(baseUrl: string, who: string): Lister {
 			// Both requests share the same deadline; a refusal does not buy a second 20 seconds.
 			const deadline = askSignal(signal);
 			const ask = async (version: string): Promise<Record<string, unknown>[]> => {
-				const body = (await getJson(url(version), headers, deadline, who)) as { models?: unknown };
+				const body = (await getJson(url(version), headers, deadline, who, auth.forRefresh)) as { models?: unknown };
 				if (!Array.isArray(body?.models)) throw new ModelListAnswerError(`${who} did not answer with a list of models`);
 				return body.models;
 			};
@@ -101,8 +119,10 @@ function codexLister(baseUrl: string, who: string): Lister {
 					id: model.slug as string,
 					name: text(model.display_name),
 					contextWindow: positive(model.context_window),
+					...(auth.forRefresh ? { maxTokens: positive(model.max_output_tokens) } : {}),
 					...(Array.isArray(model.input_modalities) ? { vision: model.input_modalities.includes("image") } : {}),
-					thinkingLevels: Array.isArray(model.supported_reasoning_levels) ? levels(model.supported_reasoning_levels.map((level) => (level as { effort?: unknown })?.effort), true) : undefined,
+					thinkingLevels: auth.forRefresh && Array.isArray(model.supported_reasoning_levels) && model.supported_reasoning_levels.length === 0 ? []
+						: Array.isArray(model.supported_reasoning_levels) ? levels(model.supported_reasoning_levels.map((level) => (level as { effort?: unknown })?.effort), true) : undefined,
 				}));
 		},
 	};
@@ -121,7 +141,7 @@ function anthropicLister(baseUrl: string, who: string, signedIn: boolean): Liste
 			} else if (auth.apiKey !== undefined) headers["x-api-key"] = auth.apiKey;
 			const found: ListedModel[] = [];
 			for (let after: string | undefined, page = 0; page < 20; page++) {
-				const body = (await getJson(`${base}?limit=1000${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`, headers, askSignal(signal), who)) as { data?: unknown; has_more?: unknown; last_id?: unknown };
+				const body = (await getJson(`${base}?limit=1000${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`, headers, askSignal(signal), who, auth.forRefresh)) as { data?: unknown; has_more?: unknown; last_id?: unknown };
 				if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
 				for (const model of body.data as Record<string, unknown>[]) {
 					if (typeof model.id !== "string" || model.lifecycle === "retired") continue;
@@ -133,10 +153,13 @@ function anthropicLister(baseUrl: string, who: string, signedIn: boolean): Liste
 						contextWindow: positive(model.max_input_tokens),
 						maxTokens: positive(model.max_tokens),
 						...(typeof capabilities.image_input?.supported === "boolean" ? { vision: capabilities.image_input.supported } : {}),
-						thinkingLevels: capabilities.thinking?.supported === true ? levels(efforts, true) : undefined,
+						thinkingLevels: capabilities.thinking?.supported === true ? levels(efforts, true)
+							: auth.forRefresh && capabilities.thinking?.supported === false ? [] : undefined,
 					});
 				}
-				if (body.has_more !== true || typeof body.last_id !== "string") break;
+				if (body.has_more !== true) break;
+				if (auth.forRefresh && (page === 19 || typeof body.last_id !== "string" || body.last_id === after)) throw new Error(`${who} did not give a complete list of models.`);
+				if (typeof body.last_id !== "string") break;
 				after = body.last_id;
 			}
 			return found;
@@ -152,7 +175,7 @@ function googleLister(baseUrl: string, who: string): Lister {
 		list: async (auth, signal) => {
 			const found: ListedModel[] = [];
 			for (let token: string | undefined, page = 0; page < 20; page++) {
-				const body = (await getJson(`${base}?pageSize=1000${token === undefined ? "" : `&pageToken=${encodeURIComponent(token)}`}`, { "x-goog-api-key": auth.apiKey ?? "", ...auth.headers }, askSignal(signal), who)) as {
+				const body = (await getJson(`${base}?pageSize=1000${token === undefined ? "" : `&pageToken=${encodeURIComponent(token)}`}`, { "x-goog-api-key": auth.apiKey ?? "", ...auth.headers }, askSignal(signal), who, auth.forRefresh)) as {
 					models?: unknown;
 					nextPageToken?: unknown;
 				};
@@ -163,6 +186,7 @@ function googleLister(baseUrl: string, who: string): Lister {
 					found.push({ id: model.name.replace(/^models\//, ""), name: text(model.displayName), contextWindow: positive(model.inputTokenLimit), maxTokens: positive(model.outputTokenLimit) });
 				}
 				if (typeof body.nextPageToken !== "string" || body.nextPageToken === "") break;
+				if (auth.forRefresh && (page === 19 || body.nextPageToken === token)) throw new Error(`${who} did not give a complete list of models.`);
 				token = body.nextPageToken;
 			}
 			return found;
@@ -178,11 +202,39 @@ function openAILister(url: string, who: string): Lister {
 	return {
 		url,
 		list: async (auth, signal) => {
-			const body = (await getJson(url, { authorization: `Bearer ${auth.apiKey ?? ""}`, ...auth.headers }, askSignal(signal), who)) as { data?: unknown };
+			const body = (await getJson(url, { authorization: `Bearer ${auth.apiKey ?? ""}`, ...auth.headers }, askSignal(signal), who, auth.forRefresh)) as { data?: unknown };
 			if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
 			return (body.data as Record<string, unknown>[])
 				.filter((model) => typeof model.id === "string" && !NOT_CHAT.test(model.id))
-				.map((model) => ({ id: model.id as string, name: text(model.name), contextWindow: positive(model.context_window) ?? positive(model.context_length) }));
+				.map((model) => ({ id: model.id as string, name: text(model.name), contextWindow: positive(model.context_window) ?? positive(model.context_length), ...(auth.forRefresh ? extraSettings(model) : {}) }));
+		},
+	};
+}
+
+function extraSettings(model: Record<string, unknown>): Omit<ListedModel, "id" | "name" | "contextWindow"> {
+	const thinking = Array.isArray(model.thinking_levels) ? model.thinking_levels : undefined;
+	return {
+		maxTokens: positive(model.max_tokens) ?? positive(model.max_output_tokens),
+		vision: typeof model.vision === "boolean" ? model.vision : Array.isArray(model.input_modalities) ? model.input_modalities.includes("image") : undefined,
+		thinkingLevels: thinking?.length === 0 ? [] : thinking === undefined ? undefined : levels(thinking, false),
+	};
+}
+
+/** The same GET and credential headers as Probe Endpoint, without following a redirect or requiring a nonempty list. */
+export function endpointLister(baseUrl: string, who: string): Lister {
+	const url = `${baseUrl.replace(/\/+$/, "")}/models`;
+	return {
+		url,
+		list: async ({ apiKey }, signal) => {
+			const headers: Record<string, string> = apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}`, "x-api-key": apiKey };
+			const body = await getJson(url, headers, AbortSignal.any([signal, AbortSignal.timeout(6_000)]), who, true) as { data?: unknown; models?: unknown } | null;
+			const list = body?.data ?? body?.models;
+			if (!Array.isArray(list)) throw new Error(`${who} did not answer with a list of models`);
+			return list.map((model: Record<string, unknown> | null) => {
+				const id = text(model?.id) ?? text(model?.name);
+				if (model == null || id === undefined) throw new Error(`${who} did not answer with a list of models`);
+				return { id, name: text(model.name), contextWindow: positive(model.context_window) ?? positive(model.context_length), ...extraSettings(model) };
+			});
 		},
 	};
 }

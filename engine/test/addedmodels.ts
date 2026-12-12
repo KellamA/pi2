@@ -55,6 +55,10 @@ const standIn = createServer((request: IncomingMessage, response) => {
 	request.on("end", () => {
 		const { model, reasoning } = body === "" ? {} : JSON.parse(body) as { model?: string; reasoning?: { effort?: string } };
 		asked.push({ method: request.method ?? "", url: request.url ?? "", authorization: request.headers.authorization, model, effort: reasoning?.effort });
+		if (request.method === "GET" && request.url === "/v1/models") {
+			response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "keyed-3", name: "Keyed Three" }] }));
+			return;
+		}
 		if (model === "gpt-test-thinking" && reasoning?.effort !== "low") {
 			response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: {
 				message: `Unsupported value: 'none' is not supported with the '${model}' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'.`,
@@ -309,6 +313,45 @@ const KEYED = [chat("keyed-1", "Keyed 1"), chat("keyed-hidden", "Keyed Hidden"),
 	providers = open(standIns(SUB, KEYED));
 	assert.deepEqual((await providers.listModels()).filter((m) => m.addedByHand).map((m) => m.id), ["gpt-test-next"]);
 	step("an added model can be removed, and stays removed");
+}
+
+// ---- Refreshed models share the additions store but not the by-hand mark.
+
+try {
+	const home = mkdtempSync(join(tmpdir(), "pi2-refresh-added-"));
+	temporary.push(home);
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("keyed", async () => ({ type: "api_key", key: "keyed-fixture" }));
+	const open = (catalog = KEYED) => new Providers(home, credentials, () => "device", { builtins: standIns(SUB, catalog), hideNewModels: () => {} });
+	const additions = () => JSON.parse(readFileSync(join(home, "added-models.json"), "utf8")).keyed;
+	let providers = open();
+	await providers.addModel({ provider: "keyed", id: "keyed-2", name: "By hand", basedOn: "keyed-1", contextWindow: 9000, maxTokens: 2000, vision: false, thinkingLevels: [] });
+	const hand = additions()[0];
+	await providers.refresh({ id: "keyed" });
+	assert.deepEqual(additions()[0], hand, "a missing hand-added model stays exactly as it was");
+	assert.deepEqual([additions()[1].id, additions()[1].found, additions()[1].new], ["keyed-3", "refresh", true]);
+	assert.equal(providers.isAddedByHand("keyed", "keyed-3"), false);
+	assert.equal(providers.isAddedModel("keyed", "keyed-3"), true);
+	providers = open();
+	const refreshed = async () => (await providers.listModels()).find((model) => model.id === "keyed-3");
+	assert.equal((await refreshed())?.new, true);
+	providers.seen("sub");
+	assert.equal((await refreshed())?.new, true);
+	providers.seen("keyed");
+	providers = open();
+	assert.equal((await refreshed())?.new, undefined);
+	assert.equal((await refreshed())?.found, "refresh");
+	await providers.refresh({ id: "keyed" });
+	assert.equal((await refreshed())?.new, undefined, "a seen model is not new again");
+	providers = open([...KEYED, chat("keyed-3", "Keyed Three from the catalog")]);
+	assert.deepEqual(additions(), [hand]);
+	assert.equal((await refreshed())?.found, undefined);
+	assert.equal((await refreshed())?.name, "Keyed Three from the catalog");
+	assert.equal(providers.isAddedModel("keyed", "keyed-3"), false);
+	step("refresh provenance and New survive restart and seen clears just that provider; the catalog still takes over");
+} catch (error) {
+	standIn.close();
+	throw error;
 }
 
 // ---- A real engine

@@ -26,8 +26,9 @@ import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { isAttachmentBlock } from "./attachments.ts";
 import type { LocalSetup } from "./localengine.ts";
-import { FileModelsStore, type ListedModel, listerFor } from "./modellists.ts";
+import { endpointLister, FileModelsStore, type ListedModel, listerFor, scrubListingText } from "./modellists.ts";
 import { separateStreamingCalls } from "./modelcalls.ts";
+import { plainProviderError } from "./providererror.ts";
 import { placingPromptChanges } from "./promptchanges.ts";
 import { testSwitch } from "./testswitches.ts";
 import { THINKING_LEVELS } from "./thinkingretry.ts";
@@ -56,8 +57,9 @@ export type LocalLease = { baseUrl: string; key: string; signal: AbortSignal; do
 export type LocalRunner = { setup(): LocalSetup; lease(modelId: string, signal?: AbortSignal): Promise<LocalLease> };
 
 export type EndpointApi = "openai-completions" | "openai-responses" | "anthropic-messages";
-/** `vision`: the model takes pictures. Off unless the person says so, since a server cannot be asked. */
-export type EndpointModel = { id: string; name?: string; contextWindow?: number; reasoning?: boolean; vision?: boolean };
+type RefreshMark = { found?: "refresh"; new?: true; unlisted?: true };
+/** `vision`: the model takes pictures. Off unless the person or the server says so. */
+export type EndpointModel = { id: string; name?: string; contextWindow?: number; reasoning?: boolean; vision?: boolean; maxTokens?: number; thinkingLevels?: string[] } & RefreshMark;
 export type EndpointConfig = { id: string; name: string; baseUrl: string; api: EndpointApi; models: EndpointModel[] };
 
 export type ProviderInfo = {
@@ -75,7 +77,23 @@ export type ProviderInfo = {
 	 * use, and where (`url` is null for one whose list the library refreshes itself), or why not.
 	 */
 	ask: { can: true; url: string | null } | { can: false; why: string } | null;
+	refreshedAt?: number;
+	refreshFailed?: string;
 };
+
+type RefreshModel = { id: string; name: string };
+type ProviderRefresh = {
+	id: string;
+	name: string;
+	asked: string | null;
+	outcome: "new" | "same" | "cannot" | "failed";
+	added: RefreshModel[];
+	unplaced: RefreshModel[];
+	why?: string;
+	leftOut?: number;
+};
+export type RefreshResult = { at: number; providers: ProviderRefresh[] };
+const MAX_REFRESH_ADDITIONS = 500;
 
 /** What a provider said when asked which models its credential can use. */
 export type Listing = {
@@ -99,14 +117,14 @@ export type ModelInfo = {
 	contextWindow: number;
 	/** Whether the model can be sent pictures. */
 	vision: boolean;
-	/** Left out of the model pickers by the person's choice in settings. */
+	/** Left out of the model pickers because the provider no longer lists it, or by the person's choice in settings. */
 	hidden?: boolean;
 	/** Added by hand to a built-in provider whose library does not list it (see `AddedModel`). */
 	addedByHand?: boolean;
-};
+} & RefreshMark;
 
 /**
- * A model the person added by its id to a built-in provider, for one newer than the library's catalog: kept in
+ * A model added by its id to a built-in provider, by the person or by a refresh, beyond the library's catalog: kept in
  * `added-models.json`, by provider. What pi² cannot know about it is taken from a model of the provider's catalog
  * (`basedOn`) and may be changed. It has no known price.
  */
@@ -124,7 +142,7 @@ export type AddedModel = {
 	addedAt: number;
 	/** The model as it was built when added: what it is built from if the library no longer has `basedOn`. */
 	model: Model<Api>;
-};
+} & RefreshMark;
 
 /** What pi² would add for an id, before the person changes any of it, or what an added model has now. */
 export type ModelDraft = {
@@ -233,8 +251,8 @@ export function nameLike(id: string, template: { id: string; name: string }): st
 }
 
 /** The thinking-level map that gives `levels` (in pi-ai's sense) on top of a template's map. */
-function thinkingMap(template: Model<Api>, levels: readonly string[]): ThinkingLevelMap {
-	const map: Record<string, string | null | undefined> = { ...(template.reasoning ? template.thinkingLevelMap : {}) };
+function thinkingMap(template: Model<Api> | undefined, levels: readonly string[]): ThinkingLevelMap {
+	const map: Record<string, string | null | undefined> = { ...(template?.reasoning ? template.thinkingLevelMap : {}) };
 	for (const level of THINKING_LEVELS) {
 		if (!levels.includes(level)) map[level] = null;
 		// The two highest exist only when mapped; the others, mapped to nothing, take the provider's default.
@@ -635,18 +653,20 @@ function endpointProvider(config: EndpointConfig): Provider {
 	const api = { "openai-completions": openAICompletionsApi, "openai-responses": openAIResponsesApi, "anthropic-messages": anthropicMessagesApi }[config.api]();
 	const models = config.models.map((m) => {
 		const contextWindow = m.contextWindow ?? 128_000;
+		const reasoning = m.reasoning ?? false;
 		return {
 			id: m.id,
 			name: m.name ?? m.id,
 			api: config.api,
 			provider: config.id,
 			baseUrl: config.baseUrl,
-			reasoning: m.reasoning ?? false,
-			// Pictures (attached, or screenshots from computer use) are only sent to a model the person marked as seeing them.
+			reasoning,
+			...(reasoning && m.thinkingLevels !== undefined ? { thinkingLevelMap: thinkingMap(undefined, m.thinkingLevels) } : {}),
+			// Pictures are only sent to a model the person or the server marked as seeing them.
 			input: m.vision === true ? ["text", "image"] : ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow,
-			maxTokens: Math.min(16_384, Math.floor(contextWindow / 4)),
+			maxTokens: Math.min(contextWindow, m.maxTokens ?? Math.min(16_384, Math.floor(contextWindow / 4))),
 			// Local and self-hosted servers rarely know the newer OpenAI request fields, such as the long prompt cache's. Nor
 			// do many chat templates take a system message after the first, so a changed section of the prompt is sent them
 			// as a user message in place, by pi² (promptchanges.ts, #629).
@@ -754,20 +774,25 @@ export class Providers {
 	/** What each provider said of its models when last asked, by id: for adding one of them. */
 	readonly #listed = new Map<string, Map<string, ListedModel>>();
 	readonly #log: (...parts: unknown[]) => void;
+	readonly #hideNewModels: (providerId: string, ids: readonly string[]) => void;
+	readonly #refreshed = new Map<string, Pick<ProviderInfo, "refreshedAt" | "refreshFailed">>();
+	#refreshing: Promise<RefreshResult> | undefined;
 
 	/**
 	 * `deviceId` returns this installation's stable UUID; some sign-ins (ChatGPT) identify the app by it. `builtins`
-	 * makes the collection of built-in providers, which tests replace with stand-ins.
+	 * makes the collection of built-in providers, which tests replace with stand-ins. `hideNewModels` unions new ids
+	 * into the person's hidden-models setting and saves it; it is called only the first time those models are added.
 	 */
 	constructor(
 		home: string,
 		credentials: CredentialStore,
 		deviceId: () => string,
-		options: { builtins?: typeof builtinModels; log?: (...parts: unknown[]) => void } = {},
+		options: { builtins?: typeof builtinModels; log?: (...parts: unknown[]) => void; hideNewModels?: (providerId: string, ids: readonly string[]) => void } = {},
 	) {
 		this.#credentials = credentials;
 		this.#deviceId = deviceId;
 		this.#log = options.log ?? (() => {});
+		this.#hideNewModels = options.hideNewModels ?? (() => { throw new Error("pi² could not save which new models to hide."); });
 		// A model that would have a changed section of the system prompt folded into the first is sent it in place (#629).
 		this.models = separateStreamingCalls(placingPromptChanges(
 			(options.builtins ?? builtinModels)({
@@ -829,10 +854,20 @@ export class Providers {
 		return built;
 	}
 
+	#addedEntry(providerId: string, id: string): AddedModel | undefined {
+		const entry = this.#added[providerId]?.find((model) => model.id === id);
+		return entry !== undefined && this.#catalogs.get(providerId)?.getModels().some((model) => model.id === id) !== true ? entry : undefined;
+	}
+
+	/** Whether an added model is still in use as added, so its price is not known. */
+	isAddedModel(providerId: string, id: string): boolean {
+		return this.#addedEntry(providerId, id) !== undefined || this.#endpointModel(providerId, id)?.found === "refresh";
+	}
+
 	/** Whether `id` is a model added by hand to `providerId` that its catalog does not list, so is in use as added. */
 	isAddedByHand(providerId: string, id: string): boolean {
-		const catalog = this.#catalogs.get(providerId);
-		return (this.#added[providerId] ?? []).some((entry) => entry.id === id) && catalog?.getModels().some((model) => model.id === id) !== true;
+		const entry = this.#addedEntry(providerId, id);
+		return entry !== undefined && entry.found !== "refresh";
 	}
 
 	/**
@@ -840,17 +875,23 @@ export class Providers {
 	 * At start (a library update) and after a provider's list is refreshed. Returns what it forgot.
 	 */
 	giveWay(): { provider: string; id: string }[] {
+		return this.#giveWay();
+	}
+
+	#giveWay(only?: string): { provider: string; id: string }[] {
 		const forgotten: { provider: string; id: string }[] = [];
 		for (const [providerId, entries] of Object.entries(this.#added)) {
+			if (only !== undefined && providerId !== only) continue;
 			const known = new Set(this.#catalogs.get(providerId)?.getModels().map((model) => model.id) ?? []);
 			for (const entry of entries) if (known.has(entry.id)) forgotten.push({ provider: providerId, id: entry.id });
 		}
 		if (forgotten.length > 0) {
 			for (const { provider, id } of forgotten) {
+				const fromRefresh = this.#added[provider]!.find((entry) => entry.id === id)?.found === "refresh";
 				this.#added[provider] = this.#added[provider]!.filter((entry) => entry.id !== id);
 				if (this.#added[provider]!.length === 0) delete this.#added[provider];
 				this.#built.delete(provider);
-				this.#log(`${provider}/${id} was added by hand and is now in the provider's own list, which takes its place`);
+				if (only === undefined) this.#log(`${provider}/${id} was ${fromRefresh ? "added by a refresh" : "added by hand"} and is now in the provider's own list, which takes its place`);
 			}
 			this.#persistAdded();
 		}
@@ -913,7 +954,20 @@ export class Providers {
 			match = nearest.sameFamily ? "family" : "nearest";
 		}
 		// What the provider said of the id when it was last asked comes before what is taken from the template.
-		const said = this.#listed.get(providerId)?.get(id);
+		return {
+			provider: providerId,
+			providerName: catalog.name,
+			id,
+			...this.#modelSettings(id, template, this.#listed.get(providerId)?.get(id), existing?.name),
+			basedOnName: template.name,
+			match,
+			apis,
+			templates,
+			editing: existing !== undefined,
+		};
+	}
+
+	#modelSettings(id: string, template: Model<Api>, said?: ListedModel, existingName?: string) {
 		const told: string[] = [];
 		const take = <T>(what: string, value: T | undefined, otherwise: T): T => {
 			if (value === undefined) return otherwise;
@@ -922,22 +976,14 @@ export class Providers {
 		};
 		const contextWindow = take("context size", said?.contextWindow, template.contextWindow);
 		return {
-			provider: providerId,
-			providerName: catalog.name,
-			id,
-			name: existing?.name ?? take("name", said?.name, nameLike(id, template)),
+			name: existingName ?? take("name", said?.name, nameLike(id, template)),
 			basedOn: template.id,
-			basedOnName: template.name,
-			match,
 			told,
 			api: template.api,
-			apis,
 			contextWindow,
 			maxTokens: Math.min(contextWindow, take("longest answer", said?.maxTokens, template.maxTokens)),
 			vision: take("pictures", said?.vision, template.input.includes("image")),
 			thinkingLevels: take("thinking levels", said?.thinkingLevels, template.reasoning ? getSupportedThinkingLevels(template) : []),
-			templates,
-			editing: existing !== undefined,
 		};
 	}
 
@@ -1020,6 +1066,165 @@ export class Providers {
 		return new Map(result.errors);
 	}
 
+	/** The same promise for everyone who asks during a round; the first caller chooses its scope and signal. */
+	refresh({ id }: { id?: string } = {}, signal?: AbortSignal): Promise<RefreshResult> {
+		return this.#joinRefresh(id, false, signal);
+	}
+
+	/** The daily round restores cached catalogs, but asks only providers with a credential stored in pi². */
+	refreshStored(signal?: AbortSignal): Promise<RefreshResult> {
+		return this.#joinRefresh(undefined, true, signal);
+	}
+
+	#joinRefresh(id: string | undefined, storedOnly: boolean, signal = new AbortController().signal): Promise<RefreshResult> {
+		return this.#refreshing ??= this.#runRefresh(id, storedOnly, signal).finally(() => { this.#refreshing = undefined; });
+	}
+
+	async #runRefresh(id: string | undefined, storedOnly: boolean, signal: AbortSignal): Promise<RefreshResult> {
+		const at = Date.now();
+		if (storedOnly) await this.models.refresh({ allowNetwork: false, signal });
+		const providers = this.models.getProviders().filter((provider) => provider.id !== DEMO_PROVIDER && provider.id !== LOCAL_PROVIDER && (id === undefined || provider.id === id));
+		const results = await Promise.all(providers.map(async (provider) => {
+			const result = await this.#refreshOne(provider, storedOnly, signal);
+			if (result !== undefined && !signal.aborted) {
+				this.#refreshed.set(provider.id, { refreshedAt: at, ...(result.outcome === "failed" ? { refreshFailed: result.why } : {}) });
+			}
+			return result;
+		}));
+		return { at, providers: results.filter((result) => result !== undefined) };
+	}
+
+	async #refreshOne(provider: Provider, storedOnly: boolean, signal: AbortSignal): Promise<ProviderRefresh | undefined> {
+		const { id, name } = provider;
+		const endpoint = this.#endpoints.find((e) => e.id === id);
+		const catalog = this.#catalogs.get(id);
+		const secrets: string[] = [];
+		const result: ProviderRefresh = { id, name, asked: null, outcome: "same", added: [], unplaced: [] };
+		try {
+			const stored = await this.#credentials.read(id).catch(() => undefined);
+			if (signal.aborted || (storedOnly && stored === undefined)) return;
+			if (stored?.type === "api_key" && stored.key !== undefined) secrets.push(stored.key);
+			if (stored?.type === "oauth") secrets.push(stored.access, stored.refresh ?? "");
+			const check = await this.models.checkAuth(id, { signal });
+			if (check === undefined) return;
+			const catalogModels = catalog?.getModels() ?? provider.getModels();
+			const lister = endpoint === undefined ? listerFor(id, name, catalogModels, check.type, undefined) : endpointLister(endpoint.baseUrl, name);
+			if ("cannot" in lister && provider.refreshModels === undefined) return { ...result, outcome: "cannot", why: lister.cannot };
+			const resolved = endpoint === undefined ? await this.models.getAuth(id, { signal }) : undefined;
+			if (endpoint === undefined && resolved === undefined) throw new Error(`Sign in to ${name} or add its key first.`);
+			const auth = resolved?.auth;
+			const apiKey = endpoint === undefined ? auth?.apiKey : stored?.type === "api_key" ? stored.key : undefined;
+			// A stored but unusable credential must not let a daily round fall back to a key in the environment.
+			if (storedOnly && stored?.type === "api_key" && apiKey !== stored.key) return;
+			const headers = Object.fromEntries(Object.entries(auth?.headers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+			if (apiKey !== undefined) secrets.push(apiKey);
+			for (const [header, value] of Object.entries(headers)) secrets.push(header, value, value.replace(/^Bearer /i, ""));
+			const where = endpoint === undefined && auth?.baseUrl !== undefined && !("cannot" in lister) ? listerFor(id, name, catalogModels, check.type, auth.baseUrl) : lister;
+			let listed: ListedModel[] | undefined;
+			if (!("cannot" in where)) {
+				result.asked = new URL(where.url).origin;
+				listed = await where.list({ apiKey, headers, forRefresh: true }, signal);
+			}
+			signal.throwIfAborted();
+			// If a provider has both ways to list, don't publish a changed catalog when the direct request failed.
+			if (provider.refreshModels !== undefined) {
+				const refreshed = await this.models.refresh({ providers: [id], force: !storedOnly, signal });
+				const failed = refreshed.errors.get(id);
+				if (failed !== undefined) throw failed;
+			}
+			signal.throwIfAborted();
+			if (endpoint !== undefined && !this.#endpoints.includes(endpoint)) throw new Error("The endpoint changed while pi² was asking for its models.");
+			if (provider.refreshModels !== undefined) this.#giveWay(id);
+			if (listed !== undefined) {
+				const safeList = new Map<string, ListedModel>();
+				for (const model of listed) {
+					const safeId = scrubListingText(model.id, secrets);
+					if (safeId !== model.id || /^(?:sk|pk|rk)-[\w-]{8,}$/i.test(safeId)) continue;
+					const safeName = model.name === undefined ? undefined : plainProviderError(scrubListingText(model.name, secrets));
+					safeList.set(safeId, { ...model, name: safeName || undefined });
+				}
+				if (endpoint !== undefined) this.#refreshEndpoint(endpoint, safeList, result);
+				else if (catalog !== undefined) this.#refreshAdded(catalog, safeList, result, provider.auth.oauth?.isSubscription === true && check.type === "oauth");
+				else for (const model of safeList.values()) if (!catalogModels.some((known) => known.id === model.id)) result.unplaced.push({ id: model.id, name: model.name ?? model.id });
+			}
+			if (result.added.length > 0 || result.unplaced.length > 0) result.outcome = "new";
+			return result;
+		} catch (error) {
+			if (signal.aborted) return;
+			const why = plainProviderError(scrubListingText(error instanceof Error ? error.message : "", secrets)) || "pi² could not refresh its list of models.";
+			return { id, name, asked: result.asked, outcome: "failed", added: [], unplaced: [], why };
+		}
+	}
+
+	#refreshAdded(catalog: Provider, listed: Map<string, ListedModel>, result: ProviderRefresh, subscription: boolean): void {
+		const { id } = catalog;
+		const models = catalog.getModels();
+		const before = this.#added[id] ?? [];
+		const known = new Set([...models, ...before].map((model) => model.id));
+		const entries: AddedModel[] = [];
+		for (const said of listed.values()) {
+			if (known.has(said.id)) continue;
+			let valid = false;
+			try { valid = checkModelId(said.id) === said.id; } catch {}
+			const nearest = valid ? nearestModel(said.id, models) : undefined;
+			if (nearest?.sameFamily !== true) {
+				result.unplaced.push({ id: said.id, name: said.name ?? said.id });
+				continue;
+			}
+			if (entries.length >= MAX_REFRESH_ADDITIONS) {
+				result.leftOut = (result.leftOut ?? 0) + 1;
+				continue;
+			}
+			const { told: _told, api: _api, ...settings } = this.#modelSettings(said.id, nearest.model, said);
+			const choices = { id: said.id, ...settings };
+			entries.push({ ...choices, addedAt: Date.now(), model: buildAdded(nearest.model, choices, id), found: "refresh", new: true });
+		}
+		const updated = before.map((entry) => this.#withListingMark(entry, listed.has(entry.id)));
+		if (entries.length > 0 && !subscription) this.#hideNewModels(id, entries.map((entry) => entry.id));
+		if (entries.length > 0 || updated.some((entry, index) => entry !== before[index])) this.#saveAdded(id, [...updated, ...entries], entries.length > 0);
+		this.#listed.set(id, listed);
+		result.added = entries.map(({ id, name }) => ({ id, name }));
+	}
+
+	#withListingMark<T extends RefreshMark>(model: T, listed: boolean): T {
+		if (model.found !== "refresh" || (model.unlisted === true ? !listed : listed)) return model;
+		const updated = { ...model };
+		if (listed) delete updated.unlisted;
+		else updated.unlisted = true;
+		return updated;
+	}
+
+	#refreshEndpoint(endpoint: EndpointConfig, listed: Map<string, ListedModel>, result: ProviderRefresh): void {
+		const known = new Set(endpoint.models.map((model) => model.id));
+		const models = endpoint.models.map((model) => this.#withListingMark(model, listed.has(model.id)));
+		for (const model of listed.values()) {
+			if (known.has(model.id)) continue;
+			if (result.added.length >= MAX_REFRESH_ADDITIONS) {
+				result.leftOut = (result.leftOut ?? 0) + 1;
+				continue;
+			}
+			const { id, name, contextWindow, maxTokens, vision, thinkingLevels } = model;
+			models.push({ id, name, contextWindow, maxTokens, vision, thinkingLevels, reasoning: thinkingLevels?.some((level) => level !== "off"), found: "refresh", new: true });
+			result.added.push({ id, name: name ?? id });
+		}
+		if (result.added.length > 0) this.#hideNewModels(endpoint.id, result.added.map((model) => model.id));
+		if (models.some((model, index) => model !== endpoint.models[index])) this.#updateEndpointModels(endpoint, models);
+	}
+
+	/** Clear this provider's New badges, keeping the model and its menu setting. */
+	seen(providerId: string): void {
+		const clear = <T extends RefreshMark>(entry: T): T => {
+			if (entry.new !== true) return entry;
+			const seen = { ...entry };
+			delete seen.new;
+			return seen;
+		};
+		const entries = this.#added[providerId];
+		if (entries?.some((entry) => entry.new === true)) this.#saveAdded(providerId, entries.map(clear), false);
+		const endpoint = this.#endpoints.find((e) => e.id === providerId);
+		if (endpoint?.models.some((model) => model.new === true)) this.#updateEndpointModels(endpoint, endpoint.models.map(clear));
+	}
+
 	/**
 	 * Adds a model by its id to a built-in provider that is signed in or has a key, or changes one added before. It is
 	 * then offered wherever the provider's models are, on the same sign-in.
@@ -1074,7 +1279,7 @@ export class Providers {
 
 	learnThinking(model: Model<Api>, levels: string[], map: ThinkingLevelMap): boolean {
 		if (this.models.getModel(model.provider, model.id) !== model) return false;
-		if (!this.isAddedByHand(model.provider, model.id)) {
+		if (this.#addedEntry(model.provider, model.id) === undefined) {
 			this.#learned.set(model, map);
 			return true;
 		}
@@ -1095,24 +1300,53 @@ export class Providers {
 	}
 
 	reportedThinking(model: Model<Api>): ThinkingLevelMap | undefined {
-		return this.#learned.get(model) ?? (this.isAddedByHand(model.provider, model.id)
-			? this.#added[model.provider]?.find((entry) => entry.id === model.id)?.reportedThinking : undefined);
+		return this.#learned.get(model) ?? this.#addedEntry(model.provider, model.id)?.reportedThinking;
 	}
 
 	removeModel(providerId: string, id: string): void {
-		if (!this.#added[providerId]?.some((entry) => entry.id === id)) throw new Error(`${id} was not added by hand to ${this.models.getProvider(providerId)?.name ?? providerId}`);
-		this.#added[providerId] = this.#added[providerId]!.filter((entry) => entry.id !== id);
-		if (this.#added[providerId]!.length === 0) delete this.#added[providerId];
-		this.#built.delete(providerId);
-		this.#persistAdded();
-		this.#log(`removed ${providerId}/${id}, which was added by hand`);
+		const endpoint = this.#endpoints.find((e) => e.id === providerId);
+		if (endpoint?.models.some((model) => model.id === id && model.found === "refresh")) {
+			this.#updateEndpointModels(endpoint, endpoint.models.filter((model) => model.id !== id));
+			return;
+		}
+		const entry = this.#added[providerId]?.find((model) => model.id === id);
+		if (entry === undefined) throw new Error(`${id} was not added by hand to ${this.models.getProvider(providerId)?.name ?? providerId}`);
+		this.#saveAdded(providerId, this.#added[providerId]!.filter((model) => model.id !== id), true);
+		if (entry.found !== "refresh") this.#log(`removed ${providerId}/${id}, which was added by hand`);
+	}
+
+	#saveAdded(providerId: string, entries: AddedModel[], rebuild: boolean): void {
+		const before = this.#added;
+		this.#added = { ...before, [providerId]: entries };
+		if (entries.length === 0) delete this.#added[providerId];
+		try {
+			this.#persistAdded();
+		} catch (error) {
+			this.#added = before;
+			throw error;
+		}
+		if (rebuild) this.#built.delete(providerId);
 	}
 
 	#persistAdded(): void {
 		writeFileSync(this.#addedPath, JSON.stringify(this.#added, null, "\t"));
 	}
 
+	/** Whether absence from the provider's list keeps this model out of new picks, regardless of the person's setting. */
+	isUnlisted(providerId: string, id: string): boolean {
+		return this.#refreshMark(providerId, id)?.unlisted === true;
+	}
+
+	#endpointModel(providerId: string, id: string): EndpointModel | undefined {
+		return this.#endpoints.find((endpoint) => endpoint.id === providerId)?.models.find((model) => model.id === id);
+	}
+
+	#refreshMark(providerId: string, id: string): RefreshMark | undefined {
+		return this.#addedEntry(providerId, id) ?? this.#endpointModel(providerId, id);
+	}
+
 	#info(model: Model<Api>, names?: Map<string, string>): ModelInfo {
+		const mark = this.#refreshMark(model.provider, model.id);
 		return {
 			provider: model.provider,
 			providerName: names?.get(model.provider) ?? this.models.getProvider(model.provider)?.name ?? model.provider,
@@ -1121,7 +1355,8 @@ export class Providers {
 			thinkingLevels: model.reasoning ? getSupportedThinkingLevels({ ...model, thinkingLevelMap: this.reportedThinking(model) ?? model.thinkingLevelMap }) : [],
 			contextWindow: model.contextWindow,
 			vision: model.input.includes("image"),
-			...(this.isAddedByHand(model.provider, model.id) ? { addedByHand: true } : {}),
+			...(mark?.found === "refresh" ? { found: "refresh", ...(mark.new === true ? { new: true } : {}), ...(mark.unlisted === true ? { unlisted: true, hidden: true } : {}) }
+				: this.isAddedByHand(model.provider, model.id) ? { addedByHand: true } : {}),
 		};
 	}
 
@@ -1143,6 +1378,7 @@ export class Providers {
 					modelCount: provider.getModels().length,
 					endpoint,
 					ask: kind === "builtin" && check !== undefined ? this.#askable(provider, check.type) : null,
+					...this.#refreshed.get(provider.id),
 				};
 			}),
 		);
@@ -1214,6 +1450,7 @@ export class Providers {
 		this.#endpoints = this.#endpoints.filter((e) => e.id !== id);
 		this.#persist();
 		this.models.deleteProvider(id);
+		this.#refreshed.delete(id);
 		await this.#credentials.delete(id);
 	}
 
@@ -1237,6 +1474,20 @@ export class Providers {
 		const ids = list.map((m) => (m as { id?: unknown; name?: unknown }).id ?? (m as { name?: unknown }).name).filter((id): id is string => typeof id === "string");
 		if (ids.length === 0) throw new Error(`${url} listed no models`);
 		return ids;
+	}
+
+	#updateEndpointModels(endpoint: EndpointConfig, models: EndpointModel[]): void {
+		const updated = { ...endpoint, models };
+		const provider = endpointProvider(updated);
+		const before = this.#endpoints;
+		this.#endpoints = before.map((entry) => entry === endpoint ? updated : entry);
+		try {
+			this.#persist();
+		} catch (error) {
+			this.#endpoints = before;
+			throw error;
+		}
+		this.models.setProvider(provider);
 	}
 
 	#persist(): void {
