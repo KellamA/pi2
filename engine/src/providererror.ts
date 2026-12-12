@@ -57,9 +57,13 @@ export function plainProviderError(text: string, max = MAX): string {
 		own = provider.slice(split + 2).replace(/\s+/g, " ").trim();
 		provider = provider.slice(0, split).trim();
 	}
-	let plain = readable(provider);
-	for (const [pattern, replacement] of HIDDEN) plain = plain.replace(pattern, replacement);
-	plain = plain.replace(/\s+/g, " ").trim();
-	if (plain.length > max) plain = `${plain.slice(0, max - 1).trimEnd()}…`;
+	const plain = shortProviderError(readable(provider), max);
 	return own === "" ? plain : `${plain} ${own}`;
+}
+
+/** Shorten text already decoded and scrubbed by the caller, without interpreting it again. */
+export function shortProviderError(text: string, max = MAX): string {
+	for (const [pattern, replacement] of HIDDEN) text = text.replace(pattern, replacement);
+	const plain = text.replace(/\s+/g, " ").trim();
+	return plain.length > max ? `${plain.slice(0, max - 1).trimEnd()}…` : plain;
 }

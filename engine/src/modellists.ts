@@ -4,19 +4,20 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import type { Api, Model, ModelsStore, ModelsStoreEntry } from "@earendil-works/pi-ai";
-import { plainProviderError } from "./providererror.ts";
+import { plainProviderError, shortProviderError } from "./providererror.ts";
 
 /** A model as a provider lists it: its id, and what the provider says about it, when it does. */
 export type ListedModel = { id: string; name?: string; contextWindow?: number; maxTokens?: number; vision?: boolean; thinkingLevels?: string[] };
 
 /** The credential a listing is asked with, as pi-ai resolves it for the provider's own requests. */
-export type ListingAuth = { apiKey?: string; headers?: Record<string, string>; baseUrl?: string };
+export type ListingAuth = { apiKey?: string; headers?: Record<string, string>; baseUrl?: string; forRefresh?: true };
+export type ListedModels = { models: ListedModel[]; complete: boolean };
 
 /** How a provider can be asked: where, and how its answer is read. */
 export type Lister = {
 	/** The address asked, for the person to see. */
 	url: string;
-	list: (auth: ListingAuth, signal: AbortSignal) => Promise<ListedModel[]>;
+	list: (auth: ListingAuth, signal: AbortSignal) => Promise<ListedModels>;
 };
 
 /** The newest real Codex release pi² knows, used if the service will not list models for the ceiling. */
@@ -32,16 +33,90 @@ const askSignal = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.
 /** The provider answered, but did not give a model list. */
 class ModelListAnswerError extends Error {}
 
+/** Take secrets and request addresses out before shortening the provider's words or publishing its model names. */
+export function scrubListingText(value: string, secrets: readonly string[]): string {
+	const variants = new Set(secrets.flatMap((secret) => {
+		if (secret === "") return [];
+		let encoded = secret;
+		try { encoded = encodeURIComponent(secret); } catch {}
+		return [secret, encoded, JSON.stringify(secret).slice(1, -1)];
+	}));
+	let masked = value;
+	// A header name can be part of its value. Always mask the longest spelling first, even in text with Unicode escapes.
+	for (const spelling of [...variants].sort((a, b) => b.length - a.length)) {
+		if (!masked.includes("\\u")) {
+			masked = masked.replaceAll(spelling, "[hidden]");
+			continue;
+		}
+		const escaped = spelling.split("").map((char) => {
+			const literal = char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const hex = char.charCodeAt(0).toString(16).padStart(4, "0").replace(/[a-f]/g, (digit) => `[${digit}${digit.toUpperCase()}]`);
+			return `(?:${literal}|\\\\u${hex})`;
+		}).join("");
+		masked = masked.replace(new RegExp(escaped, "g"), "[hidden]");
+	}
+	return masked.replace(/https?:\/\/[^\s"'<>`\\]+/gi, "[address]").replace(/\?[^\s"'<>`\\]+|\b\w[\w.-]*=[^\s"'<>`\\]+/g, "[query]");
+}
+
+const headerSecrets = (headers: Record<string, string>): string[] => Object.entries(headers).flatMap(([name, value]) =>
+	// Codex's fixed client name is public; "pi" is also part of legitimate names and pi²'s own errors.
+	name === "originator" && value === "pi" ? [name] : [name, value.trim(), value.trim().replace(/^Bearer\s+/i, "")]);
+
+function decodeErrorBody(body: string): string {
+	const head: string[] = [];
+	// Providers can wrap a JSON error in another message, with a status line before either object.
+	for (;;) {
+		body = body.trim();
+		let start = 0;
+		let parsed: unknown;
+		try { parsed = JSON.parse(body); } catch {
+			start = body.indexOf("{");
+			if (start <= 0) break;
+			try { parsed = JSON.parse(body.slice(start)); } catch { break; }
+		}
+		if (start > 0) head.push(body.slice(0, start).trimEnd());
+		if (typeof parsed === "string") {
+			body = parsed;
+			continue;
+		}
+		const record = parsed as { error?: unknown; type?: unknown; code?: unknown; message?: unknown } | null;
+		const error = record?.error !== null && typeof record?.error === "object" ? record.error as typeof record : record;
+		const type = typeof error?.type === "string" && error.type !== "error" ? error.type : typeof error?.code === "string" ? error.code : "";
+		if (type !== "") head.push(`${type}:`);
+		// If the JSON has no provider sentence, don't quote its arbitrary fields.
+		body = typeof error?.message === "string" ? error.message : "";
+		if (body === "") break;
+	}
+	return [...head, body].filter(Boolean).join(" ");
+}
+
+function listing(models: ListedModel[], headers: Record<string, string>, forRefresh?: true, complete = true): ListedModels {
+	if (!forRefresh) return { models, complete };
+	const secrets = headerSecrets(headers);
+	return {
+		models: models.flatMap((model) => {
+			const withoutControls = (value: string) => value.replace(/\p{Cc}/gu, "");
+			const id = withoutControls(model.id);
+			if (scrubListingText(model.id, secrets) !== model.id || scrubListingText(id, secrets) !== id || /^(?:sk|pk|rk)-[\w-]{8,}$/i.test(id)) return [];
+			const name = model.name === undefined ? undefined : scrubListingText(withoutControls(scrubListingText(model.name, secrets)), secrets).trim().slice(0, 300);
+			return [{ ...model, id: id.slice(0, 300), name: name || undefined }];
+		}),
+		complete,
+	};
+}
+
 /** A GET to `url` that is answered as JSON, or an error saying plainly what the provider answered. */
-async function getJson(url: string, headers: Record<string, string>, signal: AbortSignal, who: string): Promise<unknown> {
+async function getJson(url: string, headers: Record<string, string>, signal: AbortSignal, who: string, forRefresh?: true): Promise<unknown> {
 	let response: Response;
 	try {
 		response = await fetch(url, { headers: { accept: "application/json", ...headers }, redirect: "manual", signal });
 	} catch (error) {
+		if (forRefresh) throw new Error(`Could not reach ${who}.`);
 		throw new Error(`Could not reach ${who} at ${new URL(url).host}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	// The credential goes to the provider's own address only, never where an answer points.
 	if (response.status >= 300 && response.status < 400) {
+		if (forRefresh) throw new ModelListAnswerError(`${who} sent pi² to another address, which pi² does not follow.`);
 		const location = response.headers.get("location") ?? "";
 		let where = "another address";
 		try {
@@ -50,7 +125,8 @@ async function getJson(url: string, headers: Record<string, string>, signal: Abo
 		throw new ModelListAnswerError(`${who} sent pi² on to ${where}, which pi² does not follow: only ${new URL(url).host} is asked.`);
 	}
 	if (!response.ok) {
-		const said = plainProviderError(await response.text().catch(() => ""), 240);
+		const body = await response.text().catch(() => "");
+		const said = forRefresh ? shortProviderError(scrubListingText(decodeErrorBody(body), headerSecrets(headers)), 240) : plainProviderError(body, 240);
 		const refused = response.status === 401 || response.status === 403 || response.status === 404;
 		const hint = refused ? ". It may not let this key or sign-in list its models: add a model by its id instead." : "";
 		throw new ModelListAnswerError(`${who} answered ${response.status}${said === "" ? "" : `: ${said.replace(/[.\s]+$/, "")}`}${hint}`);
@@ -63,7 +139,7 @@ async function getJson(url: string, headers: Record<string, string>, signal: Abo
 }
 
 const positive = (value: unknown) => (typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined);
-const text = (value: unknown) => (typeof value === "string" && value.trim() !== "" ? value.trim() : undefined);
+const text = (value: unknown, forRefresh?: true) => (typeof value === "string" && value.trim() !== "" ? forRefresh ? value : value.trim() : undefined);
 const levels = (efforts: readonly unknown[], off: boolean) => {
 	const known = efforts.filter((effort): effort is string => typeof effort === "string" && THINKING.includes(effort));
 	return known.length === 0 ? undefined : THINKING.filter((level) => (level === "off" && off) || known.includes(level));
@@ -87,23 +163,27 @@ function codexLister(baseUrl: string, who: string): Lister {
 			// Both requests share the same deadline; a refusal does not buy a second 20 seconds.
 			const deadline = askSignal(signal);
 			const ask = async (version: string): Promise<Record<string, unknown>[]> => {
-				const body = (await getJson(url(version), headers, deadline, who)) as { models?: unknown };
+				const body = (await getJson(url(version), headers, deadline, who, auth.forRefresh)) as { models?: unknown };
 				if (!Array.isArray(body?.models)) throw new ModelListAnswerError(`${who} did not answer with a list of models`);
 				return body.models;
 			};
+			let complete = true;
 			const models = await ask(CODEX_CLIENT_VERSION_CEILING).catch((error: unknown) => {
 				if (deadline.aborted || !(error instanceof ModelListAnswerError)) throw error;
+				complete = false;
 				return ask(CODEX_CLIENT_VERSION);
 			});
-			return models
+			return listing(models
 				.filter((model) => typeof model.slug === "string" && (model.visibility === undefined || model.visibility === "list"))
 				.map((model) => ({
 					id: model.slug as string,
-					name: text(model.display_name),
+					name: text(model.display_name, auth.forRefresh),
 					contextWindow: positive(model.context_window),
+					...(auth.forRefresh ? { maxTokens: positive(model.max_output_tokens) } : {}),
 					...(Array.isArray(model.input_modalities) ? { vision: model.input_modalities.includes("image") } : {}),
-					thinkingLevels: Array.isArray(model.supported_reasoning_levels) ? levels(model.supported_reasoning_levels.map((level) => (level as { effort?: unknown })?.effort), true) : undefined,
-				}));
+					thinkingLevels: auth.forRefresh && Array.isArray(model.supported_reasoning_levels) && model.supported_reasoning_levels.length === 0 ? []
+						: Array.isArray(model.supported_reasoning_levels) ? levels(model.supported_reasoning_levels.map((level) => (level as { effort?: unknown })?.effort), true) : undefined,
+				})), headers, auth.forRefresh, complete);
 		},
 	};
 }
@@ -121,25 +201,28 @@ function anthropicLister(baseUrl: string, who: string, signedIn: boolean): Liste
 			} else if (auth.apiKey !== undefined) headers["x-api-key"] = auth.apiKey;
 			const found: ListedModel[] = [];
 			for (let after: string | undefined, page = 0; page < 20; page++) {
-				const body = (await getJson(`${base}?limit=1000${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`, headers, askSignal(signal), who)) as { data?: unknown; has_more?: unknown; last_id?: unknown };
+				const body = (await getJson(`${base}?limit=1000${after === undefined ? "" : `&after_id=${encodeURIComponent(after)}`}`, headers, askSignal(signal), who, auth.forRefresh)) as { data?: unknown; has_more?: unknown; last_id?: unknown };
 				if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
 				for (const model of body.data as Record<string, unknown>[]) {
-					if (typeof model.id !== "string" || model.lifecycle === "retired") continue;
+					if (typeof model.id !== "string" || (model.type !== undefined && model.type !== "model") || model.lifecycle === "retired") continue;
 					const capabilities = (model.capabilities ?? {}) as { image_input?: { supported?: unknown }; effort?: Record<string, unknown>; thinking?: { supported?: unknown } };
 					const efforts = capabilities.effort === undefined ? [] : Object.keys(capabilities.effort).filter((key) => (capabilities.effort![key] as { supported?: unknown })?.supported === true);
 					found.push({
 						id: model.id,
-						name: text(model.display_name),
+						name: text(model.display_name, auth.forRefresh),
 						contextWindow: positive(model.max_input_tokens),
 						maxTokens: positive(model.max_tokens),
 						...(typeof capabilities.image_input?.supported === "boolean" ? { vision: capabilities.image_input.supported } : {}),
-						thinkingLevels: capabilities.thinking?.supported === true ? levels(efforts, true) : undefined,
+						thinkingLevels: capabilities.thinking?.supported === true ? levels(efforts, true)
+							: auth.forRefresh && capabilities.thinking?.supported === false ? [] : undefined,
 					});
 				}
-				if (body.has_more !== true || typeof body.last_id !== "string") break;
+				if (body.has_more !== true) break;
+				if (auth.forRefresh && (page === 19 || typeof body.last_id !== "string" || body.last_id === after)) throw new Error(`${who} did not give a complete list of models.`);
+				if (typeof body.last_id !== "string") break;
 				after = body.last_id;
 			}
-			return found;
+			return listing(found, headers, auth.forRefresh);
 		},
 	};
 }
@@ -151,8 +234,9 @@ function googleLister(baseUrl: string, who: string): Lister {
 		url: base,
 		list: async (auth, signal) => {
 			const found: ListedModel[] = [];
+			const headers = { "x-goog-api-key": auth.apiKey ?? "", ...auth.headers };
 			for (let token: string | undefined, page = 0; page < 20; page++) {
-				const body = (await getJson(`${base}?pageSize=1000${token === undefined ? "" : `&pageToken=${encodeURIComponent(token)}`}`, { "x-goog-api-key": auth.apiKey ?? "", ...auth.headers }, askSignal(signal), who)) as {
+				const body = (await getJson(`${base}?pageSize=1000${token === undefined ? "" : `&pageToken=${encodeURIComponent(token)}`}`, headers, askSignal(signal), who, auth.forRefresh)) as {
 					models?: unknown;
 					nextPageToken?: unknown;
 				};
@@ -160,12 +244,14 @@ function googleLister(baseUrl: string, who: string): Lister {
 				for (const model of body.models as Record<string, unknown>[]) {
 					const methods = Array.isArray(model.supportedGenerationMethods) ? model.supportedGenerationMethods : [];
 					if (typeof model.name !== "string" || !methods.includes("generateContent")) continue;
-					found.push({ id: model.name.replace(/^models\//, ""), name: text(model.displayName), contextWindow: positive(model.inputTokenLimit), maxTokens: positive(model.outputTokenLimit) });
+					found.push({ id: model.name, name: text(model.displayName, auth.forRefresh), contextWindow: positive(model.inputTokenLimit), maxTokens: positive(model.outputTokenLimit) });
 				}
 				if (typeof body.nextPageToken !== "string" || body.nextPageToken === "") break;
+				if (auth.forRefresh && (page === 19 || body.nextPageToken === token)) throw new Error(`${who} did not give a complete list of models.`);
 				token = body.nextPageToken;
 			}
-			return found;
+			const answer = listing(found, headers, auth.forRefresh);
+			return { ...answer, models: answer.models.map((model) => ({ ...model, id: model.id.replace(/^models\//, "") })) };
 		},
 	};
 }
@@ -178,11 +264,44 @@ function openAILister(url: string, who: string): Lister {
 	return {
 		url,
 		list: async (auth, signal) => {
-			const body = (await getJson(url, { authorization: `Bearer ${auth.apiKey ?? ""}`, ...auth.headers }, askSignal(signal), who)) as { data?: unknown };
+			const headers = { authorization: `Bearer ${auth.apiKey ?? ""}`, ...auth.headers };
+			const body = (await getJson(url, headers, askSignal(signal), who, auth.forRefresh)) as { data?: unknown } & OpenAIListPage;
 			if (!Array.isArray(body?.data)) throw new Error(`${who} did not answer with a list of models`);
-			return (body.data as Record<string, unknown>[])
+			return listing((body.data as Record<string, unknown>[])
 				.filter((model) => typeof model.id === "string" && !NOT_CHAT.test(model.id))
-				.map((model) => ({ id: model.id as string, name: text(model.name), contextWindow: positive(model.context_window) ?? positive(model.context_length) }));
+				.map((model) => ({ id: model.id as string, name: text(model.name, auth.forRefresh), contextWindow: positive(model.context_window) ?? positive(model.context_length), ...(auth.forRefresh ? extraSettings(model) : {}) })), headers, auth.forRefresh, completePage(body));
+		},
+	};
+}
+
+type OpenAIListPage = { has_more?: unknown; nextPageToken?: unknown };
+const completePage = ({ has_more, nextPageToken }: OpenAIListPage) => has_more !== true && (typeof nextPageToken !== "string" || nextPageToken === "");
+
+function extraSettings(model: Record<string, unknown>): Omit<ListedModel, "id" | "name" | "contextWindow"> {
+	const thinking = Array.isArray(model.thinking_levels) ? model.thinking_levels : undefined;
+	return {
+		maxTokens: positive(model.max_tokens) ?? positive(model.max_output_tokens),
+		vision: typeof model.vision === "boolean" ? model.vision : Array.isArray(model.input_modalities) ? model.input_modalities.includes("image") : undefined,
+		thinkingLevels: thinking?.length === 0 ? [] : thinking === undefined ? undefined : levels(thinking, false),
+	};
+}
+
+/** The same GET and credential headers as Probe Endpoint, without following a redirect or requiring a nonempty list. */
+export function endpointLister(baseUrl: string, who: string): Lister {
+	const url = `${baseUrl.replace(/\/+$/, "")}/models`;
+	return {
+		url,
+		list: async ({ apiKey }, signal) => {
+			const headers: Record<string, string> = apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}`, "x-api-key": apiKey };
+			const body = await getJson(url, headers, AbortSignal.any([signal, AbortSignal.timeout(6_000)]), who, true) as { data?: unknown; models?: unknown } & OpenAIListPage;
+			const list = body?.data ?? body?.models;
+			if (!Array.isArray(list)) throw new Error(`${who} did not answer with a list of models`);
+			const answer = listing(list.map((model: Record<string, unknown> | null) => {
+				const id = text(model?.id, true) ?? text(model?.name, true);
+				if (model == null || id === undefined) throw new Error(`${who} did not answer with a list of models`);
+				return { id, name: text(model.name, true), contextWindow: positive(model.context_window) ?? positive(model.context_length), ...extraSettings(model) };
+			}), headers, true, completePage(body));
+			return { ...answer, models: answer.models.map((model) => ({ ...model, id: model.id.trim() })) };
 		},
 	};
 }
