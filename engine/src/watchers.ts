@@ -1,18 +1,27 @@
 // Watcher policy (projects.md 15.9). Not installed until the delivery and provenance fences are ready.
 
+import { createHash } from "node:crypto";
+import { homedir } from "node:os";
 import type { Context } from "@earendil-works/chord/context";
-import { type DocumentReader, hook, type HookApi, type ToolHookCall, ToolTask, type Tx } from "@earendil-works/pi-durable";
+import { defineDoc, defineTool, type DocumentReader, hook, type HookApi, type ToolExecutionApi, type ToolHookCall, ToolTask, type Tx } from "@earendil-works/pi-durable";
+import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { wireReadOnlyApprovalCheck } from "./extensions.ts";
 import type { Feature } from "./features.ts";
 import { McpServers, type McpToolReceipt } from "./mcp.ts";
 import { Projects, type Project } from "./projects.ts";
 import { Agents, type AgentProfile } from "./state.ts";
+import { maskForDevice } from "./teamtool.ts";
 import {
+	aboveOf,
+	addTeamNews,
+	type DeviceTarget,
+	listNow,
 	type ProjectTeams,
 	recordOutsideTextIn,
 	type RetainedConversation,
 	retainedTeamConversation,
 	retainedTeamConversationIn,
+	resolveItem,
 	storedProjectTeamsIn,
 	storedTeamIn,
 	type Team,
@@ -20,8 +29,10 @@ import {
 	type TeamsDoc,
 	wireTeamCheck,
 	wireTeamRow,
+	wireTeamsPart,
 	wireTopCheck,
 	wireWatcher,
+	type WorkRef,
 } from "./teams.ts";
 import { wakeKind, type WakeUp, Wakeups } from "./wakeups.ts";
 
@@ -67,6 +78,14 @@ export function watcherToolNames(
 }
 
 const CHECK_FAILED = "pi² could not check this conversation's watcher tools.";
+const PROPOSE_CALLER = "propose is for a watcher, in its current conversation.";
+const PROPOSE_DRIFT = "This proposal's lead or list changed. It was not sent to a different list.";
+const PROPOSE_ARGS = "propose only takes title, text and same_as.";
+const PROPOSE_TITLE = "A proposal's title must be 1 to 200 characters.";
+const PROPOSE_TEXT = "A proposal's text must be 1 to 20,000 characters.";
+const PROPOSE_NUMBER = "A proposal's same_as must be a positive whole item number.";
+const PROPOSE_REPLAY = "This call already made a proposal with different arguments.";
+const PROPOSE_FAILED = "pi² could not check or keep this proposal.";
 const PREVIEW_OFF = "Teams are off. Turn on the teams preview to write to this conversation.";
 const FORK = "This conversation holds text from outside the project, so it cannot be forked: a fork would read it with tools.";
 const WORK = "A watcher only lists and shows its lead's work: propose an item with propose.";
@@ -221,6 +240,151 @@ async function factsIn(tx: Tx, conversationId?: number): Promise<Facts> {
 	return { doc, projects, agents: (await tx.doc(Agents)).agents as Record<string, AgentProfile>, wakes: Object.values((await tx.doc(Wakeups)).items) as WakeUp[] };
 }
 
+export type Proposal = {
+	id: string;
+	projectId: string;
+	watcher: string;
+	agentId: string;
+	conversationId: number;
+	callId: string;
+	list: string;
+	title: string;
+	text: string;
+	sameAs: number | null;
+	at: number;
+	state: "waiting" | "filing" | "filed" | "dropped" | "left";
+	review?: { above: string; need: string; revision: number; turn?: number };
+	decision?: { by: "person" | "turn"; at: number; ref?: WorkRef; intent?: string; reason?: string };
+};
+export type ProposalsDoc = { items: Record<string, Proposal>; next: number };
+
+type ProposalBinding = Pick<Proposal, "projectId" | "watcher" | "agentId" | "list"> & { above: string; aboveAgent: string };
+type StoredProposal = Proposal & {
+	// Offsets distinguish replaced home paths from literal tildes. They and the replay receipt never enter a row.
+	titleHomeAt?: number[];
+	textHomeAt?: number[];
+	receipt: { above: string; aboveAgent: string; argumentsDigest: string; reply: string };
+};
+type StoredProposalsDoc = Omit<ProposalsDoc, "items"> & { items: Record<string, StoredProposal> };
+const Proposals = defineDoc<StoredProposalsDoc>({
+	kind: "pi2.proposals", scope: "session", version: 1, initial: () => ({ items: {}, next: 1 }), checkpointWhen: () => true,
+});
+
+export function proposalsIn(tx: Tx): Promise<ProposalsDoc> {
+	return tx.doc(Proposals);
+}
+
+// Piece 20 wires its look-over card in this same commit; this part settles nothing.
+async function proposalCreatedIn(_tx: Tx, _proposal: Proposal): Promise<void> {}
+
+const proposalParameters = obj({
+	title: str({ minLength: 1, maxLength: 200, description: "One line, 1 to 200 characters." }),
+	text: str({ minLength: 1, maxLength: 20_000, description: "1 to 20,000 characters." }),
+	same_as: opt(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "An item of your lead's list you think is the same." })),
+});
+
+class ProposalRefusal extends Error {}
+
+function proposalArgs(value: unknown) {
+	if (value === null || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some((key) => !["title", "text", "same_as"].includes(key))) throw new ProposalRefusal(PROPOSE_ARGS);
+	const { title, text, same_as } = value as Record<string, unknown>;
+	const fits = (word: unknown, max: number): word is string => typeof word === "string" && word.length > 0 && word.length <= 2 * max && [...word].length <= max;
+	if (!fits(title, 200) || /[\n\r\v\f\u0085\u2028\u2029]/u.test(title)) throw new ProposalRefusal(PROPOSE_TITLE);
+	if (!fits(text, 20_000)) throw new ProposalRefusal(PROPOSE_TEXT);
+	if (same_as !== undefined && (typeof same_as !== "number" || !Number.isSafeInteger(same_as) || same_as < 1)) throw new ProposalRefusal(PROPOSE_NUMBER);
+	return { title, text, ...(same_as === undefined ? {} : { same_as }) };
+}
+
+function proposalWords(source: string, home: string) {
+	const pieces = home === "" ? [source] : source.split(home);
+	const homeAt: number[] = [];
+	let offset = 0;
+	for (const piece of pieces.slice(0, -1)) {
+		offset += piece.length;
+		homeAt.push(offset++);
+	}
+	return { text: pieces.join("~"), homeAt };
+}
+
+async function proposalSite(tx: Tx, id: number) {
+	const facts = await factsIn(tx, id);
+	const site = conversationSite(facts, id);
+	if (site?.current !== true || site.team === undefined || whyOf(site.agent, site.team, site.project.id, facts.doc, facts.wakes).length === 0) throw new ProposalRefusal(PROPOSE_CALLER);
+	const { team, project, agent } = site;
+	const above = await aboveOf(team.id, tx);
+	if (above === null) throw new ProposalRefusal(PROPOSE_CALLER);
+	const parent = above === project.id ? undefined : own(facts.doc.projects[project.id]!.teams, above);
+	if (above !== project.id && parent === undefined) throw new ProposalRefusal(PROPOSE_CALLER);
+	const list = await listNow(above, tx);
+	const owner = own(facts.doc.projects[project.id]!.teams, list.slice("pi2:".length));
+	const listName = list.startsWith("gh:") ? list.slice(3) : owner === undefined ? project.name : leadIn(facts, { project, team: owner }).name;
+	const binding: ProposalBinding = { projectId: project.id, watcher: team.id, agentId: agent.id, list, above, aboveAgent: leadIn(facts, { project, team: parent }).id };
+	return { binding, listName, watcherName: agent.name };
+}
+
+function sameBinding(a: ProposalBinding, b: ProposalBinding) {
+	return a.projectId === b.projectId && a.watcher === b.watcher && a.agentId === b.agentId && a.list === b.list && a.above === b.above && a.aboveAgent === b.aboveAgent;
+}
+
+async function putProposal(value: unknown, api: ToolExecutionApi, context: Context): Promise<string> {
+	const { title, text, same_as: sameAs = null } = proposalArgs(value);
+	const argumentsDigest = createHash("sha256").update(JSON.stringify([title, text, sameAs])).digest("hex");
+	const conversationId = Number(api.conversationId), callId = api.callId, at = api.now();
+	const home = (process.env.HOME || homedir()).replace(/\/+$/, "");
+	const titleWords = proposalWords(title, home), textWords = proposalWords(text, home);
+	let first: ProposalBinding | undefined;
+	return api.commit(async (tx) => {
+		const { binding, listName, watcherName } = await proposalSite(tx, conversationId);
+		if (first !== undefined && !sameBinding(first, binding)) throw new ProposalRefusal(PROPOSE_DRIFT);
+		first = binding;
+		const doc = await tx.doc(Proposals);
+		const prior = Object.values(doc.items).find((one) => one.conversationId === conversationId && one.callId === callId);
+		if (prior !== undefined) {
+			if (!sameBinding({ ...prior, above: prior.receipt.above, aboveAgent: prior.receipt.aboveAgent }, binding)) throw new ProposalRefusal(PROPOSE_DRIFT);
+			if (prior.receipt.argumentsDigest !== argumentsDigest) throw new ProposalRefusal(PROPOSE_REPLAY);
+			return prior.receipt.reply;
+		}
+		const { projectId, watcher, agentId, list, above, aboveAgent } = binding;
+		if (sameAs !== null && await resolveItem(tx, { list, number: sameAs }) === undefined) throw new ProposalRefusal(`#${sameAs} is not on ${listName}'s list.`);
+		const id = `q${doc.next++}`;
+		const reply = `Proposed ${id} “${titleWords.text}” for ${listName}'s list. It will be looked over by the person.`;
+		const proposal: StoredProposal = { id, projectId, watcher, agentId, conversationId, callId, list, title: titleWords.text, text: textWords.text, sameAs, at, state: "waiting",
+			...(titleWords.homeAt.length > 0 ? { titleHomeAt: titleWords.homeAt } : {}), ...(textWords.homeAt.length > 0 ? { textHomeAt: textWords.homeAt } : {}),
+			receipt: { above, aboveAgent, argumentsDigest, reply } };
+		doc.items[id] = proposal;
+		const time = new Date(at), hhmm = [time.getHours(), time.getMinutes()].map((part) => String(part).padStart(2, "0")).join(":");
+		await addTeamNews(tx, above, { kind: "team", text: `${watcherName} proposed an item at ${hhmm}.`, ref: id, at });
+		await proposalCreatedIn(tx, proposal);
+		return reply;
+	}, context);
+}
+
+type ProposalRow = Omit<Proposal, "review" | "decision"> & { titleBy: "agent"; textBy: "agent" };
+function proposalRows(doc: StoredProposalsDoc, projectId: string, sees?: (target: DeviceTarget) => boolean): ProposalRow[] {
+	const waiting = Object.values(doc.items).filter((one) => one.projectId === projectId && one.state === "waiting" &&
+		(sees === undefined || (sees({ team: one.watcher }) && sees({ list: one.list }))));
+	waiting.sort((a, b) => a.at - b.at || Number(a.id.slice(1)) - Number(b.id.slice(1)));
+	const rows: ProposalRow[] = [];
+	const budget = 256 * 1024, brackets = 2;
+	let bytes = brackets;
+	for (const one of waiting) {
+		if (rows.length === 20) break;
+		const { id, watcher, agentId, conversationId, callId, list, sameAs, at, state } = one;
+		// In Unicode mode valid surrogate pairs are one code point and do not match this range.
+		const words = (source: string, homeAt?: readonly number[]) => (sees === undefined ? source : maskForDevice(source, homeAt)).replace(/[\ud800-\udfff]/gu, "\ufffd");
+		const row: ProposalRow = { id, projectId, watcher, agentId, conversationId, callId, list, sameAs, at, state,
+			title: words(one.title, one.titleHomeAt), titleBy: "agent", text: words(one.text, one.textHomeAt), textBy: "agent" };
+		const size = Buffer.byteLength(JSON.stringify(row));
+		// A row that can never fit must not block the queue; otherwise keep the oldest prefix.
+		if (brackets + size > budget) continue;
+		const next = bytes + size + (rows.length > 0 ? 1 : 0);
+		if (next > budget) break;
+		bytes = next;
+		rows.push(row);
+	}
+	return rows;
+}
+
 /** Inert until installed: contract checks, connected tool identity, and the last gate before MCP dispatch. */
 export const watchers: Feature = (host, engine) => {
 	const servers = McpServers.forHome(engine.home);
@@ -302,6 +466,40 @@ export const watchers: Feature = (host, engine) => {
 		throw new Error(CHECK_FAILED);
 	};
 
+	// Use the same display-only pattern as hand-offs: the device builds its own prefix from the full store,
+	// not from the Mac's bounded prefix. Reading the store from a row filler could deadlock on the commit line.
+	let proposalView: StoredProposalsDoc | undefined, proposalRead = 0;
+	const announceProposals = wireTeamsPart("proposals",
+		(id) => proposalView === undefined ? undefined : proposalRows(proposalView, id),
+		(_mac, sees, { projectId }) => proposalView === undefined ? undefined : proposalRows(proposalView, projectId, sees));
+	const refreshProposals = async (force = false) => {
+		const read = ++proposalRead;
+		try {
+			const found = await engine.harness().snapshot(Proposals, engine.context());
+			if (read !== proposalRead) return;
+			proposalView = found ?? { items: {}, next: 1 };
+		} catch {
+			if (read !== proposalRead) return;
+			proposalView = undefined;
+			engine.log("could not refresh watcher proposals");
+		}
+		announceProposals(force);
+	};
+	const propose = defineTool({
+		name: "propose",
+		description: "Propose a new item for your lead's work list. The person, or a separate look-over, decides whether it is filed; you are not told. Text only.",
+		parameters: proposalParameters, prepareArguments: proposalArgs, replay: "safe",
+		execute: async (args, api, context) => {
+			try {
+				const text = await putProposal(args, api, context);
+				return { output: [{ type: "text", text }] };
+			} catch (error) {
+				const text = error instanceof ProposalRefusal ? error.message : PROPOSE_FAILED;
+				return { output: [{ type: "text", text }], isError: true };
+			}
+		},
+	});
+
 	const checked = new Map<string, { callId: string; team: string; receipt: McpToolReceipt }>();
 	const checkedCall = (call: ToolHookCall, api: HookApi) => {
 		const prior = checked.get(String(api.taskId));
@@ -312,13 +510,13 @@ export const watchers: Feature = (host, engine) => {
 		try {
 			const id = Number(api.conversationId);
 			const { block, site, watching } = await committedScope(id, api, context);
+			if (call.name === "propose") return block === undefined && site?.team !== undefined && watching ? undefined : PROPOSE_CALLER;
 			if (block !== undefined) return block;
 			const prior = checked.get(String(api.taskId));
 			if (site === undefined || !watching) return prior === undefined ? undefined : CHECK_FAILED;
 			const action = (call.arguments as { action?: unknown } | undefined)?.action;
 			if (call.name === "work") return action === "list" || action === "show" ? undefined : WORK;
 			if (call.name === "team") return action === "report" ? undefined : REPORT;
-			if (call.name === "propose") return undefined;
 			if (call.name === "needs_you" && typeof action === "string" && ["ask", "withdraw", "list"].includes(action.trim().toLowerCase())) return undefined;
 			if (call.name.startsWith("mcp__")) {
 				const receipt = selected(site, call.name);
@@ -362,6 +560,14 @@ export const watchers: Feature = (host, engine) => {
 	});
 
 	return {
+		tools: [propose],
+		toolNames: async (_access, agent, { subChat, conversationId }) => {
+			if (subChat || conversationId === undefined || agent === undefined) return [];
+			try {
+				const { site, watching, block } = await committedScope(conversationId, engine.harness(), engine.context());
+				return block === undefined && watching && site?.team !== undefined && site.agent.id === agent.id ? [propose.name] : [];
+			} catch { return []; }
+		},
 		start: async () => {
 			policyRevision = 0;
 			engine.harness().observeCommits({
@@ -370,10 +576,13 @@ export const watchers: Feature = (host, engine) => {
 						policyRevision++;
 						void refreshRows().catch(() => engine.log(CHECK_FAILED));
 					}
+					if (changes.some((one) => (one.type === "document" || one.type === "document.copy") && one.record.kind === Proposals.definition.kind)) {
+						void refreshProposals(true);
+					}
 				},
-				end: () => { policyRevision = undefined; },
+				end: () => { policyRevision = undefined; proposalView = undefined; proposalRead++; },
 			});
-			await refreshRows();
+			await Promise.all([refreshRows(), refreshProposals()]);
 		},
 		narrowTools: async (names, id, read) => {
 			try {

@@ -369,6 +369,7 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	let entered = deferred<AbortSignal>(), settled = deferred<FindResult>();
 	let runs = 0, failCommit = false, failNotify = false, repeat = false, staged = false, completionFaults = 0;
 	let breakStanding = false, standingReads = 0;
+	let ceilingRead: "queue" | "name" | "clock" | undefined, ceilingCommits = 0, ceilingReads = 0;
 	defineWakeKind(testDraft.kind, { isCheck: false, carriesOutsideText: true, check: async () => {},
 		binding: async (tx) => ({ digest: bindingIn ? await bindingIn(tx) : "approved", handle: null }),
 		run: async (_ticket, _bound, signal) => { runs++; entered.resolve(signal); return settled.promise; } });
@@ -381,9 +382,19 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	const keyOf = (t: RunTicket) => `wakeup:${t.id}:${t.runId}`;
 	const notifications: string[] = [], logs: string[] = [];
 	const makeRunner = () => createWakeRunner({ snapshot: (doc) => read().snapshot(doc, context), commit: (fn) => commit(async (tx) => {
+		if (ceilingRead && ++ceilingCommits > 1) throw new Error("private fallback write failure");
 		const doc = tx.doc.bind(tx);
-		const hook = breakStanding ? mock.method(tx, "doc", (...args: unknown[]) => {
-			if (args[0] === Teams) { standingReads++; throw new Error("private unreadable standing"); }
+		let readQueue = false;
+		const hook = breakStanding || ceilingRead ? mock.method(tx, "doc", (...args: unknown[]) => {
+			if (breakStanding && args[0] === Teams) { standingReads++; throw new Error("private unreadable standing"); }
+			if (ceilingRead && args[0] === Wakes) {
+				readQueue = true;
+				if (ceilingRead === "queue") { ceilingReads++; throw new Error("private ceiling queue read failure"); }
+			} else if (ceilingRead && readQueue && ceilingReads === 0) {
+				ceilingReads++;
+				if (ceilingRead === "name") throw new Error("private ceiling name read failure");
+				if (ceilingRead === "clock") at++;
+			}
 			return Reflect.apply(doc, tx, args);
 		}) : undefined;
 		const value = await fn(tx).finally(() => hook?.mock.restore());
@@ -569,7 +580,10 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 				await arriveIn(tx, ids.current, { ...item, key: `wrong-conversation:${waiting}`, kind: "wakeup" });
 			});
 			const before = await queue(), run = await start(), notified = notifications.length;
-			await finish(run, result.result);
+			if (waiting === 49) { ceilingRead = "clock"; ceilingCommits = ceilingReads = 0; }
+			try { await finish(run, result.result); }
+			finally { ceilingRead = undefined; }
+			if (waiting === 49) assert.equal(ceilingReads, 1, "clock advanced in the awaited team-name read");
 			const row = (await committed())!, after = await queue();
 			assert.deepEqual(row.lastRun, { at, outcome: "found" });
 			assert.equal(row.on, waiting < 49, `ceiling at ${waiting} waiting`);
@@ -580,6 +594,20 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 			assert.deepEqual(after[ids.current], before[ids.current]);
 			assert.deepEqual(after[ids.earlier]!.map((i) => i.key), [...before[ids.earlier]!.map((i) => i.key), ...(waiting < 50 ? [keyOf(run.ticket)] : [])], "keep existing items; never add a 51st");
 			assert.equal(notifications.length, notified + Number(waiting < 50));
+		}
+		for (const fault of ["queue", "name"] as const) {
+			await commit(async (tx) => { (await tx.doc(Wakeups)).items[base.id] = base; });
+			const before = (await committed())!, queued = await queue(), seen = notifications.length;
+			const run = await start();
+			ceilingRead = fault; ceilingCommits = ceilingReads = 0;
+			try { await finish(run, result.result); }
+			finally { ceilingRead = undefined; }
+			assert.equal(ceilingReads, 1, fault);
+			assert.equal(ceilingCommits, 1, `${fault}: spend the occurrence and release its claim without falling back`);
+			assert.deepEqual(await committed(), spent(before));
+			assert.deepEqual(await queue(), queued);
+			assert.equal(notifications.length, seen);
+			assert.deepEqual(logs, [], "read faults in the guard do not escape as commit faults");
 		}
 		for (const mode of ["fallback", "own", "restart"] as const) for (const mismatch of ["generation", "revision", "allowance", "team", "kind"] as const) {
 			if (mode === "restart" && mismatch !== "revision") continue;
@@ -658,4 +686,78 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		}
 	} finally { clock.mock.restore(); }
 	console.log("ok  guarded completion, cadence, failure recovery, fired ceiling and notification after commit");
+});
+
+await withWakeStore(async ({ commit, read, preview }) => {
+	const ids = await commit(projectIn);
+	await preview();
+	await commit((tx) => teamIn(tx, ids));
+	wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
+	wireProjectSpend(async () => 0);
+	let busy = true, starts = 0, claims = 0, bindings = 0;
+	let preparationGate: ReturnType<typeof deferred<void>> | undefined;
+	let prepared = deferred<AbortSignal>();
+	const token = {}, handles: object[] = [];
+	const spec = { ...draft, kind: "with-launch-seams" };
+	defineWakeKind(spec.kind, {
+		isCheck: true, carriesOutsideText: false,
+		async check() {}, async binding() { const handle = { number: ++bindings }; handles.push(handle); return { digest: "same", handle }; },
+		busy: () => busy,
+		async prepareRun(_ticket, bound, signal) {
+			assert.equal(bound.handle, handles.at(-1));
+			prepared.resolve(signal);
+			await preparationGate?.promise;
+			return { ok: true, prepared: token };
+		},
+		async run(_ticket, bound, _signal, launch) {
+			starts++;
+			assert.equal(launch?.prepared, token);
+			assert.equal(launch?.current.handle, handles.at(-1), "fresh proof from the committed claim");
+			assert.equal(bound.handle, handles.at(-2), "do not replace the reserved handle with a claim handle");
+			assert.equal(claims, 1);
+			queueMicrotask(() => { busy = true; });
+			return { found: [], hit: true };
+		},
+	});
+	const runner = createWakeRunner({ snapshot: (doc) => read().snapshot(doc, context), async commit(fn) {
+		const result = await commit(fn);
+		if (result && typeof result === "object" && "generation" in result && "missed" in result) claims++;
+		return result;
+	} }, assert.fail, finishRunIn);
+	const { wakeup } = await commit((tx) => saveWakeupIn(tx, spec));
+	const card = { ...scope, wakeupId: wakeup.id, id: "seam-card", lead, revision: wakeup.revision, shown: shownOf(wakeup), binding: wakeup.lastBinding };
+	await commit(async (tx) => {
+		assert(await askWakeupIn(tx, wakeup.id, card, wakeup.revision));
+		assert(await allowWakeup(tx, wakeup.id, card, wakeup.revision));
+	});
+	const req = { ...scope, id: wakeup.id, revision: wakeup.revision };
+	assert.deepEqual(await runner.reserve(req), { ok: false, why: "running" });
+	assert.equal(await read().snapshot(Slots, context), undefined, "busy refusal takes no slot");
+	busy = false;
+	const reserved = await runner.reserve(req); assert(reserved.ok);
+	busy = true;
+	assert.deepEqual(await runner.dispatch(reserved.ticket), { ok: false, why: "running" });
+	assert.equal(claims, 0);
+	assert.deepEqual((await read().snapshot(Slots, context))?.items, {});
+	busy = false;
+	const cancellable = await runner.reserve(req); assert(cancellable.ok);
+	preparationGate = deferred<void>(); prepared = deferred<AbortSignal>();
+	const dispatched = runner.dispatch(cancellable.ticket);
+	const signal = await Promise.race([prepared.promise, dispatched.then(() => assert.fail("No preparation"))]);
+	try {
+		// Start the change while preparation is held, then let both settle so a bad serialization cannot hang the test.
+		const cancelled = runner.changeAndCancel((tx) => invalidateWakeRunsIn(tx, scope));
+		await Promise.race([cancelled, new Promise<void>((resolve) => setImmediate(resolve))]);
+		assert(signal.aborted, "cancellation must not wait behind private preparation");
+		await cancelled;
+	} finally { preparationGate.resolve(); }
+	assert.deepEqual(await dispatched, { ok: false, why: "changed" });
+	assert.equal(claims, 0);
+	const live = await runner.reserve(req); assert(live.ok);
+	assert.deepEqual(await runner.dispatch(live.ticket), { ok: true });
+	assert.equal(starts, 1);
+	const row = (await read().snapshot(Wakeups, context))!.items[wakeup.id]!;
+	assert.equal(row.lastRun?.outcome, "found", "an empty hit is not nothing");
+	assert.deepEqual((await read().snapshot(Wakes, context))?.arrived[ids.current]?.map(({ text }) => text), [draft.words]);
+	console.log("ok  pre-claim busy, private preparation and typed empty hit");
 });

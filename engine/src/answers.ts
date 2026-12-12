@@ -253,6 +253,7 @@ const OPEN_TO_ANY = new Set([
 	"reports.wake", // waking never widens; the limits bound it
 	"sideChat.open", // a side chat reads and changes nothing, and making one starts nothing (projects.md 6.7)
 	"teams.list", // reads the teams event's content (projects.md 15.4): it changes nothing
+	"teams.report", // reads one watcher report (projects.md 15.4): it changes nothing
 	"wakes.cancel",
 	"wakes.resume",
 	"work.list",
@@ -585,6 +586,8 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	// Teams (projects.md 15.4, iphone.md 4.6; #1462): the teams event's content, through the one projection a device is
 	// sent the event through (`teamsForDevice`, remote.ts), never the stored records.
 	"teams.list": { why: "reading: the teams event's content, through the projection the event reaches a device through (projects.md 15.13)", reading: true },
+	// Like teams.list, the handler checks the exact parameters: id alone, at most 17 characters, with one absent-target refusal.
+	"teams.report": { why: "reading: one visible watcher report whole (projects.md 15.4 and 15.13)", reading: true },
 	// Messages, starts and stops.
 	submit: {
 		why: "a message, as the person sends one at the Mac",
@@ -940,6 +943,7 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"submission.get": ["id", "submissionId"],
 	submit: ["id"],
 	"teams.list": [],
+	"teams.report": [], // id is a message in the hand-offs store, not a conversation
 	"teams.setPreview": [],
 	// Its `conversation` is a check, as projects.startFresh's is, and names no conversation to act on (iphone.md 4.6).
 	"teams.startFresh": [],
