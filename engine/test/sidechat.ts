@@ -121,7 +121,8 @@ function step(name: string): void {
 	});
 	const model = { provider: "demo", modelId: "demo-1" };
 	const settings: { hiddenModels?: Record<string, string[]> } = {};
-	wireSettingsRequests({ settings, providers: {} as Providers, saveSettings: () => {}, sweepArchive: async () => {} });
+	let unlisted = false;
+	wireSettingsRequests({ settings, providers: { isUnlisted: () => unlisted } as unknown as Providers, saveSettings: () => {}, sweepArchive: async () => {} });
 	let offered = true;
 	wireSideChat({
 		home: tmpdir(), workspace: tmpdir(), tools: () => [], changed: () => {},
@@ -134,6 +135,9 @@ function step(name: string): void {
 	settings.hiddenModels = { demo: [model.modelId] };
 	assert.throws(fresh, { message: MODEL_NOT_OFFERED }, "a model hidden after the catalog check");
 	delete settings.hiddenModels;
+	unlisted = true;
+	assert.throws(fresh, { message: MODEL_NOT_OFFERED }, "a model unlisted after the catalog check");
+	unlisted = false;
 	sideChatProvidersMoved();
 	assert.throws(fresh, { message: MODEL_NOT_OFFERED }, "the provider changed after the catalog check");
 	offered = false;

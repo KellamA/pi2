@@ -25,6 +25,12 @@ const pendingPrompts = new Map<string, (answer: string) => void>();
 const logins = new Map<string, AbortController>();
 let nextLocalId = 1;
 
+function providerId(params: Params): string {
+	const id = text(params, "id");
+	if (providers.models.getProvider(id) === undefined) throw new Error(`Unknown provider: ${id}`);
+	return id;
+}
+
 export const providerRequests: Record<string, (params: Params, client: Client) => Promise<unknown>> = {
 	"providers.setHiddenModels": async (params) => {
 		const id = text(params, "id");
@@ -50,6 +56,21 @@ export const providerRequests: Record<string, (params: Params, client: Client) =
 		await announceProviders();
 		scheduleUsageRefresh();
 		return model;
+	},
+	"providers.refresh": async (params) => {
+		const id = params.id === undefined ? undefined : providerId(params);
+		changing();
+		const result = await providers.refresh({ id });
+		// Even a same or failed round updates the provider's refresh status.
+		await announceProviders();
+		return result;
+	},
+	"providers.seen": async (params) => {
+		const id = providerId(params);
+		changing();
+		providers.seen(id);
+		await announceProviders();
+		return {};
 	},
 	"providers.ask": async (params) => {
 		let announced: Promise<void> | undefined;

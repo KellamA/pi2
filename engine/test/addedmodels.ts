@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,13 +21,10 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
+import { KeychainCredentialStore } from "../src/credentials.ts";
 import { nameLike, nearestModel, Providers } from "../src/providers.ts";
 import { reportedThinking } from "../src/thinkingretry.ts";
-import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
-// The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
-// for the app's, as the tests that answer for the person already do (#504).
-process.env.PI2_APP_BUNDLE = standInApp();
-
+import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 function step(name: string): void {
 	console.log(`ok  ${name}`);
 }
@@ -49,12 +46,37 @@ process.on("exit", () => {
 type Asked = { method: string; url: string; authorization: string | undefined; model: string | undefined; effort?: string };
 const asked: Asked[] = [];
 const REFUSED = new Set(["gpt-6.2-sol", "gpt-test-next"]);
+const refreshKey = "fixture-refresh-private-value-1594";
+let giveRefreshList = true;
+let anotherModel = false;
+let finishDaily: (() => void) | undefined;
+let holdDaily = false;
 const standIn = createServer((request: IncomingMessage, response) => {
 	let body = "";
 	request.setEncoding("utf8").on("data", (chunk: string) => (body += chunk));
 	request.on("end", () => {
 		const { model, reasoning } = body === "" ? {} : JSON.parse(body) as { model?: string; reasoning?: { effort?: string } };
 		asked.push({ method: request.method ?? "", url: request.url ?? "", authorization: request.headers.authorization, model, effort: reasoning?.effort });
+		if (request.method === "GET" && request.url === "/codex-models") {
+			assert.equal(request.headers.authorization, "Bearer fixture-codex-access");
+			response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ models: [
+				{ slug: "gpt-99-astra", display_name: "GPT 99 Astra", visibility: "list" },
+			] }));
+			return;
+		}
+		if (request.method === "GET" && request.url === "/failed/models") {
+			response.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: `Refused Bearer ${refreshKey}` } }));
+			return;
+		}
+		if (request.method === "GET" && (request.url === "/daily/models" || request.url === "/unconfirmed/models")) {
+			const answer = () => response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [
+				{ id: "initial" }, ...(giveRefreshList ? [{ id: "next-model", name: "Next Model", context_window: 32000 }] : []),
+				...(anotherModel ? [{ id: "another-model" }] : []),
+			] }));
+			if (holdDaily && request.url === "/daily/models") finishDaily = answer;
+			else answer();
+			return;
+		}
 		if (request.method === "GET" && request.url === "/v1/models") {
 			response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "keyed-3", name: "Keyed Three" }] }));
 			return;
@@ -358,6 +380,14 @@ try {
 
 const home = mkdtempSync(join(tmpdir(), "pi2-added-engine-"));
 temporary.push(home);
+const notApp = join(home, "not-app");
+process.env.PI2_APP_BUNDLE = standInApp(`#!/bin/sh
+if [ -f ${JSON.stringify(notApp)} ]; then
+	echo '{"app":false,"why":"a test agent socket"}'
+else
+	echo '{"app":true,"why":"the stand-in Mac app"}'
+fi
+`);
 // A model added by hand to the built-in OpenAI provider, based on a model the library has dropped, so it is used as
 // stored: on the stand-in's address. Only the test can put one there; pi² takes the address from the catalog.
 const openaiTemplate = getBuiltinModels("openai").find((model) => model.api === "openai-responses")!;
@@ -372,7 +402,16 @@ writeFileSync(join(home, "added-models.json"), JSON.stringify({ openai: [storedE
 const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/(API_KEY|TOKEN|SECRET)/.test(name)));
 let log = "";
 function startEngine(): ChildProcess {
-	const child = spawn(process.execPath, [join(import.meta.dirname, "..", "src", "main.ts")], {
+	const loopbackOnly = `const original = globalThis.fetch;
+	globalThis.fetch = (input, init) => {
+		const url = new URL(input instanceof Request ? input.url : input);
+		if (url.origin === "https://chatgpt.com" && url.pathname === "/backend-api/codex/models")
+			return original(${JSON.stringify(new URL("/codex-models", standInUrl).href)}, init);
+		if (url.hostname !== "127.0.0.1") throw new Error("The fixture only fetches from loopback");
+		if (url.pathname === "/daily/models") init?.signal?.addEventListener("abort", () => process.stderr.write("the daily listing was cancelled\\n"), { once: true });
+		return original(input, init);
+	};`;
+	const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(loopbackOnly)}`, join(import.meta.dirname, "..", "src", "main.ts")], {
 		env: { ...environment, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "2000" },
 		stdio: ["ignore", "ignore", "pipe"],
 	});
@@ -385,15 +424,15 @@ function startEngine(): ChildProcess {
 
 type Item = { kind: string; text: string; stop?: string; error?: string | null };
 type State = { busy: boolean; failure: { reason: string; detail: string | null } | null };
-type Shown = { provider: string; id: string; name: string; thinkingLevels: string[]; addedByHand?: boolean };
+type Shown = { provider: string; id: string; name: string; thinkingLevels: string[]; addedByHand?: boolean; hidden?: boolean; found?: string; new?: boolean; unlisted?: boolean };
 class Client extends EngineClient {
 	override conversations = new Map<number, { items: Item[]; state: State }>();
 	models: Shown[] = [];
 	usage: { key: string; tokens: number; cost: number; unpriced?: boolean }[] = [];
 	override receive(message: any): void {
 		if (message.event === "providers") this.models = message.models;
-		else if (message.event === "usage") this.usage = message.models;
-		else super.receive(message);
+		if (message.event === "usage") this.usage = message.models;
+		super.receive(message);
 	}
 	/** The conversation once its run has ended after `users` messages, answered or not. */
 	ended(id: number, users: number): Promise<{ items: Item[]; state: State }> {
@@ -483,17 +522,136 @@ try {
 	assert.equal(draft.editing, false);
 	await client.call("providers.addModel", { provider: "openai", id: "gpt-99-test", name: "GPT-99 Test", basedOn: draft.basedOn, contextWindow: draft.contextWindow, maxTokens: draft.maxTokens, vision: draft.vision, thinkingLevels: draft.thinkingLevels });
 	await client.until("the new model offered", () => client.models.some((m) => m.id === "gpt-99-test" && m.addedByHand === true));
+	// This test's OpenAI credential is for its stored loopback chat fixture, not the built-in listing route.
+	await client.call("providers.logout", { id: "openai" });
 	client.close();
 	await stop(engine);
 	engine = startEngine();
 	client = await Client.connect(engine, home);
+	await client.call("providers.setKey", { id: "openai", key: "sk-test-not-real" });
 	await client.until("the added models offered after a restart", () => {
 		const ids = client.models.filter((m) => m.addedByHand === true).map((m) => m.id).sort();
 		return ids.join(" ") === "gpt-99-test gpt-test-thinking gpt-test-works";
 	});
 	assert.deepEqual(client.models.find((m) => m.id === thinking.id)?.thinkingLevels, levels);
 	step("models added in settings and their corrected thinking levels are kept across a restart");
+
+	await client.call("providers.logout", { id: "openai" });
+	const endpoint = async (path: string) => (await client.call("endpoints.save", {
+		name: path, baseUrl: new URL(path, standInUrl).href, api: "openai-responses", models: [{ id: "initial" }], key: refreshKey,
+	})).id as string;
+	const daily = await endpoint("/daily");
+	const failed = await endpoint("/failed");
+	const unconfirmed = await endpoint("/unconfirmed");
+	const next = () => client.models.find((m) => m.provider === daily && m.id === "next-model");
+	const dailyHits = () => asked.filter((a) => a.url === "/daily/models");
+	const assertScrubbed = (value: unknown) => {
+		const serialized = JSON.stringify(value);
+		for (const fragment of [refreshKey, "fixture-refresh", "private-value-1594"]) assert.ok(!serialized.includes(fragment));
+	};
+	assert.deepEqual(await client.call("connection.mayAnswer"), { mayAnswer: true, why: "the stand-in Mac app" });
+	writeFileSync(notApp, "");
+	const agent = await Client.connect(engine, home);
+	try {
+		assert.equal((await agent.call("connection.mayAnswer")).mayAnswer, false);
+		const before = asked.length;
+		for (const method of ["providers.refresh", "providers.seen"]) {
+			await assert.rejects(agent.call(method, { id: daily }), /only.*app|app.*alone/i);
+		}
+		assert.equal(asked.length, before);
+	} finally {
+		agent.close();
+		rmSync(notApp);
+	}
+	await assert.rejects(client.call("providers.refresh", { id: 1 }), /Missing id/);
+	await assert.rejects(client.call("providers.seen"), /Missing id/);
+	await assert.rejects(client.call("providers.refresh", { id: "unknown" }), /Unknown provider: unknown/);
+	await assert.rejects(client.call("providers.seen", { id: "unknown" }), /Unknown provider: unknown/);
+	const single = await client.call("providers.refresh", { id: daily });
+	assert.equal(typeof single.at, "number");
+	assert.deepEqual(single.providers, [{
+		id: daily, name: "/daily", asked: new URL(standInUrl).origin, outcome: "new", added: [{ id: "next-model", name: "Next Model" }], unplaced: [],
+	}]);
+	assert.deepEqual([next()?.found, next()?.new, next()?.hidden], ["refresh", true, true], "already announced when the request answers");
+	const settingsPath = join(home, "settings.json");
+	assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")).hiddenModels[daily], ["next-model"]);
+	await client.call("providers.seen", { id: daily });
+	assert.deepEqual([next()?.found, next()?.new, next()?.hidden], ["refresh", undefined, true]);
+	anotherModel = true;
+	renameSync(settingsPath, `${settingsPath}.saved`);
+	mkdirSync(settingsPath);
+	try {
+		const blocked = await client.call("providers.refresh", { id: daily });
+		assert.deepEqual([blocked.providers[0].outcome, blocked.providers[0].added], ["failed", []]);
+		assert.ok(!client.models.some((m) => m.provider === daily && m.id === "another-model"));
+	} finally {
+		rmSync(settingsPath, { recursive: true });
+		renameSync(`${settingsPath}.saved`, settingsPath);
+		anotherModel = false;
+	}
+
+	await client.call("providers.setHiddenModels", { id: daily, hidden: [] });
+	const model = { provider: daily, modelId: "next-model" };
+	await client.call("settings.setAgentDefault", { model });
+	const { id: continuing } = await client.call("conversation.create", { model });
+	await client.call("conversation.open", { id: continuing });
+	giveRefreshList = false;
+	const all = await client.call("providers.refresh");
+	assert.deepEqual(all.providers.map((p: any) => [p.id, p.outcome]).sort(), [[daily, "same"], [failed, "failed"], [unconfirmed, "same"]].sort());
+	assertScrubbed(all);
+	assertScrubbed(client.events.providers);
+	assert.deepEqual([next()?.found, next()?.unlisted, next()?.hidden], ["refresh", true, true]);
+	assert.deepEqual(client.events.providers.defaultModel, { provider: "demo", modelId: "demo-1" });
+	await assert.rejects(client.call("settings.setAgentDefault", { model }), /Model is not available/);
+	await assert.rejects(client.call("chat.set", { defaultModel: model }), /Unknown model/);
+	await client.call("submit", { id: continuing, text: "Continue on the unlisted model" });
+	assert.equal((await client.ended(continuing, 1)).state.failure, null);
+	assert.equal((await client.until("the refresh model's unpriced usage", () => client.usage.find((u) => u.key === `${daily}/next-model`))).unpriced, true);
+	step("refresh and seen go through the Mac request door; the adapter hides new endpoint models and unlisted ones are not defaults");
+
+	// Store the state left by a key write that could not be confirmed, while the credential still exists.
 	client.close();
+	await stop(engine);
+	const endpointsPath = join(home, "endpoints.json");
+	const endpoints = JSON.parse(readFileSync(endpointsPath, "utf8"));
+	endpoints.find((one: any) => one.id === unconfirmed).keyUnconfirmed = true;
+	writeFileSync(endpointsPath, JSON.stringify(endpoints));
+	const store = new KeychainCredentialStore(home, KEYCHAIN_SERVICE);
+	await store.modify("openai-codex", async () => ({ type: "oauth", access: "fixture-codex-access", refresh: "fixture-codex-refresh", accountId: "fixture-codex-id", expires: Date.now() + 86_400_000 }));
+	asked.length = 0;
+	log = "";
+	holdDaily = true;
+	engine = startEngine();
+	client = await Client.connect(engine, home);
+	await client.until("the Mac greeting while the startup round waits", () => client.events.providers);
+	assert.equal((await client.call("engine.info")).pid, engine.pid);
+	await client.until("one startup listing", () => finishDaily);
+	finishDaily!();
+	await client.until("the timer's result", () =>
+		client.events.providers.providers.some((p: any) => p.id === unconfirmed && /could not save this endpoint's key/.test(p.refreshFailed)));
+	assert.deepEqual(dailyHits().map((a) => a.authorization), [`Bearer ${refreshKey}`]);
+	assert.ok(!asked.some((a) => a.url === "/unconfirmed/models"));
+	const failureLines = () => log.split("\n").filter((line) => line.includes(`refreshing ${failed}'s list of models failed:`));
+	await until("the timer's log line", () => failureLines().length > 0);
+	assert.equal(failureLines().length, 1);
+	assertScrubbed(log);
+	assertScrubbed(client.events.providers);
+	assert.ok(!JSON.stringify(client.events.providers).includes('"keyUnconfirmed"'));
+	const subscription = client.models.find((m) => m.provider === "openai-codex" && m.id === "gpt-99-astra");
+	assert.deepEqual([subscription?.found, subscription?.new, subscription?.hidden], ["refresh", true, false]);
+	assert.equal(JSON.parse(readFileSync(settingsPath, "utf8")).hiddenModels?.["openai-codex"], undefined);
+	step("the wired startup round does not hold the greeting, logs a listing refusal once, and skips an unconfirmed key");
+	client.close();
+	await stop(engine);
+	finishDaily = undefined;
+	log = "";
+	engine = startEngine();
+	client = await Client.connect(engine, home);
+	await client.until("startup listing in flight before stop", () => finishDaily);
+	client.close();
+	await stop(engine);
+	await until("the abort of the listing", () => log.includes("the daily listing was cancelled"));
+	step("stopping the engine cancels its in-flight startup listing");
 } finally {
 	await stop(engine);
 	standIn.close();

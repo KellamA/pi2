@@ -80,7 +80,7 @@ import { McpServers } from "./mcp.ts";
 import { claim, needItems } from "./needs.ts";
 import { presentedStorage } from "./presented.ts";
 import { ComputerHost, hasApps } from "./computer.ts";
-import { plainProviderError } from "./providererror.ts";
+import { startDailyRefresh } from "./modelrefresh.ts";
 import { DEMO_MODEL, DEMO_PROVIDER, defaultThinking, LOCAL_PROVIDER, Providers } from "./providers.ts";
 import { scheduleLeadGate, Schedules } from "./schedules.ts";
 import { checkQueuedWakeInput } from "./wakeadmission.ts";
@@ -236,7 +236,19 @@ tidyBackups(home, log); // copies an engine on this data folder stopped while ma
 // Learning the secrets it reads, to mask them in what a phone is sent (secrets.ts); each stored one is read once now.
 const credentials = watchingSecrets(credentialStore(home));
 void knowStoredSecrets(credentials);
-const providers = new Providers(home, credentials, () => deviceId(), { log });
+const providers = new Providers(home, credentials, () => deviceId(), {
+	log,
+	hideNewModels: (id, ids) => {
+		const before = settings.hiddenModels;
+		settings.hiddenModels = { ...before, [id]: [...new Set([...(before?.[id] ?? []), ...ids])] };
+		try {
+			saveSettings();
+		} catch (error) {
+			settings.hiddenModels = before;
+			throw error;
+		}
+	},
+});
 const mcp = new McpServers(home, credentials);
 mcp.log = log;
 // Allow everything (#294), read from the stored conversation rather than the copy the watch keeps, which can lag
@@ -1783,14 +1795,8 @@ await harness.commit(async (tx) => {
 }, context);
 await refreshUsage();
 
-// Providers whose list the library refreshes itself (pi-ai's models.refresh()) are asked for it, in the background.
-void providers
-	.refreshCatalogs()
-	.then(async (errors) => {
-		for (const [id, error] of errors) log(`refreshing ${id}'s list of models failed: ${plainProviderError(error.message)}`);
-		await providersMoved();
-	})
-	.catch((error) => log("refreshing the providers' lists of models failed:", error));
+// Ask providers with stored credentials in the background; the first greeting need not wait for them.
+const stopDailyRefresh = startDailyRefresh(providers, { log, onRefreshed: () => providersMoved() });
 
 // ---- Schedules
 
@@ -1988,6 +1994,7 @@ async function stop(): Promise<void> {
 	// Scheduling delays inside this stop still count, just as they do toward the app's five-second restore deadline.
 	const began = performance.now();
 	stopLoginShell.abort(); // a shell too slow for start-up and still being listened to
+	stopDailyRefresh();
 	stopRemote();
 	server.close();
 	for (const client of clients) client.socket.destroy();

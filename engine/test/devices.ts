@@ -308,7 +308,7 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	assert.equal(deviceMay("projects.set", { id: "p", settings: {} }, relay), "face");
 	assert.equal(deviceMay("projects.create", { folder: null }, relay), "yes");
 	assert.equal(deviceMay("projects.create", { folder: null, template: "forge" }, relay), "face", "a template copies an agent with its reach, as agents.duplicate does");
-	for (const method of ["providers.setKey", "variables.set", "mcp.save", "devices.pairStart", "devices.pairConfirm", "devices.set", "devices.log", "remote.attach", "test-copy.answerer", "pictures.setModel", "no.such"]) {
+	for (const method of ["providers.setKey", "providers.refresh", "providers.seen", "variables.set", "mcp.save", "devices.pairStart", "devices.pairConfirm", "devices.set", "devices.log", "remote.attach", "test-copy.answerer", "pictures.setModel", "no.such"]) {
 		assert.equal(deviceMay(method, {}, relay), "no", method);
 	}
 	const mailbox: DeviceSession = { path: "mailbox", approvalSwitch: () => null, approvalHidden: () => false };
@@ -3931,6 +3931,7 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 		models: { getModel: (provider: string, id: string) => (provider === "demo" && id === "demo-1" ? listed[0] : undefined), getAvailable: async () => [] },
 		listModels: () => (hold ? new Promise<ModelInfo[]>((resolve) => (release = () => ((hold = false), resolve(listed)))) : Promise.resolve(listed)),
 		listProviders: async () => [],
+		isUnlisted: () => false,
 	} as unknown as Providers;
 	const settings: { agentDefault?: unknown; hiddenModels?: Record<string, string[]> } = {};
 	let saves = 0;
@@ -8755,6 +8756,57 @@ try {
 		assert.equal(app.events.agentDefault?.model, null, "none of the refused ones was chosen");
 		step("from the phone: the default model for new agents chosen, a model the Mac offers now or the model used last, logged with the model and never notified; one unknown, of a provider not connected or switched off refused, as is any other shape or parameter, and the mailbox");
 
+		// A refresh changes the menu on both peers; provider status and provenance are Mac settings.
+		{
+			let omit = false;
+			let refuse = false;
+			let asked = 0;
+			const key = "fixture-device-private-value-1594";
+			const standIn = createHttpServer((request, response) => {
+				asked++;
+				assert.equal(request.url, "/v1/models");
+				assert.equal(request.headers.authorization, `Bearer ${key}`);
+				response.writeHead(refuse ? 401 : 200, { "content-type": "application/json" }).end(JSON.stringify(refuse
+					? { error: { message: `Refused Bearer ${key}` } }
+					: { data: [{ id: "original" }, ...(omit ? [] : [{ id: "first-new" }, { id: "second-new" }])] }));
+			});
+			await new Promise<void>((resolve) => standIn.listen(0, "127.0.0.1", resolve));
+			try {
+				const { id } = await app.call("endpoints.save", { name: "Refresh Box", baseUrl: `http://127.0.0.1:${(standIn.address() as { port: number }).port}/v1`, api: "openai-responses", models: [{ id: "original" }], key });
+				for (const method of ["providers.refresh", "providers.seen"]) assert.equal((await ask(method, { id })).error, ONLY_ON_THE_MAC);
+				assert.equal(asked, 0);
+				const lineAfter = async (after: number) => until("the changed provider event on the phone", () =>
+					remote.sessionLines.get(session)?.slice(after).findLast((line) => line.event === "providers" && line.models.some((m: any) => m.provider === id && m.id === "first-new")));
+				const macModel = (modelId: string) => app.events.providers.models.find((m: any) => m.provider === id && m.id === modelId);
+				const shown = { provider: id, modelId: "first-new" };
+				await app.call("providers.refresh", { id });
+				const shownAfter = remote.sessionLines.get(session)!.length;
+				await app.call("providers.setHiddenModels", { id, hidden: [] });
+				assert.equal((await lineAfter(shownAfter)).models.find((m: any) => m.provider === id && m.id === shown.modelId).hidden, false);
+				assert.equal((await ask("settings.setAgentDefault", { model: shown })).result.model.modelId, shown.modelId);
+				omit = true;
+				await app.call("providers.refresh", { id });
+				assert.deepEqual([macModel(shown.modelId).found, macModel(shown.modelId).new, macModel(shown.modelId).unlisted, macModel(shown.modelId).hidden], ["refresh", true, true, true]);
+				assert.equal((await ask("settings.setAgentDefault", { model: shown })).error, MODEL_NOT_OFFERED);
+				refuse = true;
+				const failedAfter = remote.sessionLines.get(session)!.length;
+				const answer = await app.call("providers.refresh", { id });
+				const device = await lineAfter(failedAfter);
+				const provider = app.events.providers.providers.find((p: any) => p.id === id);
+				assert.equal(typeof provider.refreshedAt, "number");
+				assert.match(provider.refreshFailed, /Refused/);
+				assert.equal(device.models.find((m: any) => m.provider === id && m.id === shown.modelId).hidden, true);
+				const serialized = JSON.stringify(device);
+				for (const field of ["refreshedAt", "refreshFailed", "found", "new", "unlisted", "keyUnconfirmed"]) assert.ok(!serialized.includes(`"${field}":`), field);
+				for (const value of [answer, device, provider]) for (const fragment of [key, "fixture-device", "private-value-1594"]) assert.ok(!JSON.stringify(value).includes(fragment));
+				await app.call("settings.setAgentDefault", { model: null });
+				await app.call("endpoints.remove", { id });
+			} finally {
+				standIn.close();
+			}
+			step("a paired phone cannot refresh models or clear New; it sees fresh menu entries, not provenance or listing failures");
+		}
+
 		// C. Its own log, and only its own: the device is the session's, never named.
 		eachRow.push(["devices.selfLog", {}]);
 		const nowhere = Number.MAX_SAFE_INTEGER - 1;
@@ -9243,6 +9295,9 @@ try {
 	}
 
 	// ---- The engine's own bound on a session (4.5, 5.2): a day after its last attach, here shortened
+	// These keys were for text masking only; do not let the startup listing send them to the built-in providers.
+	await app.call("providers.logout", { id: "groq" });
+	await app.call("providers.logout", { id: "cerebras" });
 	app.close();
 	await stop(engine);
 	const limited = spawn(process.execPath, [main], { env: { ...env, PI2_DEVICE_SESSION_MS: "2000" }, stdio: ["ignore", "ignore", "pipe"] });
