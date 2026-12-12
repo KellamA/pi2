@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { HookApi, ToolExecutionApi, ToolHookCall, ToolHooks, Tx } from "@earendil-works/pi-durable";
 import { McpClient } from "@earendil-works/pi-mcp";
@@ -11,11 +12,11 @@ import type { Engine } from "../src/features.ts";
 import { McpServers } from "../src/mcp.ts";
 import { type Project, Projects } from "../src/projects.ts";
 import { type AgentProfile, Agents, Library } from "../src/state.ts";
-import { checkTeamCallerIn } from "../src/teamtool.ts";
+import { checkTeamCallerIn, maskForDevice } from "../src/teamtool.ts";
 import { checkTeamWorkIn } from "../src/teamworkpolicy.ts";
-import { isWatcher, putMember, putTeam, type Team, teams, Teams, type TeamsDoc, TEAM_SWITCHES, topRefusalIn, wireRetainedLookOver } from "../src/teams.ts";
+import { isWatcher, putMember, putTeam, type Team, teams, Teams, type TeamsDoc, teamsEventIn, TEAM_SWITCHES, topRefusalIn, wireItemResolver, wireRetainedLookOver, type WorkRef } from "../src/teams.ts";
 import { defineWakeKind, type WakeUp, Wakeups } from "../src/wakeups.ts";
-import { markOutsideText, sourceRefusal, type WatcherFacts, watcherReasons, watchers, watcherToolNames } from "../src/watchers.ts";
+import { markOutsideText, type Proposal, proposalsIn, sourceRefusal, type WatcherFacts, watcherReasons, watchers, watcherToolNames } from "../src/watchers.ts";
 
 const wakeReason = "A wake-up gives this lead text from outside the project.";
 const serverReason = "A tool server can give this lead text from outside the project.";
@@ -176,7 +177,7 @@ function fixture() {
 	const reset = (source = ["mail"]) => {
 		docs = new Map<unknown, any>([
 			[Teams, teamsDoc()], [Agents, { agents: { top: profile("top", "Orchestrator"), web: profile("web", "Web", source), child: profile("child", "Child"), copy: profile("copy", "Copy"), member: profile("member", "Member") } }],
-			[Projects, { projects: { [PROJECT]: structuredClone(project) } }], [Wakeups, { items: {}, next: 1 }],
+			[Projects, { projects: { [PROJECT]: structuredClone(project) }, news: {}, nextNews: 1 }], [Wakeups, { items: {}, next: 1 }],
 			[Library, { conversations: Object.fromEntries([[9, "top"], [10, "top"], [40, "web"], [41, "web"], [42, "web"], [44, "child"]].map(([id, agent]) => [id, { projectId: PROJECT, projectAgentId: agent, access: "ask" }])) }],
 		]);
 		revision++;
@@ -191,7 +192,14 @@ function fixture() {
 		for (;;) {
 			const at = revision;
 			const draft = new Map([...docs].map(([token, value]) => [token, structuredClone(value)]));
-			const result = await edit({ doc: async (token: unknown) => { assert.ok(draft.has(token)); return draft.get(token); } } as Tx);
+			const result = await edit({ doc: async (token: unknown) => {
+				if (!draft.has(token)) {
+					const { definition } = token as { definition: { kind: string; initial(): unknown } };
+					assert.equal(definition.kind, "pi2.proposals");
+					draft.set(token, definition.initial());
+				}
+				return draft.get(token);
+			} } as Tx);
 			const beforePublish = flags.beforePublish;
 			flags.beforePublish = undefined;
 			await beforePublish?.();
@@ -204,7 +212,9 @@ function fixture() {
 			return result;
 		}
 	};
-	return { reset, snapshot, commit, flags, observeCommits: (observer: typeof observers[number]) => observers.push(observer) };
+	// Keep only serialized documents and rebuild the transaction fixture's store. The tool rerun gets a new API.
+	const reopen = () => { docs = new Map([...docs].map(([token, value]) => [token, JSON.parse(JSON.stringify(value))])); revision++; };
+	return { reset, reopen, snapshot, commit, flags, observeCommits: (observer: typeof observers[number]) => observers.push(observer) };
 }
 
 async function editTeams(tx: Tx, edit: (doc: TeamsDoc, tree: TeamsDoc["projects"][string]) => void) {
@@ -250,7 +260,8 @@ test("watcher feature installed only in the fixture", async (t) => {
 	t.after(async () => { await servers.stop(); rmSync(home, { recursive: true }); });
 	await servers.start();
 	assert.equal(servers.list()[0]?.status, "connected");
-	const engine = { harness: () => store, context: () => context, home, log: () => {}, broadcast: () => {} } as unknown as Engine;
+	const events: unknown[] = [];
+	const engine = { harness: () => store, context: () => context, home, log: () => {}, broadcast: (event: unknown) => events.push(event) } as unknown as Engine;
 	const host = {
 		features: [], ready: Promise.resolve(), toolRefusal: () => undefined, meta: () => ({ access: "ask" }), agentOf: () => undefined,
 		changesThings: (name: string) => servers.changesThings(name), inbox: { ask: async () => { flags.approvals++; return "allow"; } },
@@ -265,9 +276,9 @@ test("watcher feature installed only in the fixture", async (t) => {
 	defineWakeKind("test-work", { carriesOutsideText: false } as Parameters<typeof defineWakeKind>[1]);
 	const ext = pi2Extension(host);
 	let nextTask = 0;
-	const invocation = (name: string, args: object = {}, id = 42, nested = false, read = snapshot) => {
-		const taskId = String(++nextTask), callId = `call-${taskId}`;
-		const api = { snapshot: read, commit, conversationId: id, taskId, callId, memo: async () => undefined } as unknown as HookApi & ToolExecutionApi;
+	const invocation = (name: string, args: object = {}, id = 42, nested = false, read = snapshot, replay?: string) => {
+		const taskId = String(++nextTask), callId = replay ?? `call-${taskId}`;
+		const api = { snapshot: read, commit, conversationId: id, taskId, callId, now: () => 1_000_000, memo: async () => undefined } as unknown as HookApi & ToolExecutionApi;
 		const call = { id: callId, name, arguments: args, ...(nested ? { parent: { taskId: "parent", callId: "script" } } : {}) } as ToolHookCall;
 		const gates = ext.hooks!.map(({ handlers }) => handlers as Partial<ToolHooks>).filter((hook) => hook.beforeTool !== undefined);
 		const check = (index: number) => gates[index]?.beforeTool?.(call, api, context);
@@ -322,8 +333,8 @@ test("watcher feature installed only in the fixture", async (t) => {
 			for (const action of actions) assert.equal(await invocation(name, { action }).before(), undefined);
 		}
 		assert.match((await invocation("needs_you", { action: "answer" }).before())!, /not open to Web/);
-		assert.equal(await invocation("propose").before(), undefined, "the fence grants no registration");
-		assert.equal(ext.tools?.some((one) => one.name === "propose"), false);
+		assert.equal(await invocation("propose").before(), undefined);
+		assert.equal(ext.tools?.some((one) => one.name === "propose"), true, "registered only in this fixture");
 		const missing = invocation("bash");
 		const result = await (feature.hooks![0]!.handlers as ToolHooks).afterTool(missing.call, { diagnostics: [{ code: "tool_unavailable", message: "missing", severity: "error" }] }, missing.api, context);
 		assert.match(result!.diagnostics![0]!.message, /not open to Web/);
@@ -595,6 +606,293 @@ test("watcher feature installed only in the fixture", async (t) => {
 		}), { message: FORK });
 		assert.equal((await snapshot(Library)).conversations[92], undefined);
 		assert.deepEqual((await snapshot(Teams)).projects[PROJECT].teams[WEB].outsideTextIn, [42]);
+	});
+
+	const propose = feature.tools!.find((tool) => tool.name === "propose")!;
+	const writeProposal = (args: object, conversationId = 42, replay?: string) =>
+		propose.execute(args, invocation("propose", args, conversationId, false, snapshot, replay).api, context);
+	const resultText = (result: Awaited<ReturnType<typeof writeProposal>>) => {
+		const [content] = result.output ?? [];
+		assert.equal(content?.type, "text");
+		return content.text;
+	};
+	const rejected = async (args: object, message: string, conversation = 42, replay?: string) => {
+		const result = await writeProposal(args, conversation, replay);
+		assert.equal(result.isError, true);
+		assert.equal(resultText(result), message);
+	};
+	const input = { title: "An agent's proposed title", text: "An agent's proposed body" };
+	const proposalDoc = () => commit(proposalsIn);
+	const putUnderChild = () => stage((_, tree) => { tree.teams[WEB]!.above = CHILD; });
+	const projectList = `pi2:${PROJECT}`, childList = `pi2:${CHILD}`;
+	const knownItems = new Set<string>();
+	const lookups: WorkRef[] = [];
+	wireItemResolver(async (_tx, ref) => {
+		lookups.push(ref);
+		return knownItems.has(`${ref.list}:${ref.number}`) ? { title: "Existing item", state: "open" } : undefined;
+	});
+	const event = async (viewer: "mac" | "device") => {
+		const rows = (await commit((tx) => teamsEventIn(tx, viewer))).projects[PROJECT]?.proposals;
+		assert.ok(Array.isArray(rows));
+		return rows as (Proposal & { titleBy: string; textBy: string })[];
+	};
+
+	await t.test("propose is offered only to the current watcher, and checks again without the offering hook", async () => {
+		reset();
+		const offer = (id?: number, agent = profile("web", "Web"), subChat = false) => feature.toolNames!("none", agent, { subChat, conversationId: id });
+		assert.deepEqual(await offer(42), ["propose"]);
+		assert.deepEqual(await offer(), []);
+		assert.deepEqual(await offer(42, profile("child", "Child")), []);
+		assert.deepEqual(await offer(42, undefined, true), []);
+		for (const id of [9, 10, 40, 41, 44, 999]) {
+			assert.deepEqual(await offer(id), []);
+			await mustRefuse(invocation("propose", input, id), "propose is for a watcher, in its current conversation.");
+			await rejected(input, "propose is for a watcher, in its current conversation.", id);
+		}
+		await stage((doc) => { doc.preview!.on = false; });
+		assert.deepEqual(await offer(42), []);
+		await mustRefuse(invocation("propose", input), "propose is for a watcher, in its current conversation.");
+		await rejected(input, "propose is for a watcher, in its current conversation.");
+		assert.deepEqual((await proposalDoc()).items, {});
+	});
+
+	await t.test("exact text-only argument bounds are checked before scrubbing the home folder", async () => {
+		reset();
+		const saved = process.env.HOME;
+		process.env.HOME = "/sample/home";
+		try {
+			const titleError = "A proposal's title must be 1 to 200 characters.";
+			const textError = "A proposal's text must be 1 to 20,000 characters.";
+			for (const title of [undefined, "", 7, "split\nline", "split\vline", "split\fline", "split\u2028line", "🙂".repeat(201), process.env.HOME.repeat(17)]) {
+				await rejected({ ...input, title }, titleError);
+			}
+			for (const text of [undefined, "", ["attachment"], "🙂".repeat(20_001)]) await rejected({ ...input, text }, textError);
+			for (const key of ["file", "attachment", "path", "list"]) {
+				const args = { ...input, [key]: "elsewhere" };
+				assert.throws(() => propose.prepareArguments!(args), { message: "propose only takes title, text and same_as." });
+				await rejected(args, "propose only takes title, text and same_as.");
+			}
+			for (const same_as of ["7", null, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) await rejected({ ...input, same_as }, "A proposal's same_as must be a positive whole item number.");
+			assert.deepEqual((await proposalDoc()).items, {});
+			assert.equal(resultText(await writeProposal({ title: "x", text: "y" })), "Proposed q1 “x” for Shop's list. It will be looked over by the person.");
+			const title = " ".repeat(185) + "~ /sample/home!", text = "🙂".repeat(19_973) + "~ /sample/home /sample/home";
+			assert.equal([...title].length, 200);
+			assert.equal([...text].length, 20_000);
+			const result = await writeProposal({ title, text });
+			assert.equal(result.isError, undefined);
+			const q = (await proposalDoc()).items.q2!;
+			assert.equal(q.title, " ".repeat(185) + "~ ~!");
+			assert.equal(q.text, "🙂".repeat(19_973) + "~ ~ ~");
+			assert.doesNotMatch(JSON.stringify(q), /\/sample\/home/);
+		} finally {
+			if (saved === undefined) delete process.env.HOME;
+			else process.env.HOME = saved;
+		}
+	});
+
+	await t.test("same_as resolves only against the immediate lead's current list", async () => {
+		reset();
+		await putUnderChild();
+		knownItems.clear(); lookups.length = 0;
+		knownItems.add(`${projectList}:7`);
+		await rejected({ ...input, same_as: 7 }, "#7 is not on Child's list.");
+		assert.deepEqual(lookups, [{ list: childList, number: 7 }]);
+		knownItems.add(`${childList}:7`);
+		assert.equal(resultText(await writeProposal({ ...input, same_as: 7 })), "Proposed q1 “An agent's proposed title” for Child's list. It will be looked over by the person.");
+		assert.deepEqual(lookups, [{ list: childList, number: 7 }, { list: childList, number: 7 }]);
+		const { list, sameAs } = (await proposalDoc()).items.q1!;
+		assert.deepEqual({ list, sameAs }, { list: childList, sameAs: 7 });
+	});
+
+	await t.test("serialized restart replay uses the original reply; no second row or news and no retargeting", async () => {
+		reset();
+		await putUnderChild();
+		await stage((_, tree) => { tree.teams[CHILD]!.list = "above"; });
+		assert.equal(propose.replay, "safe");
+		const call = "saved-call";
+		const args = { ...input, same_as: 7 };
+		knownItems.add(`${projectList}:7`);
+		const first = await writeProposal(args, 42, call);
+		assert.equal(first.isError, undefined);
+		const saved = await proposalDoc(), before = (await snapshot(Teams)).projects[PROJECT].news;
+		store.reopen();
+		knownItems.clear();
+		await commit(async (tx) => { (await tx.doc(Projects)).projects[PROJECT]!.name = "Renamed after restart"; });
+		assert.deepEqual(await writeProposal(args, 42, call), first);
+		await rejected({ ...args, text: "Different" }, "This call already made a proposal with different arguments.", 42, call);
+		const drift = "This proposal's lead or list changed. It was not sent to a different list.";
+		await stage((_, tree) => { tree.teams[WEB]!.above = PROJECT; });
+		await rejected(args, drift, 42, call); // Same list, different immediate team.
+		await stage((_, tree) => { tree.teams[WEB]!.above = CHILD; tree.teams[CHILD]!.list = "own"; });
+		await rejected(args, drift, 42, call);
+		await stage((_, tree) => { tree.teams[CHILD]!.list = "above"; tree.teams[CHILD]!.lead = "member"; });
+		await rejected(args, drift, 42, call);
+		await stage((_, tree) => { tree.teams[CHILD]!.lead = "child"; tree.teams[WEB]!.lead = "copy"; });
+		await commit((tx) => saveServers(tx, "copy", ["mail"]));
+		await rejected(args, drift, 42, call);
+		await stage((_, tree) => { tree.teams[WEB]!.lead = "web"; tree.teams[WEB]!.conversation = 43; tree.teams[WEB]!.earlier.push(42); });
+		await rejected(args, "propose is for a watcher, in its current conversation.", 42, call);
+		await stage((_, tree) => { tree.teams[WEB]!.conversation = 42; tree.teams[WEB]!.earlier.pop(); });
+		await commit((tx) => saveServers(tx, "web", []));
+		await rejected(args, "propose is for a watcher, in its current conversation.", 42, call);
+		assert.deepEqual(await proposalDoc(), saved);
+		assert.deepEqual((await snapshot(Teams)).projects[PROJECT].news, before);
+	});
+
+	await t.test("two drafts of the same proposal call race to one row and one news entry", async () => {
+		reset();
+		await putUnderChild();
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => { release = resolve; });
+		let drafts = 0;
+		const hold = () => {
+			if (++drafts === 1) flags.beforePublish = hold;
+			return held;
+		};
+		flags.beforePublish = hold;
+		const call = "racing-call";
+		const replies = Promise.all([writeProposal(input, 42, call), writeProposal(input, 42, call)]);
+		await setImmediate(); // Both in-memory drafts have reached the gate, without publishing.
+		const ready = drafts;
+		flags.beforePublish = undefined;
+		release();
+		const [first, second] = await replies;
+		assert.equal(ready, 2, "both drafts reached the barrier before either could publish");
+		assert.equal(first.isError, undefined);
+		assert.deepEqual(second, first);
+		const { items, next } = await proposalDoc();
+		assert.deepEqual(Object.keys(items), ["q1"]);
+		assert.equal(items.q1!.callId, call);
+		assert.equal(next, 2);
+		const { news } = (await snapshot(Teams)).projects[PROJECT];
+		assert.deepEqual(Object.keys(news), [CHILD]);
+		assert.deepEqual(news[CHILD].map((one: { ref: string }) => one.ref), ["q1"]);
+	});
+
+	await t.test("a retry cannot move the draft onto another list; news is status only and wakes nothing", async () => {
+		reset();
+		await putUnderChild();
+		flags.beforePublish = () => stage((_, tree) => { tree.teams[CHILD]!.list = "above"; });
+		await rejected(input, "This proposal's lead or list changed. It was not sent to a different list.");
+		assert.deepEqual(await proposalDoc(), { items: {}, next: 1 });
+		assert.deepEqual((await snapshot(Teams)).projects[PROJECT].news, {});
+		const wakeState = await snapshot(Wakeups);
+		const library = await snapshot(Library);
+		assert.equal((await writeProposal(input)).isError, undefined);
+		const { news } = (await snapshot(Teams)).projects[PROJECT];
+		assert.deepEqual(Object.keys(news), [CHILD]);
+		assert.equal(news[CHILD].length, 1);
+		assert.match(news[CHILD][0].text, /^Web proposed an item at \d\d:\d\d\.$/u);
+		assert.doesNotMatch(JSON.stringify(news), /An agent's proposed/u);
+		assert.equal(news[CHILD][0].ref, "q1");
+		assert.deepEqual(await snapshot(Wakeups), wakeState);
+		assert.deepEqual(await snapshot(Library), library);
+		assert.equal(flags.approvals, 0);
+	});
+
+	await t.test("the event sends 20 attributed whole rows oldest first, and ignores unseen refs before counting", async () => {
+		reset();
+		await putUnderChild();
+		for (let i = 1; i <= 24; i++) assert.equal((await writeProposal({ title: `Title ${i}`, text: `Body ${i}` })).isError, undefined);
+		await commit(async (tx) => {
+			const { items } = await proposalsIn(tx);
+			items.q1!.list = "pi2:missing";
+			items.q2!.watcher = "missing-watcher";
+			items.q3!.watcher = CHILD;
+			items.q3!.list = projectList;
+			items.q5!.at = 0;
+		});
+		await stage((_, tree) => {
+			// Keep WEB live; q3's watcher and the original list's owner are no longer shown.
+			tree.teams[WEB]!.above = PROJECT;
+			tree.teams[CHILD]!.removedAt = 5;
+		});
+		await commit(async (tx) => {
+			const { items } = await proposalsIn(tx);
+			for (let i = 5; i <= 24; i++) items[`q${i}`]!.list = projectList;
+		});
+		const mac = await event("mac"), device = await event("device");
+		assert.deepEqual(mac.map(({ id }) => id), ["q5", "q1", "q2", "q3", "q4", ...Array.from({ length: 15 }, (_, i) => `q${i + 6}`)]);
+		assert.deepEqual(device.map(({ id }) => id), Array.from({ length: 20 }, (_, i) => `q${i + 5}`));
+		for (const row of [...mac, ...device]) {
+			const n = row.id.slice(1);
+			assert.deepEqual([row.titleBy, row.textBy, row.title, row.text, row.state], ["agent", "agent", `Title ${n}`, `Body ${n}`, "waiting"]);
+			assert.equal(Object.hasOwn(row, "receipt"), false);
+		}
+		assert.equal(Object.keys((await proposalDoc()).items).length, 24);
+	});
+
+	await t.test("a proposal-only commit republishes when only the device's prefix changes", async () => {
+		reset();
+		for (let i = 1; i <= 21; i++) assert.equal((await writeProposal({ title: `Title ${i}`, text: `Body ${i}` })).isError, undefined);
+		await commit(async (tx) => { (await proposalsIn(tx)).items.q1!.list = "pi2:missing"; });
+		const mac = await event("mac"), device = await event("device");
+		assert.equal(mac.length, 20);
+		assert.equal(mac.at(-1)?.id, "q20");
+		assert.equal(device.length, 20);
+		assert.equal(device.at(-1)?.id, "q21");
+		await setImmediate(); // Drain the setup broadcasts before changing only the proposal.
+		const previous = events.at(-1), count = events.length;
+		const teamsBefore = await snapshot(Teams), projectsBefore = await snapshot(Projects);
+		await commit(async (tx) => { (await proposalsIn(tx)).items.q21!.text = "A changed device row"; });
+		await setImmediate();
+		assert.deepEqual(await snapshot(Teams), teamsBefore);
+		assert.deepEqual(await snapshot(Projects), projectsBefore);
+		assert.deepEqual(await event("mac"), mac);
+		assert.deepEqual(await event("device"), [...device.slice(0, -1), { ...device.at(-1), text: "A changed device row" }]);
+		assert.equal(events.length, count + 1, "the proposal change alone sends the event");
+		assert.deepEqual(events.at(-1), previous, "the Mac's event did not change");
+	});
+
+	await t.test("a row too large even for an empty part leaves room for the next row", async () => {
+		reset();
+		assert.equal((await writeProposal(input)).isError, undefined);
+		await commit(async (tx) => { (await proposalsIn(tx)).items.q1!.callId = "x".repeat(256 * 1024); });
+		assert.equal((await writeProposal({ title: "Second", text: "It fits." })).isError, undefined);
+		for (const viewer of ["mac", "device"] as const) assert.deepEqual((await event(viewer)).map(({ id, text }) => [id, text]), [["q2", "It fits."]]);
+		assert.equal(Object.keys((await proposalDoc()).items).length, 2, "a row omitted from the event is still kept");
+	});
+
+	await t.test("a device masks whole words before its exact UTF-8 budget, including a match split by home scrubbing", async () => {
+		reset();
+		const key = "ghp_" + "a".repeat(36), masked = maskForDevice(key);
+		assert.notEqual(masked, key, "fixture uses a recognized key shape, not a real key");
+		assert.ok(masked.length < key.length);
+		const budget = 256 * 1024;
+		const bytes = (rows: unknown[]) => Buffer.byteLength(JSON.stringify(rows));
+		for (let i = 0; i < 4; i++) assert.equal((await writeProposal({ title: input.title, text: "界".repeat(20_000) })).isError, undefined);
+		assert.equal((await writeProposal({ title: "Last", text: "a" })).isError, undefined);
+		const initial = await event("device");
+		const room = budget - bytes(initial) + 1 - Buffer.byteLength(masked);
+		const padding = "界".repeat(Math.floor(room / 3)) + "a".repeat(room % 3);
+		await commit(async (tx) => { (await proposalsIn(tx)).items.q5!.text = padding + key; });
+		const mac = await event("mac"), device = await event("device");
+		assert.equal(mac.length, 4, "the unmasked whole row does not fit");
+		assert.equal(bytes(device), budget);
+		assert.equal(device[4]?.text, padding + masked, "cutting to the remaining budget first would split the key");
+		await commit(async (tx) => { (await proposalsIn(tx)).items.q5!.text = padding + "a" + key; });
+		assert.equal((await writeProposal({ title: "Later", text: "Short" })).isError, undefined);
+		assert.deepEqual((await event("device")).map(({ id }) => id), ["q1", "q2", "q3", "q4"], "a displayable row one byte over ends the prefix, even if a later row fits");
+
+		reset();
+		const saved = process.env.HOME;
+		process.env.HOME = key.slice(0, 9);
+		try {
+			assert.equal((await writeProposal({ title: key, text: `~ ${key}` })).isError, undefined);
+			const [local] = await event("mac"), [remote] = await event("device");
+			assert.deepEqual([local?.title, local?.text], [`~${key.slice(9)}`, `~ ~${key.slice(9)}`]);
+			assert.deepEqual([remote?.title, remote?.text], [masked, `~ ${masked}`]);
+			assert.doesNotMatch(JSON.stringify(remote), /HomeAt|receipt/u);
+			assert.equal((await writeProposal({ title: "\ud800🙂", text: "🙂\udfff" })).isError, undefined);
+			assert.equal((await proposalDoc()).items.q2!.title, "\ud800🙂");
+			for (const viewer of ["mac", "device"] as const) {
+				const [, row] = await event(viewer);
+				assert.deepEqual([row?.title, row?.text], ["\ufffd🙂", "🙂\ufffd"]);
+			}
+		} finally {
+			if (saved === undefined) delete process.env.HOME;
+			else process.env.HOME = saved;
+		}
 	});
 
 	await t.test("stopping clears the MCP dispatch check", async () => {
