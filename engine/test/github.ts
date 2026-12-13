@@ -3059,6 +3059,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 								doc.steps.staged = (doc.steps.staged ?? 0) + 1;
 								// A probe's staging is refused, so it leaves no receipt, but says the notes it would have staged.
 								if (one.probe) one.staging = result.item.notes.map(note => [note.by.kind, note.text]);
+								// Whose the staged item is, before and after: its holder, filer and notes' authors.
+								if (one.whole) one.wholeStaged = [result.before, result.item].map(whose);
 								if (one.failApplied || one.probe) throw new Error("not public: staging failed");
 								return one.change === undefined ? undefined : { change: one.change };
 							} };
@@ -3080,18 +3082,19 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							if (one.after.drift) await drift();
 							else throw new Error("not public: the answer was lost");
 						};
+						const whose = (item) => item == null ? null : { holder: item.takenBy?.agentId ?? null, filedBy: item.filedBy.kind === "agent" ? item.filedBy.agentId : item.filedBy.kind, notes: item.notes.map(note => [note.by.kind, note.text]) };
 						const before = await staged(), target = { project: site.target.project, list: one.list ?? list, owner: one.owner ?? site.target.owner };
 						const by = one.by === "person" ? { kind: "person" } : one.by === "other" ? { kind: "agent", agentId: "worker-c", conversationId: 93 } : { kind: "agent", agentId: "worker-b", conversationId: 92 };
 						let ran;
 						try {
 							const item = await checkedWrites.lists(one.unwritten ? undefined : writing).apply(target, one.op ?? "note", one.number === undefined ? 7 : one.number, by, one.args ?? { text: one.text ?? "A checked note" });
-							ran = one.op === "edit" ? { id: item.id, title: item.title, text: item.text, ...(one.filer ? { filedBy: item.filedBy } : {}) } : one.op === "classify" ? { id: item.id, tier: item.tier }
+							ran = one.op === "edit" ? { id: item.id, title: item.title, text: item.text, ...(one.filer ? { filedBy: item.filedBy } : {}) } : one.op === "classify" ? { id: item.id, tier: item.tier, ...(one.whole ? { whose: whose(item) } : {}) }
 								: stated ? { id: item.id, state: item.state, holder: item.takenBy?.agentId ?? null, notes: item.notes.map(note => [note.by.kind, note.text]) }
 								: { id: item.id, notes: item.notes.map(note => [note.by.kind, note.text]) };
 						} catch (error) { ran = { refused: error.message }; }
 						finally { globalThis.afterGh = undefined; globalThis.mirrorAs = undefined; }
 						const kept = call === undefined ? undefined : await workReceiptOf(call);
-						out.push({ ...ran, ...(one.probe ? { staging: one.staging ?? null } : {}), seen, staged: await staged() - before,
+						out.push({ ...ran, ...(one.probe ? { staging: one.staging ?? null } : {}), ...(one.whole ? { wholeStaged: one.wholeStaged ?? null, wholeReceipt: whose(kept?.item) } : {}), seen, staged: await staged() - before,
 							receipt: kept === undefined ? null : { list: kept.list ?? null, listName: kept.listName ?? null, change: kept.change ?? null, notes: kept.item?.notes.length ?? null, ...(one.op === "classify" ? { tier: kept.item?.tier ?? null } : {}), ...(stated ? { state: kept.item?.state ?? null } : {}) } });
 					}
 					reply = JSON.stringify(out);
@@ -5452,6 +5455,34 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual([out[3]!.notes, out[3]!.staged], [[...others, agent("A checked note")], 1], "the take is the deciding commit's ledger's, whatever the mirror holds");
 			assert.deepEqual(sent(from).map(([args]) => args.at(-1)), [noteBody("own-note-mirror")], "only the new note is posted");
 			step("a note run again leaves out only its own note as posted: a copy of it is the person's, the note edited since is its one note as GitHub has it, and two copies of one whose answer was lost stay unconfirmed");
+
+			// A classify's item (T1 of #1639's review): who holds #7, who filed it and who wrote each note are the deciding
+			// commit's own ledger's word, as a note's are, in what it answers, stages and keeps as its receipt alike. A mirror
+			// that has not read the take, names another holder, has not read a note, or names another filer changes none of it.
+			const filing = "1111222233334444", forge = { kind: "agent" as const, agentId: "forge-b", conversationId: 94 };
+			await seedLedger((entry) => {
+				entry.intents[filing] = { id: filing, action: "issue.create", args: { by: forge, title: "Seven", body: "" }, at: 1, state: "done", result: { number: 7, url: `https://github.com/${bName}/issues/7` },
+					origin: bOrigin, created: { repository: bRepo, kind: "issue", number: 7, author: "agent" } };
+			});
+			const bodyBefore = issueOf({ repos: repos() }).body;
+			changeStandIn((whole) => { issueOf(whole).body = `Filed words\n\n<!-- pi2:${filing} -->`; });
+			type Whose = { holder: string | null; filedBy: string; notes: [string, string][] };
+			const classified = async (list: object[]) => (await runs(list.map((one) => ({ op: "classify", role: { lead: true }, whole: true, ...one })))) as (Ran & { tier?: number | null; whose?: Whose; wholeStaged?: Whose[] | null; wholeReceipt?: Whose | null })[];
+			const [staleTake, otherTake, staleNote, otherFiler] = [await newTask(), await newTask(), await newTask(), await newTask()];
+			from = calls().length;
+			const tiered = await classified([{ task: staleTake, seed: "own-classify-stale-take", mirror: { take: takeId, as: "stale" }, args: { tier: 2 } },
+				{ task: otherTake, seed: "own-classify-other-take", mirror: { take: takeId, as: "other" }, args: { tier: 1 } },
+				{ task: staleNote, seed: "own-classify-stale-note", mirror: { take: intentId("own-note-mirror", "note"), as: "stale" }, args: { tier: 3 } },
+				{ task: otherFiler, seed: "own-classify-other-filer", mirror: { take: filing, as: "other" }, args: { tier: null } }]);
+			const committed: Whose = { holder: "worker-b", filedBy: "forge-b", notes: [...others, agent("A checked note")] as [string, string][] };
+			assert.deepEqual(tiered.map(({ refused, tier, whose, wholeStaged, wholeReceipt, staged }) => refused ?? [tier, whose, wholeStaged, wholeReceipt, staged]), [2, 1, 3, null].map((tier) => [tier, committed, [committed, committed], committed, 1]),
+				"what it answers, stages before and after, and keeps as its receipt are the committed ledger's, whatever the mirror holds");
+			assert.deepEqual(tiered.map(({ receipt: kept }) => kept?.notes), Array(4).fill(committed.notes.length));
+			const retiered = (add: string[], remove: string[]) => [["issue", "edit", "7", "--repo", bName, ...(add.length === 0 ? [] : ["--add-label", add.join(",")]), "--remove-label", remove.join(",")], ownerFolder];
+			assert.deepEqual(sent(from), [retiered(["tier 2"], ["tier 3"]), retiered(["tier 1"], ["tier 2"]), retiered(["tier 3"], ["tier 1"]), retiered([], ["tier 3"])], "each tier changed once, by its labels alone");
+			changeStandIn((whole) => { issueOf(whole).body = bodyBefore; });
+			await seedLedger((entry) => { delete entry.intents[filing]; });
+			step("a checked classify answers, stages and keeps the holder, filer and notes' authors of its deciding commit's ledger, never a stale or replaced mirror's");
 
 			// A wait's or a block's reason edited on GitHub since it was posted, still at the address its intent recorded (P4c13):
 			// run again, the call stages that one reason as GitHub has it, where it is, never beside it in the words it posted.

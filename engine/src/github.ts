@@ -1621,8 +1621,10 @@ function tierBeforeChange(intent: Intent | undefined, id: number, tier: WorkItem
  * a second tier label can hide. A claimed change is observed by its record, never sent again, even when the issue
  * already reads as asked. What the item read as before is the record's (`tierBeforeChange`), so a call run again
  * stages the change it made rather than none; a real no-op stages no change, writes nothing and reads nothing again.
- * The item staged and answered is the issue as this call read it with the tier asked for: the task's evidence. The
- * list read again afterwards is the display's, and never stands in for it.
+ * The item staged and answered is the issue as this call read it with the tier asked for: the task's evidence. Who
+ * holds it, who filed it and who wrote each note are the deciding commit's own ledger's word (`ledgerIn`), as a note's
+ * are, never the mirror's, so the receipt and the staging agree with what is committed. The list read again afterwards
+ * is the display's, and never stands in for it.
  */
 async function checkedClassify(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
 	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
@@ -1635,9 +1637,9 @@ async function checkedClassify(site: GithubListSite, id: number | null, by: Who,
 		if (kept !== undefined) return kept;
 	}
 	const issue = await checkedIssue(site, id);
-	await readMirror();
 	const now = await commit(async (tx) => {
-		const item = issueItem(issue, ledgerOf(site).intents);
+		// Who holds it, filed it and wrote each note is this commit's own ledger's word, never the mirror's, which may be older or another's.
+		const item = issueItem(issue, (await ledgerIn(tx, site)).intents);
 		await checkedTransitionIn(tx, site, writing, item, "classify", by, agentName);
 		return item;
 	});
@@ -1753,6 +1755,8 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 		if (labelled.claimed && (was === undefined || (!noted.claimed && said !== undefined))) await otherwise(labelsStep, "issue.labels");
 		const issue = await checkedIssue(site, id);
 		const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(PAUSE_STEP);
+		// Not for the decision, which reads its own commit's ledger. Kept since a claimed reason still pending is looked for
+		// next (`replayChecked`), and `look` weighs a comment against the mirror's ledger (`intentsOf`): this is its read.
 		await readMirror();
 		const decided = await commit(async (tx) => {
 			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
@@ -1875,6 +1879,7 @@ async function checkedResume(site: GithubListSite, id: number | null, by: Who, a
 		const was = labelled.claimed ? stateBeforeChange(labelled.intent, id, "in_progress") : undefined;
 		if (labelled.claimed && (was === undefined || !noted.claimed)) await otherwise(labelsStep, "issue.labels");
 		const issue = await checkedIssue(site, id);
+		// Not for the decision, as a wait's is not: the mirror's ledger is what `look` weighs a claimed line still pending against.
 		await readMirror();
 		before = await commit(async (tx) => {
 			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
