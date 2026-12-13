@@ -1605,12 +1605,13 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
 		await run([940]);
 		const part = leadAnsweredPart(maskForDevice);
-		const view = (viewer: TeamsViewer, options: { mask?: (text: string) => string; now?: number; project?: string; row?: (row: TeamsRow) => TeamsRow } = {}) => commit(async (tx) => {
+		// The Mac's and a device's reads keep their list type; only the socket's is undefined (checked below).
+		const view = (viewer: Exclude<TeamsViewer, "socket">, options: { mask?: (text: string) => string; now?: number; project?: string; row?: (row: TeamsRow) => TeamsRow } = {}) => commit(async (tx) => {
 			const row = (await teamsEventIn(tx, viewer, false)).projects[projectId]!;
 			const read = options.mask === undefined && options.now === undefined ? part : leadAnsweredPart(options.mask ?? maskForDevice, () => options.now ?? Date.now());
 			return read(tx, viewer, options.project ?? projectId, options.row?.(row) ?? row);
 		});
-		const needsOf = async (viewer: TeamsViewer, options?: Parameters<typeof view>[1]) => (await view(viewer, options)).map(({ need }) => need);
+		const needsOf = async (viewer: Exclude<TeamsViewer, "socket">, options?: Parameters<typeof view>[1]) => (await view(viewer, options)).map(({ need }) => need);
 		const setName = (name: string) => commit(async (tx) => { (await tx.doc(Agents)).agents.forge!.name = name; });
 		// Synthetic key shapes across each cut: what is cut first and masked after keeps a part of the key.
 		const key = (c: string) => `ghp_${c.repeat(36)}`;
@@ -1638,7 +1639,17 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 			{ need: second, ...common, askedBy: "Forge", answer: `${pair.slice(0, 1_999)}…`, at: at(second) },
 			{ need: first, ...common, askedBy: name.slice(0, 100), answer: macFirst, at: at(first) },
 		]);
-		assert.deepEqual(await view("socket"), mac);
+		// A script on the socket: no part at all, decided before the commit, a receipt, the row, the clock or the mask is read.
+		const untouched = <T extends object>(what: string) => new Proxy({} as T, { get: (_target, key) => assert.fail(`the socket's read touched ${what}.${String(key)}`) });
+		const blind = leadAnsweredPart(() => assert.fail("the socket's read masked"), () => assert.fail("the socket's read asked the clock"));
+		for (const read of [part, blind]) {
+			const socket: Promise<undefined> = read(untouched<Tx>("tx"), "socket", projectId, untouched<TeamsRow>("row"));
+			assert.equal(await socket, undefined);
+			const anyViewer: TeamsViewer = "socket";
+			assert.equal(await read(untouched<Tx>("tx"), anyViewer, "elsewhere", untouched<TeamsRow>("row")), undefined, "as a viewer of the union type");
+		}
+		assert.deepEqual(await commit(async (tx) => part(tx, "socket", projectId, (await teamsEventIn(tx, "socket", false)).projects[projectId]!)), undefined);
+		assert.deepEqual(await view("mac"), mac, "the Mac's read is as it was after the socket's");
 		const device = await view("device");
 		assert.deepEqual(device, [
 			{ need: second, kind: "question", question: "Merge now?", askedBy: "Forge", lead, team, confirmedName: "Renamed", answer: `${"b".repeat(1_984)} [key hidden]-…`, at: at(second) },
@@ -1723,9 +1734,29 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		});
 		const newest = Array.from({ length: 100 }, (_, i) => `n${399 - i}`);
 		for (const viewer of ["mac", "device"] as const) assert.deepEqual(await needsOf(viewer, { now }), newest);
+		// The cut-off as it holds today, read at a given time: a row exactly 7 days old and one at that time are shown; one a
+		// millisecond older, or dated after it (a clock put back), is not, until the time given reaches it. Nothing sends the
+		// event again as a row ages out or comes due: that expiry is the next part's.
 		await commit(async (tx) => {
 			const doc = await needsIn(tx);
-			for (const key of Object.keys(doc.leadReceipts!)) if (key.startsWith("limit-") || key === "old" || key === "future") delete doc.leadReceipts![key];
+			for (const key of Object.keys(doc.leadReceipts!)) if (key.startsWith("limit-")) delete doc.leadReceipts![key];
+			const receipt = doc.leadReceipts!.old!;
+			doc.leadReceipts!.edgeOld = { ...receipt, row: { ...receipt.row, need: "n502", at: now - 7 * 86_400_000 } };
+			doc.leadReceipts!.edgeNow = { ...receipt, row: { ...receipt.row, need: "n503", at: now } };
+		});
+		for (const viewer of ["mac", "device"] as const) {
+			assert.deepEqual(await needsOf(viewer, { now }), ["n503", second, first, "n502"], `both edges in, past either out (${viewer})`);
+			assert.deepEqual(await needsOf(viewer, { now: now + 1 }), ["n501", "n503", second, first], `the future row once due, the oldest gone (${viewer})`);
+			assert.deepEqual(await needsOf(viewer, { now: now - 1 }), [second, first, "n502", "n500"], `a row at a later time not yet shown, the cut-off's edge with it (${viewer})`);
+		}
+		for (const at of [now, now + 1, now + 8 * 86_400_000]) {
+			const read = leadAnsweredPart(maskForDevice, () => at);
+			assert.equal(await commit(async (tx) => read(tx, "socket", projectId, (await teamsEventIn(tx, "socket", false)).projects[projectId]!)), undefined, `the socket at ${at - now}`);
+		}
+		assert.deepEqual(await needsOf("mac", { now: now + 8 * 86_400_000 }), [], "all aged out when read 8 days on");
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			for (const key of Object.keys(doc.leadReceipts!)) if (["old", "future", "edgeOld", "edgeNow"].includes(key)) delete doc.leadReceipts![key];
 			const cut = Object.values(doc.leadReceipts!).find(({ row }) => row.need === first)!;
 			const { whole: _cut, ...legacyCut } = cut;
 			const { whole: _short, ...legacyShort } = Object.values(doc.leadReceipts!).find(({ row }) => row.need === second)!;
@@ -1861,13 +1892,20 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 	// Cutover's wiring, tried here alone and taken off after: the part in the real event producer, its row made by the real
 	// handler's claim, never written by hand. Each reference, bound and legacy case of the part is the test above's.
 	await t.test("the answered part, wired for this test, through the real event to the Mac and a device after the real handler", async () => {
-		const events = () => commit(async (tx) => ({ mac: await teamsEventIn(tx, "mac"), device: await teamsEventIn(tx, "device") }));
+		const events = () => commit(async (tx) => ({ mac: await teamsEventIn(tx, "mac"), device: await teamsEventIn(tx, "device"), socket: await teamsEventIn(tx, "socket") }));
 		const answeredOf = (event: TeamsEvent) => event.projects[projectId]?.answered;
+		// A script on the socket is sent the Mac's tree with the part left out, never a property, not even an empty one.
+		const noPart = (shown: { mac: TeamsEvent; socket: TeamsEvent }, why: string) => {
+			for (const row of Object.values(shown.socket.projects)) assert.ok(!Object.hasOwn(row, "answered"), `${why}: the socket's row has no answered`);
+			const withoutPart = structuredClone(shown.mac);
+			for (const row of Object.values(withoutPart.projects)) delete row.answered;
+			assert.deepEqual(shown.socket, withoutPart, `${why}: the socket's event is the Mac's without it`);
+		};
 		const unwire = wireTeamsPartIn("answered", leadAnsweredPart(maskForDevice));
 		try {
 			await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
 			await run([960]);
-			const parts = async () => { const { mac, device } = await events(); return { mac: answeredOf(mac), device: answeredOf(device) }; };
+			const parts = async () => { const { mac, device, socket } = await events(); noPart({ mac, socket }, "parts"); return { mac: answeredOf(mac), device: answeredOf(device) }; };
 			assert.deepEqual(await parts(), { mac: [], device: [] }, "nothing answered yet");
 
 			// A synthetic key across the cut: masked whole for the device, then cut; the Mac's stored words, cut.
@@ -1882,6 +1920,8 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 			assert.deepEqual(receipt?.whole, { answer: words }, "the whole words are kept privately");
 			const row = { need: id, kind: "question", question: "Merge now?", askedBy: "Forge", lead, team, confirmedName: "Renamed", at: receipt!.row.at };
 			const shown = await events();
+			noPart(shown, "answered once");
+			assert.ok(Object.keys(shown.socket.projects).includes(projectId), "the socket still has the project's row");
 			assert.deepEqual(answeredOf(shown.mac), [{ ...row, answer: `${"a".repeat(1_990)} ghp_AAAA…` }]);
 			assert.deepEqual(answeredOf(shown.device), [{ ...row, answer: `${"a".repeat(1_990)} [key hid…` }]);
 			const deviceLine = JSON.stringify(answeredOf(shown.device));
@@ -1909,6 +1949,7 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 			assert.deepEqual(await events(), shown);
 			await changeTree(({ teams }) => { teams[team]!.madeBy = { kind: "unreadable" } as never; });
 			const partial = await events();
+			noPart(partial, "a team the device is not sent");
 			assert.ok(partial.mac.projects[projectId]!.teams.some((one) => one.id === team));
 			assert.ok(!partial.device.projects[projectId]!.teams.some((one) => one.id === team));
 			assert.deepEqual(answeredOf(partial.mac), answeredOf(shown.mac));
@@ -1919,14 +1960,15 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 			// The preview off: nothing of teams, so no part, for either.
 			await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
 			const off = { event: "teams", preview: false, projects: {} };
-			assert.deepEqual(await events(), { mac: off, device: off });
+			assert.deepEqual(await events(), { mac: off, device: off, socket: off });
 			await preview();
 			assert.deepEqual(await parts(), { mac: answeredOf(shown.mac), device: answeredOf(shown.device) });
 		} finally {
 			unwire();
 		}
 		const after = await events();
-		assert.deepEqual([answeredOf(after.mac), answeredOf(after.device)], [undefined, undefined], "unwired again");
+		assert.deepEqual([answeredOf(after.mac), answeredOf(after.device), answeredOf(after.socket)], [undefined, undefined, undefined], "unwired again");
+		noPart(after, "unwired");
 	});
 }));
 

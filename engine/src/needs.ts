@@ -1029,9 +1029,25 @@ function answeredForDevice(receipt: Readonly<LeadReceipt>, mask: (text: string) 
  * go before the 7 days and 100 rows bound, and each row is built field by field. A device's words are masked with the
  * device sanitizer given (teamtool.ts's `maskForDevice`, passed in to keep needs.ts out of an import cycle) before
  * they are cut; the Mac's are the stored ones. Delivered answers, status and replay are not read or changed.
+ *
+ * A connection on the engine's socket that is not the Mac's own app (a script) is no recipient of it: its part is
+ * undefined, so its row has no `answered` at all, neither the Mac's rows nor an empty list, and it is decided before
+ * anything is read (no receipt, no clock, no mask). Each other recipient's type stays a list.
  */
-export function leadAnsweredPart(mask: (text: string) => string, now: () => number = Date.now) {
-	return (tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[]> => answeredRowsIn(tx, async (receipt) => {
+export function leadAnsweredPart(mask: (text: string) => string, now: () => number = Date.now): AnsweredPartRead {
+	return ((tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[] | undefined> => viewer === "socket"
+		? Promise.resolve(undefined)
+		: answeredFor(tx, viewer, projectId, row, mask, now)) as AnsweredPartRead;
+}
+
+export type AnsweredPartRead = {
+	(tx: Tx, viewer: "socket", projectId: string, row: Readonly<TeamsRow>): Promise<undefined>;
+	(tx: Tx, viewer: Exclude<TeamsViewer, "socket">, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[]>;
+	(tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[] | undefined>;
+};
+
+function answeredFor(tx: Tx, viewer: Exclude<TeamsViewer, "socket">, projectId: string, row: Readonly<TeamsRow>, mask: (text: string) => string, now: () => number): Promise<AnsweredRow[]> {
+	return answeredRowsIn(tx, async (receipt) => {
 		if (!(await answeredShownIn(tx, viewer, projectId, row, receipt))) return;
 		const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = receipt.row;
 		const words = viewer === "device" ? answeredForDevice(receipt, mask)
