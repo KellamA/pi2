@@ -5,20 +5,23 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { checkAnswer, claim, GONE, Needs, needs, registeredNeedItems, withdrawNeed, type NeedDeviceProof, type NeedsDoc } from "../src/needs.ts";
+import { checkAnswer, claim, GONE, Needs, needs, registeredNeedItems, teamsNeedsYouTool, withdrawNeed, type NeedDeviceProof, type NeedsDoc } from "../src/needs.ts";
+import { Projects, projects } from "../src/projects.ts";
 import { Agents, Inbox, Library } from "../src/state.ts";
-import { deviceSeesIn, Teams } from "../src/teams.ts";
+import { deviceSeesIn, putTeam, Teams } from "../src/teams.ts";
+import type { TeamCaller, TeamWriteSite } from "../src/teamtool.ts";
 import { askWakeupIn, defineWakeKind, deleteWakeupIn, disallowWakeups, saveWakeupIn, shownOf, wakeKind, Wakeups, type WakeDraft, type WakeUp } from "../src/wakeups.ts";
-import { putWorkWakeCardIn, registerWorkWakeCardsForFixture } from "../src/workeventcards.ts";
+import { putWorkWakeCardIn, registerWorkWakeCardsForFixture, workWakeProposalRules } from "../src/workeventcards.ts";
 import type { WorkWakeSpec } from "../src/workeventdelta.ts";
 import { bindLocalWorkSiteIn } from "../src/workeventlocal.ts";
 import { makeWorkWakeKind } from "../src/workevents.ts";
-import { lead, otherLead, projectId, projectIn, scope, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
+import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, scope, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
 
 const gitSpec: WorkWakeSpec = { list: "gh:example/project", events: ["labelAdded", "itemOpened", "pullOpened"] };
 const localSpec: WorkWakeSpec = { list: `pi2:${team}`, events: ["itemOpened"] };
-const settings: WakeDraft = { ...scope, title: "  Poll the work list  ", words: "  Compare the new work.\n👀\n", kind: "work",
-	spec: gitSpec, every: 13, tell: "fired", on: true };
+const input = { title: "  Poll the work list  ", words: "  Compare the new work.\n👀\n", kind: "work",
+	spec: gitSpec, every: 13, tell: "fired", on: true } as const;
+const settings: WakeDraft = { ...scope, ...input };
 const answer = { kind: "workWake", revision: 1, allow: true } as const;
 const deny = { ...answer, allow: false };
 const gone = { message: GONE };
@@ -33,7 +36,7 @@ let owner = "owner";
 let duringBind: ((tx: Tx) => Promise<void>) | undefined;
 const kind = makeWorkWakeKind({
 	async bindIn(tx, { list }, target) {
-		if (list === localSpec.list) {
+		if (list.startsWith("pi2:")) {
 			const site = await bindLocalWorkSiteIn(tx, target, list);
 			if (site) return { digest: site.owner, handle: site };
 			throw new Error("List no longer available");
@@ -72,18 +75,25 @@ async function setup({ commit, read, preview, restart }: Parameters<Parameters<t
 		return receipt;
 	};
 	const ask = (edits?: Partial<WakeDraft>) => commit((tx) => askIn(tx, edits));
-	const row = async (id: string) => (await read().snapshot(Wakeups, context))?.items[id];
+	const wakes = () => read().snapshot(Wakeups, context);
+	const row = async (id: string) => (await wakes())?.items[id];
 	const waiting = async () => (await read().snapshot(Needs, context) as NeedsDoc | undefined)?.registeredItems ?? {};
-	// Start only the Needs fixture, for its stored-card projection and claim path.
-	const projectCards = async () => {
+	// Use isolated feature state for projection, claim, and (when requested) the proposer-facing tool.
+	const projectCards = async (forTool = false) => {
 		const library = (await read().snapshot(Library, context))!, { agents } = (await read().snapshot(Agents, context))!;
-		const host = { inbox: new Inbox() } as Host;
+		const host = { inbox: new Inbox(), conversations: () => library.conversations } as Host;
 		const engine = { harness: read, context: () => context, library: () => library, agents: () => agents,
 			broadcast() {}, log() {} } as unknown as Engine;
+		if (forTool) await projects(host, engine).start!();
 		await needs(host, engine).start!();
 		return registeredNeedItems();
 	};
-	return { ids, commit, restart, target, author, pendingIn, cardIn, ask, row, waiting, projectCards };
+	const caller = { ...scope, agentId: lead, watcher: false };
+	const propose = (callId: string, to = team, edits: Record<string, unknown> = {}, from: TeamCaller = caller, conversationId = ids.current) => {
+		const proposal = { kind: "wakeup", teamId: to, wakeup: { ...input, ...edits } };
+		return workWakeProposalRules.run(from, { action: "propose", proposal }, { api: read(), context, conversationId, callId } as unknown as TeamWriteSite);
+	};
+	return { ids, commit, restart, target, author, pendingIn, cardIn, ask, wakes, row, waiting, projectCards, caller, propose };
 }
 
 test("a person's full save needs no card; a saved draft and its card cannot enable the wake", () => fixture(async (f) => {
@@ -370,4 +380,116 @@ test("a hidden card is gone to a device, and even a visible card grants no devic
 	assert.equal(seen, 4);
 	assert.deepEqual(await f.row(receipt.wakeupId), before);
 	assert.deepEqual(await f.waiting(), waiting);
+}));
+
+const topCaller: TeamCaller = { projectId, team: projectId, agentId: top, watcher: false };
+const proposalId = ({ text }: { text: string }) => /^Proposed wake-up: see card (n\d+)\.$/u.exec(text)![1]!;
+
+test("an own-team proposal persists only its exact attributed card; replay and saved-card paths cannot install it", () => fixture(async (f) => {
+	const agentName = "Own-team author";
+	await f.commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.name = agentName; });
+	const { text } = await f.propose("own-call");
+	const id = proposalId({ text });
+	await f.restart();
+	const waiting = await f.waiting(), stored = waiting[id];
+	assert.ok(stored?.kind === "workWake");
+	const { data, createdAt } = stored;
+	const wake = { ...input, ...scope, on: false };
+	const card = { revision: 1, teamId: team, lead, wakeupId: "u1", wakeupTitle: input.title,
+		words: input.words, every: input.every, tell: "fired", spec: gitSpec };
+	const proposer = { team, agentId: lead, agentName, conversationId: f.ids.current };
+	const binding = await f.commit(async (tx) => (await kind.binding(tx, gitSpec, f.target)).digest);
+	assert.deepEqual(stored, { id, projectId, conversationId: f.ids.current, callId: "own-call", createdAt, kind: "workWake",
+		data: { card, target: f.ids.current, shown: shownOf(wake), binding, generation: null, proposer, draft: { wake, from: f.caller } } });
+	assert.deepEqual(await f.projectCards(true), [{ ...card, id, projectId, conversationId: f.ids.current,
+		rootConversationId: f.ids.current, title: "Lead conversation title", rootTitle: "Lead conversation title",
+		agentId: lead, agentName, blocking: false, createdAt, kind: "workWake" }]);
+	assert.deepEqual(await f.wakes(), { items: {}, next: 2 });
+	assert.deepEqual(await f.propose("own-call"), { text });
+	await assert.rejects(f.propose("own-call", team, {}, topCaller, f.ids.root), changed);
+	await assert.rejects(f.propose("own-call", team, { spec: { ...gitSpec, events: [...gitSpec.events].reverse() } }), changed);
+	owner = "new-owner";
+	await assert.rejects(f.propose("own-call"), changed);
+	owner = "owner";
+	for (const decision of [answer, deny]) await assert.rejects(claim(id, decision), gone);
+	const receipt = { id, ...scope, wakeupId: card.wakeupId, lead, revision: card.revision, shown: data.shown, binding };
+	assert.equal(await f.commit((tx) => askWakeupIn(tx, card.wakeupId, receipt, card.revision)), false);
+	const tool = teamsNeedsYouTool(), api = { conversationId: f.ids.current } as never;
+	const list = await tool.execute({ action: "list" }, api, context);
+	assert.ok(!list.isError && !JSON.stringify(list).includes(id));
+	assert.ok((await tool.execute({ action: "withdraw", id }, api, context)).isError);
+	assert.deepEqual(await f.waiting(), waiting);
+	const saved = await f.commit((tx) => saveWakeupIn(tx, { ...settings, spec: localSpec }));
+	assert.equal(saved.wakeup.id, "u2");
+	assert.equal(await f.row(card.wakeupId), undefined);
+}));
+
+test("only own or immediately lower live teams can be proposed to, never the top", () => fixture(async (f) => {
+	const provision = (above: string) => f.commit((tx) => putTeam(tx, { ...otherTeamFixture(f.ids), above }));
+	const otherList = { ...localSpec, list: `pi2:${otherTeam}` };
+	await provision(team);
+	for (const call of [
+		() => f.propose("top", projectId),
+		() => f.propose("top-self", projectId, {}, topCaller, f.ids.root),
+		() => f.propose("grandchild", otherTeam, { spec: otherList }, topCaller, f.ids.root),
+		() => f.propose("up", team, { spec: localSpec }, { ...f.caller, team: otherTeam, agentId: otherLead }, f.ids.other),
+		() => f.propose("earlier", team, {}, f.caller, f.ids.earlier),
+		() => f.propose("wrong-caller", team, {}, topCaller),
+		() => f.propose("wrong-project", team, {}, { ...f.caller, projectId: "different-project" }),
+	]) await assert.rejects(call(), changed);
+	const childId = proposalId(await f.propose("child", otherTeam, { spec: otherList }));
+	const child = (await f.waiting())[childId];
+	assert.equal(child?.kind, "workWake");
+	assert.equal(child.conversationId, f.ids.other);
+	assert.equal(child.data.card.lead, otherLead);
+	assert.deepEqual(child.data.proposer, { team, agentId: lead, agentName: lead, conversationId: f.ids.current });
+	const direct = proposalId(await f.propose("direct", team, { spec: localSpec }, topCaller, f.ids.root));
+	assert.deepEqual(Object.keys(await f.waiting()), [childId, direct]);
+	await provision(projectId);
+	await assert.rejects(f.propose("sibling", otherTeam, { spec: otherList }), changed);
+	await assert.rejects(f.propose("child", otherTeam, { spec: otherList }), changed);
+	assert.deepEqual(await f.wakes(), { items: {}, next: 3 });
+}));
+
+test("proposal rechecks full proposer and target standing after binding; refusal rolls back the commit", () => fixture(async (f) => {
+	await f.commit((tx) => putTeam(tx, otherTeamFixture(f.ids)));
+	const edits = [
+		async (tx: Tx) => { (await tx.doc(Library)).conversations[f.ids.root]!.access = "read"; },
+		async (tx: Tx) => { (await tx.doc(Agents)).agents[top]!.removedAt = 1; },
+		async (tx: Tx) => { (await tx.doc(Projects)).projects[projectId]!.conversation = f.ids.earlier; },
+		async (tx: Tx) => { (await tx.doc(Teams)).preview!.on = false; },
+		async (tx: Tx) => { (await teamRowIn(tx)).paused = { at: 1, by: "person" }; },
+		async (tx: Tx) => { (await teamRowIn(tx)).removedAt = 1; },
+		async (tx: Tx) => { (await teamRowIn(tx)).above = otherTeam; },
+		async (tx: Tx) => { Object.assign(await teamRowIn(tx), { conversation: f.ids.earlier, earlier: [f.ids.current] }); },
+	];
+	for (const edit of edits) {
+		let reached = false;
+		duringBind = async (tx) => { reached = true; await edit(tx); };
+		await assert.rejects(f.propose("drift", team, {}, topCaller, f.ids.root), changed);
+		assert.ok(reached, "the refusal followed a successful pre-bind standing check");
+		assert.deepEqual(await f.waiting(), {});
+		assert.equal(await f.wakes(), undefined, "refusal did not even reserve an id");
+	}
+	duringBind = undefined;
+	assert.deepEqual(await f.propose("drift", team, {}, topCaller, f.ids.root), { text: "Proposed wake-up: see card n1." });
+}));
+
+test("proposal refuses invalid specs, unreadable lists and collisions without replacing a live row", () => fixture(async (f) => {
+	const { wakeup: live } = await f.commit((tx) => saveWakeupIn(tx, { ...settings, spec: localSpec }));
+	const before = await f.wakes();
+	for (const edits of [
+		{ id: live.id }, { projectId }, { team }, { asking: "n1" }, { kind: "command" },
+		{ tell: "found" }, { on: "true" }, { title: "" }, { words: "x".repeat(20_001) }, { every: 1.5 },
+		{ spec: { ...localSpec, extra: true } }, { spec: { ...localSpec, events: ["itemOpened", "itemOpened"] } },
+	]) await assert.rejects(f.propose("invalid", team, edits), changed);
+	await assert.rejects(f.propose("wrong-list", team, { spec: { ...gitSpec, list: "gh:example/other" } }), /Choose a readable work list/);
+	await assert.rejects(f.propose("wrong-event", team, { spec: { ...localSpec, events: ["labelAdded"] } }), /only on GitHub lists/);
+	await f.commit(async (tx) => { (await teamRowIn(tx)).list = "above"; });
+	await assert.rejects(f.propose("lost-reach", team, { spec: localSpec }), /Choose a readable work list/);
+	assert.deepEqual(await f.wakes(), before);
+	await f.commit(async (tx) => { (await tx.doc(Wakeups)).next = 1; });
+	await assert.rejects(f.propose("collision"), changed);
+	assert.deepEqual(await f.wakes(), { items: { [live.id]: live }, next: 1 });
+	assert.deepEqual(await f.waiting(), {});
 }));
