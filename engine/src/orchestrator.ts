@@ -428,18 +428,11 @@ export async function summaryState(tx: Tx, conversationId: number): Promise<stri
 	return stateText(await snapshotOf(tx, project, doc.news[project.id] ?? [], Date.now()));
 }
 
-// ---- The working rows of a team below the top (15.11)
+// ---- State rows of a team below the top (15.11)
 
-export type TeamWorkingRow = { conversation: number; agent: string; since: number; limitUntil: number | null };
-
-/**
- * Dormant, transaction-scoped read for the exact receiving conversation. Undefined without standing; a watcher gets no
- * rows. A conversation's pin is necessary but not sufficient: a missing profile or a placement disagreement never
- * makes a worker visible. The whole eligible list is ordered here; only a future renderer should apply the display cap.
- */
-export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<TeamWorkingRow[] | undefined> {
+async function teamStateReceiverIn(tx: Tx, conversationId: number) {
 	if (!Number.isSafeInteger(conversationId) || conversationId <= 0) return;
-	const receiver = async () => {
+	try {
 		if (!await tx.conversation(conversationId as unknown as ConversationId)) return;
 		const standing = await wakeTargetIn(tx, conversationId);
 		// Wake routing follows Start Fresh; a state read never substitutes the new conversation for the one it was asked for.
@@ -449,8 +442,21 @@ export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<Tea
 		const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
 		if (!preview || entry === undefined) return;
 		return { projectId, team, lead, entry, watcher: await isWatcher(team, tx) };
-	};
-	const site = await receiver().catch(() => undefined); // Unreadable standing gives no state.
+	} catch {
+		// Unreadable standing gives no state.
+		return undefined;
+	}
+}
+
+export type TeamWorkingRow = { conversation: number; agent: string; since: number; limitUntil: number | null };
+
+/**
+ * Dormant, transaction-scoped read for the exact receiving conversation. Undefined without standing; a watcher gets no
+ * rows. A conversation's pin is necessary but not sufficient: a missing profile or a placement disagreement never
+ * makes a worker visible. The whole eligible list is ordered here; only a future renderer should apply the display cap.
+ */
+export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<TeamWorkingRow[] | undefined> {
+	const site = await teamStateReceiverIn(tx, conversationId);
 	if (site === undefined) return;
 	if (site.watcher) return [];
 
@@ -491,6 +497,54 @@ export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<Tea
 		working.push({ row: { conversation: id, agent, since: task.startedAt ?? meta.updatedAt, limitUntil }, createdAt: meta.createdAt });
 	}
 	return working.sort((a, b) => a.createdAt - b.createdAt || a.row.conversation - b.row.conversation).map(({ row }) => row);
+}
+
+export type TeamReportRow = { conversation: number; at: number; outcome: NonNullable<Report["ended"]>["outcome"] };
+
+/** Status only, never settlement: the full list, ordered by report time then conversation id for a later cap. */
+export async function teamReportsIn(tx: Tx, conversationId: number): Promise<TeamReportRow[] | undefined> {
+	const site = await teamStateReceiverIn(tx, conversationId);
+	if (site === undefined) return;
+	if (site.watcher) return [];
+
+	const { projectId, team, entry } = site;
+	const { projects } = await tx.doc(Projects);
+	const { conversations } = await tx.doc(Library);
+	const { agents } = await tx.doc(Agents);
+	const reports = (await tx.doc(Reports)).projects[projectId] ?? [];
+	const leadAgents = new Set([projects[projectId]!.orchestratorId, ...Object.values(entry.teams).map((row) => row.lead)]);
+	const earlier = new Set(entry.teams[team]!.earlier);
+	const parents = new Map<number, boolean>([[conversationId, true]]);
+	const ownsParent = async (id: number): Promise<boolean> => {
+		const known = parents.get(id);
+		if (known !== undefined) return known;
+		const meta = conversations[id];
+		const pin = entry.conversationTeams?.[id];
+		const own = earlier.has(id) && meta?.projectId === projectId && meta.parent === undefined && meta.deleted !== true &&
+			(pin === undefined || pin === team) && (await teamOfConversation(id, tx))?.team === team &&
+			Boolean(await tx.conversation(id as unknown as ConversationId));
+		parents.set(id, own);
+		return own;
+	};
+	// One status per run, not per conversation. A recorded delivery takes precedence over any duplicate unread row.
+	const seen = new Set(reports.filter((report) => report.delivered !== null).map((report) => report.submissionId));
+	const rows: (TeamReportRow & { submissionId: number })[] = [];
+	for (const { submissionId, conversationId: conversation, team: owner, agentId, ended } of reports) {
+		if (owner !== team || ended === null || seen.has(submissionId) || !Number.isFinite(ended.at) ||
+			(ended.outcome !== "answered" && ended.outcome !== "failed" && ended.outcome !== "stopped")) continue;
+		const meta = conversations[conversation];
+		if (meta?.projectId !== projectId || meta.parent === undefined || meta.deleted === true || meta.chat || meta.version ||
+			meta.sideChat !== undefined || entry.conversationTeams?.[conversation] !== team) continue;
+		// The report's recorded owner, the child's pin and its current worker placement must agree. None retargets the others.
+		const profile = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+		if (profile?.id !== agentId || profile.projectId !== projectId || profile.removedAt !== undefined || leadAgents.has(agentId) ||
+			entry.members[agentId] !== team || runsAs(meta, agents, (id) => id !== undefined && projects[id]?.deletedAt !== undefined) !== agentId) continue;
+		if (!await ownsParent(meta.parent) || !await tx.conversation(conversation as unknown as ConversationId)) continue;
+		seen.add(submissionId);
+		rows.push({ conversation, at: ended.at, outcome: ended.outcome, submissionId });
+	}
+	return rows.sort((a, b) => a.at - b.at || a.conversation - b.conversation || a.submissionId - b.submissionId)
+		.map(({ conversation, at, outcome }) => ({ conversation, at, outcome }));
 }
 
 // ---- Earlier conversations
