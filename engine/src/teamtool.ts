@@ -453,6 +453,7 @@ export type TeamWriteSite = Pick<SwitchAsk, "conversationId" | "callId" | "conte
 	linksChanged?(): Promise<void>;
 	/** Settles once the hand-offs this write committed are followed for transcript links, before anything is woken. */
 	followed?(): Promise<void>;
+	log?(message: string): void;
 };
 export type ResolveTeamRef = (tx: Tx, caller: Readonly<TeamCaller>, text: string) => Promise<WorkRef | undefined>;
 export type TeamWriteResult = { text: string; details?: { handoff: string; message: string } };
@@ -655,7 +656,17 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 	const finish = async ({ receipt, wrote, watcher, notify }: { receipt: TeamCallReceipt; wrote?: boolean; watcher?: boolean; notify?: number }) => {
 		// A write can create the document. Follow it before the wake it queued can be given, or the result returned.
 		if (wrote) await site.followed?.();
-		if (notify !== undefined) await arrivedIn(notify);
+		if (notify !== undefined) {
+			try {
+				await arrivedIn(notify);
+			} catch {
+				// The receipt and arrival are already committed. Only repeat the notice: arrivedIn rereads the queue,
+				// and placement consumes it in its own commit. Delivery failures are handled by wakes, not here.
+				site.log?.("Could not notify a team wake; trying once more.");
+				try { await arrivedIn(notify); }
+				catch { site.log?.("Could not notify a team wake."); }
+			}
+		}
 		if (wrote) {
 			if (receipt.handoff !== null || watcher) await site.changed?.(true);
 			else await site.linksChanged?.();
@@ -1134,7 +1145,8 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 		name: "team", description: DESCRIPTION, parameters, replay: "safe",
 		execute: async (args, api, context): Promise<ToolExecutionResult> => {
 			const site: TeamWriteSite = { api, context, conversationId: Number(api.conversationId), task: api.taskId, callId: api.callId,
-				changed: (force = false) => refreshed(force), linksChanged: () => refreshed("links"), followed: follow };
+				changed: (force = false) => refreshed(force), linksChanged: () => refreshed("links"), followed: follow,
+				log: (message) => engine.log(message) };
 			const textResult = (text: string, isError?: true) => ({ output: [{ type: "text" as const, text }], ...(isError ? { isError } : {}) });
 			try {
 				const { action } = args;
