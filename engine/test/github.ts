@@ -2180,12 +2180,16 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						'async function runOffThread(...args) { const result = await actual(...args); ' +
 						'return args[1][1] === "edit" && result.error === null ? { error: ' + JSON.stringify(error) + ', stdout: "", stderr: "" } : result; }');
 				}
+				// A checked issue read (P4a2): something may happen just after a gh command answers, before its caller goes on.
+				if (admission === "issue") source = source.replace('import { runOffThread } from "./offthread.ts";',
+					'import { runOffThread as actual } from "./offthread.ts";\\n' +
+					'async function runOffThread(...args) { const result = await actual(...args); await globalThis.afterGh?.(); return result; }');
 				if (admission.startsWith("rebase-")) source = source.replace('return { issues: [...issues.values()].sort(byNumber.issues),',
 					'await globalThis.afterIncrementalSnapshot(); return { issues: [...issues.values()].sort(byNumber.issues),');
 				return {format: "module-typescript", shortCircuit: true,
 					source: source + "\\nexport { write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall };"};
 			}});
-			const { github, readListing, readGithubList, resolveGithubListIn, reconcileGithubList, write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall } = await import(githubUrl);
+			const { github, readListing, readGithubList, resolveGithubListIn, reconcileGithubList, githubListNote, write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall } = await import(githubUrl);
 			const assertSame = (a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error("replay did not share the admitted result"); };
 			const { Teams, teams } = await import(${JSON.stringify(import.meta.resolve("../src/teams.ts"))});
 			const { projects } = await import(${JSON.stringify(import.meta.resolve("../src/projects.ts"))});
@@ -2248,6 +2252,33 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						const current = JSON.parse(readFileSync(home + "/github.json", "utf8"))[projectId][site.repository.owner + "/" + site.repository.name];
 						assertSame(current.issues, []);
 					} finally { release(); await older; }
+				}
+				else if (admission === "issue") {
+					// Checked issue reads and refreshes (P4a2), each on the list it names, as it is bound at that moment.
+					await feature.start();
+					const out = [];
+					const drift = () => harness.commit(async tx => { (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own"; }, context);
+					for (const one of args.reads) {
+						if (one.folder !== undefined) {
+							await harness.commit(async tx => { (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].folder = one.folder; }, context);
+							continue;
+						}
+						try {
+							const at = await harness.commit(tx => resolveGithubListIn(tx, projectId, one.list ?? list), context);
+							if (one.drift === "before") await drift();
+							if (one.drift === "during") globalThis.afterGh = () => { globalThis.afterGh = undefined; return drift(); };
+							if (one.refresh) {
+								const note = one.drift === undefined ? () => githubListNote(at) : async () => "";
+								const before = await note();
+								out.push({ refreshed: await checkedWrites.refresh(at) ?? null, before, after: await note() });
+								continue;
+							}
+							const issue = await checkedWrites.issue(at, one.number);
+							out.push({ number: issue.number, title: issue.title, url: issue.url, state: issue.state });
+						} catch (error) { out.push("refused" + (error.kind ? " (" + error.kind + ")" : "") + ": " + error.message); }
+						finally { globalThis.afterGh = undefined; }
+					}
+					reply = JSON.stringify(out);
 				}
 				else if (admission === "run" || admission === "run-nocall") {
 					// One invocation of the step runner: with the task's call, or as the person's action with none.
@@ -2831,6 +2862,95 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
+		}
+
+		{
+			// A checked issue read, and the read of the list again after a confirmed checked effect (P4a2), in the writer's process.
+			type Found = { number: number; title: string; url: string; state: string };
+			type Refreshed = { refreshed: null; before: string; after: string };
+			const reads = async (list: object[]) => JSON.parse(String(await writeResult("issue.view", { reads: list }, "reader", "issue"))) as (Found | Refreshed | string)[];
+			const issueView = (number: number, repository = bName) => ["issue", "view", String(number), "--repo", repository, "--json", issueFields];
+			const found = (repository: string, number: number) => {
+				const issue = repos()[repository]!.issues.find((one: { number: number }) => one.number === number);
+				return { number, title: issue.title, url: `https://github.com/${repository}/issues/${number}`, state: issue.state };
+			};
+			const unknown = (number: unknown) => `refused: Unknown work item: #${number}`;
+			const ran = (since: number) => calls().slice(since).map(({ args, cwd }) => [args, cwd]);
+			const bSaved = JSON.stringify(repos()[bName]), aSaved = JSON.stringify(repos()[aName]);
+			const ledgerBefore = JSON.stringify(await journal()), listed = disk(), first = calls().length;
+
+			from = calls().length;
+			let out = await reads([{ number: 7 }, { number: 7, list: aList }, { number: 8 }, { number: 999 },
+				{ number: 0 }, { number: -7 }, { number: 1.5 }, { number: "7" }, { number: 2 ** 53 }]);
+			assert.deepEqual(out, [found(bName, 7), found(aName, 7), unknown(8), unknown(999), unknown(0), unknown(-7), unknown(1.5), unknown("7"), unknown(2 ** 53)]);
+			assert.notEqual((out[0] as Found).title, (out[1] as Found).title, "the two lists' #7 are different issues");
+			assert.deepEqual(ran(from), [[issueView(7), ownerFolder], [issueView(7, aName), (await resolve(aList)).cwd], [issueView(8), ownerFolder], [issueView(999), ownerFolder]]);
+			step("a checked issue read is its own list's exact issue, from its folder, in one read; a pull request, no such issue or a bad number is unknown");
+
+			const moved = join(folder, "issue-moved"), missing = join(folder, "issue-missing");
+			mkdirSync(moved);
+			from = calls().length;
+			try { out = await reads([{ folder: moved }, { number: 7 }, { folder: missing }, { number: 7 }]); }
+			finally { await setTeam((row) => { row.folder = ownerFolder; }); }
+			assert.deepEqual(out, [found(bName, 7), "refused (unreachable): pi² cannot find this list's folder."]);
+			assert.deepEqual(ran(from), [[issueView(7), moved]]);
+			step("a checked issue read runs in the list's folder as bound now, and a missing folder is no answer, with no command");
+
+			changeStandIn((whole) => {
+				const issues = whole.repos[bName].issues, seven = issues.find((one: { number: number }) => one.number === 7);
+				const untitled = { ...seven, number: 87, url: `https://github.com/${bName}/issues/87` };
+				delete untitled.title;
+				issues.push({ ...seven, number: 85, url: `https://github.com/${bName}/issues/86` }, { ...seven, number: 86, url: `https://github.com/${aName}/issues/86` }, untitled);
+				whole.fail = { kind: "unreachable", match: issueView(7).join(" ") };
+			});
+			from = calls().length;
+			try { out = await reads([{ number: 85 }, { number: 86 }, { number: 87 }, { number: 7 }]); }
+			finally { clearGh(); changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); }); }
+			const unreadable = "refused: GitHub did not give the requested issue or pull request's address and number.";
+			assert.deepEqual(out.slice(0, 3), [unreadable, unreadable, "refused: GitHub did not give the requested issue's title and state."]);
+			assert.match(String(out[3]), /^refused \(unreachable\): /);
+			assert.deepEqual(ran(from), [85, 86, 87, 7].map((number) => [issueView(number), ownerFolder]));
+			step("another number, another repository's address, no title or a failed read is no answer, never an unknown item");
+
+			for (const drift of ["before", "during"]) {
+				for (const read of [{ number: 7 }, { refresh: true }]) {
+					from = calls().length;
+					try { out = await reads([{ ...read, drift }]); }
+					finally { await setTeam((row) => { row.list = bRepo; }); }
+					const commands = ran(from);
+					if ("number" in read) assert.deepEqual([out, commands], [[`refused: Unknown list: ${bList}`], drift === "before" ? [] : [[issueView(7), ownerFolder]]]);
+					else {
+						assert.deepEqual(out, [{ refreshed: null, before: "", after: "" }], "a refresh on a list bound otherwise neither fails nor answers");
+						if (drift === "before") assert.deepEqual(commands, []);
+						else assert.ok(commands.length > 0 && commands.every(([args, cwd]) => args[1] === "list" && args[3] === bName && cwd === ownerFolder));
+					}
+					assert.equal(disk(), listed, `nothing published after drift ${drift} a ${"number" in read ? "read" : "refresh"}`);
+				}
+			}
+			step("a binding changed before or during a checked read gives no issue, and a refresh then publishes nothing");
+
+			changeStandIn((whole) => { whole.fail = { kind: "unreachable", match: `--repo ${bName}` }; });
+			from = calls().length;
+			try { out = await reads([{ refresh: true }]); }
+			finally { clearGh(); }
+			const failed = out[0] as Refreshed;
+			assert.equal(failed.refreshed, null);
+			assert.doesNotMatch(failed.before, /It is not newer/);
+			assert.match(failed.after, /It is not newer: /, "the listing's own failure words");
+			assert.ok(ran(from).length > 0 && ran(from).every(([args, cwd]) => args[1] === "list" && args[3] === bName && cwd === ownerFolder));
+			assert.equal(disk(), listed, "a failed refresh leaves the listing as it was");
+			const readAt = buckets()[bName]?.readAt ?? 0;
+			from = calls().length;
+			out = await reads([{ refresh: true }]);
+			assert.equal((out[0] as Refreshed).refreshed, null);
+			assert.doesNotMatch((out[0] as Refreshed).after, /It is not newer/);
+			assert.ok(ran(from).length > 0 && ran(from).every(([args, cwd]) => args[1] === "list" && args[3] === bName && cwd === ownerFolder));
+			assert.ok(buckets()[bName]?.readAt > readAt, "the checked listing itself read B again and kept it");
+			step("a failed refresh resolves and leaves the listing with its failure; a good one reads B through the checked listing");
+
+			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] !== "view" && args[1] !== "list"), [], "no write");
+			assert.deepEqual([JSON.stringify(repos()[bName]), JSON.stringify(repos()[aName]), JSON.stringify(await journal())], [bSaved, aSaved, ledgerBefore]);
+			step("checked issue reads and refreshes write nothing to GitHub or the journal");
 		}
 
 		{

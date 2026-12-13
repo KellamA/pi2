@@ -858,8 +858,11 @@ export type GithubItemObservation = Readonly<{ projectId: string; list: string; 
 // Only an observation made here has a repository, and neither its identity nor its item can be edited.
 const observedRepositories = new WeakMap<GithubItemObservation, string>();
 
-/** One exact issue of `repository`, read with nothing published: undefined only when GitHub says there is no such issue. */
-async function viewExactIssue(repository: string, number: number, cwd: string): Promise<ItemFound | undefined> {
+/**
+ * One exact issue of `repository`, as GitHub gave it, from one read with nothing published: its address, number, title
+ * and state checked. Undefined only when GitHub says there is no such issue, or the number is a pull request's.
+ */
+async function exactIssue(repository: string, number: number, cwd: string): Promise<GhIssue | undefined> {
 	try {
 		const issue = json<GhIssue>(await gh(["issue", "view", String(number), "--repo", repository, "--json", ISSUE_FIELDS], checkedFolder(cwd)));
 		const url = typeof issue?.url === "string" ? URL.parse(issue.url) : null;
@@ -872,8 +875,7 @@ async function viewExactIssue(repository: string, number: number, cwd: string): 
 			if (typeof issue.title !== "string" || !["OPEN", "CLOSED"].includes(issue.state?.toUpperCase())) {
 				throw new GhOutputError("GitHub did not give the requested issue's title and state.");
 			}
-			const { title, state } = issueItem(issue, {});
-			return Object.freeze({ title, state });
+			return issue;
 		}
 	} catch (error) {
 		// A generic "not found" may be a failure to reach the repository, not an answer about this issue.
@@ -881,6 +883,30 @@ async function viewExactIssue(repository: string, number: number, cwd: string): 
 			/^GraphQL: Could not resolve to an issue(?: or pull request)? with the number of (\d+)\.(?: \(repository\.issue\))?$/i.exec(error.said)?.[1] === String(number))) throw error;
 	}
 	return undefined;
+}
+
+/** One exact issue of `repository`, as a title and state alone: undefined only when GitHub says there is no such issue. */
+async function viewExactIssue(repository: string, number: number, cwd: string): Promise<ItemFound | undefined> {
+	const issue = await exactIssue(repository, number, cwd);
+	if (issue === undefined) return undefined;
+	const { title, state } = issueItem(issue, {});
+	return Object.freeze({ title, state });
+}
+
+/**
+ * One exact issue of a checked list, whole, for its checked actions (P4b) to read: by the list's own repository from
+ * its own folder, with the binding checked before the read and again after it, and nothing published. What a read
+ * gave while the list was bound otherwise is not given at all. No such issue, or a pull request's number, is an
+ * unknown item; any other failure is no answer about the issue and is passed on as it is.
+ */
+async function checkedIssue(site: GithubListSite, number: number): Promise<GhIssue> {
+	if (!Number.isSafeInteger(number) || number < 1) throw unknownItem(number);
+	const current = await inListBinding(site, (current) => current);
+	const read = await exactIssue(repoName(current.repository), number, current.cwd).then((issue) => ({ issue }), (error: unknown) => ({ error }));
+	await inListBinding(site, () => {});
+	if ("error" in read) throw read.error;
+	if (read.issue === undefined) throw unknownItem(number);
+	return read.issue;
 }
 
 /** Fetch one exact issue off the mutation line without publishing a listing row. */
@@ -1101,6 +1127,15 @@ export async function retireSettledGithubLists(now = Date.now()): Promise<string
 export async function readGithubList(site: GithubListSite, force = false): Promise<void> {
 	const [current, key] = await inListBinding(site, (current, key) => [current, key] as const);
 	return readRepositoryListing(current.target.project, force, { site: current, key, apply: (update) => inListBinding(site, update), repeat: () => readGithubList(site, true) });
+}
+
+/**
+ * After a checked effect GitHub confirmed: the list read again at once, as `readSoon` reads a flat project's, through
+ * the checked listing alone. It never fails: a failed read leaves the listing and says why, as every listing read does,
+ * and a list bound otherwise since reads nothing. The write stands as it was answered either way.
+ */
+function readCheckedSoon(site: GithubListSite): Promise<void> {
+	return readGithubList(site, true).catch(() => {});
 }
 
 /** The checked note, for a later list consumer. No flat event or note reads checked status. */
@@ -2179,8 +2214,8 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 	};
 }
 
-// The future checked actions share the same admission, replay, receipt and step seams.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun };
+// The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams.
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon };
 
 type ReconcileMode = "active" | "observation";
 
