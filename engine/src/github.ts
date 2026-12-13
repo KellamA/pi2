@@ -901,13 +901,23 @@ export async function observedGithubItemIn(tx: Tx, site: GithubListSite, observa
 
 // A team's earlier repository (15.6, "Every reference names its list"): read for an old reference, never a live site.
 // The proof that the list was this project's is its ledger in `lists`, which only an admitted write on the exact live
-// binding makes (`entryIn` beside `checkListBindingIn`, in one commit). It carries no write, listing or retargeting.
+// binding makes (`entryIn` beside `checkListBindingIn`, in one commit). That is provenance, not leave to read a number:
+// the reference's own trusted Mac-side owner gives that, as a check in each commit. It carries no write, listing or
+// retargeting. Before any caller is wired: the repository's stable id (piece 16), and a locator kept after the ledger (3c).
 type RetainedLocator = { projectId: string; list: string; owner: string; repository: string };
-const retainedObservations = new WeakMap<GithubItemObservation, string>();
+export type RetainedRef = Readonly<{ projectId: string; list: string; number: number }>;
+/**
+ * The caller's proof, read in the commit it is given: literally true only when an existing committed record of its own
+ * (a hand-off, say) names exactly `ref` for this caller. Never the request or the ledger alone; it makes no document.
+ */
+export type RetainedRefCheck = (tx: Tx, ref: RetainedRef) => Promise<boolean>;
+type RetainedBinding = { ref: RetainedRef; held: RetainedRefCheck; key: string };
+const retainedObservations = new WeakMap<GithubItemObservation, RetainedBinding>();
 
-async function retainedLocatorIn(tx: Tx, projectId: unknown, list: unknown): Promise<RetainedLocator> {
+async function retainedLocatorIn(tx: Tx, ref: RetainedRef, held: RetainedRefCheck): Promise<RetainedLocator> {
+	const { projectId, list } = ref;
 	// The mirror first, so that a commit never makes pi2.github for a read.
-	if (typeof projectId !== "string" || typeof list !== "string" || !Object.hasOwn(mirror.lists ?? {}, list)) throw new GithubListRefusal(list);
+	if (!Object.hasOwn(mirror.lists ?? {}, list)) throw new GithubListRefusal(list);
 	const lists = (await githubIn(tx)).lists ?? {};
 	const entry = Object.hasOwn(lists, list) ? lists[list] : undefined;
 	const projects = (await tx.doc(Projects)).projects;
@@ -918,28 +928,30 @@ async function retainedLocatorIn(tx: Tx, projectId: unknown, list: unknown): Pro
 		|| tree.preview?.on !== true || row?.id !== entry.owner || row.projectId !== projectId) throw new GithubListRefusal(list);
 	// A list some project or team holds now is read through its live site alone.
 	if ((await listOwner(list, tx)) !== undefined) throw new GithubListRefusal(list);
+	if ((await held(tx, ref)) !== true) throw new GithubListRefusal(list);
 	return { projectId, list, owner: entry.owner, repository: repoName(entry.repository) };
 }
 
-/** No shipped caller yet: one exact issue of a list this project's team had, by its own repository, from the Mac. */
-export async function prepareRetainedGithubItem(projectId: string, list: string, number: number): Promise<GithubItemObservation | undefined> {
-	if (!Number.isSafeInteger(number) || number < 1) throw new GithubListRefusal(list);
-	const locator = await commit((tx) => retainedLocatorIn(tx, projectId, list));
+/** No shipped caller yet: one exact issue of a list this project's team had, by its own repository, from the Mac, as `held` allows. */
+export async function prepareRetainedGithubItem(projectId: string, list: string, number: number, held: RetainedRefCheck): Promise<GithubItemObservation | undefined> {
+	if (typeof projectId !== "string" || typeof list !== "string" || !Number.isSafeInteger(number) || number < 1 || typeof held !== "function") throw new GithubListRefusal(list);
+	const ref: RetainedRef = Object.freeze({ projectId, list, number });
+	const locator = JSON.stringify(await commit((tx) => retainedLocatorIn(tx, ref, held)));
 	// The data folder, not the team's folder, which may now be another repository's checkout.
-	const item = await viewExactIssue(locator.repository, number, engine!.home);
-	if (JSON.stringify(await commit((tx) => retainedLocatorIn(tx, projectId, list))) !== JSON.stringify(locator)) throw new GithubListRefusal(list);
+	const item = await viewExactIssue((JSON.parse(locator) as RetainedLocator).repository, number, engine!.home);
+	if (JSON.stringify(await commit((tx) => retainedLocatorIn(tx, ref, held))) !== locator) throw new GithubListRefusal(list);
 	if (item === undefined) return undefined;
 	const observation = Object.freeze({ projectId, list, number, item });
-	retainedObservations.set(observation, JSON.stringify(locator));
+	retainedObservations.set(observation, { ref, held, key: locator });
 	return observation;
 }
 
-/** The retained observation for exactly `ref` of `projectId`, while its locator still holds; no `gh` and no lookup by number. */
+/** The retained observation for exactly `ref` of `projectId`, while its locator and its own check still hold; no `gh`, no lookup by number. */
 export async function retainedGithubItemIn(tx: Tx, projectId: string, ref: Readonly<{ list: string; number: number }>, observation: GithubItemObservation): Promise<ItemFound | undefined> {
-	const key = retainedObservations.get(observation);
-	if (key === undefined || observation.projectId !== projectId || observation.list !== ref.list || observation.number !== ref.number) return undefined;
+	const bound = retainedObservations.get(observation);
+	if (bound === undefined || bound.ref.projectId !== projectId || bound.ref.list !== ref.list || bound.ref.number !== ref.number) return undefined;
 	try {
-		return JSON.stringify(await retainedLocatorIn(tx, projectId, ref.list)) === key ? observation.item : undefined;
+		return JSON.stringify(await retainedLocatorIn(tx, bound.ref, bound.held)) === bound.key ? observation.item : undefined;
 	} catch (error) {
 		if (!(error instanceof GithubListRefusal)) throw error;
 		return undefined;
