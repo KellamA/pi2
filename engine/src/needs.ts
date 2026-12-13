@@ -30,7 +30,7 @@ import type { Engine, Feature } from "./features.ts";
 import { allProjects, inProject, type LimitReading, Projects, type Start, type SwitchName } from "./projects.ts";
 import { latestReport } from "./reports.ts";
 import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
-import { askedInOf, type CardOrigin, leadNeedRefusal, needStatus, PERSON_ONLY_KINDS, type LeadNeed, type NeedAnswerSite, type NeedAsker, type PersonOnlyCardReader } from "./needstree.ts";
+import { askedInOf, type CardOrigin, leadNeedRefusal, needStatus, PERSON_ONLY_KINDS, type LeadNeed, type NeedAnswerSite, type NeedAsker, type PersonOnlyCardFacts, type PersonOnlyCardReader } from "./needstree.ts";
 import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, retainedTeamConversationIn, storedProjectTeamsIn, storedTeamIn, storedTeamOfAgentIn, type Team, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
@@ -946,6 +946,87 @@ async function readerIn(tx: Tx, conversationId: number): Promise<PersonOnlyCardR
 		read: tx, projectId, on: true, team: team?.id ?? null, current: true, watcher: false, agentId, conversationId,
 		chain: [conversationId], earlier: conversationIds((team ?? project).earlier)!,
 	};
+}
+
+/**
+ * A waiting card's facts, for `personOnlyCardFor` (needstree.ts; 15.4, Agent tools and state; 15.11's `teamSnapshot`;
+ * #1383), as committed in `tx`, which is their read token as it is `personOnlyReaderIn`'s: the card of the nine kinds
+ * stored under exactly `id` in exactly `projectId`, with the origin its owner gave `putTeamNeed` (its own, or a
+ * proposal's, copied as a plan's item was put), never its payload or display frame. Its team is resolved live from the
+ * top; an agent's origin by the conversation that proposed it, which still runs as that agent, and every conversation
+ * above that one. The person's origin has no proposer. A card without an origin gets none here (nothing is backfilled),
+ * and it, or anything that does not resolve whole or that the records contradict, gives nothing: never facts in part, so
+ * the card stays out of model reads. The facts are not an answer's authority, and change no projection. Unwired: no
+ * model read calls it yet.
+ */
+export async function personOnlyCardFactsIn(tx: Tx, projectId: string, id: string): Promise<PersonOnlyCardFacts | undefined> {
+	try {
+		return await cardFactsIn(tx, projectId, id);
+	} catch {
+		return undefined;
+	}
+}
+
+async function cardFactsIn(tx: Tx, projectId: string, id: string): Promise<PersonOnlyCardFacts | undefined> {
+	if (!isId(projectId) || typeof id !== "string" || !/^n[1-9][0-9]*$/.test(id)) return;
+	const doc = await needsIn(tx);
+	const items = isObject(doc.registeredItems) ? doc.registeredItems : {};
+	const need: unknown = Object.hasOwn(items, id) ? items[id] : undefined;
+	// One record under its own id: the same id among the built-in cards contradicts it.
+	if (!isObject(need) || need.id !== id || need.projectId !== projectId || typeof need.kind !== "string" || !PERSON_ONLY_KINDS.has(need.kind) ||
+		!isObject(doc.items) || Object.hasOwn(doc.items, id)) return;
+	// Only the origin its owner gave, alone in its entry: anything else beside it was not put by `putTeamNeed`.
+	const origins = isObject(doc.origins) ? doc.origins : {};
+	const stored: unknown = Object.hasOwn(origins, id) ? origins[id] : undefined;
+	if (!hasExactly(stored, ["card"]) || !hasExactly(stored.card, ["projectId", "team", "by"])) return;
+	const origin = copiedCardOrigin(stored.card);
+	if (origin === undefined || origin.projectId !== projectId) return;
+	const { projects } = await tx.doc(Projects);
+	const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
+	if (project?.id !== projectId || project.deletedAt !== undefined) return;
+
+	const path = await cardTargetIn(tx, projectId, origin.team);
+	if (path === undefined) return;
+	const proposer = "person" in origin.by ? undefined : await cardProposerIn(tx, projectId, origin.by);
+	if ("agentId" in origin.by && proposer === undefined) return;
+	return { read: tx, id, kind: need.kind, projectId, pending: true, origin, target: { projectId, path }, proposer };
+}
+
+/** The live teams from directly under the top down to `teamId`, or `[]` for the top itself; nothing if any is not. */
+async function cardTargetIn(tx: Tx, projectId: string, teamId: string): Promise<string[] | undefined> {
+	// Throws, so gives nothing, where the project's tree cannot be read.
+	const { entry } = await storedProjectTeamsIn(tx, projectId);
+	if (teamId === projectId) return [];
+	if (entry === undefined) return;
+	const [root, ...line] = await pathOf(teamId, tx);
+	if (root !== projectId || line.at(-1) !== teamId || new Set(line).size !== line.length) return;
+	for (const one of line) {
+		const row = await storedTeamIn(tx, one);
+		if (row?.id !== one || row.projectId !== projectId || row.removedAt !== undefined) return;
+	}
+	return line;
+}
+
+/**
+ * The proposing conversation, then each above it to its top, all of the project and none deleted, where that conversation
+ * runs as the origin's agent, a live agent of the project. A link that is missing, invalid or makes a loop gives nothing.
+ */
+async function cardProposerIn(tx: Tx, projectId: string, by: { agentId: string; conversationId: number }): Promise<PersonOnlyCardFacts["proposer"]> {
+	const { agents } = await tx.doc(Agents);
+	const agent = Object.hasOwn(agents, by.agentId) ? agents[by.agentId] : undefined;
+	if (agent?.id !== by.agentId || agent.projectId !== projectId || agent.removedAt !== undefined) return;
+	const { conversations } = await tx.doc(Library);
+	const chain: number[] = [];
+	for (let at: unknown = by.conversationId; at !== undefined; ) {
+		if (!Number.isSafeInteger(at) || (at as number) <= 0 || chain.includes(at as number)) return;
+		const key = String(at);
+		const meta: unknown = Object.hasOwn(conversations, key) ? conversations[key] : undefined;
+		if (!isObject(meta) || meta.deleted === true || meta.archived === true || meta.projectId !== projectId) return;
+		chain.push(at as number);
+		at = meta.parent;
+	}
+	if (runsAs(conversations[String(by.conversationId)], agents) !== by.agentId) return;
+	return { projectId, agentId: by.agentId, chain };
 }
 
 /** Policy facts for part 4's claim and part 14's placement, never a card or a source of its words. */

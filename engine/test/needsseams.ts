@@ -12,11 +12,11 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, personOnlyReaderIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardFactsIn, personOnlyReaderIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
-import { type CardOrigin, type PersonOnlyCardFacts, personOnlyCardFor, personOnlyCardsFor } from "../src/needstree.ts";
+import { type CardOrigin, leadNeedRefusal, type PersonOnlyCardFacts, personOnlyCardFor, personOnlyCardsFor } from "../src/needstree.ts";
 import { putMember, putTeam, teams, Teams, type TeamsDoc, type TeamsEvent, teamsEventIn, type TeamsRow, type TeamsViewer, wireRetainedLookOver, wireTeamsPartIn, wireWatcher } from "../src/teams.ts";
 import { maskForDevice, type TeamActionHandler, type TeamCaller, type TeamWriteSite } from "../src/teamtool.ts";
 import { Wakes } from "../src/wakes.ts";
@@ -2948,4 +2948,171 @@ await test("a person-only card's reader, in SQLite: the exact current lead or or
 	assert.equal(await shownTo(web), undefined);
 	assert.deepEqual(await shownTo(made.own), ["n4", "n5"], "a sub-chat of what is now earlier still speaks as the lead");
 	step("after Start fresh the new conversation reads, with the one before among its earlier ones; the one before reads nothing");
+}));
+
+// The card's side of 15.4's filter (#1383, part C2): its facts built in the commit that reads, from the card stored under
+// its id and the origin its owner gave, never its payload or frame, and given with C1's reader to part B. No list, count
+// or model read uses them yet.
+await test("a person-only card's facts, in SQLite: its committed origin, resolved whole in the commit that reads", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	const { root, earlier, current: web, other: apiLead } = ids;
+	const made = await commit(async (tx) => {
+		await putTeam(tx, teamFixture(ids));
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+		const { agents } = await tx.doc(Agents);
+		agents.forge = { ...agents[lead]!, id: "forge", name: "Forge" };
+		await putMember(tx, projectId, "forge", team);
+		const chat = async (extra: Partial<Meta>) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			(await tx.doc(Library)).conversations[id] = meta("Chat", { projectId, ...extra });
+			return id;
+		};
+		return { sub: await chat({ agentId: "forge", parent: web }), earlierSub: await chat({ agentId: "forge", parent: earlier }), topOwn: await chat({ agentId: orchestratorAgent }) };
+	});
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	// Every frame names the other lead's conversation, and every payload a proposer of its own: neither is an origin.
+	const payload = { label: "Card", proposer: { team: otherTeam, agentId: otherLead, conversationId: apiLead } };
+	const put = (kind: string, origin?: TeamCardOrigin) => commit(async (tx) =>
+		(await putTeamNeed(tx, { kind, projectId, conversationId: apiLead, callId: null, createdAt: 60, data: payload } as never, origin)).id);
+	const from = (target: string, by: CardOrigin["by"]): CardOrigin => ({ projectId, team: target, by });
+	const agent = (agentId: string, conversationId: number) => ({ agentId, conversationId });
+	const origins = {
+		person: from(team, { person: true }), lead: from(team, agent(lead, web)), top: from(team, agent(orchestratorAgent, made.topOwn)),
+		nestedPerson: from(otherTeam, { person: true }), other: from(otherTeam, agent(otherLead, apiLead)),
+		sub: from(otherTeam, agent("forge", made.sub)), earlierSub: from(otherTeam, agent("forge", made.earlierSub)), atTop: from(projectId, { person: true }),
+	};
+	const n = {
+		person: await put("teamLead", origins.person), lead: await put("teamLead", origins.lead), top: await put("teamSettings", origins.top),
+		nestedPerson: await put("teamRemoval", origins.nestedPerson), other: await put("teamSettings", origins.other),
+		sub: await put("teamLead", origins.sub), earlierSub: await put("teamRule", origins.earlierSub), atTop: await put("lookOver", origins.atTop),
+		missing: await put("teamLead"),
+	};
+	const item = await put("teamPlanItem", { proposal: n.other }), subItem = await put("commandCheck", { proposal: n.sub });
+	const all = [...Object.values(n), item, subItem];
+	const before = JSON.stringify(await read().snapshot(Needs, ctx));
+
+	// Facts as built, with whether their token is the commit they were read in.
+	const factsIn = async (tx: Tx, id: string, project: string = projectId) => {
+		const facts = await personOnlyCardFactsIn(tx, project, id);
+		return facts && { ...facts, read: facts.read === tx };
+	};
+	const facts = (id: string, kind: string, origin: CardOrigin, path: string[], chain?: number[]) => ({
+		read: true, id, kind, projectId, pending: true, origin, target: { projectId, path },
+		proposer: "agentId" in origin.by ? { projectId, agentId: origin.by.agentId, chain: chain! } : undefined,
+	});
+	const expected = [
+		facts(n.person, "teamLead", origins.person, [team]),
+		facts(n.lead, "teamLead", origins.lead, [team], [web]),
+		facts(n.top, "teamSettings", origins.top, [team], [made.topOwn]),
+		facts(n.nestedPerson, "teamRemoval", origins.nestedPerson, [team, otherTeam]),
+		facts(n.other, "teamSettings", origins.other, [team, otherTeam], [apiLead]),
+		facts(n.sub, "teamLead", origins.sub, [team, otherTeam], [made.sub, web]),
+		facts(n.earlierSub, "teamRule", origins.earlierSub, [team, otherTeam], [made.earlierSub, earlier]),
+		facts(n.atTop, "lookOver", origins.atTop, []),
+		undefined,
+		facts(item, "teamPlanItem", origins.other, [team, otherTeam], [apiLead]),
+		facts(subItem, "commandCheck", origins.sub, [team, otherTeam], [made.sub, web]),
+	];
+	const everyIn = async (tx: Tx) => {
+		const found = [];
+		for (const id of all) found.push(await factsIn(tx, id));
+		return found;
+	};
+	assert.deepEqual(await commit(everyIn), expected);
+	assert.doesNotMatch(JSON.stringify(await commit(everyIn)), /Card|label|data|createdAt|callId/, "no payload or frame in the facts");
+	for (const [id, project] of [["", projectId], ["n0", projectId], ["x1", projectId], ["n999", projectId], [n.person, "p-elsewhere"], [n.person, ""], [5, projectId]] as const) {
+		assert.equal(await commit((tx) => factsIn(tx, id as never, project)), undefined, `${id} in ${project}`);
+	}
+	step("a waiting card's facts are its own or its proposal's origin, its live path from the top and its proposer's whole lineage");
+
+	// With C1's reader and part B, in one commit.
+	const shownTo = (conversation: number) => commit(async (tx) => {
+		const reader = await personOnlyReaderIn(tx, conversation);
+		const cards: PersonOnlyCardFacts[] = [];
+		for (const id of all) {
+			const one = await personOnlyCardFactsIn(tx, projectId, id);
+			if (one !== undefined) cards.push(one);
+		}
+		return reader && personOnlyCardsFor(cards, reader);
+	});
+	const rows = (...given: [string, string][]) => given.map(([id, kind]) => ({ id, kind }));
+	assert.deepEqual(await shownTo(root), rows([n.person, "teamLead"], [n.lead, "teamLead"]), "the orchestrator: not its own agent's, nor one for the top");
+	assert.deepEqual(await shownTo(web), rows([n.nestedPerson, "teamRemoval"], [n.other, "teamSettings"], [item, "teamPlanItem"]),
+		"the lead above: not a sub-chat of its current or earlier conversation's, nor a plan's item inheriting one");
+	assert.deepEqual(await shownTo(apiLead), [], "the card's own team's lead sees none");
+	const stale = (await commit((tx) => personOnlyCardFactsIn(tx, projectId, n.nestedPerson)))!;
+	assert.equal(await commit(async (tx) => personOnlyCardFor(stale, (await personOnlyReaderIn(tx, web))!)), undefined, "facts of another commit show nothing");
+	step("with C1 and part B: the person's and other agents' cards to the lead directly above, never the proposer's own");
+
+	// A change in the commit that reads, rolled back after: what it breaks gives nothing, and the rest is as it was.
+	const resolved = all.filter((_, i) => expected[i] !== undefined);
+	const nested = [n.nestedPerson, n.other, n.sub, n.earlierSub, item, subItem];
+	const changed = async (name: string, change: (tx: Tx) => unknown, gone: readonly string[]) => {
+		let found: unknown[] = [];
+		await assert.rejects(commit(async (tx) => {
+			await change(tx);
+			found = await everyIn(tx);
+			throw new Error("rolled back");
+		}), { message: "rolled back" });
+		assert.deepEqual(found, all.map((id, i) => gone.includes(id) ? undefined : expected[i]), name);
+	};
+	const stored = async (tx: Tx) => await needsIn(tx);
+	const tree = async (tx: Tx) => (await tx.doc(Teams)).projects[projectId]!;
+	const library = async (tx: Tx) => (await tx.doc(Library)).conversations;
+	const agents = async (tx: Tx) => (await tx.doc(Agents)).agents;
+	await changed("frame and payload", async (tx) => {
+		for (const id of all) Object.assign((await stored(tx)).registeredItems![id]!, { conversationId: root, data: { proposer: origins.top } });
+	}, []);
+	await changed("another field beside the origin", async (tx) => { Object.assign((await stored(tx)).origins![n.lead]!, { asked: "needs_you" }); }, [n.lead]);
+	await changed("another field in the origin", async (tx) => { Object.assign((await stored(tx)).origins![n.lead]!.card!, { name: "x" }); }, [n.lead]);
+	await changed("a person's origin in another form", async (tx) => { (await stored(tx)).origins![n.person]!.card!.by = { person: true, agentId: lead } as never; }, [n.person]);
+	await changed("an origin of another project", async (tx) => { (await stored(tx)).origins![n.lead]!.card!.projectId = "p-elsewhere"; }, [n.lead]);
+	await changed("origins unreadable", async (tx) => { (await stored(tx)).origins = "damaged" as never; }, resolved);
+	await changed("a card under another id", async (tx) => { (await stored(tx)).registeredItems![n.lead]!.id = "n999"; }, [n.lead]);
+	await changed("a card of another project", async (tx) => { (await stored(tx)).registeredItems![n.lead]!.projectId = "p-elsewhere"; }, [n.lead]);
+	await changed("a card of another kind", async (tx) => { (await stored(tx)).registeredItems![n.lead]!.kind = TEST_KIND as never; }, [n.lead]);
+	await changed("its id among the built-in cards too", async (tx) => {
+		(await stored(tx)).items[n.lead] = { kind: "question", id: n.lead, projectId, conversationId: root, callId: null, createdAt: 1, question: "Q?" };
+	}, [n.lead]);
+	await changed("its proposal withdrawn", (tx) => withdrawNeed(tx, n.other), [n.other]);
+	await changed("its team removed", async (tx) => { (await tree(tx)).teams[otherTeam]!.removedAt = 5; }, nested);
+	await changed("a team above removed", async (tx) => { (await tree(tx)).teams[team]!.removedAt = 5; }, all.filter((id) => id !== n.atTop));
+	await changed("a loop above", async (tx) => { (await tree(tx)).teams[team]!.above = otherTeam; }, all.filter((id) => id !== n.atTop));
+	await changed("a team kept as another project's", async (tx) => { (await tree(tx)).teams[otherTeam]!.projectId = "p-elsewhere"; }, nested);
+	await changed("the tree unreadable", async (tx) => { (await tree(tx)).members = "damaged" as never; }, resolved);
+	await changed("the project deleted", async (tx) => { (await tx.doc(Projects)).projects[projectId]!.deletedAt = 5; }, resolved);
+	await changed("its conversation deleted", async (tx) => { (await library(tx))[made.sub]!.deleted = true; }, [n.sub, subItem]);
+	await changed("one above it deleted", async (tx) => { (await library(tx))[web]!.deleted = true; }, [n.lead, n.sub, subItem]);
+	await changed("one above it deleted, as before the archive", async (tx) => { (await library(tx))[earlier]!.archived = true; }, [n.earlierSub]);
+	await changed("one above it gone", async (tx) => { delete (await library(tx))[earlier]; }, [n.earlierSub]);
+	await changed("a loop of parents", async (tx) => { (await library(tx))[web]!.parent = made.sub; }, [n.lead, n.sub, subItem]);
+	await changed("a parent that is no conversation", async (tx) => { (await library(tx))[web]!.parent = "x" as never; }, [n.lead, n.sub, subItem]);
+	await changed("a conversation of another project", async (tx) => { (await library(tx))[apiLead]!.projectId = "p-elsewhere"; }, [n.other, item]);
+	await changed("it runs as another agent", async (tx) => { (await library(tx))[made.topOwn]!.agentId = lead; }, [n.top]);
+	await changed("its agent removed", async (tx) => { (await agents(tx)).forge!.removedAt = 5; }, [n.sub, n.earlierSub, subItem]);
+	await changed("its agent of another project", async (tx) => { (await agents(tx))[otherLead]!.projectId = "p-elsewhere"; }, [n.other, item]);
+	await changed("its conversation archived", async (tx) => { (await library(tx))[made.sub]!.archivedAt = 5; }, []);
+	assert.deepEqual(await commit(everyIn), expected, "each change was rolled back");
+	step("conflicting, damaged, removed, deleted, looping, cross-project or incomplete records give nothing, never facts in part");
+
+	// Not an answer's authority, and nothing stored or projected changes.
+	await commit(async (tx) => {
+		const teamsDoc = (await tx.doc(Teams)).projects[projectId]!;
+		teamsDoc.answerQuestions = true;
+		for (const one of [team, otherTeam]) teamsDoc.teams[one]!.withoutAsking.answerQuestions = true;
+	});
+	const after = JSON.stringify(await read().snapshot(Needs, ctx));
+	assert.equal(after, before, "reading facts stores nothing");
+	for (const [conversation, id, kind] of [[root, n.person, "teamLead"], [web, n.nestedPerson, "teamRemoval"], [web, item, "teamPlanItem"]] as const) {
+		const [refusal, need] = await commit(async (tx) => {
+			assert.ok(await personOnlyCardFactsIn(tx, projectId, id));
+			const need = await leadNeedIn(tx, id);
+			return [leadNeedRefusal(id, await leadAnswerSiteIn(tx, conversation), need), need] as const;
+		});
+		assert.equal(refusal, `${id} is a ${kind} fixture: only the person answers it.`);
+		assert.doesNotMatch(JSON.stringify(need), /"card"|origin|"by"|"person"/);
+	}
+	step("a lead shown a card still cannot answer it, and its lead facts and stored cards are as they were");
 }));
