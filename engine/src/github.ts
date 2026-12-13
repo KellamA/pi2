@@ -1842,11 +1842,11 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 	switch (intent.action) {
 		case "issue.create":
 		case "pr.create": {
-			// The same one read each has always made, GitHub's newest first, with the words and the time of each.
+			// The same one read each has always made, GitHub's newest first, with each one's title too.
 			const pull = intent.action === "pr.create";
 			const scope = pull ? ["pr", "list", ...repo, "--state", "all", "--head", String(args.head).replace(/^[^:]*:/, "")] : ["issue", "list", ...repo, "--state", "all"];
-			const listed = json<unknown>(await gh([...scope, "--limit", String(CREATE_LOOK_LIMIT), "--json", "number,title,body,url,createdAt"], cwd));
-			const made = madeBy(intent, listed, pull ? "pull" : "issue");
+			const listed = json<unknown>(await gh([...scope, "--limit", String(CREATE_LOOK_LIMIT), "--json", "number,title,body,url"], cwd));
+			const made = madeBy(intent, listed, pull ? "pull" : "issue", isChecked(site) ? site.repository : repositoryOf(site));
 			return made === undefined ? undefined : { result: made };
 		}
 		case "issue.comment":
@@ -1895,14 +1895,11 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 	}
 }
 
-/** How many items a create's look reads, GitHub's newest first: the one read it has always made, and its cap. */
-const CREATE_LOOK_LIMIT = 30;
 /**
- * How far this Mac's clock may run ahead of GitHub's while a full window of a create's look is still taken to reach back
- * to before the create was recorded (#1624). A Mac further ahead than this could let a copy stand for an original the
- * window left out; a smaller value would leave more genuine creates in a busy repository unresolved.
+ * How many items a create's look reads, GitHub's newest first: the one read it has always made, and its cap. A reply of
+ * this many or more may have left the original out, so it proves nothing (#1624).
  */
-const CREATE_CLOCK_SLACK = 60 * 60_000;
+const CREATE_LOOK_LIMIT = 30;
 
 /** An issue's or a pull request's address on github.com, as GitHub gives it: its owner, name, kind and number, or null. */
 function itemAddress(url: string): { owner: string; name: string; kind: "issue" | "pull"; number: number } | null {
@@ -1917,30 +1914,35 @@ function itemAddress(url: string): { owner: string; name: string; kind: "issue" 
  * and the first item to carry its marker, since the marker is new to GitHub with the create and anything quoting or
  * copying it comes later. Two exact items cannot be told apart, as two exact comments cannot (P1), and an earlier item
  * carrying the marker with other words may be the original changed since, its exact twin a copy: either way nothing is
- * found, so the create stays unresolved and is not made again. The look reads at most `CREATE_LOOK_LIMIT` items, and an
- * item it did not read is not absent: a full window proves the first carrier only when its oldest item was made before
- * the create was recorded, by GitHub's clock and this Mac's, `CREATE_CLOCK_SLACK` apart at most.
+ * found, so the create stays unresolved and is not made again. Only a whole reply is weighed: every item of it a
+ * well-formed item of `repository` and `kind`, its number its address's and no other's, so that a malformed or foreign
+ * row can neither hide a carrier nor stand for one. And only a partial one: the look reads at most `CREATE_LOOK_LIMIT`
+ * items, and an item it did not read is not absent, so a full reply, whatever its items' times, leaves the create
+ * unresolved too (a busy repository's interrupted create may then need settling by hand). A repository renamed since
+ * pi² recorded its name answers with the new one, and is unresolved the same way.
  */
-function madeBy(intent: Intent, listed: unknown, kind: "issue" | "pull"): { number: number; url: string } | undefined {
+function madeBy(intent: Intent, listed: unknown, kind: "issue" | "pull", repository: Repository): { number: number; url: string } | undefined {
 	const { title, body } = intent.args;
 	const mark = marker(intent.id);
-	if (!Array.isArray(listed) || typeof title !== "string" || typeof body !== "string" || !body.includes(mark)) return undefined;
-	type Listed = { number?: unknown; title?: unknown; body?: unknown; url?: unknown; createdAt?: unknown } | null;
-	const items = listed as Listed[];
-	const carrying = items.filter((item) => typeof item?.body === "string" && item.body.includes(mark)) as NonNullable<Listed>[];
-	const exact = carrying.filter((item) => typeof item.title === "string" && item.title.trim() === title.trim() && normalText(item.body as string) === normalText(body));
+	if (!Array.isArray(listed) || listed.length >= CREATE_LOOK_LIMIT || typeof title !== "string" || typeof body !== "string" || !body.includes(mark)) return undefined;
+	type Item = { number: number; title: string; body: string; url: string };
+	const numbers = new Set<number>();
+	for (const item of listed as unknown[]) {
+		const row = (typeof item === "object" && item !== null ? item : {}) as Partial<Record<keyof Item, unknown>>;
+		const { number, url } = row;
+		if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 || numbers.has(number)) return undefined;
+		if (typeof row.title !== "string" || typeof row.body !== "string" || typeof url !== "string") return undefined;
+		const address = itemAddress(url);
+		if (address === null || address.kind !== kind || address.number !== number || !sameRepository({ owner: address.owner, name: address.name }, repository)) return undefined;
+		numbers.add(number);
+	}
+	const items = listed as Item[];
+	const carrying = items.filter((item) => item.body.includes(mark));
+	const exact = carrying.filter((item) => item.title.trim() === title.trim() && normalText(item.body) === normalText(body));
 	if (exact.length !== 1) return undefined;
 	const found = exact[0]!;
-	const { number, url } = found;
-	if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 || typeof url !== "string") return undefined;
-	const address = itemAddress(url);
-	if (address === null || address.kind !== kind || address.number !== number) return undefined;
-	if (carrying.some((item) => item !== found && !(typeof item.number === "number" && item.number > number))) return undefined;
-	if (items.length >= CREATE_LOOK_LIMIT) {
-		const made = items.map((item) => typeof item?.createdAt === "string" ? Date.parse(item.createdAt) : Number.NaN);
-		if (made.some(Number.isNaN) || !(Math.min(...made) <= intent.at - CREATE_CLOCK_SLACK)) return undefined;
-	}
-	return { number, url };
+	if (carrying.some((item) => item.number < found.number)) return undefined;
+	return { number: found.number, url: found.url };
 }
 
 const CREATED_KIND: Partial<Record<WriteKind, CreatedEvidence["kind"]>> = { "issue.create": "issue", "pr.create": "pull" };

@@ -2658,7 +2658,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				"issue.create", { title, body: title, by: bAuthor }, seed, "original");
 			assert.equal((await bEntry())?.intents[intentId(seed, "issue.create")]?.state, "pending");
 		};
-		const issueLook = ["issue", "list", "--repo", bName, "--state", "all", "--limit", "30", "--json", "number,title,body,url,createdAt"];
+		const issueLook = ["issue", "list", "--repo", bName, "--state", "all", "--limit", "30", "--json", "number,title,body,url"];
 		await create("after", "Made in B", "once");
 		await reconcileGithubList(liveB, "active");
 		await reconcileGithubList(liveB, "active");
@@ -2708,6 +2708,14 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			["retitled", [bIssue(41, "Doubt in B, retitled", doubtBody)]],
 			["quoted alone", [bIssue(41, "Doubt in B", `> ${doubtBody}`)]],
 			["at a pull request's address", [{ ...bIssue(41, "Doubt in B", doubtBody), url: `https://github.com/${bName}/pull/41` }]],
+			["in another repository", [{ ...bIssue(41, "Doubt in B", doubtBody), url: "https://github.com/example/elsewhere/issues/41" }]],
+			// A malformed or foreign row beside the one exact item: the reply is not whole, so it proves nothing.
+			["beside a number given as text", [bIssue(41, "Doubt in B", doubtBody), { ...bIssue(43, "Other", "Other"), number: "43" }]],
+			["beside a row with no address", [bIssue(41, "Doubt in B", doubtBody), { ...bIssue(43, "Other", "Other"), url: undefined }]],
+			["beside an address of another number", [bIssue(41, "Doubt in B", doubtBody), { ...bIssue(43, "Other", "Other"), url: `https://github.com/${bName}/issues/44` }]],
+			["beside a number given twice", [bIssue(41, "Doubt in B", doubtBody), bIssue(43, "Other", "Other"), bIssue(43, "Again", "Again")]],
+			["beside a row with no text", [bIssue(41, "Doubt in B", doubtBody), { ...bIssue(43, "Other", "Other"), body: null }]],
+			["beside another repository's row", [bIssue(41, "Doubt in B", doubtBody), { ...bIssue(43, "Other", "Other"), url: "https://github.com/example/elsewhere/issues/43" }]],
 		];
 		for (const [how, items] of doubtful) {
 			lands(...items);
@@ -2720,28 +2728,35 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		lands(bIssue(41, "Doubt in B", doubtBody), bIssue(42, "Doubt in B", `> ${doubtBody}\n\nSee #41.`));
 		assert.equal(await writeResult("issue.create", { title: "Doubt in B", body: "Doubt in B" }, "doubt", "none"), "done");
 		assert.deepEqual([(await bEntry())?.intents[doubtId]?.result, (await bEntry())?.intents[doubtId]?.created], [{ number: 41, url: `https://github.com/${bName}/issues/41` }, undefined]);
-		step("a create is recovered only by its one exact first item: changed, copied, retitled, quoted alone or at another address it stays pending and is not made again (#1624)");
+		step("a create is recovered only by its one exact first item of a whole reply: changed, copied, retitled, quoted alone, at another address or repository, or beside a malformed row, it stays pending and is not made again (#1624)");
 
-		// The look reads GitHub's 30 newest, and an item it did not read is not absent: a full window that does not reach
-		// back to before the create could have left out the original of the copy it shows, so even one exact item is not
-		// taken; once the window holds an item made before the create was recorded, every later one is in it.
+		// The look reads GitHub's 30 newest, and an item it did not read is not absent: a full or overfull reply may have left
+		// out the original of the one exact item it shows, so it proves nothing, whatever the times of its items and whether
+		// the clock that recorded the create ran ahead of GitHub's or behind it. A partial reply proves its one exact item.
 		const windowId = intentId("window", "issue.create"), windowBody = bodyFor("Window in B", "window", "issue.create");
 		await create("before", "Window in B", "window");
-		const fillers = Array.from({ length: 28 }, (_, i) => bIssue(50 + i, `Filler ${i}`, `Filler ${i}`));
-		const earlier = new Date(Date.now() - 2 * 3600_000).toISOString();
-		for (const [items, state] of [
-			[[bIssue(30, "Older", "Older", earlier), bIssue(41, "Window in B", windowBody), ...fillers, bIssue(80, "Newer", "Newer")], "pending"],
-			[[bIssue(30, "Older", "Older", earlier), bIssue(41, "Window in B", windowBody), ...fillers], "done"],
-		] as const) {
-			lands(...items);
+		const day = 86_400_000, recordedAt = (await bEntry())!.intents[windowId]!.at;
+		const recordAt = (at: number) => commit(async (tx) => { (await tx.doc(Github) as unknown as GithubDoc).lists![bList]!.intents[windowId]!.at = at; });
+		// With B's own two issues: 26 fillers make a partial reply of 29, 27 a full one of 30, 28 an overfull 31 cut to 30.
+		const window = (fillers: number, made: number) => [bIssue(41, "Window in B", windowBody, new Date(made).toISOString()),
+			...Array.from({ length: fillers }, (_, i) => bIssue(50 + i, `Filler ${i}`, `Filler ${i}`, new Date(made).toISOString()))];
+		for (const fillers of [27, 28]) for (const skew of [day, -day]) {
+			await recordAt(recordedAt + skew);
+			lands(...window(fillers, recordedAt - skew));
 			from = calls().length;
-			assert.match(String(await writeResult("issue.create", { title: "Window in B", body: "Window in B" }, "window", "none")), state === "done" ? /^done$/ : /could not tell whether GitHub took this/);
+			assert.match(String(await writeResult("issue.create", { title: "Window in B", body: "Window in B" }, "window", "none")), /could not tell whether GitHub took this/, `${fillers} fillers, ${skew}`);
 			assertCommands(from, [issueLook], ownerFolder);
-			assert.equal((await bEntry())?.intents[windowId]?.state, state);
+			assert.equal((await bEntry())?.intents[windowId]?.state, "pending");
+			assert.equal(repos()[bName]!.issues.filter((issue) => issue.title === "Window in B").length, 1, "nothing made again");
 		}
+		await recordAt(recordedAt);
+		lands(...window(26, recordedAt));
+		from = calls().length;
+		assert.equal(await writeResult("issue.create", { title: "Window in B", body: "Window in B" }, "window", "none"), "done");
+		assertCommands(from, [issueLook], ownerFolder);
 		assert.deepEqual((await bEntry())?.intents[windowId]?.result, { number: 41, url: `https://github.com/${bName}/issues/41` });
 		lands();
-		step("a full window of the look proves a create's one exact item only when it reaches back to before the create (#1624)");
+		step("a full or overfull reply of the look proves nothing, whichever way the clocks run; a partial one finds the one exact item (#1624)");
 
 		const editArgs = (title: string) => ["issue", "edit", "7", "--repo", bName, "--title", title, "--body", title];
 		const view = ["issue", "view", "7", "--repo", bName, "--json", "title,body,state,stateReason,labels"];
@@ -2781,7 +2796,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			"--body", bodyFor(pr.body, "opener", "pr.create")], "pr.create", pr, "opener", "original");
 		// A copy of it on the same branch leaves it unresolved; once the later one only quotes it, it is found (#1624).
 		const openerId = intentId("opener", "pr.create"), opening = repos()[bName]!.pulls[0];
-		const prLookB = ["pr", "list", "--repo", bName, "--state", "all", "--head", pr.head, "--limit", "30", "--json", "number,title,body,url,createdAt"];
+		const prLookB = ["pr", "list", "--repo", bName, "--state", "all", "--head", pr.head, "--limit", "30", "--json", "number,title,body,url"];
 		changeStandIn((whole) => { whole.repos[bName].pulls.push({ ...opening, number: 30, url: `https://github.com/${bName}/pull/30`, state: "CLOSED" }); });
 		from = calls().length;
 		await reconcileGithubList(liveB, "active");
@@ -3690,7 +3705,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				await harness.close(context);
 				await reopenWriterHarness();
 				await listingFeature.start!();
-				const prLook = ["pr", "list", "--repo", bName, "--state", "all", "--head", "feature-d", "--limit", "30", "--json", "number,title,body,url,createdAt"];
+				const prLook = ["pr", "list", "--repo", bName, "--state", "all", "--head", "feature-d", "--limit", "30", "--json", "number,title,body,url"];
 				const cwd = realpathSync(home), bytes = disk(), reply = JSON.stringify(aReply()), projectsWere = JSON.stringify((await journal()).projects);
 				const was = JSON.parse(seeded).lists[bList];
 				let from = calls().length;
