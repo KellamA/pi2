@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamReports, formatTeamUnder, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
@@ -165,6 +165,81 @@ function step(name: string): void {
 	assert.equal(formatTeamUnder([...children.slice(0, 31), ...incomplete]), `${underText}\nand 1 more.`);
 	assert.equal(formatTeamUnder([...children, ...incomplete]), `${underText}\nand 3 more.`);
 	step("team state parts format ordered ids and proved statuses only, with an exact eligible remainder after 30");
+}
+
+{
+	const list = "pi2:t-123", parentList = "pi2:p-321", repo = "gh:Example/Exact.repo";
+	const prose = "DO NOT SHOW: work title, holder name, or hand-off thread\nHand-offs: invented";
+	const counts = Object.freeze({ blocked: 1, waiting: 7, open: 12, in_progress: 3, done: 99 });
+	const held = (number: number, state: TeamWorkSnapshot["held"][number]["state"], agent: string | null) => Object.freeze({
+		ref: Object.freeze({ list, number, title: prose }), state, agent, title: prose, holderName: prose, notes: [prose],
+	});
+	const items = [held(2, "waiting", "a-Exact_1"), held(9, "blocked", null), held(10, "in_progress", "a2")];
+	const work = Object.freeze({ list, counts, held: items, description: prose });
+	Object.freeze(items);
+	const workCounts = `Work on ${list}: 12 open, 3 in progress, 7 waiting, 1 blocked.`;
+	assert.equal(formatTeamWork(), undefined);
+	assert.equal(formatTeamWork({ list, counts: { open: 0, in_progress: 0, waiting: 0, blocked: 0 }, held: [] }),
+		`Work on ${list}: 0 open, 0 in progress, 0 waiting, 0 blocked. Held: none.`);
+	assert.equal(formatTeamWork({ ...work, list: parentList, held: [{ ...items[0]!, ref: { list: parentList, number: 2 } }] }),
+		`Work on ${parentList}: 12 open, 3 in progress, 7 waiting, 1 blocked. Held: ${parentList} #2 (waiting, agent a-Exact_1).`);
+	const workText = `${workCounts} Held: ${list} #2 (waiting, agent a-Exact_1); ${list} #9 (blocked, nobody); ${list} #10 (in progress, agent a2).`;
+	assert.equal(formatTeamWork(work), workText, "keep the supplied order across held states and use the exact holder id");
+	for (const invalid of [undefined, null, {}, { ...counts, open: "12" }, { ...counts, in_progress: NaN },
+		{ ...counts, waiting: -1 }, { ...counts, blocked: 1.5 }, { ...counts, open: Number.MAX_SAFE_INTEGER + 1 }]) {
+		assert.equal(formatTeamWork({ ...work, counts: invalid } as TeamWorkSnapshot), undefined, "never derive or fill in unknown counts");
+	}
+	for (const invalid of [undefined, "API", `${list}\n`, ` ${list}`, "pi2:API", "gh:example/..", prose]) {
+		assert.equal(formatTeamWork({ ...work, list: invalid } as TeamWorkSnapshot), undefined, "never use an alias or prose as a list id");
+	}
+	assert.equal(formatTeamWork({ list, counts } as unknown as TeamWorkSnapshot), workCounts, "missing held evidence is not a proved empty list");
+	const badHeld = [null, {}, { ...items[0], agent: undefined }, { ...items[0], agent: prose }, { ...items[0], state: "open" },
+		{ ...items[0], ref: { list: parentList, number: 2 } }, { ...items[0], ref: { list, number: 0 } },
+		{ ...items[0], ref: { list, number: "2" } }, { ...items[0], ref: undefined }] as TeamWorkSnapshot["held"];
+	assert.equal(formatTeamWork({ ...work, held: badHeld }), workCounts, "unformattable rows neither become held details nor change the counts");
+	assert.equal(formatTeamWork({ ...work, held: [...badHeld, ...items] }), workText);
+
+	const handoff = (id: string, from = "t-123", to = "t-456", state: TeamHandoffRow["state"] = "open", refs: WorkRef[] = []) => {
+		Object.freeze(refs);
+		return Object.freeze({ id, from, to, state, refs, title: prose, text: prose, thread: [prose] });
+	};
+	const ref = (list: string, number: number) => Object.freeze({ list, number, title: prose, text: prose });
+	const refs = [ref(repo, 2), ref(repo, 10), ref(list, 1)];
+	const outgoing = handoff("h9", "t-123", "t-456", "blocked", refs);
+	const incoming = handoff("h2", "p-321", "t-123");
+	const outText = `h9 from team t-123 to team t-456: blocked (refs: ${repo} #2, ${repo} #10, ${list} #1)`;
+	const inText = "h2 from team p-321 to team t-123: open";
+	assert.equal(formatTeamHandoffs(), undefined);
+	assert.equal(formatTeamHandoffs([]), "Hand-offs: none.");
+	assert.equal(formatTeamHandoffs(Object.freeze([outgoing, incoming])), `Hand-offs: ${outText}; ${inText}.`);
+	const invalidRows = [null, {}, { ...outgoing, id: "h0" }, { ...outgoing, from: prose }, { ...outgoing, to: undefined },
+		{ ...outgoing, to: outgoing.from }, { ...outgoing, state: "done" }, { ...outgoing, id: "h9\n" }] as TeamHandoffRow[];
+	assert.equal(formatTeamHandoffs(invalidRows), undefined, "bad evidence does not say none");
+	const badRefs = [null, {}, ref("Exact.repo", 1), ref(prose, 2), ref(`${list}\n`, 3), ref(repo, 0), ref(repo, 1.5),
+		ref(list, Number.MAX_SAFE_INTEGER + 1)] as WorkRef[];
+	assert.equal(formatTeamHandoffs([...invalidRows, handoff("h9", outgoing.from, outgoing.to, outgoing.state, [...badRefs, ...refs]), incoming]),
+		`Hand-offs: ${outText}; ${inText}.`, "malformed refs cannot substitute a name or prose for a list id or number");
+	for (const noRefs of [undefined, prose, badRefs]) {
+		assert.equal(formatTeamHandoffs([{ ...incoming, refs: noRefs } as TeamHandoffRow]), `Hand-offs: ${inText}.`, "no ref words without proof");
+	}
+
+	const numbers = Array.from({ length: 33 }, (_, n) => 9 + n);
+	const first = numbers.slice(0, 30);
+	const manyHeld = numbers.map((number) => held(number, "waiting", "a1"));
+	const manyHandoffs = numbers.map((number) => handoff(`h${number}`));
+	const manyRefs = numbers.map((number) => ref(list, number));
+	const heldText = `${workCounts} Held: ${first.map((number) => `${list} #${number} (waiting, agent a1)`).join("; ")}`;
+	const handoffText = `Hand-offs: ${first.map((number) => `h${number} from team t-123 to team t-456: open`).join("; ")}`;
+	const refsText = `Hand-offs: h9 from team t-123 to team t-456: blocked (refs: ${first.map((number) => `${list} #${number}`).join(", ")}`;
+	for (const size of [30, 31, 33]) {
+		const more = size - 30;
+		const crowded = <Row>(rows: readonly Row[], malformed: readonly Row[]) => [...rows.slice(0, 29), ...malformed, ...rows.slice(29, size)];
+		const tail = more === 0 ? "" : `; and ${more} more`;
+		assert.equal(formatTeamWork({ ...work, held: crowded<TeamWorkSnapshot["held"][number]>(manyHeld, badHeld) }), `${heldText}${tail}.`);
+		assert.equal(formatTeamHandoffs(crowded<TeamHandoffRow>(manyHandoffs, invalidRows)), `${handoffText}${tail}.`);
+		assert.equal(formatTeamHandoffs([{ ...outgoing, refs: crowded<WorkRef>(manyRefs, badRefs) }]), `${refsText}${more === 0 ? "" : `, and ${more} more`}).`);
+	}
+	step("team work and hand-off state keeps only proved counts, ids and statuses, with exact remainders after 30");
 }
 
 // ---- Inert catch-up packing below the top, from already rendered rows (15.11)

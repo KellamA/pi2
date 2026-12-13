@@ -385,10 +385,7 @@ const teamStateToken = (id: unknown): id is string => typeof id === "string" && 
 const teamStateClockTime = (at: unknown): at is number => stateTime(at) && Number.isFinite(new Date(at).getTime());
 
 /** Callers prove the scope and supply the whole list in order. Missing fields never become text or count toward the cap. */
-function teamStatePart<Row>(
-	rows: readonly Readonly<Row>[], label: string, line: (row: Readonly<Row>) => string | undefined, layout: "inline" | "lines" = "inline",
-): string | undefined {
-	if (rows.length === 0) return `${label}: none.`;
+function teamStateLines<Row>(rows: readonly Readonly<Row>[], line: (row: Readonly<Row>) => string | undefined): string[] {
 	const shown: string[] = [];
 	let more = 0;
 	for (const row of rows) {
@@ -397,9 +394,17 @@ function teamStatePart<Row>(
 		if (shown.length < LISTED) shown.push(text);
 		else more++;
 	}
+	if (more > 0) shown.push(`and ${more} more`);
+	return shown;
+}
+
+function teamStatePart<Row>(
+	rows: readonly Readonly<Row>[], label: string, line: (row: Readonly<Row>) => string | undefined, layout: "inline" | "lines" = "inline",
+): string | undefined {
+	if (rows.length === 0) return `${label}: none.`;
+	const shown = teamStateLines(rows, line);
 	// Do not turn wholly incomplete evidence into a claim that the part is empty.
 	if (shown.length === 0) return;
-	if (more > 0) shown.push(`and ${more} more`);
 	return layout === "inline" ? `${label}: ${shown.join("; ")}.` : `${shown.join(".\n")}.`;
 }
 
@@ -426,6 +431,54 @@ export function formatTeamUnder(rows: readonly Readonly<CountedTeamUnderRow>[]):
 			!stateTime(needs) || !stateTime(proposals)) return;
 		return `Team ${teamId}: ${state}; ${needs} ${needs === 1 ? "needs" : "need"} the person; ${proposals} ${proposals === 1 ? "proposal" : "proposals"} waiting`;
 	}, "lines");
+}
+
+const teamStatePlaceId = (id: unknown): id is string => typeof id === "string" && /^[pt]-[A-Za-z0-9_-]+$/u.test(id);
+const teamStateListId = (id: unknown): id is string => typeof id === "string" && (
+	/^pi2:[pt]-[A-Za-z0-9_-]+$/u.test(id) ||
+	/^gh:(?=[A-Za-z0-9-]{1,39}\/)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/u.test(id)
+);
+
+function teamStateRef(value: unknown, list?: string): string | undefined {
+	const ref = stateRecord(value);
+	if (!teamStateListId(ref?.list) || (list !== undefined && ref.list !== list) || !stateTime(ref.number) || ref.number === 0) return;
+	return `${ref.list} #${ref.number}`;
+}
+
+/** Proved counts belong to the exact effective list, not to the (possibly incomplete) rows we can print. */
+export function formatTeamWork(snapshot?: Readonly<TeamWorkSnapshot>): string | undefined {
+	if (!teamStateListId(snapshot?.list)) return;
+	const { list, held } = snapshot;
+	const counts = stateRecord(snapshot.counts);
+	if (counts === undefined) return;
+	const { open, in_progress: inProgress, waiting, blocked } = counts;
+	if (!stateTime(open) || !stateTime(inProgress) || !stateTime(waiting) || !stateTime(blocked)) return;
+	const heading = `Work on ${list}: ${open} open, ${inProgress} in progress, ${waiting} waiting, ${blocked} blocked.`;
+	const details = Array.isArray(held) ? teamStatePart(held, "Held", (value) => {
+		const item = stateRecord(value);
+		if (item === undefined) return;
+		const { state, agent } = item;
+		if ((state !== "in_progress" && state !== "waiting" && state !== "blocked") || (agent !== null && !teamStateToken(agent))) return;
+		const ref = teamStateRef(item.ref, list);
+		if (ref === undefined) return;
+		return `${ref} (${state === "in_progress" ? "in progress" : state}, ${agent === null ? "nobody" : `agent ${agent}`})`;
+	}) : undefined;
+	return details === undefined ? heading : `${heading} ${details}`;
+}
+
+/** Only status and already proved refs, never the title or words of the thread. */
+export function formatTeamHandoffs(rows?: readonly Readonly<TeamHandoffRow>[]): string | undefined {
+	if (!Array.isArray(rows)) return;
+	return teamStatePart(rows, "Hand-offs", (value) => {
+		const row = stateRecord(value);
+		if (row === undefined) return;
+		const { id, from, to, state, refs } = row;
+		if (typeof id !== "string" || !/^h[1-9][0-9]{0,14}$/u.test(id) || !teamStatePlaceId(from) || !teamStatePlaceId(to) ||
+			from === to || (state !== "open" && state !== "blocked")) return;
+		const shown = Array.isArray(refs) ? teamStateLines(refs, (ref) => teamStateRef(ref)) : [];
+		const suffix = shown.length === 0 ? "" : ` (refs: ${shown.join(", ")})`;
+		return `${id} from team ${from} to team ${to}: ${state}${suffix}`;
+	});
 }
 
 // ---- The state, from the documents
