@@ -20,6 +20,7 @@
 // `answer` (wakes.ts). One a worker (a sub-chat) put is given to it while its run goes, and once the run has ended to
 // the conversation that handed it the work, saying whose question it was (#507; wakes.ts, `relay`).
 
+import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { type CommitChange, type ConversationId, defineDoc, defineTool, type JsonObject, LiveDoc, type TaskId, type ToolExecutionResult, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
@@ -30,7 +31,7 @@ import { allProjects, inProject, type LimitReading, Projects, type Start, type S
 import { latestReport } from "./reports.ts";
 import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
 import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "./needstree.ts";
-import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
+import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
@@ -1056,6 +1057,46 @@ function answeredFor(tx: Tx, viewer: Exclude<TeamsViewer, "socket">, projectId: 
 		return { need, kind, question: words.question, askedBy: words.askedBy, lead, ...(team === undefined ? {} : { team }),
 			...(words.confirmedName === undefined ? {} : { confirmedName: words.confirmedName }), answer: words.answer, at };
 	}, now());
+}
+
+/** The Mac's rows are never masked; a read that asked would be a mistake, not a device's. */
+const unmasked = (): string => { throw new Error("The Mac's answered history is not masked."); };
+
+/**
+ * Dormant, for a wake-up runtime hook at cutover; nothing calls or registers it yet. In commit `tx`, at `now`, what that
+ * hook needs to keep the `answered` part (`leadAnsweredPart`) fresh on both clients as time passes, with no change of
+ * anything:
+ *
+ * - `digest`: an opaque SHA-256 of the Mac's own `answered` history, every project's id with its rows, read exactly as
+ *   `leadAnsweredPart` reads it for the Mac (the same tree projection, visibility, order, 100 rows and 7 days, at
+ *   `now`), so that equal projections give equal digests and the hook asks the Mac to read `teams.list` again only when
+ *   it changed. Absent when the Mac would be shown no row: the preview off, no team record, no history. Nothing of the
+ *   Mac's is put in what a device or another client is sent; the tree is read without the event's parts, so this read
+ *   never reads itself.
+ * - `next`: the earliest time strictly after `now` at which the history may change, for the Mac or a device, by time
+ *   alone: a receipt dated after `now` coming due, or one leaving the 7 days (inclusive, so the millisecond after). Every
+ *   receipt of a project the Mac's tree has counts, shown or not, since a device's window, cut after its own visibility,
+ *   can reach older receipts than the Mac's 100; a time the reader's comparisons do not read as a finite number is
+ *   skipped. Absent when nothing is left to change, so a quiet project, or the preview off, never wakes anything.
+ */
+export async function leadAnswerRefreshIn(tx: Tx, now: number): Promise<{ digest?: string; next?: number }> {
+	const tree = await teamsEventIn(tx, "mac", false);
+	const shown: [string, AnsweredRow[]][] = [];
+	for (const projectId of Object.keys(tree.projects).sort()) {
+		const rows = await answeredFor(tx, "mac", projectId, tree.projects[projectId]!, unmasked, () => now);
+		if (rows.length > 0) shown.push([projectId, rows]);
+	}
+	let next: number | undefined;
+	const later = (at: number) => { if (at > now && (next === undefined || at < next)) next = at; };
+	for (const { row, refs } of Object.values((await needsIn(tx)).leadReceipts ?? {})) {
+		// As the reader's comparisons read a stored time: a damaged one that is still a number to them counts too.
+		const at = Number(row.at);
+		if (!Object.hasOwn(tree.projects, refs.projectId) || !Number.isFinite(at)) continue;
+		later(Math.ceil(at));
+		later(Math.floor(at + 7 * DAY) + 1);
+	}
+	const digest = shown.length === 0 ? undefined : createHash("sha256").update(JSON.stringify(["pi2.answered.mac", shown]), "utf8").digest("hex");
+	return { ...(digest === undefined ? {} : { digest }), ...(next === undefined ? {} : { next }) };
 }
 
 /** The wake intent and replay receipt are committed with the same stored take the person uses. */
