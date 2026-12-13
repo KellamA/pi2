@@ -4376,13 +4376,15 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const commentsOf = () => (issueOf({ repos: repos() }, bName).comments ?? []).map(({ body }: { body: string }) => body);
 			const line = `*From an agent that was deleted, an agent of the pi² project “${projectName}”.*\n\n`;
 			const takeId = intentId("pause-take", "claim"), took = `${line}Taken by an agent that was deleted, in conversation 92.\n\n<!-- pi2:${takeId} -->`;
+			// The take's comment as a real take leaves it: its body, and the address GitHub answered, recorded on the intent.
+			const takeUrl = `https://github.com/${bName}/issues/7#issuecomment-7001`;
 			const reason = (seed: string, text: string, said = "Waiting") => `${line}**${said}:** ${text}\n\n<!-- pi2:${intentId(seed, "pause")} -->`;
 			const commented = (body: string) => [["issue", "comment", "7", "--repo", bName, "--body", body], ownerFolder] as const;
 			const labelled = (add: string[], remove: string[]) => [["issue", "edit", "7", "--repo", bName, "--add-label", add.join(","), "--remove-label", remove.join(",")], ownerFolder] as const;
 			const everyLabel = ["agent", "bug", "backlog", "in progress", "waiting", "blocked", "tier 1", "tier 2", "tier 3", "tier 4"].map((name) => ({ name, color: "ededed", description: "Theirs" }));
 			const reset = (status = "in progress") => changeStandIn((whole) => {
 				Object.assign(issueOf(whole, bName), { state: "OPEN", stateReason: null, labels: ["bug", "agent", status, "tier 3"].map((name) => ({ name })),
-					comments: [{ body: took, createdAt: "2026-01-01T00:00:00Z", url: `https://github.com/${bName}/issues/7#issuecomment-take` }] });
+					comments: [{ body: took, createdAt: "2026-01-01T00:00:00Z", url: takeUrl }] });
 			});
 			const checks = (count: number) => Array(count).fill("check");
 			const applied = (was: string, now: string, notes: number) => `applied:${bList}:7:${was}>${now}:${notes}:worker-b`;
@@ -4392,7 +4394,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const unconfirmed = (what: string) => new RegExp(`^pi² could not tell whether GitHub took this \\(${what} #7\\)\\. Look at the repository before trying again\\.$`);
 			const restore = () => setTeam((row) => { row.list = bRepo; });
 			const worker = { kind: "agent" as const, agentId: "worker-b", conversationId: 92 };
-			await seedLedger((entry) => { entry.intents[takeId] = { id: takeId, action: "issue.comment", args: { number: 7, role: "take", by: worker, holder: { agentId: "worker-b", conversationId: 92 } }, at: 1, state: "done", origin: bOrigin, settled: 1e9 }; });
+			await seedLedger((entry) => { entry.intents[takeId] = { id: takeId, action: "issue.comment", args: { number: 7, body: took, role: "take", by: worker, holder: { agentId: "worker-b", conversationId: 92 } }, at: 1, state: "done", result: { url: takeUrl }, origin: bOrigin, settled: 1e9 }; });
 			changeStandIn((whole) => {
 				for (const name of [aName, bName]) whole.repos[name].labels = everyLabel;
 				Object.assign(issueOf(whole, aName), { state: "OPEN", stateReason: null, labels: [{ name: "in progress" }], comments: [] });
@@ -4525,13 +4527,15 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const commentsOf = () => (issueOf({ repos: repos() }, bName).comments ?? []).map(({ body }: { body: string }) => body);
 			const line = `*From an agent that was deleted, an agent of the pi² project “${projectName}”.*\n\n`;
 			const takeId = intentId("resume-take", "claim"), took = `${line}Taken by an agent that was deleted, in conversation 92.\n\n<!-- pi2:${takeId} -->`;
+			// The take's comment as a real take leaves it: its body, and the address GitHub answered, recorded on the intent.
+			const takeUrl = `https://github.com/${bName}/issues/7#issuecomment-7002`;
 			const resumed = (seed: string, conversation = 92) => `${line}Resumed by an agent that was deleted, in conversation ${conversation}.\n\n<!-- pi2:${intentId(seed, "resume")} -->`;
 			const commented = (body: string) => [["issue", "comment", "7", "--repo", bName, "--body", body], ownerFolder] as const;
 			const labelled = (add: string[], remove: string[]) => [["issue", "edit", "7", "--repo", bName, "--add-label", add.join(","), "--remove-label", remove.join(",")], ownerFolder] as const;
 			const everyLabel = ["agent", "bug", "backlog", "in progress", "waiting", "blocked", "tier 1", "tier 2", "tier 3", "tier 4"].map((name) => ({ name, color: "ededed", description: "Theirs" }));
 			const reset = (status = "waiting") => changeStandIn((whole) => {
 				Object.assign(issueOf(whole, bName), { state: "OPEN", stateReason: null, labels: ["bug", "agent", status, "tier 3"].map((name) => ({ name })),
-					comments: [{ body: took, createdAt: "2026-01-01T00:00:00Z", url: `https://github.com/${bName}/issues/7#issuecomment-take` }] });
+					comments: [{ body: took, createdAt: "2026-01-01T00:00:00Z", url: takeUrl }] });
 			});
 			const checks = (count: number) => Array(count).fill("check");
 			const applied = (was: string, now = "in_progress") => `applied:${bList}:7:${was}>${now}:0:worker-b`;
@@ -4543,7 +4547,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const unconfirmed = (what: string) => new RegExp(`^pi² could not tell whether GitHub took this \\(${what} #7\\)\\. Look at the repository before trying again\\.$`);
 			const restore = () => setTeam((row) => { row.list = bRepo; });
 			const worker = { kind: "agent" as const, agentId: "worker-b", conversationId: 92 };
-			await seedLedger((entry) => { entry.intents[takeId] = { id: takeId, action: "issue.comment", args: { number: 7, role: "take", by: worker, holder: { agentId: "worker-b", conversationId: 92 } }, at: 1, state: "done", origin: bOrigin, settled: 1e9 }; });
+			await seedLedger((entry) => { entry.intents[takeId] = { id: takeId, action: "issue.comment", args: { number: 7, body: took, role: "take", by: worker, holder: { agentId: "worker-b", conversationId: 92 } }, at: 1, state: "done", result: { url: takeUrl }, origin: bOrigin, settled: 1e9 }; });
 			changeStandIn((whole) => {
 				for (const name of [aName, bName]) whole.repos[name].labels = everyLabel;
 				Object.assign(issueOf(whole, aName), { state: "OPEN", stateReason: null, labels: [{ name: "in progress" }], comments: [] });
