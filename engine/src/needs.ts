@@ -584,7 +584,7 @@ export async function claim(id: string, answer: NeedAnswer, from?: string | Need
 				const need = bucketOf(await needsIn(tx), id)[id];
 				if (need === undefined) throw new Error(GONE);
 				await seenIn(tx, proof, need);
-				return structuredClone(need);
+				return detached(need);
 			}, engine.context());
 			if (latest === undefined) throw new Error(GONE);
 			checkReading(latest);
@@ -616,6 +616,9 @@ export async function claim(id: string, answer: NeedAnswer, from?: string | Need
 /** The bucket card `id` is kept in: the built-in items, or the registered kinds' once it is not among them. */
 const bucketOf = (doc: NeedsDoc, id: string): Record<string, AnyStoredNeed> => doc.items[id] === undefined ? doc.registeredItems ?? doc.items : doc.items;
 
+/** A plain copy of what a commit's draft holds: a durable draft is a proxy, which `structuredClone` cannot copy. */
+const detached = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
 /** A device whose live standing fails, or whose check throws, is told only that the card is gone. */
 async function standsIn(tx: Tx, proof: NeedDeviceProof): Promise<void> {
 	let stands = false;
@@ -626,7 +629,7 @@ async function standsIn(tx: Tx, proof: NeedDeviceProof): Promise<void> {
 /** A card the device may not see, as committed in `tx`, is answered as one that is not there. */
 async function seenIn(tx: Tx, proof: NeedDeviceProof, need: AnyStoredNeed): Promise<void> {
 	let seen = false;
-	try { seen = (await proof.seesIn(tx, structuredClone(need))) === true; } catch { /* Unresolved is unseen. */ }
+	try { seen = (await proof.seesIn(tx, detached(need))) === true; } catch { /* Unresolved is unseen. */ }
 	if (!seen) throw new Error(GONE);
 }
 

@@ -1549,3 +1549,65 @@ await test("a first registered card is stored in a fresh SQLite store, beside le
 	unchanged(afterLast);
 	assert.equal(await withdraw(second.id), null);
 }));
+
+// The proof's copies of a card are taken from SQLite's draft, which the stand-in harness above does not have.
+await test("a device's proof on a real SQLite draft: allowed, hidden, withdrawn while prepared", () => withWakeStore(async ({ commit, read }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const { root } = await commit(projectIn);
+	const library = (await read().snapshot(Library, ctx))!;
+	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const engine = { harness: read, context: () => ctx, library: () => library, agents: () => ({}), broadcast() {}, log() {} } as unknown as Engine;
+	await projects(host, engine).start!();
+	await needs(host, engine).start!();
+	const stored = async (id: string) => ((await read().snapshot(Needs, ctx)) as unknown as NeedsDoc).registeredItems?.[id];
+	const putCard = async (label: string) => {
+		const row = JSON.parse(JSON.stringify(await commit((tx) => putNeed(tx, { ...given, projectId, conversationId: root, callId: null, data: { ...data, label } }))));
+		await until("the card read back", () => registeredNeedItems().some(({ id }) => id === row.id));
+		return row;
+	};
+	const proving = (trace: string[], sees: (card: any) => boolean = () => true): NeedDeviceProof => ({
+		device: "proved-device",
+		async standingIn() { trace.push("standing"); return undefined; },
+		async seesIn(_tx, card) {
+			trace.push(`sees:${(card as { data: { label: string } }).data.label}`);
+			(card as { data: { label: string } }).data.label = "changed only the copy";
+			return sees(card);
+		},
+	});
+	const settled: boolean[] = [];
+	const prepareWith = (during?: (id: string) => Promise<unknown>) => onPrepare(TEST_KIND, async (card, _answer, device) => {
+		assert.equal(device, "proved-device");
+		card.data.label = "changed only the preparer's copy";
+		await during?.(card.id);
+		return { value: card.id, async settle(committed) { settled.push(committed); } };
+	});
+
+	const allowed = await putCard("Allowed");
+	const trace: string[] = [];
+	prepareWith();
+	onAnswer(TEST_KIND, async (_tx, taken, _answer, prepared) => {
+		assert.deepEqual(taken, allowed);
+		assert.equal(prepared, allowed.id);
+		trace.push("handler");
+		return undefined;
+	});
+	assert.deepEqual(await claim(allowed.id, answer, proving(trace)), {});
+	assert.deepEqual(trace, ["standing", "sees:Allowed", "standing", "sees:Allowed", "handler"], "each check had a fresh copy");
+	assert.deepEqual(settled, [true]);
+	assert.equal(await stored(allowed.id), undefined);
+
+	onAnswer(TEST_KIND, async () => assert.fail("no handler without proof"));
+	const hidden = await putCard("Hidden");
+	prepareWith(async () => assert.fail("nothing is prepared for a hidden card"));
+	await assert.rejects(claim(hidden.id, answer, proving([], () => false)), { message: GONE });
+	assert.deepEqual(await stored(hidden.id), hidden);
+
+	const withdrawn = await putCard("Withdrawn");
+	settled.length = 0;
+	prepareWith((id) => commit((tx) => withdrawNeed(tx, id).then(() => undefined)));
+	const lateTrace: string[] = [];
+	await assert.rejects(claim(withdrawn.id, answer, proving(lateTrace)), { message: GONE });
+	assert.deepEqual(lateTrace, ["standing", "sees:Withdrawn", "standing"]);
+	assert.deepEqual(settled, [false]);
+	assert.equal(await stored(withdrawn.id), undefined);
+}));
