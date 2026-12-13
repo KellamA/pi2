@@ -4,10 +4,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { claim, defineNeedKind, leadAnswerSiteIn, leadNeedIn, needItems, needs, needsIn, onAnswer, putTeamNeed, teamsNeedItems, teamsNeedsYouTool } from "../src/needs.ts";
+import { claim, defineNeedKind, deviceSeesNeedIn, leadAnswerSiteIn, leadNeedIn, type NeedDeviceProof, type NeedItem, needItems, needs, needsIn, onAnswer, putTeamNeed, teamsNeedItems, teamsNeedsYouTool } from "../src/needs.ts";
 import { defaultProjectSettings, type News, type Project, projects, SWITCH_NAMES } from "../src/projects.ts";
 import { Inbox, type InboxItem, type Meta } from "../src/state.ts";
-import { teams, Teams, type Team, wireWatcher } from "../src/teams.ts";
+import { deviceSeesNeedItem, teams, Teams, type Team, teamsFieldsForDevice, wireWatcher } from "../src/teams.ts";
 import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "../src/needstree.ts";
 
 declare module "../src/needs.ts" {
@@ -203,7 +203,7 @@ test("unwired Teams Needs you", async (t) => {
 	const agent = (id: string, name: string, projectId = "p") => ({ id, name, projectId });
 	const meta = (agentId: string, more: Partial<Meta> = {}): Meta => ({ agentId, projectId: "p", access: "ask", title: agentId, createdAt: 1, updatedAt: 1, ...more });
 	const agents = { p: agent("p", "Top profile"), flat: agent("flat", "Flat", "flat"), web: agent("web", "Unconfirmed profile"), api: agent("api", "Not a breadcrumb"), forge: agent("forge", "Forge"), feedback: agent("feedback", "Watcher profile") };
-	const conversations = { 1: meta("p"), 2: meta("web"), 3: meta("api"), 4: meta("feedback"), 14: meta("forge", { parent: 2, subChatTask: 902 }), 15: meta("forge", { parent: 1, version: true }), 16: meta("feedback"), 20: meta("flat", { projectId: "flat" }) };
+	const conversations = { 1: meta("p"), 2: meta("web"), 3: meta("api"), 4: meta("feedback"), 14: meta("forge", { parent: 2, subChatTask: 902 }), 15: meta("forge", { parent: 1, version: true }), 16: meta("feedback"), 20: meta("flat", { projectId: "flat" }), 21: meta("flat", { projectId: "flat", parent: 20 }) };
 	const team = (id: string, lead: string, above: string, conversation: number, confirmedName?: string): Team & { confirmedName?: string } => ({
 		id, projectId: "p", lead, above, conversation, earlier: [], list: "above", madeBy: { kind: "person" }, createdAt: 1, updatedAt: 1,
 		withoutAsking: { ...Object.fromEntries(SWITCH_NAMES.map((name) => [name, false])), answerQuestions: true } as Team["withoutAsking"],
@@ -473,6 +473,79 @@ test("unwired Teams Needs you", async (t) => {
 		assert.deepEqual(teamNews("t-web"), before);
 	});
 
+	// #1383 (#1622's review): what a paired device is sent of Needs you, the `needs` event's projection and the pushes' gate
+	// (`needSeen` is `deviceSeesNeedItem`, pushes.ts), and the sight `claim` proves of a device's answer (`deviceSeesNeedIn`,
+	// the one `needs.answer`, `inbox.decide` and `inbox.answer` give) agree card by card on the same stored cards. The
+	// projection reads the loaded documents, the proof the commit, so each state is stored and loaded before it is read.
+	await t.test("a paired device's sight of the same cards: the needs projection, the push gate and claim's proof agree", async () => {
+		// Every document as it was, to put back whole: the tests after this one see none of its cards or teams.
+		const before = structuredClone(docs);
+		const tree = () => docs["pi2.teams"].projects.p;
+		tree().teams["t-api"].list = "own";
+		tree().teams["t-gone"] = { ...team("t-gone", "api", "p", 3), list: "own", removedAt: 1 };
+		const hold = (callId: string, list: string) => harness.commit((tx) => putTeamNeed(tx, {
+			projectId: "p", conversationId: 3, callId, kind: "limit", start: { input: "LIMIT WORDS", list } as never, limit: { id: "reading" } as never,
+		}));
+		const visible = (await hold("sight-visible", "pi2:t-api")).id;
+		const removed = (await hold("sight-removed", "pi2:t-gone")).id;
+		const projectList = (await hold("sight-project", "pi2:p")).id;
+		await baseFeature.start!();
+		const sight = async () => {
+			const items = needItems();
+			const sent: { event: string; items: NeedItem[] } = { event: "needs", items: structuredClone(items) };
+			teamsFieldsForDevice(sent);
+			const projected = new Set(sent.items.map((item) => item.id));
+			const pushed = Object.fromEntries(items.map((item) => [item.id, deviceSeesNeedItem(item)]));
+			const proved = await harness.commit(async (tx) => {
+				const out: Record<string, boolean> = {};
+				for (const need of Object.values((await needsIn(tx)).items)) out[need.id] = await deviceSeesNeedIn(tx, need);
+				return out;
+			});
+			assert.deepEqual(Object.keys(proved).sort(), items.map((item) => item.id).sort(), "the Mac's items are the stored cards, one for one");
+			assert.ok([visible, removed, projectList].every((id) => Object.hasOwn(pushed, id)));
+			assert.deepEqual(pushed, Object.fromEntries(items.map((item) => [item.id, projected.has(item.id)])), "the push gate keeps what the projection sends");
+			assert.deepEqual(proved, pushed, "claim's proof sees what the device is sent, card by card");
+			return pushed;
+		};
+		const seenBy: [string, boolean][] = [];
+		const proof: NeedDeviceProof = {
+			device: "phone",
+			standingIn: async () => undefined,
+			seesIn: async (tx, need) => {
+				const seen = await deviceSeesNeedIn(tx, need);
+				seenBy.push([need.id, seen]);
+				return seen;
+			},
+		};
+		// No limit's handler in this fixture: a card the proof sees reaches it and is refused for that, and stays.
+		const unhandled = "pi² cannot act on an answer to a start held back by a limit yet";
+		const leave = async (id: string) => claim(id, { kind: "limit", start: false }, proof).then(() => "taken", (error: Error) => error.message);
+		const states: [string, () => void, boolean, boolean][] = [
+			["preview on", () => { docs["pi2.teams"].preview.on = true; }, true, false],
+			["preview off", () => { docs["pi2.teams"].preview.on = false; }, false, false],
+			["preview on, the visible list's team removed", () => { docs["pi2.teams"].preview.on = true; tree().teams["t-api"].removedAt = 1; }, false, false],
+		];
+		try {
+			for (const [state, set, visibleSeen, removedSeen] of states) {
+				set();
+				await teamsFeature.start!();
+				const seen = await sight();
+				const expected = Object.fromEntries(Object.keys(seen).map((id) => [id, id === visible ? visibleSeen : id === removed ? removedSeen : true]));
+				assert.deepEqual(seen, expected, `${state}: only the team lists' cards follow the teams; every other card, a limit on the project's own list among them, is seen`);
+				seenBy.length = 0;
+				const answered = [await leave(visible), await leave(removed), await leave(projectList)];
+				assert.deepEqual(answered, [visibleSeen ? unhandled : gone, removedSeen ? unhandled : gone, unhandled], `${state}: claim refuses as gone exactly what the device is not sent`);
+				assert.deepEqual(seenBy, [[visible, seen[visible]], [removed, seen[removed]], [projectList, seen[projectList]]], `${state}: claim asked the proof of the same cards, and was answered as the device is sent`);
+				assert.ok([visible, removed, projectList].every((id) => needItems().some((item) => item.id === id)), `${state}: nothing taken`);
+			}
+		} finally {
+			docs = before;
+			await teamsFeature.start!();
+			await baseFeature.start!();
+		}
+		assert.ok(![visible, removed, projectList].some((id) => needItems().some((item) => item.id === id)), "put back: none of its cards is left");
+	});
+
 	await t.test("one projection reads one side of a concurrent team move", async () => {
 		const version = needId(await call(variant, 15, "move-version"));
 		let move: Promise<void> | undefined;
@@ -492,5 +565,46 @@ test("unwired Teams Needs you", async (t) => {
 			await teamsFeature.start!();
 		}
 		assert.deepEqual(pair((await teamsNeedItems()).items), ["Web › t-api › Forge", "Web › t-api › Forge"]);
+	});
+	await t.test("a worker's ask with Teams off or in a flat project keeps only its exact run, and grants no lead authority", async () => {
+		const origin = (id: string) => originDoc()?.[id];
+		const live = (conversation: number, inputs: number[]) => { docs[key(LiveDoc, conversation)] = { run: { inputs }, tools: [{ taskId: 71 }] }; };
+		await setPreview(false);
+		setRun([901, 903]);
+		const off = needId(await call(base, 14, "p3b-off"));
+		const offDecision = needId(await call(variant, 14, "p3b-off-d", { choices: ["ONE", "TWO"], for_person: true }));
+		for (const id of [off, offDecision]) assert.deepEqual(origin(id), { submissionId: 901 });
+		assert.equal(needId(await call(base, 14, "p3b-off")), off, "the same call in the same run finds its card");
+		setRun([905], 72);
+		const fresh = needId(await call(base, 14, "p3b-off", {}, 72));
+		assert.notEqual(fresh, off, "a new run reusing a call id asks anew");
+		assert.deepEqual(origin(fresh), { submissionId: 905 });
+		assert.equal(origin(needId(await call(base, 14, "p3b-none", {}, 70))), undefined, "no live evidence, no run");
+		const before = structuredClone(docs);
+		beforeCommit = (draft) => {
+			assert.ok(Object.values(draft["pi2.needs"].origins).some((one) => JSON.stringify(one) === '{"submissionId":905}'));
+			throw new Error("fixture rollback");
+		};
+		try { await assert.rejects(call(base, 14, "p3b-rollback", {}, 72), /fixture rollback/); } finally { beforeCommit = undefined; }
+		assert.deepEqual(docs, before);
+		await setPreview(true);
+		live(21, [950]);
+		live(20, [960]);
+		const flat = needId(await call(variant, 21, "p3b-flat", { for_person: true }));
+		const flatDecision = needId(await call(base, 21, "p3b-flat-d", { choices: ["ONE", "TWO"] }));
+		for (const id of [flat, flatDecision]) assert.deepEqual(origin(id), { submissionId: 950 });
+		assert.equal(origin(needId(await call(variant, 20, "p3b-top"))), undefined, "not a worker: put as before");
+		for (const id of [off, flat]) assert.equal((await read(id))?.asked, undefined);
+		assert.match(await harness.commit(async (tx) => leadNeedRefusal(off, await leadAnswerSiteIn(tx, 3), await leadNeedIn(tx, off))) ?? "", /not put with needs_you/);
+		const news = JSON.stringify([docs["pi2.projects"].news, docs["pi2.teams"].projects.p.news]);
+		for (const id of [off, offDecision, fresh, flat, flatDecision]) assert.ok(!news.includes(`"${id}"`), "no status news without Teams");
+		const wire = JSON.stringify([needItems(), await teamsNeedItems(), news, await call(variant, 21, "p3b-list", { action: "list" })]);
+		assert.doesNotMatch(wire, /origins|submissionId|\b9(01|05|50)\b/);
+		await call(variant, 14, "p3b-w", { action: "withdraw", id: offDecision });
+		onAnswer("question", async () => undefined);
+		await claim(off, { kind: "question", text: "answer" });
+		for (const id of [off, offDecision]) assert.equal(origin(id), undefined);
+		assert.deepEqual(origin(fresh), { submissionId: 905 });
+		setRun([901]);
 	});
 });

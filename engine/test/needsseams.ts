@@ -1719,3 +1719,68 @@ await test("a device's proof on a real SQLite draft: allowed, hidden, withdrawn 
 	assert.deepEqual(settled, [false]);
 	assert.equal(await stored(withdrawn.id), undefined);
 }));
+
+await test("a worker's flat needs_you keeps its exact asking run privately, in SQLite", () => withWakeStore(async ({ commit, read, restart }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const stored = async () => (await read().snapshot(Needs, ctx)) as unknown as NeedsDoc;
+	const { root } = await commit(projectIn);
+	const worker = await commit(async (tx) => {
+		const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+		(await tx.doc(Library)).conversations[id] = meta("Worker", { projectId, agentId: lead, parent: root, subChatTask: 902 });
+		return id;
+	});
+	const run = (conversation: number, inputs: number[] | undefined, taskId = 71) => commit(async (tx) => {
+		const live = await tx.doc(LiveDoc, conversation as ConversationId);
+		if (inputs === undefined) delete live.run;
+		else live.run = { inputs } as never;
+		live.tools = inputs === undefined ? [] : [{ taskId }] as never;
+	});
+	let tool!: NonNullable<ReturnType<typeof needs>["tools"]>[number];
+	let broadcasts: unknown[] = [];
+	let logged: unknown[] = [];
+	const boot = async () => {
+		const library = (await read().snapshot(Library, ctx))!;
+		const agents = (await read().snapshot(Agents, ctx))!.agents;
+		const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+		const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents, broadcast(...given: unknown[]) { broadcasts.push(given); }, log(...given: unknown[]) { logged.push(given); } } as unknown as Engine;
+		await projects(host, engine).start!();
+		const feature = needs(host, engine);
+		await feature.start!();
+		tool = feature.tools![0]!;
+	};
+	await boot();
+	const ask = async (conversationId: number, callId: string, more: object = {}, taskId = 71) => {
+		const result = await tool.execute({ action: "ask", question: "Merge now?", ...more } as never, { conversationId, taskId, callId } as never, ctx);
+		assert.equal(result.isError, undefined);
+		return (result.details as { need: string }).need;
+	};
+	await run(worker, [901, 903]); // A run's first input names it, not its later steers or the latest hand-off (902).
+	await run(root, [950]);
+	const question = await ask(worker, "q");
+	const decision = await ask(worker, "d", { choices: ["Now", "Later"] });
+	const top = await ask(root, "top");
+	const unproved = await ask(worker, "old-task", {}, 70);
+	assert.deepEqual((await stored()).origins, { [question]: { submissionId: 901 }, [decision]: { submissionId: 901 } },
+		"only the worker's proven asks, the run alone: no Teams provenance, nothing for the orchestrator or a call outside the run");
+	assert.equal((await stored()).items[unproved]?.callId, "old-task");
+	await restart();
+	await boot();
+	assert.equal(await ask(worker, "q"), question, "the same call in the same run finds its card after a reopen");
+	assert.equal(await ask(root, "top"), top, "a conversation that is not a worker replays by call id as before");
+	await run(worker, [904]);
+	const again = await ask(worker, "q");
+	assert.notEqual(again, question, "a new run reusing a call id asks anew");
+	assert.equal(await ask(worker, "q"), again);
+	assert.equal(await ask(worker, "old-task", {}, 70), unproved, "an unproved card still replays by its call id");
+	assert.deepEqual((await stored()).origins?.[again], { submissionId: 904 });
+	assert.deepEqual((await stored()).origins?.[question], { submissionId: 901 }, "the earlier run's card keeps its own run");
+	const wire = JSON.stringify([needItems(), broadcasts, logged, await tool.execute({ action: "list" } as never, { conversationId: worker, taskId: 71, callId: "list" } as never, ctx)]);
+	assert.doesNotMatch(wire, /origins|submissionId|\b90[14]\b/);
+	assert.equal((await tool.execute({ action: "withdraw", id: decision } as never, { conversationId: worker, taskId: 71, callId: "w" } as never, ctx)).isError, undefined);
+	onAnswer("question", async () => undefined);
+	await claim(question, { kind: "question", text: "Later" });
+	await restart();
+	assert.deepEqual((await stored()).origins, { [again]: { submissionId: 904 } }, "withdrawn and taken cards leave no run behind");
+	await commit((tx) => withdrawNeed(tx, again));
+	assert.equal((await stored()).origins, undefined);
+}));

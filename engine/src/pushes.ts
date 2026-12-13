@@ -847,7 +847,8 @@ export class Pushes {
 		for (const kind of kinds) this.#holds.set(`${asked.device}:${kind}`, hold);
 		if (asked.owed !== undefined) this.#owed.set(asked.device, [...asked.owed, ...(this.#owed.get(asked.device) ?? [])].slice(-MAX_OWED));
 		// The phone that attaches again reads what waits itself: gone items are named again only after a hold with an end.
-		if (asked.needs !== undefined && hold.until !== null) this.#goneTo(asked.device, asked.needs, hold.until);
+		// One whose every item `#untold` took out names nothing: no empty gone push, and no other batch brought forward.
+		if (asked.needs !== undefined && asked.needs.length > 0 && hold.until !== null) this.#goneTo(asked.device, asked.needs, hold.until);
 		return this.#settle();
 	}
 

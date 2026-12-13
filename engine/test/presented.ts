@@ -14,8 +14,15 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirS
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type ConversationId, LiveDoc } from "@earendil-works/pi-durable";
 import { restoreBackup } from "../src/backup.ts";
-import { GONE } from "../src/needs.ts";
+import type { Host } from "../src/extensions.ts";
+import type { Engine } from "../src/features.ts";
+import { GONE, needItems, needs, Needs, type NeedsDoc, withdrawNeed } from "../src/needs.ts";
+import { projects } from "../src/projects.ts";
+import { Agents, Inbox, Library } from "../src/state.ts";
+import { Teams, teamsOn } from "../src/teams.ts";
 import { runOffThread } from "../src/offthread.ts";
 import {
 	checkDrawn,
@@ -41,6 +48,7 @@ import {
 	phoneCopyType,
 	pictureSize,
 	presented,
+	PresentedDoc,
 	presentedStorage,
 	presentedWith,
 	readKept,
@@ -52,6 +60,9 @@ import {
 } from "../src/presented.ts";
 import { scratchFolder } from "../src/scratch.ts";
 import { aProject, EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
+import { lead, projectId, projectIn, teamIn, withWakeStore } from "./wakefixtures.ts";
+
+type ToolOf = NonNullable<ReturnType<typeof presented>["tools"]>[number];
 
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-presented-")));
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-presented-${process.pid}`);
@@ -1047,6 +1058,94 @@ const refusalOf = (run: () => unknown): string => {
 	}
 	step("a copy that could not be kept leaves neither a partial file nor the folder it was made in");
 }
+
+// ---- A sub-chat's decision that does not wait keeps the run that asked it, privately (#1621), on a real SQLite store
+
+{
+	const pictures = mkdtempSync(join(work, "asked-"));
+	writeFileSync(join(pictures, "a.png"), png(4, 4));
+	const keptIn = mkdtempSync(join(work, "asked-home-"));
+	await withWakeStore(async ({ commit, read, restart, preview }) => {
+		const ctx = BACKGROUND_CONTEXT;
+		const ids = await commit(projectIn);
+		const { root } = ids;
+		const sub = (more: object) => commit(async (tx) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			(await tx.doc(Library)).conversations[id] = { title: "Worker", agentId: lead, projectId, access: "ask", createdAt: 1, updatedAt: 1, ...more };
+			return id;
+		});
+		const worker = await sub({ parent: root, subChatTask: 902 });
+		const version = await sub({ parent: root, version: true });
+		const run = (conversation: number, inputs: number[], taskId = 71) => commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, conversation as ConversationId);
+			live.run = { inputs } as never;
+			live.tools = [{ taskId }] as never;
+		});
+		const stored = async () => (await read().snapshot(Needs, ctx)) as unknown as NeedsDoc;
+		let tool!: ToolOf;
+		const broadcasts: unknown[] = [];
+		const logged: unknown[] = [];
+		const said: unknown[] = [];
+		const boot = async () => {
+			const library = (await read().snapshot(Library, ctx))!;
+			const agents = (await read().snapshot(Agents, ctx))!.agents;
+			const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false, scratchFolder: () => pictures } as unknown as Host;
+			const engine = { home: keptIn, harness: read, context: () => ctx, library: () => library, agents: () => agents, broadcast(...given: unknown[]) { broadcasts.push(given); }, log(...given: unknown[]) { logged.push(given); } } as unknown as Engine;
+			await projects(host, engine).start!();
+			await needs(host, engine).start!();
+			tool = presented(host, engine).tools![0]!;
+		};
+		await boot();
+		const present = async (conversationId: number, callId: string, taskId = 71) => {
+			const api = { conversationId, taskId, callId, commit: (fn: never, c: never) => read().commit(fn, c), snapshot: (...given: never[]) => (read().snapshot as (...all: never[]) => unknown)(...given) };
+			const result = await tool.execute({ title: "Later", items: [{ path: "a.png" }, { path: "a.png", label: "Again" }], question: "Which, when you can?", wait: false } as never, api as never, ctx);
+			assert.equal(result.isError, undefined, JSON.stringify(result.output));
+			said.push(result);
+			const details = result.details as { presentation: string; question: { need: string } };
+			return { presentation: details.presentation, need: details.question.need };
+		};
+		await run(worker, [901, 903]); // A run's first input names it, not a later steer nor the latest hand-off (902).
+		await run(root, [950]);
+		await run(version, [960]);
+		const asked = await present(worker, "present-1");
+		const unproved = await present(worker, "present-old", 70);
+		const top = await present(root, "present-top");
+		const versioned = await present(version, "present-version");
+		assert.match(asked.need, /^n\d+$/);
+		assert.deepEqual((await stored()).origins, { [asked.need]: { submissionId: 901 } },
+			"only the worker's call in its live run: the run alone, nothing for the orchestrator, a version, or a call outside the run");
+		assert.equal((await stored()).items[asked.need]?.kind, "decision");
+		// Replayed, a call finds its own presentation and card, as before, and never gives the card a run it lacked or another.
+		await restart();
+		await boot();
+		assert.deepEqual(await present(worker, "present-1"), asked, "the same call finds its presentation and card after a reopen");
+		await run(worker, [904]);
+		assert.deepEqual(await present(worker, "present-1"), asked, "a replay in a later run is still the presentation's own replay");
+		assert.deepEqual(await present(worker, "present-old"), unproved, "an earlier card without a run is found again");
+		assert.deepEqual(await present(root, "present-top"), top, "not a worker: replayed by its call as before");
+		assert.deepEqual(await present(version, "present-version"), versioned);
+		assert.deepEqual((await stored()).origins, { [asked.need]: { submissionId: 901 } }, "no card given a run on a replay");
+		const fresh = await present(worker, "present-2");
+		assert.deepEqual((await stored()).origins?.[fresh.need], { submissionId: 904 }, "a new call in the new run keeps its own run");
+		// With Teams on, the run alone still: no needs_you provenance, so no lead may answer it, and no status news.
+		await commit((tx) => teamIn(tx, ids));
+		await preview();
+		assert.equal(await commit((tx) => teamsOn(projectId, tx)), true);
+		await boot();
+		const teamsAsked = await present(worker, "present-teams");
+		assert.deepEqual((await stored()).origins?.[teamsAsked.need], { submissionId: 904 }, "no `asked`, no `forPerson`, no news");
+		assert.doesNotMatch(JSON.stringify((await read().snapshot(Teams, ctx)) ?? {}), new RegExp(`"${teamsAsked.need}"`), "no status news for it");
+		const wire = JSON.stringify([needItems(), broadcasts, logged, said]);
+		assert.doesNotMatch(wire, /origins|submissionId|\b90[14]\b/, "never on the card, the events, the log or the tool's result");
+		// Withdrawn, the card takes its run with it, and its presentation says so.
+		await commit((tx) => withdrawNeed(tx, asked.need));
+		assert.equal((await stored()).origins?.[asked.need], undefined);
+		const record = ((await read().snapshot(PresentedDoc, worker as unknown as ConversationId, ctx)) as { items: Record<string, { versions: { question: { answer: unknown } | null }[] }> }).items[asked.presentation]!;
+		assert.deepEqual(record.versions[0]!.question!.answer, { ended: "withdrawn" });
+	});
+	rmSync(keptIn, { recursive: true, force: true });
+}
+step("a sub-chat's present with wait: false keeps its exact asking run privately on its card, flat and with Teams on, never on the wire; a replay finds its own card and gives no card a run; the orchestrator's and a version's are put as before");
 
 // ---- A real engine
 

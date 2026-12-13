@@ -525,10 +525,17 @@ function actor(project: Project, by: Who, action: WorkAction, access?: Access): 
 	}
 }
 
-/** Shared by both backends. Check the committed item again, even if a switch asked about an earlier read. */
-export function checkWorkTransition(project: Project, item: WorkItem, action: WorkAction, by: Who, agentName: (id: string) => string = (id) => id): void {
+/**
+ * Shared by both backends. Check the committed item again, even if a switch asked about an earlier read. `lead` is the
+ * caller's role on a checked list, as the list owner's own committed check found it: given, it alone says whether the
+ * caller may act as the orchestrator does on the table's holder-or-orchestrator rows, false as firmly as true, and the
+ * project's top is not asked. Left out, the flat list's rule holds (`orchestrates`). It never grants an owner's action
+ * or loosens a holder-only row; those are checked before and here as they were.
+ */
+export function checkWorkTransition(project: Project, item: WorkItem, action: WorkAction, by: Who, agentName: (id: string) => string = (id) => id, lead?: boolean): void {
 	const row = table[action];
 	const holder = item.takenBy;
+	const leads = by.kind === "agent" && (lead === undefined ? orchestrates(project, by) : lead === true);
 	if ((action === "take" || action === "assign") && holder !== null) {
 		throw new Error(`#${item.id} is taken by ${agentName(holder.agentId)}, in sub-chat ${holder.conversationId}`);
 	}
@@ -539,16 +546,16 @@ export function checkWorkTransition(project: Project, item: WorkItem, action: Wo
 	}
 	// Held, with no holder this tool knows: taken or paused with scripts/issue, or by hand on GitHub (#604). The tool knows
 	// a holder only from its own comments, and does not guess one from the script's.
-	if (holder === null && heldStates.includes(item.state) && (action === "take" || action === "assign" || (by.kind === "agent" && (row.agent === "holder" || (row.agent === "either" && !orchestrates(project, by)))))) {
+	if (holder === null && heldStates.includes(item.state) && (action === "take" || action === "assign" || (by.kind === "agent" && (row.agent === "holder" || (row.agent === "either" && !leads))))) {
 		const said = `#${item.id} is ${item.state.replace("_", " ")}, but it was taken outside the work tool (with scripts/issue, or on GitHub by hand), so the tool knows no holder for it.`;
-		const next = by.kind === "person" || orchestrates(project, by) ? " Release it first: that hands it over to the work tool." : " Keep it with what took it, or ask the orchestrator to release it, which hands it over to the work tool.";
+		const next = by.kind === "person" || leads ? " Release it first: that hands it over to the work tool." : " Keep it with what took it, or ask the orchestrator to release it, which hands it over to the work tool.";
 		throw new Error(`${said}${next}`);
 	}
 	if (!row.from?.includes(item.state)) {
 		const next = closedStates.includes(item.state) ? " Reopen it first." : item.state === "open" ? " Take or assign it first." : " Check the work list and choose an action for that state.";
 		throw new Error(`#${item.id} is ${item.state}.${next}`);
 	}
-	if (by.kind === "agent" && (row.agent === "holder" || (row.agent === "either" && !orchestrates(project, by))) && !heldBy(item, by)) {
+	if (by.kind === "agent" && (row.agent === "holder" || (row.agent === "either" && !leads)) && !heldBy(item, by)) {
 		throw new Error(`Only the holder can ${action} #${item.id}. Tell the orchestrator in your report.`);
 	}
 }
