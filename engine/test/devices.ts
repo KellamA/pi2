@@ -1061,7 +1061,9 @@ class Phone {
 
 // ---- Sealed items from the mailbox, against a real store, through a restart (4.3)
 
-{
+// A function of its own, called where the block stood, to keep the module's top level small: grown past a size, it
+// crashed V8's Maglev on arm64 part way through the run (Check failed: is_int26(x), #1638).
+async function sealedItemsFromTheMailbox(): Promise<void> {
 	const folder = mkdtempSync(join(work, "store-"));
 	const phone = new Phone();
 	phone.id = `dev_${b64url(randomBytes(16))}`;
@@ -1346,6 +1348,7 @@ class Phone {
 	step("a suspension is stored in the same write as its entry in the log, never before it");
 	step(`the devices' log: a method it does not know is "unknown", every field cut short, refusals made one entry with a count, one device's flood of ${flood} pushes out neither another's entries nor its own pairing, and entries wait in memory but for urgent ones and a stop`);
 }
+await sealedItemsFromTheMailbox();
 
 // ---- #712's security read (#1088): a device checked again at the last moment, the rate of what the log records, what
 // the log keeps apart, a revocation owed to the relay, and an approval that reads otherwise than it runs
@@ -3120,7 +3123,8 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 // the next code when nothing is kept with it; with phones paired, nothing is forgotten on the relay's word, no code opens
 // and starting again is offered and works.
 
-{
+// A function of its own, as the sealed items' case above is, to keep the module's top level small (#1638).
+async function pairingTheRelayDoesNotKnow(): Promise<void> {
 	const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "unknown-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 	const at = "ws://127.0.0.1:9/v1";
 	const rewire = () => wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
@@ -3706,6 +3710,7 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	Object.assign(remoteHooks, saved);
 	await harness.close(context);
 }
+await pairingTheRelayDoesNotKnow();
 
 // ---- A new Face ID key against a real store (#786): the log's kept share, and the races of a save under way
 
