@@ -14,7 +14,7 @@ import { followAgent, nextInputModelIn } from "../src/followmodel.ts";
 import type { Engine } from "../src/features.ts";
 import { setAgents, setLibrary } from "../src/indexes.ts";
 import { claim, needs, putNeed } from "../src/needs.ts";
-import { orchestrator } from "../src/orchestrator.ts";
+import { LEAD_PAUSED, orchestrator } from "../src/orchestrator.ts";
 import { holdLimitConfirmation, projectLimits, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
 import { type LimitReading, Projects, projects } from "../src/projects.ts";
 import { cancelDestinationReportsIn, Reports, settle, stageReportRun } from "../src/reports.ts";
@@ -1699,5 +1699,149 @@ for (const gated of [false, true]) await fixture(async (store) => {
 	assert.equal(data.automatic, gated ? true : undefined, "placed as an automatic wake where gates apply");
 	assert.deepEqual((await f.doc()).arrived, {});
 }, `a lead's answer to a worker, mixed with the person's${gated ? ", gated" : ""}`);
+
+// A sub-chat that lead conversation `parent` handed work to (#1383, P5f2c): its agent is a worker of its own, which
+// leads no team, and nothing makes it a lead's conversation.
+async function subChatIn(tx: Tx, parent: number): Promise<number> {
+	const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id), agentId = "test-worker";
+	(await tx.doc(Agents)).agents[agentId] ??= { id: agentId, name: "Forge", projectId, description: "", color: "blue", model: null, thinkingLevel: null, instructions: "", access: "ask", cwd: null, delegates: [], maxTurns: null, createdAt: 1 };
+	(await tx.doc(Library)).conversations[id] = { title: "Forge's task", agentId, projectId, access: "ask", parent, createdAt: 1, updatedAt: 1 };
+	return id;
+}
+
+// What a sub-chat of a lead is not given, and how a lead's answer for the person reads there: no person's mark, no news.
+async function leadParent(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], gated = false) {
+	const f = await placement(store, true, Date.now(), () => gated); // Past the project's spend limit until moveClock.
+	const worker = await store.commit((tx) => subChatIn(tx, f.current));
+	await f.refresh();
+	const keys = async (id: number) => (await f.queue(id)).map((each) => each.key);
+	const inbox = async () => (await store.read().snapshot(InboxDoc, chat(worker), context))?.items ?? [];
+	const inputs = async () => (await store.read().snapshot(LiveDoc, chat(worker), context))?.run?.inputs;
+	const news = async () => ((await store.read().snapshot(Projects, context))!.news[projectId] ?? []).filter((each) => each.kind === "need");
+	const logged = (to: number) => ["an answer", "the person's answer"].map((whose) => f.logs.filter((line) => line === `sub-chat ${worker} was not given ${whose}; it goes to conversation ${to}`).length);
+	const unmarked = async (id: number, key: string, name: string) => {
+		const each = (await f.queue(id)).find((one) => one.key === key);
+		assert.ok(each !== undefined && each.person === undefined && each.confirmed === undefined && each.relay === undefined, "a lead's answer is not marked the person's");
+		assert.deepEqual({ label: each.label, text: each.text }, { label: `${name} for the parent`, text: `Web's ${name} answer, for the parent.` }, "in the words for the parent");
+	};
+	const startFresh = async (feature = f.fresh) => {
+		const { conversation } = await feature.handlers!["teams.startFresh"]!({ teamId: team }, undefined as never) as { conversation: number };
+		await f.refresh();
+		return conversation;
+	};
+	return { ...f, worker, keys, inbox, inputs, news, logged, unmarked, startFresh };
+}
+
+// A lead's answer relayed from the lead's sub-chat whose asking run has ended (#1383, P5f2c) goes to the lead's current
+// conversation once, unmarked and with no news, and waits there as any automatic input: held by the project's limit,
+// then by a pause, through which the person's Start fresh is refused, then by the limit again after Resume and a reopen
+// of the store. Start fresh moves it to the new conversation, still held, leaving nothing at the old one, and an answer
+// the ended run asked that arrives after Start fresh, while a later run of the sub-chat is going, goes to the new one
+// too: never to that later run. Once the limit lifts, both are placed in one wake there, once.
+for (const gated of [false, true]) await fixture(async (store) => {
+	const { commit } = store;
+	const f = await leadParent(store, gated);
+	const { worker } = f, asked = 9000, later = 9002;
+	await commit((tx) => arriveIn(tx, worker, leadAnswer("ended", asked)));
+	await arrivedIn(worker);
+	await f.held(f.current, "limit", ["answer:ended"], "the relayed lead's answer is held by the project's limit at the lead");
+	await f.unmarked(f.current, "answer:ended", "ended");
+	assert.deepEqual(await f.keys(worker), [], "nothing is left for the sub-chat");
+	assert.deepEqual(f.logged(f.current), [1, 0], "logged as an answer, not the person's");
+	await commit((tx) => teamIn(tx, f, { paused: { at: Date.now(), by: "person" } }));
+	await arrivedIn(f.current);
+	await f.held(f.current, "paused", ["answer:ended"], "a pause holds it too");
+	await assert.rejects(f.startFresh(), { message: LEAD_PAUSED }, "the person's Start fresh of a paused lead is refused");
+	assert.deepEqual(await f.keys(f.current), ["answer:ended"], "and moves nothing");
+	await commit((tx) => teamIn(tx, f));
+	await arrivedIn(f.current);
+	await f.held(f.current, "limit", ["answer:ended"], "Resume does not pass the project's limit");
+	await store.restart();
+	const restarted = await f.boot();
+	await f.held(f.current, "limit", ["answer:ended"], "the hold survives a reopen of the store");
+	const fresh = await f.startFresh(restarted.fresh);
+	await f.held(fresh, "limit", ["answer:ended"], "Start fresh moves the held answer without releasing it");
+	await f.unmarked(fresh, "answer:ended", "ended");
+	assert.deepEqual(await f.keys(f.current), [], "nothing stays at the old conversation");
+	// A later run of the sub-chat is going, one the delegate with chat started; the ended run's answer is not its.
+	await commit(async (tx) => {
+		(await tx.doc(LiveDoc, chat(worker))).run = { taskId: "test-later" as never, inputs: [later as never], turns: 0 };
+		await arriveIn(tx, worker, leadAnswer("after", asked));
+	});
+	await arrivedIn(worker);
+	await f.held(fresh, "limit", ["answer:ended", "answer:after"], "after Start fresh, the sub-chat's parent lineage is the new conversation");
+	await f.unmarked(fresh, "answer:after", "after");
+	assert.deepEqual([await f.keys(f.current), await f.keys(worker)], [[], []], "neither the old conversation nor the sub-chat keeps it");
+	assert.deepEqual(await f.inbox(), [], "the later run is given nothing");
+	assert.deepEqual(await f.inputs(), [later], "and nothing new starts");
+	assert.deepEqual((await f.doc()).steered ?? {}, {});
+	assert.deepEqual([f.logged(f.current), f.logged(fresh)], [[1, 0], [1, 0]], "each relay logged once, as an answer");
+	f.moveClock();
+	restarted.waking.usageChanged!();
+	const wake = await f.given(fresh, "answer:ended", "the new conversation is woken once the limit lifts");
+	const data = wake.data as { items: { label: string }[]; automatic?: true };
+	assert.deepEqual(data.items.map((each) => each.label), ["ended for the parent", "after for the parent"], "both in one wake");
+	assert.equal(data.automatic, gated ? true : undefined, "placed as an automatic wake where gates apply");
+	assert.equal(await f.entry(f.current, "answer:ended"), undefined, "never placed at the old conversation");
+	assert.equal((await f.doc()).woken[fresh]?.length, 1, "one wake");
+	assert.deepEqual((await f.doc()).arrived, {});
+	assert.deepEqual([await f.inbox(), await f.news()], [[], []], "no steer for the later run, and no news");
+}, `a lead's answer relayed to its lead, held, and Start fresh${gated ? ", gated" : ""}`);
+
+// A lead's answer the sub-chat's run going asked, queued at the sub-chat behind today's budget (#1383, P5f2c), through
+// the lead's Start fresh, which leaves it where it is: then the person's Stop, the sub-chat archived, or a reopen of the
+// store and the run ending without taking it in. Each time it goes once to the lead's current conversation, the new one,
+// unmarked, with no news, held by the project's limit, and is placed there once it lifts; never at the old one.
+for (const how of ["stop", "archive", "restart"] as const) await fixture(async (store) => {
+	const { commit } = store;
+	const f = await leadParent(store);
+	const { worker } = f, run = 9001;
+	await commit(async (tx) => {
+		(await tx.doc(LiveDoc, chat(worker))).run = { taskId: "test-run" as never, inputs: [run as never], turns: 0 };
+		await arriveIn(tx, worker, leadAnswer("queued", run));
+	});
+	f.budget(1);
+	await arrivedIn(worker);
+	const queued = async (because: string) => {
+		const doc = await eventually(f.doc, (each) => each.held[worker]?.why === "budget", because);
+		assert.deepEqual(doc.arrived[worker]?.map((each) => each.key), ["answer:queued"], "kept for the run that asked");
+		assert.deepEqual(doc.steered ?? {}, {});
+		assert.deepEqual(await f.inbox(), []);
+	};
+	await queued("the run's own answer waits behind the budget at the sub-chat");
+	assert.deepEqual(await f.keys(f.current), []);
+	const fresh = await f.startFresh();
+	await queued("Start fresh of the lead leaves the sub-chat's queue as it was");
+	assert.deepEqual([await f.keys(f.current), await f.keys(fresh)], [[], []], "nothing reaches the lead yet");
+	let waking = f.waking;
+	if (how === "stop") waking.stopped!(worker);
+	else if (how === "archive") {
+		await commit(async (tx) => { (await tx.doc(Library)).conversations[worker]!.archivedAt = Date.now(); });
+		await f.refresh();
+		waking.putAwayChanged!();
+	} else {
+		await store.restart();
+		waking = (await f.boot()).waking;
+		await queued("after a reopen, the run still going keeps it");
+		assert.deepEqual(await f.keys(fresh), []);
+		await commit(async (tx) => void delete (await tx.doc(LiveDoc, chat(worker))).run);
+		wakeUp(worker);
+	}
+	await f.held(fresh, "limit", ["answer:queued"], `${how}: it goes to the lead's new conversation, held by the limit`);
+	await f.unmarked(fresh, "answer:queued", "queued");
+	const doc = await f.doc();
+	assert.deepEqual([doc.arrived[worker], doc.arrived[f.current], doc.held[worker], doc.woken[worker]], [undefined, undefined, undefined, undefined], "once: nothing left at the sub-chat or the old conversation");
+	assert.deepEqual([await f.inbox(), doc.steered ?? {}, await f.news()], [[], {}, []], "never steered, and no news");
+	assert.deepEqual([f.logged(f.current), f.logged(fresh)], [[0, 0], [1, 0]], "logged once, as an answer");
+	f.budget(undefined);
+	f.moveClock();
+	waking.usageChanged!();
+	const wake = await f.given(fresh, "answer:queued", `${how}: placed once the limit lifts`);
+	assert.deepEqual((wake.data as { items: { label: string }[] }).items.map((each) => each.label), ["queued for the parent"]);
+	assert.equal(await f.entry(f.current, "answer:queued"), undefined, "never placed at the old conversation");
+	assert.equal((await f.doc()).woken[fresh]?.length, 1, "one wake");
+	await arrivedIn(worker);
+	assert.deepEqual([(await f.doc()).arrived, await f.inbox()], [{}, []], "looking again gives the sub-chat nothing");
+}, `a lead's answer queued at its sub-chat through Start fresh, then ${how}`);
 
 console.log("Wake placement checks passed.");
