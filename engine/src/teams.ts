@@ -30,7 +30,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { DocumentReader, Tx } from "@earendil-works/pi-durable";
+import type { CommitObservation, DocumentReader, Tx } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
 import type { Client } from "./clients.ts";
 import type { Engine, Feature } from "./features.ts";
@@ -183,7 +183,7 @@ let current: TeamsDoc = emptyTeams();
  */
 let stored = false;
 /** The engine's host and the engine, for the conversations and agents as committed. Set as the feature is made. */
-let wired: { host: Host; engine: Engine } | undefined;
+let wired: { host: Host; engine: Engine; stop(): void } | undefined;
 
 /**
  * The documents as committed, or in commit `tx`: `pi2.teams` and `pi2.projects` always, the agents and the conversations
@@ -1980,74 +1980,113 @@ export async function pinnedTeamOf(projectId: string, conversationId: number, re
 // ---- The feature
 
 export const teams: Feature = (host, engine) => {
-	wired = { host, engine };
-	let event: TeamsEvent = { event: "teams", preview: false, projects: {} };
+	let observation: CommitObservation | undefined, ended = false;
+	const end = () => { ended = true; observation = undefined; };
+	const stop = () => {
+		const attached = observation;
+		end();
+		attached?.detach();
+	};
+	wired?.stop();
+	wired = { host, engine, stop };
+	let event: TeamsEvent = previewOff();
 	/** The last event broadcast, so that a change that changes nothing in it sends none. */
 	let sent = JSON.stringify(event);
-	/** Counts reads, so that a slow one never replaces a later one's. */
-	let reads = 0;
+	let reads = 0, needsTeams = false, forceSend = false;
+	let latest = Promise.resolve();
 
-	/** The reason last logged that the stored teams cannot be read, so that the log says it once. */
+	/** Read projects from the store: a commit observed here may have changed them before the caches. */
+	const readProjects = () => engine.harness().snapshot(Projects, engine.context());
+	const build = async (found: Readonly<ProjectsDoc> | undefined): Promise<{ event: TeamsEvent; unreadable?: string }> => {
+		const projects = found?.projects ?? {};
+		const teams = current;
+		const why = teams.preview?.on === true ? unreadable(teams, projects) : undefined;
+		if (why !== undefined) return { event: previewOff(), unreadable: why };
+		return { event: await teamsEventOf({ teams, projects: JSON.parse(JSON.stringify(projects)) as Record<string, Project>, agents: {}, conversations: {} }) };
+	};
 	let logged: string | undefined;
-	/**
-	 * The event as committed now: from the store itself, which a commit observed here may have changed before the caches.
-	 * With the preview on and the stored teams unreadable (an engine that started so), the event for the preview off, and
-	 * why, which the log says once; nothing stored is changed. Turning the preview off is the way out.
-	 */
-	const build = async (): Promise<{ event: TeamsEvent; unreadable?: string }> => {
-		const projects = ((await engine.harness().snapshot(Projects, engine.context()))?.projects ?? {}) as Record<string, Project>;
-		const why = current.preview?.on === true ? unreadable(current, projects) : undefined;
-		if (why !== undefined) {
-			if (why !== logged) engine.log(`the teams stored on this Mac cannot be read, so they are shown as if the teams preview were off: ${why}`);
-			logged = why;
-			return { event: previewOff(), unreadable: why };
-		}
-		logged = undefined;
-		return { event: await teamsEventOf({ teams: current, projects: JSON.parse(JSON.stringify(projects)) as Record<string, Project>, agents: {}, conversations: {} }) };
+	const logUnreadable = (why: string | undefined) => {
+		if (why !== undefined && why !== logged) engine.log(`the teams stored on this Mac cannot be read, so they are shown as if the teams preview were off: ${why}`);
+		logged = why;
 	};
 	const readTeams = async (connection?: object) => {
 		const forThis = readFor === undefined ? undefined : await readFor(connection);
-		const built = forThis === undefined ? await build() : { event: forThis };
+		if (forThis !== undefined) return forThis;
+		const read = reads;
+		const built = await build(await readProjects());
+		if (!ended && read === reads) logUnreadable(built.unreadable);
 		if (built.unreadable !== undefined) throw new Error(PREVIEW_UNREADABLE);
 		return built.event;
 	};
-	let forceSend = false;
-	const send = async (force = false) => {
+	const logReload = (error: unknown) => {
+		if (!ended) engine.log("could not read the teams again:", error instanceof Error ? error.message : error);
+	};
+	const refresh = (reloadTeams: boolean, force = false) => {
+		if (ended) return Promise.resolve();
+		// Invalidate a read in flight at publication, but do not enter the Session until after advance returns.
+		// Even a projects-only refresh must pick up a Teams read it supersedes before that read updates the cache.
+		needsTeams ||= reloadTeams;
 		forceSend ||= force;
 		const read = ++reads;
-		const { event: next } = await build();
-		if (read !== reads) return;
-		event = next;
-		updateShown(next);
-		const line = JSON.stringify(next);
-		const changed = line !== sent || (next.preview && forceSend);
-		forceSend = false;
-		if (!changed) return;
-		sent = line;
-		engine.broadcast(next);
+		const fresh = () => !ended && read === reads;
+		return latest = Promise.resolve().then(async () => {
+			if (!fresh()) return;
+			if (needsTeams) {
+				try {
+					const found = await engine.harness().snapshot(Teams, engine.context());
+					if (!fresh()) return;
+					current = found === undefined ? emptyTeams() : (JSON.parse(JSON.stringify(found)) as TeamsDoc);
+					if (found !== undefined) stored = true;
+					needsTeams = false;
+				} catch (error) {
+					if (fresh()) throw error;
+					return;
+				}
+			}
+			try {
+				const projects = await readProjects();
+				if (!fresh()) return;
+				const { event: next, unreadable } = await build(projects);
+				if (!fresh()) return;
+				logUnreadable(unreadable);
+				event = next;
+				updateShown(next);
+				if (!fresh()) return;
+				const line = JSON.stringify(next);
+				const changed = line !== sent || (next.preview && forceSend);
+				forceSend = false;
+				if (!changed) return;
+				sent = line;
+				engine.broadcast(next);
+			} catch (error) {
+				if (fresh()) engine.log("could not send the teams event:", error instanceof Error ? error.message : error);
+			}
+		});
 	};
-	announce = (force) => send(force).catch((error) => engine.log("could not send the teams event:", error instanceof Error ? error.message : error));
-	/** Read `pi2.teams` again, as stored, and tell the apps if what they are sent changed. */
+	announce = (force) => refresh(false, force).catch(logReload);
+	/** Startup and a preview write wait for the event, even if a commit supersedes their read. */
 	const reload = async () => {
-		const found = await engine.harness().snapshot(Teams, engine.context());
-		if (found !== undefined) stored = true;
-		current = found === undefined ? emptyTeams() : (JSON.parse(JSON.stringify(found)) as TeamsDoc);
-		await announce();
+		for (let read = refresh(true); ; read = latest) {
+			await read;
+			if (ended || read === latest) return;
+		}
 	};
 
 	return {
 		start: async () => {
-			await reload();
-			// A team's switches, folder and list follow the project's (15.6, 15.7): its commits are read back too.
-			engine.harness().observeCommits({
+			if (ended) return;
+			// Attach before the first snapshot. A team's switches, folder and list follow the project's (15.6, 15.7).
+			observation ??= engine.harness().observeCommits({
 				advance: ({ changes }) => {
 					const kinds = new Set(changes.flatMap((one) => (one.type === "document" || one.type === "document.copy" ? [one.record.kind] : [])));
-					if (kinds.has("pi2.teams")) void reload().catch((error) => engine.log("could not read the teams again:", error instanceof Error ? error.message : error));
-					else if (kinds.has("pi2.projects")) void announce();
+					const teamsChanged = kinds.has(Teams.definition.kind);
+					if (teamsChanged || kinds.has(Projects.definition.kind)) void refresh(teamsChanged).catch(logReload);
 				},
-				end: () => {},
+				end,
 			});
+			await reload();
 		},
+		stopping: async () => stop(),
 		greeting: () => [event],
 		// Its own checks in an agent's commits (15.3), through the hooks of features.ts.
 		agentDeletingIn,

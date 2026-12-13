@@ -24,9 +24,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { setImmediate } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { type CommitObserver, type CommitPublication, createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { deviceLogged, deviceMay, devicePlacement, type DeviceSession, personOnly } from "../src/answers.ts";
 import type { Host } from "../src/extensions.ts";
@@ -96,6 +97,7 @@ import {
 	type Team,
 	TEAM_SWITCHES,
 	teamName,
+	teamForLogLine,
 	teamNewsIn,
 	takeTeamNewsIn,
 	teamOf,
@@ -103,6 +105,7 @@ import {
 	teamOfConversation,
 	Teams,
 	type TeamsDoc,
+	type TeamsEvent,
 	teams,
 	teamShown,
 	teamsOn,
@@ -297,7 +300,7 @@ const partProjections = new Map<string, (value: unknown, sees: (target: any) => 
 const rowValues = new Map<string, (team: Team) => unknown>();
 /** Two parts with a device's projection of their own; the rest have none, and are left out for a device. */
 const PROJECTED = ["reports", "spend"];
-const announcePart = new Map<string, () => void>();
+const announcePart = new Map<string, (force?: boolean) => void>();
 for (const name of TEAMS_PARTS) {
 	if (name === "adoptions") continue; // Reserved below for the transaction-aware test part.
 	const read = (projectId: string) => partValues.get(name)?.(projectId);
@@ -1193,9 +1196,144 @@ async function waitFor<T>(check: () => T | undefined): Promise<T> {
 	step("teams.setPreview with no team record opens no pi2.projects, so stores none where there is none");
 }
 
-// ---- What a paired device may see (#1462, 15.13): one lookup, as committed and in a commit
-
 const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc]) => [token, structuredClone(doc)]));
+
+// ---- Teams commit observation: no Session entry in advance, and no older read winning a race
+
+{
+	const documents = copyOf(docs);
+	const web = documents.get(Teams).projects.p1.teams[T1];
+	delete web.folder;
+	const p1 = documents.get(Projects).projects.p1;
+	const events: TeamsEvent[] = [];
+	const snapshots: unknown[] = [];
+	let observer: CommitObserver | undefined, inAdvance = false;
+	let gate: { token: unknown; taken: boolean; wait: Promise<void>; release(): void } | undefined;
+	const hold = (token: typeof Teams | typeof Projects) => {
+		assert.equal(gate, undefined);
+		let release!: () => void;
+		const wait = new Promise<void>((resolve) => { release = resolve; });
+		return gate = { token, taken: false, wait, release };
+	};
+	const harness = {
+		snapshot: async (token: unknown) => {
+			assert.equal(inAdvance, false, "advance must not snapshot");
+			snapshots.push(token);
+			const value = structuredClone(documents.get(token));
+			if (gate !== undefined && gate.token === token) {
+				const held = gate;
+				gate = undefined;
+				held.taken = true;
+				await held.wait;
+			}
+			return value;
+		},
+		observeCommits: (next: CommitObserver) => {
+			assert.equal(observer, undefined);
+			observer = next;
+			return { detach() { assert.equal(observer, next); observer = undefined; } };
+		},
+	};
+	const standIn = { ...engine, harness: () => {
+		assert.equal(inAdvance, false, "advance must not even get the harness");
+		return harness;
+	}, broadcast: (event: TeamsEvent) => events.push(event), log: (...args: unknown[]) => assert.fail(args.join(" ")) } as unknown as Engine;
+	const publish = (token: typeof Teams | typeof Projects, type: "document" | "document.copy" = "document") => {
+		assert.ok(observer, "the observer is attached before a snapshot can go stale");
+		// Only the change kind and document kind matter to this observer.
+		const publication = { changes: [{ type, record: { kind: token.definition.kind } }] } as unknown as CommitPublication;
+		const count = snapshots.length;
+		inAdvance = true;
+		try { observer.advance(publication, BACKGROUND_CONTEXT); } finally { inAdvance = false; }
+		assert.equal(snapshots.length, count, "the refresh is still queued when advance returns");
+	};
+	const row = () => events.at(-1)?.projects.p1?.teams[0];
+	const feature = teams(host, standIn);
+	const first = hold(Teams);
+	let started = false;
+	const starting = feature.start!().then(() => { started = true; });
+	await setImmediate();
+	assert.ok(first.taken);
+	web.updatedAt = 21;
+	const second = hold(Teams);
+	publish(Teams);
+	await setImmediate();
+	assert.ok(second.taken);
+	p1.folder = "/during-start";
+	const third = hold(Projects);
+	publish(Projects, "document.copy");
+	await setImmediate();
+	assert.ok(third.taken);
+	first.release();
+	second.release();
+	await setImmediate();
+	assert.equal(started, false, "start waits for the newer event rather than greeting with the default");
+	assert.equal(events.length, 0, "superseded snapshots send nothing");
+	third.release();
+	await starting;
+	assert.deepEqual([row()?.updatedAt, row()?.folderNow], [21, "/during-start"], "the projects-only refresh carries the pending Teams reload");
+	assert.deepEqual(feature.greeting!(), events);
+
+	p1.folder = "/after-start";
+	const count = snapshots.length;
+	publish(Projects);
+	await setImmediate();
+	assert.deepEqual(snapshots.slice(count), [Projects], "a projects-only commit ordinarily reads only Projects");
+	assert.equal(row()?.folderNow, "/after-start");
+	const oldProjects = hold(Projects);
+	p1.folder = "/superseded";
+	publish(Projects);
+	announcePart.get("handoffs")!(true);
+	await setImmediate();
+	assert.ok(oldProjects.taken);
+	p1.folder = "/after-start";
+	publish(Projects);
+	await setImmediate();
+	assert.deepEqual(events, [events[0], events[1], events[1]], "a superseded force still sends once despite identical contents");
+	oldProjects.release();
+	await setImmediate();
+	assert.equal(events.length, 3, "the superseded project snapshot cannot publish over the newer event");
+	assert.deepEqual(feature.greeting!(), [events[2]]);
+	publish(Teams, "document.copy");
+	await setImmediate();
+	assert.equal(events.length, 3, "unchanged copies do not send again");
+
+	web.updatedAt = 22;
+	const onEnd = hold(Teams);
+	publish(Teams);
+	await setImmediate();
+	assert.ok(onEnd.taken);
+	publish(Projects);
+	const beforeEnd = snapshots.length;
+	observer!.end({ kind: "failed", error: new Error("session closed") });
+	observer = undefined;
+	onEnd.release();
+	await setImmediate();
+	assert.equal(snapshots.length, beforeEnd, "end before the microtask prevents any queued read");
+	assert.equal(events.length, 3);
+	assert.equal(teamForLogLine(T1)?.updatedAt, 21, "end also discards an in-flight Teams snapshot");
+
+	const retiring = teams(host, standIn);
+	await retiring.start!();
+	web.updatedAt = 23;
+	const onReplace = hold(Teams);
+	publish(Teams);
+	await setImmediate();
+	assert.ok(onReplace.taken);
+	web.updatedAt = 24;
+	const replacement = teams(host, standIn);
+	await replacement.start!();
+	const beforeRelease = events.length;
+	onReplace.release();
+	await setImmediate();
+	assert.equal(events.length, beforeRelease, "the old feature cannot broadcast after replacement");
+	assert.equal(teamForLogLine(T1)?.updatedAt, 24, "nor overwrite the replacement's cache");
+	await replacement.stopping!();
+	assert.equal(observer, undefined);
+	step("teams observes before its first snapshot, defers both read paths, keeps the latest event and drops work on end or replacement");
+}
+
+// ---- What a paired device may see (#1462, 15.13): one lookup, as committed and in a commit
 
 {
 	assert.equal(docs.get(Teams).preview.on, true);
