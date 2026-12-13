@@ -26,9 +26,9 @@ public struct TeamsRow: Decodable, Equatable, Sendable {
     public let teams: [TeamRow]
     /// By agent id; a lead belongs to its own team.
     public let members: [String: String]
-    /// Absent means the part wasn't sent. It isn't a reading of no rows.
-    public let handoffs: [HandoffRow]?
-    public let reports: [TeamMessage]?
+    /// Bounded previews. An absent or unreadable part isn't a reading of no rows.
+    public let handoffs: TeamEventRows<HandoffRow>?
+    public let reports: TeamEventRows<WatcherReportRow>?
     public let wakeups: [WakeUpRow]?
     public let proposals: [ProposalRow]?
     public let answered: [AnsweredRow]?
@@ -52,8 +52,8 @@ public struct TeamsRow: Decodable, Equatable, Sendable {
         answerQuestions = try fields.decode(Bool.self, forKey: .answerQuestions)
         teams = try fields.decode([TeamWireRow<TeamRow>].self, forKey: .teams).compactMap(\.value)
         members = try fields.decode([String: String].self, forKey: .members)
-        handoffs = fields.teamRows(HandoffRow.self, forKey: .handoffs)
-        reports = fields.teamRows(TeamMessage.self, forKey: .reports)
+        handoffs = try? fields.decode(TeamEventRows<HandoffRow>.self, forKey: .handoffs)
+        reports = try? fields.decode(TeamEventRows<WatcherReportRow>.self, forKey: .reports)
         wakeups = fields.teamRows(WakeUpRow.self, forKey: .wakeups)
         proposals = fields.teamRows(ProposalRow.self, forKey: .proposals)
         answered = fields.teamRows(AnsweredRow.self, forKey: .answered)
