@@ -44,7 +44,7 @@ import { earlierLeadIn, earlierLeadNow, SENT_BACK_TO_EARLIER, wireWorkState } fr
 import { limitError, limitRefusal } from "./projectlimits.ts";
 import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type Who } from "./projects.ts";
 import { Library } from "./state.ts";
-import { folderNow, listsOf, Teams, teamsUnder } from "./teams.ts";
+import { folderNow, type ItemFound, listOwner, listsOf, Teams, type TeamsDoc, teamsUnder } from "./teams.ts";
 import {
 	type Call,
 	checkWorkTransition,
@@ -74,17 +74,29 @@ import { git } from "./worktrees.ts";
 
 export type Repository = { owner: string; name: string };
 type IntentState = "pending" | "done" | "failed" | "unknown";
-export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown };
+type CheckedOrigin = { projectId: string; list: string; owner: string };
+/**
+ * A checked create's own direct answer, kept privately on its done intent and pruned with it: the repository, kind and
+ * number GitHub's reply named, and whether the intent's explicit actor was the person or an agent. Never made by a look,
+ * a recovery, a marker, a default or a settlement; `recordedGithubAuthor` alone reads it.
+ */
+type CreatedEvidence = { repository: Repository; kind: "issue" | "pull"; number: number; author: "person" | "agent" };
+export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown; settled?: number; receipted?: true; origin?: CheckedOrigin; observationOnly?: true; created?: CreatedEvidence };
+type GithubEntry = {
+	repository: Repository;
+	intents: Record<string, Intent>;
+	/** Pull requests pi² opened, by number: which conversation, for Send back. Durable: GitHub does not know it. */
+	openedBy: Record<string, { conversationId: number; at: number; origin?: CheckedOrigin }>;
+	settledThrough?: number;
+	/** A team list's ledger only: this Mac's time when the last of its intents settled, from which its 30 days count (15.6). */
+	settledAt?: number;
+};
+type ProjectGithubEntry = GithubEntry & { checked?: Record<string, GithubEntry> };
 export type GithubDoc = {
-	projects: Record<
-		string,
-		{
-			repository: Repository;
-			intents: Record<string, Intent>;
-			/** Pull requests pi² opened, by number: which conversation, for Send back. Durable: GitHub does not know it. */
-			openedBy: Record<string, { conversationId: number; at: number }>;
-		}
-	>;
+	projects: Record<string, ProjectGithubEntry>;
+	lists?: Record<string, GithubEntry & { projectId: string; owner: string }>;
+	/** A retired team ledger's exact repository, by project and list: for old references alone, never a live list. */
+	retained?: Record<string, Record<string, { owner: string; repository: Repository }>>;
 };
 
 /** Made by the first write: with no repository ever attached, nothing is written. A plain JSON object's token, as `pi2.needs`'s. */
@@ -116,14 +128,15 @@ export type PullRequest = {
 };
 
 /** An issue of the listing: a closed one is `partial` until it is opened, as a pull request is (#599). */
-type ListedItem = WorkItem & { partial?: true };
+type ListedItem = WorkItem & { partial?: true; origin?: CheckedOrigin };
+type ListedPull = PullRequest & { origin?: CheckedOrigin };
 
 type ListingState = "ok" | "loading" | "signed_out" | "unreachable" | "rate_limited";
 /**
  * `readAt`: when the read that made it began, so the next one asks for what changed since then. `fullAt`: when the
  * last whole read began; between whole reads, a read asks only for what changed (#599).
  */
-type Listing = { readAt: number | null; fullAt?: number; issues: ListedItem[]; pulls: PullRequest[]; projectionOwner?: string };
+type Listing = { readAt: number | null; fullAt?: number; issues: ListedItem[]; pulls: ListedPull[]; projectionOwner?: string };
 
 /** How many intents done or failed are kept per project, newest; pending and unknown ones are always kept. */
 const KEPT_INTENTS = 2_000;
@@ -187,6 +200,8 @@ export function classify(code: unknown, killed: boolean, stderr: string, message
 	return new GhError("refused", said);
 }
 
+// Only the command runner can attest that a classified refusal came back from an exited write.
+const exitedWriteRefusals = new WeakSet<GhError>();
 type WriteAttempt = { started: boolean };
 const writeAttempt = new AsyncLocalStorage<WriteAttempt>();
 
@@ -207,7 +222,11 @@ async function gh(args: string[], cwd: string, writes = false): Promise<string> 
 	if (writes) githubWriteStarted();
 	const { error, stdout, stderr } = await runOffThread(program, args, { cwd, env, timeout: GH_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
 	if (error === null) return stdout;
-	throw classify(error.code, error.killed || error.signal !== null, stderr, error.message);
+	const failure = classify(error.code, error.killed || error.signal !== null, stderr, error.message);
+	if (writes && failure.kind === "refused" && typeof error.code === "number" && Number.isInteger(error.code) && error.code > 0 && !error.killed && error.signal === null) {
+		exitedWriteRefusals.add(failure);
+	}
+	throw failure;
 }
 
 const repoName = (repository: Repository) => `${repository.owner}/${repository.name}`;
@@ -340,6 +359,37 @@ let engine: Engine | undefined;
 let mirror: GithubDoc = { projects: {} };
 /** The listings, by project and repository (`github.json`). */
 let listings: Record<string, Record<string, Listing>> = {};
+// A full refresh decides even absent rows. Singles and incremental fetches need stamps only above that floor.
+type ListingClock = { name: string; owner?: string; published: number; batch: number; full: number; rows: Map<string, number> };
+const listingClocks = new Map<string, Map<string, ListingClock>>();
+let listingStart = 0;
+
+const clockKey = (name: string, owner?: string) => owner === undefined ? name : JSON.stringify([name, owner]);
+
+function listingClock(projectId: string, name: string, owner?: string) {
+	let clocks = listingClocks.get(projectId);
+	if (clocks === undefined) listingClocks.set(projectId, clocks = new Map());
+	const key = clockKey(name, owner);
+	let clock = clocks.get(key);
+	if (clock === undefined) clocks.set(key, clock = { name, owner, published: 0, batch: 0, full: 0, rows: new Map() });
+	return { clock, current: () => clocks.get(key) === clock };
+}
+
+function startListingRow(projectId: string, name: string, owner?: string) {
+	return { ...listingClock(projectId, name, owner), ordinal: ++listingStart };
+}
+
+function forgetListingClocks(attached: (id: string, name: string, owner?: string) => boolean): void {
+	for (const [id, clocks] of listingClocks) {
+		// Retiring the clock invalidates every stamp issued before this detach without a persistent tombstone.
+		for (const [key, clock] of clocks) if (!attached(id, clock.name, clock.owner)) clocks.delete(key);
+		if (clocks.size === 0) listingClocks.delete(id);
+	}
+}
+
+function startProjectRow(project: Project) {
+	return startListingRow(project.id, repoName(repositoryOf(project)));
+}
 /** How each project's last look went, while it went wrong; "loading" while the first is under way. */
 type ListingStatus = { state: ListingState; error: string | null };
 const states = new Map<string, ListingStatus>();
@@ -348,6 +398,7 @@ const checkedStates = new Map<string, ListingStatus>();
 const checkedReading = new Map<string, Promise<void>>();
 const labelled = new Set<string>();
 const locks = new Map<string, Promise<unknown>>();
+const admissions = new Map<string, { released: Promise<void> }>();
 let announce = () => {};
 
 const agentName = (id: string) => engine?.agents()[id]?.name ?? "an agent that was deleted";
@@ -361,8 +412,53 @@ function listingFor(projectId: string, name: string, owner?: string): Listing | 
 	const listing = listings[projectId]?.[name];
 	return listing?.projectionOwner === owner ? listing : undefined;
 }
-const listingOf = (project: Project): Listing | undefined => project.repository === null ? undefined : listingFor(project.id, repoName(project.repository));
-const intentsOf = (project: Project): Record<string, Intent> => (sameRepository(mirror.projects[project.id]?.repository, project.repository) ? mirror.projects[project.id]!.intents : {});
+const flatListing = (project: Project): Listing | undefined => project.repository === null ? undefined : listingFor(project.id, repoName(project.repository));
+function listingOf(project: Project): Listing | undefined {
+	const listing = flatListing(project);
+	if (listing === undefined || ![...listing.issues, ...listing.pulls].some((row) => row.origin !== undefined)) return listing;
+	return { ...listing, ...projectCached(listing, ledgerOf(project)) };
+}
+type JournalSite = Project | GithubListSite;
+const isChecked = (site: JournalSite): site is GithubListSite => "target" in site;
+const projectIdOf = (site: JournalSite) => isChecked(site) ? bindingOf(site).projectId : site.id;
+const originOf = (site: GithubListSite): CheckedOrigin => ({ projectId: projectIdOf(site), list: site.target.list, owner: site.target.owner });
+const sameOrigin = (a?: CheckedOrigin, b?: CheckedOrigin) => a === undefined ? b === undefined : a.projectId === b?.projectId && a.list === b.list && a.owner === b.owner;
+const acceptsOrigin = (site: JournalSite, origin?: CheckedOrigin) => sameOrigin(origin, isChecked(site) ? originOf(site) : undefined);
+const intentOf = (entry: GithubEntry | undefined, site: JournalSite, id: string) => {
+	const intent = entry?.intents[id];
+	return intent !== undefined && acceptsOrigin(site, intent.origin) ? intent : undefined;
+};
+
+function entryOf(doc: GithubDoc, site: JournalSite): GithubEntry | undefined {
+	const projectId = projectIdOf(site);
+	if (!isChecked(site)) return doc.projects[projectId];
+	if (site.scope === "project") {
+		const entry = doc.projects[projectId]?.checked?.[site.target.list];
+		return entry !== undefined && `gh:${repoName(entry.repository)}` === site.target.list ? entry : undefined;
+	}
+	const entry = doc.lists?.[site.target.list];
+	return entry?.projectId === projectId && entry.owner === site.target.owner && repoName(entry.repository) === repoName(site.repository) ? entry : undefined;
+}
+
+function matchedEntry(doc: GithubDoc, site: JournalSite): GithubEntry | undefined {
+	const entry = entryOf(doc, site);
+	return sameRepository(entry?.repository, site.repository) ? entry : undefined;
+}
+
+function ledgerOf(site: JournalSite): ListingLedger {
+	const entry = entryOf(mirror, site);
+	const origin = isChecked(site) ? originOf(site) : undefined;
+	const selected = <T extends { origin?: CheckedOrigin }>(records: Record<string, T>) => !Object.values(records).some((record) => !sameOrigin(record.origin, origin))
+		? records : Object.fromEntries(Object.entries(records).filter(([, record]) => sameOrigin(record.origin, origin)));
+	// Unchecked opener lookups keep their old fallback, but never cross the origin boundary.
+	return { intents: sameRepository(entry?.repository, site.repository) ? selected(entry!.intents) : {}, openedBy: entry === undefined ? undefined : selected(entry.openedBy), origin };
+}
+const intentsOf = (site: JournalSite) => ledgerOf(site).intents;
+const openerOf = (site: JournalSite, number: number) => ledgerOf(site).openedBy?.[String(number)];
+function projectedPull(site: JournalSite, pull: GhPull): PullRequest {
+	const { intents, openedBy } = ledgerOf(site);
+	return pullOf(pull, intents, openedBy);
+}
 
 /** One at a time per key: two looks or writes of the same intent never overlap. */
 function locked<T>(key: string, run: () => Promise<T>): Promise<T> {
@@ -386,13 +482,36 @@ function commit<T>(edit: (tx: Tx) => Promise<T>, call?: Call): Promise<T> {
 	return call === undefined ? engine!.harness().commit(edit, engine!.context()) : call.api.commit(edit, call.context);
 }
 
-/** The project's entry in `pi2.github`, made or begun again when the repository changed. */
-async function entryIn(tx: Tx, project: Project): Promise<GithubDoc["projects"][string]> {
+/** Make the ledger on the first write. Only the legacy project bucket begins again on a repository change. */
+async function entryIn(tx: Tx, site: JournalSite): Promise<GithubEntry> {
 	const doc = await githubIn(tx);
-	const repository = repositoryOf(project);
-	const entry = doc.projects[project.id];
-	if (entry === undefined || !sameRepository(entry.repository, repository)) doc.projects[project.id] = { repository: copy(repository), intents: {}, openedBy: {} };
-	return doc.projects[project.id]!;
+	const repository = isChecked(site) ? site.repository : repositoryOf(site);
+	const projectId = projectIdOf(site);
+	const entry = entryOf(doc, site);
+	if (sameRepository(entry?.repository, repository)) return entry!;
+	const made: ProjectGithubEntry = { repository: copy(repository), intents: {}, openedBy: {} };
+	if (!isChecked(site)) {
+		const before = doc.projects[projectId];
+		if (before?.checked !== undefined) made.checked = copy(before.checked);
+		if (before !== undefined) {
+			made.intents = copy(Object.fromEntries(Object.entries(before.intents).filter(([, intent]) => intent.origin !== undefined)));
+			made.openedBy = copy(Object.fromEntries(Object.entries(before.openedBy).filter(([, opener]) => opener.origin !== undefined)));
+		}
+		doc.projects[projectId] = made;
+		return doc.projects[projectId]!;
+	}
+	if (site.scope === "project") {
+		const top = doc.projects[projectId] ?? (doc.projects[projectId] = copy(made), doc.projects[projectId]!);
+		if (`gh:${repoName(top.repository)}` !== site.target.list || top.checked?.[site.target.list] !== undefined) throw new GithubListRefusal(site.target.list);
+		top.checked ??= {};
+		top.checked[site.target.list] = made;
+		return top.checked[site.target.list]!;
+	}
+	const { list, owner } = site.target;
+	if (doc.lists?.[list] !== undefined) throw new GithubListRefusal(list);
+	doc.lists ??= {};
+	doc.lists[list] = { ...made, projectId, owner };
+	return doc.lists[list]!;
 }
 
 // ---- Reading issues and pull requests
@@ -602,11 +721,16 @@ async function viewPull(project: Project, number: number): Promise<GhPull> {
 }
 
 /** Put a fresh reading of one issue or pull request into the listing, so what the apps are sent shows it at once. */
-function keepInListing(project: Project, item?: WorkItem, pull?: PullRequest): void {
-	const listing = listingOf(project);
-	if (listing === undefined) return;
-	if (item !== undefined) listing.issues = [...listing.issues.filter((one) => one.id !== item.id), item].sort((a, b) => b.id - a.id);
-	if (pull !== undefined) listing.pulls = [...listing.pulls.filter((one) => one.number !== pull.number), pull].sort((a, b) => b.number - a.number);
+function keepInListing(project: Project, stamp: ReturnType<typeof startProjectRow>, item?: WorkItem, pull?: PullRequest): void {
+	const listing = flatListing(project);
+	if (listing === undefined || !stamp.current()) return;
+	const key = item !== undefined ? `i${item.id}` : `p${pull!.number}`;
+	const { clock, ordinal } = stamp;
+	if (ordinal <= Math.max(clock.full, clock.rows.get(key) ?? 0)) return;
+	clock.rows.set(key, ordinal);
+	if (item !== undefined) listing.issues = [...listing.issues.filter((one) => one.id !== item.id), item].sort(byNumber.issues);
+	if (pull !== undefined) listing.pulls = [...listing.pulls.filter((one) => one.number !== pull.number), pull].sort(byNumber.pulls);
+	clock.published++;
 	announce();
 }
 
@@ -621,10 +745,11 @@ const PULL_COMMENTS_SHOWN = 5;
  * Its text and each comment are given `mask` before they are cut, so that a key across a cut is masked whole.
  */
 export async function pullLines(project: Project, number: number, mask: (text: string) => string): Promise<string> {
+	const stamp = startProjectRow(project);
 	const read = await noting(project, viewPull(project, number));
 	await readMirror();
-	const pull = pullOf(read, intentsOf(project), mirror.projects[project.id]?.openedBy);
-	keepInListing(project, undefined, pull);
+	const pull = projectedPull(project, read);
+	keepInListing(project, stamp, undefined, pull);
 	const clip = (text: string, most: number) => (text.length <= most ? text : `${text.slice(0, most).trimEnd()} … (${text.length - most} more characters)`);
 	const state = pull.state === "open" ? (pull.draft ? "open, a draft" : "open") : pull.state;
 	const checks = pull.checks === "none" ? "no checks" : `checks ${pull.checks}`;
@@ -710,15 +835,266 @@ export async function resolveGithubListIn(tx: Tx, projectId: string, list: unkno
 	}
 }
 
-function inListBinding<T>(site: GithubListSite, apply: (current: GithubListSite, key: string) => T): Promise<T> {
+function bindingOf(site: GithubListSite): ListBinding {
 	const binding = checkedSites.get(site);
-	return commit(async (tx) => {
-		if (binding === undefined) throw new GithubListRefusal(site?.target?.list);
-		if (binding.client !== undefined && binding.client.device === undefined) throw new GithubListRefusal(binding.list);
-		const current = await resolveGithubListIn(tx, binding.projectId, binding.list, binding.client);
-		if (checkedSites.get(current)!.key !== binding.key) throw new GithubListRefusal(binding.list);
-		return apply(current, binding.key);
+	if (binding === undefined) throw new GithubListRefusal(site?.target?.list);
+	return binding;
+}
+
+async function checkListBindingIn(tx: Tx, site: GithubListSite): Promise<GithubListSite> {
+	const binding = bindingOf(site);
+	if (binding.client !== undefined && binding.client.device === undefined) throw new GithubListRefusal(binding.list);
+	const current = await resolveGithubListIn(tx, binding.projectId, binding.list, binding.client);
+	if (bindingOf(current).key !== binding.key) throw new GithubListRefusal(binding.list);
+	return current;
+}
+
+function inListBinding<T>(site: GithubListSite, apply: (current: GithubListSite, key: string, tx: Tx) => T): Promise<T> {
+	return commit(async (tx) => apply(await checkListBindingIn(tx, site), bindingOf(site).key, tx));
+}
+
+export type GithubItemObservation = Readonly<{ projectId: string; list: string; number: number; item: ItemFound }>;
+
+// Only an observation made here has a repository, and neither its identity nor its item can be edited.
+const observedRepositories = new WeakMap<GithubItemObservation, string>();
+
+/** One exact issue of `repository`, read with nothing published: undefined only when GitHub says there is no such issue. */
+async function viewExactIssue(repository: string, number: number, cwd: string): Promise<ItemFound | undefined> {
+	try {
+		const issue = json<GhIssue>(await gh(["issue", "view", String(number), "--repo", repository, "--json", ISSUE_FIELDS], checkedFolder(cwd)));
+		const url = typeof issue?.url === "string" ? URL.parse(issue.url) : null;
+		const link = url?.origin === "https://github.com" ? /^\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)$/.exec(url.pathname) : null;
+		if (issue?.number !== number || link?.[1]?.toLowerCase() !== repository.toLowerCase() || link?.[3] !== String(number)) {
+			throw new GhOutputError("GitHub did not give the requested issue or pull request's address and number.");
+		}
+		// gh can return a pull request from issue view, even with state OPEN.
+		if (link[2] === "issues") {
+			if (typeof issue.title !== "string" || !["OPEN", "CLOSED"].includes(issue.state?.toUpperCase())) {
+				throw new GhOutputError("GitHub did not give the requested issue's title and state.");
+			}
+			const { title, state } = issueItem(issue, {});
+			return Object.freeze({ title, state });
+		}
+	} catch (error) {
+		// A generic "not found" may be a failure to reach the repository, not an answer about this issue.
+		if (!(error instanceof GhError && error.kind === "refused" &&
+			/^GraphQL: Could not resolve to an issue(?: or pull request)? with the number of (\d+)\.(?: \(repository\.issue\))?$/i.exec(error.said)?.[1] === String(number))) throw error;
+	}
+	return undefined;
+}
+
+/** Fetch one exact issue off the mutation line without publishing a listing row. */
+export async function prepareGithubItem(site: GithubListSite, number: number): Promise<GithubItemObservation | undefined> {
+	const current = await inListBinding(site, (current) => current);
+	const repository = repoName(current.repository);
+	const item = await viewExactIssue(repository, number, current.cwd);
+	await inListBinding(site, () => {});
+	if (item === undefined) return undefined;
+	const { projectId, list } = bindingOf(current);
+	const observation = Object.freeze({ projectId, list, number, item });
+	observedRepositories.set(observation, repository);
+	return observation;
+}
+
+/** A fact, not standing: it resolves only against the exact live site checked in this transaction. */
+export async function observedGithubItemIn(tx: Tx, site: GithubListSite, observation: GithubItemObservation): Promise<ItemFound | undefined> {
+	const repository = observedRepositories.get(observation);
+	if (repository === undefined) return undefined;
+	try {
+		const { projectId, list } = bindingOf(site);
+		if (observation.projectId !== projectId || observation.list !== list || repository !== repoName(site.repository)) return undefined;
+		await checkListBindingIn(tx, site);
+		return observation.item;
+	} catch (error) {
+		if (!(error instanceof GithubListRefusal)) throw error;
+		return undefined;
+	}
+}
+
+// A team's earlier repository (15.6, "Every reference names its list"): read for an old reference, never a live site.
+// The proof that the list was this project's is its ledger in `lists`, which only an admitted write on the exact live
+// binding makes (`entryIn` beside `checkListBindingIn`, in one commit). That is provenance, not leave to read a number:
+// the reference's own trusted Mac-side owner gives that, as a check in each commit. It carries no write, listing or
+// retargeting. Once the ledger is retired its locator, copied as it was, stands in for it. Before any caller is wired:
+// the repository's stable id (piece 16).
+type RetainedLocator = { projectId: string; list: string; owner: string; repository: string };
+export type RetainedRef = Readonly<{ projectId: string; list: string; number: number }>;
+/**
+ * The caller's proof, read in the commit it is given: literally true only when an existing committed record of its own
+ * (a hand-off, say) names exactly `ref` for this caller. Never the request or the ledger alone; it makes no document.
+ */
+export type RetainedRefCheck = (tx: Tx, ref: RetainedRef) => Promise<boolean>;
+type RetainedBinding = { ref: RetainedRef; held: RetainedRefCheck; key: string };
+const retainedObservations = new WeakMap<GithubItemObservation, RetainedBinding>();
+
+async function retainedLocatorIn(tx: Tx, ref: RetainedRef, held: RetainedRefCheck): Promise<RetainedLocator> {
+	const { projectId, list } = ref;
+	// This project's own ledger of the list, else the locator its retirement kept; another project's ledger is neither.
+	const sourceOf = (doc: GithubDoc) => {
+		const ledger = Object.hasOwn(doc.lists ?? {}, list) ? doc.lists![list] : undefined;
+		if (ledger?.projectId === projectId) return ledger;
+		const kept = Object.hasOwn(doc.retained ?? {}, projectId) ? doc.retained![projectId]! : {};
+		return Object.hasOwn(kept, list) ? { ...kept[list]!, projectId } : undefined;
+	};
+	// The mirror first, so that a commit never makes pi2.github for a read.
+	if (sourceOf(mirror) === undefined) throw new GithubListRefusal(list);
+	const entry = await detachedIn(tx, projectId, list, sourceOf(await githubIn(tx)));
+	if ((await held(tx, ref)) !== true) throw new GithubListRefusal(list);
+	return { projectId, list, owner: entry.owner, repository: repoName(entry.repository) };
+}
+
+/** In the caller's commit: `entry` is this project's own record of `list`, for a team of it, and nobody holds the list now. */
+async function detachedIn<T extends { projectId: string; owner: string; repository: Repository }>(tx: Tx, projectId: string, list: string, entry: T | undefined): Promise<T> {
+	const projects = (await tx.doc(Projects)).projects;
+	const tree = await tx.doc(Teams);
+	const teams = tree.projects[projectId]?.teams ?? {};
+	const row = entry !== undefined && Object.hasOwn(teams, entry.owner) ? teams[entry.owner] : undefined;
+	if (entry?.projectId !== projectId || `gh:${repoName(entry.repository)}` !== list || !Object.hasOwn(projects, projectId) || projects[projectId]!.deletedAt !== undefined
+		|| tree.preview?.on !== true || row?.id !== entry.owner || row.projectId !== projectId) throw new GithubListRefusal(list);
+	// A list some project or team holds now is read through its live site alone.
+	if ((await listOwner(list, tx)) !== undefined) throw new GithubListRefusal(list);
+	return entry;
+}
+
+/** No shipped caller yet: one exact issue of a list this project's team had, by its own repository, from the Mac, as `held` allows. */
+export async function prepareRetainedGithubItem(projectId: string, list: string, number: number, held: RetainedRefCheck): Promise<GithubItemObservation | undefined> {
+	if (typeof projectId !== "string" || typeof list !== "string" || !Number.isSafeInteger(number) || number < 1 || typeof held !== "function") throw new GithubListRefusal(list);
+	const ref: RetainedRef = Object.freeze({ projectId, list, number });
+	const locator = JSON.stringify(await commit((tx) => retainedLocatorIn(tx, ref, held)));
+	// The data folder, not the team's folder, which may now be another repository's checkout.
+	const item = await viewExactIssue((JSON.parse(locator) as RetainedLocator).repository, number, engine!.home);
+	if (JSON.stringify(await commit((tx) => retainedLocatorIn(tx, ref, held))) !== locator) throw new GithubListRefusal(list);
+	if (item === undefined) return undefined;
+	const observation = Object.freeze({ projectId, list, number, item });
+	retainedObservations.set(observation, { ref, held, key: locator });
+	return observation;
+}
+
+/** The retained observation for exactly `ref` of `projectId`, while its locator and its own check still hold; no `gh`, no lookup by number. */
+export async function retainedGithubItemIn(tx: Tx, projectId: string, ref: Readonly<{ list: string; number: number }>, observation: GithubItemObservation): Promise<ItemFound | undefined> {
+	const bound = retainedObservations.get(observation);
+	if (bound === undefined || bound.ref.projectId !== projectId || bound.ref.list !== ref.list || bound.ref.number !== ref.number) return undefined;
+	try {
+		return JSON.stringify(await retainedLocatorIn(tx, bound.ref, bound.held)) === bound.key ? observation.item : undefined;
+	} catch (error) {
+		if (!(error instanceof GithubListRefusal)) throw error;
+		return undefined;
+	}
+}
+
+/** 15.6: a team's earlier repository's records are dropped 30 days after the last of them settled. */
+const RETIRE_AFTER_MS = 30 * 86_400_000;
+
+/**
+ * Whether a team ledger must stay at `now`, from what it holds and this engine's own work on it. Anything pi² cannot
+ * vouch for keeps it: a write pending, unknown, or failed without GitHub's refusal; a create its call has not receipted,
+ * which a replay of that call would otherwise make again; a record of another origin; a look or write still running.
+ */
+function keepsLedger(list: string, entry: NonNullable<GithubDoc["lists"]>[string], now: number): boolean {
+	const origin: CheckedOrigin = { projectId: entry.projectId, list, owner: entry.owner };
+	if (entry.projectId === "__proto__" || `gh:${repoName(entry.repository)}` !== list) return true;
+	// No time is made up from an intent, an opener or the detach. A ledger that never settled has none: piece 16's
+	// detach writer is to record a proved detach time for it, and until then it is kept.
+	const at = entry.settledAt;
+	if (typeof at !== "number" || !Number.isSafeInteger(at) || now - at < RETIRE_AFTER_MS) return true;
+	for (const intent of Object.values(entry.intents)) {
+		if (!sameOrigin(intent.origin, origin) || typeof intent.settled !== "number") return true;
+		if (CREATING.has(intent.action) && intent.receipted !== true) return true;
+		if (intent.state === "failed" ? typeof (intent.result as { error?: unknown } | undefined)?.error !== "string" : intent.state !== "done") return true;
+	}
+	if (Object.values(entry.openedBy).some((opener) => !sameOrigin(opener.origin, origin))) return true;
+	return [...locks.keys(), ...admissions.keys()].some((key) => {
+		try {
+			const parsed: unknown = JSON.parse(key);
+			return Array.isArray(parsed) && parsed[0] === entry.projectId && parsed[1] === list;
+		} catch { return false; }
 	});
+}
+
+// 3d: a detached team ledger's admitted writes still in doubt, observed by their own repository (15.6; Q5 of #1377).
+// The ledger proves only that the writes were admitted on the list's live binding once. That the repository its name
+// reaches now is still the one the team had is piece 16's stable repository id, which nothing records yet: the caller's
+// trusted check answers it in every commit, and neither the name, a request nor the ledger stands in for it.
+export type DetachedLedger = Readonly<{ projectId: string; list: string; owner: string; repository: string }>;
+/** Literally true only when the caller's own committed record approves exactly this ledger's repository now. */
+export type DetachedLedgerCheck = (tx: Tx, ledger: DetachedLedger) => Promise<boolean>;
+
+/** Pending or unknown, of the ledger's own origin, and never refused here (a refusal keeps its words as a result). */
+const inDoubt = (intent: Intent, origin: CheckedOrigin) => sameOrigin(intent.origin, origin) && (intent.state === "pending" || intent.state === "unknown") && intent.result === undefined;
+
+async function detachedLedgerIn(tx: Tx, projectId: string, list: string, approved: DetachedLedgerCheck, was?: DetachedLedger) {
+	const doc = await githubIn(tx);
+	const entry = await detachedIn(tx, projectId, list, Object.hasOwn(doc.lists ?? {}, list) ? doc.lists![list] : undefined);
+	const ledger: DetachedLedger = Object.freeze({ projectId, list, owner: entry.owner, repository: repoName(entry.repository) });
+	if ((was !== undefined && JSON.stringify(was) !== JSON.stringify(ledger)) || (await approved(tx, ledger)) !== true) throw new GithubListRefusal(list);
+	return { entry, ledger };
+}
+
+/**
+ * No caller yet, nor any schedule: look once, by the ledger's own repository from the data folder, for each of its
+ * writes still in doubt. Found, it is done, keeping a pull request's opener; a miss or a failed look leaves it as it
+ * was. Nothing is written to GitHub or tried again, nothing is listed or announced, and the list gains no standing.
+ */
+export async function reconcileDetachedGithubList(projectId: string, list: string, approved: DetachedLedgerCheck): Promise<void> {
+	if (typeof projectId !== "string" || typeof list !== "string" || typeof approved !== "function") throw new GithubListRefusal(list);
+	// The mirror first, so that a commit never makes pi2.github for this.
+	const seen = (await readMirror()).lists ?? {};
+	if (!Object.hasOwn(seen, list) || seen[list]!.projectId !== projectId) throw new GithubListRefusal(list);
+	const { site, ledger, doubts } = await commit(async (tx) => {
+		const { entry, ledger } = await detachedLedgerIn(tx, projectId, list, approved);
+		const target = Object.freeze({ project: copy((await tx.doc(Projects)).projects[projectId]!), list, owner: ledger.owner });
+		const site: GithubListSite = Object.freeze({ target, repository: Object.freeze(copy(entry.repository)), cwd: engine!.home, scope: "team" });
+		return { site, ledger, doubts: Object.values(entry.intents).filter((intent) => inDoubt(intent, { projectId, list, owner: ledger.owner })).map(copy) };
+	});
+	// Its key never matches a live binding's, so no live path takes this site; the data folder, not a team's checkout.
+	checkedSites.set(site, { projectId, list, key: JSON.stringify(["detached", ledger]) });
+	for (const intent of doubts) {
+		const key = intentLock(site, intent.id);
+		if (locks.has(key) || admissions.has(key)) continue;
+		// Before the look and in the settlement: the same ledger, still detached and approved, the same record in doubt.
+		const still = async (tx: Tx) => {
+			const { entry } = await detachedLedgerIn(tx, projectId, list, approved, ledger);
+			if (JSON.stringify(Object.hasOwn(entry.intents, intent.id) ? entry.intents[intent.id] : undefined) !== JSON.stringify(intent)) throw new GithubListRefusal(list);
+		};
+		await locked(key, async () => {
+			if (admissions.has(key)) return;
+			const found = await look(site, intent, still);
+			if (found !== undefined) await mark(site, intent.id, "done", found.result, still);
+		}).catch((error) => engine?.log("could not observe a detached list's GitHub write:", error instanceof Error ? error.message : error));
+	}
+}
+
+/** One commit, no `gh`: retire each settled, detached team ledger old enough, keeping its exact locator once. */
+async function retireListsIn(tx: Tx, now: number): Promise<string[]> {
+	const doc = await githubIn(tx);
+	const retired: string[] = [];
+	for (const [list, entry] of Object.entries(doc.lists ?? {})) {
+		// Bound means held by any project or team now, whether or not the preview is on.
+		if (keepsLedger(list, entry, now) || (await listOwner(list, tx)) !== undefined) continue;
+		const kept = Object.hasOwn(doc.retained ?? {}, entry.projectId) ? doc.retained![entry.projectId]! : undefined;
+		const before = kept !== undefined && Object.hasOwn(kept, list) ? kept[list]! : undefined;
+		// The first locator stands as it was: a later ledger of the same list for another owner or spelling stays.
+		if (before !== undefined && (before.owner !== entry.owner || repoName(before.repository) !== repoName(entry.repository))) continue;
+		if (before === undefined) {
+			doc.retained ??= {};
+			// Through the document each time: an object kept from before its assignment is not the stored one.
+			if (kept === undefined) doc.retained[entry.projectId] = {};
+			doc.retained[entry.projectId]![list] = { owner: entry.owner, repository: copy(entry.repository) };
+		}
+		delete doc.lists![list];
+		retired.push(list);
+	}
+	return retired;
+}
+
+/** No caller yet, nor any schedule: the lists whose ledgers it retired at `now`. */
+export async function retireSettledGithubLists(now = Date.now()): Promise<string[]> {
+	if (!Number.isSafeInteger(now) || now <= 0) throw new TypeError("A time to retire GitHub ledgers at must be a positive whole number.");
+	// A snapshot, not a commit: with no team ledger, pi2.github is neither made nor touched.
+	if (Object.keys((await readMirror()).lists ?? {}).length === 0) return [];
+	const retired = await commit((tx) => retireListsIn(tx, now));
+	await readMirror();
+	return retired;
 }
 
 /** No caller on the shipped paths opts in to a checked list yet. */
@@ -747,21 +1123,28 @@ function loadListings(): void {
 }
 
 function pruneListings(projects: Record<string, Project>, claims = new Map<string, GithubClaim[]>()): void {
-	const kept: typeof listings = {};
-	for (const [id, buckets] of Object.entries(listings)) {
+	const attached = (id: string, name: string, owner?: string) => {
 		const project = projects[id];
 		const teams = claims.get(id) ?? [];
-		const attached = Object.entries(buckets).filter(([name, row]) => row.projectionOwner === undefined
+		return owner === undefined
 			? project?.repository != null && project.deletedAt === undefined && name === repoName(project.repository)
-			: teams.some(({ owner, repository }) => owner === row.projectionOwner && name === repoName(repository)
-				&& teams.filter((other) => sameRepository(other.repository, repository)).length === 1));
-		if (attached.length !== 0) kept[id] = Object.fromEntries(attached);
+			: teams.some((claim) => claim.owner === owner && name === repoName(claim.repository)
+				&& teams.filter((other) => sameRepository(other.repository, claim.repository)).length === 1);
+	};
+	const kept: typeof listings = {};
+	for (const [id, buckets] of Object.entries(listings)) {
+		const rows = Object.entries(buckets).filter(([name, row]) => attached(id, name, row.projectionOwner));
+		if (rows.length !== 0) kept[id] = Object.fromEntries(rows);
 	}
+	forgetListingClocks(attached);
 	listings = kept;
 }
 
 function saveListings(): void | Promise<void> {
-	const teamProjects = () => Object.keys(listings).filter((id) => Object.values(listings[id]!).some((row) => row.projectionOwner !== undefined));
+	const teamProjects = () => [...new Set([
+		...Object.keys(listings).filter((id) => Object.values(listings[id]!).some((row) => row.projectionOwner !== undefined)),
+		...[...listingClocks].filter(([, clocks]) => [...clocks.values()].some((clock) => clock.owner !== undefined)).map(([id]) => id),
+	])];
 	if (teamProjects().length === 0) {
 		pruneListings(allProjects()); // The flat cache keeps only the exact current spelling, as before.
 		writeListings();
@@ -809,8 +1192,30 @@ function checkedFolder(cwd: string): string {
 	throw new GhError("unreachable", words, words);
 }
 
-type ListingLedger = { intents?: Record<string, Intent>; openedBy?: GithubDoc["projects"][string]["openedBy"] };
-type ListingSource = { name: string; cwd: () => string; current: () => Listing | undefined; ledger: () => Promise<ListingLedger | undefined>; checked: boolean };
+type ListingLedger = { intents: Record<string, Intent>; openedBy?: GithubEntry["openedBy"]; origin?: CheckedOrigin };
+type ListingRows = Pick<Listing, "issues" | "pulls">;
+
+function projectCached(rows: ListingRows, ledger: ListingLedger): ListingRows {
+	return {
+		issues: rows.issues.map((row) => {
+			if (sameOrigin(row.origin, ledger.origin)) return row;
+			const { origin: _origin, heldAtClose: _held, ...rest } = row;
+			return { ...rest, filedBy: { kind: "person" }, takenBy: null, notes: row.notes.map((note) => ({ ...note, by: { kind: "person" } })),
+				...(ledger.origin === undefined ? {} : { origin: ledger.origin }) };
+		}),
+		pulls: rows.pulls.map((row) => {
+			if (row.origin === undefined && ledger.origin === undefined) return row;
+			const { origin: _origin, ...rest } = row;
+			const opened = ledger.openedBy?.[String(row.number)];
+			return { ...rest, findings: sameOrigin(row.origin, ledger.origin) ? row.findings : [], openedBy: opened === undefined ? null : { conversationId: opened.conversationId },
+				...(ledger.origin === undefined ? {} : { origin: ledger.origin }) };
+		}),
+	};
+}
+type ListingSource = { name: string; cwd: () => string; current: () => Listing | undefined; ledger: () => Promise<ListingLedger>; checked: boolean };
+const checkedRow = <T>(row: T, origin?: CheckedOrigin) => origin === undefined ? row : { ...row, origin };
+const issueKey = (item: ListedItem) => `i${item.id}`;
+const pullKey = (pull: ListedPull) => `p${pull.number}`;
 
 // A checked site's failure must not free its in-flight slot while another query in the batch is still running.
 async function listAnswers<T extends readonly unknown[]>(queries: T, checked: boolean): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
@@ -825,27 +1230,200 @@ const byNumber = { issues: (a: ListedItem, b: ListedItem) => b.id - a.id, pulls:
 const closedState = (item: WorkItem) => item.state === "done" || item.state === "dropped";
 /** The most a question for closed or changed items answers; a read that meets it reads everything instead. */
 const LIST_LIMIT = 200;
+/** The most the question for open issues answers. */
+const OPEN_ISSUES_LIMIT = 1000;
+
+// ---- What a checked read saw open, for a work-list wake-up (15.8, #1389)
+
+// Only a checked read asks for labels where it did not already: on its open pull requests, whole and incremental, and on
+// its incremental open issues; its whole open issues already have them. Labels are read here alone, never into a row.
+const pullFieldsOf = (source: ListingSource) => source.checked ? `${PULL_FIELDS},labels` : PULL_FIELDS;
+const openIssueFieldsOf = (source: ListingSource) => source.checked ? "number,labels" : "number";
+/** gh asks for an item's first 100 labels and does not say whether there were more, so 100 may be a page cut short. */
+const LABELS_SEEN = 100;
+/** GitHub's own id of a label (`LA_…`, or an older `MDU6…`), opaque and never its name. */
+const LABEL_ID = /^[A-Za-z0-9_=+/-]{1,200}$/;
+
+/** An item open when a checked read asked: its kind, its number, and its labels' ids when every one was answered. */
+export type OpenSeen = Readonly<{ kind: "issue" | "pull"; number: number; labels?: readonly string[] }>;
+/** What one checked read saw open. `labels` is false when any item's labels could not all be told: it then has none. */
+export type OpenObservation = Readonly<{ items: readonly OpenSeen[]; labels: boolean }>;
+
+/**
+ * What a checked read's own open answers say is open, for #1389's wake-ups, taken from the answers as gh gave them and
+ * not from any row. Undefined when the numbers cannot be told whole: an answer that is not a list, a number that is not
+ * an issue's, one number twice (issues and pull requests share them), or as many as the question's limit, which may be
+ * cut short; then nothing in it counts. An item whose labels are missing, malformed or perhaps cut short has no `labels`,
+ * never names in place of ids, and the observation says its labels are not whole.
+ */
+export function openObservation(issues: unknown, pulls: unknown): OpenObservation | undefined {
+	if (!Array.isArray(issues) || !Array.isArray(pulls) || issues.length >= OPEN_ISSUES_LIMIT || pulls.length >= LIST_LIMIT) return undefined;
+	const numbers = new Set<number>();
+	const items: OpenSeen[] = [];
+	let whole = true;
+	for (const [kind, answers] of [["issue", issues], ["pull", pulls]] as const) {
+		for (const answer of answers as unknown[]) {
+			const number = (answer as { number?: unknown } | null)?.number;
+			if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 || numbers.has(number)) return undefined;
+			numbers.add(number);
+			const labels = labelIds((answer as { labels?: unknown }).labels);
+			if (labels === undefined) whole = false;
+			items.push(Object.freeze(labels === undefined ? { kind, number } : { kind, number, labels }));
+		}
+	}
+	return Object.freeze({ items: Object.freeze(items), labels: whole });
+}
+
+function labelIds(labels: unknown): readonly string[] | undefined {
+	if (!Array.isArray(labels) || labels.length >= LABELS_SEEN) return undefined;
+	const ids = new Set<string>();
+	for (const label of labels as unknown[]) {
+		const id = (label as { id?: unknown } | null)?.id;
+		if (typeof id !== "string" || !LABEL_ID.test(id) || ids.has(id)) return undefined;
+		ids.add(id);
+	}
+	return Object.freeze([...ids].sort());
+}
+
+// Kept in memory only, never on disk or in a row: by the clock the read published on (a detach or a change of the
+// repository retires the clock, and these with it) and by the read's exact binding.
+type OpenCapture = { ordinal: number; open?: OpenObservation };
+const openCaptures = new WeakMap<ListingClock, Map<string, OpenCapture>>();
+
+/** Whether the read started at `ordinal` is still the listing's newest word: no later read or single row published since. */
+function newestOn(clock: ListingClock, ordinal: number): boolean {
+	return clock.batch === ordinal && [...clock.rows.values()].every((stamp) => stamp <= ordinal);
+}
+
+/** After a checked read's publication committed: what it saw open, or that it could not tell, while it is the newest. */
+function keepOpen(clock: ListingClock, ordinal: number, current: () => boolean, key: string, open: OpenObservation | undefined): void {
+	if (!current() || !newestOn(clock, ordinal)) return;
+	let kept = openCaptures.get(clock);
+	if (kept === undefined) openCaptures.set(clock, kept = new Map());
+	kept.set(key, { ordinal, open });
+}
+
+/** `ok` only with a whole observation from the newest read of this exact binding; otherwise one of two fixed words. */
+export type GithubOpenRead = Readonly<{ state: "ok"; open: OpenObservation }> | Readonly<{ state: "partial" | "failed" }>;
+const OPEN_PARTIAL: GithubOpenRead = Object.freeze({ state: "partial" });
+const OPEN_FAILED: GithubOpenRead = Object.freeze({ state: "failed" });
+
+/**
+ * What is open on a checked list, for a work-list wake-up (15.8, #1389), no caller yet. It reads as `work list` does,
+ * at most once a minute and joined to a read under way, and never reads again to fill a gap: within the minute it
+ * answers from the last checked read of this exact binding only if that read is still the newest on its listing. A
+ * flat read or a single row since, a read that could not tell every number, or none at all is `partial`; a failed
+ * read is `failed` until a later one succeeds. A binding lost or changed is refused, as `readGithubList` refuses it.
+ */
+export function readGithubOpen(site: GithubListSite): Promise<GithubOpenRead> {
+	return afterOpenRead(site, (_tx, _current, open) => open);
+}
+
+/**
+ * The one coalesced read, then one commit that checks the exact binding again and judges, from the binding as it is
+ * there (never the caller's copy of the project), whether the read's observation is still the newest: `judge` runs
+ * in that same commit, so what it reads of the journal is as current as the observation it is given.
+ */
+async function afterOpenRead<T>(site: GithubListSite, judge: (tx: Tx, current: GithubListSite, open: GithubOpenRead) => T | Promise<T>): Promise<T> {
+	let failed = false;
+	try {
+		await readGithubList(site);
+	} catch (error) {
+		if (error instanceof GithubListRefusal) throw error;
+		failed = true;
+	}
+	return inListBinding(site, (current, key, tx) => {
+		const { target, scope, repository } = current;
+		if (failed || checkedStates.has(key)) return judge(tx, current, OPEN_FAILED);
+		const clock = listingClocks.get(target.project.id)?.get(clockKey(repoName(repository), scope === "team" ? target.owner : undefined));
+		const kept = clock === undefined ? undefined : openCaptures.get(clock)?.get(key);
+		return judge(tx, current, kept?.open !== undefined && newestOn(clock!, kept.ordinal) ? Object.freeze({ state: "ok" as const, open: kept.open }) : OPEN_PARTIAL);
+	});
+}
+
+// ---- A checked list's open items as a work-list wake-up's snapshot (15.8, #1389), for its GitHub adapter
+//
+// Inert: nothing here registers a kind, judges a lead's reach or decides who may bind a list; the adapter that calls
+// these owns all of that, and checks its own standing in its own commits. What is given is the shape of #1389's
+// `WorkSnapshot` and nothing more. Gates left to their owners, and not claimed here:
+// - Identity is this engine's checked binding (project, owner, list id, the repository's name as GitHub spells it,
+//   folders), not GitHub's stable repository id: a repository renamed or moved under the same name is not told apart
+//   until piece 16 stores that id and this binding takes it.
+// - An opener is only pi²'s own direct create evidence (`recordedGithubAuthor`). GitHub's author association, and so
+//   "collaborator" and "outside", is not read here: that is piece 7's, and until it supplies it an item has no opener.
+// - A label's actor is never told (no reliable structured provenance is read), so it is left out, which reads as unknown.
+
+type GithubWorkAttribution = Readonly<{ recorded: "person" | "agent" }>;
+/** One open item: its kind and number, pi²'s own record of who opened it if any, and its labels' ids when asked for. */
+export type GithubWorkRow = Readonly<{ kind: "issue" | "pull"; number: number; opener?: GithubWorkAttribution; labels?: readonly Readonly<{ id: string }>[] }>;
+export type GithubWorkSnapshot = Readonly<{ state: "complete"; rows: readonly GithubWorkRow[] }> | Readonly<{ state: "partial" | "failed" }>;
+const WORK_PARTIAL: GithubWorkSnapshot = Object.freeze({ state: "partial" });
+const WORK_FAILED: GithubWorkSnapshot = Object.freeze({ state: "failed" });
+const RECORDED: Readonly<Record<"person" | "agent", GithubWorkAttribution>> = Object.freeze({ person: Object.freeze({ recorded: "person" }), agent: Object.freeze({ recorded: "agent" }) });
+
+/**
+ * An opaque digest of the checked site's exact binding, checked again in the caller's own transaction `tx` (no commit
+ * of its own): the same while the project, owner, list, repository and folders it was resolved with are, and refused
+ * with `GithubListRefusal`, as `resolveGithubListIn` refuses, once any has changed or for an object it did not make.
+ */
+export async function githubWorkSiteDigestIn(tx: Tx, site: GithubListSite): Promise<string> {
+	await checkListBindingIn(tx, site);
+	return createHash("sha256").update(JSON.stringify(["pi2.github.workSite", 1, bindingOf(site).key])).digest("hex");
+}
+
+/**
+ * What is open on a checked list, as a work-list wake-up's snapshot: from `readGithubOpen`'s one coalesced read (at most
+ * once a minute, never again to fill a gap), judged in one commit with the binding checked again there and pi²'s own
+ * committed record of who opened each item, indexed once. `failed` for a read that failed or a binding lost, changed
+ * or never checked; `partial` for an observation not whole or no longer the newest, or, with `labels`, any item whose
+ * labels could not all be told. Without `labels` no row has any. Never a title, a name, a login, an error or a path.
+ */
+export async function readGithubWorkSnapshot(site: GithubListSite, { labels }: Readonly<{ labels: boolean }>): Promise<GithubWorkSnapshot> {
+	try {
+		return await afterOpenRead(site, async (tx, current, read): Promise<GithubWorkSnapshot> => {
+			if (read.state !== "ok") return read.state === "partial" ? WORK_PARTIAL : WORK_FAILED;
+			if (labels === true && !read.open.labels) return WORK_PARTIAL;
+			// The origin from the binding checked in this commit, never from the caller's site or its project.
+			const { projectId, list } = bindingOf(current);
+			const evidence: EvidenceSite = { projectId, list, owner: current.target.owner, repository: current.repository };
+			// The committed journal, read only where the mirror has a ledger to read, so that a read never makes pi2.github.
+			const authorOf = evidenceEntries(mirror, evidence).length === 0 ? () => "unknown" as const : recordedAuthorsOf(await githubIn(tx), evidence);
+			const rows = read.open.items.map(({ kind, number, labels: ids }) => {
+				const author = authorOf(kind, number);
+				return Object.freeze({
+					kind, number,
+					...(author === "unknown" ? {} : { opener: RECORDED[author] }),
+					...(labels === true ? { labels: Object.freeze(ids!.map((id) => Object.freeze({ id }))) } : {}),
+				});
+			});
+			return Object.freeze({ state: "complete" as const, rows: Object.freeze(rows) });
+		});
+	} catch {
+		return WORK_FAILED;
+	}
+}
 
 /**
  * Everything the listing holds, read again (#599): four questions, asked together, so a read takes as long as the
  * slowest of them rather than all four one after another. The closed ones come brief (`ISSUE_BRIEF`, `PULL_BRIEF`).
  */
-async function readWhole(source: ListingSource, began: number): Promise<Pick<Listing, "issues" | "pulls">> {
+async function readWhole(source: ListingSource, began: number): Promise<ListingRows & { open?: OpenObservation }> {
 	const { name } = source;
 	const cwd = source.cwd();
 	const since = new Date(began - CLOSED_FOR_MS).toISOString().slice(0, 10);
 	const [openIssues, closedIssues, openPulls, closedPulls] = await listAnswers([
-		listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", ISSUE_FIELDS], cwd),
+		listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", String(OPEN_ISSUES_LIMIT), "--json", ISSUE_FIELDS], cwd),
 		listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "closed", "--search", `closed:>=${since}`, "--limit", String(LIST_LIMIT), "--json", ISSUE_BRIEF], cwd),
-		listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", PULL_FIELDS], cwd),
+		listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", pullFieldsOf(source)], cwd),
 		listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "closed", "--search", `closed:>=${since}`, "--limit", String(LIST_LIMIT), "--json", PULL_BRIEF], cwd),
 	] as const, source.checked);
-	const ledger = await source.ledger();
-	const intents = ledger?.intents ?? {};
-	const openedBy = ledger?.openedBy;
+	// Private to the read's answer, for a later publication; never a row's.
+	const observed = source.checked ? { open: openObservation(openIssues, openPulls) } : {};
+	const { intents, openedBy, origin } = await source.ledger();
 	return {
-		issues: [...openIssues.map((issue) => issueItem(issue, intents)), ...closedIssues.map((issue): ListedItem => ({ ...issueItem(issue, intents), partial: true }))].sort(byNumber.issues),
-		pulls: [...openPulls.map((pull) => pullOf(pull, intents, openedBy)), ...closedPulls.map((pull): PullRequest => ({ ...pullOf(pull, intents, openedBy), partial: true }))].sort(byNumber.pulls),
+		...observed,
+		issues: [...openIssues.map((issue) => checkedRow(issueItem(issue, intents), origin)), ...closedIssues.map((issue): ListedItem => checkedRow({ ...issueItem(issue, intents), partial: true }, origin))].sort(byNumber.issues),
+		pulls: [...openPulls.map((pull) => checkedRow(pullOf(pull, intents, openedBy), origin)), ...closedPulls.map((pull): ListedPull => checkedRow({ ...pullOf(pull, intents, openedBy), partial: true }, origin))].sort(byNumber.pulls),
 	};
 }
 
@@ -856,16 +1434,16 @@ async function readWhole(source: ListingSource, began: number): Promise<Pick<Lis
  * Undefined when only a whole read can tell: more changed than one answer holds, GitHub would not take the question,
  * or an issue opened or closed that the question for changes has not seen yet.
  */
-async function readChanges(source: ListingSource, since: number, began: number): Promise<Pick<Listing, "issues" | "pulls"> | undefined> {
+async function readChanges(source: ListingSource, since: number, began: number, clock: ListingClock): Promise<(ListingRows & { fetched: Set<string>; expired: Set<string>; snapshot: number; open?: OpenObservation }) | undefined> {
 	const { name } = source;
 	const cwd = source.cwd();
 	const changed = `updated:>=${searchTime(since - SEARCH_LAG_MS)}`;
 	let answers: [{ number: number }[], GhIssue[], GhPull[], GhPull[]];
 	try {
 		answers = await listAnswers([
-			listJson<{ number: number }[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", "number"], cwd),
+			listJson<{ number: number }[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", String(OPEN_ISSUES_LIMIT), "--json", openIssueFieldsOf(source)], cwd),
 			listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "all", "--search", changed, "--limit", String(LIST_LIMIT), "--json", ISSUE_FIELDS], cwd),
-			listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", PULL_FIELDS], cwd),
+			listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", pullFieldsOf(source)], cwd),
 			// Whole, as the changed issues are: few change between two reads, and one merged a moment ago may be open on the page.
 			listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "closed", "--search", changed, "--limit", String(LIST_LIMIT), "--json", PULL_FIELDS], cwd),
 		] as const, source.checked);
@@ -875,30 +1453,36 @@ async function readChanges(source: ListingSource, since: number, began: number):
 	}
 	const [openNow, changedIssues, openPulls, closedPulls] = answers;
 	if (changedIssues.length >= LIST_LIMIT || closedPulls.length >= LIST_LIMIT) return undefined;
+	// From the raw open answers alone, never from the cached rows they are merged into below.
+	const observed = source.checked ? { open: openObservation(openNow, openPulls) } : {};
 	const ledger = await source.ledger();
 	const current = source.current();
 	if (current === undefined) return undefined;
-	const intents = ledger?.intents ?? {};
-	const openedBy = ledger?.openedBy;
+	const snapshot = clock.published;
+	const { intents, openedBy, origin } = ledger;
 	const cutoff = began - CLOSED_FOR_MS;
+	const fetched = new Set(changedIssues.map((issue) => `i${issue.number}`));
+	const expired = new Set<string>();
 
 	const issues = new Map(current.issues.map((item) => [item.id, item]));
-	for (const issue of changedIssues) issues.set(issue.number, issueItem(issue, intents));
+	for (const issue of changedIssues) issues.set(issue.number, checkedRow(issueItem(issue, intents), origin));
 	const open = new Set(openNow.map((one) => one.number));
 	const seen = new Set(changedIssues.map((one) => one.number));
 	for (const number of open) if (!issues.has(number)) return undefined;
 	for (const [id, item] of issues) {
 		if (!closedState(item) && !open.has(id) && !seen.has(id)) return undefined;
-		if (closedState(item) && (item.closedAt ?? 0) < cutoff) issues.delete(id);
+		if (closedState(item) && (item.closedAt ?? 0) < cutoff) { issues.delete(id); expired.add(`i${id}`); }
 	}
 
 	const pulls = new Map(current.pulls.map((pull) => [pull.number, pull]));
 	const openPull = new Set(openPulls.map((pull) => pull.number));
 	const closedPull = new Set(closedPulls.map((pull) => pull.number));
 	for (const pull of current.pulls) if (pull.state === "open" && !openPull.has(pull.number) && !closedPull.has(pull.number)) return undefined;
-	for (const pull of openPulls) pulls.set(pull.number, pullOf(pull, intents, openedBy));
-	for (const pull of closedPulls) pulls.set(pull.number, pullOf(pull, intents, openedBy));
-	return { issues: [...issues.values()].sort(byNumber.issues), pulls: [...pulls.values()].sort(byNumber.pulls) };
+	for (const pull of [...openPulls, ...closedPulls]) {
+		fetched.add(`p${pull.number}`);
+		pulls.set(pull.number, checkedRow(pullOf(pull, intents, openedBy), origin));
+	}
+	return { issues: [...issues.values()].sort(byNumber.issues), pulls: [...pulls.values()].sort(byNumber.pulls), fetched, expired, snapshot, ...observed };
 }
 
 /**
@@ -938,41 +1522,91 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 		current: () => listingFor(project.id, name, owner),
 		checked: checked !== undefined,
 		ledger: async () => {
-			// P2 supplies the team journal. Never borrow an issue intent or a PR opener from the project.
-			if (owner !== undefined) return;
 			await readMirror();
-			const entry = mirror.projects[project.id];
-			return { intents: intentsOf(project), openedBy: checked === undefined || sameRepository(entry?.repository, repository) ? entry?.openedBy : undefined };
+			return ledgerOf(checked?.site ?? project);
 		},
 	};
 	const listing = source.current();
-	if (!force && listing?.readAt != null && Date.now() - listing.readAt < READ_EVERY_MS) return Promise.resolve();
+	const projectRows = (rows: ListingRows) => checked === undefined && ![...rows.issues, ...rows.pulls].some((row) => row.origin !== undefined)
+		? rows : projectCached(rows, ledgerOf(checked?.site ?? project));
+	if (!force && listing?.readAt != null && Date.now() - listing.readAt < READ_EVERY_MS) {
+		if (checked === undefined) return Promise.resolve();
+		return readMirror().then(() => checked.apply(() => {
+			const warm = source.current();
+			if (warm !== undefined) {
+				Object.assign(warm, projectRows(warm));
+				listingClock(project.id, name, owner).clock.published++;
+			}
+		}));
+	}
 	const run = (async () => {
 		if (checked === undefined && listing === undefined) states.set(key, { state: "loading", error: null });
 		// When the read began is when it was read: what changes while it runs is asked for by the next one.
 		const began = Date.now();
+		const { clock, ordinal, current } = startListingRow(project.id, name, owner);
 		try {
 			const partly = listing?.readAt != null && listing.fullAt !== undefined && began - listing.fullAt < FULL_EVERY_MS;
-			const changes = partly ? await readChanges(source, listing!.readAt!, began) : undefined;
+			const changes = partly ? await readChanges(source, listing!.readAt!, began, clock) : undefined;
 			if (partly && changes === undefined && checked !== undefined) await checked.apply(() => {});
+			const snapshot = changes?.snapshot ?? clock.published;
 			const read = changes ?? (await readWhole(source, began));
 			const fullAt = changes === undefined ? began : listing!.fullAt!;
 			const publish = () => {
-				const row = { readAt: began, fullAt, ...read, ...(owner === undefined ? {} : { projectionOwner: owner }) };
-				listings[project.id] = { ...(listings[project.id] ?? {}), [name]: row };
 				status.delete(key);
+				if (!current() || ordinal <= clock.full) return false;
+				const full = changes === undefined;
+				const rebased = snapshot !== clock.published;
+				const newer = (key: string) => (clock.rows.get(key) ?? 0) > ordinal;
+				const fetched = (key: string) => changes === undefined || changes.fetched.has(key);
+				const applied = new Set<string>();
+				const previous = source.current();
+				const merge = <T>(rows: T[], old: T[] | undefined, keyOf: (row: T) => string, order: (a: T, b: T) => number) => {
+					if (rebased) {
+						// A full observation also decides absences. Only newer rows can survive its omissions.
+						const current = new Map((old ?? []).filter((row) => !full || newer(keyOf(row))).map((row) => [keyOf(row), row]));
+						for (const row of rows) {
+							const key = keyOf(row);
+							if (fetched(key) && !newer(key)) { current.set(key, row); applied.add(key); }
+						}
+						return [...current.values()].sort(order);
+					}
+					// readChanges already has main's Map precedence. Keep any newer per-row decisions.
+					const kept = new Map((old ?? []).filter((row) => newer(keyOf(row))).map((row) => [keyOf(row), row]));
+					return [...rows.filter((row) => !newer(keyOf(row))), ...kept.values()].sort(order);
+				};
+				const issuesRead = merge(read.issues, previous?.issues, issueKey, byNumber.issues);
+				const pullsRead = merge(read.pulls, previous?.pulls, pullKey, byNumber.pulls);
+				if (!full && ordinal < clock.batch && (rebased ? applied.size === 0 : changes.expired.size === 0 && [...changes.fetched].every(newer))) return false;
+				const { issues, pulls } = projectRows({ issues: issuesRead, pulls: pullsRead });
+				if (full) {
+					clock.full = ordinal;
+					for (const [key, stamp] of clock.rows) if (stamp <= ordinal) clock.rows.delete(key);
+				} else for (const key of rebased ? applied : [...changes.fetched, ...changes.expired]) if (!newer(key)) clock.rows.set(key, ordinal);
+				const newest = ordinal > clock.batch;
+				clock.batch = Math.max(clock.batch, ordinal);
+				const row = { readAt: newest ? began : previous?.readAt ?? began, fullAt: changes === undefined ? fullAt : previous?.fullAt ?? fullAt,
+					issues, pulls, ...(owner === undefined ? {} : { projectionOwner: owner }) };
+				listings[project.id] = { ...(listings[project.id] ?? {}), [name]: row };
+				clock.published++;
+				return true;
 			};
-			if (checked !== undefined) await checked.apply(publish);
-			else {
-				if (!sameRepository(allProjects()[project.id]?.repository, repository)) return;
-				publish();
+			const liveRepository = allProjects()[project.id]?.repository;
+			if (checked === undefined && !sameRepository(liveRepository, repository)) return;
+			// Main accepts a case-only rename at this point, then prunes by the exact spelling on save.
+			const pruneOldSpelling = checked === undefined && repoName(liveRepository!) !== name;
+			const published = checked === undefined ? publish() : await checked.apply(publish);
+			// Committed by now; anything published since has made this read no longer the newest, and it then keeps nothing.
+			if (published && checked !== undefined) keepOpen(clock, ordinal, current, key, read.open);
+			if (published || pruneOldSpelling) {
+				const saving = saveListings();
+				if (saving !== undefined) await saving;
 			}
-			const saving = saveListings();
-			if (saving !== undefined) await saving;
 			// A listing can reconcile unrelated pending intents; none belongs to the request that triggered the read.
-			if (owner === undefined) writeAttempt.exit(() => void reconcileAll(project));
+			if (owner === undefined) writeAttempt.exit(() => void reconcileAll(checked?.site ?? project));
 		} catch (error) {
 			if (checked !== undefined) {
+				// A failed or stale read leaves no earlier read's observation standing for this binding.
+				openCaptures.get(clock)?.delete(key);
 				if (!(error instanceof GithubListRefusal)) await checked.apply(() => { failed(error); });
 			} else {
 				engine?.log("could not read GitHub for project", project.id, error instanceof Error ? error.message : error);
@@ -1020,6 +1654,7 @@ function listingWords(name: string, listing: Listing | undefined, status: Listin
 
 type WriteKind = "issue.create" | "issue.comment" | "issue.labels" | "issue.edit" | "issue.close" | "issue.reopen" | "pr.create" | "pr.comment" | "pr.edit" | "pr.merge";
 const CREATING = new Set<WriteKind>(["issue.create", "issue.comment", "pr.create", "pr.comment"]);
+type WriteCheck = (tx: Tx, entry: GithubEntry) => Promise<void>;
 
 /** A write pi² could not tell GitHub took. */
 export class UnknownWrite extends Error {}
@@ -1049,10 +1684,15 @@ export async function forTheMac<T>(run: () => Promise<T>): Promise<T> {
 
 const numberIn = (url: string) => Number(/\/(\d+)(?:#.*)?\s*$/.exec(url.trim())?.[1] ?? Number.NaN);
 
+function journalCommand(site: JournalSite) {
+	return isChecked(site)
+		? { repo: ["--repo", repoName(site.repository)], cwd: checkedFolder(site.cwd) }
+		: { repo: ["--repo", repoName(repositoryOf(site))], cwd: folderOf(site) };
+}
+
 /** Make the write `kind`; what it answers is kept as the intent's result. */
-async function perform(project: Project, kind: WriteKind, args: Record<string, unknown>): Promise<unknown> {
-	const repo = ["--repo", repoName(repositoryOf(project))];
-	const cwd = folderOf(project);
+async function perform(site: JournalSite, kind: WriteKind, args: Record<string, unknown>): Promise<unknown> {
+	const { repo, cwd } = journalCommand(site);
 	const n = String(args.number);
 	const list = (key: string) => ((args[key] as string[] | undefined) ?? []).join(",");
 	const change = (command: string[]) => gh(command, cwd, true);
@@ -1096,9 +1736,17 @@ async function perform(project: Project, kind: WriteKind, args: Record<string, u
 }
 
 /** Look on GitHub for what intent `intent` would have made: what it found, or undefined. Throws when GitHub cannot be asked. */
-async function look(project: Project, intent: Intent): Promise<{ result: unknown } | undefined> {
-	const repo = ["--repo", repoName(repositoryOf(project))];
-	const cwd = folderOf(project);
+async function checkedIntentIn(tx: Tx, site: GithubListSite, id: string, check?: WriteCheck): Promise<void> {
+	const entry = entryOf(await githubIn(tx), site);
+	const intent = intentOf(entry, site, id);
+	if (entry === undefined || intent === undefined || (check !== undefined && (intent.state !== "pending" || intent.observationOnly))) throw new GithubListRefusal(site.target.list);
+	await check?.(tx, entry);
+	checkedFolder((await checkListBindingIn(tx, site)).cwd);
+}
+
+async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promise<void>): Promise<{ result: unknown } | undefined> {
+	if (isChecked(site)) await commit((tx) => still?.(tx) ?? checkedIntentIn(tx, site, intent.id));
+	const { repo, cwd } = journalCommand(site);
 	const args = intent.args;
 	const has = (body: string | undefined) => body?.includes(marker(intent.id)) === true;
 	switch (intent.action) {
@@ -1121,16 +1769,22 @@ async function look(project: Project, intent: Intent): Promise<{ result: unknown
 		}
 		case "pr.edit": {
 			const now = json<{ title: string; body?: string }>(await gh(["pr", "view", String(args.number), ...repo, "--json", "title,body"], cwd));
+			if (isChecked(site) && (typeof now.title !== "string" || (now.body !== null && typeof now.body !== "string"))) throw new GhOutputError("GitHub did not give the pull request's title and body.");
 			return now.title === args.title && (now.body ?? "") === args.body ? { result: {} } : undefined;
 		}
 		case "pr.merge": {
 			const { state } = json<{ state: string }>(await gh(["pr", "view", String(args.number), ...repo, "--json", "state"], cwd));
+			if (isChecked(site) && !["OPEN", "CLOSED", "MERGED"].includes(state?.toUpperCase())) throw new GhOutputError("GitHub did not give the pull request's state.");
 			return state.toUpperCase() === "MERGED" ? { result: {} } : undefined;
 		}
 		default: {
 			const issue = json<GhIssue>(await gh(["issue", "view", String(args.number), ...repo, "--json", "title,body,state,stateReason,labels"], cwd));
-			const labels = (issue.labels ?? []).map((label) => label.name);
 			const closed = issue.state.toUpperCase() === "CLOSED";
+			if (isChecked(site) && (!closed && issue.state.toUpperCase() !== "OPEN"
+				|| intent.action === "issue.labels" && (!Array.isArray(issue.labels) || issue.labels.some((label) => typeof label?.name !== "string"))
+				|| intent.action === "issue.edit" && (typeof issue.title !== "string" || (issue.body !== null && typeof issue.body !== "string"))
+				|| intent.action === "issue.close" && closed && typeof issue.stateReason !== "string")) throw new GhOutputError("GitHub did not give the issue's current state.");
+			const labels = (issue.labels ?? []).map((label) => label.name);
 			const holds =
 				intent.action === "issue.labels"
 					? ((args.add as string[] | undefined) ?? []).every((label) => labels.includes(label)) && !((args.remove as string[] | undefined) ?? []).some((label) => labels.includes(label))
@@ -1144,69 +1798,190 @@ async function look(project: Project, intent: Intent): Promise<{ result: unknown
 	}
 }
 
-/** Mark intent `id` of the project; done keeps what it made, and a pull request's opener (3.11). */
-async function mark(project: Project, id: string, state: IntentState, result?: unknown): Promise<void> {
-	await commit(async (tx) => {
-		const entry = await entryIn(tx, project);
-		const intent = entry.intents[id];
-		if (intent === undefined) return;
-		intent.state = state;
-		if (result !== undefined) intent.result = copy(result);
-		if (state === "done" && intent.action === "pr.create" && typeof intent.args.openedBy === "number") {
-			const number = (result as { number?: number } | undefined)?.number;
-			if (typeof number === "number" && Number.isSafeInteger(number)) entry.openedBy[String(number)] = { conversationId: intent.args.openedBy, at: Date.now() };
+const CREATED_KIND: Partial<Record<WriteKind, CreatedEvidence["kind"]>> = { "issue.create": "issue", "pr.create": "pull" };
+
+/**
+ * The evidence a checked create's own successful command gives, or nothing: its reply must name, on github.com, the
+ * site's repository, the intent's kind and the number it answered, and the stored pending intent must name its actor.
+ */
+function directEvidence(site: JournalSite, intent: Intent, result: unknown): CreatedEvidence | undefined {
+	const kind = CREATED_KIND[intent.action];
+	if (!isChecked(site) || kind === undefined || intent.state !== "pending" || intent.observationOnly === true || intent.origin === undefined) return undefined;
+	const by = intent.args.by as Record<string, unknown> | null | undefined;
+	const author = by?.kind === "person" ? "person"
+		: by?.kind === "agent" && typeof by.agentId === "string" && by.agentId !== "" && Number.isSafeInteger(by.conversationId) ? "agent" : undefined;
+	const { number, url } = (result ?? {}) as { number?: unknown; url?: unknown };
+	if (author === undefined || typeof url !== "string" || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) return undefined;
+	const link = URL.parse(url);
+	const path = link?.origin === "https://github.com" && link.search === "" && link.hash === "" ? /^\/([^/]+)\/([^/]+)\/(issues|pull)\/([1-9]\d*)$/.exec(link.pathname) : null;
+	if (path === null || path[3] !== (kind === "issue" ? "issues" : "pull") || Number(path[4]) !== number) return undefined;
+	if (!sameRepository({ owner: path[1]!, name: path[2]! }, site.repository)) return undefined;
+	return { repository: copy(site.repository), kind, number, author };
+}
+
+export type RecordedAuthor = "person" | "agent" | "unknown";
+
+/**
+ * Who pi²'s own record says opened issue or pull request `number` of a checked list, for later snapshot code: "person"
+ * or "agent" only from a direct create's evidence of that exact list, owner, repository, kind and number, else
+ * "unknown". Inert: it reads the document it is given and nothing else.
+ */
+export function recordedGithubAuthor(doc: GithubDoc, ref: Readonly<{ projectId: string; list: string; owner: string; repository: Repository; kind: "issue" | "pull"; number: number }>): RecordedAuthor {
+	const { kind, number } = ref;
+	if (!Number.isSafeInteger(number) || number < 1 || (kind !== "issue" && kind !== "pull")) return "unknown";
+	return recordedAuthorsOf(doc, ref)(kind, number);
+}
+
+type EvidenceSite = Readonly<{ projectId: string; list: string; owner: string; repository: Repository }>;
+
+/** The ledgers of exactly this list, owner and repository that may hold its direct evidence. */
+function evidenceEntries(doc: GithubDoc, { projectId, list, owner, repository }: EvidenceSite): GithubEntry[] {
+	const own = <T>(records: Record<string, T> | undefined, key: string) => records !== undefined && Object.hasOwn(records, key) ? records[key] : undefined;
+	const project = own(own(doc.projects, projectId)?.checked, list);
+	const team = own(doc.lists, list);
+	return [
+		project !== undefined && `gh:${repoName(project.repository)}` === list ? project : undefined,
+		team !== undefined && team.projectId === projectId && team.owner === owner ? team : undefined,
+	].filter((entry): entry is GithubEntry => entry !== undefined && sameRepository(entry.repository, repository));
+}
+
+/** `recordedGithubAuthor`'s rule, with the ledgers walked once: an index to ask of any number of items afterwards. */
+function recordedAuthorsOf(doc: GithubDoc, site: EvidenceSite): (kind: "issue" | "pull", number: number) => RecordedAuthor {
+	const { projectId, list, owner, repository } = site;
+	const origin: CheckedOrigin = { projectId, list, owner };
+	const authors = new Map<string, Set<RecordedAuthor>>();
+	for (const entry of evidenceEntries(doc, site)) {
+		for (const intent of Object.values(entry.intents)) {
+			const created = intent.created;
+			if (created === undefined || intent.state !== "done" || !sameOrigin(intent.origin, origin) || CREATED_KIND[intent.action] !== created.kind) continue;
+			// Only a positive safe integer is a number: the key below is text, and "7" must not pass for 7.
+			if (!Number.isSafeInteger(created.number) || created.number < 1) continue;
+			if ((intent.result as { number?: unknown } | undefined)?.number !== created.number || !sameRepository(created.repository, repository)) continue;
+			if (created.author !== "person" && created.author !== "agent") continue;
+			const key = `${created.kind} ${created.number}`;
+			const seen = authors.get(key) ?? new Set<RecordedAuthor>();
+			authors.set(key, seen.add(created.author));
 		}
-		const settled = Object.values(entry.intents).filter((one) => one.state === "done" || one.state === "failed").sort((a, b) => a.at - b.at);
-		for (const old of settled.slice(0, Math.max(0, settled.length - KEPT_INTENTS))) delete entry.intents[old.id];
-	});
-	await readMirror();
-	if (state === "unknown" || state === "done") announce();
+	}
+	return (kind, number) => {
+		const seen = authors.get(`${kind} ${number}`);
+		return seen?.size === 1 ? [...seen][0]! : "unknown";
+	};
 }
 
 /**
- * An intent found pending: look for what it made. Found, it is done. A state not set is written now. A creating write
- * not found, or not looked for, is unknown. `ended`: this engine's own `gh` for it has ended, with `failure`.
+ * Mark intent `id` of the project; done keeps what it made, and a pull request's opener (3.11). `direct` says the
+ * result is the write's own successful answer, not a look's or a settlement's: only then is it kept as evidence.
  */
-async function settlePending(project: Project, intent: Intent, failure?: GhError): Promise<unknown> {
+async function mark(site: JournalSite, id: string, state: IntentState, result?: unknown, still?: (tx: Tx) => Promise<void>, direct?: true): Promise<void> {
+	await commit(async (tx) => {
+		if (still !== undefined) await still(tx);
+		const entry = isChecked(site) ? entryOf(await githubIn(tx), site) : await entryIn(tx, site);
+		const intent = intentOf(entry, site, id);
+		if (entry === undefined || intent === undefined) return;
+		const created = direct === true && state === "done" ? directEvidence(site, intent, result) : undefined;
+		intent.state = state;
+		if (result !== undefined) intent.result = copy(result);
+		if (created !== undefined) intent.created = created;
+		if (state === "done" && intent.action === "pr.create" && typeof intent.args.openedBy === "number") {
+			const number = (result as { number?: number } | undefined)?.number;
+			if (typeof number === "number" && Number.isSafeInteger(number)) {
+				const key = String(number);
+				if (entry.openedBy[key] === undefined || acceptsOrigin(site, entry.openedBy[key].origin)) {
+					entry.openedBy[key] = checkedRow({ conversationId: intent.args.openedBy, at: Date.now() }, intent.origin);
+				}
+			}
+		}
+		const checked = isChecked(site);
+		if (checked && (state === "done" || state === "failed")) {
+			intent.settled = entry.settledThrough = (entry.settledThrough ?? 0) + 1;
+			// A clock set back never makes the ledger look older than its last settlement.
+			if (isChecked(site) && site.scope === "team") entry.settledAt = Math.max(entry.settledAt ?? 0, Date.now());
+		}
+		const settled = Object.values(entry.intents).filter((one) => acceptsOrigin(site, one.origin) && (one.state === "done" || one.state === "failed")
+			&& (!checked || !CREATING.has(one.action) || one.receipted === true))
+			.sort((a, b) => checked ? (a.settled ?? 0) - (b.settled ?? 0) : a.at - b.at);
+		for (const old of settled.slice(0, Math.max(0, settled.length - KEPT_INTENTS))) {
+			if (!checked || old.id !== id) delete entry.intents[old.id];
+		}
+	});
+	await readMirror();
+	if ((!isChecked(site) || site.scope === "project") && (state === "unknown" || state === "done")) announce();
+}
+
+/** The flat pending-write protocol (3.11), including failure of this engine's own gh. */
+async function settlePending(site: Project, intent: Intent, failure?: GhError): Promise<unknown> {
 	let found: { result: unknown } | undefined;
 	try {
-		found = await look(project, intent);
+		found = await look(site, intent);
 	} catch (error) {
-		noteFailure(project, error);
+		if (error instanceof GithubListRefusal) throw error;
+		noteFailure(site, error);
 		if (!CREATING.has(intent.action)) {
-			await mark(project, intent.id, "failed");
+			await mark(site, intent.id, "failed");
 			throw failure ?? error;
 		}
-		await mark(project, intent.id, "unknown");
+		await mark(site, intent.id, "unknown");
 		throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)), { cause: failure ?? error });
 	}
 	if (found !== undefined) {
-		await mark(project, intent.id, "done", found.result);
+		await mark(site, intent.id, "done", found.result);
 		return found.result;
 	}
 	if (!CREATING.has(intent.action)) {
 		if (failure !== undefined) {
-			await mark(project, intent.id, "failed");
+			await mark(site, intent.id, "failed");
 			throw failure;
 		}
-		// Not set, after a restart: writing a state again cannot make anything twice.
-		return run(project, intent);
+		return run(site, intent);
 	}
-	await mark(project, intent.id, "unknown");
+	await mark(site, intent.id, "unknown");
 	throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)), { cause: failure });
 }
 
+/** A miss cannot tell whether the first command is still in flight. Only positive evidence changes the record. */
+async function replayChecked(site: GithubListSite, intent: Intent): Promise<unknown> {
+	const words = unknownWords(String(intent.args.summary ?? intent.action));
+	const found = await look(site, intent).catch((cause) => { throw new UnknownWrite(words, { cause }); });
+	if (found === undefined) throw new UnknownWrite(words);
+	await mark(site, intent.id, "done", found.result);
+	return found.result;
+}
+
 /** Make the intent's write, and mark it by how it went. */
-async function run(project: Project, intent: Intent): Promise<unknown> {
+const permissionRefused = (intent?: Intent) => (intent?.result as { error?: string } | undefined)?.error === PERMISSION_CHANGED;
+
+async function refuseDispatch(site: GithubListSite, id: string): Promise<never> {
+	// This dispatch was refused locally; it says nothing about a previous attempt's effect on GitHub.
+	await mark(site, id, "unknown", { error: PERMISSION_CHANGED });
+	throw new Error(PERMISSION_CHANGED);
+}
+
+async function run(site: JournalSite, intent: Intent, check?: WriteCheck): Promise<unknown> {
+	if (isChecked(site)) {
+		if (check === undefined) throw new GithubListRefusal(site.target.list);
+		try { await commit((tx) => checkedIntentIn(tx, site, intent.id, check)); }
+		catch { return refuseDispatch(site, intent.id); }
+	}
+	// The guard/binding transaction is the last await before dispatch.
+	let wrote = false;
 	try {
-		const result = await perform(project, intent.action, intent.args);
-		await mark(project, intent.id, "done", result);
+		const result = await perform(site, intent.action, intent.args);
+		wrote = true;
+		await mark(site, intent.id, "done", result, undefined, isChecked(site) ? true : undefined);
 		return result;
 	} catch (error) {
+		const checked = isChecked(site);
+		if (checked && wrote) throw error; // Journal settlement is not the write's answer.
 		const failure = error instanceof GhError ? error : new GhError("unclear", error instanceof Error ? error.message : String(error));
-		if (failure.kind === "unclear") return settlePending(project, intent, failure);
-		noteFailure(project, failure);
-		await mark(project, intent.id, "failed", { error: failure.said });
+		if (checked) {
+			if (exitedWriteRefusals.has(failure)) await mark(site, intent.id, "failed", { error: failure.said });
+			else if (failure.kind === "refused") throw new GhError("unclear", failure.said);
+		} else {
+			if (failure.kind === "unclear") return settlePending(site, intent, failure);
+			noteFailure(site, failure);
+			await mark(site, intent.id, "failed", { error: failure.said });
+		}
 		throw failure;
 	}
 }
@@ -1215,11 +1990,14 @@ async function run(project: Project, intent: Intent): Promise<unknown> {
  * Write to GitHub through intent `id` (3.11): recorded, made, marked. Found done already, it answers what it made; found
  * pending, it is looked for first; found unknown, nothing is written and the call is told so.
  */
-async function write(project: Project, id: string, kind: WriteKind, args: Record<string, unknown>, check?: (tx: Tx, entry: GithubDoc["projects"][string]) => Promise<void>): Promise<unknown> {
+async function write(site: JournalSite, id: string, kind: WriteKind, args: Record<string, unknown>, check?: WriteCheck): Promise<unknown> {
+	if (isChecked(site)) return checkedWrites.write(site, id, kind, args, check);
 	return locked(id, async () => {
 		const prior = await commit(async (tx) => {
-			const entry = await entryIn(tx, project);
+			const entry = await entryIn(tx, site);
 			const intent = entry.intents[id];
+			const checked = (entry as ProjectGithubEntry).checked;
+			if (intent?.origin !== undefined || (checked !== undefined && Object.values(checked).some((journal) => journal.intents[id]?.origin !== undefined))) throw new Error(PERMISSION_CHANGED);
 			if (intent === undefined || intent.state === "failed") {
 				await check?.(tx, entry);
 				entry.intents[id] = { id, action: kind, args: copy(args), at: Date.now(), state: "pending" };
@@ -1231,21 +2009,121 @@ async function write(project: Project, id: string, kind: WriteKind, args: Record
 		await readMirror();
 		if (prior?.state === "done") return prior.result;
 		if (prior?.state === "unknown") throw new UnknownWrite(unknownWords(String(prior.args.summary ?? prior.action)));
-		if (prior?.state === "pending") return settlePending(project, prior);
-		return run(project, mirror.projects[project.id]!.intents[id]!);
+		if (prior?.state === "pending") return settlePending(site, prior);
+		return run(site, entryOf(mirror, site)!.intents[id]!);
 	});
 }
 
-/** Look for what every pending intent of the project made, once GitHub answers (after a restart). */
-async function reconcileAll(project: Project): Promise<void> {
-	for (const intent of Object.values(intentsOf(project))) {
-		if (intent.state !== "pending" || locks.has(intent.id)) continue;
-		await locked(intent.id, async () => {
-			const now = mirror.projects[project.id]?.intents[intent.id];
+async function writeChecked(site: GithubListSite, id: string, kind: WriteKind, args: Record<string, unknown>, check?: WriteCheck): Promise<unknown> {
+	const key = intentLock(site, id);
+	for (;;) {
+		const answer = await locked(key, async () => {
+			const prepared = await commit(async (tx) => {
+				const doc = await githubIn(tx);
+				const live = admissions.get(key);
+				if (live !== undefined) return live;
+				const prior = intentOf(entryOf(doc, site), site, id);
+				if (prior !== undefined) return { intent: copy(prior) };
+				if (check === undefined) throw new GithubListRefusal(site.target.list);
+				const entry = await entryIn(tx, site);
+				if (entry.intents[id] !== undefined) throw new GithubListRefusal(site.target.list);
+				await check(tx, entry);
+				checkedFolder((await checkListBindingIn(tx, site)).cwd);
+				const intent: Intent = { id, action: kind, args: copy(args), at: Date.now(), state: "pending", origin: originOf(site), observationOnly: true };
+				entry.intents[id] = intent;
+				return { intent };
+			});
+			if ("released" in prepared) return prepared; // Wait outside the lock: the admission must take it to dispatch.
+			const { intent } = prepared;
+			return { result: intent.state === "done" ? intent.result : await replayChecked(site, intent) };
+		});
+		if ("result" in answer) return answer.result;
+		await answer.released;
+	}
+}
+
+/** In the caller's durable state, claim the original exact call and step, independent of the selected list. */
+type AdmissionClaim = (tx: Tx) => Promise<boolean>;
+
+/** Own the admission commit so rollback and deliberate abandonment both release the in-memory fence. */
+async function admitGithubWriteIn(site: GithubListSite, id: string, kind: WriteKind, args: Record<string, unknown>, check: WriteCheck, claim: AdmissionClaim) {
+	const key = intentLock(site, id);
+	const replay = { dispatch: () => writeChecked(site, id, kind, args, check), abandon() {} };
+	if (admissions.has(key)) return replay;
+	let wake!: () => void;
+	const reservation = { released: new Promise<void>((resolve) => { wake = resolve; }) };
+	admissions.set(key, reservation);
+	const abandon = () => {
+		if (admissions.get(key) !== reservation) return;
+		admissions.delete(key);
+		wake();
+	};
+	try {
+		const intent = await commit(async (tx) => {
+			const entry = await entryIn(tx, site);
+			if (entry.intents[id] !== undefined) return undefined;
+			await check(tx, entry);
+			const first = await claim(tx);
+			checkedFolder((await checkListBindingIn(tx, site)).cwd);
+			if (!first) return undefined;
+			const intent: Intent = { id, action: kind, args: copy(args), at: Date.now(), state: "pending", origin: originOf(site) };
+			entry.intents[id] = intent;
+			return intent;
+		});
+		if (intent === undefined) { abandon(); return replay; }
+		return { abandon, dispatch: () => locked(key, async () => {
+			if (admissions.get(key) !== reservation) throw new GithubListRefusal(site.target.list);
+			abandon(); // The dispatch owns the lock now. Replays can queue behind it, not observe ahead of it.
+			return run(site, intent, check);
+		}) };
+	} catch (error) { abandon(); throw error; }
+}
+
+function admitGithubCreateIn(site: GithubListSite, id: string, kind: WriteKind, args: Record<string, unknown>, check: WriteCheck, claim: AdmissionClaim) {
+	if (!CREATING.has(kind)) throw new GithubListRefusal(site.target.list);
+	return admitGithubWriteIn(site, id, kind, args, check, claim);
+}
+
+/** Tools must record receipt and trim eligibility together, while the task's WorkCall is still accessible. */
+async function checkedWorkReceiptIn(tx: Tx, site: GithubListSite, call: Call, receipt: Parameters<typeof workReceipt>[2]): Promise<void> {
+	const entry = entryOf(await githubIn(tx), site);
+	if (entry === undefined) throw new GithubListRefusal(site.target.list);
+	const key = keysOf(site, call.api.callId).call;
+	await workReceipt(tx, call, { ...receipt, list: site.target.list });
+	for (const intent of Object.values(entry.intents)) {
+		if (acceptsOrigin(site, intent.origin) && intent.args.call === key && CREATING.has(intent.action) && (intent.state === "done" || intent.state === "failed")) intent.receipted = true;
+	}
+}
+
+// The future checked actions share the same admission, replay and receipt seams.
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn };
+
+type ReconcileMode = "active" | "observation";
+
+/** Look for pending writes; a checked reconciliation can also recover evidence for an unknown intent. */
+async function reconcileAll(site: JournalSite, mode: ReconcileMode = "active"): Promise<void> {
+	const unresolved = (intent?: Intent) => intent?.state === "pending" || (isChecked(site) && intent?.state === "unknown" && !permissionRefused(intent));
+	for (const intent of Object.values(intentsOf(site))) {
+		const key = intentLock(site, intent.id);
+		if (!unresolved(intent) || locks.has(key) || admissions.has(key)) continue;
+		await locked(key, async () => {
+			if (admissions.has(key)) return;
+			const now = intentOf(entryOf(mirror, site), site, intent.id);
+			if (now === undefined || !unresolved(now)) return;
+			const observes = mode === "observation" || now.state === "unknown";
 			// A finish's remaining state writes need the tool call to check its permission again after restart.
-			if (now?.state === "pending" && (now.args.finish !== true || CREATING.has(now.action))) await settlePending(project, now);
+			if (!observes && !now.observationOnly && now.args.finish === true && !CREATING.has(now.action)) return;
+			if (isChecked(site)) await replayChecked(site, now);
+			else await settlePending(site, now);
 		}).catch((error) => engine?.log("could not settle a GitHub write:", error instanceof Error ? error.message : error));
 	}
+}
+
+/** Fixture entry point. Both modes need a live checked site until P3 supplies retained observation. */
+export async function reconcileGithubList(site: GithubListSite, mode: ReconcileMode): Promise<void> {
+	await inListBinding(site, () => checkedFolder(site.cwd));
+	await readMirror();
+	await reconcileAll(site, mode);
 }
 
 /** The labels of scripts/issue, made in the repository when it lacks them, once per repository while the engine runs. */
@@ -1263,14 +2141,16 @@ async function ensureLabels(project: Project): Promise<void> {
 // ---- Work on GitHub: one row of the table (3.11) as writes
 
 /** The key of a call's intents, and each step's intent id. Made from the call's id, so a call run again finds them. */
-function keysOf(project: Project, seed: string) {
-	const call = createHash("sha256").update(`${project.id}\n${seed}`).digest("hex").slice(0, 16);
+const teamKey = (site: JournalSite, key: string) => isChecked(site) && site.scope === "team" ? JSON.stringify([projectIdOf(site), site.target.list, key]) : undefined;
+const intentLock = (site: JournalSite, id: string) => isChecked(site) ? JSON.stringify([projectIdOf(site), site.target.list, id]) : id;
+function keysOf(site: JournalSite, seed: string) {
+	const call = createHash("sha256").update(teamKey(site, seed) ?? `${projectIdOf(site)}\n${seed}`).digest("hex").slice(0, 16);
 	return { call, step: (step: string) => createHash("sha256").update(`${call}\n${step}`).digest("hex").slice(0, 16) };
 }
 
 /** The issue for this finish's admission only: its own Done must not erase the hold it is being checked against. */
-function beforeFinish(project: Project, issue: GhIssue, by: Who, call: Call, intents: Record<string, Intent>): WorkItem {
-	const keys = keysOf(project, call.api.callId);
+function beforeFinish(site: JournalSite, issue: GhIssue, by: Who, call: Call, intents = intentsOf(site)): WorkItem {
+	const keys = keysOf(site, call.api.callId);
 	const done = intents[keys.step("done")];
 	const writer = done?.args.by as Who | undefined;
 	const own = (intent: Intent | undefined) => intent !== undefined && (intent.state === "done" || intent.state === "pending") && intent.args.call === keys.call && intent.args.number === issue.number;
@@ -1348,10 +2228,11 @@ function backend(writing: GithubWriting) {
 		show: async (current: Project, id: number, finishing?: { by: Who; call: Call }) => {
 			try {
 				await readMirror();
+				const stamp = startProjectRow(current);
 				const issue = await viewIssue(current, id);
 				const intents = intentsOf(current);
 				const item = issueItem(issue, intents);
-				keepInListing(current, item);
+				keepInListing(current, stamp, item);
 				return finishing === undefined ? item : beforeFinish(current, issue, finishing.by, finishing.call, intents);
 			} catch (error) {
 				noteFailure(current, error);
@@ -1543,10 +2424,11 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	}
 
 	await readMirror();
+	const stamp = startProjectRow(project);
 	issue = await viewIssue(project, number!);
 	const item = issueItem(issue, intentsOf(project));
 	before = before ?? null;
-	keepInListing(project, item);
+	keepInListing(project, stamp, item);
 	// A take is told it took the issue only when the issue, read back, says it holds it (#928): anything else is a refusal.
 	if (action === "take" && by.kind === "agent" && (item.takenBy?.agentId !== by.agentId || item.takenBy.conversationId !== by.conversationId)) {
 		const refused =
@@ -1615,8 +2497,9 @@ async function mergePull(project: Project, number: number, key: string, by: Who,
 		}
 	}
 	await readMirror();
-	const merged = pullOf(await viewPull(project, number), intentsOf(project), mirror.projects[project.id]?.openedBy);
-	keepInListing(project, undefined, merged);
+	const stamp = startProjectRow(project);
+	const merged = projectedPull(project, await viewPull(project, number));
+	keepInListing(project, stamp, undefined, merged);
 	readSoon(project);
 	return merged;
 }
@@ -1640,12 +2523,12 @@ async function sendBack(project: Project, number: number, reason: string, by: Wh
 	if (reason.trim() === "") throw new Error("Say why it goes back, in text.");
 	// An earlier conversation with a lead takes no input (15.11): refused before anything is written on GitHub, until pieces
 	// 7 and 10 route it to the team's current conversation.
-	const opener = mirror.projects[project.id]?.openedBy[String(number)];
+	const opener = openerOf(project, number);
 	if (opener !== undefined && (await earlierLeadNow(opener.conversationId)) !== undefined) throw new Error(SENT_BACK_TO_EARLIER(number));
 	const pull = await viewPull(project, number);
 	await write(project, key, "pr.comment", { by, number, role: "send_back", body: compose(project, by, `**Sent back.** ${reason}`, key), summary: `sending back pull request #${number}` }, check);
 	await readMirror();
-	const opened = mirror.projects[project.id]?.openedBy[String(number)];
+	const opened = openerOf(project, number);
 	const data = { by, number, reason };
 	let told = `Sent back pull request #${number} “${pull.title}”, with the reason on it.`;
 	if (opened === undefined) told += " Nobody opened it through pi², so no conversation was told.";
@@ -1707,9 +2590,10 @@ async function updatePull(project: Project, number: number, by: Who, args: Recor
 	const tail = MARKER.exec(body);
 	if (tail === null) throw new Error(`Pull request #${number} was not opened with the work tool: its text has no pi² marker, so there is nothing of the tool's to keep. Edit it on GitHub, or with gh pr edit.`);
 	await readMirror();
-	const entry = sameRepository(mirror.projects[project.id]?.repository, project.repository) ? mirror.projects[project.id] : undefined;
-	const opening = intentsOf(project)[tail[1]!];
-	const openedBy = entry?.openedBy[String(number)]?.conversationId ?? (opening?.action === "pr.create" && typeof opening.args.openedBy === "number" ? opening.args.openedBy : undefined);
+	const entry = matchedEntry(mirror, project);
+	const opening = intentOf(entry, project, tail[1]!);
+	const opener = entry?.openedBy[String(number)];
+	const openedBy = (opener?.origin === undefined ? opener?.conversationId : undefined) ?? (opening?.action === "pr.create" && typeof opening.args.openedBy === "number" ? opening.args.openedBy : undefined);
 	if (openedBy === undefined) throw new Error(`Pull request #${number} was not opened by this project's work tool: pi² has no record of it, so update_pull_request leaves it alone. Edit it on GitHub, or with gh pr edit.`);
 	const state = pr.state.toUpperCase();
 	if (state === "MERGED" || state === "CLOSED") throw new Error(`Pull request #${number} is ${state.toLowerCase()}, so its text stays as it is.`);
@@ -1744,7 +2628,8 @@ async function updatePull(project: Project, number: number, by: Who, args: Recor
 	if (title === pr.title && edited === body) return { text: `Pull request #${number} “${title}” already says that: nothing changed.`, title };
 	await write(project, key, "pr.edit", { call, by, number, role: "update_pull_request", title, body: edited, summary: `updating pull request #${number}` }, check);
 	await readMirror();
-	keepInListing(project, undefined, pullOf(await viewPull(project, number), intentsOf(project), mirror.projects[project.id]?.openedBy));
+	const stamp = startProjectRow(project);
+	keepInListing(project, stamp, undefined, projectedPull(project, await viewPull(project, number)));
 	const what = [title !== pr.title ? "title" : null, edited !== body ? "text" : null].filter((one) => one !== null).join(" and ");
 	const keeping = kept.length === 0 ? "" : `, keeping ${kept.length === 1 ? kept[0] : `${kept.slice(0, -1).join(", ")} and ${kept.at(-1)}`}`;
 	let told = `Updated the ${what} of pull request #${number} “${title}”${keeping}: ${pr.url}`;
@@ -2013,6 +2898,36 @@ export const github: Feature = (host, running) => {
 			await readMirror();
 			running.harness().observeCommits({
 				advance: ({ changes }) => {
+					for (const one of changes) {
+						if (one.type !== "document" || one.kind !== "change") continue;
+						// Use the adopted revision, not an async snapshot that can miss a detach followed by a reattach.
+						if (one.record.kind === "pi2.projects") {
+							const projects = (one.value as unknown as { projects: Record<string, Project> }).projects;
+							forgetListingClocks((id, name, owner) => {
+								const project = projects[id];
+								return project !== undefined && project.deletedAt === undefined &&
+									(owner !== undefined || (project.repository !== null && repoName(project.repository) === name));
+							});
+						} else if (one.record.kind === "pi2.teams") {
+							const tree = one.value as unknown as TeamsDoc;
+							forgetListingClocks((id, name, owner) => {
+								if (owner === undefined) return true;
+								if (tree.preview?.on !== true) return false;
+								const rows = tree.projects[id]?.teams;
+								const list = rows?.[owner]?.list;
+								if (list === null || typeof list !== "object" || repoName(list) !== name) return false;
+								const seen = new Set<string>();
+								let ancestor: string = owner;
+								while (ancestor !== id) {
+									const row = rows?.[ancestor];
+									if (row === undefined || row.removedAt !== undefined || seen.has(ancestor)) return false;
+									seen.add(ancestor);
+									ancestor = row.above;
+								}
+								return true;
+							});
+						}
+					}
 					const kinds = new Set(changes.filter((one) => one.type === "document" || one.type === "document.copy").map((one) => one.record.kind));
 					if (kinds.has("pi2.github")) void readMirror().then(announce, (error) => running.log("could not read pi2.github again:", error));
 					// A repository attached by an agent's allowed request (changes.ts) is read at once.
@@ -2114,17 +3029,18 @@ export const github: Feature = (host, running) => {
 			"github.show": async (params) => {
 				const project = attached(params.projectId);
 				const n = numberOf(params.number);
+				const stamp = startProjectRow(project);
 				if (params.pull === true) {
 					const read = await noting(project, viewPull(project, n));
 					await readMirror();
-					const pull = pullOf(read, intentsOf(project), mirror.projects[project.id]?.openedBy);
-					keepInListing(project, undefined, pull);
+					const pull = projectedPull(project, read);
+					keepInListing(project, stamp, undefined, pull);
 					return { pull };
 				}
 				const read = await noting(project, viewIssue(project, n));
 				await readMirror();
 				const item = issueItem(read, intentsOf(project));
-				keepInListing(project, item);
+				keepInListing(project, stamp, item);
 				return { item };
 			},
 			"github.diff": async (params) => {
@@ -2146,7 +3062,7 @@ export const github: Feature = (host, running) => {
 				if (typeof params.happened !== "boolean") throw new Error("happened must be true or false");
 				const id = params.intent;
 				await commit(async (tx) => {
-					const intent = (await entryIn(tx, project)).intents[id];
+					const intent = intentOf(await entryIn(tx, project), project, id);
 					if (intent?.state !== "unknown") throw new Error("That write is not waiting to be settled.");
 					intent.state = params.happened ? "done" : "failed";
 				});
