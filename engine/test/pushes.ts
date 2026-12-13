@@ -906,6 +906,91 @@ const heldCard = (fields: Record<string, unknown> = {}) =>
 	step("a retry after a hold asks again whether the item is seen, and one hidden meanwhile is neither sent nor named as gone");
 }
 
+/** The needs each background push to `device` named, in order. */
+const goneNamed = (pushes: Push[]) => pushes.map((push) => [...(push as Extract<Push, { kind: "background" }>).body.needs].sort());
+
+{
+	// A refused alert reached no phone: its item is no longer told, whatever comes first, the refusal or the item's going.
+	// Refused while seen, then hidden and withdrawn before any other look: needs([]) names the gone before the owed
+	// alert is asked again, and finds it missing, not hidden.
+	const { state, pushes, later, sentOf } = world({ devices: ["dev_a", "dev_b"] });
+	pushes.needs([]);
+	const card = heldCard();
+	const other = need();
+	pushes.needs([card, other]);
+	const refusedAlert = sentOf("alert", "dev_a").find((push) => (push as Extract<Push, { kind: "alert" }>).body.need === card.id)!;
+	assert.equal(pushes.refused(refusedAlert.id, "push-later"), true);
+	state.unseen.add(card.id);
+	pushes.needs([]);
+	later(GONE_TOGETHER_MS);
+	assert.deepEqual(goneNamed(sentOf("background", "dev_a")), [[other.id]], "refusal first: the refused card is not named to dev_a, the other card in its batch is");
+	assert.deepEqual(goneNamed(sentOf("background", "dev_b")), [[card.id, other.id].sort()], "dev_b, whose alert went, is told both have gone");
+	later(HOUR);
+	assert.ok(!JSON.stringify(sentOf("alert", "dev_a").slice(2)).includes(card.id) && !JSON.stringify(sentOf("background", "dev_a")).includes(card.id), "nor ever after");
+	step("an alert refused, then its item hidden and withdrawn before any other look: its id is not named as gone to that device");
+}
+
+{
+	// The item's going first, the refusal while the gone push still waits its moment: taken out of that batch alone.
+	const { pushes, later, sentOf } = world({ devices: ["dev_a", "dev_b"] });
+	pushes.needs([]);
+	const card = heldCard();
+	const other = need();
+	pushes.needs([card, other]);
+	const refusedAlert = sentOf("alert", "dev_a").find((push) => (push as Extract<Push, { kind: "alert" }>).body.need === card.id)!;
+	pushes.needs([]);
+	assert.equal(sentOf("background").length, 0, "the gone batch waits");
+	assert.equal(pushes.refused(refusedAlert.id, "push-later"), true);
+	later(GONE_TOGETHER_MS);
+	assert.deepEqual(goneNamed(sentOf("background", "dev_a")), [[other.id]], "removal first: the refused card is taken out of dev_a's batch, the other kept");
+	assert.deepEqual(goneNamed(sentOf("background", "dev_b")), [[card.id, other.id].sort()], "dev_b's batch as it was");
+	step("an alert refused while its item's gone push waits: taken out of that device's batch alone");
+}
+
+{
+	// A refusal that comes after the gone push went: that push is not called back, but if it is refused in turn, the
+	// refused alert's item is not named again when it is.
+	const { pushes, later, sentOf } = world();
+	pushes.needs([]);
+	const card = need();
+	const other = need();
+	pushes.needs([card, other]);
+	const refusedAlert = sentOf("alert").find((push) => (push as Extract<Push, { kind: "alert" }>).body.need === card.id)!;
+	pushes.needs([]);
+	later(GONE_TOGETHER_MS);
+	const [gone] = sentOf("background");
+	assert.deepEqual(goneNamed([gone!]), [[card.id, other.id].sort()], "already handed on with both");
+	assert.equal(pushes.refused(refusedAlert.id, "push-later"), true);
+	assert.equal(pushes.refused(gone!.id, "push-later"), true);
+	later(MINUTE);
+	assert.deepEqual(goneNamed(sentOf("background").slice(1)), [[other.id]], "named again after its hold: the other alone");
+	step("a gone push refused after an alert it named was refused names that item no more");
+}
+
+{
+	// A retry that goes counts as told again; and a hold until the phone attaches keeps its own rule.
+	const { state, pushes, later, sentOf } = world();
+	pushes.needs([]);
+	const card = need();
+	pushes.needs([card]);
+	assert.equal(pushes.refused(sentOf("alert")[0]!.id, "push-later"), true);
+	later(MINUTE);
+	assert.equal(sentOf("alert").length, 2, "sent again once the hold ends");
+	pushes.needs([]);
+	later(GONE_TOGETHER_MS);
+	assert.deepEqual(goneNamed(sentOf("background")), [[card.id]], "the retry went, so its item's going is named");
+	const held = need();
+	pushes.needs([held]);
+	assert.equal(pushes.refused(sentOf("alert").at(-1)!.id, "no-token"), true);
+	state.devices[0]!.lastSeenAt = state.clock + 1;
+	later(MINUTE);
+	assert.equal(sentOf("alert").length, 3, "held until the phone attaches, then dropped, as before");
+	pushes.needs([]);
+	later(GONE_TOGETHER_MS);
+	assert.equal(sentOf("background").length, 1, "and, never delivered, its going is not named");
+	step("a refused alert sent again counts as told again; one held until the phone attaches and dropped is never named as gone");
+}
+
 {
 	// Counts: a Live Activity's `needs` counts only what a device is sent.
 	const { state, pushes, later, sentOf } = world();
