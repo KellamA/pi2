@@ -1442,6 +1442,13 @@ function ownCommentIntent(site: JournalSite, issue: GhIssue, intents: Record<str
  * its old words, posted again, or dropped. The intent keeps the words posted, which the step is still checked by. Only
  * the address proves it: a comment with no address recorded, or no longer at it, is read as every read reads it; and
  * copies, of the old words or new, stay the person's, granting nothing.
+ *
+ * Edited so that the parse no longer proves it this call's, its marker taken out among others (P4c14), the comment is
+ * whoever's every read makes it, the person's as a rule, and is never left out: `before` and `item` are both the parse
+ * whole, which the transition is checked against, so it is staged once as GitHub has it and not beside the words
+ * posted as a second note. The one thing inferred is that the comment is there, and only from the one comment of
+ * the issue at the issue-comment id its intent recorded: an address that names no issue comment, none recorded, two
+ * comments at that id, or none, prove nothing, and the call is read as withoutOwnComment reads it.
  */
 function ownCommentEdited(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): { before: WorkItem; item: WorkItem } | undefined {
 	const own = ownCommentIntent(site, issue, intents, call, step, role, by);
@@ -1450,8 +1457,23 @@ function ownCommentEdited(site: JournalSite, issue: GhIssue, intents: Record<str
 	const comments = issue.comments ?? [];
 	const at = parseComments(comments, intents, "issue", issue.number).findIndex((row) => row.intent === own);
 	const comment = comments[at];
-	if (comment === undefined || comment.body === own.args.body || typeof comment.url !== "string" || commentId(comment.url) !== commentId(recorded)) return undefined;
-	return { before: itemOf(issue, intents, (_row, index) => index === at), item: issueItem(issue, intents) };
+	if (comment !== undefined) {
+		if (comment.body === own.args.body || typeof comment.url !== "string" || commentId(comment.url) !== commentId(recorded)) return undefined;
+		return { before: itemOf(issue, intents, (_row, index) => index === at), item: issueItem(issue, intents) };
+	}
+	const id = issueCommentId(recorded, issue.number);
+	if (id === undefined || comments.filter((one) => typeof one.url === "string" && issueCommentId(one.url, issue.number) === id).length !== 1) return undefined;
+	const whole = issueItem(issue, intents);
+	return { before: whole, item: copy(whole) };
+}
+
+/**
+ * The id of a comment's address on issue #`number`, as GitHub gives it, or nothing for any other address (another
+ * issue's, a pull request's, the issue's own). The repository's name is not compared, so it holds after a rename.
+ */
+function issueCommentId(url: string, number: number): string | undefined {
+	const found = /^https:\/\/[^/]+\/[^/]+\/[^/]+\/issues\/(\d+)#issuecomment-(\d+)$/.exec(url);
+	return found !== null && Number(found[1]) === number ? found[2] : undefined;
 }
 
 /**

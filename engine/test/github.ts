@@ -3057,7 +3057,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 									: stated ? result.before.state + ">" + result.item.state + ":" + result.item.notes.length + ":" + result.item.takenBy?.agentId : result.item.notes.length));
 								const doc = await tx.doc(Claim, taskId);
 								doc.steps.staged = (doc.steps.staged ?? 0) + 1;
-								if (one.failApplied) throw new Error("not public: staging failed");
+								// A probe's staging is refused, so it leaves no receipt, but says the notes it would have staged.
+								if (one.probe) one.staging = result.item.notes.map(note => [note.by.kind, note.text]);
+								if (one.failApplied || one.probe) throw new Error("not public: staging failed");
 								return one.change === undefined ? undefined : { change: one.change };
 							} };
 						if (one.legacy) await harness.commit(tx => workReceipt(tx, call, { item: null, text: "A legacy answer" }), context);
@@ -3089,7 +3091,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						} catch (error) { ran = { refused: error.message }; }
 						finally { globalThis.afterGh = undefined; globalThis.mirrorAs = undefined; }
 						const kept = call === undefined ? undefined : await workReceiptOf(call);
-						out.push({ ...ran, seen, staged: await staged() - before,
+						out.push({ ...ran, ...(one.probe ? { staging: one.staging ?? null } : {}), seen, staged: await staged() - before,
 							receipt: kept === undefined ? null : { list: kept.list ?? null, listName: kept.listName ?? null, change: kept.change ?? null, notes: kept.item?.notes.length ?? null, ...(one.op === "classify" ? { tier: kept.item?.tier ?? null } : {}), ...(stated ? { state: kept.item?.state ?? null } : {}) } });
 					}
 					reply = JSON.stringify(out);
@@ -5327,7 +5329,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			// A checked note, wait, block or resume run again (P4c9): only its own comment, as the shared parse proves it with
 			// the deciding commit's ledger and with the very text it posted, is left out of the issue it is checked against; never
 			// a comment whose first marker is its own, as a real take quoting it, a copy, or a copy that makes a write ambiguous.
-			type Ran = { id?: number; state?: string; holder?: string | null; notes?: [string, string][]; refused?: string; seen: string[]; staged: number; receipt: { list: string | null; listName: string | null; change: number | null; notes: number | null; state?: string | null } | null };
+			type Ran = { id?: number; state?: string; holder?: string | null; notes?: [string, string][]; refused?: string; staging?: [string, string][] | null; seen: string[]; staged: number; receipt: { list: string | null; listName: string | null; change: number | null; notes: number | null; state?: string | null } | null };
 			const receipt = (state: string, notes: number) => ({ list: bList, listName: bName, change: null, notes, state });
 			const runs = async (list: object[]) => JSON.parse(String(await writeResult("issue.labels", { runs: list }, "own-marker", "note"))) as Ran[];
 			const newTask = () => commit((tx) => tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }));
@@ -5486,9 +5488,94 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				[reasonBody("own-reason-staging", "Waiting", "On review"), reasonBody("own-reason-cut", "Blocked", "Cut")], "each step's record keeps the words it posted");
 			step("a wait or block run again whose reason was edited since at its recorded address stages that one reason as GitHub has it, beside the person's copy of the old words, and sends nothing twice");
 
+			// A note or a reason edited on GitHub since it was posted, at the address its intent recorded, to take pi²'s marker out
+			// (P4c14): every read reads that comment as the person's, and so does the call run again, which stages the issue as
+			// GitHub has it, never the words it posted beside it as a second note. The address proves only that the comment is
+			// there, not who wrote it: no credit, no holder, no row left out. Without that proof (an address that names no
+			// comment, none recorded, two comments at it, or none), nothing is inferred, and the call stages its words as posted.
+			const unmarked = (body: string) => body.replace(/\n\n<!-- pi2:[0-9a-f]{16} -->$/, "");
+			const recordedAt = async (id: string) => String(((await bEntry())!.intents[id]!.result as { url: string }).url);
+			const commentAt = (whole: { repos: Record<string, Repo> }, url: string) => issueOf(whole).comments.find((one: { url: string }) => one.url === url);
+			const probe = async (run: object, change: (whole: { repos: Record<string, Repo> }) => void, refused = "not public: staging failed") => {
+				const saved = JSON.stringify(issueOf({ repos: repos() }));
+				changeStandIn(change);
+				const [one] = await runs([{ ...run, probe: true }]);
+				changeStandIn((whole) => { Object.assign(issueOf(whole), JSON.parse(saved)); });
+				assert.equal(one!.refused, refused);
+				return one!.staging;
+			};
+			const [unmarkedNote, unmarkedWait, unmarkedBlock] = [await newTask(), await newTask(), await newTask()];
+			const noteId = intentId("own-note-unmarked", "note"), notePosted = noteBody("own-note-unmarked"), noteRun = { task: unmarkedNote, seed: "own-note-unmarked" };
+			reset("in progress");
+			out = await runs([{ ...noteRun, failApplied: true }]);
+			assert.equal(out[0]!.refused, "not public: staging failed");
+			const noteAt = await recordedAt(noteId);
+			changeStandIn((whole) => {
+				commentAt(whole, noteAt).body = unmarked(notePosted);
+				// The person's exact copy of the words as posted, at another address, which proves nothing.
+				issueOf(whole).comments.push({ body: notePosted, createdAt: "2026-01-05T00:00:00Z", url: address(7401) });
+			});
+			const theirs = [person("A checked note"), person("A checked note")];
+			from = calls().length;
+			const issueAddress = `https://github.com/${bName}/issues/7`;
+			const recordAt = (url: string | undefined) => seedLedger((entry) => {
+				if (url === undefined) delete entry.intents[noteId]!.result;
+				else entry.intents[noteId]!.result = { url };
+			});
+			await recordAt(issueAddress);
+			assert.deepEqual(await probe(noteRun, (whole) => { commentAt(whole, noteAt).url = issueAddress; }), [...theirs, agent("A checked note")], "an address that names no comment proves nothing");
+			await recordAt(undefined);
+			// With no address, the lone exact copy is read as the note posted, as every read reads it (#1624), and left out as such.
+			assert.deepEqual(await probe(noteRun, () => {}), [person("A checked note"), agent("A checked note")], "nor does a write with no address recorded");
+			await recordAt(noteAt);
+			assert.deepEqual(await probe(noteRun, (whole) => { issueOf(whole).comments.push({ body: "Another", createdAt: "2026-01-05T00:00:00Z", url: noteAt }); }),
+				[...theirs, person("Another"), agent("A checked note")], "nor two comments at the one address, both kept");
+			assert.deepEqual(await probe(noteRun, (whole) => { issueOf(whole).comments.splice(1, 1); }), [person("A checked note"), agent("A checked note")], "nor a comment gone, whose copy elsewhere stays the person's");
+			out = await runs([noteRun, noteRun]);
+			assert.deepEqual(out.map(({ notes, staged, receipt: kept, seen }) => [notes, staged, kept?.notes, seen.at(-1)]), [
+				[theirs, 1, 2, `applied:${bList}:7:2`],
+				[theirs, 0, 2, "check"]], "the note at its address is the person's, the copy stays theirs, and no note in the words posted is staged beside them");
+			assert.deepEqual(sent(from), [], "nothing posted again");
+			assert.equal((await bEntry())!.intents[noteId]!.args.body, notePosted, "the step's record keeps the words it posted");
+
+			// A wait's reason edited to another agent's take, whose marker it carries away from the take's recorded address: the
+			// person's note, which names no holder; and a block's reason with its marker taken out, whose state is changed once.
+			const tookBoth = "GitHub took the reason and the change of state on #7, but pi² could not record it. Check the issue before trying again.";
+			const waitPosted = reasonBody("own-reason-unmarked", "Waiting", "Held"), waitRun2 = { task: unmarkedWait, seed: "own-reason-unmarked", op: "wait", args: { text: "Held" } };
+			const falseId = intentId("own-unmarked-take", "claim"), falseBody = `${line}Taken by an agent that was deleted, in conversation 93.\n\n<!-- pi2:${falseId} -->`;
+			await seedTake(falseId, falseBody, other, address(7402));
+			reset("in progress");
+			out = await runs([{ ...waitRun2, failApplied: true }]);
+			assert.equal(out[0]!.refused, tookBoth);
+			const waitAt = await recordedAt(intentId("own-reason-unmarked", "pause"));
+			changeStandIn((whole) => {
+				commentAt(whole, waitAt).body = falseBody;
+				issueOf(whole).comments.push({ body: waitPosted, createdAt: "2026-01-05T00:00:00Z", url: address(7403) });
+			});
+			assert.deepEqual(await probe(waitRun2, (whole) => { issueOf(whole).comments.splice(1, 1); }, tookBoth), [person("**Waiting:** Held"), agent("Held")], "a reason gone is staged as posted");
+			from = calls().length;
+			out = await runs([waitRun2, waitRun2]);
+			const waitNotes = [person("Taken by an agent that was deleted, in conversation 93."), person("**Waiting:** Held")];
+			assert.deepEqual(out, [
+				{ id: 7, state: "waiting", holder: "worker-b", notes: waitNotes, seen: [...checks(3), `applied:${bList}:7:in_progress>waiting:2:worker-b`], staged: 1, receipt: receipt("waiting", 2) },
+				{ id: 7, state: "waiting", holder: "worker-b", notes: waitNotes, seen: checks(1), staged: 0, receipt: receipt("waiting", 2) }],
+				"the reason at its address is the person's note, worker-c is given no hold, and no reason in the words posted is staged beside it");
+			assert.deepEqual(sent(from), [], "nothing sent again");
+			const blockPosted = reasonBody("own-reason-unmarked-block", "Blocked", "Stuck"), blockRun2 = { task: unmarkedBlock, seed: "own-reason-unmarked-block", op: "block", args: { text: "Stuck" } };
+			reset("in progress");
+			out = await runs([{ ...blockRun2, deny: 5 }]);
+			assert.equal(out[0]!.refused, "GitHub took the reason on #7, and its state may not have changed. Check the issue before trying again.");
+			const blockAt = await recordedAt(intentId("own-reason-unmarked-block", "pause"));
+			changeStandIn((whole) => { commentAt(whole, blockAt).body = unmarked(blockPosted); });
+			from = calls().length;
+			out = await runs([blockRun2]);
+			assert.deepEqual(out, [{ id: 7, state: "blocked", holder: "worker-b", notes: [person("**Blocked:** Stuck")], seen: [...checks(5), `applied:${bList}:7:in_progress>blocked:1:worker-b`], staged: 1, receipt: receipt("blocked", 1) }]);
+			assert.deepEqual([sent(from), labelsOf()], [[labelled(["blocked"], ["in progress"])], ["bug", "agent", "tier 3", "blocked"]], "the reason is not posted again; the state is changed once");
+			step("a note, wait or block run again whose comment lost its marker at its recorded address stages the person's comment as theirs, once, with no note in its old words, no credit and no holder");
+
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
-			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] === "comment").length, 8, "each comment posted once");
+			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] === "comment").length, 11, "each comment posted once");
 		}
 
 		{
