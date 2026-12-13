@@ -3097,6 +3097,49 @@ await test("a person-only card's facts, in SQLite: its committed origin, resolve
 	assert.deepEqual(await commit(everyIn), expected, "each change was rolled back");
 	step("conflicting, damaged, removed, deleted, looping, cross-project or incomplete records give nothing, never facts in part");
 
+	// A second project, its entry kept before or after this one's: its own team changes nothing, and a team id also kept
+	// under it, whichever entry comes first, proves neither the card's team nor a reader's.
+	const otherProject = "p-other-test", unrelated = "t-00000000-0000-0000-0000-000000000009";
+	await commit(async (tx) => {
+		const conversation = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+		(await library(tx))[conversation] = meta("Other project", { projectId: otherProject, agentId: "other-project-top" });
+		const { projects } = await tx.doc(Projects);
+		projects[otherProject] = { ...JSON.parse(JSON.stringify(projects[projectId])), id: otherProject, orchestratorId: "other-project-top", conversation };
+	});
+	// Only the id is shared: the record under the other project has a lead and a place of its own.
+	const keptThere = (id: string) => ({ ...teamFixture(ids), id, projectId: otherProject, above: otherProject, lead: "other-project-lead", conversation: null, earlier: [] });
+	const arrange = (otherFirst: boolean, kept: readonly string[]) => commit(async (tx) => {
+		const doc = await tx.doc(Teams);
+		const ours = JSON.parse(JSON.stringify(doc.projects[projectId]));
+		const entry = { teams: Object.fromEntries(kept.map((id) => [id, keptThere(id)])), members: {} };
+		doc.projects = (kept.length === 0 ? { [projectId]: ours } : otherFirst ? { [otherProject]: entry, [projectId]: ours } : { [projectId]: ours, [otherProject]: entry }) as never;
+	});
+	const leads = [root, web, apiLead];
+	const readersIn = async (tx: Tx) => {
+		const found = [];
+		for (const one of leads) found.push((await personOnlyReaderIn(tx, one)) !== undefined);
+		return found;
+	};
+	assert.deepEqual(await commit(readersIn), [true, true, true]);
+	for (const otherFirst of [true, false]) {
+		for (const [kept, gone, readersGone] of [
+			[[unrelated], [], []],
+			[[unrelated, team], all.filter((id) => id !== n.atTop), [web, apiLead]],
+			[[otherTeam], nested, [apiLead]],
+		] as const) {
+			await arrange(otherFirst, kept);
+			const name = `${kept.join(", ")} also kept under the other project, ${otherFirst ? "before" : "after"} this one`;
+			const entries = await commit(async (tx) => Object.keys((await tx.doc(Teams)).projects));
+			assert.deepEqual(entries, otherFirst ? [otherProject, projectId] : [projectId, otherProject], `${name}: kept in that order`);
+			assert.deepEqual(await commit(everyIn), all.map((id, i) => (gone as readonly string[]).includes(id) ? undefined : expected[i]), name);
+			assert.deepEqual(await commit(readersIn), leads.map((one) => !(readersGone as readonly number[]).includes(one)), name);
+		}
+	}
+	await arrange(false, []);
+	assert.deepEqual(await commit(everyIn), expected, "as before once only this project's entry is kept");
+	assert.deepEqual(await commit(readersIn), [true, true, true]);
+	step("a team id also kept under another project, before or after this one's, gives nothing; another project's own team changes nothing");
+
 	// Not an answer's authority, and nothing stored or projected changes.
 	await commit(async (tx) => {
 		const teamsDoc = (await tx.doc(Teams)).projects[projectId]!;

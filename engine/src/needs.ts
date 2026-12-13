@@ -31,7 +31,7 @@ import { allProjects, inProject, type LimitReading, Projects, type Start, type S
 import { latestReport } from "./reports.ts";
 import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
 import { askedInOf, type CardOrigin, leadNeedRefusal, needStatus, PERSON_ONLY_KINDS, type LeadNeed, type NeedAnswerSite, type NeedAsker, type PersonOnlyCardFacts, type PersonOnlyCardReader } from "./needstree.ts";
-import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, retainedTeamConversationIn, storedProjectTeamsIn, storedTeamIn, storedTeamOfAgentIn, type Team, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
+import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, retainedTeamConversationIn, storedProjectTeamsIn, storedTeamIn, storedTeamOfAgentIn, type Team, Teams, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
@@ -929,7 +929,7 @@ async function readerIn(tx: Tx, conversationId: number): Promise<PersonOnlyCardR
 	} else {
 		if (team.projectId !== projectId || team.removedAt !== undefined || team.lead !== agentId || team.id === projectId || (pin !== undefined && pin !== team.id)) return;
 		const [root, ...line] = await pathOf(team.id, tx);
-		if (root !== projectId || line.at(-1) !== team.id) return;
+		if (root !== projectId || line.at(-1) !== team.id || (await keptElsewhereIn(tx, projectId, line))) return;
 		for (const id of line) {
 			const row = await storedTeamIn(tx, id);
 			if (row?.projectId !== projectId || row.removedAt !== undefined) return;
@@ -999,12 +999,30 @@ async function cardTargetIn(tx: Tx, projectId: string, teamId: string): Promise<
 	if (teamId === projectId) return [];
 	if (entry === undefined) return;
 	const [root, ...line] = await pathOf(teamId, tx);
-	if (root !== projectId || line.at(-1) !== teamId || new Set(line).size !== line.length) return;
+	if (root !== projectId || line.at(-1) !== teamId || new Set(line).size !== line.length || (await keptElsewhereIn(tx, projectId, line))) return;
 	for (const one of line) {
 		const row = await storedTeamIn(tx, one);
 		if (row?.id !== one || row.projectId !== projectId || row.removedAt !== undefined) return;
 	}
 	return line;
+}
+
+/**
+ * Whether any of the teams `ids` is also kept under another project's entry of `pi2.teams` as committed in `tx`, or an
+ * entry cannot be read to tell: either way, which project a team is of is not proved. The general lookups find a team
+ * by the first entry that has it, which the order the entries are kept in decides; this asks every entry. For the
+ * person-only card builders alone, and only once the project's own entry was read, so the document is already stored and
+ * reading it here makes nothing.
+ */
+async function keptElsewhereIn(tx: Tx, projectId: string, ids: readonly string[]): Promise<boolean> {
+	const projects: unknown = ((await tx.doc(Teams)) as unknown as { projects?: unknown }).projects;
+	if (!isObject(projects)) return true;
+	for (const [key, entry] of Object.entries(projects)) {
+		if (key === projectId) continue;
+		const teams = isObject(entry) ? entry.teams : undefined;
+		if (!isObject(teams) || ids.some((id) => Object.hasOwn(teams, id))) return true;
+	}
+	return false;
 }
 
 /**
