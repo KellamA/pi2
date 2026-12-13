@@ -37,7 +37,7 @@ import {
 	type WorkRef,
 } from "./teams.ts";
 import { wakeAdmissionIn, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
-import { approvedFind, wakeKind, type WakeUp, Wakeups } from "./wakeups.ts";
+import { approvedFind, wakeKind, type WakeUp, Wakeups, wireFoundSources } from "./wakeups.ts";
 import { type Arrived, mayHaveTeamWakeScope, pruneWakeSeen, reloadWakes, WAKE_ENTRY, Wakes, type WakesDoc, wireWatcherCheck } from "./wakes.ts";
 import { type FindReceipt, takeWatcherFinds } from "./watcherfinds.ts";
 
@@ -768,6 +768,7 @@ export const watchers: Feature = (host, engine) => {
 	wireWatcherCheck(watcherCheckIn);
 	wireFreshMoved(watcherFindsMovedIn);
 	findFences = true;
+	let foundWired = false;
 
 	return {
 		tools: [propose],
@@ -785,6 +786,11 @@ export const watchers: Feature = (host, engine) => {
 				owners = outsideOwners;
 			} catch { engine.log(CHECK_FAILED); } // Unknown index: every owner is looked up, never assumed safe.
 			readOutsideCalls = callsReader((id) => engine.harness().snapshot(OutsideCalls, id, engine.context()), owners);
+			// Only now may a wake-up tell a lead what it found: both fences are wired and entries can be marked as outside.
+			if (!foundWired && findFences) {
+				wireFoundSources((tx, teamId) => sourceRefusal(tx, teamId, serverName));
+				foundWired = true;
+			}
 			policyRevision = 0;
 			engine.harness().observeCommits({
 				advance: ({ changes }) => {
