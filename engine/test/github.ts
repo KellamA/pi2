@@ -27,6 +27,7 @@ import { Agents, Library } from "../src/state.ts";
 import { listNow, TEAM_SWITCHES, teams, Teams, type Team } from "../src/teams.ts";
 import { type Call, type PullAction, workReceiptOf } from "../src/work.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
+import { editedIssueBody, filingOf, pullOf } from "../src/github.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
 const ghFolder = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
@@ -224,6 +225,212 @@ const offline = async (edit: (harness: Harness) => Promise<void>) => {
 };
 
 try {
+	// ---- Whose comments are pi²'s (#1624): only the one an intent posted on that very item, by one rule everywhere
+	{
+		type Issue = Parameters<typeof issueItem>[0];
+		type Comment = NonNullable<Issue["comments"]>[number];
+		const t = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+		const forge = { kind: "agent", agentId: "forge", conversationId: 14 }, anvil = { kind: "agent", agentId: "anvil", conversationId: 15 };
+		const intents: Record<string, Intent> = {};
+		let ids = 0;
+		const address = (kind: string, number: number, repo = "example/widgets") => `https://github.com/${repo}/${kind}/${number}#issuecomment-${++ids}`;
+		/** A comment as pi² posts it and the intent that posted it, its address recorded unless `recorded` is false (an older record, or a write on its way). */
+		const post = (id: string, number: number, role: string, by: typeof forge, text: string, minute: number, { pull = false, recorded = true, state = "done" as Intent["state"], repo = "example/widgets" } = {}): Comment => {
+			const body = `*From ${by.agentId}, an agent of the pi² project “Widgets”.*\n\n${text}\n\n<!-- pi2:${id} -->`;
+			const url = address(pull ? "pull" : "issues", number, repo);
+			const holder = role === "take" || role === "release" ? { holder: { agentId: by.agentId, conversationId: by.conversationId } } : {};
+			const review = role === "review" ? { verdict: "approve", agentName: by.agentId } : {};
+			intents[id] = { id, action: pull ? "pr.comment" : "issue.comment", args: { by, number, role, body, ...holder, ...review }, at: minute, state, ...(recorded ? { result: { url } } : {}) };
+			return { body, createdAt: t(minute), url };
+		};
+		/** The same text posted by someone else, on `number`, later. */
+		const copied = (comment: Comment, number: number, minute: number, pull = false): Comment => ({ ...comment, createdAt: t(minute), url: address(pull ? "pull" : "issues", number) });
+		const issue = (number: number, comments: Comment[], closed = false): Issue => ({
+			number, title: `Issue ${number}`, body: "", state: closed ? "CLOSED" : "OPEN", stateReason: closed ? "COMPLETED" : null, labels: closed ? [] : [{ name: "in progress" }],
+			url: `https://github.com/example/widgets/issues/${number}`, createdAt: t(0), updatedAt: t(0), comments,
+		} as Issue);
+		const held = (one: Issue, from = intents) => issueItem(one, from).takenBy;
+		const forgeHolds = { agentId: "forge", conversationId: 14 }, anvilHolds = { agentId: "anvil", conversationId: 15 };
+
+		const take1 = post("1000000000000001", 1, "take", forge, "Taken by forge, in conversation 14.", 1);
+		const one = issue(1, [take1]);
+		const two = issue(2, [copied(take1, 2, 2)]);
+		assert.deepEqual(held(one), forgeHolds);
+		assert.equal(held(two), null, "another issue's take, copied, holds nothing");
+		assert.deepEqual(issueItem(two, intents).notes.map(({ by, text }) => [by.kind, text]), [["person", "Taken by forge, in conversation 14."]], "and is the person's note");
+		const closedTwo = issue(2, [copied(take1, 2, 2)], true);
+		assert.equal(issueItem(closedTwo, intents).heldAtClose, undefined, "nor held when it closed");
+
+		// The same issue: a later copy of a take that was released counts for nothing; a release copied from elsewhere releases nothing.
+		const take3 = post("1000000000000003", 3, "take", forge, "Taken by forge, in conversation 14.", 1);
+		const release3 = post("1000000000000004", 3, "release", forge, "Released: forge no longer works on it.", 5);
+		assert.equal(held(issue(3, [take3, release3, copied(take3, 3, 9)])), null, "a duplicate of a released take");
+		assert.equal(held(issue(3, [take3, release3, { ...copied(take3, 3, 9), body: `> ${take3.body}` }])), null, "a quote of it");
+		const take6 = post("1000000000000006", 6, "take", forge, "Taken by forge, in conversation 14.", 1);
+		assert.deepEqual(held(issue(6, [take6, copied(release3, 6, 5)])), forgeHolds, "another issue's release lets go of nothing here");
+
+		// No address recorded: a take still on its way, or an older record, counts by its text, once; an edited one does not.
+		const take4 = post("1000000000000007", 4, "take", anvil, "Taken by anvil, in conversation 15.", 1, { recorded: false, state: "pending" });
+		const later4 = post("1000000000000008", 4, "take", forge, "Taken by forge, in conversation 14.", 3, { recorded: false, state: "pending" });
+		assert.deepEqual(held(issue(4, [take4, later4])), anvilHolds, "the earlier take on its way holds, as the race check weighs it");
+		const old5 = post("1000000000000009", 5, "take", forge, "Taken by forge, in conversation 14.", 1, { recorded: false });
+		assert.deepEqual(held(issue(5, [old5])), forgeHolds, "an older record with no address still holds");
+		assert.equal(held(issue(5, [{ ...old5, body: old5.body!.replace("Taken by forge", "Taken by forge (edited)") }])), null, "but not with other text");
+		const release5 = post("100000000000000a", 5, "release", forge, "Released: forge no longer works on it.", 4, { recorded: false });
+		assert.equal(held(issue(5, [old5, release5, copied(old5, 5, 6)])), null, "a later copy of an unrecorded take is not it, nor is it");
+
+		// Two or more exact copies with no address recorded cannot be told apart (#1624), whichever came first: none holds,
+		// lets go or is pi²'s, as a comment's recovery leaves such a write unresolved. With an address recorded, only the
+		// comment there counts, its copies being the person's, after a rename too.
+		const kinds = (one: Issue) => issueItem(one, intents).notes.map(({ by }) => by.kind);
+		const pending11 = post("100000000000000d", 11, "take", anvil, "Taken by anvil, in conversation 15.", 1, { recorded: false, state: "pending" });
+		assert.equal(held(issue(11, [pending11, copied(pending11, 11, 2)])), null, "a take on its way, copied");
+		const old12 = post("100000000000000e", 12, "take", forge, "Taken by forge, in conversation 14.", 1, { recorded: false });
+		assert.equal(held(issue(12, [old12, copied(old12, 12, 2)])), null, "an older record, copied");
+		assert.equal(held(issue(12, [old12, copied(old12, 12, 2), copied(old12, 12, 3)])), null, "three times");
+		assert.equal(issueItem(issue(12, [old12, copied(old12, 12, 2)], true), intents).heldAtClose, undefined, "nor held when it closed");
+		assert.deepEqual(held(issue(4, [take4, copied(take4, 4, 2), later4])), forgeHolds, "a copied take on its way gives no earlier hold to a later take's display");
+		const take13 = post("100000000000000f", 13, "take", forge, "Taken by forge, in conversation 14.", 1);
+		assert.deepEqual(held(issue(13, [copied(take13, 13, 0), take13, copied(take13, 13, 2)])), forgeHolds, "a recorded take holds by its address, copies before and after");
+		assert.equal(held(issue(13, [copied(take13, 13, 2), copied(take13, 13, 3)])), null, "its copies alone, the comment at its address gone");
+		const release14 = post("1000000000000010", 14, "release", forge, "Released: forge no longer works on it.", 4, { recorded: false, state: "pending" });
+		const take14 = post("1000000000000011", 14, "take", forge, "Taken by forge, in conversation 14.", 1);
+		assert.deepEqual(held(issue(14, [take14, release14, copied(release14, 14, 5)])), forgeHolds, "a release on its way, copied, lets go of nothing");
+		const release15 = post("1000000000000012", 15, "release", forge, "Released: forge no longer works on it.", 4);
+		const take15 = post("1000000000000013", 15, "take", forge, "Taken by forge, in conversation 14.", 1);
+		assert.equal(held(issue(15, [take15, release15, copied(release15, 15, 5)])), null, "a recorded release, copied, lets go");
+		const note16 = post("1000000000000014", 16, "note", forge, "A note.", 1, { recorded: false });
+		assert.deepEqual(kinds(issue(16, [note16])), ["agent"], "one note with no address is pi²'s");
+		assert.deepEqual(kinds(issue(16, [note16, copied(note16, 16, 2)])), ["person", "person"], "copied, neither is");
+		const note17 = post("1000000000000015", 17, "note", forge, "A note.", 1);
+		assert.deepEqual(kinds(issue(17, [copied(note17, 17, 0), note17, copied(note17, 17, 2)])), ["person", "agent", "person"], "a recorded note is the one at its address");
+
+		// A renamed repository keeps its comments' ids: a recorded take still holds.
+		const take10 = post("100000000000000b", 10, "take", forge, "Taken by forge, in conversation 14.", 1, { repo: "example/old-widgets" });
+		assert.deepEqual(held(issue(10, [{ ...take10, url: take10.url!.replace("old-widgets", "widgets") }])), forgeHolds);
+		assert.deepEqual(held(issue(10, [{ ...take10, url: take10.url!.replace("old-widgets", "widgets") }, copied(take10, 10, 2)])), forgeHolds, "its exact copy after it is the person's");
+
+		// Kind: a pull request's finding is the pull request's, not an issue's of the same number, nor another pull request's.
+		const finding = post("100000000000000c", 8, "review", anvil, "**Approved.** Looks right.", 2, { pull: true });
+		const pullRequest = (number: number, comments: Comment[]) => pullOf({ number, title: "P", url: `https://github.com/example/widgets/pull/${number}`, headRefName: "f", baseRefName: "main", state: "OPEN", body: "", comments } as Parameters<typeof pullOf>[0], intents, undefined);
+		assert.deepEqual(pullRequest(8, [finding]).findings.map(({ agentName, verdict, text }) => [agentName, verdict, text]), [["anvil", "approve", "Looks right."]]);
+		assert.deepEqual(pullRequest(9, [copied(finding, 9, 3, true)]).findings, [], "copied onto another pull request");
+		assert.deepEqual(issueItem(issue(8, [copied(finding, 8, 3)]), intents).notes.map(({ by }) => by.kind), ["person"], "copied onto the issue of its number");
+		assert.deepEqual(pullRequest(8, [finding, copied(finding, 8, 3, true)]).findings.map(({ url }) => url), [finding.url], "copied onto its own pull request: the one at its address");
+		const unrecorded = post("1000000000000016", 18, "review", anvil, "**Approved.** Looks right.", 2, { pull: true, recorded: false });
+		assert.deepEqual(pullRequest(18, [unrecorded]).findings.map(({ agentName }) => agentName), ["anvil"], "one with no address recorded");
+		assert.deepEqual(pullRequest(18, [unrecorded, copied(unrecorded, 18, 3, true)]).findings, [], "two that cannot be told apart");
+
+		// A checked list's ledger keeps its intents with their origin: the same rule.
+		const ledger = Object.fromEntries(Object.entries(intents).map(([id, intent]) => [id, { ...intent, origin: { projectId: "p", list: "gh:example/widgets", owner: "t" } }]));
+		assert.deepEqual([held(one, ledger), held(two, ledger), held(issue(6, [take6, copied(release3, 6, 5)]), ledger)], [forgeHolds, null, forgeHolds]);
+		step("a comment is pi²'s only on the item its intent commented on, and only the comment it posted (#1624)");
+
+		// A genuine comment quoting earlier markers ahead of its own is its own (#1624): every marker it carries is weighed,
+		// and the one intent proved by its recorded address or its one exact text names it; the quoted markers are text.
+		const quote = (...quoted: string[]) => quoted.map((id) => `> <!-- pi2:${id} -->`).join("\n");
+		const take40 = post("3000000000000040", 40, "take", anvil, "Taken by anvil, in conversation 15.", 1);
+		const note40 = post("3000000000000041", 40, "note", forge, `${quote("3000000000000040", "1000000000000001")}\n\nAs quoted.`, 2);
+		const note42 = post("3000000000000042", 40, "note", forge, `${quote("3000000000000041", "3000000000000042")}\n\nNo address.`, 3, { recorded: false });
+		const notes = (one: Issue, from = intents) => issueItem(one, from).notes.map(({ by, text }) => [by.kind, text]);
+		const ours = [["agent", `${quote("3000000000000040", "1000000000000001")}\n\nAs quoted.`], ["agent", `${quote("3000000000000041", "3000000000000042")}\n\nNo address.`]];
+		assert.deepEqual(notes(issue(40, [take40, note40, note42])), ours, "recorded, and with no address quoting its own marker too: each its agent's, its text as posted");
+		assert.deepEqual(held(issue(40, [take40, note40, note42])), anvilHolds, "a quoted take is no take");
+		assert.deepEqual(notes(issue(40, [note40, note42]), Object.fromEntries(Object.entries(intents).map(([id, intent]) => [id, { ...intent, origin: { projectId: "p", list: "gh:example/widgets", owner: "t" } }]))), ours, "a checked list's ledger");
+		const everyMarker = { body: quote(...Object.keys(intents)), createdAt: t(4), url: address("issues", 40) };
+		assert.deepEqual(kinds(issue(40, [note40, everyMarker, copied(note40, 40, 5)])), ["agent", "person", "person"], "every marker copied, and an exact copy of a recorded one, are the person's");
+		assert.deepEqual(kinds(issue(40, [note42, copied(note42, 40, 5)])), ["person", "person"], "two exact copies with no address");
+		assert.deepEqual(kinds(issue(41, [copied(note40, 41, 2), copied(note42, 41, 3)])), ["person", "person"], "another issue's");
+		post("3000000000000043", 40, "note", forge, "Recorded where another is.", 6);
+		intents["3000000000000043"] = { ...intents["3000000000000043"]!, result: { url: note40.url } };
+		assert.deepEqual(kinds(issue(40, [{ ...note40, body: `${quote("3000000000000043")}\n\n${note40.body}` }])), ["person"], "a comment two intents would prove is no one's");
+		const finding44 = post("3000000000000044", 44, "review", anvil, `**Approved.** ${quote("100000000000000c")}\n\nAs it said.`, 2, { pull: true });
+		const finding45 = post("3000000000000045", 44, "review", anvil, `**Approved.** ${quote("3000000000000044")}\n\nNo address.`, 3, { pull: true, recorded: false });
+		assert.deepEqual(pullRequest(44, [finding44, finding45]).findings.map(({ url, text }) => [url, text]), [[finding44.url, `${quote("100000000000000c")}\n\nAs it said.`], [finding45.url, `${quote("3000000000000044")}\n\nNo address.`]], "findings quoting an earlier one");
+		assert.deepEqual(pullRequest(44, [finding44, copied(finding45, 44, 4, true), finding45, copied(finding44, 44, 5, true)]).findings.map(({ url }) => url), [finding44.url], "copied: the recorded one at its address");
+		assert.deepEqual(pullRequest(46, [copied(finding44, 46, 4, true)]).findings, [], "on another pull request");
+		step("a genuine note or finding quoting earlier markers ahead of its own is pi²'s by the one intent that proves it; copies, every marker copied, another item and a comment two intents prove are the person's (#1624)");
+
+		// Who filed an issue: only the create that answered this very number, never the marker alone (#1624).
+		const create = (id: string, number: number, extra: Partial<Intent> = {}) => {
+			intents[id] = { id, action: "issue.create", args: { by: forge, title: "T", body: `x <!-- pi2:${id} -->` }, at: 1, state: "done", result: { number, url: `https://github.com/example/widgets/issues/${number}` }, ...extra };
+			return `*From forge, an agent of the pi² project “Widgets”.*\n\nText.\n\n<!-- pi2:${id} -->`;
+		};
+		const filer = (number: number, body: string, from = intents) => issueItem({ ...issue(number, []), body }, from).filedBy;
+		const person = { kind: "person" };
+		const filed20 = create("2000000000000020", 20, { created: { repository: { owner: "example", name: "widgets" }, kind: "issue", number: 20, author: "agent" } });
+		assert.deepEqual(filer(20, filed20), forge, "its own create, with its evidence");
+		assert.deepEqual(filer(21, filed20), person, "copied onto another issue");
+		const older22 = create("2000000000000022", 22);
+		assert.deepEqual(filer(22, older22), forge, "an older record with no evidence, by the number it answered");
+		assert.deepEqual(filer(22, `${older22.replace("Text.", "Edited on GitHub.")}`), forge, "its text edited, its marker kept, as an edit keeps it");
+		assert.deepEqual(filer(22, `> quoting ${filed20}\n\n${older22}`), forge, "another issue's marker quoted before its own");
+		const pull23 = create("2000000000000023", 23, { action: "pr.create" });
+		assert.deepEqual(filer(23, pull23), person, "a pull request's create, of the same number");
+		assert.deepEqual(filer(3, take3.body!), person, "a comment's intent, of an issue's own take");
+		const edit24 = create("2000000000000024", 24, { action: "issue.edit", result: {} });
+		assert.deepEqual(filer(24, edit24), person, "an edit's intent");
+		for (const [index, state] of (["pending", "unknown", "failed"] as const).entries()) {
+			const unresolved = create(`200000000000004${index}`, 25, { state, ...(state === "pending" ? { result: undefined } : {}) });
+			assert.deepEqual(filer(25, unresolved), person, `an unresolved create (${state})`);
+		}
+		assert.deepEqual(filer(26, "x\n\n<!-- pi2:20000000000000ff -->"), person, "no record of it");
+		assert.deepEqual(filer(27, create("2000000000000027", 27, { result: { number: "27" } })), person, "a number that is not one");
+		assert.deepEqual(filer(28, create("2000000000000028", 28, { created: { repository: { owner: "example", name: "widgets" }, kind: "pull", number: 28, author: "agent" } })), person, "evidence of another kind");
+		assert.deepEqual(filer(29, create("2000000000000029", 29, { args: { by: { kind: "agent", conversationId: 14 } } })), person, "no actor it can name");
+		create("2000000000000030", 30, { args: { by: anvil } });
+		const twice = `${create("2000000000000031", 30)}\n<!-- pi2:2000000000000030 -->`;
+		assert.deepEqual(filer(30, twice), person, "two creates of one number that disagree");
+		assert.deepEqual(filer(20, filed20, {}), person, "no ledger");
+		const checked = Object.fromEntries(Object.entries(intents).map(([id, intent]) => [id, { ...intent, origin: { projectId: "p", list: "gh:example/widgets", owner: "t" } }]));
+		assert.deepEqual([filer(20, filed20, checked), filer(21, filed20, checked), filer(22, older22, checked), filer(23, pull23, checked)], [forge, person, forge, person], "a checked list's ledger, the same rule");
+		step("an issue is pi²'s filing only by the create that answered its own number (#1624)");
+
+		// Which marker an edit keeps (#1624): the filing's its listing shows, by the same rule, so an edit never changes who
+		// filed it. `edited` is the flat edit's own text (editedIssueBody), with no text for a title alone. The stand-ins
+		// of the rules it replaced rebuilt a title alone from the text as read, around the first marker (`prior`) or, at
+		// 842e42ef, around filingOf's (`rebuilt`).
+		const agentLine = /^\*From .*?, an agent of the pi² project “[^”]*”\.\*\s*\n?/;
+		const tailed = (body: string, text: string, tail: string | undefined) => `${agentLine.exec(body)?.[0] ?? ""}${text}${tail === undefined ? "" : `\n\n<!-- pi2:${tail} -->`}`;
+		const textOf = (number: number, body: string) => issueItem({ ...issue(number, []), body }, intents).text;
+		const edited = (number: number, body: string, text?: string, from = intents) => editedIssueBody(body, number, from, text);
+		const prior = (number: number, body: string, text = textOf(number, body)) => tailed(body, text, /<!-- pi2:([0-9a-f]{16}) -->/.exec(body)?.[1]);
+		const rebuilt = (number: number, body: string) => tailed(body, textOf(number, body), filingOf(body, number, intents).marker);
+		const count = (body: string, id: string) => body.split(`<!-- pi2:${id} -->`).length - 1;
+		const kept = (number: number, body: string, from = intents) => filingOf(body, number, from).marker;
+		const quoting = older22.replace("Text.", "Text quoting <!-- pi2:2000000000000020 --> and <!-- pi2:0123456789abcdef -->.");
+		assert.deepEqual([filer(22, quoting), kept(22, quoting)], [forge, "2000000000000022"], "a genuine filing quoting markers ahead of its own");
+		assert.equal(edited(22, quoting), quoting, "a title alone leaves its text as it was");
+		assert.deepEqual([filer(22, edited(22, quoting, "New.")), filer(22, edited(22, quoting, "New.", checked), checked)], [forge, forge], "its text edited, still its filing");
+		assert.deepEqual([filer(22, prior(22, quoting)), filer(22, prior(22, quoting, "New."))], [person, person], "the first marker lost it, title alone too");
+		const after = `${older22}\n\n> later, quoting <!-- pi2:2000000000000020 -->`;
+		assert.deepEqual([filer(22, after), kept(22, after), filer(22, edited(22, after, "New."))], [forge, "2000000000000022", forge], "its own ahead of a quote put after it");
+		assert.deepEqual([edited(22, after), count(edited(22, after), "2000000000000022"), count(edited(22, after), "2000000000000020")], [after, 1, 1], "a title alone: its own once, the quote after it kept");
+		assert.deepEqual([prior(22, after), rebuilt(22, after)].map((body) => [count(body, "2000000000000022"), count(body, "2000000000000020")]), [[2, 0], [2, 0]], "rebuilt, its own was put in twice and the quote dropped");
+		assert.deepEqual([kept(22, older22), edited(22, older22), edited(22, older22, "Text.")], ["2000000000000022", older22, older22], "its own alone, at the end, as it was, a title alone or the same text");
+		assert.deepEqual([edited(22, older22, ""), filer(22, edited(22, older22, ""))], ["*From forge, an agent of the pi² project “Widgets”.*\n\n\n\n<!-- pi2:2000000000000022 -->", forge], "a blank text is a text, as workTransition has it");
+		const home = process.env.HOME ?? "";
+		if (home.length > 1) {
+			const atHome = older22.replace("Text.", `Notes in ${home}/notes.`);
+			assert.deepEqual([edited(22, atHome), edited(22, atHome, `Moved from ${home}/notes.`)], [older22.replace("Text.", "Notes in ~/notes."), older22.replace("Text.", "Moved from ~/notes.")], "the home folder turned into ~, a title alone too");
+		}
+		// What proves nothing stays where it was and proves nothing after; nothing is moved to the end or added.
+		const outside = "Filed on GitHub, quoting <!-- pi2:2000000000000022 --> in passing.";
+		assert.deepEqual([kept(50, outside), edited(50, outside, "New."), filer(50, prior(50, outside, "New."))], [undefined, "New.", person], "filed outside pi², a quote in its text is never moved to the end");
+		assert.deepEqual([kept(21, filed20), filer(21, edited(21, filed20, "New."))], ["2000000000000020", person], "another issue's marker copied to the end: left there, no one's");
+		assert.deepEqual([kept(26, "x\n\n<!-- pi2:20000000000000ff -->"), kept(20, filed20, {}), filer(20, edited(20, filed20, "New.", {}), {})], ["20000000000000ff", "2000000000000020", person], "no record of it, or none left: left where it was, no one's");
+		assert.deepEqual([kept(25, create("2000000000000049", 25, { state: "unknown" })), kept(60, "No marker."), edited(60, "No marker.", "New.")], ["2000000000000049", undefined, "New."], "an unresolved create's left where it was; none is never one");
+		assert.deepEqual([kept(30, twice), filer(30, edited(30, twice, "New."))], [undefined, person], "records that disagree: neither is put back, and the issue stays no one's");
+		assert.deepEqual([edited(30, twice), filer(30, edited(30, twice))], [twice, person], "a title alone: both left where they were, still no one's");
+		assert.deepEqual([filer(30, prior(30, twice)), filer(30, rebuilt(30, twice)), count(prior(30, twice), "2000000000000031")], [forge, forge, 2], "rebuilt, the marker left in the text gave the other filer sole credit");
+		const disagreeing = `${twice}\n\n> quoting <!-- pi2:0123456789abcdef -->`;
+		assert.deepEqual([kept(30, disagreeing), filer(30, edited(30, disagreeing, "New."))], ["0123456789abcdef", person], "or a marker that proves nothing, at the end");
+		const agreeing = `${create("2000000000000032", 32)}\n<!-- pi2:2000000000000033 -->`;
+		create("2000000000000033", 32);
+		assert.deepEqual([filer(32, agreeing), kept(32, agreeing), filer(32, edited(32, agreeing, "New."))], [forge, "2000000000000033", forge], "two records that agree: the one at the end");
+		step("an edit keeps the marker of the filing its listing shows, never a quote ahead of it; what proves nothing is never moved to the end or added, and two records that disagree are neither kept (#1624)");
+	}
+
 	// ---- A new data folder
 	assert.deepEqual(await client.until("greetings", () => client.events.github), { event: "github", projects: {} });
 	assert.ok(client.order.indexOf("work") < client.order.indexOf("github"), "github comes after work (4.4)");
@@ -298,6 +505,61 @@ try {
 	assert.deepEqual(widgets().issues[0].labels.map((label: any) => label.name).sort(), ["agent", "backlog", "cloud model"]);
 	issueLabels(["agent", "backlog", "tier 2"]);
 	await client.work(reviewer, "show", { id: 1 });
+	// An edit keeps the marker of the filing the listing shows, not the first in the text (#1624): filed quoting a marker
+	// ahead of its own, the issue is still the Worker's after its title, then its text, are edited, and edited back.
+	{
+		const original = widgets().issues[0].body as string;
+		const own = /<!-- pi2:([0-9a-f]{16}) -->$/.exec(original)![1]!;
+		const quoted = "<!-- pi2:0123456789abcdef -->";
+		const quoting = original.replace("They are grey.", `They are grey, as ${quoted} says.`);
+		changeStandIn((whole) => {
+			whole.repos["example/widgets"].issues[0].body = quoting;
+		});
+		const filer = { kind: "agent", agentId: workerId, conversationId: worker };
+		const titled = await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue, quoted" });
+		assert.deepEqual([titled.item.filedBy, titled.item.title, widgets().issues[0].body], [filer, "Make widgets blue, quoted", quoting], "a title alone: the text as it was");
+		const texted = await client.call("work.act", { projectId, id: 1, action: "edit", text: `Still grey, as ${quoted} says.` });
+		assert.deepEqual([texted.item.filedBy, widgets().issues[0].body], [filer, `*From Worker, an agent of the pi² project “Widgets”.*\n\nStill grey, as ${quoted} says.\n\n<!-- pi2:${own} -->`]);
+		assert.equal(said(await client.work(parent, "edit", { id: 1, title: "Make widgets blue", text: "They are grey." })).startsWith("Edited #1"), true);
+		assert.deepEqual([widgets().issues[0].body, widgets().issues[0].title], [original, "Make widgets blue"], "edited back by the orchestrator, as filed");
+		const issueEdits = () => calls().filter(({ args }) => args[0] === "issue" && args[1] === "edit").length;
+		const edits = issueEdits();
+		assert.equal((await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue" })).item.filedBy.agentId, workerId);
+		assert.equal(issueEdits(), edits, "the same title alone: nothing written");
+
+		// A title alone leaves the text whole: the filing's own marker ahead of a quote put after it is not put in twice
+		// and the quote is not dropped, where the text rebuilt from what a person reads of it did both.
+		const later = `${original}\n\n> later, quoting ${quoted}`;
+		changeStandIn((whole) => {
+			whole.repos["example/widgets"].issues[0].body = later;
+		});
+		const laterTitled = await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue, quoted later" });
+		assert.deepEqual([laterTitled.item.filedBy, widgets().issues[0].body, issueEdits()], [filer, later, edits + 1], "a title alone after a quote put after its own: the text whole");
+
+		// Two records that disagree about who filed #1 name no one, and a title alone leaves them so (#1624): rebuilt, the
+		// marker left in what a person reads gave the Worker sole credit. The Reviewer's record is made here as no tool can.
+		const other = "0fedcba987654321";
+		await offline(async (harness) => {
+			await harness.commit(async (tx) => {
+				const entry = ((await tx.doc(Github)) as unknown as GithubDoc).projects[projectId]!;
+				entry.intents[other] = { id: other, action: "issue.create", args: { by: { kind: "agent", agentId: reviewerId, conversationId: reviewer }, title: "Make widgets blue", body: "" }, at: 1, state: "done", result: { number: 1, url: widgets().issues[0].url } };
+			}, context);
+		});
+		for (const id of [parent, worker, reviewer, localParent, localWorker]) await client.call("conversation.open", { id });
+		const disputed = `${original}\n<!-- pi2:${other} -->`;
+		changeStandIn((whole) => {
+			whole.repos["example/widgets"].issues[0].body = disputed;
+		});
+		const disputedTitled = await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue, disputed" });
+		assert.deepEqual([disputedTitled.item.filedBy, widgets().issues[0].body, issueEdits()], [{ kind: "person" }, disputed, edits + 2], "a title alone: both markers once, where they were, and no one's still");
+		const disputedTexted = await client.call("work.act", { projectId, id: 1, action: "edit", text: "They are grey." });
+		assert.deepEqual([disputedTexted.item.filedBy, widgets().issues[0].body], [{ kind: "person" }, original.replace(/\n\n<!-- pi2:[0-9a-f]{16} -->$/, "")], "a text: neither put back, no one's still");
+		changeStandIn((whole) => {
+			Object.assign(whole.repos["example/widgets"].issues[0], { body: original, title: "Make widgets blue" });
+		});
+		assert.deepEqual((await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue" })).item.filedBy, filer, "put back as filed on GitHub, the Worker's again");
+		step("an edit keeps the filing's own marker after a quoted one, its title alone and its text, and the issue stays its filer's; a title alone keeps the text whole, two filers that disagree no one's (#1624)");
+	}
 	const { items, readAt } = await client.call("work.list", { projectId });
 	assert.equal(items[0].tier, 2);
 	assert.deepEqual(items.map((item: any) => item.id), [1]);
@@ -351,6 +613,34 @@ try {
 	assert.equal(late.text, `#1 is taken by Reviewer, in sub-chat ${reviewer}`);
 	for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.late`);
 	said(await client.work(reviewer, "release", { id: 1 }));
+	// A take on its way whose comment was copied exactly before it recorded its address (#1624): no read names it the
+	// holder, yet a take meanwhile gives way to it rather than both holding, and it holds once its address is recorded.
+	changeStandIn((whole) => void (whole.block = [{ name: "copied", match: "Taken by Reviewer", when: "after" }]));
+	const copiedTake = client.work(reviewer, "take", { id: 1 });
+	copiedTake.catch(() => {});
+	blockedPids.push(await hold("copied"));
+	changeStandIn((whole) => {
+		delete whole.block;
+		const one = whole.repos["example/widgets"].issues[0];
+		one.comments.push({ ...one.comments.at(-1), id: "IC_copied", author: { login: "someone" }, url: `${one.url}#issuecomment-copied` });
+	});
+	const copies = widgets().issues[0].comments.filter((comment: any) => comment.body.includes("Taken by Reviewer, in conversation"));
+	assert.equal(new Set(copies.slice(-2).map((comment: any) => comment.body)).size, 1, "two exact copies");
+	const gaveWay = await client.work(worker, "take", { id: 1 });
+	const gaveWayLast = widgets().issues[0].comments.at(-1).body.split("\n\n")[1];
+	// Let go before checking, so that a failure here ends the run rather than leaving the Reviewer's command held.
+	letGo("copied");
+	assert.equal(gaveWay.isError, true, gaveWay.text);
+	assert.equal(gaveWay.text, `#1 is taken by Reviewer, in sub-chat ${reviewer}`);
+	assert.equal(gaveWayLast, "Released: Worker did not take it after all.");
+	assert.equal(said(await copiedTake), "Took #1 “Make widgets blue”: in progress, held by you.");
+	for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.copied`);
+	changeStandIn((whole) => {
+		const one = whole.repos["example/widgets"].issues[0];
+		one.comments = one.comments.filter((comment: any) => comment.id !== "IC_copied");
+	});
+	await client.until("the copied take's holder listed", () => client.github(projectId)?.issues?.find((one: any) => one.id === 1 && one.state === "in_progress" && one.takenBy?.agentId === reviewerId && one.takenBy.conversationId === reviewer));
+	said(await client.work(reviewer, "release", { id: 1 }));
 	assert.equal(said(await client.work(worker, "take", { id: 1 })), "Took #1 “Make widgets blue”: in progress, held by you.");
 	// Taking what it holds already is no error (#604).
 	const commentsBefore = widgets().issues[0].comments.length;
@@ -363,7 +653,7 @@ try {
 	assert.match(shown, /^#1 in progress · tier 2 · (Worker|Reviewer), sub-chat \d+ · changed .+ · Make widgets blue$/m);
 	assert.match(shown, /\n\nThey are grey\./);
 	assert.ok(!shown.includes("Notes ("), "no notes yet");
-	step("an agent files an issue (labels made as scripts/issue makes them), two take it at once and the earlier holds it, said so before the later lets go; a take read back after it changed hands is refused");
+	step("an agent files an issue (labels made as scripts/issue makes them), two take it at once and the earlier holds it, said so before the later lets go; a take read back after it changed hands is refused; a take gives way to one on its way whose comment was copied (#1624)");
 
 	const opened = await client.work(worker, "pull_request", { id: 1, title: "Blue widgets" });
 	assert.equal(opened.isError, false, opened.text);
@@ -621,7 +911,7 @@ try {
 	step("with GitHub unreachable or its rate limit reached, the listing stays as it was, saying why, and a write fails without being unknown");
 
 	// ---- The engine killed between an intent and its write, and between the write and its record
-	const restartAtWrite = async () => {
+	const restartAtWrite = async (meanwhile?: () => void) => {
 		const pid = Number(readFileSync(`${state}.blocked`, "utf8"));
 		blockedPids.push(pid);
 		client.close();
@@ -629,14 +919,15 @@ try {
 		process.kill(pid, "SIGKILL");
 		rmSync(`${state}.blocked`);
 		changeStandIn((whole) => delete whole.block);
+		meanwhile?.();
 		engine = start();
 		client = await Client.connect(engine, home);
 	};
-	const crash = async (title: string, when: "before" | "after", chat = worker, text = `/tool work ${JSON.stringify({ action: "file", title })}`) => {
+	const crash = async (title: string, when: "before" | "after", chat = worker, text = `/tool work ${JSON.stringify({ action: "file", title })}`, meanwhile?: () => void) => {
 		changeStandIn((whole) => void (whole.block = { match: title, when }));
 		await client.call("submit", { id: chat, text });
 		await client.until(`the stand-in held ${when} its write`, () => existsSync(`${state}.blocked`) || undefined);
-		await restartAtWrite();
+		await restartAtWrite(meanwhile);
 		await client.call("conversation.open", { id: chat });
 		return client.until(`the call run again for “${title}”`, () => !client.conversations.get(chat)?.state.busy && client.results(chat, "work").find((item: any) => item.text.includes(title)));
 	};
@@ -661,6 +952,76 @@ try {
 	assert.deepEqual(durable.openedBy, { conversationId: worker }, "openedBy kept durably");
 	step("killed between an intent and its write: unknown, reported, settled by the person; between the write and its record: found, not made twice");
 
+	// An issue made before the crash and copied or quoted before the restart (#1624): two exact issues cannot be told
+	// apart, so the create is unknown and not made again; a later issue quoting it is not it, and the one it made is found.
+	const sameAgain = (how: "copied" | "quoted", title: string) => () => changeStandIn((whole) => {
+		const repo = whole.repos["example/widgets"];
+		const made = repo.issues.find((one: any) => one.title === title);
+		const number = repo.next;
+		repo.next = number + 1;
+		repo.issues.push({ ...made, number, comments: [], url: `https://github.com/example/widgets/issues/${number}`, body: how === "copied" ? made.body : `> ${made.body}\n\nSee above.` });
+	});
+	const copied = await crash("Copied before the restart", "after", worker, undefined, sameAgain("copied", "Copied before the restart"));
+	refusal(copied, /^pi² could not tell whether GitHub took this \(filing “Copied before the restart”\)\. Look at the repository before trying again\.$/);
+	const twins = widgets().issues.filter((one) => one.title === "Copied before the restart");
+	assert.deepEqual([twins.length, twins[0].body], [2, twins[1].body], "two exact issues, and none made again");
+	const doubt = await client.until("the copied create unknown", () => client.github(projectId)?.unknown?.find((one: any) => one.summary === "filing “Copied before the restart”"));
+	await client.call("github.settle", { projectId, intent: doubt.intent, happened: false });
+	await client.until("settled", () => client.github(projectId)?.unknown?.length === 0);
+	const quoted = await crash("Quoted before the restart", "after", worker, undefined, sameAgain("quoted", "Quoted before the restart"));
+	const [original, quote] = widgets().issues.filter((one) => one.title === "Quoted before the restart");
+	assert.ok(quote.number > original.number && quote.body.includes(original.body), "a later issue quoting it whole, marker and all");
+	assert.match(said(quoted), new RegExp(`^Filed #${original.number} “Quoted before the restart”`), "the one it made, not the later quote");
+	const theirs = new Set([twins[1].number, quote.number]);
+	changeStandIn((whole) => { whole.repos["example/widgets"].issues = whole.repos["example/widgets"].issues.filter((one: any) => !theirs.has(one.number)); });
+	step("an issue made before a crash and copied before the restart is unknown and not made again; quoted, the one it made is found (#1624)");
+
+	// A note's comment made before the crash is found again by its one exact text; quoted, changed or copied before the
+	// restart, it is not taken for it: the write is unknown, and nothing is posted again (#1624).
+	// One that quotes an earlier note's marker ahead of its own is found the same way, and read as the agent's.
+	for (const how of ["exact", "quoting", "quoted", "changed", "twice"] as const) {
+		const earlier = how === "quoting" ? /<!-- pi2:[0-9a-f]{16} -->/.exec(widgets().issues.find((one) => one.number === 4).comments.find((one: any) => one.body.includes("Noted before the crash: exact.")).body)![0] : undefined;
+		const text = earlier === undefined ? `Noted before the crash: ${how}.` : `> ${earlier}\n\nNoted before the crash: ${how}.`;
+		const before = client.results(worker, "work").length;
+		changeStandIn((whole) => void (whole.block = { match: text, when: "after" }));
+		await client.call("submit", { id: worker, text: `/tool work ${JSON.stringify({ action: "note", id: 4, text })}` });
+		await client.until("the stand-in held after the comment", () => existsSync(`${state}.blocked`) || undefined);
+		const mine = () => widgets().issues.find((one) => one.number === 4).comments.filter((one: any) => one.body.includes(text));
+		assert.equal(mine().length, 1, "posted once before the crash");
+		const pid = Number(readFileSync(`${state}.blocked`, "utf8"));
+		blockedPids.push(pid);
+		client.close();
+		await stop(engine, "SIGKILL");
+		process.kill(pid, "SIGKILL");
+		rmSync(`${state}.blocked`);
+		changeStandIn((whole) => {
+			delete whole.block;
+			const comments = whole.repos["example/widgets"].issues.find((one: any) => one.number === 4).comments;
+			const posted = comments.find((one: any) => one.body.includes(text));
+			if (how === "quoted") posted.body = `> ${posted.body.replaceAll("\n", "\n> ")}`;
+			if (how === "changed") posted.body = posted.body.replace("Noted before", "Edited before");
+			if (how === "twice") comments.push({ ...posted, id: `${posted.id}-copy`, url: `${posted.url}0` });
+		});
+		const count = mine().length;
+		engine = start();
+		client = await Client.connect(engine, home);
+		await client.call("conversation.open", { id: worker });
+		const answer = await client.until(`the note run again (${how})`, () => !client.conversations.get(worker)?.state.busy && client.results(worker, "work").length > before && client.results(worker, "work").at(-1));
+		const found = how === "exact" || how === "quoting";
+		if (found) said(answer);
+		else refusal(answer, /^pi² could not tell whether GitHub took this \(commenting on #4\)\. Look at the repository before trying again\.$/);
+		assert.equal(mine().length, count, `not posted again (${how})`);
+		const unknowns = (await client.call("github.unknown", { projectId })).unknown;
+		assert.equal(unknowns.length, found ? 0 : 1);
+		if (how === "quoting") {
+			const note = await client.until("the quoting note listed", () => client.github(projectId)?.issues?.find((one: any) => one.id === 4)?.notes.find((one: any) => one.text.endsWith("Noted before the crash: quoting.")));
+			assert.deepEqual([note.by.kind, note.text], ["agent", text], "the note it recovered is read as the agent's, its quote kept");
+		}
+		for (const one of unknowns) await client.call("github.settle", { projectId, intent: one.intent, happened: true });
+		await client.until("settled", () => client.github(projectId)?.unknown?.length === 0);
+	}
+	step("a note made before a crash is found by its one exact text, one quoting an earlier marker too, and read as the agent's; quoted, changed or copied, it is unknown and not posted again (#1624)");
+
 	// ---- An issue taken with scripts/issue, resuming, closing, and paths from this Mac (#604)
 	let scripted = 0;
 	changeStandIn((whole) => {
@@ -671,6 +1032,9 @@ try {
 		const at = new Date().toISOString();
 		const url = `https://github.com/example/widgets/issues/${number}`;
 		const comments = [{ id: "IC_1", author: { login: "stand-in" }, body: "Picked up by an agent session on branch `fix-it`.", createdAt: at, url: `${url}#issuecomment-1` }];
+		// The Worker's own take of #1, copied here and quoted, names no holder of this one (#1624).
+		const take = repo.issues.find((one: any) => one.number === 1).comments.findLast((one: any) => one.body.includes("Taken by Worker"));
+		comments.push({ ...take, id: "IC_2", createdAt: at, url: `${url}#issuecomment-2` }, { ...take, id: "IC_3", body: `> ${take.body}`, createdAt: at, url: `${url}#issuecomment-3` });
 		repo.issues.push({ number, title: "Taken with the script", body: "_Opened by an agent session on branch `fix-it`._", state: "OPEN", stateReason: null, labels: [{ name: "agent" }, { name: "in progress" }], url, createdAt: at, updatedAt: at, closedAt: null, comments, author: { login: "stand-in" } });
 	});
 	const outside = /was taken outside the work tool \(with scripts\/issue, or on GitHub by hand\), so the tool knows no holder for it\./;
@@ -695,7 +1059,9 @@ try {
 	assert.equal(said(await client.work(worker, "resume", { id: scripted })), `Resumed #${scripted} “Taken with the script”: in progress, held by you.`);
 	const resumed = await client.until("resumed in the listing", () => client.github(projectId)?.issues?.find((one: any) => one.id === scripted && one.state === "in_progress" && one.notes.some((note: any) => note.text === "On the person")));
 	assert.match(widgets().issues.find((one) => one.number === scripted).comments.at(-1).body, new RegExp(`\\n\\nResumed by Worker, in conversation ${worker}\\.\\n\\n<!-- pi2:`));
-	assert.deepEqual(resumed.notes.map((note: any) => note.text).filter((text: string) => !text.startsWith("Picked up")), ["On the person"], "the line is no note");
+	assert.deepEqual(resumed.notes.map((note: any) => note.text).filter((text: string) => !text.startsWith("Picked up") && !/Taken by Worker/.test(text)), ["On the person"], "the line is no note");
+	assert.deepEqual(resumed.notes.filter((note: any) => /Taken by Worker/.test(note.text)).map((note: any) => note.by.kind), ["person", "person"], "the copied take and its quote are the person's notes");
+	assert.deepEqual(resumed.takenBy, { agentId: workerId, conversationId: worker });
 
 	// A path in this Mac's home folder is posted as ~, in a note, a title and a text.
 	const homeFolder = process.env.HOME!;
@@ -880,6 +1246,154 @@ try {
 	assert.equal(prefixPull().body, `${agentLineText}\n\nPart of #${longer} only.\n\nFixes #${pathy.id}\n\n${prefixMarker}`);
 	gitIn("checkout", "-q", "feature");
 	step("update_pull_request keeps every Fixes line whatever the new text says, with or without a title, and a Part of line for another number takes none off; a Part of line for its own takes that one off");
+
+	// ---- The marker and opener update_pull_request keeps are this pull request's own (#1624): never the first marker in its
+	// text when that is a quote, nor an opening of another number or one not finished; a stored opener alone still counts.
+	{
+		const idOf = (mark: string) => /pi2:([0-9a-f]{16})/.exec(mark)![1]!;
+		const bodyOf = (number: number) => widgets().pulls.find((one: any) => one.number === number).body as string;
+		const setBody = (number: number, body: string) => changeStandIn((whole) => void (whole.repos["example/widgets"].pulls.find((one: any) => one.number === number).body = body));
+		const handPull = (name: string, body: string) => {
+			let number = 0;
+			changeStandIn((whole) => {
+				const repo = whole.repos["example/widgets"];
+				number = repo.next;
+				repo.next = number + 1;
+				const at = new Date().toISOString();
+				repo.pulls.push({
+					number, title: name, url: `https://github.com/example/widgets/pull/${number}`, headRefName: name, headRepositoryOwner: { login: "example" }, isCrossRepository: false,
+					baseRefName: "main", author: { login: "stand-in" }, state: "OPEN", isDraft: false, statusCheckRollup: [], mergeable: "MERGEABLE", body, comments: [],
+					createdAt: at, updatedAt: at, closedAt: null, mergedAt: null,
+				});
+			});
+			return number;
+		};
+		const url = (number: number) => `https://github.com/example/widgets/pull/${number}`;
+		const noRecord = (number: number) => new RegExp(`^Pull request #${number} was not opened by this project's work tool: pi² has no record of it`);
+
+		// Its own marker after a quoted one of another pull request this project opened: its own is kept, and the quote goes
+		// with the old text, where the first marker was kept before.
+		setBody(fromFileNumber, `${agentLineText}\n\n> As #${twoNumber} said: ${twoMarker}\n\n${openingMarker}`);
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: fromFileNumber, text: "Its own marker." })), `Updated the text of pull request #${fromFileNumber} “From a file”, keeping the line naming its agent and pi²'s marker: ${pullUrl}`);
+		assert.equal(bodyOf(fromFileNumber), `${agentLineText}\n\nIts own marker.\n\n${openingMarker}`);
+		refusal(await client.work(reviewer, "update_pull_request", { id: fromFileNumber, title: "Mine" }), new RegExp(`^Only conversation ${worker}, which opened pull request #${fromFileNumber}, or the orchestrator`));
+
+		// A pull request made by hand quoting a marker of an opening of another number: the quote grants no one, the
+		// conversation that opened that one and the orchestrator alike.
+		const quoting = handPull("quoting", `Made by hand, like #${twoNumber}.\n\n${twoMarker}`);
+		const editsBefore = prEdits();
+		for (const who of [worker, fresh]) {
+			refusal(await client.work(who, "update_pull_request", { id: quoting, text: "Mine now" }), noRecord(quoting));
+			refusal(await client.work(who, "update_pull_request", { id: quoting, title: "Mine now" }), noRecord(quoting));
+		}
+		// Its own marker taken off, a quote left: the opening is known, and not carried.
+		const fromFileBody = bodyOf(fromFileNumber);
+		setBody(fromFileNumber, `${agentLineText}\n\nEdited by hand.\n\n> ${twoMarker}`);
+		refusal(await client.work(worker, "update_pull_request", { id: fromFileNumber, title: "Gone" }), new RegExp(`^Pull request #${fromFileNumber}'s text no longer has the marker pi² opened it with, only markers of something else`));
+		setBody(fromFileNumber, fromFileBody);
+
+		// The ledger changed as older or odd records leave it: an opener with no stored record, a stored opener the opening
+		// does not name, an opening whose intent was let go, an opening not finished, and two openings of one number.
+		const unfinished = handPull("unfinished", "Opened, maybe.\n\n<!-- pi2:1624000000000001 -->");
+		const forge = (id: string, number: number, state: Intent["state"], extra: Partial<Intent> = {}): Intent => ({
+			id, action: "pr.create", at: Date.now(), state, result: { number, url: url(number) },
+			args: { by: { kind: "agent", agentId: workerId, conversationId: worker }, role: "pull_request", head: "x", base: "main", title: "x", body: `x\n\n<!-- pi2:${id} -->`, openedBy: worker },
+			...extra,
+		});
+		// Openings with no stored opener, each its pull request's only record: an older one that kept no address, and ones
+		// whose address is another repository's, malformed, or right beside evidence of another repository; one whose
+		// address differs from the ledger's only in case; and a renamed repository's, beside a stored opener.
+		const odd = { old: "1624000000000003", elsewhere: "1624000000000004", malformed: "1624000000000005", evidence: "1624000000000006", cased: "1624000000000007", renamed: "1624000000000008" } as const;
+		const oddPulls = Object.fromEntries(Object.entries(odd).map(([name, id]) => [name, handPull(name, `Opened as ${name}.\n\n<!-- pi2:${id} -->`)])) as Record<keyof typeof odd, number>;
+		const oddIntents: Record<keyof typeof odd, Partial<Intent>> = {
+			old: { result: { number: oddPulls.old } },
+			elsewhere: { result: { number: oddPulls.elsewhere, url: `https://github.com/example/other/pull/${oddPulls.elsewhere}` } },
+			malformed: { result: { number: oddPulls.malformed, url: `example/widgets#${oddPulls.malformed}` } },
+			evidence: { created: { repository: { owner: "example", name: "other" }, kind: "pull", number: oddPulls.evidence, author: "agent" } },
+			cased: { result: { number: oddPulls.cased, url: `https://github.com/Example/WIDGETS/pull/${oddPulls.cased}` } },
+			renamed: { result: { number: oddPulls.renamed, url: `https://github.com/example/widgets-renamed/pull/${oddPulls.renamed}` } },
+		};
+		await offline(async (harness) => {
+			await harness.commit(async (tx) => {
+				const entry = ((await tx.doc(Github)) as unknown as GithubDoc).projects[projectId]!;
+				assert.equal(entry.openedBy[String(withIdNumber)]?.conversationId, worker);
+				delete entry.openedBy[String(withIdNumber)];
+				entry.openedBy[String(severalNumber)]!.conversationId = reviewer;
+				assert.equal(entry.intents[idOf(prefixMarker)]?.state, "done");
+				delete entry.intents[idOf(prefixMarker)];
+				entry.intents["1624000000000001"] = forge("1624000000000001", unfinished, "unknown");
+				entry.intents["1624000000000002"] = forge("1624000000000002", inPassingNumber, "done");
+				for (const name of Object.keys(odd) as (keyof typeof odd)[]) entry.intents[odd[name]] = forge(odd[name], oddPulls[name], "done", oddIntents[name]);
+				entry.openedBy[String(oddPulls.renamed)] = { conversationId: worker, at: Date.now() };
+			}, context);
+		});
+		for (const id of [worker, fresh, reviewer]) await client.call("conversation.open", { id });
+
+		// No stored opener: the opening that answered this number names its conversation.
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: withIdNumber, text: "Opener from its opening." })), `Updated the text of pull request #${withIdNumber} “With an id”, keeping the line naming its agent, Fixes #${pathy.id} and pi²'s marker: ${url(withIdNumber)}`);
+		assert.equal(bodyOf(withIdNumber), `${agentLineText}\n\nOpener from its opening.\n\nFixes #${pathy.id}\n\n${withIdMarker}`);
+		refusal(await client.work(reviewer, "update_pull_request", { id: withIdNumber, title: "Mine" }), new RegExp(`^Only conversation ${worker}, which opened`));
+
+		// Records that disagree name nobody, the orchestrator included: a stored opener the opening does not name, two openings.
+		const disagree = (number: number) => new RegExp(`^pi²'s records disagree about who opened pull request #${number}, so update_pull_request leaves it alone\\.`);
+		for (const who of [worker, reviewer, fresh]) {
+			refusal(await client.work(who, "update_pull_request", { id: severalNumber, title: "Whose?" }), disagree(severalNumber));
+			refusal(await client.work(who, "update_pull_request", { id: inPassingNumber, text: "Whose?" }), disagree(inPassingNumber));
+			// An opening not finished proves nothing, though its marker is the text's and it names a number.
+			refusal(await client.work(who, "update_pull_request", { id: unfinished, text: "Mine now" }), noRecord(unfinished));
+		}
+		assert.equal(prEdits(), editsBefore + 1, "no gh pr edit for a refusal");
+		// Settled as not made, as the person would, so that later counts of what is unknown are as they were.
+		const unsure = (await client.call("github.unknown", { projectId })).unknown;
+		assert.deepEqual(unsure.map((one: any) => one.intent), ["1624000000000001"]);
+		await client.call("github.settle", { projectId, intent: "1624000000000001", happened: false });
+		assert.deepEqual((await client.call("github.unknown", { projectId })).unknown, []);
+
+		// With no stored opener, an opening counts only by an address of this repository's pull request of that number, or
+		// by its number where an older record kept no address; another repository's, a malformed one, or evidence of
+		// another repository proves nothing, for its conversation and the orchestrator alike.
+		const oddMark = (name: keyof typeof odd) => `<!-- pi2:${odd[name]} -->`;
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: oddPulls.old, text: "An older record." })), `Updated the text of pull request #${oddPulls.old} “old”, keeping the line naming its agent and pi²'s marker: ${url(oddPulls.old)}`);
+		assert.equal(bodyOf(oddPulls.old), `${agentLineText}\n\nAn older record.\n\n${oddMark("old")}`, "the line from its opening, its own marker");
+		const unproved = JSON.stringify((["elsewhere", "malformed", "evidence"] as const).map((name) => widgets().pulls.find((one: any) => one.number === oddPulls[name])));
+		for (const name of ["elsewhere", "malformed", "evidence"] as const) {
+			for (const who of [worker, fresh]) {
+				refusal(await client.work(who, "update_pull_request", { id: oddPulls[name], text: "Mine now" }), noRecord(oddPulls[name]));
+				refusal(await client.work(who, "update_pull_request", { id: oddPulls[name], title: "Mine now" }), noRecord(oddPulls[name]));
+			}
+		}
+		assert.equal(JSON.stringify((["elsewhere", "malformed", "evidence"] as const).map((name) => widgets().pulls.find((one: any) => one.number === oddPulls[name]))), unproved, "each as it was");
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: oddPulls.cased, title: "Cased" })), `Updated the title of pull request #${oddPulls.cased} “Cased”: ${url(oddPulls.cased)}`);
+		refusal(await client.work(reviewer, "update_pull_request", { id: oddPulls.cased, title: "Mine" }), new RegExp(`^Only conversation ${worker}, which opened`));
+		// A renamed repository's answer, beside the opener stored from it, is still its opening: its marker is kept.
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: oddPulls.renamed, text: "Renamed since." })), `Updated the text of pull request #${oddPulls.renamed} “renamed”, keeping the line naming its agent and pi²'s marker: ${url(oddPulls.renamed)}`);
+		assert.equal(bodyOf(oddPulls.renamed), `${agentLineText}\n\nRenamed since.\n\n${oddMark("renamed")}`);
+		assert.equal(prEdits(), editsBefore + 4, "one gh pr edit for each change made, none for a refusal");
+
+		// An older opening whose intent was let go: the stored opener alone says who may, and its marker is the one in the
+		// text no record claims for anything else, after a quote of another opening's too.
+		const prefixUrl = url(prefixNumber);
+		setBody(prefixNumber, `${agentLineText}\n\n> ${twoMarker}\n\nFixes #${pathy.id}\n\n${prefixMarker}`);
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: prefixNumber, title: "Legacy" })), `Updated the title of pull request #${prefixNumber} “Legacy”: ${prefixUrl}`);
+		assert.equal(said(await client.work(fresh, "update_pull_request", { id: prefixNumber, text: "Legacy text." })), `Updated the text of pull request #${prefixNumber} “Legacy”, keeping the line naming its agent, Fixes #${pathy.id} and pi²'s marker: ${prefixUrl}`);
+		assert.equal(bodyOf(prefixNumber), `${agentLineText}\n\nLegacy text.\n\nFixes #${pathy.id}\n\n${prefixMarker}`);
+		refusal(await client.work(reviewer, "update_pull_request", { id: prefixNumber, title: "Mine" }), new RegExp(`^Only conversation ${worker}, which opened`));
+		// Two markers no record claims: which is its own cannot be told, so the title may change and the text may not.
+		const twoUnclaimed = `${agentLineText}\n\n> <!-- pi2:0123456789abcdef -->\n\nFixes #${pathy.id}\n\n${prefixMarker}`;
+		setBody(prefixNumber, twoUnclaimed);
+		const titleOf = (number: number) => widgets().pulls.find((one: any) => one.number === number).title as string;
+		const editsThen = prEdits();
+		refusal(await client.work(worker, "update_pull_request", { id: prefixNumber, title: "Legacy, again", text: "Which marker?" }), new RegExp(`^pi² cannot tell which marker in pull request #${prefixNumber}'s text is the one it was opened with, so nothing was changed\\. Ask for a new title alone to change only its title; edit its text on GitHub, or with gh pr edit\\.$`));
+		assert.deepEqual([titleOf(prefixNumber), bodyOf(prefixNumber), prEdits()], ["Legacy", twoUnclaimed, editsThen], "neither its title nor its text changed");
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: prefixNumber, title: "Legacy, again" })), `Updated the title of pull request #${prefixNumber} “Legacy, again”: ${prefixUrl}`);
+		assert.equal(bodyOf(prefixNumber), twoUnclaimed, "its text as it was");
+		// Only markers of something else: its own is gone.
+		setBody(prefixNumber, `${agentLineText}\n\n> ${twoMarker}`);
+		refusal(await client.work(worker, "update_pull_request", { id: prefixNumber, title: "Gone" }), new RegExp(`^Pull request #${prefixNumber}'s text no longer has the marker pi² opened it with`));
+		assert.equal(titleOf(prefixNumber), "Legacy, again");
+		assert.equal(prEdits(), editsBefore + 7, "one gh pr edit for each change made");
+		step("update_pull_request keeps the marker and opener of this very opening: a quote ahead of its own is dropped and grants no one; an opener stored alone, or an opening alone by this repository's address or an older record's number, counts, and a renamed repository's beside a stored opener; records that disagree, an unfinished opening, one alone with another repository's or a malformed address or evidence, two unclaimed markers for a text (nothing changed), or its own marker gone are refused (#1624)");
+	}
 
 	// ---- A first read reads everything, and what is closed comes brief until it is opened (#599)
 	const secondFolder = realpathSync(mkdtempSync(join(tmpdir(), "pi2-github-anew-")));
@@ -1193,6 +1707,27 @@ try {
 	assert.equal(interrupted.issue().comments.length, interrupted.before.comments.length + 1);
 	step("a finish restarted after its own Done comment removes the status label and closes without posting twice");
 
+	// Its Done changed on GitHub before the replay, keeping its marker and address: its write recorded no address yet, so
+	// changed text is no proof of it, and the replay is told it cannot tell, rather than admitted by it (#1624).
+	const changed = await afterDone("Restart after the Done changed");
+	changeStandIn((whole) => {
+		const done = whole.repos["example/widgets"].issues.find((one: any) => one.number === changed.number).comments.at(-1);
+		done.body = done.body.replace("Done.** Restart after the Done changed", "Done.** Restart after the Done changed, and edited");
+	});
+	const doneUrl = changed.issue().comments.at(-1).url;
+	await restartFinish();
+	const changedResult = await client.until("the resumed finish answered", changed.result);
+	refusal(changedResult, new RegExp(`^pi² could not tell whether GitHub took this \\(commenting on #${changed.number}\\)\\. Look at the repository before trying again\\.$`));
+	const changedUnknown = (await client.call("github.unknown", { projectId })).unknown;
+	assert.equal(changedUnknown.length, 1);
+	await client.call("github.settle", { projectId, intent: changedUnknown[0].intent, happened: true });
+	await client.until("settled", () => client.github(projectId)?.unknown?.length === 0);
+	assert.equal(changed.issue().state, "OPEN");
+	assert.ok(changed.issue().labels.some((label: any) => label.name === "in progress"));
+	assert.equal(changed.issue().comments.length, changed.before.comments.length + 1, "nothing posted again");
+	assert.deepEqual([changed.issue().comments.at(-1).url, /, and edited\n\n<!-- pi2:[0-9a-f]{16} -->$/.test(changed.issue().comments.at(-1).body)], [doneUrl, true]);
+	step("a finish replayed after its Done was changed at the same address and marker is not admitted by it: it cannot tell, and posts nothing again");
+
 	await closeWork(true);
 	const outcomes = [];
 	for (const [name, method] of [["stop", "abort"], ["archive", "conversation.archive"]] as const) {
@@ -1256,6 +1791,60 @@ try {
 	changeStandIn((whole) => delete whole.fail);
 	assert.ok(!widgets().issues.find((one) => one.number === 4).comments.some((one: any) => one.body.includes("Fails before it writes")), "nothing was written");
 	step("a Mac request that fails after a write started says pi² could not tell and to look, with gh's line after; before a write it keeps gh's line alone");
+
+	// ---- Three takes (#1624): X, a take with no address recorded, exactly copied, so it holds at no read; C, the
+	// Worker's, five minutes after X; and the person's assignment A, eleven after X, which saw X but not C. The
+	// ordinary check gives A's way to C, which it had not seen. Weighing X's first copy as X, C gives way to X and A,
+	// having seen X long before, does not: that exception may only add a rival, never clear the ordinary one.
+	{
+		const at = Date.now(), minutes = (n: number) => new Date(at + n * 60_000).toISOString();
+		const xId = "1624000000000a01", cId = "1624000000000a02";
+		let three = 0, url = "";
+		const xBody = `Taken by Reviewer, in conversation ${reviewer}.\n\n<!-- pi2:${xId} -->`, cBody = `Taken by Worker, in conversation ${worker}.\n\n<!-- pi2:${cId} -->`;
+		changeStandIn((whole) => {
+			const repo = whole.repos["example/widgets"];
+			three = repo.next++;
+			url = `https://github.com/example/widgets/issues/${three}`;
+			const comments = [
+				{ id: "IC_x1624", author: { login: "stand-in" }, body: xBody, createdAt: minutes(-11), url: `${url}#issuecomment-x1624` },
+				{ id: "IC_xcopy1624", author: { login: "someone" }, body: xBody, createdAt: minutes(-10), url: `${url}#issuecomment-xcopy1624` },
+			];
+			repo.issues.push({ number: three, title: "Three takes", body: "Three at once.", state: "OPEN", stateReason: null, labels: [{ name: "backlog" }], url, createdAt: minutes(-12), updatedAt: minutes(-10), closedAt: null, comments, author: { login: "stand-in" } });
+		});
+		const take = (agentId: string, conversationId: number, body: string, seen: string[], result?: { url: string }) =>
+			({ action: "issue.comment" as const, args: { by: { kind: "agent", agentId, conversationId }, number: three, role: "take", body, holder: { agentId, conversationId }, seen }, at, state: "done" as const, ...(result === undefined ? {} : { result }) });
+		await offline(async (harness) => {
+			await harness.commit(async (tx) => {
+				const entry = ((await tx.doc(Github)) as unknown as GithubDoc).projects[projectId]!;
+				entry.intents[xId] = { id: xId, ...take(reviewerId, reviewer, xBody, []) };
+				entry.intents[cId] = { id: cId, ...take(workerId, worker, cBody, [`${url}#issuecomment-x1624`, `${url}#issuecomment-xcopy1624`], { url: `${url}#issuecomment-c1624` }) };
+			}, context);
+		});
+		const conversationsBefore = (await client.until("the library", () => client.events.library)).conversations.length;
+		const logged = calls().length;
+		changeStandIn((whole) => void (whole.block = [{ name: "three", match: "Taken by Worker, assigned by the person", when: "before" }]));
+		const assigning = client.call("work.act", { projectId, id: three, action: "assign", agentId: workerId });
+		assigning.catch(() => {});
+		const early = (why: string) => assert.fail(`answered before its claim: ${why}`);
+		blockedPids.push(await Promise.race([hold("three"), assigning.then(() => early("assigned"), (error: Error) => early(error.message))]));
+		// C lands after A's first read and before its claim.
+		changeStandIn((whole) => {
+			delete whole.block;
+			whole.repos["example/widgets"].issues.find((one: any) => one.number === three).comments.push({ id: "IC_c1624", author: { login: "stand-in" }, body: cBody, createdAt: minutes(-6), url: `${url}#issuecomment-c1624` });
+		});
+		letGo("three");
+		const assigned = await assigning.then(() => "assigned", (error: Error) => error.message);
+		for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.three`);
+		const issueNow = widgets().issues.find((one) => one.number === three);
+		const writes = calls().slice(logged).filter(({ args }) => args[0] === "issue" && args[1] === "edit");
+		assert.equal(assigned, `#${three} is taken by Worker, in sub-chat ${worker}`, "refused in favour of C");
+		assert.equal(issueNow.comments.at(-1).body.split("\n\n")[0], "Released: Worker did not take it after all.");
+		assert.deepEqual(writes, [], "no status written");
+		assert.deepEqual(issueNow.labels.map((label: any) => label.name), ["backlog"]);
+		// The sub-chat made before the claim (#596) is put away again, never started.
+		await client.until("the sub-chat made for it put away", () => client.events.library.conversations.length === conversationsBefore);
+		step("a take with no address, exactly copied, then two later takes: the assignment that saw it but not the other gives way to the other, and starts nothing (#1624)");
+	}
 
 	const team = "t-20000000-0000-4000-8000-000000000001";
 	let beforeReview!: string;
@@ -2536,7 +3125,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				"issue.create", { title, body: title, by: bAuthor }, seed, "original");
 			assert.equal((await bEntry())?.intents[intentId(seed, "issue.create")]?.state, "pending");
 		};
-		const issueLook = ["issue", "list", "--repo", bName, "--state", "all", "--limit", "30", "--json", "number,body,url"];
+		const issueLook = ["issue", "list", "--repo", bName, "--state", "all", "--limit", "30", "--json", "number,title,body,url"];
 		await create("after", "Made in B", "once");
 		await reconcileGithubList(liveB, "active");
 		await reconcileGithubList(liveB, "active");
@@ -2559,6 +3148,82 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assertCommands(from, [issueLook, issueLook, issueLook], ownerFolder);
 		assert.deepEqual(repos()[bName]!.issues.map((issue) => issue.title), ["B", "Made in B"]);
 		step("a missing create marker leaves the first attempt pending without repeating it");
+
+		// Only the create's own words are its issue (#1624): one that carries its marker with its text changed is not, so
+		// the lost create stays pending, unknown and not made again, as when nothing carries it.
+		const bIssues = JSON.stringify(repos()[bName]!.issues);
+		const bIssue = (number: number, title: string, body: string, createdAt = new Date().toISOString()) =>
+			({ ...JSON.parse(bIssues)[1], number, title, body, comments: [], createdAt, url: `https://github.com/${bName}/issues/${number}` });
+		const lands = (...items: unknown[]) => changeStandIn((whole) => { whole.repos[bName].issues = [...JSON.parse(bIssues), ...items]; });
+		lands(bIssue(40, "Lost in B", bodyFor("Lost in B, changed", "lost", "issue.create")));
+		from = calls().length;
+		await reconcileGithubList(liveB, "active");
+		assert.equal((await bEntry())?.intents[lostId]?.state, "pending", "a changed text carrying its marker is not its create");
+		assert.match(String(await writeResult("issue.create", { title: "Lost in B", body: "Lost in B" }, "lost", "none")), /could not tell whether GitHub took this/);
+		assertCommands(from, [issueLook, issueLook], ownerFolder);
+		assert.equal(repos()[bName]!.issues.length, 3, "nothing made again");
+
+		// A create landed late among other items carrying its marker: only the one exact first carrier at a valid address
+		// is its own. Copies, a text changed before its copy, another title, a quote alone or another kind's address leave it
+		// unresolved, and nothing is made again; with the original first and only a quote after it, the original is found.
+		const doubtId = intentId("doubt", "issue.create"), doubtBody = bodyFor("Doubt in B", "doubt", "issue.create");
+		await create("before", "Doubt in B", "doubt");
+		const doubtful: [string, unknown[]][] = [
+			["copied", [bIssue(41, "Doubt in B", doubtBody), bIssue(42, "Doubt in B", doubtBody)]],
+			["copied with other line ends", [bIssue(41, "Doubt in B", doubtBody), bIssue(42, "Doubt in B", `${doubtBody.replace(/\n/g, "\r\n")}\n`)]],
+			["changed, after a copy as it was", [bIssue(41, "Doubt in B", `${doubtBody}\n\nEdited.`), bIssue(42, "Doubt in B", doubtBody)]],
+			["retitled", [bIssue(41, "Doubt in B, retitled", doubtBody)]],
+			["quoted alone", [bIssue(41, "Doubt in B", `> ${doubtBody}`)]],
+			["at a pull request's address", [{ ...bIssue(41, "Doubt in B", doubtBody), url: `https://github.com/${bName}/pull/41` }]],
+			["in another repository", [{ ...bIssue(41, "Doubt in B", doubtBody), url: "https://github.com/example/elsewhere/issues/41" }]],
+			// A malformed or foreign row beside the one exact item: the reply is not whole, so it proves nothing.
+			["beside a number given as text", [bIssue(41, "Doubt in B", doubtBody), { ...bIssue(43, "Other", "Other"), number: "43" }]],
+			["beside a row with no address", [bIssue(41, "Doubt in B", doubtBody), { ...bIssue(43, "Other", "Other"), url: undefined }]],
+			["beside an address of another number", [bIssue(41, "Doubt in B", doubtBody), { ...bIssue(43, "Other", "Other"), url: `https://github.com/${bName}/issues/44` }]],
+			["beside a number given twice", [bIssue(41, "Doubt in B", doubtBody), bIssue(43, "Other", "Other"), bIssue(43, "Again", "Again")]],
+			["beside a row with no text", [bIssue(41, "Doubt in B", doubtBody), { ...bIssue(43, "Other", "Other"), body: null }]],
+			["beside another repository's row", [bIssue(41, "Doubt in B", doubtBody), { ...bIssue(43, "Other", "Other"), url: "https://github.com/example/elsewhere/issues/43" }]],
+		];
+		for (const [how, items] of doubtful) {
+			lands(...items);
+			from = calls().length;
+			assert.match(String(await writeResult("issue.create", { title: "Doubt in B", body: "Doubt in B" }, "doubt", "none")), /could not tell whether GitHub took this/, how);
+			assertCommands(from, [issueLook], ownerFolder);
+			assert.equal((await bEntry())?.intents[doubtId]?.state, "pending", how);
+			assert.equal(repos()[bName]!.issues.length, 2 + items.length, `${how}: nothing made again`);
+		}
+		lands(bIssue(41, "Doubt in B", doubtBody), bIssue(42, "Doubt in B", `> ${doubtBody}\n\nSee #41.`));
+		assert.equal(await writeResult("issue.create", { title: "Doubt in B", body: "Doubt in B" }, "doubt", "none"), "done");
+		assert.deepEqual([(await bEntry())?.intents[doubtId]?.result, (await bEntry())?.intents[doubtId]?.created], [{ number: 41, url: `https://github.com/${bName}/issues/41` }, undefined]);
+		step("a create is recovered only by its one exact first item of a whole reply: changed, copied, retitled, quoted alone, at another address or repository, or beside a malformed row, it stays pending and is not made again (#1624)");
+
+		// The look reads GitHub's 30 newest, and an item it did not read is not absent: a full or overfull reply may have left
+		// out the original of the one exact item it shows, so it proves nothing, whatever the times of its items and whether
+		// the clock that recorded the create ran ahead of GitHub's or behind it. A partial reply proves its one exact item.
+		const windowId = intentId("window", "issue.create"), windowBody = bodyFor("Window in B", "window", "issue.create");
+		await create("before", "Window in B", "window");
+		const day = 86_400_000, recordedAt = (await bEntry())!.intents[windowId]!.at;
+		const recordAt = (at: number) => commit(async (tx) => { (await tx.doc(Github) as unknown as GithubDoc).lists![bList]!.intents[windowId]!.at = at; });
+		// With B's own two issues: 26 fillers make a partial reply of 29, 27 a full one of 30, 28 an overfull 31 cut to 30.
+		const window = (fillers: number, made: number) => [bIssue(41, "Window in B", windowBody, new Date(made).toISOString()),
+			...Array.from({ length: fillers }, (_, i) => bIssue(50 + i, `Filler ${i}`, `Filler ${i}`, new Date(made).toISOString()))];
+		for (const fillers of [27, 28]) for (const skew of [day, -day]) {
+			await recordAt(recordedAt + skew);
+			lands(...window(fillers, recordedAt - skew));
+			from = calls().length;
+			assert.match(String(await writeResult("issue.create", { title: "Window in B", body: "Window in B" }, "window", "none")), /could not tell whether GitHub took this/, `${fillers} fillers, ${skew}`);
+			assertCommands(from, [issueLook], ownerFolder);
+			assert.equal((await bEntry())?.intents[windowId]?.state, "pending");
+			assert.equal(repos()[bName]!.issues.filter((issue) => issue.title === "Window in B").length, 1, "nothing made again");
+		}
+		await recordAt(recordedAt);
+		lands(...window(26, recordedAt));
+		from = calls().length;
+		assert.equal(await writeResult("issue.create", { title: "Window in B", body: "Window in B" }, "window", "none"), "done");
+		assertCommands(from, [issueLook], ownerFolder);
+		assert.deepEqual((await bEntry())?.intents[windowId]?.result, { number: 41, url: `https://github.com/${bName}/issues/41` });
+		lands();
+		step("a full or overfull reply of the look proves nothing, whichever way the clocks run; a partial one finds the one exact item (#1624)");
 
 		const editArgs = (title: string) => ["issue", "edit", "7", "--repo", bName, "--title", title, "--body", title];
 		const view = ["issue", "view", "7", "--repo", bName, "--json", "title,body,state,stateReason,labels"];
@@ -2596,10 +3261,22 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const pr = { title: "Opened in B", body: "Fixes #70", head: "feature-b", base: "main", openedBy: 202 };
 		await interrupted("after", ["pr", "create", "--repo", bName, "--head", pr.head, "--base", pr.base, "--title", pr.title,
 			"--body", bodyFor(pr.body, "opener", "pr.create")], "pr.create", pr, "opener", "original");
+		// A copy of it on the same branch leaves it unresolved; once the later one only quotes it, it is found (#1624).
+		const openerId = intentId("opener", "pr.create"), opening = repos()[bName]!.pulls[0];
+		const prLookB = ["pr", "list", "--repo", bName, "--state", "all", "--head", pr.head, "--limit", "30", "--json", "number,title,body,url"];
+		changeStandIn((whole) => { whole.repos[bName].pulls.push({ ...opening, number: 30, url: `https://github.com/${bName}/pull/30`, state: "CLOSED" }); });
 		from = calls().length;
 		await reconcileGithubList(liveB, "active");
-		assertCommands(from, [issueLook, ["pr", "list", "--repo", bName, "--state", "all", "--head", pr.head, "--limit", "30", "--json", "number,body,url"]], ownerFolder);
+		assertCommands(from, [issueLook, prLookB], ownerFolder);
+		assert.equal((await bEntry())?.intents[openerId]?.state, "pending", "two exact pull requests cannot be told apart");
+		assert.equal(repos()[bName]!.pulls.length, 2, "none opened again");
+		changeStandIn((whole) => { whole.repos[bName].pulls[1].body = `> ${opening.body}\n\nQuoted.`; });
+		from = calls().length;
+		await reconcileGithubList(liveB, "active");
+		assertCommands(from, [issueLook, prLookB], ownerFolder);
 		assert.deepEqual([repos()[bName]!.pulls[0].number, repos()[bName]!.pulls[0].title], [8, pr.title]);
+		assert.deepEqual((await bEntry())?.intents[openerId]?.result, { number: 8, url: `https://github.com/${bName}/pull/8` }, "the one it opened, not the later quote");
+		changeStandIn((whole) => { whole.repos[bName].pulls.splice(1); });
 		const review = { number: 8, body: bodyFor("**Approve.** B's review", "finding", "pr.comment"), role: "review", agentName: "B Reviewer", verdict: "approve" };
 		from = calls().length;
 		assert.equal(await writeResult("pr.comment", review, "finding", "original"), "done");
@@ -2764,13 +3441,95 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assertCommands(from, [issueLook.map((arg) => arg === bName ? aName : arg)], childFolder);
 		} finally { letGo("team-lock"); await heldTeam; clearGh(); }
 		assert.equal((await journal()).lists![aList]!.intents[lostId]?.state, "unknown");
+		// #9 is another create's issue, its text since changed to carry the lost create's marker: not that create's words,
+		// so not taken for it (#1624), where the first marker alone once was. Nor is the lost create's own issue, landed late,
+		// while that earlier item carries its marker in other words: from this read it could as well be the original, changed
+		// since, and the later exact one its copy. Once the marker is only in its own issue, that is found.
 		changeStandIn((whole) => { whole.repos[bName].issues[1].body = bodyFor("Now seen in B", "lost", "issue.create"); });
 		from = calls().length;
 		await reconcileGithubList(liveB, "observation");
 		assertCommands(from, [issueLook, view], ownerFolder); // A held finish state can be observed, never retried.
-		assert.equal((await bEntry())?.intents[lostId]?.state, "done");
+		assert.equal((await bEntry())?.intents[lostId]?.state, "pending", "another issue carrying its marker in changed words is not its create");
+		changeStandIn((whole) => {
+			const issues = whole.repos[bName].issues;
+			issues.push({ ...issues[1], number: 60, title: "Lost in B", body: bodyFor("Lost in B", "lost", "issue.create"), comments: [], url: `https://github.com/${bName}/issues/60` });
+		});
+		for (const left of ["an earlier item carrying its marker in other words", undefined]) {
+			if (left === undefined) changeStandIn((whole) => { whole.repos[bName].issues[1].body = "marker removed"; });
+			from = calls().length;
+			await reconcileGithubList(liveB, "observation");
+			assertCommands(from, [issueLook, view], ownerFolder);
+			if (left !== undefined) assert.equal((await bEntry())?.intents[lostId]?.state, "pending", left);
+		}
+		assert.deepEqual([(await bEntry())?.intents[lostId]?.state, (await bEntry())?.intents[lostId]?.result], ["done", { number: 60, url: `https://github.com/${bName}/issues/60` }]);
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
 		step("team locks do not collide, and observation can recover a previously unknown marker");
+
+		{
+			// A comment's write is recovered only by P1's proof (#1624): the comment at its recorded address, else the one on
+			// its item whose text is exactly its own. A quote, changed text, a miss or two such comments leave it unresolved.
+			const kept = JSON.stringify(repos()[bName]);
+			const who = { kind: "agent", agentId: "list-b-agent", conversationId: 202 };
+			// A genuine comment quoting another's marker ahead of its own is recovered, and read, as its own: once, recorded or not.
+			const cases = ["exact", "changed", "quoted", "missing", "twice", "recorded", "recorded-copy", "recorded-elsewhere", "quoting", "quoting-twice", "recorded-quoting"] as const;
+			const made: Record<string, string | undefined> = {};
+			for (const pull of [false, true]) {
+				const action = pull ? "pr.comment" : "issue.comment", number = pull ? 8 : 7;
+				const item = (whole: any) => pull ? whole.repos[bName].pulls[0] : whole.repos[bName].issues[0];
+				const address = (n: number) => `${item({ repos: repos() }).url}#issuecomment-${9000 + n}`;
+				const comments: any[] = [], ids: Record<string, string> = {};
+				let n = 0;
+				const add = (body: string) => { const url = address(++n); comments.push({ id: `IC_${9000 + n}`, author: { login: "stand-in" }, body, createdAt: new Date().toISOString(), url }); return url; };
+				await seedLedger((entry) => {
+					for (const name of cases) {
+						const quoting = name.endsWith("quoting") || name === "quoting-twice" ? `> <!-- pi2:${ids.exact} --> <!-- pi2:${ids.recorded} -->\n\n` : "";
+						const id = ids[name] = intentId(`comment:${name}`, action), body = bodyFor(`${quoting}A note: ${name}.`, `comment:${name}`, action);
+						const recorded = name.startsWith("recorded");
+						if (name === "exact" || name === "recorded" || name === "quoting" || name === "recorded-quoting") made[`${action} ${name}`] = add(body);
+						if (name === "quoting-twice") { add(body); add(body); }
+						if (name === "changed") add(body.replace("A note", "An edited note"));
+						if (name === "quoted") add(`> ${body.replaceAll("\n", "\n> ")}\n\nQuoted.`);
+						if (name === "twice" || name === "recorded-copy") { add(body); add(body); }
+						// The recorded address is not this item's comment: an exact copy here does not stand in for it.
+						const url = name === "recorded" || name === "recorded-quoting" ? made[`${action} ${name}`] : name === "recorded-copy" ? comments.at(-1).url : name === "recorded-elsewhere" ? (add(body), address(500)) : undefined;
+						// An unresolved write that recorded its address, as an unknown one recovered by observation.
+						entry.intents[id] = { id, action, args: { by: who, number, role: "note", body, summary: `commenting on #${number}` }, at: 1, state: recorded ? "unknown" : "pending", origin: bOrigin, ...(url === undefined ? {} : { result: { url } }) };
+					}
+				});
+				changeStandIn((whole) => { item(whole).comments = comments; });
+				const before = JSON.stringify(repos()[bName]), gh = started();
+				from = calls().length;
+				await reconcileGithubList(liveB, "active");
+				assert.ok(calls().slice(from).every(({ args }) => args[1] === "view" || args[1] === "list"), "recovery only looks");
+				assert.ok(calls().slice(from).some(({ args }) => args.join(" ") === [pull ? "pr" : "issue", "view", String(number), "--repo", bName, "--json", "comments"].join(" ")));
+				assert.notEqual(started(), gh);
+				assert.equal(JSON.stringify(repos()[bName]), before, "nothing written");
+				const ledger = (await bEntry())!.intents;
+				assert.deepEqual(Object.fromEntries(cases.map((name) => [name, ledger[ids[name]!]?.state])), {
+					exact: "done", changed: "pending", quoted: "pending", missing: "pending", twice: "pending", recorded: "done", "recorded-copy": "done", "recorded-elsewhere": "unknown",
+					quoting: "done", "quoting-twice": "pending", "recorded-quoting": "done",
+				}, action);
+				assert.deepEqual(ledger[ids.quoting!]!.result, { url: made[`${action} quoting`] }, "the quoting comment's own address");
+				assert.deepEqual(ledger[ids.exact!]!.result, { url: made[`${action} exact`] }, "the genuine comment's own address");
+				assert.deepEqual(ledger[ids.recorded!]!.result, { url: made[`${action} recorded`] });
+				assert.equal(ledger[ids.exact!]!.created, undefined, "a look's find is no direct evidence");
+				// Read as a work item by the same rule (#1624): the two copies with no address are neither pi²'s, as recovery
+				// leaves that write unresolved, and of the recorded one's copies only the one at its address is.
+				if (!pull) {
+					const read = issueItem({ ...item({ repos: repos() }), labels: [] }, ledger);
+					assert.deepEqual(read.notes.map(({ by }) => by.kind), ["agent", "person", "person", "person", "person", "agent", "person", "agent", "person", "agent", "person", "person", "agent"]);
+				} else {
+					// The same rule on a pull request, read with these notes as findings: the recovered ones, and only those, are pi²'s.
+					const asFindings = Object.fromEntries(Object.entries(ledger).map(([id, intent]) => [id, { ...intent, args: { ...intent.args, role: "review", verdict: "comment", agentName: "list-b-agent" } }]));
+					const pullRead = pullOf({ ...item({ repos: repos() }), comments }, asFindings, undefined);
+					assert.deepEqual(pullRead.findings.map(({ url }) => url), [made[`${action} exact`], made[`${action} recorded`], comments[7].url, made[`${action} quoting`], made[`${action} recorded-quoting`]]);
+				}
+				await seedLedger((entry) => { for (const name of cases) delete entry.intents[ids[name]!]; });
+			}
+			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(kept); });
+			assert.equal(JSON.stringify(repos()[bName]), kept);
+		}
+		step("a comment's recovery confirms only its recorded address or its one exact text; a quote, changed text, a miss or two copies stay unresolved and are not written again (#1624)");
 
 		const unchangedB = JSON.stringify(repos()[bName]);
 		const beforeRevoked = started();
@@ -3524,7 +4283,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const copied = repos()[bName]!.issues.find((issue) => issue.number === 11)!;
 			changeStandIn((whole) => { whole.repos[bName].issues.push({ ...copied, number: 90, title: "Copied", url: `https://github.com/${bName}/issues/90` }); });
 			await readGithubList(await resolve(bList), true);
-			assert.deepEqual(buckets()[bName].issues.find((issue: any) => issue.id === 90).filedBy, bAuthor);
+			assert.deepEqual(buckets()[bName].issues.find((issue: any) => issue.id === 90).filedBy, person, "the copy is not pi²'s filing (#1624)");
+			assert.deepEqual(buckets()[bName].issues.find((issue: any) => issue.id === 11).filedBy, bAuthor, "the issue the create answered is");
 			assert.equal(await authorOf("issue", 90), "unknown");
 			assert.equal(await authorOf("issue", 14), "unknown");
 			assert.ok(!disk().includes("\"created\":"), "the evidence stays out of the listing");
@@ -3990,7 +4750,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					doc.lists = { ...doc.lists, [bList]: { repository: bRepo, projectId: top, owner, openedBy: {}, settledAt: t1, intents } };
 				});
 				await ledgerB({
-					[opened]: doubt(opened, "pr.create", { head: "feature-d", base: "main", title: "D", body: "D", openedBy: 303 }),
+					[opened]: doubt(opened, "pr.create", { head: "feature-d", base: "main", title: "D", body: `D\n\n<!-- pi2:${opened} -->`, openedBy: 303 }),
 					[missed]: doubt(missed, "issue.create", { title: "Missed" }, { state: "unknown" }),
 					[refusedId]: doubt(refusedId, "issue.create", {}, { state: "unknown", result: { error: "refused here" } }),
 					[otherId]: doubt(otherId, "issue.create", {}, { origin: { ...bOrigin, owner: inherits } }),
@@ -4026,7 +4786,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				await harness.close(context);
 				await reopenWriterHarness();
 				await listingFeature.start!();
-				const prLook = ["pr", "list", "--repo", bName, "--state", "all", "--head", "feature-d", "--limit", "30", "--json", "number,body,url"];
+				const prLook = ["pr", "list", "--repo", bName, "--state", "all", "--head", "feature-d", "--limit", "30", "--json", "number,title,body,url"];
 				const cwd = realpathSync(home), bytes = disk(), reply = JSON.stringify(aReply()), projectsWere = JSON.stringify((await journal()).projects);
 				const was = JSON.parse(seeded).lists[bList];
 				let from = calls().length;
@@ -4048,7 +4808,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 
 				const lateIssue = { ...repos()[bName]!.issues[0], number: 13, title: "Late", body: `Late\n\n<!-- pi2:${late} -->`, url: `https://github.com/${bName}/issues/13` };
 				changeStandIn((whole) => { whole.repos[bName].issues.push(lateIssue); });
-				const lateOnly = () => ledgerB({ [late]: doubt(late, "issue.create", { title: "Late" }) });
+				const lateOnly = () => ledgerB({ [late]: doubt(late, "issue.create", { title: "Late", body: lateIssue.body }) });
 				for (const [name, change, undo] of [
 					["approval-lost", async () => { approval = false; }, async () => { approval = true; }],
 					["reattached", () => setTeam((row) => { row.list = bRepo; }), detach],
