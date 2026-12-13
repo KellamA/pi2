@@ -1,0 +1,273 @@
+// A real checked listing and wake ticket over isolated SQLite and the two-repository gh stand-in. No engine process.
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import type { Tx } from "@earendil-works/pi-durable";
+import { CheckSeen } from "../src/checks.ts";
+import type { Host } from "../src/extensions.ts";
+import type { Engine } from "../src/features.ts";
+import { Github, type GithubDoc, github, githubWorkSiteDigestIn, readGithubList, resolveGithubListIn } from "../src/github.ts";
+import { Projects, projects } from "../src/projects.ts";
+import { Teams } from "../src/teams.ts";
+import { wireUsage } from "../src/usage.ts";
+import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
+import { saveWakeupIn, wakeKind, Wakeups } from "../src/wakeups.ts";
+import { wakes, Wakes } from "../src/wakes.ts";
+import type { WorkWakeSpec } from "../src/workeventdelta.ts";
+import { githubWorkWakeSource as source } from "../src/workeventgithub.ts";
+import { registerWorkWakeKind } from "../src/workevents.ts";
+import { lead, projectId, projectIn, scope, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
+
+const a = { owner: "example", name: "work-a" }, b = { owner: "example", name: "work-b" };
+const aName = `${a.owner}/${a.name}`, bName = `${b.owner}/${b.name}`, list = `gh:${bName}`;
+const spec: WorkWakeSpec = { list, events: ["itemOpened", "pullOpened", "labelAdded"] };
+const numbersOnly: WorkWakeSpec = { list, events: ["itemOpened"] };
+const label = (id: string, name = "PRIVATE_LABEL") => ({ id, name, color: "ededed" });
+const signal = () => new AbortController().signal;
+const shellWord = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ commit, read, preview, restart }) => {
+	assert.equal(wakeKind("work"), undefined, "importing does not register the kind");
+	const home = realpathSync(process.env.PI2_HOME!);
+	const folder = join(home, "team"), moved = join(home, "moved");
+	mkdirSync(folder);
+	mkdirSync(moved);
+	const state = join(home, "stand-in.json"), shim = join(home, "gh");
+	const openIssue = `issue list --repo ${bName} --state open`;
+	writeFileSync(shim, `#!/bin/sh\nGH_STAND_IN_STATE=${shellWord(state)} exec ${shellWord(process.execPath)} ${shellWord(join(import.meta.dirname, "gh-stand-in.mjs"))} "$@"\n`, { mode: 0o700 });
+	const previous = process.env.PI2_GH;
+	process.env.PI2_GH = shim;
+	let now = Date.now();
+	t.mock.method(Date, "now", () => now);
+	const advance = () => { now += 61_000; };
+	const item = (repo: string, number: number, labels: object[] = [], kind = "issue") => ({
+		number, state: "OPEN", title: "PRIVATE_TITLE", body: "PRIVATE_BODY", author: { login: "PRIVATE_LOGIN" }, authorAssociation: "OWNER",
+		url: `https://github.com/${repo}/${kind === "issue" ? "issues" : "pull"}/${number}`, labels,
+		createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString(), headRefName: "feature", baseRefName: "main",
+	});
+	const repo = (issues: ReturnType<typeof item>[]) => ({ defaultBranch: "main", issues, pulls: [] as ReturnType<typeof item>[] });
+	const repos = { [aName]: repo([item(aName, 7)]), [bName]: repo([item(bName, 7, [label("LA_original")])]) };
+	const keep = (options: object = {}) => {
+		writeFileSync(`${state}.new`, JSON.stringify({ repos, delay: "0-0", ...options }));
+		renameSync(`${state}.new`, state);
+	};
+	keep();
+	const calls = (): { args: string[]; cwd: string }[] => existsSync(`${state}.log`)
+		? readFileSync(`${state}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+	function batch(from: number, name = bName, cwd = folder) {
+		const added = calls().slice(from);
+		assert.equal(added.length, 4, "one normal listing batch and nothing else");
+		for (const call of added) {
+			assert.ok(call.args[0] === "issue" || call.args[0] === "pr");
+			assert.deepEqual(call.args.slice(1, 4), ["list", "--repo", name]);
+			assert.equal(call.cwd, cwd);
+		}
+	}
+	function hold(name: string) {
+		keep({ block: { match: openIssue, when: "before", name } });
+		return {
+			async entered() {
+				const until = performance.now() + 60_000;
+				while (!existsSync(`${state}.blocked.${name}`)) {
+					assert.ok(performance.now() < until, "stand-in did not enter its read");
+					await pause(5);
+				}
+			},
+			release: () => writeFileSync(`${state}.release.${name}`, ""),
+		};
+	}
+
+	try {
+		const ids = await commit(projectIn);
+		await commit(async (tx) => {
+			Object.assign((await tx.doc(Projects)).projects[projectId]!, { repository: a, folder: home });
+			await teamIn(tx, ids, { list: b, folder });
+			const origin = { projectId, list, owner: team };
+			(await tx.doc(Github) as unknown as GithubDoc).lists = { [list]: { projectId, owner: team, repository: b, openedBy: {}, intents: {
+				seen: { id: "seen", action: "issue.create", state: "done", at: 1, args: {}, origin, result: { number: 7 }, created: { repository: b, kind: "issue", number: 7, author: "agent" } },
+			} } };
+		});
+		await preview();
+		const host = { ready: new Promise(() => {}) } as Host;
+		const engine = { home, harness: read, context: () => context, broadcast() {}, log() {} } as unknown as Engine;
+		// Runtime calls are stand-ins; leave the GitHub feature's background observers and timers unstarted.
+		await projects(host, engine).start!();
+		wakes(host, engine);
+		let onGithubCommit: (() => void) | undefined;
+		const backend = new Proxy(read(), { get(_unused, key) {
+			const current = read();
+			if (key === "commit") return async <T>(fn: (tx: Tx) => Promise<T>) => {
+				const result = await commit(fn);
+				onGithubCommit?.();
+				onGithubCommit = undefined;
+				return result;
+			};
+			const value = Reflect.get(current, key, current);
+			return typeof value === "function" ? value.bind(current) : value;
+		} });
+		github(host, { ...engine, harness: () => backend });
+		registerWorkWakeKind(source); // This fixture alone, not a production activation.
+		const target = { ...scope, lead, conversationId: ids.current };
+		const bind = (input = spec, to = target) => commit((tx) => source.bindIn(tx, input, to));
+		const site = await commit((tx) => resolveGithubListIn(tx, projectId, list));
+		const bound = await bind();
+		const plain = await bind(numbersOnly);
+		const siteDigest = () => commit((tx) => githubWorkSiteDigestIn(tx, site));
+		const seen = async () => (await read().snapshot(CheckSeen, context))?.items[wake.id];
+		const last = async () => (await read().snapshot(Wakeups, context))?.items[wake.id]?.lastRun?.outcome;
+		const queue = async () => (await read().snapshot(Wakes, context))?.arrived[ids.current] ?? [];
+		const makeRunner = () => {
+			wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host, log() {}, stopping: () => false });
+			return createWakeRunner({ commit, snapshot: (token) => read().snapshot(token, context) }, () => {}, finishRunIn);
+		};
+		let runner = makeRunner();
+		const { wakeup: wake } = await commit((tx) => saveWakeupIn(tx, {
+			...scope, kind: "work", title: "PRIVATE_WAKE_TITLE", words: "PRIVATE_WORDS", spec, every: 5, on: true, tell: "fired",
+		}));
+		const run = async () => {
+			const reserved = await runner.reserve(wake);
+			assert.ok(reserved.ok, JSON.stringify(reserved));
+			assert.deepEqual(await runner.dispatch(reserved.ticket), { ok: true });
+		};
+
+		await t.test("only the exact GitHub list and current lead bind; same number is scoped to its repo", async () => {
+			assert.equal(bound.digest, await siteDigest());
+			assert.ok(Object.isFrozen(bound) && Object.isFrozen(bound.handle));
+			assert.deepEqual(bound.handle, {}, "the pinned site is not exposed by the handle");
+			for (const asked of [bName, ` ${list}`, list.toUpperCase(), `gh:EXAMPLE/${b.name}`, `pi2:${team}`, `gh:${aName}`])
+				await assert.rejects(bind({ ...spec, list: asked }), /^Error: Choose a work list this lead can read\.$/);
+			await assert.rejects(bind(spec, { ...target, lead: top }), /this lead can read/);
+			await assert.rejects(bind(spec, { ...target, conversationId: ids.earlier }), /this lead can read/);
+			assert.deepEqual(await source.read({ ...bound, handle: {} }, signal()), { state: "failed" });
+			assert.deepEqual(await source.read({ ...bound, digest: "different" }, signal()), { state: "failed" });
+			assert.deepEqual(await source.read(bound, AbortSignal.abort()), { state: "failed" });
+			assert.equal(calls().length, 0, "binding and refused reads do not poll");
+			const other = await bind({ ...spec, list: `gh:${aName}` }, { projectId, team: projectId, lead: top, conversationId: ids.root });
+			assert.notEqual(other.digest, bound.digest);
+			assert.deepEqual(await source.read(other, signal()), { state: "complete", rows: [{ kind: "issue", number: 7, labels: [] }] });
+			batch(0, aName, home);
+		});
+
+		await t.test("one coalesced poll, a quiet first baseline, and abort during that poll", async () => {
+			const count = calls().length;
+			const gate = hold("coalesced"), polling = run();
+			const abort = new AbortController();
+			let joined: ReturnType<typeof source.read> | undefined;
+			try {
+				await gate.entered();
+				const backendGate = new Promise<void>((resolve) => { onGithubCommit = resolve; });
+				joined = source.read(bound, abort.signal);
+				// The second reader has passed the separate pre-read reach commit and entered the backend.
+				await Promise.race([backendGate, joined.then(() => assert.fail("second reader never reached GitHub's listing"))]);
+				abort.abort();
+			} finally { gate.release(); await polling; }
+			assert.deepEqual(await joined, { state: "failed" });
+			batch(count);
+			assert.equal(await last(), "nothing");
+			assert.deepEqual(await queue(), []);
+			assert.deepEqual((await seen())?.workSeen, { opened: ['["issue",7]'], labels: ['["issue",7,"LA_original"]'] });
+			assert.deepEqual(await source.read(bound, signal()), { state: "complete", rows: [{ kind: "issue", number: 7, opener: { recorded: "agent" }, labels: [{ id: "LA_original" }] }] });
+			assert.equal(calls().length, count + 4, "a warm read does not poll");
+		});
+
+		await t.test("durable baseline survives reopen; names and label actors are not inferred", async () => {
+			const baseline = await seen();
+			await restart();
+			runner = makeRunner();
+			assert.deepEqual(await seen(), baseline);
+			advance();
+			repos[bName]!.issues[0] = item(bName, 7, [label("LA_original", "PRIVATE_RENAMED")]);
+			keep();
+			await run();
+			assert.equal(await last(), "nothing", "renaming an immutable label does not add one");
+			assert.deepEqual(await queue(), []);
+			assert.deepEqual(await seen(), baseline);
+			advance();
+			repos[bName]!.issues[0]!.labels.push(label("LA_new", "PRIVATE_RENAMED"));
+			repos[bName]!.issues.push(item(bName, 8));
+			repos[bName]!.pulls.push(item(bName, 9, [], "pull"));
+			keep();
+			await run();
+			assert.equal(await last(), "found");
+			assert.deepEqual((await queue()).map(({ workEvents }) => workEvents), [[
+				{ kind: "itemOpened", list, number: 8, author: "unknown" },
+				{ kind: "labelAdded", list, number: 7, author: "unknown" },
+				{ kind: "pullOpened", list, number: 9, author: "unknown" },
+			]]);
+			assert.doesNotMatch(JSON.stringify(await queue()), /PRIVATE_|LA_original|LA_new/);
+		});
+
+		await t.test("partial and failed warm reads cannot advance the baseline", async () => {
+			const before = await seen(), waiting = await queue();
+			repos[bName]!.issues.push(item(bName, 10, [{ name: "PRIVATE_NO_ID" }]));
+			keep();
+			await readGithubList(site, true); // The ordinary listing refresh warms an incomplete observation.
+			let count = calls().length;
+			assert.deepEqual(await source.read(bound, signal()), { state: "partial" });
+			const without = await source.read(plain, signal());
+			assert.equal(without.state, "complete");
+			assert.ok(without.rows.some(({ number }) => number === 10) && without.rows.every((row) => !("labels" in row)));
+			await run();
+			assert.equal(await last(), "failed");
+			assert.deepEqual(await seen(), before);
+			assert.equal(calls().length, count, "no query to fill in missing label ids");
+			keep({ fail: { match: `pr list --repo ${bName} --state open`, kind: "unreachable" } });
+			await assert.rejects(readGithubList(site, true), { kind: "unreachable" });
+			keep();
+			count = calls().length;
+			assert.deepEqual(await source.read(plain, signal()), { state: "failed" });
+			await run();
+			assert.equal(await last(), "failed");
+			assert.deepEqual(await seen(), before);
+			assert.deepEqual(await queue(), waiting);
+			assert.equal(calls().length, count, "a warm cached listing cannot stand for a failed observation");
+		});
+
+		await t.test("site or reach drift before reading refuses without polling; drift in flight fails the final gate", async () => {
+			const before = await seen(), waiting = await queue();
+			const setFolder = (value: string) => commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[team]!.folder = value; });
+			const freeze = (value: boolean) => commit(async (tx) => {
+				Object.assign((await tx.doc(Teams)).projects[projectId]!, { frozenConversations: value ? { [ids.current]: true } : {} });
+			});
+			advance();
+			const count = calls().length;
+			await setFolder(moved);
+			assert.notEqual((await bind()).digest, bound.digest);
+			assert.deepEqual(await source.read(bound, signal()), { state: "failed" });
+			await setFolder(folder);
+			await freeze(true);
+			assert.equal(await siteDigest(), bound.digest, "the same checked site is not enough to prove the lead's reach");
+			await assert.rejects(bind(), /this lead can read/);
+			assert.deepEqual(await source.read(bound, signal()), { state: "failed" });
+			assert.equal(calls().length, count);
+			await freeze(false);
+			repos[bName]!.issues.at(-1)!.labels = [];
+			keep();
+			await run(); // A complete read also clears the two earlier failures.
+			assert.equal(await last(), "found", "#10 was not consumed by a partial or failed read");
+			assert.deepEqual((await queue()).slice(waiting.length).map(({ workEvents }) => workEvents), [[{ kind: "itemOpened", list, number: 10, author: "unknown" }]]);
+			assert.notDeepEqual(await seen(), before);
+
+			advance();
+			const complete = await seen(), queued = await queue(), from = calls().length;
+			repos[bName]!.issues.push(item(bName, 11));
+			const gate = hold("reach-drift"), polling = run();
+			try { await gate.entered(); await freeze(true); } // Can commit while gh is still blocked.
+			finally { gate.release(); await polling; }
+			batch(from);
+			assert.equal(await last(), "failed");
+			assert.deepEqual(await seen(), complete);
+			assert.deepEqual(await queue(), queued);
+			await freeze(false);
+			await run();
+			assert.equal(await last(), "found", "the discarded poll did not consume #11");
+			assert.equal(calls().length, from + 4);
+		});
+	} finally {
+		if (previous === undefined) delete process.env.PI2_GH;
+		else process.env.PI2_GH = previous;
+	}
+}));
