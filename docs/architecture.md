@@ -723,7 +723,7 @@ What reads the log goes by its wording, not by the start of a line: the app's "e
 
 ## Known limits
 
-- pi durable is marked experimental. The engine pins version 1.5.2 exactly, and patches a few of its files as it is installed (`engine/scripts/patch-dependencies.ts`), among them its retry of a failed model request, so that a provider's rate limit is waited for ([limits.md](limits.md#when-a-limit-is-reached)).
+- pi durable is marked experimental. The engine pins version 1.5.2 exactly, and patches a few of its files as it is installed (`engine/scripts/patch-dependencies.ts`), among them its retry of a failed model request, so that a provider's rate limit is waited for ([limits.md](limits.md#when-a-limit-is-reached)), and a commit's `tx.hasDoc()`, which asks whether a session singleton exists without creating it (`engine/scripts/patch-documents.ts`, #1642).
 - Approvals wait inside the running engine and are asked again after a restart. pi durable ends a waiting call after five crashes in a row.
 - Whether a subscription may be used from a third-party app is up to each provider's terms.
 - A background command's output is kept in memory only, its last 128 KB, and is gone when the engine stops. See [background.md](background.md).

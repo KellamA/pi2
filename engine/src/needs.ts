@@ -209,7 +209,12 @@ export type AnswerResult = Record<string, never> | { held: true; limit: LimitRea
  */
 export type AnswerHandler<K extends StoredKind> = (tx: Tx, need: Extract<AnyStoredNeed, { kind: K }>, answer: Extract<NeedAnswer, { kind: K }>, prepared?: unknown) => Promise<AnswerOutcome | undefined>;
 export type PreparedAnswer = { value: unknown; settle(committed: boolean): Promise<void> };
-type AnswerPreparer<K extends StoredKind> = (need: Extract<AnyStoredNeed, { kind: K }>, answer: NeedAnswer, device?: string) => Promise<PreparedAnswer | undefined> | undefined;
+/**
+ * `device`: the answering device's id, given as a string or with a proof. `proof`: the very `NeedDeviceProof` `claim` was
+ * given and has just checked, the same object, only when the answer came with one (`needs.answer`'s `deviceProofOf`):
+ * a device's id alone never gives a preparer one. It is live, for the preparation's own checks, and never stored.
+ */
+type AnswerPreparer<K extends StoredKind> = (need: Extract<AnyStoredNeed, { kind: K }>, answer: NeedAnswer, device?: string, proof?: NeedDeviceProof) => Promise<PreparedAnswer | undefined> | undefined;
 /**
  * A paired device's proof for its answer to a stored card (15.13, piece 13 parts 5b and 5c1), built by `needs.answer`
  * (`deviceProofOf`) from the one authenticated client that sent the answer, with the standing remote.ts wires, so that
@@ -544,7 +549,8 @@ function checkStored(need: AnyStoredNeed, answer: NeedAnswer): void {
  * device's answer (`deviceProofOf`). With a proof, a stored card is proved, its device's standing then the card as committed, after any
  * other claim of it ends and before a preparer or a changed reading is told anything, and again in the commit that
  * takes it, before the answer's form is checked or its handler runs, for Leave as for Start. Any failure answers GONE
- * and leaves the card as it was; what a preparer made is settled as not committed.
+ * and leaves the card as it was; what a preparer made is settled as not committed. The kind's preparer is given that
+ * same proof, after it has been asked, so that it may ask it again in its own commits; a device's id alone gives none.
  */
 export async function claim(id: string, answer: NeedAnswer, from?: string | NeedDeviceProof): Promise<AnswerResult> {
 	if (wired === undefined || running === undefined) throw new Error("Needs you is not running");
@@ -605,7 +611,7 @@ export async function claim(id: string, answer: NeedAnswer, from?: string | Need
 			}, engine.context());
 			if (latest === undefined) throw new Error(GONE);
 			checkReading(latest);
-			const pending = prepare?.(structuredClone(latest) as never, answer, device);
+			const pending = prepare?.(structuredClone(latest) as never, answer, device, proof);
 			if (pending !== undefined) prepared = await pending;
 			else { release(); release = undefined; } // A disabled preparer does not add an await or serialize the old claim path.
 		}
@@ -1143,7 +1149,11 @@ function projectNeedItems(framing?: AskedInBy, doc = current, inbox = wired?.inb
 		const { id, projectId, conversationId, callId: _, createdAt, ...rest } = need;
 		// Earlier confirmations are private to the card handler; only the reading now asking is on the wire.
 		if (rest.kind === "limit") delete rest.confirmed;
-		return { ...base(id, conversationId, projectId, false, createdAt), ...rest } as NeedItem;
+		const frame = base(id, conversationId, projectId, false, createdAt);
+		// A limit on a team's own list is a device's to see only in its own stored project (`deviceSeesNeedIn`). A damaged card
+		// with none borrows no conversation's project, so the projection and the pushes leave out what claim answers as gone.
+		if ((projectId as unknown) == null && teamListOf(need) !== undefined) frame.projectId = null;
+		return { ...frame, ...rest } as NeedItem;
 	});
 	return [...waiting, ...stored].sort(oldestFirst);
 }
@@ -1438,11 +1448,17 @@ function deviceProofOf(client: Client): NeedDeviceProof {
  * is not seen. Every other card is sent whole, its `askedIn` aside, and so is seen.
  */
 export async function deviceSeesNeedIn(tx: Tx, need: Readonly<AnyStoredNeed>): Promise<boolean> {
-	if (need.kind !== "limit") return true;
+	const list = teamListOf(need);
+	if (list === undefined) return true;
+	return typeof need.projectId === "string" && await deviceSeesWorkListIn(tx, need.projectId, list);
+}
+
+/** The team's own list (`pi2:t-…`) a limit card's start is held on, if it is one. */
+function teamListOf(need: Readonly<AnyStoredNeed>): string | undefined {
+	if (need.kind !== "limit") return undefined;
 	const start: unknown = need.start;
 	const list = typeof start === "object" && start !== null && !Array.isArray(start) ? (start as { list?: unknown }).list : undefined;
-	if (typeof list !== "string" || !list.startsWith("pi2:t-")) return true;
-	return typeof need.projectId === "string" && await deviceSeesWorkListIn(tx, need.projectId, list);
+	return typeof list === "string" && list.startsWith("pi2:t-") ? list : undefined;
 }
 
 /** Whether project `id` exists, is not deleted, and (unless `archived` allows it) is not archived. */

@@ -1162,7 +1162,9 @@ class Phone {
 
 // ---- Sealed items from the mailbox, against a real store, through a restart (4.3)
 
-{
+// A function of its own, called where the block stood, to keep the module's top level small: grown past a size, it
+// crashed V8's Maglev on arm64 part way through the run (Check failed: is_int26(x), #1638).
+async function sealedItemsFromTheMailbox(): Promise<void> {
 	const folder = mkdtempSync(join(work, "store-"));
 	const phone = new Phone();
 	phone.id = `dev_${b64url(randomBytes(16))}`;
@@ -1447,6 +1449,7 @@ class Phone {
 	step("a suspension is stored in the same write as its entry in the log, never before it");
 	step(`the devices' log: a method it does not know is "unknown", every field cut short, refusals made one entry with a count, one device's flood of ${flood} pushes out neither another's entries nor its own pairing, and entries wait in memory but for urgent ones and a stop`);
 }
+await sealedItemsFromTheMailbox();
 
 // ---- #712's security read (#1088): a device checked again at the last moment, the rate of what the log records, what
 // the log keeps apart, a revocation owed to the relay, and an approval that reads otherwise than it runs
@@ -3221,7 +3224,8 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 // the next code when nothing is kept with it; with phones paired, nothing is forgotten on the relay's word, no code opens
 // and starting again is offered and works.
 
-{
+// A function of its own, as the sealed items' case above is, to keep the module's top level small (#1638).
+async function pairingTheRelayDoesNotKnow(): Promise<void> {
 	const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "unknown-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 	const at = "ws://127.0.0.1:9/v1";
 	const rewire = () => wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
@@ -3807,6 +3811,7 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	Object.assign(remoteHooks, saved);
 	await harness.close(context);
 }
+await pairingTheRelayDoesNotKnow();
 
 // ---- A new Face ID key against a real store (#786): the log's kept share, and the races of a save under way
 
@@ -5224,9 +5229,10 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
     const fixture = !client?.device && params.wireFixture;
     // A held assignment's limit card on a list, and a team's list changed, each in a commit of its own (#1383 part 5c1).
     if (fixture?.limitCard) return engine.harness().commit(async (tx) => {
-      const { projectId, list, agentId } = fixture.limitCard;
+      // A card to start (#1383 part 5d3) names its own item, title and options, and the list's lead's conversation as its parent.
+      const { projectId, list, agentId, work = 2, title = "Held team work", parent, options = {} } = fixture.limitCard;
       const conversationId = (await tx.doc(Projects)).projects[projectId].conversation;
-      const start = { by: { kind: "person" }, agentId, agentName: "Forge", kind: "assign", list, parent: conversationId, chat: null, work: 2, title: "Held team work", task: "", options: {} };
+      const start = { by: { kind: "person" }, agentId, agentName: "Forge", kind: "assign", list, parent: parent ?? conversationId, chat: null, work, title, task: parent === undefined ? "" : "Work #" + work + ": " + title, options };
       const limit = { id: "fixture-reading-" + list, limit: "dailySpend", reason: "The fixture's limit", provider: null, window: null, used: 2, max: 1, resetsAt: null };
       return { id: (await putNeed(tx, { kind: "limit", projectId, conversationId, callId: null, start, limit })).id };
     }, engine.context());
@@ -5802,7 +5808,9 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		for (const [method, summary] of [["inbox.decide", "Answered an approval"], ["inbox.answer", "Answered a question"]]) {
 			const entries = await logOf(method!);
 			assert.deepEqual([...new Set(entries.map((entry) => entry.path))].sort(), ["mailbox", "relay"], `${method}: logged on both paths`);
-			assert.deepEqual([...new Set(entries.map(({ summary, labels, outcome }) => JSON.stringify({ summary, labels, outcome })))], [JSON.stringify({ summary, outcome: "failed" })], `${method}: hidden, missing and seen alike, the generic line`);
+			// Its targets and reason too, as for `needs.answer` below (#1631's read, N1): a kind's reason or a project kept for
+			// the card it may see, and not for the hidden one, would tell the two apart.
+			assert.deepEqual([...new Set(entries.map(({ summary, labels, logTargets, why, outcome }) => JSON.stringify({ summary, labels, logTargets, why, outcome })))], [JSON.stringify({ summary, outcome: "failed" })], `${method}: hidden, missing and seen alike, the generic line, no target or reason kept`);
 		}
 		// The team's list changed after the card was shown: the commit's reading decides, and changed back, it is seen again.
 		await wireFixture({ teamList: { projectId: shop, team: web, list: "above" } });
@@ -5827,9 +5835,136 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			assert.deepEqual(entry.labels, [{ kind: "projectName", value: shopName }]);
 		}
 		step("a held assignment's limit card on a team list a phone may not see, or no longer may, is refused as gone to its Leave and Start Anyway, live and from the mailbox, and left waiting; one it may see is left as before");
+		// Start Anyway on a held assignment's card on a team list the phone may see (#1383 part 5d3), live and from the Outbox:
+		// the actual handler prepares it with the device's own proof and launches it in the commit that takes the card, once.
+		// Its exact card goes, its own item is taken by its own sub-chat under the list's lead, and nothing else moves; the same
+		// answer again, by either path, finds the card gone and starts nothing more.
+		const startAnyway = { kind: "limit", start: true };
+		const itemsOnMac = async () => (await itsMac.call("work.list", target)).items as any[];
+		const itemOnMac = async (id: number) => (await itemsOnMac()).find((item) => item.id === id);
+		const viaLive = "Started from the phone", viaOutbox = "Started from the Outbox";
+		const fileOn = async (title: string) => (await phone.ask("work.create", { ...target, title })).result.id as number;
+		const liveItem = await fileOn(viaLive), outboxItem = await fileOn(viaOutbox);
+		const cardFor = async (work: number, title: string) => (await wireFixture({ limitCard: { projectId: shop, list: target.list, agentId: forge, work, title, parent: scoutChat, options: { worktree: false } } })).id as string;
+		const liveCard = await cardFor(liveItem, viaLive), outboxCard = await cardFor(outboxItem, viaOutbox);
+		assert.deepEqual(await onPhone(), [liveCard, outboxCard], "both cards on the list the phone may see");
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone, liveCard, outboxCard]);
+		const itemTwo = await itemOnMac(2);
+		const subChats = () => ((itsMac.events.library?.conversations ?? []) as any[]).filter((row) => row.parent === scoutChat).map((row) => row.id as number);
+		const subChatsBefore = new Set(subChats());
+		const newSubChats = () => subChats().filter((id) => !subChatsBefore.has(id)).sort((a, b) => a - b);
+		const startedBy = async (id: number, title: string) => {
+			const item = await itemOnMac(id);
+			assert.equal(item?.state, "in_progress", `#${id} taken`);
+			assert.equal(item.takenBy?.agentId, forge, `#${id} by the card's agent`);
+			const child = item.takenBy.conversationId as number;
+			const row = await itsMac.until(`the sub-chat of #${id}`, () => ((itsMac.events.library?.conversations ?? []) as any[]).find((one) => one.id === child));
+			assert.deepEqual([row.parent, row.title, row.agentId, row.projectId], [scoutChat, title, forge, shop], `#${id}'s sub-chat, under the list's lead`);
+			return child;
+		};
+		const told = itsMac.devicesEvents.length;
+		assert.deepEqual((await phone.ask("needs.answer", { id: liveCard, answer: startAnyway })).result, {}, "the phone's Start Anyway taken");
+		const liveChild = await startedBy(liveItem, viaLive);
+		assert.equal((await itemOnMac(outboxItem))?.takenBy, null, "the other card's item not started");
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone, outboxCard], "only its own card claimed");
+		assert.deepEqual(await onPhone(), [outboxCard]);
+		const projectNamed = `Answered under Needs you in project ${shop.slice(0, 8)}`;
+		assert.equal((await itsMac.notice("widening", told)).text, projectNamed, "the Mac is told of the start");
+		assert.deepEqual(await mailbox(second, "needs.answer", { id: outboxCard, answer: startAnyway }), { outcome: "done", why: undefined }, "the Outbox's Start Anyway taken");
+		const outboxChild = await startedBy(outboxItem, viaOutbox);
+		assert.notEqual(outboxChild, liveChild);
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone], "both cards claimed, the hidden ones still waiting");
+		assert.deepEqual(await onPhone(), []);
+		// The same answers again, live and from the Outbox, each to both cards: gone, and nothing more started.
+		for (const id of [liveCard, outboxCard]) {
+			assert.equal((await phone.ask("needs.answer", { id, answer: startAnyway })).error, absent1383, `Start Anyway again on ${id}`);
+			assert.deepEqual(await mailbox(second, "needs.answer", { id, answer: startAnyway }), { outcome: "failed", why: absent1383 }, `and from the Outbox on ${id}`);
+		}
+		assert.equal(await startedBy(liveItem, viaLive), liveChild, "the phone's item keeps its one sub-chat");
+		assert.equal(await startedBy(outboxItem, viaOutbox), outboxChild, "the Outbox's item keeps its one sub-chat");
+		assert.deepEqual(await itemOnMac(2), itemTwo, "an item no card named is as it was");
+		assert.deepEqual((await itemsOnMac()).filter((item) => item.state === "in_progress").map((item) => item.id).sort(), [2, liveItem, outboxItem].sort());
+		assert.deepEqual(newSubChats(), [liveChild, outboxChild].sort((a, b) => a - b), "one sub-chat for each start, no more");
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone]);
+		const onPhoneList = await until("both starts on the phone's list", () => {
+			const items = wireWork()?.lists?.[target.list] as any[] | undefined;
+			return [liveItem, outboxItem].every((id) => items?.find((item) => item.id === id)?.state === "in_progress") ? items : undefined;
+		}, { over: ended });
+		assert.deepEqual(onPhoneList.map((item: any) => item.id).sort(), ((await phone.ask("work.list", target)).result.items as any[]).map((item) => item.id).sort());
+		// The devices' log: the two starts are kept as taken and widening, naming the card's project, one by each path, beside
+		// the two Leaves; every answer that found a card gone is the same generic line as before.
+		const answeredAfter = await logOf("needs.answer");
+		const startsTaken = answeredAfter.filter((entry) => entry.outcome === "done" && entry.widens === true);
+		assert.deepEqual(startsTaken.map((entry) => entry.path).sort(), ["mailbox", "relay"], "one start by each path");
+		for (const entry of startsTaken) {
+			assert.equal(entry.summary, projectNamed, `the started card's project, by ${entry.path}`);
+			assert.deepEqual(entry.labels, [{ kind: "projectName", value: shopName }]);
+		}
+		assert.equal(answeredAfter.filter((entry) => entry.outcome === "done").length, 4, "the two Leaves and the two starts, no more");
+		assert.deepEqual([...new Set(answeredAfter.filter((entry) => entry.outcome !== "done").map(detail))], [JSON.stringify({ summary: "Answered under Needs you", outcome: "failed" })], "a repeated answer: the generic words, no project");
+		step("Start Anyway on a held assignment's limit card on a team list a phone may see, live and from the Outbox: the actual handler starts its own item once, under the list's lead, the card claimed; a repeated answer by either path is gone and starts nothing more");
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
 		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names only admitted lists by id; off refused while a lead is there");
+
+		// A stored question the phone may see, answered with `inbox.answer` (#1631's read, T3): its kind is that route's own, so
+		// the answer is proved as `needs.answer`'s is and then taken, live and from the mailbox, each once. It is a card of
+		// `needs_you`, stored, not one of the Inbox's own items, which hold a call and are answered as before.
+		const { id: askingChat } = await itsMac.call("conversation.create", { agentId: forge, model: { provider: "demo", modelId: "demo-1" } });
+		await itsMac.call("conversation.open", { id: askingChat });
+		const asking = () => itsMac.conversations.get(askingChat);
+		const idle = () => asking()?.state?.busy === false;
+		const wakesOf = () => (asking()?.items ?? []).filter((item: any) => item.kind === "marker" && String(item.text).startsWith("pi² woke the agent"));
+		const storedQuestions = () => ((itsMac.events.needs?.items ?? []) as any[]).filter((item) => item.kind === "question" && item.conversationId === askingChat);
+		// What `needs.answer` took before this, by whichever earlier step: none of it is taken here.
+		const needsTakenBefore = (await logOf("needs.answer")).filter((entry) => entry.outcome === "done").length;
+		const askStored = async (question: string) => {
+			await itsMac.call("submit", { id: askingChat, text: `/tool needs_you ${JSON.stringify({ action: "ask", question })}` });
+			const need = await itsMac.until(`the stored question “${question}”`, () => storedQuestions().find((item) => item.question === question));
+			await itsMac.until("its asker idle", idle);
+			return need;
+		};
+		const liveQuestion = await askStored("Ship the phone's build today?");
+		const queuedQuestion = await askStored("Ship the Outbox's build today?");
+		for (const need of [liveQuestion, queuedQuestion]) {
+			assert.equal(need.projectId, shop);
+			assert.match(need.id, /^n\d+$/, "a stored card's id");
+			assert.equal(need.blocking, false, "it holds no call");
+			assert.ok(!((itsMac.events.inbox?.items ?? []) as any[]).some((item) => item.id === need.id), "not among the Inbox's own items");
+		}
+		const questionsOnPhone = async () => ((await phone.ask("needs.list", { projectId: shop })).result.items as any[]).filter((item) => item.kind === "question" && item.conversationId === askingChat).map((item) => item.id);
+		assert.deepEqual(await questionsOnPhone(), [liveQuestion.id, queuedQuestion.id], "both sent to the phone");
+		const answerWords = "Yes, before noon";
+		const wokenWith = async (need: any, count: number) => {
+			await itsMac.until(`the agent woken for “${need.question}”`, () => wakesOf().length === count && idle());
+			assert.ok(String(wakesOf().at(-1).details?.wake?.text).endsWith(`The person answered your question “${need.question}”: ${answerWords}.`), "woken with the phone's words");
+		};
+		assert.deepEqual((await phone.ask("inbox.answer", { id: liveQuestion.id, text: answerWords })).result, {}, "the phone's live answer: taken");
+		await wokenWith(liveQuestion, 1);
+		assert.deepEqual(await mailbox(second, "inbox.answer", { id: queuedQuestion.id, text: answerWords }), { outcome: "done", why: undefined }, "the mailbox's answer: taken");
+		await wokenWith(queuedQuestion, 2);
+		assert.deepEqual(storedQuestions(), [], "both gone from the Mac");
+		assert.deepEqual(await questionsOnPhone(), [], "and from the phone");
+		// No second take, by any route or path: each as an id that is not there.
+		for (const need of [liveQuestion, queuedQuestion]) {
+			const again: [string, Record<string, unknown>][] = [["inbox.answer", { id: need.id, text: "Again" }], ["needs.answer", { id: need.id, answer: { kind: "question", text: "Again" } }]];
+			for (const [method, params] of again) {
+				assert.equal((await phone.ask(method, params)).error, absent1383, `${method} again on ${need.id}`);
+				assert.deepEqual(await mailbox(second, method, params), { outcome: "failed", why: absent1383 }, `${method} again on ${need.id} from the mailbox`);
+			}
+			await assert.rejects(itsMac.call("inbox.answer", { id: need.id, text: "Again" }), { message: absent1383 }, "nor the Mac's");
+		}
+		assert.equal(wakesOf().length, 2, "woken once for each answer");
+		// The devices' log: each taken answer once, by its path, in today's line; every second answer the generic failed one.
+		const inboxAnswered = await logOf("inbox.answer");
+		const inboxTaken = inboxAnswered.filter((entry) => entry.outcome === "done");
+		assert.deepEqual(inboxTaken.map((entry) => entry.path).sort(), ["mailbox", "relay"], "each taken answer logged once");
+		assert.deepEqual([...new Set(inboxTaken.map(detail))], [JSON.stringify({ summary: "Answered a question", outcome: "done" })], "today's line");
+		assert.deepEqual([...new Set(inboxAnswered.filter((entry) => entry.outcome !== "done").map(detail))], [JSON.stringify({ summary: "Answered a question", outcome: "failed" })], "inbox.answer not taken: the generic line");
+		const needsAnswered = await logOf("needs.answer");
+		assert.equal(needsAnswered.filter((entry) => entry.outcome === "done").length, needsTakenBefore, "no needs.answer taken here");
+		assert.deepEqual([...new Set(needsAnswered.filter((entry) => entry.outcome !== "done").map(detail))], [JSON.stringify({ summary: "Answered under Needs you", outcome: "failed" })], "needs.answer not taken: the generic line");
+		step("a stored question the phone may see, answered with inbox.answer live and from the mailbox: proved and taken once each, the agent woken once with the words, a second answer by any route gone, and today's line logged");
 
 		// Team result transcript projection, on the first live line and on an older page of the same real conversation.
 		const isTeam = (item: any) => item.kind === "tool" && item.name === "team" && !String(item.callId).startsWith("fixture-");
