@@ -191,7 +191,8 @@ if (group === "repo" && command === "view") {
 }
 switch (key) {
 	case "label list":
-		printJson(repoIn(peek()).labels.map((label) => pick(label, flags.json)));
+		// As gh does: the first `--limit` labels (30 unless given), so a repository with more answers cut short.
+		printJson(repoIn(peek()).labels.slice(0, Number(flags.limit ?? 30)).map((label) => pick(label, flags.json)));
 		process.exit(0);
 		break;
 	case "label create":

@@ -2181,7 +2181,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						'return args[1][1] === "edit" && result.error === null ? { error: ' + JSON.stringify(error) + ', stdout: "", stderr: "" } : result; }');
 				}
 				// A checked issue read (P4a2): something may happen just after a gh command answers, before its caller goes on.
-				if (admission === "issue" || admission === "backend" || admission === "note") source = source.replace('import { runOffThread } from "./offthread.ts";',
+				if (admission === "issue" || admission === "backend" || admission === "note" || admission === "labels") source = source.replace('import { runOffThread } from "./offthread.ts";',
 					'import { runOffThread as actual } from "./offthread.ts";\\n' +
 					'async function runOffThread(...args) { const result = await actual(...args); await globalThis.afterGh?.(args[1]); return result; }');
 				if (admission.startsWith("rebase-")) source = source.replace('return { issues: [...issues.values()].sort(byNumber.issues),',
@@ -2275,6 +2275,26 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							}
 							const issue = await checkedWrites.issue(at, one.number);
 							out.push({ number: issue.number, title: issue.title, url: issue.url, state: issue.state });
+						} catch (error) { out.push("refused" + (error.kind ? " (" + error.kind + ")" : "") + ": " + error.message); }
+						finally { globalThis.afterGh = undefined; }
+					}
+					reply = JSON.stringify(out);
+				}
+				else if (admission === "labels") {
+					// A checked read of label availability (P4c1), on the list each read names, as it is bound at that moment.
+					const out = [];
+					const drift = () => harness.commit(async tx => { (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own"; }, context);
+					for (const one of args.reads) {
+						if (one.folder !== undefined) {
+							await harness.commit(async tx => { (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].folder = one.folder; }, context);
+							continue;
+						}
+						try {
+							const at = await harness.commit(tx => resolveGithubListIn(tx, projectId, one.list ?? list), context);
+							if (one.drift === "before") await drift();
+							if (one.drift === "during") globalThis.afterGh = () => { globalThis.afterGh = undefined; return drift(); };
+							const told = await checkedWrites.labels(at, one.names);
+							out.push({ told: told.map(({ name, standing }) => [name, standing]), frozen: Object.isFrozen(told) && told.every(Object.isFrozen) });
 						} catch (error) { out.push("refused" + (error.kind ? " (" + error.kind + ")" : "") + ": " + error.message); }
 						finally { globalThis.afterGh = undefined; }
 					}
@@ -3063,6 +3083,82 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] !== "view" && args[1] !== "list"), [], "no write");
 			assert.deepEqual([JSON.stringify(repos()[bName]), JSON.stringify(repos()[aName]), JSON.stringify(await journal())], [bSaved, aSaved, ledgerBefore]);
 			step("checked issue reads and refreshes write nothing to GitHub or the journal");
+		}
+
+		{
+			// Label availability on a checked list (P4c1), in the writer's process: no caller in the engine yet.
+			type Told = { told: [string, string][]; frozen: boolean };
+			const reads = async (list: object[]) => JSON.parse(String(await writeResult("label.list", { reads: list }, "labels", "labels"))) as (Told | string)[];
+			const labelList = (repository = bName) => ["label", "list", "--repo", repository, "--limit", "1000", "--json", "name"];
+			const ran = (since: number) => calls().slice(since).map(({ args, cwd }) => [args, cwd]);
+			const told = (...pairs: [string, string][]): Told => ({ told: pairs, frozen: true });
+			const named = (...names: string[]) => names.map((name) => ({ name, color: "ededed", description: "Theirs" }));
+			const setLabels = (repository: string, labels: object[]) => changeStandIn((whole) => { whole.repos[repository].labels = labels; });
+			const bSaved = JSON.stringify(repos()[bName]), aSaved = JSON.stringify(repos()[aName]);
+			const ledgerBefore = JSON.stringify(await journal()), listed = disk(), first = calls().length;
+			const aFolder = (await resolve(aList)).cwd;
+			const wanted = ["agent", "in progress", "tier 1", "backlog", "__proto__", " agent"];
+			try {
+				setLabels(bName, named("agent", "In Progress", "tier 1", "triage"));
+				setLabels(aName, named("backlog"));
+				from = calls().length;
+				let out = await reads([{ names: wanted }, { names: ["backlog", "agent"], list: aList }, { names: ["agent"] }]);
+				assert.deepEqual(out, [
+					told(["agent", "present"], ["in progress", "clash"], ["tier 1", "present"], ["backlog", "absent"], ["__proto__", "absent"], [" agent", "absent"]),
+					told(["backlog", "present"], ["agent", "absent"]),
+					told(["agent", "present"]),
+				]);
+				assert.deepEqual(ran(from), [[labelList(), ownerFolder], [labelList(aName), aFolder], [labelList(), ownerFolder]], "each read asks again, by its own list's repository from its folder: nothing is kept by name");
+				step("a checked label read tells each exact name present, absent or clashing with another spelling, by its own list, asking every time");
+
+				const many = (count: number, ...extra: string[]) => [...named(...extra), ...Array.from({ length: count - extra.length }, (_, at) => ({ name: `filler ${at}`, color: "ededed", description: "" }))];
+				setLabels(bName, many(999, "agent"));
+				out = await reads([{ names: ["agent", "backlog"] }]);
+				assert.deepEqual(out, [told(["agent", "present"], ["backlog", "absent"])], "fewer than asked for is whole");
+				setLabels(bName, many(1000, "agent", "In Progress"));
+				out = await reads([{ names: ["agent", "in progress", "backlog"] }]);
+				assert.deepEqual(out, [told(["agent", "present"], ["in progress", "clash"], ["backlog", "unknown"])]);
+				setLabels(bName, [...many(1000), ...named("agent", "backlog")]);
+				out = await reads([{ names: ["agent", "backlog", "filler 3"] }]);
+				assert.deepEqual(out, [told(["agent", "unknown"], ["backlog", "unknown"], ["filler 3", "present"])], "a label past the first thousand is not told absent");
+				step("an answer as long as was asked for may be cut short: a name not in it is unknown, never absent, and no first page is taken as all");
+
+				from = calls().length;
+				out = await reads([{ names: [] }, { names: [""] }, { names: ["agent", "agent"] }, { names: [7] }, { names: "agent" }]);
+				assert.deepEqual(out, Array(5).fill("refused: The labels to look for must be distinct names, at least one."));
+				assert.deepEqual(ran(from), [], "no command for names it cannot look for");
+				const unreadable = "refused: GitHub did not give the repository's labels.";
+				for (const labels of [[{ color: "ededed" }, ...named("agent")], [...named("agent"), ...named("agent")], [{ name: "" }], [{ name: 7 }]]) {
+					setLabels(bName, labels);
+					assert.deepEqual(await reads([{ names: ["agent", "backlog"] }]), [unreadable], JSON.stringify(labels));
+				}
+				setLabels(bName, named("agent"));
+				changeStandIn((whole) => { whole.fail = { kind: "unreachable", match: labelList().join(" ") }; });
+				try { out = await reads([{ names: ["agent", "backlog"] }]); }
+				finally { clearGh(); }
+				assert.match(String(out[0]), /^refused \(unreachable\): /, "a failed read tells no name, absent least of all");
+				step("bad names start no command; a malformed, repeated or failed answer tells nothing");
+
+				const moved = join(folder, "labels-moved"), missing = join(folder, "labels-missing");
+				mkdirSync(moved);
+				from = calls().length;
+				try { out = await reads([{ folder: moved }, { names: ["agent"] }, { folder: missing }, { names: ["agent"] }]); }
+				finally { await setTeam((row) => { row.folder = ownerFolder; }); }
+				assert.deepEqual(out, [told(["agent", "present"]), "refused (unreachable): pi² cannot find this list's folder."]);
+				assert.deepEqual(ran(from), [[labelList(), moved]]);
+				for (const drift of ["before", "during"]) {
+					from = calls().length;
+					try { out = await reads([{ names: ["agent", "backlog"], drift }]); }
+					finally { await setTeam((row) => { row.list = bRepo; }); }
+					assert.deepEqual([out, ran(from)], [[`refused: Unknown list: ${bList}`], drift === "before" ? [] : [[labelList(), ownerFolder]]], `drift ${drift}`);
+				}
+				step("a checked label read runs in the list's folder as bound now; a missing folder or a binding changed before or during it answers nothing");
+			} finally {
+				changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
+			}
+			assert.deepEqual(calls().slice(first).filter(({ args }) => !(args[0] === "label" && args[1] === "list")), [], "no command but label list: nothing made, edited or forced");
+			assert.deepEqual([JSON.stringify(await journal()), disk()], [ledgerBefore, listed]);
+			step("checked label reads write nothing to GitHub, the journal or the listing");
 		}
 
 		{

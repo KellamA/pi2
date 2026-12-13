@@ -2507,7 +2507,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels };
 
 type ReconcileMode = "active" | "observation";
 
@@ -2547,6 +2547,69 @@ async function ensureLabels(project: Project): Promise<void> {
 		if (!have.has(label)) await gh(["label", "create", label, "--repo", name, "--color", color, "--description", description, "--force"], cwd, true);
 	}
 	labelled.add(name);
+}
+
+// ---- A checked list's labels (P4c1 of #1377): the model, and the one read built for it
+//
+// `ensureLabels` above is the flat path's alone. It takes a first page of 200 as every label the repository has,
+// remembers a repository by its name for the engine's life, and makes with --force, which restyles a label of the same
+// name made meanwhile. None of that carries over to a checked list. Only the read below is built; the steps after it
+// (making a label, then changing an issue's labels) are the model's, for P4c's later parts:
+// - Admission. A label is made only as one step of the call's `checkedRun`, under the owner's check in that step's
+//   admission and again before its dispatch, and only for a name this read found `absent` on the exact binding in the
+//   same invocation. An issue's labels change, as a later step, only once every name it adds was found `present` or
+//   made in that invocation; a name `clash`ing or `unknown` stops the action and says so, writing nothing more.
+// - No silent overwrite. Made without --force: GitHub refusing because the name exists is its answer, and the label
+//   stays as its owner made it, colour and description too. A label `present` is used as it is, never restyled. One
+//   that `clash`es (GitHub has the name spelt otherwise, which it takes as the same) is neither made nor used.
+// - Absence is inconclusive unless the read was whole. `absent` only from an answer shorter than what was asked for,
+//   from the exact binding checked before and after the read; an answer as long as the limit may be cut short, so a
+//   name not in it is `unknown`. A failed or malformed read throws: no name is told at all. Only `absent` admits a make.
+//   Names are opaque: never trimmed or normalised, compared exactly; lower case only to see a clash, never a match.
+// - Same task replay. A make is a state write, found again by this read: a call run again observes its recorded step
+//   through `writeChecked`, done when the name is present, and otherwise stops unconfirmed, never sending it again or
+//   making it from arguments made anew, as every checked step does. A refusal that the name exists is read again here.
+// - Scope drift. Nothing is kept between reads, by repository name or anything else: every action reads again on its
+//   own binding, and one changed before or during the read gives no answer (`GithubListRefusal`). The binding is the
+//   project, owner, list, the repository's spelling and the folders; GitHub's stable repository id waits for piece 16.
+// - Authority, step by step. This read needs only the live binding: it writes, publishes and keeps nothing, so the
+//   owner's check is not asked here. The make and the issue's change are each admitted under the owner's `checkIn` in
+//   their admission commit and checked again in their dispatch's last guard (`checkedRun`'s `authority`), and staged
+//   with the call's receipt (`checkedAppliedIn`) only after GitHub confirmed them.
+
+/** What a checked read says of one wanted label: `absent` only from a whole answer; see the model above. */
+type LabelStanding = "present" | "absent" | "clash" | "unknown";
+/** How many labels a checked read asks for. An answer this long may have been cut short, and tells no absence. */
+const LABELS_ASKED = 1000;
+
+/**
+ * Whether each of `names` stands on a checked list's repository now: one `gh label list` by the list's own repository
+ * from its own folder, with the binding checked before the read and again after it, and nothing written, published or
+ * remembered. No caller yet. A failure, a binding changed meanwhile or an answer that is not a list of distinct names
+ * throws, so that no name is ever told absent from a read that did not answer whole.
+ */
+async function checkedLabels(site: GithubListSite, names: readonly string[]): Promise<readonly Readonly<{ name: string; standing: LabelStanding }>[]> {
+	if (!Array.isArray(names) || names.length === 0 || names.some((name) => typeof name !== "string" || name === "") || new Set(names).size !== names.length) {
+		throw new TypeError("The labels to look for must be distinct names, at least one.");
+	}
+	const wanted = [...names];
+	const current = await inListBinding(site, (current) => current);
+	const read = await (async () => gh(["label", "list", "--repo", repoName(current.repository), "--limit", String(LABELS_ASKED), "--json", "name"], checkedFolder(current.cwd)))()
+		.then((out) => ({ out }), (error: unknown) => ({ error }));
+	await inListBinding(site, () => {});
+	if ("error" in read) throw read.error;
+	const answer = json<unknown>(read.out);
+	const have = Array.isArray(answer) ? answer.map((label) => (label as { name?: unknown } | null)?.name) : undefined;
+	if (have === undefined || have.some((name) => typeof name !== "string" || name === "") || new Set(have).size !== have.length) {
+		throw new GhOutputError("GitHub did not give the repository's labels.");
+	}
+	const whole = have.length < LABELS_ASKED;
+	const exact = new Set(have as string[]);
+	const folded = new Set((have as string[]).map((name) => name.toLowerCase()));
+	return Object.freeze(wanted.map((name) => {
+		const standing: LabelStanding = exact.has(name) ? "present" : folded.has(name.toLowerCase()) ? "clash" : whole ? "absent" : "unknown";
+		return Object.freeze({ name, standing });
+	}));
 }
 
 // ---- Work on GitHub: one row of the table (3.11) as writes
