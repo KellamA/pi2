@@ -1073,11 +1073,35 @@ export async function personOnlyCardsIn(tx: Tx, conversationId: number, limit = 
 async function cardsIn(tx: Tx, conversationId: number, limit: number): Promise<PersonOnlyCardList> {
 	const none: PersonOnlyCardList = { rows: [], more: 0 };
 	if (limit !== Number.POSITIVE_INFINITY && !(Number.isSafeInteger(limit) && limit >= 0)) return none;
-	const shown = await shownCardsIn(tx, conversationId);
-	if (shown.length === 0) return none;
-	shown.sort((a, b) => a.createdAt - b.createdAt || a.row.id.localeCompare(b.row.id, "en", { numeric: true }));
-	const rows = shown.slice(0, limit).map(({ row }) => row);
+	const reader = await personOnlyReaderIn(tx, conversationId);
+	if (reader === undefined) return none;
+	const shown = await shownCardsIn(tx, reader);
+	if (shown === undefined || shown.length === 0) return none;
+	const rows = shown.sort(shownCardOrder).slice(0, limit).map(({ row }) => row);
 	return { rows, more: shown.length - rows.length };
+}
+
+/** Internal ordering evidence, not a row to render or send. */
+export type PersonOnlyStateCard = PersonOnlyCardRow & { createdAt: number };
+
+/**
+ * Piece 14's private state read (#1383): only for the exact current, non-watcher lead below the top, proved in `tx`.
+ * Filter as for the model's list, then order by stored time and id without cutting. The state builder can order these
+ * alongside other needs before its own cut, then discard the times. No frame or conversation can be inferred from this
+ * read. `undefined` means there is no proved reader or the store cannot be read; `[]` means a proved reader has no
+ * eligible cards, including when Needs was never stored. No document is made on a miss. Unwired.
+ */
+export async function personOnlyStateCardsIn(tx: Tx, conversationId: number): Promise<PersonOnlyStateCard[] | undefined> {
+	try {
+		// Proving the reader uses tx.doc on its inputs; don't instantiate any if there is no evidence yet.
+		if (!(await tx.hasDoc(Library)) || !(await tx.hasDoc(Projects)) || !(await tx.hasDoc(Teams)) || !(await tx.hasDoc(Agents))) return;
+		const reader = await personOnlyReaderIn(tx, conversationId);
+		if (reader === undefined || reader.team === null) return;
+		const shown = await shownCardsIn(tx, reader);
+		return shown?.sort(shownCardOrder).map(({ row: { id, kind }, createdAt }) => ({ id, kind, createdAt }));
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -1092,23 +1116,28 @@ async function cardsIn(tx: Tx, conversationId: number, limit: number): Promise<P
 export async function personOnlyCardCountsIn(tx: Tx, conversationId: number): Promise<Map<string, number>> {
 	try {
 		const counts = new Map<string, number>();
-		for (const { target } of await shownCardsIn(tx, conversationId)) counts.set(target, (counts.get(target) ?? 0) + 1);
+		const reader = await personOnlyReaderIn(tx, conversationId);
+		const shown = reader === undefined ? undefined : await shownCardsIn(tx, reader);
+		for (const { target } of shown ?? []) counts.set(target, (counts.get(target) ?? 0) + 1);
 		return counts;
 	} catch {
 		return new Map();
 	}
 }
 
-/** A card the reader may see, with what only this file sorts and counts it by: its stored time and its proved target. */
+/** A card the reader may see, with its stored time for ordering and its proved target for counting. */
 type ShownCard = { row: PersonOnlyCardRow; createdAt: number; target: string };
 
-/** The cards the reader proved for `conversationId` may see, unsorted and uncut, read once; none where nothing is proved. */
-async function shownCardsIn(tx: Tx, conversationId: number): Promise<ShownCard[]> {
-	const reader = await personOnlyReaderIn(tx, conversationId);
+const shownCardOrder = (a: ShownCard, b: ShownCard): number =>
+	a.createdAt - b.createdAt || a.row.id.localeCompare(b.row.id, "en", { numeric: true });
+
+/** The cards this proved reader may see, unsorted and uncut; undefined if the store cannot be read. */
+async function shownCardsIn(tx: Tx, reader: PersonOnlyCardReader): Promise<ShownCard[] | undefined> {
 	// Only a store that has Needs, as committed or put earlier in this commit, is read: `tx.doc` would make it.
-	if (reader === undefined || !(await tx.hasDoc(Needs))) return [];
+	if (!(await tx.hasDoc(Needs))) return [];
 	const doc = await needsIn(tx);
-	if (!isObject(doc.items) || (doc.registeredItems !== undefined && !isObject(doc.registeredItems))) return [];
+	if (!isObject(doc.items) || (doc.registeredItems !== undefined && !isObject(doc.registeredItems)) ||
+		(doc.origins !== undefined && !isObject(doc.origins))) return;
 	const registered: Record<string, unknown> = doc.registeredItems ?? {};
 
 	// Who answers to each name: a record by the key it is kept under and by the id it holds, which need not agree.
