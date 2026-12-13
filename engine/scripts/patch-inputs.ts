@@ -9,7 +9,8 @@
 // the run that accepted it and for no other: that run may take it at a boundary within it, and when the run ends
 // without having taken it, in the commit that ends it, it settles `unanswered` (`run_ended`) with no entry and leaves
 // the inbox, whatever `afterFailedRun` says, so it never starts a run or waits for the next one (a continue's too).
-// The run is named by its first input (`LiveRun.inputs[0]`), which a continue's run does not share. Nothing opts in yet.
+// The run is named by its first input (`LiveRun.inputs[0]`), which a continue's run does not share. pi² opts in only
+// for a worker's answer given to the run that asked it (engine/src/wakes.ts, `steer`); every other input is as before.
 const dir = "node_modules/@earendil-works/pi-durable/dist/harness/";
 const patch = (file: string, why: string, find: string, replace: string) => ({ file: dir + file, why, find, replace });
 

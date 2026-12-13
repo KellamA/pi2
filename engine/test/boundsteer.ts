@@ -1,7 +1,8 @@
 // A run-bound steer (#1621; engine/scripts/patch-inputs.ts): an input submitted with `boundToRun` steers the run that
 // accepted it at a boundary within that run, and never another: when the run ends first it settles unanswered with no
 // entry, in the commit that ends it. A real SQLite harness in a throwaway folder and pi-ai's faux model, whose every
-// call waits for this file to answer it; no providers, sockets, Keychain or pi² engine. Nothing in pi² opts in yet.
+// call waits for this file to answer it; no providers, sockets, Keychain or pi² engine. pi² opts in only for a worker's
+// answer (engine/src/wakes.ts, `steer`), which legacyworkeranswers.ts and workerquestions.ts check; this is the patch.
 // The last cases close the session while a bound steer waits and open it again from the same SQLite file, with and
 // without the host's `checkQueuedInput` hook.
 import assert from "node:assert/strict";
