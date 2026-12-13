@@ -3018,7 +3018,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						'return args[1][1] === "edit" && result.error === null ? { error: ' + JSON.stringify(error) + ', stdout: "", stderr: "" } : result; }');
 				}
 				// A checked issue read (P4a2): something may happen just after a gh command answers, before its caller goes on.
-				if (admission === "issue" || admission === "backend" || admission === "note" || admission === "labels" || admission === "make-label") source = source.replace('import { runOffThread } from "./offthread.ts";',
+				if (admission === "issue" || admission === "backend" || admission === "note" || admission === "labels" || admission === "make-label" || admission === "closing-read") source = source.replace('import { runOffThread } from "./offthread.ts";',
 					'import { runOffThread as actual } from "./offthread.ts";\\n' +
 					'async function runOffThread(...args) { const result = await actual(...args); await globalThis.afterGh?.(args[1]); return result; }');
 				if (admission.startsWith("rebase-")) source = source.replace('return { issues: [...issues.values()].sort(byNumber.issues),',
@@ -3317,14 +3317,22 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				}
 				else if (admission === "closing-read") {
 					// A checked finish's or close's deciding read (P4d4). A run may first post a closing's own steps, or a note, as one
-					// invocation of the real step runner of its task's call; then the read alone, which writes nothing.
+					// invocation of the real step runner of its task's call; then the read alone, which writes nothing. A run with op
+					// "comment" makes the closing's first step instead (P4d5), and with then one more step through the step it answers.
 					await feature.start();
 					const out = [];
+					const drift = () => harness.commit(async tx => { (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own"; }, context);
 					for (const one of args.runs) {
 						const call = one.task === undefined ? undefined : { api: { taskId: one.task, callId: one.seed, snapshot: harness.snapshot.bind(harness), commit: harness.commit.bind(harness) }, context };
 						const by = one.by === "person" ? { kind: "person" } : one.by;
 						let checks = 0;
-						const writing = { ...(call === undefined ? {} : { call }), checkIn: async () => { if (one.deny === ++checks) throw new Error("not public: not this list's lead"); return one.role ?? { lead: false }; } };
+						// rebind: the list bound otherwise inside that check's own commit, which the commit must then refuse whole.
+						const writing = { ...(call === undefined ? {} : { call }), checkIn: async (tx) => {
+							const at = ++checks;
+							if (one.rebind === at) (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own";
+							if (one.deny === at) throw new Error("not public: not this list's lead");
+							return one.role ?? { lead: false };
+						} };
 						try {
 							const at = await harness.commit(tx => resolveGithubListIn(tx, projectId, one.list ?? list), context);
 							const line = by.kind === "agent" ? "*From an agent that was deleted, an agent of the pi² project “" + at.target.project.name + "”.*\\n\\n" : "";
@@ -3340,10 +3348,25 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							// This call's own ids as the read will look for them, beside those the step runner recorded under.
 							const own = call === undefined ? null : checkedWrites.closingOwn(at, call), keys = keysOf(at, one.seed ?? "");
 							const ids = own === null ? null : { origin: own.origin, call: own.call === keys.call ? own.call : null, steps: Object.fromEntries(["done", "labels:closed", "close"].map(name => [name, own.step(name) === keys.step(name) ? own.step(name) : null])) };
-							const decided = await checkedWrites.closingRead(at, one.number ?? 7, by, one.asked, writing);
+							// Just after a gh command of this run answered: the list bound otherwise, or its answer lost.
+							if (one.after !== undefined) globalThis.afterGh = async (argv) => {
+								if (argv?.[1] !== one.after.on) return;
+								globalThis.afterGh = undefined;
+								if (one.after.drift) await drift();
+								else throw new Error("not public: the answer was lost");
+							};
+							const decided = await (one.op === "comment" ? checkedWrites.closingComment : checkedWrites.closingRead)(at, one.number ?? 7, by, one.asked, writing);
+							let then;
+							if (one.then !== undefined) {
+								// The labels' change as a later piece will make it, or a bare step that asks for no proof of its own.
+								try { then = one.then === "labels" ? await checkedWrites.changeLabels(decided.step, at, "closed", 7, { state: one.asked.as, tier: "unchanged", extra: [] })
+									: await decided.step(at, "labels:closed", "issue.labels", () => ({ number: 7, want: { state: one.asked.as, tier: "unchanged", extra: [] }, add: [], remove: ["in progress"], summary: "labelling #7" })); }
+								catch (error) { then = "refused: " + error.message; }
+							}
 							out.push({ kind: decided.kind, state: decided.before.state, holder: decided.before.takenBy?.agentId ?? null, heldAtClose: decided.before.heldAtClose?.agentId ?? null,
-								claims: decided.claims, frozen: Object.isFrozen(decided), checks, ids });
+								claims: decided.claims, frozen: Object.isFrozen(decided) && Object.isFrozen(decided.claims), checks, ids, ...(then === undefined ? {} : { then }) });
 						} catch (error) { out.push({ refused: error.message, checks }); }
+						finally { globalThis.afterGh = undefined; }
 					}
 					reply = JSON.stringify(out);
 				}
@@ -5981,6 +6004,119 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			step("a call that claimed another action's step, run again as a finish, stops unconfirmed before any read");
 
 			assert.equal(calls().slice(first).filter(({ args }) => ["comment", "edit", "close", "reopen", "create"].includes(args[1]!)).length, 5, "the read wrote nothing: only the runner's own steps did");
+
+			// The closing's first step (P4d5): its comment alone, after the deciding read, by the real step runner. Each `decide`
+			// is a writer process of its own, so a call decided again is one run again after a restart.
+			const commented = { ...none, comment: true }, mayHave = "GitHub may have taken the closing comment on #7 already. Check the issue before trying again.";
+			const commentsNow = () => issueOf({ repos: repos() }).comments as { body: string; url: string }[];
+			const intentNow = async (seed: string, name = "done") => (await bEntry())!.intents[intentId(seed, name)];
+			const callOf = (seed: string) => hash(JSON.stringify([top, bList, seed]));
+			const [firstCall, closeCall, lostCall, goneCall, rivalFirst, admitCall, sendCall, laterCall, labelsCall, movedCall] = [await newTask(), await newTask(), await newTask(), await newTask(), await newTask(), await newTask(), await newTask(), await newTask(), await newTask(), await newTask()];
+
+			reset();
+			from = calls().length;
+			const firstRun = { task: firstCall, seed: "closing-first", op: "comment" };
+			out = await decide([firstRun, firstRun, { op: "comment", by: other, asked: { action: "close", as: "done" } }]);
+			assert.deepEqual(out.map(shown), [{ ...decided("fresh", "in_progress", "worker-b", null, commented), checks: 4 }, decided("own", "in_progress", "worker-b", null, commented), { refused: leadOnly, checks: 1 }]);
+			assert.deepEqual([sent(from), views(from)], [["comment"], 2], "sent once, observed from its record when the call ran again, and a close by an agent not the lead reads nothing");
+			const firstBody = `${line}**Done.** Shipped.\n\n<!-- pi2:${intentId("closing-first", "done")} -->`, firstIntent = (await intentNow("closing-first"))!;
+			assert.equal(commentsNow().at(-1)!.body, firstBody, "the flat path's words, the line naming the agent and the step's own marker");
+			assert.deepEqual([firstIntent.action, firstIntent.state, firstIntent.origin, firstIntent.args, (firstIntent.result as { url?: string }).url],
+				["issue.comment", "done", bOrigin, { number: 7, role: "done", action: "finish", by: worker, body: firstBody, summary: "commenting on #7", call: callOf("closing-first") }, commentsNow().at(-1)!.url]);
+			assert.deepEqual(Object.values((await journal()).lists?.[bList]?.intents ?? {}).filter((one) => one.args.call === callOf("closing-first")).map((one) => one.id), [intentId("closing-first", "done")], "the comment alone: no labels, no close");
+			from = calls().length;
+			out = await decide([{ task: firstCall, seed: "closing-first" }, firstRun, { ...firstRun, asked: { ...finish, text: "Other words." } }, { ...firstRun, by: other }, { ...firstRun, ...lead, asked: dropping }]);
+			assert.deepEqual(out.map(shown), [decided("own", "in_progress", "worker-b", null, commented), decided("own", "in_progress", "worker-b", null, commented),
+				{ refused: unconfirmed("finishing"), checks: 1 }, { refused: unconfirmed("finishing"), checks: 1 }, { refused: unconfirmed("closing"), checks: 1 }]);
+			assert.deepEqual(out[0]!.ids!.steps.done, intentId("closing-first", "done"));
+			assert.deepEqual([sent(from), views(from)], [[], 5], "run again after a restart: the read takes its own real step back, and nothing is sent again, in its own words or others");
+			step("a checked closing's first step posts the holder's Done once, recorded exactly as the deciding read takes it back as its own, and run again, by the same call or after a restart, only observes it");
+
+			reset();
+			from = calls().length;
+			const closeRun = { task: closeCall, seed: "closing-lead", op: "comment", ...lead, asked: { action: "close", as: "done" } };
+			out = await decide([closeRun]);
+			const leadBody = commentsNow().at(-1)!.body;
+			// Run again after a restart, the deciding read takes the lead's own close back.
+			out = [...out, ...await decide([{ ...closeRun, op: undefined }])];
+			reset();
+			out = [...out, ...await decide([{ by: "person", asked: dropping, op: "comment" }])];
+			assert.deepEqual(out.map(shown), [{ ...decided("fresh", "in_progress", "worker-b", null, commented), checks: 4 }, decided("own", "in_progress", "worker-b", null, commented),
+				{ ...decided("fresh", "in_progress", "worker-b", null, commented), checks: 4 }]);
+			const personBody = commentsNow().at(-1)!.body;
+			assert.equal(leadBody, `${line}**Done.**\n\n<!-- pi2:${intentId("closing-lead", "done")} -->`);
+			assert.match(personBody!, /^\*\*Dropped\.\*\* Not needed\.\n\n<!-- pi2:[0-9a-f]{16} -->$/, "the person's, with no line naming an agent");
+			assert.deepEqual((await intentNow("closing-lead"))!.args, { number: 7, role: "done", action: "close", by: other, body: leadBody, summary: "commenting on #7", call: callOf("closing-lead") });
+			const personIntent = Object.values((await journal()).lists![bList]!.intents).find((one) => one.args.body === personBody)!;
+			assert.deepEqual([personIntent.args.role, personIntent.args.action, personIntent.args.by], ["dropped", "close", { kind: "person" }]);
+			assert.deepEqual(sent(from), ["comment", "comment"]);
+			step("the lead's close as done and the person's as dropped post their own words, with the role, action and actor the deciding read takes back");
+
+			reset();
+			from = calls().length;
+			const lostRun = { task: lostCall, seed: "closing-lost", op: "comment" };
+			out = await decide([{ ...lostRun, after: { on: "comment" } }]);
+			assert.deepEqual(out.map(shown), [{ refused: mayHave, checks: 4 }], "in fixed words, with nothing of what failed");
+			assert.deepEqual([commentsNow().length, (await intentNow("closing-lost"))?.state], [2, "pending"], "GitHub took it, its answer lost");
+			out = await decide([lostRun]);
+			assert.deepEqual(out.map(shown), [decided("own", "in_progress", "worker-b", null, commented)]);
+			assert.deepEqual([sent(from), commentsNow().length, (await intentNow("closing-lost"))?.state], [["comment"], 2, "done"], "found by its own words after the restart, never sent again");
+
+			reset();
+			from = calls().length;
+			const goneRun = { task: goneCall, seed: "closing-gone", op: "comment" };
+			out = await decide([{ ...goneRun, after: { on: "comment" } }]);
+			changeStandIn((whole) => { issueOf(whole).comments.pop(); });
+			out = [...out, ...await decide([goneRun, goneRun])];
+			assert.deepEqual(out.map(shown), [{ refused: mayHave, checks: 4 }, { refused: unconfirmed("finishing"), checks: 1 }, { refused: unconfirmed("finishing"), checks: 1 }]);
+			assert.deepEqual([sent(from), (await intentNow("closing-gone"))?.state], [["comment"], "pending"], "a comment in doubt is never sent again, nor recovered blind");
+			step("a closing comment whose answer was lost is found when its call runs again, and never sent again; one not found stops unconfirmed");
+
+			reset();
+			from = calls().length;
+			const rivalRun = { task: rivalFirst, seed: "closing-rival-first", op: "comment" }, theirTake = takeOf("closing-rival-first-take", other, 7203);
+			out = await decide([{ ...rivalRun, after: { on: "comment" } }]);
+			await seedTake(theirTake);
+			changeStandIn((whole) => { issueOf(whole).comments.push({ body: theirTake.body, createdAt: "2026-01-03T00:00:00Z", url: theirTake.url }); });
+			out = [...out, ...await decide([rivalRun, { op: "comment" }])];
+			assert.deepEqual(out.map(shown), [{ refused: mayHave, checks: 4 }, { refused: unconfirmed("finishing"), checks: 1 }, { refused: holderOnly, checks: 2 }]);
+			assert.deepEqual(sent(from), ["comment"]);
+			reset();
+			changeStandIn((whole) => { issueOf(whole).comments = [{ body: theirTake.body, createdAt: "2026-01-03T00:00:00Z", url: theirTake.url }]; });
+			out = await decide([{ op: "comment" }]);
+			assert.deepEqual(out.map(shown), [{ refused: holderOnly, checks: 2 }]);
+			assert.deepEqual(sent(from), ["comment"], "a rival holding it before sends nothing");
+			step("a rival's take after a closing comment in doubt restores nothing and sends nothing again; a rival holding it first refuses the old holder's finish before anything is sent");
+
+			reset();
+			from = calls().length;
+			const admitRun = { task: admitCall, seed: "closing-admit", op: "comment" }, sendRun = { task: sendCall, seed: "closing-send", op: "comment" };
+			out = await decide([{ ...admitRun, deny: 3 }, { ...admitRun, rebind: 3 }, { ...sendRun, deny: 4 }, sendRun]);
+			assert.deepEqual(out.map(shown), [{ refused: "not public: not this list's lead", checks: 3 }, { refused: `Unknown list: ${bList}`, checks: 3 }, { refused: mayHave, checks: 4 }, { refused: unconfirmed("finishing"), checks: 1 }]);
+			assert.deepEqual([sent(from), await intentNow("closing-admit"), (await intentNow("closing-send"))?.state], [[], undefined, "unknown"], "refused at its admission, nothing claimed; refused before its send, never sent");
+			out = await decide([admitRun, { ...sendRun, rebind: 1 }]);
+			assert.deepEqual(out.map(shown), [{ ...decided("fresh", "in_progress", "worker-b", null, commented), checks: 4 }, { refused: `Unknown list: ${bList}`, checks: 1 }]);
+			assert.deepEqual(sent(from), ["comment"], "the call refused at its admission claimed nothing, so it may post once later");
+			step("the owner's role and the list's binding are checked live at the comment's first admission and again before its send: refused there, nothing is sent, and a refusal at the send is never sent after");
+
+			reset();
+			from = calls().length;
+			const laterRun = { task: laterCall, seed: "closing-later", op: "comment" };
+			out = await decide([{ ...laterRun, then: "raw", deny: 5 }]);
+			reset();
+			out = [...out, ...await decide([{ task: labelsCall, seed: "closing-labels", op: "comment", then: "labels" }])];
+			assert.deepEqual(out.map(shown), [{ ...decided("fresh", "in_progress", "worker-b", null, commented), checks: 5, then: "refused: not public: not this list's lead" },
+				{ ...decided("fresh", "in_progress", "worker-b", null, commented), checks: 6, then: "changed" }]);
+			assert.deepEqual([sent(from), await intentNow("closing-later", "labels:closed")], [["comment", "comment", "edit"], undefined], "a later step asking no proof of its own is still refused by the role as it is now, with nothing sent");
+			out = await decide([{ task: labelsCall, seed: "closing-labels" }]);
+			assert.deepEqual(out.map(shown), [decided("own", "in_progress", "worker-b", null, { ...commented, labels: true })]);
+			reset();
+			const movedRun = { task: movedCall, seed: "closing-moved", op: "comment" };
+			try { out = await decide([{ ...movedRun, after: { on: "comment", drift: true }, then: "labels" }]); }
+			finally { await setTeam((row) => { row.list = bRepo; }); }
+			assert.deepEqual(out.map(shown), [{ ...decided("fresh", "in_progress", "worker-b", null, commented), checks: 4, then: `refused: Unknown list: ${bList}` }]);
+			assert.deepEqual(sent(from), ["comment", "comment", "edit", "comment"], "GitHub took the comment; the list bound otherwise since, the next step sends nothing");
+			step("the step a closing's comment answers goes on with the same call, and every later step proves the role and the binding again as they are then");
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
 			await commit(async (tx) => {

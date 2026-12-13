@@ -3385,7 +3385,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment };
 
 type ReconcileMode = "active" | "observation";
 
@@ -3867,6 +3867,60 @@ async function checkedClosingRead(site: GithubListSite, id: number | null, by: W
 		await checkedTransitionIn(tx, site, writing, found.before, action, by, agentName);
 		return Object.freeze({ kind: found.kind, before: copy(found.before), claims: Object.freeze({ ...claims }) });
 	});
+}
+
+// ---- A finish or a close on a checked list, its first step (P4d5 of #1377): the closing comment alone, inert, private, no caller
+//
+// The flat path's first step of a finish or a close, and nothing after it: no labels, no close, no staging, no receipt,
+// and no backend action, which still refuses both. The steps after it are a later piece's, through the step this answers.
+// - Decided by P4d4 first (`checkedClosingRead`): the shapes, the owner's role, the call's claims, the issue read once
+//   and the transition, all before anything is admitted. What it refuses or cannot prove is refused here as it said it.
+// - One step of `checkedRun`, `CLOSING_STEP` as an `issue.comment`, pinned to this call and the list's binding: its
+//   record is exactly what P4d3 reads back as this call's (the number, the role "done" or "dropped", the action "finish"
+//   or "close", who posts it, and the flat path's words, "**Done.**" or "**Dropped.**" with the text), from a copy of
+//   what was asked made before any check, so nothing changed meanwhile reaches it.
+// - Authority. The owner's role is checked live again in the step's first admission and in its dispatch's last guard,
+//   from the item P4d4 decided, never from P4d4's own proof. A step claimed already is only observed through its own
+//   record, never sent again; a record or comment in doubt stops at P4d4 unconfirmed, with nothing sent.
+// - What it answers is a seam for what follows: the decision, the claims with the comment's, and this invocation's step,
+//   through which every later step reproves the role live in its own admission and dispatch, so no earlier proof of
+//   this invocation stands in for one.
+// - Once the comment was claimed or sent, a failure says what GitHub may hold in fixed words alone (`pausedPartly`).
+
+/** What a checked closing's comment answers: P4d4's decision, its claims with the comment's, and the step to go on with. */
+type ClosingCommented = Readonly<{ kind: "fresh" | "own"; before: WorkItem; claims: ClosingClaims; step: CheckedStep }>;
+
+/** The closing comment of a checked finish or close (P4d5), as the model above says, and nothing after it. */
+async function checkedClosingComment(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<ClosingCommented> {
+	// What was asked and who asks, copied once before any check: the decision and the words are made from this alone.
+	const given = (typeof asked === "object" && asked !== null ? asked : {}) as Record<string, unknown>;
+	const wanted = Object.freeze({ action: given.action, as: given.as, text: given.text }) as ClosingAsked, who = copy(by);
+	const call = writing.call;
+	let before: WorkItem | undefined;
+	const step = checkedRun(call, async (tx) => {
+		if (before === undefined) throw new GithubListRefusal(site.target.list);
+		await checkedTransitionIn(tx, site, writing, before, wanted.action, who, agentName);
+	});
+	let touched = false, posted = false;
+	try {
+		const decision = await checkedClosingRead(site, id, who, wanted, writing);
+		touched = decision.claims.comment;
+		before = copy(decision.before);
+		const number = decision.before.id, said = `**${wanted.as === "done" ? "Done" : "Dropped"}.**${wanted.text?.trim() ? ` ${wanted.text}` : ""}`;
+		await step(site, CLOSING_STEP, "issue.comment", (intent) => ({ number, role: wanted.as, action: wanted.action, by: copy(who), body: compose(site.target.project, who, said, intent), summary: `commenting on #${number}` }), {
+			after: async (outcome) => {
+				touched = true;
+				if ("error" in outcome) throw outcome.error;
+				posted = true;
+				return outcome.result;
+			},
+		});
+		// Every later step reproves the role live, whatever it asks: none leans on this invocation's earlier proof.
+		const reproving: StepCall = (at, name, kind, args, hooks) => step(at, name, kind, args, { ...hooks, reprove: true });
+		return Object.freeze({ kind: decision.kind, before: copy(decision.before), claims: Object.freeze({ ...decision.claims, comment: true }), step: Object.assign(reproving, { claimed: step.claimed }) });
+	} catch (error) {
+		throw pausedPartly(error, site.target.list, Number(id), { touched, posted, claimed: false, changed: false }, "the closing comment");
+	}
 }
 
 // ---- Work on GitHub: one row of the table (3.11) as writes
