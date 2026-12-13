@@ -5029,6 +5029,8 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	// each `at` as `ago` before the read; and how the next device teams.list answer is handed back (`answered-mode`).
 	const answeredFixture = join(teamsHome, "answered-fixture");
 	const answeredMode = join(teamsHome, "answered-mode");
+	// While this file is there (and the fixture is not), the two real readers of #1383 P5f3d6 answer in the same part.
+	const answeredReal = join(teamsHome, "answered-real");
 	const reportHome = (process.env.HOME || homedir()).replace(/\/+$/, "");
 	// Plain ends make the masker compare the whole value: a scrubbed path cannot match without restoring homeAt.
 	const reportSecret = `aaaaaaaa${reportHome}/sensitive-report-endBBBBBBBB`;
@@ -5079,7 +5081,7 @@ FEATURES.push(() => ({ tools: [{ name: "transcript_fixture", description: "Add t
   },
 }], toolNames: () => ["transcript_fixture"] }));
 FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results, more than the first part of a conversation holds (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "More." }] }) }], toolNames: () => ["bulk"] }));
-import { defineWakeKind, Wakeups, wakeups } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
+import { defineWakeKind, Wakeups, wakeups, wireMacHistory } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
 import { Devices } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "devices.ts")).href)};
 // Interpose only after remote's real door hands the request to its handler. The acting commit still uses remote's actual adapter.
 // The actual watcher feature, once, before the engine starts: its start reads the outside receipts stored below.
@@ -5118,7 +5120,8 @@ import { WAKE_ENTRY } from ${JSON.stringify(pathToFileURL(join(import.meta.dirna
 import { watchers } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "watchers.ts")).href)};
 import { Teams } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teams.ts")).href)};
 import { Projects } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "projects.ts")).href)};
-import { putNeed } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "needs.ts")).href)};
+import { leadAnsweredPart, leadAnswerRefreshIn, needsIn, putNeed } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "needs.ts")).href)};
+import { maskForDevice } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teamtool.ts")).href)};
 FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
   const feature = work(host, engine), file = feature.handlers["work.create"];
   const held = new Map();
@@ -5139,8 +5142,24 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
       (await tx.doc(Teams)).projects[projectId].teams[team].list = list;
       return {};
     }, engine.context());
+    // Receipts of what leads answered, put in pi2.needs as a lead's claim keeps them (null takes one away), and one field
+    // of a team's record (#1383 P5f3d6).
+    if (fixture?.leadReceipts) return engine.harness().commit(async (tx) => {
+      // The draft keeps a copy of what is assigned to it: the whole bucket goes in at once.
+      const doc = await needsIn(tx), kept = { ...doc.leadReceipts };
+      for (const [key, receipt] of Object.entries(fixture.leadReceipts)) if (receipt === null) delete kept[key]; else kept[key] = receipt;
+      doc.leadReceipts = kept;
+      return {};
+    }, engine.context());
+    // The preview stored off: with a lead, the request refuses it (#1383 P5f3d6). It is turned on again by the request.
+    if (fixture?.previewOff) return engine.harness().commit(async (tx) => { (await tx.doc(Teams)).preview.on = false; return {}; }, engine.context());
+    if (fixture?.teamField) return engine.harness().commit(async (tx) => {
+      const { projectId, team, field, value } = fixture.teamField;
+      (await tx.doc(Teams)).projects[projectId].teams[team][field] = value;
+      return {};
+    }, engine.context());
     if (fixture) {
-      const { sessions, teams, hold, refuse, feed } = fixture;
+      const { sessions, teams, hold, refuse, feed, touch } = fixture;
       const targets = [...clients].filter(one => sessions.includes(one.device?.session));
       for (const { socket } of targets) {
         if (hold === true) {
@@ -5155,6 +5174,10 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
           one.socket.write = line => { appendFileSync(${JSON.stringify(fixtureFeed)}, line); return write(line); };
         }
       }
+      // Two commits that change nothing a device is sent, and then the line at once, before the views are read again.
+      if (touch) for (const on of [true, false]) await engine.harness().commit(async (tx) => {
+        const doc = await tx.doc(Teams); if (on) doc.fixtureTouch = true; else delete doc.fixtureTouch;
+      }, engine.context());
       let refused = 0;
       const write = helperWire.write;
       try {
@@ -5201,8 +5224,14 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
 // A test-only answered part, the device's reads alone (nothing wires the real one yet): through the real runtime's reads
 // and proof, so that what remote.ts makes of it is the final phone filter's own work.
 import { teams, wireTeamsPartIn } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teams.ts")).href)};
-wireTeamsPartIn("answered", (_tx, viewer, projectId) => {
-  if (viewer !== "device" || !existsSync(${JSON.stringify(answeredFixture)})) return undefined;
+// The real readers share the one part (only one may be wired): the fixture's rows while it is there, else theirs while
+// answered-real is; the Mac's history reader likewise answers nothing without it.
+const realAnswered = leadAnsweredPart(maskForDevice);
+const realOn = () => existsSync(${JSON.stringify(answeredReal)});
+wireMacHistory((tx, now) => realOn() ? leadAnswerRefreshIn(tx, now) : Promise.resolve({}));
+wireTeamsPartIn("answered", (tx, viewer, projectId, row) => {
+  if (!existsSync(${JSON.stringify(answeredFixture)})) return realOn() ? realAnswered(tx, viewer, projectId, row) : undefined;
+  if (viewer !== "device") return undefined;
   const given = JSON.parse(readFileSync(${JSON.stringify(answeredFixture)}, "utf8"))[projectId];
   const now = Date.now();
   return Array.isArray(given) ? given.map((row) => row !== null && typeof row === "object" && typeof row.ago === "number" ? (({ ago, ...rest }) => ({ ...rest, at: now - ago }))(row) : row) : given;
@@ -5717,6 +5746,113 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			return line !== undefined && answeredOf(line.projects) === undefined ? line : undefined;
 		}, { over: ended });
 		step("teams from a phone: what leads answered, only from that very object of a fresh device read, field by field, a week back and 100 at most, of teams it sees in that project; with wake-ups and without; never a stale read, a copy, a wrapper or a shared line's rows");
+
+		// A function of its own: grown by it, the file's top-level body hits a V8 code-size crash (Maglev, arm64) further on.
+		await (async () => {
+			// The two real readers (#1383 P5f3d6), wired by the gate while answered-real is there: the part
+			// (`leadAnsweredPart(maskForDevice)`) and the Mac's history (`leadAnswerRefreshIn`), over receipts kept in pi2.needs as a
+			// lead's claim keeps them: Web's lead answering Forge, with no wake-up left in the project.
+			const { id: askerChat } = await itsMac.call("conversation.create", { agentId: forge, model: { provider: "demo", modelId: "demo-1" } });
+			const cutAnswer = (text: string) => (text.length <= 2_000 ? text : `${text.slice(0, 1_999)}…`);
+			const receiptOf = (need: string, question: string, answer: string) => ({ [JSON.stringify([scoutChat, "task-p5f3d6", `call-${need}`])]: {
+				status: `Answered ${need} for the person. Sub-chat ${askerChat} is told it was you, not the person; the person sees it in the card's history.`,
+				refs: { projectId: shop, asker: askerChat, answerer: scoutChat },
+				row: { need, kind: "question", question, askedBy: "Forge", lead: scout, team: web, confirmedName: "Web", answer: cutAnswer(answer), at: Date.now() },
+				whole: cutAnswer(answer) === answer ? {} : { answer },
+			} });
+			const realRow = (need: string, question: string, answer: string) => ({ need, kind: "question", question, askedBy: "Forge", lead: scout, team: web, confirmedName: "Web", answer });
+			// A key across the 2,000 characters a row keeps: the Mac's row is cut through it, the phone's masked whole and then cut.
+			const said = `${"w".repeat(1_990)} ${key} tail`, asked = `Ship ${reportHome}/notes now?`;
+			const first = receiptOf("n501", asked, said);
+			const macRows = [realRow("n501", asked, cutAnswer(said))];
+			const phoneRows = [realRow("n501", "Ship ~/notes now?", cutAnswer(said.replace(key, KEY_HIDDEN)))];
+			assert.ok(macRows[0]!.answer.endsWith(" sk-ant-Z…") && phoneRows[0]!.answer.endsWith(" [key hid…"));
+			const phoneLines = () => second.sessionLines.get(phone.session)!;
+			const teamsSince = (at: number) => phoneLines().slice(at).filter((line) => line.event === "teams");
+			const untilPhone = (what: string, holds: (line: any) => boolean) => until(what, () => {
+				const line = lastTeams();
+				return line !== undefined && holds(line) ? line : undefined;
+			}, { over: ended });
+			const macAnswered = async () => (await itsMac.call("teams.list")).projects[shop]?.answered;
+			const phoneAnswered = async () => answeredOf((await phone.ask("teams.list")).result.projects);
+			const linesAt = phoneLines().length;
+			writeFileSync(answeredReal, "");
+			await wireFixture({ leadReceipts: first });
+			const live = await untilPhone("the first live change with what a lead answered", (line) => answeredOf(line.projects) !== undefined);
+			assert.deepEqual(withoutAt(answeredOf(live.projects)), phoneRows, "the teams event: the receipt's row, masked before it was cut");
+			assert.equal(Object.hasOwn(live.projects[shop], "wakeups"), false, "no wake-up");
+			const sent = JSON.stringify(phoneLines().slice(linesAt));
+			for (const kept of ["sk-ant", reportHome, "task-p5f3d6", "call-n501", "Sub-chat"]) assert.ok(!sent.includes(kept), `nothing private reaches the phone: ${kept}`);
+			assert.ok(!/"(refs|whole|status|asker|answerer)"/.test(JSON.stringify(answeredOf(live.projects))), "no receipt's own fields");
+			assert.deepEqual(withoutAt(await phoneAnswered()), phoneRows, "teams.list, the same");
+			assert.equal(Object.hasOwn(itsMac.events.teams.projects[shop], "answered"), false, "the shared event has no history");
+			assert.deepEqual(withoutAt(await macAnswered()), macRows, "the Mac's own list: the stored words, unmasked");
+			writeFileSync(notTheApp, "not the app");
+			const reader = await App.connect(child!, teamsHome);
+			try {
+				const greeted = await reader.until("the script's greeting", () => reader.events.teams?.projects?.[shop]);
+				assert.equal(Object.hasOwn(greeted, "answered"), false);
+				assert.equal(Object.hasOwn((await reader.call("teams.list")).projects[shop], "answered"), false, "a script's list: none, not even an empty one");
+			} finally { reader.close(); rmSync(notTheApp); }
+			phone = await attachVia(second);
+			assert.deepEqual(withoutAt(answeredOf((await phone.teamsEvent(true)).projects)), phoneRows, "a paired phone's greeting");
+			// A read a later commit made stale sends none; the committed view, stale too, is sent without it, until the same rows,
+			// read again, prove it and it is sent once more: once, with nothing sent again after it.
+			writeFileSync(answeredMode, "stale");
+			assert.equal(Object.hasOwn((await phone.ask("teams.list")).result.projects[shop], "answered"), false, "a stale read: none");
+			const shared = itsMac.events.teams, staleAt = phoneLines().length;
+			await wireFixture({ sessions: [phone.session], touch: true, teams: { event: "teams", preview: true, projects: {} } });
+			const [stale, proved] = await until("the committed view proved again", () => (teamsSince(staleAt).length >= 2 ? teamsSince(staleAt) : undefined), { over: ended });
+			assert.equal(answeredOf(stale.projects), undefined, "sent while stale: no history");
+			assert.deepEqual(withoutAt(answeredOf(proved.projects)), phoneRows, "the same rows read again: sent again");
+			const { answered: _rows, ...provedRest } = proved.projects[shop];
+			assert.deepEqual(stale.projects[shop], provedRest, "the rest as it was");
+			await wireFixture({ sessions: [phone.session], touch: true });
+			await phone.ask("engine.info");
+			assert.deepEqual(withoutAt(await macAnswered()), macRows);
+			assert.equal(teamsSince(staleAt).length, 2, "no replay: equal reads send nothing more");
+			assert.equal(itsMac.events.teams, shared, "nor the shared event: the Mac's history did not change");
+			// Gone while its asker is put away, back once it is restored; none with the preview off, back once on.
+			await itsMac.call("conversation.archive", { id: askerChat });
+			await untilPhone("the history gone with its asker", (line) => answeredOf(line.projects) === undefined);
+			assert.equal(await phoneAnswered(), undefined);
+			assert.deepEqual(await macAnswered(), [], "gone on the Mac too");
+			await itsMac.call("conversation.unarchive", { id: askerChat });
+			assert.deepEqual(withoutAt(answeredOf((await untilPhone("the history back", (line) => answeredOf(line.projects) !== undefined)).projects)), phoneRows);
+			assert.deepEqual(withoutAt(await macAnswered()), macRows);
+			await wireFixture({ previewOff: true });
+			await untilPhone("the preview off on the phone", (line) => line.preview === false);
+			assert.deepEqual((await phone.ask("teams.list")).result, { preview: false, projects: {} });
+			assert.deepEqual(await itsMac.call("teams.list"), { preview: false, projects: {} });
+			await itsMac.call("teams.setPreview", { on: true });
+			assert.deepEqual(withoutAt(answeredOf((await untilPhone("the history back with the preview", (line) => line.preview === true && answeredOf(line.projects) !== undefined)).projects)), phoneRows);
+			assert.deepEqual(withoutAt(await macAnswered()), macRows);
+			// A team the Mac sees and the phone does not: its rows only the Mac's. A new answer changes the Mac's history alone,
+			// so the shared event is sent again, as it was, for the Mac's app to read its list again; the phone is sent nothing.
+			const madeBy = (value: unknown) => wireFixture({ teamField: { projectId: shop, team: web, field: "madeBy", value } });
+			await madeBy({ kind: "unreadable" });
+			await untilPhone("Web hidden from the phone", (line) => line.projects[shop] !== undefined && !line.projects[shop].teams.some((one: any) => one.id === web));
+			assert.equal(answeredOf(lastTeams()!.projects), undefined, "none of a team it does not see");
+			await itsMac.until("the Mac's event with Web's record", () => itsMac.events.teams?.projects?.[shop]?.teams?.find((one: any) => one.id === web)?.madeBy?.kind === "unreadable");
+			const sharedBefore = itsMac.events.teams, hiddenAt = phoneLines().length;
+			const second1383 = receiptOf("n502", "And the docs?", "Later.");
+			await wireFixture({ leadReceipts: second1383 });
+			await itsMac.until("the shared event sent again", () => itsMac.events.teams !== sharedBefore);
+			assert.deepEqual(itsMac.events.teams, sharedBefore, "the same event, with no history in it");
+			const bothRows = [realRow("n502", "And the docs?", "Later."), macRows[0]];
+			assert.deepEqual(withoutAt(await macAnswered()), bothRows, "the Mac's list has the new row");
+			assert.equal(await phoneAnswered(), undefined, "the phone's has none");
+			assert.equal(teamsSince(hiddenAt).length, 0, "and the phone was sent no line for it");
+			await madeBy({ kind: "person" });
+			const shown = await untilPhone("Web seen again", (line) => answeredOf(line.projects)?.length === 2);
+			assert.deepEqual(withoutAt(answeredOf(shown.projects)), [realRow("n502", "And the docs?", "Later."), phoneRows[0]]);
+			// Unwired and taken away, as before this part.
+			rmSync(answeredReal);
+			await wireFixture({ leadReceipts: Object.fromEntries([...Object.keys(first), ...Object.keys(second1383)].map((one) => [one, null])) });
+			await untilPhone("the phone's teams event without the real history", (line) => answeredOf(line.projects) === undefined);
+			assert.equal(Object.hasOwn((await itsMac.call("teams.list")).projects[shop], "answered"), false);
+			step("teams from a phone: the real answered part and the Mac's history reader over stored receipts: the phone's greeting, list and first live change with no wake-up, masked before the cut with nothing private; the Mac's own list unmasked; a script's list none; gone with the asker put away, a hidden team or the preview off and back after; a stale view sent once more when read equal, and nothing replayed; the shared event sent again, with no history, when only the Mac's changed");
+		})();
 		// Piece 6 opens the existing work rows for a visible team list only, not the GitHub rows.
 		const shopName = itsMac.events.projects.projects.find((one: any) => one.id === shop).name as string;
 		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, title: "Filed from the phone" })), "a legacy write");
