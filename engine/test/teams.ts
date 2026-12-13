@@ -27,7 +27,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type CommitObserver, type CommitPublication, createRegistry, Harness } from "@earendil-works/pi-durable";
+import { type CommitObserver, type CommitPublication, createRegistry, defineDoc, Harness, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { deviceLogged, deviceMay, devicePlacement, type DeviceSession, personOnly } from "../src/answers.ts";
 import type { Host } from "../src/extensions.ts";
@@ -46,7 +46,7 @@ import { Memory } from "../src/knowledge.ts";
 import { checkWriterIn, Work } from "../src/work.ts";
 import { listNamed, projectNamed, describeDeviceAction, teamNamed, unknownListWords, wakeupNamed } from "../src/devices.ts";
 import { forDevice } from "../src/remote.ts";
-import { freshBySelfLine, freshDue, nextFreshLook } from "../src/orchestrator.ts";
+import { formatLegacyTeamNews, freshBySelfLine, freshDue, nextFreshLook, packTeamCatchUp, type ResolvedLegacyTeamNewsId } from "../src/orchestrator.ts";
 import { deviceListRefused } from "../src/teams.ts";
 import {
 	aboveOf,
@@ -1157,6 +1157,118 @@ await withWakeStore(async ({ commit, read, restart }) => {
 });
 // The SQLite store has been closed; restore the stand-in feature's committed reads for the tests below.
 await committed();
+
+// ---- Legacy catch-up round trip below the top (15.11), with no delivery feature wired
+
+{
+	const home = mkdtempSync(join(process.env.PI2_SCRATCH || tmpdir(), "pi2-team-catchup-"));
+	const context = BACKGROUND_CONTEXT;
+	const Inputs = defineDoc<{ inputs: { input: string; catchUp: string }[] }>({
+		kind: "test.teamCatchUpInputs", scope: "session", version: 1, initial: () => ({ inputs: [] }), checkpointWhen: () => true,
+	});
+	let db: Harness | undefined;
+	const reopen = async () => {
+		await db?.close(context);
+		db = undefined;
+		db = await Harness.open(await openNodeSqliteStorage(join(home, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	};
+	const commit = <T>(run: (tx: Tx) => Promise<T>) => db!.commit(run, context);
+	const readQueue = () => commit((tx) => teamNewsIn(tx, newsTeam));
+	const readInputs = () => db!.snapshot(Inputs, context);
+	try {
+		await reopen();
+		const { earlier } = await commit(async (tx) => {
+			const ids = await projectIn(tx);
+			await teamIn(tx, ids);
+			return ids;
+		});
+		const { noRef, withRef, changes, unresolved, hidden } = await commit(async (tx) => {
+			const message = { kind: "message", text: "Private message excerpt", ref: "9999", keep: true } as const;
+			const noRef = await addTeamNews(tx, newsTeam, { ...message, at: 2 });
+			const withRef = await addTeamNews(tx, newsTeam, { ...message, at: 1 });
+			const change = { kind: "change", text: "Private setting prose", ref: "change:9999" } as const;
+			// Retention drops these two older ordinary rows, not either keep.
+			for (const at of [100, 101]) await addTeamNews(tx, newsTeam, { ...change, at });
+			const changes = [];
+			for (let at = 102; at <= 299; at++) changes.push(await addTeamNews(tx, newsTeam, { ...change, at }));
+			const unresolved = await addTeamNews(tx, newsTeam, { ...change, at: 300, ref: "unresolved reference" });
+			const hidden = await addTeamNews(tx, newsTeam, { ...change, at: 301, ref: "change:301", text: "Hidden setting prose" });
+			return { noRef, withRef, changes, unresolved, hidden };
+		});
+		// Predetermined test proofs, not a resolver or a visibility check. Null is eligible with no id to show;
+		// absent rows (including both newest ordinary rows) must not even reach formatting or remainder counting.
+		const eligible = new Map<string, ResolvedLegacyTeamNewsId | null>([[noRef.id, null], [withRef.id, { kind: "message", number: earlier }]]);
+		for (const [n, row] of changes.entries()) eligible.set(row.id, { kind: "change", number: n + 102 });
+		const packIn = async (tx: Tx) => {
+			const { news, overflow } = await teamNewsIn(tx, newsTeam);
+			const lines = news.flatMap((row) => {
+				const proof = eligible.get(row.id);
+				if (proof === undefined) return [];
+				const line = formatLegacyTeamNews(row, proof ?? undefined);
+				assert.ok(line, "every chosen legacy row formats");
+				return [line];
+			});
+			// The fixture authorizes this recipient's stored overflow; it does not establish real authorization.
+			const packed = packTeamCatchUp(newsTeam, lines, { overflow });
+			return { packed, printedOverflow: packed.overflowRepresented ? overflow : undefined };
+		};
+		// Stand in for placement with a test document, not a lead transcript or a production call site.
+		const place = async (tx: Tx, input: string) => {
+			const { packed, printedOverflow } = await packIn(tx);
+			(await tx.doc(Inputs)).inputs.push({ input, catchUp: packed.text });
+			await takeTeamNewsIn(tx, newsTeam, packed.givenIds);
+			await acknowledgeTeamNewsOverflowIn(tx, newsTeam, printedOverflow);
+			return { packed, remaining: await teamNewsIn(tx, newsTeam) };
+		};
+
+		const heading = `[pi² — what changed in team ${newsTeam} since your last input]`;
+		const changeLines = Array.from({ length: 198 }, (_, n) => `- A setting changed (change:${299 - n}).`);
+		// At 4,000 characters, both keeps and the newest 110 eligible ordinary rows fit with both footers.
+		const first = {
+			text: [heading, `- A message was placed (${earlier}).`, "- A message was placed.", ...changeLines.slice(0, 110),
+				"(and 2 older changes not listed)", "…and 88 more, given at your next turn; reports and work list them now."].join("\n"),
+			givenIds: [withRef.id, noRef.id, ...changes.slice(88).toReversed().map((row) => row.id)],
+			overflowRepresented: true,
+		};
+		const second = {
+			text: [heading, ...changeLines.slice(110)].join("\n"),
+			givenIds: changes.slice(0, 88).toReversed().map((row) => row.id),
+			overflowRepresented: false,
+		};
+		const before = { news: [noRef, withRef, ...changes, unresolved, hidden], overflow: 2 };
+		const afterFirst = { news: [...changes.slice(0, 88), unresolved, hidden], overflow: 0 };
+		const afterSecond = { news: [unresolved, hidden], overflow: 0 };
+		const preview = await commit(packIn);
+		assert.ok(preview.packed.text.length <= 4_000);
+		assert.deepEqual(preview, { packed: first, printedOverflow: 2 }, "only fixture-eligible lines and ids, no stored prose or refs");
+		assert.deepEqual(await readQueue(), before, "preview consumes neither rows nor printed overflow");
+		assert.equal(await readInputs(), undefined);
+
+		const rollback = new Error("roll back fixture input");
+		await assert.rejects(commit(async (tx) => {
+			assert.deepEqual(await place(tx, "first input"), { packed: first, remaining: afterFirst });
+			throw rollback;
+		}), (error) => error === rollback);
+		await reopen();
+		assert.deepEqual(await readQueue(), before, "rollback preserves the exact queue and overflow across reopen");
+		assert.equal(await readInputs(), undefined, "the rolled-back input did not survive either");
+
+		assert.deepEqual(await commit((tx) => place(tx, "first input")), { packed: first, remaining: afterFirst });
+		await reopen();
+		const firstInput = { input: "first input", catchUp: first.text };
+		assert.deepEqual(await readInputs(), { inputs: [firstInput] });
+		assert.deepEqual(await readQueue(), afterFirst, "only represented rows and printed overflow were taken; omitted rows are still queued");
+		assert.deepEqual(await commit((tx) => place(tx, "next input")), { packed: second, remaining: afterSecond }, "no repeated ids, lines or overflow on the next input");
+		await reopen();
+		assert.deepEqual(await readInputs(), { inputs: [firstInput, { input: "next input", catchUp: second.text }] });
+		assert.deepEqual(await readQueue(), afterSecond, "unresolved and hidden rows were never taken");
+		assert.deepEqual(await commit(packIn), { packed: { text: "", givenIds: [], overflowRepresented: false }, printedOverflow: undefined });
+		step("legacy team catch-up in SQLite: fixture-eligible lines only, preview leaves the queue intact, and placement round-trips without repeats");
+	} finally {
+		try { await db?.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
+	}
+}
 
 // ---- The event and teams.list
 
