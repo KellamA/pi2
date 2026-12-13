@@ -11,14 +11,15 @@ import { createModels } from "@earendil-works/pi-ai";
 import { AgentDoc, createRegistry, defineTask, Harness, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { giveWorktree, type Host } from "../src/extensions.ts";
-import { deviceSeesNeedIn, GONE, Needs, type NeedDeviceProof, type NeedsDoc } from "../src/needs.ts";
+import { claim, deviceSeesNeedIn, GONE, Needs, needs, type NeedDeviceProof, type NeedsDoc, withdrawNeed } from "../src/needs.ts";
+import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { admit, wireProjectSpend } from "../src/projectlimits.ts";
 import { Reports } from "../src/reports.ts";
 import { prepareTeamAssignment, type TeamAssignArgs, type TeamAssignDeps } from "../src/teamworkassign.ts";
 import { Wakes } from "../src/wakes.ts";
 import type { Engine } from "../src/features.ts";
 import { defaultProjectSettings, Projects, type Project, type Who } from "../src/projects.ts";
-import { Agents, Library, type Meta } from "../src/state.ts";
+import { Agents, Inbox, Library, type Meta } from "../src/state.ts";
 import { allWorktrees, listBranchSlug, madeWorktrees, makeWorktree, removeWorktree, worktreeOf, worktrees } from "../src/worktrees.ts";
 import { pinnedTeamOf, pinTeamIn, Teams, teams, TEAM_SWITCHES, wireWatcher, type Team, type ProjectTeams } from "../src/teams.ts";
 import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAction, type TeamWorkAuthorization, type TeamWorkInvocation, type TeamWorkSite } from "../src/teamworkpolicy.ts";
@@ -1731,4 +1732,50 @@ for (const caseOf of ["a successful launch", "settlement without launch", "a lau
 	assert.deepEqual(await children(), ids);
 	assert.deepEqual(await Promise.all(ids.map(input)), previousInputs);
 	await operation.settle(caseOf === "a successful launch");
+}));
+
+// Last in the file: it wires Needs you's and the limit kind's handlers, which are the module's own, not the fixture's.
+test("Start Anyway from a device: a card withdrawn once prepared is gone in claim's own commit, and the preparation is dropped once", () => withAssignment(async (a) => {
+	try {
+		const card = await heldCard(a);
+		assert.ok("limit" in await a.launch(await a.prepare(apiLead, {}, { invocation: { ...invocation, call: "other" } })));
+		const before = await a.read().snapshot(Needs, context) as unknown as NeedsDoc;
+		const kept = Object.keys(before.items).filter((id) => id !== card.id);
+		assert.equal(kept.length, 1, "another card waits beside it");
+		const quiet = () => Promise.all([a.read().snapshot(Wakes, context), a.read().snapshot(Reports, context)]);
+		const wakesAndReports = await quiet();
+		// claim, the limit kind's preparer and handler as the engine installs them; the assignment's start would launch.
+		const library = (await a.read().snapshot(Library, context))!;
+		const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+		const engine = { harness: a.read, context: () => context, library: () => library, agents: () => ({}), broadcast() {}, log() {} } as unknown as Engine;
+		installLimitAnswers(host, engine);
+		await needs(host, engine).start!(); // Reads both cards as stored.
+		const made: number[] = [], dropped: number[] = [], settled: boolean[] = [];
+		const worktree = { ...stepping(), drop: async (id: number) => { dropped.push(id); } };
+		const parts = cardParts(a, worktree);
+		const withdrawing: TeamCardParts = { ...parts, prepare: async (...args) => {
+			const assignment = await parts.prepare(...args);
+			made.push(...await a.children());
+			await a.commit((tx) => withdrawNeed(tx, card.id).then(() => undefined));
+			return assignment;
+		} };
+		onLimitAssignment(async () => assert.fail("a withdrawn card launches nothing"), (need, device, proof) => prepareTeamCard(withdrawing, need, device, proof)
+			.then((value) => ({ value, settle: (committed: boolean) => { settled.push(committed); return value.assignment.settle(committed); } })));
+		const live: Live = { sees: true, asked: 0 };
+		await assert.rejects(claim(card.id, { kind: "limit", start: true }, liveProof(live)), gone);
+		assert.equal(made.length, 1, "the preparation made its sub-chat before the card went");
+		// claim's proof, prepareTeamCard's first commit, the assignment's four, then claim's take, which finds it gone.
+		assert.equal(live.asked, 7);
+		assert.deepEqual(settled, [false], "settled once, as not committed");
+		assert.deepEqual(dropped, made, "its worktree dropped once");
+		const rows = (await a.read().snapshot(Library, context))!.conversations;
+		assert.equal(rows[made[0]!]?.deleted, true);
+		assert.equal(rows[made[0]!]?.subChatTask, undefined, "never handed over");
+		assert.deepEqual((await a.commit((tx) => tx.scanEntries({ conversationId: made[0] as unknown as ConversationId }, 10))).items, [], "no input");
+		for (const id of [1, 2]) assert.equal((await localWork.show(a.read(), context, api, id)).takenBy, null, "no claim");
+		assert.deepEqual(await quiet(), wakesAndReports, "no report or watch");
+		const after = await a.read().snapshot(Needs, context) as unknown as NeedsDoc;
+		assert.deepEqual(Object.keys(after.items), kept, "only the withdrawn card is gone");
+		assert.deepEqual(after.items[kept[0]!], before.items[kept[0]!]);
+	} finally { wireProjectSpend(async () => 0); }
 }));
