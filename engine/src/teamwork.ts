@@ -59,6 +59,25 @@ async function listIn(tx: Tx, target: LocalWorkTarget): Promise<List | undefined
 	const { kind, key } = checkedAddress(target);
 	return kind === "project" ? (await tx.doc(Work)).projects[key] : (await tx.doc(TeamWork)).lists[key];
 }
+/** Read an already authorized exact list, without editing it. As with listIn, tx.doc can open an empty backing document.
+ * The caller has not staged work changes in this transaction. */
+export async function localWorkSnapshotIn(tx: Tx, target: LocalWorkTarget): Promise<readonly { number: number; open: boolean; recorded?: "person" | "agent" }[] | undefined> {
+	const list = await listIn(tx, target);
+	const saved = list?.items;
+	if (saved == null || typeof saved !== "object" || Array.isArray(saved)) return undefined;
+	const items: { number: number; open: boolean; recorded?: "person" | "agent" }[] = [];
+	for (const [key, item] of Object.entries(saved)) {
+		if (item == null || !positive(item.id) || String(item.id) !== key) return undefined;
+		const { id: number, state, filedBy: by } = item;
+		const open = state === "open" || state === "in_progress" || state === "waiting" || state === "blocked";
+		if (!open && state !== "done" && state !== "dropped") return undefined;
+		const recorded = by?.kind === "person" ? "person"
+			: by?.kind === "agent" && typeof by.agentId === "string" && by.agentId !== "" && positive(by.conversationId) ? "agent" : undefined;
+		items.push(recorded === undefined ? { number, open } : { number, open, recorded });
+	}
+	return items;
+}
+
 const listedItems = (list: List | undefined, states?: WorkState[]) =>
 	Object.values(list?.items ?? {}).filter((item) => states === undefined || states.includes(item.state)).map(itemForRead);
 function shownItem(list: List | undefined, id: number): WorkItem {
