@@ -5426,23 +5426,30 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			changeStandIn((whole) => {
 				const comments = issueOf(whole).comments;
 				comments.find((one: { body: string }) => one.body === noteBody("own-note-edited")).body = noteBody("own-note-edited", "Edited words");
-				// The person's exact copies: one of a note whose address is recorded, one of the note whose answer was lost.
-				comments.push({ body: noteBody("own-note-copied"), createdAt: "2026-01-03T00:00:00Z", url: address(7201) }, { body: noteBody("own-note-lost"), createdAt: "2026-01-03T00:00:00Z", url: address(7202) });
+				// The person's exact copies: one of a note whose address is recorded, one of the note whose answer was lost, and one
+				// of the edited note's words as it posted them, which its recorded address proves nothing of.
+				comments.push({ body: noteBody("own-note-copied"), createdAt: "2026-01-03T00:00:00Z", url: address(7201) }, { body: noteBody("own-note-lost"), createdAt: "2026-01-03T00:00:00Z", url: address(7202) },
+					{ body: noteBody("own-note-edited"), createdAt: "2026-01-03T00:00:00Z", url: address(7203) });
 			});
 			const person = (text: string) => ["person", text], agent = (text: string) => ["agent", text];
 			from = calls().length;
 			out = await runs([copiedRun, editedRun, lostRun, { task: mirrored, seed: "own-note-mirror", mirror: { take: takeId, as: "stale" } }]);
 			// What every read gives the others: the edited note is its call's, at its address; the copy of the lost one, and the
-			// lost one itself, cannot be told apart, so both are the person's, as is the copy of the note with an address.
-			const others = [agent("A checked note"), agent("Edited words"), person("A checked note"), person("A checked note"), person("A checked note")];
-			assert.deepEqual(out.slice(0, 2).map(({ notes, staged }) => [notes, staged]), [
-				[[...others.slice(1), agent("A checked note")], 1],
-				[[...others, agent("A checked note")], 1]], "a copy is the person's note, and an own note edited since is read as GitHub has it");
+			// lost one itself, cannot be told apart, so both are the person's, as are the copies of the notes with an address.
+			const others = [agent("A checked note"), agent("Edited words"), person("A checked note"), person("A checked note"), person("A checked note"), person("A checked note")];
+			// The edited note's own call stages its one note as GitHub has it, where it is, and no note in the words it posted
+			// beside it: the person's copy of those words stays theirs, and is not taken for its note.
+			assert.deepEqual(out.slice(0, 2).map(({ notes, staged, receipt: kept }) => [notes, staged, kept?.notes]), [
+				[[...others.slice(1), agent("A checked note")], 1, 6],
+				[others, 1, 6]], "a copy is the person's note, and an own note edited since is staged once, as GitHub has it");
+			assert.deepEqual(out.slice(0, 2).map(({ seen }) => seen.at(-1)), [`applied:${bList}:7:6`, `applied:${bList}:7:6`]);
+			const editedIntent = (await bEntry())!.intents[intentId("own-note-edited", "note")]!;
+			assert.deepEqual([editedIntent.state, editedIntent.args.body], ["done", noteBody("own-note-edited")], "the step's record keeps the words it posted");
 			assert.match(String(out[2]!.refused), /^pi² could not tell whether GitHub took this \(commenting on #7\)/, "two exact copies of the lost note prove neither, and it is not posted again");
 			assert.deepEqual([out[2]!.staged, out[2]!.receipt], [0, null]);
 			assert.deepEqual([out[3]!.notes, out[3]!.staged], [[...others, agent("A checked note")], 1], "the take is the deciding commit's ledger's, whatever the mirror holds");
 			assert.deepEqual(sent(from).map(([args]) => args.at(-1)), [noteBody("own-note-mirror")], "only the new note is posted");
-			step("a note run again leaves out only its own note as posted: a copy of it, and the note edited since, are read as GitHub has them; two copies of one whose answer was lost stay unconfirmed");
+			step("a note run again leaves out only its own note as posted: a copy of it is the person's, the note edited since is its one note as GitHub has it, and two copies of one whose answer was lost stay unconfirmed");
 
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });

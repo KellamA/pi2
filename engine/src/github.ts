@@ -1418,12 +1418,39 @@ async function afterConfirmed<T>(writing: GithubListWriting, unrecorded: string,
  * person's own action, with no call, has posted nothing of its own before its one invocation reads the issue.
  */
 function withoutOwnComment(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): WorkItem {
-	if (call === undefined) return issueItem(issue, intents);
-	const keys = keysOf(site, call.api.callId), id = keys.step(step), comments = issue.comments ?? [];
+	const own = ownCommentIntent(site, issue, intents, call, step, role, by), comments = issue.comments ?? [];
+	if (own === undefined) return issueItem(issue, intents);
+	return itemOf(issue, intents, (row, at) => row.intent === own && comments[at]?.body === own.args.body);
+}
+
+/** This call's own intent of `step` in `intents`, if it is its comment of `role` on this issue by `by` (withoutOwnComment). */
+function ownCommentIntent(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): Intent | undefined {
+	if (call === undefined) return undefined;
+	const keys = keysOf(site, call.api.callId), id = keys.step(step);
 	const own = Object.hasOwn(intents, id) ? intents[id] : undefined, writer = whoOf(own?.args.by), caller = whoOf(by);
 	if (own === undefined || own.action !== "issue.comment" || (own.state !== "done" && own.state !== "pending") || own.args.call !== keys.call || own.args.number !== issue.number
-		|| own.args.role !== role || typeof own.args.body !== "string" || writer === undefined || JSON.stringify(writer) !== JSON.stringify(caller)) return issueItem(issue, intents);
-	return itemOf(issue, intents, (row, at) => row.intent === own && comments[at]?.body === own.args.body);
+		|| own.args.role !== role || typeof own.args.body !== "string" || writer === undefined || JSON.stringify(writer) !== JSON.stringify(caller)) return undefined;
+	return own;
+}
+
+/**
+ * A checked note run again whose own note was edited on GitHub since it was posted (P4c12 of #1377): the issue before
+ * and after it, when the shared parse still proves the note this call's by the address its intent recorded, and that
+ * comment no longer holds the words posted. `before` leaves out that one row after the parse, as withoutOwnComment
+ * does; `item` is the parse whole, with the note where it is and in the words GitHub has now, so the note is staged once,
+ * as it is, never beside a made-up note in its old words, posted again, or dropped. The intent keeps the words posted,
+ * which the step is still checked by. Only the address proves it: a note with no address recorded, or no longer at it,
+ * is read as every read reads it; and copies, of the old words or new, stay the person's, granting nothing.
+ */
+function ownNoteEdited(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, by: Who): { before: WorkItem; item: WorkItem } | undefined {
+	const own = ownCommentIntent(site, issue, intents, call, NOTE_STEP, "note", by);
+	const recorded = (own?.result as { url?: unknown } | null | undefined)?.url;
+	if (own === undefined || typeof recorded !== "string" || recorded === "") return undefined;
+	const comments = issue.comments ?? [];
+	const at = parseComments(comments, intents, "issue", issue.number).findIndex((row) => row.intent === own);
+	const comment = comments[at];
+	if (comment === undefined || comment.body === own.args.body || typeof comment.url !== "string" || commentId(comment.url) !== commentId(recorded)) return undefined;
+	return { before: itemOf(issue, intents, (_row, index) => index === at), item: issueItem(issue, intents) };
 }
 
 /**
@@ -1437,7 +1464,8 @@ function withoutOwnComment(site: JournalSite, issue: GhIssue, intents: Record<st
  * its receipt (`checkedAppliedIn`), and only then is the list read again; a person's note whose staging then fails says
  * GitHub took it, since nothing runs it again for them. The item is the issue read without this
  * call's own comment (`withoutOwnComment`, under the deciding commit's ledger), with the note as posted, so a call run
- * again neither counts it twice nor posts new words as old.
+ * again neither counts it twice nor posts new words as old; or, when its own note was edited on GitHub since and is
+ * still proved at its recorded address, that one note as GitHub has it (`ownNoteEdited`).
  */
 async function checkedNote(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
 	const text = args.text;
@@ -1451,14 +1479,17 @@ async function checkedNote(site: GithubListSite, id: number | null, by: Who, arg
 	}
 	const issue = await checkedIssue(site, id);
 	const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(NOTE_STEP);
-	const before = await commit(async (tx) => {
+	const { before, edited } = await commit(async (tx) => {
 		// Who wrote each comment is this commit's own ledger's word, never the mirror's, which may be older or another's.
-		const item = withoutOwnComment(site, issue, (await ledgerIn(tx, site)).intents, call, NOTE_STEP, "note", by);
+		const intents = (await ledgerIn(tx, site)).intents;
+		const edited = ownNoteEdited(site, issue, intents, call, by);
+		const item = edited?.before ?? withoutOwnComment(site, issue, intents, call, NOTE_STEP, "note", by);
 		await checkedTransitionIn(tx, site, writing, item, "note", by, agentName);
-		return item;
+		return { before: item, edited: edited?.item };
 	});
 	const posted = (intent: string) => compose(site.target.project, by, text, intent);
-	const after = workTransition(before, id, "note", by, { text: plain(posted(own ?? "0".repeat(16))) }, Date.now());
+	// Its own note edited since: that one note as GitHub has it, not the words posted beside it as a second.
+	const after = edited === undefined ? workTransition(before, id, "note", by, { text: plain(posted(own ?? "0".repeat(16))) }, Date.now()) : { ...edited, updatedAt: Date.now() };
 	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, before, "note", by, agentName));
 	await step(site, NOTE_STEP, "issue.comment", (intent) => ({ number: id, role: "note", by: copy(by), body: posted(intent), summary: `commenting on #${id}` }));
 	// A task's call run again finds its comment and stages it then; a person's new attempt would post another.
