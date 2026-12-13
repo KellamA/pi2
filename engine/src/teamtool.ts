@@ -640,7 +640,7 @@ export type GivenTeamItem = { message: Readonly<TeamMessage>; handoff?: Readonly
 export type TeamItemsToGive = {
 	ids: readonly string[];
 	by?: NonNullable<TeamMessage["given"]>["by"];
-	/** Return just the eligible ids that will be rendered, if not all of them. */
+	/** Return just the ids to render, or none to check adjacency without giving. Earlier origins can only inspect. */
 	select?: (eligible: readonly GivenTeamItem[]) => readonly string[];
 	at?: number;
 };
@@ -649,6 +649,7 @@ async function teamTreeIn(tx: Tx, projectId: string, caller?: string) {
 	const { entry, preview } = await storedProjectTeamsIn(tx, projectId);
 	const project = (await tx.doc(Projects)).projects[projectId];
 	const { agents } = await tx.doc(Agents);
+	const { conversations } = await tx.doc(Library);
 	const rows = new Map<string, Team>(), children = new Map<string, Team[]>(), levels = new Map<string, number>();
 	const owner = new Map<number, string | null>(), below: Team[] = [];
 	const claim = (id: number | null, team: string) => {
@@ -672,8 +673,21 @@ async function teamTreeIn(tx: Tx, projectId: string, caller?: string) {
 			visit(child.id, level + 1, under || id === caller);
 		}
 	};
-	if (preview && project !== undefined) visit(projectId, 0);
-	return { projectId, rows, children, levels, owner, below, earlier: (id: string) => (id === projectId ? project?.earlier : rows.get(id)?.earlier) ?? [],
+	const active = preview && project !== undefined && project.archivedAt === undefined && project.deletedAt === undefined;
+	if (active) visit(projectId, 0);
+	const owns = (id: number, team: string) => owner.get(id) === team && conversations[id]?.projectId === projectId && conversations[id]?.parent === undefined;
+	const rooted = (id: string) => {
+		const seen = new Set<string>();
+		while (id !== projectId) {
+			const row = rows.get(id);
+			if (row === undefined || seen.has(id)) return false;
+			seen.add(id);
+			id = row.above;
+		}
+		return true;
+	};
+	return { projectId, active, rows, children, levels, owner, owns, rooted, below,
+		lineage: (id: string) => id === projectId ? [project?.conversation, ...(project?.earlier ?? [])] : [rows.get(id)?.conversation, ...(rows.get(id)?.earlier ?? [])],
 		name: (id: string) => id === projectId ? "Orchestrator" : agents[rows.get(id)!.lead]?.name ?? rows.get(id)!.lead };
 }
 
@@ -684,38 +698,48 @@ type TeamTree = Awaited<ReturnType<typeof teamTreeIn>>;
 export async function giveTeamItems(tx: Tx, items: TeamItemsToGive, conversationId: number) {
 	const projectId = (await tx.doc(Library)).conversations[String(conversationId)]?.projectId;
 	if (projectId === undefined || items.ids.length === 0) return { given: [], letGo: [] };
+	const tree = await teamTreeIn(tx, projectId), team = tree.owner.get(conversationId);
+	if (!tree.active || team == null || !tree.owns(conversationId, team)) return { given: [], letGo: [] };
 	const current = await currentTeamCallerIn(tx, conversationId).catch((error: unknown) => {
 		if (!(error instanceof Error) || error.message !== NOT_LEAD) throw error;
 		return undefined;
 	});
-	const tree = await teamTreeIn(tx, projectId);
-	return giveIn(tx, await tx.doc(Handoffs), items, conversationId, tree, current?.team ?? tree.owner.get(conversationId), current !== undefined);
+	return giveIn(tx, await tx.doc(Handoffs), items, conversationId, tree, team, current?.team === team);
 }
 
 async function giveIn(tx: Tx, doc: HandoffsDoc, { ids, by = "wake", select, at = Date.now() }: TeamItemsToGive,
 	conversationId: number, tree: TeamTree, team: string | null | undefined, current: boolean) {
 	const given: GivenTeamItem[] = [], letGo: string[] = [], eligible: GivenTeamItem[] = [];
+	if (!tree.active || team == null || !tree.owns(conversationId, team)) return { given, letGo };
 	const watchers = new Map<string, boolean>();
 	for (const id of new Set(ids)) {
 		const message = doc.messages[id];
-		if (message?.given !== null || message.to !== team || message.to === "person" || message.projectId !== tree.projectId) continue;
+		if (message?.id !== id || message.given !== null || message.to !== team || message.to === "person" || message.projectId !== tree.projectId) continue;
 		const { from, kind, to } = message;
+		if (from == null || !tree.owns(from.conversationId, from.team) || !["message", "report", "ask", "cancel"].includes(kind)) continue;
+		const report = kind === "report";
 		const handoff = message.handoff === null ? undefined : doc.handoffs[message.handoff];
+		if (message.handoff === null ? kind === "ask" || kind === "cancel" :
+			handoff === undefined || handoff.id !== message.handoff || handoff.projectId !== tree.projectId || !Array.isArray(handoff.thread) ||
+			(kind === "message" ? handoff.thread[0] !== id : !handoff.thread.includes(id)) ||
+			handoff.from !== (report ? to : from.team) || handoff.to !== (report ? from.team : to)) continue;
 		// A valid relationship outlives an earlier conversation; only the current one can receive it.
-		const adjacent = tree.levels.has(from.team) && tree.levels.has(to) && (kind === "report"
+		const adjacent = tree.levels.has(from.team) && tree.levels.has(to) && (report
 			? tree.rows.get(from.team)?.above === to : tree.rows.get(to)?.above === from.team);
-		if (adjacent && kind === "report" && !watchers.has(from.team)) watchers.set(from.team, await isWatcher(from.team, tx));
-		if (!adjacent || (kind === "report" && watchers.get(from.team) === true)) {
+		if (!adjacent) {
+			// A missing or foreign ancestor is not evidence that a same-project relationship ended.
+			if (!tree.rooted(from.team) || !tree.rooted(to)) continue;
 			delete doc.messages[id];
 			if (handoff !== undefined) handoff.thread = handoff.thread.filter((key) => key !== id);
 			letGo.push(id);
-		} else if (current) {
-			eligible.push({ message, handoff: handoff && { id: handoff.id, title: handoff.title }, sender: tree.name(from.team) });
+		} else if (current || select !== undefined) {
+			if (report && !watchers.has(from.team)) watchers.set(from.team, await isWatcher(from.team, tx));
+			if (!report || watchers.get(from.team) !== true) eligible.push({ message, handoff: handoff && { id: handoff.id, title: handoff.title }, sender: tree.name(from.team) });
 		}
 	}
 	eligible.sort((a, b) => a.message.at - b.message.at || Number(a.message.id.slice(1)) - Number(b.message.id.slice(1)));
 	const selected = select === undefined ? undefined : new Set(select(eligible));
-	for (const item of eligible) {
+	if (current) for (const item of eligible) {
 		const { id } = item.message;
 		if (selected !== undefined && !selected.has(id)) continue;
 		const message = doc.messages[id] = { ...item.message, given: { by, at, conversationId } };
@@ -724,10 +748,8 @@ async function giveIn(tx: Tx, doc: HandoffsDoc, { ids, by = "wake", select, at =
 	const taken = new Set([...letGo, ...(by === "read" ? given.map(({ message }) => message.id) : [])].map((id) => `team:${id}`));
 	if (taken.size !== 0) {
 		const { arrived } = await tx.doc(Wakes);
-		const { conversations } = await tx.doc(Library);
-		// Placement can still route earlier arrivals. Only Team.earlier or Project.earlier, with matching Library project and unique ownership, proves that lineage.
-		const earlier = current && team != null ? tree.earlier(team).filter((id) => tree.owner.get(id) === team && conversations[String(id)]?.projectId === tree.projectId) : [];
-		for (const id of [conversationId, ...earlier]) {
+		for (const id of new Set(tree.lineage(team))) {
+			if (id == null || !tree.owns(id, team)) continue;
 			const queue = arrived[String(id)];
 			if (queue === undefined) continue;
 			const left = queue.filter((item) => item.kind !== "team" || !taken.has(item.key));

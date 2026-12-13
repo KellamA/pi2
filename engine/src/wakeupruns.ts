@@ -9,6 +9,7 @@ import { wakeAdmissionIn, type WakeOrigin, type WakeTarget, wakeTargetIn } from 
 import { arrivedIn, arriveIn, WAKE_NOTE, wakeCapIn, Wakes } from "./wakes.ts";
 import { findKey, queueWatcherFind, type FindReceipt } from "./watcherfinds.ts";
 import { approvedFind, shownOf, wakeKind, Wakeups, type WakeKind, type WakeScope, type WakeUp } from "./wakeups.ts";
+import type { WorkEvent } from "./workeventdelta.ts";
 
 export type RunTicket = { id: string; revision: number; binding: string; generation: number; runId: string };
 export type BoundWake = { digest: string; handle: unknown };
@@ -16,6 +17,8 @@ type Finds = { found: string[]; partial?: true; hit?: true };
 // A completion hook may read and prepare, but must leave writes to this synchronous decision.
 type PreparedCompletion = {
 	find: Finds;
+	/** Private until the final ticket proof; only the work kind may deliver these. */
+	workEvents?: readonly WorkEvent[];
 	prove(current: BoundWake): "changed" | "unavailable" | undefined;
 	apply(): void;
 	reset(): void;
@@ -131,7 +134,8 @@ const readWakes = (tx: Tx) => tx.doc(Wakes);
 
 /** Complete only an invoked or recovered claimed run, in the commit that releases its slot. */
 export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin, missed?: Missed): Promise<void | RecordedRun> {
-	const slot = (await tx.doc(Slots)).items[ticket.id];
+	const slots = (await tx.doc(Slots)).items;
+	const slot = slots[ticket.id];
 	if (slot?.phase !== "claimed" || !matches(slot.ticket, ticket) || slot.completed) return;
 	slot.completed = true;
 	if (outcome.kind === "aborted") return;
@@ -148,8 +152,11 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 	const kind = wakeKind(kindId);
 	let result = outcome.kind === "finished" ? outcome.result : undefined;
 	const countOf = (find: FindResult | undefined) => find && "found" in find ? find.found.length || (find.hit ? 1 : 0) : 0;
-	let count = countOf(result);
 	const tell = initial.tell;
+	if (kind?.firedOnly && tell !== "fired") return;
+	const work = kindId === "work" && kind?.firedOnly === true;
+	let workEvents: readonly WorkEvent[] | undefined;
+	let count = work ? 0 : countOf(result);
 	const key = findKey(ticket.id, ticket.runId);
 	const confirmed = from?.person !== true && from?.confirmed !== undefined ? copy([...from.confirmed]) : undefined;
 	const resolveTarget = async () => {
@@ -185,21 +192,27 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 			if (result && "found" in result && kind?.completeIn && stillCurrent(items[ticket.id], ticket, scope)) {
 				result = result.partial ? { failed: couldNotFinish } : await kind.completeIn(tx, ticket, result);
 				if ("prepared" in result) { prepared = result.prepared; result = prepared.find; }
-				count = countOf(result);
+				workEvents = work ? prepared?.workEvents : undefined;
+				count = work ? workEvents?.length ?? 0 : countOf(result);
 			}
 			if (count > 0 && tell === "fired") {
 				arrivals = await readWakes(tx);
 				waiting = (arrivals.arrived[target.conversationId] ?? []).filter((item) => item.kind === "wakeup" && item.ref === ticket.id).length;
-				if (waiting >= 49) name = await teamName(team, tx);
+				if (!work && waiting >= 49) name = await teamName(team, tx);
 			} else if (count > 0 && tell === "found" && kind?.markFoundIn) {
 				finds = result && "found" in result ? result.found : [];
 				name = await teamName(team, tx);
 				arrivals = await readWakes(tx);
 			}
+			if (work && prepared) {
+				const current = await resolveTarget();
+				if (current?.team !== team || current.projectId !== projectId || current.lead !== target.lead ||
+					current.conversationId !== target.conversationId) target = undefined;
+			}
 		}
 	} catch { target = undefined; }
 	let wake = items[ticket.id];
-	if (!stillCurrent(wake, ticket, scope)) return;
+	if (!stillCurrent(wake, ticket, scope) || (work && (wake.tell !== "fired" || slots[ticket.id] !== slot || !matches(slot.ticket, ticket)))) return;
 	if (target && kind && (changed || !sameBinding)) {
 		try {
 			if (changed) { await drift(tx, wake, kind); return; }
@@ -263,12 +276,17 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 		if (added) wake.pending = queued;
 		else if (finds.length) return { found: count, unqueued };
 	} else if (tell === "fired") {
-		if (waiting >= 49) turnOff(wake, at, `50 finds are waiting for ${name}: it was turned off until they are given.`);
+		if (waiting >= 49) turnOff(wake, at, work ? "50 work-list wakes are waiting: this wake-up was turned off until they are given."
+			: `50 finds are waiting for ${name}: it was turned off until they are given.`);
 		if (waiting >= 50) return { found: count };
 	} else return { found: count };
-	const item = { key, kind: "wakeup" as const, ref: ticket.id,
+	const item = workEvents === undefined ? { key, kind: "wakeup" as const, ref: ticket.id,
 		label: `wake-up “${wake.title}”`, ended: "fired", text: missed === undefined ? wake.words : `${wake.words}\n\n${missedLine(missed)}`,
-		...(receipt === undefined ? {} : { find: receipt }), ...(confirmed === undefined ? {} : { confirmed }) };
+		...(receipt === undefined ? {} : { find: receipt }), ...(confirmed === undefined ? {} : { confirmed }) }
+		: { key, kind: "wakeup" as const, ref: ticket.id, label: "work-list wake-up", ended: "fired", text: "",
+			find: { key, revision: ticket.revision, binding: ticket.binding, lead: target.lead, conversation: target.conversationId },
+			workEvents: workEvents.map(({ kind, list, number, author }) => ({ kind, list, number, author })),
+			...(confirmed === undefined ? {} : { confirmed }) };
 	if (prepared || receipt !== undefined) {
 		// Same key deduplication and non-person arrival as arriveIn, using the draft already read above.
 		if (!arrivals) throw new Error(couldNotFinish);
@@ -361,6 +379,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		}
 		const kind = wakeKind(wake.kind);
 		if (kind === undefined) return refuse("unavailable");
+		if (kind.firedOnly && wake.tell !== "fired") return refuse("changed");
 		const { allowed } = wake;
 		if (allowed.revision !== wake.revision) return ticket ? refuse("changed") : drift(tx, wake, kind);
 		if (allowed.shown !== shownOf(wake)) return drift(tx, wake, kind);
@@ -454,6 +473,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 				}
 				if (stopped || slots?.[id] !== undefined) return reject(refuse(stopped ? "unavailable" : "running"));
 				if (admission?.ok === false) return admission;
+				if (ready.kind.firedOnly && ready.wake.tell !== "fired") return reject(refuse("changed"));
 				const ticket = Object.freeze({ id, revision, generation, binding: ready.bound.digest, runId: randomUUID() });
 				const { projectId, team, kind } = ready.wake;
 				slots![id] = { ticket: { ...ticket }, owner: incarnation, phase: "reserved", scope: { projectId, team, kind } };
@@ -506,6 +526,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 						if (stopped) return refuse("changed");
 						if (refusal !== undefined) return refusal;
 					}
+					if (ready.kind.firedOnly && ready.wake.tell !== "fired") return refuse("changed");
 					const slot = ready.slots![ticket.id]!;
 					slot.phase = "claimed";
 					if (ready.wake.tell === "found") slot.foundFor = ready.target;
