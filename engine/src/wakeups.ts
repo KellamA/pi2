@@ -81,6 +81,25 @@ export function defineWakeKind(kind: string, registration: WakeKind): void {
 }
 export const wakeKind = (kind: string): WakeKind | undefined => kinds.get(kind);
 
+const FOUND_UNSUPPORTED = "pi² cannot yet tell a lead what a check found.";
+/** The watcher feature's source check (15.9), run in the commit that would make a lead a watcher. */
+export type FoundSourceCheck = (tx: Tx, teamId: string) => Promise<string | undefined>;
+let foundSources: FoundSourceCheck | undefined;
+/**
+ * Wired once, by the watcher feature's start, only after both find fences and the outside-call reader are in place.
+ * Until then no wake-up may tell a lead what it found, whatever its kind.
+ */
+export function wireFoundSources(check: FoundSourceCheck): void {
+	if (foundSources !== undefined) throw new Error("Found wake-ups already wired");
+	foundSources = check;
+}
+/** Why `tell: "found"` cannot be saved or allowed for this lead now, in this commit; undefined when it can. */
+async function foundRefusalIn(tx: Tx, kind: WakeKind, teamId: string): Promise<string | undefined> {
+	// A kind must carry outside text and stage its finds with their mark; a fired-only kind never gives a find.
+	if (foundSources === undefined || kind.carriesOutsideText !== true || typeof kind.markFoundIn !== "function" || kind.firedOnly === true) return FOUND_UNSUPPORTED;
+	return foundSources(tx, teamId);
+}
+
 export function shownOf({ title, words, kind, spec, every, tell }: Shown): string {
 	return createHash("sha256").update(canonical({ title, words, kind, spec, every, tell })).digest("hex");
 }
@@ -120,7 +139,11 @@ export async function saveWakeupIn(tx: Tx, draft: WakeDraft, by: WakeUp["created
 	const kind = wakeKind(fields.kind);
 	if (kind === undefined) throw new Error("pi² cannot make this kind of wake-up yet.");
 	if (kind.firedOnly && fields.tell !== "fired") throw new WakeKindRefusal("A work-list wake-up must use tell: fired.");
-	if (fields.tell === "found") throw new Error("pi² cannot yet tell a lead what a check found.");
+	if (fields.tell === "found") {
+		// Checked as a source only while on (15.9): an off wake-up gives the lead nothing, and turning it on saves again.
+		const refused = await foundRefusalIn(tx, kind, team);
+		if (refused === FOUND_UNSUPPORTED || (refused !== undefined && on)) throw new Error(refused);
+	}
 	const validate = async <T>(read: () => Promise<T>): Promise<T> => {
 		try { return await read(); }
 		catch (error) {
@@ -175,6 +198,8 @@ async function matchingCardIn(tx: Tx, id: string, need: WakeCard, revision: numb
 	if (wakeup === undefined || !matches(wakeup)) return undefined;
 	const kind = wakeKind(wakeup.kind);
 	if (kind === undefined) return undefined;
+	// A card offered before a worker or a lead was put under this one is not a way around the source check.
+	if (wakeup.tell === "found" && await foundRefusalIn(tx, kind, wakeup.team) !== undefined) return undefined;
 	const bound = await kind.binding(tx, copy(wakeup.spec), target);
 	if (bound.digest !== need.binding) return undefined;
 	if (prove === undefined) return () => wakeup;

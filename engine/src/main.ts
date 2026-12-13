@@ -84,6 +84,7 @@ import { startDailyRefresh } from "./modelrefresh.ts";
 import { DEMO_MODEL, DEMO_PROVIDER, defaultThinking, LOCAL_PROVIDER, Providers } from "./providers.ts";
 import { scheduleLeadGate, Schedules } from "./schedules.ts";
 import { checkQueuedWakeInput } from "./wakeadmission.ts";
+import { withdrawLegacyAnswers } from "./wakes.ts";
 import { socketPathFor } from "./socket.ts";
 import { timeLines } from "./log.ts";
 import { LagMonitor } from "./lag.ts";
@@ -92,6 +93,7 @@ import { runningCommands } from "./running.ts";
 import { sweepRuns, useRunFolder } from "./processes.ts";
 import { dueForArchive, isArchived, isDeleted, isPutAway, migrateDeleted } from "./archive.ts";
 import { versionRequests, Versions } from "./versions.ts";
+import { placeWatcherFindsIn, watcherFindsMayWait } from "./watchers.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { cancelDestinationReportsIn } from "./reports.ts";
@@ -641,6 +643,9 @@ const harness = await Harness.open(
 			placeInput: async (tx, id, now) => {
 				await followAgent(tx, id as unknown as number);
 				await placeInput(tx, id as unknown as number, now);
+				// A lead's waiting finds from outside the project, once, after its state or catch-up and right before the input,
+				// a wake's too (watchers.ts, docs/projects.md 15.9). No read or await where no lead can have any.
+				if (watcherFindsMayWait(library.conversations[String(id)])) await placeWatcherFindsIn(tx, id as unknown as number, now);
 				// A side chat's question gets its brief in front of it (sidechat.ts, docs/projects.md 6.7); anywhere else, nothing.
 				await placeSideChatInput(tx, id as unknown as number, now);
 			},
@@ -668,6 +673,10 @@ const harness = await Harness.open(
 	},
 	context,
 );
+// First, before anything can let the harness schedule (a feature's start, a wait on a submission, `resume()`): a worker's
+// answer an engine from before #1621 left queued with no proven asker is withdrawn, so that no run takes it (wakes.ts).
+// A failure ends the start rather than leave it to be placed.
+await withdrawLegacyAnswers(engine);
 
 const settingsPath = join(home, "settings.json");
 const settings: {

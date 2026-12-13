@@ -7,7 +7,7 @@ import { teams } from "./teams.ts";
 import { teamWorkFeature } from "./work.ts"; // piece 6
 import { teamTool } from "./teamtool.ts"; // piece 9
 import { wakeups } from "./wakeups.ts"; // piece 10
-// import { watchers } from "./watchers.ts"; // piece 11
+import { watchers } from "./watchers.ts"; // piece 11
 // import { commandChecks } from "./checks.ts"; // piece 17
 // import { toolChecks } from "./toolchecks.ts"; // piece 18
 // import { workEvents } from "./workevents.ts"; // piece 19
@@ -19,7 +19,7 @@ export const TEAM_FEATURES: Feature[] = [
 	teamWorkFeature, // piece 6
 	teamTool, // piece 9
 	wakeups, // piece 10
-	// watchers, // piece 11
+	watchers, // piece 11
 	// commandChecks, // piece 17
 	// toolChecks, // piece 18
 	// workEvents, // piece 19
