@@ -30,7 +30,7 @@ import type { Engine, Feature } from "./features.ts";
 import { allProjects, inProject, type LimitReading, Projects, type Start, type SwitchName } from "./projects.ts";
 import { latestReport } from "./reports.ts";
 import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
-import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "./needstree.ts";
+import { askedInOf, type CardOrigin, leadNeedRefusal, needStatus, PERSON_ONLY_KINDS, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "./needstree.ts";
 import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
@@ -97,12 +97,6 @@ type NeedOrigin = {
 	/** Only on a card of the nine person-only kinds, and only as its owner gave it to `putTeamNeed` (15.4). */
 	card?: CardOrigin;
 };
-/**
- * Who a card of the nine person-only kinds (15.4) came from: the exact project and team it is for, and the person, or
- * the agent and the conversation that proposed it. Never read from the card's payload or display frame; a card without
- * one is unresolved, and #1384's model reads leave it out. Not sent, counted or shown anywhere.
- */
-type CardOrigin = { projectId: string; team: string; by: { person: true } | { agentId: string; conversationId: number } };
 /**
  * What a card's owner gives `putTeamNeed`: the origin, or `proposal`, the Needs you card id ("n12") of the waiting
  * `teamLead` or `teamSettings` card a plan's item comes from, never a stored plan's or another proposal's own id. The item
@@ -262,10 +256,6 @@ export const MIN_CHOICES = 2;
 export const MAX_CHOICES = 6;
 
 const KINDS: readonly BuiltinNeedKind[] = ["approval", "question", "decision", "reach", "rule", "limit"];
-// These are never owned by the conversation that their card names, even without Teams or a registered kind (15.4).
-const PERSON_ONLY_KINDS: ReadonlySet<string> = new Set([
-	"teamLead", "teamSettings", "teamPlanItem", "commandCheck", "toolCheck", "workWake", "lookOver", "teamRemoval", "teamRule",
-]);
 // The proposals whose plans' items inherit their origin, and the kinds of card a plan puts (15.4, 15.7).
 const PROPOSAL_KINDS: ReadonlySet<string> = new Set(["teamLead", "teamSettings"]);
 const PLAN_KINDS: ReadonlySet<string> = new Set(["teamPlanItem", "commandCheck", "toolCheck", "workWake"]);
