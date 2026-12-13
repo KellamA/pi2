@@ -652,16 +652,28 @@ export const watchers: Feature = (host, engine) => {
 	};
 
 	// HookApi and DocumentReader expose no read-only transaction. Bracket the reads with the session's synchronous
-	// publication stamp: even an A → B → A change to a policy document invalidates the sample. A second drift closes it.
-	let policyRevision: number | undefined;
+	// publication stamps: even an A → B → A change to a policy document invalidates the sample. A second drift closes it.
+	// Teams has a stamp of its own: with the preview off as both reads saw it, `scope` decides from the retained lineage,
+	// marks and look-over alone, and `committedFacts` reads no other policy document. So a sample across which only
+	// Projects, Agents or Wakeups changed still holds then; any Teams change or copy, a preview turned on, or an ended
+	// observer does not. Without this, churn there took every tool from ordinary conversations with teams off.
+	let policyRevision: number | undefined, teamsRevision: number | undefined;
 	const policyKinds = new Set([Teams.definition.kind, Projects.definition.kind, Agents.definition.kind, Wakeups.definition.kind]);
 	const committedScope = async (id: number, read: DocumentReader, context: Context) => {
 		for (let attempt = 0; attempt < 2; attempt++) {
-			const revision = policyRevision;
-			if (revision === undefined) break;
+			const revision = policyRevision, teamsAt = teamsRevision;
+			if (revision === undefined || teamsAt === undefined) break;
 			const facts = await committedFacts(read, context);
-			const retained = await retainedTeamConversation(id, read);
+			// The retained lookup passes over a read that fails, as if nothing were retained: here that closes the sample.
+			let failed = false;
+			const noted = (method: "snapshot" | "snapshotAsOf") => (...args: unknown[]) => {
+				try { return (read[method] as (...all: unknown[]) => Promise<unknown>).apply(read, args).catch((error: unknown) => { failed = true; throw error; }); }
+				catch (error) { failed = true; throw error; }
+			};
+			const retained = await retainedTeamConversation(id, { snapshot: noted("snapshot"), snapshotAsOf: noted("snapshotAsOf") } as unknown as DocumentReader);
+			if (failed || policyRevision === undefined || teamsRevision === undefined) break;
 			if (revision === policyRevision) return scope(facts, id, retained);
+			if (teamsAt === teamsRevision && facts.doc.preview?.on !== true && !retained.preview) return scope(facts, id, retained);
 		}
 		throw new Error(CHECK_FAILED);
 	};
@@ -791,23 +803,38 @@ export const watchers: Feature = (host, engine) => {
 				wireFoundSources((tx, teamId) => sourceRefusal(tx, teamId, serverName));
 				foundWired = true;
 			}
-			policyRevision = 0;
+			policyRevision = teamsRevision = 0;
+			// `advance` may not call the Session: it stamps synchronously and queues each read for after the dispatch.
+			// Queued work is dropped once the observer has ended; a read already under way is discarded by its counter.
+			const queued = new Set<"rows" | "proposals" | "wakes">();
+			const queue = (what: "rows" | "proposals" | "wakes") => {
+				if (queued.size === 0) queueMicrotask(() => {
+					const now = [...queued];
+					queued.clear();
+					if (policyRevision === undefined) return;
+					if (now.includes("rows")) void refreshRows().catch(() => engine.log(CHECK_FAILED));
+					if (now.includes("proposals")) void refreshProposals(true);
+					if (now.includes("wakes")) void reloadWakes().catch(() => engine.log(CHECK_FAILED));
+				});
+				queued.add(what);
+			};
 			engine.harness().observeCommits({
 				advance: ({ changes }) => {
-					if (policyRevision !== undefined && changes.some((one) => (one.type === "document" || one.type === "document.copy") && policyKinds.has(one.record.kind))) {
+					if (policyRevision === undefined) return;
+					const kinds = new Set(changes.flatMap((one) => one.type === "document" || one.type === "document.copy" ? [one.record.kind] : []));
+					if ([...kinds].some((kind) => policyKinds.has(kind))) {
 						policyRevision++;
-						void refreshRows().catch(() => engine.log(CHECK_FAILED));
+						if (kinds.has(Teams.definition.kind)) teamsRevision!++;
+						queue("rows");
 					}
-					if (changes.some((one) => (one.type === "document" || one.type === "document.copy") && one.record.kind === Proposals.definition.kind)) {
-						void refreshProposals(true);
-					}
+					if (kinds.has(Proposals.definition.kind)) queue("proposals");
 					// After the input's commit, as wakes.ts reads back a tool's commit; never inside it.
 					if (noticesTaken && changes.some((one) => one.type === "document" && one.record.kind === Wakes.definition.kind)) {
 						noticesTaken = false;
-						void reloadWakes().catch(() => engine.log(CHECK_FAILED));
+						queue("wakes");
 					}
 				},
-				end: () => { policyRevision = undefined; proposalView = undefined; proposalRead++; },
+				end: () => { policyRevision = teamsRevision = undefined; proposalView = undefined; proposalRead++; refresh++; },
 			});
 			await Promise.all([refreshRows(), refreshProposals()]);
 		},

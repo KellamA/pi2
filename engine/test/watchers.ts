@@ -185,8 +185,9 @@ function fixture() {
 	let revision = 0;
 	const kindOf = (token: unknown) => (token as { definition: { kind: string; initial(): unknown } }).definition.kind;
 	const keyOf = (token: unknown, id?: ConversationId) => id === undefined ? token : `${kindOf(token)}:${id}`;
-	const observers: { advance(publication: unknown): void }[] = [];
-	const flags = { badRead: false, approvals: 0, beforePublish: undefined as (() => Promise<unknown>) | undefined,
+	const observers: { advance(publication: unknown): void; end(end: unknown): void }[] = [];
+	// Reads made while an observer's advance runs: a real Session forbids them there.
+	const flags = { badRead: false, approvals: 0, reads: 0, advancing: undefined as number | undefined, advanceReads: {} as Record<number, number>, beforePublish: undefined as (() => Promise<unknown>) | undefined,
 		outsideRead: undefined as ((id: unknown, value: unknown) => Promise<unknown>) | undefined,
 		outsideOwnerRead: undefined as ((value: unknown) => Promise<unknown>) | undefined,
 		outsideWrite: undefined as (() => Promise<void>) | undefined, outsideStore: undefined as Harness | undefined };
@@ -202,6 +203,8 @@ function fixture() {
 	};
 	reset();
 	const snapshot = async (token: unknown, id?: unknown) => {
+		flags.reads++;
+		if (flags.advancing !== undefined) flags.advanceReads[flags.advancing] = (flags.advanceReads[flags.advancing] ?? 0) + 1;
 		if (flags.badRead && token === Teams) throw new Error("outside diagnostic must not be disclosed");
 		if (kindOf(token) === "pi2.outsideCalls" && flags.outsideStore !== undefined) {
 			return flags.outsideStore.snapshot(token as ConversationDocToken<JsonObject>, id as ConversationId, context);
@@ -243,17 +246,26 @@ function fixture() {
 			if (changes.length > 0 || appended.length !== entries.length) revision++;
 			docs = draft;
 			entries = appended;
-			for (const observer of observers) observer.advance({ changes });
+			publish(changes);
 			return result;
 		}
 	};
+	function publish(changes: readonly object[]) {
+		try {
+			for (const [index, observer] of observers.entries()) {
+				flags.advancing = index;
+				observer.advance({ changes });
+			}
+		} finally { flags.advancing = undefined; }
+	}
 	// Restart from serialized state rather than any of the drafts or rendered rows.
 	const reopen = () => {
 		docs = new Map([...docs].map(([token, value]) => [token, JSON.parse(JSON.stringify(value))]));
 		entries = JSON.parse(JSON.stringify(entries));
 		revision++;
 	};
-	return { reset, reopen, snapshot, commit, flags, entries: () => entries, observeCommits: (observer: typeof observers[number]) => observers.push(observer) };
+	return { reset, reopen, snapshot, commit, flags, publish, entries: () => entries, observeCommits: (observer: typeof observers[number]) => observers.push(observer),
+		observerCount: () => observers.length, end: () => { for (const observer of observers.splice(0)) observer.end({ kind: "failed", error: new Error("session closed") }); } };
 }
 
 async function editTeams(tx: Tx, edit: (doc: TeamsDoc, tree: TeamsDoc["projects"][string]) => void) {
@@ -372,6 +384,9 @@ test("watcher feature installed only in the fixture", async (t) => {
 	assert.equal(watcherFindsMayWait(undefined), true, "an unknown conversation is looked at in the commit");
 	host.features.push(teamFeature, feature);
 	await teamFeature.start!();
+	// Every observer attached from here is the watcher feature's.
+	const watcherObservers = store.observerCount();
+	const readsInWatcherAdvance = () => Object.entries(flags.advanceReads).reduce((sum, [index, count]) => Number(index) >= watcherObservers ? sum + count : sum, 0);
 	// A kind that carries outside text and marks its finds: the only kind `tell: "found"` may be saved for, and only once
 	// the watcher feature has started. Constructed is not enough: its start installs the outside-call reader.
 	const finds = { isCheck: true, carriesOutsideText: true, markFoundIn: async () => {}, check: async () => {},
@@ -501,6 +516,117 @@ test("watcher feature installed only in the fixture", async (t) => {
 		await mustRefuse(invocation("read", {}, 42, false, during(Agents, add, remove)), CHECK_FAILED);
 		assert.deepEqual((await snapshot(Agents)).agents.web.mcpServers, []);
 		assert.equal(flags.approvals, 0);
+	});
+
+	await t.test("with the preview off or no teams stored, other policy documents' churn keeps an ordinary sample", async () => {
+		// Each Teams read of a sample (the facts' and the retained lineage's) lets one commit land, so both attempts drift.
+		let landed = 0;
+		const churn = (edits: (() => unknown)[], absent = false) => async (token: unknown) => {
+			const value = await snapshot(token);
+			const edit = token === Teams ? edits.shift() : undefined;
+			if (edit !== undefined) { landed++; await edit(); }
+			return absent && token === Teams ? undefined : value;
+		};
+		const unrelated = () => [
+			() => commit((tx) => saveServers(tx, "web", ["mail", "other"])),
+			() => commit(async (tx) => { (await tx.doc(Projects)).projects[PROJECT]!.name += "!"; }),
+			() => store.publish([{ type: "document.copy", record: { kind: "pi2.agents" } }]),
+			() => commit((tx) => saveWake(tx)),
+			() => commit((tx) => saveServers(tx, "web", ["mail"])),
+			() => store.publish([{ type: "document.copy", record: { kind: "pi2.projects" } }]),
+		];
+		const teamsCopy = () => store.publish([{ type: "document.copy", record: { kind: "pi2.teams" } }]);
+		const preview = (on: boolean) => () => stage((doc) => { doc.preview!.on = on; });
+		const verdict = async (id: number, read: ReturnType<typeof churn>) => (await invocation("read", {}, id, false, read).checkPolicy())?.block;
+		const off = async () => { reset(); await stage((doc) => { doc.preview!.on = false; }); };
+		for (const absent of [false, true]) {
+			await off();
+			// With no teams stored, a former lead's conversation is as ordinary as any; a look-over marker is not stored there.
+			for (const id of absent ? [10, 40, 41, 42, 44, 999] : [10, 40, 999]) {
+				const was = landed;
+				assert.equal(await keptByFeature(id, undefined, churn(unrelated(), absent)), undefined, `conversation ${id}`);
+				assert.equal(landed - was, 2, "both reads of the kept sample saw another document change");
+				assert.equal(await verdict(id, churn(unrelated(), absent)), undefined, `conversation ${id}`);
+			}
+			if (!absent) await stage((_, tree) => { tree.teams[WEB]!.outsideTextIn = [40]; });
+			// Retained lineage, a mark and a look-over are still read in every kept sample.
+			for (const id of absent ? [90] : [40, 41, 42, 44, 90]) {
+				assert.deepEqual([...(await keptByFeature(id, undefined, churn(unrelated(), absent)))!], [], `conversation ${id}`);
+				assert.equal(await verdict(id, churn(unrelated(), absent)), PREVIEW_OFF, `conversation ${id}`);
+			}
+		}
+		assert.ok((await snapshot(Projects)).projects[PROJECT].name.startsWith("Shop!"), "the churn was committed");
+
+		// Any Teams change across the sample, its copy, or a preview turned on and off again, still closes it twice over.
+		await off();
+		const drifts = [
+			() => [() => stage((doc) => { doc.preview!.at++; }), () => stage((doc) => { doc.preview!.at++; }), teamsCopy, teamsCopy],
+			() => [teamsCopy, teamsCopy, teamsCopy, teamsCopy],
+			() => [preview(true), preview(false), preview(true), preview(false)],
+			() => { const other = unrelated(); return [other[0]!, teamsCopy, other[1]!, teamsCopy]; },
+		];
+		for (const edits of drifts) {
+			for (const id of [10, 999]) {
+				assert.deepEqual([...(await keptByFeature(id, undefined, churn(edits())))!], [], `conversation ${id}`);
+				assert.equal(await verdict(id, churn(edits())), CHECK_FAILED, `conversation ${id}`);
+			}
+		}
+		assert.equal((await snapshot(Teams)).preview.on, false);
+
+		// With the preview on, the same churn of the other documents still closes an ordinary conversation.
+		reset();
+		for (const id of [10, 40, 999]) {
+			assert.deepEqual([...(await keptByFeature(id, undefined, churn(unrelated())))!], [], `conversation ${id}`);
+			assert.equal(await verdict(id, churn(unrelated())), CHECK_FAILED, `conversation ${id}`);
+		}
+
+		// The retained lookup passes over a read that fails; a sample where it failed is closed, with or without churn.
+		const failRetained = (edits: (() => unknown)[] = []) => {
+			let teamsReads = 0;
+			const inner = churn(edits);
+			return async (token: unknown) => {
+				if (token === Teams && ++teamsReads % 2 === 0) throw new Error("outside diagnostic must not be disclosed");
+				return inner(token);
+			};
+		};
+		for (const on of [true, false]) {
+			reset();
+			if (!on) await stage((doc) => { doc.preview!.on = false; });
+			for (const edits of [() => [], unrelated]) {
+				assert.deepEqual(await keptByFeature(42, undefined, failRetained(edits())), new Set(), `preview ${on}`);
+				assert.equal(await verdict(42, failRetained(edits())), CHECK_FAILED, `preview ${on}`);
+			}
+		}
+
+		// A call bound to a source while the preview was on keeps its receipt check in a kept sample.
+		reset();
+		await select(mcpName);
+		const bound = invocation(mcpName);
+		assert.equal(await bound.before(), undefined);
+		await stage((doc) => { doc.preview!.on = false; });
+		assert.equal((await bound.checkPolicy())?.block, PREVIEW_OFF);
+		Object.assign(bound.api, { conversationId: 999, snapshot: churn(unrelated()) });
+		assert.equal((await bound.checkPolicy())?.block, CHECK_FAILED);
+		assert.equal(flags.approvals, 0);
+		assert.equal(calls, 0);
+	});
+
+	await t.test("the commit observer only stamps; rows and proposals are read again after its advance", async () => {
+		reset([]);
+		const listed = async () => {
+			const listing = await teamFeature.handlers!["teams.list"]!({}, {} as never) as { projects: Record<string, { teams: { id: string; watcher: unknown }[] }> };
+			return listing.projects[PROJECT]?.teams.find((team) => team.id === WEB)?.watcher;
+		};
+		// Bring the teams feature's own copy in line with the reset store.
+		await stage((doc) => { doc.preview!.at++; });
+		await setImmediate();
+		assert.equal(await listed() ?? null, null);
+		await commit((tx) => saveWake(tx));
+		await commit(async (tx) => { (await proposalsIn(tx)).next++; });
+		store.publish([{ type: "document.copy", record: { kind: "pi2.agents" } }, { type: "document", record: { kind: "pi2.wakes" } }]);
+		assert.equal(readsInWatcherAdvance(), 0, "no Session read inside the watcher observer's advance");
+		await setImmediate();
+		assert.deepEqual(await listed(), { why: [wakeReason] }, "the row follows once the queued read has run");
 	});
 
 	await t.test("dispatchers refuse writes even if an alternate route bypasses the tool hook", async () => {
@@ -1618,6 +1744,19 @@ for await (const line of createInterface({ input: process.stdin })) {
 			assert.equal(markedItem(row, false, lookup).outsideText, true, "missing call document cannot vouch for the owner");
 			assert.equal(markedItem(row, true, lookup).outsideText, undefined, "unresolved scope is not a device receipt");
 		} finally { flags.outsideOwnerRead = undefined; flags.outsideRead = undefined; }
+	});
+
+	await t.test("a read the commit observer queued does not run once the session has ended", async () => {
+		reset();
+		const reads = flags.reads;
+		// Kinds the teams feature's own observer does not read back, so every read here would be the watcher feature's.
+		store.publish([{ type: "document", record: { kind: "pi2.agents" } }, { type: "document.copy", record: { kind: "pi2.wakeups" } },
+			{ type: "document", record: { kind: "pi2.proposals" } }]);
+		store.end();
+		await setImmediate();
+		assert.equal(flags.reads, reads, "nothing queued read the store after the end");
+		assert.equal(readsInWatcherAdvance(), 0);
+		assert.deepEqual([...(await keptByFeature(999))!], [], "with no live observer every sample is closed");
 	});
 
 	await t.test("the dispatch hook clears on stop", async () => {
