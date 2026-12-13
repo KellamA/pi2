@@ -329,6 +329,17 @@ export function putTeamNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<An
 	return insertNeed(tx, given, recordNeedNews);
 }
 
+/**
+ * A decision a conversation's own call puts and does not wait on (present with `wait: false`). A sub-chat's keeps its
+ * asking run privately, as its needs_you ask does: the run alone, no `asked`, so no lead may answer it, and no news.
+ * Any other conversation's is put as `putNeed` puts it. A card found again for the call is returned as it was.
+ */
+export async function putAskedDecision(tx: Tx, given: NeedToPut<Extract<StoredNeed, { kind: "decision" }>>, taskId: TaskId): Promise<StoredNeed> {
+	const meta = (await tx.doc(Library)).conversations[String(given.conversationId)];
+	if (meta?.parent === undefined || meta.version === true) return putNeed(tx, given);
+	return (await insertNeed(tx, given, undefined, { forPerson: false, taskId })) as StoredNeed;
+}
+
 async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: typeof recordNeedNews, ask?: { forPerson: boolean; taskId: TaskId }): Promise<AnyStoredNeed> {
 	const doc = await needsIn(tx);
 	const registered = registeredKinds.has(given.kind);
