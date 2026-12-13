@@ -812,7 +812,7 @@ try {
 	step("with GitHub unreachable or its rate limit reached, the listing stays as it was, saying why, and a write fails without being unknown");
 
 	// ---- The engine killed between an intent and its write, and between the write and its record
-	const restartAtWrite = async () => {
+	const restartAtWrite = async (meanwhile?: () => void) => {
 		const pid = Number(readFileSync(`${state}.blocked`, "utf8"));
 		blockedPids.push(pid);
 		client.close();
@@ -820,14 +820,15 @@ try {
 		process.kill(pid, "SIGKILL");
 		rmSync(`${state}.blocked`);
 		changeStandIn((whole) => delete whole.block);
+		meanwhile?.();
 		engine = start();
 		client = await Client.connect(engine, home);
 	};
-	const crash = async (title: string, when: "before" | "after", chat = worker, text = `/tool work ${JSON.stringify({ action: "file", title })}`) => {
+	const crash = async (title: string, when: "before" | "after", chat = worker, text = `/tool work ${JSON.stringify({ action: "file", title })}`, meanwhile?: () => void) => {
 		changeStandIn((whole) => void (whole.block = { match: title, when }));
 		await client.call("submit", { id: chat, text });
 		await client.until(`the stand-in held ${when} its write`, () => existsSync(`${state}.blocked`) || undefined);
-		await restartAtWrite();
+		await restartAtWrite(meanwhile);
 		await client.call("conversation.open", { id: chat });
 		return client.until(`the call run again for “${title}”`, () => !client.conversations.get(chat)?.state.busy && client.results(chat, "work").find((item: any) => item.text.includes(title)));
 	};
@@ -851,6 +852,30 @@ try {
 	const durable = await client.until("pull requests after restarts", () => client.github(projectId)?.pulls?.find((one: any) => one.number === 2));
 	assert.deepEqual(durable.openedBy, { conversationId: worker }, "openedBy kept durably");
 	step("killed between an intent and its write: unknown, reported, settled by the person; between the write and its record: found, not made twice");
+
+	// An issue made before the crash and copied or quoted before the restart (#1624): two exact issues cannot be told
+	// apart, so the create is unknown and not made again; a later issue quoting it is not it, and the one it made is found.
+	const sameAgain = (how: "copied" | "quoted", title: string) => () => changeStandIn((whole) => {
+		const repo = whole.repos["example/widgets"];
+		const made = repo.issues.find((one: any) => one.title === title);
+		const number = repo.next;
+		repo.next = number + 1;
+		repo.issues.push({ ...made, number, comments: [], url: `https://github.com/example/widgets/issues/${number}`, body: how === "copied" ? made.body : `> ${made.body}\n\nSee above.` });
+	});
+	const copied = await crash("Copied before the restart", "after", worker, undefined, sameAgain("copied", "Copied before the restart"));
+	refusal(copied, /^pi² could not tell whether GitHub took this \(filing “Copied before the restart”\)\. Look at the repository before trying again\.$/);
+	const twins = widgets().issues.filter((one) => one.title === "Copied before the restart");
+	assert.deepEqual([twins.length, twins[0].body], [2, twins[1].body], "two exact issues, and none made again");
+	const doubt = await client.until("the copied create unknown", () => client.github(projectId)?.unknown?.find((one: any) => one.summary === "filing “Copied before the restart”"));
+	await client.call("github.settle", { projectId, intent: doubt.intent, happened: false });
+	await client.until("settled", () => client.github(projectId)?.unknown?.length === 0);
+	const quoted = await crash("Quoted before the restart", "after", worker, undefined, sameAgain("quoted", "Quoted before the restart"));
+	const [original, quote] = widgets().issues.filter((one) => one.title === "Quoted before the restart");
+	assert.ok(quote.number > original.number && quote.body.includes(original.body), "a later issue quoting it whole, marker and all");
+	assert.match(said(quoted), new RegExp(`^Filed #${original.number} “Quoted before the restart”`), "the one it made, not the later quote");
+	const theirs = new Set([twins[1].number, quote.number]);
+	changeStandIn((whole) => { whole.repos["example/widgets"].issues = whole.repos["example/widgets"].issues.filter((one: any) => !theirs.has(one.number)); });
+	step("an issue made before a crash and copied before the restart is unknown and not made again; quoted, the one it made is found (#1624)");
 
 	// A note's comment made before the crash is found again by its one exact text; quoted, changed or copied before the
 	// restart, it is not taken for it: the write is unknown, and nothing is posted again (#1624).
@@ -2633,7 +2658,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				"issue.create", { title, body: title, by: bAuthor }, seed, "original");
 			assert.equal((await bEntry())?.intents[intentId(seed, "issue.create")]?.state, "pending");
 		};
-		const issueLook = ["issue", "list", "--repo", bName, "--state", "all", "--limit", "30", "--json", "number,body,url"];
+		const issueLook = ["issue", "list", "--repo", bName, "--state", "all", "--limit", "30", "--json", "number,title,body,url,createdAt"];
 		await create("after", "Made in B", "once");
 		await reconcileGithubList(liveB, "active");
 		await reconcileGithubList(liveB, "active");
@@ -2656,6 +2681,67 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assertCommands(from, [issueLook, issueLook, issueLook], ownerFolder);
 		assert.deepEqual(repos()[bName]!.issues.map((issue) => issue.title), ["B", "Made in B"]);
 		step("a missing create marker leaves the first attempt pending without repeating it");
+
+		// Only the create's own words are its issue (#1624): one that carries its marker with its text changed is not, so
+		// the lost create stays pending, unknown and not made again, as when nothing carries it.
+		const bIssues = JSON.stringify(repos()[bName]!.issues);
+		const bIssue = (number: number, title: string, body: string, createdAt = new Date().toISOString()) =>
+			({ ...JSON.parse(bIssues)[1], number, title, body, comments: [], createdAt, url: `https://github.com/${bName}/issues/${number}` });
+		const lands = (...items: unknown[]) => changeStandIn((whole) => { whole.repos[bName].issues = [...JSON.parse(bIssues), ...items]; });
+		lands(bIssue(40, "Lost in B", bodyFor("Lost in B, changed", "lost", "issue.create")));
+		from = calls().length;
+		await reconcileGithubList(liveB, "active");
+		assert.equal((await bEntry())?.intents[lostId]?.state, "pending", "a changed text carrying its marker is not its create");
+		assert.match(String(await writeResult("issue.create", { title: "Lost in B", body: "Lost in B" }, "lost", "none")), /could not tell whether GitHub took this/);
+		assertCommands(from, [issueLook, issueLook], ownerFolder);
+		assert.equal(repos()[bName]!.issues.length, 3, "nothing made again");
+
+		// A create landed late among other items carrying its marker: only the one exact first carrier at a valid address
+		// is its own. Copies, a text changed before its copy, another title, a quote alone or another kind's address leave it
+		// unresolved, and nothing is made again; with the original first and only a quote after it, the original is found.
+		const doubtId = intentId("doubt", "issue.create"), doubtBody = bodyFor("Doubt in B", "doubt", "issue.create");
+		await create("before", "Doubt in B", "doubt");
+		const doubtful: [string, unknown[]][] = [
+			["copied", [bIssue(41, "Doubt in B", doubtBody), bIssue(42, "Doubt in B", doubtBody)]],
+			["copied with other line ends", [bIssue(41, "Doubt in B", doubtBody), bIssue(42, "Doubt in B", `${doubtBody.replace(/\n/g, "\r\n")}\n`)]],
+			["changed, after a copy as it was", [bIssue(41, "Doubt in B", `${doubtBody}\n\nEdited.`), bIssue(42, "Doubt in B", doubtBody)]],
+			["retitled", [bIssue(41, "Doubt in B, retitled", doubtBody)]],
+			["quoted alone", [bIssue(41, "Doubt in B", `> ${doubtBody}`)]],
+			["at a pull request's address", [{ ...bIssue(41, "Doubt in B", doubtBody), url: `https://github.com/${bName}/pull/41` }]],
+		];
+		for (const [how, items] of doubtful) {
+			lands(...items);
+			from = calls().length;
+			assert.match(String(await writeResult("issue.create", { title: "Doubt in B", body: "Doubt in B" }, "doubt", "none")), /could not tell whether GitHub took this/, how);
+			assertCommands(from, [issueLook], ownerFolder);
+			assert.equal((await bEntry())?.intents[doubtId]?.state, "pending", how);
+			assert.equal(repos()[bName]!.issues.length, 2 + items.length, `${how}: nothing made again`);
+		}
+		lands(bIssue(41, "Doubt in B", doubtBody), bIssue(42, "Doubt in B", `> ${doubtBody}\n\nSee #41.`));
+		assert.equal(await writeResult("issue.create", { title: "Doubt in B", body: "Doubt in B" }, "doubt", "none"), "done");
+		assert.deepEqual([(await bEntry())?.intents[doubtId]?.result, (await bEntry())?.intents[doubtId]?.created], [{ number: 41, url: `https://github.com/${bName}/issues/41` }, undefined]);
+		step("a create is recovered only by its one exact first item: changed, copied, retitled, quoted alone or at another address it stays pending and is not made again (#1624)");
+
+		// The look reads GitHub's 30 newest, and an item it did not read is not absent: a full window that does not reach
+		// back to before the create could have left out the original of the copy it shows, so even one exact item is not
+		// taken; once the window holds an item made before the create was recorded, every later one is in it.
+		const windowId = intentId("window", "issue.create"), windowBody = bodyFor("Window in B", "window", "issue.create");
+		await create("before", "Window in B", "window");
+		const fillers = Array.from({ length: 28 }, (_, i) => bIssue(50 + i, `Filler ${i}`, `Filler ${i}`));
+		const earlier = new Date(Date.now() - 2 * 3600_000).toISOString();
+		for (const [items, state] of [
+			[[bIssue(30, "Older", "Older", earlier), bIssue(41, "Window in B", windowBody), ...fillers, bIssue(80, "Newer", "Newer")], "pending"],
+			[[bIssue(30, "Older", "Older", earlier), bIssue(41, "Window in B", windowBody), ...fillers], "done"],
+		] as const) {
+			lands(...items);
+			from = calls().length;
+			assert.match(String(await writeResult("issue.create", { title: "Window in B", body: "Window in B" }, "window", "none")), state === "done" ? /^done$/ : /could not tell whether GitHub took this/);
+			assertCommands(from, [issueLook], ownerFolder);
+			assert.equal((await bEntry())?.intents[windowId]?.state, state);
+		}
+		assert.deepEqual((await bEntry())?.intents[windowId]?.result, { number: 41, url: `https://github.com/${bName}/issues/41` });
+		lands();
+		step("a full window of the look proves a create's one exact item only when it reaches back to before the create (#1624)");
 
 		const editArgs = (title: string) => ["issue", "edit", "7", "--repo", bName, "--title", title, "--body", title];
 		const view = ["issue", "view", "7", "--repo", bName, "--json", "title,body,state,stateReason,labels"];
@@ -2693,10 +2779,22 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const pr = { title: "Opened in B", body: "Fixes #70", head: "feature-b", base: "main", openedBy: 202 };
 		await interrupted("after", ["pr", "create", "--repo", bName, "--head", pr.head, "--base", pr.base, "--title", pr.title,
 			"--body", bodyFor(pr.body, "opener", "pr.create")], "pr.create", pr, "opener", "original");
+		// A copy of it on the same branch leaves it unresolved; once the later one only quotes it, it is found (#1624).
+		const openerId = intentId("opener", "pr.create"), opening = repos()[bName]!.pulls[0];
+		const prLookB = ["pr", "list", "--repo", bName, "--state", "all", "--head", pr.head, "--limit", "30", "--json", "number,title,body,url,createdAt"];
+		changeStandIn((whole) => { whole.repos[bName].pulls.push({ ...opening, number: 30, url: `https://github.com/${bName}/pull/30`, state: "CLOSED" }); });
 		from = calls().length;
 		await reconcileGithubList(liveB, "active");
-		assertCommands(from, [issueLook, ["pr", "list", "--repo", bName, "--state", "all", "--head", pr.head, "--limit", "30", "--json", "number,body,url"]], ownerFolder);
+		assertCommands(from, [issueLook, prLookB], ownerFolder);
+		assert.equal((await bEntry())?.intents[openerId]?.state, "pending", "two exact pull requests cannot be told apart");
+		assert.equal(repos()[bName]!.pulls.length, 2, "none opened again");
+		changeStandIn((whole) => { whole.repos[bName].pulls[1].body = `> ${opening.body}\n\nQuoted.`; });
+		from = calls().length;
+		await reconcileGithubList(liveB, "active");
+		assertCommands(from, [issueLook, prLookB], ownerFolder);
 		assert.deepEqual([repos()[bName]!.pulls[0].number, repos()[bName]!.pulls[0].title], [8, pr.title]);
+		assert.deepEqual((await bEntry())?.intents[openerId]?.result, { number: 8, url: `https://github.com/${bName}/pull/8` }, "the one it opened, not the later quote");
+		changeStandIn((whole) => { whole.repos[bName].pulls.splice(1); });
 		const review = { number: 8, body: bodyFor("**Approve.** B's review", "finding", "pr.comment"), role: "review", agentName: "B Reviewer", verdict: "approve" };
 		from = calls().length;
 		assert.equal(await writeResult("pr.comment", review, "finding", "original"), "done");
@@ -2861,11 +2959,27 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assertCommands(from, [issueLook.map((arg) => arg === bName ? aName : arg)], childFolder);
 		} finally { letGo("team-lock"); await heldTeam; clearGh(); }
 		assert.equal((await journal()).lists![aList]!.intents[lostId]?.state, "unknown");
+		// #9 is another create's issue, its text since changed to carry the lost create's marker: not that create's words,
+		// so not taken for it (#1624), where the first marker alone once was. Nor is the lost create's own issue, landed late,
+		// while that earlier item carries its marker in other words: from this read it could as well be the original, changed
+		// since, and the later exact one its copy. Once the marker is only in its own issue, that is found.
 		changeStandIn((whole) => { whole.repos[bName].issues[1].body = bodyFor("Now seen in B", "lost", "issue.create"); });
 		from = calls().length;
 		await reconcileGithubList(liveB, "observation");
 		assertCommands(from, [issueLook, view], ownerFolder); // A held finish state can be observed, never retried.
-		assert.equal((await bEntry())?.intents[lostId]?.state, "done");
+		assert.equal((await bEntry())?.intents[lostId]?.state, "pending", "another issue carrying its marker in changed words is not its create");
+		changeStandIn((whole) => {
+			const issues = whole.repos[bName].issues;
+			issues.push({ ...issues[1], number: 60, title: "Lost in B", body: bodyFor("Lost in B", "lost", "issue.create"), comments: [], url: `https://github.com/${bName}/issues/60` });
+		});
+		for (const left of ["an earlier item carrying its marker in other words", undefined]) {
+			if (left === undefined) changeStandIn((whole) => { whole.repos[bName].issues[1].body = "marker removed"; });
+			from = calls().length;
+			await reconcileGithubList(liveB, "observation");
+			assertCommands(from, [issueLook, view], ownerFolder);
+			if (left !== undefined) assert.equal((await bEntry())?.intents[lostId]?.state, "pending", left);
+		}
+		assert.deepEqual([(await bEntry())?.intents[lostId]?.state, (await bEntry())?.intents[lostId]?.result], ["done", { number: 60, url: `https://github.com/${bName}/issues/60` }]);
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
 		step("team locks do not collide, and observation can recover a previously unknown marker");
 
@@ -3540,7 +3654,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					doc.lists = { ...doc.lists, [bList]: { repository: bRepo, projectId: top, owner, openedBy: {}, settledAt: t1, intents } };
 				});
 				await ledgerB({
-					[opened]: doubt(opened, "pr.create", { head: "feature-d", base: "main", title: "D", body: "D", openedBy: 303 }),
+					[opened]: doubt(opened, "pr.create", { head: "feature-d", base: "main", title: "D", body: `D\n\n<!-- pi2:${opened} -->`, openedBy: 303 }),
 					[missed]: doubt(missed, "issue.create", { title: "Missed" }, { state: "unknown" }),
 					[refusedId]: doubt(refusedId, "issue.create", {}, { state: "unknown", result: { error: "refused here" } }),
 					[otherId]: doubt(otherId, "issue.create", {}, { origin: { ...bOrigin, owner: inherits } }),
@@ -3576,7 +3690,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				await harness.close(context);
 				await reopenWriterHarness();
 				await listingFeature.start!();
-				const prLook = ["pr", "list", "--repo", bName, "--state", "all", "--head", "feature-d", "--limit", "30", "--json", "number,body,url"];
+				const prLook = ["pr", "list", "--repo", bName, "--state", "all", "--head", "feature-d", "--limit", "30", "--json", "number,title,body,url,createdAt"];
 				const cwd = realpathSync(home), bytes = disk(), reply = JSON.stringify(aReply()), projectsWere = JSON.stringify((await journal()).projects);
 				const was = JSON.parse(seeded).lists[bList];
 				let from = calls().length;
@@ -3598,7 +3712,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 
 				const lateIssue = { ...repos()[bName]!.issues[0], number: 13, title: "Late", body: `Late\n\n<!-- pi2:${late} -->`, url: `https://github.com/${bName}/issues/13` };
 				changeStandIn((whole) => { whole.repos[bName].issues.push(lateIssue); });
-				const lateOnly = () => ledgerB({ [late]: doubt(late, "issue.create", { title: "Late" }) });
+				const lateOnly = () => ledgerB({ [late]: doubt(late, "issue.create", { title: "Late", body: lateIssue.body }) });
 				for (const [name, change, undo] of [
 					["approval-lost", async () => { approval = false; }, async () => { approval = true; }],
 					["reattached", () => setTeam((row) => { row.list = bRepo; }), detach],

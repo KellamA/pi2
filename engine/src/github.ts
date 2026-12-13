@@ -1839,12 +1839,15 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 	if (isChecked(site)) await commit((tx) => still?.(tx) ?? checkedIntentIn(tx, site, intent.id));
 	const { repo, cwd } = journalCommand(site);
 	const args = intent.args;
-	const has = (body: string | undefined) => body?.includes(marker(intent.id)) === true;
 	switch (intent.action) {
-		case "issue.create": {
-			const recent = json<{ number: number; body?: string; url: string }[]>(await gh(["issue", "list", ...repo, "--state", "all", "--limit", "30", "--json", "number,body,url"], cwd));
-			const found = recent.find((issue) => has(issue.body));
-			return found === undefined ? undefined : { result: { number: found.number, url: found.url } };
+		case "issue.create":
+		case "pr.create": {
+			// The same one read each has always made, GitHub's newest first, with the words and the time of each.
+			const pull = intent.action === "pr.create";
+			const scope = pull ? ["pr", "list", ...repo, "--state", "all", "--head", String(args.head).replace(/^[^:]*:/, "")] : ["issue", "list", ...repo, "--state", "all"];
+			const listed = json<unknown>(await gh([...scope, "--limit", String(CREATE_LOOK_LIMIT), "--json", "number,title,body,url,createdAt"], cwd));
+			const made = madeBy(intent, listed, pull ? "pull" : "issue");
+			return made === undefined ? undefined : { result: made };
 		}
 		case "issue.comment":
 		case "pr.comment": {
@@ -1860,12 +1863,6 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 			const found = list.filter((_, i) => proved[i]?.id === intent.id);
 			const url = found.length === 1 ? found[0]!.url : undefined;
 			return typeof url === "string" && url !== "" ? { result: { url } } : undefined;
-		}
-		case "pr.create": {
-			const branch = String(args.head).replace(/^[^:]*:/, "");
-			const pulls = json<{ number: number; body?: string; url: string }[]>(await gh(["pr", "list", ...repo, "--state", "all", "--head", branch, "--limit", "30", "--json", "number,body,url"], cwd));
-			const found = pulls.find((pull) => has(pull.body));
-			return found === undefined ? undefined : { result: { number: found.number, url: found.url } };
 		}
 		case "pr.edit": {
 			const now = json<{ title: string; body?: string }>(await gh(["pr", "view", String(args.number), ...repo, "--json", "title,body"], cwd));
@@ -1898,6 +1895,54 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 	}
 }
 
+/** How many items a create's look reads, GitHub's newest first: the one read it has always made, and its cap. */
+const CREATE_LOOK_LIMIT = 30;
+/**
+ * How far this Mac's clock may run ahead of GitHub's while a full window of a create's look is still taken to reach back
+ * to before the create was recorded (#1624). A Mac further ahead than this could let a copy stand for an original the
+ * window left out; a smaller value would leave more genuine creates in a busy repository unresolved.
+ */
+const CREATE_CLOCK_SLACK = 60 * 60_000;
+
+/** An issue's or a pull request's address on github.com, as GitHub gives it: its owner, name, kind and number, or null. */
+function itemAddress(url: string): { owner: string; name: string; kind: "issue" | "pull"; number: number } | null {
+	const link = URL.parse(url);
+	const path = link?.origin === "https://github.com" && link.search === "" && link.hash === "" ? /^\/([^/]+)\/([^/]+)\/(issues|pull)\/([1-9]\d*)$/.exec(link.pathname) : null;
+	return path === null ? null : { owner: path[1]!, name: path[2]!, kind: path[3] === "issues" ? "issue" : "pull", number: Number(path[4]) };
+}
+
+/**
+ * What create `intent` made, among `listed`, the newest issues of the repository or pull requests of its head (#1624): the
+ * one item whose title and text are exactly the ones it sent, marker and all, at a valid address of that kind and number,
+ * and the first item to carry its marker, since the marker is new to GitHub with the create and anything quoting or
+ * copying it comes later. Two exact items cannot be told apart, as two exact comments cannot (P1), and an earlier item
+ * carrying the marker with other words may be the original changed since, its exact twin a copy: either way nothing is
+ * found, so the create stays unresolved and is not made again. The look reads at most `CREATE_LOOK_LIMIT` items, and an
+ * item it did not read is not absent: a full window proves the first carrier only when its oldest item was made before
+ * the create was recorded, by GitHub's clock and this Mac's, `CREATE_CLOCK_SLACK` apart at most.
+ */
+function madeBy(intent: Intent, listed: unknown, kind: "issue" | "pull"): { number: number; url: string } | undefined {
+	const { title, body } = intent.args;
+	const mark = marker(intent.id);
+	if (!Array.isArray(listed) || typeof title !== "string" || typeof body !== "string" || !body.includes(mark)) return undefined;
+	type Listed = { number?: unknown; title?: unknown; body?: unknown; url?: unknown; createdAt?: unknown } | null;
+	const items = listed as Listed[];
+	const carrying = items.filter((item) => typeof item?.body === "string" && item.body.includes(mark)) as NonNullable<Listed>[];
+	const exact = carrying.filter((item) => typeof item.title === "string" && item.title.trim() === title.trim() && normalText(item.body as string) === normalText(body));
+	if (exact.length !== 1) return undefined;
+	const found = exact[0]!;
+	const { number, url } = found;
+	if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 || typeof url !== "string") return undefined;
+	const address = itemAddress(url);
+	if (address === null || address.kind !== kind || address.number !== number) return undefined;
+	if (carrying.some((item) => item !== found && !(typeof item.number === "number" && item.number > number))) return undefined;
+	if (items.length >= CREATE_LOOK_LIMIT) {
+		const made = items.map((item) => typeof item?.createdAt === "string" ? Date.parse(item.createdAt) : Number.NaN);
+		if (made.some(Number.isNaN) || !(Math.min(...made) <= intent.at - CREATE_CLOCK_SLACK)) return undefined;
+	}
+	return { number, url };
+}
+
 const CREATED_KIND: Partial<Record<WriteKind, CreatedEvidence["kind"]>> = { "issue.create": "issue", "pr.create": "pull" };
 
 /**
@@ -1912,10 +1957,9 @@ function directEvidence(site: JournalSite, intent: Intent, result: unknown): Cre
 		: by?.kind === "agent" && typeof by.agentId === "string" && by.agentId !== "" && Number.isSafeInteger(by.conversationId) ? "agent" : undefined;
 	const { number, url } = (result ?? {}) as { number?: unknown; url?: unknown };
 	if (author === undefined || typeof url !== "string" || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) return undefined;
-	const link = URL.parse(url);
-	const path = link?.origin === "https://github.com" && link.search === "" && link.hash === "" ? /^\/([^/]+)\/([^/]+)\/(issues|pull)\/([1-9]\d*)$/.exec(link.pathname) : null;
-	if (path === null || path[3] !== (kind === "issue" ? "issues" : "pull") || Number(path[4]) !== number) return undefined;
-	if (!sameRepository({ owner: path[1]!, name: path[2]! }, site.repository)) return undefined;
+	const address = itemAddress(url);
+	if (address === null || address.kind !== kind || address.number !== number) return undefined;
+	if (!sameRepository({ owner: address.owner, name: address.name }, site.repository)) return undefined;
 	return { repository: copy(site.repository), kind, number, author };
 }
 
