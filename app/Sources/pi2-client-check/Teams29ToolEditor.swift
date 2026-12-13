@@ -98,7 +98,8 @@ func checkTeams29ToolEditor() {
     oldRow.removeValue(forKey: "spec")
     oldProject["wakeups"] = [oldRow]
     play(["event": "teams", "preview": true, "projects": ["p14": oldProject]])
-    let missingSpec = session.teams?.visibleProject("p14")?.wakeups?.isEmpty == true
+    let summary = session.teams?.visibleProject("p14")?.wakeups?.first
+    let missingSpec = summary.map { $0.id == original.id && $0.spec == nil && !LeadWakeDraft.canEdit($0, toolEnabled: true) } == true
     oldRow["spec"] = ["server": "Release Feed", "tool": recent, "argumentCount": 2, "wakeForExisting": true]
     let projected = try! TeamWireAudience.device.decoder().decode(WakeUpRow.self, from: data(oldRow))
     play(["event": "teams", "preview": false, "projects": [:]])

@@ -164,6 +164,10 @@ public final class EngineSession<Draft: MessageDraft> {
     public private(set) var projects: [ProjectRow] = []
     /// The whole tree and the preview switch, as the last `teams` event said (docs/projects.md, 15.4).
     public private(set) var teams: TeamsEvent?
+    #if os(macOS)
+    /// Check details can change without changing their summary. Only the event advances this reading.
+    public private(set) var teamsArrival: UInt64 = 0
+    #endif
     public private(set) var teamsPreviewChanging = false
     public private(set) var teamsPreviewProblem: String?
     /// Everything waiting for the person, of every project and none, as the `needs` event sends it (docs/projects.md,
@@ -753,11 +757,14 @@ public final class EngineSession<Draft: MessageDraft> {
                 if let sidebar = try? decoder.decode(SidebarProjectsEvent.self, from: line) { host?.took(projects: sidebar) }
             case "teams":
                 #if os(iOS)
-                let audience = TeamWireAudience.device // live, kept copy and demo use the same receive path
+                let teamsDecoder = TeamWireAudience.device.decoder() // live, kept copy and demo use the same receive path
                 #else
-                let audience = TeamWireAudience.mac
+                let teamsDecoder = TeamWireAudience.macSummaryDecoder()
                 #endif
-                update(\.teams, try audience.decoder().decode(TeamsEvent.self, from: line))
+                update(\.teams, try teamsDecoder.decode(TeamsEvent.self, from: line))
+                #if os(macOS)
+                teamsArrival &+= 1
+                #endif
             case "providers":
                 let event = try decoder.decode(ProvidersEvent.self, from: line)
                 update(\.providers, event.providers)
