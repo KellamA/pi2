@@ -20,7 +20,7 @@ import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { Handoffs } from "../src/teamtool.ts";
-import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, issueItem, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, type RetainedRefCheck, readGithubList, readListing, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn } from "../src/github.ts";
+import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type Intent, issueItem, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, type RetainedRefCheck, readGithubList, readListing, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -2151,6 +2151,16 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		changeStandIn((whole) => { whole.repos[aName].issues = originalIssues; });
 		step("overtaken checked and flat batches both rebase after newer expiry");
 
+		{
+			const flatDoc = JSON.stringify(await harness.snapshot(Github, context)), gh = started();
+			assert.equal((JSON.parse(flatDoc) as GithubDoc).lists, undefined, "no team ledger yet");
+			let commits = 0;
+			afterListingCommit = () => { commits++; };
+			try { assert.deepEqual(await retireSettledGithubLists(Date.now() + 3650 * 86_400_000), []); }
+			finally { afterListingCommit = undefined; }
+			assert.deepEqual([commits, started(), JSON.stringify(await harness.snapshot(Github, context))], [0, gh, flatDoc]);
+			step("with no team ledger, retiring commits nothing and leaves pi2.github's bytes as they were");
+		}
 		const journal = async () => await harness.snapshot(Github, context) as unknown as GithubDoc;
 		const bEntry = async () => (await journal()).lists?.[bList];
 		const hash = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
@@ -2707,6 +2717,108 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.equal(JSON.stringify(aReply()), reply);
 			assert.equal(JSON.stringify(repos()), seeded, "no write on GitHub");
 			step("a reattachment or the hand-off lost in flight refuses the read and its earlier observation; nothing is published or written");
+
+			// 3c: retiring B's ledger, by the time of its last settlement alone.
+			const day = 86_400_000, detach = () => setTeam((row) => { row.list = { owner: "example", name: "list-c" }; });
+			const issue7 = repos()[bName]!.issues.find((issue) => issue.number === 7)!;
+			const look7 = ["issue", "view", "7", "--repo", bName, "--json", "title,body,state,stateReason,labels"];
+			const matching = (id: string): Intent => ({ id, action: "issue.edit", args: { number: 7, title: issue7.title, body: issue7.body ?? "" }, at: 1, state: "pending", origin: bOrigin });
+			const unchanged = async (now: number, why: string) => {
+				const before = JSON.stringify(await journal()), gh = started();
+				assert.deepEqual(await retireSettledGithubLists(now), [], why);
+				assert.deepEqual([JSON.stringify(await journal()), started()], [before, gh], why);
+			};
+			const settleAt = async (id: string, at: number) => {
+				await seedLedger((entry) => { entry.intents[id] = matching(id); });
+				const realNow = Date.now, from = calls().length;
+				try { Date.now = () => at; await reconcileGithubList(liveB, "active"); }
+				finally { Date.now = realNow; }
+				assertCommands(from, [look7], ownerFolder);
+				assert.equal((await bEntry())?.intents[id]?.state, "done");
+				return (await bEntry())?.settledAt;
+			};
+			const projectsBefore = JSON.stringify((await journal()).projects), listingBefore = disk();
+			await seedLedger((entry) => { entry.intents = {}; delete entry.settledAt; });
+			await detach();
+			await unchanged(Date.now() + 3650 * day, "never settled");
+			step("a detached ledger with no settlement time of its own is never retired: none is made up");
+
+			await setTeam((row) => { row.list = bRepo; });
+			// Both well before the detach just made: a clock from the detach would keep B's ledger below.
+			const t1 = Date.now() - 100 * day, t2 = t1 + 10 * day;
+			assert.equal(await settleAt("retire-first", t1), t1);
+			assert.equal(await settleAt("retire-last", t2), t2);
+			assert.equal(await settleAt("retire-back", t1), t2, "a clock set back never makes it older");
+			await unchanged(t2 + 3650 * day, "bound");
+			step("each settlement stamps B's ledger with the most recent one; a bound ledger is never retired");
+
+			await seedLedger((entry) => {
+				entry.intents.refused = { ...matching("refused"), state: "failed", result: { error: "GitHub refused it" }, settled: entry.settledThrough = entry.settledThrough! + 1 };
+				entry.intents.receipted = { id: "receipted", action: "issue.create", args: {}, at: 1, state: "done", receipted: true, origin: bOrigin, settled: entry.settledThrough = entry.settledThrough! + 1 };
+			});
+			await detach();
+			const stamp = (await bEntry())!.settledThrough!;
+			for (const [why, record] of [
+				["pending", matching("doubt")],
+				["unknown", { ...matching("doubt"), state: "unknown" }],
+				["a failure without GitHub's refusal", { ...matching("doubt"), state: "failed", settled: stamp }],
+				["a create not receipted", { id: "doubt", action: "issue.create", args: {}, at: 1, state: "done", origin: bOrigin, settled: stamp }],
+				["another origin", { ...matching("doubt"), state: "done", settled: stamp, origin: { ...bOrigin, owner: inherits } }],
+				["no settlement stamp", { ...matching("doubt"), state: "done" }],
+			] as [string, Intent][]) {
+				await seedLedger((entry) => { entry.intents.doubt = record; });
+				await unchanged(t2 + 3650 * day, why);
+				await seedLedger((entry) => { delete entry.intents.doubt; });
+			}
+			await setTeam((row) => { row.list = bRepo; });
+			await unchanged(t2 + 3650 * day, "reattached");
+			await detach();
+			step("pending, unknown, an unexplained failure, an unreceipted create, another origin or a reattachment keeps it");
+
+			const early = await prepareRetainedGithubItem(top, bList, 7, byOwner);
+			await unchanged(t2 + 30 * day - 1, "a millisecond short of 30 days from the last settlement");
+			assert.deepEqual(await retireSettledGithubLists(t2 + 30 * day), [bList]);
+			const after = await journal();
+			assert.equal(Object.hasOwn(after.lists ?? {}, bList), false);
+			assert.deepEqual(after.retained, { [top]: { [bList]: { owner, repository: bRepo } } });
+			assert.deepEqual([JSON.stringify(after.projects), disk()], [projectsBefore, listingBefore], "the project's own records and the listing are untouched");
+			await unchanged(t2 + 3650 * day, "nothing left");
+			step("exactly 30 days after the last settlement, not the first or the detach, B's ledger goes and its exact locator stays");
+
+			await harness.close(context);
+			await reopenWriterHarness();
+			await listingFeature.start!();
+			assert.deepEqual(await inCommit((tx) => retainedGithubItemIn(tx, top, ref, early!)), { title: "Retained B", state: "open" }, "an observation made before still resolves");
+			let before = calls().length;
+			assert.deepEqual(await prepareRetainedGithubItem(top, bList, 7, byOwner), { projectId: top, list: bList, number: 7, item: { title: "Retained B", state: "open" } });
+			assert.deepEqual(calls().slice(before).map(({ args, cwd }) => [args, cwd]), [[view(7), realpathSync(home)]]);
+			await refusedWithoutGh(bList, () => prepareRetainedGithubItem(top, bList, 8, byOwner));
+			await refusedWithoutGh(bList, () => prepareRetainedGithubItem(top, bList, 7, handedTo(inherits)));
+			await refusedWithoutGh(bList, () => prepareRetainedGithubItem(foreign, bList, 7, byOwner));
+			await refusedWithoutGh(bList, () => resolve(bList));
+			await refusedWithoutGh(bList, () => reconcileGithubList(liveB, "observation"));
+			step("after retirement and a restart, only the exact handed-off reference reads B, by its own repository; B is no live site");
+
+			await setTeam((row) => { row.list = bRepo; });
+			const quiet = JSON.stringify(await journal()), gh = started();
+			await reconcileGithubList(await resolve(bList), "active");
+			assert.deepEqual([JSON.stringify(await journal()), started()], [quiet, gh], "recovery brings no retired record back");
+			await refusedWithoutGh(bList, () => prepareRetainedGithubItem(top, bList, 7, byOwner));
+			assert.equal(await inCommit((tx) => retainedGithubItemIn(tx, top, ref, early!)), undefined, "B is live again");
+			await detach();
+			const later = (projectId: string, by: string) => commit(async (tx) => {
+				const doc = await tx.doc(Github) as unknown as GithubDoc;
+				doc.lists = { ...doc.lists, [bList]: { repository: bRepo, intents: {}, openedBy: {}, settledAt: t1, projectId, owner: by } };
+			});
+			await later(foreign, foreign);
+			before = calls().length;
+			assert.deepEqual((await prepareRetainedGithubItem(top, bList, 7, byOwner))?.item, { title: "Retained B", state: "open" });
+			assert.deepEqual(calls().slice(before).map(({ args }) => args), [view(7)]);
+			assert.deepEqual(await retireSettledGithubLists(t2 + 3650 * day), [bList]);
+			assert.deepEqual((await journal()).retained, { [top]: { [bList]: { owner, repository: bRepo } }, [foreign]: { [bList]: { owner: foreign, repository: bRepo } } });
+			await later(top, inherits);
+			await unchanged(t2 + 3650 * day, "this project's later ledger of B for another team");
+			step("recovery after retirement brings nothing back, and a later binding's ledger never replaces the first locator");
 		}
 	} finally {
 		await harness.close(context);

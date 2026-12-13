@@ -82,11 +82,15 @@ type GithubEntry = {
 	/** Pull requests pi² opened, by number: which conversation, for Send back. Durable: GitHub does not know it. */
 	openedBy: Record<string, { conversationId: number; at: number; origin?: CheckedOrigin }>;
 	settledThrough?: number;
+	/** A team list's ledger only: this Mac's time when the last of its intents settled, from which its 30 days count (15.6). */
+	settledAt?: number;
 };
 type ProjectGithubEntry = GithubEntry & { checked?: Record<string, GithubEntry> };
 export type GithubDoc = {
 	projects: Record<string, ProjectGithubEntry>;
 	lists?: Record<string, GithubEntry & { projectId: string; owner: string }>;
+	/** A retired team ledger's exact repository, by project and list: for old references alone, never a live list. */
+	retained?: Record<string, Record<string, { owner: string; repository: Repository }>>;
 };
 
 /** Made by the first write: with no repository ever attached, nothing is written. A plain JSON object's token, as `pi2.needs`'s. */
@@ -903,7 +907,8 @@ export async function observedGithubItemIn(tx: Tx, site: GithubListSite, observa
 // The proof that the list was this project's is its ledger in `lists`, which only an admitted write on the exact live
 // binding makes (`entryIn` beside `checkListBindingIn`, in one commit). That is provenance, not leave to read a number:
 // the reference's own trusted Mac-side owner gives that, as a check in each commit. It carries no write, listing or
-// retargeting. Before any caller is wired: the repository's stable id (piece 16), and a locator kept after the ledger (3c).
+// retargeting. Once the ledger is retired its locator, copied as it was, stands in for it. Before any caller is wired:
+// the repository's stable id (piece 16).
 type RetainedLocator = { projectId: string; list: string; owner: string; repository: string };
 export type RetainedRef = Readonly<{ projectId: string; list: string; number: number }>;
 /**
@@ -916,10 +921,16 @@ const retainedObservations = new WeakMap<GithubItemObservation, RetainedBinding>
 
 async function retainedLocatorIn(tx: Tx, ref: RetainedRef, held: RetainedRefCheck): Promise<RetainedLocator> {
 	const { projectId, list } = ref;
+	// This project's own ledger of the list, else the locator its retirement kept; another project's ledger is neither.
+	const sourceOf = (doc: GithubDoc) => {
+		const ledger = Object.hasOwn(doc.lists ?? {}, list) ? doc.lists![list] : undefined;
+		if (ledger?.projectId === projectId) return ledger;
+		const kept = Object.hasOwn(doc.retained ?? {}, projectId) ? doc.retained![projectId]! : {};
+		return Object.hasOwn(kept, list) ? { ...kept[list]!, projectId } : undefined;
+	};
 	// The mirror first, so that a commit never makes pi2.github for a read.
-	if (!Object.hasOwn(mirror.lists ?? {}, list)) throw new GithubListRefusal(list);
-	const lists = (await githubIn(tx)).lists ?? {};
-	const entry = Object.hasOwn(lists, list) ? lists[list] : undefined;
+	if (sourceOf(mirror) === undefined) throw new GithubListRefusal(list);
+	const entry = sourceOf(await githubIn(tx));
 	const projects = (await tx.doc(Projects)).projects;
 	const tree = await tx.doc(Teams);
 	const teams = tree.projects[projectId]?.teams ?? {};
@@ -956,6 +967,68 @@ export async function retainedGithubItemIn(tx: Tx, projectId: string, ref: Reado
 		if (!(error instanceof GithubListRefusal)) throw error;
 		return undefined;
 	}
+}
+
+/** 15.6: a team's earlier repository's records are dropped 30 days after the last of them settled. */
+const RETIRE_AFTER_MS = 30 * 86_400_000;
+
+/**
+ * Whether a team ledger must stay at `now`, from what it holds and this engine's own work on it. Anything pi² cannot
+ * vouch for keeps it: a write pending, unknown, or failed without GitHub's refusal; a create its call has not receipted,
+ * which a replay of that call would otherwise make again; a record of another origin; a look or write still running.
+ */
+function keepsLedger(list: string, entry: NonNullable<GithubDoc["lists"]>[string], now: number): boolean {
+	const origin: CheckedOrigin = { projectId: entry.projectId, list, owner: entry.owner };
+	if (entry.projectId === "__proto__" || `gh:${repoName(entry.repository)}` !== list) return true;
+	// No time is made up from an intent, an opener or the detach. A ledger that never settled has none: piece 16's
+	// detach writer is to record a proved detach time for it, and until then it is kept.
+	const at = entry.settledAt;
+	if (typeof at !== "number" || !Number.isSafeInteger(at) || now - at < RETIRE_AFTER_MS) return true;
+	for (const intent of Object.values(entry.intents)) {
+		if (!sameOrigin(intent.origin, origin) || typeof intent.settled !== "number") return true;
+		if (CREATING.has(intent.action) && intent.receipted !== true) return true;
+		if (intent.state === "failed" ? typeof (intent.result as { error?: unknown } | undefined)?.error !== "string" : intent.state !== "done") return true;
+	}
+	if (Object.values(entry.openedBy).some((opener) => !sameOrigin(opener.origin, origin))) return true;
+	return [...locks.keys(), ...admissions.keys()].some((key) => {
+		try {
+			const parsed: unknown = JSON.parse(key);
+			return Array.isArray(parsed) && parsed[0] === entry.projectId && parsed[1] === list;
+		} catch { return false; }
+	});
+}
+
+/** One commit, no `gh`: retire each settled, detached team ledger old enough, keeping its exact locator once. */
+async function retireListsIn(tx: Tx, now: number): Promise<string[]> {
+	const doc = await githubIn(tx);
+	const retired: string[] = [];
+	for (const [list, entry] of Object.entries(doc.lists ?? {})) {
+		// Bound means held by any project or team now, whether or not the preview is on.
+		if (keepsLedger(list, entry, now) || (await listOwner(list, tx)) !== undefined) continue;
+		const kept = Object.hasOwn(doc.retained ?? {}, entry.projectId) ? doc.retained![entry.projectId]! : undefined;
+		const before = kept !== undefined && Object.hasOwn(kept, list) ? kept[list]! : undefined;
+		// The first locator stands as it was: a later ledger of the same list for another owner or spelling stays.
+		if (before !== undefined && (before.owner !== entry.owner || repoName(before.repository) !== repoName(entry.repository))) continue;
+		if (before === undefined) {
+			doc.retained ??= {};
+			// Through the document each time: an object kept from before its assignment is not the stored one.
+			if (kept === undefined) doc.retained[entry.projectId] = {};
+			doc.retained[entry.projectId]![list] = { owner: entry.owner, repository: copy(entry.repository) };
+		}
+		delete doc.lists![list];
+		retired.push(list);
+	}
+	return retired;
+}
+
+/** No caller yet, nor any schedule: the lists whose ledgers it retired at `now`. */
+export async function retireSettledGithubLists(now = Date.now()): Promise<string[]> {
+	if (!Number.isSafeInteger(now) || now <= 0) throw new TypeError("A time to retire GitHub ledgers at must be a positive whole number.");
+	// A snapshot, not a commit: with no team ledger, pi2.github is neither made nor touched.
+	if (Object.keys((await readMirror()).lists ?? {}).length === 0) return [];
+	const retired = await commit((tx) => retireListsIn(tx, now));
+	await readMirror();
+	return retired;
 }
 
 /** No caller on the shipped paths opts in to a checked list yet. */
@@ -1495,7 +1568,11 @@ async function mark(site: JournalSite, id: string, state: IntentState, result?: 
 			}
 		}
 		const checked = isChecked(site);
-		if (checked && (state === "done" || state === "failed")) intent.settled = entry.settledThrough = (entry.settledThrough ?? 0) + 1;
+		if (checked && (state === "done" || state === "failed")) {
+			intent.settled = entry.settledThrough = (entry.settledThrough ?? 0) + 1;
+			// A clock set back never makes the ledger look older than its last settlement.
+			if (isChecked(site) && site.scope === "team") entry.settledAt = Math.max(entry.settledAt ?? 0, Date.now());
+		}
 		const settled = Object.values(entry.intents).filter((one) => acceptsOrigin(site, one.origin) && (one.state === "done" || one.state === "failed")
 			&& (!checked || !CREATING.has(one.action) || one.receipted === true))
 			.sort((a, b) => checked ? (a.settled ?? 0) - (b.settled ?? 0) : a.at - b.at);
