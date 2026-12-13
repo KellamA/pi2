@@ -2181,7 +2181,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						'return args[1][1] === "edit" && result.error === null ? { error: ' + JSON.stringify(error) + ', stdout: "", stderr: "" } : result; }');
 				}
 				// A checked issue read (P4a2): something may happen just after a gh command answers, before its caller goes on.
-				if (admission === "issue" || admission === "backend" || admission === "note" || admission === "labels") source = source.replace('import { runOffThread } from "./offthread.ts";',
+				if (admission === "issue" || admission === "backend" || admission === "note" || admission === "labels" || admission === "make-label") source = source.replace('import { runOffThread } from "./offthread.ts";',
 					'import { runOffThread as actual } from "./offthread.ts";\\n' +
 					'async function runOffThread(...args) { const result = await actual(...args); await globalThis.afterGh?.(args[1]); return result; }');
 				if (admission.startsWith("rebase-")) source = source.replace('return { issues: [...issues.values()].sort(byNumber.issues),',
@@ -2299,6 +2299,38 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						finally { globalThis.afterGh = undefined; }
 					}
 					reply = JSON.stringify(out);
+				}
+				else if (admission === "make-label") {
+					// One of pi²'s labels made on a checked list (P4c2): one invocation of a task's call, its steps in turn.
+					const task = args.task, call = { api: { taskId: task, callId: seed }, context };
+					let checks = 0;
+					const authority = async tx => { const at = ++checks; if (args.deny === at) throw new Error("not public: narrowed"); };
+					const step = checkedWrites.run(call, authority), out = [];
+					const drift = () => harness.commit(async tx => { (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own"; }, context);
+					// Another creator, between this call's read and its make: straight into the stand-in's state, as GitHub would have it.
+					const stateFile = ${JSON.stringify(state)};
+					const theirs = label => {
+						const saved = JSON.parse(readFileSync(stateFile, "utf8"));
+						saved.repos[site.repository.owner + "/" + site.repository.name].labels.push(label);
+						writeFileSync(stateFile + ".theirs", JSON.stringify(saved));
+						renameSync(stateFile + ".theirs", stateFile);
+					};
+					for (const one of args.steps) {
+						if (one.after !== undefined) globalThis.afterGh = async (argv) => {
+							if (argv?.[0] !== "label" || argv?.[1] !== one.after.on) return;
+							globalThis.afterGh = undefined;
+							if (one.after.drift) await drift();
+							else if (one.after.theirs) theirs(one.after.theirs);
+							else throw new Error("the answer was lost");
+						};
+						try {
+							const at = await harness.commit(tx => resolveGithubListIn(tx, projectId, one.list ?? list), context);
+							out.push(one.label !== undefined ? await checkedWrites.makeLabel(step, at, one.label) : await step(at, one.name, one.action, () => one.args));
+						} catch (error) { out.push("refused: " + error.message); }
+						finally { globalThis.afterGh = undefined; }
+					}
+					const steps = (await harness.snapshot(GithubCall, task, context))?.steps;
+					reply = JSON.stringify({ out, checks, claims: steps === undefined || Object.keys(steps).length === 0 ? null : steps });
 				}
 				else if (admission === "backend") {
 					// The read side of a checked list's backend (P4b1), on the target each read names, as it is bound at that moment.
@@ -3159,6 +3191,176 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(calls().slice(first).filter(({ args }) => !(args[0] === "label" && args[1] === "list")), [], "no command but label list: nothing made, edited or forced");
 			assert.deepEqual([JSON.stringify(await journal()), disk()], [ledgerBefore, listed]);
 			step("checked label reads write nothing to GitHub, the journal or the listing");
+		}
+
+		{
+			// One of pi²'s labels made on a checked list (P4c2), in the writer's process: no caller in the engine yet.
+			type Made = { out: unknown[]; checks: number; claims: Record<string, string> | null };
+			// A task of its own for each call, made once: the call run again is the same task's.
+			const tasks = new Map<string, number>();
+			const taskOf = async (seed: string) => {
+				if (!tasks.has(seed)) tasks.set(seed, Number(await commit((tx) => tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }))));
+				return tasks.get(seed)!;
+			};
+			const make = async (seed: string, steps: object[], more: object = {}) =>
+				JSON.parse(String(await writeResult("label.make", { steps, ...more, task: await taskOf(seed) }, seed, "make-label"))) as Made;
+			const table: Record<string, [string, string]> = {
+				backlog: ["ededed", "Not started; a candidate for later"], waiting: ["c5def5", "Waiting on a decision or review"], blocked: ["b60205", "Cannot go on until something else changes"],
+				"tier 1": ["b60205", "Difficulty tier 1 (hardest)"], "tier 2": ["d93f0b", "Difficulty tier 2"], "tier 3": ["fbca04", "Difficulty tier 3"],
+			};
+			const labelList = ["label", "list", "--repo", bName, "--limit", "1000", "--json", "name"];
+			const createArgs = (name: string) => ["label", "create", name, "--repo", bName, "--color", table[name]![0], "--description", table[name]![1]];
+			const editArgs = (title: string) => ["issue", "edit", "7", "--repo", bName, "--title", title, "--body", title];
+			const ran = (since: number) => calls().slice(since).map(({ args, cwd }) => [args, cwd]);
+			const labelsRan = (since: number) => ran(since).filter(([args]) => args[0] === "label");
+			const only = (...argv: string[][]) => argv.map((args) => [args, ownerFolder]);
+			const named = (...names: string[]) => names.map((name) => ({ name, color: "ededed", description: "Theirs" }));
+			const setLabels = (labels: object[]) => changeStandIn((whole) => { whole.repos[bName].labels = labels; });
+			const labelsNow = () => repos()[bName]!.labels;
+			const intentFor = async (seed: string, name: string) => (await bEntry())?.intents[intentId(seed, `label:${name.replace(" ", "-")}`)];
+			const own = "refused: pi² makes only its own labels.";
+			const clash = (name: string) => `refused: ${bName} has a label spelt otherwise than “${name}”, which GitHub takes as the same: pi² neither makes nor uses it. Rename it first.`;
+			const unsure = (name: string) => `refused: pi² could not tell whether ${bName} has the label “${name}”: it has more labels than pi² reads. Make it by hand first.`;
+			const gone = (name: string) => `refused: The label “${name}” pi² made on ${bName} is not there now. Look at the repository before trying again.`;
+			const unconfirmed = (name: string) => `refused: pi² could not tell whether GitHub took this (making the label “${name}”). Look at the repository before trying again.`;
+			const cut = [...named("agent"), ...Array.from({ length: 999 }, (_, at) => ({ name: `filler ${at}`, color: "ededed", description: "" }))];
+			const bSaved = JSON.stringify(repos()[bName]), ledger = new Set(Object.keys((await bEntry())!.intents));
+			const flatBefore = JSON.stringify((await journal()).projects), first = calls().length;
+			let made: Made;
+			try {
+				setLabels(named("agent"));
+				from = calls().length;
+				made = await make("labels-own", [{ label: "triage" }, { label: "__proto__" }, { label: "Agent" }, { label: " backlog" }, { label: 7 }]);
+				assert.deepEqual([made.out, made.checks, made.claims, ran(from)], [Array(5).fill(own), 0, null, []]);
+				step("only one of pi²'s own labels may be made: any other name starts no read, check or claim");
+
+				setLabels(named("agent", "In Progress"));
+				from = calls().length;
+				made = await make("labels-standing", [{ label: "agent" }, { label: "in progress" }, { label: "backlog" }]);
+				assert.deepEqual([made.out, made.checks, made.claims, ran(from)], [["present", clash("in progress"), clash("in progress")], 0, null, only(labelList, labelList)]);
+				setLabels(cut);
+				from = calls().length;
+				made = await make("labels-unsure", [{ label: "backlog" }]);
+				assert.deepEqual([made.out, made.checks, made.claims, ran(from)], [[unsure("backlog")], 0, null, only(labelList)]);
+				assert.equal(JSON.stringify(labelsNow()), JSON.stringify(cut), "nothing made or restyled");
+				step("a label present is used as it is; one clashing or not told absent stops the call, with nothing admitted or made");
+
+				setLabels(named("agent"));
+				from = calls().length;
+				const title = { name: "title", action: "issue.edit", args: { number: 7, title: "Labelled", body: "Labelled" } };
+				made = await make("labels-made", [title, { label: "backlog" }, { label: "backlog" }, { label: "agent" }]);
+				assert.deepEqual([made.out, made.checks, made.claims], [[{}, "made", "present", "present"], 4, { title: "issue.edit", "label:backlog": "label.create" }],
+					"the make reproves the call's authority at its admission and its send, after the edit was admitted");
+				assert.deepEqual(ran(from), only(editArgs("Labelled"), labelList, createArgs("backlog"), labelList, labelList));
+				assert.deepEqual(labelsNow(), [...named("agent"), { name: "backlog", color: "ededed", description: "Not started; a candidate for later" }]);
+				assert.equal((await intentFor("labels-made", "backlog"))?.state, "done");
+				step("a label read absent in the same invocation is made once, as scripts/issue makes it, without --force; the claim is then observed and read again");
+
+				from = calls().length;
+				const denied = { ...title, args: { number: 7, title: "Denied", body: "Denied" } };
+				made = await make("labels-deny-admit", [denied, { label: "waiting" }, { label: "blocked" }], { deny: 3 });
+				assert.deepEqual([made.out, made.checks, made.claims], [[{}, "refused: not public: narrowed", "refused: not public: narrowed"], 3, { title: "issue.edit" }]);
+				assert.equal(await intentFor("labels-deny-admit", "waiting"), undefined);
+				made = await make("labels-deny-send", [denied, { label: "waiting" }], { deny: 4 });
+				assert.deepEqual([made.out, made.checks, made.claims], [[{}, `refused: ${PERMISSION_CHANGED}`], 4, { title: "issue.edit", "label:waiting": "label.create" }]);
+				assert.deepEqual([(await intentFor("labels-deny-send", "waiting"))?.state, (await intentFor("labels-deny-send", "waiting"))?.result], ["unknown", { error: PERMISSION_CHANGED }]);
+				assert.deepEqual(ran(from), only(editArgs("Denied"), labelList, editArgs("Denied"), labelList));
+				assert.deepEqual(labelsNow(), [...named("agent"), { name: "backlog", color: "ededed", description: "Not started; a candidate for later" }]);
+				step("authority refused at a make's admission or its send, though another step was admitted, makes nothing");
+
+				setLabels(named("agent"));
+				from = calls().length;
+				const theirs = { name: "blocked", color: "123456", description: "Made by someone else" };
+				made = await make("labels-race", [{ label: "blocked", after: { on: "list", theirs } }, { label: "agent" }]);
+				assert.deepEqual([made.out, made.checks, made.claims], [["present", "present"], 2, { "label:blocked": "label.create" }]);
+				assert.deepEqual(ran(from), only(labelList, createArgs("blocked"), labelList, labelList));
+				assert.deepEqual(labelsNow(), [...named("agent"), theirs], "the other creator's label stands as it made it");
+				assert.equal((await intentFor("labels-race", "blocked"))?.state, "failed");
+				setLabels(named("agent"));
+				from = calls().length;
+				const otherwise = { ...theirs, name: "Blocked" };
+				made = await make("labels-race-clash", [{ label: "blocked", after: { on: "list", theirs: otherwise } }]);
+				assert.equal(made.out.length, 1);
+				assert.match(String(made.out[0]), /^refused: GitHub refused it: label with name "blocked" already exists/);
+				assert.deepEqual(ran(from), only(labelList, createArgs("blocked"), labelList));
+				assert.deepEqual(labelsNow(), [...named("agent"), otherwise]);
+				step("a creator racing between the read and the make keeps its label as it made it: used when exact, never changed, its refusal standing otherwise");
+
+				setLabels(named("agent"));
+				from = calls().length;
+				made = await make("labels-lost", [{ label: "tier 1", after: { on: "create" } }, { label: "agent" }]);
+				assert.equal(made.out.length, 2);
+				assert.match(String(made.out[0]), /^refused: GitHub did not answer clearly: the answer was lost$/);
+				assert.equal(made.out[1], made.out[0], "a make in doubt stops the invocation");
+				assert.equal((await intentFor("labels-lost", "tier 1"))?.state, "pending");
+				made = await make("labels-lost", [{ label: "tier 1" }]);
+				assert.deepEqual([made.out, made.checks], [["present"], 0], "the claim is observed, though the label is there now");
+				assert.equal((await intentFor("labels-lost", "tier 1"))?.state, "done");
+				assert.deepEqual(ran(from), only(labelList, createArgs("tier 1"), labelList, labelList));
+
+				setLabels(named("agent"));
+				from = calls().length;
+				await interrupted("after", createArgs("tier 2"), "label.make", { steps: [{ label: "tier 2" }], task: await taskOf("labels-restart") }, "labels-restart", "make-label");
+				assert.equal((await intentFor("labels-restart", "tier 2"))?.state, "pending");
+				assert.deepEqual(labelsRan(from), only(labelList), "the killed make's own command never ended");
+				from = calls().length;
+				made = await make("labels-restart", [{ label: "tier 2" }]);
+				assert.deepEqual([made.out, made.checks, made.claims], [["present"], 0, { "label:tier-2": "label.create" }]);
+				assert.equal((await intentFor("labels-restart", "tier 2"))?.state, "done");
+				assert.deepEqual(ran(from), only(labelList, labelList));
+				assert.equal(labelsNow().filter(({ name }) => name === "tier 2").length, 1);
+				step("a make whose answer was lost, or whose writer was killed, is observed by the call run again or restarted, and never sent again");
+
+				setLabels(named("agent"));
+				await interrupted("before", createArgs("tier 3"), "label.make", { steps: [{ label: "tier 3" }], task: await taskOf("labels-pending") }, "labels-pending", "make-label");
+				const pending = await intentFor("labels-pending", "tier 3");
+				assert.equal(pending?.state, "pending");
+				for (const [labels, why] of [[named("agent", "Tier 3"), "a clash"], [cut, "an answer cut short"]] as const) {
+					setLabels([...labels]);
+					from = calls().length;
+					await reconcileGithubList(liveB, "active");
+					assert.deepEqual(await intentFor("labels-pending", "tier 3"), pending, `${why} confirms nothing`);
+					assert.deepEqual(labelsRan(from), only(labelList), `${why}: looked for, never made`);
+				}
+				setLabels(named("agent"));
+				from = calls().length;
+				made = await make("labels-pending", [{ label: "tier 3" }, { label: "agent" }]);
+				assert.deepEqual([made.out, made.checks], [[unconfirmed("tier 3"), unconfirmed("tier 3")], 0]);
+				assert.deepEqual(ran(from), only(labelList), "a claimed make still missing is not sent again");
+				setLabels([...named("agent"), { name: "tier 3", color: "fbca04", description: "Difficulty tier 3" }]);
+				from = calls().length;
+				await reconcileGithubList(liveB, "active");
+				assert.equal((await intentFor("labels-pending", "tier 3"))?.state, "done", "the first make landing late is found by its exact name");
+				assert.deepEqual(labelsRan(from), only(labelList));
+				step("a pending make is reconciled by its exact name alone: a clash or an answer cut short confirms nothing, and nothing is sent again");
+
+				setLabels(named("agent"));
+				from = calls().length;
+				made = await make("labels-made", [{ label: "backlog" }]);
+				assert.deepEqual([made.out, made.checks], [[gone("backlog")], 0]);
+				setLabels(named("agent", "Backlog"));
+				made = await make("labels-made", [{ label: "backlog" }]);
+				assert.deepEqual([made.out, made.checks], [[clash("backlog")], 0]);
+				made = await make("labels-made", [{ label: "waiting", list: aList }]);
+				assert.deepEqual([made.out, made.checks], [[`refused: Unknown list: ${aList}`], 0], "a call pinned to B makes nothing on A");
+				assert.deepEqual(ran(from), only(labelList, labelList));
+				assert.deepEqual(labelsNow(), named("agent", "Backlog"));
+				step("a label the call made and confirmed that is gone since is never taken as there, nor made again");
+
+				setLabels(named("agent"));
+				from = calls().length;
+				try { made = await make("labels-drift", [{ label: "waiting", after: { on: "list", drift: true } }]); }
+				finally { await setTeam((row) => { row.list = bRepo; }); }
+				assert.deepEqual([made.out, made.checks, made.claims], [[`refused: Unknown list: ${bList}`], 0, null]);
+				assert.deepEqual(ran(from), only(labelList));
+				step("a binding changed during the make's read admits nothing");
+			} finally {
+				changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); });
+				await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
+			}
+			assert.ok(calls().slice(first).every(({ args }) => !args.includes("--force") && (args[0] !== "label" || args[1] === "list" || args[1] === "create")), "never --force, never a label edited or deleted");
+			assert.equal(JSON.stringify((await journal()).projects), flatBefore, "the project's own ledger is untouched");
+			step("checked label makes never force or change a label, and leave the flat ledger alone");
 		}
 
 		{

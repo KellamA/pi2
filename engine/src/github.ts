@@ -1977,7 +1977,7 @@ function listingWords(name: string, listing: Listing | undefined, status: Listin
 
 // ---- Writes and their intents
 
-type WriteKind = "issue.create" | "issue.comment" | "issue.labels" | "issue.edit" | "issue.close" | "issue.reopen" | "pr.create" | "pr.comment" | "pr.edit" | "pr.merge";
+type WriteKind = "issue.create" | "issue.comment" | "issue.labels" | "issue.edit" | "issue.close" | "issue.reopen" | "pr.create" | "pr.comment" | "pr.edit" | "pr.merge" | "label.create";
 const CREATING = new Set<WriteKind>(["issue.create", "issue.comment", "pr.create", "pr.comment"]);
 type WriteCheck = (tx: Tx, entry: GithubEntry) => Promise<void>;
 
@@ -2057,6 +2057,13 @@ async function perform(site: JournalSite, kind: WriteKind, args: Record<string, 
 		case "pr.merge":
 			await change(["pr", "merge", n, ...repo, "--merge"]);
 			return {};
+		case "label.create": {
+			// A checked list's own make of one of pi²'s labels, exactly as its table gives it, and never with --force.
+			const label = isChecked(site) ? pi2Label(args.name) : undefined;
+			if (label === undefined || args.color !== label.color || args.description !== label.description) throw new TypeError("pi² makes only its own labels.");
+			await change(["label", "create", label.name, ...repo, "--color", label.color, "--description", label.description]);
+			return {};
+		}
 	}
 }
 
@@ -2096,6 +2103,13 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 			const now = json<{ title: string; body?: string }>(await gh(["pr", "view", String(args.number), ...repo, "--json", "title,body"], cwd));
 			if (isChecked(site) && (typeof now.title !== "string" || (now.body !== null && typeof now.body !== "string"))) throw new GhOutputError("GitHub did not give the pull request's title and body.");
 			return now.title === args.title && (now.body ?? "") === args.body ? { result: {} } : undefined;
+		}
+		case "label.create": {
+			// Only the exact name confirms: a clash, an answer cut short without it, or none at all never does.
+			const label = pi2Label(args.name);
+			if (label === undefined) return undefined;
+			const [told] = labelStandings(await gh(["label", "list", ...repo, "--limit", String(LABELS_ASKED), "--json", "name"], cwd), [label.name]);
+			return told?.standing === "present" ? { result: {} } : undefined;
 		}
 		case "pr.merge": {
 			const { state } = json<{ state: string }>(await gh(["pr", "view", String(args.number), ...repo, "--json", "state"], cwd));
@@ -2432,7 +2446,19 @@ type GithubCallClaims = { call: string; site: string; steps: Record<string, Writ
 const GithubCall = defineDoc<GithubCallClaims>({ kind: "pi2.githubCall", version: 1, scope: "task", initial: () => ({ call: "", site: "", steps: {} }), checkpointWhen: () => true });
 const callSiteOf = (site: GithubListSite) => createHash("sha256").update(JSON.stringify(["pi2.github.callSite", 1, bindingOf(site).key])).digest("hex");
 const STEP_NAME = /^[a-z][a-z0-9_.:-]{0,63}$/;
-type CheckedStep = (site: GithubListSite, name: string, kind: WriteKind, args: (id: string) => Record<string, unknown>) => Promise<unknown>;
+/**
+ * What one step may ask of `checkedRun` besides its write (P4c2). `reprove`: the call's authority again in this step's
+ * own admission and its dispatch's last guard, even after the invocation admitted another step. `before`: run only
+ * when the step is about to be admitted anew, after its claim was looked for; it may stop the invocation by throwing,
+ * or answer in the step's place with nothing admitted. `after`: given how the step's write went, dispatched or
+ * observed, its answer is the step's, and what it throws stops the invocation.
+ */
+type StepHooks = Readonly<{
+	reprove?: true;
+	before?: () => Promise<{ answer: unknown } | undefined>;
+	after?: (outcome: Readonly<{ observed: boolean; result: unknown } | { observed: boolean; error: unknown }>) => Promise<unknown>;
+}>;
+type CheckedStep = (site: GithubListSite, name: string, kind: WriteKind, args: (id: string) => Record<string, unknown>, hooks?: StepHooks) => Promise<unknown>;
 
 /**
  * One invocation of a checked call: its steps, one at a time. Without a `call` (the person's own action) the
@@ -2441,7 +2467,8 @@ type CheckedStep = (site: GithubListSite, name: string, kind: WriteKind, args: (
  * the intent it recorded: never dispatched again, never made again from new arguments, and a missing or mismatched
  * record, a miss or an uncertain look stops the invocation. A step newly admitted here may dispatch once.
  * `authority` is checked again before the first new admission of every invocation, a resumed one too, and in that
- * dispatch's last guard; a later new step of the same invocation needs the live binding its call is pinned to. An
+ * dispatch's last guard; a later new step of the same invocation needs the live binding its call is pinned to, and the
+ * authority again only if it asks to (`reprove`, as a label's make does). An
  * earlier invocation's steps, and an admission that failed or rolled back, never stand in for that check. Any error
  * ends the invocation: what follows is refused with the same error, and nothing is tried again.
  */
@@ -2456,7 +2483,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 		checkedFolder((await checkListBindingIn(tx, site)).cwd);
 		return { claims, at, claimed: Object.hasOwn(steps, name) };
 	};
-	const step: CheckedStep = async (site, name, kind, make) => {
+	const step: CheckedStep = async (site, name, kind, make, hooks) => {
 		if (typeof name !== "string" || !STEP_NAME.test(name)) throw new GithubListRefusal(site?.target?.list);
 		const keys = keysOf(site, seed), id = keys.step(name);
 		const args: Record<string, unknown> = { ...make(id), call: keys.call };
@@ -2473,8 +2500,15 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 			});
 			return writeChecked(site, id, kind, args); // With no check, a record gone meanwhile is refused, never made.
 		};
-		if ((await commit((tx) => pinnedIn(tx, site, name, kind))).claimed) return observe();
-		const check: WriteCheck = authorized ? live : async (tx, entry) => { await authority(tx); await live(tx, entry); };
+		const settle = async (observed: boolean, made: () => Promise<unknown>) => {
+			const after = hooks?.after;
+			if (after === undefined) return made();
+			return after(await made().then((result) => ({ observed, result }), (error: unknown) => ({ observed, error })));
+		};
+		if ((await commit((tx) => pinnedIn(tx, site, name, kind))).claimed) return settle(true, observe);
+		const early = await hooks?.before?.();
+		if (early !== undefined) return early.answer;
+		const check: WriteCheck = authorized && hooks?.reprove !== true ? live : async (tx, entry) => { await authority(tx); await live(tx, entry); };
 		const claim = async (tx: Tx) => {
 			const { claims, at, claimed } = await pinnedIn(tx, site, name, kind);
 			if (claimed) return false;
@@ -2488,11 +2522,11 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 		const ticket = await admitGithubWriteIn(site, id, kind, args, check, claim);
 		try {
 			// A replay is never dispatched from here: one not admitted now is observed as a claimed step is.
-			if (!ticket.admitted) return await observe();
+			if (!ticket.admitted) return await settle(true, observe);
 			authorized = true;
 			// In memory only once its commit holds, as the task's claim is.
 			if (call === undefined) Object.assign(held, { site: callSiteOf(site), steps: { ...held.steps, [name]: kind } });
-			return await ticket.dispatch();
+			return await settle(false, ticket.dispatch);
 		} finally { ticket.abandon(); }
 	};
 	return (...args) => {
@@ -2507,7 +2541,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade };
 
 type ReconcileMode = "active" | "observation";
 
@@ -2553,8 +2587,8 @@ async function ensureLabels(project: Project): Promise<void> {
 //
 // `ensureLabels` above is the flat path's alone. It takes a first page of 200 as every label the repository has,
 // remembers a repository by its name for the engine's life, and makes with --force, which restyles a label of the same
-// name made meanwhile. None of that carries over to a checked list. Only the read below is built; the steps after it
-// (making a label, then changing an issue's labels) are the model's, for P4c's later parts:
+// name made meanwhile. None of that carries over to a checked list. The read below is built, and the make after it
+// (P4c2, below the read); changing an issue's labels is the model's, for P4c's later parts:
 // - Admission. A label is made only as one step of the call's `checkedRun`, under the owner's check in that step's
 //   admission and again before its dispatch, and only for a name this read found `absent` on the exact binding in the
 //   same invocation. An issue's labels change, as a later step, only once every name it adds was found `present` or
@@ -2598,7 +2632,12 @@ async function checkedLabels(site: GithubListSite, names: readonly string[]): Pr
 		.then((out) => ({ out }), (error: unknown) => ({ error }));
 	await inListBinding(site, () => {});
 	if ("error" in read) throw read.error;
-	const answer = json<unknown>(read.out);
+	return labelStandings(read.out, wanted);
+}
+
+/** `wanted`'s standings in one `gh label list` answer, as the model above tells them; an answer it cannot read throws. */
+function labelStandings(out: string, wanted: readonly string[]): readonly Readonly<{ name: string; standing: LabelStanding }>[] {
+	const answer = json<unknown>(out);
 	const have = Array.isArray(answer) ? answer.map((label) => (label as { name?: unknown } | null)?.name) : undefined;
 	if (have === undefined || have.some((name) => typeof name !== "string" || name === "") || new Set(have).size !== have.length) {
 		throw new GhOutputError("GitHub did not give the repository's labels.");
@@ -2610,6 +2649,68 @@ async function checkedLabels(site: GithubListSite, names: readonly string[]): Pr
 		const standing: LabelStanding = exact.has(name) ? "present" : folded.has(name.toLowerCase()) ? "clash" : whole ? "absent" : "unknown";
 		return Object.freeze({ name, standing });
 	}));
+}
+
+// ---- Making one of pi²'s labels on a checked list (P4c2 of #1377): inert, private, no caller
+//
+// One step of a call's `checkedRun`, for one of the labels scripts/issue makes, by its exact name, colour and
+// description from the tables above: never a name, colour or command given by a caller. Never with --force, and never
+// an edit: a label GitHub has is left as its owner made it.
+// - First admission. Only once a read of this very invocation (`checkedLabels`, on the step's own site) found the name
+//   `absent`; `present` uses it as it is and admits nothing; `clash` or `unknown` stops the invocation, writing nothing.
+// - Authority. The step reproves the call's `authority` in its own admission commit and in its dispatch's last guard,
+//   even when the invocation admitted another step under it before (`reprove`).
+// - A claim is observed, never read past. A call that claimed the step before (in this invocation's race, or an
+//   earlier one, restarted or not) observes its recorded intent first, even if the label is there now, and is then read
+//   again: a label it confirmed that is gone since stops the invocation, never made again and never taken as there.
+// - A refusal (GitHub's own answer, as when another made the name meanwhile) is read again: there exactly, it is used as
+//   whoever made it left it; otherwise the refusal stands. A dispatch whose answer is lost stops unconfirmed.
+// - Reconciling (`look`) confirms a pending make only from the exact name in a whole or partial answer: a clash, an
+//   answer cut short without it, or no answer never confirms, and nothing is sent again.
+
+const PI2_LABELS: Readonly<Record<string, Readonly<{ color: string; description: string }>>> = Object.freeze({ ...AGENT_LABEL, ...STATUS_LABELS, ...TIER_LABELS });
+const LABEL_STEP = "label:";
+
+/** The make of one of pi²'s labels, exactly as the tables give it, or undefined: nothing else is ever sent. */
+function pi2Label(name: unknown): Readonly<{ name: string; color: string; description: string }> | undefined {
+	if (typeof name !== "string" || !Object.hasOwn(PI2_LABELS, name)) return undefined;
+	const { color, description } = PI2_LABELS[name]!;
+	return { name, color, description };
+}
+
+const labelWords = (name: string, site: GithubListSite, why: "clash" | "unknown" | "gone") => {
+	const where = repoName(site.repository);
+	if (why === "clash") return `${where} has a label spelt otherwise than “${name}”, which GitHub takes as the same: pi² neither makes nor uses it. Rename it first.`;
+	if (why === "unknown") return `pi² could not tell whether ${where} has the label “${name}”: it has more labels than pi² reads. Make it by hand first.`;
+	return `The label “${name}” pi² made on ${where} is not there now. Look at the repository before trying again.`;
+};
+
+/**
+ * One of pi²'s labels on a checked list, made by `step` (the call's `checkedRun`) when this invocation's read finds it
+ * absent: "made" only when this invocation's own make was answered by GitHub, "present" when the label is there
+ * otherwise (found before any make, after a refusal, or by observing the call's claimed make), as it is.
+ */
+async function checkedLabelMade(step: CheckedStep, site: GithubListSite, name: string): Promise<"made" | "present"> {
+	const label = pi2Label(name);
+	if (label === undefined) throw new TypeError("pi² makes only its own labels.");
+	const standing = async () => (await checkedLabels(site, [label.name]))[0]!.standing;
+	return await step(site, `${LABEL_STEP}${label.name.replaceAll(" ", "-")}`, "label.create", () => ({ ...label, summary: `making the label “${label.name}”` }), {
+		reprove: true,
+		before: async () => {
+			const now = await standing();
+			if (now === "present") return { answer: "present" };
+			if (now !== "absent") throw new Error(labelWords(label.name, site, now));
+			return undefined;
+		},
+		after: async (outcome) => {
+			if ("result" in outcome && !outcome.observed) return "made";
+			if ("error" in outcome && (outcome.observed || !(outcome.error instanceof GhError && outcome.error.kind === "refused"))) throw outcome.error;
+			const now = await standing();
+			if (now === "present") return "present";
+			if ("error" in outcome) throw outcome.error;
+			throw new Error(labelWords(label.name, site, now === "absent" ? "gone" : now));
+		},
+	}) as "made" | "present";
 }
 
 // ---- Work on GitHub: one row of the table (3.11) as writes
