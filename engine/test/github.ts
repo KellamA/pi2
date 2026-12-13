@@ -1811,6 +1811,12 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				assert.ok(Object.isFrozen(answer));
 				return answer.state === "ok" ? answer.open : undefined;
 			};
+			// The work snapshot (#1389's adapter seam) judges currency with the same commit: stale is partial, with no read again.
+			const workPartial = async (site: GithubListSite) => {
+				const before = count();
+				for (const labels of [false, true]) assert.deepEqual(await readGithubWorkSnapshot(site, { labels }), { state: "partial" });
+				assert.equal(count(), before, "a stale snapshot starts no gh");
+			};
 			const whole = async (site: GithubListSite, name: string) => {
 				const open = (await answered(site, "ok"))!;
 				assert.ok(Object.isFrozen(open) && Object.isFrozen(open.items));
@@ -1889,6 +1895,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				}
 				await setTeam((row) => { row.list = bRepo; });
 				await answered(b, "partial");
+				await workPartial(b);
 				step("a detach retires the observation: a restored binding answers partial from its warm cache until its next read");
 
 				await readGithubList(a, true);
@@ -1902,10 +1909,12 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				} finally { letGo("open-older"); }
 				await older;
 				await answered(a, "partial");
+				await workPartial(a);
 				await readGithubList(a, true);
 				await whole(a, aName);
 				await pullLines(attached, 8, (text) => text);
 				await answered(a, "partial");
+				await workPartial(a);
 				step("a newer flat read or single row, even under an older checked read that ends later, leaves partial, not the old success");
 			} finally {
 				clearGh();
@@ -2818,6 +2827,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						otherList: done("otherList", "issue", 7, "person", { origin: { projectId: top, list: aList, owner: top } }),
 						otherOwner: done("otherOwner", "issue", 7, "person", { origin: { ...bOrigin, owner: inherits } }),
 						otherRepository: done("otherRepository", "pull", 8, "agent", { created: { repository: attached.repository!, kind: "pull", number: 8, author: "agent" } }),
+						// Malformed: "7" in both the evidence and the reply is not the number 7, and must not make #7 ambiguous.
+						stringNumber: done("stringNumber", "issue", "7" as never, "person", { result: { number: "7" } }),
 					});
 				});
 				// Labels pi²'s own writes put on the stand-in's items have names alone; give each an id, as GitHub's answers do.
@@ -2866,12 +2877,11 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					await warm(site, false, "failed");
 				} finally { await setTeam((row) => { row.list = bRepo; }); }
 				assert.equal(await digestOf(site), digest, "the restored binding is the same binding");
-				// Whether the warm observation outlived the detach is readGithubOpen's to say; either way nothing is read again.
-				const before = count(), restored = await readGithubWorkSnapshot(site, { labels: false });
-				assert.equal(count(), before);
-				if (restored.state === "complete") assert.deepEqual([...restored.rows].sort(byItem), plain);
-				else assert.equal(restored.state, "partial");
-				step("the site digest is checked in the caller's commit; a copied, changed or detached site fails, and a restored one reads nothing again");
+				// Nothing was read while B was detached, so nothing pruned its clock (only a publishing read's save does) and no
+				// refused read dropped its observation (B2's in-flight detach, which answers partial): the identical binding's
+				// clock and its newest complete observation are still current, and reuse them, reading nothing again.
+				assert.deepEqual(await snapshotOf(site, false), plain);
+				step("the site digest is checked in the caller's commit; a copied, changed or detached site fails, and an identical one restored with no read in flight reuses its current observation");
 
 				// The same numbers on A: B's evidence for #7 is not A's, nor is the record whose origin names A but sits in B's ledger.
 				await readGithubList(siteA, true);

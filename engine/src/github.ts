@@ -1854,6 +1854,8 @@ function recordedAuthorsOf(doc: GithubDoc, site: EvidenceSite): (kind: "issue" |
 		for (const intent of Object.values(entry.intents)) {
 			const created = intent.created;
 			if (created === undefined || intent.state !== "done" || !sameOrigin(intent.origin, origin) || CREATED_KIND[intent.action] !== created.kind) continue;
+			// Only a positive safe integer is a number: the key below is text, and "7" must not pass for 7.
+			if (!Number.isSafeInteger(created.number) || created.number < 1) continue;
 			if ((intent.result as { number?: unknown } | undefined)?.number !== created.number || !sameRepository(created.repository, repository)) continue;
 			if (created.author !== "person" && created.author !== "agent") continue;
 			const key = `${created.kind} ${created.number}`;
