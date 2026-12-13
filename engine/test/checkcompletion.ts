@@ -19,8 +19,9 @@ import { Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
 import { prepareVariableValues, VariableValues, variables, variablesAccount, type VariableObjects } from "../src/variables.ts";
 import { createWakeRunner, finishRunIn, type RunTicket } from "../src/wakeupruns.ts";
-import { allowWakeup, askWakeupIn, saveWakeupIn, shownOf, wakeKind, Wakeups, type WakeUp } from "../src/wakeups.ts";
+import { allowWakeup, askWakeupIn, saveWakeupIn, shownOf, wakeKind, Wakeups, type WakeUp, wireFoundSources } from "../src/wakeups.ts";
 import { WAKE_NOTE, wakeNoteMarker, Wakes } from "../src/wakes.ts";
+import { sourceRefusal } from "../src/watchers.ts";
 import { lead, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const denied = (why: string) => ({ ok: false, why });
@@ -45,6 +46,9 @@ function latch<T>() {
 
 assert.equal(wakeKind("command"), undefined, "import must not register the kind");
 registerCommandWakeKind();
+// No watcher feature starts here, so this process wires its real source check (15.9) itself, as that start does once its
+// fences are in place: `tell: "found"` is then saved, asked and allowed through the same refusal as in the engine.
+wireFoundSources((tx, teamId) => sourceRefusal(tx, teamId));
 
 const Slots = defineDoc<{ items: Record<string, { ticket: RunTicket }> }>({
 	kind: "pi2.wakeRunSlots", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true,
@@ -140,9 +144,7 @@ async function setup(t: TestContext, store: Parameters<Parameters<typeof withWak
 	const row = async (id: string) => (await read().snapshot(Wakeups, context))!.items[id]!;
 	const edit = (id: string, change: (row: WakeUp) => void) => commit(async (tx) => change(await rowIn(tx, id)));
 	async function save(when: "changed" | "nonempty", names: string[] = [], { id, found = false, title }: { id?: string; found?: boolean; title?: string } = {}) {
-		const saved = await commit((tx) => saveWakeupIn(tx, { ...draft, id, title: title ?? draft.title, spec: { command, when, variables: names } }));
-		// The public tell: found guard stays in place until the wake owner wires the pending drain.
-		if (found) await edit(saved.wakeup.id, (wake) => { wake.tell = "found"; });
+		const saved = await commit((tx) => saveWakeupIn(tx, { ...draft, id, title: title ?? draft.title, tell: found ? "found" : "fired", spec: { command, when, variables: names } }));
 		const wake = await row(saved.wakeup.id);
 		const card = { ...scope, id: `mock-card-${wake.revision}`, lead, wakeupId: wake.id, revision: wake.revision, shown: shownOf(wake), binding: wake.lastBinding };
 		await commit(async (tx) => {

@@ -94,7 +94,8 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 		const host = { ready: new Promise(() => {}) } as Host;
 		const engine = { home, harness: read, context: () => context, broadcast() {}, log() {} } as unknown as Engine;
 		// Runtime calls are stand-ins; leave the GitHub feature's background observers and timers unstarted.
-		await projects(host, engine).start!();
+		const projectFeature = projects(host, engine);
+		await projectFeature.start!();
 		wakes(host, engine);
 		let onGithubCommit: (() => void) | undefined;
 		const backend = new Proxy(read(), { get(_unused, key) {
@@ -127,8 +128,8 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 		const { wakeup: wake } = await commit((tx) => saveWakeupIn(tx, {
 			...scope, kind: "work", title: "PRIVATE_WAKE_TITLE", words: "PRIVATE_WORDS", spec, every: 5, on: true, tell: "fired",
 		}));
-		const run = async () => {
-			const reserved = await runner.reserve(wake);
+		const run = async (request = wake) => {
+			const reserved = await runner.reserve(request);
 			assert.ok(reserved.ok, JSON.stringify(reserved));
 			assert.deepEqual(await runner.dispatch(reserved.ticket), { ok: true });
 		};
@@ -265,6 +266,75 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			await run();
 			assert.equal(await last(), "found", "the discarded poll did not consume #11");
 			assert.equal(calls().length, from + 4);
+		});
+
+		await t.test("a rejected poll preserves history for the exact earlier binding", async () => {
+			// Set up a GitHub-list owner that inherits its folder. Exercise only projects.set for the moves.
+			await commit((tx) => teamIn(tx, ids, { list: b }));
+			const setProjectFolder = (value: string) => projectFeature.handlers!["projects.set"]!({ id: projectId, folder: value }, undefined as never);
+			const { wakeup } = await commit((tx) => saveWakeupIn(tx, {
+				...scope, kind: "work", title: "folder move", words: "PRIVATE_WORDS", spec: numbersOnly, every: 5, on: true, tell: "fired",
+			}));
+			const history = async () => (await read().snapshot(CheckSeen, context))?.items[wakeup.id];
+			const work = async () => (await read().snapshot(Wakeups, context))?.items[wakeup.id];
+			const events = async () => (await queue()).filter(({ ref }) => ref === wakeup.id).flatMap(({ workEvents }) => workEvents ?? []);
+			const issues = repos[bName]!.issues;
+			const historical = issues.length;
+			advance();
+			issues.push(item(bName, 20));
+			keep();
+			await run(wakeup);
+			advance();
+			issues[historical] = { ...item(bName, 20), state: "CLOSED" };
+			keep();
+			await run(wakeup);
+			const before = await history();
+			assert.ok(before?.workSeen?.opened.includes('["issue",20]'), "the closed issue is retained in the baseline");
+			assert.deepEqual(await events(), []);
+
+			advance();
+			issues.push(item(bName, 21));
+			const from = calls().length;
+			const gate = hold("inherited-folder"), polling = run(wakeup);
+			try {
+				await gate.entered();
+				await setProjectFolder(moved);
+				const live = await commit((tx) => resolveGithubListIn(tx, projectId, list));
+				assert.deepEqual([live.cwd, live.target.list, live.target.owner, live.repository], [moved, list, team, b]);
+			} finally { gate.release(); await polling; }
+			batch(from, bName, home);
+			assert.deepEqual(await events(), [], "do not deliver a poll across folder drift");
+			const rejected = await work();
+			assert.equal(rejected?.lastRun?.outcome, "failed");
+			assert.equal(rejected?.revision, wakeup.revision);
+			assert.deepEqual(rejected?.allowed, wakeup.allowed);
+			const afterDrift = await history();
+
+			// Restore the original binding before another launch, still without editing the wake-up.
+			await setProjectFolder(home);
+			advance();
+			keep();
+			await run(wakeup);
+			const afterReturn = await events();
+			advance();
+			issues[historical] = item(bName, 20);
+			keep();
+			await run(wakeup);
+			const afterReopen = (await events()).slice(afterReturn.length);
+			assert.equal((await work())?.revision, wakeup.revision);
+			assert.deepEqual({ afterDrift, afterReturn, afterReopen }, {
+				afterDrift: before,
+				afterReturn: [{ kind: "itemOpened", list, number: 21, author: "unknown" }],
+				afterReopen: [],
+			});
+
+			// If the changed binding is still present at admission, require approval again and reset.
+			await setProjectFolder(moved);
+			const beforeReserve = calls().length;
+			assert.deepEqual(await runner.reserve(wakeup), { ok: false, why: "changed" });
+			assert.equal(calls().length, beforeReserve);
+			assert.equal((await work())?.allowed, null);
+			assert.equal((await history())?.workSeen, undefined);
 		});
 	} finally {
 		if (previous === undefined) delete process.env.PI2_GH;
