@@ -1066,6 +1066,103 @@ await test("prove a device's standing, then its sight of the card as committed, 
 	});
 });
 
+// ---- P5d1 (#1383): the device's own live proof reaches an assignment's preparation, and nothing else's. work.ts still
+// refuses a device's Start Anyway on a team's list; this is the seam it will use once that use is reviewed.
+
+await test("carry the exact device proof to an assignment's preparation only", async (t) => {
+	type LimitCard = Extract<StoredNeed, { kind: "limit" }>;
+	assert.ok(limit.kind === "limit");
+	const allow = { kind: "limit", start: true } as const;
+	const stored = (id: string): LimitCard | undefined => docs.get("pi2.needs").items[id];
+	const putLimit = async (kind: Start["kind"] = "assign") => {
+		const row = await put({ kind: "limit", projectId: "p1", conversationId: 1, callId: null,
+			start: { ...start, kind, work: kind === "assign" ? 1 : null, chat: kind === "continue" ? 3 : null }, limit: limit.limit }) as LimitCard;
+		await until("the limit card read back", () => storedNeeds().some(({ id }) => id === row.id));
+		return row;
+	};
+	/** A live proof: its standing and sight are read at each ask, so a test can lose either while the start is prepared. */
+	const live = (trace: string[]) => {
+		const state = { stands: true, sees: true };
+		const proof: NeedDeviceProof = {
+			device: "proved-device",
+			async standingIn() { trace.push("standing"); return state.stands ? undefined : "Open pi² with Face ID again."; },
+			async seesIn() { trace.push("sees"); return state.sees; },
+		};
+		return { proof, state };
+	};
+
+	await t.test("the same live proof reaches the assignment's preparer, after it is proved, and the start uses what was prepared", async () => {
+		const row = await putLimit();
+		const trace: string[] = [];
+		const { proof } = live(trace);
+		const value = { prepared: "for this card" };
+		const settled: boolean[] = [];
+		onLimitAssignment(async (_tx, card, prepared) => {
+			assert.deepEqual(card, row);
+			assert.equal(prepared, value);
+			trace.push("start");
+			return { child: 3 };
+		}, async (card, device, given) => {
+			assert.deepEqual(card, row);
+			assert.equal(device, "proved-device");
+			assert.equal(given, proof, "the very proof claim checked, not a copy or one rebuilt from the id");
+			trace.push("prepare");
+			await harness.commit(async (tx) => assert.equal(await given!.standingIn(tx), undefined));
+			return { value, async settle(committed) { settled.push(committed); } };
+		});
+		assert.deepEqual(await claim(row.id, allow, proof), {});
+		assert.deepEqual(trace, ["standing", "sees", "prepare", "standing", "standing", "sees", "start"]);
+		assert.deepEqual(settled, [true]);
+		assert.equal(stored(row.id), undefined);
+	});
+
+	await t.test("a device's id alone, or no device, prepares with no proof", async () => {
+		const seen: unknown[][] = [];
+		onLimitAssignment(async () => ({ child: 3 }), async (_card, device, given) => {
+			seen.push([device, given]);
+			return { value: undefined, async settle() {} };
+		});
+		for (const from of ["proved-device", undefined]) {
+			const row = await putLimit();
+			assert.deepEqual(await claim(row.id, allow, from), {});
+			assert.equal(stored(row.id), undefined);
+		}
+		assert.deepEqual(seen, [["proved-device", undefined], [undefined, undefined]]);
+	});
+
+	for (const lost of ["stands", "sees"] as const) await t.test(`the device's ${lost === "stands" ? "session" : "sight of the card"} lost while it is prepared: GONE, never started, settled false`, async () => {
+		const row = await putLimit();
+		const trace: string[] = [];
+		const { proof, state } = live(trace);
+		const settled: boolean[] = [];
+		onLimitAssignment(async () => assert.fail("a start whose device lost its proof never starts"), async (_card, _device, given) => {
+			assert.equal(given, proof);
+			trace.push("prepare");
+			state[lost] = false;
+			return { value: "prepared", async settle(committed) { settled.push(committed); } };
+		});
+		await assert.rejects(claim(row.id, allow, proof), { message: GONE });
+		assert.deepEqual(trace, ["standing", "sees", "prepare", "standing", ...(lost === "sees" ? ["sees"] : [])]);
+		assert.deepEqual(settled, [false]);
+		assert.deepEqual(stored(row.id), row);
+	});
+
+	await t.test("Leave, and starts that are not assignments, prepare no assignment under a proof", async () => {
+		onLimitAssignment(async () => assert.fail("not an assignment's start"), async () => assert.fail("no assignment is prepared"));
+		const trace: string[] = [];
+		const { proof } = live(trace);
+		const leave = await putLimit();
+		assert.deepEqual(await claim(leave.id, { ...allow, start: false }, proof), {});
+		assert.equal(stored(leave.id), undefined);
+		for (const kind of ["new", "continue"] as const) {
+			const row = await putLimit(kind);
+			await assert.rejects(claim(row.id, allow, proof), { message: "The parent conversation was put away." });
+			assert.deepEqual(stored(row.id), row);
+		}
+		assert.deepEqual(trace, Array.from({ length: 3 }, () => ["standing", "sees", "standing", "sees"]).flat());
+	});
+});
+
 // Only the relay is substituted. Takes, rolls back, concurrent claims and reopened receipts use SQLite.
 const LeadWakes = defineDoc({ kind: "test.leadWakes", version: 1, scope: "session", initial: () => ({ queued: [] as Parameters<ArriveLeadAnswerIn>[1][] }), checkpointWhen: () => true });
 await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, read, preview, restart }) => {

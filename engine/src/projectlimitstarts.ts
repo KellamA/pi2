@@ -3,7 +3,7 @@ import { AgentDoc, type AgentChange, configure, type ConversationId, defineDoc, 
 import { isArchived, isPutAway } from "./archive.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, FeatureParts } from "./features.ts";
-import { needsIn, type PreparedAnswer, type StoredNeed, onAnswer, onPrepare } from "./needs.ts";
+import { type NeedDeviceProof, needsIn, type PreparedAnswer, type StoredNeed, onAnswer, onPrepare } from "./needs.ts";
 import { ownsSubChat } from "./orchestrator.ts";
 import { checkDelegateIn, type DelegateGate, delegateStartFence } from "./projectagents.ts";
 import { admit, rememberReading } from "./projectlimits.ts";
@@ -64,7 +64,12 @@ export async function createDelegateChild(tx: Tx, args: { parent: number; target
 type LimitNeed = Extract<StoredNeed, { kind: "limit" }>;
 /** `child` null: work on GitHub, where the claim and the start come after this commit (github.ts, #468). */
 type AssignmentAnswer = (tx: Tx, need: LimitNeed, prepared?: unknown) => Promise<{ limit: LimitNeed["limit"] } | { child: number | null; after?: () => Promise<void> }>;
-type PrepareAssignment = (need: LimitNeed, device?: string) => Promise<PreparedAnswer | undefined> | undefined;
+/**
+ * `proof`: the answering device's own live proof, exactly as `claim` checked it (needs.ts), only when the answer came with
+ * one; never for a device named by its id alone, for Leave, or for a start other than an assignment. It is not kept in
+ * what is prepared: `claim` proves the device and the card again in the commit that takes it (#1383, P5d1).
+ */
+type PrepareAssignment = (need: LimitNeed, device?: string, proof?: NeedDeviceProof) => Promise<PreparedAnswer | undefined> | undefined;
 type PreparedAssignment = { card: string; value: unknown };
 let startAssignment: AssignmentAnswer | undefined;
 let prepareAssignment: PrepareAssignment | undefined;
@@ -167,10 +172,10 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 		return run;
 	}
 
-	onPrepare("limit", (need, answer, device) => {
+	onPrepare("limit", (need, answer, device, proof) => {
 		if (prepareAssignment === undefined || answer.kind !== "limit" || answer.start !== true || need.start.kind !== "assign") return undefined;
 		const card = JSON.stringify(need);
-		return prepareAssignment(need, device)?.then((prepared) => prepared === undefined ? undefined : {
+		return prepareAssignment(need, device, proof)?.then((prepared) => prepared === undefined ? undefined : {
 			value: { card, value: prepared.value } satisfies PreparedAssignment,
 			settle: (committed) => prepared.settle(committed),
 		});
