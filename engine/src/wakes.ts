@@ -749,7 +749,7 @@ type Placement =
 	| { lookup: number }
 	| { to: number; retry?: number; note?: Record<string, unknown>; woke?: string; quiet?: true };
 
-async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, give: GiveTeams, lost = false) {
+async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, give: GiveTeams, { lost = false, sibling = false } = {}) {
 	const items: Arrived[] = [], kept: Arrived[] = [];
 	const discarded = new Set<string>(), eligible = new Map<string, Arrival>();
 	const placed = new Map<string, (id: number) => void>();
@@ -771,7 +771,17 @@ async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, give
 		const check = team ? undefined : placementHook(item);
 		const result = check === undefined ? undefined : await check(tx, id, item);
 		if (result === "drop") { discarded.add(item.key); continue; }
-		let admission = result?.admission ?? await wakeAdmissionIn(tx, id, team ? {} : item.person === true ? { person: true } : { confirmed: item.confirmed });
+		let admission = result?.admission;
+		if (admission === undefined) {
+			const reading = wakeAdmissionIn(tx, id, team ? {} : item.person === true ? { person: true } : { confirmed: item.confirmed });
+			// Only this admission read is optional for a sibling. Give, notes and reservation checks can write.
+			admission = await (sibling ? reading.catch(() => undefined) : reading);
+			if (admission === undefined) {
+				// Keep the sibling as it was, except for drops already proved independently of the failed read.
+				placed.clear();
+				return { arrived, items: [], kept: [], discarded, placed, target: undefined, retry: undefined };
+			}
+		}
 		if (result?.placed !== undefined) placed.set(item.key, result.placed);
 		if (admission.kind === "legacy" && (lost || team)) admission = { kind: "hold", why: "standing" };
 		const envelope = ref === undefined ? undefined : eligible.get(ref);
@@ -795,7 +805,7 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 	const { conversations } = await tx.doc(Library);
 	const now = Date.now();
 	const origin = conversations[String(id)];
-	const first = await splitIn(tx, id, arrived, now, give, origin?.projectId === undefined || origin.deleted === true || origin.archivedAt !== undefined);
+	const first = await splitIn(tx, id, arrived, now, give, { lost: origin?.projectId === undefined || origin.deleted === true || origin.archivedAt !== undefined });
 	const to = first.target ?? id;
 	const batches = new Map([[String(id), first]]);
 	const items = [...first.items];
@@ -807,7 +817,7 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 			// Don't swallow a failure after a team's split has written a stale-relation notice.
 			const site = await wakeTargetIn(tx, Number(key)).catch(() => undefined);
 			if (site?.kind !== "lead" || site.target.conversationId !== to) continue;
-			const batch = await splitIn(tx, Number(key), copy(list), now, give);
+			const batch = await splitIn(tx, Number(key), copy(list), now, give, { sibling: true });
 			if (batch.target !== to) {
 				if (batch.discarded.size > 0) batches.set(key, { ...batch, items: [], kept: batch.arrived.filter((item) => !batch.discarded.has(item.key)) });
 				continue;
