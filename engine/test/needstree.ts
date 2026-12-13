@@ -473,33 +473,13 @@ test("unwired Teams Needs you", async (t) => {
 		assert.deepEqual(teamNews("t-web"), before);
 	});
 
-	await t.test("one projection reads one side of a concurrent team move", async () => {
-		const version = needId(await call(variant, 15, "move-version"));
-		let move: Promise<void> | undefined;
-		const reads = new Set<Tx | undefined>();
-		readingWatcher = (tx) => {
-			reads.add(tx);
-			move ??= harness.commit(async (moving) => { (await moving.doc(Teams)).projects.p!.members.forge = "t-api"; });
-		};
-		const pair = (items: ReturnType<typeof needItems>) => [liveId, version].map((id) => items.find((item) => item.id === id)?.askedIn?.line);
-		try {
-			assert.deepEqual(pair((await teamsNeedItems()).items), ["Web › Forge", "Web › Forge"]);
-			assert.equal(reads.size, 1);
-			assert.ok(!reads.has(undefined));
-		} finally {
-			readingWatcher = undefined;
-			await move;
-			await teamsFeature.start!();
-		}
-		assert.deepEqual(pair((await teamsNeedItems()).items), ["Web › t-api › Forge", "Web › t-api › Forge"]);
-	});
-
 	// #1383 (#1622's review): what a paired device is sent of Needs you, the `needs` event's projection and the pushes' gate
 	// (`needSeen` is `deviceSeesNeedItem`, pushes.ts), and the sight `claim` proves of a device's answer (`deviceSeesNeedIn`,
 	// the one `needs.answer`, `inbox.decide` and `inbox.answer` give) agree card by card on the same stored cards. The
 	// projection reads the loaded documents, the proof the commit, so each state is stored and loaded before it is read.
 	await t.test("a paired device's sight of the same cards: the needs projection, the push gate and claim's proof agree", async () => {
-		const before = structuredClone(docs["pi2.teams"]);
+		// Every document as it was, to put back whole: the tests after this one see none of its cards or teams.
+		const before = structuredClone(docs);
 		const tree = () => docs["pi2.teams"].projects.p;
 		tree().teams["t-api"].list = "own";
 		tree().teams["t-gone"] = { ...team("t-gone", "api", "p", 3), list: "own", removedAt: 1 };
@@ -559,8 +539,31 @@ test("unwired Teams Needs you", async (t) => {
 				assert.ok([visible, removed, projectList].every((id) => needItems().some((item) => item.id === id)), `${state}: nothing taken`);
 			}
 		} finally {
-			docs["pi2.teams"] = before;
+			docs = before;
+			await teamsFeature.start!();
+			await baseFeature.start!();
+		}
+		assert.ok(![visible, removed, projectList].some((id) => needItems().some((item) => item.id === id)), "put back: none of its cards is left");
+	});
+
+	await t.test("one projection reads one side of a concurrent team move", async () => {
+		const version = needId(await call(variant, 15, "move-version"));
+		let move: Promise<void> | undefined;
+		const reads = new Set<Tx | undefined>();
+		readingWatcher = (tx) => {
+			reads.add(tx);
+			move ??= harness.commit(async (moving) => { (await moving.doc(Teams)).projects.p!.members.forge = "t-api"; });
+		};
+		const pair = (items: ReturnType<typeof needItems>) => [liveId, version].map((id) => items.find((item) => item.id === id)?.askedIn?.line);
+		try {
+			assert.deepEqual(pair((await teamsNeedItems()).items), ["Web › Forge", "Web › Forge"]);
+			assert.equal(reads.size, 1);
+			assert.ok(!reads.has(undefined));
+		} finally {
+			readingWatcher = undefined;
+			await move;
 			await teamsFeature.start!();
 		}
+		assert.deepEqual(pair((await teamsNeedItems()).items), ["Web › t-api › Forge", "Web › t-api › Forge"]);
 	});
 });
