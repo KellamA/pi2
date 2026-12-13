@@ -2739,10 +2739,14 @@ const wholeNumber = (value: unknown): value is number => typeof value === "numbe
  * What pi²'s own records of this project say about pull request `number`, whose text is `body` (#1624): who opened it,
  * and which of the markers in its text is the one it was opened with, never a marker it merely quotes.
  *
- * The opening is a done `pr.create` intent of this project's ledger whose own answer named this very number (and, where
- * it kept direct evidence, evidence of the same pull request): one still pending, unknown or failed, or one that opened
- * another pull request, proves nothing, whatever its marker says or wherever it sits in the text. Its marker counts only
- * while the text still carries it. The stored opener (`openedBy`), written from that same answer, proves who opened it
+ * The opening is a done `pr.create` intent of this project's ledger whose own answer named this very number: one still
+ * pending, unknown or failed, or one that opened another pull request, proves nothing, whatever its marker says or
+ * wherever it sits in the text. An address the answer gave must be a pull request of that number in this ledger's
+ * repository, and direct evidence it kept must name the same; an older record that kept no address counts by its number
+ * alone. One whose address is malformed, or names another kind, number or evidence, proves nothing. One naming that
+ * number in another repository may be the same pull request answered under a name GitHub has since given it, or kept
+ * from before (a rename): it counts only beside a stored opener, written from the same answer, never alone. Its marker
+ * counts only while the text still carries it. The stored opener (`openedBy`) proves who opened it
  * by itself, as for an older opening whose intent has since been let go: its marker is then the one marker in the text
  * that no record of the ledger claims for anything else; with two or more such, which is its own cannot be told, so the
  * text is left alone though the title may change. Two openings, or an opener the opening does not name, are records that
@@ -2752,16 +2756,20 @@ const wholeNumber = (value: unknown): value is number => typeof value === "numbe
 function openingOf(entry: GithubEntry | undefined, site: JournalSite, body: string, number: number):
 	{ kind: "none" } | { kind: "disagree" } | { kind: "gone" } | { kind: "opened"; openedBy: number; opening?: Intent; mark?: string } {
 	if (entry === undefined) return { kind: "none" };
+	const kept = Object.hasOwn(entry.openedBy, String(number)) ? entry.openedBy[String(number)] : undefined;
+	const stored = kept !== undefined && acceptsOrigin(site, kept.origin) && wholeNumber(kept.conversationId) ? kept.conversationId : undefined;
 	const openings = Object.values(entry.intents).filter((intent) => {
 		if (!acceptsOrigin(site, intent.origin) || intent.action !== "pr.create" || intent.state !== "done" || !wholeNumber(intent.args.openedBy)) return false;
 		const answered = (intent.result ?? {}) as { number?: unknown; url?: unknown };
 		if (answered.number !== number) return false;
+		const created = intent.created;
+		if (created !== undefined && (created.kind !== "pull" || created.number !== number || !sameRepository(created.repository, entry.repository))) return false;
+		// An older record kept no address: its number is its answer. One it kept, whatever it is, is weighed.
+		if (answered.url === undefined) return true;
 		const address = typeof answered.url === "string" ? itemAddress(answered.url) : null;
-		if (address !== null && (address.kind !== "pull" || address.number !== number)) return false;
-		return intent.created === undefined || (intent.created.kind === "pull" && intent.created.number === number);
+		if (address === null || address.kind !== "pull" || address.number !== number) return false;
+		return sameRepository({ owner: address.owner, name: address.name }, entry.repository) || stored !== undefined;
 	});
-	const kept = Object.hasOwn(entry.openedBy, String(number)) ? entry.openedBy[String(number)] : undefined;
-	const stored = kept !== undefined && acceptsOrigin(site, kept.origin) && wholeNumber(kept.conversationId) ? kept.conversationId : undefined;
 	const openers = new Set([...openings.map((intent) => intent.args.openedBy as number), ...(stored === undefined ? [] : [stored])]);
 	if (openings.length > 1 || openers.size > 1) return { kind: "disagree" };
 	const openedBy = [...openers][0];
@@ -2800,7 +2808,7 @@ async function updatePull(project: Project, number: number, by: Who, args: Recor
 		throw new Error(`Only conversation ${openedBy}, which opened pull request #${number}, or the orchestrator can update it. Tell the orchestrator in your report.`);
 	}
 	if (given !== undefined && mark === undefined) {
-		throw new Error(`pi² cannot tell which marker in pull request #${number}'s text is the one it was opened with, so update_pull_request changes only its title. Edit its text on GitHub, or with gh pr edit.`);
+		throw new Error(`pi² cannot tell which marker in pull request #${number}'s text is the one it was opened with, so nothing was changed. Ask for a new title alone to change only its title; edit its text on GitHub, or with gh pr edit.`);
 	}
 
 	const title = retitled === "" ? pr.title : publicText(retitled);
