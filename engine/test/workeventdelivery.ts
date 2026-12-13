@@ -7,17 +7,18 @@ import { type ConversationId, defineDoc } from "@earendil-works/pi-durable";
 import { CheckSeen } from "../src/checks.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
+import { orchestrator } from "../src/orchestrator.ts";
 import { projectLimits, wireProjectSpend } from "../src/projectlimits.ts";
-import { Projects } from "../src/projects.ts";
-import { Library } from "../src/state.ts";
+import { Projects, projects } from "../src/projects.ts";
+import { Agents, Library } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
-import { arrivedIn, arriveIn, wakeMarker, wakes, Wakes } from "../src/wakes.ts";
+import { arrivedIn, arriveIn, WAKE_ENTRY, wakeMarker, wakes, Wakes } from "../src/wakes.ts";
 import { createWakeRunner, finishRunIn, type RunTicket } from "../src/wakeupruns.ts";
 import { defineWakeKind, saveWakeupIn, shownOf, wakeKind, Wakeups, type WakeDraft, type WakeUp } from "../src/wakeups.ts";
 import type { WorkSnapshot } from "../src/workeventdelta.ts";
 import { registerWorkWakeKind, type WorkWakeSource } from "../src/workevents.ts";
-import { projectId, projectIn, scope, team, teamIn, withWakeStore } from "./wakefixtures.ts";
+import { lead, projectId, projectIn, scope, team, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const chat = (id: number) => id as unknown as ConversationId;
 const at = new Date(2026, 11, 9, 12).getTime();
@@ -64,13 +65,16 @@ async function setup(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], 
 	const { commit, read, preview, restart } = store;
 	mock.method(Date, "now", () => at);
 	const ids = await commit(projectIn), id = teamed ? ids.current : ids.root;
-	const library = (await read().snapshot(Library, context))!;
+	let library = (await read().snapshot(Library, context))!;
+	const agents = (await read().snapshot(Agents, context))!.agents;
 	if (teamed) { await commit((tx) => teamIn(tx, ids)); await preview(); }
-	const host = { ready: Promise.resolve(), features: [] } as unknown as Host;
+	const host = { ready: Promise.resolve(), features: [], conversations: () => library.conversations,
+		inbox: { list: () => [] }, agentChange: async () => ({}) } as unknown as Host;
 	const logs: string[] = [], published: unknown[] = [];
 	let spend = 0, launches = 0, fault = 0;
-	const engine = { harness: read, context: () => context, library: () => library, busy: () => false,
-		overBudget: () => undefined, log: (...args: unknown[]) => logs.push(args.join(" ")), broadcast: (event: unknown) => published.push(event) } as unknown as Engine;
+	const engine = { harness: read, context: () => context, library: () => library, agents: () => agents, busy: () => false,
+		libraryChanged() {}, stateChanged() {}, overBudget: () => undefined,
+		log: (...args: unknown[]) => logs.push(args.join(" ")), broadcast: (event: unknown) => published.push(event) } as unknown as Engine;
 	projectLimits(host, engine);
 	wireProjectSpend(async () => spend);
 	let feature = wakes(host, engine); // Notify the wake store, but don't let it submit until the fixture boots placement.
@@ -100,15 +104,26 @@ async function setup(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], 
 		spend: (value: number) => { spend = value; },
 		fault: (count: number) => { fault = count; }, moveBinding: () => { binding = "replacement-binding"; },
 		async reopen() { await runner.stop(); await restart(); feature = wakes(host, engine); runner = makeRunner(); await runner.recover(); },
+		async startFresh() {
+			await projects(host, engine).start!();
+			const { conversation } = await orchestrator(host, engine).handlers!["teams.startFresh"]!({ teamId: team, conversation: id, lead }, undefined as never) as { conversation: number };
+			library = (await read().snapshot(Library, context))!;
+			return conversation;
+		},
 		save: async (edits: Partial<WakeDraft> = {}) => (await commit((tx) => saveWakeupIn(tx, { ...draft, ...edits }))).wakeup,
 		row: async (wake: WakeUp) => (await read().snapshot(Wakeups, context))!.items[wake.id]!,
 		seen: async (wake: WakeUp) => (await read().snapshot(CheckSeen, context))?.items[wake.id]?.workSeen,
-		queue: async () => (await read().snapshot(Wakes, context))?.arrived[id] ?? [],
+		queue: async (to = id) => (await read().snapshot(Wakes, context))?.arrived[to] ?? [],
 		limit: (max: number) => commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = max; }),
 		dispatch: async (ticket: RunTicket) => { assert.deepEqual(await runner.dispatch(ticket), { ok: true }); return `wakeup:${ticket.id}:${ticket.runId}`; },
-		entry: (key: string) => commit(async (tx) => {
-			const found = await tx.submissionByRequest(chat(id), `wake:${id}:${key}`);
+		entry: (key: string, to = id) => commit(async (tx) => {
+			const found = await tx.submissionByRequest(chat(to), `wake:${to}:${key}`);
 			return found && "entry" in found && found.entry !== undefined ? tx.entry(found.entry) : undefined;
+		}),
+		wakeEntries: (to = id) => commit(async (tx) => {
+			const page = await tx.scanEntries({ conversationId: chat(to), order: "ascending" }, 100);
+			assert.equal(page.next, undefined, "fixture checks every wake entry");
+			return page.items.filter(({ kind }) => kind === WAKE_ENTRY);
 		}),
 	};
 }
@@ -192,6 +207,105 @@ test("rollback and reopen settle one work batch; a new limit holds it without ta
 	assert.doesNotMatch(JSON.stringify([f.published, f.logs, placed]), /PRIVATE_|workEvents/);
 	assert.deepEqual(await f.queue(), []);
 	assert.deepEqual((await f.read().snapshot(Wakes, context))?.woken[f.id], [at]);
+}));
+
+const workMarker = (wake: WakeUp) => ({ kind: "wakeup", ref: wake.id, label: "work-list wake-up", ended: "fired" });
+const issue = (number: number) => ({ kind: "issue" as const, number, title: "PRIVATE_ISSUE", body: "PRIVATE_BODY" });
+const openedLine = (number: number) => `Item opened: ${list} #${number} (from unknown).`;
+
+test("50 committed work arrivals turn the wake-up off and still drain in order after restart", () => fixture(async (f) => {
+	const wake = await f.save();
+	await f.dispatch(await f.reserve(wake)); // Establish the quiet baseline; leave placement offline while the queue fills.
+	const numbers = Array.from({ length: 50 }, (_, i) => 50 - i);
+	const keys: string[] = [];
+	for (const number of numbers) {
+		// Count arrivals, not tuples: the first committed run carries two events.
+		f.setObservation({ state: "complete", rows: number === 50 ? [issue(number), { kind: "pull", number }] : [issue(number)] });
+		keys.push(await f.dispatch(await f.reserve(wake)));
+		if (number === 2) {
+			assert.equal((await f.queue()).length, 49);
+			assert.equal((await f.row(wake)).on, true, "49 waiting still allow another run");
+		}
+	}
+	const queued = await f.queue();
+	assert.deepEqual(queued.map(({ key }) => key), keys);
+	assert.equal(queued.flatMap(({ workEvents }) => workEvents ?? []).length, 51);
+	const stopped = await f.row(wake);
+	assert.equal(stopped.on, false);
+	assert.equal(stopped.nextRunAt, null);
+	assert.equal(stopped.offBecause, "50 work-list wakes are waiting: this wake-up was turned off until they are given.");
+	assert.deepEqual(stopped.allowed, wake.allowed, "the ceiling does not revoke the waiting arrivals' approval");
+	const reads = f.launches;
+	assert.deepEqual(await f.runner.reserve(wake), { ok: false, why: "off" }, "no 51st arrival can run");
+	assert.deepEqual(await f.wakeEntries(), []);
+
+	await f.reopen();
+	assert.deepEqual(await f.queue(), queued);
+	await f.boot();
+	const placed = (await until(() => f.entry(keys[0]!), Boolean, "all 50 committed arrivals drain in one wake"))!;
+	assert.deepEqual(placed.data, { items: numbers.map(() => workMarker(wake)) });
+	const batches = numbers.map((number) => number === 50
+		? `${openedLine(number)}\nPull request opened: ${list} #50 (from unknown).` : openedLine(number));
+	assert.equal(placed.model?.[0]?.content,
+		`[pi² woke you: these 50 ended while you were not answering, oldest first.]\n\n${batches.join("\n\n---\n\n")}`);
+	assert.deepEqual(await f.wakeEntries(), [placed]);
+	assert.deepEqual(await f.queue(), []);
+	assert.equal(f.launches, reads, "reopened placement does not poll the list");
+	assert.doesNotMatch(JSON.stringify([queued, f.published, f.logs, placed]), /PRIVATE_/);
+	await (await f.read().conversation(chat(f.id), context))!.abort(context);
+}));
+
+test("Start fresh moves only the held committed work arrival, without resetting history", () => fixture(async (f) => {
+	const wake = await f.save();
+	await f.dispatch(await f.reserve(wake));
+	f.setObservation({ state: "complete", rows: [issue(70)] });
+	const alreadyGiven = await f.dispatch(await f.reserve(wake));
+	await f.boot();
+	const oldEntry = (await until(() => f.entry(alreadyGiven), Boolean, "the earlier work arrival is already given"))!;
+	assert.equal(oldEntry.model?.[0]?.content, head + openedLine(70));
+	await (await f.read().conversation(chat(f.id), context))!.abort(context);
+
+	await f.limit(5);
+	f.setObservation(async () => { f.spend(10); return later; });
+	const waiting = await f.dispatch(await f.reserve(wake));
+	const held = (to: number) => until(() => f.queue(to), (queue) => queue[0]?.placementHold?.why === "limit",
+		"the committed arrival waits for the project's limit");
+	const oldQueue = await held(f.id);
+	assert.deepEqual(oldQueue.map(({ key, text, workEvents }) => ({ key, text, workEvents })), [{ key: waiting, text: "", workEvents: events }]);
+	assert.deepEqual((await f.read().snapshot(slots, context))?.items, {}, "the poll completed before Start fresh");
+	const history = await f.read().snapshot(CheckSeen, context);
+	assert.deepEqual(history?.items[wake.id]?.workSeen, {
+		opened: { issue: [[31, 31], [70, 70]], pull: [[31, 31]] }, labels: ['["pull",31,"PRIVATE_LABEL_ID"]'],
+	});
+	const reads = f.launches;
+	assert.deepEqual(await f.wakeEntries(), [oldEntry]);
+
+	const fresh = await f.startFresh();
+	assert.notEqual(fresh, f.id);
+	assert.equal((await f.read().snapshot(Teams, context))?.projects[projectId]?.teams[team]?.conversation, fresh);
+	const moved = await held(fresh);
+	assert.deepEqual(moved.map(({ key, text, workEvents, placementHold }) => ({ key, text, workEvents, placementHold })),
+		oldQueue.map(({ key, text, workEvents, placementHold }) => ({ key, text, workEvents, placementHold })));
+	assert.deepEqual(await f.queue(), []);
+	assert.deepEqual(await f.wakeEntries(fresh), [], "Start fresh does not bypass the hold or copy old entries");
+	assert.deepEqual(await f.read().snapshot(CheckSeen, context), history);
+
+	await f.reopen();
+	assert.deepEqual(await f.queue(fresh), moved);
+	assert.deepEqual(await f.read().snapshot(CheckSeen, context), history);
+	f.spend(0);
+	await f.boot();
+	const placed = (await until(() => f.entry(waiting, fresh), Boolean, "restart gives the moved arrival to the fresh lead"))!;
+	assert.deepEqual(placed.data, { items: [workMarker(wake)] });
+	assert.equal(placed.model?.[0]?.content, `${head}Item opened: ${list} #31 (from outside).\nPull request opened: ${list} #31 (from collaborator).\nLabel added: ${list} #31 (from unknown).`);
+	assert.deepEqual(await f.wakeEntries(fresh), [placed]);
+	assert.deepEqual(await f.wakeEntries(), [oldEntry], "already-given work hasn't moved and nothing new was given to the old lead");
+	assert.deepEqual((await f.read().snapshot(Wakes, context))?.arrived, {});
+	assert.deepEqual(await f.read().snapshot(CheckSeen, context), history);
+	assert.equal(f.launches, reads, "only placement ran during the move and restart");
+	assert.equal((await f.read().snapshot(Teams, context))?.projects[projectId]?.teams[team]?.outsideTextIn, undefined);
+	assert.doesNotMatch(JSON.stringify([f.published, f.logs, oldEntry, placed]), /PRIVATE_|workEvents/);
+	await (await f.read().conversation(chat(fresh), context))!.abort(context);
 }));
 
 test("unusable SQLite history cannot advance or enqueue a work wake", () => fixture(async (f) => {
