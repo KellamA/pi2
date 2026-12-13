@@ -3319,7 +3319,11 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					// A checked finish's or close's deciding read (P4d4). A run may first post a closing's own steps, or a note, as one
 					// invocation of the real step runner of its task's call; then the read alone, which writes nothing. A run with op
 					// "comment" makes the closing's first step instead (P4d5), and with then one more step through the step it answers.
+					// With op "done" the whole closing runs (P4d8), staged by the owner's stand-in: counted in the harness's own task, in
+					// the staging's commit, so a staging refused (failApplied) counts nothing; narrow: from that check on, not the lead.
 					await feature.start();
+					const { workReceiptOf } = await import(${JSON.stringify(import.meta.resolve("../src/work.ts"))});
+					const staged = async () => (await harness.snapshot(Claim, taskId, context))?.steps.staged ?? 0;
 					const out = [];
 					const drift = () => harness.commit(async tx => { (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own"; }, context);
 					for (const one of args.runs) {
@@ -3331,8 +3335,15 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							const at = ++checks;
 							if (one.rebind === at) (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own";
 							if (one.deny === at) throw new Error("not public: not this list's lead");
-							return one.role ?? { lead: false };
-						} };
+							return one.narrow !== undefined && at >= one.narrow ? { lead: false } : one.role ?? { lead: false };
+						}, ...(one.op !== "done" ? {} : { appliedIn: async (tx, at, result) => {
+							const doc = await tx.doc(Claim, taskId);
+							doc.steps.staged = (doc.steps.staged ?? 0) + 1;
+							one.stagedAs = [at.target.list, ...[result.before, result.item].map(item => [item.state, item.takenBy?.agentId ?? null, item.heldAtClose?.agentId ?? null, item.result])];
+							if (one.failApplied) throw new Error("not public: staging failed");
+							return one.change === undefined ? undefined : { change: one.change };
+						} }) };
+						const stagedBefore = await staged();
 						try {
 							const at = await harness.commit(tx => resolveGithubListIn(tx, projectId, one.list ?? list), context);
 							const line = by.kind === "agent" ? "*From an agent that was deleted, an agent of the pi² project “" + at.target.project.name + "”.*\\n\\n" : "";
@@ -3374,6 +3385,17 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 								}
 								else throw new Error("not public: the answer was lost");
 							};
+							if (one.op === "done") {
+								let item;
+								try { item = await checkedWrites.closingDone(at, one.number ?? 7, actor, asked, writing); }
+								catch (error) { item = { refused: error.message }; }
+								const kept = call === undefined ? undefined : await workReceiptOf(call);
+								const shownItem = item.refused !== undefined ? item : { state: item.state, holder: item.takenBy?.agentId ?? null, heldAtClose: item.heldAtClose?.agentId ?? null, result: item.result,
+									notes: item.notes.map(note => note.text), closedAt: item.closedAt };
+								out.push({ ...shownItem, checks, staged: await staged() - stagedBefore, stagedAs: one.stagedAs ?? null,
+									receipt: kept === undefined ? null : { list: kept.list ?? null, listName: kept.listName ?? null, change: kept.change ?? null, state: kept.item?.state ?? null, result: kept.item?.result ?? null } });
+								continue;
+							}
 							const decided = await (one.op === "comment" ? checkedWrites.closingComment : one.op === "labels" ? checkedWrites.closingLabels : one.op === "state" ? checkedWrites.closingState : checkedWrites.closingRead)(at, one.number ?? 7, actor, asked, writing);
 							let then;
 							if (one.then !== undefined) {
@@ -6381,6 +6403,100 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual([sent(from), stateNow(), commentsNow().at(-1)!.body, (await intentNow("closing-state-mutated", "close"))!.args],
 				[["comment", "edit", "close"], ["CLOSED", "COMPLETED"], `${line}**Done.** Shipped.\n\n<!-- pi2:${intentId("closing-state-mutated", "done")} -->`, closeArgs("completed", "in_progress", "closing-state-mutated")]);
 			step("what was asked and who asks are copied once: changed in the caller's own objects meanwhile, the comment, labels and close are still the holder's finish as asked");
+
+			// The whole closing (P4d8): after its comment, labels and state, staged once with the call's receipt, by the owner's stand-in.
+			type Done = { state?: string; holder?: string | null; heldAtClose?: string | null; result?: string | null; notes?: string[]; closedAt?: number | null; refused?: string; checks: number; staged: number;
+				stagedAs: unknown[] | null; receipt: { list: string | null; listName: string | null; change: number | null; state: string | null; result: string | null } | null };
+			const finishes = async (runs: object[]) => await decide(runs.map((run) => ({ op: "done", ...run }))) as unknown as Done[];
+			const doneRun = async (seed: string, more: object = {}) => ({ task: await newTask(), seed, ...more });
+			const timeless = ({ closedAt: _closedAt, ...rest }: Done) => rest;
+			const unrecorded = "GitHub took the closing comment on #7 and closed it, but pi² could not record it. Check the issue before trying again.";
+			const item = (state: string, result: string | null, more: object) => ({ state, holder: null, heldAtClose: null, result, notes: [], ...more });
+			const stagedAs = (before: unknown[], state = "done", result: string | null = "Shipped.") => [bList, before, [state, null, null, result]];
+			const kept = (state = "done", result: string | null = "Shipped.", change: number | null = null) => ({ list: bList, listName: bName, change, state, result });
+			const held = ["in_progress", "worker-b", null, null], mergedHeld = ["done", null, "worker-b", null];
+
+			reset();
+			from = calls().length;
+			const startedAt = Date.now(), whole = await doneRun("closing-done", { change: 41 });
+			let done = await finishes([whole]);
+			const replayedAt = calls().length;
+			done = [...done, ...await finishes([whole])];
+			assert.deepEqual(done.map(timeless), [item("done", "Shipped.", { checks: 12, staged: 1, stagedAs: stagedAs(held), receipt: kept("done", "Shipped.", 41) }),
+				item("done", "Shipped.", { checks: 1, staged: 0, stagedAs: null, receipt: kept("done", "Shipped.", 41) })]);
+			assert.ok(done[0]!.closedAt! >= startedAt && done[1]!.closedAt === done[0]!.closedAt, "closed by this call, now; run again, the receipt's own");
+			assert.deepEqual([sent(from), ran(replayedAt).filter((args) => args[0] === "issue")], [["comment", "edit", "close"], []], "each step once; run again after its receipt, nothing read or sent");
+			assert.deepEqual(commentsNow().filter((one) => one.body.includes("**Done.**")).length, 1);
+			step("a checked finish is staged once with its receipt after its comment, labels and close, the summary its result and no note; run again, its receipt alone answers, with nothing read or sent");
+
+			reset();
+			from = calls().length;
+			const failing = await doneRun("closing-done-fail"), lostDone = await doneRun("closing-done-lost");
+			done = await finishes([{ ...failing, failApplied: true }, failing, failing]);
+			reset();
+			done = [...done, ...await finishes([{ ...lostDone, after: { on: "close" } }, lostDone])];
+			assert.deepEqual(done.map(timeless), [{ refused: unrecorded, checks: 12, staged: 0, stagedAs: stagedAs(held), receipt: null },
+				item("done", "Shipped.", { checks: 5, staged: 1, stagedAs: stagedAs(held), receipt: kept() }), item("done", "Shipped.", { checks: 1, staged: 0, stagedAs: null, receipt: kept() }),
+				{ refused: shut("may"), checks: 10, staged: 0, stagedAs: null, receipt: null }, item("done", "Shipped.", { checks: 5, staged: 1, stagedAs: stagedAs(held), receipt: kept() })]);
+			assert.deepEqual(sent(from), ["comment", "edit", "close", "comment", "edit", "close"], "run again after its staging failed, or its close's answer was lost, every step is observed and nothing sent again");
+			step("a staging refused says in fixed words what GitHub took, none of what failed; the call run again, after a restart, observes every step, sends nothing and stages once; a lost close's own words are told once");
+
+			reset();
+			from = calls().length;
+			const [drifted, narrowed] = [await doneRun("closing-done-drift"), await doneRun("closing-done-narrow", { ...lead, asked: dropping })];
+			done = await finishes([{ ...drifted, deny: 11 }, { ...drifted, rebind: 5 }, { ...drifted, deny: 4 }, drifted]);
+			reset();
+			done = [...done, ...await finishes([{ ...narrowed, narrow: 11 }, { ...narrowed, narrow: 1 }, narrowed])];
+			assert.deepEqual(done.map(timeless), [{ refused: unrecorded, checks: 11, staged: 0, stagedAs: null, receipt: null }, { refused: `Unknown list: ${bList} ${unrecorded}`, checks: 5, staged: 0, stagedAs: null, receipt: null },
+				{ refused: unrecorded, checks: 4, staged: 0, stagedAs: null, receipt: null }, item("done", "Shipped.", { checks: 5, staged: 1, stagedAs: stagedAs(held), receipt: kept() }),
+				{ refused: unrecorded, checks: 11, staged: 0, stagedAs: null, receipt: null }, { refused: leadOnly, checks: 2, staged: 0, stagedAs: null, receipt: null },
+				item("dropped", null, { checks: 5, staged: 1, stagedAs: stagedAs(held, "dropped", null), receipt: kept("dropped", null) })]);
+			assert.deepEqual(sent(from), ["comment", "edit", "close", "comment", "edit", "close"], "each closing's steps once");
+			step("the owner's role, the transition under it and the list's binding are proved again in the staging's own commit: refused or narrowed there, or bound otherwise, nothing is staged and the words say what GitHub took; restored, the call run again stages once and sends nothing");
+
+			reset();
+			from = calls().length;
+			done = await finishes([{ by: "person", asked: dropping, failApplied: true }, { by: "person", asked: dropping }, { by: "person" }]);
+			reset();
+			done = [...done, ...await finishes([{ by: "person", asked: { action: "close", as: "done", text: "Shipped." } }])];
+			assert.deepEqual(done.map(timeless), [{ refused: unrecorded, checks: 12, staged: 0, stagedAs: stagedAs(held, "dropped", null), receipt: null },
+				{ refused: "#7 is dropped. Reopen it first.", checks: 3, staged: 0, stagedAs: null, receipt: null },
+				{ refused: "The person cannot use finish. Ask the agent holding the work, or use release or close.", checks: 1, staged: 0, stagedAs: null, receipt: null },
+				item("done", "Shipped.", { checks: 12, staged: 1, stagedAs: stagedAs(held), receipt: null })]);
+			assert.deepEqual(sent(from), ["comment", "edit", "close", "comment", "edit", "close"], "the person's new attempt after its staging failed decides afresh from the closed issue, and writes nothing");
+			step("the person's close is staged with no receipt; its staging refused, a new attempt is refused by the closed issue itself, with nothing sent; the person finishes nothing");
+
+			// As a merge's "Fixes #7" leaves it (#604): the holder's summary is posted and staged as its result, and nothing is closed.
+			reset("COMPLETED");
+			from = calls().length;
+			const mergedDone = await doneRun("closing-done-merged"), closedThen = Date.parse("2026-01-02T00:00:00Z");
+			done = await finishes([{ ...mergedDone, failApplied: true }, mergedDone, mergedDone]);
+			assert.deepEqual(done, [{ refused: "GitHub took the closing comment on #7, but pi² could not record it. Check the issue before trying again.", checks: 8, staged: 0, stagedAs: stagedAs(mergedHeld), receipt: null },
+				item("done", "Shipped.", { closedAt: closedThen, checks: 6, staged: 1, stagedAs: stagedAs(mergedHeld), receipt: kept() }), item("done", "Shipped.", { closedAt: closedThen, checks: 1, staged: 0, stagedAs: null, receipt: kept() })]);
+			assert.deepEqual([sent(from), stateNow(), commentsNow().map((one) => one.body)], [["comment"], ["CLOSED", "COMPLETED"], [took.body, `${line}**Done.** Shipped.\n\n<!-- pi2:${intentId("closing-done-merged", "done")} -->`]],
+				"the summary posted once and never closed again; its words once, as the result, never as a note too");
+			step("a merge-closed #7's holder finishes it with its summary, staged once as its result, with GitHub's own time of the close; its staging refused, the call run again sends nothing and stages once");
+
+			// Closed by someone else after its labels, before its state: the exact reason is no proof that pi² closed it.
+			reset();
+			from = calls().length;
+			const closedBy = (as: string) => ({ after: { on: "edit", change: { set: { state: "CLOSED", stateReason: as, closedAt: stamp } } } });
+			const [since, droppedSince] = [await doneRun("closing-done-since"), await doneRun("closing-done-dropped-since", { ...lead, asked: dropping })];
+			done = await finishes([{ ...since, ...closedBy("COMPLETED") }, since]);
+			reset();
+			done = [...done, ...await finishes([{ ...droppedSince, ...closedBy("NOT_PLANNED") }, droppedSince])];
+			assert.deepEqual(done, [{ refused: shut("none"), checks: 8, staged: 0, stagedAs: null, receipt: null },
+				item("done", "Shipped.", { closedAt: Date.parse(stamp), checks: 6, staged: 1, stagedAs: stagedAs(mergedHeld), receipt: kept() }),
+				{ refused: shut("none"), checks: 8, staged: 0, stagedAs: null, receipt: null }, { refused: "#7 is dropped. Reopen it first.", checks: 3, staged: 0, stagedAs: null, receipt: null }]);
+			assert.deepEqual([sent(from), await intentNow("closing-done-since", "close"), await intentNow("closing-done-dropped-since", "close")], [["comment", "edit", "comment", "edit"], undefined, undefined]);
+			step("closed exactly as asked by someone else after its labels: never answered or staged as closed by pi²; run again, a finish is the merge-closed holder's, with GitHub's time, and a close finds it closed");
+
+			reset();
+			from = calls().length;
+			done = await finishes([await doneRun("closing-done-mutated", { mutate: true })]);
+			assert.deepEqual(done.map(timeless), [item("done", "Shipped.", { checks: 12, staged: 1, stagedAs: stagedAs(held), receipt: kept() })]);
+			assert.deepEqual([sent(from), (await intentNow("closing-done-mutated", "close"))!.args], [["comment", "edit", "close"], closeArgs("completed", "in_progress", "closing-done-mutated")]);
+			step("what was asked and who asks are copied once: changed in the caller's own objects meanwhile, the holder's finish is still what is staged and answered");
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
 			await commit(async (tx) => {

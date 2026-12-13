@@ -3385,7 +3385,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels, closingState: checkedClosingState };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels, closingState: checkedClosingState, closingDone: checkedClosingDone };
 
 type ReconcileMode = "active" | "observation";
 
@@ -3844,18 +3844,23 @@ function closedUnproven(issue: GhIssue): boolean {
 	return reason !== "COMPLETED" && reason !== "NOT_PLANNED";
 }
 
+/** What a closing asks, read once from what was given and frozen, or refused for a shape no closing has. */
+function closingAskedOf(asked: unknown): ClosingAsked {
+	const given = (typeof asked === "object" && asked !== null ? asked : {}) as Record<string, unknown>;
+	const { action, as, text } = given;
+	if ((action !== "finish" && action !== "close") || (as !== "done" && as !== "dropped") || (action === "finish" && as !== "done") || (text !== undefined && typeof text !== "string")) {
+		throw new TypeError("A closing finishes as done, or closes as done or dropped.");
+	}
+	return Object.freeze({ action, as, text });
+}
+
 /**
  * The deciding read of a checked finish or close (P4d4), as the model above says: what `asked` is checked from, with
  * this call's own steps undone exactly, or a refusal. Read only: it reads the issue once and writes nothing.
  */
 async function checkedClosingRead(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<ClosingDecision> {
 	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
-	const given = (typeof asked === "object" && asked !== null ? asked : {}) as Record<string, unknown>;
-	const { action, as, text } = given;
-	if ((action !== "finish" && action !== "close") || (as !== "done" && as !== "dropped") || (action === "finish" && as !== "done") || (text !== undefined && typeof text !== "string")) {
-		throw new TypeError("A closing finishes as done, or closes as done or dropped.");
-	}
-	const wanted: ClosingAsked = Object.freeze({ action, as, text });
+	const wanted = closingAskedOf(asked), { action } = wanted;
 	// The table's own row: a finish is its holder's, and the person holds nothing.
 	if (action === "finish" && by.kind !== "agent") throw new Error("The person cannot use finish. Ask the agent holding the work, or use release or close.");
 	const call = writing.call;
@@ -4008,10 +4013,12 @@ async function checkedClosingLabels(site: GithubListSite, id: number | null, by:
 /**
  * A refusal once GitHub took a closing's comment, told so in fixed words, as `reopenedPartly` tells a reopen's: a list
  * bound otherwise stays that refusal, a write pi² could not tell stays unconfirmed, each with the words after its own,
- * and anything else gives the fixed words alone, none of what failed.
+ * and anything else gives the fixed words alone, none of what failed. `close` "already": every step went through, and
+ * the issue was closed before this call's close, which it never sent (a merge's, #604).
  */
-function closedPartly(error: unknown, list: string, id: number, labels: Held, close?: Held): unknown {
+function closedPartly(error: unknown, list: string, id: number, labels: Held, close?: Held | "already"): unknown {
 	const words = close === "took" ? `GitHub took the closing comment on #${id} and closed it, but pi² could not record it.`
+		: close === "already" ? `GitHub took the closing comment${labels === "took" ? " and the labels" : ""} on #${id}, but pi² could not record it.`
 		: close === "may" ? `GitHub took the closing comment on #${id}, and may have closed it already.`
 		: close === "none" ? `GitHub took the closing comment${labels === "took" ? " and the labels" : ""} on #${id}, but pi² did not close it.`
 		: labels === "none" ? `GitHub took the closing comment on #${id}, but pi² did not change its labels.`
@@ -4090,6 +4097,61 @@ async function checkedClosingState(site: GithubListSite, id: number | null, by: 
 		// `was` alone: the open state decided, as P4d3 reads it back; a closed one is never sent, as the vet makes sure.
 		const state = await checkedIssueState(unlabelled.step, site, number, wanted.as === "done" ? "completed" : "not planned", { was: { state: decided.state }, after: told, vet });
 		return answer(state);
+	} catch (error) {
+		throw closedPartly(error, site.target.list, number, labels, close);
+	}
+}
+
+// ---- A finish or a close on a checked list, done (P4d8 of #1377): staged and answered once, inert, private, no caller
+//
+// What follows P4d7 (`checkedClosingState`), and nothing else: no backend action, which still refuses both.
+// - What was asked and who asks are read once and frozen before any check (`closingAskedOf`), and passed on unchanged;
+//   the item decided is frozen as P4d7 answers it, and the item staged is made from it alone.
+// - A task's call that answered already is given its own receipt of this exact list and item (`checkedReceipt`), after
+//   the owner's check and the list's binding, live, and nothing is read or sent. Otherwise P4d7 decides, and posts or
+//   observes every step; what it refuses is passed on in its own words, which say what GitHub may hold, never twice.
+// - Success only from what the steps prove. Decided open, closed by this call's own close ("changed"). Decided closed,
+//   a finish of an issue closed as completed before it, the merge-closed exception (#604): no close is sent
+//   ("unchanged"), the time it closed stays GitHub's, and the holder's summary is its result. Decided open and found
+//   closed at the state's step, even exactly as asked, it was closed by someone else, and the exact reason proves
+//   nothing of who: nothing is staged, and it is never answered as closed by pi².
+// - Staged once, with the call's receipt, in one commit (`checkedAppliedIn`) that first proves again the call's claims
+//   pinned to this binding (`closingClaimsIn`) and the transition from the item decided, under the owner's role as it
+//   is now (`checkedTransitionIn`): a role narrowed or a list bound otherwise since stages nothing. The item is the
+//   table's transition of the item decided; its result is the summary as GitHub reads it back (`issueItem`), once,
+//   never with the "**Done.**" before it, and never as a note. A staging refused rolls back whole: the call run again
+//   observes every step, sends nothing, and stages then; the person's new attempt decides afresh from the closed issue.
+// - After the effects, a failure says what GitHub holds in fixed words alone (`closedPartly`), none of what failed.
+
+/** A checked finish or close (P4d8): its steps by P4d7, then staged and answered once, as the model above says. */
+async function checkedClosingDone(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<WorkItem> {
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	// What was asked and who asks, copied once before any check, and the same copies all the way through.
+	const wanted = closingAskedOf(asked), who: Who = Object.freeze(copy(by));
+	const call = writing.call;
+	await commit((tx) => checkedRoleIn(tx, site, writing));
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	const closed = await checkedClosingState(site, id, who, wanted, writing);
+	const decided: WorkItem = Object.freeze(copy(closed.before)), number = decided.id, open = OPEN_STATES.has(decided.state);
+	const labels: Held = closed.labels === "changed" ? "took" : "none", close = closed.state === "changed" ? "took" : open ? "none" : "already";
+	try {
+		if (number !== id || (closed.state === "changed" && !open)) throw new UnknownWrite(unknownWords(`${wanted.action === "finish" ? "finishing" : "closing"} #${number}`));
+		if (closed.state === "unchanged" && open) throw new Error(`#${number} was closed on GitHub meanwhile, and not by pi². Show it to see where it stands.`);
+		// The summary as GitHub reads it back from the comment posted (`issueItem`): once, without "**Done.**" before it.
+		const summary = wanted.as === "done" && wanted.text?.trim() ? publicText(wanted.text).trim() : undefined;
+		const item = workTransition(decided, number, wanted.action, who, { as: wanted.as, ...(summary === undefined ? {} : { text: summary }) }, Date.now());
+		// Closed before this call, by a merge or by hand: when is GitHub's, as nothing of this call closed it.
+		if (!open) item.closedAt = decided.closedAt;
+		await commit(async (tx) => {
+			await closingClaimsIn(tx, site, call, number);
+			await checkedTransitionIn(tx, site, writing, decided, wanted.action, who, agentName);
+			await checkedAppliedIn(tx, site, writing, { before: decided, item }, { item });
+		}, call);
+		await readCheckedSoon(site);
+		return copy(item);
 	} catch (error) {
 		throw closedPartly(error, site.target.list, number, labels, close);
 	}
