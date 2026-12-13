@@ -2,8 +2,9 @@
 import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
+import { ConversationIdle } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
-import { AgentDoc, ConversationBusy, type ConversationId, ConversationIdle, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, ConversationBusy, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import { changes } from "../src/changes.ts";
 import type { Client } from "../src/clients.ts";
 import { conversationRequests, wireConversationEvents } from "../src/conversationevents.ts";
@@ -16,8 +17,10 @@ import { claim, needs, putNeed } from "../src/needs.ts";
 import { orchestrator } from "../src/orchestrator.ts";
 import { holdLimitConfirmation, projectLimits, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
 import { type LimitReading, Projects, projects } from "../src/projects.ts";
-import { latestReport, Reports, reports as reportsFeature, settle, stageReportRun } from "../src/reports.ts";
+import { settle, stageReportRun } from "../src/reports.ts";
 import { runScheduleNow, scheduleRequests, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "../src/scheduleruns.ts";
+// Its own name for `Reports`, which #1619 imports from reports.ts too: a join then binds each name once.
+import { latestReport, Reports as StoredReports, reports as reportsFeature } from "../src/reports.ts";
 import { ScheduleWakeRuns, type Schedule, Schedules, wireScheduleLeadGate } from "../src/schedules.ts";
 import { Agents, Library } from "../src/state.ts";
 import { pinnedTeamOf, putMember, putTeam, scheduleLead, STANDING_UNREADABLE, Teams, wireFreshMoved } from "../src/teams.ts";
@@ -1429,7 +1432,7 @@ await fixture(async (store) => {
 	await commit(async (tx) => {
 		(await tx.doc(Library)).conversations[worker]!.parent = parent;
 		await stageReportRun(tx, projectId, { submissionId: older, conversationId: worker, agentId: lead, title: "Earlier" });
-		const report = (await tx.doc(Reports)).projects[projectId]!.find((each) => each.submissionId === older)!;
+		const report = (await tx.doc(StoredReports)).projects[projectId]!.find((each) => each.submissionId === older)!;
 		report.ended = { at: Date.now(), outcome: "answered" };
 		(await tx.doc(LiveDoc, conv.id)).run = { taskId: "test-run" as never, inputs: [run as never], turns: 0 };
 		await arriveIn(tx, worker, workerAnswer("old", older), { person: true });
