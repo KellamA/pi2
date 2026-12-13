@@ -57,6 +57,12 @@ async function until<T>(read: () => Promise<T>, matches: (value: T) => boolean, 
 	}
 }
 
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((done) => { resolve = done; });
+	return { promise, resolve };
+}
+
 async function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>, teamed = true) {
 	try { await withWakeStore(async (store) => run(await setup(store, teamed))); }
 	finally { mock.restoreAll(); }
@@ -64,14 +70,15 @@ async function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<vo
 
 async function setup(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], teamed: boolean) {
 	const { commit, read, preview, restart } = store;
-	mock.method(Date, "now", () => at);
+	let now = at;
+	mock.method(Date, "now", () => now);
 	const ids = await commit(projectIn), id = teamed ? ids.current : ids.root;
 	let library = (await read().snapshot(Library, context))!;
 	const agents = (await read().snapshot(Agents, context))!.agents;
 	if (teamed) { await commit((tx) => teamIn(tx, ids)); await preview(); }
 	const host = { ready: Promise.resolve(), features: [], conversations: () => library.conversations,
 		inbox: { list: () => [] }, agentChange: async () => ({}) } as unknown as Host;
-	const logs: string[] = [], published: unknown[] = [];
+	const logs: string[] = [], published: unknown[] = [], missedRuns: string[] = [];
 	let spend = 0, launches = 0, fault = 0;
 	const engine = { harness: read, context: () => context, library: () => library, agents: () => agents, busy: () => false,
 		libraryChanged() {}, stateChanged() {}, overBudget: () => undefined,
@@ -92,7 +99,10 @@ async function setup(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], 
 			const value = await edit(tx);
 			if (fault > 0) { fault--; throw new Error("PRIVATE_ROLLBACK"); }
 			return value;
-		}) }, (line) => logs.push(line), finishRunIn);
+		}) }, (line) => logs.push(line), (tx, ticket, outcome, from, missed) => {
+			if (missed !== undefined) missedRuns.push(ticket.runId);
+			return finishRunIn(tx, ticket, outcome, from, missed);
+		});
 	};
 	let runner = makeRunner();
 	const reserve = async (wake: WakeUp, due?: number) => {
@@ -100,9 +110,9 @@ async function setup(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], 
 		assert.ok(result.ok, JSON.stringify(result));
 		return result.ticket;
 	};
-	return { ...store, id, boot, reserve, logs, published, setObservation,
+	return { ...store, id, boot, reserve, logs, published, missedRuns, setObservation,
 		get runner() { return runner; }, get launches() { return launches; },
-		spend: (value: number) => { spend = value; },
+		spend: (value: number) => { spend = value; }, setTime: (value: number) => { now = value; },
 		fault: (count: number) => { fault = count; }, moveBinding: () => { binding = "replacement-binding"; },
 		async reopen() { await runner.stop(); await restart(); feature = wakes(host, engine); runner = makeRunner(); await runner.recover(); },
 		async startFresh() {
@@ -310,6 +320,81 @@ for (const change of ["an explicit off save", "lifecycle disallow"] as const) {
 		assert.equal(f.launches, reads, "restart and placement do not poll the work list");
 	}));
 }
+
+test("cancelOnly pauses work delivery without revoking its committed batch", () => fixture(async (f) => {
+	const wake = await f.save();
+	await f.dispatch(await f.reserve(wake)); // Establish the quiet baseline without starting placement.
+	const observation = { state: "complete", rows: [issue(31)] } as const;
+	f.setObservation(observation);
+	const key = await f.dispatch(await f.reserve(wake));
+	const [queued] = await f.queue();
+	assert.equal(queued?.key, key);
+	assert.deepEqual(queued.workEvents, [{ kind: "itemOpened", list, number: 31, author: "unknown" }]);
+	const baseline = await f.seen(wake);
+	assert.deepEqual(baseline, { opened: { issue: [[31, 31]], pull: [] }, labels: [] });
+
+	const scheduled = await f.row(wake);
+	assert.equal(scheduled.on, true);
+	assert.ok(scheduled.allowed);
+	const due = scheduled.nextRunAt;
+	assert.ok(due !== null);
+	f.setTime(due);
+	const entered = deferred<AbortSignal>(), reply = deferred<WorkSnapshot>();
+	f.setObservation(async (_bound, signal) => { entered.resolve(signal); return reply.promise; });
+	const stale = await f.reserve(wake, due);
+	const running = f.dispatch(stale);
+	const resumedAt = due + 2 * wake.every * 60_000;
+	const claimed = { ...scheduled, heldDue: due }, cancelled = { ...claimed, generation: stale.generation + 1 };
+	try {
+		const signal = await Promise.race([entered.promise, running.then(() => assert.fail("the old poll did not wait for its result"))]);
+		const slot = (await f.read().snapshot(slots, context))?.items[wake.id];
+		assert.ok(slot);
+		assert.equal(slot.phase, "claimed");
+		assert.deepEqual(slot.ticket, stale);
+		assert.deepEqual(await f.row(wake), claimed);
+		await f.runner.changeAndCancel(async (tx) => {
+			(await tx.doc(Teams)).projects[projectId]!.teams[team]!.paused = { at: due, by: "person" };
+			await disallowWakeups(tx, team, "Paused", { cancelOnly: true });
+		});
+		assert.equal(signal.aborted, true);
+		assert.deepEqual(await f.row(wake), cancelled, "Pause changes only the generation");
+		assert.deepEqual(await f.runner.reserve(wake), { ok: false, why: "paused" });
+		await f.boot();
+		const held = await until(f.queue, (items) => items[0]?.placementHold?.why === "paused", "the committed batch waits for Resume");
+		assert.deepEqual(held, [{ ...queued, placementHold: { why: "paused", since: due, until: null } }]);
+		assert.deepEqual(await f.wakeEntries(), []);
+		assert.equal((await f.read().snapshot(Wakes, context))?.woken[f.id], undefined);
+
+		f.setTime(resumedAt);
+		await f.commit(async (tx) => { delete (await tx.doc(Teams)).projects[projectId]!.teams[team]!.paused; });
+	} finally {
+		// The source can return a complete snapshot after abort, even after the lead resumes.
+		reply.resolve({ state: "complete", rows: [issue(31), issue(32)] });
+		await running;
+	}
+	assert.deepEqual((await f.read().snapshot(slots, context))?.items, {});
+	assert.deepEqual(await f.seen(wake), baseline, "the aborted observation cannot record #32");
+	assert.deepEqual(await f.row(wake), cancelled, "the aborted observation did not spend the occurrence");
+	await arrivedIn(f.id);
+	const placed = (await until(() => f.entry(key), Boolean, "Resume gives the previously committed batch"))!;
+	assert.deepEqual(placed.data, { items: [workMarker(wake)] });
+	assert.equal(placed.model?.[0]?.content, head + openedLine(31));
+	assert.equal(await f.entry(await running), undefined);
+	assert.deepEqual(await f.queue(), []);
+	assert.equal(f.launches, 3, "placement does not launch a poll");
+	await (await f.read().conversation(chat(f.id), context))!.abort(context);
+
+	f.setObservation(observation);
+	await f.dispatch(await f.reserve(wake, due));
+	assert.deepEqual((await f.row(wake)).lastRun, { at: resumedAt, outcome: "nothing" });
+	assert.equal((await f.row(wake)).nextRunAt, resumedAt + wake.every * 60_000);
+	assert.deepEqual(await f.runner.reserve({ ...wake, due }), { ok: false, why: "changed" });
+	assert.equal(f.launches, 4, "only one timed poll retries after the hold");
+	assert.deepEqual(f.missedRuns, [], "a held occurrence is not downtime");
+	assert.deepEqual(await f.queue(), []);
+	assert.deepEqual(await f.wakeEntries(), [placed]);
+	assert.deepEqual((await f.read().snapshot(Wakes, context))?.woken[f.id], [resumedAt]);
+}));
 
 test("Start fresh moves only the held committed work arrival, without resetting history", () => fixture(async (f) => {
 	const wake = await f.save();
