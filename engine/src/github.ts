@@ -1472,9 +1472,11 @@ const EDIT_MAY_HAVE_POSTED = "GitHub may have taken the edit already: check the 
  * An edit on a checked list (P4b4), under the note's rules: the shapes and limits of what is given, the owner's check
  * (an agent only as the list's lead) and the exact binding first, before any read; a call that answered already gets
  * its own receipt alone; the issue read whole and exact; the edit one step of `checkedRun`; staging and receipt in one
- * commit once GitHub confirmed it, and only then the list read again. The words are the flat edit's: the title and the
- * text as given, made public, the text between the line and the marker pi² filed it with, and nothing written when
- * neither would change.
+ * commit once GitHub confirmed it, and only then the list read again. The words are the flat edit's (`editedIssueBody`),
+ * made in the commit that checks the transition, by that commit's own ledger (`ledgerIn`), never the mirror: the title
+ * as given, made public; a text given, a blank one too, between the line and the marker of the filing that ledger
+ * proves (#1624), never a marker the text only quotes; no text, the text on GitHub as it is, every marker where it was;
+ * and nothing written when neither would change.
  *
  * That no-op is real only for a call with no claim of its edit, in its task or its list's ledger. Once claimed, a
  * call run again is always the claimed step, observed and never sent again, even when the issue already reads as
@@ -1495,26 +1497,25 @@ async function checkedEdit(site: GithubListSite, id: number | null, by: Who, arg
 	}
 	const issue = await checkedIssue(site, id);
 	const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(EDIT_STEP);
-	await readMirror();
-	const { now, claimed, was } = await commit(async (tx) => {
-		const now = issueItem(issue, ledgerOf(site).intents);
+	const body = issue.body ?? "";
+	const { now, claimed, was, edited, title } = await commit(async (tx) => {
+		// Who filed it, and so which marker the words keep, is this commit's own ledger's word, never the mirror's.
+		const intents = (await ledgerIn(tx, site)).intents;
+		const now = issueItem(issue, intents);
 		await checkedTransitionIn(tx, site, writing, now, "edit", by, agentName);
-		if (call === undefined) return { now, claimed: false, was: undefined };
+		// The flat edit's words, from the issue as it is now: no text (a title alone) is not a blank one.
+		const asked = workTransition(now, id, "edit", by, args, 0);
+		const words = { edited: editedIssueBody(body, id, intents, args.text === undefined ? undefined : asked.text), title: publicText(asked.title) };
+		if (call === undefined) return { now, claimed: false, was: undefined, ...words };
 		const recorded = intentOf(entryOf(await githubIn(tx), site), site, own!);
 		const kept = recorded?.args.was as { title?: unknown; text?: unknown } | undefined;
 		return {
 			now,
 			claimed: recorded !== undefined || Object.hasOwn((await tx.doc(GithubCall, call.api.taskId)).steps, EDIT_STEP),
 			was: typeof kept?.title === "string" && typeof kept.text === "string" ? { title: kept.title, text: kept.text } : undefined,
+			...words,
 		};
 	});
-	// The flat edit's words, from the issue as it is now.
-	const body = issue.body ?? "";
-	const asked = workTransition(now, id, "edit", by, args, 0);
-	const head = AGENT_LINE.exec(body)?.[0] ?? "";
-	const tail = MARKER.exec(body)?.[0];
-	const edited = publicText(`${head}${asked.text}${tail === undefined ? "" : `\n\n${tail}`}`);
-	const title = publicText(asked.title);
 	const asPosted = (from: WorkItem) => {
 		const item: WorkItem = { ...copy(from), title, text: plain(edited) };
 		if (JSON.stringify(item) !== JSON.stringify(from)) item.updatedAt = Date.now();

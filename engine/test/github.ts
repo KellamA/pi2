@@ -3021,7 +3021,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 								return one.change === undefined ? undefined : { change: one.change };
 							} };
 						if (one.legacy) await harness.commit(tx => workReceipt(tx, call, { item: null, text: "A legacy answer" }), context);
-						// A mirror older than the commit (its take not read yet), or one whose take names another holder.
+						// A mirror older than the commit (its take, or filing, not read yet), or one whose take names another holder (a filing, filer).
 						if (one.mirror !== undefined) globalThis.mirrorAs = (doc) => {
 							for (const entry of Object.values(doc.lists ?? {})) {
 								const take = entry.intents[one.mirror.take];
@@ -3043,7 +3043,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						let ran;
 						try {
 							const item = await checkedWrites.lists(one.unwritten ? undefined : writing).apply(target, one.op ?? "note", one.number === undefined ? 7 : one.number, by, one.args ?? { text: one.text ?? "A checked note" });
-							ran = one.op === "edit" ? { id: item.id, title: item.title, text: item.text } : one.op === "classify" ? { id: item.id, tier: item.tier }
+							ran = one.op === "edit" ? { id: item.id, title: item.title, text: item.text, ...(one.filer ? { filedBy: item.filedBy } : {}) } : one.op === "classify" ? { id: item.id, tier: item.tier }
 								: stated ? { id: item.id, state: item.state, holder: item.takenBy?.agentId ?? null, notes: item.notes.map(note => [note.by.kind, note.text]) }
 								: { id: item.id, notes: item.notes.map(note => [note.by.kind, note.text]) };
 						} catch (error) { ran = { refused: error.message }; }
@@ -4626,7 +4626,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 
 		{
 			// An edit on a checked list (P4b4), in the writer's process: nothing in the engine passes the writing contract yet.
-			type Ran = { id?: number; title?: string; text?: string; refused?: string; seen: string[]; staged: number; receipt: { list: string | null; listName: string | null; change: number | null; notes: number | null } | null };
+			type Ran = { id?: number; title?: string; text?: string; filedBy?: object; refused?: string; seen: string[]; staged: number; receipt: { list: string | null; listName: string | null; change: number | null; notes: number | null } | null };
 			const edits = async (runs: object[]) => JSON.parse(String(await writeResult("issue.edit", { runs: runs.map((run) => ({ op: "edit", ...run })) }, "edit", "note"))) as Ran[];
 			const newTask = () => commit((tx) => tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }));
 			const ran = (since: number) => calls().slice(since).map(({ args, cwd }) => [args, cwd] as const);
@@ -4744,6 +4744,80 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			step("a person's edit GitHub took whose staging fails says so in fixed words, where a no-op's failed staging keeps its own; tried again, it is a no-op");
 
 			assert.equal(calls().slice(first).filter(({ args }) => args[1] === "edit").length, 8, "each edit sent once");
+
+			// Who filed #7, and so the marker an edit keeps (P4c10), is the deciding commit's own ledger's word, by the flat
+			// edit's own words (editedIssueBody): a finished create of this list that answered #7, seeded as one leaves it.
+			// The head and the marker above were never such evidence. A marker alone, quoted or copied, proves nothing, and a
+			// mirror that has not read the filing yet, or names another filer, changes nothing.
+			const forge = { kind: "agent", agentId: "forge-b", conversationId: 94 }, rival = { kind: "agent", agentId: "worker-c", conversationId: 93 }, person = { kind: "person" };
+			const filing = "1111222233334444", rivalFiling = "5555666677778888", eightFiling = "77778888aaaabbbb";
+			const mark = (id: string) => `<!-- pi2:${id} -->`, quoted = mark("9999aaaabbbbcccc"), copied = mark("0123456789abcdef");
+			const created = (id: string, by: object, number = 7): Intent => ({ id, action: "issue.create", args: { by, title: "Seven", body: "" }, at: 1, state: "done",
+				result: { number, url: `https://github.com/${bName}/issues/${number}` }, origin: bOrigin, created: { repository: bRepo, kind: "issue", number, author: "agent" } });
+			await seedLedger((entry) => { entry.intents[filing] = created(filing, forge); entry.intents[eightFiling] = created(eightFiling, forge, 8); });
+			const setIssue = (body: string, title = "Seven") => changeStandIn((whole) => { Object.assign(whole.repos[bName].issues.find((one: { number: number }) => one.number === 7), { title, body }); });
+			const credit = async () => filingOf(issueNow().body, 7, (await bEntry())!.intents).by;
+			const shown = (out: Ran[]) => out.map(({ title, text, filedBy, staged, refused }) => refused ?? [title, text, filedBy, staged]);
+			const quoting = `${head}Quoting ${quoted} first.\n\n${mark(filing)}\n\n> later, quoting ${copied}`;
+
+			setIssue(quoting);
+			from = calls().length;
+			out = await edits([{ by: "person", filer: true, mirror: { take: filing, as: "stale" }, args: { text: "Filed words" } }]);
+			assert.deepEqual(shown(out), [["Seven", "Filed words", forge, 1]]);
+			assert.deepEqual(sent(from), [edited("Seven", `${head}Filed words\n\n${mark(filing)}`)], "its filing's marker, never the quote ahead of it");
+			assert.deepEqual(await credit(), forge);
+			step("a checked edit's text keeps the marker of the filing its commit's ledger proves, not a quote ahead of it, though the mirror has not read the filing");
+
+			setIssue(quoting);
+			from = calls().length;
+			out = await edits([{ by: "person", filer: true, mirror: { take: filing, as: "other" }, args: { title: "Seven, titled" } }, { by: "person", filer: true, args: { title: "Seven, titled" } }]);
+			assert.deepEqual(out.map(({ filedBy, seen, staged }) => [filedBy, seen, staged]), [[forge, [...checks(5), applied("Seven", "Seven, titled")], 1], [forge, [...checks(3), applied("Seven, titled", "Seven, titled")], 1]]);
+			assert.deepEqual([sent(from), issueNow().body, await credit()], [[edited("Seven, titled", quoting)], quoting, forge], "a title alone: the text whole, every marker where it was, then a real no-op");
+			step("a checked title alone keeps the text whole, with quotes before and after its filing's marker, whoever the mirror names; the same again writes nothing");
+
+			setIssue(`${head}Old words\n\n${mark(filing)}`);
+			from = calls().length;
+			out = await edits([{ by: "person", filer: true, args: { text: "" } }]);
+			const blank = [...shown(out), await credit()];
+			setIssue(`${head}Old words\n\n${mark(filing)}`);
+			out = await edits([{ by: "person", filer: true, args: { title: "Seven", text: "Same words" } }, { by: "person", filer: true, args: { title: "Seven", text: "Same words" } }]);
+			assert.deepEqual([...blank, ...shown(out), await credit()], [["Seven", "", forge, 1], forge, ["Seven", "Same words", forge, 1], ["Seven", "Same words", forge, 1], forge]);
+			assert.deepEqual(sent(from), [edited("Seven", `${head}\n\n${mark(filing)}`), edited("Seven", `${head}Same words\n\n${mark(filing)}`)], "a blank text is a text; the same words again, nothing");
+			step("a checked blank text replaces the text, between the line and its filing's marker; the same title and text again is a real no-op");
+
+			from = calls().length;
+			const cases = [`Filed by hand, quoting ${quoted} in passing.`, `${head}Copied.\n\n${copied}`, `${head}Copied from #8.\n\n${mark(eightFiling)}`];
+			const unproved: unknown[] = [];
+			for (const body of cases) {
+				setIssue(body);
+				unproved.push(...shown(await edits([{ by: "person", filer: true, args: { text: "New." } }])), await credit());
+			}
+			assert.deepEqual(unproved, [["Seven", "New.", person, 1], person, ["Seven", "New.", person, 1], person, ["Seven", "New.", person, 1], person]);
+			assert.deepEqual(sent(from), [edited("Seven", "New."), edited("Seven", `${head}New.\n\n${copied}`), edited("Seven", `${head}New.\n\n${mark(eightFiling)}`)]);
+			step("a checked edit of an issue no filing of #7 proves: a quote is never moved to the end, a copied marker or another issue's filing stays where it was, and none is anyone's");
+
+			await seedLedger((entry) => { entry.intents[rivalFiling] = created(rivalFiling, rival); });
+			const both = `${head}Both.\n\n${mark(filing)}\n${mark(rivalFiling)}`;
+			setIssue(both);
+			from = calls().length;
+			out = await edits([{ by: "person", filer: true, args: { title: "Seven, disputed" } }, { by: "person", filer: true, args: { text: "Neither." } }]);
+			assert.deepEqual(shown(out), [["Seven, disputed", "Both.\n\n" + mark(filing), person, 1], ["Seven, disputed", "Neither.", person, 1]]);
+			assert.deepEqual(sent(from), [edited("Seven, disputed", both), edited("Seven, disputed", `${head}Neither.`)], "a title alone: both where they were; a text: neither put back");
+			assert.deepEqual(await credit(), person);
+			await seedLedger((entry) => { delete entry.intents[rivalFiling]; });
+			step("two filings of #7 that disagree name no one: a checked title alone leaves both where they were, a text puts neither back");
+
+			setIssue(quoting);
+			from = calls().length;
+			const replayed = await newTask(), again = { task: replayed, seed: "edit-filed", role: lead, filer: true, args: { text: "Replayed words" } };
+			out = await edits([{ ...again, after: { on: "edit" } }, again, again]);
+			assert.match(String(out[0]!.refused), /the answer was lost/);
+			assert.deepEqual(shown(out.slice(1)), [["Seven", "Replayed words", forge, 1], ["Seven", "Replayed words", forge, 0]]);
+			assert.deepEqual(receipts(out), [null, [bList, bName, null], [bList, bName, null]]);
+			const replayedBody = `${head}Replayed words\n\n${mark(filing)}`;
+			assert.deepEqual(reads(from), [[issueView(), ownerFolder], edited("Seven", replayedBody), [issueView(), ownerFolder], [look, ownerFolder]], "made again from the issue as posted, the very words recorded: looked for, never sent again");
+			assert.deepEqual([issueNow().body, await credit(), (await bEntry())?.intents[intentId("edit-filed", "edit")]?.state], [replayedBody, forge, "done"]);
+			step("a checked edit of a filed issue whose answer was lost, run again, remakes the very words it recorded, though the issue reads as asked: observed once, staged once, still its filer's");
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
 			await commit(async (tx) => {
