@@ -117,7 +117,7 @@ import {
 } from "./devices.ts";
 import { allProjects, type SwitchName } from "./projects.ts";
 import { workChangeLinesForDevice } from "./changes.ts";
-import { type NeedItem, needItems } from "./needs.ts";
+import { type NeedItem, needItems, wireNeedDeviceStanding } from "./needs.ts";
 import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
 import { type Params, repeated } from "./requests.ts";
@@ -184,9 +184,31 @@ type Session = { id: string; device: string; path: Exclude<DevicePath, "mailbox"
 const sessions = new Map<string, Session>();
 let wakeView: WakeViews | undefined;
 
+/**
+ * The client of each mailbox item being handled (`mailboxIn`), with the pi² Remote that handed it over: only from its
+ * making to its handler's end, so that no other client, nor this one after, stands as a mailbox item's.
+ */
+const mailboxClients = new WeakMap<Client, Helper>();
+
 export async function liveDeviceStandingIn(tx: Tx, client: Client): Promise<string | undefined> {
+	return standingIn(tx, client, false);
+}
+
+/**
+ * The standing of the client that sent an answer under Needs you (`needs.answer`, which a device may send from its
+ * mailbox too), for `claim`'s proof (needs.ts, `NeedDeviceProof`): a live session's client as `liveDeviceStandingIn`
+ * has it; a mailbox item's own client while its item is handled, with the pi² Remote that handed it over still the one
+ * running; either way the device then as committed in `tx`. Any other client does not stand.
+ */
+export async function deviceAnswerStandingIn(tx: Tx, client: Client): Promise<string | undefined> {
+	return standingIn(tx, client, true);
+}
+
+async function standingIn(tx: Tx, client: Client, mailbox: boolean): Promise<string | undefined> {
 	const proof = client.device;
-	const live = () => proof !== undefined && sessions.get(proof.session)?.client === client && !client.socket.destroyed && !stopping && helper?.stopping === false;
+	const transport = mailbox ? mailboxClients.get(client) : undefined;
+	const live = () => proof !== undefined && !client.socket.destroyed && !stopping && helper?.stopping === false &&
+		(transport !== undefined ? proof.session === "mailbox" && helper === transport : sessions.get(proof.session)?.client === client);
 	if (!live()) return OPEN_WITH_FACE_ID;
 	const holdings = await tx.doc(Devices);
 	if (!live()) return OPEN_WITH_FACE_ID;
@@ -218,6 +240,7 @@ function bound(session: Session): void {
 
 export function wireRemote(parts: RemoteParts): void {
 	({ log, bundle, handlers, greet, drop, approvalSwitch } = parts);
+	wireNeedDeviceStanding(deviceAnswerStandingIn);
 	wireWakeupDelivery({ deviceStandingIn: liveDeviceStandingIn, invalidate: () => { wakeView = undefined; }, publish(view) {
 		wakeView = view;
 		if (view !== undefined) for (const session of sessions.values()) send(session.client, view.socket);
@@ -823,6 +846,7 @@ async function mailboxIn(current: Helper, params: Params): Promise<{ taken: true
 	const client: Client = { socket: { destroyed: false, write: () => true, destroy: () => {} }, subscriptions: new Map(), shown: new Set(), device: { id: device, session: "mailbox" } };
 	let outcome: "done" | "failed" | "refused";
 	let why: string | undefined;
+	mailboxClients.set(client, current);
 	try {
 		// Both paths check the device again after any wait in admission, including the intent commit (4.4, #1088).
 		outcome = await deviceRequest(device, "mailbox", client, method, given, (body) => {
@@ -838,6 +862,7 @@ async function mailboxIn(current: Helper, params: Params): Promise<{ taken: true
 		outcome = "failed";
 		why = DEVICE_LINE_FAILED;
 	} finally {
+		mailboxClients.delete(client);
 		drop(client);
 	}
 	// A device revoked meanwhile is on pi² Remote's list no longer: nothing is left for it.

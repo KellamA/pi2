@@ -10,7 +10,10 @@
 // answered or withdrawn, the device gets a background push so that it takes the notification away. Nothing is pushed
 // of what waited when the engine started (as the Mac's notifications do not), nothing to a revoked or suspended
 // device, and nothing while remote access is off. A device's own settings (`pushes.set`) turn needs, limits and
-// answers off, and quiet a project's needs and answers.
+// answers off, and quiet a project's needs and answers. An item of Needs you a device is not sent (the `needs` event's
+// projection for a device, `needSeen`: a held assignment's limit card on a team list it may not see, 15.13) is never
+// alerted or counted in a Live Activity; it is asked again whenever an alert would go, a retry after a hold too. Only
+// an item whose alert went, and was not refused, is named as gone (`#untold`).
 //
 // What a push may say is less than what the channel carries (5.7): an alert's text is the card's title and short line,
 // built from the item as a device's copy of it is built, through `maskValue` (key shapes, and the values of the secrets
@@ -35,6 +38,7 @@ import { allProjects, projectOf } from "./projects.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
 import { isSideChat } from "./sidechat.ts";
 import { runsAs } from "./state.ts";
+import { deviceSeesNeedItem } from "./teams.ts";
 import { defineDoc } from "@earendil-works/pi-durable";
 
 // ---- Shapes (docs/iphone.md 7, "What the engine pushes")
@@ -480,6 +484,12 @@ export type PushParts = {
 	/** The settings changed: store them. */
 	saved(settings: Record<string, PushSettings>): void;
 	projectName(id: string): string | undefined;
+	/**
+	 * Whether a paired device is sent this item of Needs you at all: the `needs` event's own projection for a device
+	 * (teams.ts, `deviceSeesNeedItem`; projects.md 15.13), never the Mac's whole list, asked as it is now. It must not
+	 * change the item, which is the Mac's own. What it does not see is never alerted, counted or named as gone.
+	 */
+	needSeen(item: NeedItem): boolean;
 	/** The gate's own judgement of the approval waiting under `id` (answers.ts, `approvalHidden`). */
 	approvalHidden(id: string): boolean;
 	/** A conversation's project and whether it is chat mode's, for the counts. */
@@ -674,11 +684,12 @@ export class Pushes {
 		// What waits before the settings are read is never pushed, as what waited when the engine started is not.
 		if (before === null || !this.#loaded) return;
 		for (const item of items) {
-			if (before.has(item.id)) continue;
+			// One a device is not sent is not owed: becoming seen later is no new item, so it is never alerted.
+			if (before.has(item.id) || !this.#seen(item)) continue;
 			const settingOn = (settings: PushSettings) => settings.needs && (item.projectId === null || !settings.quiet.includes(item.projectId));
 			const make = () => {
 				const current = this.#waiting?.get(item.id);
-				if (current === undefined) return null;
+				if (current === undefined || !this.#seen(current)) return null;
 				const project = current.projectId === null ? undefined : this.#parts.projectName(current.projectId);
 				return needAlert(current, current.kind === "approval" && this.#parts.approvalHidden(current.id), project, this.#parts.now());
 			};
@@ -795,13 +806,10 @@ export class Pushes {
 		if ((DROPPED as readonly string[]).includes(why)) {
 			// Asked again, it would be built the same and refused the same, every minute for as long as it is owed.
 			this.#parts.log?.(`pushes: pi² Remote refused push ${id} (${asked.kind}) as ${why}; it is dropped, and nothing else is held back`);
-			// An item the phone was never told of is not named to it as gone.
-			for (const owed of asked.owed ?? []) {
-				const told = this.#told.get(asked.device);
-				if (owed.need !== undefined && told !== undefined) this.#told.set(asked.device, told.filter((one) => one !== owed.need));
-			}
+			this.#untold(asked);
 			return this.#settle();
 		}
+		this.#untold(asked);
 		const refusal: Refusal = (REFUSALS as readonly string[]).includes(why) ? (why as Refusal) : "push-later";
 		const now = this.#parts.now();
 		// The relay refuses a Live Activity's numbers for its clock, and pi² Remote inside the trust boundary is still
@@ -839,13 +847,57 @@ export class Pushes {
 		for (const kind of kinds) this.#holds.set(`${asked.device}:${kind}`, hold);
 		if (asked.owed !== undefined) this.#owed.set(asked.device, [...asked.owed, ...(this.#owed.get(asked.device) ?? [])].slice(-MAX_OWED));
 		// The phone that attaches again reads what waits itself: gone items are named again only after a hold with an end.
-		if (asked.needs !== undefined && hold.until !== null) this.#goneTo(asked.device, asked.needs, hold.until);
+		// One whose every item `#untold` took out names nothing: no empty gone push, and no other batch brought forward.
+		if (asked.needs !== undefined && asked.needs.length > 0 && hold.until !== null) this.#goneTo(asked.device, asked.needs, hold.until);
 		return this.#settle();
+	}
+
+	/**
+	 * A refused alert reached no phone: the items it was about are no longer ones its device was told of, whichever came
+	 * first, the refusal or the item's going. Taken out of the device's told list, out of its gone batch not yet sent, and
+	 * out of a background push to it awaiting the relay's answer, so that a refusal of that one does not name them again.
+	 * Only that device's, and only those items: an alert sent again later counts as told again when it goes. A background
+	 * push already handed on is not called back.
+	 */
+	#untold(asked: Asked): void {
+		const needs = new Set((asked.owed ?? []).flatMap((owed) => (owed.need === undefined ? [] : [owed.need])));
+		if (asked.kind !== "alert" || needs.size === 0) return;
+		const told = this.#told.get(asked.device);
+		if (told !== undefined) this.#told.set(asked.device, told.filter((one) => !needs.has(one)));
+		const gone = this.#gone.get(asked.device);
+		if (gone !== undefined) {
+			for (const need of needs) gone.needs.delete(need);
+			if (gone.needs.size === 0) this.#gone.delete(asked.device);
+		}
+		for (const one of this.#asked.values()) {
+			if (one.device === asked.device && one.kind === "background" && one.needs !== undefined) one.needs = one.needs.filter((need) => !needs.has(need));
+		}
 	}
 
 	#settle(): true {
 		this.flush();
 		return true;
+	}
+
+	/** Whether a device is sent `item` (`needSeen`), as now; what cannot be told is not seen. */
+	#seen(item: NeedItem): boolean {
+		try {
+			return this.#parts.needSeen(item) === true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Whether alert `owed` may still go: its switch on, and, for an item of Needs you, the item still waiting and still
+	 * one a device is sent. One hidden since it was owed is dropped; one owed again after a refusal was taken out of what
+	 * its device was told of at the refusal (`#untold`).
+	 */
+	#stillOwed(owed: Owed, settings: PushSettings): boolean {
+		if (!owed.settingOn(settings)) return false;
+		if (owed.need === undefined) return true;
+		const item = this.#waiting?.get(owed.need);
+		return item !== undefined && this.#seen(item);
 	}
 
 	// -- Sending
@@ -883,7 +935,8 @@ export class Pushes {
 		let working = 0;
 		for (const project of this.#working?.values() ?? []) if (project === projectId) working += 1;
 		let needs = 0;
-		for (const item of this.#waiting?.values() ?? []) if (item.projectId === projectId) needs += 1;
+		// Only the items a device is sent: a hidden card is never counted (projects.md 15.13).
+		for (const item of this.#waiting?.values() ?? []) if (item.projectId === projectId && this.#seen(item)) needs += 1;
 		return { working: capped(working), needs: capped(needs) };
 	}
 
@@ -945,7 +998,8 @@ export class Pushes {
 		for (const device of devices) {
 			const settings = this.#own(device.id);
 			// Alerts, oldest first.
-			const owed = (this.#owed.get(device.id) ?? []).filter((one) => one.settingOn(settings) && (one.need === undefined || this.#waiting?.has(one.need) === true));
+			// Asked again at every look, a retry after a hold too: an item hidden meanwhile goes no more.
+			const owed = (this.#owed.get(device.id) ?? []).filter((one) => this.#stillOwed(one, settings));
 			while (owed.length > 0 && ready) {
 				const held = this.#held(device, "alert");
 				// Held until the phone attaches: it reads what waits as it does, so what was held goes no more.
@@ -1200,6 +1254,7 @@ export const devicePushes: Feature = (host, engine) => {
 				)
 				.catch((error) => engine.log("pushes: the devices' settings could not be saved:", error instanceof Error ? error.message : error));
 		},
+		needSeen: (item) => deviceSeesNeedItem(item),
 		projectName: (id) => {
 			// Its own key only: `constructor` and `toString` are no projects.
 			const projects = allProjects();
