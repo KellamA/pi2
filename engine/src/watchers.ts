@@ -659,7 +659,60 @@ export const watchers: Feature = (host, engine) => {
 	// observer does not. Without this, churn there took every tool from ordinary conversations with teams off.
 	let policyRevision: number | undefined, teamsRevision: number | undefined;
 	const policyKinds = new Set([Teams.definition.kind, Projects.definition.kind, Agents.definition.kind, Wakeups.definition.kind]);
+	// The one observer is attached by whichever comes first, the first sample or `start`: an earlier feature's start can set
+	// recovered calls going (background.ts writes down a command the last engine left), and they are offered and called
+	// through these samples before this start. Attached synchronously, before the sample's first read; never again once
+	// the Session has ended it. Until `start`, a commit only moves the stamps: `start` makes the first reads itself.
+	let observing: "no" | "live" | "ended" = "no", started = false;
+	const queued = new Set<"rows" | "proposals" | "wakes">();
+	const observe = () => {
+		if (observing !== "no") return;
+		const harness = engine.harness();
+		observing = "live";
+		policyRevision = teamsRevision = 0;
+		// `advance` may not call the Session: it stamps synchronously and queues each read for after the dispatch.
+		// Queued work is dropped once the observer has ended; a read already under way is discarded by its counter.
+		const queue = (what: "rows" | "proposals" | "wakes") => {
+			if (queued.size === 0) queueMicrotask(() => {
+				const now = [...queued];
+				queued.clear();
+				if (policyRevision === undefined) return;
+				if (now.includes("rows")) void refreshRows().catch(() => engine.log(CHECK_FAILED));
+				if (now.includes("proposals")) void refreshProposals(true);
+				if (now.includes("wakes")) void reloadWakes().catch(() => engine.log(CHECK_FAILED));
+			});
+			queued.add(what);
+		};
+		try {
+			harness.observeCommits({
+				advance: ({ changes }) => {
+					if (policyRevision === undefined) return;
+					const kinds = new Set(changes.flatMap((one) => one.type === "document" || one.type === "document.copy" ? [one.record.kind] : []));
+					const policy = [...kinds].some((kind) => policyKinds.has(kind));
+					if (policy) {
+						policyRevision++;
+						if (kinds.has(Teams.definition.kind)) teamsRevision!++;
+					}
+					// Before the start nothing is read back, and a taken notice waits, as with no observer at all.
+					if (!started) return;
+					if (policy) queue("rows");
+					if (kinds.has(Proposals.definition.kind)) queue("proposals");
+					// After the input's commit, as wakes.ts reads back a tool's commit; never inside it.
+					if (noticesTaken && changes.some((one) => one.type === "document" && one.record.kind === Wakes.definition.kind)) {
+						noticesTaken = false;
+						queue("wakes");
+					}
+				},
+				end: () => { observing = "ended"; policyRevision = teamsRevision = undefined; proposalView = undefined; proposalRead++; refresh++; },
+			});
+		} catch (error) {
+			// Not attached: the samples stay closed, and the next one tries again.
+			if (observing === "live") { observing = "no"; policyRevision = teamsRevision = undefined; }
+			throw error;
+		}
+	};
 	const committedScope = async (id: number, read: DocumentReader, context: Context) => {
+		observe();
 		for (let attempt = 0; attempt < 2; attempt++) {
 			const revision = policyRevision, teamsAt = teamsRevision;
 			if (revision === undefined || teamsAt === undefined) break;
@@ -803,39 +856,11 @@ export const watchers: Feature = (host, engine) => {
 				wireFoundSources((tx, teamId) => sourceRefusal(tx, teamId, serverName));
 				foundWired = true;
 			}
-			policyRevision = teamsRevision = 0;
-			// `advance` may not call the Session: it stamps synchronously and queues each read for after the dispatch.
-			// Queued work is dropped once the observer has ended; a read already under way is discarded by its counter.
-			const queued = new Set<"rows" | "proposals" | "wakes">();
-			const queue = (what: "rows" | "proposals" | "wakes") => {
-				if (queued.size === 0) queueMicrotask(() => {
-					const now = [...queued];
-					queued.clear();
-					if (policyRevision === undefined) return;
-					if (now.includes("rows")) void refreshRows().catch(() => engine.log(CHECK_FAILED));
-					if (now.includes("proposals")) void refreshProposals(true);
-					if (now.includes("wakes")) void reloadWakes().catch(() => engine.log(CHECK_FAILED));
-				});
-				queued.add(what);
-			};
-			engine.harness().observeCommits({
-				advance: ({ changes }) => {
-					if (policyRevision === undefined) return;
-					const kinds = new Set(changes.flatMap((one) => one.type === "document" || one.type === "document.copy" ? [one.record.kind] : []));
-					if ([...kinds].some((kind) => policyKinds.has(kind))) {
-						policyRevision++;
-						if (kinds.has(Teams.definition.kind)) teamsRevision!++;
-						queue("rows");
-					}
-					if (kinds.has(Proposals.definition.kind)) queue("proposals");
-					// After the input's commit, as wakes.ts reads back a tool's commit; never inside it.
-					if (noticesTaken && changes.some((one) => one.type === "document" && one.record.kind === Wakes.definition.kind)) {
-						noticesTaken = false;
-						queue("wakes");
-					}
-				},
-				end: () => { policyRevision = teamsRevision = undefined; proposalView = undefined; proposalRead++; refresh++; },
-			});
+			// The observer a sample attached already is kept, with its stamps: a start, or a second one, resets nothing.
+			observe();
+			// An ended Session is not observed again, and its views stay cleared.
+			if (observing === "ended") return;
+			started = true;
 			await Promise.all([refreshRows(), refreshProposals()]);
 		},
 		narrowTools: async (names, id, read) => {

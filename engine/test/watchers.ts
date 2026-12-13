@@ -395,6 +395,56 @@ test("watcher feature installed only in the fixture", async (t) => {
 	const foundDraft: WakeDraft = { projectId: PROJECT, team: WEB, title: "Mail", words: "New mail", kind: "test-finds", spec: {}, every: 5, tell: "found", on: true };
 	await assert.rejects(commit((tx) => saveWakeupIn(tx, foundDraft)), { message: FOUND_UNSUPPORTED }, "constructed but not started");
 	assert.deepEqual((await snapshot(Wakeups)).items, {});
+	await t.test("before the feature starts, a recovered call is judged as after it, with stamps that are live from the first sample", async () => {
+		// An earlier feature's start (background.ts writing down a command the last engine left) sets recovered calls going
+		// before this feature's start: they are offered and called through the same samples, so those cannot wait for it.
+		const names = [...watcherBuiltins, ...otherTools, mcpName];
+		const narrow = (id: number, read = snapshot) => feature.narrowTools!(names, id, { snapshot: read } as never);
+		const beforeTool = (name: string, id: number) => (feature.hooks![0]!.handlers as ToolHooks).beforeTool(
+			{ id: `early-${name}-${id}`, name, arguments: {} } as ToolHookCall,
+			{ snapshot, commit, conversationId: id, taskId: `early-${name}-${id}`, callId: `early-${name}-${id}` } as unknown as HookApi, context);
+		assert.equal(store.observerCount(), watcherObservers, "construction attaches nothing");
+		// The very first sample: the stamps are taken before its reads, so two drifts across it still close it.
+		const twice = [() => commit((tx) => saveServers(tx, "web", ["mail", "other"])), () => commit((tx) => saveServers(tx, "web", ["mail"]))];
+		const drifting = async (token: unknown) => {
+			const value = await snapshot(token);
+			if (token === Agents) await twice.shift()?.();
+			return value;
+		};
+		assert.deepEqual([...(await narrow(42, drifting))!], [], "two drifts across the first sample close it");
+		assert.equal(twice.length, 0);
+		assert.equal(store.observerCount(), watcherObservers + 1, "one observer, attached by the first sample");
+		const once = [() => commit((tx) => saveServers(tx, "web", ["mail", "other"]))];
+		assert.equal(await narrow(10, async (token) => { const value = await snapshot(token); if (token === Agents) await once.shift()?.(); return value; }), undefined,
+			"one drift is retried, as after the start");
+		reset();
+		assert.equal(await narrow(10), undefined, "the orchestrator's conversation keeps every tool");
+		assert.equal(await narrow(999), undefined, "a conversation of no team keeps every tool");
+		assert.equal(await narrow(44), undefined, "a lead that is no watcher keeps every tool");
+		assert.deepEqual([...(await narrow(42))!], watcherBuiltins, "a watcher gets its allow-list alone, not nothing and not everything");
+		assert.equal(await beforeTool("bash", 10), undefined, "an ordinary call runs");
+		assert.match((await beforeTool("bash", 42))?.block ?? "", /bash is not open to Web/, "a watcher's call outside the allow-list is refused");
+		// Flat: the preview off. Ordinary conversations keep every tool; a retained lead's stays fenced.
+		await commit((tx) => editTeams(tx, (doc) => { doc.preview!.on = false; }));
+		for (const id of [10, 999]) {
+			assert.equal(await narrow(id), undefined, `conversation ${id}`);
+			assert.equal(await beforeTool("bash", id), undefined, `conversation ${id}`);
+		}
+		assert.deepEqual([...(await narrow(42))!], [], "the preview-off fence holds before the start too");
+		assert.equal((await beforeTool("bash", 42))?.block, PREVIEW_OFF);
+		// Commits before the start move the stamps and nothing else: no read is queued, and the start makes its own.
+		// Kinds the teams feature's own observer does not read back, so every read here would be the watcher feature's.
+		const reads = flags.reads;
+		store.publish([{ type: "document", record: { kind: "pi2.agents" } }, { type: "document.copy", record: { kind: "pi2.wakeups" } },
+			{ type: "document", record: { kind: "pi2.proposals" } }, { type: "document", record: { kind: "pi2.wakes" } }]);
+		await setImmediate();
+		assert.equal(flags.reads, reads, "no read queued before the start");
+		assert.equal(readsInWatcherAdvance(), 0);
+		assert.equal(store.observerCount(), watcherObservers + 1);
+		// Committed, so that the teams feature's own view has the preview on again.
+		await commit((tx) => editTeams(tx, (doc) => { doc.preview!.on = true; }));
+		reset();
+	});
 	await t.test("the reader installs after loading; flat tool rows and errors keep main's bytes and timing", async () => {
 		const reading = waitPoint(), allow = waitPoint();
 		flags.outsideOwnerRead = async () => { reading.release(); await allow.done; return { owners: { 99: true } }; };
@@ -1748,6 +1798,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
 	await t.test("a read the commit observer queued does not run once the session has ended", async () => {
 		reset();
+		assert.equal(store.observerCount() - watcherObservers, 1, "one observer through every sample and every start");
 		const reads = flags.reads;
 		// Kinds the teams feature's own observer does not read back, so every read here would be the watcher feature's.
 		store.publish([{ type: "document", record: { kind: "pi2.agents" } }, { type: "document.copy", record: { kind: "pi2.wakeups" } },
@@ -1757,6 +1808,13 @@ for await (const line of createInterface({ input: process.stdin })) {
 		assert.equal(flags.reads, reads, "nothing queued read the store after the end");
 		assert.equal(readsInWatcherAdvance(), 0);
 		assert.deepEqual([...(await keptByFeature(999))!], [], "with no live observer every sample is closed");
+		// Neither a sample nor a start after the end attaches again: the ended Session's samples stay closed.
+		await feature.start!();
+		assert.equal(store.observerCount(), 0, "no observer attached after the end");
+		assert.deepEqual([...(await keptByFeature(10))!], [], "still closed after a start");
+		store.publish([{ type: "document", record: { kind: "pi2.teams" } }, { type: "document", record: { kind: "pi2.proposals" } }]);
+		await setImmediate();
+		assert.deepEqual([...(await keptByFeature(10))!], [], "and after a commit");
 	});
 
 	await t.test("the dispatch hook clears on stop", async () => {
