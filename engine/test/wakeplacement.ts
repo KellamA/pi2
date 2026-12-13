@@ -1607,4 +1607,97 @@ await fixture(async (store) => {
 	assert.deepEqual(f.logs.filter((line) => line.startsWith(`gave sub-chat ${worker} while it worked`)), [`gave sub-chat ${worker} while it worked: the sibling question`]);
 }, "a refused worker steer keeps a later sibling");
 
+// A lead's answer for the person to a sub-chat's question (15.10), as needs.ts's `leadAnswerArrivalIn` will make it once
+// a producer is wired (none is yet): no `person` or `confirmed` mark, no news, and the run that asked in its private relay.
+const leadAnswer = (name: string, asked: number) => ({ key: `answer:${name}`, kind: "answer" as const, ref: name, label: `Answer to ${name}`,
+	ended: "was answered", text: `Answered by Web, your lead, not by the person. Your ${name} answer.`,
+	relay: { label: `${name} for the parent`, text: `Web's ${name} answer, for the parent.`, submissionId: asked } });
+
+// Mixed with the person's answers in one queue (#1383, P5f2a): the lead's answer the run going asked steers that run on
+// #1621's bound path, alongside the person's, as an automatic input where gates apply, with news for the person's alone
+// and no new start. What an older run asked goes to the parent at once, the person's passing the project's limit there
+// and the lead's held by it. The steer lost as the run ends goes to the parent once, as does what the run asked after it
+// ended, with no run or a later one going: never to that later run. The log never calls the lead's answer the person's.
+for (const gated of [false, true]) await fixture(async (store) => {
+	const { commit, read } = store;
+	const f = await placement(store, true, Date.now(), () => gated); // Past the project's spend limit until moveClock.
+	const worker = f.other, parent = f.root, run = 9001, older = 9000, later = 9002;
+	const conv = (await read().conversation(chat(worker), context))!;
+	const keys = (list: { key: string }[] | undefined) => (list ?? []).map((each) => each.key);
+	const inbox = async () => ((await read().snapshot(InboxDoc, conv.id, context))?.items ?? []) as unknown as { id: number; mode: string; boundRun?: number; content: unknown; entry?: { data?: { automatic?: true } } }[];
+	const news = async () => ((await read().snapshot(Projects, context))!.news[projectId] ?? []).filter((each) => each.kind === "need").map((each) => each.text);
+	const inputs = async () => (await read().snapshot(LiveDoc, conv.id, context))?.run?.inputs;
+	const logged = (whose: string) => f.logs.filter((line) => line === `sub-chat ${worker} was not given ${whose}; it goes to conversation ${parent}`).length;
+	const unmarked = (each: { person?: true; confirmed?: unknown; relay?: unknown } | undefined) =>
+		assert.ok(each !== undefined && each.person === undefined && each.confirmed === undefined && each.relay === undefined, "a lead's answer is not marked the person's");
+	await commit(async (tx) => {
+		(await tx.doc(Library)).conversations[worker]!.parent = parent;
+		(await tx.doc(LiveDoc, conv.id)).run = { taskId: "test-run" as never, inputs: [run as never], turns: 0 };
+		await arriveIn(tx, worker, workerAnswer("person-old", older), { person: true });
+		await arriveIn(tx, worker, leadAnswer("lead-same", run));
+		await arriveIn(tx, worker, leadAnswer("lead-old", older));
+		await arriveIn(tx, worker, workerAnswer("person-same", run), { person: true });
+	});
+	const arrived = (await f.doc()).arrived[worker]!;
+	assert.equal(arrived.find((each) => each.key === "answer:lead-same")?.person, undefined, "arriveIn adds no mark the caller did not give");
+	await f.refresh();
+	f.busy(true); // The parent keeps what it is handed, to be read here.
+	await arrivedIn(worker);
+	const doc = await eventually(f.doc, (each) => Object.keys(each.steered ?? {}).length === 1 && each.arrived[parent] !== undefined, "the run's own answers steer it");
+	const [steerId, steered] = Object.entries(doc.steered!)[0]!;
+	assert.deepEqual(keys(steered.items), ["answer:lead-same", "answer:person-same"], "the run's answers, the lead's and the person's, steer it together");
+	assert.equal(steered.items[0]!.person, undefined);
+	assert.equal(steered.items[1]!.person, true);
+	const [queued, ...more] = await inbox();
+	assert.deepEqual(more, []);
+	assert.deepEqual({ id: queued!.id, mode: queued!.mode, boundRun: queued!.boundRun, content: queued!.content, automatic: queued!.entry?.data?.automatic }, {
+		id: Number(steerId), mode: "steer", boundRun: run, automatic: gated ? true : undefined,
+		content: "Answered by Web, your lead, not by the person. Your lead-same answer.\n\n---\n\nYour person-same answer.",
+	}, "bound to the run that asked, with no person's privilege for the lead's answer");
+	assert.deepEqual(await inputs(), [run], "no new start");
+	assert.deepEqual(await news(), ["person-same news"], "news only for the person's answer");
+	assert.deepEqual(keys(doc.arrived[parent]), ["answer:person-old", "answer:lead-old"], "what an older run asked goes to the parent at once");
+	assert.equal(doc.arrived[parent]![0]!.person, true);
+	unmarked(doc.arrived[parent]![1]);
+	assert.deepEqual([logged("an answer"), logged("the person's answer")], [1, 0], "a mixed relay is logged as answers alone");
+	f.busy(false);
+	wakeUp(parent);
+	await f.given(parent, "answer:person-old", "the person's relayed answer passes the project's limit");
+	await f.held(parent, "limit", ["answer:lead-old"], "the lead's relayed answer is held by it, as an automatic input");
+	// The run ends without taking the steer in: both answers go to the parent once, and the worker's count is taken back.
+	await commit(async (tx) => {
+		delete (await tx.doc(LiveDoc, conv.id)).run;
+		(await tx.doc(InboxDoc, conv.id)).items = [];
+		tx.settleSubmission(Number(steerId) as never, { status: "unanswered", reason: "run_ended" } as never);
+	});
+	const lost = await eventually(f.doc, (each) => each.steered?.[steerId] === undefined, "the lost steer is let go");
+	assert.equal(lost.woken[worker], undefined, "its count is taken back");
+	assert.deepEqual([logged("an answer"), logged("the person's answer")], [2, 0]);
+	await f.given(parent, "answer:person-same", "the person's lost answer passes the limit at the parent");
+	await f.held(parent, "limit", ["answer:lead-old", "answer:lead-same"], "the lead's lost answer is held there, once");
+	unmarked((await f.queue(parent)).find((each) => each.key === "answer:lead-same"));
+	// What the ended run asked goes to the parent, with no run going and with a later one: never to that later run.
+	for (const [name, going] of [["late", undefined], ["after", later]] as const) {
+		await commit(async (tx) => {
+			if (going !== undefined) (await tx.doc(LiveDoc, conv.id)).run = { taskId: "test-later" as never, inputs: [going as never], turns: 0 };
+			await arriveIn(tx, worker, leadAnswer(name, run));
+		});
+		await arrivedIn(worker);
+		await f.held(parent, "limit", ["answer:lead-old", "answer:lead-same", "answer:late", ...(name === "after" ? ["answer:after"] : [])], `${name}: relayed once, held as automatic`);
+	}
+	assert.deepEqual(await inbox(), [], "the later run is given nothing");
+	assert.deepEqual(await inputs(), [later], "and nothing new starts");
+	assert.equal((await f.doc()).arrived[worker], undefined);
+	assert.deepEqual((await f.doc()).steered ?? {}, {});
+	assert.deepEqual([logged("an answer"), logged("the person's answer")], [4, 0], "each lead-only relay is logged as an answer");
+	assert.deepEqual(await news(), ["person-same news"], "no news for any lead's answer");
+	f.moveClock();
+	f.waking.usageChanged!();
+	const wake = await f.given(parent, "answer:lead-old", "the lead's answers are placed once the limit lifts");
+	const data = wake.data as { items: { label: string }[]; automatic?: true };
+	assert.deepEqual(data.items.map((each) => each.label), ["lead-old for the parent", "lead-same for the parent", "late for the parent", "after for the parent"]);
+	assert.equal(data.automatic, gated ? true : undefined, "placed as an automatic wake where gates apply");
+	assert.deepEqual((await f.doc()).arrived, {});
+}, `a lead's answer to a worker, mixed with the person's${gated ? ", gated" : ""}`);
+
 console.log("Wake placement checks passed.");
