@@ -24,7 +24,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type ConversationId, createRegistry, Harness, MemoryStorage, type SubmissionId, type SubmissionRecord } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, defineDoc, Harness, MemoryStorage, type SubmissionId, type SubmissionRecord } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { allowsHiddenApproval, checkDeviceLists, deviceLogged, type DevicePath, HIDDEN_FROM_THE_PHONE, deviceMay, devicePlacement, type DeviceSession, MAX_TYPED_FROM_A_DEVICE, ONLY_FROM_THE_HELPER, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, PERSON_REQUESTS, typedRefusal } from "../src/answers.ts";
 import { bundledTeam, TEAM_FILE, TEAM_FILE_MOST } from "../src/devices.ts";
@@ -5078,6 +5078,8 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 import { defineWakeKind, Wakeups, wakeups } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
 import { Devices } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "devices.ts")).href)};
 // Interpose only after remote's real door hands the request to its handler. The acting commit still uses remote's actual adapter.
+// The actual watcher feature, once, before the engine starts: its start reads the outside receipts stored below.
+if (!FEATURES.includes(watchers)) FEATURES.splice(FEATURES.indexOf(wakeups) + 1, 0, watchers);
 const pos = FEATURES.indexOf(wakeups);
 FEATURES[pos] = (host, engine) => {
   const feature = wakeups(host, engine), off = feature.handlers["wakeups.turnOff"];
@@ -5121,9 +5123,10 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
     const fixture = !client?.device && params.wireFixture;
     // A held assignment's limit card on a list, and a team's list changed, each in a commit of its own (#1383 part 5c1).
     if (fixture?.limitCard) return engine.harness().commit(async (tx) => {
-      const { projectId, list, agentId } = fixture.limitCard;
+      // A card to start (#1383 part 5d3) names its own item, title and options, and the list's lead's conversation as its parent.
+      const { projectId, list, agentId, work = 2, title = "Held team work", parent, options = {} } = fixture.limitCard;
       const conversationId = (await tx.doc(Projects)).projects[projectId].conversation;
-      const start = { by: { kind: "person" }, agentId, agentName: "Forge", kind: "assign", list, parent: conversationId, chat: null, work: 2, title: "Held team work", task: "", options: {} };
+      const start = { by: { kind: "person" }, agentId, agentName: "Forge", kind: "assign", list, parent: parent ?? conversationId, chat: null, work, title, task: parent === undefined ? "" : "Work #" + work + ": " + title, options };
       const limit = { id: "fixture-reading-" + list, limit: "dailySpend", reason: "The fixture's limit", provider: null, window: null, used: 2, max: 1, resetsAt: null };
       return { id: (await putNeed(tx, { kind: "limit", projectId, conversationId, callId: null, start, limit })).id };
     }, engine.context());
@@ -5133,7 +5136,7 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
       return {};
     }, engine.context());
     if (fixture) {
-      const { sessions, teams, hold, refuse, outside } = fixture;
+      const { sessions, teams, hold, refuse, feed } = fixture;
       const targets = [...clients].filter(one => sessions.includes(one.device?.session));
       for (const { socket } of targets) {
         if (hold === true) {
@@ -5141,12 +5144,8 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
           socket.write = line => { if (!line.startsWith('{"event":"teams",')) held.get(socket).call(socket, line); };
         } else if (hold === false) { socket.write = held.get(socket); held.delete(socket); }
       }
-      if (outside) {
-        const store = engine.harness();
-        const snapshot = store.snapshot.bind(store);
-        store.snapshot = (token, ...args) => token.definition.kind === "pi2.outsideOwners" ? Promise.resolve({ owners: { [outside.id]: true } })
-          : token.definition.kind === "pi2.outsideCalls" && Number(args[0]) === outside.id ? Promise.resolve({ calls: outside.calls }) : snapshot(token, ...args);
-        await watchers(host, engine).start();
+      // What reaches each session before the device projection, to compare with what the device is sent.
+      if (feed) {
         for (const one of targets) {
           const write = one.socket.write.bind(one.socket);
           one.socket.write = line => { appendFileSync(${JSON.stringify(fixtureFeed)}, line); return write(line); };
@@ -5226,8 +5225,16 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		mac?.close();
 		if (child !== undefined) await stop(child);
 	};
+	// A watcher's MCP dispatch stores these two (watchers.ts); written here as it writes them, for the feature's start to read.
+	type OutsideOwner = { projectId: string; team: string };
+	const OutsideCalls = defineDoc<{ calls: Record<string, OutsideOwner> }>({
+		kind: "pi2.outsideCalls", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ calls: {} }), checkpointWhen: () => true,
+	});
+	const OutsideOwners = defineDoc<{ owners: Record<string, true> }>({
+		kind: "pi2.outsideOwners", version: 1, scope: "session", initial: () => ({ owners: {} }), checkpointWhen: () => true,
+	});
 	/** Write `pi2.teams` with the engine stopped, in place of what it holds. */
-	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[], work?: TeamWorkDoc, handoffs?: HandoffsDoc) => {
+	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[], work?: TeamWorkDoc, handoffs?: HandoffsDoc, outside?: { id: number; calls: Record<string, OutsideOwner> }) => {
 		const store = await Harness.open(await openNodeSqliteStorage(join(teamsHome, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 		await store.commit(async (tx) => {
 			const stored = (await tx.doc(Teams)) as unknown as Record<string, unknown>;
@@ -5236,6 +5243,10 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			if (wakes !== undefined) (await tx.doc(Wakeups)).items = Object.fromEntries(wakes.map((wake) => [wake.id, wake]));
 			if (work !== undefined) (await tx.doc(TeamWork)).lists = work.lists;
 			if (handoffs !== undefined) Object.assign(await tx.doc(Handoffs), handoffs);
+			if (outside !== undefined) {
+				Object.assign((await tx.doc(OutsideCalls, outside.id as unknown as ConversationId)).calls, outside.calls);
+				(await tx.doc(OutsideOwners)).owners[outside.id] = true;
+			}
 		}, context);
 		await store.close(context);
 	};
@@ -5347,9 +5358,12 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const hidden = (await itsMac.call("agents.duplicate", { id: forge })).id as string;
 		const { id: scoutChat } = await itsMac.call("conversation.create", { agentId: scout, model: { provider: "demo", modelId: "demo-1" } });
 		const { id: hiddenChat } = await itsMac.call("conversation.create", { agentId: hidden, model: { provider: "demo", modelId: "demo-1" } });
+		// Made before the restart, so that its outside receipts are stored with the engine stopped (below) and read as it starts.
+		const { id: outsideChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
 		await stopIt();
 		const web = `t-${randomUUID()}`;
 		const gone = `t-${randomUUID()}`;
+		const scope = { projectId: shop, team: web };
 		const switches = Object.fromEntries(["startAgents", "fileWork", "closeWork", "makeAgents", "addRules", "merge", "release", "passLimits", "answerQuestions"].map((name) => [name, true]));
 		const teamOf = (id: string, lead: string, extra: Record<string, unknown> = {}) => ({ id, projectId: shop, lead, above: shop, conversation: null, earlier: [], list: "own", withoutAsking: switches, madeBy: { kind: "person" }, createdAt: 2, updatedAt: 2, ...extra });
 		const stored = {
@@ -5434,7 +5448,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			{ ...wake, id: "u14", kind: "work", spec: { list: `pi2:${gone}`, events: ["itemOpened"] } }], { lists: { [`pi2:${web}`]: { next: 2, items: {
 			1: { id: 1, title: "An unseen agent filed this", text: "Hidden author marker", state: "open", tier: null,
 				filedBy: { kind: "agent", agentId: hidden, conversationId: hiddenChat }, takenBy: null, notes: [], result: null, createdAt: 1, updatedAt: 1, closedAt: null },
-		} } } }, handoffs);
+		} } } }, handoffs, { id: outsideChat, calls: { "call:outside-visible": scope, "call:outside-withheld": scope, "call:orphan-receipt": scope } });
 		itsMac = await startIt();
 		const second = await until("the teams engine's second pi² Remote", () => (itsRemotes[1] !== undefined && itsRemotes[1].standIn !== null ? itsRemotes[1] : undefined), { over: ended });
 		await second.event("start");
@@ -5686,6 +5700,74 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			assert.deepEqual(entry.labels, [{ kind: "projectName", value: shopName }]);
 		}
 		step("a held assignment's limit card on a team list a phone may not see, or no longer may, is refused as gone to its Leave and Start Anyway, live and from the mailbox, and left waiting; one it may see is left as before");
+		// Start Anyway on a held assignment's card on a team list the phone may see (#1383 part 5d3), live and from the Outbox:
+		// the actual handler prepares it with the device's own proof and launches it in the commit that takes the card, once.
+		// Its exact card goes, its own item is taken by its own sub-chat under the list's lead, and nothing else moves; the same
+		// answer again, by either path, finds the card gone and starts nothing more.
+		const startAnyway = { kind: "limit", start: true };
+		const itemsOnMac = async () => (await itsMac.call("work.list", target)).items as any[];
+		const itemOnMac = async (id: number) => (await itemsOnMac()).find((item) => item.id === id);
+		const viaLive = "Started from the phone", viaOutbox = "Started from the Outbox";
+		const fileOn = async (title: string) => (await phone.ask("work.create", { ...target, title })).result.id as number;
+		const liveItem = await fileOn(viaLive), outboxItem = await fileOn(viaOutbox);
+		const cardFor = async (work: number, title: string) => (await wireFixture({ limitCard: { projectId: shop, list: target.list, agentId: forge, work, title, parent: scoutChat, options: { worktree: false } } })).id as string;
+		const liveCard = await cardFor(liveItem, viaLive), outboxCard = await cardFor(outboxItem, viaOutbox);
+		assert.deepEqual(await onPhone(), [liveCard, outboxCard], "both cards on the list the phone may see");
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone, liveCard, outboxCard]);
+		const itemTwo = await itemOnMac(2);
+		const subChats = () => ((itsMac.events.library?.conversations ?? []) as any[]).filter((row) => row.parent === scoutChat).map((row) => row.id as number);
+		const subChatsBefore = new Set(subChats());
+		const newSubChats = () => subChats().filter((id) => !subChatsBefore.has(id)).sort((a, b) => a - b);
+		const startedBy = async (id: number, title: string) => {
+			const item = await itemOnMac(id);
+			assert.equal(item?.state, "in_progress", `#${id} taken`);
+			assert.equal(item.takenBy?.agentId, forge, `#${id} by the card's agent`);
+			const child = item.takenBy.conversationId as number;
+			const row = await itsMac.until(`the sub-chat of #${id}`, () => ((itsMac.events.library?.conversations ?? []) as any[]).find((one) => one.id === child));
+			assert.deepEqual([row.parent, row.title, row.agentId, row.projectId], [scoutChat, title, forge, shop], `#${id}'s sub-chat, under the list's lead`);
+			return child;
+		};
+		const told = itsMac.devicesEvents.length;
+		assert.deepEqual((await phone.ask("needs.answer", { id: liveCard, answer: startAnyway })).result, {}, "the phone's Start Anyway taken");
+		const liveChild = await startedBy(liveItem, viaLive);
+		assert.equal((await itemOnMac(outboxItem))?.takenBy, null, "the other card's item not started");
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone, outboxCard], "only its own card claimed");
+		assert.deepEqual(await onPhone(), [outboxCard]);
+		const projectNamed = `Answered under Needs you in project ${shop.slice(0, 8)}`;
+		assert.equal((await itsMac.notice("widening", told)).text, projectNamed, "the Mac is told of the start");
+		assert.deepEqual(await mailbox(second, "needs.answer", { id: outboxCard, answer: startAnyway }), { outcome: "done", why: undefined }, "the Outbox's Start Anyway taken");
+		const outboxChild = await startedBy(outboxItem, viaOutbox);
+		assert.notEqual(outboxChild, liveChild);
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone], "both cards claimed, the hidden ones still waiting");
+		assert.deepEqual(await onPhone(), []);
+		// The same answers again, live and from the Outbox, each to both cards: gone, and nothing more started.
+		for (const id of [liveCard, outboxCard]) {
+			assert.equal((await phone.ask("needs.answer", { id, answer: startAnyway })).error, absent1383, `Start Anyway again on ${id}`);
+			assert.deepEqual(await mailbox(second, "needs.answer", { id, answer: startAnyway }), { outcome: "failed", why: absent1383 }, `and from the Outbox on ${id}`);
+		}
+		assert.equal(await startedBy(liveItem, viaLive), liveChild, "the phone's item keeps its one sub-chat");
+		assert.equal(await startedBy(outboxItem, viaOutbox), outboxChild, "the Outbox's item keeps its one sub-chat");
+		assert.deepEqual(await itemOnMac(2), itemTwo, "an item no card named is as it was");
+		assert.deepEqual((await itemsOnMac()).filter((item) => item.state === "in_progress").map((item) => item.id).sort(), [2, liveItem, outboxItem].sort());
+		assert.deepEqual(newSubChats(), [liveChild, outboxChild].sort((a, b) => a - b), "one sub-chat for each start, no more");
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone]);
+		const onPhoneList = await until("both starts on the phone's list", () => {
+			const items = wireWork()?.lists?.[target.list] as any[] | undefined;
+			return [liveItem, outboxItem].every((id) => items?.find((item) => item.id === id)?.state === "in_progress") ? items : undefined;
+		}, { over: ended });
+		assert.deepEqual(onPhoneList.map((item: any) => item.id).sort(), ((await phone.ask("work.list", target)).result.items as any[]).map((item) => item.id).sort());
+		// The devices' log: the two starts are kept as taken and widening, naming the card's project, one by each path, beside
+		// the two Leaves; every answer that found a card gone is the same generic line as before.
+		const answeredAfter = await logOf("needs.answer");
+		const startsTaken = answeredAfter.filter((entry) => entry.outcome === "done" && entry.widens === true);
+		assert.deepEqual(startsTaken.map((entry) => entry.path).sort(), ["mailbox", "relay"], "one start by each path");
+		for (const entry of startsTaken) {
+			assert.equal(entry.summary, projectNamed, `the started card's project, by ${entry.path}`);
+			assert.deepEqual(entry.labels, [{ kind: "projectName", value: shopName }]);
+		}
+		assert.equal(answeredAfter.filter((entry) => entry.outcome === "done").length, 4, "the two Leaves and the two starts, no more");
+		assert.deepEqual([...new Set(answeredAfter.filter((entry) => entry.outcome !== "done").map(detail))], [JSON.stringify({ summary: "Answered under Needs you", outcome: "failed" })], "a repeated answer: the generic words, no project");
+		step("Start Anyway on a held assignment's limit card on a team list a phone may see, live and from the Outbox: the actual handler starts its own item once, under the list's lead, the card claimed; a repeated answer by either path is gone and starts nothing more");
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
 		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names only admitted lists by id; off refused while a lead is there");
@@ -5765,9 +5847,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assertFixtures(older.items, "older");
 		step("team result transcript projection: only the first message of a committed hand-off between visible teams, on a live result and on an older page, not in live tools");
 
-		const { id: outsideChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
 		const { result: { id: wakeup } } = await phone.ask("wakeups.save", { wakeup: { ...draft, kind: "test-empty", on: false } });
-		const scope = { projectId: shop, team: web };
 		const receipt = { ...scope, kind: "wake", wakeup, block: 1 };
 		const goneProject = "p-private-receipt", unknownTeam = "t-private-receipt", unknownWake = "u987654";
 		const wakeCases = [
@@ -5781,7 +5861,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			wakes: wakeCases.map(([label, mark]) => [mark, [`Wake ${label}`, ...(label === "withheld" ? [] : ["Outside wake text"])]]),
 			tools: toolsCases.map(label => [`outside-${label}`, "mcp__fixture__source", null, label === "withheld" ? [] : [{ type: "text", text: "Outside tool text" }]]),
 		}));
-		await wireFixture({ sessions: [phone.session], outside: { id: outsideChat, calls: { "call:outside-visible": scope, "call:outside-withheld": scope, "call:orphan-receipt": scope } } });
+		await wireFixture({ sessions: [phone.session], feed: true });
 		const outsideLines = () => (second.sessionLines.get(phone.session) ?? []).filter(line => line.id === outsideChat && ["conversation", "conversation.older"].includes(line.event));
 		const checkOutside = (items: any[]) => {
 			for (const [label] of wakeCases) {

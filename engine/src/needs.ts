@@ -209,7 +209,12 @@ export type AnswerResult = Record<string, never> | { held: true; limit: LimitRea
  */
 export type AnswerHandler<K extends StoredKind> = (tx: Tx, need: Extract<AnyStoredNeed, { kind: K }>, answer: Extract<NeedAnswer, { kind: K }>, prepared?: unknown) => Promise<AnswerOutcome | undefined>;
 export type PreparedAnswer = { value: unknown; settle(committed: boolean): Promise<void> };
-type AnswerPreparer<K extends StoredKind> = (need: Extract<AnyStoredNeed, { kind: K }>, answer: NeedAnswer, device?: string) => Promise<PreparedAnswer | undefined> | undefined;
+/**
+ * `device`: the answering device's id, given as a string or with a proof. `proof`: the very `NeedDeviceProof` `claim` was
+ * given and has just checked, the same object, only when the answer came with one (`needs.answer`'s `deviceProofOf`):
+ * a device's id alone never gives a preparer one. It is live, for the preparation's own checks, and never stored.
+ */
+type AnswerPreparer<K extends StoredKind> = (need: Extract<AnyStoredNeed, { kind: K }>, answer: NeedAnswer, device?: string, proof?: NeedDeviceProof) => Promise<PreparedAnswer | undefined> | undefined;
 /**
  * A paired device's proof for its answer to a stored card (15.13, piece 13 parts 5b and 5c1), built by `needs.answer`
  * (`deviceProofOf`) from the one authenticated client that sent the answer, with the standing remote.ts wires, so that
@@ -544,7 +549,8 @@ function checkStored(need: AnyStoredNeed, answer: NeedAnswer): void {
  * device's answer (`deviceProofOf`). With a proof, a stored card is proved, its device's standing then the card as committed, after any
  * other claim of it ends and before a preparer or a changed reading is told anything, and again in the commit that
  * takes it, before the answer's form is checked or its handler runs, for Leave as for Start. Any failure answers GONE
- * and leaves the card as it was; what a preparer made is settled as not committed.
+ * and leaves the card as it was; what a preparer made is settled as not committed. The kind's preparer is given that
+ * same proof, after it has been asked, so that it may ask it again in its own commits; a device's id alone gives none.
  */
 export async function claim(id: string, answer: NeedAnswer, from?: string | NeedDeviceProof): Promise<AnswerResult> {
 	if (wired === undefined || running === undefined) throw new Error("Needs you is not running");
@@ -605,7 +611,7 @@ export async function claim(id: string, answer: NeedAnswer, from?: string | Need
 			}, engine.context());
 			if (latest === undefined) throw new Error(GONE);
 			checkReading(latest);
-			const pending = prepare?.(structuredClone(latest) as never, answer, device);
+			const pending = prepare?.(structuredClone(latest) as never, answer, device, proof);
 			if (pending !== undefined) prepared = await pending;
 			else { release(); release = undefined; } // A disabled preparer does not add an await or serialize the old claim path.
 		}
@@ -1077,6 +1083,18 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 	}
 	return result.status;
 }
+
+/**
+ * Dormant: nothing passes it to `claimAsLead` until cutover. A lead's answer to a lead that asked arrives in the claim's
+ * commit as the person's answer does (`answer:<id>`, so once, after a restart too), but not marked the person's: the
+ * project's limits hold it (15.8, 15.10), and it adds no news. A sub-chat's answer, which carries its run's submission
+ * and a relay for an ended run, is refused, so the claim rolls back and the card waits, until steering that exact run
+ * is proved.
+ */
+export const leadAnswerArrivalIn: ArriveLeadAnswerIn = async (tx, { needId, conversationId, submissionId, label, text, relay }) => {
+	if (submissionId !== undefined || relay !== undefined) throw new Error(`${needId} was asked in a sub-chat, which a lead's answer cannot reach yet: leave it for the person.`);
+	await arriveIn(tx, conversationId, { key: `answer:${needId}`, kind: "answer", ref: needId, label, ended: "was answered", text });
+};
 
 // ---- The list, as sent
 

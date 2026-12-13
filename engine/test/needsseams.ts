@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnsweredIn, leadAnsweredPart, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -1066,7 +1066,105 @@ await test("prove a device's standing, then its sight of the card as committed, 
 	});
 });
 
-// Only the relay is substituted. Takes, rolls back, concurrent claims and reopened receipts use SQLite.
+// ---- P5d1 (#1383): the device's own live proof reaches an assignment's preparation, and nothing else's. work.ts's
+// `prepareTeamCard` (P5d2) uses it for a device's Start Anyway on a team's list; engine/test/teamwork.ts tests that.
+
+await test("carry the exact device proof to an assignment's preparation only", async (t) => {
+	type LimitCard = Extract<StoredNeed, { kind: "limit" }>;
+	assert.ok(limit.kind === "limit");
+	const allow = { kind: "limit", start: true } as const;
+	const stored = (id: string): LimitCard | undefined => docs.get("pi2.needs").items[id];
+	const putLimit = async (kind: Start["kind"] = "assign") => {
+		const row = await put({ kind: "limit", projectId: "p1", conversationId: 1, callId: null,
+			start: { ...start, kind, work: kind === "assign" ? 1 : null, chat: kind === "continue" ? 3 : null }, limit: limit.limit }) as LimitCard;
+		await until("the limit card read back", () => storedNeeds().some(({ id }) => id === row.id));
+		return row;
+	};
+	/** A live proof: its standing and sight are read at each ask, so a test can lose either while the start is prepared. */
+	const live = (trace: string[]) => {
+		const state = { stands: true, sees: true };
+		const proof: NeedDeviceProof = {
+			device: "proved-device",
+			async standingIn() { trace.push("standing"); return state.stands ? undefined : "Open pi² with Face ID again."; },
+			async seesIn() { trace.push("sees"); return state.sees; },
+		};
+		return { proof, state };
+	};
+
+	await t.test("the same live proof reaches the assignment's preparer, after it is proved, and the start uses what was prepared", async () => {
+		const row = await putLimit();
+		const trace: string[] = [];
+		const { proof } = live(trace);
+		const value = { prepared: "for this card" };
+		const settled: boolean[] = [];
+		onLimitAssignment(async (_tx, card, prepared) => {
+			assert.deepEqual(card, row);
+			assert.equal(prepared, value);
+			trace.push("start");
+			return { child: 3 };
+		}, async (card, device, given) => {
+			assert.deepEqual(card, row);
+			assert.equal(device, "proved-device");
+			assert.equal(given, proof, "the very proof claim checked, not a copy or one rebuilt from the id");
+			trace.push("prepare");
+			await harness.commit(async (tx) => assert.equal(await given!.standingIn(tx), undefined));
+			return { value, async settle(committed) { settled.push(committed); } };
+		});
+		assert.deepEqual(await claim(row.id, allow, proof), {});
+		assert.deepEqual(trace, ["standing", "sees", "prepare", "standing", "standing", "sees", "start"]);
+		assert.deepEqual(settled, [true]);
+		assert.equal(stored(row.id), undefined);
+	});
+
+	await t.test("a device's id alone, or no device, prepares with no proof", async () => {
+		const seen: unknown[][] = [];
+		onLimitAssignment(async () => ({ child: 3 }), async (_card, device, given) => {
+			seen.push([device, given]);
+			return { value: undefined, async settle() {} };
+		});
+		for (const from of ["proved-device", undefined]) {
+			const row = await putLimit();
+			assert.deepEqual(await claim(row.id, allow, from), {});
+			assert.equal(stored(row.id), undefined);
+		}
+		assert.deepEqual(seen, [["proved-device", undefined], [undefined, undefined]]);
+	});
+
+	for (const lost of ["stands", "sees"] as const) await t.test(`the device's ${lost === "stands" ? "session" : "sight of the card"} lost while it is prepared: GONE, never started, settled false`, async () => {
+		const row = await putLimit();
+		const trace: string[] = [];
+		const { proof, state } = live(trace);
+		const settled: boolean[] = [];
+		onLimitAssignment(async () => assert.fail("a start whose device lost its proof never starts"), async (_card, _device, given) => {
+			assert.equal(given, proof);
+			trace.push("prepare");
+			state[lost] = false;
+			return { value: "prepared", async settle(committed) { settled.push(committed); } };
+		});
+		await assert.rejects(claim(row.id, allow, proof), { message: GONE });
+		assert.deepEqual(trace, ["standing", "sees", "prepare", "standing", ...(lost === "sees" ? ["sees"] : [])]);
+		assert.deepEqual(settled, [false]);
+		assert.deepEqual(stored(row.id), row);
+	});
+
+	await t.test("Leave, and starts that are not assignments, prepare no assignment under a proof", async () => {
+		onLimitAssignment(async () => assert.fail("not an assignment's start"), async () => assert.fail("no assignment is prepared"));
+		const trace: string[] = [];
+		const { proof } = live(trace);
+		const leave = await putLimit();
+		assert.deepEqual(await claim(leave.id, { ...allow, start: false }, proof), {});
+		assert.equal(stored(leave.id), undefined);
+		for (const kind of ["new", "continue"] as const) {
+			const row = await putLimit(kind);
+			await assert.rejects(claim(row.id, allow, proof), { message: "The parent conversation was put away." });
+			assert.deepEqual(stored(row.id), row);
+		}
+		assert.deepEqual(trace, Array.from({ length: 3 }, () => ["standing", "sees", "standing", "sees"]).flat());
+	});
+});
+
+// Only the relay is substituted, but where the dormant real arrival is tried. Takes, rolls back, concurrent claims and
+// reopened receipts use SQLite.
 const LeadWakes = defineDoc({ kind: "test.leadWakes", version: 1, scope: "session", initial: () => ({ queued: [] as Parameters<ArriveLeadAnswerIn>[1][] }), checkpointWhen: () => true });
 await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, read, preview, restart }) => {
 	const ctx = BACKGROUND_CONTEXT;
@@ -1154,6 +1252,61 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		const history = await commit((tx) => leadAnsweredIn(tx, async () => true));
 		assert.deepEqual(history, [{ need: id, kind: "decision", question: "Merge now?", askedBy: "Forge", lead, team, confirmedName: "Web", answer: "Later", at: history[0]?.at }]);
 		assert.equal((await queue()).length, 1);
+	});
+
+	// Placement of an unmarked `answer` arrival (held by limits, preview off and pause, moved by Start fresh) is
+	// wakeplacement.ts's: it reads only the item's `person` mark, never its kind or who put it.
+	await t.test("the dormant arrival gives a lead asker an unmarked answer wake once, and refuses a sub-chat's", async () => {
+		const real = (id: string | undefined, callId: string, answer: { text?: string; choice?: string } = { text: "Later" }) =>
+			claimAsLead(id, answer, caller(callId), leadAnswerArrivalIn);
+		const wakes = async () => { const doc = await read().snapshot(Wakes, ctx); return { arrived: doc?.arrived ?? {}, seen: doc?.seen ?? {} }; };
+		const shared = async () => JSON.stringify([await read().snapshot(Teams, ctx), await read().snapshot(Projects, ctx)]);
+		const storedCard = (id: string) => commit(async (tx) => { const doc = await needsIn(tx); return JSON.stringify([doc.items[id], doc.origins?.[id]]); });
+
+		const id = await ask(apiLead);
+		const { askedBy } = (await list()).find((row) => row.id === id)!;
+		const [before, others, queued] = [await shared(), (await wakes()).arrived[String(worker)], await queue()];
+		assert.equal((await wakes()).arrived[String(apiLead)], undefined);
+		const status = await real(id, "lead-asker");
+		assert.equal(status, `Answered ${id} for the person. ${askedBy} is told it was you, not the person; the person sees it in the card's history.`);
+		const key = `answer:${id}`;
+		const text = "Answered by Renamed, your lead, not by the person. Your question: “Merge now?” Its answer: Later.";
+		const once = async () => {
+			const doc = await wakes();
+			const arrived = doc.arrived[String(apiLead)];
+			assert.deepEqual(arrived, [{ key, kind: "answer", ref: id, label: `Answer to ${id}`, ended: "was answered", text, at: arrived?.[0]?.at }],
+				"exactly the lead's words, not the person's: no person, relay, news or confirmed reading");
+			assert.equal(typeof doc.seen[key], "number");
+			assert.deepEqual(doc.arrived[String(worker)], others);
+			return arrived;
+		};
+		const first = await once();
+		assert.equal(await shared(), before, "no team or project news, and no other change of either");
+		assert.deepEqual(await queue(), queued, "the stand-in relay is not used");
+		assert.equal((await receipts()).filter(({ row }) => row.need === id).length, 1);
+		assert.ok(!(await list()).some((row) => row.id === id));
+		await assert.rejects(claim(id, { kind: "question", text: "Person" }), { message: GONE });
+		await restart();
+		await boot();
+		assert.equal(await real(id, "lead-asker", unread), status, "the same call replays its receipt after reopening");
+		await assert.rejects(real(id, "another-call", { text: "Again" }), { message: GONE });
+		assert.deepEqual(await once(), first, "replay adds no second wake");
+		assert.equal((await receipts()).filter(({ row }) => row.need === id).length, 1);
+
+		const sub = await ask();
+		const [card, receiptCount, seen] = [await storedCard(sub), (await receipts()).length, Object.keys((await wakes()).seen)];
+		const workerWakes = (await wakes()).arrived[String(worker)];
+		await assert.rejects(real(sub, "sub-chat"),
+			{ message: `${sub} was asked in a sub-chat, which a lead's answer cannot reach yet: leave it for the person.` });
+		assert.equal(await storedCard(sub), card, "the card and its origin are as they were");
+		assert.ok((await list()).some((row) => row.id === sub));
+		assert.equal((await receipts()).length, receiptCount);
+		assert.deepEqual(Object.keys((await wakes()).seen), seen);
+		assert.deepEqual((await wakes()).arrived[String(worker)], workerWakes);
+		assert.deepEqual(await queue(), queued);
+		await assert.rejects(real(sub, "sub-chat"), { message: `${sub} was asked in a sub-chat, which a lead's answer cannot reach yet: leave it for the person.` },
+			"no receipt was kept, so the same call is judged again");
+		await commit((tx) => withdrawNeed(tx, sub));
 	});
 
 	await t.test("rolls back the take, origin, receipt and fixture wake together; delivery isn't clipped", async () => {

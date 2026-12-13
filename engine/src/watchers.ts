@@ -10,7 +10,7 @@ import type { Feature } from "./features.ts";
 import { McpServers, type McpToolReceipt } from "./mcp.ts";
 import { Projects, type Project } from "./projects.ts";
 import { copy } from "./reach.ts";
-import { Agents, type AgentProfile, Library } from "./state.ts";
+import { Agents, type AgentProfile, Library, type Meta } from "./state.ts";
 import { maskForDevice } from "./teamtool.ts";
 import {
 	aboveOf,
@@ -28,6 +28,7 @@ import {
 	type Team,
 	Teams,
 	type TeamsDoc,
+	wireFreshMoved,
 	wireTeamCheck,
 	wireTeamRow,
 	wireTeamsPart,
@@ -36,8 +37,8 @@ import {
 	type WorkRef,
 } from "./teams.ts";
 import { wakeAdmissionIn, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
-import { approvedFind, wakeKind, type WakeUp, Wakeups } from "./wakeups.ts";
-import { type Arrived, pruneWakeSeen, WAKE_ENTRY, Wakes, type WakesDoc } from "./wakes.ts";
+import { approvedFind, wakeKind, type WakeUp, Wakeups, wireFoundSources } from "./wakeups.ts";
+import { type Arrived, mayHaveTeamWakeScope, pruneWakeSeen, reloadWakes, WAKE_ENTRY, Wakes, type WakesDoc, wireWatcherCheck } from "./wakes.ts";
 import { type FindReceipt, takeWatcherFinds } from "./watcherfinds.ts";
 
 type OutsideOwner = { projectId: string; team: string };
@@ -281,6 +282,23 @@ export async function watcherCheckIn(tx: Tx, conversation: number, item: Arrived
 	return standing.kind === "lead" && standing.target.conversationId === conversation && validFindIn(tx, wake, receipt, standing.target);
 }
 
+// Both fences of a waiting find, wired by this engine's watcher feature: the current lead's check where a wake is placed
+// (`wireWatcherCheck`) and the move at Start fresh (`wireFreshMoved`). Until both are, main.ts places no find.
+let findFences = false;
+// A notice taken by an ordinary input's placement, a commit the wakes feature did not make: its mirror is read again.
+let noticesTaken = false;
+
+/**
+ * Whether main.ts's input placement looks for finds in the conversation of `meta`, decided with no read and no await.
+ * False is reliable: no fences yet, no project, a sub-chat, or a project with no teams record, none of which is ever a
+ * lead's destination (`wakeTargetIn`). A conversation not known yet, or teams not yet loaded, is looked at in the commit.
+ */
+export function watcherFindsMayWait(meta: Pick<Meta, "projectId" | "parent"> | undefined): boolean {
+	if (!findFences) return false;
+	if (meta === undefined) return true;
+	return meta.projectId !== undefined && meta.parent === undefined && mayHaveTeamWakeScope(meta.projectId);
+}
+
 /** Call once at actual input placement, never at enqueue or wake notification. Both ordinary inputs and wakes use it. */
 export async function placeWatcherFindsIn(tx: Tx, conversation: number, now: number): Promise<void> {
 	const standing = await wakeTargetIn(tx, conversation);
@@ -315,6 +333,7 @@ export async function placeWatcherFindsIn(tx: Tx, conversation: number, now: num
 		} catch { throw new Error(CHECK_FAILED); } // Do not log a storage diagnostic that might quote the entry.
 		wake.pending = batch.pending;
 		// Consume only notices for the runs actually given. A held run keeps its own notice.
+		if (rest.length !== waiting.length) noticesTaken = true;
 		if (rest.length > 0) arrived[conversation] = rest;
 		else delete arrived[conversation];
 	}
@@ -745,6 +764,12 @@ export const watchers: Feature = (host, engine) => {
 		}
 	});
 
+	// Last, so that a second construction is refused above before either is wired; the flag only once both are.
+	wireWatcherCheck(watcherCheckIn);
+	wireFreshMoved(watcherFindsMovedIn);
+	findFences = true;
+	let foundWired = false;
+
 	return {
 		tools: [propose],
 		toolNames: async (_access, agent, { subChat, conversationId }) => {
@@ -761,6 +786,11 @@ export const watchers: Feature = (host, engine) => {
 				owners = outsideOwners;
 			} catch { engine.log(CHECK_FAILED); } // Unknown index: every owner is looked up, never assumed safe.
 			readOutsideCalls = callsReader((id) => engine.harness().snapshot(OutsideCalls, id, engine.context()), owners);
+			// Only now may a wake-up tell a lead what it found: both fences are wired and entries can be marked as outside.
+			if (!foundWired && findFences) {
+				wireFoundSources((tx, teamId) => sourceRefusal(tx, teamId, serverName));
+				foundWired = true;
+			}
 			policyRevision = 0;
 			engine.harness().observeCommits({
 				advance: ({ changes }) => {
@@ -770,6 +800,11 @@ export const watchers: Feature = (host, engine) => {
 					}
 					if (changes.some((one) => (one.type === "document" || one.type === "document.copy") && one.record.kind === Proposals.definition.kind)) {
 						void refreshProposals(true);
+					}
+					// After the input's commit, as wakes.ts reads back a tool's commit; never inside it.
+					if (noticesTaken && changes.some((one) => one.type === "document" && one.record.kind === Wakes.definition.kind)) {
+						noticesTaken = false;
+						void reloadWakes().catch(() => engine.log(CHECK_FAILED));
 					}
 				},
 				end: () => { policyRevision = undefined; proposalView = undefined; proposalRead++; },
