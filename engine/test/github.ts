@@ -1792,6 +1792,60 @@ try {
 	assert.ok(!widgets().issues.find((one) => one.number === 4).comments.some((one: any) => one.body.includes("Fails before it writes")), "nothing was written");
 	step("a Mac request that fails after a write started says pi² could not tell and to look, with gh's line after; before a write it keeps gh's line alone");
 
+	// ---- Three takes (#1624): X, a take with no address recorded, exactly copied, so it holds at no read; C, the
+	// Worker's, five minutes after X; and the person's assignment A, eleven after X, which saw X but not C. The
+	// ordinary check gives A's way to C, which it had not seen. Weighing X's first copy as X, C gives way to X and A,
+	// having seen X long before, does not: that exception may only add a rival, never clear the ordinary one.
+	{
+		const at = Date.now(), minutes = (n: number) => new Date(at + n * 60_000).toISOString();
+		const xId = "1624000000000a01", cId = "1624000000000a02";
+		let three = 0, url = "";
+		const xBody = `Taken by Reviewer, in conversation ${reviewer}.\n\n<!-- pi2:${xId} -->`, cBody = `Taken by Worker, in conversation ${worker}.\n\n<!-- pi2:${cId} -->`;
+		changeStandIn((whole) => {
+			const repo = whole.repos["example/widgets"];
+			three = repo.next++;
+			url = `https://github.com/example/widgets/issues/${three}`;
+			const comments = [
+				{ id: "IC_x1624", author: { login: "stand-in" }, body: xBody, createdAt: minutes(-11), url: `${url}#issuecomment-x1624` },
+				{ id: "IC_xcopy1624", author: { login: "someone" }, body: xBody, createdAt: minutes(-10), url: `${url}#issuecomment-xcopy1624` },
+			];
+			repo.issues.push({ number: three, title: "Three takes", body: "Three at once.", state: "OPEN", stateReason: null, labels: [{ name: "backlog" }], url, createdAt: minutes(-12), updatedAt: minutes(-10), closedAt: null, comments, author: { login: "stand-in" } });
+		});
+		const take = (agentId: string, conversationId: number, body: string, seen: string[], result?: { url: string }) =>
+			({ action: "issue.comment" as const, args: { by: { kind: "agent", agentId, conversationId }, number: three, role: "take", body, holder: { agentId, conversationId }, seen }, at, state: "done" as const, ...(result === undefined ? {} : { result }) });
+		await offline(async (harness) => {
+			await harness.commit(async (tx) => {
+				const entry = ((await tx.doc(Github)) as unknown as GithubDoc).projects[projectId]!;
+				entry.intents[xId] = { id: xId, ...take(reviewerId, reviewer, xBody, []) };
+				entry.intents[cId] = { id: cId, ...take(workerId, worker, cBody, [`${url}#issuecomment-x1624`, `${url}#issuecomment-xcopy1624`], { url: `${url}#issuecomment-c1624` }) };
+			}, context);
+		});
+		const conversationsBefore = (await client.until("the library", () => client.events.library)).conversations.length;
+		const logged = calls().length;
+		changeStandIn((whole) => void (whole.block = [{ name: "three", match: "Taken by Worker, assigned by the person", when: "before" }]));
+		const assigning = client.call("work.act", { projectId, id: three, action: "assign", agentId: workerId });
+		assigning.catch(() => {});
+		const early = (why: string) => assert.fail(`answered before its claim: ${why}`);
+		blockedPids.push(await Promise.race([hold("three"), assigning.then(() => early("assigned"), (error: Error) => early(error.message))]));
+		// C lands after A's first read and before its claim.
+		changeStandIn((whole) => {
+			delete whole.block;
+			whole.repos["example/widgets"].issues.find((one: any) => one.number === three).comments.push({ id: "IC_c1624", author: { login: "stand-in" }, body: cBody, createdAt: minutes(-6), url: `${url}#issuecomment-c1624` });
+		});
+		letGo("three");
+		const assigned = await assigning.then(() => "assigned", (error: Error) => error.message);
+		for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.three`);
+		const issueNow = widgets().issues.find((one) => one.number === three);
+		const writes = calls().slice(logged).filter(({ args }) => args[0] === "issue" && args[1] === "edit");
+		assert.equal(assigned, `#${three} is taken by Worker, in sub-chat ${worker}`, "refused in favour of C");
+		assert.equal(issueNow.comments.at(-1).body.split("\n\n")[0], "Released: Worker did not take it after all.");
+		assert.deepEqual(writes, [], "no status written");
+		assert.deepEqual(issueNow.labels.map((label: any) => label.name), ["backlog"]);
+		// The sub-chat made before the claim (#596) is put away again, never started.
+		await client.until("the sub-chat made for it put away", () => client.events.library.conversations.length === conversationsBefore);
+		step("a take with no address, exactly copied, then two later takes: the assignment that saw it but not the other gives way to the other, and starts nothing (#1624)");
+	}
+
 	const team = "t-20000000-0000-4000-8000-000000000001";
 	let beforeReview!: string;
 	const source = (module: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", module)).href);

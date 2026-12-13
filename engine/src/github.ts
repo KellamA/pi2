@@ -2513,21 +2513,29 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			// Two takes at once: the earlier "Taken by" of another holder stands, and this one lets go.
 			const fresh = await viewIssue(project, number!);
 			const parsed = parseComments(fresh.comments, intentsOf(project), "issue", number!);
+			const now = Date.now();
+			const rivalIn = (comments: Parsed[]) => {
+				const mine = comments.findIndex((one) => one.intent?.id === claimKey);
+				// Read back before GitHub lists its own comment, the claim counts as made now.
+				const upTo = mine === -1 ? [...comments, { at: now, url: "", by, role: "take", text: "", holder: claim.args.holder as Parsed["holder"], intent: claim }] : comments.slice(0, mine + 1);
+				const held = holding(standing(upTo));
+				return held !== undefined && !sameHolder(held.holder, claim.args.holder as Parsed["holder"]) ? held : undefined;
+			};
 			// A take whose comment has exact copies names no holder at any read, yet may be another take still on its way
-			// (#1624). Here alone the first of them, the original, is weighed as that take, so that this one gives way to it
-			// rather than both holding: letting go is safe where holding is not. A release or a close that cannot be told from
-			// its copies is not weighed, which can only keep a take standing.
-			const firsts = new Set<Intent>();
-			const comments = parsed.map((one, i) => {
-				if (one.copyOf?.args.role !== "take" || firsts.has(one.copyOf)) return one;
-				firsts.add(one.copyOf);
-				return parseComment(fresh.comments![i]!, one.copyOf);
-			});
-			const mine = comments.findIndex((one) => one.intent?.id === claimKey);
-			// Read back before GitHub lists its own comment, the claim counts as made now.
-			const upTo = mine === -1 ? [...comments, { at: Date.now(), url: "", by, role: "take", text: "", holder: claim.args.holder as Parsed["holder"], intent: claim }] : comments.slice(0, mine + 1);
-			const held = holding(standing(upTo));
-			const rival = held !== undefined && !sameHolder(held.holder, claim.args.holder as Parsed["holder"]) ? held : undefined;
+			// (#1624). A second check alone weighs the first of them, the original, as that take, so that this one gives way to
+			// it rather than both holding. It only adds a rival to the ordinary check's, never clears one: weighed, it can make
+			// a later take give way to it and so stop standing in this one's way. A release or a close that cannot be told
+			// from its copies is not weighed, which can only keep a take standing.
+			let rival = rivalIn(parsed);
+			if (rival === undefined) {
+				const firsts = new Set<Intent>();
+				const comments = parsed.map((one, i) => {
+					if (one.copyOf?.args.role !== "take" || firsts.has(one.copyOf)) return one;
+					firsts.add(one.copyOf);
+					return parseComment(fresh.comments![i]!, one.copyOf);
+				});
+				if (firsts.size > 0) rival = rivalIn(comments);
+			}
 			if (rival !== undefined) {
 				await comment("lost", "release", `Released: ${names(holder.agentId)} did not take it after all.`, { holder: claim.args.holder });
 				readSoon(project);
