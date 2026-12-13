@@ -632,6 +632,37 @@ function heldAtClose(comments: Parsed[]): WorkItem["takenBy"] {
 	return holderOf(take);
 }
 
+const MARKERS = new RegExp(MARKER.source, "g");
+
+/** A recorded actor as the `Who` it names, or nothing for a shape that names none. */
+function whoOf(by: unknown): Who | undefined {
+	const one = by as Record<string, unknown> | null | undefined;
+	if (one?.kind === "person") return { kind: "person" };
+	if (one?.kind === "agent" && typeof one.agentId === "string" && one.agentId !== "" && Number.isSafeInteger(one.conversationId)) return { kind: "agent", agentId: one.agentId, conversationId: one.conversationId as number };
+	return undefined;
+}
+
+/**
+ * Who filed an issue, by pi²'s own record (#1624): a done `issue.create` intent whose marker the text carries and whose
+ * own answer named this very issue's number. A marker alone proves nothing, since anyone can copy a text: one copied
+ * from another issue, a pull request's or a comment's intent, one still unresolved, and one with no record left are the
+ * person's, as an issue filed outside pi² is. Older records, from before a create kept its evidence, count by the
+ * number they answered; records that disagree about who filed this number name nobody.
+ */
+function filerOf(issue: GhIssue, intents: Record<string, Intent>): Who {
+	const filers = new Map<string, Who>();
+	for (const [, id] of (issue.body ?? "").matchAll(MARKERS)) {
+		const intent = Object.hasOwn(intents, id!) ? intents[id!] : undefined;
+		if (intent === undefined || intent.action !== "issue.create" || intent.state !== "done") continue;
+		const number = (intent.result as { number?: unknown } | undefined)?.number;
+		if (typeof number !== "number" || !Number.isSafeInteger(number) || number !== issue.number) continue;
+		if (intent.created !== undefined && (intent.created.kind !== "issue" || intent.created.number !== number)) continue;
+		const by = whoOf(intent.args.by);
+		if (by !== undefined) filers.set(JSON.stringify(by), by);
+	}
+	return filers.size === 1 ? [...filers.values()][0]! : { kind: "person" };
+}
+
 /** An issue as a work item (3.11). */
 export function issueItem(issue: GhIssue, intents: Record<string, Intent>): WorkItem {
 	const labels = (issue.labels ?? []).map((label) => label.name);
@@ -643,7 +674,6 @@ export function issueItem(issue: GhIssue, intents: Record<string, Intent>): Work
 	const comments = parseComments(issue.comments, intents, "issue", issue.number);
 	const held = state === "in_progress" || state === "waiting" || state === "blocked";
 	const done = [...comments].reverse().find((comment) => comment.role === "done" || comment.text.startsWith("**Done.**"));
-	const filed = MARKER.exec(issue.body ?? "")?.[1];
 	const createdAt = time(issue.createdAt) ?? 0;
 	const closedHolder = state === "done" ? heldAtClose(comments) : null;
 	return {
@@ -657,7 +687,7 @@ export function issueItem(issue: GhIssue, intents: Record<string, Intent>): Work
 			.filter((comment) => !BOOKKEEPING.has(comment.role ?? "") && !(comment.role === undefined && comment.text.startsWith("**Done.**")))
 			.map((comment) => ({ at: comment.at, by: comment.by, text: comment.role === "wait" || comment.role === "block" ? comment.text.replace(/^\*\*(Waiting|Blocked):\*\*\s*/, "") : comment.text })),
 		result: state === "done" && done !== undefined ? done.text.replace(/^\*\*Done\.\*\*\s*/, "") || null : null,
-		filedBy: (filed === undefined ? undefined : (intents[filed]?.args.by as Who | undefined)) ?? { kind: "person" },
+		filedBy: filerOf(issue, intents),
 		createdAt,
 		updatedAt: time(issue.updatedAt) ?? createdAt,
 		closedAt: closed ? (time(issue.closedAt) ?? null) : null,

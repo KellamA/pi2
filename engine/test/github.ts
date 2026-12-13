@@ -294,6 +294,41 @@ try {
 		const ledger = Object.fromEntries(Object.entries(intents).map(([id, intent]) => [id, { ...intent, origin: { projectId: "p", list: "gh:example/widgets", owner: "t" } }]));
 		assert.deepEqual([held(one, ledger), held(two, ledger), held(issue(6, [take6, copied(release3, 6, 5)]), ledger)], [forgeHolds, null, forgeHolds]);
 		step("a comment is pi²'s only on the item its intent commented on, and only the comment it posted (#1624)");
+
+		// Who filed an issue: only the create that answered this very number, never the marker alone (#1624).
+		const create = (id: string, number: number, extra: Partial<Intent> = {}) => {
+			intents[id] = { id, action: "issue.create", args: { by: forge, title: "T", body: `x <!-- pi2:${id} -->` }, at: 1, state: "done", result: { number, url: `https://github.com/example/widgets/issues/${number}` }, ...extra };
+			return `*From forge, an agent of the pi² project “Widgets”.*\n\nText.\n\n<!-- pi2:${id} -->`;
+		};
+		const filer = (number: number, body: string, from = intents) => issueItem({ ...issue(number, []), body }, from).filedBy;
+		const person = { kind: "person" };
+		const filed20 = create("2000000000000020", 20, { created: { repository: { owner: "example", name: "widgets" }, kind: "issue", number: 20, author: "agent" } });
+		assert.deepEqual(filer(20, filed20), forge, "its own create, with its evidence");
+		assert.deepEqual(filer(21, filed20), person, "copied onto another issue");
+		const older22 = create("2000000000000022", 22);
+		assert.deepEqual(filer(22, older22), forge, "an older record with no evidence, by the number it answered");
+		assert.deepEqual(filer(22, `${older22.replace("Text.", "Edited on GitHub.")}`), forge, "its text edited, its marker kept, as an edit keeps it");
+		assert.deepEqual(filer(22, `> quoting ${filed20}\n\n${older22}`), forge, "another issue's marker quoted before its own");
+		const pull23 = create("2000000000000023", 23, { action: "pr.create" });
+		assert.deepEqual(filer(23, pull23), person, "a pull request's create, of the same number");
+		assert.deepEqual(filer(3, take3.body!), person, "a comment's intent, of an issue's own take");
+		const edit24 = create("2000000000000024", 24, { action: "issue.edit", result: {} });
+		assert.deepEqual(filer(24, edit24), person, "an edit's intent");
+		for (const [index, state] of (["pending", "unknown", "failed"] as const).entries()) {
+			const unresolved = create(`200000000000004${index}`, 25, { state, ...(state === "pending" ? { result: undefined } : {}) });
+			assert.deepEqual(filer(25, unresolved), person, `an unresolved create (${state})`);
+		}
+		assert.deepEqual(filer(26, "x\n\n<!-- pi2:20000000000000ff -->"), person, "no record of it");
+		assert.deepEqual(filer(27, create("2000000000000027", 27, { result: { number: "27" } })), person, "a number that is not one");
+		assert.deepEqual(filer(28, create("2000000000000028", 28, { created: { repository: { owner: "example", name: "widgets" }, kind: "pull", number: 28, author: "agent" } })), person, "evidence of another kind");
+		assert.deepEqual(filer(29, create("2000000000000029", 29, { args: { by: { kind: "agent", conversationId: 14 } } })), person, "no actor it can name");
+		create("2000000000000030", 30, { args: { by: anvil } });
+		const twice = `${create("2000000000000031", 30)}\n<!-- pi2:2000000000000030 -->`;
+		assert.deepEqual(filer(30, twice), person, "two creates of one number that disagree");
+		assert.deepEqual(filer(20, filed20, {}), person, "no ledger");
+		const checked = Object.fromEntries(Object.entries(intents).map(([id, intent]) => [id, { ...intent, origin: { projectId: "p", list: "gh:example/widgets", owner: "t" } }]));
+		assert.deepEqual([filer(20, filed20, checked), filer(21, filed20, checked), filer(22, older22, checked), filer(23, pull23, checked)], [forge, person, forge, person], "a checked list's ledger, the same rule");
+		step("an issue is pi²'s filing only by the create that answered its own number (#1624)");
 	}
 
 	// ---- A new data folder
@@ -2838,7 +2873,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const copied = repos()[bName]!.issues.find((issue) => issue.number === 11)!;
 			changeStandIn((whole) => { whole.repos[bName].issues.push({ ...copied, number: 90, title: "Copied", url: `https://github.com/${bName}/issues/90` }); });
 			await readGithubList(await resolve(bList), true);
-			assert.deepEqual(buckets()[bName].issues.find((issue: any) => issue.id === 90).filedBy, bAuthor);
+			assert.deepEqual(buckets()[bName].issues.find((issue: any) => issue.id === 90).filedBy, person, "the copy is not pi²'s filing (#1624)");
+			assert.deepEqual(buckets()[bName].issues.find((issue: any) => issue.id === 11).filedBy, bAuthor, "the issue the create answered is");
 			assert.equal(await authorOf("issue", 90), "unknown");
 			assert.equal(await authorOf("issue", 14), "unknown");
 			assert.ok(!disk().includes("\"created\":"), "the evidence stays out of the listing");
