@@ -30,6 +30,7 @@ const checkKind: Parameters<typeof defineWakeKind>[1] = {
 };
 defineWakeKind(draft.kind, checkKind);
 defineWakeKind("test-work", { ...checkKind, isCheck: false, carriesOutsideText: false });
+defineWakeKind("test-marks-finds", { ...checkKind, markFoundIn: async () => {} });
 const card = (wake: WakeUp, id: string): WakeCard => ({ ...scope, id, wakeupId: wake.id, lead, revision: wake.revision, shown: shownOf(wake), binding: wake.lastBinding });
 
 await withWakeStore(async ({ commit, preview }) => {
@@ -105,6 +106,9 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		["fractional interval", { every: 1.2 }, /must be a whole number/],
 		["unknown tell mode", { tell: "other" as WakeDraft["tell"] }, /tell must be fired or found/],
 		["found unsupported", { tell: "found" }, /cannot yet tell a lead/],
+		// Carrying outside text and marking finds is not enough: no watcher feature has started in this process.
+		["found without the watcher feature", { tell: "found", kind: "test-marks-finds" }, /cannot yet tell a lead/],
+		["found off without the watcher feature", { tell: "found", kind: "test-marks-finds", on: false }, /cannot yet tell a lead/],
 		["unregistered kind", { kind: "unregistered" }, /cannot make this kind/],
 		["invalid spec", { spec: { a: 2 } }, /Bad test spec/],
 	];

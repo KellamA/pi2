@@ -92,6 +92,7 @@ import { runningCommands } from "./running.ts";
 import { sweepRuns, useRunFolder } from "./processes.ts";
 import { dueForArchive, isArchived, isDeleted, isPutAway, migrateDeleted } from "./archive.ts";
 import { versionRequests, Versions } from "./versions.ts";
+import { placeWatcherFindsIn, watcherFindsMayWait } from "./watchers.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { cancelDestinationReportsIn } from "./reports.ts";
@@ -641,6 +642,9 @@ const harness = await Harness.open(
 			placeInput: async (tx, id, now) => {
 				await followAgent(tx, id as unknown as number);
 				await placeInput(tx, id as unknown as number, now);
+				// A lead's waiting finds from outside the project, once, after its state or catch-up and right before the input,
+				// a wake's too (watchers.ts, docs/projects.md 15.9). No read or await where no lead can have any.
+				if (watcherFindsMayWait(library.conversations[String(id)])) await placeWatcherFindsIn(tx, id as unknown as number, now);
 				// A side chat's question gets its brief in front of it (sidechat.ts, docs/projects.md 6.7); anywhere else, nothing.
 				await placeSideChatInput(tx, id as unknown as number, now);
 			},

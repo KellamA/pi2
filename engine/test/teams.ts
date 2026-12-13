@@ -36,6 +36,8 @@ import { projectTools } from "../src/projecttools.ts";
 import { AGENT_IN_FOLDER } from "../src/projectagents.ts";
 import { type AgentProfile, Agents, Library, type Meta } from "../src/state.ts";
 import { TEAM_FEATURES } from "../src/teamfeatures.ts";
+import { wakeups } from "../src/wakeups.ts";
+import { watchers } from "../src/watchers.ts";
 import { Memory } from "../src/knowledge.ts";
 import { checkWriterIn, Work } from "../src/work.ts";
 import { listNamed, projectNamed, describeDeviceAction, teamNamed, unknownListWords, wakeupNamed } from "../src/devices.ts";
@@ -122,6 +124,10 @@ assert.equal(TEAM_FEATURES[0], teams);
 assert.equal(FEATURES.indexOf(teams), FEATURES.length - TEAM_FEATURES.length, "teams' features are spread once, at the end");
 assert.ok(FEATURES.findIndex((feature) => feature.name === "github") < FEATURES.indexOf(teams), "after github, so teams' greetings come last (4.4)");
 step("teams' features are spread once into FEATURES, after github");
+assert.equal(TEAM_FEATURES.filter((feature) => feature === watchers).length, 1, "the actual watcher feature is registered once");
+assert.equal(FEATURES.filter((feature) => feature === watchers).length, 1, "and spread into FEATURES once");
+assert.equal(TEAM_FEATURES.indexOf(watchers), TEAM_FEATURES.indexOf(wakeups) + 1, "in piece 11's reserved place, after wake-ups");
+step("the watcher feature (piece 11) is registered exactly once, in its reserved place");
 
 // A phone's rows (#1462, iphone.md 4.6): the list reads on a channel, unlogged; the switch off narrows and on widens, as
 // on the Mac (the owner's answer 1); neither waits in the mailbox. On the socket the switch is the app's both ways while
@@ -2133,12 +2139,18 @@ try {
 import { join } from "node:path";
 import { FEATURES } from ${source("features.ts")};
 import { retainedTeamConversation, retainedTeamConversationIn, wireTopCheck, wireWatcher } from ${source("teams.ts")};
+import { watchers } from ${source("watchers.ts")};
 import { Agents, Library } from ${source("state.ts")};
 import { Projects } from ${source("projects.ts")};
 const folder = process.env.TEAMS_SEAMS;
 const said = (what) => appendFileSync(join(folder, "seen.jsonl"), JSON.stringify(what) + "\\n");
 const control = () => { try { return JSON.parse(readFileSync(join(folder, "control.json"), "utf8")); } catch { return {}; } };
 const mark = async (tx, id, what) => { const meta = (await tx.doc(Library)).conversations[String(id)]; if (meta !== undefined) meta.title = meta.title + " " + what; };
+// This fixture stands in for piece 11's seams itself, so the actual watcher feature, registered once, is taken out of
+// FEATURES by its identity before the engine starts; its own wiring would otherwise be refused as a second.
+const watcherAt = FEATURES.indexOf(watchers);
+if (watcherAt < 0 || FEATURES.indexOf(watchers, watcherAt + 1) >= 0) throw new Error("The actual watcher feature is not in FEATURES exactly once.");
+FEATURES.splice(watcherAt, 1);
 wireTopCheck(async (tx, projectId, agentId) => { said({ top: agentId, there: (await tx.doc(Agents)).agents[agentId] !== undefined, conversation: (await tx.doc(Projects)).projects[projectId]?.conversation ?? null, role: (await tx.doc(Agents)).agents[agentId]?.role ?? null }); return control().top === agentId ? "The test refuses this orchestrator." : undefined; });
 wireWatcher((teamId, tx) => { said({ watcher: teamId, inCommit: tx !== undefined }); return control().watcher === teamId; });
 FEATURES.push((host) => {
@@ -2523,6 +2535,7 @@ import { InboxDoc } from ${JSON.stringify(new URL("./harness/inbox.js", import.m
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 import { FEATURES } from ${source("features.ts")};
 import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams, wireWatcher } from ${source("teams.ts")};
+import { watchers } from ${source("watchers.ts")};
 import { wireProjectSpend } from ${source("projectlimits.ts")};
 import { Projects } from ${source("projects.ts")};
 import { leadSubmitGate } from ${source("wakeadmission.ts")};
@@ -2539,6 +2552,11 @@ let driven = null;
 const fileClock = () => { try { return JSON.parse(readFileSync(join(folder, "clock.json"), "utf8")).at; } catch { return null; } };
 wireFreshClock(() => driven ?? fileClock() ?? Date.now());
 let watcher, unreadableStanding;
+// This fixture stands in for piece 11's "who is a watcher" itself, so the actual watcher feature, registered once, is
+// taken out of FEATURES by its identity before the engine starts; its own wiring would otherwise be refused as a second.
+const watcherAt = FEATURES.indexOf(watchers);
+if (watcherAt < 0 || FEATURES.indexOf(watchers, watcherAt + 1) >= 0) throw new Error("The actual watcher feature is not in FEATURES exactly once.");
+FEATURES.splice(watcherAt, 1);
 wireWatcher((teamId) => {
 	if (teamId === unreadableStanding) throw new Error("The test's standing read failed.");
 	return teamId === watcher;
