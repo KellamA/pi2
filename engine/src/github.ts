@@ -44,7 +44,7 @@ import { earlierLeadIn, earlierLeadNow, SENT_BACK_TO_EARLIER, wireWorkState } fr
 import { limitError, limitRefusal } from "./projectlimits.ts";
 import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type Who } from "./projects.ts";
 import { Library } from "./state.ts";
-import { folderNow, listsOf, Teams, type TeamsDoc, teamsUnder } from "./teams.ts";
+import { folderNow, type ItemFound, listOwner, listsOf, Teams, type TeamsDoc, teamsUnder } from "./teams.ts";
 import {
 	type Call,
 	checkWorkTransition,
@@ -55,6 +55,7 @@ import {
 	syncWorkForInput,
 	unknownItem,
 	type WorkAction,
+	type WorkBackend,
 	type WorkItem,
 	type WorkListTarget,
 	type WorkState,
@@ -62,6 +63,7 @@ import {
 	WORK_TIERS,
 	Work,
 	workNews,
+	workListLabelIn,
 	workNewsText,
 	workReceipt,
 	workReceiptOf,
@@ -75,18 +77,28 @@ import { git } from "./worktrees.ts";
 export type Repository = { owner: string; name: string };
 type IntentState = "pending" | "done" | "failed" | "unknown";
 type CheckedOrigin = { projectId: string; list: string; owner: string };
-export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown; settled?: number; receipted?: true; origin?: CheckedOrigin; observationOnly?: true };
+/**
+ * A checked create's own direct answer, kept privately on its done intent and pruned with it: the repository, kind and
+ * number GitHub's reply named, and whether the intent's explicit actor was the person or an agent. Never made by a look,
+ * a recovery, a marker, a default or a settlement; `recordedGithubAuthor` alone reads it.
+ */
+type CreatedEvidence = { repository: Repository; kind: "issue" | "pull"; number: number; author: "person" | "agent" };
+export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown; settled?: number; receipted?: true; origin?: CheckedOrigin; observationOnly?: true; created?: CreatedEvidence };
 type GithubEntry = {
 	repository: Repository;
 	intents: Record<string, Intent>;
 	/** Pull requests pi² opened, by number: which conversation, for Send back. Durable: GitHub does not know it. */
 	openedBy: Record<string, { conversationId: number; at: number; origin?: CheckedOrigin }>;
 	settledThrough?: number;
+	/** A team list's ledger only: this Mac's time when the last of its intents settled, from which its 30 days count (15.6). */
+	settledAt?: number;
 };
 type ProjectGithubEntry = GithubEntry & { checked?: Record<string, GithubEntry> };
 export type GithubDoc = {
 	projects: Record<string, ProjectGithubEntry>;
 	lists?: Record<string, GithubEntry & { projectId: string; owner: string }>;
+	/** A retired team ledger's exact repository, by project and list: for old references alone, never a live list. */
+	retained?: Record<string, Record<string, { owner: string; repository: Repository }>>;
 };
 
 /** Made by the first write: with no repository ever attached, nothing is written. A plain JSON object's token, as `pi2.needs`'s. */
@@ -354,10 +366,12 @@ type ListingClock = { name: string; owner?: string; published: number; batch: nu
 const listingClocks = new Map<string, Map<string, ListingClock>>();
 let listingStart = 0;
 
+const clockKey = (name: string, owner?: string) => owner === undefined ? name : JSON.stringify([name, owner]);
+
 function listingClock(projectId: string, name: string, owner?: string) {
 	let clocks = listingClocks.get(projectId);
 	if (clocks === undefined) listingClocks.set(projectId, clocks = new Map());
-	const key = owner === undefined ? name : JSON.stringify([name, owner]);
+	const key = clockKey(name, owner);
 	let clock = clocks.get(key);
 	if (clock === undefined) clocks.set(key, clock = { name, owner, published: 0, batch: 0, full: 0, rows: new Map() });
 	return { clock, current: () => clocks.get(key) === clock };
@@ -837,14 +851,581 @@ async function checkListBindingIn(tx: Tx, site: GithubListSite): Promise<GithubL
 	return current;
 }
 
-function inListBinding<T>(site: GithubListSite, apply: (current: GithubListSite, key: string) => T): Promise<T> {
-	return commit(async (tx) => apply(await checkListBindingIn(tx, site), bindingOf(site).key));
+function inListBinding<T>(site: GithubListSite, apply: (current: GithubListSite, key: string, tx: Tx) => T): Promise<T> {
+	return commit(async (tx) => apply(await checkListBindingIn(tx, site), bindingOf(site).key, tx));
+}
+
+export type GithubItemObservation = Readonly<{ projectId: string; list: string; number: number; item: ItemFound }>;
+
+// Only an observation made here has a repository, and neither its identity nor its item can be edited.
+const observedRepositories = new WeakMap<GithubItemObservation, string>();
+
+/**
+ * One exact issue of `repository`, as GitHub gave it, from one read with nothing published: its address, number, title
+ * and state checked. Undefined only when GitHub says there is no such issue, or the number is a pull request's.
+ */
+async function exactIssue(repository: string, number: number, cwd: string): Promise<GhIssue | undefined> {
+	try {
+		const issue = json<GhIssue>(await gh(["issue", "view", String(number), "--repo", repository, "--json", ISSUE_FIELDS], checkedFolder(cwd)));
+		const url = typeof issue?.url === "string" ? URL.parse(issue.url) : null;
+		const link = url?.origin === "https://github.com" ? /^\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)$/.exec(url.pathname) : null;
+		if (issue?.number !== number || link?.[1]?.toLowerCase() !== repository.toLowerCase() || link?.[3] !== String(number)) {
+			throw new GhOutputError("GitHub did not give the requested issue or pull request's address and number.");
+		}
+		// gh can return a pull request from issue view, even with state OPEN.
+		if (link[2] === "issues") {
+			if (typeof issue.title !== "string" || !["OPEN", "CLOSED"].includes(issue.state?.toUpperCase())) {
+				throw new GhOutputError("GitHub did not give the requested issue's title and state.");
+			}
+			return issue;
+		}
+	} catch (error) {
+		// A generic "not found" may be a failure to reach the repository, not an answer about this issue.
+		if (!(error instanceof GhError && error.kind === "refused" &&
+			/^GraphQL: Could not resolve to an issue(?: or pull request)? with the number of (\d+)\.(?: \(repository\.issue\))?$/i.exec(error.said)?.[1] === String(number))) throw error;
+	}
+	return undefined;
+}
+
+/**
+ * One exact issue of `repository`, as a title and state alone: undefined only when GitHub says there is no such issue,
+ * or the number is a pull request's.
+ */
+async function viewExactIssue(repository: string, number: number, cwd: string): Promise<ItemFound | undefined> {
+	const issue = await exactIssue(repository, number, cwd);
+	if (issue === undefined) return undefined;
+	const { title, state } = issueItem(issue, {});
+	return Object.freeze({ title, state });
+}
+
+/**
+ * One exact issue of a checked list, whole, for its checked actions (P4b) to read: by the list's own repository from
+ * its own folder, with the binding checked before the read and again after it, and nothing published. What a read
+ * gave while the list was bound otherwise is not given at all. No such issue, or a pull request's number, is an
+ * unknown item; any other failure is no answer about the issue and is passed on as it is.
+ */
+async function checkedIssue(site: GithubListSite, number: number): Promise<GhIssue> {
+	if (!Number.isSafeInteger(number) || number < 1) throw unknownItem(number);
+	const current = await inListBinding(site, (current) => current);
+	const read = await exactIssue(repoName(current.repository), number, current.cwd).then((issue) => ({ issue }), (error: unknown) => ({ error }));
+	await inListBinding(site, () => {});
+	if ("error" in read) throw read.error;
+	if (read.issue === undefined) throw unknownItem(number);
+	return read.issue;
+}
+
+/** Fetch one exact issue off the mutation line without publishing a listing row. */
+export async function prepareGithubItem(site: GithubListSite, number: number): Promise<GithubItemObservation | undefined> {
+	const current = await inListBinding(site, (current) => current);
+	const repository = repoName(current.repository);
+	const item = await viewExactIssue(repository, number, current.cwd);
+	await inListBinding(site, () => {});
+	if (item === undefined) return undefined;
+	const { projectId, list } = bindingOf(current);
+	const observation = Object.freeze({ projectId, list, number, item });
+	observedRepositories.set(observation, repository);
+	return observation;
+}
+
+/** A fact, not standing: it resolves only against the exact live site checked in this transaction. */
+export async function observedGithubItemIn(tx: Tx, site: GithubListSite, observation: GithubItemObservation): Promise<ItemFound | undefined> {
+	const repository = observedRepositories.get(observation);
+	if (repository === undefined) return undefined;
+	try {
+		const { projectId, list } = bindingOf(site);
+		if (observation.projectId !== projectId || observation.list !== list || repository !== repoName(site.repository)) return undefined;
+		await checkListBindingIn(tx, site);
+		return observation.item;
+	} catch (error) {
+		if (!(error instanceof GithubListRefusal)) throw error;
+		return undefined;
+	}
+}
+
+// A team's earlier repository (15.6, "Every reference names its list"): read for an old reference, never a live site.
+// The proof that the list was this project's is its ledger in `lists`, which only an admitted write on the exact live
+// binding makes (`entryIn` beside `checkListBindingIn`, in one commit). That is provenance, not leave to read a number:
+// the reference's own trusted Mac-side owner gives that, as a check in each commit. It carries no write, listing or
+// retargeting. Once the ledger is retired its locator, copied as it was, stands in for it. Before any caller is wired:
+// the repository's stable id (piece 16).
+type RetainedLocator = { projectId: string; list: string; owner: string; repository: string };
+export type RetainedRef = Readonly<{ projectId: string; list: string; number: number }>;
+/**
+ * The caller's proof, read in the commit it is given: literally true only when an existing committed record of its own
+ * (a hand-off, say) names exactly `ref` for this caller. Never the request or the ledger alone; it makes no document.
+ */
+export type RetainedRefCheck = (tx: Tx, ref: RetainedRef) => Promise<boolean>;
+type RetainedBinding = { ref: RetainedRef; held: RetainedRefCheck; key: string };
+const retainedObservations = new WeakMap<GithubItemObservation, RetainedBinding>();
+
+async function retainedLocatorIn(tx: Tx, ref: RetainedRef, held: RetainedRefCheck): Promise<RetainedLocator> {
+	const { projectId, list } = ref;
+	// This project's own ledger of the list, else the locator its retirement kept; another project's ledger is neither.
+	const sourceOf = (doc: GithubDoc) => {
+		const ledger = Object.hasOwn(doc.lists ?? {}, list) ? doc.lists![list] : undefined;
+		if (ledger?.projectId === projectId) return ledger;
+		const kept = Object.hasOwn(doc.retained ?? {}, projectId) ? doc.retained![projectId]! : {};
+		return Object.hasOwn(kept, list) ? { ...kept[list]!, projectId } : undefined;
+	};
+	// The mirror first, so that a commit never makes pi2.github for a read.
+	if (sourceOf(mirror) === undefined) throw new GithubListRefusal(list);
+	const entry = await detachedIn(tx, projectId, list, sourceOf(await githubIn(tx)));
+	if ((await held(tx, ref)) !== true) throw new GithubListRefusal(list);
+	return { projectId, list, owner: entry.owner, repository: repoName(entry.repository) };
+}
+
+/** In the caller's commit: `entry` is this project's own record of `list`, for a team of it, and nobody holds the list now. */
+async function detachedIn<T extends { projectId: string; owner: string; repository: Repository }>(tx: Tx, projectId: string, list: string, entry: T | undefined): Promise<T> {
+	const projects = (await tx.doc(Projects)).projects;
+	const tree = await tx.doc(Teams);
+	const teams = tree.projects[projectId]?.teams ?? {};
+	const row = entry !== undefined && Object.hasOwn(teams, entry.owner) ? teams[entry.owner] : undefined;
+	if (entry?.projectId !== projectId || `gh:${repoName(entry.repository)}` !== list || !Object.hasOwn(projects, projectId) || projects[projectId]!.deletedAt !== undefined
+		|| tree.preview?.on !== true || row?.id !== entry.owner || row.projectId !== projectId) throw new GithubListRefusal(list);
+	// A list some project or team holds now is read through its live site alone.
+	if ((await listOwner(list, tx)) !== undefined) throw new GithubListRefusal(list);
+	return entry;
+}
+
+/** No shipped caller yet: one exact issue of a list this project's team had, by its own repository, from the Mac, as `held` allows. */
+export async function prepareRetainedGithubItem(projectId: string, list: string, number: number, held: RetainedRefCheck): Promise<GithubItemObservation | undefined> {
+	if (typeof projectId !== "string" || typeof list !== "string" || !Number.isSafeInteger(number) || number < 1 || typeof held !== "function") throw new GithubListRefusal(list);
+	const ref: RetainedRef = Object.freeze({ projectId, list, number });
+	const locator = JSON.stringify(await commit((tx) => retainedLocatorIn(tx, ref, held)));
+	// The data folder, not the team's folder, which may now be another repository's checkout.
+	const item = await viewExactIssue((JSON.parse(locator) as RetainedLocator).repository, number, engine!.home);
+	if (JSON.stringify(await commit((tx) => retainedLocatorIn(tx, ref, held))) !== locator) throw new GithubListRefusal(list);
+	if (item === undefined) return undefined;
+	const observation = Object.freeze({ projectId, list, number, item });
+	retainedObservations.set(observation, { ref, held, key: locator });
+	return observation;
+}
+
+/** The retained observation for exactly `ref` of `projectId`, while its locator and its own check still hold; no `gh`, no lookup by number. */
+export async function retainedGithubItemIn(tx: Tx, projectId: string, ref: Readonly<{ list: string; number: number }>, observation: GithubItemObservation): Promise<ItemFound | undefined> {
+	const bound = retainedObservations.get(observation);
+	if (bound === undefined || bound.ref.projectId !== projectId || bound.ref.list !== ref.list || bound.ref.number !== ref.number) return undefined;
+	try {
+		return JSON.stringify(await retainedLocatorIn(tx, bound.ref, bound.held)) === bound.key ? observation.item : undefined;
+	} catch (error) {
+		if (!(error instanceof GithubListRefusal)) throw error;
+		return undefined;
+	}
+}
+
+/** 15.6: a team's earlier repository's records are dropped 30 days after the last of them settled. */
+const RETIRE_AFTER_MS = 30 * 86_400_000;
+
+/**
+ * Whether a team ledger must stay at `now`, from what it holds and this engine's own work on it. Anything pi² cannot
+ * vouch for keeps it: a write pending, unknown, or failed without GitHub's refusal; a create its call has not receipted,
+ * which a replay of that call would otherwise make again; a record of another origin; a look or write still running.
+ */
+function keepsLedger(list: string, entry: NonNullable<GithubDoc["lists"]>[string], now: number): boolean {
+	const origin: CheckedOrigin = { projectId: entry.projectId, list, owner: entry.owner };
+	if (entry.projectId === "__proto__" || `gh:${repoName(entry.repository)}` !== list) return true;
+	// No time is made up from an intent, an opener or the detach. A ledger that never settled has none: piece 16's
+	// detach writer is to record a proved detach time for it, and until then it is kept.
+	const at = entry.settledAt;
+	if (typeof at !== "number" || !Number.isSafeInteger(at) || now - at < RETIRE_AFTER_MS) return true;
+	for (const intent of Object.values(entry.intents)) {
+		if (!sameOrigin(intent.origin, origin) || typeof intent.settled !== "number") return true;
+		if (CREATING.has(intent.action) && intent.receipted !== true) return true;
+		if (intent.state === "failed" ? typeof (intent.result as { error?: unknown } | undefined)?.error !== "string" : intent.state !== "done") return true;
+	}
+	if (Object.values(entry.openedBy).some((opener) => !sameOrigin(opener.origin, origin))) return true;
+	return [...locks.keys(), ...admissions.keys()].some((key) => {
+		try {
+			const parsed: unknown = JSON.parse(key);
+			return Array.isArray(parsed) && parsed[0] === entry.projectId && parsed[1] === list;
+		} catch { return false; }
+	});
+}
+
+// 3d: a detached team ledger's admitted writes still in doubt, observed by their own repository (15.6; Q5 of #1377).
+// The ledger proves only that the writes were admitted on the list's live binding once. That the repository its name
+// reaches now is still the one the team had is piece 16's stable repository id, which nothing records yet: the caller's
+// trusted check answers it in every commit, and neither the name, a request nor the ledger stands in for it.
+export type DetachedLedger = Readonly<{ projectId: string; list: string; owner: string; repository: string }>;
+/** Literally true only when the caller's own committed record approves exactly this ledger's repository now. */
+export type DetachedLedgerCheck = (tx: Tx, ledger: DetachedLedger) => Promise<boolean>;
+
+/** Pending or unknown, of the ledger's own origin, and never refused here (a refusal keeps its words as a result). */
+const inDoubt = (intent: Intent, origin: CheckedOrigin) => sameOrigin(intent.origin, origin) && (intent.state === "pending" || intent.state === "unknown") && intent.result === undefined;
+
+async function detachedLedgerIn(tx: Tx, projectId: string, list: string, approved: DetachedLedgerCheck, was?: DetachedLedger) {
+	const doc = await githubIn(tx);
+	const entry = await detachedIn(tx, projectId, list, Object.hasOwn(doc.lists ?? {}, list) ? doc.lists![list] : undefined);
+	const ledger: DetachedLedger = Object.freeze({ projectId, list, owner: entry.owner, repository: repoName(entry.repository) });
+	if ((was !== undefined && JSON.stringify(was) !== JSON.stringify(ledger)) || (await approved(tx, ledger)) !== true) throw new GithubListRefusal(list);
+	return { entry, ledger };
+}
+
+/**
+ * No caller yet, nor any schedule: look once, by the ledger's own repository from the data folder, for each of its
+ * writes still in doubt. Found, it is done, keeping a pull request's opener; a miss or a failed look leaves it as it
+ * was. Nothing is written to GitHub or tried again, nothing is listed or announced, and the list gains no standing.
+ */
+export async function reconcileDetachedGithubList(projectId: string, list: string, approved: DetachedLedgerCheck): Promise<void> {
+	if (typeof projectId !== "string" || typeof list !== "string" || typeof approved !== "function") throw new GithubListRefusal(list);
+	// The mirror first, so that a commit never makes pi2.github for this.
+	const seen = (await readMirror()).lists ?? {};
+	if (!Object.hasOwn(seen, list) || seen[list]!.projectId !== projectId) throw new GithubListRefusal(list);
+	const { site, ledger, doubts } = await commit(async (tx) => {
+		const { entry, ledger } = await detachedLedgerIn(tx, projectId, list, approved);
+		const target = Object.freeze({ project: copy((await tx.doc(Projects)).projects[projectId]!), list, owner: ledger.owner });
+		const site: GithubListSite = Object.freeze({ target, repository: Object.freeze(copy(entry.repository)), cwd: engine!.home, scope: "team" });
+		return { site, ledger, doubts: Object.values(entry.intents).filter((intent) => inDoubt(intent, { projectId, list, owner: ledger.owner })).map(copy) };
+	});
+	// Its key never matches a live binding's, so no live path takes this site; the data folder, not a team's checkout.
+	checkedSites.set(site, { projectId, list, key: JSON.stringify(["detached", ledger]) });
+	for (const intent of doubts) {
+		const key = intentLock(site, intent.id);
+		if (locks.has(key) || admissions.has(key)) continue;
+		// Before the look and in the settlement: the same ledger, still detached and approved, the same record in doubt.
+		const still = async (tx: Tx) => {
+			const { entry } = await detachedLedgerIn(tx, projectId, list, approved, ledger);
+			if (JSON.stringify(Object.hasOwn(entry.intents, intent.id) ? entry.intents[intent.id] : undefined) !== JSON.stringify(intent)) throw new GithubListRefusal(list);
+		};
+		await locked(key, async () => {
+			if (admissions.has(key)) return;
+			const found = await look(site, intent, still);
+			if (found !== undefined) await mark(site, intent.id, "done", found.result, still);
+		}).catch((error) => engine?.log("could not observe a detached list's GitHub write:", error instanceof Error ? error.message : error));
+	}
+}
+
+/** One commit, no `gh`: retire each settled, detached team ledger old enough, keeping its exact locator once. */
+async function retireListsIn(tx: Tx, now: number): Promise<string[]> {
+	const doc = await githubIn(tx);
+	const retired: string[] = [];
+	for (const [list, entry] of Object.entries(doc.lists ?? {})) {
+		// Bound means held by any project or team now, whether or not the preview is on.
+		if (keepsLedger(list, entry, now) || (await listOwner(list, tx)) !== undefined) continue;
+		const kept = Object.hasOwn(doc.retained ?? {}, entry.projectId) ? doc.retained![entry.projectId]! : undefined;
+		const before = kept !== undefined && Object.hasOwn(kept, list) ? kept[list]! : undefined;
+		// The first locator stands as it was: a later ledger of the same list for another owner or spelling stays.
+		if (before !== undefined && (before.owner !== entry.owner || repoName(before.repository) !== repoName(entry.repository))) continue;
+		if (before === undefined) {
+			doc.retained ??= {};
+			// Through the document each time: an object kept from before its assignment is not the stored one.
+			if (kept === undefined) doc.retained[entry.projectId] = {};
+			doc.retained[entry.projectId]![list] = { owner: entry.owner, repository: copy(entry.repository) };
+		}
+		delete doc.lists![list];
+		retired.push(list);
+	}
+	return retired;
+}
+
+/** No caller yet, nor any schedule: the lists whose ledgers it retired at `now`. */
+export async function retireSettledGithubLists(now = Date.now()): Promise<string[]> {
+	if (!Number.isSafeInteger(now) || now <= 0) throw new TypeError("A time to retire GitHub ledgers at must be a positive whole number.");
+	// A snapshot, not a commit: with no team ledger, pi2.github is neither made nor touched.
+	if (Object.keys((await readMirror()).lists ?? {}).length === 0) return [];
+	const retired = await commit((tx) => retireListsIn(tx, now));
+	await readMirror();
+	return retired;
 }
 
 /** No caller on the shipped paths opts in to a checked list yet. */
 export async function readGithubList(site: GithubListSite, force = false): Promise<void> {
 	const [current, key] = await inListBinding(site, (current, key) => [current, key] as const);
 	return readRepositoryListing(current.target.project, force, { site: current, key, apply: (update) => inListBinding(site, update), repeat: () => readGithubList(site, true) });
+}
+
+/**
+ * After a checked effect GitHub confirmed: the list read again at once, as `readSoon` reads a flat project's, through
+ * the checked listing alone. It never fails: a failed read leaves the listing and says why, as every listing read does,
+ * and a list bound otherwise since reads nothing. The write stands as it was answered either way.
+ */
+function readCheckedSoon(site: GithubListSite): Promise<void> {
+	return readGithubList(site, true).catch(() => {});
+}
+
+/**
+ * A checked list's issues as the listing holds them now, attributed by its own ledger alone: `current` must be the
+ * binding checked in this commit. A project's checked list shares its bucket with the flat listing, and either reader
+ * may have published there last, so every row is projected again here (`projectCached`): a row another origin
+ * published keeps its title and state, never its holder, filer or notes' authors. Undefined when it was never read.
+ */
+function checkedRows(current: GithubListSite): WorkItem[] | undefined {
+	const owner = current.scope === "team" ? current.target.owner : undefined;
+	const listing = listingFor(projectIdOf(current), repoName(current.repository), owner);
+	if (listing === undefined) return undefined;
+	return projectCached(listing, ledgerOf(current)).issues.map(({ origin: _origin, ...item }) => item);
+}
+
+const CHECKED_READ_ONLY = "This team's GitHub work list cannot be changed here yet.";
+
+/** The caller's role on a checked list, as the list owner's own committed check found it: never from a call's arguments. */
+export type GithubListRole = Readonly<{ lead: boolean }>;
+
+/**
+ * What a checked list's writes are made under (P4b2), inert until P7's owner supplies it: nothing in the engine passes
+ * one yet. With it, `apply` makes a note (P4b3) or an edit (P4b4) and refuses every other write. `checkIn` is the owner's authority, the
+ * one trusted check of committed state (P7): run in each commit that decides a transition, and again in the commit that
+ * records the result, it throws to refuse and answers the caller's role, which alone decides the table's rows the
+ * orchestrator may make, never the project's top. `appliedIn` stages what the owner keeps of the result (its news, its
+ * record of changes, whose number it may answer as `change`) in that same commit as the call's receipt, so both land
+ * or neither does. `call` is the task's, as `checkedRun` takes it. The person's own action has none, and none is made
+ * up for it: its result is staged all the same, with no receipt to keep.
+ */
+export type GithubListWriting = Readonly<{
+	call?: Call;
+	checkIn: (tx: Tx) => Promise<GithubListRole>;
+	appliedIn?: (tx: Tx, site: GithubListSite, result: { before: WorkItem | null; item: WorkItem }) => Promise<void | { change?: number }>;
+}>;
+
+/** The owner's role, run in this commit: anything but a literal true or false refuses, and nothing stands in for it. */
+async function checkedRoleIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined): Promise<boolean> {
+	if (typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
+	const role = await writing.checkIn(tx);
+	const lead = typeof role === "object" && role !== null ? role.lead : undefined;
+	if (lead !== true && lead !== false) throw new GithubListRefusal(site.target.list);
+	checkedFolder((await checkListBindingIn(tx, site)).cwd);
+	return lead;
+}
+
+// The owner's actions of 15.6: the shared transition check leaves them to the caller, so a checked list's own check
+// makes them its lead's alone, from the role the owner's check gave in the same commit, never the project's top.
+const OWNER_ACTIONS: ReadonlySet<WorkAction> = new Set<WorkAction>(["assign", "close", "reopen", "edit", "classify"]);
+function checkedOwnerRow(lead: boolean, by: Who, action: WorkAction): void {
+	if (by.kind === "agent" && !lead && OWNER_ACTIONS.has(action)) throw new Error(`Only this list's lead can ${action} its work. Tell it in your report.`);
+}
+
+/** The shared transition check on a checked list, under the role the owner's check gave in this commit (P4b3's). */
+async function checkedTransitionIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, item: WorkItem, action: WorkAction, by: Who, names?: (id: string) => string): Promise<void> {
+	const lead = await checkedRoleIn(tx, site, writing);
+	checkedOwnerRow(lead, by, action);
+	checkWorkTransition(site.target.project, item, action, by, names, lead);
+}
+
+/** The change number the owner's staging answered, if any: a positive whole number, or nothing at all. */
+function stagedChange(staged: unknown): number | undefined {
+	if (staged === undefined) return undefined;
+	const change = typeof staged === "object" && staged !== null ? (staged as { change?: unknown }).change : null;
+	if (change === undefined) return undefined;
+	if (typeof change !== "number" || !Number.isSafeInteger(change) || change < 1) throw new TypeError("A checked list's staging answered no change number.");
+	return change;
+}
+
+/**
+ * The owner's staging of a checked result, after the owner's check again, and with a task's call its receipt, in this
+ * one commit: the change number the staging answered, and the list's name as answers give it, go in the receipt.
+ */
+async function checkedAppliedIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, result: { before: WorkItem | null; item: WorkItem }, receipt: Parameters<typeof workReceipt>[2]): Promise<void> {
+	await checkedRoleIn(tx, site, writing);
+	const change = stagedChange(await writing!.appliedIn?.(tx, site, copy(result)));
+	const call = writing!.call;
+	if (call === undefined) return;
+	const { listName } = await workListLabelIn(tx, site.target);
+	await checkedWorkReceiptIn(tx, site, call, { ...receipt, ...(change === undefined ? {} : { change }), ...(listName === undefined ? {} : { listName }) });
+}
+
+const NOTE_STEP = "note";
+// A person's note GitHub took whose result could not be staged: a new attempt would post it again, so say so, in fixed
+// words with nothing of what failed. A list's own refusal keeps its words, and gains a warning that names nothing.
+const NOTE_UNRECORDED = "GitHub took the note, but pi² could not record it. Check the repository before posting again.";
+const NOTE_MAY_HAVE_POSTED = "GitHub may have taken the note already: check the repository before posting again.";
+
+/**
+ * A task's call that answered already: its own receipt of this exact list and item, after the owner's check, and
+ * nothing else. A receipt of another list, one kept without a list, or of another item is refused. Undefined: none.
+ */
+async function checkedReceipt(site: GithubListSite, call: Call, id: number): Promise<WorkItem | undefined> {
+	const kept = await workReceiptOf(call);
+	if (kept === undefined) return undefined;
+	if (kept.list !== site.target.list) throw new Error(PERMISSION_CHANGED);
+	if (kept.refused !== undefined) throw new Error(kept.refused);
+	const item = kept.item;
+	if (item == null || item.id !== id) throw new Error(PERMISSION_CHANGED);
+	return copy(item);
+}
+
+/**
+ * The staging of a write GitHub confirmed, with a task's call its receipt. A task's call run again stages it then; a
+ * person's new attempt would make the write again, so its failure says GitHub took it, in the action's fixed words.
+ */
+async function stageConfirmed(site: GithubListSite, writing: GithubListWriting, result: { before: WorkItem; item: WorkItem }, unrecorded: string, mayHave: string): Promise<void> {
+	try {
+		await commit((tx) => checkedAppliedIn(tx, site, writing, result, { item: result.item }), writing.call);
+	} catch (error) {
+		if (writing.call !== undefined) throw error;
+		if (!(error instanceof GithubListRefusal)) throw new Error(unrecorded);
+		error.message = `${error.message} ${mayHave}`;
+		throw error;
+	}
+}
+
+/**
+ * A note on a checked list (P4b3), one of the two writes its backend makes yet. The owner's check and the exact binding come
+ * first, before any read; a task's call that answered already is given its own receipt of this exact list after that
+ * check, and nothing else: a receipt of another list, or one kept without a list, is refused. Otherwise the issue is
+ * read whole and exact (`checkedIssue`), never from the listing, and its transition checked in a commit under the role
+ * the owner's check gives there. The comment is one step of `checkedRun`, pinned to this binding and checked again by
+ * the owner before admission and dispatch; a call run again observes its recorded comment, never sends it twice, and
+ * stops on any doubt or on arguments other than those recorded. Only once GitHub confirmed it is the result staged with
+ * its receipt (`checkedAppliedIn`), and only then is the list read again; a person's note whose staging then fails says
+ * GitHub took it, since nothing runs it again for them. The item is the issue read without this
+ * call's own comment, with the note as posted, so a call run again neither counts it twice nor posts new words as old.
+ */
+async function checkedNote(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	const text = args.text;
+	if (typeof text !== "string" || text.trim() === "") throw new Error("text must say what to note");
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	const call = writing.call;
+	await commit((tx) => checkedRoleIn(tx, site, writing));
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	const issue = await checkedIssue(site, id);
+	const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(NOTE_STEP);
+	const read = own === undefined ? issue : { ...issue, comments: (issue.comments ?? []).filter((comment) => MARKER.exec(comment.body ?? "")?.[1] !== own) };
+	await readMirror();
+	const before = await commit(async (tx) => {
+		const item = issueItem(read, ledgerOf(site).intents);
+		await checkedTransitionIn(tx, site, writing, item, "note", by, agentName);
+		return item;
+	});
+	const posted = (intent: string) => compose(site.target.project, by, text, intent);
+	const after = workTransition(before, id, "note", by, { text: plain(posted(own ?? "0".repeat(16))) }, Date.now());
+	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, before, "note", by, agentName));
+	await step(site, NOTE_STEP, "issue.comment", (intent) => ({ number: id, role: "note", by: copy(by), body: posted(intent), summary: `commenting on #${id}` }));
+	// A task's call run again finds its comment and stages it then; a person's new attempt would post another.
+	await stageConfirmed(site, writing, { before, item: after }, NOTE_UNRECORDED, NOTE_MAY_HAVE_POSTED);
+	await readCheckedSoon(site);
+	return copy(after);
+}
+
+const EDIT_STEP = "edit";
+const EDIT_UNRECORDED = "GitHub took the edit, but pi² could not record it. Check the issue before editing it again.";
+const EDIT_MAY_HAVE_POSTED = "GitHub may have taken the edit already: check the issue before editing it again.";
+
+/**
+ * An edit on a checked list (P4b4), under the note's rules: the shapes and limits of what is given, the owner's check
+ * (an agent only as the list's lead) and the exact binding first, before any read; a call that answered already gets
+ * its own receipt alone; the issue read whole and exact; the edit one step of `checkedRun`; staging and receipt in one
+ * commit once GitHub confirmed it, and only then the list read again. The words are the flat edit's: the title and the
+ * text as given, made public, the text between the line and the marker pi² filed it with, and nothing written when
+ * neither would change.
+ *
+ * That no-op is real only for a call with no claim of its edit, in its task or its list's ledger. Once claimed, a
+ * call run again is always the claimed step, observed and never sent again, even when the issue already reads as
+ * asked (its own edit, landed with its answer lost): the words are made again from the issue as it is now and must be
+ * the very ones recorded, so a later edit or other words stop unconfirmed, and a write in doubt is looked for, never
+ * taken as done. What the issue said before is kept on the intent as `was`, so a call run again stages the change it
+ * made rather than none; the item staged and answered is the issue with the words as posted.
+ */
+async function checkedEdit(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	// The shapes and limits of what is given, as the flat edit checks them, on a stand-in item before any check or read.
+	workTransition({ id, title: "-", text: "", state: "open", tier: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: null }, id, "edit", by, args, 0);
+	const call = writing.call;
+	checkedOwnerRow(await commit((tx) => checkedRoleIn(tx, site, writing)), by, "edit");
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	const issue = await checkedIssue(site, id);
+	const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(EDIT_STEP);
+	await readMirror();
+	const { now, claimed, was } = await commit(async (tx) => {
+		const now = issueItem(issue, ledgerOf(site).intents);
+		await checkedTransitionIn(tx, site, writing, now, "edit", by, agentName);
+		if (call === undefined) return { now, claimed: false, was: undefined };
+		const recorded = intentOf(entryOf(await githubIn(tx), site), site, own!);
+		const kept = recorded?.args.was as { title?: unknown; text?: unknown } | undefined;
+		return {
+			now,
+			claimed: recorded !== undefined || Object.hasOwn((await tx.doc(GithubCall, call.api.taskId)).steps, EDIT_STEP),
+			was: typeof kept?.title === "string" && typeof kept.text === "string" ? { title: kept.title, text: kept.text } : undefined,
+		};
+	});
+	// The flat edit's words, from the issue as it is now.
+	const body = issue.body ?? "";
+	const asked = workTransition(now, id, "edit", by, args, 0);
+	const head = AGENT_LINE.exec(body)?.[0] ?? "";
+	const tail = MARKER.exec(body)?.[0];
+	const edited = publicText(`${head}${asked.text}${tail === undefined ? "" : `\n\n${tail}`}`);
+	const title = publicText(asked.title);
+	const asPosted = (from: WorkItem) => {
+		const item: WorkItem = { ...copy(from), title, text: plain(edited) };
+		if (JSON.stringify(item) !== JSON.stringify(from)) item.updatedAt = Date.now();
+		return item;
+	};
+	if (!claimed && title === now.title && edited === body) {
+		// A real no-op: nothing sent, so nothing to read again, and a failed staging is no word about GitHub.
+		const item = asPosted(now);
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: now, item }, { item }), call);
+		return copy(item);
+	}
+	const before = was === undefined ? now : { ...now, ...was };
+	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, now, "edit", by, agentName));
+	// Claimed, `was` is the record's own, or none, which no recorded edit matches.
+	await step(site, EDIT_STEP, "issue.edit", () => ({ number: id, role: "edit", by: copy(by), title, body: edited, was: claimed ? was : { title: now.title, text: now.text }, summary: `editing #${id}` }));
+	const item = asPosted(before);
+	await stageConfirmed(site, writing, { before, item }, EDIT_UNRECORDED, EDIT_MAY_HAVE_POSTED);
+	await readCheckedSoon(site);
+	return copy(item);
+}
+
+/**
+ * The read side of a checked list's backend (P4b1), no caller yet: `list` and `show` on the exact list the target names,
+ * as it is bound now, never the project's top repository. The target is resolved again and must name the same owner;
+ * every answer is made in a commit that proves that binding again, after the last read. `list` reads through the
+ * checked listing (`readGithubList`), which alone publishes, with its own failure state and note (`githubListNote`).
+ * `show` reads the exact issue (`checkedIssue`) and publishes nothing, so a late read never lands over a newer or absent
+ * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
+ * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
+ * through `show`, so no stale row decides one. A note (`checkedNote`) and an edit (`checkedEdit`) are made under
+ * `writing` alone; every other write, finishing and assignment come later, and are refused here with no check or read,
+ * as a note or an edit is without `writing`.
+ */
+function githubListBackend(writing?: GithubListWriting): WorkBackend {
+	const siteOf = async (target: WorkListTarget) => {
+		const site = await commit((tx) => resolveGithubListIn(tx, target.project?.id, target.list));
+		if (site.target.owner !== target.owner) throw new GithubListRefusal(target.list);
+		return site;
+	};
+	const answer = async <T>(site: GithubListSite, read: (current: GithubListSite) => T) => {
+		await readMirror();
+		return inListBinding(site, read);
+	};
+	const stale = async <T>(site: GithubListSite, error: unknown, kept: (current: GithubListSite) => T | undefined): Promise<T> => {
+		if (!(error instanceof GhError)) throw error;
+		const found = await answer(site, kept);
+		if (found === undefined) throw error;
+		return found;
+	};
+	return {
+		list: async (target, { states: wanted }) => {
+			const site = await siteOf(target);
+			const rows = (current: GithubListSite) => checkedRows(current)?.filter((item) => wanted === undefined || wanted.includes(item.state));
+			try {
+				await readGithubList(site);
+			} catch (error) {
+				return stale(site, error, rows);
+			}
+			return answer(site, (current) => rows(current) ?? []);
+		},
+		show: async (target, id, finishing) => {
+			if (finishing !== undefined) throw new Error(CHECKED_READ_ONLY);
+			const site = await siteOf(target);
+			let issue: GhIssue;
+			try {
+				issue = await checkedIssue(site, id);
+			} catch (error) {
+				return stale(site, error, (current) => checkedRows(current)?.find((item) => item.id === id));
+			}
+			return answer(site, (current) => issueItem(issue, ledgerOf(current).intents));
+		},
+		apply: async (target, action, id, by, args) => {
+			if ((action !== "note" && action !== "edit") || typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
+			return (action === "note" ? checkedNote : checkedEdit)(await siteOf(target), id, by, args, writing);
+		},
+	};
 }
 
 /** The checked note, for a later list consumer. No flat event or note reads checked status. */
@@ -974,23 +1555,198 @@ const byNumber = { issues: (a: ListedItem, b: ListedItem) => b.id - a.id, pulls:
 const closedState = (item: WorkItem) => item.state === "done" || item.state === "dropped";
 /** The most a question for closed or changed items answers; a read that meets it reads everything instead. */
 const LIST_LIMIT = 200;
+/** The most the question for open issues answers. */
+const OPEN_ISSUES_LIMIT = 1000;
+
+// ---- What a checked read saw open, for a work-list wake-up (15.8, #1389)
+
+// Only a checked read asks for labels where it did not already: on its open pull requests, whole and incremental, and on
+// its incremental open issues; its whole open issues already have them. Labels are read here alone, never into a row.
+const pullFieldsOf = (source: ListingSource) => source.checked ? `${PULL_FIELDS},labels` : PULL_FIELDS;
+const openIssueFieldsOf = (source: ListingSource) => source.checked ? "number,labels" : "number";
+/** gh asks for an item's first 100 labels and does not say whether there were more, so 100 may be a page cut short. */
+const LABELS_SEEN = 100;
+/** GitHub's own id of a label (`LA_…`, or an older `MDU6…`), opaque and never its name. */
+const LABEL_ID = /^[A-Za-z0-9_=+/-]{1,200}$/;
+
+/** An item open when a checked read asked: its kind, its number, and its labels' ids when every one was answered. */
+export type OpenSeen = Readonly<{ kind: "issue" | "pull"; number: number; labels?: readonly string[] }>;
+/** What one checked read saw open. `labels` is false when any item's labels could not all be told: it then has none. */
+export type OpenObservation = Readonly<{ items: readonly OpenSeen[]; labels: boolean }>;
+
+/**
+ * What a checked read's own open answers say is open, for #1389's wake-ups, taken from the answers as gh gave them and
+ * not from any row. Undefined when the numbers cannot be told whole: an answer that is not a list, a number that is not
+ * an issue's, one number twice (issues and pull requests share them), or as many as the question's limit, which may be
+ * cut short; then nothing in it counts. An item whose labels are missing, malformed or perhaps cut short has no `labels`,
+ * never names in place of ids, and the observation says its labels are not whole.
+ */
+export function openObservation(issues: unknown, pulls: unknown): OpenObservation | undefined {
+	if (!Array.isArray(issues) || !Array.isArray(pulls) || issues.length >= OPEN_ISSUES_LIMIT || pulls.length >= LIST_LIMIT) return undefined;
+	const numbers = new Set<number>();
+	const items: OpenSeen[] = [];
+	let whole = true;
+	for (const [kind, answers] of [["issue", issues], ["pull", pulls]] as const) {
+		for (const answer of answers as unknown[]) {
+			const number = (answer as { number?: unknown } | null)?.number;
+			if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 || numbers.has(number)) return undefined;
+			numbers.add(number);
+			const labels = labelIds((answer as { labels?: unknown }).labels);
+			if (labels === undefined) whole = false;
+			items.push(Object.freeze(labels === undefined ? { kind, number } : { kind, number, labels }));
+		}
+	}
+	return Object.freeze({ items: Object.freeze(items), labels: whole });
+}
+
+function labelIds(labels: unknown): readonly string[] | undefined {
+	if (!Array.isArray(labels) || labels.length >= LABELS_SEEN) return undefined;
+	const ids = new Set<string>();
+	for (const label of labels as unknown[]) {
+		const id = (label as { id?: unknown } | null)?.id;
+		if (typeof id !== "string" || !LABEL_ID.test(id) || ids.has(id)) return undefined;
+		ids.add(id);
+	}
+	return Object.freeze([...ids].sort());
+}
+
+// Kept in memory only, never on disk or in a row: by the clock the read published on (a detach or a change of the
+// repository retires the clock, and these with it) and by the read's exact binding.
+type OpenCapture = { ordinal: number; open?: OpenObservation };
+const openCaptures = new WeakMap<ListingClock, Map<string, OpenCapture>>();
+
+/** Whether the read started at `ordinal` is still the listing's newest word: no later read or single row published since. */
+function newestOn(clock: ListingClock, ordinal: number): boolean {
+	return clock.batch === ordinal && [...clock.rows.values()].every((stamp) => stamp <= ordinal);
+}
+
+/** After a checked read's publication committed: what it saw open, or that it could not tell, while it is the newest. */
+function keepOpen(clock: ListingClock, ordinal: number, current: () => boolean, key: string, open: OpenObservation | undefined): void {
+	if (!current() || !newestOn(clock, ordinal)) return;
+	let kept = openCaptures.get(clock);
+	if (kept === undefined) openCaptures.set(clock, kept = new Map());
+	kept.set(key, { ordinal, open });
+}
+
+/** `ok` only with a whole observation from the newest read of this exact binding; otherwise one of two fixed words. */
+export type GithubOpenRead = Readonly<{ state: "ok"; open: OpenObservation }> | Readonly<{ state: "partial" | "failed" }>;
+const OPEN_PARTIAL: GithubOpenRead = Object.freeze({ state: "partial" });
+const OPEN_FAILED: GithubOpenRead = Object.freeze({ state: "failed" });
+
+/**
+ * What is open on a checked list, for a work-list wake-up (15.8, #1389), no caller yet. It reads as `work list` does,
+ * at most once a minute and joined to a read under way, and never reads again to fill a gap: within the minute it
+ * answers from the last checked read of this exact binding only if that read is still the newest on its listing. A
+ * flat read or a single row since, a read that could not tell every number, or none at all is `partial`; a failed
+ * read is `failed` until a later one succeeds. A binding lost or changed is refused, as `readGithubList` refuses it.
+ */
+export function readGithubOpen(site: GithubListSite): Promise<GithubOpenRead> {
+	return afterOpenRead(site, (_tx, _current, open) => open);
+}
+
+/**
+ * The one coalesced read, then one commit that checks the exact binding again and judges, from the binding as it is
+ * there (never the caller's copy of the project), whether the read's observation is still the newest: `judge` runs
+ * in that same commit, so what it reads of the journal is as current as the observation it is given.
+ */
+async function afterOpenRead<T>(site: GithubListSite, judge: (tx: Tx, current: GithubListSite, open: GithubOpenRead) => T | Promise<T>): Promise<T> {
+	let failed = false;
+	try {
+		await readGithubList(site);
+	} catch (error) {
+		if (error instanceof GithubListRefusal) throw error;
+		failed = true;
+	}
+	return inListBinding(site, (current, key, tx) => {
+		const { target, scope, repository } = current;
+		if (failed || checkedStates.has(key)) return judge(tx, current, OPEN_FAILED);
+		const clock = listingClocks.get(target.project.id)?.get(clockKey(repoName(repository), scope === "team" ? target.owner : undefined));
+		const kept = clock === undefined ? undefined : openCaptures.get(clock)?.get(key);
+		return judge(tx, current, kept?.open !== undefined && newestOn(clock!, kept.ordinal) ? Object.freeze({ state: "ok" as const, open: kept.open }) : OPEN_PARTIAL);
+	});
+}
+
+// ---- A checked list's open items as a work-list wake-up's snapshot (15.8, #1389), for its GitHub adapter
+//
+// Inert: nothing here registers a kind, judges a lead's reach or decides who may bind a list; the adapter that calls
+// these owns all of that, and checks its own standing in its own commits. What is given is the shape of #1389's
+// `WorkSnapshot` and nothing more. Gates left to their owners, and not claimed here:
+// - Identity is this engine's checked binding (project, owner, list id, the repository's name as GitHub spells it,
+//   folders), not GitHub's stable repository id: a repository renamed or moved under the same name is not told apart
+//   until piece 16 stores that id and this binding takes it.
+// - An opener is only pi²'s own direct create evidence (`recordedGithubAuthor`). GitHub's author association, and so
+//   "collaborator" and "outside", is not read here: that is piece 7's, and until it supplies it an item has no opener.
+// - A label's actor is never told (no reliable structured provenance is read), so it is left out, which reads as unknown.
+
+type GithubWorkAttribution = Readonly<{ recorded: "person" | "agent" }>;
+/** One open item: its kind and number, pi²'s own record of who opened it if any, and its labels' ids when asked for. */
+export type GithubWorkRow = Readonly<{ kind: "issue" | "pull"; number: number; opener?: GithubWorkAttribution; labels?: readonly Readonly<{ id: string }>[] }>;
+export type GithubWorkSnapshot = Readonly<{ state: "complete"; rows: readonly GithubWorkRow[] }> | Readonly<{ state: "partial" | "failed" }>;
+const WORK_PARTIAL: GithubWorkSnapshot = Object.freeze({ state: "partial" });
+const WORK_FAILED: GithubWorkSnapshot = Object.freeze({ state: "failed" });
+const RECORDED: Readonly<Record<"person" | "agent", GithubWorkAttribution>> = Object.freeze({ person: Object.freeze({ recorded: "person" }), agent: Object.freeze({ recorded: "agent" }) });
+
+/**
+ * An opaque digest of the checked site's exact binding, checked again in the caller's own transaction `tx` (no commit
+ * of its own): the same while the project, owner, list, repository and folders it was resolved with are, and refused
+ * with `GithubListRefusal`, as `resolveGithubListIn` refuses, once any has changed or for an object it did not make.
+ */
+export async function githubWorkSiteDigestIn(tx: Tx, site: GithubListSite): Promise<string> {
+	await checkListBindingIn(tx, site);
+	return createHash("sha256").update(JSON.stringify(["pi2.github.workSite", 1, bindingOf(site).key])).digest("hex");
+}
+
+/**
+ * What is open on a checked list, as a work-list wake-up's snapshot: from `readGithubOpen`'s one coalesced read (at most
+ * once a minute, never again to fill a gap), judged in one commit with the binding checked again there and pi²'s own
+ * committed record of who opened each item, indexed once. `failed` for a read that failed or a binding lost, changed
+ * or never checked; `partial` for an observation not whole or no longer the newest, or, with `labels`, any item whose
+ * labels could not all be told. Without `labels` no row has any. Never a title, a name, a login, an error or a path.
+ */
+export async function readGithubWorkSnapshot(site: GithubListSite, { labels }: Readonly<{ labels: boolean }>): Promise<GithubWorkSnapshot> {
+	try {
+		return await afterOpenRead(site, async (tx, current, read): Promise<GithubWorkSnapshot> => {
+			if (read.state !== "ok") return read.state === "partial" ? WORK_PARTIAL : WORK_FAILED;
+			if (labels === true && !read.open.labels) return WORK_PARTIAL;
+			// The origin from the binding checked in this commit, never from the caller's site or its project.
+			const { projectId, list } = bindingOf(current);
+			const evidence: EvidenceSite = { projectId, list, owner: current.target.owner, repository: current.repository };
+			// The committed journal, read only where the mirror has a ledger to read, so that a read never makes pi2.github.
+			const authorOf = evidenceEntries(mirror, evidence).length === 0 ? () => "unknown" as const : recordedAuthorsOf(await githubIn(tx), evidence);
+			const rows = read.open.items.map(({ kind, number, labels: ids }) => {
+				const author = authorOf(kind, number);
+				return Object.freeze({
+					kind, number,
+					...(author === "unknown" ? {} : { opener: RECORDED[author] }),
+					...(labels === true ? { labels: Object.freeze(ids!.map((id) => Object.freeze({ id }))) } : {}),
+				});
+			});
+			return Object.freeze({ state: "complete" as const, rows: Object.freeze(rows) });
+		});
+	} catch {
+		return WORK_FAILED;
+	}
+}
 
 /**
  * Everything the listing holds, read again (#599): four questions, asked together, so a read takes as long as the
  * slowest of them rather than all four one after another. The closed ones come brief (`ISSUE_BRIEF`, `PULL_BRIEF`).
  */
-async function readWhole(source: ListingSource, began: number): Promise<ListingRows> {
+async function readWhole(source: ListingSource, began: number): Promise<ListingRows & { open?: OpenObservation }> {
 	const { name } = source;
 	const cwd = source.cwd();
 	const since = new Date(began - CLOSED_FOR_MS).toISOString().slice(0, 10);
 	const [openIssues, closedIssues, openPulls, closedPulls] = await listAnswers([
-		listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", ISSUE_FIELDS], cwd),
+		listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", String(OPEN_ISSUES_LIMIT), "--json", ISSUE_FIELDS], cwd),
 		listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "closed", "--search", `closed:>=${since}`, "--limit", String(LIST_LIMIT), "--json", ISSUE_BRIEF], cwd),
-		listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", PULL_FIELDS], cwd),
+		listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", pullFieldsOf(source)], cwd),
 		listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "closed", "--search", `closed:>=${since}`, "--limit", String(LIST_LIMIT), "--json", PULL_BRIEF], cwd),
 	] as const, source.checked);
+	// Private to the read's answer, for a later publication; never a row's.
+	const observed = source.checked ? { open: openObservation(openIssues, openPulls) } : {};
 	const { intents, openedBy, origin } = await source.ledger();
 	return {
+		...observed,
 		issues: [...openIssues.map((issue) => checkedRow(issueItem(issue, intents), origin)), ...closedIssues.map((issue): ListedItem => checkedRow({ ...issueItem(issue, intents), partial: true }, origin))].sort(byNumber.issues),
 		pulls: [...openPulls.map((pull) => checkedRow(pullOf(pull, intents, openedBy), origin)), ...closedPulls.map((pull): ListedPull => checkedRow({ ...pullOf(pull, intents, openedBy), partial: true }, origin))].sort(byNumber.pulls),
 	};
@@ -1003,16 +1759,16 @@ async function readWhole(source: ListingSource, began: number): Promise<ListingR
  * Undefined when only a whole read can tell: more changed than one answer holds, GitHub would not take the question,
  * or an issue opened or closed that the question for changes has not seen yet.
  */
-async function readChanges(source: ListingSource, since: number, began: number, clock: ListingClock): Promise<(ListingRows & { fetched: Set<string>; expired: Set<string>; snapshot: number }) | undefined> {
+async function readChanges(source: ListingSource, since: number, began: number, clock: ListingClock): Promise<(ListingRows & { fetched: Set<string>; expired: Set<string>; snapshot: number; open?: OpenObservation }) | undefined> {
 	const { name } = source;
 	const cwd = source.cwd();
 	const changed = `updated:>=${searchTime(since - SEARCH_LAG_MS)}`;
 	let answers: [{ number: number }[], GhIssue[], GhPull[], GhPull[]];
 	try {
 		answers = await listAnswers([
-			listJson<{ number: number }[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", "number"], cwd),
+			listJson<{ number: number }[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", String(OPEN_ISSUES_LIMIT), "--json", openIssueFieldsOf(source)], cwd),
 			listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "all", "--search", changed, "--limit", String(LIST_LIMIT), "--json", ISSUE_FIELDS], cwd),
-			listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", PULL_FIELDS], cwd),
+			listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", pullFieldsOf(source)], cwd),
 			// Whole, as the changed issues are: few change between two reads, and one merged a moment ago may be open on the page.
 			listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "closed", "--search", changed, "--limit", String(LIST_LIMIT), "--json", PULL_FIELDS], cwd),
 		] as const, source.checked);
@@ -1022,6 +1778,8 @@ async function readChanges(source: ListingSource, since: number, began: number, 
 	}
 	const [openNow, changedIssues, openPulls, closedPulls] = answers;
 	if (changedIssues.length >= LIST_LIMIT || closedPulls.length >= LIST_LIMIT) return undefined;
+	// From the raw open answers alone, never from the cached rows they are merged into below.
+	const observed = source.checked ? { open: openObservation(openNow, openPulls) } : {};
 	const ledger = await source.ledger();
 	const current = source.current();
 	if (current === undefined) return undefined;
@@ -1049,7 +1807,7 @@ async function readChanges(source: ListingSource, since: number, began: number, 
 		fetched.add(`p${pull.number}`);
 		pulls.set(pull.number, checkedRow(pullOf(pull, intents, openedBy), origin));
 	}
-	return { issues: [...issues.values()].sort(byNumber.issues), pulls: [...pulls.values()].sort(byNumber.pulls), fetched, expired, snapshot };
+	return { issues: [...issues.values()].sort(byNumber.issues), pulls: [...pulls.values()].sort(byNumber.pulls), fetched, expired, snapshot, ...observed };
 }
 
 /**
@@ -1161,7 +1919,10 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 			if (checked === undefined && !sameRepository(liveRepository, repository)) return;
 			// Main accepts a case-only rename at this point, then prunes by the exact spelling on save.
 			const pruneOldSpelling = checked === undefined && repoName(liveRepository!) !== name;
-			if ((checked === undefined ? publish() : await checked.apply(publish)) || pruneOldSpelling) {
+			const published = checked === undefined ? publish() : await checked.apply(publish);
+			// Committed by now; anything published since has made this read no longer the newest, and it then keeps nothing.
+			if (published && checked !== undefined) keepOpen(clock, ordinal, current, key, read.open);
+			if (published || pruneOldSpelling) {
 				const saving = saveListings();
 				if (saving !== undefined) await saving;
 			}
@@ -1169,6 +1930,8 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 			if (owner === undefined) writeAttempt.exit(() => void reconcileAll(checked?.site ?? project));
 		} catch (error) {
 			if (checked !== undefined) {
+				// A failed or stale read leaves no earlier read's observation standing for this binding.
+				openCaptures.get(clock)?.delete(key);
 				if (!(error instanceof GithubListRefusal)) await checked.apply(() => { failed(error); });
 			} else {
 				engine?.log("could not read GitHub for project", project.id, error instanceof Error ? error.message : error);
@@ -1306,8 +2069,8 @@ async function checkedIntentIn(tx: Tx, site: GithubListSite, id: string, check?:
 	checkedFolder((await checkListBindingIn(tx, site)).cwd);
 }
 
-async function look(site: JournalSite, intent: Intent): Promise<{ result: unknown } | undefined> {
-	if (isChecked(site)) await commit((tx) => checkedIntentIn(tx, site, intent.id));
+async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promise<void>): Promise<{ result: unknown } | undefined> {
+	if (isChecked(site)) await commit((tx) => still?.(tx) ?? checkedIntentIn(tx, site, intent.id));
 	const { repo, cwd } = journalCommand(site);
 	const args = intent.args;
 	const has = (body: string | undefined) => body?.includes(marker(intent.id)) === true;
@@ -1360,14 +2123,91 @@ async function look(site: JournalSite, intent: Intent): Promise<{ result: unknow
 	}
 }
 
-/** Mark intent `id` of the project; done keeps what it made, and a pull request's opener (3.11). */
-async function mark(site: JournalSite, id: string, state: IntentState, result?: unknown): Promise<void> {
+const CREATED_KIND: Partial<Record<WriteKind, CreatedEvidence["kind"]>> = { "issue.create": "issue", "pr.create": "pull" };
+
+/**
+ * The evidence a checked create's own successful command gives, or nothing: its reply must name, on github.com, the
+ * site's repository, the intent's kind and the number it answered, and the stored pending intent must name its actor.
+ */
+function directEvidence(site: JournalSite, intent: Intent, result: unknown): CreatedEvidence | undefined {
+	const kind = CREATED_KIND[intent.action];
+	if (!isChecked(site) || kind === undefined || intent.state !== "pending" || intent.observationOnly === true || intent.origin === undefined) return undefined;
+	const by = intent.args.by as Record<string, unknown> | null | undefined;
+	const author = by?.kind === "person" ? "person"
+		: by?.kind === "agent" && typeof by.agentId === "string" && by.agentId !== "" && Number.isSafeInteger(by.conversationId) ? "agent" : undefined;
+	const { number, url } = (result ?? {}) as { number?: unknown; url?: unknown };
+	if (author === undefined || typeof url !== "string" || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) return undefined;
+	const link = URL.parse(url);
+	const path = link?.origin === "https://github.com" && link.search === "" && link.hash === "" ? /^\/([^/]+)\/([^/]+)\/(issues|pull)\/([1-9]\d*)$/.exec(link.pathname) : null;
+	if (path === null || path[3] !== (kind === "issue" ? "issues" : "pull") || Number(path[4]) !== number) return undefined;
+	if (!sameRepository({ owner: path[1]!, name: path[2]! }, site.repository)) return undefined;
+	return { repository: copy(site.repository), kind, number, author };
+}
+
+export type RecordedAuthor = "person" | "agent" | "unknown";
+
+/**
+ * Who pi²'s own record says opened issue or pull request `number` of a checked list, for later snapshot code: "person"
+ * or "agent" only from a direct create's evidence of that exact list, owner, repository, kind and number, else
+ * "unknown". Inert: it reads the document it is given and nothing else.
+ */
+export function recordedGithubAuthor(doc: GithubDoc, ref: Readonly<{ projectId: string; list: string; owner: string; repository: Repository; kind: "issue" | "pull"; number: number }>): RecordedAuthor {
+	const { kind, number } = ref;
+	if (!Number.isSafeInteger(number) || number < 1 || (kind !== "issue" && kind !== "pull")) return "unknown";
+	return recordedAuthorsOf(doc, ref)(kind, number);
+}
+
+type EvidenceSite = Readonly<{ projectId: string; list: string; owner: string; repository: Repository }>;
+
+/** The ledgers of exactly this list, owner and repository that may hold its direct evidence. */
+function evidenceEntries(doc: GithubDoc, { projectId, list, owner, repository }: EvidenceSite): GithubEntry[] {
+	const own = <T>(records: Record<string, T> | undefined, key: string) => records !== undefined && Object.hasOwn(records, key) ? records[key] : undefined;
+	const project = own(own(doc.projects, projectId)?.checked, list);
+	const team = own(doc.lists, list);
+	return [
+		project !== undefined && `gh:${repoName(project.repository)}` === list ? project : undefined,
+		team !== undefined && team.projectId === projectId && team.owner === owner ? team : undefined,
+	].filter((entry): entry is GithubEntry => entry !== undefined && sameRepository(entry.repository, repository));
+}
+
+/** `recordedGithubAuthor`'s rule, with the ledgers walked once: an index to ask of any number of items afterwards. */
+function recordedAuthorsOf(doc: GithubDoc, site: EvidenceSite): (kind: "issue" | "pull", number: number) => RecordedAuthor {
+	const { projectId, list, owner, repository } = site;
+	const origin: CheckedOrigin = { projectId, list, owner };
+	const authors = new Map<string, Set<RecordedAuthor>>();
+	for (const entry of evidenceEntries(doc, site)) {
+		for (const intent of Object.values(entry.intents)) {
+			const created = intent.created;
+			if (created === undefined || intent.state !== "done" || !sameOrigin(intent.origin, origin) || CREATED_KIND[intent.action] !== created.kind) continue;
+			// Only a positive safe integer is a number: the key below is text, and "7" must not pass for 7.
+			if (!Number.isSafeInteger(created.number) || created.number < 1) continue;
+			if ((intent.result as { number?: unknown } | undefined)?.number !== created.number || !sameRepository(created.repository, repository)) continue;
+			if (created.author !== "person" && created.author !== "agent") continue;
+			const key = `${created.kind} ${created.number}`;
+			const seen = authors.get(key) ?? new Set<RecordedAuthor>();
+			authors.set(key, seen.add(created.author));
+		}
+	}
+	return (kind, number) => {
+		const seen = authors.get(`${kind} ${number}`);
+		return seen?.size === 1 ? [...seen][0]! : "unknown";
+	};
+}
+
+/**
+ * Mark intent `id` of the project; done keeps what it made, and a pull request's opener (3.11). `direct` says the
+ * result is the write's own successful answer, not a look's or a settlement's: only then is it kept as evidence.
+ */
+async function mark(site: JournalSite, id: string, state: IntentState, result?: unknown, still?: (tx: Tx) => Promise<void>, direct?: true): Promise<void> {
 	await commit(async (tx) => {
+		if (still !== undefined) await still(tx);
 		const entry = isChecked(site) ? entryOf(await githubIn(tx), site) : await entryIn(tx, site);
 		const intent = intentOf(entry, site, id);
 		if (entry === undefined || intent === undefined) return;
+		const created = direct === true && state === "done" ? directEvidence(site, intent, result) : undefined;
 		intent.state = state;
 		if (result !== undefined) intent.result = copy(result);
+		if (created !== undefined) intent.created = created;
 		if (state === "done" && intent.action === "pr.create" && typeof intent.args.openedBy === "number") {
 			const number = (result as { number?: number } | undefined)?.number;
 			if (typeof number === "number" && Number.isSafeInteger(number)) {
@@ -1378,7 +2218,11 @@ async function mark(site: JournalSite, id: string, state: IntentState, result?: 
 			}
 		}
 		const checked = isChecked(site);
-		if (checked && (state === "done" || state === "failed")) intent.settled = entry.settledThrough = (entry.settledThrough ?? 0) + 1;
+		if (checked && (state === "done" || state === "failed")) {
+			intent.settled = entry.settledThrough = (entry.settledThrough ?? 0) + 1;
+			// A clock set back never makes the ledger look older than its last settlement.
+			if (isChecked(site) && site.scope === "team") entry.settledAt = Math.max(entry.settledAt ?? 0, Date.now());
+		}
 		const settled = Object.values(entry.intents).filter((one) => acceptsOrigin(site, one.origin) && (one.state === "done" || one.state === "failed")
 			&& (!checked || !CREATING.has(one.action) || one.receipted === true))
 			.sort((a, b) => checked ? (a.settled ?? 0) - (b.settled ?? 0) : a.at - b.at);
@@ -1449,7 +2293,7 @@ async function run(site: JournalSite, intent: Intent, check?: WriteCheck): Promi
 	try {
 		const result = await perform(site, intent.action, intent.args);
 		wrote = true;
-		await mark(site, intent.id, "done", result);
+		await mark(site, intent.id, "done", result, undefined, isChecked(site) ? true : undefined);
 		return result;
 	} catch (error) {
 		const checked = isChecked(site);
@@ -1529,7 +2373,7 @@ type AdmissionClaim = (tx: Tx) => Promise<boolean>;
 /** Own the admission commit so rollback and deliberate abandonment both release the in-memory fence. */
 async function admitGithubWriteIn(site: GithubListSite, id: string, kind: WriteKind, args: Record<string, unknown>, check: WriteCheck, claim: AdmissionClaim) {
 	const key = intentLock(site, id);
-	const replay = { dispatch: () => writeChecked(site, id, kind, args, check), abandon() {} };
+	const replay = { admitted: false, dispatch: () => writeChecked(site, id, kind, args, check), abandon() {} };
 	if (admissions.has(key)) return replay;
 	let wake!: () => void;
 	const reservation = { released: new Promise<void>((resolve) => { wake = resolve; }) };
@@ -1552,7 +2396,7 @@ async function admitGithubWriteIn(site: GithubListSite, id: string, kind: WriteK
 			return intent;
 		});
 		if (intent === undefined) { abandon(); return replay; }
-		return { abandon, dispatch: () => locked(key, async () => {
+		return { admitted: true, abandon, dispatch: () => locked(key, async () => {
 			if (admissions.get(key) !== reservation) throw new GithubListRefusal(site.target.list);
 			abandon(); // The dispatch owns the lock now. Replays can queue behind it, not observe ahead of it.
 			return run(site, intent, check);
@@ -1576,8 +2420,94 @@ async function checkedWorkReceiptIn(tx: Tx, site: GithubListSite, call: Call, re
 	}
 }
 
-// The future checked actions share the same admission, replay and receipt seams.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn };
+/**
+ * The steps one checked `work` call admitted (P4), kept with its task as WorkCall is (work.ts), so the call run again
+ * after a restart finds them. `site` is an opaque digest of the exact checked binding its first admitted step was made
+ * on: every later step of the call, a different one too, must be on that binding, and on another list, or this list
+ * bound otherwise, is refused with nothing done. `steps` names each stable logical step the call admitted, as its
+ * caller names it, never by a list or by arguments that can change, with the write it was admitted as. A step is
+ * claimed in the commit that makes its first intent, so a commit that fails or is rolled back claims nothing.
+ */
+type GithubCallClaims = { call: string; site: string; steps: Record<string, WriteKind> };
+const GithubCall = defineDoc<GithubCallClaims>({ kind: "pi2.githubCall", version: 1, scope: "task", initial: () => ({ call: "", site: "", steps: {} }), checkpointWhen: () => true });
+const callSiteOf = (site: GithubListSite) => createHash("sha256").update(JSON.stringify(["pi2.github.callSite", 1, bindingOf(site).key])).digest("hex");
+const STEP_NAME = /^[a-z][a-z0-9_.:-]{0,63}$/;
+type CheckedStep = (site: GithubListSite, name: string, kind: WriteKind, args: (id: string) => Record<string, unknown>) => Promise<unknown>;
+
+/**
+ * One invocation of a checked call: its steps, one at a time. Without a `call` (the person's own action) the
+ * invocation is the whole call, with a random seed, and its claims live in memory with it. A step the call claimed
+ * already, in this invocation or an earlier one, is only observed through the P2 replay (`writeChecked`), and only by
+ * the intent it recorded: never dispatched again, never made again from new arguments, and a missing or mismatched
+ * record, a miss or an uncertain look stops the invocation. A step newly admitted here may dispatch once.
+ * `authority` is checked again before the first new admission of every invocation, a resumed one too, and in that
+ * dispatch's last guard; a later new step of the same invocation needs the live binding its call is pinned to. An
+ * earlier invocation's steps, and an admission that failed or rolled back, never stand in for that check. Any error
+ * ends the invocation: what follows is refused with the same error, and nothing is tried again.
+ */
+function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>): CheckedStep {
+	const seed = call?.api.callId ?? randomUUID();
+	const held: GithubCallClaims = { call: seed, site: "", steps: {} };
+	let authorized = false, stopped: { error: unknown } | undefined, queue: Promise<unknown> = Promise.resolve();
+	const pinnedIn = async (tx: Tx, site: GithubListSite, name: string, kind: WriteKind) => {
+		const claims = call === undefined ? held : await tx.doc(GithubCall, call.api.taskId);
+		const at = callSiteOf(site), steps = claims.steps;
+		if ((claims.call !== "" && claims.call !== seed) || (claims.site !== "" && claims.site !== at) || (Object.hasOwn(steps, name) && steps[name] !== kind)) throw new GithubListRefusal(site.target.list);
+		checkedFolder((await checkListBindingIn(tx, site)).cwd);
+		return { claims, at, claimed: Object.hasOwn(steps, name) };
+	};
+	const step: CheckedStep = async (site, name, kind, make) => {
+		if (typeof name !== "string" || !STEP_NAME.test(name)) throw new GithubListRefusal(site?.target?.list);
+		const keys = keysOf(site, seed), id = keys.step(name);
+		const args: Record<string, unknown> = { ...make(id), call: keys.call };
+		const live: WriteCheck = async (tx) => { await pinnedIn(tx, site, name, kind); };
+		// Observe only the operation the call recorded: arguments made again now are no evidence of what was admitted,
+		// so a step whose own intent is gone, or is not this call's write with these very arguments, stops unconfirmed,
+		// with no look: what it would answer is the recorded write's, never the new arguments'.
+		const observe = async () => {
+			await commit(async (tx) => {
+				await pinnedIn(tx, site, name, kind);
+				const was = intentOf(entryOf(await githubIn(tx), site), site, id);
+				if (was === undefined || was.observationOnly === true || was.action !== kind || was.args.call !== keys.call
+					|| JSON.stringify(was.args) !== JSON.stringify(args)) throw new UnknownWrite(unknownWords(String(was?.args.summary ?? kind)));
+			});
+			return writeChecked(site, id, kind, args); // With no check, a record gone meanwhile is refused, never made.
+		};
+		if ((await commit((tx) => pinnedIn(tx, site, name, kind))).claimed) return observe();
+		const check: WriteCheck = authorized ? live : async (tx, entry) => { await authority(tx); await live(tx, entry); };
+		const claim = async (tx: Tx) => {
+			const { claims, at, claimed } = await pinnedIn(tx, site, name, kind);
+			if (claimed) return false;
+			if (call !== undefined) {
+				claims.call = seed;
+				claims.site = at;
+				claims.steps[name] = kind;
+			}
+			return true;
+		};
+		const ticket = await admitGithubWriteIn(site, id, kind, args, check, claim);
+		try {
+			// A replay is never dispatched from here: one not admitted now is observed as a claimed step is.
+			if (!ticket.admitted) return await observe();
+			authorized = true;
+			// In memory only once its commit holds, as the task's claim is.
+			if (call === undefined) Object.assign(held, { site: callSiteOf(site), steps: { ...held.steps, [name]: kind } });
+			return await ticket.dispatch();
+		} finally { ticket.abandon(); }
+	};
+	return (...args) => {
+		const next = queue.then(() => {
+			if (stopped !== undefined) throw stopped.error;
+			return step(...args).catch((error: unknown) => { stopped = { error }; throw error; });
+		});
+		queue = next.catch(() => {});
+		return next;
+	};
+}
+
+// The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
+// checked backend's read side (P4b1), which P4b2 completes with its writes.
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn };
 
 type ReconcileMode = "active" | "observation";
 

@@ -1954,6 +1954,11 @@ try {
 	assert.deepEqual(await client.call("teams.setPreview", { on: false }), {});
 	assert.equal(storedText("pi2.teams"), undefined, "stored data: turning off a preview never on stores nothing");
 	await assert.rejects(client.call("teams.setPreview", { on: "on" }), { message: "on must be true or false" });
+	// told() waits for both replies to finish, but the greeting uses the separately batched usage summary.
+	const tokens = client.conversations.get(made.conversation).state.usage.tokens;
+	await client.until("usage from both prompt replies", () =>
+		client.events.usage?.conversations?.some((row: { id: number; tokens: number }) => row.id === made.conversation && row.tokens === tokens),
+	);
 	const off = await greeting();
 	const others = storedOthers();
 	step("stored data: a project made, its conversation answered, the list read and the preview turned off: no pi2.teams document");

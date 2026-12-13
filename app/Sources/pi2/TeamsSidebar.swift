@@ -30,7 +30,7 @@ private enum TeamsPicture {
         if !read {
             read = true
             if let data = try? Data(contentsOf: folder.appendingPathComponent("teams-preview.json")) {
-                sample = try? JSONDecoder().decode(TeamsEvent.self, from: data)
+                sample = try? TeamWireAudience.macSummaryDecoder().decode(TeamsEvent.self, from: data)
             }
         }
         return sample
