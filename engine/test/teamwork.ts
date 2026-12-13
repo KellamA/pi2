@@ -11,7 +11,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { AgentDoc, createRegistry, defineTask, Harness, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { giveWorktree, type Host } from "../src/extensions.ts";
-import { deviceSeesNeedIn, Needs, type NeedDeviceProof, type NeedsDoc } from "../src/needs.ts";
+import { deviceSeesNeedIn, GONE, Needs, type NeedDeviceProof, type NeedsDoc } from "../src/needs.ts";
 import { admit, wireProjectSpend } from "../src/projectlimits.ts";
 import { Reports } from "../src/reports.ts";
 import { prepareTeamAssignment, type TeamAssignArgs, type TeamAssignDeps } from "../src/teamworkassign.ts";
@@ -1294,12 +1294,20 @@ for (const wasOutside of [false, true]) test(`Start Anyway ${wasOutside ? "prese
 
 // ---- Start Anyway from a paired device (#1383 P5d2): work.ts's own preparation of a card on a team's own list, with the
 // real policy, assignment and device projections. The proof is a stand-in for the exact client `claim` proved (needs.ts).
-type Live = { standing?: string; sees: boolean; asked: number };
+type Live = { standing?: string; sees: boolean; asked: number; throws?: "standing" | "sight" };
 const liveProof = (live: Live, device = "phone-1"): NeedDeviceProof => ({
 	device,
-	standingIn: async () => { live.asked++; return live.standing; },
-	seesIn: async (tx, need) => live.sees && await deviceSeesNeedIn(tx, need),
+	standingIn: async () => {
+		live.asked++;
+		if (live.throws === "standing") throw new Error("the proof's own standing words");
+		return live.standing;
+	},
+	seesIn: async (tx, need) => {
+		if (live.throws === "sight") throw new Error("the proof's own sight words");
+		return live.sees && await deviceSeesNeedIn(tx, need);
+	},
 });
+const gone = { message: GONE };
 /** A worktree that, like the real one, checks the start again at its step, after `during` has run. */
 const stepping = (during: () => Promise<void> = async () => {}, reason?: string): NonNullable<TeamAssignDeps["worktree"]> => ({
 	give: async (...args: Parameters<typeof giveWorktree>) => {
@@ -1371,21 +1379,32 @@ test("Start Anyway from a device: a visible card starts only with the device's e
 	} finally { wireProjectSpend(async () => 0); }
 }));
 
-const losses = {
-	revoked: (live: Live) => async () => { live.standing = "No such device is paired with this Mac."; },
-	"card hidden": (live: Live) => async () => { live.sees = false; },
-	"item hidden": (_live: Live, a: AssignmentFixture) => () => a.commit(async (tx) => { (await tx.doc(Library)).conversations[other.conversationId]!.projectId = "p-away"; }),
-	"card withdrawn": (_live: Live, a: AssignmentFixture, card?: HeldCard) => () => a.commit(async (tx) => { delete (await needsOf(tx)).items[card!.id]; }),
+const changeCard = (a: AssignmentFixture, card: HeldCard) => a.commit(async (tx) => {
+	const stored = (await needsOf(tx)).items[card.id];
+	assert.ok(stored?.kind === "limit");
+	stored.limit.used = 7;
+});
+// What the device's proof decides is answered as `claim` answers it, gone (3.9); what it still sees changed, as a changed list.
+const losses: Record<string, { words: { message: string }; lose(live: Live, a: AssignmentFixture, card: HeldCard): () => Promise<void> }> = {
+	revoked: { words: gone, lose: (live) => async () => { live.standing = "No such device is paired with this Mac."; } },
+	"standing throws": { words: gone, lose: (live) => async () => { live.throws = "standing"; } },
+	"card hidden": { words: gone, lose: (live) => async () => { live.sees = false; } },
+	"sight throws": { words: gone, lose: (live) => async () => { live.throws = "sight"; } },
+	"card withdrawn": { words: gone, lose: (_live, a, card) => () => a.commit(async (tx) => { delete (await needsOf(tx)).items[card.id]; }) },
+	"card changed and hidden": { words: gone, lose: (live, a, card) => async () => { live.sees = false; await changeCard(a, card); } },
+	"card changed": { words: assignChanged, lose: (_live, a, card) => () => changeCard(a, card) },
+	"item hidden": { words: assignChanged, lose: (_live, a) => () => a.commit(async (tx) => { (await tx.doc(Library)).conversations[other.conversationId]!.projectId = "p-away"; }) },
 };
 const regained = (live: Live, a: AssignmentFixture, card: HeldCard) => a.commit(async (tx) => {
 	delete live.standing;
+	delete live.throws;
 	live.sees = true;
 	(await tx.doc(Library)).conversations[other.conversationId]!.projectId = project.id;
 	(await needsOf(tx)).items[card.id] = card;
 });
-// A card withdrawn before the launch's commit is `claim`'s to refuse there (GONE), before anything here is asked.
-for (const [loss, lose] of Object.entries(losses)) for (const at of ["first", "worktree", "worktree failure", ...(loss === "card withdrawn" ? [] : ["launch" as const])] as const) {
-	test(`Start Anyway from a device: ${loss} at the ${at} is refused as a changed list and leaves nothing`, () => withAssignment(async (a) => {
+// A card withdrawn or changed before the launch's commit is `claim`'s to refuse there, before anything here is asked.
+for (const [loss, { words, lose }] of Object.entries(losses)) for (const at of ["first", "worktree", "worktree failure", ...(loss.startsWith("card withdrawn") || loss.startsWith("card changed") ? [] : ["launch" as const])] as const) {
+	test(`Start Anyway from a device: ${loss} at the ${at} is refused as ${words === gone ? "gone" : "a changed list"} and leaves nothing`, () => withAssignment(async (a) => {
 		try {
 			const card = await heldCard(a);
 			const live: Live = { sees: true, asked: 0 };
@@ -1393,11 +1412,11 @@ for (const [loss, lose] of Object.entries(losses)) for (const at of ["first", "w
 			if (at === "first") await hide();
 			const parts = cardParts(a, stepping(at === "worktree" || at === "worktree failure" ? hide : undefined, at === "worktree failure" ? "the branch exists" : undefined));
 			const pending = prepareTeamCard(parts, card, "phone-1", liveProof(live));
-			if (at !== "launch") await assert.rejects(pending, assignChanged);
+			if (at !== "launch") await assert.rejects(pending, words);
 			else {
 				const { assignment } = await pending;
 				await hide();
-				await assert.rejects(takeAndLaunch(a, card, assignment), assignChanged);
+				await assert.rejects(takeAndLaunch(a, card, assignment), words);
 			}
 			assert.equal((await a.children()).length, at === "first" ? 0 : 1);
 			await regained(live, a, card);
@@ -1414,7 +1433,7 @@ for (const [loss, lose] of Object.entries(losses)) for (const at of ["first", "w
 test("Start Anyway on the Mac asks no device anything, as before", () => withAssignment(async (a) => {
 	try {
 		const card = await heldCard(a);
-		await losses["item hidden"]({ sees: true, asked: 0 }, a)();
+		await losses["item hidden"]!.lose({ sees: true, asked: 0 }, a, card)();
 		const started = await takeAndLaunch(a, card, (await prepareTeamCard(cardParts(a), card)).assignment);
 		assert.ok("item" in started, "what a device may see does not hold the person's own start");
 		await assert.rejects(prepareTeamCard(cardParts(a), { ...card, projectId: "p-gone" }), assignChanged);
