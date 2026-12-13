@@ -1189,10 +1189,15 @@ const ANSWERED_WEEK_MS = 7 * 86_400_000, ANSWERED_MOST = 100;
 const NEED_ID = /^n[1-9][0-9]{0,14}$/;
 const boundedText = (value: unknown, most: number): value is string =>
 	typeof value === "string" && value.length <= most && (value as string & { isWellFormed(): boolean }).isWellFormed();
+/**
+ * An opaque id taken whole: nonempty, well-formed text, never cut. A lead is an agent's id, and a project agent's is its
+ * name's slug and a UUID (agentrequests.ts), which can pass 200 characters (#1383 P5f3d7).
+ */
+const wholeId = (value: unknown): value is string => value !== "" && boundedText(value, Number.MAX_SAFE_INTEGER);
 
 /**
  * The rows of a fresh device read's `answered` for project `projectId`, made again field by field from the fields
- * `AnsweredRow` names alone, each checked again: a need's id, its kind, the bounded words the device's read made, a lead,
+ * `AnsweredRow` names alone, each checked again: a need's id, its kind, the bounded words the device's read made, a lead's id,
  * a time in the last 7 days and not ahead of now, and the answering team: none for the top team (its project the
  * device sees), or a team of this very projected row that the device sees now, in this project. A row that fails any
  * of it is left out, never cut or mended; a need's id counts once.
@@ -1208,7 +1213,7 @@ function answeredForDevice(projectId: string, projected: TeamsEvent["projects"][
 			if (row === undefined) continue;
 			const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = row;
 			if (typeof need !== "string" || !NEED_ID.test(need) || needs.has(need) || (kind !== "question" && kind !== "decision")) continue;
-			if (!boundedText(question, 2_000) || !boundedText(askedBy, 100) || !boundedText(answer, 2_000) || !boundedText(lead, 200) || lead === "") continue;
+			if (!boundedText(question, 2_000) || !boundedText(askedBy, 100) || !boundedText(answer, 2_000) || !wholeId(lead)) continue;
 			if (typeof at !== "number" || !Number.isSafeInteger(at) || at < now - ANSWERED_WEEK_MS || at > now) continue;
 			let answering: { team?: string; confirmedName?: string } = {};
 			if (team === undefined) {

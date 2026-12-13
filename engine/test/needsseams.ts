@@ -1661,6 +1661,30 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 			assert.doesNotMatch(JSON.stringify(row), /ghp_|whole/);
 		}
 		assert.deepEqual(await view("device", { mask: (text) => `${text}!` }), [], "a cut the transport's mask would change is left out");
+		// A confirmed team name of 193 to 200 characters ending in a key's prefix grows past 200 once masked (#1383 P5f3d7):
+		// cut after the whole mask, as who asked is, stable under the transport's mask, with nothing of the raw suffix; the
+		// Mac's row keeps the stored name.
+		const confirmedAs = (confirmedName: string) => commit(async (tx) => {
+			for (const receipt of Object.values((await needsIn(tx)).leadReceipts ?? {})) receipt.row.confirmedName = confirmedName;
+		});
+		for (const [length, shown] of [[193, `${"W".repeat(188)} [key hidden`], [196, `${"W".repeat(191)} [key hid`], [200, `${"W".repeat(195)} [key`]] as const) {
+			const long = `${"W".repeat(length - 5)} ASIA`;
+			assert.equal(long.length, length);
+			assert.ok(maskForDevice(long).length > 200, "masked, the name grows past 200");
+			await confirmedAs(long);
+			const rows = await view("device");
+			assert.deepEqual(rows.map(({ need }) => need), [second, first], `${length}: no row left out`);
+			for (const row of rows) {
+				assert.equal(row.confirmedName, shown, `${length}: masked whole, then cut to 200`);
+				assert.equal(maskForDevice(row.confirmedName!), row.confirmedName, "the transport's own mask changes nothing");
+				assert.doesNotMatch(JSON.stringify(row), /ASIA|ghp_|whole/);
+				assert.deepEqual(Object.keys(row), ["need", "kind", "question", "askedBy", "lead", "team", "confirmedName", "answer", "at"]);
+			}
+			assert.deepEqual(rows.map(({ confirmedName: _name, ...rest }) => rest), device.map(({ confirmedName: _name, ...rest }) => rest), "the rest as before");
+			assert.deepEqual((await view("mac")).map(({ confirmedName }) => confirmedName), [long, long], "the Mac's rows: the stored name, unmasked");
+		}
+		await confirmedAs("Renamed");
+		assert.deepEqual(await view("device"), device, "the name put back");
 
 		// Stale and hidden references, each put back after.
 		const hidden = async (what: string, change: (tx: Tx) => Promise<void>, undo: (tx: Tx) => Promise<void>) => {

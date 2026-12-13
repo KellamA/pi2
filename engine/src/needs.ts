@@ -923,7 +923,7 @@ function leadAnswer(need: QuestionOrDecision, answer: { text?: string; choice?: 
 }
 
 const wholePrefix = (text: string, end: number) => text.slice(0, end).replace(/[\uD800-\uDBFF]$/, "");
-const ANSWERED_CHARS = 2_000, ASKED_BY_CHARS = 100;
+const ANSWERED_CHARS = 2_000, ASKED_BY_CHARS = 100, CONFIRMED_NAME_CHARS = 200;
 const displayAnswer = (answer: string) => answer.length <= ANSWERED_CHARS ? answer : `${wholePrefix(answer, ANSWERED_CHARS - 1)}…`;
 const DAY = 86_400_000;
 const newestReceipt = (a: LeadReceipt, b: LeadReceipt) => b.row.at - a.row.at || Number(b.row.need.slice(1)) - Number(a.row.need.slice(1));
@@ -1012,7 +1012,9 @@ async function answeredShownIn(tx: Tx, viewer: TeamsViewer, projectId: string, r
 
 /**
  * A device's copy of the row's words, masked whole and only then cut, or undefined to leave the row out: a legacy
- * receipt whose words may already have been cut, or a cut the transport's own second mask would change.
+ * receipt whose words may already have been cut, or a cut the transport's own second mask would change. The team's
+ * confirmed name is stored whole (at most 200 characters), but masking can make it longer (a name ending in a key's
+ * prefix): it is cut back to 200 after the mask, as who asked is (#1383 P5f3d7).
  */
 function answeredForDevice(receipt: Readonly<LeadReceipt>, mask: (text: string) => string): Pick<AnsweredRow, "question" | "askedBy" | "answer"> & { confirmedName?: string } | undefined {
 	const { row, whole } = receipt;
@@ -1021,7 +1023,7 @@ function answeredForDevice(receipt: Readonly<LeadReceipt>, mask: (text: string) 
 		question: displayAnswer(mask(wellFormed(row.question))),
 		askedBy: wholePrefix(mask(wellFormed(whole?.askedBy ?? row.askedBy)), ASKED_BY_CHARS),
 		answer: displayAnswer(mask(wellFormed(whole?.answer ?? row.answer))),
-		...(row.confirmedName === undefined ? {} : { confirmedName: mask(wellFormed(row.confirmedName)) }),
+		...(row.confirmedName === undefined ? {} : { confirmedName: wholePrefix(mask(wellFormed(row.confirmedName)), CONFIRMED_NAME_CHARS) }),
 	};
 	if (Object.values(masked).some((text) => mask(text) !== text)) return;
 	return masked;

@@ -5846,12 +5846,49 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			await madeBy({ kind: "person" });
 			const shown = await untilPhone("Web seen again", (line) => answeredOf(line.projects)?.length === 2);
 			assert.deepEqual(withoutAt(answeredOf(shown.projects)), [realRow("n502", "And the docs?", "Later."), phoneRows[0]]);
+			// A confirmed name of 200 characters ending in a key's prefix, 208 once masked (#1383 P5f3d7): the real part cuts it
+			// after the whole mask, so the phone's final filter keeps the row, with no part of the raw suffix; the Mac's keeps it.
+			const asiaName = `${"W".repeat(195)} ASIA`, asiaAt = phoneLines().length;
+			const third1383 = receiptOf("n503", "And the release notes?", "Tomorrow.");
+			Object.values(third1383)[0]!.row.confirmedName = asiaName;
+			await wireFixture({ leadReceipts: third1383 });
+			const asiaRow = { ...realRow("n503", "And the release notes?", "Tomorrow."), confirmedName: `${"W".repeat(195)} ${KEY_HIDDEN.slice(0, 4)}` };
+			const withAsia = await untilPhone("the row with a long confirmed name", (line) => answeredOf(line.projects)?.length === 3);
+			assert.deepEqual(withoutAt(answeredOf(withAsia.projects)), [asiaRow, realRow("n502", "And the docs?", "Later."), phoneRows[0]], "masked whole, then cut to 200");
+			assert.deepEqual(withoutAt(await phoneAnswered()), [asiaRow, realRow("n502", "And the docs?", "Later."), phoneRows[0]], "teams.list, the same");
+			assert.ok(!JSON.stringify(phoneLines().slice(asiaAt)).includes("ASIA"), "no part of the raw suffix reaches the phone");
+			assert.deepEqual((await macAnswered()).map((row: any) => row.confirmedName), [asiaName, "Web", "Web"], "the Mac's list: the stored name");
 			// Unwired and taken away, as before this part.
 			rmSync(answeredReal);
-			await wireFixture({ leadReceipts: Object.fromEntries([...Object.keys(first), ...Object.keys(second1383)].map((one) => [one, null])) });
+			await wireFixture({ leadReceipts: Object.fromEntries([...Object.keys(first), ...Object.keys(second1383), ...Object.keys(third1383)].map((one) => [one, null])) });
 			await untilPhone("the phone's teams event without the real history", (line) => answeredOf(line.projects) === undefined);
 			assert.equal(Object.hasOwn((await itsMac.call("teams.list")).projects[shop], "answered"), false);
 			step("teams from a phone: the real answered part and the Mac's history reader over stored receipts: the phone's greeting, list and first live change with no wake-up, masked before the cut with nothing private; the Mac's own list unmasked; a script's list none; gone with the asker put away, a hidden team or the preview off and back after; a stale view sent once more when read equal, and nothing replayed; the shared event sent again, with no history, when only the Mac's changed");
+			// A lead is an agent's opaque id (#1383 P5f3d7): a project agent's is its name's slug and a UUID, which can pass 200
+			// characters. Taken whole as nonempty, well-formed text, never cut; the team's visibility, who asked and the private
+			// fields are checked as ever.
+			const longLead = `${"forge-of-the-web-".repeat(10)}${randomUUID()}`;
+			assert.ok(longLead.length > 200);
+			writeFileSync(answeredFixture, JSON.stringify({ [shop]: [
+				answeredRow("n601", { team: web, confirmedName: "Web", lead: longLead, refs: { projectId: shop }, whole: { answer: "private whole words" }, secretly: "private field" }),
+				answeredRow("n602", { lead: longLead }),
+				answeredRow("n603", { team: gone, lead: longLead }), answeredRow("n604", { team: `t-${randomUUID()}`, lead: longLead }),
+				answeredRow("n605", { lead: `${longLead}\uD800` }), answeredRow("n606", { lead: 7 }), answeredRow("n607", { lead: "" }),
+				answeredRow("n608", { lead: longLead, askedBy: "F".repeat(101) }), answeredRow("n609", { lead: longLead, confirmedName: "A name with no team" }),
+			] }));
+			const longRows = [
+				{ need: "n601", kind: "question", ...words, lead: longLead, team: web, confirmedName: "Web", answer: "After the release." },
+				{ need: "n602", kind: "question", ...words, lead: longLead, answer: "After the release." },
+			];
+			const longRead = answeredOf((await phone.ask("teams.list")).result.projects);
+			assert.deepEqual(withoutAt(longRead), longRows, "a long lead's rows kept whole, the others refused as ever");
+			assert.ok(!/private|secretly|refs|whole/.test(JSON.stringify(longRead)), "nothing private");
+			rmSync(answeredFixture);
+			writeFileSync(answeredMode, "stale");
+			await phone.ask("teams.list");
+			await untilPhone("the phone's teams event without the long lead's rows", (line) => answeredOf(line.projects) === undefined);
+			assert.equal(Object.hasOwn((await phone.ask("teams.list")).result.projects[shop], "answered"), false, "none once the fixture is gone");
+			step("teams from a phone: a lead's long opaque id whole and a long confirmed name masked before its cut, through the final filter (#1383 P5f3d7)");
 		})();
 		// Piece 6 opens the existing work rows for a visible team list only, not the GitHub rows.
 		const shopName = itsMac.events.projects.projects.find((one: any) => one.id === shop).name as string;
