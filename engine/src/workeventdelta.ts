@@ -10,6 +10,12 @@ export type WorkEvent = {
 };
 export type WorkSeen = { opened: string[]; labels: string[] };
 
+type WorkItemKind = "issue" | "pull";
+type WorkNumberRange = readonly [first: number, last: number];
+/** Inclusive ranges, sorted with at least one missing number between ranges of the same kind. */
+export type WorkOpenedHistory = Readonly<Record<WorkItemKind, readonly WorkNumberRange[]>>;
+export type IndexedWorkSeen = Readonly<{ opened: WorkOpenedHistory; labels: readonly string[] }>;
+
 // Adapters assert `outside` only with reliable provenance, not from a missing association.
 type WorkAttribution = Readonly<{
 	recorded?: "person" | "agent";
@@ -17,7 +23,7 @@ type WorkAttribution = Readonly<{
 	outside?: true;
 }>;
 type WorkObservation = Readonly<{
-	kind: "issue" | "pull";
+	kind: WorkItemKind;
 	number: number;
 	opener?: WorkAttribution;
 	labels?: readonly Readonly<{ id: string; actor?: WorkAttribution }>[];
@@ -56,29 +62,145 @@ function authorOf(actor: WorkAttribution | undefined): WorkEvent["author"] {
 	return actor?.outside === true ? "outside" : "unknown";
 }
 
-/** Compare complete, open-only observations of a single bound list and revision. */
-export function diffWorkSnapshot(spec: WorkWakeSpec, snapshot: WorkSnapshot, prior?: WorkSeen): { seen: WorkSeen; events: WorkEvent[] } | undefined {
-	if (snapshot.state !== "complete") return undefined;
-	const opened = new Set(prior?.opened);
+function compareWorkRows(spec: WorkWakeSpec, rows: readonly WorkObservation[], prior: { labels: readonly string[] } | undefined,
+	markOpened: (kind: WorkItemKind, number: number) => boolean) {
 	const previousLabels = new Set(prior?.labels);
 	const labels = new Set<string>();
 	const events: WorkEvent[] = [];
 	const selected = new Set(spec.events);
-	for (const { kind, number, opener, labels: rowLabels } of snapshot.rows) {
-		// The binding scopes both sets to one list. Frame the row kind, number and opaque label id separately.
-		const itemKey = JSON.stringify([kind, number]);
+	for (const { kind, number, opener, labels: rowLabels } of rows) {
 		const openedKind = kind === "issue" ? "itemOpened" : "pullOpened";
-		if (prior && !opened.has(itemKey) && selected.has(openedKind))
+		if (markOpened(kind, number) && prior && selected.has(openedKind))
 			events.push({ kind: openedKind, list: spec.list, number, author: authorOf(opener) });
-		opened.add(itemKey);
 		for (const { id, actor } of rowLabels ?? []) {
+			// The binding scopes the keys. Frame the row kind, number and opaque label id separately.
 			const labelKey = JSON.stringify([kind, number, id]);
 			if (prior && !previousLabels.has(labelKey) && !labels.has(labelKey) && selected.has("labelAdded"))
 				events.push({ kind: "labelAdded", list: spec.list, number, author: authorOf(actor) });
 			labels.add(labelKey);
 		}
 	}
-	return { seen: { opened: [...opened], labels: [...labels] }, events };
+	return { labels: [...labels], events };
+}
+
+/** Compare complete, open-only observations of a single bound list and revision. */
+export function diffWorkSnapshot(spec: WorkWakeSpec, snapshot: WorkSnapshot, prior?: WorkSeen): { seen: WorkSeen; events: WorkEvent[] } | undefined {
+	if (snapshot.state !== "complete") return undefined;
+	const opened = new Set(prior?.opened);
+	const { labels, events } = compareWorkRows(spec, snapshot.rows, prior, (kind, number) => {
+		const key = JSON.stringify([kind, number]);
+		if (opened.has(key)) return false;
+		opened.add(key);
+		return true;
+	});
+	return { seen: { opened: [...opened], labels }, events };
+}
+
+const isWorkNumber = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+const ownValue = (record: object, key: PropertyKey): unknown => Object.getOwnPropertyDescriptor(record, key)?.value;
+
+function isDataPair(input: unknown): input is object {
+	if (input === null || typeof input !== "object" || types.isProxy(input)) return false;
+	const proto: unknown = Object.getPrototypeOf(input);
+	return (proto === Object.prototype || proto === null) && Reflect.ownKeys(input).length === 2;
+}
+
+function isDataArray(input: unknown): input is unknown[] {
+	return !types.isProxy(input) && Array.isArray(input) && Reflect.ownKeys(input).length === input.length + 1;
+}
+
+function readRanges(input: unknown): WorkNumberRange[] | undefined {
+	if (!isDataArray(input)) return undefined;
+	const ranges: WorkNumberRange[] = [];
+	for (let index = 0; index < input.length; index++) {
+		const pair = ownValue(input, index);
+		if (!isDataArray(pair) || pair.length !== 2) return undefined;
+		const first = ownValue(pair, 0), last = ownValue(pair, 1);
+		const previous = ranges.at(-1);
+		if (!isWorkNumber(first) || !isWorkNumber(last) || first > last || (previous && first - previous[1] <= 1))
+			return undefined;
+		ranges.push([first, last]);
+	}
+	return ranges;
+}
+
+function readIndexedWorkSeen(input: unknown): IndexedWorkSeen | undefined {
+	if (!isDataPair(input)) return undefined;
+	const opened = ownValue(input, "opened"), labelKeys = ownValue(input, "labels");
+	if (!isDataPair(opened) || !isDataArray(labelKeys)) return undefined;
+	const issue = readRanges(ownValue(opened, "issue")), pull = readRanges(ownValue(opened, "pull"));
+	if (!issue || !pull) return undefined;
+	const labels: string[] = [];
+	for (let index = 0; index < labelKeys.length; index++) {
+		const key = ownValue(labelKeys, index);
+		if (typeof key !== "string") return undefined;
+		labels.push(key);
+	}
+	return { opened: { issue, pull }, labels };
+}
+
+function containsNumber(ranges: readonly WorkNumberRange[], number: number): boolean {
+	let low = 0, high = ranges.length;
+	while (low < high) {
+		const mid = low + Math.floor((high - low) / 2);
+		const [first, last] = ranges[mid]!;
+		if (number < first) high = mid;
+		else if (number > last) low = mid + 1;
+		else return true;
+	}
+	return false;
+}
+
+function mergeNumbers(ranges: readonly WorkNumberRange[], added: ReadonlySet<number>): readonly WorkNumberRange[] {
+	if (!added.size) return ranges;
+	const numbers = [...added].sort((a, b) => a - b);
+	const merged: WorkNumberRange[] = [];
+	function append(range: WorkNumberRange) {
+		const previous = merged.at(-1);
+		// Subtract valid endpoints rather than computing last + 1 at MAX_SAFE_INTEGER.
+		if (!previous || range[0] - previous[1] > 1) merged.push(range);
+		else if (range[1] > previous[1]) merged[merged.length - 1] = [previous[0], range[1]];
+	}
+	let next = 0;
+	for (const range of ranges) {
+		while (next < numbers.length && numbers[next]! < range[0]) {
+			const number = numbers[next++]!;
+			append([number, number]);
+		}
+		append(range);
+	}
+	while (next < numbers.length) {
+		const number = numbers[next++]!;
+		append([number, number]);
+	}
+	return merged;
+}
+
+/**
+ * Pure opt-in diff. Supply prior evidence only for the same binding and revision. Only absent
+ * evidence starts a quiet baseline; malformed evidence or an incomplete read yields no update.
+ * Opened storage is O(R) for R ranges: one range for a dense run, one per key in the worst case.
+ * For N live rows and U distinct new keys, opened work is O(R + N log(R+2) + U log(U+1));
+ * only live additions are sorted. The live snapshot bound is not a history bound.
+ */
+export function diffWorkSnapshotIndexed(spec: WorkWakeSpec, snapshot: WorkSnapshot, prior?: IndexedWorkSeen):
+	{ seen: IndexedWorkSeen; events: WorkEvent[] } | undefined {
+	if (snapshot.state !== "complete" || !Array.isArray(snapshot.rows)) return undefined;
+	const baseline = prior === undefined ? undefined : readIndexedWorkSeen(prior);
+	if (prior !== undefined && baseline === undefined) return undefined;
+	for (const row of snapshot.rows) {
+		if ((row?.kind !== "issue" && row?.kind !== "pull") || !isWorkNumber(row.number)) return undefined;
+	}
+	const history = baseline?.opened ?? { issue: [], pull: [] };
+	const added = { issue: new Set<number>(), pull: new Set<number>() };
+	const { labels, events } = compareWorkRows(spec, snapshot.rows, baseline, (kind, number) => {
+		const fresh = added[kind];
+		if (fresh.has(number) || containsNumber(history[kind], number)) return false;
+		fresh.add(number);
+		return true;
+	});
+	const opened = { issue: mergeNumbers(history.issue, added.issue), pull: mergeNumbers(history.pull, added.pull) };
+	return { seen: { opened, labels }, events };
 }
 
 const eventWords: Record<WorkEventKind, string> = {
