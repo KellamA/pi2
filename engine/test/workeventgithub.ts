@@ -9,7 +9,7 @@ import type { Tx } from "@earendil-works/pi-durable";
 import { CheckSeen } from "../src/checks.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { Github, type GithubDoc, github, githubWorkSiteDigestIn, readGithubList, resolveGithubListIn } from "../src/github.ts";
+import { Github, type GithubDoc, github, githubWorkSiteDigestIn, readGithubList, reconcileGithubList, resolveGithubListIn } from "../src/github.ts";
 import { Projects, projects } from "../src/projects.ts";
 import { Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
@@ -66,8 +66,8 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			assert.equal(call.cwd, cwd);
 		}
 	}
-	function hold(name: string) {
-		keep({ block: { match: openIssue, when: "before", name } });
+	function hold(name: string, match = openIssue) {
+		keep({ block: { match, when: "before", name } });
 		return {
 			async entered() {
 				const until = performance.now() + 60_000;
@@ -109,7 +109,9 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			const value = Reflect.get(current, key, current);
 			return typeof value === "function" ? value.bind(current) : value;
 		} });
-		github(host, { ...engine, harness: () => backend });
+		// The backend's own log, kept: each recovery of a write it could not find says so once, when it ends.
+		const logged: string[] = [];
+		github(host, { ...engine, harness: () => backend, log: (...words: unknown[]) => { logged.push(words.join(" ")); } });
 		registerWorkWakeKind(source); // This fixture alone, not a production activation.
 		const target = { ...scope, lead, conversationId: ids.current };
 		const bind = (input = spec, to = target) => commit((tx) => source.bindIn(tx, input, to));
@@ -266,6 +268,115 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			await run();
 			assert.equal(await last(), "found", "the discarded poll did not consume #11");
 			assert.equal(calls().length, from + 4);
+		});
+
+		await t.test("a timer's snapshot starts no recovery; an explicit cold read keeps its own, joined or not, once", async () => {
+			// #1389's review of #1625: a project-scope list's cold read used to recover every write in doubt on its ledger,
+			// whoever asked. A pending close of A's #7 that GitHub does not show: each recovery looks once and leaves it pending.
+			const listA = `gh:${aName}`, look = `issue view 7 --repo ${aName}`;
+			const siteA = await commit((tx) => resolveGithubListIn(tx, projectId, listA));
+			const timer = await bind({ ...spec, list: listA }, { projectId, team: projectId, lead: top, conversationId: ids.root });
+			const pending = { id: "unrelated-close", action: "issue.close", args: { number: 7, reason: "completed", summary: "closing #7" }, at: 1, state: "pending",
+				origin: { projectId, list: listA, owner: siteA.target.owner } } as const;
+			const ledger = (intents: Record<string, unknown>) => commit(async (tx) => {
+				const doc = await tx.doc(Github) as unknown as GithubDoc;
+				doc.projects[projectId] ??= { repository: a, intents: {}, openedBy: {} };
+				doc.projects[projectId]!.checked = { [listA]: { repository: a, intents: intents as never, openedBy: {} } };
+			});
+			const journal = async () => JSON.stringify((await read().snapshot(Github, context)) ?? null);
+			const views = () => calls().filter(({ args }) => args.join(" ").startsWith(look)).length;
+			const recoveries = () => logged.filter((line) => line.startsWith("could not settle a GitHub write:")).length;
+			const listed = (from: number) => {
+				const added = calls().slice(from).filter(({ args }) => args[1] === "list");
+				assert.ok(added.every(({ args, cwd }) => args[2] === "--repo" && args[3] === aName && cwd === home));
+				return added.length;
+			};
+			const until = async (what: string, done: () => boolean) => {
+				const limit = performance.now() + 60_000;
+				while (!done()) {
+					assert.ok(performance.now() < limit, what);
+					await pause(5);
+				}
+			};
+			// Into the backend's listing: past its first commit, which checks the binding, then joined to the read under way.
+			const entering = async <T>(start: () => Promise<T>) => {
+				const reached = new Promise<void>((resolve) => { onGithubCommit = resolve; });
+				const started = start();
+				await Promise.race([reached, started.then(() => assert.fail("never reached GitHub's listing"))]);
+				await pause(0);
+				return { started }; // Not awaited here: it ends only once the held read is let go.
+			};
+			await ledger({ [pending.id]: pending });
+			try {
+				const seeded = await journal();
+				let gate = hold("timer-alone", look);
+				advance();
+				let from = calls().length;
+				assert.equal((await source.read(timer, signal())).state, "complete");
+				assert.equal(listed(from), 4, "the timer's snapshot read the list cold");
+				assert.deepEqual([views(), recoveries(), await journal()], [0, 0, seeded], "no look and no settlement from the snapshot");
+				// Were a look left running by the snapshot, it would hold the intent, and this recovery would pass it by.
+				const explicit = reconcileGithubList(siteA, "active");
+				await gate.entered();
+				gate.release();
+				await explicit;
+				assert.deepEqual([views(), recoveries(), await journal()], [1, 1, seeded], "the one look is the recovery asked for");
+				keep();
+
+				advance();
+				from = calls().length;
+				await readGithubList(siteA);
+				assert.equal(listed(from), 4);
+				await until("an explicit cold read recovers", () => recoveries() === 2);
+				assert.equal(views(), 2);
+
+				// Explicit cold reads joining a timer's read under way get the recovery it left out, once between them.
+				advance();
+				gate = hold("timer-first", `issue list --repo ${aName} --state open`);
+				from = calls().length;
+				const first = source.read(timer, signal());
+				const joined: Promise<void>[] = [];
+				try {
+					await gate.entered();
+					for (let i = 0; i < 2; i++) joined.push((await entering(() => readGithubList(siteA))).started);
+				} finally { gate.release(); }
+				assert.equal((await first).state, "complete");
+				await Promise.all(joined);
+				assert.equal(listed(from), 4, "one read for all three");
+				await until("the joined explicit reads recover", () => recoveries() === 3);
+				keep();
+				await reconcileGithubList(siteA, "active"); // Passed by only if a second recovery of the join still held it.
+				assert.deepEqual([views(), recoveries()], [4, 4], "one recovery for the join, then the one asked for");
+
+				// A timer joining an explicit cold read under way neither adds a recovery nor takes it away.
+				advance();
+				gate = hold("explicit-first", `issue list --repo ${aName} --state open`);
+				from = calls().length;
+				const started = readGithubList(siteA);
+				let late: ReturnType<typeof source.read> | undefined;
+				try {
+					await gate.entered();
+					late = (await entering(() => source.read(timer, signal()))).started;
+				} finally { gate.release(); }
+				await started;
+				assert.equal((await late!).state, "complete");
+				assert.equal(listed(from), 4);
+				await until("the explicit read recovers", () => recoveries() === 5);
+				keep();
+				await reconcileGithubList(siteA, "active");
+				assert.deepEqual([views(), recoveries()], [6, 6]);
+
+				// Warm, neither reads nor recovers, as before.
+				from = calls().length;
+				await readGithubList(siteA);
+				assert.equal((await source.read(timer, signal())).state, "complete");
+				assert.equal(calls().length, from);
+				assert.equal(recoveries(), 6);
+				assert.equal(await journal(), seeded, "no recovery settled anything it could not find");
+			} finally {
+				keep();
+				await ledger({});
+			}
 		});
 
 		await t.test("a rejected poll preserves history for the exact earlier binding", async () => {
