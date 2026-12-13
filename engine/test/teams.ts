@@ -93,6 +93,8 @@ import {
 	type Team,
 	TEAM_SWITCHES,
 	teamName,
+	teamNewsIn,
+	takeTeamNewsIn,
 	teamOf,
 	teamOfAgent,
 	teamOfConversation,
@@ -112,6 +114,7 @@ import {
 	wireTeamsPart,
 } from "../src/teams.ts";
 import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
+import { otherTeam as otherNewsTeam, otherTeamFixture, projectId as newsProject, projectIn, team as newsTeam, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -327,6 +330,8 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	assert.equal(invalidated, false, "setting the same preview value does not invalidate tickets");
 	assert.equal(docs.has(Teams), false, "turning off a preview never on makes no document");
 	await assert.rejects(addTeamNews(tx, T1, { kind: "team", text: "x", ref: "1" }), { message: `Unknown team: ${T1}` });
+	assert.deepEqual(await teamNewsIn(tx, T1), { news: [], overflow: 0 });
+	await takeTeamNewsIn(tx, T1, ["t1"]);
 	assert.deepEqual(made, []);
 	feature = await committed();
 	assert.equal(await teamsOn("p1"), false);
@@ -858,28 +863,111 @@ const tree = {
 
 // ---- News for a team
 
-{
-	const draft = new Map([...docs].map(([token, doc]) => [token, structuredClone(doc)]));
-	const tx = commitOver(draft);
-	const top = await addTeamNews(tx, "p1", { kind: "team", text: "Web was made.", ref: T1, at: 5 });
-	assert.deepEqual(top, { id: "w1", at: 5, kind: "team", text: "Web was made.", ref: T1 }, "the top team's news is the project's own");
-	assert.deepEqual(draft.get(Projects).news.p1, [top]);
-	const first = await addTeamNews(tx, T1, { kind: "team", text: "UI finished.", ref: "h1", at: 6 });
-	assert.deepEqual(first, { id: "t1", at: 6, kind: "team", text: "UI finished.", ref: "h1" });
-	const second = await addTeamNews(tx, T2, { kind: "report", text: "Kept.", ref: "12", keep: true });
-	assert.equal(second.id, "t2", "numbered across all teams");
-	assert.equal(second.keep, true);
-	await assert.rejects(addTeamNews(tx, "t-nowhere", { kind: "team", text: "x", ref: "1" }), { message: "Unknown team: t-nowhere" });
-	assert.equal(draft.get(Teams).nextNews, 3);
-	for (let n = 0; n < 200; n++) await addTeamNews(tx, T1, { kind: "work", text: `#${n}`, ref: String(n), at: 100 + n });
-	const kept = draft.get(Teams).projects.p1.news[T1];
-	assert.equal(kept.length, 200, "at most 200 a team");
-	assert.equal(kept[0].text, "#0", "the oldest went first");
-	assert.equal(kept.at(-1).id, "t202");
-	assert.deepEqual(draft.get(Teams).projects.p1.news[T2], [second]);
-	assert.equal(draft.get(Projects).nextNews, 2, "a team's news takes no number of the project's");
-	step("addTeamNews: the project's news for the top team; \"t\" and a number for a team, 200 kept, the oldest going first");
-}
+await withWakeStore(async ({ commit, read, restart }) => {
+	const ids = await commit(projectIn);
+	const source = { kind: "personMessage" as const, eventKey: "person-message:17", projectId: newsProject, conversationId: ids.earlier, submissionId: 17 };
+	const message = { kind: "message" as const, text: "Do not copy these words to team news.", ref: String(ids.earlier), at: 5, keep: true as const };
+	const input = { ...message, source: { ...source, excerpt: "Nor these." } };
+	const context = BACKGROUND_CONTEXT;
+	const snapshot = () => read().snapshot(Teams, context);
+
+	await assert.rejects(commit(async (tx) => {
+		await teamIn(tx, ids);
+		assert.equal((await addTeamNews(tx, newsTeam, input)).id, "t1", "a new team's own commit can queue news");
+		assert.equal((await teamNewsIn(tx, newsTeam)).news.length, 1, "reads see the transaction's draft");
+		throw new Error("roll back first write");
+	}), { message: "roll back first write" });
+	await commit(async (tx) => {
+		assert.deepEqual(await teamNewsIn(tx, newsTeam), { news: [], overflow: 0 });
+		await takeTeamNewsIn(tx, newsTeam, ["t1"]);
+		await assert.rejects(addTeamNews(tx, newsTeam, input), { message: `Unknown team: ${newsTeam}` });
+	});
+	assert.equal(await snapshot(), undefined, "no news operation creates pi2.teams after a first-write rollback");
+
+	const topRows = await commit(async (tx) => {
+		const top = await addTeamNews(tx, newsProject, input);
+		assert.deepEqual(top, { id: "w1", ...message });
+		const repeat = await addTeamNews(tx, newsProject, input);
+		assert.deepEqual(repeat, { id: "w2", ...message }, "the top ignores source even on replay");
+		assert.deepEqual(await teamNewsIn(tx, newsProject), { news: [], overflow: 0 });
+		await takeTeamNewsIn(tx, newsProject, [top.id]);
+		return [top, repeat];
+	});
+	assert.equal(await snapshot(), undefined, "top news uses only pi2.projects");
+
+	const { first, other, evicted } = await commit(async (tx) => {
+		await teamIn(tx, ids);
+		await putTeam(tx, otherTeamFixture(ids));
+		const first = await addTeamNews(tx, newsTeam, input);
+		assert.deepEqual(first, { id: "t1", ...message, text: "", source }, "only source ids are stored, with no outside words");
+		const repeat = await addTeamNews(tx, newsTeam, { ...input, at: 9, source: { ...source, submissionId: 18 } });
+		assert.deepEqual(repeat, first, "the first queued row wins and a duplicate allocates no id");
+		repeat.source!.eventKey = "changed after return";
+		const other = await addTeamNews(tx, otherNewsTeam, input);
+		assert.deepEqual(other, { ...first, id: "t2" }, "another recipient can queue the same event");
+		const legacy = { kind: "work" as const, text: "Legacy line.", ref: "1", at: 6 };
+		const evicted = await addTeamNews(tx, newsTeam, legacy);
+		assert.deepEqual(evicted, { id: "t3", ...legacy });
+		for (let n = 0; n < 203; n++) await addTeamNews(tx, newsTeam, { ...legacy, ref: String(n), at: 100 - n });
+		for (let n = 0; n < 200; n++) await addTeamNews(tx, newsTeam, { ...message, ref: String(n) });
+		return { first, other, evicted };
+	});
+	const saved = await commit((tx) => teamNewsIn(tx, newsTeam));
+	assert.equal(saved.overflow, 4);
+	assert.equal(saved.news.filter((row) => row.keep === true).length, 201, "keep rows never count toward the 200");
+	assert.equal(saved.news.filter((row) => row.keep !== true).length, 200);
+	assert.deepEqual(saved.news[0], first, "the oldest keep survived all ordinary overflow");
+	assert.equal(saved.news[1]!.ref, "3", "oldest ordinary insertion goes first, even with backdated times");
+	assert.deepEqual(await commit((tx) => teamNewsIn(tx, otherNewsTeam)), { news: [other], overflow: 0 });
+	const detached = await commit((tx) => teamNewsIn(tx, newsTeam));
+	detached.news[0]!.source!.eventKey = "changed after commit";
+	detached.news.pop();
+	assert.deepEqual(await commit((tx) => teamNewsIn(tx, newsTeam)), saved, "detached rows, including their source, survive the draft and cannot change it");
+
+	const before = (await snapshot())!;
+	await assert.rejects(commit(async (tx) => {
+		await takeTeamNewsIn(tx, newsTeam, [first.id]);
+		await addTeamNews(tx, newsTeam, { kind: "work", text: "Rolled back", ref: "9" });
+		throw new Error("roll back take and overflow");
+	}), { message: "roll back take and overflow" });
+	await restart();
+	assert.deepEqual(await snapshot(), before, "rollback and reopen preserve rows, sequence and overflow");
+
+	let writes = 0;
+	const observer = read().observeCommits({ advance: ({ changes }) => { writes += changes.length; }, end() {} });
+	try {
+		await commit(async (tx) => {
+			assert.deepEqual(await addTeamNews(tx, newsTeam, input), first, "a queued key still deduplicates after restart");
+			await takeTeamNewsIn(tx, newsTeam, []);
+			await takeTeamNewsIn(tx, newsTeam, [other.id, evicted.id]);
+			await takeTeamNewsIn(tx, "t-nowhere", [first.id]);
+			await takeTeamNewsIn(tx, newsProject, [topRows[0]!.id]);
+			assert.deepEqual(await teamNewsIn(tx, "t-nowhere"), { news: [], overflow: 0 });
+		});
+		assert.equal(writes, 0, "reads, duplicate adds and no-op takes publish no writes");
+	} finally {
+		observer.detach();
+	}
+
+	const included = saved.news[1]!;
+	const late = await commit(async (tx) => {
+		const late = await addTeamNews(tx, newsTeam, message);
+		assert.equal(late.id, `t${before.nextNews}`, "the rollback and duplicate did not advance the sequence");
+		await takeTeamNewsIn(tx, newsTeam, [included.id, first.id, first.id, other.id, evicted.id, topRows[0]!.id]);
+		return late;
+	});
+	await restart();
+	assert.deepEqual(await commit((tx) => teamNewsIn(tx, newsTeam)), { news: [...saved.news.slice(2), late], overflow: 4 }, "only represented ids are gone, not new arrivals or unrepresented overflow");
+	assert.deepEqual(await commit((tx) => teamNewsIn(tx, otherNewsTeam)), { news: [other], overflow: 0 });
+	const replay = await commit((tx) => addTeamNews(tx, newsTeam, input));
+	assert.notEqual(replay.id, first.id, "preventing replay after take is the producer's durable duty");
+	const top = await read().snapshot(Projects, context);
+	assert.equal(JSON.stringify(top?.news[newsProject]), JSON.stringify(topRows), "top rows stay byte-for-byte unchanged");
+	assert.equal(top?.nextNews, 3);
+	step("team news in SQLite: detached exact take, queued dedup by recipient, rollback and restart, ordinary overflow, keep, unchanged top storage");
+});
+// The SQLite store has been closed; restore the stand-in feature's committed reads for the tests below.
+await committed();
 
 // ---- The event and teams.list
 

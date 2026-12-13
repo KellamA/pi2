@@ -102,6 +102,26 @@ export type CarryRecord = {
 	secrets: { copyId: string; templateId: string; names: string[]; tries: number; lastError: string | null }[];
 };
 
+/** Exact producer identities for revalidation below the top (15.11), never the words of an input or source. */
+export type NewsSource = {
+	/** Stable producer event key, namespaced by its producer. Deduplicated only while queued for the same recipient. */
+	eventKey: string;
+	projectId: string;
+} & (
+	| { kind: "workerReport"; conversationId: number; submissionId: number }
+	| { kind: "personMessage"; conversationId: number; submissionId: number }
+	| { kind: "leadReport"; teamId: string; messageId: string; handoffId: string | null }
+	| { kind: "change"; changeId: number; teamId: string }
+	| { kind: "work"; list: string; number: number }
+	| { kind: "limit"; needId: string }
+	| { kind: "need"; needId: string; conversationId: number }
+	| { kind: "watcherProposal"; teamId: string; proposalId: string }
+	| { kind: "watcherReport"; teamId: string; messageId: string }
+	| { kind: "watcherQuestion"; teamId: string; needId: string }
+	| { kind: "lookOver"; teamId: string; needId: string }
+	| { kind: "handoffEnded"; teamId: string; handoffId: string }
+);
+
 /** One thing the orchestrator, or a lead, has not been told yet (6.4; a team's, 15.3). */
 export type News = {
 	/** "w" and a number from `nextNews`: each piece of news is told once, by its id. A team's: "t" and a number (teams.ts, T23). */
@@ -109,13 +129,17 @@ export type News = {
 	at: number;
 	/** `team`: something of a team under the top (docs/projects.md 15.3; piece 14 says what each tells). */
 	kind: "report" | "message" | "change" | "work" | "limit" | "need" | "team";
-	/** One line, as the catch-up shows it. */
+	/** One line for the top's catch-up. Sourced news below the top keeps no line; legacy team lines are not for delivery. */
 	text: string;
 	/** What it is about (a conversation, a need, a change, a work item), for the board to link to. Not unique. */
 	ref: string;
 	/** A message the person wrote to another agent: never dropped for room (6.4). */
 	keep?: true;
+	/** Stored below the top only. This is not proof that the source is still eligible. */
+	source?: NewsSource;
 };
+
+export type NewsInput = Omit<News, "id" | "at"> & { at?: number };
 
 export type ProjectsDoc = {
 	projects: Record<string, Project>;
@@ -474,7 +498,7 @@ export { admit } from "./projectlimits.ts";
  * orchestrator.ts (#466) delivers it in the catch-up. The project must exist; one deleted takes news too, which nobody
  * is told.
  */
-export async function addNews(tx: Tx, projectId: string, news: { kind: News["kind"]; text: string; ref: string; keep?: true; at?: number }): Promise<News> {
+export async function addNews(tx: Tx, projectId: string, news: NewsInput): Promise<News> {
 	const doc = await tx.doc(Projects);
 	if (doc.projects[projectId] === undefined) throw new Error(`Unknown project: ${projectId}`);
 	const item: News = { id: `w${doc.nextNews}`, at: news.at ?? Date.now(), kind: news.kind, text: news.text, ref: news.ref, ...(news.keep === true ? { keep: true as const } : {}) };
