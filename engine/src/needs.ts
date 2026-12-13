@@ -20,6 +20,7 @@
 // `answer` (wakes.ts). One a worker (a sub-chat) put is given to it while its run goes, and once the run has ended to
 // the conversation that handed it the work, saying whose question it was (#507; wakes.ts, `relay`).
 
+import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { type CommitChange, type ConversationId, defineDoc, defineTool, type JsonObject, LiveDoc, type TaskId, type ToolExecutionResult, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
@@ -29,13 +30,15 @@ import type { Engine, Feature } from "./features.ts";
 import { allProjects, inProject, type LimitReading, Projects, type Start, type SwitchName } from "./projects.ts";
 import { latestReport } from "./reports.ts";
 import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
-import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "./needstree.ts";
-import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
+import { askedInOf, type CardOrigin, leadNeedRefusal, needStatus, PERSON_ONLY_KINDS, type LeadNeed, type NeedAnswerSite, type NeedAsker, type PersonOnlyCardFacts, type PersonOnlyCardReader, type PersonOnlyCardRow, personOnlyCardsFor } from "./needstree.ts";
+import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, retainedTeamConversationIn, storedProjectTeamsIn, storedTeamIn, storedTeamOfAgentIn, type Team, Teams, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
 import { repeated } from "./requests.ts";
 import { actingForDevice } from "./reach.ts";
+// Types only: teamtool.ts imports this file, and the type import is erased, so no runtime cycle is added.
+import type { TeamActionHandler } from "./teamtool.ts";
 
 // ---- What is stored (3.9)
 
@@ -91,7 +94,17 @@ type NeedOrigin = {
 	forPerson?: true;
 	submissionId?: number;
 	news?: { recipient: string; quote?: true };
+	/** Only on a card of the nine person-only kinds, and only as its owner gave it to `putTeamNeed` (15.4). */
+	card?: CardOrigin;
 };
+/**
+ * What a card's owner gives `putTeamNeed`: the origin, or `proposal`, the Needs you card id ("n12") of the waiting
+ * `teamLead` or `teamSettings` card a plan's item comes from, never a stored plan's or another proposal's own id. The item
+ * takes that card's stored origin as it is, never the plan's requester; a card no longer waiting, stored under another
+ * id, or with none, leaves the item unresolved. This proves only whose the origin is: before a plan's items are
+ * activated, their caller must still prove that the plan came from that card and keeps its target.
+ */
+export type TeamCardOrigin = CardOrigin | { proposal: string };
 export type NeedsDoc = {
 	items: Record<string, StoredNeed>;
 	next: number;
@@ -243,10 +256,9 @@ export const MIN_CHOICES = 2;
 export const MAX_CHOICES = 6;
 
 const KINDS: readonly BuiltinNeedKind[] = ["approval", "question", "decision", "reach", "rule", "limit"];
-// These are never owned by the conversation that their card names, even without Teams or a registered kind (15.4).
-const PERSON_ONLY_KINDS: ReadonlySet<string> = new Set([
-	"teamLead", "teamSettings", "teamPlanItem", "commandCheck", "toolCheck", "workWake", "lookOver", "teamRemoval", "teamRule",
-]);
+// The proposals whose plans' items inherit their origin, and the kinds of card a plan puts (15.4, 15.7).
+const PROPOSAL_KINDS: ReadonlySet<string> = new Set(["teamLead", "teamSettings"]);
+const PLAN_KINDS: ReadonlySet<string> = new Set(["teamPlanItem", "commandCheck", "toolCheck", "workWake"]);
 const DECISIONS: readonly ApprovalAnswer[] = ["once", "always", "rule", "deny"];
 /** How each kind is named in a refusal. */
 const NAMED: Record<BuiltinNeedKind, string> & Partial<Record<RegisteredKind, string>> = {
@@ -327,11 +339,67 @@ export function putNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<AnySto
 	return insertNeed(tx, given);
 }
 
-/** Unwired Teams producers opt in here, without stamping needs_you provenance. */
+/**
+ * Unwired Teams producers opt in here, without stamping needs_you provenance. `origin`, a card of the nine person-only
+ * kinds only, is kept privately with a new card; a card found again for its call keeps what it was put with.
+ */
 export function putTeamNeed(tx: Tx, given: NeedToPut<StoredNeed>): Promise<StoredNeed>;
-export function putTeamNeed(tx: Tx, given: NeedToPut<RegisteredStoredNeed>): Promise<RegisteredStoredNeed>;
-export function putTeamNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<AnyStoredNeed> {
-	return insertNeed(tx, given, recordNeedNews);
+export function putTeamNeed(tx: Tx, given: NeedToPut<RegisteredStoredNeed>, origin?: TeamCardOrigin): Promise<RegisteredStoredNeed>;
+export function putTeamNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, origin?: TeamCardOrigin): Promise<AnyStoredNeed> {
+	return insertNeed(tx, given, recordNeedNews, undefined, origin === undefined ? undefined : checkedCardOrigin(given, origin));
+}
+
+const BAD_ORIGIN = "This card's origin is not valid.";
+// Ids are opaque and whole: a project agent's is its name's slug and a UUID, which can pass 200 characters. They are
+// checked against the committed records, never cut.
+const isId = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const hasExactly = (value: unknown, keys: readonly string[]): value is Record<string, unknown> =>
+	isObject(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+
+/** The origin's form, copied to plain scalars: no other field is kept, and nothing of what is wrong is echoed. */
+function checkedCardOrigin(given: { kind: string; projectId: string }, origin: unknown): TeamCardOrigin {
+	if (!PERSON_ONLY_KINDS.has(given.kind)) throw new Error(BAD_ORIGIN);
+	if (hasExactly(origin, ["proposal"])) {
+		if (!PLAN_KINDS.has(given.kind) || !isId(origin.proposal)) throw new Error(BAD_ORIGIN);
+		return { proposal: origin.proposal };
+	}
+	const card = hasExactly(origin, ["projectId", "team", "by"]) ? copiedCardOrigin(origin) : undefined;
+	if (card === undefined || card.projectId !== given.projectId) throw new Error(BAD_ORIGIN);
+	return card;
+}
+
+function copiedCardOrigin(origin: Record<string, unknown>): CardOrigin | undefined {
+	const { projectId, team, by } = origin;
+	if (!isId(projectId) || !isId(team)) return;
+	if (hasExactly(by, ["person"]) && by.person === true) return { projectId, team, by: { person: true } };
+	if (hasExactly(by, ["agentId", "conversationId"]) && isId(by.agentId) && Number.isSafeInteger(by.conversationId) && (by.conversationId as number) > 0) {
+		return { projectId, team, by: { agentId: by.agentId, conversationId: by.conversationId as number } };
+	}
+}
+
+/**
+ * A new card's origin, as committed in `tx`: one given is checked against the records (its team live in its project, its
+ * agent's conversation in that project and run as that agent), and refused if it does not fit; an inherited one is the
+ * waiting proposal's own, or none.
+ */
+async function cardOriginIn(tx: Tx, doc: NeedsDoc, projectId: string, origin: TeamCardOrigin): Promise<CardOrigin | undefined> {
+	if ("proposal" in origin) {
+		const source = Object.hasOwn(doc.registeredItems ?? {}, origin.proposal) ? doc.registeredItems![origin.proposal] : undefined;
+		if (source === undefined || source.id !== origin.proposal || !PROPOSAL_KINDS.has(source.kind) || source.projectId !== projectId ||
+			!Object.hasOwn(doc.origins ?? {}, source.id)) return;
+		const inherited = doc.origins![source.id]!.card;
+		return inherited === undefined || inherited.projectId !== projectId ? undefined : copiedCardOrigin(detached(inherited));
+	}
+	if (origin.team !== projectId) {
+		const team = await storedTeamIn(tx, origin.team);
+		if (team?.projectId !== projectId || team.removedAt !== undefined) throw new Error(BAD_ORIGIN);
+	}
+	if ("agentId" in origin.by) {
+		const { conversations } = await tx.doc(Library), key = String(origin.by.conversationId);
+		const meta = Object.hasOwn(conversations, key) ? conversations[key] : undefined;
+		if (meta?.projectId !== projectId || runsAs(meta, (await tx.doc(Agents)).agents) !== origin.by.agentId) throw new Error(BAD_ORIGIN);
+	}
+	return origin;
 }
 
 /**
@@ -345,7 +413,7 @@ export async function putAskedDecision(tx: Tx, given: NeedToPut<Extract<StoredNe
 	return (await insertNeed(tx, given, undefined, { forPerson: false, taskId })) as StoredNeed;
 }
 
-async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: typeof recordNeedNews, ask?: { forPerson: boolean; taskId: TaskId }): Promise<AnyStoredNeed> {
+async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: typeof recordNeedNews, ask?: { forPerson: boolean; taskId: TaskId }, origin?: TeamCardOrigin): Promise<AnyStoredNeed> {
 	const doc = await needsIn(tx);
 	const registered = registeredKinds.has(given.kind);
 	if (!registered && !isBuiltinStoredKind(given.kind)) throw new Error("This need kind is not registered");
@@ -361,6 +429,8 @@ async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: type
 	}
 	const project = (await tx.doc(Projects)).projects[given.projectId];
 	if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${given.projectId}`);
+	// Only for a new card, after the call's earlier one is returned as it was: never added to or changed on one waiting.
+	const card = origin === undefined ? undefined : await cardOriginIn(tx, doc, given.projectId, origin);
 	const need = { ...given, id: `n${doc.next}`, createdAt: given.createdAt ?? Date.now() } as AnyStoredNeed;
 	doc.next += 1;
 	// Assign the first card with the bucket; a durable draft copies the object assigned to it.
@@ -368,6 +438,11 @@ async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: type
 	else {
 		const items: Record<string, AnyStoredNeed> = registered ? doc.registeredItems! : doc.items;
 		items[need.id] = need;
+	}
+	if (card !== undefined) {
+		// A new id has no origin yet; assign the first entry with the bucket, as below.
+		if (doc.origins === undefined) doc.origins = { [need.id]: { card } };
+		else doc.origins[need.id] = { card };
 	}
 	if (placed !== undefined) await placed(tx, doc, need, ask === undefined ? undefined : { forPerson: ask.forPerson, submissionId });
 	// Flat, or Teams off for the project: the run alone, which grants no lead authority (no `asked`).
@@ -685,6 +760,14 @@ export function answerText(question: string, answer: string): string {
 const NEWS_CHARS = 300;
 
 /**
+ * The advice that ends an answer relayed to the conversation that handed worker `chat` the work, the person's or a
+ * lead's for them (#1621): that `agent` was not given it, never that its run has ended, since a later run may be going.
+ */
+const notGivenAdvice = (agent: string, chat: number) =>
+	`This answer has not been given to ${agent}, whose sub-chat may still be working: check whether it is before you continue it. ` +
+	`To carry on with the answer, continue the sub-chat: delegate with chat: ${chat}.`;
+
+/**
  * What the conversation that handed worker `need.conversationId` the work is given, when the answer is not given to the
  * worker (#507): whose question it was, where and on what, what was asked, what the person answered, and how to continue
  * the sub-chat. It does not say the run has ended, since an answer can go while a run of the worker is still going (one
@@ -701,9 +784,7 @@ export function relayWords(need: { conversationId: number; question: string; wor
 	return {
 		label: `${agent}'s question ${quoted(need.question)} in sub-chat ${chat}`,
 		text:
-			`The person answered the question ${agent} asked in ${place}: “${need.question}”\n\n${given}\n\n` +
-			`This answer has not been given to ${agent}, whose sub-chat may still be working: check whether it is before you continue it. ` +
-			`To carry on with the answer, continue the sub-chat: delegate with chat: ${chat}.`,
+			`The person answered the question ${agent} asked in ${place}: “${need.question}”\n\n${given}\n\n${notGivenAdvice(agent, chat)}`,
 		news: `The person answered ${agent}'s question in sub-chat ${chat}: “${excerpt}”`,
 	};
 }
@@ -792,6 +873,269 @@ export async function leadAnswerSiteIn(tx: Tx, conversationId: number): Promise<
 	if ((await tx.doc(Projects)).projects[by.projectId]?.archivedAt !== undefined) return;
 	const team = by.path.at(-1) ?? null;
 	return { projectId: by.projectId, team, current: true, answerQuestions: !by.watcher && (await effectiveSwitches(team?.id ?? by.projectId, tx)).answerQuestions };
+}
+
+/** Distinct conversation ids, copied, or nothing. */
+const conversationIds = (value: unknown): number[] | undefined =>
+	Array.isArray(value) && value.every((id) => Number.isSafeInteger(id) && id > 0) && new Set(value).size === value.length ? [...value] : undefined;
+
+/**
+ * Who reads, for `personOnlyCardFor` (needstree.ts; 15.4, Agent tools and state; 15.11's `teamSnapshot`; #1383), as
+ * committed in `tx`, which is the facts' read token: the exact current conversation of the project's orchestrator or of a
+ * team's lead, where teams are on, with its agent, its team and the conversations its place spoke in before (Start
+ * fresh). Anything else gives nothing, never facts in part: a sub-chat, a version, a chat or side chat, a look-over, a
+ * watcher's conversation, an earlier one (never its current one in its place), a removed team or agent, a placement that
+ * does not fit, a conversation or project that is missing or put away, or anything that cannot be read. The switch to
+ * answer for the person is not asked: it is not what a lead may see. Read from the records alone, never a card or its
+ * frame. Unwired: no model read calls it yet.
+ */
+export async function personOnlyReaderIn(tx: Tx, conversationId: number): Promise<PersonOnlyCardReader | undefined> {
+	try {
+		return await readerIn(tx, conversationId);
+	} catch {
+		return undefined;
+	}
+}
+
+async function readerIn(tx: Tx, conversationId: number): Promise<PersonOnlyCardReader | undefined> {
+	if (!Number.isSafeInteger(conversationId) || conversationId <= 0) return;
+	const { conversations } = await tx.doc(Library), key = String(conversationId);
+	const meta = Object.hasOwn(conversations, key) ? conversations[key] : undefined;
+	if (meta === undefined || putAway(conversations, conversationId) || meta.parent !== undefined || meta.version === true || meta.chat === true ||
+		meta.sideChat !== undefined) return;
+	const projectId = meta.projectId;
+	if (!isId(projectId)) return;
+	const { projects } = await tx.doc(Projects);
+	const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
+	if (project?.id !== projectId || project.deletedAt !== undefined || project.archivedAt !== undefined) return;
+	const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
+	if (!preview || entry === undefined || !(await teamsOn(projectId, tx))) return;
+	const { agents } = await tx.doc(Agents);
+	const agentId = runsAs(meta, agents);
+	if (!isId(agentId)) return;
+	const agent = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+	if (agent === undefined || agent.id !== agentId || agent.projectId !== projectId || agent.removedAt !== undefined) return;
+
+	// Whose it is, by every record of the project that names it, removed teams among them: one, and as its current one.
+	const records: (typeof project | Team)[] = [project, ...Object.values(entry.teams)];
+	if (records.some((one) => conversationIds(one.earlier) === undefined)) return;
+	const holders = records.filter((one) => one.conversation === conversationId || one.earlier.includes(conversationId));
+	if (holders.length !== 1 || holders[0]!.conversation !== conversationId) return;
+	const team = holders[0] === project ? undefined : holders[0] as Team;
+	const pins = entry.conversationTeams ?? {};
+	const pin = Object.hasOwn(pins, key) ? pins[key] : undefined;
+	if (team === undefined) {
+		if (agentId !== project.orchestratorId || pin !== undefined) return;
+	} else {
+		if (team.projectId !== projectId || team.removedAt !== undefined || team.lead !== agentId || team.id === projectId || (pin !== undefined && pin !== team.id)) return;
+		const [root, ...line] = await pathOf(team.id, tx);
+		if (root !== projectId || line.at(-1) !== team.id || (await keptElsewhereIn(tx, projectId, line))) return;
+		for (const id of line) {
+			const row = await storedTeamIn(tx, id);
+			if (row?.projectId !== projectId || row.removedAt !== undefined) return;
+		}
+	}
+	const teamId = team?.id ?? projectId;
+	// The same standing by the reads a lead's authority uses: its conversation's, and its agent's placement.
+	const standing = await teamOfConversation(conversationId, tx);
+	if (standing?.team !== teamId || !standing.current || (await teamOf(conversationId, tx)) !== teamId) return;
+	if ((await storedTeamOfAgentIn(tx, projectId, agentId)) !== team?.id || (await unavailableTeamPlacement(projectId, agentId, tx))) return;
+	const retained = await retainedTeamConversationIn(tx, conversationId);
+	if (retained.lookOver || retained.marked || (await isWatcher(teamId, tx))) return;
+	return {
+		read: tx, projectId, on: true, team: team?.id ?? null, current: true, watcher: false, agentId, conversationId,
+		chain: [conversationId], earlier: conversationIds((team ?? project).earlier)!,
+	};
+}
+
+/**
+ * A waiting card's facts, for `personOnlyCardFor` (needstree.ts; 15.4, Agent tools and state; 15.11's `teamSnapshot`;
+ * #1383), as committed in `tx`, which is their read token as it is `personOnlyReaderIn`'s: the card of the nine kinds
+ * stored under exactly `id` in exactly `projectId`, with the origin its owner gave `putTeamNeed` (its own, or a
+ * proposal's, copied as a plan's item was put), never its payload or display frame. Its team is resolved live from the
+ * top; an agent's origin by the conversation that proposed it, which still runs as that agent, and every conversation
+ * above that one. The person's origin has no proposer. A card without an origin gets none here (nothing is backfilled),
+ * and it, or anything that does not resolve whole or that the records contradict, gives nothing: never facts in part, so
+ * the card stays out of model reads. The facts are not an answer's authority, and change no projection. Unwired: no
+ * model read calls it yet.
+ */
+export async function personOnlyCardFactsIn(tx: Tx, projectId: string, id: string): Promise<PersonOnlyCardFacts | undefined> {
+	try {
+		return await cardFactsIn(tx, projectId, id);
+	} catch {
+		return undefined;
+	}
+}
+
+async function cardFactsIn(tx: Tx, projectId: string, id: string): Promise<PersonOnlyCardFacts | undefined> {
+	if (!isId(projectId) || typeof id !== "string" || !/^n[1-9][0-9]*$/.test(id)) return;
+	const doc = await needsIn(tx);
+	const items = isObject(doc.registeredItems) ? doc.registeredItems : {};
+	const need: unknown = Object.hasOwn(items, id) ? items[id] : undefined;
+	// One record under its own id: the same id among the built-in cards contradicts it.
+	if (!isObject(need) || need.id !== id || need.projectId !== projectId || typeof need.kind !== "string" || !PERSON_ONLY_KINDS.has(need.kind) ||
+		!isObject(doc.items) || Object.hasOwn(doc.items, id)) return;
+	// Only the origin its owner gave, alone in its entry: anything else beside it was not put by `putTeamNeed`.
+	const origins = isObject(doc.origins) ? doc.origins : {};
+	const stored: unknown = Object.hasOwn(origins, id) ? origins[id] : undefined;
+	if (!hasExactly(stored, ["card"]) || !hasExactly(stored.card, ["projectId", "team", "by"])) return;
+	const origin = copiedCardOrigin(stored.card);
+	if (origin === undefined || origin.projectId !== projectId) return;
+	const { projects } = await tx.doc(Projects);
+	const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
+	if (project?.id !== projectId || project.deletedAt !== undefined) return;
+
+	const path = await cardTargetIn(tx, projectId, origin.team);
+	if (path === undefined) return;
+	const proposer = "person" in origin.by ? undefined : await cardProposerIn(tx, projectId, origin.by);
+	if ("agentId" in origin.by && proposer === undefined) return;
+	return { read: tx, id, kind: need.kind, projectId, pending: true, origin, target: { projectId, path }, proposer };
+}
+
+/** The live teams from directly under the top down to `teamId`, or `[]` for the top itself; nothing if any is not. */
+async function cardTargetIn(tx: Tx, projectId: string, teamId: string): Promise<string[] | undefined> {
+	// Throws, so gives nothing, where the project's tree cannot be read.
+	const { entry } = await storedProjectTeamsIn(tx, projectId);
+	if (teamId === projectId) return [];
+	if (entry === undefined) return;
+	const [root, ...line] = await pathOf(teamId, tx);
+	if (root !== projectId || line.at(-1) !== teamId || new Set(line).size !== line.length || (await keptElsewhereIn(tx, projectId, line))) return;
+	for (const one of line) {
+		const row = await storedTeamIn(tx, one);
+		if (row?.id !== one || row.projectId !== projectId || row.removedAt !== undefined) return;
+	}
+	return line;
+}
+
+/**
+ * Whether any of the teams `ids` is also kept under another project's entry of `pi2.teams` as committed in `tx`, or an
+ * entry cannot be read to tell: either way, which project a team is of is not proved. The general lookups find a team
+ * by the first entry that has it, which the order the entries are kept in decides; this asks every entry. For the
+ * person-only card builders alone, and only once the project's own entry was read, so the document is already stored and
+ * reading it here makes nothing.
+ */
+async function keptElsewhereIn(tx: Tx, projectId: string, ids: readonly string[]): Promise<boolean> {
+	const projects: unknown = ((await tx.doc(Teams)) as unknown as { projects?: unknown }).projects;
+	if (!isObject(projects)) return true;
+	for (const [key, entry] of Object.entries(projects)) {
+		if (key === projectId) continue;
+		const teams = isObject(entry) ? entry.teams : undefined;
+		if (!isObject(teams) || ids.some((id) => Object.hasOwn(teams, id))) return true;
+	}
+	return false;
+}
+
+/**
+ * The proposing conversation, then each above it to its top, all of the project and none deleted, where that conversation
+ * runs as the origin's agent, a live agent of the project. A link that is missing, invalid or makes a loop gives nothing.
+ */
+async function cardProposerIn(tx: Tx, projectId: string, by: { agentId: string; conversationId: number }): Promise<PersonOnlyCardFacts["proposer"]> {
+	const { agents } = await tx.doc(Agents);
+	const agent = Object.hasOwn(agents, by.agentId) ? agents[by.agentId] : undefined;
+	if (agent?.id !== by.agentId || agent.projectId !== projectId || agent.removedAt !== undefined) return;
+	const { conversations } = await tx.doc(Library);
+	const chain: number[] = [];
+	for (let at: unknown = by.conversationId; at !== undefined; ) {
+		if (!Number.isSafeInteger(at) || (at as number) <= 0 || chain.includes(at as number)) return;
+		const key = String(at);
+		const meta: unknown = Object.hasOwn(conversations, key) ? conversations[key] : undefined;
+		if (!isObject(meta) || meta.deleted === true || meta.archived === true || meta.projectId !== projectId) return;
+		chain.push(at as number);
+		at = meta.parent;
+	}
+	if (runsAs(conversations[String(by.conversationId)], agents) !== by.agentId) return;
+	return { projectId, agentId: by.agentId, chain };
+}
+
+/** What a model's read shows of the person-only cards: the first rows, and how many more of those it may see. */
+export type PersonOnlyCardList = { rows: PersonOnlyCardRow[]; more: number };
+
+/**
+ * The person-only cards (15.4, Agent tools and state; 15.11's `teamSnapshot`; #1383) a model's read in `conversationId`
+ * may show, as committed in `tx`: its reader proved by `personOnlyReaderIn`, whose project alone is looked in, and each
+ * card's facts built by `personOnlyCardFactsIn` in the same transaction, given to `personOnlyCardsFor`. Only what that
+ * shows is then sorted, oldest first (as stored, then by id), cut to `limit`, and counted in `more`: a card left out
+ * takes no place and is not counted, and no total of what is stored is given. A row is an id and a kind alone, never a
+ * payload, frame, revision or outcome, and no authority to answer it. A card that more than one stored record answers to
+ * (its key, or its own id, kept twice, among the person-only cards or the built-in ones) is left out with every record
+ * that shares it, even where only one of them resolves. Anything that cannot be read gives nothing. Changes nothing:
+ * `pi2.needs` is read only once a reader is proved and only where `tx.hasDoc` finds it, stored or put earlier in the same
+ * commit, so a store that has none yet is left with none. Unwired: no model read calls it yet.
+ */
+export async function personOnlyCardsIn(tx: Tx, conversationId: number, limit = Number.POSITIVE_INFINITY): Promise<PersonOnlyCardList> {
+	try {
+		return await cardsIn(tx, conversationId, limit);
+	} catch {
+		return { rows: [], more: 0 };
+	}
+}
+
+async function cardsIn(tx: Tx, conversationId: number, limit: number): Promise<PersonOnlyCardList> {
+	const none: PersonOnlyCardList = { rows: [], more: 0 };
+	if (limit !== Number.POSITIVE_INFINITY && !(Number.isSafeInteger(limit) && limit >= 0)) return none;
+	const shown = await shownCardsIn(tx, conversationId);
+	if (shown.length === 0) return none;
+	shown.sort((a, b) => a.createdAt - b.createdAt || a.row.id.localeCompare(b.row.id, "en", { numeric: true }));
+	const rows = shown.slice(0, limit).map(({ row }) => row);
+	return { rows, more: shown.length - rows.length };
+}
+
+/**
+ * How many person-only cards (15.4, Agent tools and state; #1383) a `team` `list` in `conversationId` may count for each
+ * team directly under the reading lead's (or under the top, for the orchestrator), as committed in `tx`: exactly the
+ * cards `personOnlyCardsIn` would show, filtered by the same proofs in one pass, each counted once under the team its
+ * proved facts target, never one its frame or payload names. A team with none is not in the map, and no total, time,
+ * origin, id, kind, payload or frame is given. Keys are team ids as the records hold them, kept in a `Map`, so no id can
+ * reach an object's prototype. Anything that cannot be read gives an empty map; like the list, it stores nothing.
+ * Unwired: no `team` list reads it yet.
+ */
+export async function personOnlyCardCountsIn(tx: Tx, conversationId: number): Promise<Map<string, number>> {
+	try {
+		const counts = new Map<string, number>();
+		for (const { target } of await shownCardsIn(tx, conversationId)) counts.set(target, (counts.get(target) ?? 0) + 1);
+		return counts;
+	} catch {
+		return new Map();
+	}
+}
+
+/** A card the reader may see, with what only this file sorts and counts it by: its stored time and its proved target. */
+type ShownCard = { row: PersonOnlyCardRow; createdAt: number; target: string };
+
+/** The cards the reader proved for `conversationId` may see, unsorted and uncut, read once; none where nothing is proved. */
+async function shownCardsIn(tx: Tx, conversationId: number): Promise<ShownCard[]> {
+	const reader = await personOnlyReaderIn(tx, conversationId);
+	// Only a store that has Needs, as committed or put earlier in this commit, is read: `tx.doc` would make it.
+	if (reader === undefined || !(await tx.hasDoc(Needs))) return [];
+	const doc = await needsIn(tx);
+	if (!isObject(doc.items) || (doc.registeredItems !== undefined && !isObject(doc.registeredItems))) return [];
+	const registered: Record<string, unknown> = doc.registeredItems ?? {};
+
+	// Who answers to each name: a record by the key it is kept under and by the id it holds, which need not agree.
+	const named = new Map<string, number>();
+	for (const records of [doc.items as Record<string, unknown>, registered]) {
+		for (const [key, record] of Object.entries(records)) {
+			const own = isObject(record) && typeof record.id === "string" ? record.id : key;
+			for (const name of new Set([key, own])) named.set(name, (named.get(name) ?? 0) + 1);
+		}
+	}
+	// Each card's time from its record in this commit, and its target from the facts built in this commit alone.
+	const kept = new Map<string, { createdAt: number; target: string }>();
+	const cards: PersonOnlyCardFacts[] = [];
+	for (const [key, record] of Object.entries(registered)) {
+		if (!isObject(record) || record.projectId !== reader.projectId || typeof record.kind !== "string" || !PERSON_ONLY_KINDS.has(record.kind)) continue;
+		if (record.id !== key || named.get(key) !== 1 || typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)) continue;
+		const facts = await personOnlyCardFactsIn(tx, reader.projectId, key);
+		const target = facts?.target?.path.at(-1);
+		if (facts === undefined || facts.id !== key || !isId(target)) continue;
+		kept.set(key, { createdAt: record.createdAt, target });
+		cards.push(facts);
+	}
+	// The filter proves the target is a team directly under the reader's; a row it gives that was not kept here is not shown.
+	return personOnlyCardsFor(cards, reader).flatMap((row) => {
+		const one = kept.get(row.id);
+		return one === undefined ? [] : [{ row, ...one }];
+	});
 }
 
 /** Policy facts for part 4's claim and part 14's placement, never a card or a source of its words. */
@@ -914,7 +1258,7 @@ function leadAnswer(need: QuestionOrDecision, answer: { text?: string; choice?: 
 }
 
 const wholePrefix = (text: string, end: number) => text.slice(0, end).replace(/[\uD800-\uDBFF]$/, "");
-const ANSWERED_CHARS = 2_000, ASKED_BY_CHARS = 100;
+const ANSWERED_CHARS = 2_000, ASKED_BY_CHARS = 100, CONFIRMED_NAME_CHARS = 200;
 const displayAnswer = (answer: string) => answer.length <= ANSWERED_CHARS ? answer : `${wholePrefix(answer, ANSWERED_CHARS - 1)}…`;
 const DAY = 86_400_000;
 const newestReceipt = (a: LeadReceipt, b: LeadReceipt) => b.row.at - a.row.at || Number(b.row.need.slice(1)) - Number(a.row.need.slice(1));
@@ -931,9 +1275,12 @@ function saveLeadReceipt(doc: NeedsDoc, key: string, receipt: LeadReceipt): void
 	}
 }
 
+const answerTime = (at: unknown): at is number => typeof at === "number" && Number.isFinite(at);
+
 /** The newest 100 of the last 7 days that `shown` keeps, each projected by it: what is left out never counts. */
 async function answeredRowsIn(tx: Tx, shown: (receipt: Readonly<LeadReceipt>) => Promise<AnsweredRow | undefined>, now: number): Promise<AnsweredRow[]> {
-	const receipts = Object.values((await needsIn(tx)).leadReceipts ?? {}).filter(({ row }) => row.at >= now - 7 * DAY && row.at <= now);
+	// An answer's time is a number (15.4): a damaged one is no time, before the window, the order or the cap.
+	const receipts = Object.values((await needsIn(tx)).leadReceipts ?? {}).filter(({ row }) => answerTime(row.at) && row.at >= now - 7 * DAY && row.at <= now);
 	const rows: AnsweredRow[] = [];
 	for (const receipt of receipts.sort(newestReceipt)) {
 		const row = await shown(receipt);
@@ -1000,7 +1347,9 @@ async function answeredShownIn(tx: Tx, viewer: TeamsViewer, projectId: string, r
 
 /**
  * A device's copy of the row's words, masked whole and only then cut, or undefined to leave the row out: a legacy
- * receipt whose words may already have been cut, or a cut the transport's own second mask would change.
+ * receipt whose words may already have been cut, or a cut the transport's own second mask would change. The team's
+ * confirmed name is stored whole (at most 200 characters), but masking can make it longer (a name ending in a key's
+ * prefix): it is cut back to 200 after the mask, as who asked is (#1383 P5f3d7).
  */
 function answeredForDevice(receipt: Readonly<LeadReceipt>, mask: (text: string) => string): Pick<AnsweredRow, "question" | "askedBy" | "answer"> & { confirmedName?: string } | undefined {
 	const { row, whole } = receipt;
@@ -1009,7 +1358,7 @@ function answeredForDevice(receipt: Readonly<LeadReceipt>, mask: (text: string) 
 		question: displayAnswer(mask(wellFormed(row.question))),
 		askedBy: wholePrefix(mask(wellFormed(whole?.askedBy ?? row.askedBy)), ASKED_BY_CHARS),
 		answer: displayAnswer(mask(wellFormed(whole?.answer ?? row.answer))),
-		...(row.confirmedName === undefined ? {} : { confirmedName: mask(wellFormed(row.confirmedName)) }),
+		...(row.confirmedName === undefined ? {} : { confirmedName: wholePrefix(mask(wellFormed(row.confirmedName)), CONFIRMED_NAME_CHARS) }),
 	};
 	if (Object.values(masked).some((text) => mask(text) !== text)) return;
 	return masked;
@@ -1021,9 +1370,25 @@ function answeredForDevice(receipt: Readonly<LeadReceipt>, mask: (text: string) 
  * go before the 7 days and 100 rows bound, and each row is built field by field. A device's words are masked with the
  * device sanitizer given (teamtool.ts's `maskForDevice`, passed in to keep needs.ts out of an import cycle) before
  * they are cut; the Mac's are the stored ones. Delivered answers, status and replay are not read or changed.
+ *
+ * A connection on the engine's socket that is not the Mac's own app (a script) is no recipient of it: its part is
+ * undefined, so its row has no `answered` at all, neither the Mac's rows nor an empty list, and it is decided before
+ * anything is read (no receipt, no clock, no mask). Each other recipient's type stays a list.
  */
-export function leadAnsweredPart(mask: (text: string) => string, now: () => number = Date.now) {
-	return (tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[]> => answeredRowsIn(tx, async (receipt) => {
+export function leadAnsweredPart(mask: (text: string) => string, now: () => number = Date.now): AnsweredPartRead {
+	return ((tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[] | undefined> => viewer === "socket"
+		? Promise.resolve(undefined)
+		: answeredFor(tx, viewer, projectId, row, mask, now)) as AnsweredPartRead;
+}
+
+export type AnsweredPartRead = {
+	(tx: Tx, viewer: "socket", projectId: string, row: Readonly<TeamsRow>): Promise<undefined>;
+	(tx: Tx, viewer: Exclude<TeamsViewer, "socket">, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[]>;
+	(tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[] | undefined>;
+};
+
+function answeredFor(tx: Tx, viewer: Exclude<TeamsViewer, "socket">, projectId: string, row: Readonly<TeamsRow>, mask: (text: string) => string, now: () => number): Promise<AnsweredRow[]> {
+	return answeredRowsIn(tx, async (receipt) => {
 		if (!(await answeredShownIn(tx, viewer, projectId, row, receipt))) return;
 		const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = receipt.row;
 		const words = viewer === "device" ? answeredForDevice(receipt, mask)
@@ -1032,6 +1397,77 @@ export function leadAnsweredPart(mask: (text: string) => string, now: () => numb
 		return { need, kind, question: words.question, askedBy: words.askedBy, lead, ...(team === undefined ? {} : { team }),
 			...(words.confirmedName === undefined ? {} : { confirmedName: words.confirmedName }), answer: words.answer, at };
 	}, now());
+}
+
+/** The Mac's rows are never masked; a read that asked would be a mistake, not a device's. */
+const unmasked = (): string => { throw new Error("The Mac's answered history is not masked."); };
+
+/**
+ * Dormant, for a wake-up runtime hook at cutover; nothing calls or registers it yet. In commit `tx`, at `now`, what that
+ * hook needs to keep the `answered` part (`leadAnsweredPart`) fresh on both clients as time passes, with no change of
+ * anything:
+ *
+ * - `digest`: an opaque SHA-256 of the Mac's own `answered` history, every project's id with its rows, read exactly as
+ *   `leadAnsweredPart` reads it for the Mac (the same tree projection, visibility, order, 100 rows and 7 days, at
+ *   `now`), so that equal projections give equal digests and the hook asks the Mac to read `teams.list` again only when
+ *   it changed. Absent when the Mac would be shown no row: the preview off, no team record, no history. Nothing of the
+ *   Mac's is put in what a device or another client is sent; the tree is read without the event's parts, so this read
+ *   never reads itself.
+ * - `next`: the earliest time strictly after `now` at which the history may change, for the Mac or a device, by time
+ *   alone: a receipt dated after `now` coming due, or one leaving the 7 days (inclusive, so the millisecond after). Every
+ *   receipt of a project the Mac's tree has counts, shown or not, since a device's window, cut after its own visibility,
+ *   can reach older receipts than the Mac's 100; a receipt whose time is not a finite number, which the reader never
+ *   shows, is skipped. Absent when nothing is left to change, so a quiet project, or the preview off, never wakes anything.
+ */
+export async function leadAnswerRefreshIn(tx: Tx, now: number): Promise<{ digest?: string; next?: number }> {
+	const tree = await teamsEventIn(tx, "mac", false);
+	const shown: [string, AnsweredRow[]][] = [];
+	for (const projectId of Object.keys(tree.projects).sort()) {
+		const rows = await answeredFor(tx, "mac", projectId, tree.projects[projectId]!, unmasked, () => now);
+		if (rows.length > 0) shown.push([projectId, rows]);
+	}
+	let next: number | undefined;
+	const later = (at: number) => { if (at > now && (next === undefined || at < next)) next = at; };
+	for (const { row, refs } of Object.values((await needsIn(tx)).leadReceipts ?? {})) {
+		// Only a time the reader takes: a damaged one is never shown, so it never changes anything.
+		if (!Object.hasOwn(tree.projects, refs.projectId) || !answerTime(row.at)) continue;
+		later(Math.ceil(row.at));
+		later(Math.floor(row.at + 7 * DAY) + 1);
+	}
+	const digest = shown.length === 0 ? undefined : createHash("sha256").update(JSON.stringify(["pi2.answered.mac", shown]), "utf8").digest("hex");
+	return { ...(digest === undefined ? {} : { digest }), ...(next === undefined ? {} : { next }) };
+}
+
+/**
+ * Needs' own maintenance calls it, as it starts, as `pi2.needs` changes and at its timer (`planLeadWordsExpiry`); it
+ * shows, wires and registers nothing. In `doc`, at `now`, takes off a receipt's `whole` (the
+ * words its row shortened, kept only so that a device's copy is masked before it is cut) once no reader would show that
+ * row at `now`: its time is not a finite number, or is strictly more than 7 days before `now`. A row exactly 7 days old,
+ * one dated after `now`, a `whole` with neither words (`{}`, nothing was cut) and a receipt without one keep what they
+ * have. Nothing else changes: no row, status, refs or receipt (what is kept is `saveLeadReceipt`'s), and `doc` is not
+ * touched unless `changed`, so a commit that finds nothing due writes nothing. If the same row is read later at an
+ * earlier time (a clock put back), a device reads it as a legacy receipt and leaves it out rather than mask the cut
+ * words; the Mac's row is the stored one, as before.
+ *
+ * `next`: the earliest time a receipt still keeping such words would lose them, the first whole millisecond after its
+ * inclusive 7 days; absent when none keeps any. A `now` that is not a finite number takes nothing.
+ */
+export function expireLeadWords(doc: NeedsDoc, now: number): { changed: boolean; next?: number } {
+	if (!answerTime(now)) return { changed: false };
+	let changed = false, next: number | undefined;
+	for (const receipt of Object.values(doc.leadReceipts ?? {})) {
+		const whole: unknown = isObject(receipt) ? receipt.whole : undefined;
+		if (!isObject(whole) || (!Object.hasOwn(whole, "answer") && !Object.hasOwn(whole, "askedBy"))) continue;
+		const at: unknown = (receipt.row as Partial<AnsweredRow> | undefined)?.at;
+		if (!answerTime(at) || at < now - 7 * DAY) {
+			delete receipt.whole;
+			changed = true;
+			continue;
+		}
+		const due = Math.floor(at + 7 * DAY) + 1;
+		if (next === undefined || due < next) next = due;
+	}
+	return { changed, ...(next === undefined ? {} : { next }) };
 }
 
 /** The wake intent and replay receipt are committed with the same stored take the person uses. */
@@ -1065,7 +1501,9 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 			const end = /[.!?…)”"']$/.test(said.trimEnd()) ? "" : ".";
 			const text = `Answered by ${name}, your lead, not by the person. Your question: “${taken.question}” Its ${choice ? "choice" : "answer"}: ${said}${end}`;
 			const conversationId = taken.conversationId;
-			const relay = sub ? { label, text: `Answer for sub-chat ${conversationId}${taken.work === undefined ? "" : ` (on #${taken.work})`}:\n\n${text}\n\nSub-chat ${conversationId}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${conversationId}.` } : undefined;
+			// For the parent if the run that asked is not the one going when it is given (#1621): the lead's words, then the
+			// person's answer's advice, which never says that run has ended.
+			const relay = sub ? { label, text: `Answer for sub-chat ${conversationId}${taken.work === undefined ? "" : ` (on #${taken.work})`}:\n\n${text}\n\n${notGivenAdvice(asker.agentName ? askedBy : "its agent", conversationId)}` } : undefined;
 			await arriveLeadAnswerIn(tx, { needId: taken.id, conversationId, label, text, ...(relay === undefined ? {} : { relay, submissionId: facts!.submissionId! }) });
 			const shownAnswer = displayAnswer(said), shownAskedBy = wholePrefix(askedBy, ASKED_BY_CHARS);
 			saveLeadReceipt(doc, key, { status, refs: { projectId, asker: conversationId, answerer: by.conversationId }, row: {
@@ -1083,6 +1521,46 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 	}
 	return result.status;
 }
+
+/**
+ * Dormant: only `teamAnswerAction` passes it to `claimAsLead`, and nothing registers that until cutover. A lead's
+ * answer arrives in the claim's commit as the person's answer does (`answer:<id>`, so once, after a restart too), but not marked the person's: no `person` or
+ * `confirmed` mark, so the project's limits hold it (15.8, 15.10), and no news.
+ *
+ * To a lead that asked, it is a wake of that conversation. To a sub-chat (#507), it takes the person's answer's way
+ * there (wakes.ts, `Relay`): it steers only the run that asked, `submissionId`, which the claim proved is the run going,
+ * and otherwise goes once to the parent in the relay's words. `submissionId` stays inside the relay, which never leaves
+ * the engine. Nothing is guessed: a sub-chat's answer must come with both the asking run, still the run going in this
+ * commit, and a relay; a lead's with neither. Anything else throws, so the claim rolls back and the card waits.
+ */
+export const leadAnswerArrivalIn: ArriveLeadAnswerIn = async (tx, { needId, conversationId, submissionId, label, text, relay }) => {
+	const subChat = (await tx.doc(Library)).conversations[String(conversationId)]?.parent !== undefined;
+	const proved = subChat && relay !== undefined && typeof relay.label === "string" && relay.label !== "" && typeof relay.text === "string" && relay.text !== ""
+		&& Number.isSafeInteger(submissionId) && submissionId! > 0
+		&& (await tx.doc(LiveDoc, conversationId as ConversationId)).run?.inputs[0] === submissionId;
+	if (subChat ? !proved : submissionId !== undefined || relay !== undefined) {
+		throw new Error(`pi² cannot prove where the answer to ${needId} goes: leave it for the person.`);
+	}
+	const item = { key: `answer:${needId}`, kind: "answer" as const, ref: needId, label, ended: "was answered", text };
+	await arriveIn(tx, conversationId, subChat ? { ...item, relay: { label: relay!.label, text: relay!.text, submissionId } } : item);
+};
+
+/**
+ * `team` `answer` (15.5, 15.10), for `registerTeamAction("answer", …)` at cutover; nothing registers it yet, so the
+ * tool still answers "pi² cannot answer questions with team yet." It adds no check, claim or receipt of its own:
+ * `claimAsLead` works out the answering lead again in its commit, refuses in 15.10's order, takes the card once and
+ * keeps the replay receipt. Who answers is the tool execution's own (`site`): the conversation, task and call that
+ * key the receipt. The `caller` the tool checked in an earlier commit may be stale, and the arguments name only the
+ * card and the answer, so neither is read for identity. Each answer field is read once, so what is checked is what is
+ * given; a `need` that is not a string names no card. The status is the whole answer: no details, no other effect.
+ * Telling the team's views that a card left is cutover's, with the registration.
+ */
+export const teamAnswerAction: TeamActionHandler = async (_caller, args, site) => {
+	const { need, text, choice } = args;
+	const answer = { ...(text === undefined ? {} : { text }), ...(choice === undefined ? {} : { choice }) };
+	const by: LeadNeedCaller = { conversationId: site.conversationId, taskId: site.task, callId: site.callId };
+	return { text: await claimAsLead(typeof need === "string" ? need : undefined, answer, by, leadAnswerArrivalIn) };
+};
 
 // ---- The list, as sent
 
@@ -1220,7 +1698,109 @@ async function reload(): Promise<void> {
 	const stored = (await running.harness().snapshot(Needs, running.context())) as NeedsDoc | undefined;
 	if (read !== reads) return;
 	current = stored === undefined ? emptyNeeds() : structuredClone(stored);
+	planLeadWordsExpiry();
 	announce();
+}
+
+// ---- The words a device's copy is cut from, taken off as their rows leave the 7 days (#1383 P5f3d10b)
+//
+// Maintenance only, wherever Needs runs, the Teams preview on or off: nothing reads Teams, and no row, status, receipt
+// or replay changes (`expireLeadWords`). It runs as Needs starts, whenever `pi2.needs` is read again, and at one timer,
+// in a commit of its own that looks with its own clock. With no words kept, nothing is written and no timer set.
+
+/** The longest the timer waits before the commit looks again, so that a far-off time or a moved clock is caught up. */
+const EXPIRY_WAIT = DAY;
+/** How long after a failed commit it is tried again. */
+const EXPIRY_RETRY = 60_000;
+/** Each start and stop makes a new generation: what an earlier one queued or timed does nothing. */
+let expiryGeneration = 0;
+let expiryEngine: Engine | undefined;
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+/** The generation whose commit is going, if any, and whether something asked to look again meanwhile. */
+let expiryBusy: number | undefined;
+let expiryAgain = false;
+/** Counts each plan and each expiry commit begun: a commit's result sets the timer only if nothing was planned since. */
+let expirySchedule = 0;
+/** The newest start's commit observer: an earlier one's queued reads do nothing. */
+let observing = 0;
+
+/** A new generation for `engine`'s Needs: whatever an earlier one (another engine's, before a restart) left is let go. */
+function startLeadWordsExpiry(engine: Engine): number {
+	endLeadWordsExpiry();
+	expiryEngine = engine;
+	return expiryGeneration;
+}
+
+/** Stops what `generation` started, if it is still the one going, and nothing a later start began. */
+function stopLeadWordsExpiry(generation: number | undefined): void {
+	if (generation === expiryGeneration) endLeadWordsExpiry();
+}
+
+function endLeadWordsExpiry(): void {
+	expiryGeneration++;
+	expiryEngine = undefined;
+	clearTimeout(expiryTimer);
+	expiryTimer = undefined;
+	expiryAgain = false;
+}
+
+/** From the receipts as last read, on copies so that `current` is never changed: take the words off now, or time it. */
+function planLeadWordsExpiry(): void {
+	if (expiryEngine === undefined) return;
+	expirySchedule++;
+	const copies = Object.fromEntries(Object.entries(current.leadReceipts ?? {}).map(([key, receipt]) => [key, isObject(receipt) ? { ...receipt } : receipt]));
+	const { changed, next } = expireLeadWords({ items: {}, next: 1, leadReceipts: copies }, Date.now());
+	if (changed) expireLeadWordsNow();
+	else armLeadWordsExpiry(next, expiryGeneration, expirySchedule);
+}
+
+/** Sets the one timer, unless `generation` was stopped or something was planned after `schedule`: never a stale time. */
+function armLeadWordsExpiry(next: number | undefined, generation: number, schedule: number): void {
+	if (generation !== expiryGeneration || schedule !== expirySchedule || expiryEngine === undefined) return;
+	clearTimeout(expiryTimer);
+	expiryTimer = undefined;
+	if (next === undefined) return;
+	const timer = setTimeout(() => {
+		// A timer replaced, or of a generation stopped since, does nothing.
+		if (timer !== expiryTimer || generation !== expiryGeneration) return;
+		expiryTimer = undefined;
+		expireLeadWordsNow();
+	}, Math.min(EXPIRY_WAIT, Math.max(0, next - Date.now())));
+	timer.unref();
+	expiryTimer = timer;
+}
+
+/** One commit at a time, with its own clock; the timer is set again from what it found, never from the time it was set. */
+function expireLeadWordsNow(): void {
+	const engine = expiryEngine, generation = expiryGeneration;
+	if (engine === undefined) return;
+	if (expiryBusy === generation) {
+		expiryAgain = true;
+		return;
+	}
+	expiryBusy = generation;
+	const schedule = ++expirySchedule;
+	clearTimeout(expiryTimer);
+	expiryTimer = undefined;
+	void (async () => {
+		try {
+			const { next } = await engine.harness().commit(async (tx) =>
+				generation === expiryGeneration ? expireLeadWords(await needsIn(tx), Date.now()) : { changed: false }, engine.context());
+			// What it found, unless what it wrote was read back first and timed again (`reload`); so a read-back that fails
+			// loses no later time.
+			armLeadWordsExpiry(next, generation, schedule);
+		} catch {
+			if (generation !== expiryGeneration) return;
+			engine.log("could not take off the words of leads' answers past 7 days; trying again in a minute");
+			armLeadWordsExpiry(Date.now() + EXPIRY_RETRY, generation, schedule);
+		} finally {
+			if (expiryBusy === generation) expiryBusy = undefined;
+			if (generation === expiryGeneration && expiryAgain) {
+				expiryAgain = false;
+				planLeadWordsExpiry();
+			}
+		}
+	})();
 }
 
 /** Withdraw in one commit every stored need `gone` picks; nothing is written when none is. */
@@ -1361,25 +1941,40 @@ function putAway(conversations: Record<string, Meta>, id: number): boolean {
 export const needs: Feature = (host, engine) => {
 	wired = host;
 	running = engine;
+	let expiry: number | undefined;
 	return {
 		start: async () => {
+			const generation = expiry = startLeadWordsExpiry(engine);
+			const observer = ++observing;
+			let ended = false;
+			// Nothing is read or committed inside a commit's advance: what it asks for runs just after, unless this observation
+			// has ended or a later start of Needs has taken its place.
+			const afterAdvance = (work: () => Promise<void>, failed: string) => queueMicrotask(() => {
+				if (ended || observer !== observing) return;
+				work().catch((error) => engine.log(failed, error instanceof Error ? error.message : error));
+			});
 			await reload();
 			engine.harness().observeCommits({
 				advance: ({ changes }) => {
 					const kinds = new Set(changes.filter((one: CommitChange) => one.type === "document" || one.type === "document.copy").map((one: CommitChange) => (one as { record: { kind: string } }).record.kind));
 					// A need put or withdrawn in another feature's commit (#464, #465) is read back.
-					if (kinds.has("pi2.needs")) void reload().catch((error) => engine.log("could not read Needs you again:", error instanceof Error ? error.message : error));
+					if (kinds.has("pi2.needs")) afterAdvance(reload, "could not read Needs you again:");
 					// A project deleted takes its needs with it (3.9).
 					if (kinds.has("pi2.projects")) {
-						void (async () => {
+						afterAdvance(async () => {
 							const projects = (await engine.harness().snapshot(Projects, engine.context()))?.projects ?? {};
 							await withdrawWhere((need) => projects[need.projectId]?.deletedAt !== undefined, "its project was deleted");
-						})().catch((error) => engine.log("could not withdraw the needs of a deleted project:", error instanceof Error ? error.message : error));
+						}, "could not withdraw the needs of a deleted project:");
 					}
 				},
-				end: () => {},
+				// No later commit is seen, so what was read is not followed: this start's expiry stops with it.
+				end: () => {
+					ended = true;
+					stopLeadWordsExpiry(generation);
+				},
 			});
 		},
+		stopping: async () => stopLeadWordsExpiry(expiry),
 		greeting: () => [needsEvent()],
 		tools: [needsYouTool()],
 		teamTools: [teamsNeedsYouTool()],

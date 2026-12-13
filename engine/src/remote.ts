@@ -117,7 +117,7 @@ import {
 } from "./devices.ts";
 import { allProjects, type SwitchName } from "./projects.ts";
 import { workChangeLinesForDevice } from "./changes.ts";
-import { type NeedItem, needItems, wireNeedDeviceStanding } from "./needs.ts";
+import { type AnsweredRow, type NeedItem, needItems, wireNeedDeviceStanding } from "./needs.ts";
 import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
 import { type Params, repeated } from "./requests.ts";
@@ -128,7 +128,7 @@ import { publishedHandoffs, teamResultDetailsForDevice } from "./teamtool.ts";
 import { projectPagedTeamWakePart } from "./teamwakefordevice.ts";
 import { deviceListRefused, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
 import { type DeviceTarget, deviceSees, teamForLogLine, type TeamsEvent } from "./teams.ts";
-import { wireWakeupDelivery, type WakeViews } from "./wakeups.ts";
+import { freshDeviceTeams, wireWakeupDelivery, type WakeViews } from "./wakeups.ts";
 import { isDeviceWakeRow } from "./wakeuprows.ts";
 import { outsideTextForDevice } from "./watchers.ts";
 
@@ -1231,7 +1231,9 @@ export function withoutEntryParts<T extends object>(item: T): T {
  * event's (`teamsFieldsForDevice`).
  */
 const ANSWERS_FOR_A_DEVICE: Readonly<Record<string, (result: unknown) => unknown>> = {
-	"teams.list": (result) => storedTeamsForDevice(result),
+	// Nothing is awaited from this projection to the answer's write: a reading, neither logged nor widening, so the
+	// freshness of its answered history (`storedTeamsForDevice`) is decided in the step that writes it.
+	"teams.list": (result) => storedTeamsForDevice(result, true),
 	"needs.list": (result) => {
 		// A copy: what the handler answered may be the engine's own records, which the Mac's app is sent whole.
 		const copy = plainCopy(result);
@@ -1247,18 +1249,81 @@ const plainCopy = (value: unknown): unknown => (value === undefined ? undefined 
 const recordOf = (value: unknown): Record<string, unknown> | undefined =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 
-function storedTeamsForDevice(given: unknown) {
+/**
+ * A device's teams read as it is sent: `teamsForDevice`, then the stored parts read for the device. Wake-ups, as ever;
+ * with `answeredToo` (the `teams` event and `teams.list`'s answer), what leads answered for the person too, each part
+ * by itself, a project with no wake-ups included.
+ */
+function storedTeamsForDevice(given: unknown, answeredToo = false) {
 	const shown = teamsForDevice(given);
 	const source = recordOf(recordOf(given)?.projects);
+	// Answered history only from that very `projects` object of a fresh device read (wakeups.ts): never a copy, a
+	// wrapper, the Mac's or a script's read, a shared event's content, or a read a later commit could have made stale.
+	// Decided in this synchronous step, which the line's write follows with nothing awaited between.
+	const fresh = answeredToo && freshDeviceTeams(source);
+	const now = Date.now();
 	for (const [projectId, row] of Object.entries(shown.projects)) {
-		const wakeups = recordOf(source?.[projectId])?.wakeups;
-		if (!Array.isArray(wakeups)) continue;
 		const projected = row as TeamsEvent["projects"][string];
-		const visible = wakeups.filter((wake) => isDeviceWakeRow(wake, (list) => deviceSees({ list })) && wake.projectId === projectId &&
-			projected.teams.some(({ id, conversation }) => id === wake.team && !hideSideChatId(conversation)) && deviceSees({ wakeup: wake.id }));
-		if (visible.length) projected.wakeups = visible;
+		const from = source !== undefined && Object.hasOwn(source, projectId) ? recordOf(source[projectId]) : undefined;
+		const wakeups = from?.wakeups;
+		if (Array.isArray(wakeups)) {
+			const visible = wakeups.filter((wake) => isDeviceWakeRow(wake, (list) => deviceSees({ list })) && wake.projectId === projectId &&
+				projected.teams.some(({ id, conversation }) => id === wake.team && !hideSideChatId(conversation)) && deviceSees({ wakeup: wake.id }));
+			if (visible.length) projected.wakeups = visible;
+		}
+		if (!fresh) continue;
+		const answered = answeredForDevice(projectId, projected, from?.answered, now);
+		if (answered.length) projected.answered = answered;
 	}
 	return shown;
+}
+
+/** What a device is sent of answered history (projects.md 15.4, 15.10): a week back, the newest 100 at most. */
+const ANSWERED_WEEK_MS = 7 * 86_400_000, ANSWERED_MOST = 100;
+const NEED_ID = /^n[1-9][0-9]{0,14}$/;
+const boundedText = (value: unknown, most: number): value is string =>
+	typeof value === "string" && value.length <= most && (value as string & { isWellFormed(): boolean }).isWellFormed();
+/**
+ * An opaque id taken whole: nonempty, well-formed text, never cut. A lead is an agent's id, and a project agent's is its
+ * name's slug and a UUID (agentrequests.ts), which can pass 200 characters (#1383 P5f3d7).
+ */
+const wholeId = (value: unknown): value is string => value !== "" && boundedText(value, Number.MAX_SAFE_INTEGER);
+
+/**
+ * The rows of a fresh device read's `answered` for project `projectId`, made again field by field from the fields
+ * `AnsweredRow` names alone, each checked again: a need's id, its kind, the bounded words the device's read made, a lead's id,
+ * a time in the last 7 days and not ahead of now, and the answering team: none for the top team (its project the
+ * device sees), or a team of this very projected row that the device sees now, in this project. A row that fails any
+ * of it is left out, never cut or mended; a need's id counts once.
+ */
+function answeredForDevice(projectId: string, projected: TeamsEvent["projects"][string], given: unknown, now: number): AnsweredRow[] {
+	if (!Array.isArray(given)) return [];
+	const rows: AnsweredRow[] = [];
+	const needs = new Set<string>();
+	for (const one of given) {
+		if (rows.length === ANSWERED_MOST) break;
+		try {
+			const row = recordOf(one);
+			if (row === undefined) continue;
+			const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = row;
+			if (typeof need !== "string" || !NEED_ID.test(need) || needs.has(need) || (kind !== "question" && kind !== "decision")) continue;
+			if (!boundedText(question, 2_000) || !boundedText(askedBy, 100) || !boundedText(answer, 2_000) || !wholeId(lead)) continue;
+			if (typeof at !== "number" || !Number.isSafeInteger(at) || at < now - ANSWERED_WEEK_MS || at > now) continue;
+			let answering: { team?: string; confirmedName?: string } = {};
+			if (team === undefined) {
+				if (confirmedName !== undefined || !deviceSees({ team: projectId })) continue;
+			} else {
+				if (typeof team !== "string" || team === projectId || (confirmedName !== undefined && !boundedText(confirmedName, 200))) continue;
+				if (!projected.teams.some(({ id, conversation }) => id === team && !hideSideChatId(conversation)) || !deviceSees({ team, projectId })) continue;
+				answering = { team, ...(confirmedName === undefined ? {} : { confirmedName }) };
+			}
+			needs.add(need);
+			rows.push({ need, kind, question, askedBy, lead, ...answering, answer, at });
+		} catch {
+			// Unresolved is unseen: the row is left out.
+		}
+	}
+	return rows;
 }
 
 function wakeTargetForLog(id: string) {
@@ -1372,7 +1437,7 @@ export function forDevice(line: string, view?: WakeViews): string | null {
 			if (typeof fields.event !== "string" || !TO_A_DEVICE.has(fields.event)) return null;
 			// The teams event, field by field (projects.md 15.13): nothing of it is sent as it came.
 			if (fields.event === "teams") return JSON.stringify(maskValue({ event: "teams", ...(fields.preview === true && view !== undefined
-				? storedTeamsForDevice(view.device) : teamsForDevice(fields)) }));
+				? storedTeamsForDevice(view.device, true) : teamsForDevice(fields)) }));
 			if (fields.event === "wakes") wakesForDevice(fields, view);
 			// The teams fields of other events (library's, a conversation's state's, needs', work's and github's).
 			teamsFieldsForDevice(fields);

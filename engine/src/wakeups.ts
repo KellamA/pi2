@@ -11,7 +11,7 @@ import { nextInputModelIn } from "./followmodel.ts";
 import { mayAnswer } from "./mayanswer.ts";
 import { holdLimitConfirmation } from "./projectlimits.ts";
 import { wireScheduleLeadGate } from "./schedules.ts";
-import { deviceSeesIn, PREVIEW_UNREADABLE, PreviewInvalidationError, scheduleLead, storedProjectTeamsIn, wirePreviewWrite, wireTeamsPart, wireTeamsReadFor, wireWakeupTeam, type TeamsViewer } from "./teams.ts";
+import { deviceSeesIn, PREVIEW_UNREADABLE, PreviewInvalidationError, scheduleLead, storedProjectTeamsIn, type TeamsEvent, wirePreviewWrite, wireTeamsPart, wireTeamsReadFor, wireWakeupTeam, type TeamsViewer } from "./teams.ts";
 import { leadSubmitGate, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
 import { deleteWakeup, runWakeupNow, saveWakeup, turnOffWakeup, type WakeupRequester } from "./wakeuprequests.ts";
 import { wakeViewsIn } from "./wakeuprows.ts";
@@ -284,6 +284,52 @@ export function wireWakeupDelivery(next: Delivery): void {
 	if (committedViews !== undefined) next.publish(committedViews);
 }
 
+/**
+ * The exact `projects` objects of the device's teams reads (the committed device view, or a device's `teams.list`
+ * answer, which keeps that object when it drops `event`) made since the last change that could make one stale: a
+ * commit of the documents what a device is sent of answered history reads, the preview switched, a failed read, the
+ * runtime stopped or its commit observation ended. A new set at each such change, so that a read begun before it never
+ * proves itself, however late it ends. For the final phone filter; nothing uses it yet.
+ */
+let freshDevice = new WeakSet<object>();
+const PROOF_KINDS = new Set(["pi2.needs", "pi2.library", "pi2.agents", "pi2.teams", "pi2.projects"]);
+
+/**
+ * Whether `projects` is that very object of a fresh device read, never a copy, a wrapper, the Mac's or the socket's,
+ * a read made outside the runtime, or one older than the last change it could miss.
+ */
+export function freshDeviceTeams(projects: unknown): boolean {
+	return typeof projects === "object" && projects !== null && freshDevice.has(projects);
+}
+
+const answersIn = (view: Readonly<TeamsEvent>) => Object.values(view.projects).some(({ answered }) => Array.isArray(answered) && answered.length > 0);
+
+/**
+ * What the Mac's own answered history is now, as a digest only that reader can make, and when it next changes by itself
+ * (the oldest answer ageing out): read in the refresh's commit, at its clock. An absent digest is no history. Nothing of
+ * it is stored in the views, given to a device or put in an event: a changed digest only sends the shared `teams` event
+ * once, so that the Mac's app reads `teams.list` again.
+ */
+export type MacHistoryRead = (tx: Tx, now: number) => Promise<{ digest?: string; next?: number }>;
+let macHistory: MacHistoryRead | undefined;
+/** Dormant until a reader is wired; one at a time. */
+export function wireMacHistory(read: MacHistoryRead): () => void {
+	if (macHistory !== undefined) throw new Error("The Mac's history reader is wired already: one piece owns it.");
+	macHistory = read;
+	return () => { if (macHistory === read) macHistory = undefined; };
+}
+/** A malformed answer fails the whole read, as any read of the views does; a deadline not strictly later is none. */
+async function macHistoryIn(tx: Tx, now: number): Promise<{ digest?: string; next?: number }> {
+	const read = macHistory;
+	if (read === undefined) return {};
+	const answer: unknown = await read(tx, now);
+	if (answer === null || typeof answer !== "object") throw new Error("The Mac's history reader gave no answer.");
+	const { digest, next } = answer as { digest?: unknown; next?: unknown };
+	if (digest !== undefined && typeof digest !== "string") throw new Error("The Mac's history reader gave no digest.");
+	return { ...(digest === undefined ? {} : { digest }),
+		...(typeof next === "number" && Number.isFinite(next) && next > now ? { next } : {}) };
+}
+
 export async function wakeViewer(client?: Client): Promise<TeamsViewer> {
 	if (client?.device !== undefined) return "device";
 	return client !== undefined && (await mayAnswer(client)).allowed ? "mac" : "socket";
@@ -299,14 +345,21 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 		return put(tx, wake, site);
 	} };
 	const manual = { ...runner, commit, holdLimitConfirmation, nextInputModelIn, overBudget: () => engine.overBudget() };
-	let timer: ReturnType<typeof setTimeout> | undefined, stopped = false, ready = false, previewOff = false;
+	let timer: ReturnType<typeof setTimeout> | undefined, stopped = false, ready = false, previewOff = false, observing = false;
+	const invalidate = () => { freshDevice = new WeakSet(); };
+	// Only a read begun under the current set, while every later commit is observed, proves what it read.
+	const prove = (proof: WeakSet<object>, projects: object) => {
+		if (proof === freshDevice && observing && !stopped) proof.add(projects);
+	};
 	let views: WakeViews | undefined, kept: Readonly<WakeupsDoc> | undefined, seen = 0;
 	let serialized: string | undefined, wakesLine: string | undefined, refreshQueued = false;
-	let announceTeams: (() => void) | undefined;
-	function publish(next: WakeViews | undefined, legacyWakes?: ReturnType<typeof wakesEventOf>) {
+	// The Mac's history as last read (private, never published), and when it next ages out.
+	let macDigest: string | undefined, historyNext: number | undefined;
+	let announceTeams: ((force?: boolean) => void) | undefined;
+	function publish(next: WakeViews | undefined, legacyWakes?: ReturnType<typeof wakesEventOf>, force = false) {
 		committedViews = next;
 		delivery?.publish(next);
-		announceTeams?.();
+		announceTeams?.(force);
 		const event = next?.wakes ?? legacyWakes;
 		if (event === undefined || (next === undefined && wakesLine === undefined)) return;
 		const line = next === undefined ? undefined : JSON.stringify(event);
@@ -330,41 +383,67 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 	const arm = () => {
 		clearTimeout(timer);
 		if (!ready || stopped || previewOff) return;
-		let at = views?.next ?? Infinity;
+		// Reaching the history's deadline only reads again: tick dispatches nothing that is not due by itself.
+		let at = Math.min(views?.next ?? Infinity, historyNext ?? Infinity);
 		if (views !== undefined) for (const wake of Object.values(kept?.items ?? {})) {
 			if (wake.on && wake.allowed && wake.nextRunAt !== null && !dispatching.has(wake.id) && wakeKind(wake.kind)) at = Math.min(at, Math.max(wake.nextRunAt, retry.get(wake.id) ?? 0));
 		}
 		if (Number.isFinite(at)) timer = setTimeout(() => void tick(), Math.min(2_000_000_000, Math.max(0, at - clock()))).unref();
 	};
 	async function refresh() {
-		const version = ++seen;
+		const version = ++seen, proof = freshDevice;
 		try {
 			const hasStore = await snapshot() !== undefined;
-			const read = await commit<{ preview: boolean; next?: WakeViews; doc?: Readonly<WakeupsDoc>; legacyWakes?: ReturnType<typeof wakesEventOf> }>(async (tx) => {
+			type Read = { preview: boolean; next?: WakeViews; doc?: Readonly<WakeupsDoc>; legacyWakes?: ReturnType<typeof wakesEventOf>; history?: { digest?: string; next?: number } };
+			const read = await commit<Read>(async (tx) => {
 				const preview = (await storedProjectTeamsIn(tx, "")).preview;
 				const now = clock();
-				const legacy = async () => ({ preview, legacyWakes: wakesLine === undefined ? undefined : wakesEventOf(await tx.doc(Wakes), now) });
+				const legacy = async (history?: Read["history"]) => ({ preview, history, legacyWakes: wakesLine === undefined ? undefined : wakesEventOf(await tx.doc(Wakes), now) });
 				if (!preview) return legacy();
 				const doc = hasStore ? copy(await tx.doc(Wakeups)) : undefined;
 				const built = await wakeViewsIn(tx, now, hasStore, undefined, false);
-				if (built === undefined) return legacy();
+				// Never from teams.list: only this read, with the preview and the views, at the same clock.
+				const history = await macHistoryIn(tx, now);
+				if (built === undefined) return legacy(history);
 				const { mac: _, ...next } = built;
-				return { preview, next, doc };
+				return { preview, next, doc, history };
 			});
 			if (version !== seen || stopped) return;
 			previewOff = !read.preview;
 			views = read.next;
 			kept = read.doc;
+			// Off, there is no history to follow; on again, a digest read is new to the Mac only if it differs from none.
+			const digest = read.history?.digest;
+			const force = read.preview && digest !== macDigest;
+			macDigest = digest;
+			historyNext = read.history?.next;
 			// An unchanged timestamp for the next expiry is not wire data.
 			const line = JSON.stringify(views === undefined ? null : { ...views, next: undefined });
-			if (line !== serialized) { serialized = line; publish(views, read.legacyWakes); }
+			if (line !== serialized) {
+				serialized = line;
+				// Before publishing, so that what the delivery sends at once already holds.
+				if (views !== undefined) prove(proof, views.device.projects);
+				publish(views, read.legacyWakes, force);
+			} else {
+				if (committedViews !== undefined && !freshDevice.has(committedViews.device.projects)) {
+					// The same rows read fresh again: the committed view holds once more. Only the device's delivery is told, and
+					// only when there is answered history whose sending depended on it.
+					prove(proof, committedViews.device.projects);
+					if (freshDevice.has(committedViews.device.projects) && answersIn(committedViews.device)) delivery?.publish(committedViews);
+				}
+				// Only the Mac's history changed: the shared event, the same for everyone, sent once so the Mac reads again.
+				if (force) announceTeams?.(true);
+			}
 			arm();
 		} catch {
 			if (version !== seen || stopped) return;
+			invalidate();
 			views = undefined;
 			kept = undefined;
 			serialized = undefined;
 			committedViews = undefined;
+			// The digest is kept: the next good read is compared with what was last known.
+			historyNext = undefined;
 			delivery?.invalidate?.();
 			clearTimeout(timer);
 			engine.log("Could not read the wake-up views.");
@@ -412,12 +491,14 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 				},
 				in: async (tx) => { if (existing.has(tx)) await invalidateWakeRunsIn(tx, undefined, clock()); },
 				changed(on) {
+					invalidate();
 					previewOff = !on;
 					if (on) { requestRefresh(); return; }
 					++seen;
 					clearTimeout(timer);
 					views = kept = undefined;
 					serialized = undefined;
+					macDigest = historyNext = undefined;
 					publish(undefined);
 					void refresh();
 				},
@@ -425,10 +506,13 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			wireScheduleLeadGate(scheduleLead);
 			wireWakeupAnswers(runsLeadSchedule, unknownWakeWords);
 			wireTeamsReadFor(async (connection) => {
+				const proof = freshDevice;
 				const viewer = await wakeViewer(connection as Client | undefined);
 				try {
 					const hasStore = await snapshot() !== undefined;
-					return (await commit((tx) => wakeViewsIn(tx, clock(), hasStore, undefined, viewer === "mac")))?.[viewer];
+					const view = (await commit((tx) => wakeViewsIn(tx, clock(), hasStore, undefined, viewer === "mac")))?.[viewer];
+					if (viewer === "device" && view !== undefined) prove(proof, view.projects);
+					return view;
 				} catch (error) {
 					if (error instanceof Error && error.message === PREVIEW_UNREADABLE) throw error;
 					throw new Error("Could not read the wake-up views.");
@@ -436,17 +520,29 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			});
 			await runner.recover();
 			engine.harness().observeCommits({ advance({ changes }) {
+				// Synchronously, before anything else can send a device view this commit may have made stale.
+				if (changes.some((one) => (one.type === "document" || one.type === "document.copy") && PROOF_KINDS.has(one.record.kind))) invalidate();
 				if (changes.some((one) => one.type === "entry" ? one.value.kind === "pi2.wake" :
 					(one.type === "document" || one.type === "document.copy") && ["pi2.wakeups", "pi2.wakes", "pi2.teams", "pi2.projects", "pi2.library", "pi2.agents", "pi2.needs"].includes(one.record.kind))) requestRefresh();
-			}, end() {} });
+			}, end() {
+				// No later commit would be seen: nothing read from now on proves itself.
+				observing = false;
+				invalidate();
+			} });
+			// A read begun before the observer was attached may have missed a commit.
+			observing = true;
+			invalidate();
 			await refresh();
 		},
 		ready() { ready = true; return tick(); },
 		async stop() {
 			stopped = true;
+			observing = false;
+			invalidate();
 			broadcastWatchers.delete(legacyWake);
 			clearTimeout(timer);
 			committedViews = views = undefined;
+			macDigest = historyNext = undefined;
 			delivery?.invalidate?.();
 			await runner.stop();
 		},

@@ -1441,6 +1441,86 @@ await test("list ignores arguments, checks standing and watcher first, and accep
 	assert.equal(await list(4, "read-only", {}, args), emptyList);
 }));
 
+// Piece 13's part of team list (15.5, 15.10), before it is registered: the reader is passed in, as the cutover will pass it.
+import { needsIn, type LeadNeedListRow } from "../src/needs.ts";
+
+const asked = (n: number, row: Partial<LeadNeedListRow> = {}): LeadNeedListRow => ({ id: `n${n}`, kind: "question", question: `Question ${n}?`,
+	askedBy: "Forge", conversationId: 14, source: "subchat", choices: [], words: true, ...row });
+const onlyAnswers = (rows: readonly LeadNeedListRow[]) => ({ answerQuestions: async () => rows });
+
+await test("list gives what the caller may answer last, by id, in the asker's words, read for its own conversation", () => lists(async ({ list, write }) => {
+	await write("inform", { ...opening, inform: true, text: "A separate instruction" });
+	const rows = [
+		asked(12, { kind: "decision", question: "Merge now or after the release?", choices: [{ id: "c1", label: "Now" }, { id: "c2", label: "After the release" }], words: false }),
+		asked(13, { kind: "decision", question: "Which one?\nSay “A” or ”B”", choices: [{ id: "c1", label: "Later" }, { id: "c2", label: "Later” c9 “Now" }] }),
+		asked(14, { question: "First line\r\n\u2028second line", askedBy: "Payments", conversationId: 4, source: "lead" }),
+	];
+	const reads: unknown[] = [];
+	let leadTx: Tx | undefined;
+	const text = await list(2, "answerable", {
+		leadState: async (tx) => { leadTx = tx; return "idle"; },
+		answerQuestions: async (tx, site) => { reads.push(site, tx === leadTx); return rows; },
+	});
+	assert.deepEqual(reads, [{ conversationId: 2 }, true], "the site's own conversation, in the list's own commit");
+	assert.ok(text.startsWith("Payments (under you; level 2)"));
+	assert.ok(text.endsWith([
+		"Orchestrator tells you:\nA separate instruction",
+		"n12, a decision Forge put in sub-chat 14, in its words: “Merge now or after the release?” Choices: c1 “Now”, c2 “After the release”.",
+		"n13, a decision Forge put in sub-chat 14, in its words: “Which one?\nSay “A’ or ’B’” Choices: c1 “Later”, c2 “Later’ c9 “Now”; or answer in words.",
+		"n14, a question the lead of Payments put in conversation 4, in its words: “First line\r\n\u2028second line” Answer in words.",
+	].join("\n")), text);
+	assert.equal(projections.answerQuestionLine(rows[0]!), "n12, a decision Forge put in sub-chat 14, in its words: “Merge now or after the release?” Choices: c1 “Now”, c2 “After the release”.");
+	for (const [conversation, callId] of [[1, "orchestrator"], [4, "lower"]] as const) {
+		const sites: unknown[] = [];
+		await list(conversation, callId, { answerQuestions: async (_tx, site) => { sites.push(site); return []; } });
+		assert.deepEqual(sites, [{ conversationId: conversation }]);
+	}
+	const never = { answerQuestions: async () => assert.fail("read before checking the caller") };
+	await assert.rejects(list(6, "not-current", never), { message: notLead });
+	await assert.rejects(list(5, "watcher", never), { message: watcherOnly });
+}));
+
+await test("what the caller may answer is cut at 30 like every part, counts only its own rows and replays from the receipt", () => lists(async ({ list }) => {
+	assert.equal(await list(4, "none", onlyAnswers([])), emptyList);
+	const thirty = Array.from({ length: 30 }, (_, i) => asked(i + 1));
+	const exact = await list(4, "thirty", onlyAnswers(thirty));
+	assert.deepEqual(exact.split("\n"), thirty.map(projections.answerQuestionLine), "no empty-list words, no count of what the reader left out");
+	const more = await list(4, "more", onlyAnswers([...thirty, asked(31), asked(32)]));
+	assert.deepEqual(more.split("\n"), [...thirty.map(projections.answerQuestionLine), "and 2 more"]);
+	assert.equal(await list(4, "more", { answerQuestions: async () => assert.fail("a replay reads nothing again") }), more);
+	const once = await list(4, "once", onlyAnswers([asked(40, { question: "Only once?" })]));
+	assert.equal(once, "n40, a question Forge put in sub-chat 14, in its words: “Only once?” Answer in words.");
+	assert.equal(await list(4, "once", onlyAnswers([asked(40), asked(41)])), once, "the receipt's text, not a second reading");
+}));
+
+await test("the dormant reader lists through listLeadNeedsIn: eligible items only, for the site's lead", () => lists(async ({ list, change }) => {
+	const read = { answerQuestions: projections.answerQuestionsIn };
+	await change(async (tx) => {
+		const teams = (await tx.doc(Teams)).projects[root.team]!.teams;
+		Object.assign(teams[paymentsTeam]!, { confirmedName: "Payments" });
+		teams[apiTeam]!.withoutAsking.answerQuestions = true;
+		const doc = await needsIn(tx);
+		const base = { projectId: root.team, conversationId: 4, callId: null, createdAt: 1 };
+		doc.items.n1 = { ...base, id: "n1", kind: "question", question: "Ship it?\nOr wait" };
+		doc.items.n2 = { ...base, id: "n2", kind: "decision", question: "Which?", choices: [{ id: "c1", label: "Same" }, { id: "c2", label: "Same" }], words: false };
+		doc.items.n3 = { ...base, id: "n3", kind: "question", question: "FOR THE PERSON" };
+		doc.items.n4 = { ...base, id: "n4", kind: "question", question: "NOT FROM NEEDS_YOU" };
+		doc.next = 5;
+		doc.origins = { n1: { asked: "needs_you" }, n2: { asked: "needs_you" }, n3: { asked: "needs_you", forPerson: true } };
+	});
+	const lines = [
+		"n1, a question the lead of Payments put in conversation 4, in its words: “Ship it?\nOr wait” Answer in words.",
+		"n2, a decision the lead of Payments put in conversation 4, in its words: “Which?” Choices: c1 “Same”, c2 “Same”.",
+	];
+	const text = await list(2, "real", read);
+	assert.ok(text.endsWith(lines.join("\n")), text);
+	assert.doesNotMatch(text, /FOR THE PERSON|NOT FROM NEEDS_YOU|n3|n4|more/);
+	for (const [conversation, callId] of [[1, "top"], [4, "asker"]] as const) assert.doesNotMatch(await list(conversation, callId, read), /\bn[0-9]/);
+	await change(async (tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[apiTeam]!.withoutAsking.answerQuestions = false; });
+	assert.doesNotMatch(await list(2, "switched-off", read), /\bn[0-9]/);
+	assert.ok((await list(2, "real", read)).endsWith(lines.join("\n")), "a replay keeps its first answer");
+}));
+
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 const numbered = (n: number, make: (i: number) => unknown) => Array.from({ length: n }, (_, i) => make(i));
 
@@ -2245,3 +2325,102 @@ await test("tool write, receipt and arrival are atomic; restart before notify re
 	await placed(ids.root);
 	assert.equal((await docs())[2]!.woken[ids.root]?.length, 1, "a successful write wakes without restarting");
 }));
+
+await test("a failed post-commit wake notification preserves the receipt and refresh", async (t) => {
+	for (const [name, failures] of [["transient", 1], ["persistent", Infinity]] as const) await t.test(name, () => withWakeStore(async ({ commit, read, restart, preview }) => {
+		const ids = await commit(projectIn);
+		const task = await commit(async (tx) => {
+			await teamIn(tx, ids);
+			return tx.createTask(contextTask, null, { ownership: { kind: "conversation" }, conversationId: ids.root as never });
+		});
+		await preview();
+		let remaining = 0, wakeReads = 0, approvals = 0;
+		const events: unknown[] = [], deliveryLogs: unknown[][] = [], noticeLogs: unknown[][] = [], refreshes: string[] = [];
+		const boot = async () => {
+			const h = read(), library = (await h.snapshot(Library, context))!;
+			const snapshot = ((...args: unknown[]) => {
+				if (args[0] === Wakes) {
+					wakeReads++;
+					if (remaining > 0) {
+						remaining--;
+						return Promise.reject(new Error("private fixture snapshot diagnostic"));
+					}
+				}
+				return Reflect.apply(h.snapshot, h, args);
+			}) as Harness["snapshot"];
+			await wakesFeature({ ready: Promise.resolve() } as Host, {
+				harness: () => ({ snapshot, commit: h.commit.bind(h), observeCommits: h.observeCommits.bind(h), conversation: h.conversation.bind(h) }),
+				context: () => context, library: () => library, busy: () => false, overBudget: () => undefined,
+				broadcast: (event: unknown) => events.push(event), log: (...args: unknown[]) => deliveryLogs.push(args),
+			} as unknown as Engine).start!();
+		};
+		const callId = "notice", docs = async () => ({ handoffs: await read().snapshot(Handoffs, context),
+			receipts: await read().snapshot(TeamCallReceipts, task, context), wakes: (await read().snapshot(Wakes, context))! });
+		const args = { ...msg, lead: "test-lead" };
+		const run = (replay = false) => {
+			const site = { conversationId: ids.root, task, callId, context,
+				api: { commit: read().commit.bind(read()), snapshot: read().snapshot.bind(read()), memo: async () => assert.fail("no Inbox in this test") },
+				followed: async () => { refreshes.push("follow"); }, changed: async (force?: boolean) => { assert.equal(force, true); refreshes.push("refresh"); },
+				linksChanged: async () => assert.fail("an opening refreshes the hand-offs event"), log: (...args: unknown[]) => noticeLogs.push(args) };
+			return runTeamWrite(site, replay ? { action: "message" } : args, resolve, async (call, name) => {
+				assert.equal(replay, false, "replay does not ask for approval");
+				approvals++;
+				return { ok: true, by: "approval", receipt: { task: call.id, call: call.callId, conversation: call.conversationId, name } };
+			});
+		};
+		const replayUnchanged = async () => {
+			const before = await docs(), sideEffects = () => [wakeReads, events.length, deliveryLogs.length, noticeLogs.length, [...refreshes], approvals];
+			const counts = sideEffects();
+			assert.deepEqual(await run(true), result);
+			assert.deepEqual(await docs(), before);
+			assert.deepEqual(sideEffects(), counts, "replay neither notifies nor refreshes nor asks");
+		};
+		const placed = async () => {
+			for (let turn = 0; deliveryLogs.length === 0 && turn < 1_000; turn++) await nextTurn();
+			assert.deepEqual(deliveryLogs, [["woke conversation", ids.current, "for", "team item"]]);
+		};
+		await boot();
+		const before = wakeReads;
+		remaining = failures;
+		const result = await run();
+		const written = await docs(), receipt = written.receipts!.results[teamCallKey(callId)]!;
+		assert.deepEqual(result, { text: receipt.text, details: { handoff: "h1", message: "m2" } });
+		assert.equal(approvals, 1);
+		assert.deepEqual(refreshes, ["follow", "refresh"], "the writer still follows and refreshes");
+		assert.deepEqual(written.receipts!.results, { [teamCallKey(callId)]: receipt });
+		assert.deepEqual(Object.keys(written.handoffs!.handoffs), ["h1"]);
+		assert.deepEqual(written.handoffs!.handoffs.h1!.thread, ["m2"]);
+		assert.deepEqual(Object.keys(written.handoffs!.messages), ["m2"]);
+		assert.deepEqual(Object.keys(written.wakes.seen), ["team:m2"]);
+		assert.deepEqual(noticeLogs, failures === 1 ? [["Could not notify a team wake; trying once more."]]
+			: [["Could not notify a team wake; trying once more."], ["Could not notify a team wake."]]);
+		if (failures === 1) {
+			await placed();
+			assert.equal(wakeReads - before, 3, "one failed read, one recovered notice, one read after delivery");
+		} else {
+			assert.equal(wakeReads - before, 2, "a failed recovery is not repeated");
+			assert.deepEqual(events, []);
+			assert.deepEqual(deliveryLogs, []);
+			const row = written.handoffs!.messages.m2!, queued = written.wakes.arrived[ids.current]![0]!;
+			assert.equal(row.given, null);
+			assert.deepEqual(written.wakes.arrived, { [ids.current]: [{ ...teamArrival(row), at: queued.at }] });
+			assert.deepEqual(written.wakes.woken, {});
+		}
+		await replayUnchanged();
+		const beforeRestart = await docs();
+		await restart();
+		assert.deepEqual(await docs(), beforeRestart);
+		remaining = 0;
+		await boot();
+		await placed();
+		const after = await docs();
+		assert.equal(after.handoffs!.messages.m2!.given?.by, "wake");
+		assert.deepEqual(after.wakes.arrived, {});
+		assert.deepEqual(after.wakes.seen, written.wakes.seen, "no new arrival on retry or restart");
+		assert.equal(after.wakes.woken[ids.current]?.length, 1);
+		assert.deepEqual(after.receipts, written.receipts);
+		assert.deepEqual(after.handoffs!.handoffs, written.handoffs!.handoffs);
+		if (failures === 1) assert.deepEqual(after, beforeRestart, "a placed wake is not placed again at boot");
+		await replayUnchanged();
+	}));
+});
