@@ -15,7 +15,7 @@ import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, d
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
-import { putMember, putTeam, teams, Teams, type TeamsDoc, teamsEventIn, type TeamsRow, type TeamsViewer, wireWatcher } from "../src/teams.ts";
+import { putMember, putTeam, teams, Teams, type TeamsDoc, type TeamsEvent, teamsEventIn, type TeamsRow, type TeamsViewer, wireTeamsPartIn, wireWatcher } from "../src/teams.ts";
 import { maskForDevice, type TeamActionHandler, type TeamCaller, type TeamWriteSite } from "../src/teamtool.ts";
 import { Wakes } from "../src/wakes.ts";
 import { until } from "./patience.ts";
@@ -1856,6 +1856,77 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		assert.deepEqual((await receiptsOf(question)).map(([key]) => key), [keyOf("question")]);
 		assert.deepEqual(await answer({ need: question, text: "Changed" }, "question"), answered);
 		assert.deepEqual(await arrivals(question), lead, "replay adds no second wake");
+	});
+
+	// Cutover's wiring, tried here alone and taken off after: the part in the real event producer, its row made by the real
+	// handler's claim, never written by hand. Each reference, bound and legacy case of the part is the test above's.
+	await t.test("the answered part, wired for this test, through the real event to the Mac and a device after the real handler", async () => {
+		const events = () => commit(async (tx) => ({ mac: await teamsEventIn(tx, "mac"), device: await teamsEventIn(tx, "device") }));
+		const answeredOf = (event: TeamsEvent) => event.projects[projectId]?.answered;
+		const unwire = wireTeamsPartIn("answered", leadAnsweredPart(maskForDevice));
+		try {
+			await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+			await run([960]);
+			const parts = async () => { const { mac, device } = await events(); return { mac: answeredOf(mac), device: answeredOf(device) }; };
+			assert.deepEqual(await parts(), { mac: [], device: [] }, "nothing answered yet");
+
+			// A synthetic key across the cut: masked whole for the device, then cut; the Mac's stored words, cut.
+			const key = `ghp_${"A".repeat(36)}`;
+			const words = `${"a".repeat(1_990)} ${key} done`;
+			const id = await ask();
+			const site = Object.freeze({ conversationId: web, task: 400 as TaskId, callId: "event", context: ctx }) as unknown as TeamWriteSite;
+			const answer = () => teamAnswerAction({} as TeamCaller, { action: "answer", need: id, text: words } as never, site);
+			const status = { text: `Answered ${id} for the person. Sub-chat ${worker} is told it was you, not the person; the person sees it in the card's history.` };
+			assert.deepEqual(await answer(), status);
+			const [receipt] = (await receipts()).filter(({ row }) => row.need === id);
+			assert.deepEqual(receipt?.whole, { answer: words }, "the whole words are kept privately");
+			const row = { need: id, kind: "question", question: "Merge now?", askedBy: "Forge", lead, team, confirmedName: "Renamed", at: receipt!.row.at };
+			const shown = await events();
+			assert.deepEqual(answeredOf(shown.mac), [{ ...row, answer: `${"a".repeat(1_990)} ghp_AAAA…` }]);
+			assert.deepEqual(answeredOf(shown.device), [{ ...row, answer: `${"a".repeat(1_990)} [key hid…` }]);
+			const deviceLine = JSON.stringify(answeredOf(shown.device));
+			assert.doesNotMatch(deviceLine, /ghp_/);
+			assert.equal(maskForDevice(deviceLine), deviceLine, "the transport's own mask changes nothing");
+			for (const [viewer, event] of Object.entries(shown)) {
+				const line = JSON.stringify(event);
+				for (const kept of ['"refs"', '"whole"', '"asker"', '"answerer"', '"status"', '"relay"', '"submissionId"', key, words]) {
+					assert.ok(!line.includes(kept), `${viewer}: nothing stored privately is sent (${kept.slice(0, 20)})`);
+				}
+				assert.doesNotMatch(line, /\b960\b/, `${viewer}: not the asking run`);
+			}
+
+			// Replay: the same call answers the same and adds no row to either.
+			assert.deepEqual(await answer(), status);
+			assert.deepEqual(await events(), shown, "replay adds no row");
+			assert.equal((await receipts()).filter(({ row }) => row.need === id).length, 1);
+
+			// Hidden: an asker put away leaves both; a team the device's own tree leaves out (a row it cannot read) leaves the
+			// device's alone, since the part is read after each recipient's projection.
+			const library = async (tx: Tx) => (await tx.doc(Library)).conversations;
+			await commit(async (tx) => { (await library(tx))[worker]!.archivedAt = 1; });
+			assert.deepEqual(await parts(), { mac: [], device: [] }, "an asker put away");
+			await commit(async (tx) => { delete (await library(tx))[worker]!.archivedAt; });
+			assert.deepEqual(await events(), shown);
+			await changeTree(({ teams }) => { teams[team]!.madeBy = { kind: "unreadable" } as never; });
+			const partial = await events();
+			assert.ok(partial.mac.projects[projectId]!.teams.some((one) => one.id === team));
+			assert.ok(!partial.device.projects[projectId]!.teams.some((one) => one.id === team));
+			assert.deepEqual(answeredOf(partial.mac), answeredOf(shown.mac));
+			assert.deepEqual(answeredOf(partial.device), [], "a team the device is not sent");
+			await changeTree(({ teams }) => { teams[team]!.madeBy = { kind: "person" }; });
+			assert.deepEqual(await events(), shown);
+
+			// The preview off: nothing of teams, so no part, for either.
+			await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+			const off = { event: "teams", preview: false, projects: {} };
+			assert.deepEqual(await events(), { mac: off, device: off });
+			await preview();
+			assert.deepEqual(await parts(), { mac: answeredOf(shown.mac), device: answeredOf(shown.device) });
+		} finally {
+			unwire();
+		}
+		const after = await events();
+		assert.deepEqual([answeredOf(after.mac), answeredOf(after.device)], [undefined, undefined], "unwired again");
 	});
 }));
 
