@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
-import { AgentDoc, ConversationBusy, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, ConversationBusy, defineTask, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import { changes } from "../src/changes.ts";
 import type { Client } from "../src/clients.ts";
 import { conversationRequests, wireConversationEvents } from "../src/conversationevents.ts";
@@ -21,6 +21,8 @@ import { runScheduleNow, scheduleRequests, scheduleTimer, setSchedules, tickSche
 import { ScheduleWakeRuns, type Schedule, Schedules, wireScheduleLeadGate } from "../src/schedules.ts";
 import { Agents, Library } from "../src/state.ts";
 import { pinnedTeamOf, putMember, putTeam, scheduleLead, STANDING_UNREADABLE, Teams, wireFreshMoved } from "../src/teams.ts";
+import { Handoffs, recordTeamCallIn } from "../src/teamtool.ts";
+import { teamArrival } from "../src/teamwake.ts";
 import { wireUsage } from "../src/usage.ts";
 import { checkQueuedWakeInput, leadSubmitGate } from "../src/wakeadmission.ts";
 import { leadCountsIn, wakePlacementsIn, wokenThisHour } from "../src/wakeuprows.ts";
@@ -29,10 +31,21 @@ import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
 import { defineWakeKind, saveWakeupIn, shownOf, Wakeups } from "../src/wakeups.ts";
 import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeCapIn, wakeUp, Wakes, wakes as wakesFeature, watch, wireWatcherCheck } from "../src/wakes.ts";
 import { markOutsideText, placeWatcherFindsIn, watcherCheckIn, watcherFindsMovedIn } from "../src/watchers.ts";
-import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, scope, team, teamIn, withWakeStore } from "./wakefixtures.ts";
+import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, scope, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
 
 const chat = (id: number) => id as unknown as ConversationId;
-const item = (key: string, kind: "team" | "wakeup" | "answer" = "team") => ({ key, kind, ref: key, label: key, ended: "arrived", text: key });
+const item = (key: string, kind: "background" | "wakeup" | "answer") => ({ key, kind, ref: key, label: key, ended: "arrived", text: key });
+const teamTask = defineTask({ name: "test.wake-placement-message", version: 1, initial: () => ({ phase: "held" as const }),
+	phases: { held: async () => assert.fail("receipt fixture is not scheduled") }, abort: async () => assert.fail("receipt fixture is not aborted") });
+
+async function queueTeamIn(tx: Tx, root: number, origin: number, text: string, to = team) {
+	const task = await tx.createTask(teamTask, null, { ownership: { kind: "conversation" }, conversationId: chat(root) });
+	const receipt = await recordTeamCallIn(tx, task, { kind: "message", projectId, inform: false, title: text, text, to,
+		from: { team: projectId, agentId: top, conversationId: root, callId: text } }, () => "Kept");
+	const arrival = teamArrival((await tx.doc(Handoffs)).messages[receipt.message]!);
+	await arriveIn(tx, origin, arrival);
+	return arrival.key;
+}
 
 async function fixture(setup: Parameters<typeof withWakeStore>[0], name: string, settings?: HarnessSettings) {
 	if (process.argv[2] !== undefined && process.argv[2] !== name) return;
@@ -233,14 +246,15 @@ await fixture(async (store) => {
 	const f = await scheduled(store);
 	try {
 		f.moveClock();
-		await store.commit(async (tx) => {
-			await arriveIn(tx, f.current, item("normal"));
-			await arriveIn(tx, f.current, item("schedule-wake:stale-origin"));
-			await arriveIn(tx, f.earlier, item("schedule-wake:stale-sibling"));
+		const normal = await store.commit(async (tx) => {
+			const key = await queueTeamIn(tx, f.root, f.current, "Normal team message");
+			await arriveIn(tx, f.current, item("schedule-wake:stale-origin", "wakeup"));
+			await arriveIn(tx, f.earlier, item("schedule-wake:stale-sibling", "wakeup"));
+			return key;
 		});
 		mock.method(store.read(), "conversation", async () => undefined);
 		await arrivedIn(f.current);
-		await eventually(() => f.queue(f.current), (items) => items.map((item) => item.key).join() === "normal", "the missing handle still persists origin drops");
+		await eventually(() => f.queue(f.current), (items) => items.map((item) => item.key).join() === normal, "the missing handle still persists origin drops");
 		await eventually(() => f.queue(f.earlier), (items) => items.length === 0, "targetless sibling drops are persisted");
 	} finally { f.unwire(); setAgents({}); setSchedules({}); }
 }, "schedule drop cleanup");
@@ -252,7 +266,7 @@ await fixture(async (store) => {
 		await f.refresh(); // The legacy path sees no project, though committed standing below is teamed again.
 		await store.commit(async (tx) => {
 			(await tx.doc(Library)).conversations[f.current]!.projectId = projectId;
-			await arriveIn(tx, f.current, item("legacy-trigger"));
+			await arriveIn(tx, f.current, item("legacy-trigger", "background"));
 		});
 		await f.put();
 		const conversation = store.read().conversation.bind(store.read());
@@ -799,7 +813,7 @@ for (const receipt of [false, true]) await fixture(async (store) => {
 	const confirmed = receipt ? [(await commit((tx) => wakePastLimit(tx, projectId, f.current)))!] : undefined;
 	// The two stores assign their own entry IDs and wall-clock timestamps.
 	const comparable = (value: unknown) => JSON.stringify(value, (key, item) => key === "timestamp" ? undefined : item);
-	const key = "same-wake", wake = { ...item(key), ...(confirmed === undefined ? {} : { confirmed }) };
+	const key = "same-wake", wake = { ...item(key, receipt ? "wakeup" : "answer"), ...(confirmed === undefined ? {} : { confirmed }) };
 	const from = receipt ? undefined : { person: true } as const;
 	const given = async () => (await eventually(() => f.entry(f.current, key), Boolean, "the wake must pass the real queued boundary"))!;
 	const automatic = async () => (await read().snapshot(InboxDoc, chat(f.current), context))!.items;
@@ -982,22 +996,22 @@ await fixture(async (store) => {
 	const f = await placement(store);
 	f.moveClock();
 	// Follow the report's existing end admission, then pause in between enqueue and placement.
-	await store.commit(async (tx) => {
+	const message = await store.commit(async (tx) => {
 		(await tx.doc(Wakes)).watching.sub = { key: "sub", conversationId: f.current, kind: "subchat", ref: String(f.other), label: "sub-chat", startedAt: Date.now(), submissionId: 42, wake: "each" };
 		(await tx.doc(Library)).conversations[f.other]!.parent = f.current;
 		const report = { submissionId: 42, conversationId: f.other, title: "Report", agentId: lead };
 		await stageReportRun(tx, projectId, report, team);
 		assert.deepEqual((await settle(tx, 42, { by: "end", outcome: "answered" })).wake, [42]);
 		(await tx.doc(Wakes)).arrived[f.current] = [reportArrival(report, { failed: false, text: "Sub-chat answer" }, Date.now())];
-		await arriveIn(tx, f.current, item("team-message"));
+		return queueTeamIn(tx, f.root, f.current, "Team message");
 	});
 	await store.commit((tx) => teamIn(tx, f, { paused: { at: 2, by: "person" } }));
 	const person = await f.answer(f.current);
 	f.tick();
-	await store.commit((tx) => arriveIn(tx, f.earlier, item("earlier-message")));
+	const earlierMessage = await store.commit((tx) => queueTeamIn(tx, f.root, f.earlier, "Earlier message"));
 	await arrivedIn(f.earlier);
-	await f.held(f.earlier, "paused", ["earlier-message"], "pause holds an earlier conversation's arrival too");
-	await f.held(f.current, "paused", ["report:42", "team-message", person], "pause holds every item even with person provenance");
+	await f.held(f.earlier, "paused", [earlierMessage], "pause holds an earlier conversation's arrival too");
+	await f.held(f.current, "paused", ["report:42", message, person], "pause holds every item even with person provenance");
 	await store.commit((tx) => teamIn(tx, f));
 	const wake = await f.given(f.current, "report:42", "Resume gives the paused batch");
 	assert.equal((wake.data as { items: unknown[] }).items.length, 4, "Resume places one wake from both origins, including the tracked report");
@@ -1006,15 +1020,15 @@ await fixture(async (store) => {
 	await f.held(f.current, "standing", [later], "person provenance does not bypass lost standing");
 	await store.commit(async (tx) => { delete (await tx.doc(Agents)).agents[lead]!.removedAt; });
 	await f.given(f.current, later, "standing back releases the answer");
-	await store.commit(async (tx) => {
+	const previewMessage = await store.commit(async (tx) => {
 		// A restored database can contain a retained lead while the preview is off.
 		(await tx.doc(Teams)).preview!.on = false;
-		await arriveIn(tx, f.current, item("preview-message"));
+		return queueTeamIn(tx, f.root, f.current, "Preview message");
 	});
 	await arrivedIn(f.current);
-	await f.held(f.current, "preview", ["preview-message"], "preview-off fences a retained lead");
+	await f.held(f.current, "preview", [previewMessage], "preview-off fences a retained lead");
 	await store.preview();
-	await f.given(f.current, "preview-message", "restoring the preview releases the held item");
+	await f.given(f.current, previewMessage, "restoring the preview releases the held item");
 }, "pause");
 
 await fixture(async (store) => {
@@ -1124,7 +1138,7 @@ await fixture(async (store) => {
 await fixture(async (store) => {
 	const f = await placement(store);
 	wireProjectSpend(async () => { throw new Error("moved reading failed"); });
-	await store.commit((tx) => arriveIn(tx, f.current, item("unmarked")));
+	const unmarked = await store.commit((tx) => queueTeamIn(tx, f.root, f.current, "Unmarked"));
 	await store.commit(async (tx) => {
 		const doc = await tx.doc(Wakes);
 		doc.arrived[f.earlier] = doc.arrived[f.current]!;
@@ -1133,21 +1147,22 @@ await fixture(async (store) => {
 	});
 	await reloadWakes({ from: f.current, to: f.earlier });
 	await eventually(async () => f.logs, (lines) => lines.includes(`could not wake conversation ${f.earlier} moved reading failed`), "Start fresh's reload checks the unmarked item at its new holder");
-	assert.equal((await f.queue(f.earlier))[0]?.key, "unmarked");
+	assert.equal((await f.queue(f.earlier))[0]?.key, unmarked);
 }, "moved-unmarked");
 
 await fixture(async (store) => {
 	const f = await placement(store);
 	f.moveClock();
-	await store.commit(async (tx) => {
+	const goodOrigin = await store.commit(async (tx) => {
 		await putTeam(tx, otherTeamFixture(f));
+		await queueTeamIn(tx, f.root, f.other, "Bad sibling", otherTeam);
+		const key = await queueTeamIn(tx, f.root, f.current, "Good origin");
 		(await tx.doc(Teams)).projects[projectId]!.members[otherLead] = "missing";
-		await arriveIn(tx, f.other, item("bad-sibling"));
-		await arriveIn(tx, f.current, item("good-origin"));
+		return key;
 	});
 	const sibling = await f.queue(f.other);
 	await arrivedIn(f.current);
-	await f.given(f.current, "good-origin", "unreadable sibling does not block a valid wake");
+	await f.given(f.current, goodOrigin, "unreadable sibling does not block a valid wake");
 	assert.deepEqual(await f.queue(f.other), sibling);
 }, "sibling");
 
@@ -1167,7 +1182,7 @@ await fixture(async (store) => {
 	await f.background(f.root, "prunes");
 	await f.given(f.root, "prunes", "another teamed wake prunes seen");
 	assert.equal((await f.doc()).seen.ageing, at, "pruning keeps an old unmarked queued key without renewing it");
-	await store.commit((tx) => arriveIn(tx, f.current, item("ageing")));
+	await store.commit((tx) => arriveIn(tx, f.current, item("ageing", "background")));
 	assert.equal((await f.queue(f.current)).length, 1);
 }, "seen");
 
