@@ -1163,7 +1163,7 @@ export type GithubListRole = Readonly<{ lead: boolean }>;
 
 /**
  * What a checked list's writes are made under (P4b2), inert until P7's owner supplies it: nothing in the engine passes
- * one yet. With it, `apply` makes a note (P4b3), an edit (P4b4) or a classify (P4c4) and refuses every other write. `checkIn` is the owner's authority, the
+ * one yet. With it, `apply` makes a note (P4b3), an edit (P4b4), a classify (P4c4), a wait or a block (P4c5) and refuses every other write. `checkIn` is the owner's authority, the
  * one trusted check of committed state (P7): run in each commit that decides a transition, and again in the commit that
  * records the result, it throws to refuse and answers the caller's role, which alone decides the table's rows the
  * orchestrator may make, never the project's top. `appliedIn` stages what the owner keeps of the result (its news, its
@@ -1443,6 +1443,138 @@ async function checkedClassify(site: GithubListSite, id: number | null, by: Who,
 	return copy(item);
 }
 
+// ---- Waiting and blocked on a checked list (P4c5 of #1377): inert, private, no caller
+//
+// The flat path's two steps, in its order: the reason as a comment (`**Waiting:** …`), only when one is given, then the
+// status labels alone (`checkedLabelsChanged`, the step `labels:status`), which leave the tier, `agent` and every name
+// pi² does not keep as they are. Each is one step of the call's `checkedRun`, so either may be cut off after GitHub
+// took it, and the call run again must neither post nor change anything twice, nor be refused by its own effect.
+// - What was asked is pinned. The comment's record holds its role, words and number; the labels' its number, the
+//   state asked for and the delta. A call run again with another action, other words, a reason left out or a reason
+//   newly given once its labels are claimed observes the claimed step against what it asks now, which no record
+//   matches, and stops unconfirmed with nothing sent: never a second comment after the state, never one skipped.
+// - The state before is the record's. Once its labels are claimed, the issue reads as waiting or blocked already, so
+//   the transition is checked against the state the record took off (`stateBeforeChange`), never the state now, and
+//   the change is staged as the one it made. The call's own comment is left out of the issue as read, so its reason is
+//   counted once. A record gone, or one of another state, stops unconfirmed before any check or write.
+// - Authority on every new invocation. The owner's role first, before any read; the transition under it in its own
+//   commit; each new step admitted and sent under it again (the labels with `reprove`); the staging under it once more.
+//   An invocation that only observes what it claimed still passes the first two, so a narrowed role writes nothing.
+// - Partial effects are told. Only the holder (an agent) waits or blocks, as the table says; the person is refused
+//   before anything. Whoever reads a refusal after the comment was claimed or the state changed is told what GitHub
+//   may hold, in fixed words that name nothing of what failed.
+
+const PAUSE_STEP = "pause";
+const PAUSE_LABELS = "status";
+const PAUSE_WORDS = { wait: "Waiting", block: "Blocked" } as const;
+
+/**
+ * What an issue's state read as before this call's recorded change of its status labels to `state`, from the record
+ * alone: the status labels it took off, and the one it asked for unless it had to add it, in the order an item reads
+ * them (`issueItem`). Undefined when the record is not this item's change of state, and of nothing else, to `state`.
+ */
+function stateBeforeChange(intent: Intent | undefined, id: number, state: WorkState): WorkState | undefined {
+	const args = intent?.args;
+	const want = args?.want as { state?: unknown; tier?: unknown; extra?: unknown } | undefined;
+	if (args === undefined || args.number !== id || want?.state !== state || want.tier !== "unchanged" || !Array.isArray(want.extra) || want.extra.length !== 0
+		|| !Array.isArray(args.add) || !Array.isArray(args.remove)) return undefined;
+	const had = new Set((args.remove as unknown[]).filter((name) => typeof name === "string" && Object.hasOwn(STATUS_LABELS, name)));
+	const status = STATUS_OF[state]!;
+	if (!(args.add as unknown[]).includes(status)) had.add(status);
+	return had.has("in progress") ? "in_progress" : had.has("waiting") ? "waiting" : had.has("blocked") ? "blocked" : "open";
+}
+
+/**
+ * A wait or a block on a checked list (P4c5), as the model above says: the reason's shape and the caller first, the
+ * owner's check and the exact binding before any read, a call that answered already given its own receipt alone; then
+ * the call's claims, the issue read whole and exact, the transition checked against the state before this call's own
+ * change, the reason posted and the status labels changed, each once; staging and receipt in one commit once GitHub
+ * confirmed both, and only then the list read again. The item staged and answered is the issue as this call read it,
+ * its own comment left out, with the state asked for and the reason as posted.
+ */
+async function checkedPause(site: GithubListSite, id: number | null, action: "wait" | "block", by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	if (by.kind !== "agent") throw new Error(`The person cannot use ${action}. Ask the agent holding the work, or use release or close.`);
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	// The reason's shape, as the flat action checks it, on a stand-in item the caller holds, before any check or read.
+	const holder = { agentId: by.agentId, conversationId: by.conversationId };
+	workTransition({ id, title: "-", text: "", state: "in_progress", tier: null, takenBy: holder, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: null }, id, action, by, args, 0);
+	const said = typeof args.text === "string" && args.text.trim() !== "" ? `**${PAUSE_WORDS[action]}:** ${args.text}` : undefined;
+	const state: WorkState = action === "wait" ? "waiting" : "blocked";
+	const call = writing.call;
+	await commit((tx) => checkedRoleIn(tx, site, writing));
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	let before: WorkItem | undefined;
+	const step = checkedRun(call, async (tx) => {
+		if (before === undefined) throw new GithubListRefusal(site.target.list);
+		await checkedTransitionIn(tx, site, writing, before, action, by, agentName);
+	});
+	const labelsStep = `${LABELS_STEP}${PAUSE_LABELS}`;
+	const noted = await step.claimed(site, PAUSE_STEP, "issue.comment");
+	const labelled = await step.claimed(site, labelsStep, "issue.labels");
+	// What GitHub may hold by now, for the words of a refusal: the reason touched (claimed before, or admitted now) or
+	// confirmed, and the state's change confirmed.
+	let touched = noted.claimed, posted = false, changed = false;
+	// A claimed step asked for otherwise: observed against what is asked now, which no record matches, so it stops unconfirmed.
+	const otherwise = async (name: string, kind: WriteKind) => {
+		await step(site, name, kind, () => ({ number: id, asked: "otherwise" }));
+		throw new UnknownWrite(unknownWords(kind === "issue.comment" ? `commenting on #${id}` : `labelling #${id}`));
+	};
+	try {
+		if (noted.claimed && said === undefined) await otherwise(PAUSE_STEP, "issue.comment");
+		const was = labelled.claimed ? stateBeforeChange(labelled.intent, id, state) : undefined;
+		if (labelled.claimed && (was === undefined || (!noted.claimed && said !== undefined))) await otherwise(labelsStep, "issue.labels");
+		const issue = await checkedIssue(site, id);
+		const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(PAUSE_STEP);
+		const read = own === undefined ? issue : { ...issue, comments: (issue.comments ?? []).filter((comment) => MARKER.exec(comment.body ?? "")?.[1] !== own) };
+		await readMirror();
+		before = await commit(async (tx) => {
+			const now = issueItem(read, ledgerOf(site).intents);
+			const item = was === undefined ? now : { ...now, state: was };
+			await checkedTransitionIn(tx, site, writing, item, action, by, agentName);
+			return item;
+		});
+		const body = (intent: string) => compose(site.target.project, by, said!, intent);
+		if (said !== undefined) {
+			await step(site, PAUSE_STEP, "issue.comment", (intent) => ({ number: id, role: action, by: copy(by), body: body(intent), summary: `commenting on #${id}` }), {
+				after: async (outcome) => {
+					touched = true;
+					if ("error" in outcome) throw outcome.error;
+					posted = true;
+					return outcome.result;
+				},
+			});
+		}
+		changed = (await checkedLabelsChanged(step, site, PAUSE_LABELS, id, { state, tier: "unchanged", extra: [] })) === "changed";
+		// The reason as an item reads it back (`issueItem`), without the line naming the agent and the marker.
+		const reason = said === undefined ? {} : { text: plain(body(own ?? "0".repeat(16))).replace(/^\*\*(Waiting|Blocked):\*\*\s*/, "") };
+		const item = workTransition(before, id, action, by, reason, Date.now());
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: before!, item }, { item }), call);
+		if (touched || changed || labelled.claimed) await readCheckedSoon(site);
+		return copy(item);
+	} catch (error) {
+		throw pausedPartly(error, id, { touched, posted, claimed: labelled.claimed, changed });
+	}
+}
+
+/**
+ * A refusal after GitHub may hold part of a wait or a block, told so in fixed words; one before any of it, or one that
+ * says itself that pi² could not tell, as it is.
+ */
+function pausedPartly(error: unknown, id: number, { touched, posted, claimed, changed }: { touched: boolean; posted: boolean; claimed: boolean; changed: boolean }): unknown {
+	if (!changed && !posted && (error instanceof UnknownWrite || (!touched && !claimed))) return error;
+	const may = touched && claimed ? "the reason and the change of state" : touched ? "the reason" : "the change of state";
+	const words = changed
+		? `GitHub took ${posted ? "the reason and " : ""}the change of state on #${id}, but pi² could not record it.`
+		: posted ? `GitHub took the reason on #${id}, and its state may not have changed.` : `GitHub may have taken ${may} on #${id} already.`;
+	const said = `${words} Check the issue before trying again.`;
+	if (!(error instanceof Error)) return new Error(said);
+	error.message = `${error.message} ${said}`;
+	return error;
+}
+
 /**
  * The read side of a checked list's backend (P4b1), no caller yet: `list` and `show` on the exact list the target names,
  * as it is bound now, never the project's top repository. The target is resolved again and must name the same owner;
@@ -1451,9 +1583,9 @@ async function checkedClassify(site: GithubListSite, id: number | null, by: Who,
  * `show` reads the exact issue (`checkedIssue`) and publishes nothing, so a late read never lands over a newer or absent
  * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
  * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
- * through `show`, so no stale row decides one. A note (`checkedNote`), an edit (`checkedEdit`) and a classify
- * (`checkedClassify`) are made under `writing` alone; every other write, finishing and assignment come later, and are
- * refused here with no check or read, as a note, an edit or a classify is without `writing`.
+ * through `show`, so no stale row decides one. A note (`checkedNote`), an edit (`checkedEdit`), a classify
+ * (`checkedClassify`), a wait and a block (`checkedPause`) are made under `writing` alone; every other write, finishing
+ * and assignment come later, and are refused here with no check or read, as each of those is without `writing`.
  */
 function githubListBackend(writing?: GithubListWriting): WorkBackend {
 	const siteOf = async (target: WorkListTarget) => {
@@ -1494,7 +1626,9 @@ function githubListBackend(writing?: GithubListWriting): WorkBackend {
 			return answer(site, (current) => issueItem(issue, ledgerOf(current).intents));
 		},
 		apply: async (target, action, id, by, args) => {
-			if ((action !== "note" && action !== "edit" && action !== "classify") || typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
+			if (typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
+			if (action === "wait" || action === "block") return checkedPause(await siteOf(target), id, action, by, args, writing);
+			if (action !== "note" && action !== "edit" && action !== "classify") throw new Error(CHECKED_READ_ONLY);
 			return (action === "note" ? checkedNote : action === "edit" ? checkedEdit : checkedClassify)(await siteOf(target), id, by, args, writing);
 		},
 	};

@@ -2372,7 +2372,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					const top = agent(project.orchestratorId, project.conversation), lead = agent("lead-b", 91), worker = agent("worker-b", 92);
 					const item = { id: 7, title: "Held", text: "", state: "in_progress", tier: null, takenBy: { agentId: "worker-b", conversationId: 92 }, notes: [], result: null, filedBy: { kind: "person" }, createdAt: 1, updatedAt: 1, closedAt: null };
 					const transition = (role, by, action = "release", at = site) => tried(() => harness.commit(tx => checkedWrites.transitionIn(tx, at, role === undefined ? undefined : writing(role), item, action, by), context));
-					// Every write but a note, an edit and a classify is refused with the contract in hand, before its owner's check, any read or any gh.
+					// Every write but a note, an edit, a classify, a wait and a block is refused with the contract in hand, before its owner's check, any read or any gh.
 					const backend = checkedWrites.lists(writing({ lead: true }));
 					for (const [op, number] of [["take", 7], ["reopen", 7], ["file", null], ["release", 7]]) await tried(() => backend.apply({ project, list, owner: site.target.owner }, op, number, lead, { text: "A note" }));
 					out.push(seen.splice(0));
@@ -2418,7 +2418,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						const writing = { ...(call === undefined ? {} : { call }),
 							checkIn: async () => { const at = ++checks; seen.push("check"); if (one.deny === at) throw new Error("not public: not this list's lead"); return one.role ?? { lead: false }; },
 							appliedIn: async (tx, at, result) => {
-								seen.push("applied:" + at.target.list + ":" + result.item.id + ":" + (one.op === "edit" ? result.before.title + ">" + result.item.title : one.op === "classify" ? result.before.tier + ">" + result.item.tier : result.item.notes.length));
+								seen.push("applied:" + at.target.list + ":" + result.item.id + ":" + (one.op === "edit" ? result.before.title + ">" + result.item.title : one.op === "classify" ? result.before.tier + ">" + result.item.tier
+									: one.op === "wait" || one.op === "block" ? result.before.state + ">" + result.item.state + ":" + result.item.notes.length + ":" + result.item.takenBy?.agentId : result.item.notes.length));
 								const doc = await tx.doc(Claim, taskId);
 								doc.steps.staged = (doc.steps.staged ?? 0) + 1;
 								if (one.failApplied) throw new Error("not public: staging failed");
@@ -2433,16 +2434,18 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							else throw new Error("not public: the answer was lost");
 						};
 						const before = await staged(), target = { project: site.target.project, list: one.list ?? list, owner: one.owner ?? site.target.owner };
-						const by = one.by === "person" ? { kind: "person" } : { kind: "agent", agentId: "worker-b", conversationId: 92 };
+						const by = one.by === "person" ? { kind: "person" } : one.by === "other" ? { kind: "agent", agentId: "worker-c", conversationId: 93 } : { kind: "agent", agentId: "worker-b", conversationId: 92 };
 						let ran;
 						try {
 							const item = await checkedWrites.lists(one.unwritten ? undefined : writing).apply(target, one.op ?? "note", one.number === undefined ? 7 : one.number, by, one.args ?? { text: one.text ?? "A checked note" });
-							ran = one.op === "edit" ? { id: item.id, title: item.title, text: item.text } : one.op === "classify" ? { id: item.id, tier: item.tier } : { id: item.id, notes: item.notes.map(note => [note.by.kind, note.text]) };
+							ran = one.op === "edit" ? { id: item.id, title: item.title, text: item.text } : one.op === "classify" ? { id: item.id, tier: item.tier }
+								: one.op === "wait" || one.op === "block" ? { id: item.id, state: item.state, holder: item.takenBy?.agentId ?? null, notes: item.notes.map(note => [note.by.kind, note.text]) }
+								: { id: item.id, notes: item.notes.map(note => [note.by.kind, note.text]) };
 						} catch (error) { ran = { refused: error.message }; }
 						finally { globalThis.afterGh = undefined; }
 						const kept = call === undefined ? undefined : await workReceiptOf(call);
 						out.push({ ...ran, seen, staged: await staged() - before,
-							receipt: kept === undefined ? null : { list: kept.list ?? null, listName: kept.listName ?? null, change: kept.change ?? null, notes: kept.item?.notes.length ?? null, ...(one.op === "classify" ? { tier: kept.item?.tier ?? null } : {}) } });
+							receipt: kept === undefined ? null : { list: kept.list ?? null, listName: kept.listName ?? null, change: kept.change ?? null, notes: kept.item?.notes.length ?? null, ...(one.op === "classify" ? { tier: kept.item?.tier ?? null } : {}), ...(one.op === "wait" || one.op === "block" ? { state: kept.item?.state ?? null } : {}) } });
 					}
 					reply = JSON.stringify(out);
 				}
@@ -4112,6 +4115,132 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				else doc.lists![aList] = aLedger;
 			});
 			step("a checked classify changes only tier labels, once a confirmed call, and nothing else");
+		}
+
+		{
+			// A wait or a block on a checked list (P4c5), in the writer's process: nothing in the engine passes the writing contract yet.
+			type Ran = { id?: number; state?: string; holder?: string | null; notes?: [string, string][]; refused?: string; seen: string[]; staged: number; receipt: { list: string | null; listName: string | null; change: number | null; notes: number | null; state?: string | null } | null };
+			const pauses = async (runs: object[]) => JSON.parse(String(await writeResult("issue.labels", { runs: runs.map((run) => ({ op: "wait", ...run })) }, "pause", "note"))) as Ran[];
+			const newTask = () => commit((tx) => tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }));
+			const ran = (since: number) => calls().slice(since).map(({ args, cwd }) => [args, cwd] as const);
+			const sent = (since: number) => ran(since).filter(([args]) => args[1] === "comment" || args[1] === "edit" || args[1] === "create");
+			const looks = (since: number) => ran(since).filter(([args]) => args[1] === "view" && args.at(-1) !== issueFields).map(([args]) => args.at(-1));
+			const bSaved = JSON.stringify(repos()[bName]), aSaved = JSON.stringify(repos()[aName]);
+			const ledger = new Set(Object.keys((await bEntry())!.intents)), aLedger = (await journal()).lists?.[aList];
+			const aSite = await resolve(aList), aTarget = { list: aList, owner: aSite.target.owner }, projectName = aSite.target.project.name;
+			const issueOf = (whole: { repos: Record<string, Repo> }, repository: string) => whole.repos[repository]!.issues.find((one: { number: number }) => one.number === 7);
+			const labelsOf = (repository = bName) => issueOf({ repos: repos() }, repository).labels.map(({ name }: { name: string }) => name);
+			const commentsOf = () => (issueOf({ repos: repos() }, bName).comments ?? []).map(({ body }: { body: string }) => body);
+			const line = `*From an agent that was deleted, an agent of the pi² project “${projectName}”.*\n\n`;
+			const takeId = intentId("pause-take", "claim"), took = `${line}Taken by an agent that was deleted, in conversation 92.\n\n<!-- pi2:${takeId} -->`;
+			const reason = (seed: string, text: string, said = "Waiting") => `${line}**${said}:** ${text}\n\n<!-- pi2:${intentId(seed, "pause")} -->`;
+			const commented = (body: string) => [["issue", "comment", "7", "--repo", bName, "--body", body], ownerFolder] as const;
+			const labelled = (add: string[], remove: string[]) => [["issue", "edit", "7", "--repo", bName, "--add-label", add.join(","), "--remove-label", remove.join(",")], ownerFolder] as const;
+			const everyLabel = ["agent", "bug", "backlog", "in progress", "waiting", "blocked", "tier 1", "tier 2", "tier 3", "tier 4"].map((name) => ({ name, color: "ededed", description: "Theirs" }));
+			const reset = (status = "in progress") => changeStandIn((whole) => {
+				Object.assign(issueOf(whole, bName), { state: "OPEN", stateReason: null, labels: ["bug", "agent", status, "tier 3"].map((name) => ({ name })),
+					comments: [{ body: took, createdAt: "2026-01-01T00:00:00Z", url: `https://github.com/${bName}/issues/7#issuecomment-take` }] });
+			});
+			const checks = (count: number) => Array(count).fill("check");
+			const applied = (was: string, now: string, notes: number) => `applied:${bList}:7:${was}>${now}:${notes}:worker-b`;
+			const receipt = (state: string, notes: number) => ({ list: bList, listName: bName, change: null, notes, state });
+			const unknownB = `Unknown list: ${bList}`, lead = "not public: not this list's lead", readOnly = "This team's GitHub work list cannot be changed here yet.";
+			const partial = "GitHub took the reason on #7, and its state may not have changed. Check the issue before trying again.";
+			const unconfirmed = (what: string) => new RegExp(`^pi² could not tell whether GitHub took this \\(${what} #7\\)\\. Look at the repository before trying again\\.$`);
+			const restore = () => setTeam((row) => { row.list = bRepo; });
+			const worker = { kind: "agent" as const, agentId: "worker-b", conversationId: 92 };
+			await seedLedger((entry) => { entry.intents[takeId] = { id: takeId, action: "issue.comment", args: { number: 7, role: "take", by: worker, holder: { agentId: "worker-b", conversationId: 92 } }, at: 1, state: "done", origin: bOrigin, settled: 1e9 }; });
+			changeStandIn((whole) => {
+				for (const name of [aName, bName]) whole.repos[name].labels = everyLabel;
+				Object.assign(issueOf(whole, aName), { state: "OPEN", stateReason: null, labels: [{ name: "in progress" }], comments: [] });
+			});
+			reset();
+			const first = calls().length;
+
+			from = calls().length;
+			const [one, two, three] = [await newTask(), await newTask(), await newTask()];
+			let out = await pauses([{ task: one, seed: "pause-b", args: { text: "On the owner" } }, { task: two, seed: "pause-a", ...aTarget, args: { text: "On A" } },
+				{ task: three, seed: "pause-block", op: "block", args: {} }]);
+			assert.deepEqual(out, [
+				{ id: 7, state: "waiting", holder: "worker-b", notes: [["agent", "On the owner"]], seen: [...checks(7), applied("in_progress", "waiting", 1)], staged: 1, receipt: receipt("waiting", 1) },
+				{ refused: out[1]!.refused, seen: checks(2), staged: 0, receipt: null },
+				{ id: 7, state: "blocked", holder: "worker-b", notes: [["agent", "On the owner"]], seen: [...checks(5), applied("waiting", "blocked", 1)], staged: 1, receipt: receipt("blocked", 1) }]);
+			assert.match(String(out[1]!.refused), /^#7 is in progress, but it was taken outside the work tool/, "A's #7 is read from A, with no holder there");
+			assert.deepEqual([labelsOf(), labelsOf(aName), commentsOf()], [["bug", "agent", "tier 3", "blocked"], ["in progress"], [took, reason("pause-b", "On the owner")]]);
+			assert.deepEqual(sent(from), [commented(reason("pause-b", "On the owner")), labelled(["waiting"], ["in progress"]), labelled(["blocked"], ["waiting"])]);
+			assert.ok(ran(from).every(([args, cwd]) => !args.includes(aName) || (args[1] === "view" && cwd === aSite.cwd)), "A is only read");
+			step("the holder waits on its own list's #7 with a reason, then blocks with none, by status labels alone; #7 of the other list is read there and refused");
+
+			from = calls().length;
+			reset();
+			out = await pauses([{ by: "other", args: {} }, { by: "person", args: {} }, { deny: 1, args: {} }, { unwritten: true, args: {} }, { args: { text: 5 } }, { owner: top, args: {} }, { op: "block", role: { lead: true }, by: "other", args: {} }]);
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen.length, staged]), [
+				["Only the holder can wait #7. Tell the orchestrator in your report.", 2, 0], ["The person cannot use wait. Ask the agent holding the work, or use release or close.", 0, 0],
+				[lead, 1, 0], [readOnly, 0, 0], ["text must be text", 0, 0], [unknownB, 0, 0], ["Only the holder can block #7. Tell the orchestrator in your report.", 2, 0]]);
+			assert.deepEqual(ran(from).map(([args]) => args.at(-1)), [issueFields, issueFields], "only the two holder checks read the issue");
+			step("another agent, the list's lead too, the person, a refused role, no contract, a reason out of shape and another owner are refused, writing nothing");
+
+			from = calls().length;
+			const between = await newTask(), cut = { task: between, seed: "pause-between", op: "block", args: { text: "Cut" } };
+			out = await pauses([{ ...cut, deny: 5 }, cut, cut]);
+			assert.deepEqual(out, [
+				{ refused: `${lead} ${partial}`, seen: checks(5), staged: 0, receipt: null },
+				{ id: 7, state: "blocked", holder: "worker-b", notes: [["agent", "Cut"]], seen: [...checks(5), applied("in_progress", "blocked", 1)], staged: 1, receipt: receipt("blocked", 1) },
+				{ id: 7, state: "blocked", holder: "worker-b", notes: [["agent", "Cut"]], seen: checks(1), staged: 0, receipt: receipt("blocked", 1) }]);
+			assert.deepEqual([sent(from), looks(from)], [[commented(reason("pause-between", "Cut", "Blocked")), labelled(["blocked"], ["in progress"])], []], "the reason GitHub answered is not looked for again");
+			step("a block refused between its reason and its state says GitHub took the reason; run again, it finds the reason, changes the state under its role again, and stages once");
+
+			from = calls().length;
+			reset();
+			const lost = await newTask(), unsure = { task: lost, seed: "pause-lost", args: { text: "Lost" } };
+			out = await pauses([{ ...unsure, after: { on: "edit" } }, { ...unsure, args: { text: "Other" } }, { ...unsure, args: {} }, { ...unsure, op: "block" }, unsure, unsure]);
+			assert.deepEqual([out[0]!.seen, out[0]!.staged, out[0]!.receipt], [checks(6), 0, null]);
+			assert.match(String(out[0]!.refused), new RegExp(`the answer was lost ${partial}$`));
+			assert.deepEqual(out.slice(1, 4).map(({ seen, staged }) => [seen, staged]), [[checks(2), 0], [checks(1), 0], [checks(1), 0]], "a step asked otherwise stops before any write");
+			for (const [at, what] of [[1, "commenting on"], [2, "commenting on"], [3, "labelling"]] as const) assert.match(String(out[at]!.refused), unconfirmed(what));
+			assert.deepEqual(out.slice(4), [
+				{ id: 7, state: "waiting", holder: "worker-b", notes: [["agent", "Lost"]], seen: [...checks(3), applied("in_progress", "waiting", 1)], staged: 1, receipt: receipt("waiting", 1) },
+				{ id: 7, state: "waiting", holder: "worker-b", notes: [["agent", "Lost"]], seen: checks(1), staged: 0, receipt: receipt("waiting", 1) }], "checked against the state its own change took off, not the waiting it reads as now");
+			assert.deepEqual([sent(from), looks(from), commentsOf()], [[commented(reason("pause-lost", "Lost")), labelled(["waiting"], ["in progress"])],
+				["title,body,state,stateReason,labels"], [took, reason("pause-lost", "Lost")]]);
+			step("a wait whose state's answer was lost says GitHub took its reason; run again with other words, none or another action it stops unconfirmed, as asked it observes both and stages once");
+
+			from = calls().length;
+			reset();
+			const bare = await newTask(), quiet = { task: bare, seed: "pause-bare", args: {} };
+			out = await pauses([{ ...quiet, after: { on: "edit" } }, { ...quiet, args: { text: "Late reason" } }, quiet]);
+			assert.match(String(out[0]!.refused), /the answer was lost$/);
+			assert.match(String(out[1]!.refused), unconfirmed("labelling"));
+			assert.deepEqual(out.map(({ seen, staged }) => [seen, staged]), [[checks(4), 0], [checks(1), 0], [[...checks(3), applied("in_progress", "waiting", 0)], 1]]);
+			assert.deepEqual([sent(from), commentsOf()], [[labelled(["waiting"], ["in progress"])], [took]], "no reason posted after the state");
+			step("a reason first given once the state's change is claimed stops unconfirmed before any read or post; without it the call stages its change once");
+
+			from = calls().length;
+			reset();
+			const drifted = await newTask(), moved = { task: drifted, seed: "pause-drift", args: { text: "Moved" } };
+			try { out = await pauses([{ ...moved, after: { on: "edit", drift: true } }, moved]); }
+			finally { await restore(); }
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen, staged]), [
+				[`${unknownB} GitHub took the reason and the change of state on #7, but pi² could not record it. Check the issue before trying again.`, checks(7), 0], [unknownB, [], 0]]);
+			out = await pauses([moved]);
+			assert.deepEqual(out, [{ id: 7, state: "waiting", holder: "worker-b", notes: [["agent", "Moved"]], seen: [...checks(3), applied("in_progress", "waiting", 1)], staged: 1, receipt: receipt("waiting", 1) }]);
+			assert.deepEqual([sent(from), looks(from)], [[commented(reason("pause-drift", "Moved")), labelled(["waiting"], ["in progress"])], []], "both answered, so staged from the record with no look");
+			const denied = await newTask(), doubt = { task: denied, seed: "pause-denied", op: "block", args: {} };
+			out = await pauses([{ ...doubt, deny: 4 }, doubt]);
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen, staged]), [[PERMISSION_CHANGED, checks(4), 0], [out[1]!.refused, checks(2), 0]]);
+			assert.match(String(out[1]!.refused), unconfirmed("labelling"));
+			assert.deepEqual([labelsOf(), sent(from).length], [["bug", "agent", "tier 3", "waiting"], 2]);
+			step("a list bound otherwise after the state's change and before the receipt is told what GitHub took; bound as it was, the call stages from its record; a refused send stays in doubt");
+
+			assert.ok(calls().slice(first).filter(({ args }) => args[1] === "edit").every(({ args }) => args.slice(5).every((arg) => ["--add-label", "--remove-label", "waiting", "blocked", "in progress"].includes(arg))), "only status labels added or taken off");
+			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
+			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
+			await commit(async (tx) => {
+				const doc = await tx.doc(Github) as unknown as GithubDoc;
+				if (aLedger === undefined) delete doc.lists![aList];
+				else doc.lists![aList] = aLedger;
+			});
+			step("a checked wait or block posts its reason and changes its status labels each once a confirmed call, and nothing else");
 		}
 
 		{
