@@ -334,9 +334,10 @@ async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: type
 	const registered = registeredKinds.has(given.kind);
 	if (!registered && !isBuiltinStoredKind(given.kind)) throw new Error("This need kind is not registered");
 	const previous = registered ? doc.registeredItems : doc.items;
-	const submissionId = ask !== undefined && await teamsOn(given.projectId, tx) ? await askingSubmissionIn(tx, given.conversationId, ask.taskId) : undefined;
+	// The asking run, from the call's committed task slot and the live run, flat or Teams: never from a report.
+	const submissionId = ask === undefined ? undefined : await askingSubmissionIn(tx, given.conversationId, ask.taskId);
 	if (given.callId !== null && previous !== undefined) {
-		const earlier = placed === undefined ? Object.values(previous).find((need) => need.callId === given.callId) : Object.values(previous).find((need) => {
+		const earlier = placed === undefined && ask === undefined ? Object.values(previous).find((need) => need.callId === given.callId) : Object.values(previous).find((need) => {
 			const askedInRun = doc.origins?.[need.id]?.submissionId;
 			return need.conversationId === given.conversationId && need.callId === given.callId && (askedInRun === undefined || askedInRun === submissionId);
 		});
@@ -353,6 +354,11 @@ async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: type
 		items[need.id] = need;
 	}
 	if (placed !== undefined) await placed(tx, doc, need, ask === undefined ? undefined : { forPerson: ask.forPerson, submissionId });
+	// Flat, or Teams off for the project: the run alone, which grants no lead authority (no `asked`).
+	if (submissionId !== undefined && (need.kind === "question" || need.kind === "decision") && doc.origins?.[need.id] === undefined) {
+		if (doc.origins === undefined) doc.origins = { [need.id]: { submissionId } };
+		else doc.origins[need.id] = { submissionId };
+	}
 	return need;
 }
 
@@ -1274,15 +1280,19 @@ function needsYouTool(teamVariant = false) {
 				const work = meta?.parent === undefined ? null : (latestReport(conversationId)?.work ?? null);
 				const base = { projectId: project.id, conversationId, callId: api.callId, ...(work === null ? {} : { work }) };
 				const given: NeedToPut<StoredNeed> = choices === undefined ? { ...base, kind: "question", question } : { ...base, kind: "decision", question, choices, words: args.words !== false };
-				const need = await commit(
-					(tx) => teamVariant
+				// The id is read inside the commit: a card found again on a replay is the store's draft, unreadable after it.
+				const id = await commit(
+					async (tx) => (await (teamVariant
 						? insertNeed(tx, given, recordNeedNews, { forPerson: args.for_person === true, taskId: api.taskId })
-						: putNeed(tx, given),
+						// A worker's flat ask keeps its asking run privately; any other conversation's is put as before.
+						: meta?.parent !== undefined && meta.version !== true
+							? insertNeed(tx, given, undefined, { forPerson: false, taskId: api.taskId })
+							: putNeed(tx, given))).id,
 					context,
 				);
 				return {
-					output: text(`Put to the person as ${need.id}. Carry on with what does not depend on it; their answer will come to you as a message.`),
-					details: { need: need.id },
+					output: text(`Put to the person as ${id}. Carry on with what does not depend on it; their answer will come to you as a message.`),
+					details: { need: id },
 				};
 			}
 			if (action === "withdraw") {
