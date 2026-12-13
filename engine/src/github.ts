@@ -726,13 +726,16 @@ const filerOf = (issue: GhIssue, intents: Record<string, Intent>): Who => filing
  * edit gives none (a title alone), as workTransition tells them apart: blank is a text. With none, the text is the one
  * on GitHub as it is, every marker where it was, so a title alone never changes who filed it, makes one of two filers
  * that disagree the only one, or puts a marker in twice (#1624). With one, the line naming the agent that filed it and
- * the marker of its filing (filingOf) are kept around the new text.
+ * the marker of its filing (filingOf) are kept around the new text, a blank line between each as compose puts them, and
+ * none for a blank text (#1377). The line is taken without the blank lines after it, which AGENT_LINE also matches: kept,
+ * a blank text, or one that begins with blank lines, gained more at each edit, so the same text again was never the same
+ * words, and an edit whose answer was lost could not be found by them.
  */
 export function editedIssueBody(body: string, number: number, intents: Record<string, Intent>, text: string | undefined): string {
 	if (text === undefined) return publicText(body);
-	const head = AGENT_LINE.exec(body)?.[0] ?? "";
+	const line = AGENT_LINE.exec(body)?.[0].trimEnd();
 	const tail = filingOf(body, number, intents).marker;
-	return publicText(`${head}${text}${tail === undefined ? "" : `\n\n${marker(tail)}`}`);
+	return publicText([line, text, tail === undefined ? undefined : marker(tail)].filter((part) => part !== undefined && part !== "").join("\n\n"));
 }
 
 /** An issue as a work item (3.11). */

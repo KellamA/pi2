@@ -408,7 +408,21 @@ try {
 		assert.deepEqual([edited(22, after), count(edited(22, after), "2000000000000022"), count(edited(22, after), "2000000000000020")], [after, 1, 1], "a title alone: its own once, the quote after it kept");
 		assert.deepEqual([prior(22, after), rebuilt(22, after)].map((body) => [count(body, "2000000000000022"), count(body, "2000000000000020")]), [[2, 0], [2, 0]], "rebuilt, its own was put in twice and the quote dropped");
 		assert.deepEqual([kept(22, older22), edited(22, older22), edited(22, older22, "Text.")], ["2000000000000022", older22, older22], "its own alone, at the end, as it was, a title alone or the same text");
-		assert.deepEqual([edited(22, older22, ""), filer(22, edited(22, older22, ""))], ["*From forge, an agent of the pi² project “Widgets”.*\n\n\n\n<!-- pi2:2000000000000022 -->", forge], "a blank text is a text, as workTransition has it");
+		// A blank text is a text, as workTransition has it, put between the line and the marker as compose puts them around
+		// one (#1377): once, so a blank again is the very same text, which writes nothing and a lost answer can be found by.
+		const line22 = "*From forge, an agent of the pi² project “Widgets”.*", blank22 = `${line22}\n\n<!-- pi2:2000000000000022 -->`;
+		assert.deepEqual([edited(22, older22, ""), filer(22, edited(22, older22, ""))], [blank22, forge], "a blank text is a text, as workTransition has it");
+		assert.deepEqual([edited(22, blank22, ""), edited(22, edited(22, blank22, ""), ""), filer(22, edited(22, blank22, ""))], [blank22, blank22, forge], "blank again: the same text, still its filing");
+		assert.deepEqual([edited(22, blank22, "Text."), edited(22, blank22)], [older22, blank22], "then a text: as filed; a title alone: as it is");
+		const grown22 = `${line22}\n\n\n\n<!-- pi2:2000000000000022 -->`;
+		assert.deepEqual([edited(22, grown22, ""), edited(22, grown22, "Text."), edited(22, grown22)], [blank22, older22, grown22], "the blank lines a blank text once added are not kept by a text, and a title alone leaves them");
+		const indented = edited(22, older22, "\n\nIndented.");
+		assert.deepEqual([indented, edited(22, indented, "\n\nIndented.")], [`${line22}\n\n\n\nIndented.\n\n<!-- pi2:2000000000000022 -->`, indented], "a text that begins with blank lines, the same again: the same text");
+		const unsure51 = create("2000000000000051", 51, { state: "unknown" }), blank51 = `${line22}\n\n<!-- pi2:2000000000000051 -->`;
+		assert.deepEqual([edited(51, unsure51, ""), edited(51, blank51, ""), filer(51, blank51), edited(51, blank51, "Text.")], [blank51, blank51, person, unsure51], "an unresolved create's marker: left at the end, the same again, no one's");
+		const bare = "x\n\n<!-- pi2:20000000000000ff -->";
+		assert.deepEqual([edited(26, bare, ""), edited(26, edited(26, bare, ""), ""), filer(26, edited(26, bare, ""))], ["<!-- pi2:20000000000000ff -->", "<!-- pi2:20000000000000ff -->", person], "no line: the marker alone, as compose posts a person's blank text");
+		assert.deepEqual([edited(60, `${line22}\n\nNo marker.`, ""), edited(60, line22, ""), edited(60, "No marker.", "")], [line22, line22, ""], "no marker: the line alone, or nothing");
 		const home = process.env.HOME ?? "";
 		if (home.length > 1) {
 			const atHome = older22.replace("Text.", `Notes in ${home}/notes.`);
@@ -559,6 +573,32 @@ try {
 		});
 		assert.deepEqual((await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue" })).item.filedBy, filer, "put back as filed on GitHub, the Worker's again");
 		step("an edit keeps the filing's own marker after a quoted one, its title alone and its text, and the issue stays its filer's; a title alone keeps the text whole, two filers that disagree no one's (#1624)");
+
+		// A blank text, twice, then a text (#1377): the line and the filing's marker around it as compose puts them, so the
+		// second blank is the same text and writes nothing, and the issue stays the Worker's. A marker no filing of #1 proves
+		// stays at the end, the same way, and no one's.
+		const line = "*From Worker, an agent of the pi² project “Widgets”.*";
+		const blankAt = issueEdits();
+		const blanks: unknown[] = [];
+		for (const text of ["", "", "They are grey."]) {
+			const { item } = await client.call("work.act", { projectId, id: 1, action: "edit", text });
+			blanks.push([item.filedBy, item.text, widgets().issues[0].body, issueEdits() - blankAt]);
+		}
+		assert.deepEqual(blanks, [[filer, "", `${line}\n\n<!-- pi2:${own} -->`, 1], [filer, "", `${line}\n\n<!-- pi2:${own} -->`, 1], [filer, "They are grey.", original, 2]], "blank, blank again (nothing written), then a text as filed");
+		changeStandIn((whole) => {
+			whole.repos["example/widgets"].issues[0].body = `${line}\n\nCopied.\n\n${quoted}`;
+		});
+		const copiedBlanks: unknown[] = [];
+		for (const text of ["", ""]) {
+			const { item } = await client.call("work.act", { projectId, id: 1, action: "edit", text });
+			copiedBlanks.push([item.filedBy, item.text, widgets().issues[0].body, issueEdits() - blankAt]);
+		}
+		assert.deepEqual(copiedBlanks, [[{ kind: "person" }, "", `${line}\n\n${quoted}`, 3], [{ kind: "person" }, "", `${line}\n\n${quoted}`, 3]], "a copied marker: left at the end, blank again writes nothing, no one's");
+		changeStandIn((whole) => {
+			whole.repos["example/widgets"].issues[0].body = original;
+		});
+		assert.deepEqual((await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue" })).item.filedBy, filer, "put back as filed, the Worker's again");
+		step("a flat blank text sits between the line and the filing's marker as compose puts them: blank again writes nothing, the next text is as filed, and a copied marker stays at the end, no one's (#1377)");
 	}
 	const { items, readAt } = await client.call("work.list", { projectId });
 	assert.equal(items[0].tier, 2);
@@ -4782,8 +4822,26 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			setIssue(`${head}Old words\n\n${mark(filing)}`);
 			out = await edits([{ by: "person", filer: true, args: { title: "Seven", text: "Same words" } }, { by: "person", filer: true, args: { title: "Seven", text: "Same words" } }]);
 			assert.deepEqual([...blank, ...shown(out), await credit()], [["Seven", "", forge, 1], forge, ["Seven", "Same words", forge, 1], ["Seven", "Same words", forge, 1], forge]);
-			assert.deepEqual(sent(from), [edited("Seven", `${head}\n\n${mark(filing)}`), edited("Seven", `${head}Same words\n\n${mark(filing)}`)], "a blank text is a text; the same words again, nothing");
+			assert.deepEqual(sent(from), [edited("Seven", `${head}${mark(filing)}`), edited("Seven", `${head}Same words\n\n${mark(filing)}`)], "a blank text is a text, as compose puts it; the same words again, nothing");
 			step("a checked blank text replaces the text, between the line and its filing's marker; the same title and text again is a real no-op");
+
+			// A blank text whose answer was lost (#1377): made again from the issue as posted, it is the very words recorded, as
+			// compose puts a blank between the line and the marker, so it is looked for and staged once, never sent again; a
+			// blank again after it is a real no-op, and the next text is as filed. A marker no filing of #7 proves, the same way.
+			for (const [seed, end, filer] of [["edit-blank", mark(filing), forge], ["edit-blank-copied", copied, person]] as const) {
+				setIssue(`${head}Old words\n\n${end}`);
+				from = calls().length;
+				const blankTask = await newTask(), again = { task: blankTask, seed, role: lead, filer: true, args: { text: "" } };
+				out = await edits([{ ...again, after: { on: "edit" } }, again, again, { by: "person", filer: true, args: { text: "" } }, { by: "person", filer: true, args: { text: "Old words" } }]);
+				assert.match(String(out[0]!.refused), /the answer was lost/);
+				assert.deepEqual(shown(out.slice(1)), [["Seven", "", filer, 1], ["Seven", "", filer, 0], ["Seven", "", filer, 1], ["Seven", "Old words", filer, 1]]);
+				assert.deepEqual(receipts(out), [null, [bList, bName, null], [bList, bName, null], null, null]);
+				const blankBody = `${head}${end}`;
+				assert.deepEqual(reads(from), [[issueView(), ownerFolder], edited("Seven", blankBody), [issueView(), ownerFolder], [look, ownerFolder], [issueView(), ownerFolder],
+					[issueView(), ownerFolder], edited("Seven", `${head}Old words\n\n${end}`)], "sent once, looked for once, then blank again nothing, and a text as filed");
+				assert.deepEqual([issueNow().body, await credit(), (await bEntry())?.intents[intentId(seed, "edit")]?.state], [`${head}Old words\n\n${end}`, filer, "done"]);
+			}
+			step("a checked blank text whose answer was lost, run again, remakes the very words it recorded: observed once, staged once, never sent again; blank again writes nothing, and credit stays as its filing proves (#1377)");
 
 			from = calls().length;
 			const cases = [`Filed by hand, quoting ${quoted} in passing.`, `${head}Copied.\n\n${copied}`, `${head}Copied from #8.\n\n${mark(eightFiling)}`];
