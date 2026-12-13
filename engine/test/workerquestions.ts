@@ -210,7 +210,9 @@ try {
 		"[pi² woke you: this ended while you were not answering.]\n\n" +
 			`The person answered the question Worker asked in sub-chat ${ship} “Shipping”: “Ship on Friday?”\n\n` +
 			"Their answer: No.\n\n" +
-			`Worker's run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${ship}.`,
+			// Its run did end, yet the words say only what is sure: the worker was not given it, so check before continuing.
+			`This answer has not been given to Worker, whose sub-chat may still be working: check whether it is before you continue it. ` +
+			`To carry on with the answer, continue the sub-chat: delegate with chat: ${ship}.`,
 	);
 	assert.deepEqual(relayed.details.answers, [{ need: decision.id, ended: "was answered", label: `Worker's question “Ship on Friday?” in sub-chat ${ship}` }]);
 	assert.ok(c.idle(ship), "the worker is not started again");
@@ -291,7 +293,7 @@ try {
 	await c.until("the orchestrator woken", () => c.markers(oc, "pi² woke").length === woke + 1 && c.idle(oc));
 	assert.match(
 		c.markers(oc, "pi² woke").at(-1)!.details.wake.text,
-		new RegExp(`The person answered the question Worker asked in sub-chat ${login} “Login” \\(on #${item}\\): “Keep the old endpoint\\?”\n\nTheir answer:\n\nNo, the new one\.\nIt is faster\.\n\nWorker's run had ended`),
+		new RegExp(`The person answered the question Worker asked in sub-chat ${login} “Login” \\(on #${item}\\): “Keep the old endpoint\\?”\n\nTheir answer:\n\nNo, the new one\.\nIt is faster\.\n\nThis answer has not been given to Worker, whose sub-chat may still be working`),
 	);
 	step("a run handed a piece of work: its question carries the work's number, and the answer that goes to the orchestrator names it");
 
@@ -350,7 +352,7 @@ try {
 	await c.until("the orchestrator woken with the second", () => c.markers(oc, "pi² woke").some(tagged));
 	assert.match(
 		c.markers(oc, "pi² woke").find(tagged)!.details.wake.text,
-		new RegExp(`The person answered the question Worker asked in sub-chat ${release} “Release”: “Which tag\\?”\n\nTheir answer: v2\\.0\\.\n\nWorker's run had ended, so it has not been told\\.`),
+		new RegExp(`The person answered the question Worker asked in sub-chat ${release} “Release”: “Which tag\\?”\n\nTheir answer: v2\\.0\\.\n\nThis answer has not been given to Worker, whose sub-chat may still be working: check whether it is before you continue it\\.`),
 	);
 	await c.until("the orchestrator idle", () => c.idle(oc));
 	await c.call("conversation.open", { id: release });
@@ -379,7 +381,7 @@ try {
 	await c.until("the orchestrator woken with it", () => c.markers(oc, "pi² woke").some(ranged));
 	assert.match(
 		c.markers(oc, "pi² woke").find(ranged)!.details.wake.text,
-		new RegExp(`The person answered the question Limited asked in sub-chat ${ports} “Ports”: “Which port range\\?”\n\nTheir answer: 9000 to 9100\\.\n\nLimited's run had ended, so it has not been told\\.`),
+		new RegExp(`The person answered the question Limited asked in sub-chat ${ports} “Ports”: “Which port range\\?”\n\nTheir answer: 9000 to 9100\\.\n\nThis answer has not been given to Limited, whose sub-chat may still be working: check whether it is before you continue it\\.`),
 	);
 	await c.until("the orchestrator idle", () => c.idle(oc));
 	assert.ok(!c.waitingFor(ports), "nothing waits for the worker");
@@ -419,7 +421,7 @@ try {
 	const toOrchestrator = c.markers(oc, "pi² woke").find(databased)!.details.wake.text as string;
 	assert.match(
 		toOrchestrator,
-		new RegExp(`The person answered the question Worker asked in sub-chat ${storage} “Storage”: “Which database\\?”\n\nTheir answer: Postgres\\.\n\nWorker's run had ended, so it has not been told\\.`),
+		new RegExp(`The person answered the question Worker asked in sub-chat ${storage} “Storage”: “Which database\\?”\n\nTheir answer: Postgres\\.\n\nThis answer has not been given to Worker, whose sub-chat may still be working: check whether it is before you continue it\\.`),
 	);
 	assert.doesNotMatch(toOrchestrator, /Redis|Which cache/, "the new run's answer does not go with it");
 	assert.equal(c.reportOf(projectId, storage)!.ended, null, "while the new run still goes");

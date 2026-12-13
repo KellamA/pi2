@@ -1340,7 +1340,7 @@ for (const why of [undefined, "cap", "budget"] as const) await fixture(async (st
 	const inbox = async () => (await read().snapshot(InboxDoc, conv.id, context))?.items ?? [];
 	const keys = (list: { key: string }[] | undefined) => (list ?? []).map((each) => each.key);
 	const news = async () => ((await read().snapshot(Projects, context))!.news[projectId] ?? []).filter((each) => each.kind === "need").map((each) => each.text);
-	const handed = () => f.logs.filter((line) => line === `sub-chat ${worker} had ended, so the person's answer goes to conversation ${parent}`).length;
+	const handed = () => f.logs.filter((line) => line === `sub-chat ${worker} was not given the person's answer; it goes to conversation ${parent}`).length;
 	const steeredLines = () => f.logs.filter((line) => line.startsWith(`gave sub-chat ${worker} while it worked`));
 	await commit(async (tx) => {
 		(await tx.doc(Library)).conversations[worker]!.parent = parent;
@@ -1456,7 +1456,8 @@ await fixture(async (store) => {
 	// The parent, idle too, is woken once with the other two, in its words.
 	const wake = await f.given(parent, "answer:old", "the parent is woken with the old and the unproved answers");
 	assert.deepEqual((wake.data as { items: { label: string }[] }).items.map((each) => each.label), ["old for the parent", "legacy for the parent"]);
-	assert.equal(f.logs.filter((line) => line === `sub-chat ${worker} had ended, so the person's answer goes to conversation ${parent}`).length, 1);
+	// The log says only that the worker was not given them: its run is still going (#1621).
+	assert.equal(f.logs.filter((line) => line === `sub-chat ${worker} was not given the person's answer; it goes to conversation ${parent}`).length, 1);
 	assert.deepEqual(f.logs.filter((line) => line.startsWith(`gave sub-chat ${worker} while it worked`)), [`gave sub-chat ${worker} while it worked: the matching question`]);
 	const after = await f.doc();
 	await arrivedIn(worker);

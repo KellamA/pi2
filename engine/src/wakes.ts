@@ -455,9 +455,25 @@ async function relayIn(tx: Tx, doc: Doc, id: number, list: Arrived[]): Promise<n
 	const moving = list.filter((item) => item.relay !== undefined);
 	if (parent === undefined || moving.length === 0) return undefined;
 	const { to } = await answerGoesTo(tx, parent);
-	const given = moving.map(({ relay, ...item }) => ({ ...item, label: relay!.label, text: relay!.text }));
+	const given = moving.map(({ relay, ...item }) => ({ ...item, label: relay!.label, text: relayText(id, relay!) }));
 	doc.arrived[String(to)] = [...(doc.arrived[String(to)] ?? []), ...given];
 	return to;
+}
+
+/** The last paragraph `relayWords` (needs.ts) wrote before #1621, which said the run had ended, naming its sub-chat. */
+const SAID_ENDED = /\n\n[^\n]*'s run had ended, so it has not been told\. To carry on with the answer, continue the sub-chat: delegate with chat: (\d+)\.$/;
+
+/**
+ * The words a relayed answer goes in. One kept with no proven asker (a card from before #1621) can go while a run of the
+ * worker is still going, so if it ends in the paragraph pi² wrote then for this sub-chat, saying its run had ended, a
+ * note that this is not known is added after it. Nothing is rewritten: any other text, and any answer with a proven
+ * asker, goes as it was kept.
+ */
+function relayText(id: number, relay: NonNullable<Arrived["relay"]>): string {
+	if (relay.submissionId !== undefined) return relay.text;
+	const said = SAID_ENDED.exec(relay.text);
+	if (said === null || Number(said[1]) !== id) return relay.text;
+	return `${relay.text}\n\n(pi² cannot tell which run of sub-chat ${id} asked this, so that run may not have ended: check whether the sub-chat is still working before you continue it.)`;
 }
 
 /** An answer that run `run` of its worker did not ask: asked in another run of it, or with no run going (#1621). */
@@ -518,7 +534,7 @@ async function relayEnded(id: number, tried: ReadonlySet<string> = new Set()): P
 
 /** After the commit that relayed worker `id`'s answers to `to`: a wait there looks again, and `to` is woken if it can be. */
 function handedOn(id: number, to: number): void {
-	engine?.log("sub-chat", id, "had ended, so the person's answer goes to conversation", to);
+	engine?.log("sub-chat", id, "was not given the person's answer; it goes to conversation", to);
 	for (const listener of [...(listeners.get(to) ?? [])]) listener();
 	void deliver(to);
 }

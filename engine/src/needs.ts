@@ -679,9 +679,11 @@ export function answerText(question: string, answer: string): string {
 const NEWS_CHARS = 300;
 
 /**
- * What the conversation that handed worker `need.conversationId` the work is given, when the answer comes after the
- * worker's run has ended (#507): whose question it was, where and on what, what was asked, what the person answered, and
- * how to continue the sub-chat. And the label of its line, and the orchestrator's news if the worker is given it instead.
+ * What the conversation that handed worker `need.conversationId` the work is given, when the answer is not given to the
+ * worker (#507): whose question it was, where and on what, what was asked, what the person answered, and how to continue
+ * the sub-chat. It does not say the run has ended, since an answer can go while a run of the worker is still going (one
+ * another run asked, or with no proven asker, #1621): only that the worker was not given it, and to check first. And the
+ * label of its line, and the orchestrator's news if the worker is given it instead.
  */
 export function relayWords(need: { conversationId: number; question: string; work?: number }, agent: string, title: string, said: string): { label: string; text: string; news: string } {
 	const chat = need.conversationId;
@@ -694,7 +696,8 @@ export function relayWords(need: { conversationId: number; question: string; wor
 		label: `${agent}'s question ${quoted(need.question)} in sub-chat ${chat}`,
 		text:
 			`The person answered the question ${agent} asked in ${place}: “${need.question}”\n\n${given}\n\n` +
-			`${agent.charAt(0).toUpperCase()}${agent.slice(1)}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${chat}.`,
+			`This answer has not been given to ${agent}, whose sub-chat may still be working: check whether it is before you continue it. ` +
+			`To carry on with the answer, continue the sub-chat: delegate with chat: ${chat}.`,
 		news: `The person answered ${agent}'s question in sub-chat ${chat}: “${excerpt}”`,
 	};
 }

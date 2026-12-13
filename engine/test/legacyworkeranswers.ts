@@ -57,10 +57,13 @@ const refused = () => fauxAssistantMessage([fauxText("")], { stopReason: "error"
 const followUp = (text: string) => ({ type: "input", content: text, whenBusy: "followUp" }) as const;
 
 /** An answer as `steer` keeps it; `asked`: the run that asked, which every answer steered since #1621 records. */
-const answer = (key: string, asked?: number) => ({
+const answer = (key: string, asked?: number, relayed = `RELAYED-${key}`) => ({
 	key, kind: "answer" as const, ref: key, label: `answer ${key}`, ended: "answered", text: `TOLD-${key}`, at: 1,
-	relay: { label: `relayed ${key}`, text: `RELAYED-${key}`, news: { projectId: "none", text: "news" }, ...(asked === undefined ? {} : { submissionId: asked }) },
+	relay: { label: `relayed ${key}`, text: relayed, news: { projectId: "none", text: "news" }, ...(asked === undefined ? {} : { submissionId: asked }) },
 });
+/** What `relayWords` (needs.ts) gave the parent before #1621 for `worker`'s answer: its last paragraph says the run had ended. */
+const saidEnded = (worker: number) => `The person answered the question Worker asked in sub-chat ${worker}: “Which tag?”\n\nTheir answer: v2.\n\n` +
+	`Worker's run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${worker}.`;
 /** The answer as the engine before #1621 steered it (wakes.ts `steer`): no `boundToRun`, and its request id and entry. */
 const legacy = (worker: number, key: string): SubmissionDraft => ({ type: "input", content: `TOLD-${key}`, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${worker}:${key}`,
 	entry: { kind: WAKE_ENTRY, data: { items: [{ kind: "answer", ref: key, label: `answer ${key}`, ended: "answered" }], steered: true } } });
@@ -193,9 +196,16 @@ try {
 		for (const [key, worker] of Object.entries(workers)) {
 			conversations[String(worker.id)] = { title: `worker ${key}`, createdAt: 1, updatedAt: 1, parent: P } as never;
 			// As the engine before #1621 kept it, with no `at`; the recorded and bound ones as now.
-			doc.steered[String(steers[key as keyof typeof steers])] = { conversationId: Number(worker.id), items: [answer(key, asked[key as keyof typeof asked])] };
+			// The live run's, kept in the words pi² wrote before #1621, which say its run had ended.
+			const words = key === "l" ? saidEnded(Number(worker.id)) : undefined;
+			doc.steered[String(steers[key as keyof typeof steers])] = { conversationId: Number(worker.id), items: [answer(key, asked[key as keyof typeof asked], words)] };
 		}
 	}, context);
+	// Its run may still be going, so a note says so after those words, which stay as they were, the person's answer
+	// and how to continue included; the other unproven answers' own text is not touched.
+	const L = Number(live.conversation.id);
+	const relayedL = `${saidEnded(L)}\n\n(pi² cannot tell which run of sub-chat ${L} asked this, so that run may not have ended: check whether the sub-chat is still working before you continue it.)`;
+	const relayedAll = ["RELAYED-c", relayedL, "RELAYED-w"].sort();
 	library = (await harness.snapshot(Library, context)) as typeof library;
 
 	// The last engine stops while two runs wait on the model; this one opens the file and runs nothing yet.
@@ -240,7 +250,7 @@ try {
 		const now = await relayedTexts(P);
 		return now.length >= 3 ? now : undefined;
 	});
-	assert.deepEqual([...texts].sort(), ["RELAYED-c", "RELAYED-l", "RELAYED-w"], "each withdrawn answer goes to the parent once, in the relay's words");
+	assert.deepEqual([...texts].sort(), relayedAll, "each withdrawn answer goes to the parent once, in the relay's words");
 	assert.ok(!(await stored()).arrived[String(P)]!.some((item) => item.relay !== undefined), "the relay's private fields stay behind");
 
 	// The two runs go on from their cut-off calls. At their next boundary the bound steer is placed in its run, once;
@@ -274,7 +284,7 @@ try {
 	});
 	await settledAll();
 	assert.deepEqual(Object.keys((await stored()).steered ?? {}).sort(), [String(plain), String(recorded.steer)].sort());
-	assert.deepEqual([...(await relayedTexts(P))].sort(), ["RELAYED-c", "RELAYED-l", "RELAYED-w"]);
+	assert.deepEqual([...(await relayedTexts(P))].sort(), relayedAll);
 	one.runsChanged!(new Set());
 	await settledAll();
 	assert.equal((await record(lone.kept!)).status, "queued");
@@ -289,7 +299,7 @@ try {
 	await settledAll();
 	await settledAll();
 	assert.equal(withdrawn(), 2);
-	assert.deepEqual([...(await relayedTexts(P))].sort(), ["RELAYED-c", "RELAYED-l", "RELAYED-w"], "relayed once across the restarts");
+	assert.deepEqual([...(await relayedTexts(P))].sort(), relayedAll, "relayed once across the restarts");
 	assert.deepEqual(Object.keys((await stored()).steered ?? {}).sort(), [String(plain), String(recorded.steer)].sort());
 	assert.deepEqual(await queued(lone.conversation), [lone.kept]);
 	assert.deepEqual(await queued(plainWorker), [plain]);
