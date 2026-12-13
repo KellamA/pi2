@@ -243,6 +243,63 @@ export function catchUp(news: readonly News[], room = CATCH_UP_ROOM): { text: st
 /** An eligible, fully rendered row for a lead below the top, proved by the caller (15.11). */
 export type TeamCatchUpLine = Readonly<{ id: string; order: number; keep?: true; line: string }>;
 
+/** Id data proved separately by a resolver, never the stored `ref`. The formatter checks its shape, not eligibility. */
+export type ResolvedLegacyTeamNewsId = Readonly<
+	| { kind: "report" | "message" | "change" | "limit" | "need"; number: number }
+	| { kind: "work"; list: WorkRef["list"]; number: number }
+	| { kind: "team"; target: "message" | "proposal"; number: number }
+>;
+
+function legacyTeamNewsId(kind: News["kind"], resolved: ResolvedLegacyTeamNewsId | undefined): string | undefined {
+	if (resolved == null || resolved.kind !== kind) return;
+	const { number } = resolved;
+	if (!Number.isSafeInteger(number) || number < 1) return;
+	switch (resolved.kind) {
+		case "report":
+		case "message": return String(number);
+		case "change": return `change:${number}`;
+		case "limit":
+		case "need": return `n${number}`;
+		case "work": {
+			const { list } = resolved;
+			if (typeof list !== "string") return;
+			const local = /^pi2:[pt]-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+			const github = /^gh:(?=[A-Za-z0-9-]{1,39}\/)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/u;
+			if (local.test(list) || github.test(list)) return `${list} #${number}`;
+			return;
+		}
+		case "team":
+			if (resolved.target === "message") return `m${number}`;
+			if (resolved.target === "proposal") return `q${number}`;
+	}
+}
+
+/**
+ * 15.11's last column, only for a legacy row already proved eligible below the top. An unresolved or hidden row
+ * must not be passed here at all. `resolved` is optional only for an eligible row whose id cannot be shown.
+ * The presence of source metadata disqualifies a row from this fallback, even when that metadata is malformed.
+ */
+export function formatLegacyTeamNews(
+	row: Readonly<Pick<News, "id" | "at" | "kind" | "keep">>,
+	resolved?: ResolvedLegacyTeamNewsId,
+): TeamCatchUpLine | undefined {
+	if ("source" in row) return;
+	const { kind } = row;
+	let words: string;
+	switch (kind) {
+		case "report": words = "A report was recorded"; break;
+		case "message": words = "A message was placed"; break;
+		case "change": words = "A setting changed"; break;
+		case "work": words = "Work changed"; break;
+		case "limit": words = "A project limit was reached or answered"; break;
+		case "need": words = "An item under Needs you changed"; break;
+		case "team": words = "There was team news"; break;
+		default: return;
+	}
+	const id = legacyTeamNewsId(kind, resolved);
+	return { id: row.id, order: row.at, ...(row.keep === true ? { keep: true as const } : {}), line: id === undefined ? `- ${words}.` : `- ${words} (${id}).` };
+}
+
 /**
  * Pack whole lines only, without reading or consuming anything. The caller supplies unique row ids, the verified
  * team id, and any authorized overflow count. It supplies deferred reports separately so they can only go in as

@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, packTeamCatchUp, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, formatLegacyTeamNews, NEWS_KEPT, packTeamCatchUp, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
@@ -189,6 +189,84 @@ function step(name: string): void {
 	const remaining = [...pendingNews, ...pendingReports].filter((row) => !packed.givenIds.includes(row.id));
 	assert.deepEqual(remaining.map((row) => row.id), [newerKeep.id, blockedKeep.id, reportLater.id, blockedReport.id]);
 	step("team catch-up orders keeps and reports oldest first, ordinary news newest first, and never skips ahead of a deferred report");
+}
+
+// ---- Inert formatting of eligible legacy team news (15.11, last column)
+
+{
+	const teamId = "t-123";
+	const heading = "[pi² — what changed in team t-123 since your last input]";
+	const unread = (): never => assert.fail("private news field was read");
+	const legacy = (kind: News["kind"], id = "t1", at = 1, keep = false): News => Object.freeze({
+		id, at, kind, ...(keep ? { keep: true as const } : {}),
+		get text(): string { return unread(); },
+		get ref(): string { return unread(); },
+	});
+	const pack = (row: News, resolved?: ResolvedLegacyTeamNewsId) => {
+		const line = formatLegacyTeamNews(row, resolved);
+		return packTeamCatchUp(teamId, line === undefined ? [] : [line]);
+	};
+	const expected = (line: string) => ({ text: `${heading}\n- ${line}`, givenIds: ["t1"], overflowRepresented: false });
+	const local = "pi2:t-12345678-1234-1234-1234-123456789abc";
+	const cases = [
+		[{ kind: "report", number: 14 }, "A report was recorded.", "A report was recorded (14)."],
+		[{ kind: "message", number: 15 }, "A message was placed.", "A message was placed (15)."],
+		[{ kind: "change", number: 16 }, "A setting changed.", "A setting changed (change:16)."],
+		[{ kind: "work", list: local, number: 17 }, "Work changed.", "Work changed (pi2:t-12345678-1234-1234-1234-123456789abc #17)."],
+		[{ kind: "limit", number: 18 }, "A project limit was reached or answered.", "A project limit was reached or answered (n18)."],
+		[{ kind: "need", number: 19 }, "An item under Needs you changed.", "An item under Needs you changed (n19)."],
+		[{ kind: "team", target: "message", number: 20 }, "There was team news.", "There was team news (m20)."],
+		[{ kind: "team", target: "proposal", number: 21 }, "There was team news.", "There was team news (q21)."],
+	] as const satisfies readonly (readonly [ResolvedLegacyTeamNewsId, string, string])[];
+	for (const [resolved, noRef, withRef] of cases) {
+		const row = legacy(resolved.kind);
+		assert.deepEqual(pack(row), expected(noRef));
+		assert.deepEqual(pack(row, resolved), expected(withRef));
+		for (const bad of ["001", "1\n", "1\u0000", "1\u202e", "1e2", 0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+			assert.deepEqual(pack(row, { ...resolved, number: bad as number }), expected(noRef));
+		}
+	}
+	assert.deepEqual(pack(legacy("report"), { kind: "report", number: Number.MAX_SAFE_INTEGER }), expected("A report was recorded (9007199254740991)."));
+	assert.deepEqual(pack(legacy("need"), { kind: "limit", number: 19 }), expected("An item under Needs you changed."), "a proof for a different kind supplies no id");
+	assert.deepEqual(pack(legacy("team"), { kind: "team", target: "handoff", number: 12 } as unknown as ResolvedLegacyTeamNewsId), expected("There was team news."));
+	const work = legacy("work");
+	assert.deepEqual(pack(work, { kind: "work", list: "pi2:p-12345678-1234-1234-1234-123456789abc", number: 12 }), expected("Work changed (pi2:p-12345678-1234-1234-1234-123456789abc #12)."));
+	assert.deepEqual(pack(work, { kind: "work", list: "gh:Octo/Repo-1.2_ok", number: 12 }), expected("Work changed (gh:Octo/Repo-1.2_ok #12)."));
+	for (const list of [
+		"pi2:t-123", "pi2:P-12345678-1234-1234-1234-123456789abc", "acme/pixel",
+		"gh:acme/..", "gh:acme/extra/pixel", "gh:acme/" + "r".repeat(101), "gh:acme/pixel #99", "gh:ac--me/pixel",
+		...["\u0000", "\n", "\r", "\t", "\x1b", "\u2028", "\u2029", "\u202e", " "].map((control) => `gh:acme/pixel${control}`),
+	]) {
+		assert.deepEqual(pack(work, { kind: "work", list, number: 12 }), expected("Work changed."));
+	}
+	step("legacy team news packs the exact seven lines, and only includes a canonical id of the proved kind");
+
+	const empty = { text: "", givenIds: [], overflowRepresented: false };
+	for (const kind of ["unknown", "toString", "__proto__"]) assert.deepEqual(pack(legacy(kind as News["kind"])), empty);
+	const resolved = { kind: "need", number: 19 } as const;
+	const withSource = (source: unknown) => Object.freeze({ id: "t2", at: 2, kind: "need" as const, source,
+		get text(): string { return unread(); }, get ref(): string { return unread(); },
+	}) as News;
+	for (const source of [undefined, null, false, "malformed", {}, { kind: "need", eventKey: "private", needId: "n19" }]) {
+		assert.deepEqual(pack(withSource(source), resolved), empty, "a source field is never treated as legacy");
+	}
+	const sourced = Object.freeze({ id: "t2", at: 2, kind: "need" as const,
+		get source(): never { return unread(); }, get text(): string { return unread(); }, get ref(): string { return unread(); },
+	});
+	assert.deepEqual(pack(sourced, resolved), empty, "do not even evaluate the source field");
+
+	// Stand in for the future selection step: an unresolved/hidden row does not enter the formatter at all.
+	const visible = legacy("message", "t3", 0, true);
+	const queued = [legacy("report", "t4", 4), visible, withSource(null), legacy("need")];
+	const selected = queued.filter((row) => row.id !== "t4");
+	const rows = selected.flatMap((row) => {
+		const line = formatLegacyTeamNews(row);
+		return line === undefined ? [] : [line];
+	});
+	assert.deepEqual(packTeamCatchUp(teamId, rows), {
+		text: `${heading}\n- A message was placed.\n- An item under Needs you changed.`, givenIds: ["t3", "t1"], overflowRepresented: false,
+	}, "only selected eligible rows reach packing; even a visible row with no id can be represented");
+	step("legacy team news excludes unknown, sourced and caller-filtered rows without reading or exposing private fields");
 }
 
 // ---- The dormant team state reads, from SQLite without an engine or model
