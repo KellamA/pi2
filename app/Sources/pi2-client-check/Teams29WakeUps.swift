@@ -69,13 +69,16 @@ func checkTeams29WakeUps() {
     spec["arguments"] = [sentinel: sentinel]
     injected["spec"] = spec
     let detail = LeadWakeWords.detail(wake(injected), folder: nil, name: { $0 == "Mail" ? "Inbox server" : nil })
-    // Model both spec-free projections without switching the production Mac receive path's audience.
+    // The Mac's event omits both check specs but still carries the ordered rows.
     for index in wakes.indices where wakes[index]["kind"] as? String != "work" { wakes[index]["spec"] = nil }
     wire["wakeups"] = wakes
     event["projects"] = ["p9": wire]
     play()
     guard let summary = session.teams?.visibleProject("p9"),
-          LeadWakeWords.rows(in: summary, team: lead) == [work], LeadWakeWords.rows(in: summary, team: watcher).isEmpty,
+          LeadWakeWords.rows(in: summary, team: lead).map(\.id) == ["build", "deploy", "work"],
+          LeadWakeWords.rows(in: summary, team: watcher).map(\.id) == ["mail", "labels", "alerts"],
+          summary.wakeups?.filter(LeadWakeWords.isCheck).allSatisfy({ $0.spec == nil }) == true,
+          LeadWakeWords.rows(in: summary, team: lead).last == work,
           detail == "Calls Inbox server › list with 2 arguments", detail?.contains(sentinel) == false,
           LeadWakeWords.detail(wake(wakes[3], audience: .device), folder: nil, name: { _ in "Inbox server" }) == nil,
           LeadWakeWords.detail(wake(wakes[0], audience: .device), folder: lead.folderNow, name: { _ in nil }) == nil,
@@ -179,49 +182,71 @@ private func checkTeams29WakeControls() {
           session.teams?.visibleProject("flat") == nil, transport.sent.count == sent
     else { fail("Teams 29 P10: \(test) (limit and refusal)") }
     print("pi2-client-check: Teams 29 P10 — \(test)")
-    #if os(macOS) && (PI2_DEVELOPMENT || DEBUG)
-    checkTeams29WakeDetails()
-    #endif
 }
 
 #if os(macOS) && (PI2_DEVELOPMENT || DEBUG)
 @MainActor
-private func checkTeams29WakeDetails() {
+func checkTeams29WakeDetails() async {
     let data = try! Data(contentsOf: URL(fileURLWithPath: "Sources/pi2-client-check/Fixture/teams-29/p12.json"))
     let fixture = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
     let summary = fixture["summary"] as! [String: Any]
-    let reply = try! JSONDecoder().decode(JSONValue.self, from: JSONSerialization.data(withJSONObject: fixture["reply"]!))
-    let transport = Loopback()
+    let result = fixture["reply"]!
+    let transport = WakeLoopback()
     let session = EngineSession<NoDraft>()
     session.connect(transport)
-    let sent = transport.sent.count
+    let sent = transport.sentCount
     let route = LeadPageRoute(projectID: "p12", teamID: "t-web")
     func play(_ event: [String: Any]) {
         transport.play(String(decoding: try! JSONSerialization.data(withJSONObject: event), as: UTF8.self))
     }
     func input(_ route: LeadPageRoute, selected: Bool = true) -> LeadWakeDetailRead.Input? {
-        LeadWakeDetailRead.Input(route: route, event: session.teams,
+        LeadWakeDetailRead.Input(route: route, event: session.teams, arrival: session.teamsArrival,
                                  connection: session.transport.map(ObjectIdentifier.init), selected: selected)
     }
     func watch() -> LeadWakeDetailRead { LeadWakeDetailRead(watching: { input(route) }, onChange: {}) }
 
     play(summary)
+    let snapshot = session.teams
+    checkWakeSummaryDecoders(summary, live: snapshot)
     let read = watch()
     play(summary)
+    guard session.teams == snapshot, !read.accepts(read.input), !read.accepts(input(route)) else {
+        fail("Teams 29 P12: equal event must invalidate the previous reading")
+    }
+    let nextRead = watch()
     play(summary)
+    guard session.teams == snapshot, !nextRead.accepts(nextRead.input), !nextRead.accepts(input(route)) else {
+        fail("Teams 29 P12: observation must re-arm for the next equal event")
+    }
+    let replyRead = watch()
+    let arrival = session.teamsArrival
+    play(["event": "teams", "preview": "not a boolean", "projects": [:]])
+    guard session.teams == snapshot, session.teamsArrival == arrival, replyRead.accepts(input(route)),
+          transport.sentCount == sent else { fail("Teams 29 P12: malformed event neither publishes nor requests") }
+
+    transport.onSend = { [weak transport] data in
+        guard let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              request["method"] as? String == "teams.list", let id = request["id"] as? Int,
+              (request["params"] as? [String: Any])?.isEmpty == true else { fail("Teams 29 P12: exact list request") }
+        let line = try! JSONSerialization.data(withJSONObject: ["id": id, "result": result])
+        transport?.play(String(decoding: line, as: UTF8.self))
+    }
+    guard let reply = try? await session.call(LeadWakeDetailRead.method, LeadWakeDetailRead.params),
+          transport.sentCount == sent + 1, session.teams == snapshot, session.teamsArrival == arrival,
+          replyRead.accepts(input(route)) else { fail("Teams 29 P12: a list reply must not trigger another refresh") }
     let rows = LeadWakeDetailRead.decode(reply, for: route)
     let utc = TimeZone(secondsFromGMT: 0)!
     guard let source = session.teams?.visibleProject("p12"), let summaryRows = source.wakeups,
-          summaryRows.map(\.id).contains("work"), summaryRows.filter(LeadWakeWords.isCheck).allSatisfy({ $0.spec == nil }),
-          read.accepts(input(route)), rows.map(\.id) == ["command", "tool"],
+          summaryRows.map(\.id) == ["work", "command", "tool"], summaryRows.filter(LeadWakeWords.isCheck).allSatisfy({ $0.spec == nil }),
+          watch().accepts(input(route)), rows.map(\.id) == ["command", "tool"],
           LeadWakeWords.detail(rows[0], folder: "/work/web", name: { _ in nil }) == "Runs “printf fixture” in /work/web, with REGION, when its output changes",
           LeadWakeWords.standing(rows[0]) == "Off: It failed three times in a row: The command timed out.",
           LeadWakeWords.lastLook(rows[0], timeZone: utc) == "Last looked 00:00: failed: The command timed out.",
           LeadWakeWords.detail(rows[1], folder: nil, name: { _ in nil }) == "Calls Service › list with 2 arguments",
           LeadWakeDetailRead.decode(.null, for: route).isEmpty,
           LeadWakeDetailRead.decode(reply, for: LeadPageRoute(projectID: "p12", teamID: "t-other")).isEmpty
-    else { fail("Teams 29 P12: spec-free/equal events read once") }
-    print("pi2-client-check: Teams 29 P12 — spec-free/equal events read once")
+    else { fail("Teams 29 P12: spec-free summaries and fresh detail reads on equal events") }
+    print("pi2-client-check: Teams 29 P12 — spec-free summaries and fresh detail reads on equal events")
 
     let removed: [String: Any] = ["event": "teams", "preview": true, "projects": [:]]
     let off: [String: Any] = ["event": "teams", "preview": false, "projects": summary["projects"]!]
@@ -246,7 +271,47 @@ private func checkTeams29WakeDetails() {
 
     let flat = LeadPageRoute(projectID: "flat", teamID: "t-web")
     guard LeadWakeDetailRead.method == "teams.list", LeadWakeDetailRead.params.isEmpty,
-          input(flat) == nil, transport.sent.count == sent else { fail("Teams 29 P12: no args") }
-    print("pi2-client-check: Teams 29 P12 — no args")
+          input(flat) == nil, transport.sentCount == sent + 1 else { fail("Teams 29 P12: no args / one reply without a refresh loop") }
+    print("pi2-client-check: Teams 29 P12 — exact list request; reply does not trigger a refresh")
+}
+
+private func checkWakeSummaryDecoders(_ summary: [String: Any], live: TeamsEvent?) {
+    func read(_ event: [String: Any], with decoder: JSONDecoder) -> TeamsEvent {
+        try! decoder.decode(TeamsEvent.self, from: JSONSerialization.data(withJSONObject: event))
+    }
+    let macSummary = TeamWireAudience.macSummaryDecoder()
+    let macDetail = TeamWireAudience.mac.decoder()
+    guard read(summary, with: macSummary) == live,
+          read(summary, with: macDetail).visibleProject("p12")?.wakeups?.map(\.id) == ["work"] else {
+        fail("Teams Q2: board fixture matches live; Mac detail requires command and tool specs")
+    }
+
+    var projects = summary["projects"] as! [String: [String: Any]]
+    var project = projects["p12"]!
+    let rows = project["wakeups"] as! [[String: Any]]
+    func row(_ index: Int, _ id: String, _ spec: Any?, kind: String? = nil) -> [String: Any] {
+        var row = rows[index]
+        row["id"] = id
+        row["spec"] = spec
+        if let kind { row["kind"] = kind }
+        return row
+    }
+    project["wakeups"] = rows + [
+        row(1, "null-spec", NSNull()), row(2, "bad-spec", ["serverId": 1]), row(0, "missing-work", nil),
+        row(1, "future", ["futureField": true], kind: "future"), row(1, "device-command", ["when": "changed", "variableCount": 1]),
+        row(2, "device-tool", ["server": "Service", "tool": "list", "argumentCount": 2, "wakeForExisting": false])
+    ]
+    projects["p12"] = project
+    let mixed = summary.merging(["projects": projects]) { _, new in new }
+    let expected = ["work", "command", "tool", "future"]
+    let macRows = read(mixed, with: macSummary).visibleProject("p12")?.wakeups
+    let deviceRows = read(mixed, with: TeamWireAudience.device.decoder()).visibleProject("p12")?.wakeups
+    guard macRows?.map(\.id) == expected, macRows?.last?.spec == nil,
+          deviceRows?.map(\.id) == expected + ["device-command", "device-tool"], deviceRows?[1].spec == nil, deviceRows?[2].spec == nil,
+          case .deviceCommand(let command) = deviceRows?[4].spec, command.variableCount == 1,
+          case .deviceTool(let tool) = deviceRows?[5].spec, tool.server == "Service", tool.argumentCount == 2 else {
+        fail("Teams Q2: only absent check specs are accepted; unknown, work and device rows retain their rules")
+    }
+    print("pi2-client-check: Teams Q2 — Mac summary and detail differ only on missing check specs; device and malformed rows unchanged")
 }
 #endif

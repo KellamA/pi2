@@ -65,7 +65,8 @@ func checkTeams29Editor() {
     old.removeValue(forKey: "spec")
     projectWire["wakeups"] = [old]
     play(projectWire)
-    guard session.teams?.visibleProject("p13")?.wakeups?.isEmpty == true else { fail("Teams 29 P13: absent Mac spec") }
+    guard let summary = session.teams?.visibleProject("p13")?.wakeups?.first, summary.id == original.id,
+          summary.spec == nil, !LeadWakeDraft.canEdit(summary) else { fail("Teams 29 P13: summary stands without an editable Mac spec") }
     var projected = wakeWire
     projected["spec"] = ["when": "changed", "variableCount": 2]
     let narrow = try! TeamWireAudience.device.decoder().decode(WakeUpRow.self, from: JSONSerialization.data(withJSONObject: projected))

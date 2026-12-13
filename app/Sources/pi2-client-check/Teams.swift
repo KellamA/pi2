@@ -260,16 +260,24 @@ func checkTeams(fixture: URL) async {
     expect(session.leadWakeCounts == nil, "new session does not inherit counts")
     if !failures.isEmpty { fail("Teams:\n  " + failures.joined(separator: "\n  ")) }
     print("pi2-client-check: Teams wire event, later parts, tree, names, marks, counts, and preview request and refusal")
+    #if os(macOS) && (PI2_DEVELOPMENT || DEBUG)
+    await checkTeams29WakeDetails()
+    #endif
 }
 
 @MainActor
-private final class WakeLoopback: EngineTransport {
+final class WakeLoopback: EngineTransport {
     private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+    var onSend: ((Data) -> Void)?
+    private(set) var sentCount = 0
     func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {
         self.handler = handler
         handler(.ready)
     }
-    func send(_ data: Data) {}
+    func send(_ data: Data) {
+        sentCount += 1
+        onSend?(data)
+    }
     func cancel() { handler = nil }
     func play(_ line: String) { handler?(.received(Data((line + "\n").utf8))) }
     func close() { handler?(.closed("Test connection lost")) }
