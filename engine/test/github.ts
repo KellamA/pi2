@@ -3329,8 +3329,27 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.equal((await bEntry())?.intents[intentId("note-late", "note")]?.state, "unknown");
 			step("the owner's check refusing at dispatch sends nothing, and the call run again only looks; a list bound otherwise during the read writes nothing");
 
+			// A person has no call to run again: once GitHub took the note, a staging that fails says so, in words of its own.
+			const unrecorded = "GitHub took the note, but pi² could not record it. Check the repository before posting again.";
+			const mayHavePosted = `${unknownB} GitHub may have taken the note already: check the repository before posting again.`;
+			const personBody = /^A checked note\n\n<!-- pi2:[0-9a-f]{16} -->$/;
+			from = calls().length;
+			try { out = await notes([{ by: "person", deny: 1 }, { by: "person", failApplied: true }, { by: "person", deny: 5 }, { by: "person", after: { on: "comment", drift: true } }]); }
+			finally { await restore(); }
+			assert.deepEqual(out, [
+				{ refused: "not public: not this list's lead", seen: ["check"], staged: 0, receipt: null },
+				{ refused: unrecorded, seen: [...checks(5), applied(7)], staged: 0, receipt: null },
+				{ refused: unrecorded, seen: checks(5), staged: 0, receipt: null },
+				{ refused: mayHavePosted, seen: checks(5), staged: 0, receipt: null }], "before the send a refusal keeps its words; after it, none says nothing landed");
+			const personNotes = commentsOn(bName).slice(-3).map(({ body }) => body);
+			assert.ok(personNotes.every((body) => personBody.test(body)) && new Set(personNotes).size === 3);
+			assert.deepEqual(reads(from), [...personNotes.flatMap((body) => [[issueView(), ownerFolder], commented(body)])]);
+			assert.deepEqual(listed(from), [], "no refresh and no resend");
+			assert.equal(commentsOn(bName).length, 9);
+			step("a person's note GitHub took whose staging fails says so in fixed words, once, with no staging, receipt, refresh or resend");
+
 			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] !== "view" && args[1] !== "list").map(({ args }) => args.slice(0, 5)),
-				[bName, aName, bName, bName, bName, bName, bName].map((repository) => ["issue", "comment", "7", "--repo", repository]), "comments alone, one each");
+				[bName, aName, bName, bName, bName, bName, bName, bName, bName, bName].map((repository) => ["issue", "comment", "7", "--repo", repository]), "comments alone, one each");
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
 			await commit(async (tx) => {

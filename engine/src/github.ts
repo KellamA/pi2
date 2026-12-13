@@ -1216,6 +1216,10 @@ async function checkedAppliedIn(tx: Tx, site: GithubListSite, writing: GithubLis
 }
 
 const NOTE_STEP = "note";
+// A person's note GitHub took whose result could not be staged: a new attempt would post it again, so say so, in fixed
+// words with nothing of what failed. A list's own refusal keeps its words, and gains a warning that names nothing.
+const NOTE_UNRECORDED = "GitHub took the note, but pi² could not record it. Check the repository before posting again.";
+const NOTE_MAY_HAVE_POSTED = "GitHub may have taken the note already: check the repository before posting again.";
 
 /**
  * A note on a checked list (P4b3), the one write its backend makes yet. The owner's check and the exact binding come
@@ -1225,7 +1229,8 @@ const NOTE_STEP = "note";
  * the owner's check gives there. The comment is one step of `checkedRun`, pinned to this binding and checked again by
  * the owner before admission and dispatch; a call run again observes its recorded comment, never sends it twice, and
  * stops on any doubt or on arguments other than those recorded. Only once GitHub confirmed it is the result staged with
- * its receipt (`checkedAppliedIn`), and only then is the list read again. The item is the issue read without this
+ * its receipt (`checkedAppliedIn`), and only then is the list read again; a person's note whose staging then fails says
+ * GitHub took it, since nothing runs it again for them. The item is the issue read without this
  * call's own comment, with the note as posted, so a call run again neither counts it twice nor posts new words as old.
  */
 async function checkedNote(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
@@ -1257,7 +1262,15 @@ async function checkedNote(site: GithubListSite, id: number | null, by: Who, arg
 	const after = workTransition(before, id, "note", by, { text: plain(posted(own ?? "0".repeat(16))) }, Date.now());
 	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, before, "note", by, agentName));
 	await step(site, NOTE_STEP, "issue.comment", (intent) => ({ number: id, role: "note", by: copy(by), body: posted(intent), summary: `commenting on #${id}` }));
-	await commit((tx) => checkedAppliedIn(tx, site, writing, { before, item: after }, { item: after }), call);
+	try {
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before, item: after }, { item: after }), call);
+	} catch (error) {
+		// A task's call run again finds its comment and stages it then; a person's new attempt would post another.
+		if (call !== undefined) throw error;
+		if (!(error instanceof GithubListRefusal)) throw new Error(NOTE_UNRECORDED);
+		error.message = `${error.message} ${NOTE_MAY_HAVE_POSTED}`;
+		throw error;
+	}
 	await readCheckedSoon(site);
 	return copy(after);
 }
