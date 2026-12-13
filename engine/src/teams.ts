@@ -28,6 +28,7 @@
 // document read in a commit is stored by that commit even unchanged (pi durable), so a read in `tx` reads it only once
 // this engine knows it exists (`stored`), and every write goes through `writable`, which marks it.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { DocumentReader, Tx } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
@@ -133,13 +134,20 @@ export type TeamsDoc = {
 };
 
 const emptyTeams = (): TeamsDoc => ({ projects: {} });
+// Tx has no non-creating document read. The initializer runs only on a miss, before pi durable allocates an id.
+// Scope the refusal to the news acquisition's async call so other transactions and stores can initialize normally.
+const noTeamsDocument = new Error("There is no teams document in this transaction.");
+const withoutCreatingTeams = new AsyncLocalStorage<true>();
 
 /** The preview, teams, membership, the depth limit, teams' news (15.3). Made by the first commit that writes it. */
 export const Teams = defineDoc<TeamsDoc>({
 	kind: "pi2.teams",
 	version: 1,
 	scope: "session",
-	initial: emptyTeams,
+	initial: () => {
+		if (withoutCreatingTeams.getStore()) throw noTeamsDocument;
+		return emptyTeams();
+	},
 	checkpointWhen: () => true,
 });
 
@@ -174,9 +182,6 @@ let current: TeamsDoc = emptyTeams();
  * document: never a team.
  */
 let stored = false;
-/** The news reads must not create a document even after the commit of a first write rolled back. */
-let committedTeams = false;
-const teamDrafts = new WeakSet<Tx>();
 /** The engine's host and the engine, for the conversations and agents as committed. Set as the feature is made. */
 let wired: { host: Host; engine: Engine } | undefined;
 
@@ -199,9 +204,7 @@ async function viewOf(tx: Tx | undefined, also: { agents?: true; conversations?:
 /** `pi2.teams` in commit `tx`, to change: the one way to it, which marks it as stored. */
 async function writable(tx: Tx): Promise<TeamsDoc> {
 	stored = true;
-	const draft = (await tx.doc(Teams)) as TeamsDoc;
-	teamDrafts.add(tx);
-	return draft;
+	return (await tx.doc(Teams)) as TeamsDoc;
 }
 
 const notRemoved = (team: Team | undefined): team is Team => team !== undefined && team.removedAt === undefined;
@@ -654,11 +657,22 @@ export async function putMember(tx: Tx, projectId: string, agentId: string, team
 	await runChecks(tx, owner.id);
 }
 
+async function teamsForNewsIn(tx: Tx): Promise<TeamsDoc | undefined> {
+	try {
+		return await withoutCreatingTeams.run(true, () => tx.doc(Teams));
+	} catch (error) {
+		if (error !== noTeamsDocument) throw error;
+		// Discard the failed acquisition so a later writer in this same commit can still create the document. The slot
+		// has no record to retire; retireDoc marks it superseded and rethrows its rejected acquisition promise.
+		await tx.retireDoc(Teams).catch((error) => { if (error !== noTeamsDocument) throw error; });
+		return undefined;
+	}
+}
+
 /** Find the exact stored recipient; a top team has no team record. This lookup grants no standing. */
 async function newsProjectIn(tx: Tx, teamId: string): Promise<{ projectId: string; project: ProjectTeams } | undefined> {
-	if (!committedTeams && !teamDrafts.has(tx)) return undefined;
-	const doc = (await tx.doc(Teams)) as TeamsDoc;
-	for (const [projectId, entry] of Object.entries(recordOf(doc.projects) ?? {})) {
+	const doc = await teamsForNewsIn(tx);
+	for (const [projectId, entry] of Object.entries(recordOf(doc?.projects) ?? {})) {
 		if (projectId === teamId) continue;
 		const project = recordOf(entry);
 		const teams = recordOf(project?.teams);
@@ -2014,9 +2028,8 @@ export const teams: Feature = (host, engine) => {
 	};
 	announce = (force) => send(force).catch((error) => engine.log("could not send the teams event:", error instanceof Error ? error.message : error));
 	/** Read `pi2.teams` again, as stored, and tell the apps if what they are sent changed. */
-	const reload = async (starting = false) => {
+	const reload = async () => {
 		const found = await engine.harness().snapshot(Teams, engine.context());
-		if (starting) committedTeams = found !== undefined;
 		if (found !== undefined) stored = true;
 		current = found === undefined ? emptyTeams() : (JSON.parse(JSON.stringify(found)) as TeamsDoc);
 		await announce();
@@ -2024,14 +2037,10 @@ export const teams: Feature = (host, engine) => {
 
 	return {
 		start: async () => {
-			await reload(true);
+			await reload();
 			// A team's switches, folder and list follow the project's (15.6, 15.7): its commits are read back too.
 			engine.harness().observeCommits({
 				advance: ({ changes }) => {
-					for (const one of changes) {
-						if (one.type === "document" && one.record.kind === "pi2.teams") committedTeams = one.kind !== "retire";
-						else if (one.type === "document.copy" && one.record.kind === "pi2.teams") committedTeams = true;
-					}
 					const kinds = new Set(changes.flatMap((one) => (one.type === "document" || one.type === "document.copy" ? [one.record.kind] : [])));
 					if (kinds.has("pi2.teams")) void reload().catch((error) => engine.log("could not read the teams again:", error instanceof Error ? error.message : error));
 					else if (kinds.has("pi2.projects")) void announce();

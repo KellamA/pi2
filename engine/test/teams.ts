@@ -25,6 +25,9 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { deviceLogged, deviceMay, devicePlacement, type DeviceSession, personOnly } from "../src/answers.ts";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
@@ -233,16 +236,21 @@ function fixture() {
 	]);
 }
 
-/** A commit over `docs`, as pi durable's: a document read that does not exist is made, and stored even unchanged. */
+/** A commit over `docs`, as pi durable's: a missing document is stored even unchanged if initialization succeeds. */
 function commitOver(docs: Map<unknown, any>, made: unknown[] = []) {
 	return {
 		doc: async (token: unknown) => {
 			if (!docs.has(token)) {
 				assert.equal(token, Teams, "only pi2.teams is ever absent here");
+				const initial = Teams.definition.initial();
 				made.push(token);
-				docs.set(token, { projects: {} });
+				docs.set(token, initial);
 			}
 			return docs.get(token);
+		},
+		retireDoc: async (token: typeof Teams) => {
+			assert.equal(token, Teams);
+			assert.equal(docs.has(Teams), false, "news may clear a failed acquisition, not retire an existing record");
 		},
 	} as never;
 }
@@ -338,6 +346,48 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	assert.equal(await teamOf(20), "p1");
 	assert.deepEqual(await listsOf("p2"), ["gh:acme/other"]);
 	step("with nothing of teams done: no pi2.teams document is made by a read, the list or turning off the preview");
+}
+
+// ---- News before the teams feature starts
+
+{
+	const home = mkdtempSync(join(tmpdir(), "pi2-news-prestart-"));
+	const context = BACKGROUND_CONTEXT;
+	const open = async (name: string) => Harness.open(await openNodeSqliteStorage(join(home, name)), { registry: createRegistry(), models: createModels() }, context);
+	const empty = { news: [], overflow: 0 };
+	const input = { kind: "team" as const, text: "Reported to the person.", ref: "m1", at: 1 };
+	let db: Harness | undefined;
+	try {
+		db = await open("seeded.sqlite");
+		const ids = await db.commit(projectIn, context);
+		await db.commit(async (tx) => {
+			assert.deepEqual(await teamNewsIn(tx, newsTeam), empty);
+			await takeTeamNewsIn(tx, newsTeam, ["t1"]);
+		}, context);
+		assert.equal(await db.snapshot(Teams, context), undefined);
+		await db.commit(async (tx) => {
+			assert.deepEqual(await teamNewsIn(tx, newsTeam), empty);
+			await teamIn(tx, ids); // A miss cannot poison a later first write in the same transaction.
+			assert.deepEqual(await teamNewsIn(tx, newsTeam), empty);
+		}, context);
+		const row = await db.commit((tx) => addTeamNews(tx, newsTeam, input), context);
+		assert.deepEqual(row, { id: "t1", ...input }, "a separate producer commit needs no started feature");
+		await db.close(context);
+		db = await open("seeded.sqlite");
+		assert.deepEqual(await db.commit((tx) => teamNewsIn(tx, newsTeam), context), { news: [row], overflow: 0 });
+		await db.close(context);
+		db = await open("empty.sqlite");
+		await db.commit(async (tx) => {
+			assert.deepEqual(await teamNewsIn(tx, newsTeam), empty);
+			await takeTeamNewsIn(tx, newsTeam, [row.id]);
+		}, context);
+		assert.equal(await db.snapshot(Teams, context), undefined, "a prior store cannot make a read create Teams here");
+		assert.equal(await db.snapshot(Projects, context), undefined);
+		step("team news works before feature start across commits and reopen; misses do not create or block a first write, even across stores");
+	} finally {
+		try { await db?.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
+	}
 }
 
 // ---- putTeam: every check, each refused with its words, the whole commit with it
