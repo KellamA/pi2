@@ -18,9 +18,15 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText } from "../src/orchestrator.ts";
-import type { News } from "../src/projects.ts";
+import { type ConversationId, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText, teamWorkingIn } from "../src/orchestrator.ts";
+import { type News, Projects } from "../src/projects.ts";
+import { Agents, Library, type Meta } from "../src/state.ts";
+import { addTeamNews, pinTeamIn, putMember, putTeam, storedTeamIn, Teams, wireWatcher } from "../src/teams.ts";
+import { wakeTargetIn } from "../src/wakeadmission.ts";
+import { Wakes } from "../src/wakes.ts";
 import { EngineClient, exited, leaveOut, running, standInApp, stop, testKeychain } from "./patience.ts";
+import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, teamIn, top, withWakeStore } from "./wakefixtures.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -86,6 +92,129 @@ function step(name: string): void {
 	const crowd = { ...none, working: Array.from({ length: 33 }, (_, n) => ({ chat: n + 1, agent: "W", title: "T", since: at, limitUntil: null })) };
 	assert.match(stateText(crowd), /; and 3 more; sub_chats lists them\.\n/);
 	step("the state block says none for each empty part, and lists whole up to 30 entries");
+}
+
+// ---- The dormant team working read, from SQLite without an engine or model
+
+{
+	const cid = (id: number) => id as unknown as ConversationId;
+	const worker = "test-worker", sibling = "test-sibling", foreign = "p-foreign";
+	const title = "DO NOT SHOW: worker title or display name";
+	const when = 1_000;
+	const held = defineTask({ name: "test.working-row", version: 1, initial: () => ({ phase: "held" as const }),
+		phases: { held: async () => assert.fail("the fixture task is not registered") }, abort: async () => assert.fail("the fixture never schedules a task") });
+	const makeBusy = async (tx: Tx, id: number) => {
+		const taskId = await tx.createTask(held, null, { ownership: { kind: "conversation" }, conversationId: cid(id) });
+		(await tx.doc(LiveDoc, cid(id))).run = { taskId, inputs: [], turns: 0 };
+	};
+	let watcher: string | undefined;
+	wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
+
+	await withWakeStore(async ({ commit, preview, read }) => {
+		const leads = await commit(projectIn);
+		const { root, current, earlier, other } = leads;
+		await commit(async (tx) => { await teamIn(tx, leads); await putTeam(tx, otherTeamFixture(leads)); });
+		const rows = (id = current) => commit((tx) => teamWorkingIn(tx, id));
+		assert.equal(await rows(), undefined, "preview off grants no standing");
+		await preview();
+
+		const { limit, idle, first, same, bulk } = await commit(async (tx) => {
+			const { agents } = await tx.doc(Agents);
+			const projects = (await tx.doc(Projects)).projects;
+			projects[foreign] = { ...projects[projectId]!, id: foreign, name: "Unrelated", conversation: null, earlier: [] };
+			agents[worker] = { ...agents[lead]!, id: worker, name: title };
+			agents[sibling] = { ...agents[worker]!, id: sibling };
+			await putMember(tx, projectId, worker, team);
+			await putMember(tx, projectId, sibling, otherTeam);
+			const { conversations } = await tx.doc(Library);
+			const make = async (fields: Partial<Meta> = {}, pin: string | null = team, busy = true) => {
+				const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+				conversations[id] = { title, agentId: worker, projectId, access: "ask", createdAt: 50, updatedAt: when, ...fields };
+				if (pin !== null) await pinTeamIn(tx, projectId, id, { teamId: pin });
+				if (busy) await makeBusy(tx, id);
+				return id;
+			};
+			// Even many lower ids in another team cannot crowd out an eligible row; the reader does not cap the list.
+			for (let n = 0; n < 32; n++) await make({ agentId: sibling, createdAt: 0 }, otherTeam);
+			for (const id of [root, current, earlier, other]) await makeBusy(tx, id);
+			await make({ agentId: lead }); // Another conversation of the receiving lead is not a worker.
+			await make({ agentId: top });
+			await make({ agentId: otherLead });
+			await make({ agentId: sibling }); // Pin and current membership disagree, in both directions.
+			await make({}, otherTeam);
+			await make({}, null); // A membership alone is not a placement.
+			await make({ projectId: foreign });
+			await make({ agentId: "missing-agent" });
+			await make({ deleted: true });
+			await make({ archivedAt: 2 });
+			await make({ parent: 9_999_999 });
+			const noTask = await make({}, team, false);
+			(await tx.doc(LiveDoc, cid(noTask))).run = { taskId: "missing" as never, inputs: [], turns: 0 };
+			const idle = await make({}, team, false);
+			const limit = await make({ createdAt: 90 });
+			(await tx.doc(LiveDoc, cid(limit))).generation = { attempt: 1, retry: { at: 2_000, error: "429: " + title } };
+			const first = await make({ createdAt: 10, parent: earlier });
+			(await tx.doc(LiveDoc, cid(first))).generation = { attempt: 1, retry: { at: 2_000, error: "connection lost" } };
+			const same = await make({ createdAt: 10 });
+			const bulk = [];
+			for (let n = 0; n < 30; n++) bulk.push(await make());
+			(await tx.doc(Wakes)).held[current] = { why: "stopped", since: when };
+			await addTeamNews(tx, team, { kind: "change", text: title, ref: team });
+			return { limit, idle, first, same, bulk };
+		});
+		const expected = [first, same, ...bulk, limit].map((conversation) => ({ conversation, agent: worker, since: when, limitUntil: conversation === limit ? 2_000 : null }));
+		const writes: string[] = [];
+		const observed = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map((change) => change.type)), end: () => {} });
+		try {
+			const result = await rows();
+			assert.deepEqual(result, expected, "ordered by creation time then id, with the full filtered count");
+			assert.ok(!JSON.stringify(result).includes(title));
+			assert.deepEqual(await rows(), expected);
+			assert.deepEqual(writes, [], "reading does not append entries, create documents, or consume anything");
+		} finally { observed.detach(); }
+		assert.equal(await rows(root), undefined, "unchanged top path");
+		assert.equal(await rows(9_999_999), undefined, "missing durable conversation");
+		assert.equal(await rows(idle), undefined, "an ordinary worker is not the receiving lead");
+		assert.equal(await rows(earlier), undefined, "a former lead conversation cannot read even when a wake would follow it");
+		assert.deepEqual(await commit((tx) => wakeTargetIn(tx, earlier)), { kind: "lead", target: { projectId, team, lead, conversationId: current } });
+		watcher = team;
+		assert.deepEqual(await rows(), [], "a watcher never gets worker details or counts");
+		watcher = undefined;
+
+		await commit(async (tx) => {
+			const { conversations } = await tx.doc(Library);
+			conversations[current]!.projectId = foreign;
+			assert.equal(await teamWorkingIn(tx, current), undefined, "the receiver's project must still agree in the transaction");
+			conversations[current]!.projectId = projectId;
+			conversations[current]!.agentId = worker;
+			assert.equal(await teamWorkingIn(tx, current), undefined, "a pin does not replace the lead's standing");
+			conversations[current]!.agentId = lead;
+			const record = (await storedTeamIn(tx, team))!;
+			await putTeam(tx, { ...record, paused: { at: when, by: "person" } });
+			assert.equal(await teamWorkingIn(tx, current), undefined);
+			await putTeam(tx, record);
+			const live = await tx.doc(LiveDoc, cid(limit));
+			delete live.run;
+			assert.equal((await teamWorkingIn(tx, current))?.some((row) => row.conversation === limit), false, "stopping the run wins over a leftover retry");
+		});
+
+		const fresh = await commit(async (tx) => {
+			const next = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			const { conversations } = await tx.doc(Library);
+			conversations[next] = { ...conversations[current]!, freshFrom: current };
+			await pinTeamIn(tx, projectId, next, { teamId: team });
+			// Persist the same lineage change as Start Fresh, without scheduling anything in this harness.
+			await putTeam(tx, teamFixture(leads, { conversation: next, earlier: [earlier, current] }));
+			return next;
+		});
+		assert.equal(await rows(current), undefined);
+		assert.deepEqual(await rows(fresh), expected.slice(0, -1), "a still-working child of an earlier lead is not itself earlier");
+		await commit(async (tx) => {
+			(await tx.doc(Teams)).preview!.on = false;
+			assert.equal(await teamWorkingIn(tx, fresh), undefined, "the check sees preview changes in the same transaction");
+		});
+	});
+	step("the dormant lead working read scopes committed runs, hides watcher detail, and never follows a stale receiver");
 }
 
 // ---- A real engine

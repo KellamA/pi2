@@ -36,6 +36,7 @@ import { type AgentChange, configure, type ConversationId, defineDoc, type Docum
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unknownTeamWords } from "./devices.ts";
+import { limitOf } from "./limitwait.ts";
 import { needItems } from "./needs.ts";
 import {
 	allProjects,
@@ -69,6 +70,7 @@ import {
 	putTeam,
 	retainedTeamConversation,
 	retainedTeamConversationIn,
+	storedProjectTeamsIn,
 	storedTeamIn,
 	type Team,
 	type TeamSwitch,
@@ -83,7 +85,8 @@ import {
 	topRefusalIn,
 	wireTeamsShown,
 } from "./teams.ts";
-import { type AgentProfile, Agents, Library, type Meta } from "./state.ts";
+import { type AgentProfile, Agents, Library, type Meta, runsAs } from "./state.ts";
+import { wakeTargetIn } from "./wakeadmission.ts";
 import { reloadWakes, wakeUp, Wakes } from "./wakes.ts";
 import { Work, type WorkState } from "./work.ts";
 
@@ -423,6 +426,71 @@ export async function summaryState(tx: Tx, conversationId: number): Promise<stri
 	const project = currentOf(doc, conversationId);
 	if (project === undefined) return undefined;
 	return stateText(await snapshotOf(tx, project, doc.news[project.id] ?? [], Date.now()));
+}
+
+// ---- The working rows of a team below the top (15.11)
+
+export type TeamWorkingRow = { conversation: number; agent: string; since: number; limitUntil: number | null };
+
+/**
+ * Dormant, transaction-scoped read for the exact receiving conversation. Undefined without standing; a watcher gets no
+ * rows. A conversation's pin is necessary but not sufficient: a missing profile or a placement disagreement never
+ * makes a worker visible. The whole eligible list is ordered here; only a future renderer should apply the display cap.
+ */
+export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<TeamWorkingRow[] | undefined> {
+	if (!Number.isSafeInteger(conversationId) || conversationId <= 0) return;
+	const receiver = async () => {
+		if (!await tx.conversation(conversationId as unknown as ConversationId)) return;
+		const standing = await wakeTargetIn(tx, conversationId);
+		// Wake routing follows Start Fresh; a state read never substitutes the new conversation for the one it was asked for.
+		if (standing.kind !== "lead" || standing.target.conversationId !== conversationId) return;
+		const { projectId, team, lead } = standing.target;
+		if (team === projectId) return;
+		const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
+		if (!preview || entry === undefined) return;
+		return { projectId, team, lead, entry, watcher: await isWatcher(team, tx) };
+	};
+	const site = await receiver().catch(() => undefined); // Unreadable standing gives no state.
+	if (site === undefined) return;
+	if (site.watcher) return [];
+
+	const { projectId, team, lead, entry } = site;
+	const { projects } = await tx.doc(Projects);
+	const project = projects[projectId]!; // Checked by wakeTargetIn in this transaction.
+	const { conversations } = await tx.doc(Library);
+	const { agents } = await tx.doc(Agents);
+	const leadChats = new Set([conversationId, project.conversation, ...project.earlier]);
+	const leadAgents = new Set([lead, project.orchestratorId]);
+	for (const row of Object.values(entry.teams)) {
+		if (!Array.isArray(row.earlier)) return; // With unreadable lineage we cannot rule out earlier conversations.
+		leadChats.add(row.conversation);
+		for (const earlier of row.earlier) leadChats.add(earlier);
+		leadAgents.add(row.lead);
+	}
+	const working: { row: TeamWorkingRow; createdAt: number }[] = [];
+	for (const [key, meta] of Object.entries(conversations)) {
+		const id = Number(key);
+		if (!Number.isSafeInteger(id) || id <= 0 || String(id) !== key || leadChats.has(id) || meta.projectId !== projectId ||
+			isPutAway(meta) || meta.chat || meta.version || meta.sideChat !== undefined || entry.conversationTeams?.[key] !== team) continue;
+		if (meta.parent !== undefined && conversations[String(meta.parent)]?.projectId !== projectId) continue;
+		const agent = runsAs(meta, agents, (project) => project !== undefined && projects[project]?.deletedAt !== undefined);
+		if (agent === undefined || leadAgents.has(agent) || entry.members[agent] !== team || !Object.hasOwn(agents, agent)) continue;
+		const profile = agents[agent]!;
+		if (profile.id !== agent || profile.projectId !== projectId || profile.removedAt !== undefined) continue;
+
+		const chat = id as unknown as ConversationId;
+		if (!await tx.conversation(chat)) continue;
+		const { run, generation } = await tx.doc(LiveDoc, chat);
+		if (run === undefined) continue;
+		const task = await tx.task(run.taskId);
+		if (task?.conversationId !== chat || task.abortRequested || task.state.status === "terminal") continue;
+		// Only classify a recorded provider retry, never an in-memory hold or a network backoff. No error words leave this read.
+		const retry: ({ at: number; error: string; network?: boolean }) | undefined = generation?.retry;
+		const limitUntil = retry !== undefined && retry.network !== true && Number.isFinite(retry.at) &&
+			typeof retry.error === "string" && limitOf(retry.error, undefined, retry.at) !== undefined ? retry.at : null;
+		working.push({ row: { conversation: id, agent, since: task.startedAt ?? meta.updatedAt, limitUntil }, createdAt: meta.createdAt });
+	}
+	return working.sort((a, b) => a.createdAt - b.createdAt || a.row.conversation - b.row.conversation).map(({ row }) => row);
 }
 
 // ---- Earlier conversations
