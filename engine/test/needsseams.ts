@@ -68,7 +68,10 @@ const harness = {
 			notifying = true;
 			try {
 				for (const observer of observers) observer.advance({ changes: [...working.keys()].map((kind) => ({ type: "document", record: { kind } })) });
-			} finally { notifying = false; }
+			} finally {
+				// The reads the observers queued for just after advance run first, and are theirs, not the claim's.
+				queueMicrotask(() => { notifying = false; });
+			}
 			return value;
 		});
 		chain = run.catch(() => {});
@@ -1190,6 +1193,38 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 	const waitingInbox = new Inbox();
 	let booted!: ReturnType<typeof needs>;
 	const sent: unknown[] = [], logged: unknown[][] = [];
+	// Each store's harness, watched: no read or commit while Needs' own observer advances, and how many reads of pi2.needs
+	// are going (one may be made to fail).
+	let inNeedsAdvance = 0, needsAdvances = 0, readingNeeds = 0, failNeedsRead = false;
+	const duringAdvance: string[] = [];
+	const guarded = new WeakSet<object>();
+	const guard = () => {
+		const harness = read() as unknown as Record<"snapshot" | "commit", (...args: any[]) => Promise<unknown>>;
+		if (guarded.has(harness)) return;
+		guarded.add(harness);
+		const { snapshot, commit } = harness;
+		harness.snapshot = (token: unknown, ...rest: unknown[]) => {
+			if (inNeedsAdvance > 0) duringAdvance.push("snapshot");
+			if (token !== Needs) return snapshot.call(harness, token, ...rest);
+			readingNeeds++;
+			const reading = failNeedsRead ? Promise.reject(new Error("read failed")) : snapshot.call(harness, token, ...rest);
+			failNeedsRead = false;
+			return reading.finally(() => { readingNeeds--; });
+		};
+		harness.commit = (...args: unknown[]) => {
+			if (inNeedsAdvance > 0) duringAdvance.push("commit");
+			return commit.apply(harness, args);
+		};
+	};
+	const watchAdvance = <T>(start: () => Promise<T>) => {
+		const harness = read(), observe = harness.observeCommits;
+		harness.observeCommits = (observer: Parameters<typeof observe>[0]) => observe.call(harness, { ...observer, advance(...args: Parameters<typeof observer.advance>) {
+			inNeedsAdvance++;
+			needsAdvances++;
+			try { observer.advance(...args); } finally { inNeedsAdvance--; }
+		} });
+		return start().finally(() => { harness.observeCommits = observe; });
+	};
 	// Needs takes leads' words past 7 days off by itself as it runs. The readers' fixtures below keep such words on purpose,
 	// so it is stopped as each boot starts it, no words being due then, and tried live in a subtest of its own.
 	const boot = async (live = false) => {
@@ -1198,9 +1233,10 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		const host = { inbox: waitingInbox, conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
 		const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents,
 			broadcast(message: unknown) { sent.push(message); }, log(...words: unknown[]) { logged.push(words); } } as unknown as Engine;
+		guard();
 		await projects(host, engine).start!();
 		booted = needs(host, engine);
-		await booted.start!();
+		await watchAdvance(booted.start!);
 		if (!live) await booted.stopping!();
 	};
 	await boot();
@@ -2215,7 +2251,9 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		observe();
 		sent.length = logged.length = 0;
 		await boot(true);
-		await until("the startup's expiry", () => written.length > 0 && armed().length === 1);
+		// Written, read back and timed again.
+		const settled = (what: string, writes: number) => until(what, () => written.length === writes && readingNeeds === 0 && armed().length === 1);
+		await settled("the startup's expiry", 1);
 		await drain();
 		assert.deepEqual(written, ["pi2.needs"]);
 		assert.deepEqual(await stored(), without(before, ["old"]), "those words alone");
@@ -2225,23 +2263,44 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		assert.ok(sent.every((message) => !/leadReceipts|whole|ghp_/.test(JSON.stringify(message))), "nothing of them is sent");
 		const sentAfterStart = sent.length;
 
-		// A change of pi2.needs that keeps due words is followed in a commit of its own; the timer is set again, still one.
-		await commit(async (tx) => { (await needsIn(tx)).leadReceipts!.later = copy("n993", Date.now() - 9 * DAY, { answer: long }); });
-		await until("the change's expiry", () => written.length === 3 && armed().length === 1);
-		await drain();
+		// A change of pi2.needs that keeps due words is followed in a commit of its own, and one due in two hours is timed
+		// after the hour's; the timer is set again, still one.
+		const twoAt = Date.now() - 7 * DAY + 2 * HOUR, twoDue = Math.floor(twoAt + 7 * DAY) + 1;
+		await commit(async (tx) => {
+			const receipts = (await needsIn(tx)).leadReceipts!;
+			receipts.later = copy("n993", Date.now() - 9 * DAY, { answer: long });
+			receipts.two = copy("n995", twoAt, { answer: long });
+		});
+		await settled("the change's expiry", 3);
 		assert.deepEqual(written, ["pi2.needs", "pi2.needs", "pi2.needs"]);
 		const changed = await stored();
-		assert.equal(changed.leadReceipts!.later!.whole, undefined);
-		assert.deepEqual(changed, without({ ...structuredClone(before), leadReceipts: { ...before.leadReceipts, later: changed.leadReceipts!.later! } }, ["old"]));
+		assert.deepEqual([changed.leadReceipts!.later!.whole, changed.leadReceipts!.two!.whole], [undefined, { answer: long }]);
+		assert.deepEqual(changed, without({ ...structuredClone(before), leadReceipts: { ...before.leadReceipts, later: changed.leadReceipts!.later!, two: changed.leadReceipts!.two! } }, ["old"]));
 		const [replaced] = armed();
 		assert.notEqual(replaced, hour, "set again");
+		assert.ok(replaced!.ms <= HOUR, "still the hour's");
 
-		// At the timer, an hour on: the commit looks with its own clock, and sets it again from what it found, capped at a day.
+		// At the timer, an hour on, its read-back failing: the commit looks with its own clock, and the time it found for
+		// the two hours' words is kept, exactly, not lost with the read.
 		shift += HOUR;
+		failNeedsRead = true;
+		const firedAt = Date.now();
 		fire(replaced!);
-		await until("the timer's expiry", () => written.length === 4 && armed().length === 1);
-		await drain();
-		assert.deepEqual(await stored(), without(changed, ["soon"]));
+		await settled("the timer's expiry, its read-back failing", 4);
+		const timedAt = Date.now();
+		assert.equal(failNeedsRead, false, "the read-back was made, and failed");
+		assert.deepEqual(logged, [["could not read Needs you again:", "read failed"]]);
+		const afterHour = await stored();
+		assert.deepEqual(afterHour, without(changed, ["soon"]));
+		const [two] = armed();
+		assert.ok(two!.ms >= twoDue - timedAt && two!.ms <= twoDue - firedAt, `the commit's own next time (${two!.ms})`);
+		assert.equal(two!.timer.hasRef(), false);
+
+		// That timer, an hour later again: read back this time, so timed from the store, capped at a day.
+		shift += HOUR;
+		fire(two!);
+		await settled("the two hours' expiry", 5);
+		assert.deepEqual(await stored(), without(afterHour, ["two"]));
 		const [day] = armed();
 		assert.equal(day!.ms, DAY, "the cut row's 7 days, capped at a day");
 		assert.equal(day!.timer.hasRef(), false);
@@ -2250,10 +2309,10 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		fire(day!);
 		await drain();
 		await until("set again", () => armed().length === 1);
-		assert.equal(written.length, 4, "nothing due, nothing written");
+		assert.equal(written.length, 5, "nothing due, nothing written");
 		assert.equal(armed()[0]!.ms, DAY);
 		assert.equal(sent.length, sentAfterStart, "no needs event for what is not in it");
-		assert.deepEqual(logged, []);
+		assert.equal(logged.length, 1, "and nothing more logged");
 
 		// Stopped: no timer, a timer it had does nothing, and a change of pi2.needs is no longer followed.
 		const last = armed()[0]!;
@@ -2266,7 +2325,7 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		});
 		await until("read again", () => needItems().some(({ id }) => id === marker));
 		await drain();
-		assert.equal(written.length, 5, "the change alone");
+		assert.equal(written.length, 6, "the change alone");
 		assert.deepEqual(armed(), []);
 		await commit((tx) => withdrawNeed(tx, marker).then(() => undefined));
 
@@ -2275,7 +2334,7 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		await restart();
 		observe();
 		await boot(true);
-		await until("the restart's expiry", () => written.length === 1 && armed().length === 1);
+		await settled("the restart's expiry", 1);
 		await drain();
 		assert.equal((await stored()).leadReceipts!.stopped!.whole, undefined);
 		await commit(async (tx) => { for (const receipt of Object.values((await needsIn(tx)).leadReceipts!)) if (receipt.row.need !== cut) receipt.whole = {}; else delete receipt.whole; });
@@ -2294,9 +2353,12 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		observation?.detach();
 		await booted.stopping!();
 		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		// Through every boot of this test so far, Needs' own observer advanced and read or committed nothing as it did.
+		assert.ok(needsAdvances > 0);
+		assert.deepEqual(duringAdvance, []);
 	});
 
-	// What the cutover's refresh hook may call in a commit of its own as time passes; nothing calls it here but the test.
+	// `expireLeadWords` alone, called in the test's own commits; Needs' own maintenance, tried live above, is stopped here.
 	await t.test("the dormant expiry of the words a device's copy is cut from: only once no reader shows the row", async () => {
 		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
 		await run([980]);

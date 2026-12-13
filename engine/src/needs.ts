@@ -1384,6 +1384,10 @@ let expiryTimer: ReturnType<typeof setTimeout> | undefined;
 /** The generation whose commit is going, if any, and whether something asked to look again meanwhile. */
 let expiryBusy: number | undefined;
 let expiryAgain = false;
+/** Counts each plan and each expiry commit begun: a commit's result sets the timer only if nothing was planned since. */
+let expirySchedule = 0;
+/** The newest start's commit observer: an earlier one's queued reads do nothing. */
+let observing = 0;
 
 /** A new generation for `engine`'s Needs: whatever an earlier one (another engine's, before a restart) left is let go. */
 function startLeadWordsExpiry(engine: Engine): number {
@@ -1408,14 +1412,16 @@ function endLeadWordsExpiry(): void {
 /** From the receipts as last read, on copies so that `current` is never changed: take the words off now, or time it. */
 function planLeadWordsExpiry(): void {
 	if (expiryEngine === undefined) return;
+	expirySchedule++;
 	const copies = Object.fromEntries(Object.entries(current.leadReceipts ?? {}).map(([key, receipt]) => [key, isObject(receipt) ? { ...receipt } : receipt]));
 	const { changed, next } = expireLeadWords({ items: {}, next: 1, leadReceipts: copies }, Date.now());
 	if (changed) expireLeadWordsNow();
-	else armLeadWordsExpiry(next, expiryGeneration);
+	else armLeadWordsExpiry(next, expiryGeneration, expirySchedule);
 }
 
-function armLeadWordsExpiry(next: number | undefined, generation: number): void {
-	if (generation !== expiryGeneration || expiryEngine === undefined) return;
+/** Sets the one timer, unless `generation` was stopped or something was planned after `schedule`: never a stale time. */
+function armLeadWordsExpiry(next: number | undefined, generation: number, schedule: number): void {
+	if (generation !== expiryGeneration || schedule !== expirySchedule || expiryEngine === undefined) return;
 	clearTimeout(expiryTimer);
 	expiryTimer = undefined;
 	if (next === undefined) return;
@@ -1438,18 +1444,20 @@ function expireLeadWordsNow(): void {
 		return;
 	}
 	expiryBusy = generation;
+	const schedule = ++expirySchedule;
 	clearTimeout(expiryTimer);
 	expiryTimer = undefined;
 	void (async () => {
 		try {
-			const { changed, next } = await engine.harness().commit(async (tx) =>
+			const { next } = await engine.harness().commit(async (tx) =>
 				generation === expiryGeneration ? expireLeadWords(await needsIn(tx), Date.now()) : { changed: false }, engine.context());
-			// What it wrote is read back (`reload`), which times what is left; with nothing written, nothing is read back.
-			if (!changed) armLeadWordsExpiry(next, generation);
-		} catch (error) {
+			// What it found, unless what it wrote was read back first and timed again (`reload`); so a read-back that fails
+			// loses no later time.
+			armLeadWordsExpiry(next, generation, schedule);
+		} catch {
 			if (generation !== expiryGeneration) return;
-			engine.log("could not take off the words of leads' answers past 7 days:", error instanceof Error ? error.message : error);
-			armLeadWordsExpiry(Date.now() + EXPIRY_RETRY, generation);
+			engine.log("could not take off the words of leads' answers past 7 days; trying again in a minute");
+			armLeadWordsExpiry(Date.now() + EXPIRY_RETRY, generation, schedule);
 		} finally {
 			if (expiryBusy === generation) expiryBusy = undefined;
 			if (generation === expiryGeneration && expiryAgain) {
@@ -1601,23 +1609,34 @@ export const needs: Feature = (host, engine) => {
 	let expiry: number | undefined;
 	return {
 		start: async () => {
-			expiry = startLeadWordsExpiry(engine);
+			const generation = expiry = startLeadWordsExpiry(engine);
+			const observer = ++observing;
+			let ended = false;
+			// Nothing is read or committed inside a commit's advance: what it asks for runs just after, unless this observation
+			// has ended or a later start of Needs has taken its place.
+			const afterAdvance = (work: () => Promise<void>, failed: string) => queueMicrotask(() => {
+				if (ended || observer !== observing) return;
+				work().catch((error) => engine.log(failed, error instanceof Error ? error.message : error));
+			});
 			await reload();
 			engine.harness().observeCommits({
 				advance: ({ changes }) => {
 					const kinds = new Set(changes.filter((one: CommitChange) => one.type === "document" || one.type === "document.copy").map((one: CommitChange) => (one as { record: { kind: string } }).record.kind));
 					// A need put or withdrawn in another feature's commit (#464, #465) is read back.
-					if (kinds.has("pi2.needs")) void reload().catch((error) => engine.log("could not read Needs you again:", error instanceof Error ? error.message : error));
+					if (kinds.has("pi2.needs")) afterAdvance(reload, "could not read Needs you again:");
 					// A project deleted takes its needs with it (3.9).
 					if (kinds.has("pi2.projects")) {
-						void (async () => {
+						afterAdvance(async () => {
 							const projects = (await engine.harness().snapshot(Projects, engine.context()))?.projects ?? {};
 							await withdrawWhere((need) => projects[need.projectId]?.deletedAt !== undefined, "its project was deleted");
-						})().catch((error) => engine.log("could not withdraw the needs of a deleted project:", error instanceof Error ? error.message : error));
+						}, "could not withdraw the needs of a deleted project:");
 					}
 				},
-				// No later commit is seen, so what was read is not followed: the expiry stops with it.
-				end: () => stopLeadWordsExpiry(expiry),
+				// No later commit is seen, so what was read is not followed: this start's expiry stops with it.
+				end: () => {
+					ended = true;
+					stopLeadWordsExpiry(generation);
+				},
 			});
 		},
 		stopping: async () => stopLeadWordsExpiry(expiry),
