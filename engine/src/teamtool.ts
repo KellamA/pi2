@@ -1,7 +1,7 @@
 // The team tool, hand-off store and teams event parts (docs/projects.md 15.3–15.5).
 import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import { defineDoc, defineTool, type Harness, type TaskId, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
+import { defineDoc, defineTool, type Harness, type Observation, type TaskId, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
 import { isPutAway } from "./archive.ts";
 import { maskKeys } from "./devices.ts";
@@ -80,6 +80,16 @@ export type TeamEventRows<T> = { rows: T[]; omitted: number };
 type DeviceSees = (target: DeviceTarget) => boolean;
 let committedHandoffs: (() => Readonly<HandoffsDoc> | undefined) | undefined;
 
+/**
+ * The transcript projections' read of the hand-offs: the document as memory adopted its newest commit, never older than
+ * any entry a device is being sent (`teamTool`'s `follow`), or undefined while that cannot be shown: before the feature
+ * follows the document, after it stopped, and while the document is absent. For a device's projection of an entry only,
+ * never for authority; nothing registers a reader of `data.items[].team` on it yet.
+ */
+export function publishedHandoffs(): Readonly<HandoffsDoc> | undefined {
+	return committedHandoffs?.();
+}
+
 function isMessageId(id: unknown): id is string {
 	return typeof id === "string" && /^m[1-9][0-9]{0,15}$/u.test(id) && Number.isSafeInteger(Number(id.slice(1)));
 }
@@ -90,7 +100,7 @@ export function teamResultDetailsForDevice(value: unknown, sees: DeviceSees): Te
 	const { handoff, message } = value as Record<string, unknown>;
 	if (typeof handoff !== "string" || !/^h[1-9][0-9]{0,14}$/u.test(handoff) ||
 		!isMessageId(message) || Number(message.slice(1)) > MAX_OPENING_MESSAGE) return undefined;
-	const doc = committedHandoffs?.();
+	const doc = publishedHandoffs();
 	const row = doc?.handoffs?.[handoff], opener = doc?.messages?.[message];
 	if (row?.id !== handoff || !Array.isArray(row.thread) || row.thread[0] !== message ||
 		opener?.id !== message || opener.handoff !== row.id || !sees({ team: row.from }) || !sees({ team: row.to })) return undefined;
@@ -999,10 +1009,62 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 	let committed: Readonly<HandoffsDoc> | undefined, revision = 0, stopped = false;
 	let timer: ReturnType<typeof setTimeout> | undefined, pending: boolean | undefined;
 	let refreshing: Promise<void> | undefined, refreshEvent: boolean | undefined;
-	// Keep the last lists usable while transcript links wait for a read of the newest publication.
-	let publication = 0, linksReadable = false;
 	let observer: ReturnType<Harness["observeCommits"]> | undefined;
-	const readCommitted = () => linksReadable ? committed : undefined;
+	// What transcript links read: set only by the document's own observer (`follow`), never by a read that may be older.
+	let linkView: { doc: Readonly<HandoffsDoc> | undefined } | undefined;
+	let following: Observation<Readonly<HandoffsDoc>> | undefined, attaching: Promise<void> | undefined;
+	let followAgain = false, generation = 0;
+	const readCommitted = () => linkView?.doc;
+	/**
+	 * Follow the document as memory adopts each commit. The Session advances a document observer and every conversation
+	 * view in one synchronous pass over its own observers, at adoption (a held commit's too), and a view's watch never
+	 * calls its listener inline (pi-durable's `followCommits` and `WatchHandle.start`). So by the time conversationevents.ts
+	 * has an entry to send, and a device's projection reads this view, it holds that entry's commit: a wake entry and the
+	 * receipt given with it, or a result and the opener committed before it. The commit observer below, a microtask after
+	 * storage, has no such order with watch listeners. Absent, there is nothing to follow until a commit creates it.
+	 */
+	const follow = (): Promise<void> => {
+		if (stopped || following !== undefined) return Promise.resolve();
+		if (attaching !== undefined) {
+			followAgain = true;
+			return attaching;
+		}
+		const turn = ++generation;
+		let latest: typeof linkView, attached = false, ended = false;
+		const failed = (error: unknown) => {
+			attaching = undefined;
+			engine.log("could not follow team hand-offs:", error instanceof Error ? error.message : String(error));
+		};
+		try {
+			attaching = engine.harness().observeDoc(Handoffs, {
+				advance: (call) => {
+					if (turn !== generation) return;
+					// Calls can come before the attachment resolves. A retired document shows its last value, no longer there.
+					latest = { doc: call.kind === "value" && !call.retired ? call.value : undefined };
+					if (attached) linkView = latest;
+				},
+				end: () => {
+					ended = true;
+					if (turn !== generation) return;
+					following = undefined;
+					linkView = undefined;
+				},
+			}, engine.context()).then((observation) => {
+				attaching = undefined;
+				const again = followAgain;
+				followAgain = false;
+				if (observation === undefined) return again ? follow() : undefined;
+				if (stopped || turn !== generation || ended) {
+					observation.detach();
+					return;
+				}
+				following = observation;
+				attached = true;
+				linkView = latest ?? { doc: observation.value };
+			}, failed);
+		} catch (error) { failed(error); }
+		return attaching ?? Promise.resolve();
+	};
 	const readSites = new WeakMap<object, Readonly<HandoffsDoc> | undefined>();
 	const snapshotAt = (site: object) => {
 		if (!readSites.has(site)) readSites.set(site, committed);
@@ -1037,14 +1099,16 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 	const refresh = async (force?: boolean | "links"): Promise<void> => {
 		if (stopped) return;
 		if (typeof force === "boolean") refreshEvent = force || refreshEvent === true;
-		const turn = ++revision, publishedAtStart = publication;
-		const reading = engine.harness().snapshot(Handoffs, engine.context());
+		const turn = ++revision, joining = attaching;
+		const snapshot = engine.harness().snapshot(Handoffs, engine.context());
+		// A document just created is followed before this read lands, so a write's links are readable when its tool returns.
+		const reading = joining === undefined ? snapshot : snapshot.then(async (found) => { await joining; return found; });
 		refreshing = reading.then((found) => {
 			if (stopped) return;
 			// If a later read supersedes this one, the opening result must still wait for publication.
 			if (turn !== revision) return refreshing;
-			committed = found;
-			linksReadable = observer !== undefined && publishedAtStart === publication;
+			// The followed value is never older than this read; a read that landed late must not replace it.
+			committed = following !== undefined ? linkView?.doc : found;
 			const next = refreshEvent;
 			refreshEvent = undefined;
 			if (force === undefined) announceHandoffs();
@@ -1054,7 +1118,6 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 			}
 		}, (error) => {
 			if (turn !== revision) return refreshing;
-			linksReadable = false;
 			throw error;
 		});
 		return refreshing;
@@ -1115,18 +1178,21 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 			observer = engine.harness().observeCommits({
 				advance: ({ changes }) => {
 					if (!changes.some((change) => (change.type === "document" || change.type === "document.copy") && change.record.kind === Handoffs.definition.kind)) return;
-					publication++;
-					linksReadable = false;
+					// Only a document absent when last looked for is not followed yet. It stays unreadable until followed.
+					if (following === undefined) void follow();
 					void refreshed("links");
 				},
-				end: () => { observer = undefined; linksReadable = false; },
+				end: () => { observer = undefined; },
 			});
-			return refresh();
+			return Promise.all([follow(), refresh()]).then(() => undefined);
 		},
 		stopping: async () => {
 			stopped = true;
+			generation++;
 			observer?.detach();
-			linksReadable = false;
+			following?.detach();
+			following = undefined;
+			linkView = undefined;
 			clearTimeout(timer);
 			unwireReport();
 			if (committedHandoffs === readCommitted) committedHandoffs = undefined;
