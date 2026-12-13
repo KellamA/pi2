@@ -21,7 +21,7 @@ import { conversationScratch, SCRATCH_VARIABLE } from "./scratch.ts";
 import { Agents, type Access, type AgentProfile, Library, type Meta, runsAs } from "./state.ts";
 import { addTeamNews, deviceSees, deviceSeesWorkListIn, listsOf, storedTeamIn, teamName, teamWorkOnNow, Teams, teamsEventIn, teamsOn, wireItemResolver, wireListsForDevice, type ItemResolver, type ListsForDevice, type WorkRef } from "./teams.ts";
 import type { TeamAssignArgs, TeamAssignDeps, TeamAssignment } from "./teamworkassign.ts";
-import { needsIn, type NeedDeviceProof } from "./needs.ts";
+import { GONE, needsIn, type NeedDeviceProof } from "./needs.ts";
 import type { ResolveTeamRef } from "./teamtool.ts";
 import { localWork, resolveLocalWorkItemIn, TeamWork } from "./teamwork.ts";
 import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAction, type TeamWorkAuthorization, type TeamWorkSite } from "./teamworkpolicy.ts";
@@ -1072,9 +1072,11 @@ export type TeamCardParts = {
  * one `work` makes. From a paired device (15.13) only with the exact live proof `claim` checked (needs.ts,
  * `NeedDeviceProof`), never with a device's id alone. Then, in the first commit and again in every commit of the
  * preparation (the worktree's steps among them) and in the launch's commit, the proof's client stands, may see the card
- * as committed, unchanged, its list and its item, and the person's authority to assign there holds as first read. What
- * fails then, or fails once the device can no longer see the card, is told only as a list that changed, the words a list
- * or item that is not there gives, and whatever was made for the start goes (`prepareTeamAssignment`, `settle`).
+ * as committed, unchanged, its list and its item, and the person's authority to assign there holds as first read. A
+ * device no longer standing, or a card gone or hidden from it, or its list hidden, is answered as `claim` answers it:
+ * gone (3.9), whatever else changed. A card it still sees that changed, a changed site, or an item missing or hidden, is
+ * told as a list that changed. Any other refusal keeps its words only while all of that is still proved. Whatever was
+ * made for the start goes (`prepareTeamAssignment`, `settle`).
  */
 export async function prepareTeamCard(parts: TeamCardParts, need: TeamCard, device?: string, proof?: NeedDeviceProof): Promise<{ site: TeamWorkSite; assignment: TeamAssignment }> {
 	if (device !== undefined && proof?.device !== device) throw new Error(startChanged);
@@ -1089,19 +1091,31 @@ export async function prepareTeamCard(parts: TeamCardParts, need: TeamCard, devi
 	const held = JSON.stringify(need);
 	// Once prepared, only the launch asks, in the commit where `claim` has just taken the card off the list.
 	let launching = false;
+	// The device's own standing, and the card and its list as it may see them, answer as `claim` does: gone (3.9).
+	const proved = async (check: () => Promise<boolean>) => {
+		let ok = false;
+		try { ok = await check(); } catch { /* A proof that throws proves nothing, and says nothing of why. */ }
+		if (!ok) throw new Error(GONE);
+	};
 	const provenIn = async (tx: Tx, first?: TeamWorkSite) => {
+		await proved(async () => await proof.standingIn(tx) === undefined);
+		let stored: string | undefined;
+		await proved(async () => {
+			const card = (await needsIn(tx)).items[need.id];
+			stored = card === undefined ? undefined : JSON.stringify(card);
+			return stored !== undefined || launching;
+		});
+		// A changed card is judged as it is now, so that one the device may no longer see does not say it changed.
+		await proved(async () => await proof.seesIn(tx, JSON.parse(stored ?? held)) === true);
+		await proved(() => deviceSeesWorkListIn(tx, project.id, list));
+		if (stored !== undefined && stored !== held) throw new Error(startChanged);
 		try {
-			if (await proof.standingIn(tx) !== undefined) throw new Error();
-			const stored = (await needsIn(tx)).items[need.id];
-			if (stored === undefined ? !launching : JSON.stringify(stored) !== held) throw new Error();
-			if (await proof.seesIn(tx, JSON.parse(held)) !== true) throw new Error();
-			if (!await deviceSeesWorkListIn(tx, project.id, list)) throw new Error();
 			const site = await parts.siteIn(tx, project, list);
 			if (first !== undefined && site.binding !== first.binding) throw new Error();
 			const item = await localWork.showIn(tx, site.target, id!);
 			if ((await itemProjectionIn(tx))(item) === undefined) throw new Error();
 			return { site, item };
-		} catch { throw new Error(startChanged); } // Hidden, gone or no longer standing: one answer, never which.
+		} catch { throw new Error(startChanged); } // A changed site, or an item missing or hidden: as a list that changed.
 	};
 	const { site, item } = await parts.commit((tx) => provenIn(tx));
 	try {
@@ -1109,9 +1123,10 @@ export async function prepareTeamCard(parts: TeamCardParts, need: TeamCard, devi
 		launching = true;
 		return { site, assignment };
 	} catch (error) {
-		// A refusal's own words only while the device may still see what it refuses.
-		const seen = await parts.commit((tx) => provenIn(tx, site)).then(() => true, () => false);
-		throw seen ? error : new Error(startChanged);
+		// A refusal's own words only while everything is still proved; else what the proof says now, never its own words.
+		const now = await parts.commit((tx) => provenIn(tx, site)).then(() => undefined,
+			(refused) => new Error(refused instanceof Error && refused.message === GONE ? GONE : startChanged));
+		throw now ?? error;
 	}
 }
 

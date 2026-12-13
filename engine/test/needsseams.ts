@@ -1066,8 +1066,8 @@ await test("prove a device's standing, then its sight of the card as committed, 
 	});
 });
 
-// ---- P5d1 (#1383): the device's own live proof reaches an assignment's preparation, and nothing else's. work.ts still
-// refuses a device's Start Anyway on a team's list; this is the seam it will use once that use is reviewed.
+// ---- P5d1 (#1383): the device's own live proof reaches an assignment's preparation, and nothing else's. work.ts's
+// `prepareTeamCard` (P5d2) uses it for a device's Start Anyway on a team's list; engine/test/teamwork.ts tests that.
 
 await test("carry the exact device proof to an assignment's preparation only", async (t) => {
 	type LimitCard = Extract<StoredNeed, { kind: "limit" }>;
