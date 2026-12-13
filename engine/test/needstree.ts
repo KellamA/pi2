@@ -243,7 +243,10 @@ test("unwired Teams Needs you", async (t) => {
 	let readingWatcher: ((tx?: Tx) => void) | undefined;
 	wireWatcher((id, tx) => { readingWatcher?.(tx); return id === "t-feedback"; });
 	const base = baseFeature.tools![0]!;
-	const variant = teamsNeedsYouTool();
+	// The tool the needs feature registers as its team variant, the one the engine swaps in where teams are on.
+	assert.deepEqual(baseFeature.teamTools?.map((tool) => tool.name), ["needs_you"]);
+	const variant = baseFeature.teamTools![0]!;
+	assert.equal(JSON.stringify(variant.parameters), JSON.stringify(teamsNeedsYouTool().parameters));
 	const call = (tool: typeof variant, conversationId: number, callId: string, args: object = {}, taskId = 71) =>
 		tool.execute({ action: "ask", question: "ASKER WORDS", ...args }, { conversationId, callId, taskId } as never, ctx);
 	const needId = (result: Awaited<ReturnType<typeof call>>) => (result.details as { need: string }).need;
@@ -256,8 +259,10 @@ test("unwired Teams Needs you", async (t) => {
 	await t.test("only the variant adds the contract sentence and one optional boolean; preview-off and flat output bytes are unchanged", async () => {
 		const schema = structuredClone(variant.parameters) as { properties: Record<string, object> };
 		assert.equal(variant.name, base.name);
-		assert.equal(variant.description, `${base.description}\nIn a project with teams, a lead the person allowed may answer a question or decision of yours for them, and says so; give for_person: true when only the person should answer.`);
-		assert.deepEqual(schema.properties.for_person, { type: "boolean" });
+		// Until a lead may answer for the person (#1381), the sentence promises nothing of it.
+		assert.equal(variant.description, `${base.description}\nIn a project with teams, give for_person: true when only the person should answer, never a lead for them.`);
+		assert.doesNotMatch(variant.description, /lead the person allowed|may answer .* for them/);
+		assert.deepEqual(schema.properties.for_person, { type: "boolean", description: "For ask: true when only the person may answer it, never a lead for them. Default false" });
 		delete schema.properties.for_person;
 		assert.equal(JSON.stringify(schema), JSON.stringify(base.parameters));
 		for (const [conversation, ref] of [[14, "off"], [20, "flat"]] as const) {

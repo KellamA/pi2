@@ -383,6 +383,17 @@ assert.deepEqual(offeredTo({}, false), [], "not to an agent of no project");
 assert.deepEqual(offeredTo({ projectId: "p2" }, false), [], "not in a deleted project");
 step("needs_you is offered to a project agent's conversations and their sub-chats, not outside a project");
 
+// The team variant is registered beside the flat tool, under its name, for the engine to swap in only where teams are on
+// (15.10, 15.14); the flat tool is the one in the registry, with no for_person and no Teams sentence.
+{
+	const [flat] = needsFeature.tools!;
+	const [variant] = needsFeature.teamTools ?? [];
+	assert.deepEqual([needsFeature.tools!.map((tool) => tool.name), needsFeature.teamTools?.map((tool) => tool.name)], [["needs_you"], ["needs_you"]]);
+	assert.ok(!JSON.stringify(flat!.parameters).includes("for_person") && !flat!.description.includes("with teams"), "the flat tool as it was");
+	assert.ok(JSON.stringify(variant!.parameters).includes("for_person") && variant!.description.startsWith(`${flat!.description}\n`), "the variant: the flat words and one sentence more");
+}
+step("needs_you's team variant is the needs feature's team tool, beside the flat tool, under the same name");
+
 // ---- needs.list: of one project, and an unknown one refused
 
 await put({ kind: "question", projectId: "p1", conversationId: 1, callId: null, question: "Kept?" });

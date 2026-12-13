@@ -30,7 +30,7 @@ import { allProjects, inProject, type LimitReading, Projects, type Start, type S
 import { latestReport } from "./reports.ts";
 import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
 import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "./needstree.ts";
-import { addTeamNews, deviceSeesIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
+import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
@@ -211,10 +211,10 @@ export type AnswerHandler<K extends StoredKind> = (tx: Tx, need: Extract<AnyStor
 export type PreparedAnswer = { value: unknown; settle(committed: boolean): Promise<void> };
 type AnswerPreparer<K extends StoredKind> = (need: Extract<AnyStoredNeed, { kind: K }>, answer: NeedAnswer, device?: string) => Promise<PreparedAnswer | undefined> | undefined;
 /**
- * A paired device's proof for its answer to a stored card (15.13, piece 13 part 5b), built by the live device caller
- * from the one authenticated client that sent the answer, so that this file imports nothing of the channel's (remote.ts
- * imports this one). `standingIn` is that exact client's live standing in the commit given (`liveDeviceStandingIn`),
- * undefined when it stands; `seesIn`, whether `device` may see the card as committed there, given a copy. `claim` asks
+ * A paired device's proof for its answer to a stored card (15.13, piece 13 parts 5b and 5c1), built by `needs.answer`
+ * (`deviceProofOf`) from the one authenticated client that sent the answer, with the standing remote.ts wires, so that
+ * this file imports nothing of the channel's (remote.ts imports this one). `standingIn` is that exact client's standing
+ * in the commit given (`deviceAnswerStandingIn`, remote.ts), undefined when it stands; `seesIn`, whether `device` may see the card as committed there, given a copy. `claim` asks
  * both, standing first, before anything is prepared or said of the card, and again in the commit that takes it. The
  * Inbox's items are not this proof's: they are answered as before.
  */
@@ -523,8 +523,8 @@ function checkStored(need: AnyStoredNeed, answer: NeedAnswer): void {
  * An approval or `ask_user` question answers the call that waits on it, as `inbox.decide` and `inbox.answer` did. A
  * stored need is taken in one commit with what its kind's handler (`onAnswer`) does.
  *
- * `from`: the paired device that answers, by its id as today, or with a `NeedDeviceProof` (no caller passes one yet;
- * 5c wires it). With a proof, a stored card is proved, its device's standing then the card as committed, after any
+ * `from`: the paired device that answers, by its id, or with a `NeedDeviceProof`, which `needs.answer` gives for every
+ * device's answer (`deviceProofOf`). With a proof, a stored card is proved, its device's standing then the card as committed, after any
  * other claim of it ends and before a preparer or a changed reading is told anything, and again in the commit that
  * takes it, before the answer's form is checked or its handler runs, for Leave as for Start. Any failure answers GONE
  * and leaves the card as it was; what a preparer made is settled as not committed.
@@ -1224,9 +1224,13 @@ function listed(need: AnyStoredNeed): string {
 	return `- ${need.id}: ${NAMED[need.kind]}`;
 }
 
-const TEAMS_NEEDS_YOU_DESCRIPTION = "In a project with teams, a lead the person allowed may answer a question or decision of yours for them, and says so; give for_person: true when only the person should answer.";
+// Until a lead may answer for the person (#1381), the sentence promises nothing of it: for_person only reserves the item.
+const TEAMS_NEEDS_YOU_DESCRIPTION = "In a project with teams, give for_person: true when only the person should answer, never a lead for them.";
 
-/** The Teams variant is not installed until cutover. */
+/**
+ * The Teams variant, which the needs feature gives as its team tool: the engine offers it in place of needs_you only where
+ * teams are on (15.10, 15.14), and the flat tool, byte for byte, everywhere else.
+ */
 export function teamsNeedsYouTool(): ToolRegistration {
 	return needsYouTool(true);
 }
@@ -1241,7 +1245,7 @@ function needsYouTool(teamVariant = false) {
 			choices: opt(arr(str(), { description: "For ask: 2 to 6 short choices, shown as buttons; leave out for an answer in words" })),
 			words: opt(bool({ description: "For ask with choices: whether the person may also answer in words instead. Default true" })),
 			id: opt(str({ description: "For withdraw: the item's id, such as n12" })),
-			...(teamVariant ? { for_person: opt(bool()) } : {}),
+			...(teamVariant ? { for_person: opt(bool({ description: "For ask: true when only the person may answer it, never a lead for them. Default false" })) } : {}),
 		}),
 		// A call run again after a crash finds what it put by its call id; withdrawing and listing again change nothing more.
 		replay: "safe",
@@ -1341,6 +1345,7 @@ export const needs: Feature = (host, engine) => {
 		},
 		greeting: () => [needsEvent()],
 		tools: [needsYouTool()],
+		teamTools: [teamsNeedsYouTool()],
 		// Offered in every conversation of a project agent, the orchestrator's and its sub-chats included:
 		// a worker's answer reaches it as it works, or its parent once it has ended (5.5, #507). It keeps ask_user too.
 		toolNames: (_access, agent) => (agent?.projectId !== undefined && liveProject(agent.projectId) ? ["needs_you"] : []),
@@ -1366,11 +1371,52 @@ export const needs: Feature = (host, engine) => {
 			 */
 			"needs.answer": async (params, connection) => {
 				if (typeof params.id !== "string") throw new Error("id must be the id of an item waiting");
-				return await claim(params.id, checkAnswer(params.answer), (connection as Client | undefined)?.device?.id);
+				const client = connection as Client | undefined;
+				return await claim(params.id, checkAnswer(params.answer), client?.device === undefined ? undefined : deviceProofOf(client));
 			},
 		},
 	};
 };
+
+/**
+ * The standing of the one authenticated device client that sent an answer, in a commit: undefined when it stands, else
+ * why not. Wired by remote.ts (`wireRemote`), which imports this file, so that this file imports nothing of the channel's.
+ */
+export type DeviceStanding = (tx: Tx, client: Client) => Promise<string | undefined>;
+let deviceStanding: DeviceStanding | undefined;
+
+export function wireNeedDeviceStanding(standing: DeviceStanding): void {
+	deviceStanding = standing;
+}
+
+/**
+ * The proof `claim` asks of a device's answer (15.13): the standing of `client` itself, as remote.ts reads it in the
+ * commit given, and whether the device may see the card as committed there (`deviceSeesNeedIn`). Unwired, nothing stands,
+ * so a stored card is answered as gone; the Inbox's items are not the proof's.
+ */
+function deviceProofOf(client: Client): NeedDeviceProof {
+	return {
+		device: client.device!.id,
+		standingIn: (tx) => deviceStanding === undefined ? Promise.resolve("Open pi² with Face ID.") : deviceStanding(tx, client),
+		seesIn: deviceSeesNeedIn,
+	};
+}
+
+/**
+ * Whether a paired device may see stored card `need` as committed in `tx`: the rule of the `needs` event's and
+ * `needs.list`'s projection (`teamsFieldsForDevice`, teams.ts), read from the commit. A limit card holding a start on a
+ * team's own list (`pi2:t-…`) is seen only where that list is one the device may see in the card's project, as the
+ * projection asks `deviceListRefused("work.list", …)`: where teams are on, the same `seesWorkList`; where they are off,
+ * no team's list is a project's own (a project's id is "p-" and a UUID), so neither sees it. What cannot be resolved
+ * is not seen. Every other card is sent whole, its `askedIn` aside, and so is seen.
+ */
+export async function deviceSeesNeedIn(tx: Tx, need: Readonly<AnyStoredNeed>): Promise<boolean> {
+	if (need.kind !== "limit") return true;
+	const start: unknown = need.start;
+	const list = typeof start === "object" && start !== null && !Array.isArray(start) ? (start as { list?: unknown }).list : undefined;
+	if (typeof list !== "string" || !list.startsWith("pi2:t-")) return true;
+	return typeof need.projectId === "string" && await deviceSeesWorkListIn(tx, need.projectId, list);
+}
 
 /** Whether project `id` exists, is not deleted, and (unless `archived` allows it) is not archived. */
 function liveProject(id: string, archived = false): boolean {
