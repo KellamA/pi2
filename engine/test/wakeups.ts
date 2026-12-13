@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { setTimeout as waitFor } from "node:timers/promises";
-import { type CommitObserver, defineDoc } from "@earendil-works/pi-durable";
+import { type CommitObserver, defineDoc, type Tx } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commandWakeKind, registerCommandCheckCards, registerCommandWakeKind } from "../src/checks.ts";
 import type { Client } from "../src/clients.ts";
@@ -18,7 +18,7 @@ import { folderNow, putTeam, scheduleLead, Teams, teams, wireTeamsPartIn } from 
 import { createWakeRunner, finishRunIn, type FindResult, type RunTicket } from "../src/wakeupruns.ts";
 import { wireUsage } from "../src/usage.ts";
 import { Wakes } from "../src/wakes.ts";
-import { allowWakeup, askWakeupIn, createWakeupRuntime, defineWakeKind, deleteWakeupIn, freshDeviceTeams, shownOf, type WakeCard, type WakeDraft, type WakeUp, type WakeViews, Wakeups, saveWakeupIn, wireWakeupDelivery } from "../src/wakeups.ts";
+import { allowWakeup, askWakeupIn, createWakeupRuntime, defineWakeKind, deleteWakeupIn, freshDeviceTeams, shownOf, type WakeCard, type WakeDraft, type WakeUp, type WakeViews, Wakeups, saveWakeupIn, wireMacHistory, wireWakeupDelivery } from "../src/wakeups.ts";
 import { type WakeUpRow, wakeViewsIn } from "../src/wakeuprows.ts";
 import { lead, otherLead, otherScope, otherTeamFixture, projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
 
@@ -446,7 +446,10 @@ await withWakeStore(async ({ commit, read, preview }) => {
 	};
 	const setPreview = (on: boolean) => teamFeature.handlers!["teams.setPreview"]!({ on });
 	const realSnapshot = read().snapshot.bind(read());
+	// Holds the next refresh before its commit, once, so that a later one can overtake it.
+	let gate: Promise<void> | undefined;
 	const snapshot = mock.method(read(), "snapshot", async (...args: Parameters<typeof realSnapshot>) => {
+		if (gate !== undefined && Object.is(args[0], Wakeups)) { const held = gate; gate = undefined; await held; }
 		if (fail && Object.is(args[0], Wakeups)) throw new Error("private binding or snapshot diagnostic");
 		return realSnapshot(...args);
 	});
@@ -472,6 +475,143 @@ await withWakeStore(async ({ commit, read, preview }) => {
 		observe.mock.restore();
 		await runtime.ready();
 		assert.ok(runtime.views());
+
+		// The Mac's private history digest (P5f3d5b), through a test-only reader: no production reader is wired.
+		assert.equal(await read().snapshot(Wakeups, context), undefined, "no saved wake-ups yet");
+		const teamsEvents = () => broadcasts.filter((one) => (one as { event?: string }).event === "teams");
+		let answer: { digest?: string; next?: number } = {}, historyFails = false;
+		const historyReads: number[] = [];
+		const reader = async (_tx: Tx, at: number) => {
+			historyReads.push(at);
+			if (historyFails) throw new Error("private history diagnostic");
+			return { ...answer };
+		};
+		const unwireHistory = wireMacHistory(reader);
+		try {
+			assert.throws(() => wireMacHistory(async () => ({})), /wired already/, "one reader at a time");
+			const settled = () => waitFor(100);
+			let events = teamsEvents().length, published = cut.length;
+			/** A refresh, then exactly `forced` shared events more, each the last one again, and no device publication. */
+			const refreshed = async (forced: 0 | 1, what: string) => {
+				const last = teamsEvents().at(-1);
+				await runtime.refresh();
+				assert.equal(historyReads.at(-1), now, `${what}: read at the refresh's clock`);
+				await settled();
+				assert.equal(teamsEvents().length, events + forced, what);
+				if (forced) assert.deepEqual(teamsEvents().at(-1), last, `${what}: the shared event as it was`);
+				assert.equal(cut.length, published, `${what}: nothing new for a device`);
+				events += forced;
+			};
+			await settled();
+			events = teamsEvents().length;
+			assert.ok(events > 0, "the teams event was sent once already");
+			await refreshed(0, "no history");
+			answer = { digest: "private-digest-1" };
+			await refreshed(1, "history changed on the Mac alone");
+			await refreshed(0, "the same history: no repeat");
+			const before = historyReads.length;
+			await list();
+			await list(device);
+			await settled();
+			assert.equal(historyReads.length, before, "teams.list never reads it");
+			assert.equal(teamsEvents().length, events, "and its replies send nothing");
+			answer = {};
+			await refreshed(1, "history cleared");
+			await refreshed(0, "still none");
+
+			// Ageing out, folded into the one timer, with and without saved wake-ups.
+			const deadline = now + 90_000;
+			answer = { digest: "private-digest-2", next: deadline };
+			await refreshed(1, "history with a deadline");
+			assert.deepEqual([...pending].map(({ delay }) => delay), [90_000], "with no saved wake-ups, one timer at the deadline");
+			assert.equal(await read().snapshot(Wakeups, context), undefined);
+			let launches = 0;
+			defineWakeKind("test-history-fold", { ...checkKind, isCheck: false, carriesOutsideText: false, run: async () => { ++launches; return { found: [] }; } });
+			const later = now + 300_000;
+			const wake = await commit(async (tx) => {
+				const { wakeup } = await saveWakeupIn(tx, { ...draft, kind: "test-history-fold" });
+				assert.ok(wakeup.allowed);
+				(await tx.doc(Wakeups)).items[wakeup.id]!.nextRunAt = later;
+				return wakeup;
+			});
+			await runtime.refresh();
+			await settled();
+			assert.deepEqual([...pending].map(({ delay }) => delay), [90_000], "the earlier of the deadline and the wake-up");
+			events = teamsEvents().length;
+			published = cut.length;
+			for (const next of [now, now - 1, Infinity, Number.NaN]) {
+				answer = { digest: "private-digest-2", next };
+				await refreshed(0, `a deadline of ${next} is none`);
+				assert.deepEqual([...pending].map(({ delay }) => delay), [300_000], `${next}: only the wake-up's timer`);
+			}
+			answer = { digest: "private-digest-2", next: deadline };
+			await refreshed(0, "the deadline again");
+			const expiry = [...pending][0]!;
+			assert.equal(expiry.delay, 90_000);
+			now = deadline;
+			answer = {};
+			const last = teamsEvents().at(-1);
+			pending.delete(expiry);
+			expiry.callback();
+			await settle(() => teamsEvents().length === events + 1, "the history ageing out sends the shared event");
+			events++;
+			assert.deepEqual(teamsEvents().at(-1), last);
+			await settled();
+			assert.equal(teamsEvents().length, events, "once");
+			assert.equal(cut.length, published, "and nothing for a device");
+			assert.equal(launches, 0, "the deadline dispatches nothing");
+			assert.equal((await read().snapshot(Wakeups, context))?.items[wake.id]?.lastRun, null);
+			assert.deepEqual([...pending].map(({ delay }) => delay), [later - deadline], "then the wake-up's own timer alone");
+			await commit(async (tx) => { delete (await tx.doc(Wakeups)).items[wake.id]; });
+			await runtime.refresh();
+			await settled();
+			assert.equal(pending.size, 0);
+			events = teamsEvents().length;
+			published = cut.length;
+
+			// A read overtaken by a later one gives nothing, even when it read a change.
+			let release!: () => void;
+			gate = new Promise((resolve) => { release = resolve; });
+			const overtaken = runtime.refresh();
+			await refreshed(0, "the later read: no history");
+			answer = { digest: "private-digest-stale" };
+			const readsBefore = historyReads.length;
+			release();
+			await overtaken;
+			assert.equal(historyReads.length, readsBefore + 1, "the overtaken read did read the change");
+			await settled();
+			assert.equal(teamsEvents().length, events, "an overtaken read forces nothing");
+			await refreshed(1, "the change, read by a current refresh");
+
+			// A failed read: invalidation and the retry as before; the known digest is kept for the next good read.
+			const errors = engineLog.length;
+			historyFails = true;
+			await runtime.refresh();
+			await settled();
+			assert.equal(runtime.views(), undefined);
+			assert.deepEqual(engineLog.slice(errors), ["Could not read the wake-up views."]);
+			assert.deepEqual([...pending].map(({ delay }) => delay), [60_000], "the retry");
+			assert.equal(teamsEvents().length, events, "a failed read forces nothing");
+			historyFails = false;
+			await runtime.refresh();
+			await settled();
+			assert.ok(proven(runtime.views()?.device.projects), "recovered");
+			assert.equal(teamsEvents().length, events, "the same digest after a failure forces nothing");
+			assert.equal(pending.size, 0, "the retry gone");
+			published = cut.length;
+			answer = {};
+			await refreshed(1, "cleared again");
+
+			const privateText = (value: unknown) => JSON.stringify(value ?? null).includes("private");
+			assert.equal([broadcasts, cut, runtime.views(), engineLog].some(privateText), false, "no digest or diagnostic anywhere");
+		} finally {
+			unwireHistory();
+		}
+		const readsSoFar = historyReads.length;
+		await runtime.refresh();
+		assert.equal(historyReads.length, readsSoFar, "unwired, nothing reads it");
+		wireMacHistory(reader)();
+		console.log("ok  a change of the Mac's private history alone, or its ageing out, sends the shared teams event once, and nothing else");
 		registerCommandWakeKind();
 		registerCommandCheckCards();
 		const card = await commit(async (tx) => {
