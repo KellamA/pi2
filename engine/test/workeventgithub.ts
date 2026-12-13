@@ -15,7 +15,7 @@ import { Projects, projects } from "../src/projects.ts";
 import { Agents, Library } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
-import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
+import { createWakeRunner, finishRunIn, type RunRequest } from "../src/wakeupruns.ts";
 import { saveWakeupIn, wakeKind, Wakeups } from "../src/wakeups.ts";
 import { wakes, Wakes } from "../src/wakes.ts";
 import type { WorkWakeSpec } from "../src/workeventdelta.ts";
@@ -134,7 +134,7 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 		const { wakeup: wake } = await commit((tx) => saveWakeupIn(tx, {
 			...scope, kind: "work", title: "PRIVATE_WAKE_TITLE", words: "PRIVATE_WORDS", spec, every: 5, on: true, tell: "fired",
 		}));
-		const run = async (request = wake) => {
+		const run = async (request: RunRequest = wake) => {
 			const reserved = await runner.reserve(request);
 			assert.ok(reserved.ok, JSON.stringify(reserved));
 			assert.deepEqual(await runner.dispatch(reserved.ticket), { ok: true });
@@ -312,9 +312,12 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			batch(from, bName, home);
 			assert.deepEqual(await events(), [], "do not deliver a poll across folder drift");
 			const rejected = await work();
-			assert.equal(rejected?.lastRun?.outcome, "failed");
-			assert.equal(rejected?.revision, wakeup.revision);
-			assert.deepEqual(rejected?.allowed, wakeup.allowed);
+			assert.ok(rejected);
+			assert.deepEqual(rejected.lastRun, { at: now, outcome: "failed", why: "The check could not finish." });
+			assert.equal(rejected.failures, 1);
+			assert.equal(rejected.nextRunAt, now + 5 * 60_000);
+			assert.equal(rejected.revision, wakeup.revision);
+			assert.deepEqual(rejected.allowed, wakeup.allowed);
 			const afterDrift = await history();
 
 			// Restore the original binding before another launch, still without editing the wake-up.
@@ -322,6 +325,7 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			advance();
 			keep();
 			await run(wakeup);
+			assert.equal((await work())?.failures, 0, "the first complete poll after return clears the failure");
 			const afterReturn = await events();
 			advance();
 			issues[historical] = item(bName, 20);
@@ -399,11 +403,13 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			assert.ok(before.workSeen.labels.includes('["issue",7,"LA_original"]'), "history includes the last complete label snapshot");
 			assert.deepEqual(await arrivals(ids.current), []);
 
-			advance();
+			const due = (await work())?.nextRunAt;
+			assert.ok(due);
+			now = due;
 			issues[oldIssue] = item(bName, 30); // Reopening old work must not wake the fresh conversation.
 			issues.push(item(bName, 31));
 			const from = calls().length;
-			const gate = hold("start-fresh"), polling = run(wakeup);
+			const gate = hold("start-fresh"), polling = run({ ...wakeup, due });
 			let fresh: number;
 			try {
 				await gate.entered();
@@ -411,17 +417,30 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 				assert.notEqual(fresh, ids.current);
 				const row = (await read().snapshot(Teams, context))?.projects[projectId]?.teams[team];
 				assert.deepEqual([row?.conversation, row?.lead, row?.earlier.at(-1)], [fresh, lead, ids.current]);
-			} finally { gate.release(); await polling; }
+			} finally {
+				advance(); // Rejection schedules from completion, not the old due time.
+				gate.release();
+				await polling;
+			}
 			batch(from, bName, cwd);
 			const discarded = { history: await history(), old: await arrivals(ids.current), fresh: await arrivals(fresh) };
-			assert.equal((await work())?.revision, wakeup.revision);
-			assert.deepEqual((await work())?.allowed, wakeup.allowed, "Start Fresh does not reapprove the work list");
+			const rejected = await work();
+			assert.ok(rejected);
+			assert.deepEqual(rejected.lastRun, { at: now, outcome: "failed", why: "The check could not finish." });
+			assert.equal(rejected.failures, 1);
+			assert.equal(rejected.nextRunAt, now + 5 * 60_000);
+			assert.equal(rejected.heldDue, undefined);
+			assert.equal(rejected.revision, wakeup.revision);
+			assert.deepEqual(rejected.allowed, wakeup.allowed, "Start Fresh does not reapprove the work list");
+			assert.deepEqual(await runner.reserve({ ...wakeup, due }), { ok: false, why: "changed" }, "the old occurrence is spent");
 
-			advance();
+			now = rejected.nextRunAt;
 			keep();
-			await run(wakeup);
+			await run({ ...wakeup, due: now });
 			batch(from + 4, bName, cwd);
-			const next = { outcome: (await work())?.lastRun?.outcome, old: await arrivals(ids.current), fresh: await arrivals(fresh) };
+			const resumed = await work();
+			assert.equal(resumed?.failures, 0, "the next successful occurrence clears the failure");
+			const next = { outcome: resumed?.lastRun?.outcome, old: await arrivals(ids.current), fresh: await arrivals(fresh) };
 			advance();
 			await run(wakeup);
 			const notice = { conversation: fresh, workEvents: [{ kind: "itemOpened", list, number: 31, author: "unknown" }] };
@@ -430,6 +449,30 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 				next: { outcome: "found", old: [], fresh: [notice] },
 				repeated: "nothing", queued: [notice],
 			});
+
+			const retained = await history(), waiting = await arrivals(fresh);
+			const count = calls().length;
+			advance();
+			issues.push(item(bName, 32));
+			const missing = hold("missing-current"), late = run(wakeup);
+			const setCurrent = (conversation: number | null) => commit(async (tx) => {
+				(await tx.doc(Teams)).projects[projectId]!.teams[team]!.conversation = conversation;
+			});
+			try {
+				await missing.entered();
+				await setCurrent(null); // The claimed poll no longer has a current conversation to deliver to.
+			} finally {
+				missing.release();
+				try { await late; } finally { await setCurrent(fresh); }
+			}
+			batch(count, bName, cwd);
+			const withoutCurrent = await work();
+			assert.deepEqual(withoutCurrent?.lastRun, { at: now, outcome: "failed", why: "The check could not finish." });
+			assert.equal(withoutCurrent?.failures, 1);
+			assert.equal(withoutCurrent?.nextRunAt, now + 5 * 60_000);
+			assert.deepEqual(await history(), retained);
+			assert.deepEqual(await arrivals(ids.current), []);
+			assert.deepEqual(await arrivals(fresh), waiting, "the discarded poll does not disturb committed arrivals");
 		});
 	} finally {
 		if (previous === undefined) delete process.env.PI2_GH;
