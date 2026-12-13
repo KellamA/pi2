@@ -90,11 +90,11 @@ import {
 	type WorkRef,
 } from "./teams.ts";
 import { type AgentProfile, Agents, Library, type Meta, runsAs } from "./state.ts";
-import type { TeamWorkDoc } from "./teamwork.ts";
+import { TeamWork } from "./teamwork.ts";
 import { checkTeamWorkIn } from "./teamworkpolicy.ts";
 import { wakeTargetIn } from "./wakeadmission.ts";
 import { reloadWakes, wakeUp, Wakes } from "./wakes.ts";
-import { Work, type WorkDoc, type WorkState } from "./work.ts";
+import { Work, type WorkState } from "./work.ts";
 
 // ---- Entries
 
@@ -563,16 +563,14 @@ export type TeamWorkSnapshot = {
 	counts: Record<"open" | HeldWorkState, number>;
 	held: { ref: WorkRef; state: HeldWorkState; agent: string | null }[];
 };
-type LocalWorkStateSource = { projectWork?: Readonly<WorkDoc>; teamWork?: Readonly<TeamWorkDoc> };
 
 /**
- * Inert status of the exact effective local list (the list above a watcher). Only pass backing documents already
- * available in this transaction, with no work changes staged: localWork.listIn opens a missing document, and neither
- * a published mirror nor a snapshot taken outside this transaction proves what is here. No source means no status.
+ * Inert status of the exact effective local list (the list above a watcher). Once proven, read only its backing
+ * singleton, including staged writes. A missing singleton is empty; a failed or malformed read is unknown.
  */
-export async function teamWorkIn(tx: Tx, conversationId: number, source?: LocalWorkStateSource): Promise<TeamWorkSnapshot | undefined> {
+export async function teamWorkIn(tx: Tx, conversationId: number): Promise<TeamWorkSnapshot | undefined> {
 	const site = await teamStateReceiverIn(tx, conversationId);
-	if (site === undefined || source === undefined) return;
+	if (site === undefined) return;
 	const { projectId, team, lead, watcher, entry } = site;
 	try {
 		const meta = (await tx.doc(Library)).conversations[conversationId];
@@ -586,11 +584,13 @@ export async function teamWorkIn(tx: Tx, conversationId: number, source?: LocalW
 			list !== `pi2:${owner}` || await listOwner(list, tx) !== owner) return;
 		const top = owner === projectId;
 		if (!list.startsWith(top ? "pi2:p-" : "pi2:t-")) return;
-		const lists = stateRecord(top ? source.projectWork?.projects : source.teamWork?.lists);
-		if (lists === undefined) return;
-
 		const counts = { open: 0, in_progress: 0, waiting: 0, blocked: 0 };
 		const held: TeamWorkSnapshot["held"] = [];
+		// Acquiring a missing singleton with `doc` would create it.
+		if (!(top ? await tx.hasDoc(Work) : await tx.hasDoc(TeamWork))) return { list, counts, held };
+		const lists = stateRecord(top ? (await tx.doc(Work)).projects : (await tx.doc(TeamWork)).lists);
+		if (lists === undefined) return;
+
 		const key = top ? owner : list;
 		// A known local list does not get its own row until its first filing.
 		if (!Object.hasOwn(lists, key)) return { list, counts, held };
