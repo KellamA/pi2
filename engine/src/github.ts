@@ -75,7 +75,13 @@ import { git } from "./worktrees.ts";
 export type Repository = { owner: string; name: string };
 type IntentState = "pending" | "done" | "failed" | "unknown";
 type CheckedOrigin = { projectId: string; list: string; owner: string };
-export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown; settled?: number; receipted?: true; origin?: CheckedOrigin; observationOnly?: true };
+/**
+ * A checked create's own direct answer, kept privately on its done intent and pruned with it: the repository, kind and
+ * number GitHub's reply named, and whether the intent's explicit actor was the person or an agent. Never made by a look,
+ * a recovery, a marker, a default or a settlement; `recordedGithubAuthor` alone reads it.
+ */
+type CreatedEvidence = { repository: Repository; kind: "issue" | "pull"; number: number; author: "person" | "agent" };
+export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown; settled?: number; receipted?: true; origin?: CheckedOrigin; observationOnly?: true; created?: CreatedEvidence };
 type GithubEntry = {
 	repository: Repository;
 	intents: Record<string, Intent>;
@@ -1608,15 +1614,71 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 	}
 }
 
-/** Mark intent `id` of the project; done keeps what it made, and a pull request's opener (3.11). */
-async function mark(site: JournalSite, id: string, state: IntentState, result?: unknown, still?: (tx: Tx) => Promise<void>): Promise<void> {
+const CREATED_KIND: Partial<Record<WriteKind, CreatedEvidence["kind"]>> = { "issue.create": "issue", "pr.create": "pull" };
+
+/**
+ * The evidence a checked create's own successful command gives, or nothing: its reply must name, on github.com, the
+ * site's repository, the intent's kind and the number it answered, and the stored pending intent must name its actor.
+ */
+function directEvidence(site: JournalSite, intent: Intent, result: unknown): CreatedEvidence | undefined {
+	const kind = CREATED_KIND[intent.action];
+	if (!isChecked(site) || kind === undefined || intent.state !== "pending" || intent.observationOnly === true || intent.origin === undefined) return undefined;
+	const by = intent.args.by as Record<string, unknown> | null | undefined;
+	const author = by?.kind === "person" ? "person"
+		: by?.kind === "agent" && typeof by.agentId === "string" && by.agentId !== "" && Number.isSafeInteger(by.conversationId) ? "agent" : undefined;
+	const { number, url } = (result ?? {}) as { number?: unknown; url?: unknown };
+	if (author === undefined || typeof url !== "string" || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) return undefined;
+	const link = URL.parse(url);
+	const path = link?.origin === "https://github.com" && link.search === "" && link.hash === "" ? /^\/([^/]+)\/([^/]+)\/(issues|pull)\/([1-9]\d*)$/.exec(link.pathname) : null;
+	if (path === null || path[3] !== (kind === "issue" ? "issues" : "pull") || Number(path[4]) !== number) return undefined;
+	if (!sameRepository({ owner: path[1]!, name: path[2]! }, site.repository)) return undefined;
+	return { repository: copy(site.repository), kind, number, author };
+}
+
+export type RecordedAuthor = "person" | "agent" | "unknown";
+
+/**
+ * Who pi²'s own record says opened issue or pull request `number` of a checked list, for later snapshot code: "person"
+ * or "agent" only from a direct create's evidence of that exact list, owner, repository, kind and number, else
+ * "unknown". Inert: it reads the document it is given and nothing else.
+ */
+export function recordedGithubAuthor(doc: GithubDoc, ref: Readonly<{ projectId: string; list: string; owner: string; repository: Repository; kind: "issue" | "pull"; number: number }>): RecordedAuthor {
+	const { projectId, list, owner, repository, kind, number } = ref;
+	if (!Number.isSafeInteger(number) || number < 1 || (kind !== "issue" && kind !== "pull")) return "unknown";
+	const own = <T>(records: Record<string, T> | undefined, key: string) => records !== undefined && Object.hasOwn(records, key) ? records[key] : undefined;
+	const project = own(own(doc.projects, projectId)?.checked, list);
+	const team = own(doc.lists, list);
+	const entries = [
+		project !== undefined && `gh:${repoName(project.repository)}` === list ? project : undefined,
+		team !== undefined && team.projectId === projectId && team.owner === owner ? team : undefined,
+	].filter((entry) => entry !== undefined && sameRepository(entry.repository, repository));
+	const origin: CheckedOrigin = { projectId, list, owner };
+	const authors = new Set<RecordedAuthor>();
+	for (const entry of entries) {
+		for (const intent of Object.values(entry!.intents)) {
+			const created = intent.created;
+			if (created === undefined || intent.state !== "done" || !sameOrigin(intent.origin, origin) || CREATED_KIND[intent.action] !== kind) continue;
+			if (created.kind !== kind || created.number !== number || (intent.result as { number?: unknown } | undefined)?.number !== number || !sameRepository(created.repository, repository)) continue;
+			if (created.author === "person" || created.author === "agent") authors.add(created.author);
+		}
+	}
+	return authors.size === 1 ? [...authors][0]! : "unknown";
+}
+
+/**
+ * Mark intent `id` of the project; done keeps what it made, and a pull request's opener (3.11). `direct` says the
+ * result is the write's own successful answer, not a look's or a settlement's: only then is it kept as evidence.
+ */
+async function mark(site: JournalSite, id: string, state: IntentState, result?: unknown, still?: (tx: Tx) => Promise<void>, direct?: true): Promise<void> {
 	await commit(async (tx) => {
 		if (still !== undefined) await still(tx);
 		const entry = isChecked(site) ? entryOf(await githubIn(tx), site) : await entryIn(tx, site);
 		const intent = intentOf(entry, site, id);
 		if (entry === undefined || intent === undefined) return;
+		const created = direct === true && state === "done" ? directEvidence(site, intent, result) : undefined;
 		intent.state = state;
 		if (result !== undefined) intent.result = copy(result);
+		if (created !== undefined) intent.created = created;
 		if (state === "done" && intent.action === "pr.create" && typeof intent.args.openedBy === "number") {
 			const number = (result as { number?: number } | undefined)?.number;
 			if (typeof number === "number" && Number.isSafeInteger(number)) {
@@ -1702,7 +1764,7 @@ async function run(site: JournalSite, intent: Intent, check?: WriteCheck): Promi
 	try {
 		const result = await perform(site, intent.action, intent.args);
 		wrote = true;
-		await mark(site, intent.id, "done", result);
+		await mark(site, intent.id, "done", result, undefined, isChecked(site) ? true : undefined);
 		return result;
 	} catch (error) {
 		const checked = isChecked(site);

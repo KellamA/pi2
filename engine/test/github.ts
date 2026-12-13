@@ -20,7 +20,7 @@ import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { Handoffs } from "../src/teamtool.ts";
-import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type Intent, issueItem, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, type RetainedRefCheck, readGithubList, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
+import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type Intent, issueItem, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, type RetainedRefCheck, readGithubList, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -2200,6 +2200,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		await reconcileGithubList(liveB, "active");
 		assertCommands(from, [issueLook], ownerFolder);
 		assert.deepEqual((await bEntry())?.intents[intentId("once", "issue.create")]?.result, { number: 9, url: `https://github.com/${bName}/issues/9` });
+		assert.equal((await bEntry())?.intents[intentId("once", "issue.create")]?.created, undefined, "a look's find is no direct evidence");
+		assert.equal(recordedGithubAuthor(await journal(), { projectId: top, list: bList, owner, repository: bRepo, kind: "issue", number: 9 }), "unknown");
 		assert.deepEqual(repos()[bName]!.issues.map((issue) => issue.title), ["B", "Made in B"]);
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
 		step("crash after B takes a write recovers its marker once, with no command against A");
@@ -2531,6 +2533,66 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assertCommands(from, [["issue", "create", "--repo", bName, "--title", raceTitle, "--body", bodyFor(raceTitle, "reservation", "issue.create")]], ownerFolder);
 		assert.equal(repos()[bName]!.issues.filter((issue) => issue.title === raceTitle).length, 1);
 		step("background recovery and same-call replay defer to the reserved admission");
+
+		{
+			const bBefore = repos()[bName]!, ledgerBefore = new Set(Object.keys((await bEntry())!.intents));
+			const authorOf = async (kind: "issue" | "pull", number: number, ref: object = {}) =>
+				recordedGithubAuthor(await journal(), { projectId: top, list: bList, owner, repository: bRepo, kind, number, ...ref });
+			const evidence = async (seed: string, action: string) => (await bEntry())?.intents[intentId(seed, action)]?.created;
+			assert.equal(await evidence("reservation", "issue.create"), undefined, "no actor, no evidence");
+			assert.equal(await authorOf("issue", 10), "unknown");
+			const made = [
+				["issue.create", "direct-agent", { title: "Direct by agent", body: "Direct by agent", by: bAuthor }, 11],
+				["issue.create", "direct-person", { title: "Direct by person", body: "Direct by person", by: { kind: "person" } }, 12],
+				["pr.create", "direct-pull", { title: "Direct pull", body: "Direct pull", head: "direct-b", base: "main", openedBy: 202, by: bAuthor }, 13],
+				["issue.create", "no-agent-id", { title: "No agent id", body: "No agent id", by: { kind: "agent", conversationId: 202 } }, 14],
+				["issue.create", "watcher", { title: "Watcher", body: "Watcher", by: { kind: "watcher", agentId: "w", conversationId: 5 } }, 15],
+				["pr.create", "pull-no-actor", { title: "No actor", body: "No actor", head: "direct-c", base: "main", openedBy: 202 }, 16],
+			] as const;
+			for (const [action, seed, args] of made) assert.equal(await writeResult(action, args, seed, "original"), "done");
+			for (const [action, seed, , number] of made) {
+				const kind = action === "pr.create" ? "pull" : "issue";
+				assert.deepEqual((await bEntry())?.intents[intentId(seed, action)]?.result, { number, url: `https://github.com/${bName}/${kind === "pull" ? "pull" : "issues"}/${number}` });
+			}
+			assert.deepEqual(await evidence("direct-agent", "issue.create"), { repository: bRepo, kind: "issue", number: 11, author: "agent" });
+			assert.deepEqual(await evidence("direct-person", "issue.create"), { repository: bRepo, kind: "issue", number: 12, author: "person" });
+			assert.deepEqual(await evidence("direct-pull", "pr.create"), { repository: bRepo, kind: "pull", number: 13, author: "agent" });
+			for (const [seed, action] of [["no-agent-id", "issue.create"], ["watcher", "issue.create"], ["pull-no-actor", "pr.create"]]) assert.equal(await evidence(seed!, action!), undefined, seed);
+			assert.deepEqual([await authorOf("issue", 11), await authorOf("issue", 12), await authorOf("pull", 13), await authorOf("issue", 14), await authorOf("issue", 15), await authorOf("pull", 16)],
+				["agent", "person", "agent", "unknown", "unknown", "unknown"]);
+			assert.deepEqual([await authorOf("pull", 11), await authorOf("issue", 13), await authorOf("issue", 17), await authorOf("issue", 0), await authorOf("issue", 11.5)], ["unknown", "unknown", "unknown", "unknown", "unknown"], "wrong kind or number");
+			assert.deepEqual([await authorOf("issue", 11, { owner: inherits }), await authorOf("issue", 11, { projectId: foreign }), await authorOf("issue", 11, { list: aList }),
+				await authorOf("issue", 11, { repository: attached.repository }), await authorOf("issue", 11, { repository: { owner: "EXAMPLE", name: "List-B" } })],
+				["unknown", "unknown", "unknown", "unknown", "agent"], "exact list, owner and repository; GitHub's names ignore case");
+			// A marker copied into another item, and the listing's default or marker-read filer, never become evidence.
+			const copied = repos()[bName]!.issues.find((issue) => issue.number === 11)!;
+			changeStandIn((whole) => { whole.repos[bName].issues.push({ ...copied, number: 90, title: "Copied", url: `https://github.com/${bName}/issues/90` }); });
+			await readGithubList(await resolve(bList), true);
+			assert.deepEqual(buckets()[bName].issues.find((issue: any) => issue.id === 90).filedBy, bAuthor);
+			assert.equal(await authorOf("issue", 90), "unknown");
+			assert.equal(await authorOf("issue", 14), "unknown");
+			assert.ok(!disk().includes("\"created\":"), "the evidence stays out of the listing");
+			// Recorded only on the direct path: an evidence-shaped record of another origin or number, or a legacy one, is not read.
+			await seedLedger((entry) => {
+				const one = entry.intents[intentId("direct-agent", "issue.create")]!;
+				entry.intents.otherOwner = { ...one, id: "otherOwner", origin: { ...bOrigin, owner: inherits }, result: { number: 50 }, created: { ...one.created!, number: 50 } };
+				entry.intents.wrongNumber = { ...one, id: "wrongNumber", result: { number: 52 }, created: { ...one.created!, number: 51 } };
+				const { created: _created, ...legacy } = one;
+				entry.intents.legacy = { ...legacy, id: "legacy", result: { number: 53 } };
+				entry.intents.pendingOne = { ...one, id: "pendingOne", state: "pending", result: { number: 54 }, created: { ...one.created!, number: 54 } };
+				entry.intents.asPull = { ...one, id: "asPull", result: { number: 55 }, created: { ...one.created!, kind: "pull", number: 55 } };
+				entry.intents.twice = { ...one, id: "twice", created: { ...one.created!, author: "person" } };
+			});
+			assert.deepEqual([await authorOf("issue", 50), await authorOf("issue", 51), await authorOf("issue", 52), await authorOf("issue", 53), await authorOf("issue", 54), await authorOf("pull", 55), await authorOf("issue", 11)],
+				["unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown"]);
+			const flatDoc: GithubDoc = { projects: { [top]: { repository: bRepo, openedBy: {}, intents: { flat: { id: "flat", action: "issue.create", args: { by: bAuthor }, at: 1, state: "done", result: { number: 11 } } } } } };
+			assert.equal(recordedGithubAuthor(flatDoc, { projectId: top, list: bList, owner, repository: bRepo, kind: "issue", number: 11 }), "unknown", "old flat records give nothing");
+			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledgerBefore.has(id)) delete entry.intents[id]; });
+			changeStandIn((whole) => { whole.repos[bName] = bBefore; });
+			await readGithubList(await resolve(bList), true);
+			assert.equal(await authorOf("issue", 11), "unknown", "pruned with its intent");
+		}
+		step("a direct checked create keeps its own reply and explicit actor as private evidence; nothing else does");
 
 		await setTeam((row) => { row.list = "above"; }, inherits);
 		await setProject((row) => { row.repository = attached.repository; });
