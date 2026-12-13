@@ -20,13 +20,14 @@ import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { Handoffs } from "../src/teamtool.ts";
-import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type GithubOpenRead, type GithubWorkSnapshot, githubWorkSiteDigestIn, type Intent, issueItem, openObservation, pullOf, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, pullLines, type RetainedRefCheck, readGithubList, readGithubOpen, readGithubWorkSnapshot, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
+import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type GithubOpenRead, type GithubWorkSnapshot, githubWorkSiteDigestIn, type Intent, issueItem, openObservation, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, pullLines, type RetainedRefCheck, readGithubList, readGithubOpen, readGithubWorkSnapshot, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
 import { listNow, TEAM_SWITCHES, teams, Teams, type Team } from "../src/teams.ts";
 import { type Call, type PullAction, workReceiptOf } from "../src/work.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
+import { pullOf } from "../src/github.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
 const ghFolder = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
@@ -1268,6 +1269,23 @@ try {
 	assert.ok(!interrupted.issue().labels.some((label: any) => label.name === "in progress"));
 	assert.equal(interrupted.issue().comments.length, interrupted.before.comments.length + 1);
 	step("a finish restarted after its own Done comment removes the status label and closes without posting twice");
+
+	// Its Done changed on GitHub before the replay, keeping its marker and address: not its own any more, so not left out
+	// to admit the finish, which ends the hold and is refused (#1624).
+	const changed = await afterDone("Restart after the Done changed");
+	changeStandIn((whole) => {
+		const done = whole.repos["example/widgets"].issues.find((one: any) => one.number === changed.number).comments.at(-1);
+		done.body = done.body.replace("Done.** Restart after the Done changed", "Done.** Restart after the Done changed, and edited");
+	});
+	const doneUrl = changed.issue().comments.at(-1).url;
+	await restartFinish();
+	const changedResult = await client.until("the resumed finish answered", changed.result);
+	refusal(changedResult, /it was taken outside the work tool/);
+	assert.equal(changed.issue().state, "OPEN");
+	assert.ok(changed.issue().labels.some((label: any) => label.name === "in progress"));
+	assert.equal(changed.issue().comments.length, changed.before.comments.length + 1, "nothing posted again");
+	assert.deepEqual([changed.issue().comments.at(-1).url, /, and edited\n\n<!-- pi2:[0-9a-f]{16} -->$/.test(changed.issue().comments.at(-1).body)], [doneUrl, true]);
+	step("a finish replayed after its Done was changed at the same address and marker is not admitted by it");
 
 	await closeWork(true);
 	const outcomes = [];

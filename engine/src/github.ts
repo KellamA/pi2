@@ -2187,9 +2187,10 @@ function beforeFinish(site: JournalSite, issue: GhIssue, by: Who, call: Call, in
 	const own = (intent: Intent | undefined) => intent !== undefined && (intent.state === "done" || intent.state === "pending") && intent.args.call === keys.call && intent.args.number === issue.number;
 	if (!own(done) || done?.action !== "issue.comment" || done.args.role !== "done" || by.kind !== "agent" || writer?.kind !== "agent" || writer.agentId !== by.agentId || writer.conversationId !== by.conversationId) return issueItem(issue, intents);
 	const comments = issue.comments ?? [];
-	// Its own Done is found as every read finds pi²'s comments (#1624).
+	// Its own Done is found as every read finds pi²'s comments (#1624), and only with the text it posted: one changed
+	// since, even at the same address, is not left out to admit the finish.
 	const parsed = parseComments(comments, intents, "issue", issue.number);
-	const index = parsed.findIndex((comment) => comment.intent?.id === done.id);
+	const index = parsed.findIndex((comment, i) => comment.intent?.id === done.id && comments[i]!.body === done.args.body);
 	if (index < 0 || parsed.slice(index + 1).some(({ role, text }) => role === "take" || role === "release" || role === "done" || role === "dropped" || text.startsWith("**Done.**"))) return issueItem(issue, intents);
 	const withoutDone = { ...issue, comments: comments.filter((_, i) => i !== index) };
 	const labels = issue.labels ?? [];
