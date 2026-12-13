@@ -15,7 +15,8 @@ import { Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
 import { arrivedIn, arriveIn, WAKE_ENTRY, wakeMarker, wakes, Wakes } from "../src/wakes.ts";
 import { createWakeRunner, finishRunIn, type RunTicket } from "../src/wakeupruns.ts";
-import { defineWakeKind, saveWakeupIn, shownOf, wakeKind, Wakeups, type WakeDraft, type WakeUp } from "../src/wakeups.ts";
+import { saveWakeup } from "../src/wakeuprequests.ts";
+import { defineWakeKind, disallowWakeups, saveWakeupIn, shownOf, wakeKind, Wakeups, type WakeDraft, type WakeUp } from "../src/wakeups.ts";
 import type { WorkSnapshot } from "../src/workeventdelta.ts";
 import { registerWorkWakeKind, type WorkWakeSource } from "../src/workevents.ts";
 import { lead, projectId, projectIn, scope, team, teamIn, withWakeStore } from "./wakefixtures.ts";
@@ -254,6 +255,61 @@ test("50 committed work arrivals turn the wake-up off and still drain in order a
 	assert.doesNotMatch(JSON.stringify([queued, f.published, f.logs, placed]), /PRIVATE_/);
 	await (await f.read().conversation(chat(f.id), context))!.abort(context);
 }));
+
+for (const change of ["an explicit off save", "lifecycle disallow"] as const) {
+	test(`${change} retires a held committed work batch across restart`, () => fixture(async (f) => {
+		const wake = await f.save();
+		await f.dispatch(await f.reserve(wake));
+		await f.limit(5);
+		f.setObservation(async () => { f.spend(10); return { state: "complete", rows: [issue(31)] }; });
+		const key = await f.dispatch(await f.reserve(wake));
+		const reads = f.launches;
+		const other = { key: "background:unrelated", kind: "background", ref: "unrelated", label: "background command", ended: "exited", text: "Unrelated result." } as const;
+		await f.commit((tx) => arriveIn(tx, f.id, other));
+		await f.boot();
+		const held = await until(f.queue, (queue) => queue.length === 2 && queue.every((item) => item.placementHold?.why === "limit"),
+			"the committed work batch and unrelated arrival wait for the project limit");
+		assert.deepEqual(held.map(({ key }) => key), [key, other.key]);
+		assert.deepEqual(held[0]?.workEvents, [{ kind: "itemOpened", list, number: 31, author: "unknown" }]);
+		assert.deepEqual((await f.seen(wake))?.opened, { issue: [[31, 31]], pull: [] });
+		assert.deepEqual((await f.read().snapshot(slots, context))?.items, {}, "the work poll already committed");
+		assert.deepEqual(await f.wakeEntries(), []);
+		const on = await f.row(wake);
+		assert.equal(on.on, true);
+		assert.ok(on.allowed);
+
+		const save = (on: boolean) => saveWakeup({ changeAndCancel: f.runner.changeAndCancel, putCardIn: () => assert.fail("a person's work-list save has no card") },
+			{ provePerson: () => true }, { wakeup: { ...draft, id: wake.id, on } });
+		if (change === "an explicit off save") assert.deepEqual(await save(false), { id: wake.id, asking: null });
+		else await f.runner.changeAndCancel((tx) => disallowWakeups(tx, team, "Allow this wake-up again."));
+		const off = await f.row(wake);
+		assert.equal(off.on, false);
+		assert.equal(off.allowed, null);
+		assert.equal(off.nextRunAt, null);
+		assert.ok(off.revision > on.revision);
+		// Unlike the ceiling or a preview hold, a disable requiring fresh approval cannot give the old batch (§15.8).
+		assert.deepEqual(await f.queue(), held.slice(1), "revocation retires only the old work batch");
+
+		await f.reopen();
+		assert.deepEqual(await f.row(wake), off);
+		assert.deepEqual(await f.queue(), held.slice(1));
+		f.spend(0);
+		assert.deepEqual(await f.runner.reserve(off), { ok: false, why: "off" });
+		await f.boot();
+		const [placed] = await until(() => f.wakeEntries(), (entries) => entries.length > 0, "lifting the limit lets the unrelated arrival through");
+		assert.deepEqual(placed?.data, { items: [{ kind: other.kind, ref: other.ref, label: other.label, ended: other.ended }] });
+		assert.equal(placed?.model?.[0]?.content, head + other.text);
+		assert.equal(await f.entry(key), undefined);
+		await (await f.read().conversation(chat(f.id), context))!.abort(context);
+
+		assert.deepEqual(await save(true), { id: wake.id, asking: null });
+		assert.ok((await f.row(wake)).allowed, "an explicit new save authorizes only the new revision");
+		await arrivedIn(f.id);
+		assert.deepEqual(await f.queue(), []);
+		assert.deepEqual(await f.wakeEntries(), [placed], "resuming placement and turning back on do not replay old work");
+		assert.equal(f.launches, reads, "restart and placement do not poll the work list");
+	}));
+}
 
 test("Start fresh moves only the held committed work arrival, without resetting history", () => fixture(async (f) => {
 	const wake = await f.save();
