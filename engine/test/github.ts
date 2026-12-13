@@ -19,7 +19,7 @@ import { Changes } from "../src/changes.ts";
 import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, issueItem, observedGithubItemIn, prepareGithubItem, pull, readGithubList, readListing, reconcileGithubList, resolveGithubListIn } from "../src/github.ts";
+import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, issueItem, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, readGithubList, readListing, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -2618,6 +2618,71 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			if (renamed !== undefined) await readListing(renamed);
 		}
 		step("an observed case-only rename still prunes and saves the old flat spelling");
+
+		{
+			// B's ledger above was made by admitted writes on B's live binding: the one proof it was this project's team's.
+			const cName = "example/list-c", view = (number: number) => ["issue", "view", String(number), "--repo", bName, "--json", issueFields];
+			changeStandIn((whole) => {
+				const b7 = whole.repos[bName].issues.find((issue: { number: number }) => issue.number === 7);
+				Object.assign(b7, { title: "Retained B", state: "OPEN", labels: [] });
+				whole.repos[cName] = { ...empty(), issues: [{ ...b7, title: "C", url: `https://github.com/${cName}/issues/7` }] };
+			});
+			assert.equal((await journal()).lists?.[bList]?.owner, owner);
+			await refusedWithoutGh(bList, () => prepareRetainedGithubItem(top, bList, 7)); // Live: its live site alone reads it.
+			await setTeam((row) => { row.list = { owner: "example", name: "list-c" }; });
+			const from = calls().length, bytes = disk(), documents = JSON.stringify(await journal()), reply = JSON.stringify(aReply()), seeded = JSON.stringify(repos());
+			const observation = await prepareRetainedGithubItem(top, bList, 7);
+			assert.deepEqual(observation, { projectId: top, list: bList, number: 7, item: { title: "Retained B", state: "open" } });
+			assert.equal(await prepareRetainedGithubItem(top, bList, 999), undefined, "absent only on GitHub's own answer");
+			changeStandIn((whole) => { whole.fail = { kind: "unreachable", match: view(7).join(" ") }; });
+			try { await assert.rejects(prepareRetainedGithubItem(top, bList, 7), { kind: "unreachable" }); }
+			finally { clearGh(); }
+			const cwd = realpathSync(home);
+			assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args, cwd]), [[view(7), cwd], [view(999), cwd], [view(7), cwd]]);
+			await refusedWithoutGh(bList, () => resolve(bList));
+			step("after detach an old B reference reads B by its own repository in the data folder, never C or A, and is no live site");
+
+			const inCommit = <T>(run: (tx: Tx) => Promise<T>) => commit(async (tx) => {
+				const before = started();
+				try { return await run(tx); }
+				finally { assert.equal(started(), before, "no gh in the commit"); }
+			});
+			const ref = { list: bList, number: 7 };
+			assert.deepEqual(await inCommit((tx) => retainedGithubItemIn(tx, top, ref, observation!)), { title: "Retained B", state: "open" });
+			const others: [string, typeof ref][] = [[foreign, ref], [top, { list: bList, number: 8 }], [top, { list: `gh:${cName}`, number: 7 }], [top, { list: aliasList, number: 7 }]];
+			for (const [projectId, other] of others) {
+				assert.equal(await inCommit((tx): Promise<unknown> => retainedGithubItemIn(tx, projectId, other, observation!)), undefined, `${projectId} ${other.list} #${other.number}`);
+			}
+			assert.equal(await inCommit((tx) => retainedGithubItemIn(tx, top, ref, { ...observation! })), undefined, "a copy is not an observation");
+			assert.equal(Reflect.set(observation!, "list", aliasList), false);
+			assert.equal(await inCommit(async (tx) => observedGithubItemIn(tx, await resolveGithubListIn(tx, top, aliasList), observation!)), undefined, "nor a live site's");
+			step("a retained observation resolves in a commit for its exact reference only, with no gh");
+
+			for (const [projectId, list, number] of [[foreign, bList, 7], [top, "gh:Example/List-B", 7], [top, "gh:example/unseen", 7], [top, "__proto__", 7], [top, bList, 0], [top, bList, 1.5], [top, 7, 7], [{}, bList, 7]] as const) {
+				const before = started();
+				await assert.rejects(prepareRetainedGithubItem(projectId as string, list as string, number), GithubListRefusal, `${String(projectId)} ${String(list)} #${number}`);
+				assert.equal(started(), before, "no command started");
+			}
+			// A project change would start that project's first listing read here, so another team holds B instead.
+			await setTeam((row) => { row.list = bRepo; }, inherits);
+			await refusedWithoutGh(bList, () => prepareRetainedGithubItem(top, bList, 7));
+			assert.equal(await inCommit((tx) => retainedGithubItemIn(tx, top, ref, observation!)), undefined, "B is another team's live list now");
+			await setTeam((row) => { row.list = "above"; }, inherits);
+			step("an unseen, wrong-project, misspelt or malformed reference, or B live again, starts no command");
+
+			await setTeam((row) => { row.list = bRepo; });
+			assert.equal(await inCommit((tx) => retainedGithubItemIn(tx, top, ref, observation!)), undefined, "reattached, B is live again");
+			await setTeam((row) => { row.list = { owner: "example", name: "list-c" }; });
+			changeStandIn((whole) => { whole.block = { match: view(7).join(" "), when: "before", name: "retained-loss" }; });
+			const lost = assert.rejects(prepareRetainedGithubItem(top, bList, 7), GithubListRefusal);
+			try { await held("retained-loss"); await setTeam((row) => { row.list = bRepo; }); }
+			finally { letGo("retained-loss"); await lost; clearGh(); }
+			assert.equal(disk(), bytes, "no listing published");
+			assert.equal(JSON.stringify(await journal()), documents, "no intent, opener or ledger written");
+			assert.equal(JSON.stringify(aReply()), reply);
+			assert.equal(JSON.stringify(repos()), seeded, "no write on GitHub");
+			step("a reattachment in flight refuses the retained read; nothing is published or written");
+		}
 	} finally {
 		await harness.close(context);
 		if (previousGh === undefined) delete process.env.PI2_GH;

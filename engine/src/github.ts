@@ -44,7 +44,7 @@ import { earlierLeadIn, earlierLeadNow, SENT_BACK_TO_EARLIER, wireWorkState } fr
 import { limitError, limitRefusal } from "./projectlimits.ts";
 import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type Who } from "./projects.ts";
 import { Library } from "./state.ts";
-import { folderNow, type ItemFound, listsOf, Teams, type TeamsDoc, teamsUnder } from "./teams.ts";
+import { folderNow, type ItemFound, listOwner, listsOf, Teams, type TeamsDoc, teamsUnder } from "./teams.ts";
 import {
 	type Call,
 	checkWorkTransition,
@@ -846,13 +846,10 @@ export type GithubItemObservation = Readonly<{ projectId: string; list: string; 
 // Only an observation made here has a repository, and neither its identity nor its item can be edited.
 const observedRepositories = new WeakMap<GithubItemObservation, string>();
 
-/** Fetch one exact issue off the mutation line without publishing a listing row. */
-export async function prepareGithubItem(site: GithubListSite, number: number): Promise<GithubItemObservation | undefined> {
-	const current = await inListBinding(site, (current) => current);
-	const repository = repoName(current.repository);
-	let item: ItemFound | undefined;
+/** One exact issue of `repository`, read with nothing published: undefined only when GitHub says there is no such issue. */
+async function viewExactIssue(repository: string, number: number, cwd: string): Promise<ItemFound | undefined> {
 	try {
-		const issue = json<GhIssue>(await gh(["issue", "view", String(number), "--repo", repository, "--json", ISSUE_FIELDS], checkedFolder(current.cwd)));
+		const issue = json<GhIssue>(await gh(["issue", "view", String(number), "--repo", repository, "--json", ISSUE_FIELDS], checkedFolder(cwd)));
 		const url = typeof issue?.url === "string" ? URL.parse(issue.url) : null;
 		const link = url?.origin === "https://github.com" ? /^\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)$/.exec(url.pathname) : null;
 		if (issue?.number !== number || link?.[1]?.toLowerCase() !== repository.toLowerCase() || link?.[3] !== String(number)) {
@@ -864,13 +861,21 @@ export async function prepareGithubItem(site: GithubListSite, number: number): P
 				throw new GhOutputError("GitHub did not give the requested issue's title and state.");
 			}
 			const { title, state } = issueItem(issue, {});
-			item = Object.freeze({ title, state });
+			return Object.freeze({ title, state });
 		}
 	} catch (error) {
 		// A generic "not found" may be a failure to reach the repository, not an answer about this issue.
 		if (!(error instanceof GhError && error.kind === "refused" &&
 			/^GraphQL: Could not resolve to an issue(?: or pull request)? with the number of (\d+)\.(?: \(repository\.issue\))?$/i.exec(error.said)?.[1] === String(number))) throw error;
 	}
+	return undefined;
+}
+
+/** Fetch one exact issue off the mutation line without publishing a listing row. */
+export async function prepareGithubItem(site: GithubListSite, number: number): Promise<GithubItemObservation | undefined> {
+	const current = await inListBinding(site, (current) => current);
+	const repository = repoName(current.repository);
+	const item = await viewExactIssue(repository, number, current.cwd);
 	await inListBinding(site, () => {});
 	if (item === undefined) return undefined;
 	const { projectId, list } = bindingOf(current);
@@ -888,6 +893,53 @@ export async function observedGithubItemIn(tx: Tx, site: GithubListSite, observa
 		if (observation.projectId !== projectId || observation.list !== list || repository !== repoName(site.repository)) return undefined;
 		await checkListBindingIn(tx, site);
 		return observation.item;
+	} catch (error) {
+		if (!(error instanceof GithubListRefusal)) throw error;
+		return undefined;
+	}
+}
+
+// A team's earlier repository (15.6, "Every reference names its list"): read for an old reference, never a live site.
+// The proof that the list was this project's is its ledger in `lists`, which only an admitted write on the exact live
+// binding makes (`entryIn` beside `checkListBindingIn`, in one commit). It carries no write, listing or retargeting.
+type RetainedLocator = { projectId: string; list: string; owner: string; repository: string };
+const retainedObservations = new WeakMap<GithubItemObservation, string>();
+
+async function retainedLocatorIn(tx: Tx, projectId: unknown, list: unknown): Promise<RetainedLocator> {
+	// The mirror first, so that a commit never makes pi2.github for a read.
+	if (typeof projectId !== "string" || typeof list !== "string" || !Object.hasOwn(mirror.lists ?? {}, list)) throw new GithubListRefusal(list);
+	const lists = (await githubIn(tx)).lists ?? {};
+	const entry = Object.hasOwn(lists, list) ? lists[list] : undefined;
+	const projects = (await tx.doc(Projects)).projects;
+	const tree = await tx.doc(Teams);
+	const teams = tree.projects[projectId]?.teams ?? {};
+	const row = entry !== undefined && Object.hasOwn(teams, entry.owner) ? teams[entry.owner] : undefined;
+	if (entry?.projectId !== projectId || `gh:${repoName(entry.repository)}` !== list || !Object.hasOwn(projects, projectId) || projects[projectId]!.deletedAt !== undefined
+		|| tree.preview?.on !== true || row?.id !== entry.owner || row.projectId !== projectId) throw new GithubListRefusal(list);
+	// A list some project or team holds now is read through its live site alone.
+	if ((await listOwner(list, tx)) !== undefined) throw new GithubListRefusal(list);
+	return { projectId, list, owner: entry.owner, repository: repoName(entry.repository) };
+}
+
+/** No shipped caller yet: one exact issue of a list this project's team had, by its own repository, from the Mac. */
+export async function prepareRetainedGithubItem(projectId: string, list: string, number: number): Promise<GithubItemObservation | undefined> {
+	if (!Number.isSafeInteger(number) || number < 1) throw new GithubListRefusal(list);
+	const locator = await commit((tx) => retainedLocatorIn(tx, projectId, list));
+	// The data folder, not the team's folder, which may now be another repository's checkout.
+	const item = await viewExactIssue(locator.repository, number, engine!.home);
+	if (JSON.stringify(await commit((tx) => retainedLocatorIn(tx, projectId, list))) !== JSON.stringify(locator)) throw new GithubListRefusal(list);
+	if (item === undefined) return undefined;
+	const observation = Object.freeze({ projectId, list, number, item });
+	retainedObservations.set(observation, JSON.stringify(locator));
+	return observation;
+}
+
+/** The retained observation for exactly `ref` of `projectId`, while its locator still holds; no `gh` and no lookup by number. */
+export async function retainedGithubItemIn(tx: Tx, projectId: string, ref: Readonly<{ list: string; number: number }>, observation: GithubItemObservation): Promise<ItemFound | undefined> {
+	const key = retainedObservations.get(observation);
+	if (key === undefined || observation.projectId !== projectId || observation.list !== ref.list || observation.number !== ref.number) return undefined;
+	try {
+		return JSON.stringify(await retainedLocatorIn(tx, projectId, ref.list)) === key ? observation.item : undefined;
 	} catch (error) {
 		if (!(error instanceof GithubListRefusal)) throw error;
 		return undefined;
