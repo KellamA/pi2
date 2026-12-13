@@ -1,0 +1,62 @@
+{
+  "old": [
+    {"target":"p","field":"answerQuestions","before":false,"after":true},
+    {"target":"t","field":"withoutAsking.startAgents","before":false,"after":true},
+    {"target":"t","field":"withoutAsking.fileWork","before":true,"after":false},
+    {"target":"t","field":"withoutAsking.closeWork","before":false,"after":true},
+    {"target":"t","field":"withoutAsking.makeAgents","before":true,"after":false},
+    {"target":"t","field":"withoutAsking.addRules","before":false,"after":true},
+    {"target":"t","field":"withoutAsking.merge","before":true,"after":false},
+    {"target":"t","field":"withoutAsking.release","before":false,"after":true},
+    {"target":"t","field":"withoutAsking.passLimits","before":true,"after":false},
+    {"target":"t","field":"withoutAsking.answerQuestions","before":false,"after":true},
+    {"target":"t","field":"folder","before":null,"after":"/work/demo"},
+    {"target":"t","field":"folder","before":"/work/demo","after":null},
+    {"target":"t","field":"list","before":"above","after":"own"},
+    {"target":"t","field":"list","before":"own","after":{"owner":"example","name":"demo"}},
+    {"target":"t","field":"wakeAbove","before":false,"after":true},
+    {"target":"t","field":"wakeAbove","before":true,"after":false},
+    {"target":"t","field":"wakeAbove","before":null,"after":true},
+    {"target":"t","field":"lookOver","before":"person","after":"turn"},
+    {"target":"t","field":"lookOver","before":"turn","after":"person"},
+    {"target":"t","field":"startsFresh","before":null,"after":{"every":"day"}},
+    {"target":"t","field":"startsFresh","before":{"every":"day"},"after":{"every":"week"}},
+    {"target":"t","field":"startsFresh","before":{"every":"week"},"after":null},
+    {"target":"t","field":"watcherTools","before":[],"after":["reader"]},
+    {"target":"t","field":"watcherTools","before":["reader"],"after":[]},
+    {"target":"t","field":"sharedFiles","before":[],"after":[{"path":"README.md","readers":["t2"]}]},
+    {"target":"t","field":"sharedFiles","before":[{"path":"README.md","readers":["t2","t3"]}],"after":[{"path":"README.md","readers":["t3"]}]},
+    {"target":"t","field":"sharedFiles","before":[{"path":"README.md","readers":["t3"]}],"after":[]},
+    {"target":"t","field":"above","before":"p","after":"t2"},
+    {"target":"t","field":"lead","before":"a1","after":"a2"},
+    {"target":"t","field":"members","before":[{"agentId":"a1","teamId":"t"}],"after":[{"agentId":"a1","teamId":"t2"}]},
+    {"target":"t","field":"name","before":"Old","after":"New"},
+    {"target":"t","field":"mcpServers","before":["reader"],"after":[]},
+    {"target":"t","field":"paused","before":true,"after":false},
+    {"target":"t","field":"removedAt","before":1893456000000,"after":null},
+    {"target":"p","field":"depth","before":3,"after":4},
+    {"target":"p","field":"depth","before":4,"after":3}
+  ],
+  "marked": [
+    {"target":"t","field":"withoutAsking.merge","before":true,"after":false,"widens":true},
+    {"target":"t","field":"folder","before":null,"after":"/work/demo","widens":false},
+    {"target":"t","field":"withoutAsking.merge","before":true,"after":false,"widens":false},
+    {"target":"t","field":"name","before":"Old","after":"New","widens":false}
+  ],
+  "absent": [
+    {"target":"t","field":"withoutAsking.future","before":0,"after":1},
+    {"target":"t","field":"futureField","before":"old opaque value","after":"new opaque value"},
+    {"target":"t","field":"folder","before":null,"widens":true},
+    {"target":"t","field":"folder","after":"/work/demo"}
+  ],
+  "consequences": [
+    {"target":"t","field":"release","before":null,"after":{"id":"r1","teamId":"t","ref":{"list":"listA","number":7},"state":"pending"},"widens":false},
+    {"target":"t","field":"release","before":null,"after":{"id":"r2","teamId":"t","ref":{"list":"listB","number":8},"state":"released"}},
+    {"target":"t2","field":"release","before":null,"after":{"id":"r3","teamId":"t2","ref":{"list":"listB","number":9},"state":"unknown"}},
+    {"target":"t2","field":"release","before":null,"after":{"id":"r4","teamId":"t2","ref":{"list":"listB","number":10},"state":"failed"}},
+    {"target":"t2","field":"adoption","before":null,"after":{"sourceProject":"source","destinationProject":"p","kind":"folder","id":"files","from":"/source","to":"/destination"},"widens":false},
+    {"target":"t2","field":"adoption","before":null,"after":{"sourceProject":"source","destinationProject":"p","kind":"list","id":"listA","from":"source","to":"p"},"widens":false},
+    {"target":"t","field":"adoption","before":null,"after":{"sourceProject":"source","destinationProject":"p","kind":"schedule","id":"s1","from":"source","to":"p","held":true},"widens":false},
+    {"target":"t2","field":"endedHandoff","before":null,"after":"h1","widens":false}
+  ]
+}

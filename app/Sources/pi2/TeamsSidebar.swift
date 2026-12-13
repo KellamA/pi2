@@ -57,6 +57,21 @@ struct TeamsSidebarRows: View {
         ForEach(model.engine.teamOverviews(teams)) { row in
             let color = model.engine.agent(row.team.lead)?.color
             let label = TeamsSidebarLabel(row: row, color: color, textScale: textScale)
+            #if PI2_DEVELOPMENT
+            let route = LeadPageRoute(projectID: project, teamID: row.id)
+            Group {
+                if let conversation = row.team.conversation {
+                    Button { LeadPage.follow(.row, model: model, route: route) } label: { label.contentShape(.rect) }
+                        .buttonStyle(.plain)
+                        .tag(Selection.projectAgent(project: project, conversation: conversation))
+                } else {
+                    label.selectionDisabled()
+                }
+            }
+            .contextMenu(previewAs: row.name, row.id) {
+                Button("Open \(row.name)'s Page") { LeadPage.follow(.menu, model: model, route: route) }
+            }
+            #else
             if let conversation = row.team.conversation {
                 Button { model.openAgent(conversation, in: project) } label: {
                     label.contentShape(.rect)
@@ -66,6 +81,7 @@ struct TeamsSidebarRows: View {
             } else {
                 label.selectionDisabled()
             }
+            #endif
         }
     }
 }
