@@ -1160,3 +1160,43 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		await assert.rejects(take(cap, "cap", unread), { message: GONE });
 	});
 }));
+
+// The stand-in harness above keeps what is assigned; SQLite's draft copies it, so the first card must go in with its bucket.
+await test("a first registered card is stored in a fresh SQLite store, beside legacy items and origins", () => withWakeStore(async ({ commit, read, restart }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const stored = async () => (await read().snapshot(Needs, ctx)) as unknown as NeedsDoc;
+	const { root } = await commit(projectIn);
+	const legacy = await commit(async (tx) => {
+		const row = await putNeed(tx, { projectId, conversationId: root, callId: null, kind: "question", question: "Legacy" });
+		(await needsIn(tx)).origins = { [row.id]: { asked: "needs_you" } };
+		return row;
+	});
+	const before = await stored();
+	assert.equal(before.registeredItems, undefined, "the store is fresh: no registered bucket yet");
+	const cardOf = (label: string) => ({ ...given, projectId, conversationId: root, callId: null, data: { ...data, label } });
+	// What it returns is the draft's own, unreadable once its commit has settled.
+	const withdraw = (id: string) => commit(async (tx) => JSON.parse(JSON.stringify(await withdrawNeed(tx, id) ?? null)) as unknown);
+	const first = await commit((tx) => putNeed(tx, cardOf("First")));
+	const unchanged = (doc: NeedsDoc) => {
+		assert.deepEqual(doc.items, before.items, "legacy items stay where they were");
+		assert.deepEqual(doc.origins, { [legacy.id]: { asked: "needs_you" } }, "the first origin stays");
+	};
+	const afterFirst = await stored();
+	assert.deepEqual(afterFirst.registeredItems, { [first.id]: { ...cardOf("First"), id: first.id } });
+	unchanged(afterFirst);
+	await restart();
+	assert.deepEqual((await stored()).registeredItems, { [first.id]: { ...cardOf("First"), id: first.id } }, "the first card survives a reopen");
+	const second = await commit((tx) => putNeed(tx, cardOf("Second")));
+	assert.deepEqual(Object.keys((await stored()).registeredItems ?? {}).sort(), [first.id, second.id].sort());
+	assert.deepEqual(await withdraw(first.id), { ...cardOf("First"), id: first.id });
+	await restart();
+	const afterWithdraw = await stored();
+	assert.deepEqual(afterWithdraw.registeredItems, { [second.id]: { ...cardOf("Second"), id: second.id } });
+	unchanged(afterWithdraw);
+	assert.deepEqual(await withdraw(second.id), { ...cardOf("Second"), id: second.id });
+	await restart();
+	const afterLast = await stored();
+	assert.deepEqual(Object.keys(afterLast.registeredItems ?? {}), [], "the last card is withdrawn too");
+	unchanged(afterLast);
+	assert.equal(await withdraw(second.id), null);
+}));

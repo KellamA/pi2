@@ -333,8 +333,12 @@ async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: type
 	if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${given.projectId}`);
 	const need = { ...given, id: `n${doc.next}`, createdAt: given.createdAt ?? Date.now() } as AnyStoredNeed;
 	doc.next += 1;
-	const items: Record<string, AnyStoredNeed> = registered ? (doc.registeredItems ??= {}) : doc.items;
-	items[need.id] = need;
+	// Assign the first card with the bucket; a durable draft copies the object assigned to it.
+	if (registered && doc.registeredItems === undefined) doc.registeredItems = { [need.id]: need as RegisteredStoredNeed };
+	else {
+		const items: Record<string, AnyStoredNeed> = registered ? doc.registeredItems! : doc.items;
+		items[need.id] = need;
+	}
 	if (placed !== undefined) await placed(tx, doc, need, ask === undefined ? undefined : { forPerson: ask.forPerson, submissionId });
 	return need;
 }
