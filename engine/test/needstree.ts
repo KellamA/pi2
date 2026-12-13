@@ -203,7 +203,7 @@ test("unwired Teams Needs you", async (t) => {
 	const agent = (id: string, name: string, projectId = "p") => ({ id, name, projectId });
 	const meta = (agentId: string, more: Partial<Meta> = {}): Meta => ({ agentId, projectId: "p", access: "ask", title: agentId, createdAt: 1, updatedAt: 1, ...more });
 	const agents = { p: agent("p", "Top profile"), flat: agent("flat", "Flat", "flat"), web: agent("web", "Unconfirmed profile"), api: agent("api", "Not a breadcrumb"), forge: agent("forge", "Forge"), feedback: agent("feedback", "Watcher profile") };
-	const conversations = { 1: meta("p"), 2: meta("web"), 3: meta("api"), 4: meta("feedback"), 14: meta("forge", { parent: 2, subChatTask: 902 }), 15: meta("forge", { parent: 1, version: true }), 16: meta("feedback"), 20: meta("flat", { projectId: "flat" }) };
+	const conversations = { 1: meta("p"), 2: meta("web"), 3: meta("api"), 4: meta("feedback"), 14: meta("forge", { parent: 2, subChatTask: 902 }), 15: meta("forge", { parent: 1, version: true }), 16: meta("feedback"), 20: meta("flat", { projectId: "flat" }), 21: meta("flat", { projectId: "flat", parent: 20 }) };
 	const team = (id: string, lead: string, above: string, conversation: number, confirmedName?: string): Team & { confirmedName?: string } => ({
 		id, projectId: "p", lead, above, conversation, earlier: [], list: "above", madeBy: { kind: "person" }, createdAt: 1, updatedAt: 1,
 		withoutAsking: { ...Object.fromEntries(SWITCH_NAMES.map((name) => [name, false])), answerQuestions: true } as Team["withoutAsking"],
@@ -492,5 +492,46 @@ test("unwired Teams Needs you", async (t) => {
 			await teamsFeature.start!();
 		}
 		assert.deepEqual(pair((await teamsNeedItems()).items), ["Web › t-api › Forge", "Web › t-api › Forge"]);
+	});
+	await t.test("a worker's ask with Teams off or in a flat project keeps only its exact run, and grants no lead authority", async () => {
+		const origin = (id: string) => originDoc()?.[id];
+		const live = (conversation: number, inputs: number[]) => { docs[key(LiveDoc, conversation)] = { run: { inputs }, tools: [{ taskId: 71 }] }; };
+		await setPreview(false);
+		setRun([901, 903]);
+		const off = needId(await call(base, 14, "p3b-off"));
+		const offDecision = needId(await call(variant, 14, "p3b-off-d", { choices: ["ONE", "TWO"], for_person: true }));
+		for (const id of [off, offDecision]) assert.deepEqual(origin(id), { submissionId: 901 });
+		assert.equal(needId(await call(base, 14, "p3b-off")), off, "the same call in the same run finds its card");
+		setRun([905], 72);
+		const fresh = needId(await call(base, 14, "p3b-off", {}, 72));
+		assert.notEqual(fresh, off, "a new run reusing a call id asks anew");
+		assert.deepEqual(origin(fresh), { submissionId: 905 });
+		assert.equal(origin(needId(await call(base, 14, "p3b-none", {}, 70))), undefined, "no live evidence, no run");
+		const before = structuredClone(docs);
+		beforeCommit = (draft) => {
+			assert.ok(Object.values(draft["pi2.needs"].origins).some((one) => JSON.stringify(one) === '{"submissionId":905}'));
+			throw new Error("fixture rollback");
+		};
+		try { await assert.rejects(call(base, 14, "p3b-rollback", {}, 72), /fixture rollback/); } finally { beforeCommit = undefined; }
+		assert.deepEqual(docs, before);
+		await setPreview(true);
+		live(21, [950]);
+		live(20, [960]);
+		const flat = needId(await call(variant, 21, "p3b-flat", { for_person: true }));
+		const flatDecision = needId(await call(base, 21, "p3b-flat-d", { choices: ["ONE", "TWO"] }));
+		for (const id of [flat, flatDecision]) assert.deepEqual(origin(id), { submissionId: 950 });
+		assert.equal(origin(needId(await call(variant, 20, "p3b-top"))), undefined, "not a worker: put as before");
+		for (const id of [off, flat]) assert.equal((await read(id))?.asked, undefined);
+		assert.match(await harness.commit(async (tx) => leadNeedRefusal(off, await leadAnswerSiteIn(tx, 3), await leadNeedIn(tx, off))) ?? "", /not put with needs_you/);
+		const news = JSON.stringify([docs["pi2.projects"].news, docs["pi2.teams"].projects.p.news]);
+		for (const id of [off, offDecision, fresh, flat, flatDecision]) assert.ok(!news.includes(`"${id}"`), "no status news without Teams");
+		const wire = JSON.stringify([needItems(), await teamsNeedItems(), news, await call(variant, 21, "p3b-list", { action: "list" })]);
+		assert.doesNotMatch(wire, /origins|submissionId|\b9(01|05|50)\b/);
+		await call(variant, 14, "p3b-w", { action: "withdraw", id: offDecision });
+		onAnswer("question", async () => undefined);
+		await claim(off, { kind: "question", text: "answer" });
+		for (const id of [off, offDecision]) assert.equal(origin(id), undefined);
+		assert.deepEqual(origin(fresh), { submissionId: 905 });
+		setRun([901]);
 	});
 });

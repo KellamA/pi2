@@ -84,6 +84,7 @@ import { startDailyRefresh } from "./modelrefresh.ts";
 import { DEMO_MODEL, DEMO_PROVIDER, defaultThinking, LOCAL_PROVIDER, Providers } from "./providers.ts";
 import { scheduleLeadGate, Schedules } from "./schedules.ts";
 import { checkQueuedWakeInput } from "./wakeadmission.ts";
+import { withdrawLegacyAnswers } from "./wakes.ts";
 import { socketPathFor } from "./socket.ts";
 import { timeLines } from "./log.ts";
 import { LagMonitor } from "./lag.ts";
@@ -672,6 +673,10 @@ const harness = await Harness.open(
 	},
 	context,
 );
+// First, before anything can let the harness schedule (a feature's start, a wait on a submission, `resume()`): a worker's
+// answer an engine from before #1621 left queued with no proven asker is withdrawn, so that no run takes it (wakes.ts).
+// A failure ends the start rather than leave it to be placed.
+await withdrawLegacyAnswers(engine);
 
 const settingsPath = join(home, "settings.json");
 const settings: {
