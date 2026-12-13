@@ -1355,14 +1355,24 @@ export function teamsFieldsForDevice(message: Record<string, unknown>): void {
 			// `needs`, and `needs.list`'s answer, which has no event: their items.
 			if ((message.event === "needs" || message.event === undefined) && Array.isArray(message.items)) {
 				message.items = message.items.filter((item) => {
-					const row = recordOf(item);
-					const list = row?.kind === "limit" ? recordOf(row.start)?.list : undefined;
-					if (typeof list === "string" && list.startsWith("pi2:t-") && deviceListRefused("work.list", { projectId: row?.projectId, list })) return false;
+					if (!deviceSeesNeedItem(item)) return false;
 					askedInForDevice(item);
 					return true;
 				});
 			}
 	}
+}
+
+/**
+ * Whether a paired device is sent `needs` item `item` at all, as the projection above keeps it, reading it and changing
+ * nothing (15.13): a limit card holding a start on a team's own list (`pi2:t-…`) only where that list is one the device
+ * may see in the card's project; every other item. What cannot be resolved is not seen. The pushes ask it of the Mac's
+ * own items (pushes.ts), so it never changes what it is given.
+ */
+export function deviceSeesNeedItem(item: unknown): boolean {
+	const row = recordOf(item);
+	const list = row?.kind === "limit" ? recordOf(row.start)?.list : undefined;
+	return !(typeof list === "string" && list.startsWith("pi2:t-") && deviceListRefused("work.list", { projectId: row?.projectId, list }));
 }
 
 // ---- Seams later pieces fill (15.14; piece 2b)

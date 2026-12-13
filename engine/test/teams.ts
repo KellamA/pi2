@@ -2217,6 +2217,10 @@ FEATURES.push((host) => {
 		const first = await app.told(conv);
 		const workTool = (told: { full: string }) => (JSON.parse(told.full.slice(5)).tools as any[]).find((tool) => tool.name === "work");
 		assert.ok(workTool(first) !== undefined && !JSON.stringify(workTool(first)).includes("the test's team variant"), "where teams are not on, no variant");
+		const needsYouOf = (told: { full: string }) => (JSON.parse(told.full.slice(5)).tools as any[]).filter((tool) => tool.name === "needs_you");
+		const flatNeedsYou = needsYouOf(first);
+		assert.equal(flatNeedsYou.length, 1, "the project's conversation is offered needs_you");
+		assert.ok(!JSON.stringify(flatNeedsYou).includes("for_person") && !JSON.stringify(flatNeedsYou).includes("with teams"), "where teams are not on, needs_you as it was");
 		assert.ok(seen().some((one) => one.narrow === conv && one.offered), "narrowTools is asked, with the names the request is given");
 
 		// submit and continue: the gate in the commit that takes the input, which its refusal takes back whole.
@@ -2339,6 +2343,11 @@ FEATURES.push((host) => {
 		const teamed = await app.told(fresh);
 		assert.match(JSON.stringify(workTool(teamed)) ?? JSON.stringify(JSON.parse(teamed.full.slice(5)).tools.map((tool: any) => tool.name)), /the test's team variant/, "where teams are on, the variant in place of the tool, under its own name");
 		assert.equal((JSON.parse(teamed.full.slice(5)).tools as any[]).filter((tool) => tool.name === "work").length, 1);
+		// The real team variant the needs feature registers: needs_you with for_person and its one sentence more, once.
+		const teamNeedsYou = needsYouOf(teamed);
+		assert.equal(teamNeedsYou.length, 1);
+		assert.ok(JSON.stringify(teamNeedsYou[0].parameters ?? teamNeedsYou[0]).includes("for_person"), JSON.stringify(teamNeedsYou));
+		assert.ok(teamNeedsYou[0].description.startsWith(`${flatNeedsYou[0].description}\n`) && teamNeedsYou[0].description.endsWith("In a project with teams, give for_person: true when only the person should answer, never a lead for them."), teamNeedsYou[0].description);
 		setControl({ narrow: ["work", "read"] });
 		const narrowed = await app.told(fresh);
 		assert.deepEqual((JSON.parse(narrowed.full.slice(5)).tools as any[]).map((tool) => tool.name).sort(), ["read", "work"], "narrowing applied last, to what the model is offered");
@@ -3066,6 +3075,15 @@ FEATURES.push((host, engine) => {
 		const asked = await app.tools(lc, `/tool needs_you ${JSON.stringify({ action: "ask", question: "Ship it on Friday?", choices: ["Yes", "No"] })}`);
 		const need = /Put to the person as (n\d+)\./.exec(asked[0]!.text)?.[1];
 		assert.ok(need !== undefined, asked[0]!.text);
+		// Called through the engine where teams are on, needs_you is the variant: its provenance and for_person are kept.
+		const reserved = await app.tools(lc, `/tool needs_you ${JSON.stringify({ action: "ask", question: "Rename the repository?", for_person: true })}`);
+		const reservedId = /Put to the person as (n\d+)\./.exec(reserved[0]!.text)?.[1];
+		assert.ok(reservedId !== undefined, reserved[0]!.text);
+		const origins = JSON.parse(storedText("pi2.needs", leadHome)!).origins ?? {};
+		assert.deepEqual([origins[need]?.asked, origins[need]?.forPerson, origins[reservedId]?.asked, origins[reservedId]?.forPerson], ["needs_you", undefined, "needs_you", true], JSON.stringify(origins));
+		const withdrawn = await app.tools(lc, `/tool needs_you ${JSON.stringify({ action: "withdraw", id: reservedId })}`);
+		assert.equal(withdrawn[0]!.text, `Withdrew ${reservedId}. The person no longer sees it.`);
+		assert.equal(JSON.parse(storedText("pi2.needs", leadHome)!).origins?.[reservedId], undefined, "its origin goes with it");
 		await op("wakes", { conversation: lc, woken: [1_000, 2_000, 3_000, 7_200_000] });
 		const before = (await op("wakesOf", { conversations: [lc] }))[lc];
 		assert.deepEqual(before.watching.map((one: any) => one.kind).sort(), ["background", "subchat"], JSON.stringify(before));
