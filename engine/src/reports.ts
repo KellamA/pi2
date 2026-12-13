@@ -155,6 +155,15 @@ function ownsReport(site: ReportSite, report: Report, conversations: Record<stri
 		(parent === site.conversation || site.earlier.includes(parent));
 }
 
+/** Failure to prove ownership is not itself proof of departure. Only a deleted, pruned top parent qualifies here. */
+function lostTopParent(site: ReportSite, report: Report, library: Record<string, Meta>): boolean {
+	const worker = library[report.conversationId];
+	const parent = worker?.parent;
+	if (worker?.projectId !== site.project.id || parent === undefined || parent === site.conversation || site.earlier.includes(parent)) return false;
+	const old = library[parent];
+	return old?.deleted === true && old.projectId === site.project.id && old.parent === undefined;
+}
+
 /** An earlier parent still in the team's lineage routes to its current lead; a retained owner alone cannot receive. */
 async function leadRecipient(projectId: string, report: Report, tx: Tx): Promise<ReportSite | undefined> {
 	const team = await storedTeamIn(tx, report.team!);
@@ -407,23 +416,29 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 		delete row.pending;
 		finishWatch(wakes, ownWatch, now);
 	};
-	if (to === undefined || (site !== undefined && !ownsReport(site, report, library))) {
-		forget(report, watch);
-		return none;
-	}
+	const batchId = report.batch;
+	const owned = site === undefined || ownsReport(site, report, library);
 	const project = site?.project ?? inProject(watch.conversationId);
 	const mode: ReportWake = project === undefined ? "each" : (watch.wake ?? (project.settings.wakeOnReports ? "each" : "never"));
+	if (to === undefined || !owned) {
+		forget(report, watch);
+		if (to === undefined || site?.scoped !== true || site.team !== undefined || library === undefined || batchId === null ||
+			(mode !== "all" && mode !== "failure") || !lostTopParent(site, report, library)) return none;
+		// Keep the report unread, but take this departure out of the old batch before it can set a failure cutoff.
+		// A report already consumed legitimately kept its membership in the early return above.
+		report.batch = null;
+	}
 	if (mode === "never") { forget(report, watch); return none; }
 	let ready = [report];
 	if (mode === "all" || mode === "failure") {
-		const batch = report.batch === null ? [report] : doc.projects[projectId]!.filter((row) => row.team === undefined && row.batch === report.batch);
-		if (ask.item !== undefined) report.pending ??= { ...ask.item, at: end.at };
+		const batch = batchId === null ? [report] : doc.projects[projectId]!.filter((row) => row.team === undefined && row.batch === batchId);
+		if (owned && ask.item !== undefined) report.pending ??= { ...ask.item, at: end.at };
 		ready = batch.filter((row) => row.ended !== null).sort(reportOrder);
 		if (mode === "all" && ready.length !== batch.length) return none;
 		if (mode === "failure") {
 			const failure = ready.find((row) => row.ended!.outcome !== "answered");
 			if (failure === undefined && ready.length !== batch.length) return none;
-			if (failure !== undefined && reportOrder(report, failure) > 0) { forget(report, watch); return none; }
+			if (owned && failure !== undefined && reportOrder(report, failure) > 0) { forget(report, watch); return none; }
 			if (failure === undefined) veto = true;
 			else ready = ready.filter((row) => reportOrder(row, failure) <= 0);
 		}
@@ -1029,7 +1044,7 @@ export const reports: Feature = (given, running) => {
 						if (item.report === undefined || prepared.has(item.report)) return false;
 						const prior = before.get(item.report);
 						if (prior === undefined || prior.team !== undefined) return prior !== undefined;
-						// Ordinary top ends already publish their wakes. Only recheck when a choice changed membership.
+						// Ordinary top ends already publish their wakes. Recheck if batch membership changed.
 						const { projectId } = prior;
 						if (!changedBatches.has(projectId)) {
 							const batches = new Map(old.projects[projectId]?.map((row) => [row.submissionId, row.batch]));

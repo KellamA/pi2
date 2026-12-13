@@ -346,6 +346,59 @@ await withWakeStore(async ({ commit, read, preview }) => {
 	assert.match(JSON.stringify(await nextSubChats(ids.current, undefined, BACKGROUND_CONTEXT)), /the selected report/);
 	assert.deepEqual((await read().snapshot(Wakes, BACKGROUND_CONTEXT))?.arrived[ids.current]?.map((item) => item.report), [132]);
 	step("an untargeted wait keeps a newly queued sibling it did not take");
+
+	for (const origin of ["pruned", "missing", "consumed"] as const) {
+		await commit(async (tx) => {
+			const library = (await tx.doc(Library)).conversations;
+			const project = (await tx.doc(Projects)).projects[testProject]!;
+			const make = async (meta: Meta) => {
+				const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+				library[id] = meta;
+				return id;
+			};
+			const topMeta = { ...library[ids.root]! };
+			const old = await make({ ...topMeta });
+			const top = await make(topMeta);
+			project.conversation = top;
+			project.earlier = [old];
+			assert.equal((await wakeAdmissionIn(tx, top)).kind, "lead", "the Teams top is proved");
+			const doc = await tx.doc(Reports), wakes = await tx.doc(Wakes);
+			doc.projects[testProject] = [];
+			wakes.arrived = {};
+			wakes.watching = {};
+			for (const [id, parent] of [[230, top], [231, old], [232, top], [233, top]] as const) {
+				const member = { ...run, submissionId: id, conversationId: await make({ ...topMeta, parent }) };
+				await stageReportRun(tx, testProject, member);
+				const row = doc.projects[testProject]!.at(-1)!;
+				row.batch = "top-failure";
+				const item = reportArrival(row, { failed: false, text: "answer" }, id);
+				if (id === 233) row.ended = { at: id, outcome: "answered" }; // Unread only, no pending text or watch.
+				else wakes.watching[item.key] = { key: item.key, conversationId: top, kind: "subchat", ref: item.ref, label: item.label, startedAt: 1, submissionId: id, batch: row.batch, wake: "failure" };
+			}
+			const [a, b, c, unread] = doc.projects[testProject]!;
+			const end = (row: Report, outcome: "answered" | "failed") => settle(tx, row.submissionId, { by: "end", outcome,
+				item: reportArrival(row, outcome === "failed" ? { failed: true, text: "failure", withoutAdvice: "failure", usage: "" } : { failed: false, text: "answer" }, 0) });
+			assert.deepEqual((await end(a!, "answered")).wake, []);
+			if (origin === "consumed") {
+				assert.deepEqual((await end(b!, "failed")).wake, [230, 231]);
+				assert.equal((await settle(tx, b!.submissionId, { by: "read", conversationId: top })).give, true);
+			}
+			project.earlier = [];
+			if (origin === "missing") delete library[old];
+			else library[old]!.deleted = true;
+			if (origin !== "consumed") {
+				assert.deepEqual((await end(b!, "failed")).wake, []);
+				assert.equal(b!.delivered, null);
+				assert.equal(b!.batch, origin === "pruned" ? null : "top-failure");
+			}
+			const eligible = origin === "pruned";
+			assert.deepEqual((await end(c!, "failed")).wake, eligible ? [230, 232] : []);
+			assert.deepEqual(wakes.arrived[top]?.map((item) => item.report) ?? [], eligible ? [230, 232] : origin === "consumed" ? [230] : []);
+			assert.equal(unread!.delivered, null);
+			assert.equal(unread!.pending, undefined);
+		});
+	}
+	step("top failure counts an owned consumed failure, but excludes a proved departure without reviving unread reports");
 });
 
 // Stand in for the app's connection (#513), after the isolated transaction tests have finished.
@@ -1040,6 +1093,69 @@ try {
 			}
 			step(`${suffix} top: ${road} settles the old batch at the change, not on restart`);
 		}
+	}
+
+	for (const mode of ["failure", "all"] as const) {
+		const oldTop = freshTop;
+		const title = `Pruned-${mode}`;
+		const b = await prepare(oldTop, `${title}-B`, "Top Worker");
+		const currentTop = freshTop = (await c().call("projects.startFresh", { id: teamed })).conversation as number;
+		await c().call("conversation.open", { id: currentTop });
+		const a = await prepare(currentTop, `${title}-A`, "Top Worker");
+		const third = await prepare(currentTop, `${title}-C`, "Top Worker");
+		const picked = await c().tool(currentTop, `/tool reports ${JSON.stringify({ action: "wake", when: mode, chats: [a.chat, b.chat, third.chat] })}`);
+		assert.equal(picked.isError, false, picked.text);
+		assert.match(picked.text, /are one batch/);
+		const batch = saved(a.chat)!.batch;
+		assert.ok(batch && saved(b.chat)!.batch === batch && saved(third.chat)!.batch === batch);
+		const earlier = () => stored<ProjectsDoc>("pi2.projects").projects[teamed]!.earlier;
+		assert.ok(earlier().includes(oldTop));
+		await limit(teamed, 0.01);
+		await a.release();
+		await c().until("A is prepared in the batch", () => saved(a.chat)?.pending);
+		if (mode === "all") {
+			await third.release();
+			await c().until("C is prepared while B is still owned", () => saved(third.chat)?.pending);
+		}
+		assert.equal(queue()[currentTop], undefined);
+		await c().call("conversation.delete", { id: oldTop });
+		await c().until("B's deleted parent is pruned from earlier", () => !earlier().includes(oldTop));
+		const library = stored<{ conversations: Record<string, Meta> }>("pi2.library").conversations;
+		assert.equal(library[oldTop]?.deleted, true);
+		assert.equal(library[b.chat]?.parent, oldTop);
+		assert.ok(watching(b.chat), "B's live watch moved with Start Fresh");
+		await c().call("abort", { id: b.chat });
+		await c().until("B ends and loses its watch", () => saved(b.chat)?.ended && !watching(b.chat));
+		assert.equal(saved(b.chat)!.delivered, null);
+		if (mode === "failure") {
+			assert.ok(saved(a.chat)?.pending, "B is not an eligible failure");
+			assert.equal(queue()[currentTop], undefined);
+			await c().call("abort", { id: third.chat });
+			await c().until("C's failure settlement finished", () => saved(third.chat)?.ended && !watching(third.chat));
+		}
+		const expected = [saved(a.chat)!.submissionId, saved(third.chat)!.submissionId];
+		assert.deepEqual(queue()[currentTop]?.map((item) => item.report) ?? [], expected,
+			mode === "failure" ? "C, not B, decides the surviving failure batch" : "B's departure queues both prepared siblings in the same commit");
+		assert.equal(queue()[oldTop], undefined);
+		if (mode === "failure") {
+			await restart([currentTop]);
+			assert.deepEqual(queue()[currentTop]?.map((item) => item.report), expected);
+		}
+		await limit(teamed, null);
+		assert.equal(await c().woken(currentTop, 1), `pi² woke the agent: sub-chat ${a.chat} “${title}-A” answered; sub-chat ${third.chat} “${title}-C” ${mode === "failure" ? "stopped without answering" : "answered"}`);
+		assert.match(c().items(currentTop, "assistant").at(-1)!.text, new RegExp(`original-${title}-A`));
+		const delivered = [a, third].map(({ chat }) => saved(chat)!.delivered);
+		assert.ok(delivered.every((one) => one?.by === "wake" && one.conversationId === currentTop));
+		if (mode === "failure") {
+			await restart([currentTop]);
+			assert.doesNotMatch((await list(currentTop)).text, new RegExp(`${title}-[ABC]`));
+			assert.deepEqual([a, third].map(({ chat }) => saved(chat)!.delivered), delivered);
+		}
+		assert.equal(c().wakes(currentTop).length, 1);
+		assert.equal(saved(b.chat)!.delivered, null);
+		assert.deepEqual([a, b, third].map(({ chat }) => watching(chat)), [false, false, false]);
+		assert.equal(queue()[currentTop], undefined);
+		step(`teams-on top: ${mode} excludes a run whose earlier parent was deleted and pruned, and delivers A and C once`);
 	}
 
 	console.log("PASS");
