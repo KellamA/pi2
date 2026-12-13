@@ -34,6 +34,7 @@ import { testSwitch } from "./testswitches.ts";
 import { type WakeAdmission, wakeAdmissionIn, wakeTargetIn } from "./wakeadmission.ts";
 import type { FindReceipt } from "./watcherfinds.ts";
 import { syncWorkForInput } from "./work.ts";
+import { type WorkEvent, workEventLine } from "./workeventdelta.ts";
 
 /** The message that wakes an agent: the model reads its content, and the transcript shows a line. */
 export const WAKE_ENTRY = "pi2.wake";
@@ -96,8 +97,10 @@ export type Arrived = {
 	person?: true; confirmed?: LimitReading[];
 	/** Store-only: moves with the item at Start fresh and never replaces a Stop, budget or cap. */
 	placementHold?: PlacementHold;
-	/** Store only. No find text or binding goes into the notice, entry data or event. */
+	/** Store-only run receipt for finds and work events. Never projected. */
 	find?: FindReceipt;
+	/** Store-only, structured payload; its fixed lines are rendered at placement. */
+	workEvents?: WorkEvent[];
 };
 type Arrival = Pick<Arrived, "key" | "kind" | "ref" | "label" | "ended" | "text" | "relay" | "confirmed" | "find">;
 /**
@@ -459,6 +462,7 @@ export function wakeUp(conversationId: number): void {
 }
 
 export function resultText(item: Arrived, conversations: Record<string, Meta>): string {
+	if (item.workEvents !== undefined) return item.workEvents.map(workEventLine).join("\n");
 	const failure = item.failure;
 	if (failure === undefined) return item.text;
 	const meta = conversations[item.ref];
@@ -589,6 +593,7 @@ function placementHook({ key }: Arrived) {
 
 type GiveTeams = typeof giveTeamItems;
 const isTeamWake = (item: Arrived) => item.kind === "team";
+const needsTeamPlacement = (item: Arrived) => isTeamWake(item) || item.find !== undefined || item.workEvents !== undefined;
 
 /** Negative routing hint only; unknown still needs the committed check. */
 export function mayHaveTeamWakeScope(projectId: string): boolean {
@@ -601,7 +606,7 @@ async function wakePath(id: number, legacy: (projectId?: string) => Promise<void
 	const meta = engine?.library().conversations[String(id)];
 	const projectId = meta?.parent === undefined ? meta?.projectId : undefined;
 	const project = projectId !== undefined && Object.hasOwn(allProjects(), projectId) ? projectId : undefined;
-	if (mirror.arrived[String(id)]?.some((item) => isTeamWake(item) || item.find !== undefined || item.placementHold !== undefined) ||
+	if (mirror.arrived[String(id)]?.some((item) => needsTeamPlacement(item) || item.placementHold !== undefined) ||
 		(project !== undefined && mayHaveTeamWakeScope(project))) return teamPath();
 	try {
 		await legacy(project);
@@ -679,7 +684,7 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 	try {
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Wakes);
-			if (doc.arrived[String(id)]?.some((item) => isTeamWake(item) || item.find !== undefined || placementHook(item))) throw teamed;
+			if (doc.arrived[String(id)]?.some((item) => needsTeamPlacement(item) || placementHook(item))) throw teamed;
 			if (projectId !== undefined) await requireLegacyIn(tx, id);
 			const arrived = copy(doc.arrived[String(id)] ?? []);
 			// A report goes only if `settle` gives it in this commit (reports.ts): one a wait or a read took, or one past a
@@ -749,6 +754,24 @@ type Placement =
 	| { lookup: number }
 	| { to: number; retry?: number; note?: Record<string, unknown>; woke?: string; quiet?: true };
 
+async function currentWorkWakeIn(tx: Tx, item: Arrived, admission: WakeAdmission): Promise<boolean> {
+	const receipt = item.find;
+	if (!receipt || item.kind !== "wakeup" || receipt.key !== item.key || !item.key.startsWith(`wakeup:${item.ref}:`) ||
+		admission.kind === "legacy") return false;
+	const { Wakeups, shownOf, wakeKind } = await import("./wakeups.ts");
+	const wake = (await tx.doc(Wakeups)).items[item.ref], allowed = wake?.allowed;
+	// A Pause or the queue ceiling can change generation without revoking an already committed arrival.
+	if (!wake || wake.kind !== "work" || wake.tell !== "fired" || allowed == null ||
+		wake.revision !== receipt.revision || allowed.revision !== receipt.revision || allowed.binding !== receipt.binding ||
+		allowed.shown !== shownOf(wake)) return false;
+	if (!("target" in admission)) return true; // No live destination yet. Admission holds it, then rechecks.
+	const { target } = admission;
+	if (target.team !== wake.team || target.projectId !== wake.projectId || target.lead !== receipt.lead) return false;
+	const kind = wakeKind(wake.kind);
+	try { return kind?.firedOnly === true && (await kind.binding(tx, copy(wake.spec), target)).digest === receipt.binding; }
+	catch { return false; }
+}
+
 async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, give: GiveTeams, { lost = false, sibling = false } = {}) {
 	const items: Arrived[] = [], kept: Arrived[] = [];
 	const discarded = new Set<string>(), eligible = new Map<string, Arrival>();
@@ -764,7 +787,8 @@ async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, give
 	for (const item of arrived) {
 		if (discarded.has(item.key)) continue;
 		const team = isTeamWake(item), ref = team ? teamWakeId(item) : undefined;
-		if (team ? ref === undefined : item.find !== undefined && await watcherCheck?.(tx, id, item) !== true) {
+		const work = item.workEvents !== undefined;
+		if (team ? ref === undefined : !work && item.find !== undefined && await watcherCheck?.(tx, id, item) !== true) {
 			discarded.add(item.key);
 			continue;
 		}
@@ -782,6 +806,7 @@ async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, give
 				return { arrived, items: [], kept: [], discarded, placed, target: undefined, retry: undefined };
 			}
 		}
+		if (work && !await currentWorkWakeIn(tx, item, admission)) { discarded.add(item.key); continue; }
 		if (result?.placed !== undefined) placed.set(item.key, result.placed);
 		if (admission.kind === "legacy" && (lost || team)) admission = { kind: "hold", why: "standing" };
 		const envelope = ref === undefined ? undefined : eligible.get(ref);
