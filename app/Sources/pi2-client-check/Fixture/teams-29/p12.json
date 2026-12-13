@@ -1,0 +1,47 @@
+{
+  "summary": {
+    "event": "teams", "preview": true,
+    "projects": {"p12": {"depth": 3, "answerQuestions": false, "members": {"web": "t-web"},
+      "teams": [
+        {"id": "t-web", "projectId": "p12", "lead": "web", "above": "p12", "conversation": null, "earlier": [],
+         "confirmedName": "Web platform", "level": 1, "watcher": null, "list": "own", "listNow": "pi2:t-web",
+         "folderNow": "/work/web", "withoutAsking": {}, "effective": {}, "madeBy": {"kind": "person"}, "createdAt": 0, "updatedAt": 0}
+      ],
+      "wakeups": [
+        {"id": "work", "projectId": "p12", "team": "t-web", "kind": "work", "title": "Work changes", "words": "", "tell": "fired",
+         "spec": {"list": "gh:example/web", "events": ["itemOpened"]}, "every": 5, "revision": 1, "failures": 0, "pending": 0,
+         "wokenThisHour": 0, "on": true, "allowed": true, "asking": null, "nextRunAt": null, "lastRun": null, "found": [],
+         "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "person"}},
+        {"id": "command", "projectId": "p12", "team": "t-web", "kind": "command", "title": "Build status", "words": "", "tell": "fired",
+         "every": 5, "revision": 2, "failures": 3, "pending": 0, "wokenThisHour": 0, "on": false, "allowed": false, "asking": null,
+         "nextRunAt": null, "lastRun": {"at": 0, "outcome": "failed", "why": "The command failed."},
+         "offBecause": "It failed three times in a row.", "found": [], "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "person"}},
+        {"id": "tool", "projectId": "p12", "team": "t-web", "kind": "tool", "title": "Service updates", "words": "", "tell": "found",
+         "every": 10, "revision": 3, "failures": 0, "pending": 0, "wokenThisHour": 0, "on": true, "allowed": false, "asking": "n-tool",
+         "nextRunAt": null, "lastRun": null, "found": [], "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "person"}}
+      ]
+    }}
+  },
+  "reply": {
+    "preview": true,
+    "projects": {"p12": {"depth": 3, "answerQuestions": false, "members": {"web": "t-web"},
+      "teams": [
+        {"id": "t-web", "projectId": "p12", "lead": "web", "above": "p12", "conversation": null, "earlier": [],
+         "confirmedName": "Web platform", "level": 1, "watcher": null, "list": "own", "listNow": "pi2:t-web",
+         "folderNow": "/work/web", "withoutAsking": {}, "effective": {}, "madeBy": {"kind": "person"}, "createdAt": 0, "updatedAt": 0}
+      ],
+      "wakeups": [
+        {"id": "command", "projectId": "p12", "team": "t-web", "kind": "command", "title": "Build status", "words": "", "tell": "fired",
+         "spec": {"command": "printf fixture", "variables": ["REGION"], "when": "changed"}, "every": 5, "revision": 2, "failures": 3,
+         "pending": 0, "wokenThisHour": 0, "on": false, "allowed": false, "asking": null, "nextRunAt": null,
+         "lastRun": {"at": 0, "outcome": "failed", "why": "The command timed out."},
+         "offBecause": "It failed three times in a row: The command timed out.", "found": [], "createdAt": 0, "updatedAt": 0,
+         "createdBy": {"kind": "person"}},
+        {"id": "tool", "projectId": "p12", "team": "t-web", "kind": "tool", "title": "Service updates", "words": "", "tell": "found",
+         "spec": {"serverId": "Service", "tool": "list", "argumentCount": 2, "wakeForExisting": false, "arguments": {"neverDraw": "fixture sentinel"}},
+         "every": 10, "revision": 3, "failures": 0, "pending": 0, "wokenThisHour": 0, "on": true, "allowed": false, "asking": "n-tool",
+         "nextRunAt": null, "lastRun": null, "found": [], "createdAt": 0, "updatedAt": 0, "createdBy": {"kind": "person"}}
+      ]
+    }}
+  }
+}

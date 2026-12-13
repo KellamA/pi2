@@ -24,14 +24,17 @@ import { type Host, subChatResult } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { answerGoesTo } from "./orchestrator.ts";
 import { addNews, allProjects, type LimitReading, Projects, projectOf } from "./projects.ts";
-import { latestReport, type ReportWake, reportOf, reportWatched, settle, unreadReports, wakeFor } from "./reports.ts";
+import { latestReport, type ReportWake, reportOf, reportWatched, reportWatchesLeftIn, settle, unreadReports, wakeFor } from "./reports.ts";
 import { Library, type Meta } from "./state.ts";
 import { subChatActivity } from "./subchats.ts";
 import { STANDING_UNREADABLE, storedProjectTeamsIn, Teams } from "./teams.ts";
+import { giveTeamItems } from "./teamtool.ts";
+import { assembleTeamWake, teamArrival, teamWakeId } from "./teamwake.ts";
 import { testSwitch } from "./testswitches.ts";
 import { type WakeAdmission, wakeAdmissionIn, wakeTargetIn } from "./wakeadmission.ts";
 import type { FindReceipt } from "./watcherfinds.ts";
 import { syncWorkForInput } from "./work.ts";
+import { type WorkEvent, workEventLine } from "./workeventdelta.ts";
 
 /** The message that wakes an agent: the model reads its content, and the transcript shows a line. */
 export const WAKE_ENTRY = "pi2.wake";
@@ -94,8 +97,10 @@ export type Arrived = {
 	person?: true; confirmed?: LimitReading[];
 	/** Store-only: moves with the item at Start fresh and never replaces a Stop, budget or cap. */
 	placementHold?: PlacementHold;
-	/** Store only. No find text or binding goes into the notice, entry data or event. */
+	/** Store-only run receipt for finds and work events. Never projected. */
 	find?: FindReceipt;
+	/** Store-only, structured payload; its fixed lines are rendered at placement. */
+	workEvents?: WorkEvent[];
 };
 type Arrival = Pick<Arrived, "key" | "kind" | "ref" | "label" | "ended" | "text" | "relay" | "confirmed" | "find">;
 /**
@@ -179,7 +184,7 @@ export async function reloadWakes(moved?: { from: number; to: number }): Promise
 	announce();
 	// Automatic Start fresh checks every moved arrival, but does not itself start a turn.
 	if (moved !== undefined && mirror.arrived[String(moved.to)]?.length) {
-		void deliverTeamed(moved.to, timers.has(moved.from)).catch((error) => engine?.log("could not wake conversation", moved.to, error instanceof Error ? error.message : error));
+		void deliverNow(moved.to, timers.has(moved.from)).catch((error) => engine?.log("could not wake conversation", moved.to, error instanceof Error ? error.message : error));
 	}
 }
 
@@ -457,6 +462,7 @@ export function wakeUp(conversationId: number): void {
 }
 
 export function resultText(item: Arrived, conversations: Record<string, Meta>): string {
+	if (item.workEvents !== undefined) return item.workEvents.map(workEventLine).join("\n");
 	const failure = item.failure;
 	if (failure === undefined) return item.text;
 	const meta = conversations[item.ref];
@@ -485,9 +491,16 @@ export async function nextSubChats(conversationId: number, chats: number[] | und
 			const loose = unread.filter((item) => !list.some((each) => each.report === item.report));
 			if (mine.length === 0 && loose.length === 0) return [];
 			const given: Arrived[] = [];
+			let siblings: Set<number> | undefined;
 			// A report is given only if `settle` says so, and taken from wherever it waits.
-			for (const item of [...mine, ...loose]) if (item.report === undefined || (await settle(tx, item.report, { by: "wait", conversationId })).give) given.push(item);
-			const rest = (doc.arrived[String(conversationId)] ?? []).filter((item) => !wanted(item));
+			for (const item of [...mine, ...loose]) {
+				if (item.report === undefined) { given.push(item); continue; }
+				const settled = await settle(tx, item.report, { by: "wait", conversationId });
+				if (settled.give) given.push(item);
+				for (const id of settled.wake) (siblings ??= new Set()).add(id);
+			}
+			// An untargeted wait also matches the siblings this commit just queued; it has not taken those.
+			const rest = (doc.arrived[String(conversationId)] ?? []).filter((item) => !wanted(item) || (item.report !== undefined && siblings?.has(item.report)));
 			if (rest.length === 0) delete doc.arrived[String(conversationId)];
 			else doc.arrived[String(conversationId)] = rest;
 			if (loose.length > 0) given.sort((a, b) => a.at - b.at);
@@ -578,19 +591,28 @@ function placementHook({ key }: Arrived) {
 	return hook?.enabled() && key.startsWith(hook.prefix) ? hook.check : undefined;
 }
 
+type GiveTeams = typeof giveTeamItems;
+const isTeamWake = (item: Arrived) => item.kind === "team";
+const needsTeamPlacement = (item: Arrived) => isTeamWake(item) || item.find !== undefined || item.workEvents !== undefined;
+
+/** Negative routing hint only; unknown still needs the committed check. */
+export function mayHaveTeamWakeScope(projectId: string): boolean {
+	return teamEntries === undefined || teamEntries.has(projectId);
+}
+
 /** The mirror chooses a path, not authority: a legacy project commit confirms it is still flat. */
-async function wakePath(id: number, legacy: (projectId?: string) => Promise<void>): Promise<void> {
-	if (reservedPlacement?.enabled() && mirror.arrived[String(id)]?.some(placementHook)) return deliverTeamed(id);
+async function wakePath(id: number, legacy: (projectId?: string) => Promise<void>, teamPath = () => deliverTeamed(id, giveTeamItems)): Promise<void> {
+	if (reservedPlacement?.enabled() && mirror.arrived[String(id)]?.some(placementHook)) return teamPath();
 	const meta = engine?.library().conversations[String(id)];
 	const projectId = meta?.parent === undefined ? meta?.projectId : undefined;
 	const project = projectId !== undefined && Object.hasOwn(allProjects(), projectId) ? projectId : undefined;
-	if (mirror.arrived[String(id)]?.some((item) => item.find !== undefined || item.placementHold !== undefined) ||
-		(project !== undefined && (teamEntries === undefined || teamEntries.has(project)))) return deliverTeamed(id);
+	if (mirror.arrived[String(id)]?.some((item) => needsTeamPlacement(item) || item.placementHold !== undefined) ||
+		(project !== undefined && mayHaveTeamWakeScope(project))) return teamPath();
 	try {
 		await legacy(project);
 	} catch (error) {
 		if (error !== teamed) throw error;
-		await deliverTeamed(id);
+		await teamPath();
 	}
 }
 
@@ -598,14 +620,15 @@ async function requireLegacyIn(tx: Tx, id: number): Promise<void> {
 	if (await hasTeamRecord(tx, id)) throw teamed;
 }
 
-function deliverNow(id: number): Promise<void> {
+function deliverNow(id: number, movedRetry?: boolean): Promise<void> {
 	if (!ready || engine === undefined) return Promise.resolve();
-	return wakePath(id, (project) => deliverLegacy(id, project));
+	const place = () => deliverTeamed(id, (tx, items, to) => giveTeamItems(tx, items, to), movedRetry);
+	return movedRetry === undefined ? wakePath(id, (project) => deliverLegacy(id, project), place) : place();
 }
 
-async function deliverTeamed(id: number, movedRetry?: boolean): Promise<void> {
+async function deliverTeamed(id: number, give: GiveTeams, movedRetry?: boolean): Promise<void> {
 	try {
-		await placeTeamed(id, movedRetry);
+		await placeTeamed(id, give, movedRetry);
 	} catch (error) {
 		lookAgainAt(id, Date.now() + PLACEMENT_RECHECK_MS);
 		if (!(error instanceof ConversationBusy)) throw error;
@@ -661,7 +684,7 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 	try {
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Wakes);
-			if (doc.arrived[String(id)]?.some((item) => item.find !== undefined || placementHook(item))) throw teamed;
+			if (doc.arrived[String(id)]?.some((item) => needsTeamPlacement(item) || placementHook(item))) throw teamed;
 			if (projectId !== undefined) await requireLegacyIn(tx, id);
 			const arrived = copy(doc.arrived[String(id)] ?? []);
 			// A report goes only if `settle` gives it in this commit (reports.ts): one a wait or a read took, or one past a
@@ -701,13 +724,13 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 	if (woke) engine.log("woke conversation", id, "for", waiting.map((item) => item.label).join(", "));
 }
 
-async function placeTeamed(id: number, movedRetry?: boolean): Promise<void> {
+async function placeTeamed(id: number, give: GiveTeams, movedRetry?: boolean): Promise<void> {
 	if (!ready || engine === undefined || (mirror.arrived[String(id)] ?? []).length === 0) return;
 	const running = engine;
 	const harness = running.harness(), context = running.context();
 	const handles = new Map<number, Conversation | undefined>();
 	for (;;) {
-		const result = await harness.commit(async (tx) => placeIn(tx, await tx.doc(Wakes), id, handles, running, movedRetry), context);
+		const result = await harness.commit(async (tx) => placeIn(tx, await tx.doc(Wakes), id, handles, running, give, movedRetry), context);
 		if ("lookup" in result) {
 			// This read waits outside the commit. The next commit resolves admission from scratch, not from the lookup.
 			handles.set(result.lookup, await running.harness().conversation(result.lookup as unknown as ConversationId, running.context()));
@@ -731,22 +754,63 @@ type Placement =
 	| { lookup: number }
 	| { to: number; retry?: number; note?: Record<string, unknown>; woke?: string; quiet?: true };
 
-async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, lost = false) {
+async function currentWorkWakeIn(tx: Tx, item: Arrived, admission: WakeAdmission): Promise<boolean> {
+	const receipt = item.find;
+	if (!receipt || item.kind !== "wakeup" || receipt.key !== item.key || !item.key.startsWith(`wakeup:${item.ref}:`) ||
+		admission.kind === "legacy") return false;
+	const { Wakeups, shownOf, wakeKind } = await import("./wakeups.ts");
+	const wake = (await tx.doc(Wakeups)).items[item.ref], allowed = wake?.allowed;
+	// A Pause or the queue ceiling can change generation without revoking an already committed arrival.
+	if (!wake || wake.kind !== "work" || wake.tell !== "fired" || allowed == null ||
+		wake.revision !== receipt.revision || allowed.revision !== receipt.revision || allowed.binding !== receipt.binding ||
+		allowed.shown !== shownOf(wake)) return false;
+	if (!("target" in admission)) return true; // No live destination yet. Admission holds it, then rechecks.
+	const { target } = admission;
+	if (target.team !== wake.team || target.projectId !== wake.projectId || target.lead !== receipt.lead) return false;
+	const kind = wakeKind(wake.kind);
+	try { return kind?.firedOnly === true && (await kind.binding(tx, copy(wake.spec), target)).digest === receipt.binding; }
+	catch { return false; }
+}
+
+async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, give: GiveTeams, { lost = false, sibling = false } = {}) {
 	const items: Arrived[] = [], kept: Arrived[] = [];
-	const discarded = new Set<string>();
+	const discarded = new Set<string>(), eligible = new Map<string, Arrival>();
 	const placed = new Map<string, (id: number) => void>();
+	const ids = arrived.flatMap((item) => teamWakeId(item) ?? []);
+	if (ids.length > 0) {
+		// Inspect even held items for proved stale adjacency, without giving them.
+		const { letGo } = await give(tx, { ids, select: (rows) => { for (const { message } of rows) eligible.set(message.id, teamArrival(message)); return []; } }, id);
+		for (const ref of letGo) discarded.add(`team:${ref}`);
+		if (letGo.length > 0) await tx.appendEntry(id as unknown as ConversationId, { kind: WAKE_NOTE, data: { teamAdjacency: true } });
+	}
 	let target: number | undefined, retry: number | undefined;
 	for (const item of arrived) {
-		if (item.find !== undefined && await watcherCheck?.(tx, id, item) !== true) {
+		if (discarded.has(item.key)) continue;
+		const team = isTeamWake(item), ref = team ? teamWakeId(item) : undefined;
+		const work = item.workEvents !== undefined;
+		if (team ? ref === undefined : !work && item.find !== undefined && await watcherCheck?.(tx, id, item) !== true) {
 			discarded.add(item.key);
 			continue;
 		}
-		const check = placementHook(item);
+		const check = team ? undefined : placementHook(item);
 		const result = check === undefined ? undefined : await check(tx, id, item);
 		if (result === "drop") { discarded.add(item.key); continue; }
-		let admission = result?.admission ?? await wakeAdmissionIn(tx, id, item.person === true ? { person: true } : { confirmed: item.confirmed });
+		let admission = result?.admission;
+		if (admission === undefined) {
+			const reading = wakeAdmissionIn(tx, id, team ? {} : item.person === true ? { person: true } : { confirmed: item.confirmed });
+			// Only this admission read is optional for a sibling. Give, notes and reservation checks can write.
+			admission = await (sibling ? reading.catch(() => undefined) : reading);
+			if (admission === undefined) {
+				// Keep the sibling as it was, except for drops already proved independently of the failed read.
+				placed.clear();
+				return { arrived, items: [], kept: [], discarded, placed, target: undefined, retry: undefined };
+			}
+		}
+		if (work && !await currentWorkWakeIn(tx, item, admission)) { discarded.add(item.key); continue; }
 		if (result?.placed !== undefined) placed.set(item.key, result.placed);
-		if (admission.kind === "legacy" && lost) admission = { kind: "hold", why: "standing" };
+		if (admission.kind === "legacy" && (lost || team)) admission = { kind: "hold", why: "standing" };
+		const envelope = ref === undefined ? undefined : eligible.get(ref);
+		if (team && admission.kind === "lead" && envelope === undefined) { discarded.add(item.key); continue; }
 		if (admission.kind === "lead") target = admission.target.conversationId;
 		if (admission.kind === "hold") {
 			const until = admission.why === "limit" ? admission.limit.resetsAt : null;
@@ -755,18 +819,18 @@ async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, lost
 			const placementHold = { why: admission.why, since, until };
 			kept.push({ ...item, placementHold });
 			retry = Math.min(retry ?? Infinity, placementRetryAt(placementHold, now));
-		} else items.push(item);
+		} else items.push(envelope === undefined ? item : { ...envelope, at: item.at });
 	}
 	return { arrived, items, kept, discarded, placed, target, retry };
 }
 
-async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conversation | undefined>, running: Engine, movedRetry?: boolean): Promise<Placement> {
+async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conversation | undefined>, running: Engine, give: GiveTeams, movedRetry?: boolean): Promise<Placement> {
 	const arrived = copy(doc.arrived[String(id)] ?? []);
 	if (arrived.length === 0) return { to: id, quiet: true };
 	const { conversations } = await tx.doc(Library);
 	const now = Date.now();
 	const origin = conversations[String(id)];
-	const first = await splitIn(tx, id, arrived, now, origin?.projectId === undefined || origin.deleted === true || origin.archivedAt !== undefined);
+	const first = await splitIn(tx, id, arrived, now, give, { lost: origin?.projectId === undefined || origin.deleted === true || origin.archivedAt !== undefined });
 	const to = first.target ?? id;
 	const batches = new Map([[String(id), first]]);
 	const items = [...first.items];
@@ -775,15 +839,12 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 	if (first.target !== undefined && items.length > 0) {
 		for (const [key, list] of Object.entries(doc.arrived)) {
 			if (key === String(id) || conversations[key]?.projectId !== conversations[String(to)]?.projectId) continue;
-			const batch = await (async () => {
-				try {
-					const site = await wakeTargetIn(tx, Number(key));
-					if (site.kind === "lead" && site.target.conversationId === to) return await splitIn(tx, Number(key), copy(list), now);
-				} catch { /* A sibling's unreadable admission belongs to its own attempt. */ }
-			})();
-			if (batch === undefined) continue;
+			// Don't swallow a failure after a team's split has written a stale-relation notice.
+			const site = await wakeTargetIn(tx, Number(key)).catch(() => undefined);
+			if (site?.kind !== "lead" || site.target.conversationId !== to) continue;
+			const batch = await splitIn(tx, Number(key), copy(list), now, give, { sibling: true });
 			if (batch.target !== to) {
-				if (reservedPlacement?.enabled() && batch.discarded.size > 0) batches.set(key, { ...batch, kept: batch.arrived.filter((item) => !batch.discarded.has(item.key)) });
+				if (batch.discarded.size > 0) batches.set(key, { ...batch, items: [], kept: batch.arrived.filter((item) => !batch.discarded.has(item.key)) });
 				continue;
 			}
 			batches.set(key, batch);
@@ -792,30 +853,37 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 		}
 		if (batches.size > 1) items.sort((a, b) => a.at - b.at);
 	}
-	const saveQueue = (key: string, list: Arrived[]) => {
-		if (list.length === 0) delete doc.arrived[key];
-		else doc.arrived[key] = list;
-	};
-	const saveHeld = () => {
+	const saveQueues = (submitted = false) => {
 		let changed = false;
-		for (const [key, { arrived, kept, discarded }] of batches) {
-			if (discarded.size === 0 && kept.length === 0 && !arrived.some((item) => item.placementHold !== undefined)) continue;
+		for (const [key, { arrived, items, kept, discarded }] of batches) {
+			if (!submitted && discarded.size === 0 && kept.length === 0 && !arrived.some((item) => item.placementHold !== undefined)) continue;
 			const held = new Map(kept.map((item) => [item.key, item]));
-			saveQueue(key, arrived.filter((item) => !discarded.has(item.key)).map(({ placementHold: _, ...item }) => held.get(item.key) ?? item));
+			const admitted = new Set(items.map((item) => item.key));
+			// Giving or settlement can remove arrivals or enqueue siblings in this very transaction.
+			const list = (doc.arrived[key] ?? []).flatMap((item) => {
+				if (discarded.has(item.key) || (submitted && admitted.has(item.key))) return [];
+				const waiting = held.get(item.key);
+				if (waiting !== undefined) return [waiting];
+				if (item.placementHold === undefined || !admitted.has(item.key)) return [item];
+				const { placementHold: _, ...unheld } = item;
+				return [unheld];
+			});
+			if (list.length === 0) delete doc.arrived[key];
+			else doc.arrived[key] = list;
 			changed = true;
 		}
 		return changed ? {} : { quiet: true as const };
 	};
-	if (movedRetry !== undefined) return { to, retry: retry ?? (movedRetry ? now + PLACEMENT_RECHECK_MS : undefined), ...saveHeld() };
+	if (movedRetry !== undefined) return { to, retry: retry ?? (movedRetry ? now + PLACEMENT_RECHECK_MS : undefined), ...saveQueues() };
 	if (items.length === 0 || running.busy(to) || doc.held[String(to)]?.why === "stopped") {
-		return { to, retry: to === id ? retry : Math.min(retry ?? Infinity, now + PLACEMENT_RECHECK_MS), ...saveHeld() };
+		return { to, retry: to === id ? retry : Math.min(retry ?? Infinity, now + PLACEMENT_RECHECK_MS), ...saveQueues() };
 	}
 	const target = String(to);
 	const recent = recentWakes(doc, target, now);
 	const cappedUntil = capEnd(recent);
 	const over = running.overBudget();
 	if (over !== undefined || cappedUntil !== null) {
-		const saved = saveHeld();
+		const saved = saveQueues();
 		const why = over !== undefined ? "budget" : "cap";
 		const until = over !== undefined ? now + BUDGET_RECHECK_MS : cappedUntil!;
 		retry = Math.min(retry ?? Infinity, until);
@@ -823,23 +891,25 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 		doc.held[target] = { why, since: now };
 		return { to, retry, note: over !== undefined ? { held: why, budget: over } : { held: why, until, perHour: WAKES_PER_HOUR } };
 	}
-	if (reservedPlacement?.enabled() && handles.get(to) === undefined) {
-		for (const [key, { arrived, discarded }] of batches) if (discarded.size > 0) saveQueue(key, arrived.filter((item) => !discarded.has(item.key)));
-	}
+	if (handles.get(to) === undefined && [...batches.values()].some((batch) => batch.discarded.size > 0)) saveQueues();
 	if (!handles.has(to)) return { lookup: to };
 	const conv = handles.get(to);
 	if (conv === undefined) return { to, retry };
 	// A report given by a read or wait is never given again. For legacy, settle still applies its old limit behaviour.
-	const given: Arrived[] = [];
-	for (const item of items) if (item.report === undefined || (await settle(tx, item.report, { by: "wake", conversationId: to })).give) given.push(item);
-	for (const [key, { kept }] of batches) saveQueue(key, kept);
+	const settled: Arrived[] = [];
+	for (const item of items) if (item.report === undefined || (await settle(tx, item.report, { by: "wake", conversationId: to })).give) settled.push(item);
+	const ids = settled.flatMap((item) => teamWakeId(item) ?? []);
+	const entries = ids.length === 0 ? settled.map((item) => ({ item, team: undefined }))
+		: assembleTeamWake(settled, (await give(tx, { ids }, to)).given);
+	const given = entries.map(({ item }) => item);
+	saveQueues(true);
 	if (given.length === 0) return { to, retry };
 	const head = given.length === 1 ? "[pi² woke you: this ended while you were not answering.]" : `[pi² woke you: these ${given.length} ended while you were not answering, oldest first.]`;
 	const limit = recent.length + 1 === WAKES_PER_HOUR
 		? `\n\n[pi² has now woken you ${WAKES_PER_HOUR} times in the last hour, the most it does. Until an hour has passed since the first of them, or the person sends a message, what ends is kept for you rather than waking you.]`
 		: "";
 	const content = `${head}\n\n${given.map((item) => resultText(item, conversations)).join("\n\n---\n\n")}${limit}`;
-	const data = { items: given.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })) };
+	const data = { items: entries.map(({ item: { kind, ref, label, ended }, team }) => ({ kind, ref, label, ended, ...(team === undefined ? {} : { team }) })) };
 	await syncWorkForInput(tx, conv.id, conversations[target]);
 	// Refused, writing nothing, if a run started meanwhile. Its end looks again.
 	const gates = running.hasSubmitGates?.(to, tx);
@@ -926,7 +996,11 @@ function letGo(id: number, why: "archived" | "deleted"): Promise<void> {
 		if (doc.arrived[String(id)]?.some((item) => item.placementHold !== undefined)) throw teamed;
 		if (project !== undefined) await requireLegacyIn(tx, id);
 		return edit(doc);
-	})));
+	})), async () => {
+		// The library commit can cancel report watches even when there is no arrival to place.
+		await reloadWakes();
+		await deliverTeamed(id, giveTeamItems);
+	});
 }
 
 async function letGoLegacy(id: number, why: "archived" | "deleted", change: <T>(edit: (doc: Doc) => T) => Promise<T>): Promise<void> {
@@ -948,8 +1022,16 @@ async function letGoLegacy(id: number, why: "archived" | "deleted", change: <T>(
 
 /** The person stopped a conversation's agent, or turned waking off for one thing: `cancel` names what. */
 async function cancel(id: number, key: string | undefined): Promise<void> {
-	const dropped = await change((doc) => {
-		const watches = Object.values(doc.watching).filter((each) => each.conversationId === id && (key === undefined || each.key === key));
+	let targets: number[] = [];
+	const dropped = await commitWakes((tx, doc) => {
+		const watching = Object.values(doc.watching);
+		const watches = watching.filter((each) => each.conversationId === id && (key === undefined || each.key === key));
+		// No report read for unrelated flat cancellations. Batch peers come from the live watches, not the mirror.
+		const departed = watches.filter((watch) => {
+			if (watch.kind !== "subchat" || watch.batch === undefined) return false;
+			const report = reportOf(watch.submissionId);
+			return report?.team !== undefined || report?.pending !== undefined || watching.some((peer) => peer !== watch && peer.batch === watch.batch);
+		});
 		for (const each of watches) {
 			delete doc.watching[each.key];
 			doc.seen[each.key] = Date.now();
@@ -959,9 +1041,12 @@ async function cancel(id: number, key: string | undefined): Promise<void> {
 		const rest = arrived.filter((item) => !taken.includes(item));
 		if (rest.length === 0) delete doc.arrived[String(id)];
 		else doc.arrived[String(id)] = rest;
-		return [...taken.map((item) => item.label), ...watches.map((each) => each.label)];
+		const labels = [...taken.map((item) => item.label), ...watches.map((each) => each.label)];
+		if (departed.length === 0) return labels;
+		return reportWatchesLeftIn(tx, doc, departed).then((to) => { targets = to; return labels; });
 	});
 	if (dropped.length > 0) await note(id, { cancelled: dropped });
+	for (const target of targets) wakeUp(target);
 }
 
 /** What the transcript shows for a `WAKE_ENTRY`: "pi² woke the agent: sub-chat 12 “Fix login” answered". */
@@ -1002,6 +1087,7 @@ export function wakeNoteMarker(data: unknown): string {
 			return `pi² has woken the agent ${typeof entry.perHour === "number" ? entry.perHour : WAKES_PER_HOUR} times in the last hour, the most it does. What ends now is kept for it, and given to it ${typeof entry.until === "number" ? `at ${clock(entry.until)}` : "within the hour"}, or after your next message.`;
 	}
 	if (typeof entry.findLimit === "string") return entry.findLimit;
+	if (entry.teamAdjacency === true) return "A team item was not given because the leads are no longer directly above and under each other.";
 	if (entry.dropped !== undefined) {
 		const named = labels(entry.items);
 		return `The conversation was ${entry.dropped === "deleted" ? "deleted" : "archived"}, so pi² will not wake the agent${named.length === 0 ? "" : ` for ${named.join(", ")}`}.`;
