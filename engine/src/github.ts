@@ -1611,7 +1611,7 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 /** Mark intent `id` of the project; done keeps what it made, and a pull request's opener (3.11). */
 async function mark(site: JournalSite, id: string, state: IntentState, result?: unknown, still?: (tx: Tx) => Promise<void>): Promise<void> {
 	await commit(async (tx) => {
-		await still?.(tx);
+		if (still !== undefined) await still(tx);
 		const entry = isChecked(site) ? entryOf(await githubIn(tx), site) : await entryIn(tx, site);
 		const intent = intentOf(entry, site, id);
 		if (entry === undefined || intent === undefined) return;
