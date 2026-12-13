@@ -216,7 +216,8 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 	if (target && kind && (changed || !sameBinding)) {
 		try {
 			if (changed) { await drift(tx, wake, kind); return; }
-			await kind.resetIn?.(tx, wake.id);
+			// A discarded work poll leaves history for its exact approved binding. Admission still resets on drift.
+			if (!work) await kind.resetIn?.(tx, wake.id);
 		} catch { /* The reset's read failed; spend only the occurrence. */ }
 		failedRun(wake, Date.now(), couldNotFinish);
 		return;
