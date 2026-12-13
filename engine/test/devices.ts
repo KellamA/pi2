@@ -5379,8 +5379,46 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 	let mac: App | undefined;
 	const ended = () => (child !== undefined && (child.exitCode !== null || child.signalCode !== null) ? "the engine ended" : undefined);
 	const startIt = async () => {
+		// The real claim's own preload (#1383 P5f3d8), after the gate, written here so that the file's top level does not grow
+		// (#1638). From the Mac's own connection alone, `needs.list` with `claimFixture` stores a team as storeTeams stores one,
+		// asks with the real team variant of `needs_you` as a call in that conversation asks, and answers with the real
+		// `teamAnswerAction`, given the caller the team tool checks in a commit of its own and a site with that call's identity.
+		// Nothing registers the handler: the `team` tool still refuses `answer`. Every other `needs.list` is the real one's.
+		const claimGate = join(teamsHome, "claim-gate.mjs");
+		const src = (file: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", file)).href);
+		writeFileSync(claimGate, `import { FEATURES } from ${src("features.ts")};
+import { needs, teamAnswerAction, teamsNeedsYouTool } from ${src("needs.ts")};
+import { Teams } from ${src("teams.ts")};
+import { checkTeamCallerIn } from ${src("teamtool.ts")};
+FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
+  const feature = needs(host, engine), list = feature.handlers["needs.list"];
+  feature.handlers["needs.list"] = async (params, client) => {
+    const fixture = !client?.device && params.claimFixture;
+    if (!fixture) return list(params, client);
+    const store = engine.harness(), context = engine.context();
+    if (fixture.team) return store.commit(async (tx) => {
+      const { projectId, id, record, member } = fixture.team, project = (await tx.doc(Teams)).projects[projectId];
+      if (record === null) delete project.teams[id]; else project.teams[id] = record;
+      project.members[member[0]] = member[1];
+      return {};
+    }, context);
+    if (fixture.ask) {
+      const { conversationId, question, taskId, callId } = fixture.ask;
+      const result = await teamsNeedsYouTool().execute({ action: "ask", question }, { conversationId, taskId, callId }, context);
+      return { need: result.details?.need ?? null, isError: result.isError === true };
+    }
+    const { conversationId, task, callId, need, text } = fixture.answer;
+    const site = Object.freeze({ api: store, context, conversationId, task, callId, changed: async () => {}, linksChanged: async () => {} });
+    try {
+      const caller = Object.freeze(await store.commit((tx) => checkTeamCallerIn(tx, conversationId, "answer"), context));
+      return await teamAnswerAction(caller, { action: "answer", need, text }, site);
+    } catch (error) { return { error: error.message }; }
+  };
+  return feature;
+};
+`);
 		// No device fault here (#895's is the first engine's): this engine's phone answers with `inbox.answer` too (#1383).
-		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer, PI2_DEVICE_FAULT: "" }, stdio: ["ignore", "ignore", "pipe"] });
+		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, "--import", pathToFileURL(claimGate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer, PI2_DEVICE_FAULT: "" }, stdio: ["ignore", "ignore", "pipe"] });
 		engines.push(child);
 		child.stderr!.resume();
 		mac = await App.connect(child, teamsHome);
@@ -6006,6 +6044,87 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			await untilPhone("the phone's teams event without the long lead's rows", (line) => answeredOf(line.projects) === undefined);
 			assert.equal(Object.hasOwn((await phone.ask("teams.list")).result.projects[shop], "answered"), false, "none once the fixture is gone");
 			step("teams from a phone: a lead's long opaque id whole and a long confirmed name masked before its cut, through the final filter (#1383 P5f3d7)");
+
+			// The real claim (#1383 P5f3d8), with no receipt seeded: a question stored by the real team variant of `needs_you` in
+			// the current conversation of a lead directly under Web (Forge, of a team of the test's own, stored as storeTeams
+			// stores one), taken by the real `teamAnswerAction` for a call in Web's lead's current conversation, through the claim's
+			// preload (`claimGate`, in startIt). Web's lead's conversation is given Ask access for it, as a lead must have to call
+			// team. The asking team is paused, so the answer's wake is held, never given: no run starts. Then all of it put back.
+			const claimFixture = (fixture: object) => itsMac.call("needs.list", { claimFixture: fixture });
+			const deep = `t-${randomUUID()}`;
+			const { id: deepChat } = await itsMac.call("conversation.create", { agentId: forge, model: { provider: "demo", modelId: "demo-1" } });
+			const deepTeam = teamOf(deep, forge, { above: web, conversation: deepChat, list: "above", confirmedName: "Deep", paused: { at: Date.now(), by: "person" } });
+			await claimFixture({ team: { projectId: shop, id: deep, record: deepTeam, member: [forge, deep] } });
+			await itsMac.call("conversation.configure", { id: scoutChat, access: "ask" });
+			writeFileSync(answeredReal, "");
+			await untilPhone("the team under Web on the phone", (line) => line.projects[shop]?.teams.some((one: any) => one.id === deep));
+			// What the engine logs from here on: its standard error, which this test reads nowhere else.
+			let engineSaid = "";
+			const hear = (chunk: Buffer) => { engineSaid += chunk.toString("utf8"); };
+			child!.stderr!.on("data", hear);
+			const claimLinesAt = phoneLines().length;
+			const nothingWoken = (why: string) => assert.doesNotMatch(engineSaid, new RegExp(`woke conversation (${deepChat}|${scoutChat}) |gave sub-chat|could not wake`), why);
+			const claimAsked = `Ship ${reportHome}/deep-notes now?`, claimSaid = `After ${key} ships.`;
+			const put = await claimFixture({ ask: { conversationId: deepChat, question: claimAsked, taskId: 8301, callId: "ask-p5f3d8" } });
+			assert.equal(put.isError, false, "the team variant of needs_you put it");
+			const need = put.need as string;
+			const macCard = async () => ((await itsMac.call("needs.list", { projectId: shop })).items as any[]).find((item) => item.id === need);
+			const phoneCard = async () => ((await phone.ask("needs.list", { projectId: shop })).result.items as any[]).find((item) => item.id === need);
+			const card = await macCard();
+			assert.deepEqual([card?.kind, card?.question, card?.conversationId], ["question", claimAsked, deepChat], "a stored question, asked in the team under Web");
+			assert.equal((await phoneCard())?.id, need, "the phone's Needs you has it");
+			const answerFrom = (conversationId: number, callId: string, text: string) => claimFixture({ answer: { conversationId, task: 8302, callId, need, text } });
+			// Refused in the claim's own order: the asker's own lead is not the closest lead above it. Nothing is taken or kept.
+			assert.deepEqual(await answerFrom(deepChat, "call-p5f3d8-own", "Now."), { error: `${need} was not asked in your team: only the person answers it.` });
+			assert.equal((await macCard())?.id, need, "still waiting");
+			assert.deepEqual(await macAnswered(), [], "no row for a refusal");
+			// Taken once by Web's lead, and the same call again answers the same and adds nothing; another call is refused.
+			const status = { text: `Answered ${need} for the person. Deep is told it was you, not the person; the person sees it in the card's history.` };
+			assert.deepEqual(await answerFrom(scoutChat, "call-p5f3d8-answer", claimSaid), status, "the real claim");
+			assert.deepEqual(await answerFrom(scoutChat, "call-p5f3d8-answer", "Different words"), status, "the same call, replayed");
+			assert.deepEqual(await answerFrom(scoutChat, "call-p5f3d8-other", claimSaid), { error: "This is no longer waiting: it was answered or withdrawn." }, "another call");
+			await assert.rejects(itsMac.call("needs.answer", { id: need, answer: { kind: "question", text: "The person, later" } }), { message: "This is no longer waiting: it was answered or withdrawn." });
+			assert.equal(await macCard(), undefined, "gone from the Mac's Needs you");
+			assert.equal(await phoneCard(), undefined, "and from the phone's");
+			// One row, the claim's: the Mac's stored words, the phone's masked; nothing private; none on the shared event or a script's.
+			const claimRow = (question: string, answer: string) => ({ need, kind: "question", question, askedBy: "Deep", lead: scout, team: web, answer });
+			const claimed = await untilPhone("the claim's row on the phone", (line) => answeredOf(line.projects)?.length === 1);
+			const phoneRow = [claimRow("Ship ~/deep-notes now?", `After ${KEY_HIDDEN} ships.`)];
+			assert.deepEqual(withoutAt(answeredOf(claimed.projects)), phoneRow, "the teams event: the claim's row, masked");
+			assert.deepEqual(withoutAt(await phoneAnswered()), phoneRow, "teams.list, the same");
+			assert.deepEqual(withoutAt(await macAnswered()), [claimRow(claimAsked, claimSaid)], "the Mac's own list: the stored words");
+			// The card itself, the person's own question, is sent as written; only the history's copy writes the home folder as ~.
+			const phoneSent = JSON.stringify(phoneLines().slice(claimLinesAt));
+			for (const kept of ["sk-ant", "call-p5f3d8", "Different words", "your lead, not by the person"]) assert.ok(!phoneSent.includes(kept), `nothing private reaches the phone: ${kept}`);
+			assert.ok(!JSON.stringify(phoneLines().slice(claimLinesAt).filter((line) => line.event === "teams")).includes(reportHome), "the teams lines: no home folder");
+			for (const rows of [answeredOf(claimed.projects), await macAnswered()]) assert.ok(!/"(refs|whole|status|asker|answerer|relay|submissionId)"/.test(JSON.stringify(rows)), "no receipt's own fields");
+			assert.equal(Object.hasOwn(itsMac.events.teams.projects[shop], "answered"), false, "the shared event has no history");
+			writeFileSync(notTheApp, "not the app");
+			const script = await App.connect(child!, teamsHome);
+			try {
+				assert.equal(Object.hasOwn(await script.until("the script's greeting", () => script.events.teams?.projects?.[shop]), "answered"), false);
+				assert.equal(Object.hasOwn((await script.call("teams.list")).projects[shop], "answered"), false, "a script's list: none");
+			} finally { script.close(); rmSync(notTheApp); }
+			// Its wake waits, held by the pause: given to no conversation, and no run started for it.
+			const held = await itsMac.until("the answer's wake", () => {
+				const found = itsMac.events.wakes?.items?.filter((item: any) => item.key === `answer:${need}`);
+				return found?.length > 0 ? found : undefined;
+			});
+			assert.deepEqual(held.map((item: any) => [item.conversationId, item.state]), [[deepChat, "arrived"]], "one wake, held for the asker");
+			nothingWoken("nothing woken");
+			// Put back: the asker put away first, so that its held wake can never be given; then the team, Web's lead's access,
+			// the receipt and the reader.
+			await itsMac.call("conversation.archive", { id: deepChat });
+			await untilPhone("the claim's row gone with its asker", (line) => answeredOf(line.projects) === undefined);
+			assert.deepEqual(await macAnswered(), [], "gone on the Mac too");
+			await claimFixture({ team: { projectId: shop, id: deep, record: null, member: [forge, web] } });
+			await itsMac.call("conversation.configure", { id: scoutChat, access: "read" });
+			await wireFixture({ leadReceipts: { [JSON.stringify([scoutChat, 8302, "call-p5f3d8-answer"])]: null } });
+			rmSync(answeredReal);
+			await untilPhone("the phone's teams without the team under Web", (line) => line.projects[shop] !== undefined && !line.projects[shop].teams.some((one: any) => one.id === deep));
+			nothingWoken("still nothing woken");
+			child!.stderr!.off("data", hear);
+			step("teams from a phone: the real claim with no receipt seeded, a stored needs_you question taken by Web's lead with the real team answer: refused from the asker's own lead, once, the same call replayed; one row on the Mac's list unmasked and on the phone's list and event masked, nothing private, none on the shared event or a script's; its wake held, nothing woken");
 		})();
 		// Piece 6 opens the existing work rows for a visible team list only, not the GitHub rows.
 		const shopName = itsMac.events.projects.projects.find((one: any) => one.id === shop).name as string;
