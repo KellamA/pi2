@@ -27,7 +27,7 @@ import { leadCountsIn, wakePlacementsIn, wokenThisHour } from "../src/wakeuprows
 import { runWakeupNow } from "../src/wakeuprequests.ts";
 import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
 import { defineWakeKind, saveWakeupIn, shownOf, Wakeups } from "../src/wakeups.ts";
-import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeCapIn, wakeUp, Wakes, wakes as wakesFeature, watch, wireWatcherCheck } from "../src/wakes.ts";
+import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeCapIn, WAKE_HOUR_MS, wakeUp, Wakes, WAKES_PER_HOUR, wakes as wakesFeature, watch, wireWatcherCheck } from "../src/wakes.ts";
 import { markOutsideText, placeWatcherFindsIn, watcherCheckIn, watcherFindsMovedIn } from "../src/watchers.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, scope, team, teamIn, withWakeStore } from "./wakefixtures.ts";
 
@@ -1318,5 +1318,97 @@ await fixture(async (store) => {
 	assert.deepEqual((await row(good.id)).pending, []);
 	assert.equal((await finds(last)).length, 2, "one bounded prefix per ordinary placement, with no replay");
 }, "outside finds at actual input placement", { placeInput: (tx, id, now) => placeWatcherFindsIn(tx, Number(id), now) });
+
+// A worker's answers in one batch, at once (#1621): one an older run asked, one whose card kept no asking run (put
+// before #1621), and one the run going now asked. Only the last steers that run; the other two go to the worker's
+// parent once, in the commit that sees the run, and are never held behind the run, its budget or its hourly cap. The
+// run is staged in the worker's committed `pi.live` record, as the other tests here stage a compaction: its first input
+// is all `steer` and the run-bound steer read, and nothing drives it, so it stays going until this test ends it.
+for (const why of [undefined, "cap", "budget"] as const) await fixture(async (store) => {
+	const { commit, read } = store;
+	const f = await placement(store);
+	f.moveClock(); // Past the project's spend limit: only the worker's rules decide.
+	const start = Date.now();
+	const worker = f.other, parent = f.root, run = 9001, older = 9000;
+	const conv = (await read().conversation(chat(worker), context))!;
+	const answer = (name: string, asked: number | undefined) => ({ key: `answer:${name}`, kind: "answer" as const, ref: name, label: `the ${name} question`,
+		ended: "was answered", text: `Your ${name} answer.`, relay: { label: `${name} for the parent`, text: `The ${name} answer, for the parent.`,
+			news: { projectId, text: `${name} news` }, ...(asked === undefined ? {} : { submissionId: asked }) } });
+	const inbox = async () => (await read().snapshot(InboxDoc, conv.id, context))?.items ?? [];
+	const keys = (list: { key: string }[] | undefined) => (list ?? []).map((each) => each.key);
+	const news = async () => ((await read().snapshot(Projects, context))!.news[projectId] ?? []).filter((each) => each.kind === "need").map((each) => each.text);
+	const handed = () => f.logs.filter((line) => line === `sub-chat ${worker} had ended, so the person's answer goes to conversation ${parent}`).length;
+	const steeredLines = () => f.logs.filter((line) => line.startsWith(`gave sub-chat ${worker} while it worked`));
+	await commit(async (tx) => {
+		(await tx.doc(Library)).conversations[worker]!.parent = parent;
+		(await tx.doc(LiveDoc, conv.id)).run = { taskId: "test-run" as never, inputs: [run as never], turns: 0 };
+		if (why === "cap") (await tx.doc(Wakes)).woken[worker] = Array.from({ length: WAKES_PER_HOUR }, () => start);
+		// Interleaved, so that what goes where is chosen by asking run, not by place in the queue.
+		await arriveIn(tx, worker, answer("old", older), { person: true });
+		await arriveIn(tx, worker, answer("matching", run), { person: true });
+		await arriveIn(tx, worker, answer("legacy", undefined), { person: true });
+	});
+	await f.refresh();
+	f.busy(true); // Every conversation is busy: the worker runs, and the parent keeps what it is handed, to be read here.
+	if (why === "budget") f.budget(1);
+	await arrivedIn(worker);
+	const parentGot = ["answer:old", "answer:legacy"];
+	if (why === undefined) await eventually(f.doc, (doc) => Object.keys(doc.steered ?? {}).length === 1, "the matching answer steers the run");
+	else {
+		const doc = await eventually(f.doc, (doc) => doc.held[worker]?.why === why, `the worker is held for its ${why}`);
+		assert.deepEqual(keys(doc.arrived[worker]), ["answer:matching"], "only the run's own answer waits behind the hold");
+		assert.deepEqual(keys(doc.arrived[parent]), parentGot, "stale answers do not wait behind the worker's hold");
+		assert.deepEqual(doc.steered ?? {}, {}, "nothing steered while held");
+		assert.equal(doc.woken[worker]?.length, why === "cap" ? WAKES_PER_HOUR : undefined, "the worker's count is unchanged while held");
+		assert.deepEqual(await inbox(), [], "the held run is given nothing");
+		assert.equal(handed(), 1);
+		assert.deepEqual(steeredLines(), []);
+		if (why === "budget") { f.budget(undefined); f.waking.usageChanged!(); }
+		else { f.setClock(start + WAKE_HOUR_MS); wakeUp(worker); }
+		await eventually(f.doc, (doc) => Object.keys(doc.steered ?? {}).length === 1, `the matching answer steers the run once the ${why} lifts`);
+	}
+	const doc = await f.doc();
+	const [steerId, steered] = Object.entries(doc.steered!)[0]!;
+	assert.equal(steered.conversationId, worker);
+	assert.deepEqual(keys(steered.items), ["answer:matching"], "only the matching answer is steered");
+	assert.equal(doc.arrived[worker], undefined);
+	assert.equal(doc.held[worker], undefined);
+	assert.deepEqual(doc.woken[worker], [steered.at], "the steer counts once for the worker");
+	const queued = await inbox();
+	assert.equal(queued.length, 1);
+	const [first] = queued as unknown as { id: number; mode: string; boundRun?: number; content: unknown }[];
+	assert.deepEqual({ id: first!.id, mode: first!.mode, boundRun: first!.boundRun, content: first!.content },
+		{ id: Number(steerId), mode: "steer", boundRun: run, content: "Your matching answer." }, "bound to the run that asked, carrying its answer alone");
+	const moved = doc.arrived[parent] ?? [];
+	assert.deepEqual(moved.map(({ key, label, text }) => ({ key, label, text })), [
+		{ key: "answer:old", label: "old for the parent", text: "The old answer, for the parent." },
+		{ key: "answer:legacy", label: "legacy for the parent", text: "The legacy answer, for the parent." },
+	], "the old and the unproved answers reach the parent once, in its words");
+	assert.ok(moved.every((each) => !("relay" in each)), "the private relay is stripped");
+	assert.equal(doc.woken[parent], undefined, "the parent is not counted until its wake is placed");
+	assert.deepEqual(await news(), ["matching news"], "news only for the answer given to the worker");
+	assert.equal(handed(), 1, "handed on in one commit");
+	assert.deepEqual(steeredLines(), [`gave sub-chat ${worker} while it worked: the matching question`]);
+	// Looking again changes nothing: each answer went once.
+	await arrivedIn(worker);
+	assert.deepEqual(await f.doc(), doc);
+	// The run ends without taking the steer in, as the run-bound steer settles then: the answer goes to the parent too,
+	// and the worker's count for it is taken back, so it counts once, where its wake is placed.
+	await commit(async (tx) => {
+		delete (await tx.doc(LiveDoc, conv.id)).run;
+		(await tx.doc(InboxDoc, conv.id)).items = [];
+		tx.settleSubmission(Number(steerId) as never, { status: "unanswered", reason: "run_ended" } as never);
+	});
+	const after = await eventually(f.doc, (each) => each.steered?.[steerId] === undefined, "the lost steer is let go");
+	assert.deepEqual(keys(after.arrived[parent]), [...parentGot, "answer:matching"], "the lost answer follows the others to the parent, once");
+	assert.equal(after.woken[worker], undefined, "its count is taken back");
+	assert.equal(handed(), 2);
+	f.busy(false);
+	wakeUp(parent);
+	const wake = await f.given(parent, "answer:old", "the parent is woken with all three");
+	assert.deepEqual((wake.data as { items: { label: string }[] }).items.map((each) => each.label), ["old for the parent", "legacy for the parent", "matching for the parent"]);
+	assert.equal((await f.doc()).woken[parent]?.length, 1, "one wake for the parent");
+	assert.deepEqual((await f.doc()).arrived, {});
+}, `worker answers in one batch${why === undefined ? "" : `, held for its ${why}`}`);
 
 console.log("Wake placement checks passed.");
