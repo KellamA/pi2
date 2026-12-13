@@ -2048,7 +2048,7 @@ type AdmissionClaim = (tx: Tx) => Promise<boolean>;
 /** Own the admission commit so rollback and deliberate abandonment both release the in-memory fence. */
 async function admitGithubWriteIn(site: GithubListSite, id: string, kind: WriteKind, args: Record<string, unknown>, check: WriteCheck, claim: AdmissionClaim) {
 	const key = intentLock(site, id);
-	const replay = { dispatch: () => writeChecked(site, id, kind, args, check), abandon() {} };
+	const replay = { admitted: false, dispatch: () => writeChecked(site, id, kind, args, check), abandon() {} };
 	if (admissions.has(key)) return replay;
 	let wake!: () => void;
 	const reservation = { released: new Promise<void>((resolve) => { wake = resolve; }) };
@@ -2071,7 +2071,7 @@ async function admitGithubWriteIn(site: GithubListSite, id: string, kind: WriteK
 			return intent;
 		});
 		if (intent === undefined) { abandon(); return replay; }
-		return { abandon, dispatch: () => locked(key, async () => {
+		return { admitted: true, abandon, dispatch: () => locked(key, async () => {
 			if (admissions.get(key) !== reservation) throw new GithubListRefusal(site.target.list);
 			abandon(); // The dispatch owns the lock now. Replays can queue behind it, not observe ahead of it.
 			return run(site, intent, check);
@@ -2095,8 +2095,80 @@ async function checkedWorkReceiptIn(tx: Tx, site: GithubListSite, call: Call, re
 	}
 }
 
-// The future checked actions share the same admission, replay and receipt seams.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn };
+/**
+ * The steps one checked `work` call admitted (P4), kept with its task as WorkCall is (work.ts), so the call run again
+ * after a restart finds them. `site` is an opaque digest of the exact checked binding its first admitted step was made
+ * on: every later step of the call, a different one too, must be on that binding, and on another list, or this list
+ * bound otherwise, is refused with nothing done. `steps` names each stable logical step the call admitted, as its
+ * caller names it, never by a list or by arguments that can change, with the write it was admitted as. A step is
+ * claimed in the commit that makes its first intent, so a commit that fails or is rolled back claims nothing.
+ */
+type GithubCallClaims = { call: string; site: string; steps: Record<string, WriteKind> };
+const GithubCall = defineDoc<GithubCallClaims>({ kind: "pi2.githubCall", version: 1, scope: "task", initial: () => ({ call: "", site: "", steps: {} }), checkpointWhen: () => true });
+const callSiteOf = (site: GithubListSite) => createHash("sha256").update(JSON.stringify(["pi2.github.callSite", 1, bindingOf(site).key])).digest("hex");
+const STEP_NAME = /^[a-z][a-z0-9_.:-]{0,63}$/;
+type CheckedStep = (site: GithubListSite, name: string, kind: WriteKind, args: (id: string) => Record<string, unknown>) => Promise<unknown>;
+
+/**
+ * One invocation of a checked call: its steps, one at a time. Without a `call` (the person's own action) the
+ * invocation is the whole call, with a random seed, and its claims live in memory with it. A step the call claimed
+ * already, in this invocation or an earlier one, is only observed through the P2 replay (`writeChecked`): never
+ * dispatched again, and a miss or an uncertain look stops the invocation. A step newly admitted here may dispatch once.
+ * `authority` is checked again before the first new admission of every invocation, a resumed one too, and in that
+ * dispatch's last guard; a later new step of the same invocation needs the live binding its call is pinned to. An
+ * earlier invocation's steps, and an admission that failed or rolled back, never stand in for that check. Any error
+ * ends the invocation: what follows is refused with the same error, and nothing is tried again.
+ */
+function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>): CheckedStep {
+	const seed = call?.api.callId ?? randomUUID();
+	const held: GithubCallClaims = { call: seed, site: "", steps: {} };
+	let authorized = false, stopped: { error: unknown } | undefined, queue: Promise<unknown> = Promise.resolve();
+	const pinnedIn = async (tx: Tx, site: GithubListSite, name: string, kind: WriteKind) => {
+		const claims = call === undefined ? held : await tx.doc(GithubCall, call.api.taskId);
+		const at = callSiteOf(site), steps = claims.steps;
+		if ((claims.call !== "" && claims.call !== seed) || (claims.site !== "" && claims.site !== at) || (Object.hasOwn(steps, name) && steps[name] !== kind)) throw new GithubListRefusal(site.target.list);
+		checkedFolder((await checkListBindingIn(tx, site)).cwd);
+		return { claims, at, claimed: Object.hasOwn(steps, name) };
+	};
+	const step: CheckedStep = async (site, name, kind, make) => {
+		if (typeof name !== "string" || !STEP_NAME.test(name)) throw new GithubListRefusal(site?.target?.list);
+		const keys = keysOf(site, seed), id = keys.step(name);
+		const args = { ...make(id), call: keys.call };
+		const live: WriteCheck = async (tx) => { await pinnedIn(tx, site, name, kind); };
+		if ((await commit((tx) => pinnedIn(tx, site, name, kind))).claimed) return writeChecked(site, id, kind, args, live);
+		const check: WriteCheck = authorized ? live : async (tx, entry) => { await authority(tx); await live(tx, entry); };
+		const claim = async (tx: Tx) => {
+			const { claims, at, claimed } = await pinnedIn(tx, site, name, kind);
+			if (claimed) return false;
+			if (call !== undefined) {
+				claims.call = seed;
+				claims.site = at;
+				claims.steps[name] = kind;
+			}
+			return true;
+		};
+		const ticket = await admitGithubWriteIn(site, id, kind, args, check, claim);
+		try {
+			if (ticket.admitted) {
+				authorized = true;
+				// In memory only once its commit holds, as the task's claim is.
+				if (call === undefined) Object.assign(held, { site: callSiteOf(site), steps: { ...held.steps, [name]: kind } });
+			}
+			return await ticket.dispatch();
+		} finally { ticket.abandon(); }
+	};
+	return (...args) => {
+		const next = queue.then(() => {
+			if (stopped !== undefined) throw stopped.error;
+			return step(...args).catch((error: unknown) => { stopped = { error }; throw error; });
+		});
+		queue = next.catch(() => {});
+		return next;
+	};
+}
+
+// The future checked actions share the same admission, replay, receipt and step seams.
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun };
 
 type ReconcileMode = "active" | "observation";
 

@@ -2183,9 +2183,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				if (admission.startsWith("rebase-")) source = source.replace('return { issues: [...issues.values()].sort(byNumber.issues),',
 					'await globalThis.afterIncrementalSnapshot(); return { issues: [...issues.values()].sort(byNumber.issues),');
 				return {format: "module-typescript", shortCircuit: true,
-					source: source + "\\nexport { write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll };"};
+					source: source + "\\nexport { write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall };"};
 			}});
-			const { github, readListing, readGithubList, resolveGithubListIn, reconcileGithubList, write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll } = await import(githubUrl);
+			const { github, readListing, readGithubList, resolveGithubListIn, reconcileGithubList, write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall } = await import(githubUrl);
 			const assertSame = (a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error("replay did not share the admitted result"); };
 			const { Teams, teams } = await import(${JSON.stringify(import.meta.resolve("../src/teams.ts"))});
 			const { projects } = await import(${JSON.stringify(import.meta.resolve("../src/projects.ts"))});
@@ -2206,6 +2206,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			await projects({}, fixture).start();
 			await teams({}, fixture).start();
 			try {
+				let reply = "done";
 				const site = await harness.commit(tx => resolveGithubListIn(tx, projectId, list), context);
 				const keys = keysOf(site, seed), id = keys.step(action);
 				if (action.endsWith(".create")) args.body += "\\n\\n<!-- pi2:" + id + " -->";
@@ -2248,6 +2249,28 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						assertSame(current.issues, []);
 					} finally { release(); await older; }
 				}
+				else if (admission === "run" || admission === "run-nocall") {
+					// One invocation of the step runner: with the task's call, or as the person's action with none.
+					const call = admission === "run" ? {api: {taskId, callId: seed}, context} : undefined;
+					let checks = 0;
+					const authority = async tx => {
+						const at = ++checks;
+						if (args.drift === at) (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own";
+						else if (args.deny === at) throw new Error("not public: narrowed");
+					};
+					const step = checkedWrites.run(call, authority), out = [];
+					for (const one of args.steps) {
+						if (one.folder !== undefined) {
+							await harness.commit(async tx => { (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].folder = one.folder; }, context);
+							continue;
+						}
+						try {
+							const at = await harness.commit(tx => resolveGithubListIn(tx, projectId, one.list ?? list), context);
+							out.push(await step(at, one.name, one.action, id => one.action.endsWith("comment") ? { ...one.args, body: one.args.body + "\\n\\n<!-- pi2:" + id + " -->" } : one.args));
+						} catch (error) { out.push("refused: " + error.message); }
+					}
+					reply = JSON.stringify({ out, checks, claims: call === undefined ? null : (await harness.snapshot(GithubCall, taskId, context)) ?? null });
+				}
 				else if (["original", "drift", "race", "revoke-original", "lost-worker", "bad-answer"].includes(admission)) {
 					const admit = ["issue.create", "pr.create", "issue.comment", "pr.comment"].includes(action) ? checkedWrites.admitCreateIn : checkedWrites.admitWriteIn;
 					const ticket = await admit(site, id, action, args, check, claim);
@@ -2262,7 +2285,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						} else await ticket.dispatch();
 					} finally { ticket.abandon(); }
 				} else await write(site, id, action, args, admission === "none" ? undefined : check);
-				process.send("done");
+				process.send(reply);
 			} catch (error) { process.send(error.message); }
 			finally { await harness.close(context); process.disconnect(); }
 		`;
@@ -2709,6 +2732,75 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assertCommands(from, [["issue", "create", "--repo", bName, "--title", raceTitle, "--body", bodyFor(raceTitle, "reservation", "issue.create")]], ownerFolder);
 		assert.equal(repos()[bName]!.issues.filter((issue) => issue.title === raceTitle).length, 1);
 		step("background recovery and same-call replay defer to the reserved admission");
+
+		{
+			// A checked call's steps (P4a1), in the real task's claim document, across killed and restarted writers.
+			const bSaved = JSON.stringify(repos()[bName]), ledger = new Set(Object.keys((await bEntry())!.intents));
+			type Ran = { out: unknown[]; checks: number; claims: { call: string; site: string; steps: Record<string, string> } | null };
+			const run = async (admission: string, steps: object[], more: object = {}) =>
+				JSON.parse(String(await writeResult("run", { steps, ...more }, "runner", admission))) as Ran;
+			const note = { name: "note", action: "pr.comment", args: { number: 8, body: "Runner note" } };
+			const title = { name: "title", action: "issue.edit", args: { number: 7, title: "Runner title", body: "Runner title" } };
+			const close = { name: "close", action: "issue.close", args: { number: 7, reason: "completed" } };
+			const refusedB = `refused: Unknown list: ${bList}`, refusedA = `refused: Unknown list: ${aList}`, narrowed = "refused: not public: narrowed";
+			const noteArgv = ["pr", "comment", "8", "--repo", bName, "--body", bodyFor("Runner note", "runner", "note")];
+			const untouched = async (ran: Ran, out: unknown[], checks: number, claims: Ran["claims"], why: string) => {
+				assert.deepEqual([ran.out, ran.checks, ran.claims], [out, checks, claims], why);
+				assert.equal(calls().length, from, `${why}: no command`);
+			};
+			const moved = join(folder, "owner-moved");
+			mkdirSync(moved);
+
+			from = calls().length;
+			const none = (await run("run", [note, title], { deny: 1 })).claims;
+			assert.ok(none === null || (none.site === "" && Object.keys(none.steps).length === 0), "a narrowed first step claimed nothing");
+			await untouched(await run("run", [note, title], { deny: 1 }), [narrowed, narrowed], 1, none, "narrowed, and the invocation stops");
+			await untouched(await run("run", [note], { drift: 1 }), [refusedB], 1, none, "the check's own change and the claim roll back together");
+			assert.equal((await resolve(bList)).target.owner, owner);
+			assert.equal((await bEntry())?.intents[intentId("runner", "note")], undefined);
+			step("narrowing at a call's first new step rolls back: no claim, intent or command");
+
+			let ran = await run("run", [note, note, title, { ...close, list: aList }]);
+			assertCommands(from, [noteArgv, editArgs("Runner title")], ownerFolder);
+			const [made] = ran.out as { url: string }[];
+			assert.match(made!.url, new RegExp(`^https://github.com/${bName}/pull/8#issuecomment-`));
+			assert.deepEqual([ran.out, ran.checks], [[made, made, {}, refusedA], 2], "authority before the first new step and its dispatch only");
+			const pinned = { call: "runner", site: ran.claims!.site, steps: { note: "pr.comment", title: "issue.edit" } };
+			assert.match(pinned.site, /^[0-9a-f]{64}$/);
+			assert.deepEqual(ran.claims, pinned);
+			assert.ok(!ran.claims!.site.includes(ownerFolder) && !JSON.stringify(ran.claims).includes(bName), "the binding is opaque");
+			assert.equal((await bEntry())?.intents[intentId("runner", "title")]?.args.call, hash(JSON.stringify([top, bList, "runner"])));
+			step("one invocation dispatches each new step once, repeats observe, and the call stays on B");
+
+			from = calls().length;
+			for (const steps of [[{ ...close, list: aList }], [{ ...note, list: aList }]]) await untouched(await run("run", steps), [refusedA], 0, pinned, "a restarted call cannot move to A");
+			await setTeam((row) => { row.folder = moved; });
+			try {
+				for (const one of [note, close]) await untouched(await run("run", [one]), [refusedB], 0, pinned, "B bound otherwise");
+			} finally { await setTeam((row) => { row.folder = ownerFolder; }); }
+			step("a call pinned to B refuses A and a changed B binding, for its own and new steps, with nothing done");
+
+			await untouched(await run("run", [note, title, close], { deny: 1 }), [made, {}, narrowed], 1, pinned, "a resumed call rechecks before its first new step");
+			ran = await run("run", [note, close]);
+			assertCommands(from, [["issue", "close", "7", "--repo", bName, "--reason", "completed"]], ownerFolder);
+			assert.deepEqual([ran.out, ran.checks, ran.claims], [[made, {}], 2, { ...pinned, steps: { ...pinned.steps, close: "issue.close" } }]);
+			assert.equal(repos()[bName]!.pulls[0].comments.filter(({ body }: { body: string }) => body === noteArgv[6]).length, 1);
+			step("a restarted call observes its recorded steps without dispatching them, and rechecks its authority first");
+
+			from = calls().length;
+			ran = await run("run-nocall", [note, note, { ...title, list: aList }]);
+			const [person] = ran.out as { url: string }[];
+			assert.deepEqual([ran.out, ran.checks, ran.claims], [[person, person, refusedA], 2, null]);
+			assert.notEqual(person!.url, made!.url);
+			ran = await run("run-nocall", [note, { folder: moved }, title]);
+			await setTeam((row) => { row.folder = ownerFolder; });
+			assert.deepEqual(ran.out.slice(1), [refusedB]);
+			assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args.slice(0, 5), cwd]), [0, 1].map(() => [["pr", "comment", "8", "--repo", bName], ownerFolder]));
+			step("without a task, one invocation is the call: a random seed, one dispatch a step, pinned to its first binding");
+
+			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); });
+			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
+		}
 
 		{
 			const bBefore = repos()[bName]!, ledgerBefore = new Set(Object.keys((await bEntry())!.intents));
