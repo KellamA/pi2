@@ -11,7 +11,7 @@ import { nextInputModelIn } from "./followmodel.ts";
 import { mayAnswer } from "./mayanswer.ts";
 import { holdLimitConfirmation } from "./projectlimits.ts";
 import { wireScheduleLeadGate } from "./schedules.ts";
-import { deviceSeesIn, PREVIEW_UNREADABLE, PreviewInvalidationError, scheduleLead, storedProjectTeamsIn, wirePreviewWrite, wireTeamsPart, wireTeamsReadFor, wireWakeupTeam, type TeamsViewer } from "./teams.ts";
+import { deviceSeesIn, PREVIEW_UNREADABLE, PreviewInvalidationError, scheduleLead, storedProjectTeamsIn, type TeamsEvent, wirePreviewWrite, wireTeamsPart, wireTeamsReadFor, wireWakeupTeam, type TeamsViewer } from "./teams.ts";
 import { leadSubmitGate, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
 import { deleteWakeup, runWakeupNow, saveWakeup, turnOffWakeup, type WakeupRequester } from "./wakeuprequests.ts";
 import { wakeViewsIn } from "./wakeuprows.ts";
@@ -284,6 +284,26 @@ export function wireWakeupDelivery(next: Delivery): void {
 	if (committedViews !== undefined) next.publish(committedViews);
 }
 
+/**
+ * The exact `projects` objects of the device's teams reads (the committed device view, or a device's `teams.list`
+ * answer, which keeps that object when it drops `event`) made since the last change that could make one stale: a
+ * commit of the documents what a device is sent of answered history reads, the preview switched, a failed read, the
+ * runtime stopped or its commit observation ended. A new set at each such change, so that a read begun before it never
+ * proves itself, however late it ends. For the final phone filter; nothing uses it yet.
+ */
+let freshDevice = new WeakSet<object>();
+const PROOF_KINDS = new Set(["pi2.needs", "pi2.library", "pi2.agents", "pi2.teams", "pi2.projects"]);
+
+/**
+ * Whether `projects` is that very object of a fresh device read, never a copy, a wrapper, the Mac's or the socket's,
+ * a read made outside the runtime, or one older than the last change it could miss.
+ */
+export function freshDeviceTeams(projects: unknown): boolean {
+	return typeof projects === "object" && projects !== null && freshDevice.has(projects);
+}
+
+const answersIn = (view: Readonly<TeamsEvent>) => Object.values(view.projects).some(({ answered }) => Array.isArray(answered) && answered.length > 0);
+
 export async function wakeViewer(client?: Client): Promise<TeamsViewer> {
 	if (client?.device !== undefined) return "device";
 	return client !== undefined && (await mayAnswer(client)).allowed ? "mac" : "socket";
@@ -299,7 +319,12 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 		return put(tx, wake, site);
 	} };
 	const manual = { ...runner, commit, holdLimitConfirmation, nextInputModelIn, overBudget: () => engine.overBudget() };
-	let timer: ReturnType<typeof setTimeout> | undefined, stopped = false, ready = false, previewOff = false;
+	let timer: ReturnType<typeof setTimeout> | undefined, stopped = false, ready = false, previewOff = false, observing = false;
+	const invalidate = () => { freshDevice = new WeakSet(); };
+	// Only a read begun under the current set, while every later commit is observed, proves what it read.
+	const prove = (proof: WeakSet<object>, projects: object) => {
+		if (proof === freshDevice && observing && !stopped) proof.add(projects);
+	};
 	let views: WakeViews | undefined, kept: Readonly<WakeupsDoc> | undefined, seen = 0;
 	let serialized: string | undefined, wakesLine: string | undefined, refreshQueued = false;
 	let announceTeams: (() => void) | undefined;
@@ -337,7 +362,7 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 		if (Number.isFinite(at)) timer = setTimeout(() => void tick(), Math.min(2_000_000_000, Math.max(0, at - clock()))).unref();
 	};
 	async function refresh() {
-		const version = ++seen;
+		const version = ++seen, proof = freshDevice;
 		try {
 			const hasStore = await snapshot() !== undefined;
 			const read = await commit<{ preview: boolean; next?: WakeViews; doc?: Readonly<WakeupsDoc>; legacyWakes?: ReturnType<typeof wakesEventOf> }>(async (tx) => {
@@ -357,10 +382,21 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			kept = read.doc;
 			// An unchanged timestamp for the next expiry is not wire data.
 			const line = JSON.stringify(views === undefined ? null : { ...views, next: undefined });
-			if (line !== serialized) { serialized = line; publish(views, read.legacyWakes); }
+			if (line !== serialized) {
+				serialized = line;
+				// Before publishing, so that what the delivery sends at once already holds.
+				if (views !== undefined) prove(proof, views.device.projects);
+				publish(views, read.legacyWakes);
+			} else if (committedViews !== undefined && !freshDevice.has(committedViews.device.projects)) {
+				// The same rows read fresh again: the committed view holds once more. Only the device's delivery is told, and
+				// only when there is answered history whose sending depended on it.
+				prove(proof, committedViews.device.projects);
+				if (freshDevice.has(committedViews.device.projects) && answersIn(committedViews.device)) delivery?.publish(committedViews);
+			}
 			arm();
 		} catch {
 			if (version !== seen || stopped) return;
+			invalidate();
 			views = undefined;
 			kept = undefined;
 			serialized = undefined;
@@ -412,6 +448,7 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 				},
 				in: async (tx) => { if (existing.has(tx)) await invalidateWakeRunsIn(tx, undefined, clock()); },
 				changed(on) {
+					invalidate();
 					previewOff = !on;
 					if (on) { requestRefresh(); return; }
 					++seen;
@@ -425,10 +462,13 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			wireScheduleLeadGate(scheduleLead);
 			wireWakeupAnswers(runsLeadSchedule, unknownWakeWords);
 			wireTeamsReadFor(async (connection) => {
+				const proof = freshDevice;
 				const viewer = await wakeViewer(connection as Client | undefined);
 				try {
 					const hasStore = await snapshot() !== undefined;
-					return (await commit((tx) => wakeViewsIn(tx, clock(), hasStore, undefined, viewer === "mac")))?.[viewer];
+					const view = (await commit((tx) => wakeViewsIn(tx, clock(), hasStore, undefined, viewer === "mac")))?.[viewer];
+					if (viewer === "device" && view !== undefined) prove(proof, view.projects);
+					return view;
 				} catch (error) {
 					if (error instanceof Error && error.message === PREVIEW_UNREADABLE) throw error;
 					throw new Error("Could not read the wake-up views.");
@@ -436,14 +476,25 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			});
 			await runner.recover();
 			engine.harness().observeCommits({ advance({ changes }) {
+				// Synchronously, before anything else can send a device view this commit may have made stale.
+				if (changes.some((one) => (one.type === "document" || one.type === "document.copy") && PROOF_KINDS.has(one.record.kind))) invalidate();
 				if (changes.some((one) => one.type === "entry" ? one.value.kind === "pi2.wake" :
 					(one.type === "document" || one.type === "document.copy") && ["pi2.wakeups", "pi2.wakes", "pi2.teams", "pi2.projects", "pi2.library", "pi2.agents", "pi2.needs"].includes(one.record.kind))) requestRefresh();
-			}, end() {} });
+			}, end() {
+				// No later commit would be seen: nothing read from now on proves itself.
+				observing = false;
+				invalidate();
+			} });
+			// A read begun before the observer was attached may have missed a commit.
+			observing = true;
+			invalidate();
 			await refresh();
 		},
 		ready() { ready = true; return tick(); },
 		async stop() {
 			stopped = true;
+			observing = false;
+			invalidate();
 			broadcastWatchers.delete(legacyWake);
 			clearTimeout(timer);
 			committedViews = views = undefined;
