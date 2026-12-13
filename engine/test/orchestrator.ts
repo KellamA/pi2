@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, packTeamCatchUp, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
@@ -98,6 +98,97 @@ function step(name: string): void {
 	const crowd = { ...none, working: Array.from({ length: 33 }, (_, n) => ({ chat: n + 1, agent: "W", title: "T", since: at, limitUntil: null })) };
 	assert.match(stateText(crowd), /; and 3 more; sub_chats lists them\.\n/);
 	step("the state block says none for each empty part, and lists whole up to 30 entries");
+}
+
+// ---- Inert catch-up packing below the top, from already rendered rows (15.11)
+
+{
+	const id = "t-123";
+	const heading = `[pi² — what changed in team ${id} since your last input]`;
+	const more = (count: number) => `…and ${count} more, given at your next turn; reports and work list them now.`;
+	const overflowOne = "(and 1 older change not listed)";
+	const empty = { text: "", givenIds: [], overflowRepresented: false };
+	const row = (id: string, order: number, line = `- ${id}`, keep = false): TeamCatchUpLine =>
+		Object.freeze({ id, order, line, ...(keep ? { keep: true as const } : {}) });
+	assert.deepEqual(packTeamCatchUp(id, []), empty);
+	assert.deepEqual(packTeamCatchUp(id, [], { overflow: 0 }), empty);
+	for (const overflow of [-1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+		assert.deepEqual(packTeamCatchUp(id, [], { overflow }), empty, "not an authorized count of older changes");
+	}
+	assert.deepEqual(packTeamCatchUp(id, [], { overflow: 1 }), { text: `${heading}\n${overflowOne}`, givenIds: [], overflowRepresented: true });
+	const longId = id + "x".repeat(CATCH_UP_ROOM - heading.length - overflowOne.length - 1);
+	assert.deepEqual(packTeamCatchUp(longId, [row("pending", 1)], { overflow: 1 }), {
+		text: `[pi² — what changed in team ${longId} since your last input]\n${overflowOne}`, givenIds: [], overflowRepresented: true,
+	});
+	const longer = longId + "x";
+	assert.deepEqual(packTeamCatchUp(longer, [], { overflow: 1 }), empty, "a footer that does not fit is not represented");
+	const small = row("small", 1);
+	assert.deepEqual(packTeamCatchUp(longer, [small], { overflow: 1 }), {
+		text: `[pi² — what changed in team ${longer} since your last input]\n${small.line}`, givenIds: [small.id], overflowRepresented: false,
+	});
+	assert.deepEqual(packTeamCatchUp("x".repeat(CATCH_UP_ROOM), [small], { overflow: 1 }), empty);
+	step("team catch-up has no empty heading and reports overflow only when its supplied count appears");
+
+	const first = row("first", 1, "- café");
+	const emojiRoom = CATCH_UP_ROOM - heading.length - first.line.length - 2;
+	const unicode = row("unicode", 2, "- " + "🐙".repeat(Math.floor((emojiRoom - 2) / 2)) + "é".repeat(emojiRoom % 2));
+	const full = packTeamCatchUp(id, [first, unicode]);
+	assert.deepEqual(full, { text: `${heading}\n${unicode.line}\n${first.line}`, givenIds: [unicode.id, first.id], overflowRepresented: false });
+	assert.equal(full.text.length, CATCH_UP_ROOM, "the full budget includes heading and separators in UTF-16 units");
+	assert.deepEqual(packTeamCatchUp(id, [first, row(unicode.id, unicode.order, unicode.line + "é")]), {
+		text: `${heading}\n${first.line}\n${more(1)}`, givenIds: [first.id], overflowRepresented: false,
+	}, "one code unit over: never split a row to make room for the footer");
+
+	const oversized = row("oversized", 99, "x".repeat(CATCH_UP_ROOM));
+	assert.deepEqual(packTeamCatchUp(id, [oversized]), empty, "an oversized row is not given or dropped");
+	const edgeRoom = CATCH_UP_ROOM - heading.length - overflowOne.length - more(9).length - 3;
+	const edge = row("edge", 1, "x".repeat(edgeRoom));
+	const nine = Array.from({ length: 9 }, (_, n) => row(`pending-${n}`, 2 + n, oversized.line));
+	const partial = packTeamCatchUp(id, [...nine, edge], { overflow: 1 });
+	assert.deepEqual(partial, { text: `${heading}\n${edge.line}\n${overflowOne}\n${more(9)}`, givenIds: [edge.id], overflowRepresented: true });
+	assert.equal(partial.text.length, CATCH_UP_ROOM, "use the actual remainder count, not the two-digit candidate count");
+	const many = Array.from({ length: NEWS_KEPT + 1 }, (_, n) => row(`t${n + 1}`, n));
+	assert.deepEqual(packTeamCatchUp(id, many), {
+		text: [heading, ...many.toReversed().map((row) => row.line)].join("\n"),
+		givenIds: many.toReversed().map((row) => row.id), overflowRepresented: false,
+	}, "the packer does not apply a retention limit or invent an overflow count");
+	step("team catch-up fits whole Unicode rows at the exact limit and counts only the eligible remainder");
+
+	const keep = row("keep", 0, "- The person wrote in conversation 14.", true);
+	const keepTie = row("keep-tie", 0, "- The person wrote in conversation 15.", true);
+	const newerKeep = row("keep-next", 1, "- The person wrote in conversation 16.", true);
+	const ordinary = row("ordinary", 2), ordinaryTie = row("ordinary-tie", 2), oldest = row("oldest", 1);
+	const report = row("m9", 3, "- Team t-999 reported on h12.");
+	const reportTie = row("m10", 3, "- Team t-999 reported on h13.");
+	const reportLater = row("m11", 4, "- Team t-999 reported on h14.");
+	const news = Object.freeze([newerKeep, ordinary, keep, oldest, keepTie, ordinaryTie]);
+	const reports = Object.freeze([reportLater, report, reportTie]);
+	const ordered = [keep, keepTie, newerKeep, report, reportTie, reportLater, ordinaryTie, ordinary, oldest];
+	assert.deepEqual(packTeamCatchUp(id, news, { deferredReports: reports }), {
+		text: [heading, ...ordered.map((row) => row.line)].join("\n"), givenIds: ordered.map((row) => row.id), overflowRepresented: false,
+	});
+
+	const keepRoom = CATCH_UP_ROOM - [heading, "", more(2)].join("\n").length;
+	const largeKeep = row("large-keep", 0, "x".repeat(keepRoom), true);
+	const competing = row("competing", 2, "- " + "x".repeat(100));
+	const crowded = [competing, newerKeep, largeKeep];
+	const priority = packTeamCatchUp(id, crowded);
+	assert.deepEqual(priority, { text: `${heading}\n${largeKeep.line}\n${more(2)}`, givenIds: [largeKeep.id], overflowRepresented: false });
+	assert.deepEqual(packTeamCatchUp(id, crowded.filter((row) => !priority.givenIds.includes(row.id))), {
+		text: `${heading}\n${newerKeep.line}\n${competing.line}`, givenIds: [newerKeep.id, competing.id], overflowRepresented: false,
+	}, "unrepresented rows remain available to pack next time");
+	const blockedKeep = row("blocked-keep", 0, oversized.line, true);
+	const blockedReport = row("blocked-report", 3, oversized.line);
+	const pendingNews = [ordinary, newerKeep, blockedKeep];
+	const pendingReports = [reportLater, report, blockedReport];
+	const packed = packTeamCatchUp(id, pendingNews, { deferredReports: pendingReports, overflow: 20 });
+	assert.deepEqual(packed, {
+		text: `${heading}\n${report.line}\n${ordinary.line}\n(and 20 older changes not listed)\n${more(4)}`,
+		givenIds: [report.id, ordinary.id], overflowRepresented: true,
+	}, "a deferred keep or report blocks later rows of its own kind, not unrelated ordinary news");
+	const remaining = [...pendingNews, ...pendingReports].filter((row) => !packed.givenIds.includes(row.id));
+	assert.deepEqual(remaining.map((row) => row.id), [newerKeep.id, blockedKeep.id, reportLater.id, blockedReport.id]);
+	step("team catch-up orders keeps and reports oldest first, ordinary news newest first, and never skips ahead of a deferred report");
 }
 
 // ---- The dormant team state reads, from SQLite without an engine or model

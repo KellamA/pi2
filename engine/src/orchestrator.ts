@@ -240,6 +240,57 @@ export function catchUp(news: readonly News[], room = CATCH_UP_ROOM): { text: st
 	return { text: catchUpText(given, dropped.length, more), given, cleared: new Set([...given, ...dropped].map((each) => each.id)) };
 }
 
+/** An eligible, fully rendered row for a lead below the top, proved by the caller (15.11). */
+export type TeamCatchUpLine = Readonly<{ id: string; order: number; keep?: true; line: string }>;
+
+/**
+ * Pack whole lines only, without reading or consuming anything. The caller supplies unique row ids, the verified
+ * team id, and any authorized overflow count. It supplies deferred reports separately so they can only go in as
+ * an oldest-first prefix, never as newest-first news. Equal orders keep input order for keeps and reports, and
+ * reverse it for ordinary news. Lines already include any bullet or attribution; the room is in UTF-16 units.
+ * Empty text means no entry. Only the returned ids and an actually printed overflow count are represented.
+ */
+export function packTeamCatchUp(
+	teamId: string,
+	news: readonly TeamCatchUpLine[],
+	{ deferredReports = [], overflow = 0 }: { deferredReports?: readonly TeamCatchUpLine[]; overflow?: number } = {},
+): { text: string; givenIds: string[]; overflowRepresented: boolean } {
+	const heading = `[pi² — what changed in team ${teamId} since your last input]`;
+	const overflowLine = Number.isSafeInteger(overflow) && overflow > 0 ? `\n(and ${overflow} older ${overflow === 1 ? "change" : "changes"} not listed)` : "";
+	const overflowRepresented = overflowLine !== "" && heading.length + overflowLine.length <= CATCH_UP_ROOM;
+	const overflowFooter = overflowRepresented ? overflowLine : "";
+	let used = heading.length + overflowFooter.length;
+	const oldest = [...news].sort((a, b) => a.order - b.order);
+	const kept = oldest.filter((row) => row.keep === true);
+	const reports = [...deferredReports].sort((a, b) => a.order - b.order);
+	const ordinary = oldest.filter((row) => row.keep !== true).reverse();
+	const ordered = [...kept, ...reports, ...ordinary];
+	const size = (row: TeamCatchUpLine) => 1 + row.line.length;
+	const moreFooter = (count: number) => count === 0 ? "" : `\n…and ${count} more, given at your next turn; reports and work list them now.`;
+
+	let given: TeamCatchUpLine[];
+	// If everything fits, don't reserve a remainder footer that would itself force a row out.
+	if (used + ordered.reduce((sum, row) => sum + size(row), 0) <= CATCH_UP_ROOM) given = ordered;
+	else {
+		given = [];
+		for (const [rows, prefixOnly] of [[kept, true], [reports, true], [ordinary, false]] as const) {
+			for (const row of rows) {
+				if (used + size(row) + moreFooter(ordered.length - given.length - 1).length > CATCH_UP_ROOM) {
+					if (prefixOnly) break;
+					continue;
+				}
+				given.push(row);
+				used += size(row);
+			}
+		}
+	}
+	if (given.length === 0 && !overflowRepresented) return { text: "", givenIds: [], overflowRepresented };
+	const more = moreFooter(ordered.length - given.length);
+	// A header and authorized overflow notice can fit on their own even if the remainder notice does not.
+	const remainder = used + more.length <= CATCH_UP_ROOM ? more : "";
+	return { text: [heading, ...given.map((row) => row.line)].join("\n") + overflowFooter + remainder, givenIds: given.map((row) => row.id), overflowRepresented };
+}
+
 /** The state block's text (6.4): each part "none" when empty, every list whole up to 30 entries. */
 export function stateText(snapshot: StateSnapshot): string {
 	const working = snapshot.working.map(
