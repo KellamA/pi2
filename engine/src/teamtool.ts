@@ -9,8 +9,10 @@ import type { Engine, Feature } from "./features.ts";
 import { Needs, type NeedsDoc } from "./needs.ts";
 import { checkSwitchIn, PERMISSION_CHANGED, Projects, requireSwitch, type SwitchAsk, switchSiteIn } from "./projects.ts";
 import { Agents, Library, runsAs } from "./state.ts";
-import { aboveOf, deviceSees, directlyUnder, isWatcher, listNow, listOwner, listsOf, parseRef, pathOf, resolveItem, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, wireTeamsPart, wireTeamsReport, type DeviceTarget, type Team, type WorkRef } from "./teams.ts";
-import { Wakes } from "./wakes.ts";
+import { aboveOf, addTeamNews, deviceSees, directlyUnder, isWatcher, listNow, listOwner, listsOf, parseRef, pathOf, resolveItem, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, wireTeamsPart, wireTeamsReport, type DeviceTarget, type Team, type WorkRef } from "./teams.ts";
+import { teamArrival } from "./teamwake.ts";
+import { wakeTargetIn } from "./wakeadmission.ts";
+import { arriveIn, arrivedIn, Wakes } from "./wakes.ts";
 
 export type Handoff = {
 	id: string;
@@ -551,18 +553,46 @@ function startQuestion(call: TeamCall): string {
 		: "Send a message to a lead directly under this one, opening a hand-off.";
 }
 
-async function writePrepared(tx: Tx, task: TaskId, { call, name }: Awaited<ReturnType<typeof prepare>>): Promise<TeamCallReceipt> {
-	const sender = call.kind === "cancel" ? await confirmedName(tx, call.projectId, call.from.team) : undefined;
-	return recordTeamCallIn(tx, task, call, (message, handoff) => {
+async function ingressIn(tx: Tx, { projectId, from, to, kind }: TeamCall) {
+	const origin = await wakeTargetIn(tx, from.conversationId, true);
+	if (origin.kind !== "lead" || origin.target.projectId !== projectId || origin.target.team !== from.team ||
+		origin.target.lead !== from.agentId || origin.target.conversationId !== from.conversationId) throw new Error(PERMISSION_CHANGED);
+	const sender = from.team === projectId ? undefined : await storedTeamIn(tx, from.team);
+	const recipient = to === "person" ? sender?.above : to;
+	if (recipient === undefined || recipient === from.team) throw new Error(PERMISSION_CHANGED);
+	const row = recipient === projectId ? undefined : await storedTeamIn(tx, recipient);
+	if (kind === "report" ? sender?.above !== recipient : row?.above !== from.team) throw new Error(PERMISSION_CHANGED);
+	const id = recipient === projectId ? (await tx.doc(Projects)).projects[projectId]?.conversation
+		: row?.projectId === projectId ? row.conversation : undefined;
+	if (id == null) throw new Error(PERMISSION_CHANGED);
+	// This checks standing, not admission. A paused destination can receive an arrival, but cannot run it.
+	const destination = await wakeTargetIn(tx, id, true);
+	if (destination.kind !== "lead" || destination.target.projectId !== projectId || destination.target.team !== recipient ||
+		destination.target.conversationId !== id) throw new Error(PERMISSION_CHANGED);
+	return { target: destination.target, wake: to !== "person" && (kind !== "report" || sender?.wakeAbove !== false) };
+}
+
+async function writePrepared(tx: Tx, task: TaskId, { call, name }: Awaited<ReturnType<typeof prepare>>, { target, wake }: Awaited<ReturnType<typeof ingressIn>>) {
+	const statusOnly = call.to === "person";
+	const sender = call.kind === "cancel" || statusOnly ? await confirmedName(tx, call.projectId, call.from.team) : undefined;
+	const above = statusOnly ? await confirmedName(tx, call.projectId, target.team) : undefined;
+	const receipt = await recordTeamCallIn(tx, task, call, (message, handoff) => {
 		const label = handoff === undefined ? undefined : `${handoff.id} “${handoff.title}”`;
 		switch (call.kind) {
-			case "message": return `${label === undefined ? `Told ${name}.` : `Opened ${label} for ${name}.`} ${name} reads it with team list: pi² does not wake it for this yet.`;
-			case "report": return call.to === "person" ? "Reported to the person. Orchestrator is told only that you reported."
+			case "message": return label === undefined ? `Told ${name}.` : `Opened ${label} for ${name}. ${name} is given it now, or once the project's limits allow, and reports back to you with team.`;
+			case "report": return statusOnly ? `Reported to the person. ${above} is told only that you reported.`
 				: `Reported${label === undefined ? "" : ` ${message.outcome} on ${label}`} to ${name}.`;
 			case "ask": return `Asked ${name} how ${handoff!.id} stands; its report will come back to you.`;
 			case "cancel": return `${sender} cancelled ${label}: stop work on it.`;
 		}
 	});
+	if (wake || statusOnly) {
+		const message = (await tx.doc(Handoffs)).messages[receipt.message]!;
+		if (wake) await arriveIn(tx, target.conversationId, teamArrival(message));
+		else await addTeamNews(tx, target.team, { kind: "team", ref: message.id, at: message.at,
+			text: `${sender} reported to the person at ${listTime(message.at, message.at)}.` });
+	}
+	return { receipt, notify: wake ? target.conversationId : undefined };
 }
 
 /** Pass the committed receipt of this successful call, or none for a failure or an old entry. */
@@ -576,14 +606,12 @@ function resultOf(receipt: TeamCallReceipt): TeamWriteResult {
 	return details === undefined ? { text: receipt.text } : { text: receipt.text, details };
 }
 
-async function startSiteIn(tx: Tx, caller: TeamCaller, site: TeamWriteSite, call: TeamCall): Promise<string> {
-	const target = await storedTeamIn(tx, call.to);
-	if (target?.projectId !== caller.projectId || target.removedAt !== undefined || target.paused !== undefined) throw new Error(PERMISSION_CHANGED);
-	return JSON.stringify([await switchSiteIn(tx, caller.projectId, site.conversationId, caller.agentId, true), target.id, target.lead, target.above,
-		await confirmedName(tx, caller.projectId, target.id), await listNow(target.id, tx)]);
+async function startSiteIn(tx: Tx, caller: TeamCaller, site: TeamWriteSite, { target }: Awaited<ReturnType<typeof ingressIn>>): Promise<string> {
+	return JSON.stringify([await switchSiteIn(tx, caller.projectId, site.conversationId, caller.agentId, true), target.team, target.lead, target.conversationId,
+		await confirmedName(tx, caller.projectId, target.team), await listNow(target.team, tx)]);
 }
 
-/** No offering, admission, delivery or projection. The tool task supplies identity, never the model. */
+/** The tool task supplies identity, never the model. */
 let prepareWorkRefs: ((site: TeamWriteSite) => Promise<ResolveTeamRef>) | undefined;
 export function wireWorkRefPreparation(prepare: NonNullable<typeof prepareWorkRefs>): void { prepareWorkRefs = prepare; }
 
@@ -605,35 +633,36 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 		const caller = await checkTeamCallerIn(tx, conversationId, action);
 		if (action === "report" || action === "cancel") {
 			const replay = (await tx.doc(TeamCallReceipts, task)).results[key];
-			return { watcher: caller.watcher, wrote: replay === undefined, receipt: replay !== undefined ? ownedReceipt(replay, fromFor(caller, site)) : await writePrepared(tx, task, await prepare(tx, caller, site, frozen, resolve)) };
+			if (replay !== undefined) return { receipt: ownedReceipt(replay, fromFor(caller, site)) };
+			const prepared = await prepare(tx, caller, site, frozen, resolve);
+			return { ...await writePrepared(tx, task, prepared, await ingressIn(tx, prepared.call)), wrote: true, watcher: caller.watcher };
 		}
 		const prepared = await prepare(tx, caller, site, frozen, resolve);
-		return { question: startQuestion(prepared.call), call: prepared.call, site: await startSiteIn(tx, caller, site, prepared.call) };
+		return { question: startQuestion(prepared.call), call: prepared.call, site: await startSiteIn(tx, caller, site, await ingressIn(tx, prepared.call)) };
 	}, context);
-	if (plan.receipt !== undefined) {
-		if (plan.wrote) {
-			if (plan.receipt.handoff !== null || plan.watcher) await site.changed?.(true);
+	const finish = async ({ receipt, wrote, watcher, notify }: { receipt: TeamCallReceipt; wrote?: boolean; watcher?: boolean; notify?: number }) => {
+		if (notify !== undefined) await arrivedIn(notify);
+		if (wrote) {
+			if (receipt.handoff !== null || watcher) await site.changed?.(true);
 			else await site.linksChanged?.();
 		}
-		return resultOf(plan.receipt);
-	}
+		return resultOf(receipt);
+	};
+	if (plan.receipt !== undefined) return finish(plan);
 	const permission = await askSwitch({ conversationId, id: String(task), callId, tool: "team", arguments: frozen, api, context }, "startAgents", plan.question);
 	if (!permission.ok) throw new Error(permission.reason);
-	const { receipt, wrote } = await api.commit(async (tx) => {
+	const written = await api.commit(async (tx) => {
 		const caller = await checkTeamCallerIn(tx, conversationId, action).catch(() => { throw new Error(PERMISSION_CHANGED); });
 		const replay = (await tx.doc(TeamCallReceipts, task)).results[key];
-		if (replay !== undefined) return { receipt: ownedReceipt(replay, fromFor(caller, site)), wrote: false };
-		if (await startSiteIn(tx, caller, site, plan.call) !== plan.site) throw new Error(PERMISSION_CHANGED);
+		if (replay !== undefined) return { receipt: ownedReceipt(replay, fromFor(caller, site)) };
+		const ingress = await ingressIn(tx, plan.call);
+		if (await startSiteIn(tx, caller, site, ingress) !== plan.site) throw new Error(PERMISSION_CHANGED);
 		await checkSwitchIn(tx, { conversationId, task: String(task), call: callId }, "startAgents", permission);
 		const prepared = await prepare(tx, caller, site, frozen, resolve, true);
 		if (!isDeepStrictEqual(prepared.call, plan.call)) throw new Error(PERMISSION_CHANGED);
-		return { receipt: await writePrepared(tx, task, { ...prepared, call: plan.call }), wrote: true };
+		return { ...await writePrepared(tx, task, prepared, ingress), wrote: true };
 	}, context);
-	if (wrote) {
-		if (receipt.handoff !== null) await site.changed?.(true);
-		else await site.linksChanged?.();
-	}
-	return resultOf(receipt);
+	return finish(written);
 }
 
 export type GivenTeamItem = { message: Readonly<TeamMessage>; handoff?: Readonly<HandoffLabel>; sender: string };
