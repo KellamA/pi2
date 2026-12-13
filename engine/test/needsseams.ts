@@ -1226,6 +1226,47 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		const agents = async (tx: Tx) => (await tx.doc(Agents)).agents;
 		await hidden("lead removed", async (tx) => { (await agents(tx))[lead]!.removedAt = 1; }, async (tx) => { delete (await agents(tx))[lead]!.removedAt; });
 		await hidden("lead of no project", async (tx) => { delete (await agents(tx))[lead]!.projectId; }, async (tx) => { (await agents(tx))[lead]!.projectId = projectId; });
+		// Never the top team by fallback: each case leaves the answering team in place.
+		await hidden("asker's agent missing", async (tx) => { delete (await agents(tx)).forge; }, async (tx) => { (await agents(tx)).forge = { ...(await agents(tx))[lead]!, id: "forge", name: "Forge" }; });
+		await hidden("asker's agent removed", async (tx) => { (await agents(tx)).forge!.removedAt = 1; }, async (tx) => { delete (await agents(tx)).forge!.removedAt; });
+		await hidden("asker runs as no agent", async (tx) => { delete (await library(tx))[worker]!.agentId; }, async (tx) => { (await library(tx))[worker]!.agentId = "forge"; });
+		await hidden("asker's dangling membership", async (tx) => { (await tree(tx)).members.forge = "t-missing"; }, async (tx) => { (await tree(tx)).members.forge = team; });
+		const third = "t-00000000-0000-0000-0000-000000000003";
+		await hidden("asker's retained link under a removed team", async (tx) => {
+			const entry = await tree(tx);
+			entry.teams[third] = { ...entry.teams[otherTeam]!, id: third, above: otherTeam, lead: "forge" };
+			entry.teams[otherTeam]!.removedAt = 1;
+			entry.members.forge = third;
+		}, async (tx) => {
+			const entry = await tree(tx);
+			delete entry.teams[third];
+			delete entry.teams[otherTeam]!.removedAt;
+			entry.members.forge = team;
+		});
+		await hidden("lead's dangling membership", async (tx) => { (await tree(tx)).members[lead] = "t-missing"; }, async (tx) => { (await tree(tx)).members[lead] = team; });
+		await hidden("answerer runs as another agent", async (tx) => { (await library(tx))[web]!.agentId = "forge"; }, async (tx) => { (await library(tx))[web]!.agentId = lead; });
+		// What still holds: a renamed lead, the answer from what is now an earlier conversation, and the top by its role.
+		await commit(async (tx) => {
+			(await agents(tx))[lead]!.name = "Renamed lead";
+			Object.assign((await tree(tx)).teams[team]!, { conversation: earlier, earlier: [web] });
+		});
+		assert.deepEqual(await needsOf("device"), [second, first]);
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			const receipt = Object.values(doc.leadReceipts!).find(({ row }) => row.need === first)!;
+			const { team: _team, confirmedName: _name, ...row } = receipt.row;
+			const at = Object.values(doc.leadReceipts!).find(({ row }) => row.need === second)!.row.at; // Ties sort by number.
+			doc.leadReceipts!.top = { ...receipt, refs: { ...receipt.refs, answerer: top }, row: { ...row, need: "n700", lead: "test-top", at } };
+		});
+		for (const viewer of ["mac", "device"] as const) assert.deepEqual(await needsOf(viewer), ["n700", second, first], `a legitimate top placement (${viewer})`);
+		await commit(async (tx) => { (await library(tx))[top]!.agentId = "forge"; });
+		for (const viewer of ["mac", "device"] as const) assert.deepEqual(await needsOf(viewer), [second, first], `top answerer runs as another agent (${viewer})`);
+		await commit(async (tx) => { (await library(tx))[top]!.agentId = "test-top"; });
+		await commit(async (tx) => {
+			delete (await needsIn(tx)).leadReceipts!.top;
+			(await agents(tx))[lead]!.name = lead;
+			Object.assign((await tree(tx)).teams[team]!, { conversation: web, earlier: [earlier] });
+		});
 		const withoutTeam = (row: TeamsRow) => ({ ...row, teams: row.teams.filter(({ id }) => id !== team) });
 		assert.deepEqual(await needsOf("device", { row: withoutTeam }), [], "a team the recipient's row leaves out");
 		assert.deepEqual(await needsOf("mac", { project: "elsewhere" }), [], "another project's row");

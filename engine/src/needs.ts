@@ -879,9 +879,10 @@ const wellFormed = (text: string) => (text as string & { toWellFormed(): string 
 
 /**
  * Whether a receipt's references hold now, in commit `tx`, for this recipient (15.13): its project exactly; the asker's
- * and answerer's conversations live in it and not put away; the answering team, the lead and the asker's team each
- * resolved, live in it, in the recipient's projected row and, for a device, seen through `deviceSeesIn`. Unresolved is
- * unseen.
+ * and answerer's conversations live in it and not put away, the answerer's still run as the lead; the asker's and the
+ * lead's agents active in it with a placement that still resolves (never the top team by fallback); the answering team
+ * and both agents' teams live in it, in the recipient's projected row and, for a device, seen through `deviceSeesIn`.
+ * Unresolved is unseen.
  */
 async function answeredShownIn(tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>, receipt: Readonly<LeadReceipt>): Promise<boolean> {
 	const { refs, row: answered } = receipt;
@@ -901,9 +902,21 @@ async function answeredShownIn(tx: Tx, viewer: TeamsViewer, projectId: string, r
 	};
 	if (answered.team !== undefined && !(await teamShown(answered.team))) return false;
 	const { agents } = await tx.doc(Agents);
-	const lead = Object.hasOwn(agents, answered.lead) ? agents[answered.lead] : undefined;
-	if (lead?.projectId !== projectId || lead.removedAt !== undefined) return false;
-	return await teamShown(await teamOfAgent(answered.lead, tx)) && teamShown(await teamOf(refs.asker, tx));
+	const { projects } = await tx.doc(Projects);
+	const deleted = (id: string | undefined) => id === undefined || !Object.hasOwn(projects, id) || projects[id]!.deletedAt !== undefined;
+	// teamOfAgent reads a missing or dangling placement as the top team; only a placement that still resolves counts.
+	const placedShown = async (agentId: string | undefined): Promise<boolean> => {
+		const agent = agentId !== undefined && Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+		if (agent?.projectId !== projectId || agent.removedAt !== undefined) return false;
+		try {
+			if (await unavailableTeamPlacement(projectId, agentId!, tx)) return false;
+		} catch {
+			return false;
+		}
+		return teamShown(await teamOfAgent(agentId!, tx));
+	};
+	const runs = (id: number) => runsAs(conversations[String(id)], agents, deleted);
+	return runs(refs.answerer) === answered.lead && await placedShown(answered.lead) && placedShown(runs(refs.asker));
 }
 
 /**
