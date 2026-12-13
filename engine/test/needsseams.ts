@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -3194,8 +3194,7 @@ await test("a person-only card list, in SQLite: what the reading lead may see, f
 	assert.equal(await read().snapshot(Needs, ctx), undefined, "and with no reader proved, Needs is not read");
 	await preview();
 	assert.deepEqual(await commit((tx) => listsIn(tx)), [none, none], "nothing stored, nothing shown");
-	// Read in the commit as the leads' other reads of Needs are (listLeadNeedsIn), which stores it as it begins: no card.
-	assert.deepEqual(await read().snapshot(Needs, ctx), { items: {}, next: 1 }, "once a reader is proved, Needs is read as any lead's read reads it");
+	assert.equal(await read().snapshot(Needs, ctx), undefined, "a proved reader finds no Needs and leaves it absent");
 
 	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
 	const otherProject = "p-other-list";
@@ -3279,14 +3278,22 @@ await test("a person-only card list, in SQLite: what the reading lead may see, f
 	step("an earlier conversation, a sub-chat, a lead below, an unrelated project or a watcher sees nothing");
 
 	// A change in the commit that reads, rolled back after: what it breaks leaves out those cards, and the rest is as it was.
+	// The counts a team list may give come from the same filter: the orchestrator's all for the team under it, the lead's
+	// all for the team under that.
+	const countsFor = (lists: readonly { rows: readonly unknown[] }[]) => lists.map(({ rows }, i) => rows.length === 0 ? [] : [[[team, otherTeam][i], rows.length]]);
+	const countsIn = async (tx: Tx) => [[...(await personOnlyCardCountsIn(tx, root))], [...(await personOnlyCardCountsIn(tx, web))]];
+	assert.deepEqual(await commit(countsIn), countsFor(expected));
 	const changed = async (name: string, change: (tx: Tx) => unknown, gone: readonly string[]) => {
-		let found: unknown[] = [];
+		let found: unknown[] = [], counted: unknown[] = [];
 		await assert.rejects(commit(async (tx) => {
 			await change(tx);
 			found = await listsIn(tx);
+			counted = await countsIn(tx);
 			throw new Error("rolled back");
 		}), { message: "rolled back" });
-		assert.deepEqual(found, expected.map(({ rows }) => ({ rows: rows.filter(({ id }) => !gone.includes(id)), more: 0 })), name);
+		const left = expected.map(({ rows }) => ({ rows: rows.filter(({ id }) => !gone.includes(id)), more: 0 }));
+		assert.deepEqual(found, left, name);
+		assert.deepEqual(counted, countsFor(left), `${name}: counted as listed`);
 	};
 	const doc = (tx: Tx) => needsIn(tx);
 	const copy = (value: unknown) => JSON.parse(JSON.stringify(value));
@@ -3323,6 +3330,154 @@ await test("a person-only card list, in SQLite: what the reading lead may see, f
 	await changed("the team under removed", async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[otherTeam]!.removedAt = 5; }, forWeb.map(({ id }) => id));
 	await changed("the proposer's conversation deleted", async (tx) => { (await tx.doc(Library)).conversations[made.nestedSub]!.deleted = true; }, [nestedSub]);
 	assert.deepEqual(await commit((tx) => listsIn(tx)), expected, "each change was rolled back");
+	assert.deepEqual(await commit(countsIn), countsFor(expected), "and so were the counts");
 	assert.equal(JSON.stringify(await read().snapshot(Needs, ctx)), before, "reading the lists stores nothing");
 	step("a card two records answer to, or that is unresolved, malformed or damaged, is left out with no trace; the rest stand");
+}));
+
+// What a `team` list may count of 15.4's cards (#1383, part C3): for each team directly under the reader, the cards the
+// list itself would show, from the same filter in one pass, by the target their proved facts give. No list reads it yet.
+await test("person-only card counts, in SQLite: per team directly under the reader, as the list filters them", () => withWakeStore(async ({ commit, read, preview, restart }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	const { root, earlier, current: web, other: apiLead } = ids;
+	const thirdTeam = "t-00000000-0000-0000-0000-000000000003";
+	const made = await commit(async (tx) => {
+		await putTeam(tx, teamFixture(ids));
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+		const { agents } = await tx.doc(Agents);
+		agents.forge = { ...agents[lead]!, id: "forge", name: "Forge" };
+		agents.anvil = { ...agents[lead]!, id: "anvil", name: "Anvil" };
+		await putMember(tx, projectId, "forge", team);
+		const chat = async (extra: Partial<Meta>) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			(await tx.doc(Library)).conversations[id] = meta("Chat", { projectId, ...extra });
+			return id;
+		};
+		const third = await chat({ agentId: "anvil" });
+		await putTeam(tx, teamFixture(ids, { id: thirdTeam, above: team, lead: "anvil", conversation: third, earlier: [] }));
+		return { third, sub: await chat({ agentId: "forge", parent: web }), earlierSub: await chat({ agentId: "forge", parent: earlier }) };
+	});
+	const readers = [root, web, apiLead, made.third, earlier, made.sub];
+	const countsIn = async (tx: Tx) => {
+		const found: [string, number][][] = [];
+		for (const one of readers) {
+			const counts = await personOnlyCardCountsIn(tx, one);
+			assert.ok(counts instanceof Map);
+			found.push([...counts].sort(([a], [b]) => a.localeCompare(b)));
+		}
+		return found;
+	};
+	const nothing = readers.map(() => []);
+	assert.deepEqual(await commit(countsIn), nothing, "nothing with the preview off");
+	await preview();
+	assert.deepEqual(await commit(countsIn), nothing, "nothing stored, nothing counted");
+	assert.equal(await read().snapshot(Needs, ctx), undefined, "a proved reader finds no Needs and leaves it absent");
+	step("with no Needs stored, nothing is counted and Needs stays absent");
+
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	// Every frame names the lead under, and every payload a proposer and team of its own: neither is an origin.
+	const payload = { label: "Card", proposer: { team: otherTeam, agentId: otherLead, conversationId: apiLead } };
+	const putIn = async (tx: Tx, kind: string, createdAt: number, origin?: TeamCardOrigin) =>
+		(await putTeamNeed(tx, { kind, projectId, conversationId: apiLead, callId: null, createdAt, data: payload } as never, origin)).id;
+	const put = (kind: string, createdAt: number, origin?: TeamCardOrigin) => commit((tx) => putIn(tx, kind, createdAt, origin));
+	const from = (target: string, by: CardOrigin["by"]): CardOrigin => ({ projectId, team: target, by });
+	const agent = (agentId: string, conversationId: number) => ({ agentId, conversationId });
+	const person = { person: true } as const;
+
+	// A card put in the commit that reads, into a store with no Needs: counted there, and gone with the commit.
+	let inCommit: unknown[] = [];
+	await assert.rejects(commit(async (tx) => {
+		const first = await countsIn(tx);
+		assert.equal(await tx.hasDoc(Needs), false);
+		const id = await putIn(tx, "teamLead", 5, from(thirdTeam, person));
+		inCommit = [first, await countsIn(tx), await personOnlyCardsIn(tx, web), id];
+		throw new Error("rolled back");
+	}), { message: "rolled back" });
+	assert.deepEqual(inCommit, [nothing, [[], [[thirdTeam, 1]], [], [], [], []], { rows: [{ id: "n1", kind: "teamLead" }], more: 0 }, "n1"]);
+	assert.equal(await read().snapshot(Needs, ctx), undefined, "rolled back with its commit: Needs is still absent");
+	step("a card put earlier in the same commit is counted there, though no Needs was stored");
+
+	// Hidden by who proposed them, or by what they lack.
+	const hidden = [
+		await put("teamSettings", 10, from(otherTeam, agent(lead, web))),
+		await put("teamLead", 10, from(otherTeam, agent("forge", made.sub))),
+		await put("teamRule", 10, from(thirdTeam, agent("forge", made.earlierSub))),
+		await put("teamSettings", 10, from(thirdTeam, agent(lead, earlier))),
+		await put("teamLead", 10, from(team, agent(orchestratorAgent, root))),
+		await put("teamLead", 10),
+	];
+	hidden.push(await put("teamPlanItem", 10, { proposal: hidden[0]! }));
+	// Counted: two for each team under the lead, and two for the team under the top.
+	const otherByPerson = await put("teamRemoval", 20, from(otherTeam, person));
+	const otherByLead = await put("teamSettings", 20, from(otherTeam, agent(otherLead, apiLead)));
+	// Its frame and payload name the other lead and its team; its origin, the third.
+	const thirdByPerson = await put("teamLead", 30, from(thirdTeam, person));
+	const thirdByLead = await put("teamRule", 30, from(thirdTeam, agent("anvil", made.third)));
+	const topByPerson = await put("lookOver", 40, from(team, person));
+	const topByLead = await put("teamSettings", 40, from(team, agent(lead, web)));
+	const expected = [[[team, 2]], [[otherTeam, 2], [thirdTeam, 2]], [], [], [], []];
+	assert.deepEqual(await commit(countsIn), expected);
+	const lists = await commit(async (tx) => [await personOnlyCardsIn(tx, root), await personOnlyCardsIn(tx, web)]);
+	assert.deepEqual(lists.map(({ rows }) => rows.map(({ id }) => id).sort()), [[topByPerson, topByLead].sort(), [otherByPerson, otherByLead, thirdByPerson, thirdByLead].sort()],
+		"what is counted is what the list shows");
+	for (const id of hidden) assert.doesNotMatch(JSON.stringify(lists), new RegExp(`"${id}"`), id);
+	assert.doesNotMatch(JSON.stringify([...(await commit((tx) => personOnlyCardCountsIn(tx, web))).entries()]), /n[0-9]|Card|label|createdAt|origin|proposer|conversation|total/,
+		"team ids and counts alone: no card, time, origin, frame or total");
+	step("each team directly under the reader gets the cards its own proved origin targets, never its frame's, its proposers' hidden");
+
+	// Changes in the commit that reads, rolled back after.
+	const changed = async (name: string, change: (tx: Tx) => unknown, want: unknown[]) => {
+		let found: unknown[] = [];
+		await assert.rejects(commit(async (tx) => {
+			await change(tx);
+			found = await countsIn(tx);
+			throw new Error("rolled back");
+		}), { message: "rolled back" });
+		assert.deepEqual(found, want, name);
+	};
+	const copy = (value: unknown) => JSON.parse(JSON.stringify(value));
+	const webCounts = (counts: [string, number][]) => [expected[0], counts, [], [], [], []];
+	await changed("an alias of each card for the third team: that team is not counted at all", async (tx) => {
+		const cards = (await needsIn(tx)).registeredItems!;
+		for (const id of [thirdByPerson, thirdByLead]) cards[`${id}-alias`] = copy(cards[id]);
+	}, webCounts([[otherTeam, 2]]));
+	await changed("a card's frame and payload moved to another team: counted where its origin is", async (tx) => {
+		const card = (await needsIn(tx)).registeredItems![thirdByPerson] as unknown as Record<string, unknown>;
+		Object.assign(card, { conversationId: made.third, data: { label: "Card", proposer: { team: thirdTeam, agentId: "anvil", conversationId: made.third } } });
+		const other = (await needsIn(tx)).registeredItems![otherByPerson] as unknown as Record<string, unknown>;
+		Object.assign(other, { conversationId: made.third, data: { team: thirdTeam } });
+	}, expected);
+	await changed("its private origin moved: counted under the team that origin targets", async (tx) => {
+		(await needsIn(tx)).origins![thirdByPerson]!.card!.team = otherTeam;
+	}, webCounts([[otherTeam, 3], [thirdTeam, 1]]));
+	await changed("a target team removed", async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[thirdTeam]!.removedAt = 5; }, webCounts([[otherTeam, 2]]));
+	await changed("a card's time not one", async (tx) => { (await needsIn(tx)).registeredItems![otherByLead]!.createdAt = "20" as never; }, webCounts([[otherTeam, 1], [thirdTeam, 2]]));
+	await changed("Needs unreadable", async (tx) => { (await needsIn(tx)).registeredItems = "damaged" as never; }, nothing);
+	// Team ids the records hold that name an object's own fields: counted as any other, each as itself.
+	const names = ["constructor", "__proto__", "toString"];
+	await changed("team ids that are an object's field names", async (tx) => {
+		const { teams: kept } = (await tx.doc(Teams)).projects[projectId]!;
+		const cards = (await needsIn(tx)).registeredItems!, origins = (await needsIn(tx)).origins!;
+		for (const [i, name] of names.entries()) {
+			kept[name] = { ...copy(kept[thirdTeam]), id: name, lead: `lead-${i}`, conversation: null };
+			const id = `n${900 + i}`;
+			cards[id] = { ...copy(cards[thirdByPerson]), id };
+			origins[id] = { card: from(name, person) };
+		}
+	}, webCounts([[otherTeam, 2], [thirdTeam, 2], ...names.map((name): [string, number] => [name, 1])].sort(([a], [b]) => a.localeCompare(b))));
+	step("an alias, a removed target or a damaged card leaves its count out, a team at none is not named, and a frame moves nothing");
+
+	for (const [one, gone] of [[team, 1], [projectId, 0]] as const) {
+		watcher = one;
+		assert.deepEqual(await commit(countsIn), expected.map((counts, i) => i === gone ? [] : counts), `watcher ${one}`);
+	}
+	watcher = undefined;
+	step("a watcher's conversation counts nothing");
+
+	const before = JSON.stringify(await read().snapshot(Needs, ctx));
+	await restart();
+	assert.deepEqual(await commit(countsIn), expected, "the same after a restart");
+	assert.equal(JSON.stringify(await read().snapshot(Needs, ctx)), before, "counting stores nothing");
+	step("after a restart, the same counts from what is stored, and counting stores nothing");
 }));

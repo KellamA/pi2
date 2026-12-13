@@ -1059,8 +1059,8 @@ export type PersonOnlyCardList = { rows: PersonOnlyCardRow[]; more: number };
  * payload, frame, revision or outcome, and no authority to answer it. A card that more than one stored record answers to
  * (its key, or its own id, kept twice, among the person-only cards or the built-in ones) is left out with every record
  * that shares it, even where only one of them resolves. Anything that cannot be read gives nothing. Changes nothing:
- * `pi2.needs` is read, once a reader is proved, as the leads' other reads of it are (`listLeadNeedsIn`), which store it
- * empty in a store that has none yet. Unwired: no model read calls it yet.
+ * `pi2.needs` is read only once a reader is proved and only where `tx.hasDoc` finds it, stored or put earlier in the same
+ * commit, so a store that has none yet is left with none. Unwired: no model read calls it yet.
  */
 export async function personOnlyCardsIn(tx: Tx, conversationId: number, limit = Number.POSITIVE_INFINITY): Promise<PersonOnlyCardList> {
 	try {
@@ -1073,10 +1073,42 @@ export async function personOnlyCardsIn(tx: Tx, conversationId: number, limit = 
 async function cardsIn(tx: Tx, conversationId: number, limit: number): Promise<PersonOnlyCardList> {
 	const none: PersonOnlyCardList = { rows: [], more: 0 };
 	if (limit !== Number.POSITIVE_INFINITY && !(Number.isSafeInteger(limit) && limit >= 0)) return none;
+	const shown = await shownCardsIn(tx, conversationId);
+	if (shown.length === 0) return none;
+	shown.sort((a, b) => a.createdAt - b.createdAt || a.row.id.localeCompare(b.row.id, "en", { numeric: true }));
+	const rows = shown.slice(0, limit).map(({ row }) => row);
+	return { rows, more: shown.length - rows.length };
+}
+
+/**
+ * How many person-only cards (15.4, Agent tools and state; #1383) a `team` `list` in `conversationId` may count for each
+ * team directly under the reading lead's (or under the top, for the orchestrator), as committed in `tx`: exactly the
+ * cards `personOnlyCardsIn` would show, filtered by the same proofs in one pass, each counted once under the team its
+ * proved facts target, never one its frame or payload names. A team with none is not in the map, and no total, time,
+ * origin, id, kind, payload or frame is given. Keys are team ids as the records hold them, kept in a `Map`, so no id can
+ * reach an object's prototype. Anything that cannot be read gives an empty map; like the list, it stores nothing.
+ * Unwired: no `team` list reads it yet.
+ */
+export async function personOnlyCardCountsIn(tx: Tx, conversationId: number): Promise<Map<string, number>> {
+	try {
+		const counts = new Map<string, number>();
+		for (const { target } of await shownCardsIn(tx, conversationId)) counts.set(target, (counts.get(target) ?? 0) + 1);
+		return counts;
+	} catch {
+		return new Map();
+	}
+}
+
+/** A card the reader may see, with what only this file sorts and counts it by: its stored time and its proved target. */
+type ShownCard = { row: PersonOnlyCardRow; createdAt: number; target: string };
+
+/** The cards the reader proved for `conversationId` may see, unsorted and uncut, read once; none where nothing is proved. */
+async function shownCardsIn(tx: Tx, conversationId: number): Promise<ShownCard[]> {
 	const reader = await personOnlyReaderIn(tx, conversationId);
-	if (reader === undefined) return none;
+	// Only a store that has Needs, as committed or put earlier in this commit, is read: `tx.doc` would make it.
+	if (reader === undefined || !(await tx.hasDoc(Needs))) return [];
 	const doc = await needsIn(tx);
-	if (!isObject(doc.items) || (doc.registeredItems !== undefined && !isObject(doc.registeredItems))) return none;
+	if (!isObject(doc.items) || (doc.registeredItems !== undefined && !isObject(doc.registeredItems))) return [];
 	const registered: Record<string, unknown> = doc.registeredItems ?? {};
 
 	// Who answers to each name: a record by the key it is kept under and by the id it holds, which need not agree.
@@ -1087,20 +1119,23 @@ async function cardsIn(tx: Tx, conversationId: number, limit: number): Promise<P
 			for (const name of new Set([key, own])) named.set(name, (named.get(name) ?? 0) + 1);
 		}
 	}
-	const createdAt = new Map<string, number>();
+	// Each card's time from its record in this commit, and its target from the facts built in this commit alone.
+	const kept = new Map<string, { createdAt: number; target: string }>();
 	const cards: PersonOnlyCardFacts[] = [];
 	for (const [key, record] of Object.entries(registered)) {
 		if (!isObject(record) || record.projectId !== reader.projectId || typeof record.kind !== "string" || !PERSON_ONLY_KINDS.has(record.kind)) continue;
 		if (record.id !== key || named.get(key) !== 1 || typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)) continue;
 		const facts = await personOnlyCardFactsIn(tx, reader.projectId, key);
-		if (facts === undefined || facts.id !== key) continue;
-		createdAt.set(key, record.createdAt);
+		const target = facts?.target?.path.at(-1);
+		if (facts === undefined || facts.id !== key || !isId(target)) continue;
+		kept.set(key, { createdAt: record.createdAt, target });
 		cards.push(facts);
 	}
-	const shown = personOnlyCardsFor(cards, reader).filter(({ id }) => createdAt.has(id));
-	shown.sort((a, b) => createdAt.get(a.id)! - createdAt.get(b.id)! || a.id.localeCompare(b.id, "en", { numeric: true }));
-	const rows = shown.slice(0, limit);
-	return { rows, more: shown.length - rows.length };
+	// The filter proves the target is a team directly under the reader's; a row it gives that was not kept here is not shown.
+	return personOnlyCardsFor(cards, reader).flatMap((row) => {
+		const one = kept.get(row.id);
+		return one === undefined ? [] : [{ row, ...one }];
+	});
 }
 
 /** Policy facts for part 4's claim and part 14's placement, never a card or a source of its words. */
