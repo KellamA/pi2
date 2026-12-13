@@ -746,6 +746,19 @@ export async function takeTeamNewsIn(tx: Tx, teamId: string, ids: readonly strin
 	else project.news[teamId] = copyNews(kept);
 }
 
+/**
+ * Acknowledge only the exact overflow count printed for an authorized live recipient in this placement commit (15.11).
+ * The caller must verify the recipient and read, pack and place its notice in that commit; no acknowledgement on a read.
+ * A count is not an id: never cache or replay it, since a later batch of evictions can reach the same count.
+ */
+export async function acknowledgeTeamNewsOverflowIn(tx: Tx, teamId: string, printedCount?: number): Promise<void> {
+	if (printedCount === undefined || !Number.isSafeInteger(printedCount) || printedCount <= 0) return;
+	const found = await newsProjectIn(tx, teamId);
+	// The existing draft suffices; compare and delete without yielding or initializing storage.
+	const overflow = recordOf(found?.project.newsOverflow);
+	if (overflow !== undefined && Object.hasOwn(overflow, teamId) && overflow[teamId] === printedCount) delete overflow[teamId];
+}
+
 // ---- The `teams` event (15.4)
 
 export type TeamRow = Omit<Team, "outsideTextIn"> & {

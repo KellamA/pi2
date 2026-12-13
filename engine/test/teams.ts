@@ -50,6 +50,7 @@ import { freshBySelfLine, freshDue, nextFreshLook } from "../src/orchestrator.ts
 import { deviceListRefused } from "../src/teams.ts";
 import {
 	aboveOf,
+	acknowledgeTeamNewsOverflowIn,
 	addTeamNews,
 	deviceSees,
 	deviceSeesIn,
@@ -448,8 +449,9 @@ step("a part or a row's field is wired once: a second registration throws, so th
 		await db.commit(async (tx) => {
 			assert.deepEqual(await teamNewsIn(tx, newsTeam), empty);
 			await takeTeamNewsIn(tx, newsTeam, [row.id]);
+			await acknowledgeTeamNewsOverflowIn(tx, newsTeam, 1);
 		}, context);
-		assert.equal(await db.snapshot(Teams, context), undefined, "a prior store cannot make a read create Teams here");
+		assert.equal(await db.snapshot(Teams, context), undefined, "neither a read nor an acknowledgement makes Teams in an empty store");
 		assert.equal(await db.snapshot(Projects, context), undefined);
 		step("team news works before feature start across rollback, commits and reopen; misses do not create or block a first write, even across stores");
 		await overlapFirstWrite();
@@ -1085,6 +1087,73 @@ await withWakeStore(async ({ commit, read, restart }) => {
 	assert.equal(JSON.stringify(top?.news[newsProject]), JSON.stringify(topRows), "top rows stay byte-for-byte unchanged");
 	assert.equal(top?.nextNews, 3);
 	step("team news in SQLite: detached exact take, queued dedup by recipient, rollback and restart, ordinary overflow, keep, unchanged top storage");
+
+	const printed = await commit(async (tx) => {
+		const { overflow } = await teamNewsIn(tx, newsTeam);
+		const counts = (await tx.doc(Teams)).projects[newsProject]!.newsOverflow!;
+		counts[otherNewsTeam] = overflow + 1;
+		counts[newsProject] = overflow + 1; // Even a stray count under the top's id is not team overflow.
+		return overflow;
+	});
+	const beforeAck = (await snapshot())!;
+	await assert.rejects(commit(async (tx) => {
+		const { news, overflow } = await teamNewsIn(tx, newsTeam);
+		await takeTeamNewsIn(tx, newsTeam, [news[0]!.id]);
+		await acknowledgeTeamNewsOverflowIn(tx, newsTeam, overflow);
+		assert.deepEqual(await teamNewsIn(tx, newsTeam), { news: news.slice(1), overflow: 0 });
+		throw new Error("roll back placement");
+	}), { message: "roll back placement" });
+	await restart();
+	assert.deepEqual(await snapshot(), beforeAck, "a failed placement leaves both queued rows and overflow");
+
+	const noOverflowWrites = async (run: Parameters<typeof commit>[0]) => {
+		let writes = 0;
+		const observer = read().observeCommits({ advance: ({ changes }) => { writes += changes.length; }, end() {} });
+		try { await commit(run); }
+		finally { observer.detach(); }
+		assert.equal(writes, 0, "an unmatched acknowledgement publishes no writes");
+	};
+	await noOverflowWrites(async (tx) => {
+		await acknowledgeTeamNewsOverflowIn(tx, newsTeam);
+		await acknowledgeTeamNewsOverflowIn(tx, "t-nowhere", printed);
+		await acknowledgeTeamNewsOverflowIn(tx, newsProject, printed + 1);
+	});
+	for (const [stored, supplied] of [[String(printed), printed], [0, 0], [-1, -1], [0.5, 0.5], [2 ** 53, 2 ** 53]] as const) {
+		await commit(async (tx) => {
+			(await tx.doc(Teams)).projects[newsProject]!.newsOverflow![newsTeam] = stored as number;
+		});
+		await noOverflowWrites((tx) => acknowledgeTeamNewsOverflowIn(tx, newsTeam, supplied));
+		assert.equal((await snapshot())!.projects[newsProject]!.newsOverflow![newsTeam], stored);
+	}
+	await commit(async (tx) => {
+		(await tx.doc(Teams)).projects[newsProject]!.newsOverflow![newsTeam] = printed;
+	});
+
+	const changed = await commit(async (tx) => {
+		// The earlier take freed one ordinary slot; fill it, then force an eviction.
+		await addTeamNews(tx, newsTeam, { kind: "work", text: "Fill the free slot.", ref: "10" });
+		await addTeamNews(tx, newsTeam, { kind: "work", text: "One more eviction.", ref: "11" });
+		return teamNewsIn(tx, newsTeam);
+	});
+	assert.equal(changed.overflow, printed + 1);
+	await noOverflowWrites((tx) => acknowledgeTeamNewsOverflowIn(tx, newsTeam, printed));
+	assert.deepEqual(await commit((tx) => teamNewsIn(tx, newsTeam)), changed, "an old count cannot clear a newer one");
+
+	const cleared = structuredClone((await snapshot())!);
+	delete cleared.projects[newsProject]!.newsOverflow![newsTeam];
+	const acknowledged = await commit(async (tx) => {
+		const { overflow } = await teamNewsIn(tx, newsTeam);
+		await acknowledgeTeamNewsOverflowIn(tx, newsTeam, overflow);
+		return overflow;
+	});
+	assert.deepEqual(await snapshot(), cleared, "only the recipient's matching counter is removed, not either team's rows or other counters");
+	const replayAck = () => noOverflowWrites((tx) => acknowledgeTeamNewsOverflowIn(tx, newsTeam, acknowledged));
+	await replayAck();
+	await restart();
+	await replayAck();
+	assert.deepEqual(await snapshot(), cleared, "the counter stays absent across restart");
+	assert.deepEqual(await read().snapshot(Projects, context), top, "acknowledgement does not write top news");
+	step("team news overflow in SQLite: exact acknowledgement only, with rollback, stale and malformed counts, recipient isolation and replay after restart");
 });
 // The SQLite store has been closed; restore the stand-in feature's committed reads for the tests below.
 await committed();
