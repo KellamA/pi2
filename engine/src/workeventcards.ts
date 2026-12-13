@@ -1,6 +1,6 @@
-// A saved work-list wake's card (15.8). Construction is separate from attachment and approval.
+// Saved and proposed work-list wake cards (15.8). Construction is separate from attachment and approval.
 import type { Tx } from "@earendil-works/pi-durable";
-import { defineNeedKind, GONE, needsIn, onAnswer, putNeed, type NeedAnswer, type NeedKindDefinition } from "./needs.ts";
+import { defineNeedKind, GONE, needsIn, onAnswer, putNeed, type AnswerHandler, type NeedAnswer, type NeedKindDefinition } from "./needs.ts";
 import { canonical, copy, deviceActedForIn } from "./reach.ts";
 import { Agents } from "./state.ts";
 import { STANDING_UNREADABLE, storedTeamIn } from "./teams.ts";
@@ -19,8 +19,8 @@ type WorkWakeDraft = Pick<WakeUp, "projectId" | "team" | "title" | "words" | "ev
 };
 type WorkWakeCardData = {
 	card: WorkWakeCard; shown: string; binding: string; target: number; proposer?: Proposer;
-	/** The reserved id and revision are on the card. This is not a row that can be scheduled. */
-	draft?: { wake: WorkWakeDraft; from: TeamCaller };
+	/** Keep the draft linked to its call and reserved id independently of the displayed fields. */
+	draft?: { wake: WorkWakeDraft; from: TeamCaller; callId: string; wakeupId: string };
 	/** Pause can cancel the generation without changing the revision. An off draft has no claimable generation. */
 	generation: number | null;
 };
@@ -42,6 +42,7 @@ const workWakeCardKind: NeedKindDefinition<"workWake"> = {
 };
 
 const changed = () => new WakeKindRefusal("This work-list wake-up no longer fits its team or list: save it again.");
+const proposalRevision = 1;
 const proposerOf = (wake: Readonly<WakeUp>) => wake.createdBy.kind === "proposal" ? wake.createdBy.proposer : undefined;
 
 function display(wake: Readonly<Pick<WakeUp, "id" | "team" | "revision" | "title" | "words" | "every">>, lead: string, spec: WorkWakeSpec): WorkWakeCard {
@@ -49,14 +50,14 @@ function display(wake: Readonly<Pick<WakeUp, "id" | "team" | "revision" | "title
 		words: wake.words, every: wake.every, tell: "fired", spec };
 }
 
-/** Only fixtures install the saved-card handler. There is no device or draft approval path here. */
+/** Only fixtures install this handler. Both branches refuse device answers. */
 export function registerWorkWakeCardsForFixture(): void {
 	defineNeedKind("workWake", workWakeCardKind);
 	onAnswer("workWake", async (tx, need, answer) => {
-		if (deviceActedForIn(tx) !== undefined) throw new Error(GONE);
 		const { card, shown, binding, target, proposer, generation, draft } = need.data;
-		if (draft !== undefined || need.callId !== null || need.conversationId !== target || answer.revision !== card.revision ||
-			!Number.isSafeInteger(generation)) throw new Error(GONE);
+		if (deviceActedForIn(tx) !== undefined || need.conversationId !== target || answer.revision !== card.revision) throw new Error(GONE);
+		if (draft !== undefined) return decideProposalIn(tx, need, answer);
+		if (need.callId !== null || !Number.isSafeInteger(generation)) throw new Error(GONE);
 		const id = card.wakeupId;
 		const receipt: WakeCard = { id: need.id, projectId: need.projectId, team: card.teamId,
 			wakeupId: id, lead: card.lead, revision: card.revision, shown, binding };
@@ -143,6 +144,53 @@ async function proposalSiteIn(tx: Tx, from: Readonly<TeamCaller>, conversationId
 	return { target, proposer };
 }
 
+function draftOf(projectId: string, team: string, { title, words, every, spec }: Record<string, unknown>): WorkWakeDraft {
+	if (typeof title !== "string" || title.length < 1 || title.length > 200 ||
+		typeof words !== "string" || words.length < 1 || words.length > 20_000 ||
+		typeof every !== "number" || !Number.isInteger(every) || every < 1 || every > 10_080) throw changed();
+	try { return { projectId, team, kind: "work", title, words, every, tell: "fired", spec: parseWorkWakeSpec(spec), on: false }; }
+	catch { throw changed(); }
+}
+
+const decideProposalIn: AnswerHandler<"workWake"> = async (tx, need, answer) => {
+	const { card, shown, binding, target, proposer, generation, draft } = need.data;
+	if (!draft || !need.callId || need.callId !== draft.callId || card.wakeupId !== draft.wakeupId ||
+		typeof draft.wakeupId !== "string" || !/^u[1-9]\d*$/u.test(draft.wakeupId) ||
+		card.revision !== proposalRevision || generation !== null) throw new Error(GONE);
+	if (!answer.allow) return; // claim has taken just this card. Deny needs no live scope and writes no wake.
+
+	const id = draft.wakeupId;
+	const wake = draftOf(need.projectId, card.teamId, draft.wake);
+	const displayOf = (lead: string) => display({ ...wake, id, revision: proposalRevision }, lead, wake.spec);
+	if (!proposer || !binding || canonical(wake) !== canonical(draft.wake) || shownOf(wake) !== shown ||
+		canonical(displayOf(card.lead)) !== canonical(card)) throw changed();
+	const kind = wakeKind("work");
+	if (!kind?.firedOnly || kind.isCheck || kind.carriesOutsideText) throw changed();
+	const site = async () => {
+		const live = await proposalSiteIn(tx, draft.from, proposer.conversationId, wake.team).catch(() => { throw changed(); });
+		if (live.target.projectId !== need.projectId || live.target.team !== wake.team || live.target.conversationId !== target ||
+			live.target.lead !== card.lead || canonical(live.proposer) !== canonical(proposer)) throw changed();
+		return live.target;
+	};
+	const wakes = await tx.doc(Wakeups), needs = await needsIn(tx);
+	const live = await site();
+	const bound = await kind.binding(tx, copy(wake.spec), live).catch(() => { throw changed(); });
+	await site(); // Binding can await; recheck the caller, direct scope, target and attribution afterwards.
+	const serial = Number(id.slice(1));
+	if (bound.digest !== binding) throw changed();
+	if (!Number.isSafeInteger(serial) || !Number.isSafeInteger(wakes.next) || serial >= wakes.next ||
+		Object.hasOwn(wakes.items, id) || needs.registeredItems?.[need.id] !== undefined ||
+		Object.values(needs.registeredItems ?? {}).some((item) => item.kind === "workWake" && item.data.card.wakeupId === id)) throw new Error(GONE);
+
+	// Unlike a saved wake, there is no asking row to pass to allowWakeup. Only publish the approved row,
+	// after all reads, in the same commit that took the exact draft. A refusal rolls back the claim.
+	const at = Date.now();
+	wakes.items[id] = { ...wake, id, on: true, revision: proposalRevision, generation: 1, lastBinding: binding,
+		asking: null, allowed: { at, need: need.id, revision: proposalRevision, shown, binding },
+		nextRunAt: at + wake.every * 60_000, lastRun: null, failures: 0, found: [], pending: [],
+		createdAt: at, updatedAt: at, createdBy: { kind: "proposal", need: need.id, proposer } };
+};
+
 /** Fixture-only proposal rules; nothing installs them. Reserve an id without ever saving a wake-up row. */
 export const workWakeProposalRules: TeamProposalRules = {
 	async run(from, args, { api, context, conversationId, callId }) {
@@ -154,19 +202,13 @@ export const workWakeProposalRules: TeamProposalRules = {
 			Object.keys(raw).some((key) => !["title", "words", "kind", "spec", "every", "tell", "on"].includes(key)) ||
 			raw.kind !== "work" || raw.tell !== "fired" || typeof raw.on !== "boolean" || typeof callId !== "string" || !callId) throw changed();
 		// The draft never goes through saveWakeupIn: even an off save would create a row settings could edit.
-		const { title, words, every } = raw;
-		if (typeof title !== "string" || title.length < 1 || title.length > 200 ||
-			typeof words !== "string" || words.length < 1 || words.length > 20_000 ||
-			typeof every !== "number" || !Number.isInteger(every) || every < 1 || every > 10_080) throw changed();
-		let spec: WorkWakeSpec;
-		try { spec = parseWorkWakeSpec(raw.spec); } catch { throw changed(); }
-		const wake: WorkWakeDraft = { projectId: from.projectId, team, kind: "work", title, words, every, tell: "fired", spec, on: false };
+		const wake = draftOf(from.projectId, team, raw);
 		const id = await api.commit(async (tx) => {
 			const kind = wakeKind("work");
 			if (kind === undefined || !kind.firedOnly || kind.isCheck) throw changed();
 			const siteIn = () => proposalSiteIn(tx, from, conversationId, team).catch(() => { throw changed(); });
 			const first = await siteIn();
-			const { digest: binding } = await kind.binding(tx, copy(spec), first.target);
+			const { digest: binding } = await kind.binding(tx, copy(wake.spec), first.target);
 			const wakes = await tx.doc(Wakeups);
 			const needs = await needsIn(tx);
 			const live = await siteIn();
@@ -174,10 +216,11 @@ export const workWakeProposalRules: TeamProposalRules = {
 			const { target, proposer } = live;
 			const shown = shownOf(wake);
 			const dataOf = (id: string): WorkWakeCardData => ({
-				card: display({ ...wake, id, revision: 1 }, target.lead, spec), shown, binding, target: target.conversationId,
-				proposer, generation: null, draft: { wake, from: { ...from } },
+				card: display({ ...wake, id, revision: proposalRevision }, target.lead, wake.spec), shown, binding, target: target.conversationId,
+				proposer, generation: null, draft: { wake, from: { ...from }, callId, wakeupId: id },
 			});
-			// putNeed deduplicates registered cards by call id. A replay must prove the exact same proposal, not find another card.
+			// putNeed deduplicates only pending cards. A replay after a decision can create a new inert card,
+			// but cannot reuse that decision. Durable deduplication of decided calls is a cutover contract.
 			const earlier = Object.values(needs.registeredItems ?? {}).find((need) => need.callId === callId);
 			if (earlier !== undefined) {
 				if (earlier.kind !== "workWake" || earlier.projectId !== wake.projectId || earlier.conversationId !== target.conversationId ||

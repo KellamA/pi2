@@ -385,7 +385,7 @@ test("a hidden card is gone to a device, and even a visible card grants no devic
 const topCaller: TeamCaller = { projectId, team: projectId, agentId: top, watcher: false };
 const proposalId = ({ text }: { text: string }) => /^Proposed wake-up: see card (n\d+)\.$/u.exec(text)![1]!;
 
-test("an own-team proposal persists only its exact attributed card; replay and saved-card paths cannot install it", () => fixture(async (f) => {
+test("an own-team proposal persists only its exact attributed card; pending replay does not install it", () => fixture(async (f) => {
 	const agentName = "Own-team author";
 	await f.commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.name = agentName; });
 	const { text } = await f.propose("own-call");
@@ -400,7 +400,8 @@ test("an own-team proposal persists only its exact attributed card; replay and s
 	const proposer = { team, agentId: lead, agentName, conversationId: f.ids.current };
 	const binding = await f.commit(async (tx) => (await kind.binding(tx, gitSpec, f.target)).digest);
 	assert.deepEqual(stored, { id, projectId, conversationId: f.ids.current, callId: "own-call", createdAt, kind: "workWake",
-		data: { card, target: f.ids.current, shown: shownOf(wake), binding, generation: null, proposer, draft: { wake, from: f.caller } } });
+		data: { card, target: f.ids.current, shown: shownOf(wake), binding, generation: null, proposer,
+			draft: { wake, from: f.caller, callId: "own-call", wakeupId: card.wakeupId } } });
 	assert.deepEqual(await f.projectCards(true), [{ ...card, id, projectId, conversationId: f.ids.current,
 		rootConversationId: f.ids.current, title: "Lead conversation title", rootTitle: "Lead conversation title",
 		agentId: lead, agentName, blocking: false, createdAt, kind: "workWake" }]);
@@ -411,7 +412,7 @@ test("an own-team proposal persists only its exact attributed card; replay and s
 	owner = "new-owner";
 	await assert.rejects(f.propose("own-call"), changed);
 	owner = "owner";
-	for (const decision of [answer, deny]) await assert.rejects(claim(id, decision), gone);
+	for (const decision of [answer, deny]) await assert.rejects(claim(id, { ...decision, revision: 2 }), gone);
 	const receipt = { id, ...scope, wakeupId: card.wakeupId, lead, revision: card.revision, shown: data.shown, binding };
 	assert.equal(await f.commit((tx) => askWakeupIn(tx, card.wakeupId, receipt, card.revision)), false);
 	const tool = teamsNeedsYouTool(), api = { conversationId: f.ids.current } as never;
@@ -492,4 +493,152 @@ test("proposal refuses invalid specs, unreadable lists and collisions without re
 	await assert.rejects(f.propose("collision"), changed);
 	assert.deepEqual(await f.wakes(), { items: { [live.id]: live }, next: 1 });
 	assert.deepEqual(await f.waiting(), {});
+}));
+
+const proposalIn = async (tx: Tx, id: string) => {
+	const need = (await tx.doc(Needs) as NeedsDoc).registeredItems?.[id];
+	assert.ok(need?.kind === "workWake" && need.data.draft);
+	return need;
+};
+
+test("Allow consumes exactly one proposal and installs only its approved row; Deny and call replay do not schedule", () => fixture(async (f) => {
+	const first = proposalId(await f.propose("allow-call", team, { on: false }, topCaller, f.ids.root));
+	const second = proposalId(await f.propose("deny-call", team, { spec: localSpec }));
+	await f.restart();
+	const waiting = await f.waiting(), stored = waiting[first];
+	assert.ok(stored?.kind === "workWake" && stored.data.draft && stored.data.proposer);
+	const { card, draft, binding, shown, proposer } = stored.data;
+	assert.deepEqual(await f.wakes(), { items: {}, next: 3 }, "no row or timer before Allow, whatever the input's on value");
+	await f.projectCards();
+	const outcomes = await Promise.allSettled([claim(first, answer), claim(first, answer)]);
+	const succeeded = outcomes.filter(({ status }) => status === "fulfilled");
+	assert.deepEqual(succeeded, [{ status: "fulfilled", value: {} }]);
+	for (const outcome of outcomes) if (outcome.status === "rejected") assert.equal(outcome.reason.message, GONE);
+	await f.restart();
+	const installed = (await f.row(card.wakeupId))!;
+	assert.ok(installed);
+	const at = installed.updatedAt;
+	const approved = { items: { [card.wakeupId]: { ...draft.wake, id: card.wakeupId, on: true, generation: 1, revision: card.revision,
+		lastBinding: binding, asking: null, allowed: { at, need: first, revision: card.revision, shown, binding },
+		nextRunAt: at + input.every * 60_000, lastRun: null, failures: 0, found: [], pending: [],
+		createdAt: at, updatedAt: at, createdBy: { kind: "proposal", need: first, proposer } } }, next: 3 };
+	assert.deepEqual(await f.wakes(), approved);
+	assert.deepEqual(await f.waiting(), { [second]: waiting[second] });
+	await f.projectCards();
+	await f.commit(async (tx) => { (await teamRowIn(tx)).list = "above"; });
+	assert.deepEqual(await claim(second, deny), {}, "Deny needs neither the old scope nor a readable list");
+	await f.restart();
+	assert.deepEqual(await f.wakes(), approved);
+	assert.deepEqual(await f.waiting(), {});
+
+	// putNeed deduplicates only while a card waits. The replay can reserve another inert draft, not act on the old decision.
+	await f.commit(async (tx) => { (await teamRowIn(tx)).list = "own"; });
+	assert.notEqual(proposalId(await f.propose("allow-call", team, { on: false }, topCaller, f.ids.root)), first);
+	assert.notEqual(proposalId(await f.propose("deny-call", team, { spec: localSpec })), second);
+	await f.projectCards();
+	for (const id of [first, second]) await assert.rejects(claim(id, answer), gone);
+	assert.deepEqual(await f.wakes(), { ...approved, next: 5 });
+}));
+
+test("proposal Allow refuses stale proposer standing, direct scope, current lead and list reach", () => fixture(async (f) => {
+	await f.commit((tx) => putTeam(tx, otherTeamFixture(f.ids)));
+	const id = proposalId(await f.propose("scope", team, { spec: localSpec }, topCaller, f.ids.root));
+	const waiting = await f.waiting(), before = await f.wakes();
+	for (const [edit, restore] of [
+		[async (tx: Tx) => { (await tx.doc(Library)).conversations[f.ids.root]!.access = "read"; },
+			async (tx: Tx) => { (await tx.doc(Library)).conversations[f.ids.root]!.access = "ask"; }],
+		[async (tx: Tx) => { (await tx.doc(Agents)).agents[top]!.name = "Renamed proposer"; },
+			async (tx: Tx) => { (await tx.doc(Agents)).agents[top]!.name = top; }],
+		[async (tx: Tx) => { (await teamRowIn(tx)).above = otherTeam; },
+			async (tx: Tx) => { (await teamRowIn(tx)).above = projectId; }],
+		[async (tx: Tx) => { Object.assign(await teamRowIn(tx), { conversation: f.ids.earlier, earlier: [f.ids.current] }); },
+			async (tx: Tx) => { Object.assign(await teamRowIn(tx), { conversation: f.ids.current, earlier: [f.ids.earlier] }); }],
+		[async (tx: Tx) => { (await teamRowIn(tx)).list = "above"; },
+			async (tx: Tx) => { (await teamRowIn(tx)).list = "own"; }],
+	] as const) {
+		await f.commit(edit);
+		await f.projectCards();
+		await assert.rejects(claim(id, answer), changed);
+		await f.restart();
+		assert.deepEqual(await f.waiting(), waiting);
+		assert.deepEqual(await f.wakes(), before);
+		await f.commit(restore);
+	}
+	await f.projectCards();
+	assert.deepEqual(await claim(id, answer), {});
+}));
+
+test("proposal Allow rolls back after a final proof fails and never overwrites a reserved-id collision", () => fixture(async (f) => {
+	const { wakeup: unrelated } = await f.commit((tx) => saveWakeupIn(tx, { ...settings, spec: localSpec }));
+	const id = proposalId(await f.propose("collision", team, {}, topCaller, f.ids.root));
+	const before = (await f.wakes())!, waiting = await f.waiting(), stored = waiting[id];
+	assert.ok(stored?.kind === "workWake");
+	const reserved = stored.data.card.wakeupId;
+	const collision = { ...unrelated, id: reserved };
+	for (const [edit, refusal] of [
+		[async (tx: Tx) => { (await tx.doc(Agents)).agents[top]!.removedAt = 1; }, changed],
+		[async (tx: Tx) => { (await teamRowIn(tx)).paused = { at: 1, by: "person" }; }, changed],
+		[async (tx: Tx) => { (await tx.doc(Wakeups)).items[reserved] = collision; }, gone],
+	] as const) {
+		let staged = false;
+		duringBind = async (tx) => {
+			assert.equal((await tx.doc(Needs) as NeedsDoc).registeredItems?.[id], undefined, "claim already took the card");
+			assert.equal((await tx.doc(Wakeups)).items[reserved], undefined, "binding sees no provisional row");
+			await edit(tx);
+			staged = true;
+		};
+		await f.projectCards();
+		await assert.rejects(claim(id, answer), refusal);
+		assert.ok(staged);
+		await f.restart();
+		assert.deepEqual(await f.waiting(), waiting);
+		assert.deepEqual(await f.wakes(), before);
+	}
+	duringBind = undefined;
+	owner = "different-repository-identity";
+	await f.projectCards();
+	await assert.rejects(claim(id, answer), changed);
+	owner = "owner";
+	await f.commit(async (tx) => { (await tx.doc(Wakeups)).items[reserved] = collision; });
+	await assert.rejects(claim(id, answer), gone);
+	await f.restart();
+	assert.deepEqual(await f.waiting(), waiting);
+	assert.deepEqual(await f.wakes(), { ...before, items: { ...before.items, [reserved]: collision } });
+	await f.commit(async (tx) => { delete (await tx.doc(Wakeups)).items[reserved]; });
+	await f.projectCards();
+	assert.deepEqual(await claim(id, answer), {}, "the proposer removal and target pause did not commit either");
+	assert.deepEqual(await f.row(unrelated.id), unrelated);
+}));
+
+test("proposal claim refuses mismatched display, reserved ids, cross-card drafts and device answers", () => fixture(async (f) => {
+	const first = proposalId(await f.propose("first")), second = proposalId(await f.propose("second"));
+	const before = await f.wakes(), original = (await f.waiting())[first];
+	assert.ok(original?.kind === "workWake");
+	for (const [edit, refusal] of [
+		[(data: typeof original.data) => { data.card.words = data.card.words.trim(); }, changed],
+		[(data: typeof original.data) => { data.card.spec.events.reverse(); }, changed],
+		[(data: typeof original.data) => { data.draft!.wake.spec.events.reverse(); }, changed],
+		[(data: typeof original.data) => { Object.assign(data.draft!.wake, { on: true }); }, changed],
+		[(data: typeof original.data) => { data.proposer!.agentName = "Other author"; }, changed],
+		[(data: typeof original.data) => { data.card.lead = otherLead; }, changed],
+		[(data: typeof original.data) => { data.card.wakeupId = "u2"; }, gone],
+	] as const) {
+		await f.commit(async (tx) => { edit((await proposalIn(tx, first)).data); });
+		await f.projectCards();
+		await assert.rejects(claim(first, answer), refusal);
+		await f.commit(async (tx) => { (await proposalIn(tx, first)).data = original.data; });
+	}
+	const secondCard = (await f.waiting())[second];
+	assert.ok(secondCard?.kind === "workWake");
+	await f.commit(async (tx) => { (await proposalIn(tx, first)).data = secondCard.data; });
+	await f.projectCards();
+	for (const decision of [answer, deny]) await assert.rejects(claim(first, decision), gone);
+	await f.commit(async (tx) => { (await proposalIn(tx, first)).data = original.data; });
+	await f.projectCards();
+	const device: NeedDeviceProof = { device: "fixture-device", async standingIn() { return undefined; }, seesIn: (tx) => deviceSeesIn(tx, { team }) };
+	assert.ok(await f.commit((tx) => deviceSeesIn(tx, { team })));
+	for (const decision of [answer, deny]) await assert.rejects(claim(first, decision, device), gone);
+	await f.restart();
+	assert.deepEqual(await f.wakes(), before);
+	assert.deepEqual(await f.waiting(), { [first]: original, [second]: secondCard });
 }));
