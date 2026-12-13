@@ -129,6 +129,7 @@ import { deviceListRefused, teamsFieldsForDevice, teamsForDevice } from "./teams
 import { type DeviceTarget, deviceSees, teamForLogLine, type TeamsEvent } from "./teams.ts";
 import { wireWakeupDelivery, type WakeViews } from "./wakeups.ts";
 import { isDeviceWakeRow } from "./wakeuprows.ts";
+import { outsideTextForDevice } from "./watchers.ts";
 
 type Handler = (params: Params, client: Client) => Promise<unknown>;
 type RemoteParts = {
@@ -913,10 +914,13 @@ function deviceWire(session: Session): Wire {
 				const out = forDevice(line, wakeView);
 				if (out === null) continue;
 				if (out.startsWith('{"event":"teams",')) {
-					if (wakeView !== undefined && session.teamsLine === out) continue;
+					if (session.teamsLine === out) continue;
+					const line = sessionLine(session.id, out);
+					const current = helper;
+					if (line === null || current === null || current.wire.destroyed) continue;
+					current.wire.write(line); // A false return is backpressure, not a refusal.
 					session.teamsLine = out;
-				}
-				toSession(session.id, out);
+				} else toSession(session.id, out);
 			}
 		},
 		destroy() {
@@ -1013,7 +1017,7 @@ export function checkEntryParts(list: readonly EntryPart[]): ReadonlyMap<EntrySl
  */
 const ENTRY_PARTS = checkEntryParts([
 	wireEntryPart("details", teamResultDetailsForDevice), // Piece 9 (#1379).
-	// Piece 11 (#1381): wireEntryPart("outsideText", …).
+	wireEntryPart("outsideText", outsideTextForDevice), // Piece 11 (#1381).
 	// Piece 12 (#1382): wireEntryPart("data.items[].team", …).
 	// Piece 22 (#1392): wireEntryPart("data.loop", …).
 ]);
@@ -1065,7 +1069,7 @@ function holdsEntrySlot(item: Record<string, unknown>): boolean {
  * before the masks: each slot of each entry already there through its registration in `parts`, with `deviceSees`, and left
  * out where none is registered, its projection says nothing, or it throws. Nothing else of an entry changes.
  */
-export function entryPartsForDevice(fields: Record<string, unknown>, parts: ReadonlyMap<EntrySlot, EntryPartForDevice> = ENTRY_PARTS): void {
+export function entryPartsForDevice(fields: Record<string, unknown>, parts: ReadonlyMap<EntrySlot, EntryPartForDevice> = ENTRY_PARTS, sees: (target: DeviceTarget) => boolean = deviceSees): void {
 	if (!Array.isArray(fields.items)) return;
 	for (const one of fields.items) {
 		const item = recordOf(one);
@@ -1074,7 +1078,7 @@ export function entryPartsForDevice(fields: Record<string, unknown>, parts: Read
 			const forDevice = parts.get(slot);
 			if (forDevice === undefined) return undefined;
 			try {
-				return forDevice(value, deviceSees);
+				return forDevice(value, sees);
 			} catch {
 				// Unresolved is unseen: the slot is left out.
 				return undefined;
@@ -1178,6 +1182,20 @@ function wakesForDevice(fields: Record<string, unknown>, view?: WakeViews) {
 		.filter(([id, { thisHour, today }]) => visible.has(id) && Number.isSafeInteger(thisHour) && thisHour >= 0 && thisHour <= 30 && Number.isSafeInteger(today) && today >= 0));
 }
 
+/**
+ * `deviceSees` for a transcript entry's slots, but a wake-up only as the device's own wake-up rows show it, in `view`: the
+ * rule of its Teams view and its wake-up requests, a work wake-up's list included (15.13). With no view, no wake-up is.
+ */
+function entrySees(view: WakeViews | undefined): (target: DeviceTarget) => boolean {
+	let shown: ReturnType<typeof storedTeamsForDevice> | undefined;
+	return (target) => {
+		if (typeof target !== "object" || target === null || !("wakeup" in target)) return deviceSees(target);
+		if (view === undefined || typeof target.wakeup !== "string") return false;
+		shown ??= storedTeamsForDevice(view.device);
+		return wakeTargetForLogIn(shown, target.wakeup);
+	};
+}
+
 function wakeTargetForLogIn(shown: ReturnType<typeof storedTeamsForDevice> | undefined, id: string) {
 	return Object.values(shown?.projects ?? {}).some((row) => {
 		const wakes = recordOf(row)?.wakeups;
@@ -1240,7 +1258,7 @@ export function forDevice(line: string, view?: WakeViews): string | null {
 			// The teams fields of other events (library's, a conversation's state's, needs', work's and github's).
 			teamsFieldsForDevice(fields);
 			// What teams add to a transcript's entries, each slot only through its piece's registration (#1485).
-			if (fields.event === "conversation" || fields.event === "conversation.older") entryPartsForDevice(fields);
+			if (fields.event === "conversation" || fields.event === "conversation.older") entryPartsForDevice(fields, ENTRY_PARTS, entrySees(view));
 			const state = fields.event === "conversation" ? recordOf(fields.state) : undefined;
 			if (state !== undefined) workChangeLinesForDevice(state);
 			if (fields.event === "providers") providersForDevice(fields);
