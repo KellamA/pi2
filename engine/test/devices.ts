@@ -24,7 +24,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type ConversationId, createRegistry, Harness, MemoryStorage, type SubmissionId, type SubmissionRecord } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, defineDoc, Harness, MemoryStorage, type SubmissionId, type SubmissionRecord } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { allowsHiddenApproval, checkDeviceLists, deviceLogged, type DevicePath, HIDDEN_FROM_THE_PHONE, deviceMay, devicePlacement, type DeviceSession, MAX_TYPED_FROM_A_DEVICE, ONLY_FROM_THE_HELPER, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, PERSON_REQUESTS, typedRefusal } from "../src/answers.ts";
 import { bundledTeam, TEAM_FILE, TEAM_FILE_MOST } from "../src/devices.ts";
@@ -5078,6 +5078,8 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 import { defineWakeKind, Wakeups, wakeups } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
 import { Devices } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "devices.ts")).href)};
 // Interpose only after remote's real door hands the request to its handler. The acting commit still uses remote's actual adapter.
+// The actual watcher feature, once, before the engine starts: its start reads the outside receipts stored below.
+if (!FEATURES.includes(watchers)) FEATURES.splice(FEATURES.indexOf(wakeups) + 1, 0, watchers);
 const pos = FEATURES.indexOf(wakeups);
 FEATURES[pos] = (host, engine) => {
   const feature = wakeups(host, engine), off = feature.handlers["wakeups.turnOff"];
@@ -5133,7 +5135,7 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
       return {};
     }, engine.context());
     if (fixture) {
-      const { sessions, teams, hold, refuse, outside } = fixture;
+      const { sessions, teams, hold, refuse, feed } = fixture;
       const targets = [...clients].filter(one => sessions.includes(one.device?.session));
       for (const { socket } of targets) {
         if (hold === true) {
@@ -5141,12 +5143,8 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
           socket.write = line => { if (!line.startsWith('{"event":"teams",')) held.get(socket).call(socket, line); };
         } else if (hold === false) { socket.write = held.get(socket); held.delete(socket); }
       }
-      if (outside) {
-        const store = engine.harness();
-        const snapshot = store.snapshot.bind(store);
-        store.snapshot = (token, ...args) => token.definition.kind === "pi2.outsideOwners" ? Promise.resolve({ owners: { [outside.id]: true } })
-          : token.definition.kind === "pi2.outsideCalls" && Number(args[0]) === outside.id ? Promise.resolve({ calls: outside.calls }) : snapshot(token, ...args);
-        await watchers(host, engine).start();
+      // What reaches each session before the device projection, to compare with what the device is sent.
+      if (feed) {
         for (const one of targets) {
           const write = one.socket.write.bind(one.socket);
           one.socket.write = line => { appendFileSync(${JSON.stringify(fixtureFeed)}, line); return write(line); };
@@ -5226,8 +5224,16 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		mac?.close();
 		if (child !== undefined) await stop(child);
 	};
+	// A watcher's MCP dispatch stores these two (watchers.ts); written here as it writes them, for the feature's start to read.
+	type OutsideOwner = { projectId: string; team: string };
+	const OutsideCalls = defineDoc<{ calls: Record<string, OutsideOwner> }>({
+		kind: "pi2.outsideCalls", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ calls: {} }), checkpointWhen: () => true,
+	});
+	const OutsideOwners = defineDoc<{ owners: Record<string, true> }>({
+		kind: "pi2.outsideOwners", version: 1, scope: "session", initial: () => ({ owners: {} }), checkpointWhen: () => true,
+	});
 	/** Write `pi2.teams` with the engine stopped, in place of what it holds. */
-	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[], work?: TeamWorkDoc, handoffs?: HandoffsDoc) => {
+	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[], work?: TeamWorkDoc, handoffs?: HandoffsDoc, outside?: { id: number; calls: Record<string, OutsideOwner> }) => {
 		const store = await Harness.open(await openNodeSqliteStorage(join(teamsHome, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 		await store.commit(async (tx) => {
 			const stored = (await tx.doc(Teams)) as unknown as Record<string, unknown>;
@@ -5236,6 +5242,10 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			if (wakes !== undefined) (await tx.doc(Wakeups)).items = Object.fromEntries(wakes.map((wake) => [wake.id, wake]));
 			if (work !== undefined) (await tx.doc(TeamWork)).lists = work.lists;
 			if (handoffs !== undefined) Object.assign(await tx.doc(Handoffs), handoffs);
+			if (outside !== undefined) {
+				Object.assign((await tx.doc(OutsideCalls, outside.id as unknown as ConversationId)).calls, outside.calls);
+				(await tx.doc(OutsideOwners)).owners[outside.id] = true;
+			}
 		}, context);
 		await store.close(context);
 	};
@@ -5347,9 +5357,12 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const hidden = (await itsMac.call("agents.duplicate", { id: forge })).id as string;
 		const { id: scoutChat } = await itsMac.call("conversation.create", { agentId: scout, model: { provider: "demo", modelId: "demo-1" } });
 		const { id: hiddenChat } = await itsMac.call("conversation.create", { agentId: hidden, model: { provider: "demo", modelId: "demo-1" } });
+		// Made before the restart, so that its outside receipts are stored with the engine stopped (below) and read as it starts.
+		const { id: outsideChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
 		await stopIt();
 		const web = `t-${randomUUID()}`;
 		const gone = `t-${randomUUID()}`;
+		const scope = { projectId: shop, team: web };
 		const switches = Object.fromEntries(["startAgents", "fileWork", "closeWork", "makeAgents", "addRules", "merge", "release", "passLimits", "answerQuestions"].map((name) => [name, true]));
 		const teamOf = (id: string, lead: string, extra: Record<string, unknown> = {}) => ({ id, projectId: shop, lead, above: shop, conversation: null, earlier: [], list: "own", withoutAsking: switches, madeBy: { kind: "person" }, createdAt: 2, updatedAt: 2, ...extra });
 		const stored = {
@@ -5434,7 +5447,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			{ ...wake, id: "u14", kind: "work", spec: { list: `pi2:${gone}`, events: ["itemOpened"] } }], { lists: { [`pi2:${web}`]: { next: 2, items: {
 			1: { id: 1, title: "An unseen agent filed this", text: "Hidden author marker", state: "open", tier: null,
 				filedBy: { kind: "agent", agentId: hidden, conversationId: hiddenChat }, takenBy: null, notes: [], result: null, createdAt: 1, updatedAt: 1, closedAt: null },
-		} } } }, handoffs);
+		} } } }, handoffs, { id: outsideChat, calls: { "call:outside-visible": scope, "call:outside-withheld": scope, "call:orphan-receipt": scope } });
 		itsMac = await startIt();
 		const second = await until("the teams engine's second pi² Remote", () => (itsRemotes[1] !== undefined && itsRemotes[1].standIn !== null ? itsRemotes[1] : undefined), { over: ended });
 		await second.event("start");
@@ -5765,9 +5778,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assertFixtures(older.items, "older");
 		step("team result transcript projection: only the first message of a committed hand-off between visible teams, on a live result and on an older page, not in live tools");
 
-		const { id: outsideChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
 		const { result: { id: wakeup } } = await phone.ask("wakeups.save", { wakeup: { ...draft, kind: "test-empty", on: false } });
-		const scope = { projectId: shop, team: web };
 		const receipt = { ...scope, kind: "wake", wakeup, block: 1 };
 		const goneProject = "p-private-receipt", unknownTeam = "t-private-receipt", unknownWake = "u987654";
 		const wakeCases = [
@@ -5781,7 +5792,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			wakes: wakeCases.map(([label, mark]) => [mark, [`Wake ${label}`, ...(label === "withheld" ? [] : ["Outside wake text"])]]),
 			tools: toolsCases.map(label => [`outside-${label}`, "mcp__fixture__source", null, label === "withheld" ? [] : [{ type: "text", text: "Outside tool text" }]]),
 		}));
-		await wireFixture({ sessions: [phone.session], outside: { id: outsideChat, calls: { "call:outside-visible": scope, "call:outside-withheld": scope, "call:orphan-receipt": scope } } });
+		await wireFixture({ sessions: [phone.session], feed: true });
 		const outsideLines = () => (second.sessionLines.get(phone.session) ?? []).filter(line => line.id === outsideChat && ["conversation", "conversation.older"].includes(line.event));
 		const checkOutside = (items: any[]) => {
 			for (const [label] of wakeCases) {
