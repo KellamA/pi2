@@ -272,9 +272,10 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			// Set up a GitHub-list owner that inherits its folder. Exercise only projects.set for the moves.
 			await commit((tx) => teamIn(tx, ids, { list: b }));
 			const setProjectFolder = (value: string) => projectFeature.handlers!["projects.set"]!({ id: projectId, folder: value }, undefined as never);
-			const { wakeup } = await commit((tx) => saveWakeupIn(tx, {
+			const draft = {
 				...scope, kind: "work", title: "folder move", words: "PRIVATE_WORDS", spec: numbersOnly, every: 5, on: true, tell: "fired",
-			}));
+			} as const;
+			const { wakeup } = await commit((tx) => saveWakeupIn(tx, draft));
 			const history = async () => (await read().snapshot(CheckSeen, context))?.items[wakeup.id];
 			const work = async () => (await read().snapshot(Wakeups, context))?.items[wakeup.id];
 			const events = async () => (await queue()).filter(({ ref }) => ref === wakeup.id).flatMap(({ workEvents }) => workEvents ?? []);
@@ -335,6 +336,34 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			assert.equal(calls().length, beforeReserve);
 			assert.equal((await work())?.allowed, null);
 			assert.equal((await history())?.workSeen, undefined);
+
+			// The person's save reapproves this non-check at the new binding. #22 is already open there.
+			advance();
+			issues[historical] = { ...item(bName, 20), state: "CLOSED" };
+			issues.push(item(bName, 22));
+			keep();
+			const { wakeup: reapproved } = await commit((tx) => saveWakeupIn(tx, { ...draft, id: wakeup.id }));
+			assert.ok(reapproved.allowed);
+			assert.notEqual(reapproved.allowed.binding, wakeup.allowed?.binding);
+			await run(reapproved);
+			batch(beforeReserve, bName, moved);
+			assert.equal((await work())?.lastRun?.outcome, "nothing");
+			assert.deepEqual(await events(), afterReturn, "do not wake for items already open at reapproval");
+			const baseline = await history();
+			assert.equal(baseline?.revision, reapproved.revision);
+			const opened = baseline?.workSeen?.opened;
+			assert.ok(opened);
+			assert.ok(opened.includes('["issue",22]'));
+			assert.ok(!opened.includes('["issue",20]'), "do not carry closed history from the old binding");
+
+			advance();
+			issues.push(item(bName, 23));
+			keep();
+			const beforeNew = calls().length;
+			await run(reapproved);
+			batch(beforeNew, bName, moved);
+			assert.equal((await work())?.lastRun?.outcome, "found");
+			assert.deepEqual(await events(), [...afterReturn, { kind: "itemOpened", list, number: 23, author: "unknown" }]);
 		});
 	} finally {
 		if (previous === undefined) delete process.env.PI2_GH;
