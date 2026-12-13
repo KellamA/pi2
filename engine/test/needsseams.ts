@@ -3456,6 +3456,7 @@ await test("person-only card counts, in SQLite: per team directly under the read
 	await changed("Needs unreadable", async (tx) => { (await needsIn(tx)).registeredItems = "damaged" as never; }, nothing);
 	// Team ids the records hold that name an object's own fields: counted as any other, each as itself.
 	const names = ["constructor", "__proto__", "toString"];
+	const withNames: [string, number][] = [[otherTeam, 2], [thirdTeam, 2], ...names.map((name): [string, number] => [name, 1])];
 	await changed("team ids that are an object's field names", async (tx) => {
 		const { teams: kept } = (await tx.doc(Teams)).projects[projectId]!;
 		const cards = (await needsIn(tx)).registeredItems!, origins = (await needsIn(tx)).origins!;
@@ -3465,7 +3466,7 @@ await test("person-only card counts, in SQLite: per team directly under the read
 			cards[id] = { ...copy(cards[thirdByPerson]), id };
 			origins[id] = { card: from(name, person) };
 		}
-	}, webCounts([[otherTeam, 2], [thirdTeam, 2], ...names.map((name): [string, number] => [name, 1])].sort(([a], [b]) => a.localeCompare(b))));
+	}, webCounts(withNames.sort(([a], [b]) => a.localeCompare(b))));
 	step("an alias, a removed target or a damaged card leaves its count out, a team at none is not named, and a frame moves nothing");
 
 	for (const [one, gone] of [[team, 1], [projectId, 0]] as const) {
