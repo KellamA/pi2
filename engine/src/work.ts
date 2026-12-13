@@ -20,7 +20,8 @@ import { handOffWords, reportRun, stageReportRun } from "./reports.ts";
 import { conversationScratch, SCRATCH_VARIABLE } from "./scratch.ts";
 import { Agents, type Access, type AgentProfile, Library, type Meta, runsAs } from "./state.ts";
 import { addTeamNews, deviceSees, deviceSeesWorkListIn, listsOf, storedTeamIn, teamName, teamWorkOnNow, Teams, teamsEventIn, teamsOn, wireItemResolver, wireListsForDevice, type ItemResolver, type ListsForDevice, type WorkRef } from "./teams.ts";
-import type { TeamAssignArgs, TeamAssignDeps } from "./teamworkassign.ts";
+import type { TeamAssignArgs, TeamAssignDeps, TeamAssignment } from "./teamworkassign.ts";
+import { GONE, needsIn, type NeedDeviceProof } from "./needs.ts";
 import type { ResolveTeamRef } from "./teamtool.ts";
 import { localWork, resolveLocalWorkItemIn, TeamWork } from "./teamwork.ts";
 import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAction, type TeamWorkAuthorization, type TeamWorkSite } from "./teamworkpolicy.ts";
@@ -1063,6 +1064,79 @@ async function workActorsIn(tx: Tx, projects: Awaited<ReturnType<typeof teamsEve
 	}
 	return actors;
 }
+type TeamCard = NonNullable<TeamAssignDeps["card"]>;
+/** What Start Anyway on a team's own list takes from the engine (`teamWorkParts`); a test gives a fixture's own. */
+export type TeamCardParts = {
+	project(id: string): Project | undefined;
+	commit<T>(edit: (tx: Tx) => Promise<T>): Promise<T>;
+	/** The person's site to assign on `list` (`checkTeamWorkIn`), with no client: a device is proved by `proof` alone. */
+	siteIn(tx: Tx, project: Project, list: unknown): Promise<TeamWorkSite>;
+	prepare(site: TeamWorkSite, item: WorkItem, card: TeamCard, checkIn?: WorkCheck): Promise<TeamAssignment>;
+};
+
+/**
+ * Start Anyway on a held assignment's limit card on a team's own list (15.6), prepared as the person's assignment by the
+ * one `work` makes. From a paired device (15.13) only with the exact live proof `claim` checked (needs.ts,
+ * `NeedDeviceProof`), never with a device's id alone. Then, in the first commit and again in every commit of the
+ * preparation (the worktree's steps among them) and in the launch's commit, the proof's client stands, may see the card
+ * as committed, unchanged, its list and its item, and the person's authority to assign there holds as first read. A
+ * device no longer standing, or a card gone or hidden from it, or its list hidden, is answered as `claim` answers it:
+ * gone (3.9), whatever else changed. A card it still sees that changed, a changed site, or an item missing or hidden, is
+ * told as a list that changed. Any other refusal keeps its words only while all of that is still proved. Whatever was
+ * made for the start goes (`prepareTeamAssignment`, `settle`).
+ */
+export async function prepareTeamCard(parts: TeamCardParts, need: TeamCard, device?: string, proof?: NeedDeviceProof): Promise<{ site: TeamWorkSite; assignment: TeamAssignment }> {
+	if (device !== undefined && proof?.device !== device) throw new Error(startChanged);
+	const project = parts.project(need.projectId);
+	if (project === undefined) throw new Error(startChanged);
+	const { list, work: id } = need.start;
+	if (proof === undefined) {
+		const site = await parts.commit((tx) => parts.siteIn(tx, project, list)).catch(() => { throw new Error(startChanged); });
+		const item = await parts.commit((tx) => localWork.showIn(tx, site.target, id!));
+		return { site, assignment: await parts.prepare(site, item, need) };
+	}
+	const held = JSON.stringify(need);
+	// Once prepared, only the launch asks, in the commit where `claim` has just taken the card off the list.
+	let launching = false;
+	// The device's own standing, and the card and its list as it may see them, answer as `claim` does: gone (3.9).
+	const proved = async (check: () => Promise<boolean>) => {
+		let ok = false;
+		try { ok = await check(); } catch { /* A proof that throws proves nothing, and says nothing of why. */ }
+		if (!ok) throw new Error(GONE);
+	};
+	const provenIn = async (tx: Tx, first?: TeamWorkSite) => {
+		await proved(async () => await proof.standingIn(tx) === undefined);
+		let stored: string | undefined;
+		await proved(async () => {
+			const card = (await needsIn(tx)).items[need.id];
+			stored = card === undefined ? undefined : JSON.stringify(card);
+			return stored !== undefined || launching;
+		});
+		// A changed card is judged as it is now, so that one the device may no longer see does not say it changed.
+		await proved(async () => await proof.seesIn(tx, JSON.parse(stored ?? held)) === true);
+		await proved(() => deviceSeesWorkListIn(tx, project.id, list));
+		if (stored !== undefined && stored !== held) throw new Error(startChanged);
+		try {
+			const site = await parts.siteIn(tx, project, list);
+			if (first !== undefined && site.binding !== first.binding) throw new Error();
+			const item = await localWork.showIn(tx, site.target, id!);
+			if ((await itemProjectionIn(tx))(item) === undefined) throw new Error();
+			return { site, item };
+		} catch { throw new Error(startChanged); } // A changed site, or an item missing or hidden: as a list that changed.
+	};
+	const { site, item } = await parts.commit((tx) => provenIn(tx));
+	try {
+		const assignment = await parts.prepare(site, item, need, async (tx) => { await provenIn(tx, site); });
+		launching = true;
+		return { site, assignment };
+	} catch (error) {
+		// A refusal's own words only while everything is still proved; else what the proof says now, never its own words.
+		const now = await parts.commit((tx) => provenIn(tx, site)).then(() => undefined,
+			(refused) => new Error(refused instanceof Error && refused.message === GONE ? GONE : startChanged));
+		throw now ?? error;
+	}
+}
+
 export async function itemProjectionIn(tx: Tx) {
 	const { projects } = await teamsEventIn(tx, "device", false);
 	const actors = await workActorsIn(tx, projects);
@@ -1157,14 +1231,13 @@ function teamWorkParts(host: Host, engine: Engine) {
 			return launched;
 		} finally { await assignment.settle(committed); }
 	};
-	const card = async (need: NonNullable<TeamAssignDeps["card"]>, device?: string) => {
-		if (device !== undefined) throw new Error(startChanged); // This seam has no authenticated live session proof.
-		const project = allProjects()[need.projectId];
-		if (project === undefined) throw new Error(startChanged);
-		const site = await commit((tx) => siteIn(tx, project, whoPerson, "assign", need.start.list)).catch(() => { throw new Error(startChanged); });
-		const item = await commit((tx) => localWork.showIn(tx, site.target, need.start.work!));
-		const assignment = await prepareAssign(site, item, { agentId: need.start.agentId }, undefined, undefined, need);
-		return { value: { site, assignment }, settle: (committed: boolean) => assignment.settle(committed) };
+	const card = async (need: TeamCard, device?: string, proof?: NeedDeviceProof) => {
+		const value = await prepareTeamCard({
+			project: (id) => allProjects()[id], commit: (edit) => commit(edit),
+			siteIn: (tx, project, list) => siteIn(tx, project, whoPerson, "assign", list),
+			prepare: (site, item, held, checkIn) => prepareAssign(site, item, { agentId: held.start.agentId }, undefined, undefined, held, checkIn),
+		}, need, device, proof);
+		return { value, settle: (committed: boolean) => value.assignment.settle(committed) };
 	};
 	return { read, context, commit, siteIn, again, stage, card, run, names };
 }
@@ -1545,7 +1618,7 @@ export const work: Feature = (host, engine) => {
 		list!.items[key] = assigned;
 		// The sub-chat was made in this commit, so its worktree comes after it (#596).
 		return { child: result.holder.conversationId, after: async () => { await placeWorktreeLater(projectId, result.holder.conversationId, plan); await followAssignment(assigned); } };
-	}, (need, device) => teamOwned(need.start.list) && teamWorkOnNow(need.projectId) ? teamRouting?.card(need, device) : undefined);
+	}, (need, device, proof) => teamOwned(need.start.list) && teamWorkOnNow(need.projectId) ? teamRouting?.card(need, device, proof) : undefined);
 
 	/**
 	 * A worktree for an assignment the person allowed from a limit card (#596). Its sub-chat is made in the card's commit,
