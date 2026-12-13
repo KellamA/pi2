@@ -38,7 +38,7 @@ import { USER_ENTRY_KIND, userContent, userEntryData, validateAttachments } from
 import { backupStatus, createBackup, restoreBackup, tidyBackups } from "./backup.ts";
 import { mayAnswer, mayAnswerRequests, openDeviceSessions, requestAs, serveHandlers, takeRequest, testCopyAnswerer } from "./mayanswer.ts";
 import { deviceRequests, devicesClientGone, flushDeviceLog, wireDevices } from "./devices.ts";
-import { stopRemote } from "./remote.ts";
+import { deviceAnswerStandingIn, stopRemote } from "./remote.ts";
 import { backgroundForSubChat, hasRunningCommands } from "./background.ts";
 import { bashForSubChat } from "./commands.ts";
 import { BrowserHost } from "./browser.ts";
@@ -77,7 +77,7 @@ import { followAgent, followedModel } from "./followmodel.ts";
 import { armSchedules, runScheduleNow, scheduleRequests, schedulesEvent, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "./scheduleruns.ts";
 import { agents, busyConversations, chatOf, conversationsWithWork, isSubChat, library, refreshBusy, rootOf, setAgents, setLibrary, setVersions, setWorking, versions, working } from "./indexes.ts";
 import { McpServers } from "./mcp.ts";
-import { claim, needItems } from "./needs.ts";
+import { claim, deviceSeesNeedIn, needItems, type NeedDeviceProof } from "./needs.ts";
 import { presentedStorage } from "./presented.ts";
 import { ComputerHost, hasApps } from "./computer.ts";
 import { startDailyRefresh } from "./modelrefresh.ts";
@@ -1155,6 +1155,17 @@ async function pinOwnTeam(tx: Tx, id: ConversationId): Promise<void> {
 
 // ---- Requests
 
+/**
+ * The proof `claim` asks of a paired device's `inbox.decide` or `inbox.answer` (15.13): the one `needs.answer` builds
+ * (`deviceProofOf`, needs.ts), from the same parts, the sending client's own standing in the commit
+ * (`deviceAnswerStandingIn`, remote.ts, which is what remote.ts wires into needs.ts) and the card's sight as committed
+ * (`deviceSeesNeedIn`). The app and every other connection give none, and the Inbox's own items are answered as before.
+ */
+const inboxProof = (client: Client | undefined): NeedDeviceProof | undefined => {
+	const device = client?.device;
+	return device === undefined ? undefined : { device: device.id, standingIn: (tx) => deviceAnswerStandingIn(tx, client!), seesIn: deviceSeesNeedIn };
+};
+
 const handlers: Record<string, (params: Params, client: Client) => Promise<unknown>> = {
 	// No prototype (#1131): a `__proto__` key filled in below by a part, spelt however it is, is then an entry of its own,
 	// which no list places, and never a prototype that would be handed the table as it is filled. serveHandlers refuses
@@ -1638,17 +1649,19 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		broadcast(recoveryEvent());
 		return {};
 	},
-	// Answered through `claim` (needs.ts), as every answer to what waits for the person is, by whichever route.
-	"inbox.decide": async (params) => {
+	// Answered through `claim` (needs.ts), as every answer to what waits for the person is, by whichever route. A paired
+	// device's answer carries the proof `needs.answer` gives (`inboxProof`), so that a stored card it names is proved as
+	// that route proves it: hidden or missing, the same GONE (#1383).
+	"inbox.decide": async (params, client) => {
 		const decision = text(params, "decision");
 		if (!["once", "always", "rule", "deny"].includes(decision)) throw new Error(`Unknown decision: ${repeated(decision)}`);
-		await claim(text(params, "id"), { kind: "approval", decision: decision as "once" | "always" | "rule" | "deny" });
+		await claim(text(params, "id"), { kind: "approval", decision: decision as "once" | "always" | "rule" | "deny" }, inboxProof(client));
 		return {};
 	},
-	"inbox.answer": async (params) => {
+	"inbox.answer": async (params, client) => {
 		const answer = text(params, "text");
 		if (answer.trim() === "") throw new Error("The answer is empty");
-		await claim(text(params, "id"), { kind: "question", text: answer });
+		await claim(text(params, "id"), { kind: "question", text: answer }, inboxProof(client));
 		return {};
 	},
 };

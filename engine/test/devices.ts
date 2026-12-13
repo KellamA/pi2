@@ -5215,7 +5215,8 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 	let mac: App | undefined;
 	const ended = () => (child !== undefined && (child.exitCode !== null || child.signalCode !== null) ? "the engine ended" : undefined);
 	const startIt = async () => {
-		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer }, stdio: ["ignore", "ignore", "pipe"] });
+		// No device fault here (#895's is the first engine's): this engine's phone answers with `inbox.answer` too (#1383).
+		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer, PI2_DEVICE_FAULT: "" }, stdio: ["ignore", "ignore", "pipe"] });
 		engines.push(child);
 		child.stderr!.resume();
 		mac = await App.connect(child, teamsHome);
@@ -5662,7 +5663,23 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			assert.equal((await phone.ask("needs.answer", { id, answer: { kind: "limit", start: true } })).error, absent1383, `Start Anyway on ${id}, hidden`);
 			assert.deepEqual(await mailbox(second, "needs.answer", { id, answer: leave }), { outcome: "failed", why: absent1383 }, `Leave on ${id} from the mailbox`);
 		}
-		assert.deepEqual(await onMac(), [ofRemoved, ofNone, seen, mailed], "no hidden card claimed");
+		// The Inbox's two answers carry the same proof (#1383, the T1 of #1622's read): a stored card the phone names with
+		// `inbox.decide` or `inbox.answer` is answered as `needs.answer` answers it, hidden or missing alike, live and from the
+		// mailbox, rather than by its kind; one it may see, and the Mac's own answer, are refused by kind as before.
+		const inboxAnswers: [string, Record<string, unknown>][] = [["inbox.decide", { decision: "deny" }], ["inbox.answer", { text: "An answer from the phone" }]];
+		for (const id of ["n99999", ofRemoved, ofNone]) for (const [method, rest] of inboxAnswers) {
+			assert.equal((await phone.ask(method, { id, ...rest })).error, absent1383, `${method} on ${id}: as for an id that is not there`);
+			assert.deepEqual(await mailbox(second, method, { id, ...rest }), { outcome: "failed", why: absent1383 }, `${method} on ${id} from the mailbox`);
+		}
+		const notAnApproval = "This is a start held back by a limit, not a request for approval";
+		assert.equal((await phone.ask("inbox.decide", { id: seen, decision: "deny" })).error, notAnApproval, "a card the phone may see: refused by its kind, as before");
+		assert.deepEqual(await mailbox(second, "inbox.answer", { id: mailed, text: "An answer from the phone" }), { outcome: "failed", why: "This is a start held back by a limit, not a question" }, "and from the mailbox");
+		await assert.rejects(itsMac.call("inbox.decide", { id: ofRemoved, decision: "deny" }), { message: notAnApproval }, "the Mac's own answer to a card the phone may not see, as before");
+		for (const [method, summary] of [["inbox.decide", "Answered an approval"], ["inbox.answer", "Answered a question"]]) {
+			const entries = await logOf(method!);
+			assert.deepEqual([...new Set(entries.map((entry) => entry.path))].sort(), ["mailbox", "relay"], `${method}: logged on both paths`);
+			assert.deepEqual([...new Set(entries.map(({ summary, labels, outcome }) => JSON.stringify({ summary, labels, outcome })))], [JSON.stringify({ summary, outcome: "failed" })], `${method}: hidden, missing and seen alike, the generic line`);
+		}
 		// The team's list changed after the card was shown: the commit's reading decides, and changed back, it is seen again.
 		await wireFixture({ teamList: { projectId: shop, team: web, list: "above" } });
 		assert.equal((await phone.ask("needs.answer", { id: seen, answer: leave })).error, absent1383, "its list no longer the team's own: gone");
