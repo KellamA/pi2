@@ -210,6 +210,19 @@ export type AnswerResult = Record<string, never> | { held: true; limit: LimitRea
 export type AnswerHandler<K extends StoredKind> = (tx: Tx, need: Extract<AnyStoredNeed, { kind: K }>, answer: Extract<NeedAnswer, { kind: K }>, prepared?: unknown) => Promise<AnswerOutcome | undefined>;
 export type PreparedAnswer = { value: unknown; settle(committed: boolean): Promise<void> };
 type AnswerPreparer<K extends StoredKind> = (need: Extract<AnyStoredNeed, { kind: K }>, answer: NeedAnswer, device?: string) => Promise<PreparedAnswer | undefined> | undefined;
+/**
+ * A paired device's proof for its answer to a stored card (15.13, piece 13 part 5b), built by the live device caller
+ * from the one authenticated client that sent the answer, so that this file imports nothing of the channel's (remote.ts
+ * imports this one). `standingIn` is that exact client's live standing in the commit given (`liveDeviceStandingIn`),
+ * undefined when it stands; `seesIn`, whether `device` may see the card as committed there, given a copy. `claim` asks
+ * both, standing first, before anything is prepared or said of the card, and again in the commit that takes it. The
+ * Inbox's items are not this proof's: they are answered as before.
+ */
+export type NeedDeviceProof = {
+	device: string;
+	standingIn(tx: Tx): Promise<string | undefined>;
+	seesIn(tx: Tx, need: Readonly<AnyStoredNeed>): Promise<boolean>;
+};
 
 // ---- Words
 
@@ -509,9 +522,17 @@ function checkStored(need: AnyStoredNeed, answer: NeedAnswer): void {
  *
  * An approval or `ask_user` question answers the call that waits on it, as `inbox.decide` and `inbox.answer` did. A
  * stored need is taken in one commit with what its kind's handler (`onAnswer`) does.
+ *
+ * `from`: the paired device that answers, by its id as today, or with a `NeedDeviceProof` (no caller passes one yet;
+ * 5c wires it). With a proof, a stored card is proved, its device's standing then the card as committed, after any
+ * other claim of it ends and before a preparer or a changed reading is told anything, and again in the commit that
+ * takes it, before the answer's form is checked or its handler runs, for Leave as for Start. Any failure answers GONE
+ * and leaves the card as it was; what a preparer made is settled as not committed.
  */
-export async function claim(id: string, answer: NeedAnswer, device?: string): Promise<AnswerResult> {
+export async function claim(id: string, answer: NeedAnswer, from?: string | NeedDeviceProof): Promise<AnswerResult> {
 	if (wired === undefined || running === undefined) throw new Error("Needs you is not running");
+	const proof = typeof from === "object" ? from : undefined;
+	const device = proof?.device ?? (typeof from === "string" ? from : undefined);
 	if (wired.inbox.get(id) !== undefined) {
 		if (wired.inbox.take(id, (item) => inboxAnswer(item, answer)) === undefined) throw new Error(GONE);
 		return {};
@@ -529,10 +550,12 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 		// From a paired device: the agent's save this answer makes holds a folder it adds for the agent to read to what that
 		// device may add, at the write itself (agentrequests.ts, #1464).
 		if (device !== undefined) actingForDevice(tx, device);
+		if (proof !== undefined) await standsIn(tx, proof);
 		const doc = await needsIn(tx);
-		const items: Record<string, AnyStoredNeed> = doc.items[id] === undefined ? doc.registeredItems ?? doc.items : doc.items;
+		const items = bucketOf(doc, id);
 		const need = items[id];
 		if (need === undefined) throw new Error(GONE);
+		if (proof !== undefined) await seenIn(tx, proof, need);
 		checkStored(need, answer);
 		checkReading(need);
 		const handler = handlers.get(need.kind) as AnswerHandler<StoredKind> | undefined;
@@ -555,7 +578,14 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 				done();
 			};
 			if (previous !== undefined) await previous;
-			const latest = current.items[id] ?? current.registeredItems?.[id];
+			// Under a device's proof, the card is proved and read as committed after any wait, and only that card is prepared.
+			const latest = proof === undefined ? current.items[id] ?? current.registeredItems?.[id] : await engine.harness().commit(async (tx) => {
+				await standsIn(tx, proof);
+				const need = bucketOf(await needsIn(tx), id)[id];
+				if (need === undefined) throw new Error(GONE);
+				await seenIn(tx, proof, need);
+				return structuredClone(need);
+			}, engine.context());
 			if (latest === undefined) throw new Error(GONE);
 			checkReading(latest);
 			const pending = prepare?.(structuredClone(latest) as never, answer, device);
@@ -581,6 +611,23 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 	}
 	await outcome?.after?.();
 	return outcome?.held === undefined ? {} : { held: true, limit: outcome.held };
+}
+
+/** The bucket card `id` is kept in: the built-in items, or the registered kinds' once it is not among them. */
+const bucketOf = (doc: NeedsDoc, id: string): Record<string, AnyStoredNeed> => doc.items[id] === undefined ? doc.registeredItems ?? doc.items : doc.items;
+
+/** A device whose live standing fails, or whose check throws, is told only that the card is gone. */
+async function standsIn(tx: Tx, proof: NeedDeviceProof): Promise<void> {
+	let stands = false;
+	try { stands = (await proof.standingIn(tx)) === undefined; } catch { /* No proof, and nothing of why. */ }
+	if (!stands) throw new Error(GONE);
+}
+
+/** A card the device may not see, as committed in `tx`, is answered as one that is not there. */
+async function seenIn(tx: Tx, proof: NeedDeviceProof, need: AnyStoredNeed): Promise<void> {
+	let seen = false;
+	try { seen = (await proof.seesIn(tx, structuredClone(need))) === true; } catch { /* Unresolved is unseen. */ }
+	if (!seen) throw new Error(GONE);
 }
 
 async function takeStoredIn<N extends AnyStoredNeed>(doc: NeedsDoc, items: Record<string, AnyStoredNeed>, id: string, need: N, act: (taken: N) => Promise<AnswerOutcome | undefined>): Promise<AnswerOutcome | undefined> {
