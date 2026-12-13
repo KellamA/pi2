@@ -1224,9 +1224,13 @@ function listed(need: AnyStoredNeed): string {
 	return `- ${need.id}: ${NAMED[need.kind]}`;
 }
 
-const TEAMS_NEEDS_YOU_DESCRIPTION = "In a project with teams, a lead the person allowed may answer a question or decision of yours for them, and says so; give for_person: true when only the person should answer.";
+// Until a lead may answer for the person (#1381), the sentence promises nothing of it: for_person only reserves the item.
+const TEAMS_NEEDS_YOU_DESCRIPTION = "In a project with teams, give for_person: true when only the person should answer, never a lead for them.";
 
-/** The Teams variant is not installed until cutover. */
+/**
+ * The Teams variant, which the needs feature gives as its team tool: the engine offers it in place of needs_you only where
+ * teams are on (15.10, 15.14), and the flat tool, byte for byte, everywhere else.
+ */
 export function teamsNeedsYouTool(): ToolRegistration {
 	return needsYouTool(true);
 }
@@ -1241,7 +1245,7 @@ function needsYouTool(teamVariant = false) {
 			choices: opt(arr(str(), { description: "For ask: 2 to 6 short choices, shown as buttons; leave out for an answer in words" })),
 			words: opt(bool({ description: "For ask with choices: whether the person may also answer in words instead. Default true" })),
 			id: opt(str({ description: "For withdraw: the item's id, such as n12" })),
-			...(teamVariant ? { for_person: opt(bool()) } : {}),
+			...(teamVariant ? { for_person: opt(bool({ description: "For ask: true when only the person may answer it, never a lead for them. Default false" })) } : {}),
 		}),
 		// A call run again after a crash finds what it put by its call id; withdrawing and listing again change nothing more.
 		replay: "safe",
@@ -1341,6 +1345,7 @@ export const needs: Feature = (host, engine) => {
 		},
 		greeting: () => [needsEvent()],
 		tools: [needsYouTool()],
+		teamTools: [teamsNeedsYouTool()],
 		// Offered in every conversation of a project agent, the orchestrator's and its sub-chats included:
 		// a worker's answer reaches it as it works, or its parent once it has ended (5.5, #507). It keeps ask_user too.
 		toolNames: (_access, agent) => (agent?.projectId !== undefined && liveProject(agent.projectId) ? ["needs_you"] : []),
