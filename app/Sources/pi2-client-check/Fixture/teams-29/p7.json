@@ -1,0 +1,78 @@
+{
+  "mixed": [
+    {
+      "target": "t", "field": "sharedFiles", "widens": true,
+      "before": [
+        {"path": "README.md", "readers": ["t2", "t3"]},
+        {"path": "old.md", "readers": ["t2"]}
+      ],
+      "after": [
+        {"path": "README.md", "readers": ["t3", "t4"]},
+        {"path": "new.md", "readers": ["t4"]}
+      ]
+    },
+    {"target": "t", "field": "watcherTools", "before": ["kept", "old"], "after": ["new", "kept"]},
+    {"target": "t", "field": "mcpServers", "before": ["old"], "after": ["new"], "widens": true},
+    {"target": "t", "field": "watcherTools", "before": ["old"], "after": ["new"], "widens": false},
+    {"target": "t", "field": "sharedFiles", "after": [{"path": "README.md", "readers": ["t2"]}]}
+  ],
+  "move": [
+    {
+      "target": "t", "field": "move", "widens": true,
+      "before": {
+        "switches": {"answerQuestions": false, "startAgents": true, "fileWork": true, "closeWork": false,
+                      "makeAgents": false, "addRules": false, "merge": false, "release": false, "passLimits": false},
+        "folder": "/work/web", "list": "listA", "read": ["listA"], "file": [], "note": [], "ownerActions": []
+      },
+      "after": {
+        "switches": {"answerQuestions": true, "startAgents": false, "fileWork": true, "closeWork": false,
+                      "makeAgents": false, "addRules": false, "merge": false, "release": false, "passLimits": false},
+        "folder": null, "list": "listB", "read": ["listB"], "file": [], "note": [], "ownerActions": []
+      }
+    },
+    {
+      "target": "t2", "field": "move", "widens": true,
+      "before": {
+        "switches": {"answerQuestions": false, "startAgents": true, "fileWork": true, "closeWork": false,
+                      "makeAgents": false, "addRules": false, "merge": false, "release": false, "passLimits": false},
+        "folder": "/work/docs", "list": "listA", "read": ["listA", "listB"], "file": [], "note": [], "ownerActions": []
+      },
+      "after": {
+        "switches": {"answerQuestions": false, "startAgents": true, "fileWork": true, "closeWork": false,
+                      "makeAgents": false, "addRules": false, "merge": false, "release": false, "passLimits": false},
+        "folder": "/work/docs", "list": "listA", "read": ["listA", "listB"], "file": [], "note": [], "ownerActions": ["listB"]
+      }
+    }
+  ],
+  "lists": [
+    {
+      "target": "a1", "field": "move",
+      "before": {"switches": {"fileWork": true}, "folder": null, "list": "listA",
+                 "read": ["listA", "listB"], "file": ["listB"], "note": [], "ownerActions": []},
+      "after": {"switches": {"fileWork": true}, "folder": null, "list": "listA",
+                "read": ["listB", "listA", "listC"], "file": [], "note": ["listB"], "ownerActions": []}
+    },
+    {
+      "target": "a2", "field": "move", "widens": false,
+      "before": {"switches": {"merge": true}, "folder": null, "list": "listA",
+                 "read": ["listA"], "file": [], "note": [], "ownerActions": []},
+      "after": {"switches": {"merge": false}, "folder": null, "list": "listA",
+                "read": ["listA"], "file": [], "note": [], "ownerActions": []}
+    }
+  ],
+  "absent": [
+    {
+      "target": "a1", "field": "move", "widens": true,
+      "after": {"switches": {"fileWork": true}, "folder": null, "list": "listA",
+                "read": ["listA"], "file": [], "note": [], "ownerActions": []}
+    },
+    {
+      "target": "a2", "field": "move",
+      "before": {"switches": {"fileWork": true}, "folder": null, "list": "listA",
+                 "read": ["listA"], "file": [], "note": [], "ownerActions": []},
+      "after": {"switches": {}, "folder": null, "list": "listA",
+                "read": ["listA"], "file": [], "note": [], "ownerActions": []}
+    },
+    {"target": "t", "field": "move", "before": null}
+  ]
+}

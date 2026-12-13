@@ -27,10 +27,10 @@ import { reportPastLimit } from "./projectlimits.ts";
 import type { Engine, Feature } from "./features.ts";
 import { waitForChat } from "./heed.ts";
 import { ownsSubChat } from "./orchestrator.ts";
-import { projectAgentsTeam } from "./projectagents.ts";
+import { durableProjectAgentIds, projectAgentsTeam } from "./projectagents.ts";
 import { allProjects, inProject, PERMISSION_CHANGED, type Project, PROJECT_ARCHIVED, Projects } from "./projects.ts";
 import { Agents, Library, type Meta, runsAs } from "./state.ts";
-import { retainedTeamConversation, storedProjectTeamsIn, storedTeamIn, teamOfConversation, teamRecord, teamsOn } from "./teams.ts";
+import { pathOf, retainedTeamConversation, storedProjectTeamsIn, storedTeamIn, teamOf, teamOfConversation, teamRecord, teamsOn, unavailableTeamPlacement } from "./teams.ts";
 import { type Arrived, commitWakes, heard, mayHaveTeamWakeScope, reloadWakes, reportArrival, resultText, wakeUp, type Watch, watchedRuns, Wakes, type WakesDoc } from "./wakes.ts";
 import { type ChangeBy, inverseOf, type Op, record } from "./changes.ts";
 
@@ -146,13 +146,24 @@ async function currentSite(tx: Tx, projectId: string, conversation: number): Pro
 	return project === undefined || project.archivedAt !== undefined || project.deletedAt !== undefined ? undefined : reportSite(project, conversation, tx);
 }
 
-function ownsReport(site: ReportSite, report: Report, conversations: Record<string, Meta> = host?.conversations() ?? {}): boolean {
+type ReportOwner = Pick<ReportSite, "project" | "conversation" | "team" | "earlier" | "scoped">;
+
+function ownsReport(site: ReportOwner, report: Report, conversations: Record<string, Meta> = host?.conversations() ?? {}): boolean {
 	if (site.team !== report.team) return false;
 	if (!site.scoped) return true;
 	const worker = conversations[String(report.conversationId)];
 	const parent = worker?.parent;
 	return parent !== undefined && (site.team !== undefined || worker.projectId === site.project.id) &&
 		(parent === site.conversation || site.earlier.includes(parent));
+}
+
+/** Failure to prove ownership is not itself proof of departure. Only a deleted, pruned top parent qualifies here. */
+function lostTopParent(site: ReportSite, report: Report, library: Record<string, Meta>): boolean {
+	const worker = library[report.conversationId];
+	const parent = worker?.parent;
+	if (worker?.projectId !== site.project.id || parent === undefined || parent === site.conversation || site.earlier.includes(parent)) return false;
+	const old = library[parent];
+	return old?.deleted === true && old.projectId === site.project.id && old.parent === undefined;
 }
 
 /** An earlier parent still in the team's lineage routes to its current lead; a retained owner alone cannot receive. */
@@ -407,23 +418,29 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 		delete row.pending;
 		finishWatch(wakes, ownWatch, now);
 	};
-	if (to === undefined || (site !== undefined && !ownsReport(site, report, library))) {
-		forget(report, watch);
-		return none;
-	}
+	const batchId = report.batch;
+	const owned = site === undefined || ownsReport(site, report, library);
 	const project = site?.project ?? inProject(watch.conversationId);
 	const mode: ReportWake = project === undefined ? "each" : (watch.wake ?? (project.settings.wakeOnReports ? "each" : "never"));
+	if (to === undefined || !owned) {
+		forget(report, watch);
+		if (to === undefined || site?.scoped !== true || site.team !== undefined || library === undefined || batchId === null ||
+			(mode !== "all" && mode !== "failure") || !lostTopParent(site, report, library)) return none;
+		// Keep the report unread, but take this departure out of the old batch before it can set a failure cutoff.
+		// A report already consumed legitimately kept its membership in the early return above.
+		report.batch = null;
+	}
 	if (mode === "never") { forget(report, watch); return none; }
 	let ready = [report];
 	if (mode === "all" || mode === "failure") {
-		const batch = report.batch === null ? [report] : doc.projects[projectId]!.filter((row) => row.team === undefined && row.batch === report.batch);
-		if (ask.item !== undefined) report.pending ??= { ...ask.item, at: end.at };
+		const batch = batchId === null ? [report] : doc.projects[projectId]!.filter((row) => row.team === undefined && row.batch === batchId);
+		if (owned && ask.item !== undefined) report.pending ??= { ...ask.item, at: end.at };
 		ready = batch.filter((row) => row.ended !== null).sort(reportOrder);
 		if (mode === "all" && ready.length !== batch.length) return none;
 		if (mode === "failure") {
 			const failure = ready.find((row) => row.ended!.outcome !== "answered");
 			if (failure === undefined && ready.length !== batch.length) return none;
-			if (failure !== undefined && reportOrder(report, failure) > 0) { forget(report, watch); return none; }
+			if (owned && failure !== undefined && reportOrder(report, failure) > 0) { forget(report, watch); return none; }
 			if (failure === undefined) veto = true;
 			else ready = ready.filter((row) => reportOrder(row, failure) <= 0);
 		}
@@ -448,6 +465,63 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 	}
 	wakes.arrived[to] = [...(wakes.arrived[to] ?? []), ...items];
 	return { give: false, to, wake: items.map((item) => item.report!) };
+}
+
+/** Unlike placement, cancellation can be definite while the destination is paused or already archived. */
+async function reportDestinationIn(tx: Tx, projectId: string, id: number, meta: Meta): Promise<ReportOwner | undefined> {
+	const project = (await tx.doc(Projects)).projects[projectId];
+	if (project === undefined || project.archivedAt !== undefined || project.deletedAt !== undefined) return;
+	const { entry } = await storedProjectTeamsIn(tx, projectId);
+	if (entry === undefined || !await teamsOn(projectId, tx)) return;
+	if (Object.values(entry.teams).some((row) => row.projectId !== projectId || (row.above !== projectId && !Object.hasOwn(entry.teams, row.above)))) return;
+	const standing = await teamOfConversation(id, tx);
+	if (!standing?.current) return;
+	const team = standing.team === projectId ? undefined : entry.teams[standing.team];
+	if (standing.team === projectId ? project.conversation !== id : team?.conversation !== id) return;
+	const [root, ...under] = await pathOf(standing.team, tx);
+	if (root !== projectId || under.some((key) => entry.teams[key]?.projectId !== projectId || entry.teams[key]?.removedAt !== undefined)) return;
+	const lead = team?.lead ?? project.orchestratorId;
+	const { agents } = await tx.doc(Agents);
+	if (agents[lead]?.projectId !== projectId || agents[lead]?.removedAt !== undefined || runsAs(meta, agents) !== lead || await teamOf(id, tx) !== standing.team) return;
+	for (const agent of durableProjectAgentIds(meta)) if (await unavailableTeamPlacement(projectId, agent, tx)) return;
+	const earlier = team === undefined ? project.earlier : team.earlier;
+	if (!Array.isArray(earlier) || !earlier.every(Number.isSafeInteger)) return;
+	return { project, conversation: id, team: team?.id, earlier, scoped: true };
+}
+
+/** Archive/delete of the current teamed destination cancels waking, not the underlying reports. */
+export function cancelDestinationReportsIn(tx: Tx, id: number, meta: Meta): Promise<void> | undefined {
+	const projectId = meta.projectId;
+	if (meta.parent !== undefined || projectId === undefined || !mayHaveTeamWakeScope(projectId)) return;
+	return cancelIn(tx, projectId, id, meta);
+}
+
+async function cancelIn(tx: Tx, projectId: string, id: number, meta: Meta): Promise<void> {
+	// An unreadable standing is not a reason to cancel. An archive itself need not read the teams.
+	const site = await reportDestinationIn(tx, projectId, id, meta).catch(() => undefined);
+	if (site === undefined) return;
+	const { conversations } = await tx.doc(Library);
+	const list = (await tx.doc(Reports)).projects[projectId] ?? [];
+	const owned = new Set<number>();
+	for (const report of list) {
+		if (!ownsReport(site, report, conversations)) continue;
+		owned.add(report.submissionId);
+		if (report.pending !== undefined) delete report.pending;
+	}
+	if (owned.size === 0) return;
+	const wakes = await tx.doc(Wakes);
+	const now = Date.now();
+	for (const watch of Object.values(wakes.watching)) {
+		if (watch.kind === "subchat" && watch.submissionId !== undefined && owned.has(watch.submissionId)) finishWatch(wakes, watch, now);
+	}
+	for (const origin of [id, ...site.earlier]) {
+		const items = wakes.arrived[origin];
+		if (items === undefined) continue;
+		const rest = items.filter((item) => item.report === undefined || !owned.has(item.report));
+		if (rest.length === items.length) continue;
+		if (rest.length === 0) delete wakes.arrived[origin];
+		else wakes.arrived[origin] = rest;
+	}
 }
 
 // ---- Starting, following and ending runs
@@ -1029,7 +1103,7 @@ export const reports: Feature = (given, running) => {
 						if (item.report === undefined || prepared.has(item.report)) return false;
 						const prior = before.get(item.report);
 						if (prior === undefined || prior.team !== undefined) return prior !== undefined;
-						// Ordinary top ends already publish their wakes. Only recheck when a choice changed membership.
+						// Ordinary top ends already publish their wakes. Recheck if batch membership changed.
 						const { projectId } = prior;
 						if (!changedBatches.has(projectId)) {
 							const batches = new Map(old.projects[projectId]?.map((row) => [row.submissionId, row.batch]));

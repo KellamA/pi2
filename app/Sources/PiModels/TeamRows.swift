@@ -104,11 +104,19 @@ public enum TeamWireAudience: Sendable {
     case mac, device
 
     fileprivate static let key = CodingUserInfoKey(rawValue: "pi2.teams.audience")!
+    fileprivate static let macSummaryKey = CodingUserInfoKey(rawValue: "pi2.teams.mac-summary")!
 
-    /// Use for the event and the unwrapped `teams.list` result. The projection isn't inferred from JSON keys.
+    /// Use for the unwrapped `teams.list` result, or for either device projection.
     public func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.userInfo[Self.key] = self
+        return decoder
+    }
+
+    /// The Mac's `teams` event omits command and tool specs; its authenticated list reply does not.
+    public static func macSummaryDecoder() -> JSONDecoder {
+        let decoder = Self.mac.decoder()
+        decoder.userInfo[Self.macSummaryKey] = true
         return decoder
     }
 }
@@ -184,7 +192,8 @@ public struct WakeUpRow: Decodable, Equatable, Identifiable, Sendable {
         title = try fields.decode(String.self, forKey: .title)
         words = try fields.decode(String.self, forKey: .words)
         kind = try fields.decode(String.self, forKey: .kind)
-        spec = try Self.spec(kind, audience: decoder.userInfo[TeamWireAudience.key] as? TeamWireAudience, fields: fields)
+        spec = try Self.spec(kind, audience: decoder.userInfo[TeamWireAudience.key] as? TeamWireAudience,
+                             macSummary: decoder.userInfo[TeamWireAudience.macSummaryKey] as? Bool == true, fields: fields)
         every = try fields.decode(Int.self, forKey: .every)
         tell = try fields.decode(String.self, forKey: .tell)
         on = try fields.decode(Bool.self, forKey: .on)
@@ -203,10 +212,11 @@ public struct WakeUpRow: Decodable, Equatable, Identifiable, Sendable {
         createdBy = try fields.decode(Creator.self, forKey: .createdBy)
     }
 
-    private static func spec(_ kind: String, audience: TeamWireAudience?, fields: KeyedDecodingContainer<CodingKeys>) throws -> Spec? {
+    private static func spec(_ kind: String, audience: TeamWireAudience?, macSummary: Bool,
+                             fields: KeyedDecodingContainer<CodingKeys>) throws -> Spec? {
         switch (kind, audience) {
-        case ("command", .mac): .command(try fields.decode(Command.self, forKey: .spec))
-        case ("tool", .mac): .tool(try fields.decode(Tool.self, forKey: .spec))
+        case ("command", .mac): macSummary && !fields.contains(.spec) ? nil : .command(try fields.decode(Command.self, forKey: .spec))
+        case ("tool", .mac): macSummary && !fields.contains(.spec) ? nil : .tool(try fields.decode(Tool.self, forKey: .spec))
         case ("command", .device): fields.contains(.spec) ? .deviceCommand(try fields.decode(DeviceCommand.self, forKey: .spec)) : nil
         case ("tool", .device): fields.contains(.spec) ? .deviceTool(try fields.decode(DeviceTool.self, forKey: .spec)) : nil
         case ("work", .mac), ("work", .device): .work(try fields.decode(WorkWakeSpec.self, forKey: .spec))

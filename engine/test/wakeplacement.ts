@@ -16,7 +16,7 @@ import { claim, needs, putNeed } from "../src/needs.ts";
 import { orchestrator } from "../src/orchestrator.ts";
 import { holdLimitConfirmation, projectLimits, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
 import { type LimitReading, Projects, projects } from "../src/projects.ts";
-import { settle, stageReportRun } from "../src/reports.ts";
+import { cancelDestinationReportsIn, Reports, settle, stageReportRun } from "../src/reports.ts";
 import { runScheduleNow, scheduleRequests, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "../src/scheduleruns.ts";
 import { ScheduleWakeRuns, type Schedule, Schedules, wireScheduleLeadGate } from "../src/schedules.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -1120,6 +1120,56 @@ await fixture(async (store) => {
 	await f.held(f.current, "standing", ["held"], "cleanup keeps a held item whose holder disappeared");
 	assert.equal(await f.entry(f.current, "held"), undefined);
 }, "missing-holder");
+
+await fixture(async (store) => {
+	const f = await placement(store);
+	const { commit, read } = store;
+	await commit(async (tx) => {
+		const { conversations } = await tx.doc(Library);
+		const doc = await tx.doc(Wakes);
+		for (const [submissionId, parent] of [[11, f.current], [12, f.earlier], [13, f.root], [14, f.current]] as const) {
+			const worker = await tx.createConversation({ ownership: { kind: "ownerless" } });
+			const run = { submissionId, conversationId: Number(worker.id), agentId: lead, title: `Report ${submissionId}` };
+			conversations[run.conversationId] = { ...conversations[parent]!, parent };
+			await stageReportRun(tx, projectId, run, parent === f.root ? undefined : team);
+			const report = (await tx.doc(Reports)).projects[projectId]!.at(-1)!;
+			const prepared = reportArrival(report, { failed: false, text: run.title }, Date.now());
+			if (submissionId !== 12) {
+				report.ended = { at: prepared.at, outcome: "answered" };
+				if (submissionId !== 14) report.pending = prepared;
+			}
+			if (submissionId === 14) doc.arrived[parent] = [prepared, { ...item("other-work", "background"), at: prepared.at }];
+			else {
+				const key = `delegate:${submissionId}`;
+				doc.watching[key] = { key, conversationId: parent, kind: "subchat", ref: String(run.conversationId), label: run.title, startedAt: 1, submissionId };
+			}
+		}
+	});
+	const state = async () => ({ reports: (await read().snapshot(Reports, context))!.projects[projectId]!, wakes: await f.doc() });
+	const before = await state();
+	const putAway = (id: number, operation: "archive" | "delete") => commit(async (tx) => {
+		const meta = (await tx.doc(Library)).conversations[id]!;
+		await cancelDestinationReportsIn(tx, id, meta);
+		if (operation === "archive") meta.archivedAt = Date.now();
+		else meta.deleted = true;
+	});
+	await putAway(f.earlier, "archive");
+	assert.deepEqual(await state(), before, "archiving an earlier holder does not cancel its current destination's reports");
+	await commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[team]!.above = "missing"; });
+	await putAway(f.current, "archive");
+	assert.deepEqual(await state(), before, "an unreadable route does not authorize report cancellation");
+	await commit((tx) => teamIn(tx, f, { paused: { at: Date.now(), by: "person" } }));
+	await putAway(f.current, "delete");
+	const after = await state();
+	assert.deepEqual(after.reports, before.reports.map((row) => {
+		if (row.team !== team) return row;
+		const { pending: _, ...kept } = row;
+		return kept;
+	}));
+	assert.deepEqual(after.wakes.watching, { "delegate:13": before.wakes.watching["delegate:13"] });
+	assert.deepEqual(after.wakes.seen, { "delegate:11": Date.now(), "delegate:12": Date.now() });
+	assert.deepEqual(after.wakes.arrived[f.current], before.wakes.arrived[f.current]!.slice(1));
+}, "definite current destination cancellation");
 
 await fixture(async (store) => {
 	const f = await placement(store);
