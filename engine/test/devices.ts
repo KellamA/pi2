@@ -5692,7 +5692,9 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		for (const [method, summary] of [["inbox.decide", "Answered an approval"], ["inbox.answer", "Answered a question"]]) {
 			const entries = await logOf(method!);
 			assert.deepEqual([...new Set(entries.map((entry) => entry.path))].sort(), ["mailbox", "relay"], `${method}: logged on both paths`);
-			assert.deepEqual([...new Set(entries.map(({ summary, labels, outcome }) => JSON.stringify({ summary, labels, outcome })))], [JSON.stringify({ summary, outcome: "failed" })], `${method}: hidden, missing and seen alike, the generic line`);
+			// Its targets and reason too, as for `needs.answer` below (#1631's read, N1): a kind's reason or a project kept for
+			// the card it may see, and not for the hidden one, would tell the two apart.
+			assert.deepEqual([...new Set(entries.map(({ summary, labels, logTargets, why, outcome }) => JSON.stringify({ summary, labels, logTargets, why, outcome })))], [JSON.stringify({ summary, outcome: "failed" })], `${method}: hidden, missing and seen alike, the generic line, no target or reason kept`);
 		}
 		// The team's list changed after the card was shown: the commit's reading decides, and changed back, it is seen again.
 		await wireFixture({ teamList: { projectId: shop, team: web, list: "above" } });
@@ -5788,6 +5790,65 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
 		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names only admitted lists by id; off refused while a lead is there");
+
+		// A stored question the phone may see, answered with `inbox.answer` (#1631's read, T3): its kind is that route's own, so
+		// the answer is proved as `needs.answer`'s is and then taken, live and from the mailbox, each once. It is a card of
+		// `needs_you`, stored, not one of the Inbox's own items, which hold a call and are answered as before.
+		const { id: askingChat } = await itsMac.call("conversation.create", { agentId: forge, model: { provider: "demo", modelId: "demo-1" } });
+		await itsMac.call("conversation.open", { id: askingChat });
+		const asking = () => itsMac.conversations.get(askingChat);
+		const idle = () => asking()?.state?.busy === false;
+		const wakesOf = () => (asking()?.items ?? []).filter((item: any) => item.kind === "marker" && String(item.text).startsWith("pi² woke the agent"));
+		const storedQuestions = () => ((itsMac.events.needs?.items ?? []) as any[]).filter((item) => item.kind === "question" && item.conversationId === askingChat);
+		// What `needs.answer` took before this, by whichever earlier step: none of it is taken here.
+		const needsTakenBefore = (await logOf("needs.answer")).filter((entry) => entry.outcome === "done").length;
+		const askStored = async (question: string) => {
+			await itsMac.call("submit", { id: askingChat, text: `/tool needs_you ${JSON.stringify({ action: "ask", question })}` });
+			const need = await itsMac.until(`the stored question “${question}”`, () => storedQuestions().find((item) => item.question === question));
+			await itsMac.until("its asker idle", idle);
+			return need;
+		};
+		const liveQuestion = await askStored("Ship the phone's build today?");
+		const queuedQuestion = await askStored("Ship the Outbox's build today?");
+		for (const need of [liveQuestion, queuedQuestion]) {
+			assert.equal(need.projectId, shop);
+			assert.match(need.id, /^n\d+$/, "a stored card's id");
+			assert.equal(need.blocking, false, "it holds no call");
+			assert.ok(!((itsMac.events.inbox?.items ?? []) as any[]).some((item) => item.id === need.id), "not among the Inbox's own items");
+		}
+		const questionsOnPhone = async () => ((await phone.ask("needs.list", { projectId: shop })).result.items as any[]).filter((item) => item.kind === "question" && item.conversationId === askingChat).map((item) => item.id);
+		assert.deepEqual(await questionsOnPhone(), [liveQuestion.id, queuedQuestion.id], "both sent to the phone");
+		const answerWords = "Yes, before noon";
+		const wokenWith = async (need: any, count: number) => {
+			await itsMac.until(`the agent woken for “${need.question}”`, () => wakesOf().length === count && idle());
+			assert.ok(String(wakesOf().at(-1).details?.wake?.text).endsWith(`The person answered your question “${need.question}”: ${answerWords}.`), "woken with the phone's words");
+		};
+		assert.deepEqual((await phone.ask("inbox.answer", { id: liveQuestion.id, text: answerWords })).result, {}, "the phone's live answer: taken");
+		await wokenWith(liveQuestion, 1);
+		assert.deepEqual(await mailbox(second, "inbox.answer", { id: queuedQuestion.id, text: answerWords }), { outcome: "done", why: undefined }, "the mailbox's answer: taken");
+		await wokenWith(queuedQuestion, 2);
+		assert.deepEqual(storedQuestions(), [], "both gone from the Mac");
+		assert.deepEqual(await questionsOnPhone(), [], "and from the phone");
+		// No second take, by any route or path: each as an id that is not there.
+		for (const need of [liveQuestion, queuedQuestion]) {
+			const again: [string, Record<string, unknown>][] = [["inbox.answer", { id: need.id, text: "Again" }], ["needs.answer", { id: need.id, answer: { kind: "question", text: "Again" } }]];
+			for (const [method, params] of again) {
+				assert.equal((await phone.ask(method, params)).error, absent1383, `${method} again on ${need.id}`);
+				assert.deepEqual(await mailbox(second, method, params), { outcome: "failed", why: absent1383 }, `${method} again on ${need.id} from the mailbox`);
+			}
+			await assert.rejects(itsMac.call("inbox.answer", { id: need.id, text: "Again" }), { message: absent1383 }, "nor the Mac's");
+		}
+		assert.equal(wakesOf().length, 2, "woken once for each answer");
+		// The devices' log: each taken answer once, by its path, in today's line; every second answer the generic failed one.
+		const inboxAnswered = await logOf("inbox.answer");
+		const inboxTaken = inboxAnswered.filter((entry) => entry.outcome === "done");
+		assert.deepEqual(inboxTaken.map((entry) => entry.path).sort(), ["mailbox", "relay"], "each taken answer logged once");
+		assert.deepEqual([...new Set(inboxTaken.map(detail))], [JSON.stringify({ summary: "Answered a question", outcome: "done" })], "today's line");
+		assert.deepEqual([...new Set(inboxAnswered.filter((entry) => entry.outcome !== "done").map(detail))], [JSON.stringify({ summary: "Answered a question", outcome: "failed" })], "inbox.answer not taken: the generic line");
+		const needsAnswered = await logOf("needs.answer");
+		assert.equal(needsAnswered.filter((entry) => entry.outcome === "done").length, needsTakenBefore, "no needs.answer taken here");
+		assert.deepEqual([...new Set(needsAnswered.filter((entry) => entry.outcome !== "done").map(detail))], [JSON.stringify({ summary: "Answered under Needs you", outcome: "failed" })], "needs.answer not taken: the generic line");
+		step("a stored question the phone may see, answered with inbox.answer live and from the mailbox: proved and taken once each, the agent woken once with the words, a second answer by any route gone, and today's line logged");
 
 		// Team result transcript projection, on the first live line and on an older page of the same real conversation.
 		const isTeam = (item: any) => item.kind === "tool" && item.name === "team" && !String(item.callId).startsWith("fixture-");
