@@ -251,10 +251,7 @@ function commitOver(docs: Map<unknown, any>, made: unknown[] = []) {
 			}
 			return docs.get(token);
 		},
-		retireDoc: async (token: typeof Teams) => {
-			assert.equal(token, Teams);
-			assert.equal(docs.has(Teams), false, "news may clear a failed acquisition, not retire an existing record");
-		},
+		hasDoc: async (token: unknown) => docs.has(token),
 	} as never;
 }
 
@@ -356,9 +353,65 @@ step("a part or a row's field is wired once: a second registration throws, so th
 {
 	const home = mkdtempSync(join(tmpdir(), "pi2-news-prestart-"));
 	const context = BACKGROUND_CONTEXT;
-	const open = async (name: string) => Harness.open(await openNodeSqliteStorage(join(home, name)), { registry: createRegistry(), models: createModels() }, context);
+	const open = async (name: string, beforeStore?: () => Promise<void> | undefined) => {
+		const storage = await openNodeSqliteStorage(join(home, name));
+		if (beforeStore !== undefined) {
+			const store = storage.commit.bind(storage);
+			storage.commit = async (...args) => {
+				await beforeStore();
+				return store(...args);
+			};
+		}
+		return Harness.open(storage, { registry: createRegistry(), models: createModels() }, context);
+	};
 	const empty = { news: [], overflow: 0 };
 	const input = { kind: "team" as const, text: "Reported to the person.", ref: "m1", at: 1 };
+
+	async function overlapFirstWrite() {
+		let entered!: () => void, release!: () => void;
+		const storing = new Promise<void>((resolve) => { entered = resolve; });
+		const held = new Promise<void>((resolve) => { release = resolve; });
+		let hold = false;
+		const db = await open("overlap.sqlite", () => {
+			if (!hold) return;
+			entered();
+			return held;
+		});
+		try {
+			const ids = await db.commit(projectIn, context);
+			hold = true;
+			const first = db.commit(async (tx) => {
+				await teamIn(tx, ids);
+				return addTeamNews(tx, newsTeam, input);
+			}, context);
+			await Promise.race([storing, first]);
+			// Both lookups begin while the writer has been admitted but SQLite has not stored it yet.
+			let startedRead!: () => void;
+			const reading = new Promise<void>((resolve) => { startedRead = resolve; });
+			let finishedRead = false;
+			const later = db.commit(async (tx) => {
+				const reads = [teamNewsIn(tx, newsTeam), teamNewsIn(tx, newsTeam)];
+				startedRead();
+				const seen = await Promise.all(reads);
+				finishedRead = true;
+				await takeTeamNewsIn(tx, newsTeam, ["t1"]);
+				const next = await addTeamNews(tx, newsTeam, { ...input, ref: "m2" });
+				return { seen, next };
+			}, context);
+			await Promise.race([reading, later]);
+			await setImmediate();
+			assert.equal(finishedRead, false, "news must not read past the unpublished Teams writer");
+			release();
+			const [row, { seen, next }] = await Promise.all([first, later]);
+			assert.deepEqual(seen, [{ news: [row], overflow: 0 }, { news: [row], overflow: 0 }]);
+			assert.deepEqual(next, { ...input, id: "t2", ref: "m2" });
+			assert.deepEqual((await db.snapshot(Teams, context))?.projects[newsProject]?.news[newsTeam], [next]);
+		} finally {
+			release();
+			await db.close(context);
+		}
+	}
+
 	let db: Harness | undefined;
 	try {
 		db = await open("seeded.sqlite");
@@ -368,6 +421,18 @@ step("a part or a row's field is wired once: a second registration throws, so th
 			await takeTeamNewsIn(tx, newsTeam, ["t1"]);
 		}, context);
 		assert.equal(await db.snapshot(Teams, context), undefined);
+		const rollback = new Error("Roll back the first Teams write");
+		await assert.rejects(db.commit(async (tx) => {
+			await teamIn(tx, ids);
+			const rolledBack = await addTeamNews(tx, newsTeam, input);
+			assert.deepEqual(await teamNewsIn(tx, newsTeam), { news: [rolledBack], overflow: 0 });
+			throw rollback;
+		}, context), (error) => error === rollback);
+		await db.commit(async (tx) => {
+			assert.deepEqual(await teamNewsIn(tx, newsTeam), empty);
+			await takeTeamNewsIn(tx, newsTeam, ["t1"]);
+		}, context);
+		assert.equal(await db.snapshot(Teams, context), undefined, "a rolled-back first write cannot make a later reader create Teams");
 		await db.commit(async (tx) => {
 			assert.deepEqual(await teamNewsIn(tx, newsTeam), empty);
 			await teamIn(tx, ids); // A miss cannot poison a later first write in the same transaction.
@@ -386,7 +451,9 @@ step("a part or a row's field is wired once: a second registration throws, so th
 		}, context);
 		assert.equal(await db.snapshot(Teams, context), undefined, "a prior store cannot make a read create Teams here");
 		assert.equal(await db.snapshot(Projects, context), undefined);
-		step("team news works before feature start across commits and reopen; misses do not create or block a first write, even across stores");
+		step("team news works before feature start across rollback, commits and reopen; misses do not create or block a first write, even across stores");
+		await overlapFirstWrite();
+		step("overlapping news reads wait for the first Teams write and see it; later news writes in the same commit survive");
 	} finally {
 		try { await db?.close(context); }
 		finally { rmSync(home, { recursive: true, force: true }); }

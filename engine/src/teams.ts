@@ -25,10 +25,8 @@
 //   deleted, a member deleted leaves its team, a copy of a team agent stays in its team.
 //
 // A data folder where nothing of teams was done has no `pi2.teams` document, and a read never makes one: a session
-// document read in a commit is stored by that commit even unchanged (pi durable), so a read in `tx` reads it only once
-// this engine knows it exists (`stored`), and every write goes through `writable`, which marks it.
-
-import { AsyncLocalStorage } from "node:async_hooks";
+// document acquired in a commit is stored by that commit even unchanged (pi durable). News checks `tx.hasDoc` first;
+// other reads in `tx` use `stored`, which every write through `writable` marks.
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { CommitObservation, DocumentReader, Tx } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
@@ -134,20 +132,13 @@ export type TeamsDoc = {
 };
 
 const emptyTeams = (): TeamsDoc => ({ projects: {} });
-// Tx has no non-creating document read. The initializer runs only on a miss, before pi durable allocates an id.
-// Scope the refusal to the news acquisition's async call so other transactions and stores can initialize normally.
-const noTeamsDocument = new Error("There is no teams document in this transaction.");
-const withoutCreatingTeams = new AsyncLocalStorage<true>();
 
 /** The preview, teams, membership, the depth limit, teams' news (15.3). Made by the first commit that writes it. */
 export const Teams = defineDoc<TeamsDoc>({
 	kind: "pi2.teams",
 	version: 1,
 	scope: "session",
-	initial: () => {
-		if (withoutCreatingTeams.getStore()) throw noTeamsDocument;
-		return emptyTeams();
-	},
+	initial: emptyTeams,
 	checkpointWhen: () => true,
 });
 
@@ -657,22 +648,12 @@ export async function putMember(tx: Tx, projectId: string, agentId: string, team
 	await runChecks(tx, owner.id);
 }
 
-async function teamsForNewsIn(tx: Tx): Promise<TeamsDoc | undefined> {
-	try {
-		return await withoutCreatingTeams.run(true, () => tx.doc(Teams));
-	} catch (error) {
-		if (error !== noTeamsDocument) throw error;
-		// Discard the failed acquisition so a later writer in this same commit can still create the document. The slot
-		// has no record to retire; retireDoc marks it superseded and rethrows its rejected acquisition promise.
-		await tx.retireDoc(Teams).catch((error) => { if (error !== noTeamsDocument) throw error; });
-		return undefined;
-	}
-}
-
 /** Find the exact stored recipient; a top team has no team record. This lookup grants no standing. */
 async function newsProjectIn(tx: Tx, teamId: string): Promise<{ projectId: string; project: ProjectTeams } | undefined> {
-	const doc = await teamsForNewsIn(tx);
-	for (const [projectId, entry] of Object.entries(recordOf(doc?.projects) ?? {})) {
+	// News can run before the feature starts, so use this transaction's presence check rather than `stored`.
+	if (!await tx.hasDoc(Teams)) return undefined;
+	const doc = await tx.doc(Teams);
+	for (const [projectId, entry] of Object.entries(recordOf(doc.projects) ?? {})) {
 		if (projectId === teamId) continue;
 		const project = recordOf(entry);
 		const teams = recordOf(project?.teams);
