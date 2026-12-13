@@ -1,0 +1,25 @@
+{
+  "teamID":"t-releases", "kind":"tool",
+  "lead":{"id":"releases","name":"Release agent","description":"","color":"blue","instructions":"","access":"ask","delegates":[],"createdAt":0,"mcpServers":["release-feed","offline"]},
+  "tool":{
+    "serverId":"release-feed", "toolName":"release_feed_tags",
+    "servers":[
+      {"id":"release-feed","name":"Release Feed","transport":"stdio","status":"connected","tools":[{"name":"recent","toolName":"release_feed_recent"},{"name":"tags","toolName":"release_feed_tags"}]},
+      {"id":"offline","name":"Offline feed","transport":"stdio","status":"off","tools":[{"name":"stale","toolName":"offline_stale"}]},
+      {"id":"other","name":"Other lead's feed","transport":"stdio","status":"connected","tools":[{"name":"recent","toolName":"other_recent"}]}
+    ],
+    "definitions":{"release-feed":{
+      "release_feed_recent":{"description":"Lists recent releases.","readOnly":true,"inputSchema":{"type":"object","properties":{"tag":{"type":"string","examples":["stable"]}}}},
+      "release_feed_tags":{"description":"Lists release tags.","readOnly":false,"inputSchema":{"type":"object","additionalProperties":false}}
+    }},
+    "deviceReply":{"description":"Lists recent releases.","arguments":"noHelp"}
+  },
+  "event":"teams", "preview":true, "projects":{"p14":{
+    "depth":3,"answerQuestions":false,"members":{"releases":"t-releases"},
+    "teams":[{"id":"t-releases","projectId":"p14","above":"p14","lead":"releases","confirmedName":"Releases","level":1,"conversation":null,"earlier":[],
+      "watcher":null,"list":"own","listNow":"pi2:t-releases","folderNow":null,"withoutAsking":{},"effective":{},"madeBy":{"kind":"person"},"createdAt":0,"updatedAt":0}],
+    "wakeups":[{"id":"release-check","projectId":"p14","team":"t-releases","kind":"tool","title":"Release queue","words":"Look for new releases.",
+      "spec":{"serverId":"release-feed","tool":"release_feed_recent","argumentCount":2,"wakeForExisting":true},"every":15,"tell":"found","on":false,"allowed":false,"asking":null,"revision":2,
+      "nextRunAt":null,"lastRun":null,"failures":0,"found":[],"pending":0,"wokenThisHour":0,"createdAt":0,"updatedAt":0,"createdBy":{"kind":"person"}}]
+  }}
+}
