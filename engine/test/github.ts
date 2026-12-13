@@ -277,11 +277,38 @@ try {
 		assert.deepEqual(held(issue(5, [old5])), forgeHolds, "an older record with no address still holds");
 		assert.equal(held(issue(5, [{ ...old5, body: old5.body!.replace("Taken by forge", "Taken by forge (edited)") }])), null, "but not with other text");
 		const release5 = post("100000000000000a", 5, "release", forge, "Released: forge no longer works on it.", 4, { recorded: false });
-		assert.equal(held(issue(5, [old5, release5, copied(old5, 5, 6)])), null, "a later copy of an unrecorded take is not it");
+		assert.equal(held(issue(5, [old5, release5, copied(old5, 5, 6)])), null, "a later copy of an unrecorded take is not it, nor is it");
+
+		// Two or more exact copies with no address recorded cannot be told apart (#1624), whichever came first: none holds,
+		// lets go or is pi²'s, as a comment's recovery leaves such a write unresolved. With an address recorded, only the
+		// comment there counts, its copies being the person's, after a rename too.
+		const kinds = (one: Issue) => issueItem(one, intents).notes.map(({ by }) => by.kind);
+		const pending11 = post("100000000000000d", 11, "take", anvil, "Taken by anvil, in conversation 15.", 1, { recorded: false, state: "pending" });
+		assert.equal(held(issue(11, [pending11, copied(pending11, 11, 2)])), null, "a take on its way, copied");
+		const old12 = post("100000000000000e", 12, "take", forge, "Taken by forge, in conversation 14.", 1, { recorded: false });
+		assert.equal(held(issue(12, [old12, copied(old12, 12, 2)])), null, "an older record, copied");
+		assert.equal(held(issue(12, [old12, copied(old12, 12, 2), copied(old12, 12, 3)])), null, "three times");
+		assert.equal(issueItem(issue(12, [old12, copied(old12, 12, 2)], true), intents).heldAtClose, undefined, "nor held when it closed");
+		assert.deepEqual(held(issue(4, [take4, copied(take4, 4, 2), later4])), forgeHolds, "a copied take on its way gives no earlier hold to a later take's display");
+		const take13 = post("100000000000000f", 13, "take", forge, "Taken by forge, in conversation 14.", 1);
+		assert.deepEqual(held(issue(13, [copied(take13, 13, 0), take13, copied(take13, 13, 2)])), forgeHolds, "a recorded take holds by its address, copies before and after");
+		assert.equal(held(issue(13, [copied(take13, 13, 2), copied(take13, 13, 3)])), null, "its copies alone, the comment at its address gone");
+		const release14 = post("1000000000000010", 14, "release", forge, "Released: forge no longer works on it.", 4, { recorded: false, state: "pending" });
+		const take14 = post("1000000000000011", 14, "take", forge, "Taken by forge, in conversation 14.", 1);
+		assert.deepEqual(held(issue(14, [take14, release14, copied(release14, 14, 5)])), forgeHolds, "a release on its way, copied, lets go of nothing");
+		const release15 = post("1000000000000012", 15, "release", forge, "Released: forge no longer works on it.", 4);
+		const take15 = post("1000000000000013", 15, "take", forge, "Taken by forge, in conversation 14.", 1);
+		assert.equal(held(issue(15, [take15, release15, copied(release15, 15, 5)])), null, "a recorded release, copied, lets go");
+		const note16 = post("1000000000000014", 16, "note", forge, "A note.", 1, { recorded: false });
+		assert.deepEqual(kinds(issue(16, [note16])), ["agent"], "one note with no address is pi²'s");
+		assert.deepEqual(kinds(issue(16, [note16, copied(note16, 16, 2)])), ["person", "person"], "copied, neither is");
+		const note17 = post("1000000000000015", 17, "note", forge, "A note.", 1);
+		assert.deepEqual(kinds(issue(17, [copied(note17, 17, 0), note17, copied(note17, 17, 2)])), ["person", "agent", "person"], "a recorded note is the one at its address");
 
 		// A renamed repository keeps its comments' ids: a recorded take still holds.
 		const take10 = post("100000000000000b", 10, "take", forge, "Taken by forge, in conversation 14.", 1, { repo: "example/old-widgets" });
 		assert.deepEqual(held(issue(10, [{ ...take10, url: take10.url!.replace("old-widgets", "widgets") }])), forgeHolds);
+		assert.deepEqual(held(issue(10, [{ ...take10, url: take10.url!.replace("old-widgets", "widgets") }, copied(take10, 10, 2)])), forgeHolds, "its exact copy after it is the person's");
 
 		// Kind: a pull request's finding is the pull request's, not an issue's of the same number, nor another pull request's.
 		const finding = post("100000000000000c", 8, "review", anvil, "**Approved.** Looks right.", 2, { pull: true });
@@ -289,6 +316,10 @@ try {
 		assert.deepEqual(pullRequest(8, [finding]).findings.map(({ agentName, verdict, text }) => [agentName, verdict, text]), [["anvil", "approve", "Looks right."]]);
 		assert.deepEqual(pullRequest(9, [copied(finding, 9, 3, true)]).findings, [], "copied onto another pull request");
 		assert.deepEqual(issueItem(issue(8, [copied(finding, 8, 3)]), intents).notes.map(({ by }) => by.kind), ["person"], "copied onto the issue of its number");
+		assert.deepEqual(pullRequest(8, [finding, copied(finding, 8, 3, true)]).findings.map(({ url }) => url), [finding.url], "copied onto its own pull request: the one at its address");
+		const unrecorded = post("1000000000000016", 18, "review", anvil, "**Approved.** Looks right.", 2, { pull: true, recorded: false });
+		assert.deepEqual(pullRequest(18, [unrecorded]).findings.map(({ agentName }) => agentName), ["anvil"], "one with no address recorded");
+		assert.deepEqual(pullRequest(18, [unrecorded, copied(unrecorded, 18, 3, true)]).findings, [], "two that cannot be told apart");
 
 		// A checked list's ledger keeps its intents with their origin: the same rule.
 		const ledger = Object.fromEntries(Object.entries(intents).map(([id, intent]) => [id, { ...intent, origin: { projectId: "p", list: "gh:example/widgets", owner: "t" } }]));
@@ -458,6 +489,34 @@ try {
 	assert.equal(late.text, `#1 is taken by Reviewer, in sub-chat ${reviewer}`);
 	for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.late`);
 	said(await client.work(reviewer, "release", { id: 1 }));
+	// A take on its way whose comment was copied exactly before it recorded its address (#1624): no read names it the
+	// holder, yet a take meanwhile gives way to it rather than both holding, and it holds once its address is recorded.
+	changeStandIn((whole) => void (whole.block = [{ name: "copied", match: "Taken by Reviewer", when: "after" }]));
+	const copiedTake = client.work(reviewer, "take", { id: 1 });
+	copiedTake.catch(() => {});
+	blockedPids.push(await hold("copied"));
+	changeStandIn((whole) => {
+		delete whole.block;
+		const one = whole.repos["example/widgets"].issues[0];
+		one.comments.push({ ...one.comments.at(-1), id: "IC_copied", author: { login: "someone" }, url: `${one.url}#issuecomment-copied` });
+	});
+	const copies = widgets().issues[0].comments.filter((comment: any) => comment.body.includes("Taken by Reviewer, in conversation"));
+	assert.equal(new Set(copies.slice(-2).map((comment: any) => comment.body)).size, 1, "two exact copies");
+	const gaveWay = await client.work(worker, "take", { id: 1 });
+	const gaveWayLast = widgets().issues[0].comments.at(-1).body.split("\n\n")[1];
+	// Let go before checking, so that a failure here ends the run rather than leaving the Reviewer's command held.
+	letGo("copied");
+	assert.equal(gaveWay.isError, true, gaveWay.text);
+	assert.equal(gaveWay.text, `#1 is taken by Reviewer, in sub-chat ${reviewer}`);
+	assert.equal(gaveWayLast, "Released: Worker did not take it after all.");
+	assert.equal(said(await copiedTake), "Took #1 “Make widgets blue”: in progress, held by you.");
+	for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.copied`);
+	changeStandIn((whole) => {
+		const one = whole.repos["example/widgets"].issues[0];
+		one.comments = one.comments.filter((comment: any) => comment.id !== "IC_copied");
+	});
+	await client.until("the copied take's holder listed", () => client.github(projectId)?.issues?.find((one: any) => one.id === 1 && one.state === "in_progress" && one.takenBy?.agentId === reviewerId && one.takenBy.conversationId === reviewer));
+	said(await client.work(reviewer, "release", { id: 1 }));
 	assert.equal(said(await client.work(worker, "take", { id: 1 })), "Took #1 “Make widgets blue”: in progress, held by you.");
 	// Taking what it holds already is no error (#604).
 	const commentsBefore = widgets().issues[0].comments.length;
@@ -470,7 +529,7 @@ try {
 	assert.match(shown, /^#1 in progress · tier 2 · (Worker|Reviewer), sub-chat \d+ · changed .+ · Make widgets blue$/m);
 	assert.match(shown, /\n\nThey are grey\./);
 	assert.ok(!shown.includes("Notes ("), "no notes yet");
-	step("an agent files an issue (labels made as scripts/issue makes them), two take it at once and the earlier holds it, said so before the later lets go; a take read back after it changed hands is refused");
+	step("an agent files an issue (labels made as scripts/issue makes them), two take it at once and the earlier holds it, said so before the later lets go; a take read back after it changed hands is refused; a take gives way to one on its way whose comment was copied (#1624)");
 
 	const opened = await client.work(worker, "pull_request", { id: 1, title: "Blue widgets" });
 	assert.equal(opened.isError, false, opened.text);
@@ -2821,10 +2880,11 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				assert.deepEqual(ledger[ids.exact!]!.result, { url: made[`${action} exact`] }, "the genuine comment's own address");
 				assert.deepEqual(ledger[ids.recorded!]!.result, { url: made[`${action} recorded`] });
 				assert.equal(ledger[ids.exact!]!.created, undefined, "a look's find is no direct evidence");
-				// Read as a work item, the ambiguous copies are not both pi²'s: the first is taken as posted, as P1 reads it.
+				// Read as a work item by the same rule (#1624): the two copies with no address are neither pi²'s, as recovery
+				// leaves that write unresolved, and of the recorded one's copies only the one at its address is.
 				if (!pull) {
 					const read = issueItem({ ...item({ repos: repos() }), labels: [] }, ledger);
-					assert.deepEqual(read.notes.map(({ by }) => by.kind), ["agent", "person", "person", "agent", "person", "agent", "person", "agent", "person"]);
+					assert.deepEqual(read.notes.map(({ by }) => by.kind), ["agent", "person", "person", "person", "person", "agent", "person", "agent", "person"]);
 				}
 				await seedLedger((entry) => { for (const name of cases) delete entry.intents[ids[name]!]; });
 			}

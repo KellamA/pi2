@@ -518,7 +518,7 @@ async function entryIn(tx: Tx, site: JournalSite): Promise<GithubEntry> {
 
 // ---- Reading issues and pull requests
 
-type Parsed = { at: number; url: string; by: Who; role: string | undefined; text: string; holder?: { agentId: string; conversationId: number | null }; intent?: Intent };
+type Parsed = { at: number; url: string; by: Who; role: string | undefined; text: string; holder?: { agentId: string; conversationId: number | null }; intent?: Intent; copyOf?: Intent };
 
 function parseComment(comment: GhComment, intent: Intent | undefined): Parsed {
 	const body = comment.body ?? "";
@@ -552,17 +552,25 @@ function postedBy(intent: Intent, comment: GhComment, kind: "issue" | "pull", nu
 
 /**
  * The comments of `kind` #`number`, oldest first, each with the intent that posted it, if pi² did. One rule for every
- * read of an item, its race check and a finish's admission. An intent posts one comment: of several that carry its
- * marker, the one it posted, or, with none recorded, the first whose text is its own (a copy can only come later).
+ * read of an item, its race check and a finish's admission, and the rule look() recovers a comment's write by. An intent
+ * posts one comment: the one at the address it recorded, or, with none recorded, the one comment whose text is exactly its
+ * own. Two or more such comments cannot be told apart, since a copy is as exact as the original (#1624): none of them
+ * is pi²'s, so none names a holder, releases, closes or is attributed. Each is the person's, with `copyOf` naming the
+ * intent for a take's race check alone.
  */
 function parseComments(comments: GhComment[] | null | undefined, intents: Record<string, Intent>, kind: "issue" | "pull", number: number): Parsed[] {
-	const used = new Set<string>();
-	return (comments ?? []).map((comment) => {
+	const list = comments ?? [];
+	const posted = list.map((comment) => {
 		const id = MARKER.exec(comment.body ?? "")?.[1];
-		const intent = id === undefined || used.has(id) || !Object.hasOwn(intents, id) ? undefined : intents[id];
-		const own = intent !== undefined && postedBy(intent, comment, kind, number) ? intent : undefined;
-		if (own !== undefined) used.add(id!);
-		return parseComment(comment, own);
+		const intent = id === undefined || !Object.hasOwn(intents, id) ? undefined : intents[id];
+		return intent !== undefined && postedBy(intent, comment, kind, number) ? intent : undefined;
+	});
+	const found = new Map<Intent, number>();
+	for (const intent of posted) if (intent !== undefined) found.set(intent, (found.get(intent) ?? 0) + 1);
+	return list.map((comment, i) => {
+		const intent = posted[i];
+		if (intent === undefined || found.get(intent) === 1) return parseComment(comment, intent);
+		return { ...parseComment(comment, undefined), copyOf: intent };
 	});
 }
 
@@ -2401,7 +2409,12 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			claim = intentsOf(project)[claimKey]!;
 			// Two takes at once: the earlier "Taken by" of another holder stands, and this one lets go.
 			const fresh = await viewIssue(project, number!);
-			const comments = parseComments(fresh.comments, intentsOf(project), "issue", number!);
+			const parsed = parseComments(fresh.comments, intentsOf(project), "issue", number!);
+			// A take whose comment has exact copies names no holder at any read, yet may be another take still on its way
+			// (#1624). Here alone the first of them, the original, is weighed as that take, so that this one gives way to it
+			// rather than both holding: letting go is safe where holding is not. A release or a close that cannot be told from
+			// its copies is not weighed, which can only keep a take standing.
+			const comments = parsed.map((one, i) => one.copyOf?.args.role === "take" && parsed.findIndex((other) => other.copyOf === one.copyOf) === i ? parseComment(fresh.comments![i]!, one.copyOf) : one);
 			const mine = comments.findIndex((one) => one.intent?.id === claimKey);
 			// Read back before GitHub lists its own comment, the claim counts as made now.
 			const upTo = mine === -1 ? [...comments, { at: Date.now(), url: "", by, role: "take", text: "", holder: claim.args.holder as Parsed["holder"], intent: claim }] : comments.slice(0, mine + 1);
