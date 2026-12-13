@@ -42,7 +42,9 @@ export type WakeUp = Shown & WakeScope & {
 	pending: WatcherFind[];
 	createdAt: number;
 	updatedAt: number;
-	createdBy: { kind: "person" } | { kind: "proposal"; need: string };
+	createdBy: { kind: "person" } | { kind: "proposal"; need: string;
+		/** Private: copied with the creator on replacement; the row projects only kind and need. */
+		proposer?: { team: string; agentId: string; agentName: string; conversationId: number } };
 };
 export type WakeupsDoc = { items: Record<string, WakeUp>; next: number };
 export const Wakeups = defineDoc<WakeupsDoc>({
@@ -157,27 +159,37 @@ export async function saveWakeupIn(tx: Tx, draft: WakeDraft, by: WakeUp["created
 /** From the actual card written/claimed in this transaction, not from request arguments or a cached card. */
 export type WakeCard = WakeScope & { id: string; wakeupId: string; lead: string; shown: string; binding: string; revision: number };
 
-async function matchingCardIn(tx: Tx, id: string, need: WakeCard, revision: number, allowing: boolean, settings = false): Promise<WakeUp | undefined> {
+/** The kind's final, synchronous proof of the actual card and its bound display. */
+export type WakeCardProof = (binding: BoundWake, target: WakeTarget) => boolean;
+
+async function matchingCardIn(tx: Tx, id: string, need: WakeCard, revision: number, allowing: boolean, settings: boolean, prove?: WakeCardProof): Promise<(() => WakeUp | undefined) | undefined> {
 	const target = await wakeSiteIn(tx, need, settings);
 	if (target?.lead !== need.lead) return undefined;
-	const wakeup = (await tx.doc(Wakeups)).items[id];
-	if (wakeup === undefined || !wakeup.on || wakeup.allowed !== null || wakeup.projectId !== need.projectId || wakeup.team !== need.team ||
-		need.wakeupId !== id || wakeup.revision !== revision || need.revision !== revision ||
-		wakeup.asking !== (allowing ? need.id : null) || shownOf(wakeup) !== need.shown || wakeup.lastBinding !== need.binding) return undefined;
+	const doc = await tx.doc(Wakeups);
+	const wakeup = doc.items[id];
+	const matches = (wake: WakeUp) => wake.on && wake.allowed === null && wake.projectId === need.projectId && wake.team === need.team &&
+		need.wakeupId === id && wake.revision === revision && need.revision === revision &&
+		wake.asking === (allowing ? need.id : null) && shownOf(wake) === need.shown && wake.lastBinding === need.binding;
+	if (wakeup === undefined || !matches(wakeup)) return undefined;
 	const kind = wakeKind(wakeup.kind);
-	if (kind === undefined || (await kind.binding(tx, copy(wakeup.spec), target)).digest !== need.binding) return undefined;
-	return wakeup;
+	if (kind === undefined) return undefined;
+	const bound = await kind.binding(tx, copy(wakeup.spec), target);
+	if (bound.digest !== need.binding) return undefined;
+	if (prove === undefined) return () => wakeup;
+	const live = await wakeSiteIn(tx, need, settings);
+	return () => live?.lead === target.lead && live.conversationId === target.conversationId &&
+		doc.items[id] === wakeup && matches(wakeup) && bound.digest === need.binding && prove(bound, live) ? wakeup : undefined;
 }
 
-export async function askWakeupIn(tx: Tx, id: string, need: WakeCard, revision: number, settings = false): Promise<boolean> {
-	const wakeup = await matchingCardIn(tx, id, need, revision, false, settings);
+export async function askWakeupIn(tx: Tx, id: string, need: WakeCard, revision: number, settings = false, prove?: WakeCardProof): Promise<boolean> {
+	const wakeup = (await matchingCardIn(tx, id, need, revision, false, settings, prove))?.();
 	if (wakeup === undefined) return false;
 	wakeup.asking = need.id;
 	return true;
 }
 
-export async function allowWakeup(tx: Tx, id: string, need: WakeCard, revision: number): Promise<boolean> {
-	const wakeup = await matchingCardIn(tx, id, need, revision, true);
+export async function allowWakeup(tx: Tx, id: string, need: WakeCard, revision: number, prove?: WakeCardProof): Promise<boolean> {
+	const wakeup = (await matchingCardIn(tx, id, need, revision, true, false, prove))?.();
 	if (wakeup === undefined) return false;
 	const at = Date.now();
 	wakeup.allowed = { at, need: need.id, revision, shown: need.shown, binding: need.binding };
@@ -185,6 +197,41 @@ export async function allowWakeup(tx: Tx, id: string, need: WakeCard, revision: 
 	wakeup.nextRunAt = at + wakeup.every * 60_000;
 	wakeup.updatedAt = at;
 	return true;
+}
+
+/** Lifecycle writers use this in their own commit, under changeAndCancel when the runner is live. */
+export async function disallowWakeups(tx: Tx, teamId: string, why: string, options?: { cancelOnly?: boolean }): Promise<void> {
+	const { items } = await tx.doc(Wakeups);
+	const rows = Object.values(items).filter((wake) => wake.team === teamId);
+	if (options?.cancelOnly) {
+		for (const wake of rows) wake.generation++;
+		return;
+	}
+	const { needsIn, withdrawNeed } = await import("./needs.ts");
+	const { registeredItems } = await needsIn(tx);
+	const ids = new Set(rows.map((wake) => wake.id));
+	const asking = new Set(rows.map((wake) => wake.asking));
+	for (const need of Object.values(registeredItems ?? {})) {
+		// Match the stored target too: an inert or orphaned wake card has no `asking` link.
+		const card = (need.data as { card?: { teamId?: string; wakeupId?: string } } | undefined)?.card;
+		if (asking.has(need.id) || (card?.teamId === teamId && typeof card.wakeupId === "string")) {
+			await withdrawNeed(tx, need.id);
+		}
+	}
+	if (ids.size === 0) return;
+	const { arrived } = await tx.doc(Wakes);
+	for (const [conversation, waiting] of Object.entries(arrived)) {
+		const kept = waiting.filter((item) => !(item.kind === "wakeup" && item.ref !== undefined && ids.has(item.ref) && item.key.startsWith(`wakeup:${item.ref}:`)));
+		if (kept.length === waiting.length) continue;
+		if (kept.length) arrived[conversation] = kept;
+		else delete arrived[conversation];
+	}
+	const at = Date.now();
+	for (const wake of rows) {
+		Object.assign(wake, { on: false, allowed: null, asking: null, nextRunAt: null, pending: [], offBecause: why,
+			generation: wake.generation + 1, revision: wake.revision + 1, updatedAt: at });
+		delete wake.heldDue;
+	}
 }
 
 /** Delete just the inspected revision. Its card id goes back to the caller for withdrawal in this commit. */
@@ -363,7 +410,7 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			await runner.recover();
 			engine.harness().observeCommits({ advance({ changes }) {
 				if (changes.some((one) => one.type === "entry" ? one.value.kind === "pi2.wake" :
-					(one.type === "document" || one.type === "document.copy") && ["pi2.wakeups", "pi2.wakes", "pi2.teams", "pi2.projects", "pi2.library", "pi2.agents"].includes(one.record.kind))) requestRefresh();
+					(one.type === "document" || one.type === "document.copy") && ["pi2.wakeups", "pi2.wakes", "pi2.teams", "pi2.projects", "pi2.library", "pi2.agents", "pi2.needs"].includes(one.record.kind))) requestRefresh();
 			}, end() {} });
 			await refresh();
 		},

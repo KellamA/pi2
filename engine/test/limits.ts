@@ -1,10 +1,11 @@
 // The refresh handler's minimum interval, on the tracker's own clock. The real-engine checks in engine.ts use
 // interval zero: no pair of socket round trips on a busy Mac has to fit inside a short window.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate as turn } from "node:timers/promises";
 import type { Engine } from "../src/features.ts";
 import { limits } from "../src/limits.ts";
 import { forDevice } from "../src/remote.ts";
@@ -46,6 +47,33 @@ test("limits.refresh suppresses requests until the minimum interval ends", async
 	assert.equal(hits, 2, "allowed at the exact boundary");
 	await refresh();
 	assert.equal(hits, 2, "the successful refresh starts another interval");
+});
+
+test("stop during sign-in sends no usage request and schedules no persistence or report", async (t) => {
+	const home = mkdtempSync(join(tmpdir(), "pi2-limits-stop-"));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	let hits = 0, arms = 0;
+	t.mock.method(globalThis, "fetch", async () => {
+		hits++;
+		return new Response(JSON.stringify({ five_hour: { utilization: 47 } }));
+	});
+	t.mock.method(globalThis, "setTimeout", () => { arms++; return { unref() {} }; });
+	let announce!: () => void;
+	const entered = new Promise<void>((resolve) => { announce = resolve; });
+	let release!: (value: unknown) => void;
+	const auth = new Promise<unknown>((resolve) => { release = resolve; });
+	const models = { getProviders: () => [{ id: "anthropic", auth: {} }], getProvider: () => ({ name: "Anthropic" }),
+		getAuth: () => { announce(); return auth; } };
+	const feature = limits({} as never, { home, providers: () => ({ models, subscriptionProviders: async () => new Set(["anthropic"]) }), log: () => {}, broadcast: () => {} } as unknown as Engine);
+	await entered;
+	await feature.stopping!();
+	const before = arms;
+	release({ source: "OAuth", auth: { apiKey: "fixture-only" } });
+	await turn();
+	assert.equal(hits, 0);
+	assert.equal(arms, before);
+	await feature.stopping!();
+	assert.equal(existsSync(join(home, "limits.json")), false);
 });
 
 for (const privateFirst of [true, false]) {

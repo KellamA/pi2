@@ -52,10 +52,10 @@ const demoPrice = Number(testSwitch("PI2_DEMO_COST") ?? 0);
  */
 let subscriptions = new Set<string>();
 const onSubscription = (key: string) => subscriptions.has(key.split("/")[0]!);
-/** A model added by hand has no known price: pi-ai counts it at none, and Usage says so rather than showing nothing. */
+/** An added model has no known price: pi-ai counts it at none, and Usage says so rather than showing nothing. */
 const unpriced = (key: string) => {
 	const slash = key.indexOf("/");
-	return !onSubscription(key) && providers.isAddedByHand(key.slice(0, slash), key.slice(slash + 1));
+	return !onSubscription(key) && providers.isAddedModel(key.slice(0, slash), key.slice(slash + 1));
 };
 const costOf = (key: string, usage: UsageJson) => {
 	if (onSubscription(key)) return 0;
@@ -184,11 +184,14 @@ function lookRows(tools: UsageDocShape["tools"]) {
 
 let session: UsageDocShape = {};
 async function updateUsage(): Promise<void> {
+	if (stopping()) return;
 	const repriced = usagePricingChanged;
 	if (usagePricingChanged) {
 		usagePricingChanged = false;
 		try {
-			subscriptions = await providers.subscriptionProviders();
+			const active = await providers.subscriptionProviders();
+			if (stopping()) return;
+			subscriptions = active;
 		} catch (error) {
 			usagePricingChanged = true;
 			throw error;
@@ -201,6 +204,7 @@ async function updateUsage(): Promise<void> {
 	try {
 		for (const [id, pending] of batch) {
 			const doc = pending === "read" ? await harness.snapshot(UsageDoc, id, context) : pending;
+			if (stopping()) return;
 			if (doc === undefined || (Object.keys(doc.models ?? {}).length === 0 && Object.keys(doc.tools ?? {}).length === 0)) usageById.delete(id);
 			else usageById.set(id, { doc, totals: usageTotals(doc) });
 		}
@@ -212,8 +216,16 @@ async function updateUsage(): Promise<void> {
 	const total = usageTotals(session);
 	// Whatever was spent since the last look belongs to today.
 	const day = dayKey();
+	if (stopping()) return;
 	const spend = await harness.commit(async (tx) => {
+		if (stopping()) return;
+		// Finish all reads before touching the ledger, so a stop during either read cannot change Spend.
+		const projects = new Map<string, { today: Amount; sideChat: Amount }>();
+		for (const project of Object.values(allProjects())) if (project.deletedAt === undefined) projects.set(project.id, { today: noSpend(), sideChat: noSpend() });
+		const conversations = projects.size > 0 ? (await tx.doc(Library)).conversations : {};
+		if (stopping()) return;
 		const doc = await tx.doc(Spend);
+		if (stopping()) return;
 		const changed = repriced ? [...usageById.keys(), ...batch.map(([id]) => id)] : batch.map(([id]) => id);
 		if (changed.length > 0) noteConversationSpend(doc, [...new Set(changed)].map((id) => [String(id), usageById.get(id)?.totals ?? noSpend()]), day);
 		// The total only falls when usage stops being priced (a provider now on a subscription); take that back off today.
@@ -229,9 +241,7 @@ async function updateUsage(): Promise<void> {
 		}
 		// A plain copy: the document itself is only readable inside this commit. A side chat's spending is its project's, and
 		// is said apart too (docs/projects.md 6.7).
-		const projects = new Map<string, { today: Amount; sideChat: Amount }>();
-		for (const project of Object.values(allProjects())) if (project.deletedAt === undefined) projects.set(project.id, { today: noSpend(), sideChat: noSpend() });
-		if (projects.size > 0) for (const [id, meta] of Object.entries((await tx.doc(Library)).conversations)) {
+		for (const [id, meta] of Object.entries(conversations)) {
 			const owner = spendingProject(meta);
 			const sum = owner === undefined ? undefined : projects.get(owner);
 			const used = doc.conversations?.[id];
@@ -243,6 +253,7 @@ async function updateUsage(): Promise<void> {
 		}
 		return { days: JSON.parse(JSON.stringify(doc.days)) as Record<string, Amount>, projects: [...projects].map(([id, sums]) => ({ id, ...sums })) };
 	}, context);
+	if (stopping() || spend === undefined) return;
 	const today = spend.days[day] ?? noSpend();
 	todayCost = today.cost;
 
@@ -293,6 +304,6 @@ export function scheduleUsageRefresh(): void {
 	if (stopping() || usageTimer !== undefined) return;
 	usageTimer = setTimeout(() => {
 		usageTimer = undefined;
-		void refreshUsage().catch((error) => log("usage refresh failed:", error));
+		if (!stopping()) void refreshUsage().catch((error) => { if (!stopping()) log("usage refresh failed:", error); });
 	}, 400);
 }

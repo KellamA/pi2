@@ -1,4 +1,5 @@
 import LoginItemKit
+import Observation
 import PiModels
 import SwiftUI
 
@@ -179,6 +180,7 @@ extension View {
 struct SettingsView: View {
     let engine: EngineClient
     let model: AppModel
+    @State private var refresh = ModelsRefreshState()
     @State private var tab: SettingsTab = {
         #if PI2_DEVELOPMENT
         if let asked = SettingsLaunch.asked { return asked.tab }
@@ -194,7 +196,7 @@ struct SettingsView: View {
             ChatSettingsView(engine: engine)
                 .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
                 .tag(SettingsTab.chat)
-            ProvidersSettings(engine: engine)
+            ProvidersSettings(engine: engine, refresh: refresh)
                 .tabItem { Label("Providers", systemImage: "key") }
                 .tag(SettingsTab.providers)
             ToolsSettings(engine: engine)
@@ -210,6 +212,7 @@ struct SettingsView: View {
                 .tag(SettingsTab.devices)
         }
         .frame(width: 660, height: 600)
+        .onDisappear { refresh = ModelsRefreshState() }
         #if PI2_DEVELOPMENT
         // The tab `scripts/test-copy show <suffix> settings:<tab>` asked for while the app runs (#553): taken when the
         // window opens, and moved to when it is already open.
@@ -335,23 +338,97 @@ struct BackgroundSettings: View {
     }
 }
 
-struct ProvidersSettings: View {
-    @Bindable var engine: EngineClient
+@MainActor @Observable
+private final class ModelsRefreshState {
+    private(set) var running = false
+    private(set) var scope: String?
+    private(set) var result: ModelsRefresh?
+
+    func start(_ engine: EngineClient, id: String? = nil) {
+        guard !running else { return }
+        running = true
+        scope = id
+        result = nil
+        Task {
+            defer { running = false }
+            do {
+                let answer = try await engine.call("providers.refresh", id.map { ["id": $0] } ?? [:])
+                result = try JSONDecoder().decode(ModelsRefresh.self, from: JSONEncoder().encode(answer))
+            } catch {
+                engine.lastError = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct RefreshModelsButton: View {
+    let running: Bool
+    let at: Double?
+    let action: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Button(running ? "Refreshing…" : "Refresh Models", action: action)
+                .disabled(running)
+            if let at {
+                let when = Date(timeIntervalSince1970: at / 1000).formatted(date: .abbreviated, time: .shortened)
+                Text("Last refreshed \(when)")
+            } else {
+                Text("Not refreshed yet")
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+    }
+}
+
+private struct RefreshModelResults: View {
+    let providers: [ModelsRefresh.Provider]
+    let add: (String, String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(providers) { provider in
+                if let line = provider.line { Text(verbatim: line) }
+                ForEach(provider.unplaced) { model in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(verbatim: provider.unplacedLine(for: model))
+                        Button("Add by ID…") { add(provider.id, model.id) }
+                            .accessibilityLabel("Add \(model.id) by ID")
+                    }
+                }
+                if let leftOut = provider.leftOutLine { Text(verbatim: leftOut) }
+            }
+        }
+        .font(.callout)
+        .textSelection(.enabled)
+    }
+}
+
+private struct ModelsTarget: Identifiable {
+    let provider: ProviderInfo
+    var addingID: String?
+    var id: String { provider.id }
+}
+
+private struct ProvidersSettings: View {
+    let engine: EngineClient
+    let refresh: ModelsRefreshState
     @State private var search = ""
     @State private var keyTarget: ProviderInfo?
     @State private var addingEndpoint = false
     @State private var editingEndpoint: ProviderInfo?
-    @State private var modelsTarget: ProviderInfo?
+    @State private var modelsTarget: ModelsTarget?
 
     /// How many of a provider's models the pickers offer, and the button that changes it.
     @ViewBuilder
     private func modelsButton(_ provider: ProviderInfo) -> some View {
         let all = engine.allModels.filter { $0.provider == provider.id }
-        if !all.isEmpty {
-            let shown = all.filter { $0.hidden != true }.count
-            Button(shown == all.count ? "Models…" : "Models (\(shown) of \(all.count))…") { modelsTarget = provider }
-                .help("Choose which of \(provider.name)'s models appear in the model menus")
+        let shown = all.filter { $0.hidden != true }.count
+        Button(shown == all.count ? "Models…" : "Models (\(shown) of \(all.count))…") {
+            modelsTarget = ModelsTarget(provider: provider)
         }
+        .help("Choose which of \(provider.name)'s models appear in the model menus")
     }
 
     private var subscriptions: [ProviderInfo] {
@@ -363,9 +440,26 @@ struct ProvidersSettings: View {
             .sorted { ($0.status != nil ? 0 : 1, $0.name.lowercased()) < ($1.status != nil ? 0 : 1, $1.name.lowercased()) }
     }
     private var endpoints: [ProviderInfo] { engine.providers.filter { $0.kind == "custom" } }
+    private var connected: [ProviderInfo] {
+        engine.providers.filter { ($0.kind == "builtin" && $0.status != nil) || $0.kind == "custom" }
+    }
 
     var body: some View {
         Form {
+            Section {
+                RefreshModelsButton(running: refresh.running, at: connected.compactMap(\.refreshedAt).max()) {
+                    refresh.start(engine)
+                }
+                .disabled(connected.isEmpty)
+                if refresh.scope == nil, let result = refresh.result, !result.providers.isEmpty {
+                    RefreshModelResults(providers: result.providers) { id, model in
+                        if let provider = engine.providers.first(where: { $0.id == id }) {
+                            modelsTarget = ModelsTarget(provider: provider, addingID: model)
+                        }
+                    }
+                }
+            }
+
             Section {
                 ForEach(subscriptions) { provider in
                     HStack {
@@ -441,16 +535,16 @@ struct ProvidersSettings: View {
         .sheet(item: $keyTarget) { provider in
             KeySheet(engine: engine, provider: provider)
         }
-        .sheet(item: $modelsTarget) { provider in
-            ModelsSheet(engine: engine, provider: provider)
+        .sheet(item: $modelsTarget) { target in
+            ModelsSheet(engine: engine, target: target, refresh: refresh)
         }
         #if PI2_DEVELOPMENT
         .task {
             // The providers arrive a moment after the tab appears.
             guard let wanted = SettingsLaunch.takeModelsSheet() else { return }
             for _ in 0..<100 {
-                if let provider = engine.providers.first(where: { $0.id == wanted }), engine.allModels.contains(where: { $0.provider == provider.id }) {
-                    modelsTarget = provider
+                if let provider = connected.first(where: { $0.id == wanted }) {
+                    modelsTarget = ModelsTarget(provider: provider)
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(100))
@@ -470,9 +564,10 @@ struct ProvidersSettings: View {
 }
 
 /// Which of one provider's models the model menus offer.
-struct ModelsSheet: View {
+private struct ModelsSheet: View {
     let engine: EngineClient
-    let provider: ProviderInfo
+    let target: ModelsTarget
+    let refresh: ModelsRefreshState
     @State private var error: String?
     @State private var query = ""
     @FocusState private var searching: Bool
@@ -480,12 +575,15 @@ struct ModelsSheet: View {
     /// A model to add by its id (an empty id) or one added by hand to change.
     @State private var adding: AddModelTarget?
     @State private var removing: ModelInfo?
-    /// What the provider said when asked for its models, shown in the list's place until Back.
-    @State private var listing: ProviderListing?
-    @State private var asking = false
+    @State private var newBadges: Set<String> = []
+    @State private var opened = false
 
     /// The sheet's own copy of the choice, so quick ticks build on each other without waiting for the engine.
     @State private var hidden: Set<String> = []
+
+    private var provider: ProviderInfo {
+        engine.providers.first { $0.id == target.id } ?? target.provider
+    }
 
     /// By name, those added by hand first, where they can be found again.
     private var models: [ModelInfo] {
@@ -493,14 +591,22 @@ struct ModelsSheet: View {
             ($0.addedByHand == true) != ($1.addedByHand == true) ? $0.addedByHand == true : $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
     }
-    private var shown: Int { models.filter { !hidden.contains($0.id) }.count }
+    private func isShown(_ model: ModelInfo) -> Bool { model.unlisted != true && !hidden.contains(model.id) }
     private var filtering: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var modelChoices: Set<String> { Set(models.filter { $0.unlisted != true }.map(\.id)) }
+    private var newIDs: Set<String> { Set(models.filter { $0.new == true }.map(\.id)) }
+
+    private var visibleResult: ModelsRefresh.Provider? {
+        guard refresh.scope == provider.id, let result = refresh.result,
+              result.at >= (provider.refreshedAt ?? 0) else { return nil }
+        return result.providers.first { $0.id == provider.id }
+    }
 
     /// The models the search leaves: every word typed has to be in the model's name or its id.
-    private var matches: [ModelInfo] {
+    private func matching(_ rows: [ModelInfo]) -> [ModelInfo] {
         let words = query.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
-        guard !words.isEmpty else { return models }
-        return models.filter { model in
+        guard !words.isEmpty else { return rows }
+        return rows.filter { model in
             words.allSatisfy { word in
                 model.name.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) != nil
                     || model.id.range(of: word, options: [.caseInsensitive, .diacriticInsensitive]) != nil
@@ -513,17 +619,34 @@ struct ModelsSheet: View {
         Group {
             if let target = adding {
                 AddModelForm(engine: engine, provider: provider, editing: target.id.isEmpty ? nil : target.id, typed: target.typed) { adding = nil }
-            } else if let listing {
-                ListingView(engine: engine, provider: provider, listing: listing, add: { adding = AddModelTarget(id: "", typed: $0) }, back: { self.listing = nil })
             } else {
                 list
             }
         }
-        #if PI2_DEVELOPMENT
         .task {
+            if let typed = target.addingID {
+                adding = AddModelTarget(id: "", typed: typed)
+                return
+            }
+            #if PI2_DEVELOPMENT
             if let typed = SettingsLaunch.takeAdding(provider.id) { adding = AddModelTarget(id: "", typed: typed) }
+            #endif
         }
-        #endif
+        .onChange(of: newIDs, initial: true) { _, ids in
+            newBadges.formUnion(ids)
+            // Keep the badges in this window even after the engine clears them for the next opening.
+            if !opened || !ids.isEmpty {
+                opened = true
+                engine.perform("providers.seen", ["id": provider.id])
+            }
+        }
+        .onChange(of: modelChoices, initial: true) { previous, current in
+            // A refresh can add a hidden model while the sheet is open. Take the engine's setting for any new
+            // choice, without rolling back quick ticks on other models while their own events are still in flight.
+            for model in models where current.contains(model.id) && (previous == current || !previous.contains(model.id)) {
+                if model.hidden == true { hidden.insert(model.id) } else { hidden.remove(model.id) }
+            }
+        }
         .confirmationDialog(
             "Remove \(removing?.name ?? "this model")?",
             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -536,7 +659,12 @@ struct ModelsSheet: View {
     }
 
     private var list: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        // Send the same unfiltered snapshot the controls were drawn from, not a newer engine list.
+        let rows = models
+        let matches = matching(rows)
+        let matchChoices = matches.filter { $0.unlisted != true }
+        let shown = rows.filter(isShown).count
+        return VStack(alignment: .leading, spacing: 12) {
             Text("\(provider.name) models").font(.headline)
             Text("Ticked models appear in the model menus. A hidden model that a conversation or agent already uses keeps working.")
                 .font(.callout).foregroundStyle(.secondary)
@@ -558,43 +686,21 @@ struct ModelsSheet: View {
             }
             HStack {
                 // With a search typed, the two buttons act on what it found and leave the rest as it is.
-                Button(filtering ? "Select Matches" : "Select All") { setShown(true) }
-                    .disabled(matches.allSatisfy { !hidden.contains($0.id) })
+                Button(filtering ? "Select Matches" : "Select All") { setShown(true, choices: matchChoices, rows: rows) }
+                    .disabled(refresh.running || matchChoices.allSatisfy(isShown))
                     .help(filtering ? "Tick every model the search found" : "Tick every model")
-                Button(filtering ? "Deselect Matches" : "Deselect All") { setShown(false) }
-                    .disabled(matches.allSatisfy { hidden.contains($0.id) })
+                Button(filtering ? "Deselect Matches" : "Deselect All") { setShown(false, choices: matchChoices, rows: rows) }
+                    .disabled(refresh.running || matchChoices.allSatisfy { !isShown($0) })
                     .help(filtering ? "Untick every model the search found" : "Untick every model, to then pick the few you want")
                 Spacer()
-                Button("Newest Only") { apply(["id": provider.id, "newest": true]) }
+                Button("Newest Only") { apply(.newest, rows: rows) }
+                    .disabled(refresh.running || rows.allSatisfy { $0.unlisted == true })
                     .help("Keep the newest version of each model family, such as one Opus, one Sonnet and one Haiku")
             }
-            List(matches) { model in
-                Toggle(isOn: Binding(
-                    get: { !hidden.contains(model.id) },
-                    set: { show in
-                        if show { hidden.remove(model.id) } else { hidden.insert(model.id) }
-                        apply(["id": provider.id, "hidden": hidden.sorted()])
-                    }
-                )) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(model.name)
-                            Text(model.id).font(.caption.monospaced()).foregroundStyle(.secondary)
-                        }
-                        if model.addedByHand == true {
-                            Spacer()
-                            Tag("Added by hand", .acc)
-                                .help("Added by its id. Its settings were taken from a model pi² knows; its price is not known.")
-                            Button("Edit…") { adding = AddModelTarget(id: model.id) }
-                                .help("Change what pi² assumes about this model")
-                            Button("Remove") { removing = model }
-                                .help("Remove this model from pi²")
-                        }
-                    }
-                }
-            }
+            List(matches) { model in modelRow(model, rows: rows) }
             .listStyle(.bordered)
-            .frame(height: 320)
+            .frame(minHeight: 150, maxHeight: .infinity)
+            .layoutPriority(-1)
             .overlay {
                 if matches.isEmpty, filtering { ContentUnavailableView.search(text: query) }
             }
@@ -606,16 +712,16 @@ struct ModelsSheet: View {
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                askRow
             }
-            if shown == 0, !models.isEmpty {
+            refreshRow
+            if shown == 0, !rows.isEmpty {
                 Text("None are ticked, so \(provider.name) has no models in the model menus.")
                     .font(.callout).foregroundStyle(Theme.warn)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let error { Text(error).font(.callout).foregroundStyle(.red) }
             HStack {
-                Text(filtering ? "\(matches.count) found · \(shown) of \(models.count) showing" : "\(shown) of \(models.count) showing")
+                Text(filtering ? "\(matches.count) found · \(shown) of \(rows.count) showing" : "\(shown) of \(rows.count) showing")
                     .font(.callout).foregroundStyle(.secondary)
                     .monospacedDigit()
                 Spacer()
@@ -623,50 +729,77 @@ struct ModelsSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 520)
-        .onAppear {
-            hidden = Set(models.filter { $0.hidden == true }.map(\.id))
-            searching = true
-        }
+        .frame(width: 520, height: provider.kind == "builtin" ? 592 : 560)
+        .onAppear { searching = true }
     }
 
-    /// Asks the provider which models this key or sign-in can use, or says why it cannot be asked.
-    @ViewBuilder
-    private var askRow: some View {
-        let credential = provider.status?.type == "oauth" ? "sign-in" : "key"
-        if let ask = provider.ask {
-            if ask.can {
-                HStack(alignment: .firstTextBaseline) {
-                    Button(asking ? "Asking \(provider.name)…" : "Ask \(provider.name)…") { askProvider() }
-                        .disabled(asking)
-                        .help("Ask \(provider.name) which models this \(credential) can use, and offer the ones pi² does not list")
-                    Text(ask.url.map { "Asks \(URL(string: $0)?.host() ?? $0) which models this \(credential) can use." } ?? "Gets \(provider.name)'s list of models again.")
-                        .font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+    private func modelRow(_ model: ModelInfo, rows: [ModelInfo]) -> some View {
+        HStack {
+            Toggle(isOn: Binding(
+                get: { isShown(model) },
+                set: { show in
+                    guard modelChoices.contains(model.id), !refresh.running else { return }
+                    if show { hidden.remove(model.id) } else { hidden.insert(model.id) }
+                    apply(.hidden(hidden), rows: rows)
                 }
-            } else if let why = ask.why {
-                Text("\(why) Add a model by its id instead.")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            )) {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: model.name)
+                        if model.new == true || newBadges.contains(model.id) { Tag("New", .acc) }
+                    }
+                    Text(verbatim: model.id).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    if model.found == "refresh" {
+                        Text("from \(provider.name)'s list").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if model.unlisted == true {
+                        Text("No longer listed by \(provider.name)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(refresh.running || model.unlisted == true)
+            Spacer(minLength: 0)
+            if model.addedByHand == true {
+                Tag("Added by hand", .acc)
+                    .help("Added by its id. Its settings were taken from a model pi² knows; its price is not known.")
+                Button("Edit…") { adding = AddModelTarget(id: model.id) }
+                    .help("Change what pi² assumes about this model")
+            }
+            if model.addedByHand == true || model.found == "refresh" {
+                Button("Remove") { removing = model }
+                    .accessibilityLabel("Remove \(model.name)")
+                    .help("Remove this model from pi²")
             }
         }
     }
 
-    private func askProvider() {
-        asking = true
-        error = nil
-        Task {
-            defer { asking = false }
-            do {
-                let result = try await engine.call("providers.ask", ["id": provider.id])
-                listing = try JSONDecoder().decode(ProviderListing.self, from: JSONEncoder().encode(result))
-            } catch {
-                self.error = error.localizedDescription
+    @ViewBuilder
+    private var refreshRow: some View {
+        RefreshModelsButton(running: refresh.running, at: provider.refreshedAt) { refresh.start(engine, id: provider.id) }
+        if let ask = provider.ask, !ask.can, let why = ask.why {
+            Text("\(why) Add a model by its id instead.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if let result = visibleResult {
+            let lines = RefreshModelResults(providers: [result]) { _, id in
+                adding = AddModelTarget(id: "", typed: id)
             }
+            if result.unplaced.isEmpty {
+                lines.fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView { lines.frame(maxWidth: .infinity, alignment: .leading) }
+                    .frame(height: 104)
+            }
+        } else if let why = provider.refreshFailed {
+            Text(verbatim: why)
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
         }
     }
 
-    /// What removing a model added by hand does to what uses it.
+    /// What removing an added model does to what uses it.
     private func removalNote(_ model: ModelInfo) -> String {
         let agents = engine.allAgents.filter { $0.model == model.ref }.map(\.name)
         let users = agents.isEmpty ? "" : " \(ListFormatter.localizedString(byJoining: agents)) \(agents.count == 1 ? "uses" : "use") it, and will start new conversations on the default model instead."
@@ -685,82 +818,25 @@ struct ModelsSheet: View {
     }
 
     /// Ticks or unticks every model the search leaves (all of them when nothing is typed) in one step.
-    private func setShown(_ show: Bool) {
-        let ids = matches.map(\.id)
+    private func setShown(_ show: Bool, choices: [ModelInfo], rows: [ModelInfo]) {
+        let ids = choices.map(\.id)
         if show { hidden.subtract(ids) } else { hidden.formUnion(ids) }
-        apply(["id": provider.id, "hidden": hidden.sorted()])
+        apply(.hidden(hidden), rows: rows)
     }
 
-    private func apply(_ params: [String: Any]) {
+    private func apply(_ change: ModelVisibilityChange, rows: [ModelInfo]) {
+        let params = change.parameters(provider: target.id, rows: rows)
         Task {
             do {
                 let result = try await engine.call("providers.setHiddenModels", params)
                 // "Newest only" is worked out by the engine; take its answer.
-                if params["newest"] != nil, let chosen = result["hidden"]?.arrayValue { hidden = Set(chosen.compactMap(\.stringValue)) }
+                if case .newest = change, let chosen = result["hidden"]?.arrayValue { hidden = Set(chosen.compactMap(\.stringValue)) }
                 error = nil
             } catch {
                 self.error = error.localizedDescription
-                hidden = Set(models.filter { $0.hidden == true }.map(\.id))
+                hidden = Set(models.filter { $0.hidden == true && $0.unlisted != true }.map(\.id))
             }
         }
-    }
-}
-
-/// The models a provider listed when asked, those pi² does not list first, each to add as by its id.
-struct ListingView: View {
-    let engine: EngineClient
-    let provider: ProviderInfo
-    let listing: ProviderListing
-    let add: (String) -> Void
-    let back: () -> Void
-
-    private func added(_ id: String) -> Bool { engine.allModels.contains { $0.provider == provider.id && $0.id == id } }
-    private var new: [ProviderListing.Listed] { listing.models.filter { !$0.known } }
-
-    private var summary: String {
-        let credential = provider.status?.type == "oauth" ? "sign-in" : "key"
-        guard let asked = listing.asked else {
-            return "\(listing.providerName)'s list of models was fetched again: pi² now lists \(listing.catalogCount)."
-        }
-        let host = URL(string: asked)?.host() ?? asked
-        let count = listing.models.count
-        let lists = "Asked \(host) with your \(credential): it lists \(count) model\(count == 1 ? "" : "s") for chat"
-        if new.isEmpty { return "\(lists), and pi² knows every one." }
-        return "\(lists), \(new.count) of them not in pi²'s list. Add the ones you want: pi² takes what \(listing.providerName) says of each, and the rest from a model it knows."
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Models \(listing.providerName) offers").font(.headline)
-            Text(summary)
-                .font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if !new.isEmpty {
-                List(new) { model in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(model.name)
-                            Text(model.id).font(.caption.monospaced()).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if added(model.id) {
-                            Tag("Added by hand", .acc)
-                        } else {
-                            Button("Add…") { add(model.id) }
-                                .help("Add \(model.id), checking what pi² takes for it first")
-                        }
-                    }
-                }
-                .listStyle(.bordered)
-                .frame(height: 300)
-            }
-            HStack {
-                Spacer()
-                Button("Back") { back() }.keyboardShortcut(.cancelAction)
-            }
-        }
-        .padding(20)
-        .frame(width: 520)
     }
 }
 

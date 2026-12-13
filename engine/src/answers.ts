@@ -130,6 +130,8 @@ const FOR_THE_PERSON_SETTINGS: Record<string, (params: Record<string, unknown>) 
 	"providers.addModel": () => true, // names any endpoint
 	"providers.removeModel": () => true, // as above
 	"providers.setHiddenModels": () => true, // the person's model list
+	"providers.refresh": () => true, // asks providers with the person's credentials and can change the model list
+	"providers.seen": () => true, // the person's New marks
 	"endpoints.save": () => true, // a provider's endpoint
 	"endpoints.remove": () => true, // as above
 	"endpoints.probe": () => true, // makes a request from the engine to a URL chosen by the caller
@@ -983,6 +985,8 @@ const MAC_ONLY: Record<string, string> = {
 	"providers.setHiddenModels": "providers.*",
 	"providers.draftModel": "providers.*",
 	"providers.ask": "providers.*",
+	"providers.refresh": "providers.*",
+	"providers.seen": "providers.*",
 	"auth.answer": "a sign-in",
 	"auth.cancel": "a sign-in",
 	"endpoints.save": "endpoints.*",
