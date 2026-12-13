@@ -36,6 +36,8 @@ import { arrivedIn, arriveIn } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
 import { repeated } from "./requests.ts";
 import { actingForDevice } from "./reach.ts";
+// Types only: teamtool.ts imports this file, and the type import is erased, so no runtime cycle is added.
+import type { TeamActionHandler } from "./teamtool.ts";
 
 // ---- What is stored (3.9)
 
@@ -1093,8 +1095,8 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 }
 
 /**
- * Dormant: nothing passes it to `claimAsLead` until cutover. A lead's answer arrives in the claim's commit as the
- * person's answer does (`answer:<id>`, so once, after a restart too), but not marked the person's: no `person` or
+ * Dormant: only `teamAnswerAction` passes it to `claimAsLead`, and nothing registers that until cutover. A lead's
+ * answer arrives in the claim's commit as the person's answer does (`answer:<id>`, so once, after a restart too), but not marked the person's: no `person` or
  * `confirmed` mark, so the project's limits hold it (15.8, 15.10), and no news.
  *
  * To a lead that asked, it is a wake of that conversation. To a sub-chat (#507), it takes the person's answer's way
@@ -1113,6 +1115,23 @@ export const leadAnswerArrivalIn: ArriveLeadAnswerIn = async (tx, { needId, conv
 	}
 	const item = { key: `answer:${needId}`, kind: "answer" as const, ref: needId, label, ended: "was answered", text };
 	await arriveIn(tx, conversationId, subChat ? { ...item, relay: { label: relay!.label, text: relay!.text, submissionId } } : item);
+};
+
+/**
+ * `team` `answer` (15.5, 15.10), for `registerTeamAction("answer", …)` at cutover; nothing registers it yet, so the
+ * tool still answers "pi² cannot answer questions with team yet." It adds no check, claim or receipt of its own:
+ * `claimAsLead` works out the answering lead again in its commit, refuses in 15.10's order, takes the card once and
+ * keeps the replay receipt. Who answers is the tool execution's own (`site`): the conversation, task and call that
+ * key the receipt. The `caller` the tool checked in an earlier commit may be stale, and the arguments name only the
+ * card and the answer, so neither is read for identity. Each answer field is read once, so what is checked is what is
+ * given; a `need` that is not a string names no card. The status is the whole answer: no details, no other effect.
+ * Telling the team's views that a card left is cutover's, with the registration.
+ */
+export const teamAnswerAction: TeamActionHandler = async (_caller, args, site) => {
+	const { need, text, choice } = args;
+	const answer = { ...(text === undefined ? {} : { text }), ...(choice === undefined ? {} : { choice }) };
+	const by: LeadNeedCaller = { conversationId: site.conversationId, taskId: site.task, callId: site.callId };
+	return { text: await claimAsLead(typeof need === "string" ? need : undefined, answer, by, leadAnswerArrivalIn) };
 };
 
 // ---- The list, as sent

@@ -11,12 +11,12 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
 import { putMember, putTeam, teams, Teams, type TeamsDoc, teamsEventIn, type TeamsRow, type TeamsViewer, wireWatcher } from "../src/teams.ts";
-import { maskForDevice } from "../src/teamtool.ts";
+import { maskForDevice, type TeamActionHandler, type TeamCaller, type TeamWriteSite } from "../src/teamtool.ts";
 import { Wakes } from "../src/wakes.ts";
 import { until } from "./patience.ts";
 import { lead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, withWakeStore } from "./wakefixtures.ts";
@@ -1740,6 +1740,122 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		for (const viewer of ["mac", "device"] as const) for (const row of await view(viewer)) {
 			assert.deepEqual(Object.keys(row), ["need", "kind", "question", "askedBy", "lead", "team", "confirmedName", "answer", "at"]);
 		}
+	});
+
+	// The handler `team` `answer` registers at cutover, unregistered here: the claim through it is the one above, with the
+	// real arrival, keyed by the tool execution's own conversation, task and call.
+	await t.test("team answer's dormant handler: the call's identity, the claim's order, replay and refusals", async () => {
+		const handler: TeamActionHandler = teamAnswerAction;
+		await run([950]);
+		// The caller the tool checked in an earlier commit, and the tool's harness and hooks, are never touched; the
+		// arguments carry another conversation, task and call, which are never read.
+		const untouched = (what: string) => new Proxy({}, { get: (_target, key) => assert.fail(`the handler read ${what}.${String(key)}`) });
+		const stale = untouched("caller") as TeamCaller;
+		const site = (callId: string, conversationId = web, task = 300 as TaskId) => Object.freeze({ conversationId, task, callId, context: ctx,
+			api: untouched("site.api"), changed: () => assert.fail("changed"), linksChanged: () => assert.fail("linksChanged") }) as unknown as TeamWriteSite;
+		let reads: string[] = [];
+		const forged = { action: "answer", conversationId: apiLead, taskId: 7, task: 7, callId: "forged", team: otherTeam, projectId: "foreign" };
+		const answer = (fields: object, callId: string, conversationId?: number) => {
+			reads = [];
+			const args = new Proxy({ ...forged, ...fields }, { get: (target, key) => { reads.push(String(key)); return Reflect.get(target, key); } });
+			return handler(stale, args as never, site(callId, conversationId));
+		};
+		const readOnce = () => assert.deepEqual(reads, ["need", "text", "choice"], "each answer field read once, and nothing else");
+		const refused = async (fields: object, message: string, callId: string, conversationId?: number) => {
+			await assert.rejects(answer(fields, callId, conversationId), { message }, JSON.stringify(fields));
+			readOnce();
+		};
+		const arrivals = async (id: string) => Object.entries((await read().snapshot(Wakes, ctx))?.arrived ?? {})
+			.flatMap(([conversation, items]) => items.filter((item) => item.ref === id).map((item) => ({ conversation: Number(conversation), ...item })));
+		const receiptsOf = async (id: string) => Object.entries((await read().snapshot(Needs, ctx) as unknown as NeedsDoc).leadReceipts ?? {}).filter(([, { row }]) => row.need === id);
+		const waits = async (id: string, why: string) => {
+			assert.ok((await list()).some((row) => row.id === id), `${why}: still listed`);
+			assert.deepEqual([await arrivals(id), await receiptsOf(id)], [[], []], `${why}: no arrival or receipt`);
+		};
+		const keyOf = (callId: string, conversationId = web, task = 300) => JSON.stringify([conversationId, task, callId]);
+
+		// A decision whose two choices share a label: answered by id, through the sub-chat's bound run.
+		const decision = await ask(worker, { choices: ["Later", "Later"], words: false });
+		assert.deepEqual((await list()).find((row) => row.id === decision)?.choices, [{ id: "c1", label: "Later" }, { id: "c2", label: "Later" }]);
+		for (const [fields, message] of [
+			[{}, "Name the item to answer: need, as n12."],
+			[{ need: "", choice: "c2" }, "Name the item to answer: need, as n12."],
+			[{ need: 12, choice: "c2" }, "Name the item to answer: need, as n12."],
+			[{ need: "n999999", choice: "c2" }, GONE],
+			[{ need: decision, text: "Later", choice: "c2" }, "Give either text or choice, not both."],
+			[{ need: decision, choice: "Later" }, `Choose one of ${decision}'s choices by its id: c1, c2.`],
+			[{ need: decision, choice: 2 }, `Choose one of ${decision}'s choices by its id: c1, c2.`],
+			[{ need: decision }, `Choose one of ${decision}'s choices by its id: c1, c2.`],
+			[{ need: decision, text: "Later" }, `${decision} takes one of its choices, not words.`],
+		] as [object, string][]) await refused(fields, message, "decision");
+		await waits(decision, "malformed fields");
+		// The standing is worked out in the claim's commit, before the answer's form, whatever the caller was.
+		await changeTree(({ teams }) => { teams[team]!.withoutAsking.answerQuestions = false; });
+		await refused({ need: decision, text: "x", choice: "Later" }, `Answering for the person is off for Renamed: ${decision} waits for the person.`, "decision");
+		await changeTree(({ teams }) => { teams[team]!.withoutAsking.answerQuestions = true; });
+		await refused({ need: decision, choice: "c2" }, forbidden(decision), "decision", worker);
+		await refused({ need: decision, choice: "c2" }, forbidden(decision), "decision", earlier);
+		await refused({ choice: "c2" }, "Name the item to answer: need, as n12.", "decision", worker);
+		await waits(decision, "changed standing");
+
+		// The same call, refused until now, is judged afresh: no receipt was kept for a refusal.
+		const status = `Answered ${decision} for the person. Sub-chat ${worker} is told it was you, not the person; the person sees it in the card's history.`;
+		const result = await answer({ need: decision, choice: "c2" }, "decision");
+		readOnce();
+		assert.deepEqual(result, { text: status }, "the status alone, with no details");
+		const text = "Answered by Renamed, your lead, not by the person. Your question: “Merge now?” Its choice: Later.";
+		const label = `Answer to ${decision}`;
+		const given = await arrivals(decision);
+		assert.deepEqual(given, [{ conversation: worker, key: `answer:${decision}`, kind: "answer", ref: decision, label, ended: "was answered", text,
+			relay: { label, text: `Answer for sub-chat ${worker}:\n\n${text}\n\nThis answer has not been given to Forge, whose sub-chat may still be working: ` +
+				`check whether it is before you continue it. To carry on with the answer, continue the sub-chat: delegate with chat: ${worker}.`, submissionId: 950 }, at: given[0]?.at }],
+			"one unmarked arrival, bound to the run that asked");
+		const kept = await receiptsOf(decision);
+		assert.deepEqual(kept.map(([key, { refs }]) => [key, refs]), [[keyOf("decision"), { projectId, asker: worker, answerer: web }]],
+			"one receipt, keyed by the call's own conversation, task and call");
+		assert.ok(!(await list()).some((row) => row.id === decision));
+		await assert.rejects(claim(decision, { kind: "decision", choice: "c1" }), { message: GONE });
+
+		// Replay: the same call answers the same, whatever its arguments now, and adds nothing; any other call is refused.
+		const same = async () => {
+			assert.deepEqual(await answer({ need: decision, choice: "c1" }, "decision"), { text: status });
+			readOnce();
+			assert.deepEqual([await arrivals(decision), await receiptsOf(decision)], [given, kept]);
+		};
+		await same();
+		await refused({ need: decision, choice: "c2" }, GONE, "another-call");
+		await assert.rejects(handler(stale, { action: "answer", need: decision, choice: "c2" }, site("decision", web, 301 as TaskId)), { message: GONE }, "another task");
+		await restart();
+		await boot();
+		await same();
+		// A caller no longer current gets no replay, and nothing changes; once current again, it does.
+		await changeTree(({ teams }) => { teams[team]!.conversation = earlier; teams[team]!.earlier = [web]; });
+		await refused({ need: decision, choice: "c2" }, forbidden(decision), "decision");
+		await changeTree(({ teams }) => { teams[team]!.conversation = web; teams[team]!.earlier = [earlier]; });
+		await same();
+
+		// A question from the lead under it, in words passed through whole: a wake of that lead, with no relay.
+		const question = await ask(apiLead);
+		const { askedBy } = (await list()).find((row) => row.id === question)!;
+		for (const [fields, message] of [
+			[{ need: question }, "An answer must be 1 to 20,000 characters."],
+			[{ need: question, text: "" }, "An answer must be 1 to 20,000 characters."],
+			[{ need: question, text: 5 }, "An answer must be 1 to 20,000 characters."],
+			[{ need: question, text: "x".repeat(20_001) }, "An answer must be 1 to 20,000 characters."],
+			[{ need: question, choice: "c1" }, "An answer must be 1 to 20,000 characters."],
+			[{ need: question, text: "Yes", choice: "c1" }, "Give either text or choice, not both."],
+		] as [object, string][]) await refused(fields, message, "question");
+		await waits(question, "malformed answer");
+		const words = "After the release, “not” before";
+		const answered = await answer({ need: question, text: words }, "question");
+		readOnce();
+		assert.deepEqual(answered, { text: `Answered ${question} for the person. ${askedBy} is told it was you, not the person; the person sees it in the card's history.` });
+		const lead = await arrivals(question);
+		assert.deepEqual(lead, [{ conversation: apiLead, key: `answer:${question}`, kind: "answer", ref: question, label: `Answer to ${question}`, ended: "was answered",
+			text: `Answered by Renamed, your lead, not by the person. Your question: “Merge now?” Its answer: ${words}.`, at: lead[0]?.at }]);
+		assert.deepEqual((await receiptsOf(question)).map(([key]) => key), [keyOf("question")]);
+		assert.deepEqual(await answer({ need: question, text: "Changed" }, "question"), answered);
+		assert.deepEqual(await arrivals(question), lead, "replay adds no second wake");
 	});
 }));
 
