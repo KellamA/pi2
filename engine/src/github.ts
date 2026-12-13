@@ -710,6 +710,20 @@ export function filingOf(body: string, number: number, intents: Record<string, I
 
 const filerOf = (issue: GhIssue, intents: Record<string, Intent>): Who => filingOf(issue.body ?? "", issue.number, intents).by;
 
+/**
+ * The text an edit of issue #`number` posts, whose text on GitHub is `body`; `text` the new text, or undefined when the
+ * edit gives none (a title alone), as workTransition tells them apart: blank is a text. With none, the text is the one
+ * on GitHub as it is, every marker where it was, so a title alone never changes who filed it, makes one of two filers
+ * that disagree the only one, or puts a marker in twice (#1624). With one, the line naming the agent that filed it and
+ * the marker of its filing (filingOf) are kept around the new text.
+ */
+export function editedIssueBody(body: string, number: number, intents: Record<string, Intent>, text: string | undefined): string {
+	if (text === undefined) return publicText(body);
+	const head = AGENT_LINE.exec(body)?.[0] ?? "";
+	const tail = filingOf(body, number, intents).marker;
+	return publicText(`${head}${text}${tail === undefined ? "" : `\n\n${marker(tail)}`}`);
+}
+
 /** An issue as a work item (3.11). */
 export function issueItem(issue: GhIssue, intents: Record<string, Intent>): WorkItem {
 	const labels = (issue.labels ?? []).map((label) => label.name);
@@ -2583,11 +2597,9 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			break;
 		case "edit": {
 			// The text keeps the line and the marker pi² filed it with, so who filed it is still known: the marker of the
-			// filing its listing shows, never the first in the text, which may be a quote (#1624).
+			// filing its listing shows, never the first in the text, which may be a quote; a title alone keeps it whole (#1624).
 			const body = issue?.body ?? "";
-			const head = AGENT_LINE.exec(body)?.[0] ?? "";
-			const tail = filingOf(body, number!, beforeIntent).marker;
-			const edited = publicText(`${head}${after.text}${tail === undefined ? "" : `\n\n${marker(tail)}`}`);
+			const edited = editedIssueBody(body, number!, beforeIntent, text === undefined ? undefined : after.text);
 			const title = publicText(after.title);
 			if (title !== before!.title || edited !== body) await write(project, step("edit"), "issue.edit", { ...base, number, title, body: edited, summary: `editing #${number}` }, checkIntent);
 			break;
