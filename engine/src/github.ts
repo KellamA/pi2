@@ -449,14 +449,23 @@ function matchedEntry(doc: GithubDoc, site: JournalSite): GithubEntry | undefine
 	return sameRepository(entry?.repository, site.repository) ? entry : undefined;
 }
 
-function ledgerOf(site: JournalSite): ListingLedger {
-	const entry = entryOf(mirror, site);
+/** The ledger of `site` in `doc`: its own repository's records alone, and on a checked site those of its origin alone. */
+function ledgerFrom(doc: GithubDoc, site: JournalSite): ListingLedger {
+	const entry = entryOf(doc, site);
 	const origin = isChecked(site) ? originOf(site) : undefined;
 	const selected = <T extends { origin?: CheckedOrigin }>(records: Record<string, T>) => !Object.values(records).some((record) => !sameOrigin(record.origin, origin))
 		? records : Object.fromEntries(Object.entries(records).filter(([, record]) => sameOrigin(record.origin, origin)));
 	// Unchecked opener lookups keep their old fallback, but never cross the origin boundary.
 	return { intents: sameRepository(entry?.repository, site.repository) ? selected(entry!.intents) : {}, openedBy: entry === undefined ? undefined : selected(entry.openedBy), origin };
 }
+/** The ledger as the engine's mirror last read it: for listings and the flat path, never for a checked holder decision. */
+const ledgerOf = (site: JournalSite): ListingLedger => ledgerFrom(mirror, site);
+/**
+ * The ledger as this very commit holds it (`ledgerFrom`), for a decision made in it: never the mirror, which another
+ * read may have replaced since, or which may predate a record this commit sees. Copied, so nothing read from it (a
+ * holder, a note's author, a filer) is the commit's live draft once it ends.
+ */
+const ledgerIn = async (tx: Tx, site: JournalSite): Promise<ListingLedger> => copy(ledgerFrom(await githubIn(tx), site));
 const intentsOf = (site: JournalSite) => ledgerOf(site).intents;
 const openerOf = (site: JournalSite, number: number) => ledgerOf(site).openedBy?.[String(number)];
 function projectedPull(site: JournalSite, pull: GhPull): PullRequest {
@@ -717,24 +726,36 @@ const filerOf = (issue: GhIssue, intents: Record<string, Intent>): Who => filing
  * edit gives none (a title alone), as workTransition tells them apart: blank is a text. With none, the text is the one
  * on GitHub as it is, every marker where it was, so a title alone never changes who filed it, makes one of two filers
  * that disagree the only one, or puts a marker in twice (#1624). With one, the line naming the agent that filed it and
- * the marker of its filing (filingOf) are kept around the new text.
+ * the marker of its filing (filingOf) are kept around the new text, a blank line between each as compose puts them, and
+ * none for a blank text (#1377). The line is taken without the blank lines after it, which AGENT_LINE also matches: kept,
+ * a blank text, or one that begins with blank lines, gained more at each edit, so the same text again was never the same
+ * words, and an edit whose answer was lost could not be found by them.
  */
 export function editedIssueBody(body: string, number: number, intents: Record<string, Intent>, text: string | undefined): string {
 	if (text === undefined) return publicText(body);
-	const head = AGENT_LINE.exec(body)?.[0] ?? "";
+	const line = AGENT_LINE.exec(body)?.[0].trimEnd();
 	const tail = filingOf(body, number, intents).marker;
-	return publicText(`${head}${text}${tail === undefined ? "" : `\n\n${marker(tail)}`}`);
+	return publicText([line, text, tail === undefined ? undefined : marker(tail)].filter((part) => part !== undefined && part !== "").join("\n\n"));
 }
 
 /** An issue as a work item (3.11). */
 export function issueItem(issue: GhIssue, intents: Record<string, Intent>): WorkItem {
+	return itemOf(issue, intents);
+}
+
+/**
+ * An issue as a work item, with the rows of the shared parse that `leaveOut` names (by the row and its comment's index)
+ * left out after the parse, never before it: so what is left out cannot make another comment proved (`withoutOwnComment`).
+ */
+function itemOf(issue: GhIssue, intents: Record<string, Intent>, leaveOut?: (row: Parsed, at: number) => boolean): WorkItem {
 	const labels = (issue.labels ?? []).map((label) => label.name);
 	const closed = issue.state.toUpperCase() === "CLOSED";
 	const reason = (issue.stateReason ?? "").toUpperCase();
 	const state: WorkState = closed
 		? reason === "NOT_PLANNED" || reason === "DUPLICATE" ? "dropped" : "done"
 		: labels.includes("in progress") ? "in_progress" : labels.includes("waiting") ? "waiting" : labels.includes("blocked") ? "blocked" : "open";
-	const comments = parseComments(issue.comments, intents, "issue", issue.number);
+	const parsed = parseComments(issue.comments, intents, "issue", issue.number);
+	const comments = leaveOut === undefined ? parsed : parsed.filter((row, at) => !leaveOut(row, at));
 	const held = state === "in_progress" || state === "waiting" || state === "blocked";
 	const done = [...comments].reverse().find((comment) => comment.role === "done" || comment.text.startsWith("**Done.**"));
 	const createdAt = time(issue.createdAt) ?? 0;
@@ -1285,7 +1306,7 @@ export type GithubListRole = Readonly<{ lead: boolean }>;
 
 /**
  * What a checked list's writes are made under (P4b2), inert until P7's owner supplies it: nothing in the engine passes
- * one yet. With it, `apply` makes a note (P4b3) or an edit (P4b4) and refuses every other write. `checkIn` is the owner's authority, the
+ * one yet. With it, `apply` makes a note (P4b3), an edit (P4b4), a classify (P4c4), a wait or a block (P4c5), a resume (P4c6) and refuses every other write. `checkIn` is the owner's authority, the
  * one trusted check of committed state (P7): run in each commit that decides a transition, and again in the commit that
  * records the result, it throws to refuse and answers the caller's role, which alone decides the table's rows the
  * orchestrator may make, never the project's top. `appliedIn` stages what the owner keeps of the result (its news, its
@@ -1370,14 +1391,89 @@ async function checkedReceipt(site: GithubListSite, call: Call, id: number): Pro
  * person's new attempt would make the write again, so its failure says GitHub took it, in the action's fixed words.
  */
 async function stageConfirmed(site: GithubListSite, writing: GithubListWriting, result: { before: WorkItem; item: WorkItem }, unrecorded: string, mayHave: string): Promise<void> {
+	await afterConfirmed(writing, unrecorded, mayHave, () => commit((tx) => checkedAppliedIn(tx, site, writing, result, { item: result.item }), writing.call));
+}
+
+/** A step after GitHub confirmed a write: for the person, whose new attempt would write again, a failure says GitHub took it. */
+async function afterConfirmed<T>(writing: GithubListWriting, unrecorded: string, mayHave: string, run: () => Promise<T>): Promise<T> {
 	try {
-		await commit((tx) => checkedAppliedIn(tx, site, writing, result, { item: result.item }), writing.call);
+		return await run();
 	} catch (error) {
 		if (writing.call !== undefined) throw error;
 		if (!(error instanceof GithubListRefusal)) throw new Error(unrecorded);
 		error.message = `${error.message} ${mayHave}`;
 		throw error;
 	}
+}
+
+/**
+ * Issue `issue` as a work item before this call's own comment of `step` (P4c9 of #1377), for a checked note, wait, block
+ * or resume run again: the shared parse of the whole issue under `intents`, the deciding commit's own ledger, with the
+ * one row that parse proves this call's step posted left out, as `beforeFinish` leaves out its Done. It goes only when
+ * its intent is this call's comment of `role` on this issue by `by`, and the comment still holds exactly the text the
+ * intent posted: one changed since, even at its own address, is read as every read reads it. A comment is never left
+ * out for the marker it carries first. Rows go after the parse, never comments before it, so nothing left out can make
+ * another comment proved: a comment quoting this call's marker ahead of its own (a real take among them), a copy, and
+ * copies too alike to tell apart keep exactly what every read gives them, which grants an unproved copy no holder. The
+ * person's own action, with no call, has posted nothing of its own before its one invocation reads the issue.
+ */
+function withoutOwnComment(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): WorkItem {
+	const own = ownCommentIntent(site, issue, intents, call, step, role, by), comments = issue.comments ?? [];
+	if (own === undefined) return issueItem(issue, intents);
+	return itemOf(issue, intents, (row, at) => row.intent === own && comments[at]?.body === own.args.body);
+}
+
+/** This call's own intent of `step` in `intents`, if it is its comment of `role` on this issue by `by` (withoutOwnComment). */
+function ownCommentIntent(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): Intent | undefined {
+	if (call === undefined) return undefined;
+	const keys = keysOf(site, call.api.callId), id = keys.step(step);
+	const own = Object.hasOwn(intents, id) ? intents[id] : undefined, writer = whoOf(own?.args.by), caller = whoOf(by);
+	if (own === undefined || own.action !== "issue.comment" || (own.state !== "done" && own.state !== "pending") || own.args.call !== keys.call || own.args.number !== issue.number
+		|| own.args.role !== role || typeof own.args.body !== "string" || writer === undefined || JSON.stringify(writer) !== JSON.stringify(caller)) return undefined;
+	return own;
+}
+
+/**
+ * A checked note, wait or block run again whose own comment of `step` and `role` was edited on GitHub since it was
+ * posted (P4c12 and P4c13 of #1377): the issue before and after it, when the shared parse still proves the comment this
+ * call's by the address its intent recorded, and that comment no longer holds the words posted. `before` leaves out that
+ * one row after the parse, as withoutOwnComment does; `item` is the parse whole, with the note (a wait's or a block's
+ * reason) where it is and in the words GitHub has now, so it is staged once, as it is, never beside a made-up note in
+ * its old words, posted again, or dropped. The intent keeps the words posted, which the step is still checked by. Only
+ * the address proves it: a comment with no address recorded, or no longer at it, is read as every read reads it; and
+ * copies, of the old words or new, stay the person's, granting nothing.
+ *
+ * Edited so that the parse no longer proves it this call's, its marker taken out among others (P4c14), the comment is
+ * whoever's every read makes it, the person's as a rule, and is never left out: `before` and `item` are both the parse
+ * whole, which the transition is checked against, so it is staged once as GitHub has it and not beside the words
+ * posted as a second note. The one thing inferred is that the comment is there, and only from the one comment of
+ * the issue at the issue-comment id its intent recorded: an address that names no issue comment, none recorded, two
+ * comments at that id, or none, prove nothing, and the call is read as withoutOwnComment reads it.
+ */
+function ownCommentEdited(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): { before: WorkItem; item: WorkItem } | undefined {
+	const own = ownCommentIntent(site, issue, intents, call, step, role, by);
+	const recorded = (own?.result as { url?: unknown } | null | undefined)?.url;
+	if (own === undefined || typeof recorded !== "string" || recorded === "") return undefined;
+	const comments = issue.comments ?? [];
+	const at = parseComments(comments, intents, "issue", issue.number).findIndex((row) => row.intent === own);
+	const comment = comments[at];
+	if (comment !== undefined) {
+		if (comment.body === own.args.body || typeof comment.url !== "string" || commentId(comment.url) !== commentId(recorded)) return undefined;
+		return { before: itemOf(issue, intents, (_row, index) => index === at), item: issueItem(issue, intents) };
+	}
+	const id = issueCommentId(recorded, issue.number);
+	if (id === undefined || comments.filter((one) => typeof one.url === "string" && issueCommentId(one.url, issue.number) === id).length !== 1) return undefined;
+	const whole = issueItem(issue, intents);
+	return { before: whole, item: copy(whole) };
+}
+
+/**
+ * The id of a comment's address on issue #`number`, as GitHub gives it, or nothing for any other address (another
+ * issue's, a pull request's, the issue's own). The repository's name is not compared, so it holds after a rename.
+ */
+function issueCommentId(url: string, number: number): string | undefined {
+	const found = /^https:\/\/[^/]+\/[^/]+\/[^/]+\/issues\/(\d+)#issuecomment-(\d+)$/.exec(url);
+	return found !== null && Number(found[1]) === number ? found[2] : undefined;
 }
 
 /**
@@ -1390,7 +1486,9 @@ async function stageConfirmed(site: GithubListSite, writing: GithubListWriting, 
  * stops on any doubt or on arguments other than those recorded. Only once GitHub confirmed it is the result staged with
  * its receipt (`checkedAppliedIn`), and only then is the list read again; a person's note whose staging then fails says
  * GitHub took it, since nothing runs it again for them. The item is the issue read without this
- * call's own comment, with the note as posted, so a call run again neither counts it twice nor posts new words as old.
+ * call's own comment (`withoutOwnComment`, under the deciding commit's ledger), with the note as posted, so a call run
+ * again neither counts it twice nor posts new words as old; or, when its own note was edited on GitHub since and is
+ * still proved at its recorded address, that one note as GitHub has it (`ownCommentEdited`).
  */
 async function checkedNote(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
 	const text = args.text;
@@ -1404,15 +1502,17 @@ async function checkedNote(site: GithubListSite, id: number | null, by: Who, arg
 	}
 	const issue = await checkedIssue(site, id);
 	const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(NOTE_STEP);
-	const read = own === undefined ? issue : { ...issue, comments: (issue.comments ?? []).filter((comment) => MARKER.exec(comment.body ?? "")?.[1] !== own) };
-	await readMirror();
-	const before = await commit(async (tx) => {
-		const item = issueItem(read, ledgerOf(site).intents);
+	const { before, edited } = await commit(async (tx) => {
+		// Who wrote each comment is this commit's own ledger's word, never the mirror's, which may be older or another's.
+		const intents = (await ledgerIn(tx, site)).intents;
+		const edited = ownCommentEdited(site, issue, intents, call, NOTE_STEP, "note", by);
+		const item = edited?.before ?? withoutOwnComment(site, issue, intents, call, NOTE_STEP, "note", by);
 		await checkedTransitionIn(tx, site, writing, item, "note", by, agentName);
-		return item;
+		return { before: item, edited: edited?.item };
 	});
 	const posted = (intent: string) => compose(site.target.project, by, text, intent);
-	const after = workTransition(before, id, "note", by, { text: plain(posted(own ?? "0".repeat(16))) }, Date.now());
+	// Its own note edited since: that one note as GitHub has it, not the words posted beside it as a second.
+	const after = edited === undefined ? workTransition(before, id, "note", by, { text: plain(posted(own ?? "0".repeat(16))) }, Date.now()) : { ...edited, updatedAt: Date.now() };
 	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, before, "note", by, agentName));
 	await step(site, NOTE_STEP, "issue.comment", (intent) => ({ number: id, role: "note", by: copy(by), body: posted(intent), summary: `commenting on #${id}` }));
 	// A task's call run again finds its comment and stages it then; a person's new attempt would post another.
@@ -1429,9 +1529,11 @@ const EDIT_MAY_HAVE_POSTED = "GitHub may have taken the edit already: check the 
  * An edit on a checked list (P4b4), under the note's rules: the shapes and limits of what is given, the owner's check
  * (an agent only as the list's lead) and the exact binding first, before any read; a call that answered already gets
  * its own receipt alone; the issue read whole and exact; the edit one step of `checkedRun`; staging and receipt in one
- * commit once GitHub confirmed it, and only then the list read again. The words are the flat edit's: the title and the
- * text as given, made public, the text between the line and the marker pi² filed it with, and nothing written when
- * neither would change.
+ * commit once GitHub confirmed it, and only then the list read again. The words are the flat edit's (`editedIssueBody`),
+ * made in the commit that checks the transition, by that commit's own ledger (`ledgerIn`), never the mirror: the title
+ * as given, made public; a text given, a blank one too, between the line and the marker of the filing that ledger
+ * proves (#1624), never a marker the text only quotes; no text, the text on GitHub as it is, every marker where it was;
+ * and nothing written when neither would change.
  *
  * That no-op is real only for a call with no claim of its edit, in its task or its list's ledger. Once claimed, a
  * call run again is always the claimed step, observed and never sent again, even when the issue already reads as
@@ -1452,26 +1554,25 @@ async function checkedEdit(site: GithubListSite, id: number | null, by: Who, arg
 	}
 	const issue = await checkedIssue(site, id);
 	const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(EDIT_STEP);
-	await readMirror();
-	const { now, claimed, was } = await commit(async (tx) => {
-		const now = issueItem(issue, ledgerOf(site).intents);
+	const body = issue.body ?? "";
+	const { now, claimed, was, edited, title } = await commit(async (tx) => {
+		// Who filed it, and so which marker the words keep, is this commit's own ledger's word, never the mirror's.
+		const intents = (await ledgerIn(tx, site)).intents;
+		const now = issueItem(issue, intents);
 		await checkedTransitionIn(tx, site, writing, now, "edit", by, agentName);
-		if (call === undefined) return { now, claimed: false, was: undefined };
+		// The flat edit's words, from the issue as it is now: no text (a title alone) is not a blank one.
+		const asked = workTransition(now, id, "edit", by, args, 0);
+		const words = { edited: editedIssueBody(body, id, intents, args.text === undefined ? undefined : asked.text), title: publicText(asked.title) };
+		if (call === undefined) return { now, claimed: false, was: undefined, ...words };
 		const recorded = intentOf(entryOf(await githubIn(tx), site), site, own!);
 		const kept = recorded?.args.was as { title?: unknown; text?: unknown } | undefined;
 		return {
 			now,
 			claimed: recorded !== undefined || Object.hasOwn((await tx.doc(GithubCall, call.api.taskId)).steps, EDIT_STEP),
 			was: typeof kept?.title === "string" && typeof kept.text === "string" ? { title: kept.title, text: kept.text } : undefined,
+			...words,
 		};
 	});
-	// The flat edit's words, from the issue as it is now.
-	const body = issue.body ?? "";
-	const asked = workTransition(now, id, "edit", by, args, 0);
-	const head = AGENT_LINE.exec(body)?.[0] ?? "";
-	const tail = MARKER.exec(body)?.[0];
-	const edited = publicText(`${head}${asked.text}${tail === undefined ? "" : `\n\n${tail}`}`);
-	const title = publicText(asked.title);
 	const asPosted = (from: WorkItem) => {
 		const item: WorkItem = { ...copy(from), title, text: plain(edited) };
 		if (JSON.stringify(item) !== JSON.stringify(from)) item.updatedAt = Date.now();
@@ -1493,6 +1594,315 @@ async function checkedEdit(site: GithubListSite, id: number | null, by: Who, arg
 	return copy(item);
 }
 
+const CLASSIFY_STEP = "tier";
+const CLASSIFY_UNRECORDED = "GitHub took the tier, but pi² could not record it. Check the issue before classifying it again.";
+const CLASSIFY_MAY_HAVE_POSTED = "GitHub may have taken the tier already: check the issue before classifying it again.";
+
+/**
+ * The tier an issue read as before this call's recorded label change, from the record alone: the tier labels it took
+ * off, and the one it asked for unless it had to add it. Undefined when the record is not this item's change to `tier`.
+ */
+function tierBeforeChange(intent: Intent | undefined, id: number, tier: WorkItem["tier"]): WorkItem["tier"] | undefined {
+	const args = intent?.args;
+	const want = args?.want as { state?: unknown; tier?: unknown } | undefined;
+	if (args === undefined || args.number !== id || want?.tier !== tier || want.state !== null || !Array.isArray(args.add) || !Array.isArray(args.remove)) return undefined;
+	const had = new Set((args.remove as unknown[]).filter((name) => typeof name === "string" && Object.hasOwn(TIER_LABELS, name)));
+	if (tier !== null && !(args.add as unknown[]).includes(tierLabel(tier))) had.add(tierLabel(tier));
+	return WORK_TIERS.find((one) => had.has(tierLabel(one))) ?? null;
+}
+
+/**
+ * A classify on a checked list (P4c4), under the edit's rules: the tier's shape, the owner's check (an agent only as
+ * the list's lead) and the exact binding first, before any read; a call that answered already gets its own receipt
+ * alone; the issue read whole and exact, its transition checked under the role the owner's check gives. The tier is
+ * changed by its labels alone (`checkedLabelsChanged`, the step `labels:tier`), which leaves the status labels and
+ * every name pi² does not keep as they are, makes a tier label the repository lacks first, and decides a no-op only
+ * for a call with no claim of its change, from its own whole read of the labels: never from the tier read here, which
+ * a second tier label can hide. A claimed change is observed by its record, never sent again, even when the issue
+ * already reads as asked. What the item read as before is the record's (`tierBeforeChange`), so a call run again
+ * stages the change it made rather than none; a real no-op stages no change, writes nothing and reads nothing again.
+ * The item staged and answered is the issue as this call read it with the tier asked for: the task's evidence. The
+ * list read again afterwards is the display's, and never stands in for it.
+ */
+async function checkedClassify(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	// The tier's shape, as the flat classify checks it, on a stand-in item before any check or read.
+	const tier = workTransition({ id, title: "-", text: "", state: "open", tier: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: null }, id, "classify", by, args, 0).tier;
+	const call = writing.call;
+	checkedOwnerRow(await commit((tx) => checkedRoleIn(tx, site, writing)), by, "classify");
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	const issue = await checkedIssue(site, id);
+	await readMirror();
+	const now = await commit(async (tx) => {
+		const item = issueItem(issue, ledgerOf(site).intents);
+		await checkedTransitionIn(tx, site, writing, item, "classify", by, agentName);
+		return item;
+	});
+	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, now, "classify", by, agentName));
+	const outcome = await checkedLabelsChanged(step, site, CLASSIFY_STEP, id, { state: null, tier, extra: [] });
+	if (outcome === "unchanged") {
+		// A real no-op, told from the labels read whole just now: nothing sent, so nothing to read again, no change
+		// staged, and a failed staging is no word about GitHub.
+		const item = { ...copy(now), tier };
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: item, item }, { item }), call);
+		return copy(item);
+	}
+	// GitHub took the change: what it read as before is the record's, looked up on the call's pinned binding.
+	const recorded = await afterConfirmed(writing, CLASSIFY_UNRECORDED, CLASSIFY_MAY_HAVE_POSTED, () => step.claimed(site, `${LABELS_STEP}${CLASSIFY_STEP}`, "issue.labels"));
+	const was = tierBeforeChange(recorded.intent, id, tier);
+	const before: WorkItem = was === undefined ? copy(now) : { ...copy(now), tier: was };
+	const item: WorkItem = { ...copy(before), tier };
+	if (item.tier !== before.tier) item.updatedAt = Date.now();
+	await stageConfirmed(site, writing, { before, item }, CLASSIFY_UNRECORDED, CLASSIFY_MAY_HAVE_POSTED);
+	await readCheckedSoon(site);
+	return copy(item);
+}
+
+// ---- Waiting and blocked on a checked list (P4c5 of #1377): inert, private, no caller
+//
+// The flat path's two steps, in its order: the reason as a comment (`**Waiting:** …`), only when one is given, then the
+// status labels alone (`checkedLabelsChanged`, the step `labels:status`), which leave the tier, `agent` and every name
+// pi² does not keep as they are. Each is one step of the call's `checkedRun`, so either may be cut off after GitHub
+// took it, and the call run again must neither post nor change anything twice, nor be refused by its own effect.
+// - What was asked is pinned. The comment's record holds its role, words and number; the labels' its number, the
+//   state asked for and the delta. A call run again with another action, other words, a reason left out or a reason
+//   newly given once its labels are claimed observes the claimed step against what it asks now, which no record
+//   matches, and stops unconfirmed with nothing sent: never a second comment after the state, never one skipped.
+// - The state before is the record's. Once its labels are claimed, the issue reads as waiting or blocked already, so
+//   the transition is checked against the state the record took off (`stateBeforeChange`), never the state now, and
+//   the change is staged as the one it made. The call's own comment is left out of the issue as read, so its reason is
+//   counted once; edited on GitHub since, and still proved at its recorded address, the reason staged is that one as
+//   GitHub has it (`ownCommentEdited`), as a note's is. A record gone, or one of another state, stops unconfirmed
+//   before any check or write.
+// - Authority on every new invocation. The owner's role first, before any read; the transition under it in its own
+//   commit; each new step admitted and sent under it again (the labels with `reprove`); the staging under it once more.
+//   An invocation that only observes what it claimed still passes the first two, so a narrowed role writes nothing.
+// - Who holds the issue is read from the comments with the ledger of the commit that decides (`ledgerIn`): this list's
+//   origin alone, as that commit holds it, never the mirror, which a read before it filled and anything may replace.
+// - Partial effects are told. Only the holder (an agent) waits or blocks, as the table says; the person is refused
+//   before anything. Whoever reads a refusal after the comment was claimed or the state changed is told what GitHub
+//   may hold, in fixed words that name nothing of what failed.
+
+const PAUSE_STEP = "pause";
+const PAUSE_LABELS = "status";
+const PAUSE_WORDS = { wait: "Waiting", block: "Blocked" } as const;
+
+/**
+ * What an issue's state read as before this call's recorded change of its status labels to `state`, from the record
+ * alone: the status labels it took off, and the one it asked for unless it had to add it, in the order an item reads
+ * them (`issueItem`). Undefined when the record is not this item's change of state, and of nothing else, to `state`.
+ */
+function stateBeforeChange(intent: Intent | undefined, id: number, state: WorkState): WorkState | undefined {
+	const args = intent?.args;
+	const want = args?.want as { state?: unknown; tier?: unknown; extra?: unknown } | undefined;
+	if (args === undefined || args.number !== id || want?.state !== state || want.tier !== "unchanged" || !Array.isArray(want.extra) || want.extra.length !== 0
+		|| !Array.isArray(args.add) || !Array.isArray(args.remove)) return undefined;
+	const had = new Set((args.remove as unknown[]).filter((name) => typeof name === "string" && Object.hasOwn(STATUS_LABELS, name)));
+	const status = STATUS_OF[state]!;
+	if (!(args.add as unknown[]).includes(status)) had.add(status);
+	return had.has("in progress") ? "in_progress" : had.has("waiting") ? "waiting" : had.has("blocked") ? "blocked" : "open";
+}
+
+/**
+ * A wait or a block on a checked list (P4c5), as the model above says: the reason's shape and the caller first, the
+ * owner's check and the exact binding before any read, a call that answered already given its own receipt alone; then
+ * the call's claims, the issue read whole and exact, the transition checked against the state before this call's own
+ * change, the reason posted and the status labels changed, each once; staging and receipt in one commit once GitHub
+ * confirmed both, and only then the list read again. The item staged and answered is the issue as this call read it,
+ * its own comment left out, with the state asked for and the reason as posted, or, edited since at its recorded
+ * address, as GitHub has it.
+ */
+async function checkedPause(site: GithubListSite, id: number | null, action: "wait" | "block", by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	if (by.kind !== "agent") throw new Error(`The person cannot use ${action}. Ask the agent holding the work, or use release or close.`);
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	// The reason's shape, as the flat action checks it, on a stand-in item the caller holds, before any check or read.
+	const holder = { agentId: by.agentId, conversationId: by.conversationId };
+	workTransition({ id, title: "-", text: "", state: "in_progress", tier: null, takenBy: holder, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: null }, id, action, by, args, 0);
+	const said = typeof args.text === "string" && args.text.trim() !== "" ? `**${PAUSE_WORDS[action]}:** ${args.text}` : undefined;
+	const state: WorkState = action === "wait" ? "waiting" : "blocked";
+	const call = writing.call;
+	await commit((tx) => checkedRoleIn(tx, site, writing));
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	let before: WorkItem | undefined;
+	const step = checkedRun(call, async (tx) => {
+		if (before === undefined) throw new GithubListRefusal(site.target.list);
+		await checkedTransitionIn(tx, site, writing, before, action, by, agentName);
+	});
+	const labelsStep = `${LABELS_STEP}${PAUSE_LABELS}`;
+	const foreign = await foreignClaims(call, (name) => name === PAUSE_STEP || name === labelsStep || name.startsWith(LABEL_STEP));
+	const noted = await step.claimed(site, PAUSE_STEP, "issue.comment");
+	const labelled = await step.claimed(site, labelsStep, "issue.labels");
+	// What GitHub may hold by now, for the words of a refusal: the reason touched (claimed before, or admitted now) or
+	// confirmed, and the state's change confirmed.
+	let touched = noted.claimed, posted = false, changed = false;
+	// A claimed step asked for otherwise: observed against what is asked now, which no record matches, so it stops unconfirmed.
+	const otherwise = async (name: string, kind: WriteKind) => {
+		await step(site, name, kind, () => ({ number: id, asked: "otherwise" }));
+		throw new UnknownWrite(unknownWords(kind === "issue.comment" ? `commenting on #${id}` : `labelling #${id}`));
+	};
+	try {
+		for (const [name, kind] of foreign) await otherwise(name, kind);
+		if (noted.claimed && said === undefined) await otherwise(PAUSE_STEP, "issue.comment");
+		const was = labelled.claimed ? stateBeforeChange(labelled.intent, id, state) : undefined;
+		if (labelled.claimed && (was === undefined || (!noted.claimed && said !== undefined))) await otherwise(labelsStep, "issue.labels");
+		const issue = await checkedIssue(site, id);
+		const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(PAUSE_STEP);
+		await readMirror();
+		const decided = await commit(async (tx) => {
+			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
+			const intents = (await ledgerIn(tx, site)).intents;
+			const edited = ownCommentEdited(site, issue, intents, call, PAUSE_STEP, action, by);
+			const now = edited?.before ?? withoutOwnComment(site, issue, intents, call, PAUSE_STEP, action, by);
+			const item = was === undefined ? now : { ...now, state: was };
+			await checkedTransitionIn(tx, site, writing, item, action, by, agentName);
+			return { item, edited: edited?.item };
+		});
+		before = decided.item;
+		const body = (intent: string) => compose(site.target.project, by, said!, intent);
+		if (said !== undefined) {
+			await step(site, PAUSE_STEP, "issue.comment", (intent) => ({ number: id, role: action, by: copy(by), body: body(intent), summary: `commenting on #${id}` }), {
+				after: async (outcome) => {
+					touched = true;
+					if ("error" in outcome) throw outcome.error;
+					posted = true;
+					return outcome.result;
+				},
+			});
+		}
+		changed = (await checkedLabelsChanged(step, site, PAUSE_LABELS, id, { state, tier: "unchanged", extra: [] })) === "changed";
+		// The reason as an item reads it back (`issueItem`), without the line naming the agent and the marker.
+		const reason = said === undefined || decided.edited !== undefined ? {} : { text: plain(body(own ?? "0".repeat(16))).replace(/^\*\*(Waiting|Blocked):\*\*\s*/, "") };
+		const at = Date.now();
+		const item = workTransition(before, id, action, by, reason, at);
+		if (decided.edited !== undefined) {
+			// Its own reason edited since: that one reason as GitHub has it, where it is, not the words posted beside it as a
+			// second. The state and the holder stay the transition's, from the issue before this call's change.
+			item.notes = copy(decided.edited.notes);
+			item.updatedAt = at;
+		}
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: before!, item }, { item }), call);
+		if (touched || changed || labelled.claimed) await readCheckedSoon(site);
+		return copy(item);
+	} catch (error) {
+		throw pausedPartly(error, site.target.list, id, { touched, posted, claimed: labelled.claimed, changed });
+	}
+}
+
+/**
+ * The steps a task's call claimed for another action than the one it runs now (`owns` names its own), with their
+ * kinds: none for the person's own action, whose claims live with its one invocation. Each is observed against what is
+ * asked now, which no record matches, so a call run again as another action stops unconfirmed before it reads or sends.
+ */
+async function foreignClaims(call: Call | undefined, owns: (name: string) => boolean): Promise<[string, WriteKind][]> {
+	if (call === undefined) return [];
+	const steps = await commit(async (tx) => copy((await tx.doc(GithubCall, call.api.taskId)).steps));
+	return Object.entries(steps).filter(([name]) => !owns(name));
+}
+
+/**
+ * A refusal after GitHub may hold part of a wait, a block or a resume, told so in fixed words, as a new error: the one
+ * given is never changed, and none of its words reach the answer but pi²'s own. A list bound otherwise stays that
+ * refusal of this list, and a write pi² could not tell stays unconfirmed, each with the words after its own; anything
+ * else (the owner's staging, gh, a check) gives the fixed words alone. One before any of it, or one that says itself
+ * that pi² could not tell with nothing confirmed, is passed on as it is. `comment` names the action's comment.
+ */
+function pausedPartly(error: unknown, list: string, id: number, { touched, posted, claimed, changed }: { touched: boolean; posted: boolean; claimed: boolean; changed: boolean }, comment = "the reason"): unknown {
+	if (!changed && !posted && (error instanceof UnknownWrite || (!touched && !claimed))) return error;
+	const may = touched && claimed ? `${comment} and the change of state` : touched ? comment : "the change of state";
+	const words = changed
+		? `GitHub took ${posted ? `${comment} and ` : ""}the change of state on #${id}, but pi² could not record it.`
+		: posted ? `GitHub took ${comment} on #${id}, and its state may not have changed.` : `GitHub may have taken ${may} on #${id} already.`;
+	const said = `${words} Check the issue before trying again.`;
+	if (error instanceof GithubListRefusal) {
+		const refusal = new GithubListRefusal(list);
+		refusal.message = `${refusal.message} ${said}`;
+		return refusal;
+	}
+	// Its words are pi²'s own (`unknownWords`), made where the write was in doubt.
+	if (error instanceof UnknownWrite) return new UnknownWrite(`${error.message} ${said}`, { cause: error });
+	// No cause either: what failed stays out of the answer and of anything that reads it.
+	return new Error(said);
+}
+
+// ---- Resuming on a checked list (P4c6 of #1377): inert, private, no caller
+//
+// The flat path's two steps, in its order: one line, "Resumed by …", as a comment (no note, and naming no holder),
+// then the status labels alone, to in progress (the step `labels:status`). The wait's model holds, with these readings:
+// - Who may is the table's: the holder, the list's lead (the role the owner's check gives in the commit that decides,
+//   never the project's top) and the person. The holder after is the one before, never the caller.
+// - The line is always posted, so status labels claimed with no line claimed stop unconfirmed, as does a record of
+//   them that is not this item's change to in progress (a wait's, say). A step the call claimed for another action (a
+//   wait's reason, a note, an edit, a tier) stops unconfirmed before any read or send.
+// - Run again once its labels are claimed, the issue reads as in progress, and the line it posted is on it: the
+//   transition is proven against the state the record took off and the issue without that line, under the authority
+//   of this invocation, so neither its own marker nor an old receipt stands in for who may resume now.
+
+const RESUME_STEP = "resume";
+
+/** A resume on a checked list (P4c6), under the wait's rules as the model above reads them. */
+async function checkedResume(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	// What is given, as the flat action checks it, on a stand-in item before any check or read.
+	workTransition({ id, title: "-", text: "", state: "waiting", tier: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: null }, id, "resume", by, args, 0);
+	const call = writing.call;
+	await commit((tx) => checkedRoleIn(tx, site, writing));
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	let before: WorkItem | undefined;
+	const step = checkedRun(call, async (tx) => {
+		if (before === undefined) throw new GithubListRefusal(site.target.list);
+		await checkedTransitionIn(tx, site, writing, before, "resume", by, agentName);
+	});
+	const labelsStep = `${LABELS_STEP}${PAUSE_LABELS}`;
+	const foreign = await foreignClaims(call, (name) => name === RESUME_STEP || name === labelsStep || name.startsWith(LABEL_STEP));
+	const noted = await step.claimed(site, RESUME_STEP, "issue.comment");
+	const labelled = await step.claimed(site, labelsStep, "issue.labels");
+	let touched = noted.claimed, posted = false, changed = false;
+	const otherwise = async (name: string, kind: WriteKind) => {
+		await step(site, name, kind, () => ({ number: id, asked: "otherwise" }));
+		throw new UnknownWrite(unknownWords(kind === "issue.comment" ? `commenting on #${id}` : `labelling #${id}`));
+	};
+	try {
+		for (const [name, kind] of foreign) await otherwise(name, kind);
+		const was = labelled.claimed ? stateBeforeChange(labelled.intent, id, "in_progress") : undefined;
+		if (labelled.claimed && (was === undefined || !noted.claimed)) await otherwise(labelsStep, "issue.labels");
+		const issue = await checkedIssue(site, id);
+		await readMirror();
+		before = await commit(async (tx) => {
+			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
+			const now = withoutOwnComment(site, issue, (await ledgerIn(tx, site)).intents, call, RESUME_STEP, "resume", by);
+			const item = was === undefined ? now : { ...now, state: was };
+			await checkedTransitionIn(tx, site, writing, item, "resume", by, agentName);
+			return item;
+		});
+		// One line, as the flat path posts it (#604), naming who resumed it: never the holder, which does not change.
+		const whoDid = by.kind === "agent" ? `${agentName(by.agentId)}, in conversation ${by.conversationId}` : "the person";
+		await step(site, RESUME_STEP, "issue.comment", (intent) => ({ number: id, role: "resume", by: copy(by), body: compose(site.target.project, by, `Resumed by ${whoDid}.`, intent), summary: `commenting on #${id}` }), {
+			after: async (outcome) => {
+				touched = true;
+				if ("error" in outcome) throw outcome.error;
+				posted = true;
+				return outcome.result;
+			},
+		});
+		changed = (await checkedLabelsChanged(step, site, PAUSE_LABELS, id, { state: "in_progress", tier: "unchanged", extra: [] })) === "changed";
+		const item = workTransition(before, id, "resume", by, {}, Date.now());
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: before!, item }, { item }), call);
+		await readCheckedSoon(site);
+		return copy(item);
+	} catch (error) {
+		throw pausedPartly(error, site.target.list, id, { touched, posted, claimed: labelled.claimed, changed }, "the resume comment");
+	}
+}
+
 /**
  * The read side of a checked list's backend (P4b1), no caller yet: `list` and `show` on the exact list the target names,
  * as it is bound now, never the project's top repository. The target is resolved again and must name the same owner;
@@ -1501,9 +1911,9 @@ async function checkedEdit(site: GithubListSite, id: number | null, by: Who, arg
  * `show` reads the exact issue (`checkedIssue`) and publishes nothing, so a late read never lands over a newer or absent
  * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
  * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
- * through `show`, so no stale row decides one. A note (`checkedNote`) and an edit (`checkedEdit`) are made under
- * `writing` alone; every other write, finishing and assignment come later, and are refused here with no check or read,
- * as a note or an edit is without `writing`.
+ * through `show`, so no stale row decides one. A note (`checkedNote`), an edit (`checkedEdit`), a classify
+ * (`checkedClassify`), a wait and a block (`checkedPause`) and a resume (`checkedResume`) are made under `writing` alone; every other write, finishing
+ * and assignment come later, and are refused here with no check or read, as each of those is without `writing`.
  */
 function githubListBackend(writing?: GithubListWriting): WorkBackend {
 	const siteOf = async (target: WorkListTarget) => {
@@ -1544,8 +1954,11 @@ function githubListBackend(writing?: GithubListWriting): WorkBackend {
 			return answer(site, (current) => issueItem(issue, ledgerOf(current).intents));
 		},
 		apply: async (target, action, id, by, args) => {
-			if ((action !== "note" && action !== "edit") || typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
-			return (action === "note" ? checkedNote : checkedEdit)(await siteOf(target), id, by, args, writing);
+			if (typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
+			if (action === "wait" || action === "block") return checkedPause(await siteOf(target), id, action, by, args, writing);
+			if (action === "resume") return checkedResume(await siteOf(target), id, by, args, writing);
+			if (action !== "note" && action !== "edit" && action !== "classify") throw new Error(CHECKED_READ_ONLY);
+			return (action === "note" ? checkedNote : action === "edit" ? checkedEdit : checkedClassify)(await siteOf(target), id, by, args, writing);
 		},
 	};
 }
@@ -1719,6 +2132,18 @@ export function openObservation(issues: unknown, pulls: unknown): OpenObservatio
 		}
 	}
 	return Object.freeze({ items: Object.freeze(items), labels: whole });
+}
+
+/**
+ * A checked issue's label names as gh gave them, or undefined when they may not be all of them: not a list, as many as
+ * gh asks for (`LABELS_SEEN`, perhaps cut short), or a name that is empty, not text or given twice. A label not in an
+ * answer like that may still be on the issue, so no delta is made from it and no absence proved by it (P4c3).
+ */
+function checkedLabelNames(labels: unknown): readonly string[] | undefined {
+	if (!Array.isArray(labels) || labels.length >= LABELS_SEEN) return undefined;
+	const names = (labels as unknown[]).map((label) => (label as { name?: unknown } | null)?.name);
+	if (names.some((name) => typeof name !== "string" || name === "") || new Set(names).size !== names.length) return undefined;
+	return names as string[];
 }
 
 function labelIds(labels: unknown): readonly string[] | undefined {
@@ -2099,7 +2524,7 @@ function listingWords(name: string, listing: Listing | undefined, status: Listin
 
 // ---- Writes and their intents
 
-type WriteKind = "issue.create" | "issue.comment" | "issue.labels" | "issue.edit" | "issue.close" | "issue.reopen" | "pr.create" | "pr.comment" | "pr.edit" | "pr.merge";
+type WriteKind = "issue.create" | "issue.comment" | "issue.labels" | "issue.edit" | "issue.close" | "issue.reopen" | "pr.create" | "pr.comment" | "pr.edit" | "pr.merge" | "label.create";
 const CREATING = new Set<WriteKind>(["issue.create", "issue.comment", "pr.create", "pr.comment"]);
 type WriteCheck = (tx: Tx, entry: GithubEntry) => Promise<void>;
 
@@ -2179,6 +2604,13 @@ async function perform(site: JournalSite, kind: WriteKind, args: Record<string, 
 		case "pr.merge":
 			await change(["pr", "merge", n, ...repo, "--merge"]);
 			return {};
+		case "label.create": {
+			// A checked list's own make of one of pi²'s labels, exactly as its table gives it, and never with --force.
+			const label = isChecked(site) ? pi2Label(args.name) : undefined;
+			if (label === undefined || args.color !== label.color || args.description !== label.description) throw new TypeError("pi² makes only its own labels.");
+			await change(["label", "create", label.name, ...repo, "--color", label.color, "--description", label.description]);
+			return {};
+		}
 	}
 }
 
@@ -2225,6 +2657,13 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 			if (isChecked(site) && (typeof now.title !== "string" || (now.body !== null && typeof now.body !== "string"))) throw new GhOutputError("GitHub did not give the pull request's title and body.");
 			return now.title === args.title && (now.body ?? "") === args.body ? { result: {} } : undefined;
 		}
+		case "label.create": {
+			// Only the exact name confirms: a clash, an answer cut short without it, or none at all never does.
+			const label = pi2Label(args.name);
+			if (label === undefined) return undefined;
+			const [told] = labelStandings(await gh(["label", "list", ...repo, "--limit", String(LABELS_ASKED), "--json", "name"], cwd), [label.name]);
+			return told?.standing === "present" ? { result: {} } : undefined;
+		}
 		case "pr.merge": {
 			const { state } = json<{ state: string }>(await gh(["pr", "view", String(args.number), ...repo, "--json", "state"], cwd));
 			if (isChecked(site) && !["OPEN", "CLOSED", "MERGED"].includes(state?.toUpperCase())) throw new GhOutputError("GitHub did not give the pull request's state.");
@@ -2234,7 +2673,7 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 			const issue = json<GhIssue>(await gh(["issue", "view", String(args.number), ...repo, "--json", "title,body,state,stateReason,labels"], cwd));
 			const closed = issue.state.toUpperCase() === "CLOSED";
 			if (isChecked(site) && (!closed && issue.state.toUpperCase() !== "OPEN"
-				|| intent.action === "issue.labels" && (!Array.isArray(issue.labels) || issue.labels.some((label) => typeof label?.name !== "string"))
+				|| intent.action === "issue.labels" && checkedLabelNames(issue.labels) === undefined
 				|| intent.action === "issue.edit" && (typeof issue.title !== "string" || (issue.body !== null && typeof issue.body !== "string"))
 				|| intent.action === "issue.close" && closed && typeof issue.stateReason !== "string")) throw new GhOutputError("GitHub did not give the issue's current state.");
 			const labels = (issue.labels ?? []).map((label) => label.name);
@@ -2609,7 +3048,25 @@ type GithubCallClaims = { call: string; site: string; steps: Record<string, Writ
 const GithubCall = defineDoc<GithubCallClaims>({ kind: "pi2.githubCall", version: 1, scope: "task", initial: () => ({ call: "", site: "", steps: {} }), checkpointWhen: () => true });
 const callSiteOf = (site: GithubListSite) => createHash("sha256").update(JSON.stringify(["pi2.github.callSite", 1, bindingOf(site).key])).digest("hex");
 const STEP_NAME = /^[a-z][a-z0-9_.:-]{0,63}$/;
-type CheckedStep = (site: GithubListSite, name: string, kind: WriteKind, args: (id: string) => Record<string, unknown>) => Promise<unknown>;
+/**
+ * What one step may ask of `checkedRun` besides its write (P4c2). `reprove`: the call's authority again in this step's
+ * own admission and its dispatch's last guard, even after the invocation admitted another step. `before`: run only
+ * when the step is about to be admitted anew, after its claim was looked for; it may stop the invocation by throwing,
+ * or answer in the step's place with nothing admitted. `after`: given how the step's write went, dispatched or
+ * observed, its answer is the step's, and what it throws stops the invocation.
+ */
+type StepHooks = Readonly<{
+	reprove?: true;
+	before?: () => Promise<{ answer: unknown } | undefined>;
+	after?: (outcome: Readonly<{ observed: boolean; result: unknown } | { observed: boolean; error: unknown }>) => Promise<unknown>;
+}>;
+/**
+ * A step, and `claimed` (P4c3): whether this call claimed step `name` already, in this invocation or an earlier one, with
+ * the intent it recorded if the list's ledger still has it. Read in one commit on the step's pinned binding, in the
+ * invocation's turn, so a step that decides from the issue as it is now can first see the operation it admitted before.
+ */
+type StepCall = (site: GithubListSite, name: string, kind: WriteKind, args: (id: string) => Record<string, unknown>, hooks?: StepHooks) => Promise<unknown>;
+type CheckedStep = StepCall & Readonly<{ claimed: (site: GithubListSite, name: string, kind: WriteKind) => Promise<Readonly<{ claimed: boolean; intent?: Intent }>> }>;
 
 /**
  * One invocation of a checked call: its steps, one at a time. Without a `call` (the person's own action) the
@@ -2618,7 +3075,8 @@ type CheckedStep = (site: GithubListSite, name: string, kind: WriteKind, args: (
  * the intent it recorded: never dispatched again, never made again from new arguments, and a missing or mismatched
  * record, a miss or an uncertain look stops the invocation. A step newly admitted here may dispatch once.
  * `authority` is checked again before the first new admission of every invocation, a resumed one too, and in that
- * dispatch's last guard; a later new step of the same invocation needs the live binding its call is pinned to. An
+ * dispatch's last guard; a later new step of the same invocation needs the live binding its call is pinned to, and the
+ * authority again only if it asks to (`reprove`, as a label's make does). An
  * earlier invocation's steps, and an admission that failed or rolled back, never stand in for that check. Any error
  * ends the invocation: what follows is refused with the same error, and nothing is tried again.
  */
@@ -2633,7 +3091,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 		checkedFolder((await checkListBindingIn(tx, site)).cwd);
 		return { claims, at, claimed: Object.hasOwn(steps, name) };
 	};
-	const step: CheckedStep = async (site, name, kind, make) => {
+	const step: StepCall = async (site, name, kind, make, hooks) => {
 		if (typeof name !== "string" || !STEP_NAME.test(name)) throw new GithubListRefusal(site?.target?.list);
 		const keys = keysOf(site, seed), id = keys.step(name);
 		const args: Record<string, unknown> = { ...make(id), call: keys.call };
@@ -2650,8 +3108,15 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 			});
 			return writeChecked(site, id, kind, args); // With no check, a record gone meanwhile is refused, never made.
 		};
-		if ((await commit((tx) => pinnedIn(tx, site, name, kind))).claimed) return observe();
-		const check: WriteCheck = authorized ? live : async (tx, entry) => { await authority(tx); await live(tx, entry); };
+		const settle = async (observed: boolean, made: () => Promise<unknown>) => {
+			const after = hooks?.after;
+			if (after === undefined) return made();
+			return after(await made().then((result) => ({ observed, result }), (error: unknown) => ({ observed, error })));
+		};
+		if ((await commit((tx) => pinnedIn(tx, site, name, kind))).claimed) return settle(true, observe);
+		const early = await hooks?.before?.();
+		if (early !== undefined) return early.answer;
+		const check: WriteCheck = authorized && hooks?.reprove !== true ? live : async (tx, entry) => { await authority(tx); await live(tx, entry); };
 		const claim = async (tx: Tx) => {
 			const { claims, at, claimed } = await pinnedIn(tx, site, name, kind);
 			if (claimed) return false;
@@ -2665,26 +3130,36 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 		const ticket = await admitGithubWriteIn(site, id, kind, args, check, claim);
 		try {
 			// A replay is never dispatched from here: one not admitted now is observed as a claimed step is.
-			if (!ticket.admitted) return await observe();
+			if (!ticket.admitted) return await settle(true, observe);
 			authorized = true;
 			// In memory only once its commit holds, as the task's claim is.
 			if (call === undefined) Object.assign(held, { site: callSiteOf(site), steps: { ...held.steps, [name]: kind } });
-			return await ticket.dispatch();
+			return await settle(false, ticket.dispatch);
 		} finally { ticket.abandon(); }
 	};
-	return (...args) => {
+	const queued = <T>(run: () => Promise<T>): Promise<T> => {
 		const next = queue.then(() => {
 			if (stopped !== undefined) throw stopped.error;
-			return step(...args).catch((error: unknown) => { stopped = { error }; throw error; });
+			return run().catch((error: unknown) => { stopped = { error }; throw error; });
 		});
 		queue = next.catch(() => {});
 		return next;
 	};
+	const claimed = (site: GithubListSite, name: string, kind: WriteKind) => queued(async () => {
+		if (typeof name !== "string" || !STEP_NAME.test(name)) throw new GithubListRefusal(site?.target?.list);
+		const id = keysOf(site, seed).step(name);
+		return commit(async (tx) => {
+			const { claimed } = await pinnedIn(tx, site, name, kind);
+			const intent = intentOf(entryOf(await githubIn(tx), site), site, id);
+			return Object.freeze({ claimed: claimed || intent !== undefined, ...(intent === undefined ? {} : { intent: copy(intent) }) });
+		});
+	});
+	return Object.assign((...args: Parameters<typeof step>) => queued(() => step(...args)), { claimed });
 }
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged };
 
 type ReconcileMode = "active" | "observation";
 
@@ -2724,6 +3199,205 @@ async function ensureLabels(project: Project): Promise<void> {
 		if (!have.has(label)) await gh(["label", "create", label, "--repo", name, "--color", color, "--description", description, "--force"], cwd, true);
 	}
 	labelled.add(name);
+}
+
+// ---- A checked list's labels (P4c1 of #1377): the model, and the one read built for it
+//
+// `ensureLabels` above is the flat path's alone. It takes a first page of 200 as every label the repository has,
+// remembers a repository by its name for the engine's life, and makes with --force, which restyles a label of the same
+// name made meanwhile. None of that carries over to a checked list. The read below is built, the make after it
+// (P4c2, below the read), and an issue's labels changed after that (P4c3, below the make), none with a caller yet:
+// - Admission. A label is made only as one step of the call's `checkedRun`, under the owner's check in that step's
+//   admission and again before its dispatch, and only for a name this read found `absent` on the exact binding in the
+//   same invocation. An issue's labels change, as a later step, only once every name it adds was found `present` or
+//   made in that invocation; a name `clash`ing or `unknown` stops the action and says so, writing nothing more.
+// - No silent overwrite. Made without --force: GitHub refusing because the name exists is its answer, and the label
+//   stays as its owner made it, colour and description too. A label `present` is used as it is, never restyled. One
+//   that `clash`es (GitHub has the name spelt otherwise, which it takes as the same) is neither made nor used.
+// - Absence is inconclusive unless the read was whole. `absent` only from an answer shorter than what was asked for,
+//   from the exact binding checked before and after the read; an answer as long as the limit may be cut short, so a
+//   name not in it is `unknown`. A failed or malformed read throws: no name is told at all. Only `absent` admits a make.
+//   Names are opaque: never trimmed or normalised, compared exactly; lower case only to see a clash, never a match.
+// - Same task replay. A make is a state write, found again by this read: a call run again observes its recorded step
+//   through `writeChecked`, done when the name is present, and otherwise stops unconfirmed, never sending it again or
+//   making it from arguments made anew, as every checked step does. A refusal that the name exists is read again here.
+// - Scope drift. Nothing is kept between reads, by repository name or anything else: every action reads again on its
+//   own binding, and one changed before or during the read gives no answer (`GithubListRefusal`). The binding is the
+//   project, owner, list, the repository's spelling and the folders; GitHub's stable repository id waits for piece 16.
+// - Authority, step by step. This read needs only the live binding: it writes, publishes and keeps nothing, so the
+//   owner's check is not asked here. The make and the issue's change are each admitted under the owner's `checkIn` in
+//   their admission commit and checked again in their dispatch's last guard (`checkedRun`'s `authority`), and staged
+//   with the call's receipt (`checkedAppliedIn`) only after GitHub confirmed them.
+
+/** What a checked read says of one wanted label: `absent` only from a whole answer; see the model above. */
+type LabelStanding = "present" | "absent" | "clash" | "unknown";
+/** How many labels a checked read asks for. An answer this long may have been cut short, and tells no absence. */
+const LABELS_ASKED = 1000;
+
+/**
+ * Whether each of `names` stands on a checked list's repository now: one `gh label list` by the list's own repository
+ * from its own folder, with the binding checked before the read and again after it, and nothing written, published or
+ * remembered. No caller yet. A failure, a binding changed meanwhile or an answer that is not a list of distinct names
+ * throws, so that no name is ever told absent from a read that did not answer whole.
+ */
+async function checkedLabels(site: GithubListSite, names: readonly string[]): Promise<readonly Readonly<{ name: string; standing: LabelStanding }>[]> {
+	if (!Array.isArray(names) || names.length === 0 || names.some((name) => typeof name !== "string" || name === "") || new Set(names).size !== names.length) {
+		throw new TypeError("The labels to look for must be distinct names, at least one.");
+	}
+	const wanted = [...names];
+	const current = await inListBinding(site, (current) => current);
+	const read = await (async () => gh(["label", "list", "--repo", repoName(current.repository), "--limit", String(LABELS_ASKED), "--json", "name"], checkedFolder(current.cwd)))()
+		.then((out) => ({ out }), (error: unknown) => ({ error }));
+	await inListBinding(site, () => {});
+	if ("error" in read) throw read.error;
+	return labelStandings(read.out, wanted);
+}
+
+/** `wanted`'s standings in one `gh label list` answer, as the model above tells them; an answer it cannot read throws. */
+function labelStandings(out: string, wanted: readonly string[]): readonly Readonly<{ name: string; standing: LabelStanding }>[] {
+	const answer = json<unknown>(out);
+	const have = Array.isArray(answer) ? answer.map((label) => (label as { name?: unknown } | null)?.name) : undefined;
+	if (have === undefined || have.some((name) => typeof name !== "string" || name === "") || new Set(have).size !== have.length) {
+		throw new GhOutputError("GitHub did not give the repository's labels.");
+	}
+	const whole = have.length < LABELS_ASKED;
+	const exact = new Set(have as string[]);
+	const folded = new Set((have as string[]).map((name) => name.toLowerCase()));
+	return Object.freeze(wanted.map((name) => {
+		const standing: LabelStanding = exact.has(name) ? "present" : folded.has(name.toLowerCase()) ? "clash" : whole ? "absent" : "unknown";
+		return Object.freeze({ name, standing });
+	}));
+}
+
+// ---- Making one of pi²'s labels on a checked list (P4c2 of #1377): inert, private, no caller
+//
+// One step of a call's `checkedRun`, for one of the labels scripts/issue makes, by its exact name, colour and
+// description from the tables above: never a name, colour or command given by a caller. Never with --force, and never
+// an edit: a label GitHub has is left as its owner made it.
+// - First admission. Only once a read of this very invocation (`checkedLabels`, on the step's own site) found the name
+//   `absent`; `present` uses it as it is and admits nothing; `clash` or `unknown` stops the invocation, writing nothing.
+// - Authority. The step reproves the call's `authority` in its own admission commit and in its dispatch's last guard,
+//   even when the invocation admitted another step under it before (`reprove`).
+// - A claim is observed, never read past. A call that claimed the step before (in this invocation's race, or an
+//   earlier one, restarted or not) observes its recorded intent first, even if the label is there now, and is then read
+//   again: a label it confirmed that is gone since stops the invocation, never made again and never taken as there.
+// - A refusal (GitHub's own answer, as when another made the name meanwhile) is read again: there exactly, it is used as
+//   whoever made it left it; otherwise the refusal stands. A dispatch whose answer is lost stops unconfirmed.
+// - Reconciling (`look`) confirms a pending make only from the exact name in a whole or partial answer: a clash, an
+//   answer cut short without it, or no answer never confirms, and nothing is sent again.
+
+const PI2_LABELS: Readonly<Record<string, Readonly<{ color: string; description: string }>>> = Object.freeze({ ...AGENT_LABEL, ...STATUS_LABELS, ...TIER_LABELS });
+const LABEL_STEP = "label:";
+
+/** The make of one of pi²'s labels, exactly as the tables give it, or undefined: nothing else is ever sent. */
+function pi2Label(name: unknown): Readonly<{ name: string; color: string; description: string }> | undefined {
+	if (typeof name !== "string" || !Object.hasOwn(PI2_LABELS, name)) return undefined;
+	const { color, description } = PI2_LABELS[name]!;
+	return { name, color, description };
+}
+
+const labelWords = (name: string, site: GithubListSite, why: "clash" | "unknown" | "gone") => {
+	const where = repoName(site.repository);
+	if (why === "clash") return `${where} has a label spelt otherwise than “${name}”, which GitHub takes as the same: pi² neither makes nor uses it. Rename it first.`;
+	if (why === "unknown") return `pi² could not tell whether ${where} has the label “${name}”: it has more labels than pi² reads. Make it by hand first.`;
+	return `The label “${name}” pi² made on ${where} is not there now. Look at the repository before trying again.`;
+};
+
+/**
+ * One of pi²'s labels on a checked list, made by `step` (the call's `checkedRun`) when this invocation's read finds it
+ * absent: "made" only when this invocation's own make was answered by GitHub, "present" when the label is there
+ * otherwise (found before any make, after a refusal, or by observing the call's claimed make), as it is.
+ */
+async function checkedLabelMade(step: CheckedStep, site: GithubListSite, name: string): Promise<"made" | "present"> {
+	const label = pi2Label(name);
+	if (label === undefined) throw new TypeError("pi² makes only its own labels.");
+	const standing = async () => (await checkedLabels(site, [label.name]))[0]!.standing;
+	return await step(site, `${LABEL_STEP}${label.name.replaceAll(" ", "-")}`, "label.create", () => ({ ...label, summary: `making the label “${label.name}”` }), {
+		reprove: true,
+		before: async () => {
+			const now = await standing();
+			if (now === "present") return { answer: "present" };
+			if (now !== "absent") throw new Error(labelWords(label.name, site, now));
+			return undefined;
+		},
+		after: async (outcome) => {
+			if ("result" in outcome && !outcome.observed) return "made";
+			if ("error" in outcome && (outcome.observed || !(outcome.error instanceof GhError && outcome.error.kind === "refused"))) throw outcome.error;
+			const now = await standing();
+			if (now === "present") return "present";
+			if ("error" in outcome) throw outcome.error;
+			throw new Error(labelWords(label.name, site, now === "absent" ? "gone" : now));
+		},
+	}) as "made" | "present";
+}
+
+// ---- Changing an exact issue's labels on a checked list (P4c3 of #1377): inert, private, no caller
+//
+// One step of a call's `checkedRun`, `issue.labels` on one exact issue, for the labels that make it read as a state and
+// tier (`labelChange`, the flat path's rule) and `agent`: never a label a caller names otherwise, so the labels pi² does
+// not keep are never touched, and it adds and takes off only by name (`--add-label`, `--remove-label`), never a set.
+// - What is asked is pinned. The intent records the issue's number and what was asked (`want`), with the delta read
+//   from the issue whole and exact (`checkedIssue`) at the first admission: the step's identity is the call's step name,
+//   never a delta that can change.
+// - A claim first, then a no-op. A call that claimed the step before (this invocation or an earlier one, restarted or
+//   not) observes its recorded intent by its own number, `want` and delta, even when the issue now reads as asked
+//   (its own change, landed with its answer lost): a delta made again now would be empty, and is never evidence of
+//   what was admitted. A record gone, or one for another number or `want`, stops unconfirmed, with nothing sent. Only
+//   a step with no claim reads the issue, and an empty delta then writes nothing and admits nothing.
+// - Labels before the change. Each name the delta adds is made or found first as P4c2 makes it (`checkedLabelMade`,
+//   in the same invocation), so a clash, a name not told absent or a make in doubt stops before the change.
+// - Authority. The change reproves the call's authority in its own admission commit and in its dispatch's last guard,
+//   as a make does (`reprove`). Nothing is tried again: a refusal, a lost answer or a binding changed ends the
+//   invocation, and `look` confirms a pending change only when every name added is there and none taken off is.
+// - Whole label sets only. gh gives an issue's first 100 labels and does not say whether there were more, so an answer
+//   of 100, or one with an empty or repeated name, tells nothing (`checkedLabelNames`): no delta or no-op is made from
+//   it, and `look` takes no absence in it as a removal done, in a call run again and in reconciling alike.
+
+const LABELS_STEP = "labels:";
+const LABELS_NAME = /^[a-z][a-z0-9-]{0,40}$/;
+const WORK_STATES: ReadonlySet<unknown> = new Set<WorkState>(["open", "in_progress", "waiting", "blocked", "done", "dropped"]);
+
+/** What a label change is asked to make an issue read as: a state (null leaves the status labels), a tier ("unchanged" leaves them), and `agent`. */
+type LabelWant = Readonly<{ state: WorkState | null; tier: WorkItem["tier"] | "unchanged"; extra: readonly string[] }>;
+
+/** `want` checked and made in one fixed shape, as it is recorded and compared; anything else throws. */
+function labelWant(want: unknown): LabelWant {
+	const { state = null, tier = "unchanged", extra = [] } = (typeof want === "object" && want !== null ? want : {}) as Record<string, unknown>;
+	const tierOk = tier === null || tier === "unchanged" || (typeof tier === "number" && Object.hasOwn(TIER_LABELS, tierLabel(tier as WorkTier)));
+	const extraOk = Array.isArray(extra) && extra.every((name) => typeof name === "string" && Object.hasOwn(AGENT_LABEL, name)) && new Set(extra).size === extra.length;
+	if (typeof want !== "object" || want === null || (state !== null && !WORK_STATES.has(state)) || !tierOk || !extraOk) throw new TypeError("pi² changes only its own labels.");
+	return { state: state as WorkState | null, tier: tier as LabelWant["tier"], extra: [...(extra as string[])] };
+}
+
+/**
+ * Change issue `number`'s labels on a checked list, as `want` asks, by `step` (the call's `checkedRun`), as the step
+ * `labels:<name>`: "changed" once GitHub confirmed this call's change, now or as the call recorded it before;
+ * "unchanged" when no claim was found and the issue already reads as asked, with nothing admitted or written.
+ */
+async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, name: string, number: number, want: unknown): Promise<"changed" | "unchanged"> {
+	const asked = labelWant(want);
+	if (typeof name !== "string" || !LABELS_NAME.test(name)) throw new TypeError("A label change needs a step name of its own.");
+	if (!Number.isSafeInteger(number) || number < 1) throw unknownItem(Number(number));
+	const stepName = `${LABELS_STEP}${name}`;
+	const pinned = (add: unknown, remove: unknown) => ({ number, want: copy(asked), add, remove, summary: `labelling #${number}` });
+	const prior = await step.claimed(site, stepName, "issue.labels");
+	if (prior.claimed) {
+		// The recorded change, as it was admitted, or none that any record matches: observed, never sent again.
+		const was = prior.intent?.args;
+		const same = was !== undefined && was.number === number && JSON.stringify(was.want) === JSON.stringify(asked);
+		const args = same ? pinned(was.add, was.remove) : pinned(null, null);
+		await step(site, stepName, "issue.labels", () => args);
+		return "changed";
+	}
+	const issue = await checkedIssue(site, number);
+	// Only a whole answer tells what the issue has: a status label past gh's first page could make a false no-op or delta.
+	const have = checkedLabelNames(issue.labels);
+	if (have === undefined) throw new GhOutputError("GitHub did not give the issue's labels whole: pi² changes them only when it can read them all.");
+	const { add, remove } = labelChange([...have], asked.state, asked.tier === "unchanged" ? undefined : asked.tier, [...asked.extra]);
+	if (add.length === 0 && remove.length === 0) return "unchanged";
+	for (const label of add) await checkedLabelMade(step, site, label);
+	await step(site, stepName, "issue.labels", () => pinned(add, remove), { reprove: true });
+	return "changed";
 }
 
 // ---- Work on GitHub: one row of the table (3.11) as writes
