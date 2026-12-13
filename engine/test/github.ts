@@ -2301,8 +2301,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					reply = JSON.stringify(out);
 				}
 				else if (admission === "make-label") {
-					// One of pi²'s labels made on a checked list (P4c2): one invocation of a task's call, its steps in turn.
-					const task = args.task, call = { api: { taskId: task, callId: seed }, context };
+					// One of pi²'s labels made on a checked list (P4c2), or an issue's labels changed (P4c3): one invocation of a
+					// task's call, its steps in turn, or the person's own action with no call.
+					const task = args.task, call = args.person ? undefined : { api: { taskId: task, callId: seed }, context };
 					let checks = 0;
 					const authority = async tx => { const at = ++checks; if (args.deny === at) throw new Error("not public: narrowed"); };
 					const step = checkedWrites.run(call, authority), out = [];
@@ -2317,7 +2318,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					};
 					for (const one of args.steps) {
 						if (one.after !== undefined) globalThis.afterGh = async (argv) => {
-							if (argv?.[0] !== "label" || argv?.[1] !== one.after.on) return;
+							if (argv?.[0] !== (one.after.group ?? "label") || argv?.[1] !== one.after.on) return;
 							globalThis.afterGh = undefined;
 							if (one.after.drift) await drift();
 							else if (one.after.theirs) theirs(one.after.theirs);
@@ -2325,7 +2326,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						};
 						try {
 							const at = await harness.commit(tx => resolveGithubListIn(tx, projectId, one.list ?? list), context);
-							out.push(one.label !== undefined ? await checkedWrites.makeLabel(step, at, one.label) : await step(at, one.name, one.action, () => one.args));
+							out.push(one.labels !== undefined ? await checkedWrites.changeLabels(step, at, one.labels.name ?? "status", one.labels.number ?? 7, one.labels.want)
+								: one.label !== undefined ? await checkedWrites.makeLabel(step, at, one.label) : await step(at, one.name, one.action, () => one.args));
 						} catch (error) { out.push("refused: " + error.message); }
 						finally { globalThis.afterGh = undefined; }
 					}
@@ -3361,6 +3363,144 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.ok(calls().slice(first).every(({ args }) => !args.includes("--force") && (args[0] !== "label" || args[1] === "list" || args[1] === "create")), "never --force, never a label edited or deleted");
 			assert.equal(JSON.stringify((await journal()).projects), flatBefore, "the project's own ledger is untouched");
 			step("checked label makes never force or change a label, and leave the flat ledger alone");
+		}
+
+		{
+			// An exact issue's labels changed on a checked list (P4c3), in the writer's process: no caller in the engine yet.
+			type Changed = { out: unknown[]; checks: number; claims: Record<string, string> | null };
+			const tasks = new Map<string, number>();
+			const taskOf = async (seed: string) => {
+				if (!tasks.has(seed)) tasks.set(seed, Number(await commit((tx) => tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }))));
+				return tasks.get(seed)!;
+			};
+			const change = async (seed: string, steps: object[], more: object = {}) =>
+				JSON.parse(String(await writeResult("label.make", { steps, ...more, task: await taskOf(seed) }, seed, "make-label"))) as Changed;
+			const labels = (want: object, more: object = {}) => ({ labels: { want, ...more } });
+			const labelList = ["label", "list", "--repo", bName, "--limit", "1000", "--json", "name"];
+			const view = ["issue", "view", "7", "--repo", bName, "--json", issueFields];
+			const looked = ["issue", "view", "7", "--repo", bName, "--json", "title,body,state,stateReason,labels"];
+			const edit = (add: string[], remove: string[]) => ["issue", "edit", "7", "--repo", bName, ...(add.length === 0 ? [] : ["--add-label", add.join(",")]), ...(remove.length === 0 ? [] : ["--remove-label", remove.join(",")])];
+			const ran = (since: number) => calls().slice(since).map(({ args, cwd }) => [args, cwd]);
+			const only = (...argv: string[][]) => argv.map((args) => [args, ownerFolder]);
+			const named = (...names: string[]) => names.map((name) => ({ name, color: "ededed", description: "Theirs" }));
+			const setRepoLabels = (...names: string[]) => changeStandIn((whole) => { whole.repos[bName].labels = named(...names); });
+			const setIssueLabels = (...names: string[]) => changeStandIn((whole) => { whole.repos[bName].issues.find((one: { number: number }) => one.number === 7).labels = names.map((name) => ({ name })); });
+			const issueLabels = () => repos()[bName]!.issues.find((one: { number: number }) => one.number === 7).labels.map(({ name }: { name: string }) => name);
+			const intentFor = async (seed: string, name = "status") => (await bEntry())?.intents[intentId(seed, `labels:${name}`)];
+			const everyLabel = ["agent", "bug", "backlog", "in progress", "blocked", "tier 2", "tier 3"];
+			const unconfirmed = "refused: pi² could not tell whether GitHub took this (labelling #7). Look at the repository before trying again.";
+			const bSaved = JSON.stringify(repos()[bName]), ledger = new Set(Object.keys((await bEntry())!.intents));
+			const flatBefore = JSON.stringify((await journal()).projects), first = calls().length;
+			let out: Changed;
+			try {
+				setRepoLabels(...everyLabel);
+				setIssueLabels("bug", "in progress");
+				from = calls().length;
+				out = await change("labels-own", [labels({ extra: ["bug"] }), labels({ extra: ["agent", "agent"] }), labels({ state: "shipped" }), labels({ tier: 5 }), labels({ tier: "2" }),
+					{ labels: { want: null } }, labels({ state: "open" }, { name: "Status" }), labels({ state: "open" }, { number: 0 })]);
+				assert.deepEqual([out.out, out.checks, out.claims, ran(from)], [[...Array(6).fill("refused: pi² changes only its own labels."), "refused: A label change needs a step name of its own.", "refused: Unknown work item: #0"], 0, null, []]);
+				step("a label change asks only for pi²'s own labels, by a step name of its own and an issue's number: anything else starts no read, check or claim");
+
+				setIssueLabels("bug", "agent", "in progress");
+				from = calls().length;
+				out = await change("labels-noop", [labels({ state: "in_progress", extra: ["agent"] })]);
+				assert.deepEqual([out.out, out.checks, out.claims, ran(from)], [["unchanged"], 0, null, only(view)]);
+				assert.equal(await intentFor("labels-noop"), undefined);
+				step("an issue that already reads as asked, with no claim of the change, is read whole and left: nothing admitted, checked or written");
+
+				setRepoLabels("agent", "bug", "in progress", "tier 2", "tier 3");
+				setIssueLabels("bug", "in progress", "tier 3");
+				from = calls().length;
+				const asked = { state: "waiting", tier: 2, extra: ["agent"] };
+				out = await change("labels-changed", [labels(asked)]);
+				assert.deepEqual([out.out, out.checks, out.claims], [["changed"], 4, { "label:waiting": "label.create", "labels:status": "issue.labels" }],
+					"the make and the change each prove the call's authority at their admission and their send");
+				assert.deepEqual(ran(from), only(view, labelList, labelList, ["label", "create", "waiting", "--repo", bName, "--color", "c5def5", "--description", "Waiting on a decision or review"], labelList,
+					edit(["agent", "waiting", "tier 2"], ["in progress", "tier 3"])));
+				assert.deepEqual(issueLabels(), ["bug", "agent", "waiting", "tier 2"], "a label pi² does not keep is never touched");
+				const recorded = await intentFor("labels-changed");
+				assert.deepEqual([recorded?.state, recorded?.action, recorded?.args.number, recorded?.args.want, recorded?.args.add, recorded?.args.remove],
+					["done", "issue.labels", 7, { state: "waiting", tier: 2, extra: ["agent"] }, ["agent", "waiting", "tier 2"], ["in progress", "tier 3"]]);
+				step("a change adds only the labels it needs, each found or made first, and takes off only pi²'s own, by name, in one step pinned to the issue and what was asked");
+
+				from = calls().length;
+				out = await change("labels-changed", [labels(asked)]);
+				assert.deepEqual([out.out, out.checks, ran(from)], [["changed"], 0, []], "the claimed change is its record's, though a delta made now would be empty");
+				for (const other of [labels({ ...asked, state: "blocked" }), labels(asked, { number: 8 })]) {
+					out = await change("labels-changed", [other, labels(asked)]);
+					assert.deepEqual([out.out, out.checks], [[unconfirmed, unconfirmed], 0], "told by the record's own words, and the invocation stops");
+				}
+				assert.deepEqual(ran(from), [], "a call run again with other arguments observes nothing and sends nothing");
+				assert.deepEqual(issueLabels(), ["bug", "agent", "waiting", "tier 2"]);
+				step("the same task run again observes the change it recorded, by its own number and arguments, and never one made anew");
+
+				setRepoLabels(...everyLabel);
+				setIssueLabels("bug", "backlog");
+				from = calls().length;
+				out = await change("labels-lost", [{ ...labels({ state: "in_progress" }), after: { group: "issue", on: "edit" } }, labels({ state: "blocked" }, { name: "later" })]);
+				assert.equal(out.out.length, 2);
+				assert.match(String(out.out[0]), /^refused: GitHub did not answer clearly: the answer was lost$/);
+				assert.equal(out.out[1], out.out[0], "a change in doubt stops the invocation");
+				assert.deepEqual(ran(from), only(view, labelList, edit(["in progress"], ["backlog"])));
+				assert.equal((await intentFor("labels-lost"))?.state, "pending");
+				setIssueLabels("bug", "backlog");
+				from = calls().length;
+				out = await change("labels-lost", [labels({ state: "in_progress" })]);
+				assert.deepEqual([out.out, out.checks, ran(from)], [[unconfirmed], 0, only(looked)], "a claimed change not found is looked for, never sent again");
+				setIssueLabels("bug", "in progress");
+				from = calls().length;
+				out = await change("labels-lost", [labels({ state: "in_progress" })]);
+				assert.deepEqual([out.out, out.checks, ran(from)], [["changed"], 0, only(looked)], "found by its record, though the issue now reads as asked");
+				assert.equal((await intentFor("labels-lost"))?.state, "done");
+				assert.deepEqual(issueLabels(), ["bug", "in progress"]);
+				step("a change whose answer was lost is observed by the call run again, confirmed only once it holds, and never sent twice");
+
+				setIssueLabels("bug", "backlog");
+				from = calls().length;
+				out = await change("labels-deny-admit", [labels({ state: "blocked" })], { deny: 1 });
+				assert.deepEqual([out.out, out.checks, out.claims], [["refused: not public: narrowed"], 1, null]);
+				assert.equal(await intentFor("labels-deny-admit"), undefined);
+				out = await change("labels-deny-send", [labels({ state: "blocked" })], { deny: 2 });
+				assert.deepEqual([out.out, out.checks, out.claims], [[`refused: ${PERMISSION_CHANGED}`], 2, { "labels:status": "issue.labels" }]);
+				assert.deepEqual([(await intentFor("labels-deny-send"))?.state, (await intentFor("labels-deny-send"))?.result], ["unknown", { error: PERMISSION_CHANGED }]);
+				out = await change("labels-deny-send", [labels({ state: "blocked" })]);
+				assert.deepEqual([out.out, out.checks], [[unconfirmed], 0], "a send refused locally stays in doubt: looked for, never sent");
+				assert.deepEqual(ran(from), only(view, labelList, view, labelList, looked));
+				setRepoLabels("agent", "bug", "backlog", "Blocked");
+				from = calls().length;
+				out = await change("labels-clash", [labels({ state: "blocked" }), labels({ state: "open" }, { name: "later" })]);
+				const clash = `refused: ${bName} has a label spelt otherwise than “blocked”, which GitHub takes as the same: pi² neither makes nor uses it. Rename it first.`;
+				assert.deepEqual([out.out, out.checks, out.claims, ran(from)], [[clash, clash], 0, null, only(view, labelList)]);
+				assert.deepEqual(issueLabels(), ["bug", "backlog"]);
+				step("authority refused at the change's admission or its send, or a label it needs clashing, changes nothing; a refused send is never taken as done");
+
+				setRepoLabels(...everyLabel);
+				from = calls().length;
+				try { out = await change("labels-drift", [{ ...labels({ state: "blocked" }), after: { group: "issue", on: "view", drift: true } }]); }
+				finally { await setTeam((row) => { row.list = bRepo; }); }
+				assert.deepEqual([out.out, out.checks, out.claims, ran(from)], [[`refused: Unknown list: ${bList}`], 0, null, only(view)]);
+				out = await change("labels-changed", [{ ...labels(asked), list: aList }]);
+				assert.deepEqual([out.out, out.checks], [[`refused: Unknown list: ${aList}`], 0], "a call pinned to B changes nothing on A");
+				assert.deepEqual(ran(from), only(view));
+				assert.deepEqual(issueLabels(), ["bug", "backlog"]);
+				step("a binding changed during the issue's read, or another list than the call's, admits nothing");
+
+				from = calls().length;
+				out = await change("labels-person", [labels({ state: "blocked", tier: null })], { person: true });
+				assert.deepEqual([out.out, out.checks, out.claims], [["changed"], 2, null]);
+				assert.deepEqual(issueLabels(), ["bug", "blocked"]);
+				out = await change("labels-person", [labels({ state: "blocked", tier: null })], { person: true });
+				assert.deepEqual([out.out, out.checks, out.claims], [["unchanged"], 0, null], "the person's next action is a new one, and the issue reads as asked");
+				assert.deepEqual(ran(from), only(view, labelList, edit(["blocked"], ["backlog"]), view));
+				step("the person's own change, with no call, proves authority at its admission and send, and is not remembered past its invocation");
+			} finally {
+				changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); });
+				await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
+			}
+			assert.ok(calls().slice(first).every(({ args }) => !args.includes("--force") && (args[0] !== "issue" || args[1] !== "edit" || args.every((arg) => !["--title", "--body", "--label"].includes(arg)))),
+				"never --force, and an issue edited only by the labels it adds and takes off");
+			assert.equal(JSON.stringify((await journal()).projects), flatBefore, "the project's own ledger is untouched");
+			step("checked label changes leave unrelated labels and the flat ledger alone");
 		}
 
 		{

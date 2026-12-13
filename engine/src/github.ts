@@ -2458,7 +2458,13 @@ type StepHooks = Readonly<{
 	before?: () => Promise<{ answer: unknown } | undefined>;
 	after?: (outcome: Readonly<{ observed: boolean; result: unknown } | { observed: boolean; error: unknown }>) => Promise<unknown>;
 }>;
-type CheckedStep = (site: GithubListSite, name: string, kind: WriteKind, args: (id: string) => Record<string, unknown>, hooks?: StepHooks) => Promise<unknown>;
+/**
+ * A step, and `claimed` (P4c3): whether this call claimed step `name` already, in this invocation or an earlier one, with
+ * the intent it recorded if the list's ledger still has it. Read in one commit on the step's pinned binding, in the
+ * invocation's turn, so a step that decides from the issue as it is now can first see the operation it admitted before.
+ */
+type StepCall = (site: GithubListSite, name: string, kind: WriteKind, args: (id: string) => Record<string, unknown>, hooks?: StepHooks) => Promise<unknown>;
+type CheckedStep = StepCall & Readonly<{ claimed: (site: GithubListSite, name: string, kind: WriteKind) => Promise<Readonly<{ claimed: boolean; intent?: Intent }>> }>;
 
 /**
  * One invocation of a checked call: its steps, one at a time. Without a `call` (the person's own action) the
@@ -2483,7 +2489,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 		checkedFolder((await checkListBindingIn(tx, site)).cwd);
 		return { claims, at, claimed: Object.hasOwn(steps, name) };
 	};
-	const step: CheckedStep = async (site, name, kind, make, hooks) => {
+	const step: StepCall = async (site, name, kind, make, hooks) => {
 		if (typeof name !== "string" || !STEP_NAME.test(name)) throw new GithubListRefusal(site?.target?.list);
 		const keys = keysOf(site, seed), id = keys.step(name);
 		const args: Record<string, unknown> = { ...make(id), call: keys.call };
@@ -2529,19 +2535,29 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 			return await settle(false, ticket.dispatch);
 		} finally { ticket.abandon(); }
 	};
-	return (...args) => {
+	const queued = <T>(run: () => Promise<T>): Promise<T> => {
 		const next = queue.then(() => {
 			if (stopped !== undefined) throw stopped.error;
-			return step(...args).catch((error: unknown) => { stopped = { error }; throw error; });
+			return run().catch((error: unknown) => { stopped = { error }; throw error; });
 		});
 		queue = next.catch(() => {});
 		return next;
 	};
+	const claimed = (site: GithubListSite, name: string, kind: WriteKind) => queued(async () => {
+		if (typeof name !== "string" || !STEP_NAME.test(name)) throw new GithubListRefusal(site?.target?.list);
+		const id = keysOf(site, seed).step(name);
+		return commit(async (tx) => {
+			const { claimed } = await pinnedIn(tx, site, name, kind);
+			const intent = intentOf(entryOf(await githubIn(tx), site), site, id);
+			return Object.freeze({ claimed: claimed || intent !== undefined, ...(intent === undefined ? {} : { intent: copy(intent) }) });
+		});
+	});
+	return Object.assign((...args: Parameters<typeof step>) => queued(() => step(...args)), { claimed });
 }
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged };
 
 type ReconcileMode = "active" | "observation";
 
@@ -2587,8 +2603,8 @@ async function ensureLabels(project: Project): Promise<void> {
 //
 // `ensureLabels` above is the flat path's alone. It takes a first page of 200 as every label the repository has,
 // remembers a repository by its name for the engine's life, and makes with --force, which restyles a label of the same
-// name made meanwhile. None of that carries over to a checked list. The read below is built, and the make after it
-// (P4c2, below the read); changing an issue's labels is the model's, for P4c's later parts:
+// name made meanwhile. None of that carries over to a checked list. The read below is built, the make after it
+// (P4c2, below the read), and an issue's labels changed after that (P4c3, below the make), none with a caller yet:
 // - Admission. A label is made only as one step of the call's `checkedRun`, under the owner's check in that step's
 //   admission and again before its dispatch, and only for a name this read found `absent` on the exact binding in the
 //   same invocation. An issue's labels change, as a later step, only once every name it adds was found `present` or
@@ -2711,6 +2727,70 @@ async function checkedLabelMade(step: CheckedStep, site: GithubListSite, name: s
 			throw new Error(labelWords(label.name, site, now === "absent" ? "gone" : now));
 		},
 	}) as "made" | "present";
+}
+
+// ---- Changing an exact issue's labels on a checked list (P4c3 of #1377): inert, private, no caller
+//
+// One step of a call's `checkedRun`, `issue.labels` on one exact issue, for the labels that make it read as a state and
+// tier (`labelChange`, the flat path's rule) and `agent`: never a label a caller names otherwise, so the labels pi² does
+// not keep are never touched, and it adds and takes off only by name (`--add-label`, `--remove-label`), never a set.
+// - What is asked is pinned. The intent records the issue's number and what was asked (`want`), with the delta read
+//   from the issue whole and exact (`checkedIssue`) at the first admission: the step's identity is the call's step name,
+//   never a delta that can change.
+// - A claim first, then a no-op. A call that claimed the step before (this invocation or an earlier one, restarted or
+//   not) observes its recorded intent by its own number, `want` and delta, even when the issue now reads as asked
+//   (its own change, landed with its answer lost): a delta made again now would be empty, and is never evidence of
+//   what was admitted. A record gone, or one for another number or `want`, stops unconfirmed, with nothing sent. Only
+//   a step with no claim reads the issue, and an empty delta then writes nothing and admits nothing.
+// - Labels before the change. Each name the delta adds is made or found first as P4c2 makes it (`checkedLabelMade`,
+//   in the same invocation), so a clash, a name not told absent or a make in doubt stops before the change.
+// - Authority. The change reproves the call's authority in its own admission commit and in its dispatch's last guard,
+//   as a make does (`reprove`). Nothing is tried again: a refusal, a lost answer or a binding changed ends the
+//   invocation, and `look` confirms a pending change only when every name added is there and none taken off is.
+
+const LABELS_STEP = "labels:";
+const LABELS_NAME = /^[a-z][a-z0-9-]{0,40}$/;
+const WORK_STATES: ReadonlySet<unknown> = new Set<WorkState>(["open", "in_progress", "waiting", "blocked", "done", "dropped"]);
+
+/** What a label change is asked to make an issue read as: a state (null leaves the status labels), a tier ("unchanged" leaves them), and `agent`. */
+type LabelWant = Readonly<{ state: WorkState | null; tier: WorkItem["tier"] | "unchanged"; extra: readonly string[] }>;
+
+/** `want` checked and made in one fixed shape, as it is recorded and compared; anything else throws. */
+function labelWant(want: unknown): LabelWant {
+	const { state = null, tier = "unchanged", extra = [] } = (typeof want === "object" && want !== null ? want : {}) as Record<string, unknown>;
+	const tierOk = tier === null || tier === "unchanged" || (typeof tier === "number" && Object.hasOwn(TIER_LABELS, tierLabel(tier as WorkTier)));
+	const extraOk = Array.isArray(extra) && extra.every((name) => typeof name === "string" && Object.hasOwn(AGENT_LABEL, name)) && new Set(extra).size === extra.length;
+	if (typeof want !== "object" || want === null || (state !== null && !WORK_STATES.has(state)) || !tierOk || !extraOk) throw new TypeError("pi² changes only its own labels.");
+	return { state: state as WorkState | null, tier: tier as LabelWant["tier"], extra: [...(extra as string[])] };
+}
+
+/**
+ * Change issue `number`'s labels on a checked list, as `want` asks, by `step` (the call's `checkedRun`), as the step
+ * `labels:<name>`: "changed" once GitHub confirmed this call's change, now or as the call recorded it before;
+ * "unchanged" when no claim was found and the issue already reads as asked, with nothing admitted or written.
+ */
+async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, name: string, number: number, want: unknown): Promise<"changed" | "unchanged"> {
+	const asked = labelWant(want);
+	if (typeof name !== "string" || !LABELS_NAME.test(name)) throw new TypeError("A label change needs a step name of its own.");
+	if (!Number.isSafeInteger(number) || number < 1) throw unknownItem(Number(number));
+	const stepName = `${LABELS_STEP}${name}`;
+	const pinned = (add: unknown, remove: unknown) => ({ number, want: copy(asked), add, remove, summary: `labelling #${number}` });
+	const prior = await step.claimed(site, stepName, "issue.labels");
+	if (prior.claimed) {
+		// The recorded change, as it was admitted, or none that any record matches: observed, never sent again.
+		const was = prior.intent?.args;
+		const same = was !== undefined && was.number === number && JSON.stringify(was.want) === JSON.stringify(asked);
+		const args = same ? pinned(was.add, was.remove) : pinned(null, null);
+		await step(site, stepName, "issue.labels", () => args);
+		return "changed";
+	}
+	const issue = await checkedIssue(site, number);
+	if (!Array.isArray(issue.labels) || issue.labels.some((label) => typeof label?.name !== "string" || label.name === "")) throw new GhOutputError("GitHub did not give the issue's labels.");
+	const { add, remove } = labelChange(issue.labels.map((label) => label.name), asked.state, asked.tier === "unchanged" ? undefined : asked.tier, [...asked.extra]);
+	if (add.length === 0 && remove.length === 0) return "unchanged";
+	for (const label of add) await checkedLabelMade(step, site, label);
+	await step(site, stepName, "issue.labels", () => pinned(add, remove), { reprove: true });
+	return "changed";
 }
 
 // ---- Work on GitHub: one row of the table (3.11) as writes
