@@ -1157,6 +1157,49 @@ function checkedRows(current: GithubListSite): WorkItem[] | undefined {
 
 const CHECKED_READ_ONLY = "This team's GitHub work list cannot be changed here yet.";
 
+/** The caller's role on a checked list, as the list owner's own committed check found it: never from a call's arguments. */
+export type GithubListRole = Readonly<{ lead: boolean }>;
+
+/**
+ * What a checked list's writes will be made under (P4b2), inert until P4b3's note and edit and P7's owner supply it:
+ * nothing passes one yet, and `apply` refuses every write with or without it. `checkIn` is the owner's authority, the
+ * one trusted check of committed state (P7): run in each commit that decides a transition, and again in the commit that
+ * records the result, it throws to refuse and answers the caller's role, which alone decides the table's rows the
+ * orchestrator may make, never the project's top. `appliedIn` stages what the owner keeps of the result (its news, its
+ * record of changes) in that same commit as the call's receipt, so both land or neither does. `call` is the task's,
+ * as `checkedRun` takes it; without one there is no receipt to keep.
+ */
+export type GithubListWriting = Readonly<{
+	call?: Call;
+	checkIn: (tx: Tx) => Promise<GithubListRole>;
+	appliedIn?: (tx: Tx, site: GithubListSite, result: { before: WorkItem | null; item: WorkItem }) => Promise<void>;
+}>;
+
+/** The owner's role, run in this commit: anything but a literal true or false refuses, and nothing stands in for it. */
+async function checkedRoleIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined): Promise<boolean> {
+	if (typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
+	const role = await writing.checkIn(tx);
+	const lead = typeof role === "object" && role !== null ? role.lead : undefined;
+	if (lead !== true && lead !== false) throw new GithubListRefusal(site.target.list);
+	checkedFolder((await checkListBindingIn(tx, site)).cwd);
+	return lead;
+}
+
+/** The shared transition check on a checked list, under the role the owner's check gave in this commit (P4b3's). */
+async function checkedTransitionIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, item: WorkItem, action: WorkAction, by: Who, names?: (id: string) => string): Promise<void> {
+	const lead = await checkedRoleIn(tx, site, writing);
+	checkWorkTransition(site.target.project, item, action, by, names, lead);
+}
+
+/** A checked call's receipt and the owner's staging of its result, in one commit, after the owner's check again. */
+async function checkedAppliedIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, result: { before: WorkItem | null; item: WorkItem }, receipt: Parameters<typeof workReceipt>[2]): Promise<void> {
+	const call = writing?.call;
+	if (call === undefined) throw new Error(CHECKED_READ_ONLY);
+	await checkedRoleIn(tx, site, writing);
+	await checkedWorkReceiptIn(tx, site, call, receipt);
+	await writing?.appliedIn?.(tx, site, copy(result));
+}
+
 /**
  * The read side of a checked list's backend (P4b1), no caller yet: `list` and `show` on the exact list the target names,
  * as it is bound now, never the project's top repository. The target is resolved again and must name the same owner;
@@ -1165,9 +1208,10 @@ const CHECKED_READ_ONLY = "This team's GitHub work list cannot be changed here y
  * `show` reads the exact issue (`checkedIssue`) and publishes nothing, so a late read never lands over a newer or absent
  * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
  * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
- * through `show`, so no stale row decides one. Writing, finishing and assignment are P4b2's: refused here, with no read.
+ * through `show`, so no stale row decides one. Writing, finishing and assignment come later (P4b3 on): refused here,
+ * with no read, whatever `writing` holds; it is taken now only so that the contract (`GithubListWriting`) has its seam.
  */
-function githubListBackend(): WorkBackend {
+function githubListBackend(_writing?: GithubListWriting): WorkBackend {
 	const siteOf = async (target: WorkListTarget) => {
 		const site = await commit((tx) => resolveGithubListIn(tx, target.project?.id, target.list));
 		if (site.target.owner !== target.owner) throw new GithubListRefusal(target.list);
@@ -2289,7 +2333,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn };
 
 type ReconcileMode = "active" | "observation";
 

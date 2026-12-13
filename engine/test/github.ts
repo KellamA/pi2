@@ -2307,6 +2307,47 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					}
 					reply = JSON.stringify(out);
 				}
+				else if (admission === "contract") {
+					// The writing contract of a checked list (P4b2), inert: nothing in the engine passes one yet.
+					const out = [], seen = [], call = { api: { taskId, callId: seed }, context };
+					const writing = (role, more = {}) => ({ call, ...more,
+						checkIn: async () => { seen.push("check"); if (role instanceof Error) throw role; return role; },
+						appliedIn: async (tx, at, result) => { seen.push("applied:" + (at === site) + ":" + result.item.id); if (more.failApplied) throw new Error("not public: staging failed"); } });
+					const tried = async (run) => { try { await run(); out.push("ok"); } catch (error) { out.push("refused: " + error.message); } };
+					const project = site.target.project, agent = (agentId, conversationId) => ({ kind: "agent", agentId, conversationId });
+					const top = agent(project.orchestratorId, project.conversation), lead = agent("lead-b", 91), worker = agent("worker-b", 92);
+					const item = { id: 7, title: "Held", text: "", state: "in_progress", tier: null, takenBy: { agentId: "worker-b", conversationId: 92 }, notes: [], result: null, filedBy: { kind: "person" }, createdAt: 1, updatedAt: 1, closedAt: null };
+					const transition = (role, by, action = "release", at = site) => tried(() => harness.commit(tx => checkedWrites.transitionIn(tx, at, role === undefined ? undefined : writing(role), item, action, by), context));
+					// Every write is refused with the contract in hand, before its owner's check, any read or any gh.
+					const backend = checkedWrites.lists(writing({ lead: true }));
+					for (const [op, number] of [["note", 7], ["edit", 7], ["file", null], ["release", 7]]) await tried(() => backend.apply({ project, list, owner: site.target.owner }, op, number, lead, { text: "A note" }));
+					out.push(seen.splice(0));
+					// The role the owner's check gave in this commit decides the rows the orchestrator may make, never the project's top.
+					await transition({ lead: true }, lead);
+					await transition({ lead: false }, top);
+					await transition({ lead: true }, lead, "wait");
+					await transition({ lead: false }, worker);
+					await transition(undefined, top);
+					await transition({ lead: "yes" }, lead);
+					await transition({}, lead);
+					await transition(new Error("not public: not this list's lead"), lead);
+					await transition({ lead: true }, lead, "release", { ...site });
+					out.push(seen.splice(0));
+					// The receipt and the owner's staging of the result land in one commit, or neither does.
+					const result = { before: item, item: { ...item, state: "open", takenBy: null } }, receipt = { item: result.item, text: "Released #7." };
+					const applied = (given) => tried(() => harness.commit(tx => checkedWrites.appliedIn(tx, site, given, result, receipt), context));
+					const { workReceiptOf } = await import(${JSON.stringify(import.meta.resolve("../src/work.ts"))});
+					const receiptNow = async () => { const kept = await workReceiptOf({ api: { taskId, callId: seed, snapshot: harness.snapshot.bind(harness) }, context }); return kept === undefined ? null : [kept.list, kept.text, kept.item?.state]; };
+					await applied(writing({ lead: true }, { failApplied: true }));
+					out.push(seen.splice(0), await receiptNow());
+					await applied(undefined);
+					await applied({ checkIn: writing({ lead: true }).checkIn });
+					await applied(writing(new Error("not public: not this list's lead")));
+					out.push(seen.splice(0));
+					await applied(writing({ lead: false }));
+					out.push(seen.splice(0), await receiptNow());
+					reply = JSON.stringify(out);
+				}
 				else if (admission === "run" || admission === "run-nocall") {
 					// One invocation of the step runner: with the task's call, or as the person's action with none.
 					const call = admission === "run" ? {api: {taskId, callId: seed}, context} : undefined;
@@ -3089,6 +3130,29 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] !== "view" && args[1] !== "list"), [], "no write");
 			assert.deepEqual([JSON.stringify(repos()[bName]), JSON.stringify(repos()[aName]), JSON.stringify(await journal())], [bSaved, aSaved, ledgerBefore]);
 			step("the checked backend's reads write nothing to GitHub or the journal");
+		}
+
+		{
+			// The writing contract of a checked list (P4b2), in the writer's process: nothing in the engine passes one yet.
+			const readOnly = "refused: This team's GitHub work list cannot be changed here yet.", unknownB = `refused: Unknown list: ${bList}`;
+			const holderOnly = (action: string) => `refused: Only the holder can ${action} #7. Tell the orchestrator in your report.`;
+			const bSaved = JSON.stringify(repos()[bName]), aSaved = JSON.stringify(repos()[aName]), ledgerBefore = JSON.stringify(await journal()), first = calls().length;
+			assert.equal(await workReceiptOf(callFor("contract")), undefined);
+			const out = JSON.parse(String(await writeResult("issue.view", {}, "contract", "contract"))) as unknown[];
+			const checks = (count: number) => Array(count).fill("check");
+			assert.deepEqual(out.slice(0, 5), [readOnly, readOnly, readOnly, readOnly, []], "every write is refused, before the owner's check");
+			assert.deepEqual(out.slice(5, 15), ["ok", holderOnly("release"), holderOnly("wait"), "ok", readOnly, unknownB, unknownB, "refused: not public: not this list's lead", unknownB, checks(8)],
+				"the owner's lead, given true, releases what another holds; the project's orchestrator, given false, does not; no role, no write");
+			step("a checked transition takes the lead role from the owner's check in its commit, never the project's top or a clone of the site");
+
+			assert.deepEqual(out.slice(15), ["refused: not public: staging failed", ["check", "applied:true:7"], null, readOnly, readOnly, "refused: not public: not this list's lead", ["check"],
+				"ok", ["check", "applied:true:7"], [bList, "Released #7.", "open"]]);
+			assert.equal((await workReceiptOf(callFor("contract")))?.list, bList);
+			step("a checked call's receipt and its owner's staging land in one commit, only under the owner's check and with a call");
+
+			assert.deepEqual(calls().slice(first), [], "no gh at all");
+			assert.deepEqual([JSON.stringify(repos()[bName]), JSON.stringify(repos()[aName]), JSON.stringify(await journal())], [bSaved, aSaved, ledgerBefore]);
+			step("the writing contract writes nothing to GitHub or the journal");
 		}
 
 		{
