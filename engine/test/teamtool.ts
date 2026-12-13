@@ -1768,7 +1768,23 @@ await test("the preview offers the tool only to current leads; calls replay and 
 		return read;
 	}) as Harness["snapshot"];
 	const host = { inbox: { list: () => [] } } as unknown as Host;
-	const engine = { harness: () => ({ ...f, snapshot }), context: () => context, busy: (id: number) => id === 2, agents: () => ({}),
+	// pi-durable's commit observer contract: its callback records, and calls the Session only after it returns.
+	let inCommitObserver = 0;
+	const reentered: string[] = [];
+	const outside = <F>(name: string, call: F): F => ((...args: unknown[]) => {
+		if (inCommitObserver > 0) reentered.push(name);
+		return Reflect.apply(call as (...args: unknown[]) => unknown, undefined, args);
+	}) as F;
+	const watchedCommits: Harness["observeCommits"] = (observer) => f.observeCommits({
+		advance(update, cursor) {
+			inCommitObserver++;
+			try { observer.advance(update, cursor); } finally { inCommitObserver--; }
+		},
+		end: (reason) => observer.end(reason),
+	});
+	const toolHarness = () => ({ ...f, snapshot: outside("snapshot", snapshot), observeDoc: outside("observeDoc", f.observeDoc),
+		commit: outside("commit", f.commit), observeCommits: watchedCommits });
+	const engine = { harness: toolHarness, context: () => context, busy: (id: number) => id === 2, agents: () => ({}),
 		broadcast: (event: TeamsEvent) => broadcasts.push(event), log: (...args: unknown[]) => {
 			if (args[0] === "could not refresh team hand-offs and reports:" && args[1] === "fixture read failure") logs.push(args);
 			else if (String(args[0]).startsWith("the teams stored on this Mac cannot be read,")) unreadableLogs++;
@@ -1830,6 +1846,28 @@ await test("the preview offers the tool only to current leads; calls replay and 
 		}
 		assert.fail(label);
 	};
+	/** Give `pair`'s message by wake in the commit that appends a wake entry, and read the links at the entry's first live line. */
+	const firstLine = async (pair: NonNullable<projections.TeamWriteResult["details"]>, at: number) => {
+		const id = await f.commit(async (tx) => (await tx.createConversation({ ownership: { kind: "ownerless" } })).id, context);
+		const watch = await (await f.conversation(id, context))!.watch(context);
+		let line: { given: unknown; details: unknown } | undefined;
+		const shown = new Promise<void>((done) => watch.start(async (call) => {
+			if (call.kind !== "value" || line !== undefined || !call.value.entries.some((entry) => entry.kind === "pi2.wake")) return;
+			// What conversationevents.ts does first with a new entry, before any read could land.
+			line = { given: projections.publishedHandoffs()?.messages[pair.message]?.given, details: projections.teamResultDetailsForDevice(pair, () => true) };
+			done();
+		}));
+		try {
+			const given = await f.commit(async (tx) => {
+				const { given } = await giveTeamItems(tx, { ids: [pair.message], at }, 2);
+				await tx.appendEntry(id, { kind: "pi2.wake", data: { items: [{ kind: "team", ref: pair.message }] } });
+				return given.map(({ message }) => message.given);
+			}, context);
+			assert.deepEqual(given, [{ by: "wake", at, conversationId: 2 }]);
+			await shown;
+			return { given: given[0], line };
+		} finally { await watch.stop(); }
+	};
 	for (const [id, conversation, args, words, shown] of [
 		["open", 1, { ...msg, refs: ["#1"] }, "Opened h1 “Saved carts” for API. API is given it now, or once the project's limits allow, and reports back to you with team.", "m2"],
 		["report", 2, update, "Reported progress on h1 “Saved carts” to Orchestrator.", "m3"],
@@ -1845,6 +1883,9 @@ await test("the preview offers the tool only to current leads; calls replay and 
 			assert.deepEqual(first, { ...result(words!), details: { handoff: "h1", message: "m2" } }, "only the actual tool result's details carry the pair");
 			assert.deepEqual(first.details, pair, "from this call's receipt, not its text");
 			assert.deepEqual(projections.teamResultDetailsForDevice(pair, () => true), pair, "the committed opener is readable before execute returns");
+			assert.deepEqual(reentered, [], "nothing called the harness from inside a commit observer");
+			const { given, line } = await firstLine(pair!, 3);
+			assert.deepEqual(line, { given, details: pair }, "the first wake ever given, after an absent start, is read at its first line");
 		} else if (words !== undefined) assert.deepEqual(first, result(words));
 		else {
 			assert.match(JSON.stringify(first), /Orchestrator cancelled.*Superseded/u);
@@ -2010,28 +2051,11 @@ await test("the preview offers the tool only to current leads; calls replay and 
 		const sent = await invoke(1, "first-live-line", msg);
 		const pair = sent.details as NonNullable<projections.TeamWriteResult["details"]>;
 		assert.equal((await f.doc())?.messages[pair.message]?.given, null);
-		const id = await f.commit(async (tx) => (await tx.createConversation({ ownership: { kind: "ownerless" } })).id, context);
-		const watch = await (await f.conversation(id, context))!.watch(context);
-		let line: { given: unknown; details: unknown } | undefined;
-		const shown = new Promise<void>((done) => watch.start(async (call) => {
-			if (call.kind !== "value" || line !== undefined || !call.value.entries.some((entry) => entry.kind === "pi2.wake")) return;
-			// What conversationevents.ts does first with a new entry, before any read could land.
-			line = { given: projections.publishedHandoffs()?.messages[pair.message]?.given, details: projections.teamResultDetailsForDevice(pair, () => true) };
-			done();
-		}));
-		try {
-			await withHeldReads(async (first) => {
-				const given = await f.commit(async (tx) => {
-					const { given } = await giveTeamItems(tx, { ids: [pair.message], at: 7 }, 2);
-					await tx.appendEntry(id, { kind: "pi2.wake", data: { items: [{ kind: "team", ref: pair.message }] } });
-					return given.map(({ message }) => message.given);
-				}, context);
-				assert.deepEqual(given, [{ by: "wake", at: 7, conversationId: 2 }]);
-				await shown;
-				assert.deepEqual(line, { given: given[0], details: pair }, "the first line already has its commit's receipt");
-				assert.equal(reads.length, first + 1, "the commit's own refresh is still held");
-			});
-		} finally { await watch.stop(); }
+		await withHeldReads(async (first) => {
+			const { given, line } = await firstLine(pair, 7);
+			assert.deepEqual(line, { given, details: pair }, "the first line already has its commit's receipt");
+			assert.equal(reads.length, first + 1, "the commit's own refresh is still held");
+		});
 	});
 	await t.test("teams.report reads whole committed watcher words, independent of the event's age and row caps", async () => {
 		const handlers = teamsFeature.handlers!;
@@ -2118,6 +2142,7 @@ await test("the preview offers the tool only to current leads; calls replay and 
 	assert.equal((await burst(14)).isError, undefined, "queue another event before testing stop");
 	assert.equal(Object.values(projections.publishedHandoffs()?.messages ?? {}).at(-1)?.text, "Burst 14", "the new incarnation is followed");
 	const beforeStop = sendStarts;
+	assert.deepEqual(reentered, [], "no commit observer callback ever reentered the harness");
 	await feature.stopping!();
 	assert.equal(projections.publishedHandoffs(), undefined, "a stopped feature leaves nothing to read");
 	advance();

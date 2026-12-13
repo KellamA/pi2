@@ -451,6 +451,8 @@ export type TeamWriteSite = Pick<SwitchAsk, "conversationId" | "callId" | "conte
 	api: Pick<Harness, "commit" | "snapshot"> & SwitchAsk["api"];
 	changed?(force?: boolean): Promise<void>;
 	linksChanged?(): Promise<void>;
+	/** Settles once the hand-offs this write committed are followed for transcript links, before anything is woken. */
+	followed?(): Promise<void>;
 };
 export type ResolveTeamRef = (tx: Tx, caller: Readonly<TeamCaller>, text: string) => Promise<WorkRef | undefined>;
 export type TeamWriteResult = { text: string; details?: { handoff: string; message: string } };
@@ -651,6 +653,8 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 		return { question: startQuestion(prepared.call), call: prepared.call, site: await startSiteIn(tx, caller, site, await ingressIn(tx, prepared.call)) };
 	}, context);
 	const finish = async ({ receipt, wrote, watcher, notify }: { receipt: TeamCallReceipt; wrote?: boolean; watcher?: boolean; notify?: number }) => {
+		// A write can create the document. Follow it before the wake it queued can be given, or the result returned.
+		if (wrote) await site.followed?.();
 		if (notify !== undefined) await arrivedIn(notify);
 		if (wrote) {
 			if (receipt.handoff !== null || watcher) await site.changed?.(true);
@@ -1021,7 +1025,9 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 	 * calls its listener inline (pi-durable's `followCommits` and `WatchHandle.start`). So by the time conversationevents.ts
 	 * has an entry to send, and a device's projection reads this view, it holds that entry's commit: a wake entry and the
 	 * receipt given with it, or a result and the opener committed before it. The commit observer below, a microtask after
-	 * storage, has no such order with watch listeners. Absent, there is nothing to follow until a commit creates it.
+	 * storage, has no such order with watch listeners. Absent, there is nothing to follow until a commit creates it: the
+	 * write that created it awaits following (`followed`) before it gives its wake or returns its result, so the first of
+	 * each is read against a followed value; the commit observer only follows one made by any other path.
 	 */
 	const follow = (): Promise<void> => {
 		if (stopped || following !== undefined) return Promise.resolve();
@@ -1128,7 +1134,7 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 		name: "team", description: DESCRIPTION, parameters, replay: "safe",
 		execute: async (args, api, context): Promise<ToolExecutionResult> => {
 			const site: TeamWriteSite = { api, context, conversationId: Number(api.conversationId), task: api.taskId, callId: api.callId,
-				changed: (force = false) => refreshed(force), linksChanged: () => refreshed("links") };
+				changed: (force = false) => refreshed(force), linksChanged: () => refreshed("links"), followed: follow };
 			const textResult = (text: string, isError?: true) => ({ output: [{ type: "text" as const, text }], ...(isError ? { isError } : {}) });
 			try {
 				const { action } = args;
@@ -1175,12 +1181,16 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 			}
 		},
 		start: () => {
-			observer = engine.harness().observeCommits({
+			const observing = observer = engine.harness().observeCommits({
+				// pi-durable's contract: only record here, never call the Session. Its reads run a microtask later.
 				advance: ({ changes }) => {
 					if (!changes.some((change) => (change.type === "document" || change.type === "document.copy") && change.record.kind === Handoffs.definition.kind)) return;
-					// Only a document absent when last looked for is not followed yet. It stays unreadable until followed.
-					if (following === undefined) void follow();
-					void refreshed("links");
+					queueMicrotask(() => {
+						if (stopped || observer !== observing) return;
+						// Only a document absent when last looked for is not followed yet. It stays unreadable until followed.
+						if (following === undefined) void follow();
+						void refreshed("links");
+					});
 				},
 				end: () => { observer = undefined; },
 			});
