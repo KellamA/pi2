@@ -10,7 +10,8 @@
 // answer given to a run that ends before it takes it in, by answering or at its turn limit, is bound to that run
 // (#1621): it goes to the orchestrator once, and neither starts the worker again nor waits for its Continue. An answer
 // to an earlier run's question, given while a new run of the worker goes, goes to the orchestrator, and the new run
-// is given only its own (#1621).
+// is given only its own (#1621). So is an answer to a question asked in a run the person's own message started, after
+// the handed-out run's report ended (#1621).
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
@@ -433,6 +434,33 @@ try {
 	assert.equal(steersOf(storage), 1, "steered once");
 	assert.ok(!c.waitingFor(storage) && c.needFrom(storage) === undefined, "and nothing waits");
 	step("an earlier run's question answered while a new run goes goes to the orchestrator once, and the new run is given only its own answer");
+
+	// ---- The person's own message starts a run of a worker whose handed-out run has ended: that run's answer steers it (#1621)
+
+	// The worker's latest report is the ended run's, and the person's run has none: the run that asked decides.
+	const regions = (await c.tools(oc, `/tools ${JSON.stringify([handOff("Look at the regions.", "Regions")])}`))[0]!.details.conversationId as number;
+	await c.until("the handed-out run ended", () => c.reportOf(projectId, regions)?.ended?.outcome === "answered");
+	const handedRun = c.reportOf(projectId, regions)!.submissionId;
+	await c.until("the orchestrator idle", () => c.idle(oc));
+	await c.call("conversation.open", { id: regions });
+	const gm = gate();
+	await c.call("submit", { id: regions, text: asks("Which region?", gm) });
+	const region = await c.until("the person's run's question", () => c.needFrom(regions));
+	await c.until("the person's run at its step", () => c.conversations.get(regions)?.state?.busy === true && c.items(regions, "tool").some((item) => item.name === "needs_you"));
+	const regioned = (row: Event) => /Worker's question “Which region\?”/.test(row.text);
+	await c.call("needs.answer", { id: region.id, answer: { kind: "question", text: "Frankfurt" } });
+	await c.until("given to the person's run", () => {
+		if (c.markers(oc, "pi² woke").some(regioned)) throw new Error("The answer went to the orchestrator while the run that asked went");
+		return steersOf(regions) === 1 && !c.waitingFor(regions);
+	});
+	assert.equal(c.reportOf(projectId, regions)!.submissionId, handedRun, "the latest report is still the ended run's");
+	gm.open();
+	await c.until("the person's run answered", () => c.idle(regions) && c.items(regions, "assistant").some((item) => /^You said: "The person answered your question “Which region\?”: Frankfurt\."/.test(item.text)));
+	assert.deepEqual(c.markers(regions, "pi² told the agent").map((row) => row.text), ["pi² told the agent as it worked: the question “Which region?” was answered"], "the run that asked took it in");
+	assert.equal(c.markers(oc, "pi² woke").filter(regioned).length, 0, "the orchestrator is not woken with it");
+	assert.equal(steersOf(regions), 1, "steered once");
+	assert.ok(!c.waitingFor(regions) && c.needFrom(regions) === undefined, "and nothing waits");
+	step("a run the person's own message started, after the handed-out run ended, is given the answer to its own question");
 
 	console.log("PASS");
 	passed = true;
