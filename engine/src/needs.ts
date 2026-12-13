@@ -329,14 +329,26 @@ export function putTeamNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<An
 	return insertNeed(tx, given, recordNeedNews);
 }
 
+/**
+ * A decision a conversation's own call puts and does not wait on (present with `wait: false`). A sub-chat's keeps its
+ * asking run privately, as its needs_you ask does: the run alone, no `asked`, so no lead may answer it, and no news.
+ * Any other conversation's is put as `putNeed` puts it. A card found again for the call is returned as it was.
+ */
+export async function putAskedDecision(tx: Tx, given: NeedToPut<Extract<StoredNeed, { kind: "decision" }>>, taskId: TaskId): Promise<StoredNeed> {
+	const meta = (await tx.doc(Library)).conversations[String(given.conversationId)];
+	if (meta?.parent === undefined || meta.version === true) return putNeed(tx, given);
+	return (await insertNeed(tx, given, undefined, { forPerson: false, taskId })) as StoredNeed;
+}
+
 async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: typeof recordNeedNews, ask?: { forPerson: boolean; taskId: TaskId }): Promise<AnyStoredNeed> {
 	const doc = await needsIn(tx);
 	const registered = registeredKinds.has(given.kind);
 	if (!registered && !isBuiltinStoredKind(given.kind)) throw new Error("This need kind is not registered");
 	const previous = registered ? doc.registeredItems : doc.items;
-	const submissionId = ask !== undefined && await teamsOn(given.projectId, tx) ? await askingSubmissionIn(tx, given.conversationId, ask.taskId) : undefined;
+	// The asking run, from the call's committed task slot and the live run, flat or Teams: never from a report.
+	const submissionId = ask === undefined ? undefined : await askingSubmissionIn(tx, given.conversationId, ask.taskId);
 	if (given.callId !== null && previous !== undefined) {
-		const earlier = placed === undefined ? Object.values(previous).find((need) => need.callId === given.callId) : Object.values(previous).find((need) => {
+		const earlier = placed === undefined && ask === undefined ? Object.values(previous).find((need) => need.callId === given.callId) : Object.values(previous).find((need) => {
 			const askedInRun = doc.origins?.[need.id]?.submissionId;
 			return need.conversationId === given.conversationId && need.callId === given.callId && (askedInRun === undefined || askedInRun === submissionId);
 		});
@@ -353,6 +365,11 @@ async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: type
 		items[need.id] = need;
 	}
 	if (placed !== undefined) await placed(tx, doc, need, ask === undefined ? undefined : { forPerson: ask.forPerson, submissionId });
+	// Flat, or Teams off for the project: the run alone, which grants no lead authority (no `asked`).
+	if (submissionId !== undefined && (need.kind === "question" || need.kind === "decision") && doc.origins?.[need.id] === undefined) {
+		if (doc.origins === undefined) doc.origins = { [need.id]: { submissionId } };
+		else doc.origins[need.id] = { submissionId };
+	}
 	return need;
 }
 
@@ -662,9 +679,11 @@ export function answerText(question: string, answer: string): string {
 const NEWS_CHARS = 300;
 
 /**
- * What the conversation that handed worker `need.conversationId` the work is given, when the answer comes after the
- * worker's run has ended (#507): whose question it was, where and on what, what was asked, what the person answered, and
- * how to continue the sub-chat. And the label of its line, and the orchestrator's news if the worker is given it instead.
+ * What the conversation that handed worker `need.conversationId` the work is given, when the answer is not given to the
+ * worker (#507): whose question it was, where and on what, what was asked, what the person answered, and how to continue
+ * the sub-chat. It does not say the run has ended, since an answer can go while a run of the worker is still going (one
+ * another run asked, or with no proven asker, #1621): only that the worker was not given it, and to check first. And the
+ * label of its line, and the orchestrator's news if the worker is given it instead.
  */
 export function relayWords(need: { conversationId: number; question: string; work?: number }, agent: string, title: string, said: string): { label: string; text: string; news: string } {
 	const chat = need.conversationId;
@@ -677,7 +696,8 @@ export function relayWords(need: { conversationId: number; question: string; wor
 		label: `${agent}'s question ${quoted(need.question)} in sub-chat ${chat}`,
 		text:
 			`The person answered the question ${agent} asked in ${place}: “${need.question}”\n\n${given}\n\n` +
-			`${agent.charAt(0).toUpperCase()}${agent.slice(1)}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${chat}.`,
+			`This answer has not been given to ${agent}, whose sub-chat may still be working: check whether it is before you continue it. ` +
+			`To carry on with the answer, continue the sub-chat: delegate with chat: ${chat}.`,
 		news: `The person answered ${agent}'s question in sub-chat ${chat}: “${excerpt}”`,
 	};
 }
@@ -691,7 +711,10 @@ async function wakeWith(tx: Tx, need: StoredNeed & { question: string; work?: nu
 		const agent = (agentId === undefined ? undefined : agents[agentId]?.name) ?? "an agent that was deleted";
 		const words = relayWords(need, agent, meta.title, said);
 		const text = answerText(need.question, said);
-		const relay = { label: words.label, text: words.text, news: { projectId: need.projectId, text: words.news } };
+		// The run that asked, read before `takeStoredIn` clears the card's origin: only that run is steered with it (#1621).
+		// Private to the wake's `relay`, which never leaves the engine and is stripped when the answer goes to the parent.
+		const asked = (await needsIn(tx)).origins?.[need.id]?.submissionId;
+		const relay = { label: words.label, text: words.text, news: { projectId: need.projectId, text: words.news }, ...(asked === undefined ? {} : { submissionId: asked }) };
 		await arriveIn(tx, need.conversationId, { key: `answer:${need.id}`, kind: "answer", ref: need.id, label: named(need.question), ended: "was answered", text, relay }, { person: true });
 		return { after: () => arrivedIn(need.conversationId) };
 	}
@@ -1278,15 +1301,19 @@ function needsYouTool(teamVariant = false) {
 				const work = meta?.parent === undefined ? null : (latestReport(conversationId)?.work ?? null);
 				const base = { projectId: project.id, conversationId, callId: api.callId, ...(work === null ? {} : { work }) };
 				const given: NeedToPut<StoredNeed> = choices === undefined ? { ...base, kind: "question", question } : { ...base, kind: "decision", question, choices, words: args.words !== false };
-				const need = await commit(
-					(tx) => teamVariant
+				// The id is read inside the commit: a card found again on a replay is the store's draft, unreadable after it.
+				const id = await commit(
+					async (tx) => (await (teamVariant
 						? insertNeed(tx, given, recordNeedNews, { forPerson: args.for_person === true, taskId: api.taskId })
-						: putNeed(tx, given),
+						// A worker's flat ask keeps its asking run privately; any other conversation's is put as before.
+						: meta?.parent !== undefined && meta.version !== true
+							? insertNeed(tx, given, undefined, { forPerson: false, taskId: api.taskId })
+							: putNeed(tx, given))).id,
 					context,
 				);
 				return {
-					output: text(`Put to the person as ${need.id}. Carry on with what does not depend on it; their answer will come to you as a message.`),
-					details: { need: need.id },
+					output: text(`Put to the person as ${id}. Carry on with what does not depend on it; their answer will come to you as a message.`),
+					details: { need: id },
 				};
 			}
 			if (action === "withdraw") {
