@@ -25,7 +25,7 @@ import { allProjects, defaultProjectSettings, PERMISSION_CHANGED, type Project, 
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
 import { listNow, TEAM_SWITCHES, teams, Teams, type Team } from "../src/teams.ts";
-import { type Call, type PullAction, workReceiptOf } from "../src/work.ts";
+import { type Call, checkWorkTransition, type PullAction, type WorkItem, workReceiptOf } from "../src/work.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 import { editedIssueBody, filingOf, pullOf } from "../src/github.ts";
 
@@ -443,6 +443,200 @@ try {
 		create("2000000000000033", 32);
 		assert.deepEqual([filer(32, agreeing), kept(32, agreeing), filer(32, edited(32, agreeing, "New."))], [forge, "2000000000000033", forge], "two records that agree: the one at the end");
 		step("an edit keeps the marker of the filing its listing shows, never a quote ahead of it; what proves nothing is never moved to the end or added, and two records that disagree are neither kept (#1624)");
+	}
+
+	// ---- A checked finish or close run again (P4d3 of #1377): its own closing comment exactly, and the state and holder before its effects
+	{
+		// A second instance of the module, in this process only, exposing its private evidence; it shares every module it imports.
+		const privateUrl = `${import.meta.resolve("../src/github.ts")}?closing-evidence`;
+		const exposing = registerHooks({ load(url, options, next) {
+			if (url !== privateUrl) return next(url, options);
+			return { format: "module-typescript", shortCircuit: true, source: `${readFileSync(new URL(url.replace(/\?.*$/, "")), "utf8")}\nexport { checkedOwnerRow, checkedWrites };` };
+		} });
+		const { checkedOwnerRow, checkedWrites } = await import(privateUrl).finally(() => exposing.deregister());
+		type Issue = Parameters<typeof issueItem>[0];
+		type Comment = NonNullable<Issue["comments"]>[number];
+		type Agent = { kind: "agent"; agentId: string; conversationId: number };
+		type Asked = { action: "finish" | "close"; as: "done" | "dropped"; text: string | undefined };
+		type Evidence = { kind: "fresh" | "own"; before: WorkItem } | { kind: "unproven"; why: string };
+		const origin = { projectId: "p-shop", list: "gh:example/widgets", owner: "t-api" };
+		const keysFor = (call: string) => ({ origin, call, step: (name: string) => createHash("sha256").update(`${call}\n${name}`).digest("hex").slice(0, 16) });
+		const own = keysFor("c100000000000001");
+		const forge: Agent = { kind: "agent", agentId: "forge", conversationId: 14 }, anvil: Agent = { kind: "agent", agentId: "anvil", conversationId: 15 };
+		const lead: Agent = { kind: "agent", agentId: "lead", conversationId: 9 }, forgeHolds = { agentId: "forge", conversationId: 14 };
+		const t = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+		let ids = 0;
+		const address = () => `https://github.com/example/widgets/issues/7#issuecomment-${++ids}`;
+		const bodyOf = (by: Agent, text: string, id: string) => `*From ${by.agentId}, an agent of the pi² project “Shop”.*\n\n${text}\n\n<!-- pi2:${id} -->`;
+		/** A comment as pi² posted it, with its record in `ledger`, its address recorded unless `recorded` is false. */
+		const post = (ledger: Record<string, Intent>, id: string, args: Record<string, unknown>, by: Agent, text: string, minute: number, recorded = true): Comment => {
+			const body = bodyOf(by, text, id), url = address();
+			ledger[id] = { id, action: "issue.comment", args: { number: 7, by, body, ...args }, at: minute, state: "done", ...(recorded ? { result: { url } } : {}), origin };
+			return { body, createdAt: t(minute), url };
+		};
+		const take = (ledger: Record<string, Intent>, by = forge, id = "3000000000000001", minute = 1, recorded = true) =>
+			post(ledger, id, { role: "take", holder: { agentId: by.agentId, conversationId: by.conversationId } }, by, `Taken by ${by.agentId}, in conversation ${by.conversationId}.`, minute, recorded);
+		const words = (asked: Asked) => `**${asked.as === "done" ? "Done" : "Dropped"}.**${asked.text ? ` ${asked.text}` : ""}`;
+		const finish: Asked = { action: "finish", as: "done", text: "Shipped." }, dropping: Asked = { action: "close", as: "dropped", text: "Not needed." };
+		/** This call's own closing comment, as P4d4 will record it. */
+		const closing = (ledger: Record<string, Intent>, asked = finish, by = forge, more: Record<string, unknown> = {}, recorded = true) =>
+			post(ledger, own.step("done"), { role: asked.as, action: asked.action, summary: "commenting on #7", call: own.call, ...more }, by, words(asked), 5, recorded);
+		const labelsOff = (ledger: Record<string, Intent>, as = "done", remove = ["in progress"]) => {
+			const id = own.step("labels:closed");
+			ledger[id] = { id, action: "issue.labels", args: { number: 7, want: { state: as, tier: "unchanged", extra: [] }, add: [], remove, summary: "labelling #7", call: own.call }, at: 6, state: "done", origin };
+		};
+		const closed = (ledger: Record<string, Intent>, as = "done", was: Record<string, unknown> = { state: "in_progress" }) => {
+			const id = own.step("close");
+			ledger[id] = { id, action: "issue.close", args: { number: 7, reason: as === "done" ? "completed" : "not planned", was, summary: "closing #7", call: own.call }, at: 7, state: "done", origin };
+		};
+		const issue = (comments: Comment[], state: "open" | "done" | "dropped" = "open", labels = state === "open" ? ["in progress"] : []): Issue => ({
+			number: 7, title: "Seven", body: "", state: state === "open" ? "OPEN" : "CLOSED", stateReason: state === "open" ? null : state === "done" ? "COMPLETED" : "NOT_PLANNED",
+			labels: labels.map((name) => ({ name })), url: "https://github.com/example/widgets/issues/7", createdAt: t(0), updatedAt: t(0), closedAt: state === "open" ? null : t(8), comments,
+		} as Issue);
+		const claimed = (labels = false, close = false, comment = true) => ({ comment, labels, close });
+		const evidence = (one: Issue, ledger: Record<string, Intent>, claims = claimed(), asked = finish, by: Agent = forge, mine: typeof own | null = own): Evidence =>
+			checkedWrites.closing(one, ledger, mine ?? undefined, by, asked, claims);
+		const shown = (found: Evidence) => found.kind === "unproven" ? found.why : [found.kind, found.before.state, found.before.takenBy, found.before.heldAtClose ?? null, found.before.closedAt];
+		/** Who may act from what the evidence restored: the list's own row under the role the owner's check gave, then the table. */
+		const may = (found: Evidence | WorkItem, action: "finish" | "close", by: Agent, role = false) => {
+			const before = "kind" in found ? found.kind === "unproven" ? undefined : found.before : found;
+			if (before === undefined) return "nothing restored";
+			try {
+				checkedOwnerRow(role, by, action);
+				checkWorkTransition({} as Project, before, action, by, (id) => id, role);
+				return "ok";
+			} catch (error) { return (error as Error).message; }
+		};
+
+		// Nothing claimed, or the person's own action with no call: the issue as every read reads it.
+		let ledger: Record<string, Intent> = {};
+		const held = issue([take(ledger)]);
+		assert.deepEqual(shown(evidence(held, ledger, claimed(false, false, false))), ["fresh", "in_progress", forgeHolds, null, null]);
+		assert.equal(shown(evidence(held, ledger, claimed(true, false, false))), "record", "labels claimed before any comment");
+		closing(ledger);
+		assert.deepEqual(shown(evidence(held, ledger, claimed(false, false, false), finish, forge, null)), ["fresh", "in_progress", forgeHolds, null, null], "no call, no own");
+		step("a checked closing run again: nothing claimed reads the issue as it is; a later step claimed before the comment proves nothing");
+
+		// The holder's finish, cut off after each step: its own Done left out, the state its own steps changed put back.
+		ledger = {};
+		const taken = take(ledger), done = closing(ledger);
+		const posted = issue([taken, done]);
+		assert.equal(issueItem(posted, ledger).takenBy, null, "read whole, its own Done ends the hold it is checked against");
+		assert.match(may(issueItem(posted, ledger), "finish", forge), /taken outside the work tool/);
+		assert.deepEqual(shown(evidence(posted, ledger)), ["own", "in_progress", forgeHolds, null, null], "the comment alone");
+		assert.deepEqual([may(evidence(posted, ledger), "finish", forge), may(evidence(posted, ledger), "finish", anvil)], ["ok", "Only the holder can finish #7. Tell the orchestrator in your report."]);
+		labelsOff(ledger);
+		assert.deepEqual(shown(evidence(issue([taken, done], "open", ["agent"]), ledger, claimed(true))), ["own", "in_progress", forgeHolds, null, null], "its labels off, put back");
+		assert.deepEqual(shown(evidence(issue([taken, done], "open", ["waiting"]), ledger, claimed(true))), ["own", "waiting", forgeHolds, null, null], "one put on since is GitHub's word");
+		closed(ledger);
+		const shut = evidence(issue([taken, done], "done"), ledger, claimed(true, true));
+		assert.deepEqual([shown(shut), may(shut, "finish", forge)], [["own", "in_progress", forgeHolds, null, null], "ok"], "closed by its own close: the open state it pinned");
+		assert.equal(shown(evidence(issue([taken, done]), ledger, claimed(true, true))), "state", "its close claimed, open again");
+		assert.equal(shown(evidence(issue([taken, done], "dropped"), ledger, claimed(true, true))), "state", "or closed as another reason");
+		step("a holder's finish run again: its own exact Done left out, its labels and close undone from its own records, the holder from the comments");
+
+		// Closed by a merge's "Fixes #N" before the call, or after its comment: GitHub's word, and the merge-closed exception kept.
+		ledger = {};
+		const merged = issue([take(ledger), closing(ledger)], "done");
+		assert.equal(issueItem(merged, ledger).heldAtClose, undefined, "read whole, its own Done ends the hold at close");
+		assert.equal(may(issueItem(merged, ledger), "finish", forge), "#7 is done. Reopen it first.");
+		const mergedBefore = (claims: ReturnType<typeof claimed>) => {
+			const found = evidence(merged, ledger, claims);
+			assert.deepEqual(shown(found), ["own", "done", null, forgeHolds, Date.parse(t(8))]);
+			assert.deepEqual([may(found, "finish", forge), may(found, "finish", anvil), may(found, "close", lead, true)], ["ok", "Only the holder can finish #7. Tell the orchestrator in your report.", "#7 is done. Reopen it first."]);
+		};
+		mergedBefore(claimed());
+		labelsOff(ledger);
+		mergedBefore(claimed(true));
+		assert.equal(may(evidence(issue(merged.comments!, "dropped"), ledger, claimed(true)), "finish", forge), "#7 is dropped. Reopen it first.", "closed as not planned by someone else: no exception");
+		step("a finish of an issue a merge closed, run again: the hold at close restored for its holder alone, from its own exact Done");
+
+		// The lead's close as dropped: its own Dropped left out, under the role the owner's check gives, never the holder's.
+		ledger = {};
+		const dropped = issue([take(ledger), closing(ledger, dropping, lead)], "dropped");
+		labelsOff(ledger, "dropped");
+		closed(ledger, "dropped");
+		const byLead = evidence(dropped, ledger, claimed(true, true), dropping, lead);
+		assert.deepEqual(shown(byLead), ["own", "in_progress", forgeHolds, null, null]);
+		assert.deepEqual([may(byLead, "close", lead, true), may(byLead, "close", lead, false), may(byLead, "close", forge, false)], ["ok", "Only this list's lead can close its work. Tell it in your report.", "Only this list's lead can close its work. Tell it in your report."]);
+		assert.deepEqual([dropping, finish, { ...dropping, as: "done" as const }, { ...dropping, text: "Other words." }].map((asked) => shown(evidence(dropped, ledger, claimed(true, true), asked, asked === dropping ? forge : lead))), ["record", "record", "record", "record"], "another actor, a finish, another reason or other words");
+		step("a lead's close run again: its own Dropped left out, the close its lead's alone by the role checked now; another actor, action, reason or words prove nothing");
+
+		// Records that are not this call's exact closing: each proves nothing, and nothing is restored.
+		const variants: [string, (ledger: Record<string, Intent>) => void, ReturnType<typeof claimed>?][] = [
+			["a close's record for a finish", (l) => { l[own.step("done")]!.args.action = "close"; }],
+			["another number", (l) => { l[own.step("done")]!.args.number = 8; }],
+			["another call", (l) => { l[own.step("done")]!.args.call = "c100000000000002"; }],
+			["another list", (l) => { l[own.step("done")]!.origin = { ...origin, list: "gh:example/other" }; }],
+			["an observation only", (l) => { l[own.step("done")]!.observationOnly = true; }],
+			["refused", (l) => { l[own.step("done")]!.state = "failed"; }],
+			["another marker last", (l) => { const one = l[own.step("done")]!; one.args.body = (one.args.body as string).replace(/[0-9a-f]{16}(?= -->$)/, "0123456789abcdef"); }],
+			["gone", (l) => { delete l[own.step("done")]; }],
+			["labels of a close as dropped", (l) => labelsOff(l, "dropped"), claimed(true)],
+			["labels that took off no status", (l) => labelsOff(l, "done", ["agent"]), claimed(true)],
+			["a close as not planned", (l) => { labelsOff(l); closed(l, "dropped"); }, claimed(true, true)],
+			["a close from done", (l) => { labelsOff(l); closed(l, "done", { state: "done" }); }, claimed(true, true)],
+			["a close pinning a holder", (l) => { labelsOff(l); closed(l, "done", { state: "in_progress", holder: forgeHolds }); }, claimed(true, true)],
+			["labels and close that disagree", (l) => { labelsOff(l, "done", ["waiting"]); closed(l); }, claimed(true, true)],
+			["a close claimed, its record gone", () => {}, claimed(false, true)],
+		];
+		for (const [name, change, claims] of variants) {
+			ledger = {};
+			const one = issue([take(ledger), closing(ledger)], claims?.close ? "done" : "open");
+			change(ledger);
+			assert.equal(shown(evidence(one, ledger, claims ?? claimed())), "record", name);
+		}
+		ledger = {};
+		assert.equal(shown(evidence(issue([take(ledger), closing(ledger)]), ledger, claimed(), finish, anvil)), "record", "asked by another agent");
+		step("another action, number, call, list, observation, refusal, marker, record gone, or labels and close not this closing's: nothing restored");
+
+		// The comment as GitHub holds it: edited, its marker changed, missing, copied or ambiguous proves nothing.
+		ledger = {};
+		const first = take(ledger), mine = closing(ledger);
+		const comments: [string, Comment[]][] = [
+			["edited", [first, { ...mine, body: mine.body!.replace("Shipped.", "Shipped, mostly.") }]],
+			["its marker changed", [first, { ...mine, body: mine.body!.replace(/[0-9a-f]{16}(?= -->$)/, "0123456789abcdef") }]],
+			["missing", [first]],
+			["only a copy, the comment at its address gone", [first, { ...mine, url: address() }]],
+		];
+		for (const [name, list] of comments) assert.equal(shown(evidence(issue(list), ledger)), "comment", name);
+		assert.deepEqual(shown(evidence(issue([first, { ...mine, url: address(), createdAt: t(4) }, mine]), ledger)), ["own", "in_progress", forgeHolds, null, null], "copied before it, its address still proves it");
+		assert.equal(shown(evidence(issue([first, mine, { ...mine, url: address(), createdAt: t(9) }]), ledger)), "after", "copied after it, a summary's words follow it");
+		ledger = {};
+		const first2 = take(ledger), unaddressed = closing(ledger, finish, forge, {}, false);
+		assert.deepEqual(shown(evidence(issue([first2, unaddressed]), ledger)), ["own", "in_progress", forgeHolds, null, null], "no address recorded, its one exact text");
+		assert.equal(shown(evidence(issue([first2, unaddressed, { ...unaddressed, url: address() }]), ledger)), "comment", "two exact copies cannot be told apart");
+		assert.equal(shown(evidence(issue([first2, { ...unaddressed, body: unaddressed.body!.replace("\n\n**Done.**", "\r\n\r\n**Done.**") }]), ledger)), "comment", "another line end is not the exact text");
+		step("its own Done edited, its marker changed, missing, copied or ambiguous: nothing restored; a copy before the one at its address changes nothing, one after it does");
+
+		// What follows it: a rival's or any claim, a release, a summary by hand, or copies of a take end what it could restore.
+		ledger = {};
+		const before = take(ledger), ours = closing(ledger);
+		const pending = take(ledger, anvil, "3000000000000009", 6, false);
+		const after: [string, Comment[]][] = [
+			["a rival's take", [take(ledger, anvil, "3000000000000002", 6)]],
+			["the holder's take again", [take(ledger, forge, "3000000000000003", 6)]],
+			["a release", [post(ledger, "3000000000000004", { role: "release", holder: forgeHolds }, forge, "Released: forge no longer works on it.", 6)]],
+			["a summary by hand", [{ body: "**Done.** By hand.", createdAt: t(6), url: address() }]],
+			["copies of a take on its way", [pending, { ...pending, url: address() }]],
+		];
+		for (const [name, list] of after) assert.equal(shown(evidence(issue([before, ours, ...list]), ledger)), "after", name);
+		assert.deepEqual(shown(evidence(issue([before, ours, { body: "Thanks!", createdAt: t(6), url: address() }]), ledger)), ["own", "in_progress", forgeHolds, null, null], "a person's note after it is no claim");
+		step("a rival's or any later claim, a release, a summary by hand or a take's copies after its Done: nothing restored");
+
+		// The holder is the comments' word under the committed ledger, never a record's: its take gone or edited, none holds.
+		ledger = {};
+		const lost = take(ledger), recorded = closing(ledger, finish, forge, { holder: forgeHolds });
+		labelsOff(ledger);
+		closed(ledger);
+		for (const list of [[recorded], [{ ...lost, body: lost.body!.replace(/\s*<!-- pi2:[0-9a-f]{16} -->$/, "") }, recorded]]) {
+			const found = evidence(issue(list, "done"), ledger, claimed(true, true));
+			assert.deepEqual(shown(found), ["own", "in_progress", null, null, null]);
+			assert.match(may(found, "finish", forge), /taken outside the work tool/);
+		}
+		delete ledger["3000000000000001"];
+		assert.deepEqual(shown(evidence(issue([lost, recorded], "done"), ledger, claimed(true, true))), ["own", "in_progress", null, null, null], "a take with no record left holds nothing");
+		step("the holder before a closing is the comments' under the committed ledger: a take gone, its marker taken out or unrecorded holds nothing, whatever a record pins");
 	}
 
 	// ---- A new data folder

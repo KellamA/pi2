@@ -3385,7 +3385,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf };
 
 type ReconcileMode = "active" | "observation";
 
@@ -3680,6 +3680,107 @@ async function checkedIssueState(step: CheckedStep, site: GithubListSite, number
 		},
 	});
 	return answer === UNCHANGED_STATE ? "unchanged" : "changed";
+}
+
+// ---- A finish or a close on a checked list, run again (P4d3 of #1377): evidence only, inert, private, no caller
+//
+// What a checked finish or close will decide from when its call runs again (a lost answer, a restart): this call's
+// own closing comment, exactly, and the issue as it read before this call's effects, from the issue read now and the
+// ledger of the commit that decides (`ledgerIn`) alone. The steps, in the flat path's order:
+// - the comment (`CLOSING_STEP`, as the flat path's `done`): role "done" for a finish and a close as done, "dropped" for a
+//   close as dropped; its record pins the number, the action ("finish" or "close"), who posted it and its words;
+// - the status labels off (`checkedLabelsChanged`, the step `labels:closed`): its record pins what it took off;
+// - the state (`checkedIssueState`, the step `close`), with its reason, pinning `was`: the open state decided before any
+//   of them. Already closed, by a merge's "Fixes #N" among others, it is not closed, and its step is never claimed.
+// What each proves, as `closingEvidence` reads it:
+// - Nothing claimed: the issue as every read reads it ("fresh").
+// - A record is this call's only when it is its step's intent, on this list (its origin) and this call, of this issue,
+//   done or pending and no observation, asking exactly what is asked now: the action, the role, the words, the caller.
+//   A claim without its record, a record asking otherwise, or a later step claimed with no comment claimed before it,
+//   is "unproven" (record).
+// - The comment is left out only when the shared parse proves it this record's, with exactly the text recorded, and no
+//   claim of any holder, release, resume, pause or close follows it (a pi² comment, a copy of one, or a summary's words).
+//   Edited, its marker changed, copied, missing or ambiguous, or followed by such a claim, it is "unproven" (comment, or
+//   after): nothing is restored, since what it ended may have ended anyway since.
+// - The state is GitHub's word except where this call's own step made it: closed by its own close, the issue reads as
+//   the open state the record pinned, its status label put back (closed otherwise or open again, "unproven", state); its
+//   labels taken off on an issue still open with none, the ones the record took off are put back. Closed by anyone else,
+//   a merge before the call or a person after its comment, it reads as GitHub closed it: done keeps the merge-closed
+//   exception (`heldAtClose`), dropped refuses a finish.
+// - Who holds it, or held it when it closed, is always the parse's, from the comments GitHub holds and the takes the
+//   committed ledger proves: never a holder a record pins, nor the record's `was`, which says only the state. Who may act
+//   from that state is the transition's, under the role the owner's check gives in the deciding commit
+//   (`checkedTransitionIn`): the holder finishes, the list's lead closes.
+
+const CLOSING_STEP = "done";
+const CLOSING_LABELS = "closed";
+const OPEN_STATES: ReadonlySet<unknown> = new Set<WorkState>(["open", "in_progress", "waiting", "blocked"]);
+/** What is asked: a holder's finish, or a close as done or dropped, with its words; `as` is done for a finish. */
+type ClosingAsked = Readonly<{ action: "finish" | "close"; as: "done" | "dropped"; text: string | undefined }>;
+/** This call's own on this list: the list's origin, the call's key and its steps' intent ids (`closingOwnOf`). */
+type ClosingOwn = Readonly<{ origin: CheckedOrigin; call: string; step: (name: string) => string }>;
+/** Which of its steps the call claimed (`CheckedStep.claimed`). */
+type ClosingClaims = Readonly<{ comment: boolean; labels: boolean; close: boolean }>;
+type ClosingEvidence = Readonly<{ kind: "fresh" | "own"; before: WorkItem }> | Readonly<{ kind: "unproven"; why: "record" | "comment" | "after" | "state" }>;
+
+function closingOwnOf(site: GithubListSite, call: Call): ClosingOwn {
+	return { origin: originOf(site), ...keysOf(site, call.api.callId) };
+}
+const CLAIMING_ROLES = new Set(["take", "release", "resume", "wait", "block", "done", "dropped"]);
+
+/** The status labels' open state before a closing's recorded labels change to `as`, or undefined for any other record. */
+function closingLabelsOff(intent: Intent, as: "done" | "dropped"): WorkState | undefined {
+	const { want, add, remove } = intent.args;
+	if (intent.action !== "issue.labels" || JSON.stringify(want) !== JSON.stringify(labelWant({ state: as, tier: "unchanged", extra: [] }))
+		|| !Array.isArray(add) || add.length !== 0 || !Array.isArray(remove) || !remove.every((name) => typeof name === "string")) return undefined;
+	const had = remove.filter((name) => Object.hasOwn(STATUS_LABELS, name as string));
+	if (had.length === 0) return undefined;
+	return had.includes("in progress") ? "in_progress" : had.includes("waiting") ? "waiting" : had.includes("blocked") ? "blocked" : "open";
+}
+
+/**
+ * The evidence of a checked finish or close run again, as the model above says: this call's own closing comment left
+ * out exactly, and the state before its effects, or "unproven" with nothing restored. `own` undefined (the person's own
+ * action, whose claims live with its one invocation) reads the issue as it is. Pure: nothing is read, written or checked.
+ */
+function closingEvidence(issue: GhIssue, intents: Record<string, Intent>, own: ClosingOwn | undefined, by: Who, asked: ClosingAsked, claims: ClosingClaims): ClosingEvidence {
+	const unproven = (why: "record" | "comment" | "after" | "state"): ClosingEvidence => ({ kind: "unproven", why });
+	const idOf = (name: string) => own?.step(name) ?? "";
+	const claimed = (name: string, flag: boolean) => flag || (own !== undefined && Object.hasOwn(intents, idOf(name)));
+	const comment = claimed(CLOSING_STEP, claims.comment), labels = claimed(`${LABELS_STEP}${CLOSING_LABELS}`, claims.labels), close = claimed(CLOSE_STEP, claims.close);
+	if (own === undefined || (!comment && !labels && !close)) return { kind: "fresh", before: issueItem(issue, intents) };
+	if (!comment) return unproven("record");
+	const record = (name: string, kind: WriteKind) => {
+		const intent = Object.hasOwn(intents, idOf(name)) ? intents[idOf(name)] : undefined;
+		return intent !== undefined && intent.id === idOf(name) && intent.action === kind && intent.observationOnly !== true && sameOrigin(intent.origin, own.origin)
+			&& (intent.state === "done" || intent.state === "pending") && intent.args.call === own.call && intent.args.number === issue.number ? intent : undefined;
+	};
+	const said = `**${asked.as === "done" ? "Done" : "Dropped"}.**${asked.text?.trim() ? ` ${asked.text}` : ""}`;
+	const done = record(CLOSING_STEP, "issue.comment"), body = done?.args.body, writer = whoOf(done?.args.by);
+	if (done === undefined || done.args.role !== (asked.as === "done" ? "done" : "dropped") || done.args.action !== asked.action || writer === undefined
+		|| JSON.stringify(writer) !== JSON.stringify(whoOf(by)) || typeof body !== "string" || TRAILING_MARKER.exec(body)?.[1] !== done.id || plain(body) !== publicText(said).trim()) return unproven("record");
+	const off = labels ? record(`${LABELS_STEP}${CLOSING_LABELS}`, "issue.labels") : undefined;
+	const labelled = off === undefined ? undefined : closingLabelsOff(off, asked.as);
+	if (labels && labelled === undefined) return unproven("record");
+	const shut = close ? record(CLOSE_STEP, "issue.close") : undefined, was = shut?.args.was as Record<string, unknown> | null | undefined;
+	if (close && (shut?.args.reason !== (asked.as === "done" ? "completed" : "not planned") || typeof was !== "object" || was === null || Object.keys(was).length !== 1
+		|| !OPEN_STATES.has(was.state) || (labelled !== undefined && labelled !== was.state))) return unproven("record");
+	// The comment, exactly as recorded, by the shared parse, and nothing that claims or closes after it.
+	const comments = issue.comments ?? [], parsed = parseComments(comments, intents, "issue", issue.number);
+	const at = parsed.findIndex((row) => row.intent === done);
+	if (at < 0 || comments[at]!.body !== body) return unproven("comment");
+	if (parsed.slice(at + 1).some((row) => CLAIMING_ROLES.has(row.role ?? (row.copyOf?.args.role as string | undefined) ?? "") || /^\*\*(Done|Dropped)\.\*\*/.test(row.text))) return unproven("after");
+	const closed = issue.state.toUpperCase() === "CLOSED", status = (name: string) => Object.hasOwn(STATUS_LABELS, name);
+	const reason = (issue.stateReason ?? "").toUpperCase(), closedAs = !closed ? undefined : reason === "NOT_PLANNED" || reason === "DUPLICATE" ? "dropped" : "done";
+	let then: GhIssue = issue;
+	if (close) {
+		if (closedAs !== asked.as) return unproven("state");
+		const kept = (issue.labels ?? []).filter((label) => !status(label.name));
+		then = { ...issue, state: "OPEN", stateReason: null, closedAt: null, labels: [...kept, { name: STATUS_OF[was!.state as WorkState]! }] };
+	} else if (labelled !== undefined && !closed && !(issue.labels ?? []).some((label) => status(label.name))) {
+		then = { ...issue, labels: [...(issue.labels ?? []), ...(off!.args.remove as string[]).filter(status).map((name) => ({ name }))] };
+	}
+	return { kind: "own", before: itemOf(then, intents, (_row, index) => index === at) };
 }
 
 // ---- Work on GitHub: one row of the table (3.11) as writes
