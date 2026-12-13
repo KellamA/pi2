@@ -3485,6 +3485,54 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				assert.deepEqual(issueLabels(), ["bug", "backlog"]);
 				step("a binding changed during the issue's read, or another list than the call's, admits nothing");
 
+				// gh gives an issue's first 100 labels and no more: an answer that long may hide a status label past it.
+				const fillers = (count: number) => Array.from({ length: count }, (_, at) => `filler ${at}`);
+				const partial = "refused: GitHub did not give the issue's labels whole: pi² changes them only when it can read them all.";
+				const setIssueAnswer = (labels: object[]) => changeStandIn((whole) => { whole.repos[bName].issues.find((one: { number: number }) => one.number === 7).labels = labels; });
+				from = calls().length;
+				setIssueLabels("in progress", "agent", ...fillers(98));
+				out = await change("labels-cut-noop", [labels({ state: "in_progress", extra: ["agent"] })]);
+				assert.deepEqual([out.out, out.checks, out.claims], [[partial], 0, null], "a full page that reads as asked is no no-op");
+				setIssueLabels("backlog", ...fillers(99));
+				out = await change("labels-cut-change", [labels({ state: "blocked" })]);
+				assert.deepEqual([out.out, out.checks, out.claims], [[partial], 0, null], "nor a delta made from it");
+				for (const answer of [[{ name: "backlog" }, { name: "backlog" }], [{ name: "backlog" }, { name: "" }], [{ name: "backlog" }, { color: "ededed" }]]) {
+					setIssueAnswer(answer);
+					out = await change("labels-cut-odd", [labels({ state: "blocked" })]);
+					assert.deepEqual([out.out, out.checks, out.claims], [[partial], 0, null], JSON.stringify(answer));
+				}
+				assert.deepEqual(ran(from), only(view, view, view, view, view), "read, then nothing: no label read, make or edit");
+				setIssueLabels("backlog", ...fillers(98));
+				from = calls().length;
+				out = await change("labels-cut-control", [labels({ state: "blocked" })]);
+				assert.deepEqual([out.out, out.checks, ran(from)], [["changed"], 2, only(view, labelList, edit(["blocked"], ["backlog"]))], "99 labels are all of them");
+				assert.deepEqual(issueLabels(), [...fillers(98), "blocked"]);
+				step("an issue's labels as long as gh's page, or with an empty or repeated name, make no no-op and no delta; fewer are whole");
+
+				setIssueLabels("bug", "backlog");
+				from = calls().length;
+				out = await change("labels-cut-lost", [{ ...labels({ state: "in_progress" }), after: { group: "issue", on: "edit" } }]);
+				assert.match(String(out.out[0]), /^refused: GitHub did not answer clearly: the answer was lost$/);
+				assert.deepEqual(ran(from), only(view, labelList, edit(["in progress"], ["backlog"])));
+				const pendingCut = await intentFor("labels-cut-lost");
+				assert.equal(pendingCut?.state, "pending");
+				// The taken-off "backlog" may be the 101st label: absent from a full page proves nothing.
+				setIssueLabels("in progress", ...fillers(99));
+				from = calls().length;
+				out = await change("labels-cut-lost", [labels({ state: "in_progress" })]);
+				assert.deepEqual([out.out, out.checks], [[unconfirmed], 0], "a call run again confirms nothing from a full page");
+				for (const mode of ["active", "observation"] as const) await reconcileGithubList(liveB, mode);
+				assert.deepEqual(await intentFor("labels-cut-lost"), pendingCut, "nor does reconciling, active or observing");
+				assert.ok(ran(from).every(([args]) => args[1] === "view" || args[1] === "list"), "looked for, never sent again");
+				assert.ok(ran(from).filter(([args]) => JSON.stringify(args) === JSON.stringify(looked)).length >= 3, "the call and both reconcilings looked");
+				setIssueLabels("bug", "in progress");
+				from = calls().length;
+				out = await change("labels-cut-lost", [labels({ state: "in_progress" })]);
+				assert.deepEqual([out.out, out.checks, ran(from)], [["changed"], 0, only(looked)], "a whole answer then confirms it");
+				assert.equal((await intentFor("labels-cut-lost"))?.state, "done");
+				step("a pending removal is never confirmed by its label's absence from a full page, in a call run again or reconciling, and is once the answer is whole");
+				setIssueLabels("bug", "backlog");
+
 				from = calls().length;
 				out = await change("labels-person", [labels({ state: "blocked", tier: null })], { person: true });
 				assert.deepEqual([out.out, out.checks, out.claims], [["changed"], 2, null]);

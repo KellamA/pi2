@@ -1599,6 +1599,18 @@ export function openObservation(issues: unknown, pulls: unknown): OpenObservatio
 	return Object.freeze({ items: Object.freeze(items), labels: whole });
 }
 
+/**
+ * A checked issue's label names as gh gave them, or undefined when they may not be all of them: not a list, as many as
+ * gh asks for (`LABELS_SEEN`, perhaps cut short), or a name that is empty, not text or given twice. A label not in an
+ * answer like that may still be on the issue, so no delta is made from it and no absence proved by it (P4c3).
+ */
+function checkedLabelNames(labels: unknown): readonly string[] | undefined {
+	if (!Array.isArray(labels) || labels.length >= LABELS_SEEN) return undefined;
+	const names = (labels as unknown[]).map((label) => (label as { name?: unknown } | null)?.name);
+	if (names.some((name) => typeof name !== "string" || name === "") || new Set(names).size !== names.length) return undefined;
+	return names as string[];
+}
+
 function labelIds(labels: unknown): readonly string[] | undefined {
 	if (!Array.isArray(labels) || labels.length >= LABELS_SEEN) return undefined;
 	const ids = new Set<string>();
@@ -2120,7 +2132,7 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 			const issue = json<GhIssue>(await gh(["issue", "view", String(args.number), ...repo, "--json", "title,body,state,stateReason,labels"], cwd));
 			const closed = issue.state.toUpperCase() === "CLOSED";
 			if (isChecked(site) && (!closed && issue.state.toUpperCase() !== "OPEN"
-				|| intent.action === "issue.labels" && (!Array.isArray(issue.labels) || issue.labels.some((label) => typeof label?.name !== "string"))
+				|| intent.action === "issue.labels" && checkedLabelNames(issue.labels) === undefined
 				|| intent.action === "issue.edit" && (typeof issue.title !== "string" || (issue.body !== null && typeof issue.body !== "string"))
 				|| intent.action === "issue.close" && closed && typeof issue.stateReason !== "string")) throw new GhOutputError("GitHub did not give the issue's current state.");
 			const labels = (issue.labels ?? []).map((label) => label.name);
@@ -2747,6 +2759,9 @@ async function checkedLabelMade(step: CheckedStep, site: GithubListSite, name: s
 // - Authority. The change reproves the call's authority in its own admission commit and in its dispatch's last guard,
 //   as a make does (`reprove`). Nothing is tried again: a refusal, a lost answer or a binding changed ends the
 //   invocation, and `look` confirms a pending change only when every name added is there and none taken off is.
+// - Whole label sets only. gh gives an issue's first 100 labels and does not say whether there were more, so an answer
+//   of 100, or one with an empty or repeated name, tells nothing (`checkedLabelNames`): no delta or no-op is made from
+//   it, and `look` takes no absence in it as a removal done, in a call run again and in reconciling alike.
 
 const LABELS_STEP = "labels:";
 const LABELS_NAME = /^[a-z][a-z0-9-]{0,40}$/;
@@ -2785,8 +2800,10 @@ async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, nam
 		return "changed";
 	}
 	const issue = await checkedIssue(site, number);
-	if (!Array.isArray(issue.labels) || issue.labels.some((label) => typeof label?.name !== "string" || label.name === "")) throw new GhOutputError("GitHub did not give the issue's labels.");
-	const { add, remove } = labelChange(issue.labels.map((label) => label.name), asked.state, asked.tier === "unchanged" ? undefined : asked.tier, [...asked.extra]);
+	// Only a whole answer tells what the issue has: a status label past gh's first page could make a false no-op or delta.
+	const have = checkedLabelNames(issue.labels);
+	if (have === undefined) throw new GhOutputError("GitHub did not give the issue's labels whole: pi² changes them only when it can read them all.");
+	const { add, remove } = labelChange([...have], asked.state, asked.tier === "unchanged" ? undefined : asked.tier, [...asked.extra]);
 	if (add.length === 0 && remove.length === 0) return "unchanged";
 	for (const label of add) await checkedLabelMade(step, site, label);
 	await step(site, stepName, "issue.labels", () => pinned(add, remove), { reprove: true });
