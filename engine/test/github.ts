@@ -20,7 +20,7 @@ import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { Handoffs } from "../src/teamtool.ts";
-import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type Intent, issueItem, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, type RetainedRefCheck, readGithubList, readListing, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
+import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type Intent, issueItem, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, type RetainedRefCheck, readGithubList, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -2819,6 +2819,103 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			await later(top, inherits);
 			await unchanged(t2 + 3650 * day, "this project's later ledger of B for another team");
 			step("recovery after retirement brings nothing back, and a later binding's ledger never replaces the first locator");
+
+			{
+				// 3d: observing a detached ledger's admitted writes still in doubt, by B alone, as the trusted check approves.
+				const [opened, missed, refusedId, otherId, late] = [1, 2, 3, 4, 5].map((n) => `3d0000000000000${n}`);
+				const doubt = (id: string, action: Intent["action"], args: Record<string, unknown>, more: Partial<Intent> = {}): Intent => ({ id, action, args, at: 1, state: "pending", origin: bOrigin, ...more });
+				const ledgerB = (intents: Record<string, Intent>) => commit(async (tx) => {
+					const doc = await tx.doc(Github) as unknown as GithubDoc;
+					doc.lists = { ...doc.lists, [bList]: { repository: bRepo, projectId: top, owner, openedBy: {}, settledAt: t1, intents } };
+				});
+				await ledgerB({
+					[opened]: doubt(opened, "pr.create", { head: "feature-d", base: "main", title: "D", body: "D", openedBy: 303 }),
+					[missed]: doubt(missed, "issue.create", { title: "Missed" }, { state: "unknown" }),
+					[refusedId]: doubt(refusedId, "issue.create", {}, { state: "unknown", result: { error: "refused here" } }),
+					[otherId]: doubt(otherId, "issue.create", {}, { origin: { ...bOrigin, owner: inherits } }),
+				});
+				// The same number and markers in C, the team's list now: only B is ever asked.
+				const pullD = (repo: string) => ({ number: 12, title: "D", body: `D\n\n<!-- pi2:${opened} -->`, state: "OPEN", url: `https://github.com/${repo}/pull/12`, headRefName: "feature-d", baseRefName: "main", updatedAt: new Date().toISOString() });
+				changeStandIn((whole) => {
+					whole.repos[bName].pulls.push(pullD(bName));
+					whole.repos[cName].pulls.push(pullD(cName));
+					whole.repos[cName].issues.push({ ...whole.repos[cName].issues[0], number: 9, body: `<!-- pi2:${missed} -->`, url: `https://github.com/${cName}/issues/9` });
+				});
+				let approval: unknown = true;
+				const approvedB = JSON.stringify({ projectId: top, list: bList, owner, repository: bName });
+				const approved: DetachedLedgerCheck = async (_tx, ledger) => (JSON.stringify(ledger) === approvedB ? approval : false) as boolean;
+				const seeded = JSON.stringify(await journal()), stand = JSON.stringify(repos());
+				const refusedHere = async (list: string, run: () => Promise<unknown>) => {
+					await refusedWithoutGh(list, run);
+					assert.equal(JSON.stringify(await journal()), seeded);
+				};
+				for (approval of [false, 1, "true"]) await refusedHere(bList, () => reconcileDetachedGithubList(top, bList, approved));
+				approval = true;
+				await refusedHere(bList, () => reconcileDetachedGithubList(foreign, bList, approved));
+				await refusedHere("gh:Example/List-B", () => reconcileDetachedGithubList(top, "gh:Example/List-B", approved));
+				await refusedHere(bList, () => reconcileDetachedGithubList(top, bList, undefined as never));
+				await setTeam((row) => { row.list = bRepo; });
+				await refusedHere(bList, () => reconcileDetachedGithubList(top, bList, approved));
+				await detach();
+				await preview(false);
+				await refusedHere(bList, () => reconcileDetachedGithubList(top, bList, approved));
+				await preview(true);
+				step("without literal approval, for another project or spelling, live again or with the preview off, nothing is looked for");
+
+				await harness.close(context);
+				await reopenWriterHarness();
+				await listingFeature.start!();
+				const prLook = ["pr", "list", "--repo", bName, "--state", "all", "--head", "feature-d", "--limit", "30", "--json", "number,body,url"];
+				const cwd = realpathSync(home), bytes = disk(), reply = JSON.stringify(aReply()), projectsWere = JSON.stringify((await journal()).projects);
+				const was = JSON.parse(seeded).lists[bList];
+				let from = calls().length;
+				await reconcileDetachedGithubList(top, bList, approved);
+				assertCommands(from, [prLook, issueLook], cwd);
+				let now = (await bEntry())!;
+				assert.deepEqual([now.intents[opened]?.state, now.intents[opened]?.result], ["done", { number: 12, url: `https://github.com/${bName}/pull/12` }]);
+				assert.deepEqual([now.openedBy[12]?.conversationId, now.openedBy[12]?.origin], [303, bOrigin]);
+				assert.ok(now.settledAt! > t1, "its 30 days count from this settlement");
+				for (const id of [missed, refusedId, otherId]) assert.deepEqual(now.intents[id], was.intents[id]);
+				assert.equal(JSON.stringify(repos()), stand, "no write on GitHub");
+				assert.deepEqual([disk(), JSON.stringify(aReply()), JSON.stringify((await journal()).projects)], [bytes, reply, projectsWere], "no listing, event or other ledger");
+				await refusedWithoutGh(bList, () => resolve(bList));
+				from = calls().length;
+				await reconcileDetachedGithubList(top, bList, approved);
+				assertCommands(from, [issueLook], cwd);
+				assert.deepEqual((await bEntry())!.intents, now.intents);
+				step("after a restart, B's own evidence settles a detached write and keeps its opener; a miss, another origin or a local refusal stays");
+
+				const lateIssue = { ...repos()[bName]!.issues[0], number: 13, title: "Late", body: `Late\n\n<!-- pi2:${late} -->`, url: `https://github.com/${bName}/issues/13` };
+				changeStandIn((whole) => { whole.repos[bName].issues.push(lateIssue); });
+				const lateOnly = () => ledgerB({ [late]: doubt(late, "issue.create", { title: "Late" }) });
+				for (const [name, change, undo] of [
+					["approval-lost", async () => { approval = false; }, async () => { approval = true; }],
+					["reattached", () => setTeam((row) => { row.list = bRepo; }), detach],
+					["record-changed", () => commit(async (tx) => { ((await tx.doc(Github)) as unknown as GithubDoc).lists![bList]!.intents[late]!.args.title = "Changed"; }), async () => {}],
+					["retired", () => commit(async (tx) => { delete ((await tx.doc(Github)) as unknown as GithubDoc).lists![bList]; }), async () => {}],
+				] as const) {
+					await lateOnly();
+					changeStandIn((whole) => { whole.block = { match: issueLook.join(" "), when: "before", name: `3d-${name}` }; });
+					const run = reconcileDetachedGithubList(top, bList, approved);
+					void run.catch(() => {});
+					try {
+						await held(`3d-${name}`);
+						const quiet = started();
+						await reconcileDetachedGithubList(top, bList, approved);
+						assert.equal(started(), quiet, "a write being looked for is left to that look");
+						await change();
+					} finally { letGo(`3d-${name}`); await run; clearGh(); }
+					await undo();
+					now = (await bEntry())!;
+					if (name === "retired") assert.equal(now, undefined, "a retired ledger is never brought back");
+					else assert.deepEqual([now.intents[late]?.state, now.settledAt, now.openedBy], ["pending", t1, {}], name);
+				}
+				await lateOnly();
+				await reconcileDetachedGithubList(top, bList, approved);
+				assert.equal((await bEntry())?.intents[late]?.state, "done", "left alone, the same look settles it");
+				assert.equal(repos()[bName]!.issues.filter((issue) => issue.number === 13).length, 1, "never made again");
+				step("approval lost, B live again, the record changed or the ledger retired during the look: nothing settles or comes back");
+			}
 		}
 	} finally {
 		await harness.close(context);

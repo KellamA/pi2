@@ -930,7 +930,13 @@ async function retainedLocatorIn(tx: Tx, ref: RetainedRef, held: RetainedRefChec
 	};
 	// The mirror first, so that a commit never makes pi2.github for a read.
 	if (sourceOf(mirror) === undefined) throw new GithubListRefusal(list);
-	const entry = sourceOf(await githubIn(tx));
+	const entry = await detachedIn(tx, projectId, list, sourceOf(await githubIn(tx)));
+	if ((await held(tx, ref)) !== true) throw new GithubListRefusal(list);
+	return { projectId, list, owner: entry.owner, repository: repoName(entry.repository) };
+}
+
+/** In the caller's commit: `entry` is this project's own record of `list`, for a team of it, and nobody holds the list now. */
+async function detachedIn<T extends { projectId: string; owner: string; repository: Repository }>(tx: Tx, projectId: string, list: string, entry: T | undefined): Promise<T> {
 	const projects = (await tx.doc(Projects)).projects;
 	const tree = await tx.doc(Teams);
 	const teams = tree.projects[projectId]?.teams ?? {};
@@ -939,8 +945,7 @@ async function retainedLocatorIn(tx: Tx, ref: RetainedRef, held: RetainedRefChec
 		|| tree.preview?.on !== true || row?.id !== entry.owner || row.projectId !== projectId) throw new GithubListRefusal(list);
 	// A list some project or team holds now is read through its live site alone.
 	if ((await listOwner(list, tx)) !== undefined) throw new GithubListRefusal(list);
-	if ((await held(tx, ref)) !== true) throw new GithubListRefusal(list);
-	return { projectId, list, owner: entry.owner, repository: repoName(entry.repository) };
+	return entry;
 }
 
 /** No shipped caller yet: one exact issue of a list this project's team had, by its own repository, from the Mac, as `held` allows. */
@@ -996,6 +1001,59 @@ function keepsLedger(list: string, entry: NonNullable<GithubDoc["lists"]>[string
 			return Array.isArray(parsed) && parsed[0] === entry.projectId && parsed[1] === list;
 		} catch { return false; }
 	});
+}
+
+// 3d: a detached team ledger's admitted writes still in doubt, observed by their own repository (15.6; Q5 of #1377).
+// The ledger proves only that the writes were admitted on the list's live binding once. That the repository its name
+// reaches now is still the one the team had is piece 16's stable repository id, which nothing records yet: the caller's
+// trusted check answers it in every commit, and neither the name, a request nor the ledger stands in for it.
+export type DetachedLedger = Readonly<{ projectId: string; list: string; owner: string; repository: string }>;
+/** Literally true only when the caller's own committed record approves exactly this ledger's repository now. */
+export type DetachedLedgerCheck = (tx: Tx, ledger: DetachedLedger) => Promise<boolean>;
+
+/** Pending or unknown, of the ledger's own origin, and never refused here (a refusal keeps its words as a result). */
+const inDoubt = (intent: Intent, origin: CheckedOrigin) => sameOrigin(intent.origin, origin) && (intent.state === "pending" || intent.state === "unknown") && intent.result === undefined;
+
+async function detachedLedgerIn(tx: Tx, projectId: string, list: string, approved: DetachedLedgerCheck, was?: DetachedLedger) {
+	const doc = await githubIn(tx);
+	const entry = await detachedIn(tx, projectId, list, Object.hasOwn(doc.lists ?? {}, list) ? doc.lists![list] : undefined);
+	const ledger: DetachedLedger = Object.freeze({ projectId, list, owner: entry.owner, repository: repoName(entry.repository) });
+	if ((was !== undefined && JSON.stringify(was) !== JSON.stringify(ledger)) || (await approved(tx, ledger)) !== true) throw new GithubListRefusal(list);
+	return { entry, ledger };
+}
+
+/**
+ * No caller yet, nor any schedule: look once, by the ledger's own repository from the data folder, for each of its
+ * writes still in doubt. Found, it is done, keeping a pull request's opener; a miss or a failed look leaves it as it
+ * was. Nothing is written to GitHub or tried again, nothing is listed or announced, and the list gains no standing.
+ */
+export async function reconcileDetachedGithubList(projectId: string, list: string, approved: DetachedLedgerCheck): Promise<void> {
+	if (typeof projectId !== "string" || typeof list !== "string" || typeof approved !== "function") throw new GithubListRefusal(list);
+	// The mirror first, so that a commit never makes pi2.github for this.
+	const seen = (await readMirror()).lists ?? {};
+	if (!Object.hasOwn(seen, list) || seen[list]!.projectId !== projectId) throw new GithubListRefusal(list);
+	const { site, ledger, doubts } = await commit(async (tx) => {
+		const { entry, ledger } = await detachedLedgerIn(tx, projectId, list, approved);
+		const target = Object.freeze({ project: copy((await tx.doc(Projects)).projects[projectId]!), list, owner: ledger.owner });
+		const site: GithubListSite = Object.freeze({ target, repository: Object.freeze(copy(entry.repository)), cwd: engine!.home, scope: "team" });
+		return { site, ledger, doubts: Object.values(entry.intents).filter((intent) => inDoubt(intent, { projectId, list, owner: ledger.owner })).map(copy) };
+	});
+	// Its key never matches a live binding's, so no live path takes this site; the data folder, not a team's checkout.
+	checkedSites.set(site, { projectId, list, key: JSON.stringify(["detached", ledger]) });
+	for (const intent of doubts) {
+		const key = intentLock(site, intent.id);
+		if (locks.has(key) || admissions.has(key)) continue;
+		// Before the look and in the settlement: the same ledger, still detached and approved, the same record in doubt.
+		const still = async (tx: Tx) => {
+			const { entry } = await detachedLedgerIn(tx, projectId, list, approved, ledger);
+			if (JSON.stringify(Object.hasOwn(entry.intents, intent.id) ? entry.intents[intent.id] : undefined) !== JSON.stringify(intent)) throw new GithubListRefusal(list);
+		};
+		await locked(key, async () => {
+			if (admissions.has(key)) return;
+			const found = await look(site, intent, still);
+			if (found !== undefined) await mark(site, intent.id, "done", found.result, still);
+		}).catch((error) => engine?.log("could not observe a detached list's GitHub write:", error instanceof Error ? error.message : error));
+	}
 }
 
 /** One commit, no `gh`: retire each settled, detached team ledger old enough, keeping its exact locator once. */
@@ -1496,8 +1554,8 @@ async function checkedIntentIn(tx: Tx, site: GithubListSite, id: string, check?:
 	checkedFolder((await checkListBindingIn(tx, site)).cwd);
 }
 
-async function look(site: JournalSite, intent: Intent): Promise<{ result: unknown } | undefined> {
-	if (isChecked(site)) await commit((tx) => checkedIntentIn(tx, site, intent.id));
+async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promise<void>): Promise<{ result: unknown } | undefined> {
+	if (isChecked(site)) await commit((tx) => still?.(tx) ?? checkedIntentIn(tx, site, intent.id));
 	const { repo, cwd } = journalCommand(site);
 	const args = intent.args;
 	const has = (body: string | undefined) => body?.includes(marker(intent.id)) === true;
@@ -1551,8 +1609,9 @@ async function look(site: JournalSite, intent: Intent): Promise<{ result: unknow
 }
 
 /** Mark intent `id` of the project; done keeps what it made, and a pull request's opener (3.11). */
-async function mark(site: JournalSite, id: string, state: IntentState, result?: unknown): Promise<void> {
+async function mark(site: JournalSite, id: string, state: IntentState, result?: unknown, still?: (tx: Tx) => Promise<void>): Promise<void> {
 	await commit(async (tx) => {
+		await still?.(tx);
 		const entry = isChecked(site) ? entryOf(await githubIn(tx), site) : await entryIn(tx, site);
 		const intent = intentOf(entry, site, id);
 		if (entry === undefined || intent === undefined) return;
