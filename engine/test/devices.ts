@@ -5705,6 +5705,10 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			assert.deepEqual(entry.labels, [{ kind: "projectName", value: shopName }]);
 		}
 		step("a held assignment's limit card on a team list a phone may not see, or no longer may, is refused as gone to its Leave and Start Anyway, live and from the mailbox, and left waiting; one it may see is left as before");
+		const refused = await phone.ask("teams.setPreview", { on: false });
+		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
+		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names only admitted lists by id; off refused while a lead is there");
+
 		// A stored question the phone may see, answered with `inbox.answer` (#1631's read, T3): its kind is that route's own, so
 		// the answer is proved as `needs.answer`'s is and then taken, live and from the mailbox, each once. It is a card of
 		// `needs_you`, stored, not one of the Inbox's own items, which hold a call and are answered as before.
@@ -5714,6 +5718,8 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const idle = () => asking()?.state?.busy === false;
 		const wakesOf = () => (asking()?.items ?? []).filter((item: any) => item.kind === "marker" && String(item.text).startsWith("pi² woke the agent"));
 		const storedQuestions = () => ((itsMac.events.needs?.items ?? []) as any[]).filter((item) => item.kind === "question" && item.conversationId === askingChat);
+		// What `needs.answer` took before this, by whichever earlier step: none of it is taken here.
+		const needsTakenBefore = (await logOf("needs.answer")).filter((entry) => entry.outcome === "done").length;
 		const askStored = async (question: string) => {
 			await itsMac.call("submit", { id: askingChat, text: `/tool needs_you ${JSON.stringify({ action: "ask", question })}` });
 			const need = await itsMac.until(`the stored question “${question}”`, () => storedQuestions().find((item) => item.question === question));
@@ -5758,12 +5764,9 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.deepEqual([...new Set(inboxTaken.map(detail))], [JSON.stringify({ summary: "Answered a question", outcome: "done" })], "today's line");
 		assert.deepEqual([...new Set(inboxAnswered.filter((entry) => entry.outcome !== "done").map(detail))], [JSON.stringify({ summary: "Answered a question", outcome: "failed" })], "inbox.answer not taken: the generic line");
 		const needsAnswered = await logOf("needs.answer");
-		assert.equal(needsAnswered.filter((entry) => entry.outcome === "done").length, 2, "no needs.answer taken but the two before");
+		assert.equal(needsAnswered.filter((entry) => entry.outcome === "done").length, needsTakenBefore, "no needs.answer taken here");
 		assert.deepEqual([...new Set(needsAnswered.filter((entry) => entry.outcome !== "done").map(detail))], [JSON.stringify({ summary: "Answered under Needs you", outcome: "failed" })], "needs.answer not taken: the generic line");
 		step("a stored question the phone may see, answered with inbox.answer live and from the mailbox: proved and taken once each, the agent woken once with the words, a second answer by any route gone, and today's line logged");
-		const refused = await phone.ask("teams.setPreview", { on: false });
-		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
-		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names only admitted lists by id; off refused while a lead is there");
 
 		// Team result transcript projection, on the first live line and on an older page of the same real conversation.
 		const isTeam = (item: any) => item.kind === "tool" && item.name === "team" && !String(item.callId).startsWith("fixture-");
