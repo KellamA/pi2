@@ -257,11 +257,13 @@ export async function wakeViewsIn(tx: Tx, now: number, storedWakeups: boolean, p
 		const hourly = wokenThisHour(wake.id, entries, now);
 		const deviceTeam = device.projects[wake.projectId]?.teams.some(({ id, conversation }) => id === wake.team && conversation === site.conversationId);
 		const wakesVisible = deviceTeam && await deviceWakeVisibleIn(tx, wake);
+		const asking = wake.kind === "command" && wake.asking !== null
+			? await (await import("./checks.ts")).commandCheckAskingIn(tx, wake, site) : wake.asking;
 		for (const [viewer, event] of views) {
 			const project = event.projects[wake.projectId];
 			if (project === undefined || (viewer === "device" && !wakesVisible)) continue;
 			const row = wakeUpRowFor(wake, viewer === "device" ? { kind: "device", seesList: () => true }
-				: { kind: "mac", authenticated: viewer === "mac" }, hourly);
+				: { kind: "mac", authenticated: viewer === "mac" }, hourly, asking);
 			if (row !== undefined) ((project.wakeups ??= []) as WakeUpRow[]).push(row);
 		}
 	}
@@ -275,10 +277,11 @@ const deviceWords = {
 	again: "Allow this wake-up again.",
 };
 
-export function wakeUpRowFor(wake: Readonly<WakeUp>, client: WakeRowClient, wakesThisHour: number): WakeUpRow | undefined {
+export function wakeUpRowFor(wake: Readonly<WakeUp>, client: WakeRowClient, wakesThisHour: number,
+	asking = wake.kind === "command" ? null : wake.asking): WakeUpRow | undefined {
 	const device = client.kind === "device";
 	const diagnostics = client.kind === "mac" && client.authenticated;
-	const { id, projectId, team, title, words, kind, every, tell, on, revision, asking, nextRunAt, failures, found, lastRun, offBecause, createdAt, updatedAt, createdBy } = wake;
+	const { id, projectId, team, title, words, kind, every, tell, on, revision, nextRunAt, failures, found, lastRun, offBecause, createdAt, updatedAt, createdBy } = wake;
 	const list = wakeListOf(wake);
 	if (device && list !== undefined && (list === null || !client.seesList(list))) return undefined;
 	let spec: RowSpec | undefined;

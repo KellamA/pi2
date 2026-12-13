@@ -109,7 +109,7 @@ Sign in with a subscription, add API keys for any of 40 or so providers, add you
 
 <p align="center">
   <img src="docs/images/providers.png" alt="Settings › Providers: a local endpoint, the section for models on this Mac, and two saved API keys" width="400">
-  <img src="docs/images/models.png" alt="Anthropic's models in Settings › Providers: the newest of each family ticked to show in the menus, with buttons to add a model by its id or ask Anthropic for its list" width="400">
+  <img src="docs/images/models.png" alt="Anthropic's models in Settings › Providers: the newest of each family ticked to show in the menus, with Refresh Models and Add a Model by ID" width="400">
 </p>
 
 ### Leave it running
