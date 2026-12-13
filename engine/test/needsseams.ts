@@ -11,11 +11,12 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnsweredIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnsweredIn, leadAnsweredPart, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
-import { putMember, putTeam, teams, Teams, type TeamsDoc, wireWatcher } from "../src/teams.ts";
+import { putMember, putTeam, teams, Teams, type TeamsDoc, teamsEventIn, type TeamsRow, type TeamsViewer, wireWatcher } from "../src/teams.ts";
+import { maskForDevice } from "../src/teamtool.ts";
 import { Wakes } from "../src/wakes.ts";
 import { until } from "./patience.ts";
 import { lead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, withWakeStore } from "./wakefixtures.ts";
@@ -1158,6 +1159,106 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		assert.equal((await receipts()).filter((r) => r.refs.projectId === "foreign").length, 1);
 		assert.equal(await take(keep, "keep", unread), status);
 		await assert.rejects(take(cap, "cap", unread), { message: GONE });
+	});
+
+	await t.test("the recipient's answered part masks a device's words before cutting, drops unseen rows before its bounds", async () => {
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		await run([940]);
+		const part = leadAnsweredPart(maskForDevice);
+		const view = (viewer: TeamsViewer, options: { mask?: (text: string) => string; now?: number; project?: string; row?: (row: TeamsRow) => TeamsRow } = {}) => commit(async (tx) => {
+			const row = (await teamsEventIn(tx, viewer, false)).projects[projectId]!;
+			const read = options.mask === undefined && options.now === undefined ? part : leadAnsweredPart(options.mask ?? maskForDevice, () => options.now ?? Date.now());
+			return read(tx, viewer, options.project ?? projectId, options.row?.(row) ?? row);
+		});
+		const needsOf = async (viewer: TeamsViewer, options?: Parameters<typeof view>[1]) => (await view(viewer, options)).map(({ need }) => need);
+		const setName = (name: string) => commit(async (tx) => { (await tx.doc(Agents)).agents.forge!.name = name; });
+		// Synthetic key shapes across each cut: what is cut first and masked after keeps a part of the key.
+		const key = (c: string) => `ghp_${c.repeat(36)}`;
+		const name = `${"F".repeat(90)} ${key("B")}`;
+		const crossing = `${"a".repeat(1_990)} ${key("A")} done`;
+		const pair = `${"b".repeat(1_984)} ${key("D")}-🪶tail`; // Masked, the pair straddles the cut.
+		await setName(name);
+		const first = await ask();
+		const status = await take(first, "part-first", { text: crossing });
+		await setName("Forge");
+		const second = await ask();
+		await take(second, "part-second", { text: pair });
+		assert.equal(await take(first, "part-first", unread), status, "replay is unchanged");
+		assert.ok((await queue()).some((item) => item.needId === first && item.text.endsWith(`Its answer: ${crossing}.`)), "delivery is whole");
+		const stored = Object.fromEntries((await receipts()).map((receipt) => [receipt.row.need, receipt]));
+		assert.deepEqual(stored[first]!.whole, { answer: crossing, askedBy: name });
+		assert.deepEqual(stored[second]!.whole, { answer: pair });
+		const macFirst = `${"a".repeat(1_990)} ghp_AAAA…`;
+		assert.equal(stored[first]!.row.answer, macFirst);
+		assert.match(maskForDevice(macFirst), /ghp_A/, "masking after the cut would leak a part");
+		const mac = await view("mac");
+		const at = (need: string) => stored[need]!.row.at;
+		const common = { kind: "question", question: "Merge now?", lead, team, confirmedName: "Renamed" };
+		assert.deepEqual(mac, [
+			{ need: second, ...common, askedBy: "Forge", answer: `${pair.slice(0, 1_999)}…`, at: at(second) },
+			{ need: first, ...common, askedBy: name.slice(0, 100), answer: macFirst, at: at(first) },
+		]);
+		assert.deepEqual(await view("socket"), mac);
+		const device = await view("device");
+		assert.deepEqual(device, [
+			{ need: second, kind: "question", question: "Merge now?", askedBy: "Forge", lead, team, confirmedName: "Renamed", answer: `${"b".repeat(1_984)} [key hidden]-…`, at: at(second) },
+			{ need: first, kind: "question", question: "Merge now?", askedBy: `${"F".repeat(90)} [key hidd`, lead, team, confirmedName: "Renamed", answer: `${"a".repeat(1_990)} [key hid…`, at: at(first) },
+		]);
+		for (const row of device) {
+			assert.ok(row.answer.length <= 2_000 && (row.answer as string & { isWellFormed(): boolean }).isWellFormed());
+			assert.doesNotMatch(JSON.stringify(row), /ghp_|whole/);
+		}
+		assert.deepEqual(await view("device", { mask: (text) => `${text}!` }), [], "a cut the transport's mask would change is left out");
+
+		// Stale and hidden references, each put back after.
+		const hidden = async (what: string, change: (tx: Tx) => Promise<void>, undo: (tx: Tx) => Promise<void>) => {
+			await commit(change);
+			for (const viewer of ["mac", "device"] as const) assert.deepEqual(await needsOf(viewer), [], `${what} (${viewer})`);
+			await commit(undo);
+			assert.deepEqual(await needsOf("device"), [second, first], `${what} put back`);
+		};
+		const library = async (tx: Tx) => (await tx.doc(Library)).conversations;
+		await hidden("asker put away", async (tx) => { (await library(tx))[worker]!.archivedAt = 1; }, async (tx) => { delete (await library(tx))[worker]!.archivedAt; });
+		await hidden("answerer put away", async (tx) => { (await library(tx))[web]!.deleted = true; }, async (tx) => { delete (await library(tx))[web]!.deleted; });
+		await hidden("asker moved", async (tx) => { (await library(tx))[worker]!.projectId = "elsewhere"; }, async (tx) => { (await library(tx))[worker]!.projectId = projectId; });
+		const tree = async (tx: Tx) => (await tx.doc(Teams)).projects[projectId]!;
+		await hidden("team removed", async (tx) => { (await tree(tx)).teams[team]!.removedAt = 1; }, async (tx) => { delete (await tree(tx)).teams[team]!.removedAt; });
+		const agents = async (tx: Tx) => (await tx.doc(Agents)).agents;
+		await hidden("lead removed", async (tx) => { (await agents(tx))[lead]!.removedAt = 1; }, async (tx) => { delete (await agents(tx))[lead]!.removedAt; });
+		await hidden("lead of no project", async (tx) => { delete (await agents(tx))[lead]!.projectId; }, async (tx) => { (await agents(tx))[lead]!.projectId = projectId; });
+		const withoutTeam = (row: TeamsRow) => ({ ...row, teams: row.teams.filter(({ id }) => id !== team) });
+		assert.deepEqual(await needsOf("device", { row: withoutTeam }), [], "a team the recipient's row leaves out");
+		assert.deepEqual(await needsOf("mac", { project: "elsewhere" }), [], "another project's row");
+
+		// Limits: unseen rows go before the 7 days and 100 rows bound; legacy receipts and raw stored fields.
+		const now = Date.now() + 10_000;
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			const receipt = doc.leadReceipts![Object.keys(doc.leadReceipts!).find((key) => doc.leadReceipts![key]!.row.need === first)!]!;
+			for (let i = 0; i < 104; i++) doc.leadReceipts![`limit-${i}`] = { ...receipt,
+				refs: { ...receipt.refs, asker: i >= 100 ? -1 : worker }, row: { ...receipt.row, need: `n${300 + i}`, at: now - 500 + i } };
+			doc.leadReceipts!.old = { ...receipt, row: { ...receipt.row, need: "n500", at: now - 7 * 86_400_000 - 1 } };
+			doc.leadReceipts!.future = { ...receipt, row: { ...receipt.row, need: "n501", at: now + 1 } };
+		});
+		const newest = Array.from({ length: 100 }, (_, i) => `n${399 - i}`);
+		for (const viewer of ["mac", "device"] as const) assert.deepEqual(await needsOf(viewer, { now }), newest);
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			for (const key of Object.keys(doc.leadReceipts!)) if (key.startsWith("limit-") || key === "old" || key === "future") delete doc.leadReceipts![key];
+			const cut = Object.values(doc.leadReceipts!).find(({ row }) => row.need === first)!;
+			const { whole: _cut, ...legacyCut } = cut;
+			const { whole: _short, ...legacyShort } = Object.values(doc.leadReceipts!).find(({ row }) => row.need === second)!;
+			const tied = legacyShort.row.at; // Ties sort by number, so the order is fixed.
+			doc.leadReceipts!.legacyCut = { ...legacyCut, row: { ...legacyCut.row, need: "n600", at: tied } };
+			doc.leadReceipts!.legacyShort = { ...legacyShort, row: { ...legacyShort.row, need: "n601", answer: `Short ${key("C")}`, raw: "not sent" } as never };
+		});
+		assert.deepEqual(await needsOf("mac"), ["n601", "n600", second, first]);
+		const legacy = await view("device");
+		assert.deepEqual(legacy.map(({ need }) => need), ["n601", second, first], "a legacy row that may have been cut is left out");
+		assert.equal(legacy[0]!.answer, "Short [key hidden]");
+		for (const viewer of ["mac", "device"] as const) for (const row of await view(viewer)) {
+			assert.deepEqual(Object.keys(row), ["need", "kind", "question", "askedBy", "lead", "team", "confirmedName", "answer", "at"]);
+		}
 	});
 }));
 
