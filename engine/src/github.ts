@@ -2112,8 +2112,9 @@ type CheckedStep = (site: GithubListSite, name: string, kind: WriteKind, args: (
 /**
  * One invocation of a checked call: its steps, one at a time. Without a `call` (the person's own action) the
  * invocation is the whole call, with a random seed, and its claims live in memory with it. A step the call claimed
- * already, in this invocation or an earlier one, is only observed through the P2 replay (`writeChecked`): never
- * dispatched again, and a miss or an uncertain look stops the invocation. A step newly admitted here may dispatch once.
+ * already, in this invocation or an earlier one, is only observed through the P2 replay (`writeChecked`), and only by
+ * the intent it recorded: never dispatched again, never made again from new arguments, and a missing or mismatched
+ * record, a miss or an uncertain look stops the invocation. A step newly admitted here may dispatch once.
  * `authority` is checked again before the first new admission of every invocation, a resumed one too, and in that
  * dispatch's last guard; a later new step of the same invocation needs the live binding its call is pinned to. An
  * earlier invocation's steps, and an admission that failed or rolled back, never stand in for that check. Any error
@@ -2133,9 +2134,20 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 	const step: CheckedStep = async (site, name, kind, make) => {
 		if (typeof name !== "string" || !STEP_NAME.test(name)) throw new GithubListRefusal(site?.target?.list);
 		const keys = keysOf(site, seed), id = keys.step(name);
-		const args = { ...make(id), call: keys.call };
+		const args: Record<string, unknown> = { ...make(id), call: keys.call };
 		const live: WriteCheck = async (tx) => { await pinnedIn(tx, site, name, kind); };
-		if ((await commit((tx) => pinnedIn(tx, site, name, kind))).claimed) return writeChecked(site, id, kind, args, live);
+		// Observe only the operation the call recorded: arguments made again now are no evidence of what was admitted,
+		// so a step whose own intent is gone, or is not this call's write to this number, stops unconfirmed, with no look.
+		const observe = async () => {
+			await commit(async (tx) => {
+				await pinnedIn(tx, site, name, kind);
+				const was = intentOf(entryOf(await githubIn(tx), site), site, id);
+				if (was === undefined || was.observationOnly === true || was.action !== kind || was.args.call !== keys.call
+					|| (Object.hasOwn(args, "number") && was.args.number !== args.number)) throw new UnknownWrite(unknownWords(String(was?.args.summary ?? kind)));
+			});
+			return writeChecked(site, id, kind, args); // With no check, a record gone meanwhile is refused, never made.
+		};
+		if ((await commit((tx) => pinnedIn(tx, site, name, kind))).claimed) return observe();
 		const check: WriteCheck = authorized ? live : async (tx, entry) => { await authority(tx); await live(tx, entry); };
 		const claim = async (tx: Tx) => {
 			const { claims, at, claimed } = await pinnedIn(tx, site, name, kind);
@@ -2149,11 +2161,11 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 		};
 		const ticket = await admitGithubWriteIn(site, id, kind, args, check, claim);
 		try {
-			if (ticket.admitted) {
-				authorized = true;
-				// In memory only once its commit holds, as the task's claim is.
-				if (call === undefined) Object.assign(held, { site: callSiteOf(site), steps: { ...held.steps, [name]: kind } });
-			}
+			// A replay is never dispatched from here: one not admitted now is observed as a claimed step is.
+			if (!ticket.admitted) return await observe();
+			authorized = true;
+			// In memory only once its commit holds, as the task's claim is.
+			if (call === undefined) Object.assign(held, { site: callSiteOf(site), steps: { ...held.steps, [name]: kind } });
 			return await ticket.dispatch();
 		} finally { ticket.abandon(); }
 	};

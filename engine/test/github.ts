@@ -2787,6 +2787,37 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.equal(repos()[bName]!.pulls[0].comments.filter(({ body }: { body: string }) => body === noteArgv[6]).length, 1);
 			step("a restarted call observes its recorded steps without dispatching them, and rechecks its authority first");
 
+			const reopen = { name: "reopen", action: "issue.reopen", args: { number: 7 } };
+			const unconfirmed = /^refused: pi² could not tell whether GitHub took this/;
+			const claimedAll = { ...pinned, steps: { ...pinned.steps, close: "issue.close" } };
+			const stops = (ran: Ran, why: string) => {
+				assert.equal(ran.out.length, 2, why);
+				assert.match(String(ran.out[0]), unconfirmed, why);
+				assert.deepEqual([ran.out[1], ran.checks, ran.claims], [ran.out[0], 0, claimedAll], `${why}: the later step is refused, nothing claimed`);
+			};
+			const titleId = intentId("runner", "title"), closeId = intentId("runner", "close");
+			const kept = (await bEntry())!.intents[titleId]!;
+			await seedLedger((entry) => { delete entry.intents[titleId]; });
+			from = calls().length;
+			const gone = await run("run", [{ ...title, args: { number: 7, title: "Changed", body: "Changed" } }, reopen]);
+			stops(gone, "a pruned claimed step");
+			const changed = await run("run", [{ ...note, args: { number: 9, body: "Runner note" } }, reopen]);
+			stops(changed, "another number than the recorded one");
+			assert.equal(calls().length, from, "no look and no write");
+			assert.equal((await bEntry())?.intents[titleId], undefined, "no record made from the new arguments");
+			await seedLedger((entry) => { entry.intents[titleId] = kept; });
+			step("a claimed step whose recorded intent is gone or another's stops unconfirmed: no gh, no new record, no later step");
+
+			changeStandIn((whole) => Object.assign(whole.repos[bName].issues.find((one: { number: number }) => one.number === 7), { state: "OPEN", stateReason: null }));
+			for (const state of ["pending", "unknown"] as const) {
+				await seedLedger((entry) => { entry.intents[closeId]!.state = state; });
+				from = calls().length;
+				stops(await run("run", [close, reopen]), `a ${state} claimed step`);
+				assertCommands(from, [view], ownerFolder);
+				assert.equal((await bEntry())?.intents[closeId]?.state, state);
+			}
+			step("a pending or unknown claimed step whose look misses stops the call; nothing is dispatched");
+
 			from = calls().length;
 			ran = await run("run-nocall", [note, note, { ...title, list: aList }]);
 			const [person] = ran.out as { url: string }[];
