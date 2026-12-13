@@ -14,6 +14,7 @@ import { projectItem } from "./orchestrator.ts";
 import { sideChatItem } from "./sidechat.ts";
 import type { EntryWakeContext } from "./remote.ts";
 import { SUBCHATS_ENTRY, subChatsMarker } from "./subchats.ts";
+import type { TeamWakePart } from "./teamwake.ts";
 import { isMessageId } from "./teamwakefordevice.ts";
 import { THINKING_RETRY_ENTRY } from "./thinkingretry.ts";
 import type { OutsideCallLookup, OutsideEntryMark } from "./watchers.ts";
@@ -36,7 +37,7 @@ export type Item = { outsideText?: true | OutsideEntryMark } & (
 	| { id: number; kind: "user"; text: string; attachments: AttachmentNote[]; images: number }
 	| { id: number; kind: "assistant"; text: string; thinking: string; toolCalls: ToolCall[]; stop: string; error: string | null; model: string | null }
 	| { id: number; kind: "tool"; callId: string; name: string; text: string; isError: boolean; details: unknown; images: number }
-	| { id: number; kind: "marker"; text: string; details?: { background?: { id: string }; wake?: { text: string }; answers?: { need: string; ended: string; label?: string }[]; compaction?: CompactionMarker } }
+	| { id: number; kind: "marker"; text: string; details?: { background?: { id: string }; wake?: { text: string }; answers?: { need: string; ended: string; label?: string }[]; compaction?: CompactionMarker }; data?: { items: TeamWakeItem[] } }
 	| ReturnType<typeof setupItem>
 );
 
@@ -122,6 +123,64 @@ export function teamWakeContext(entry: EntryRecord, shown: number): EntryWakeCon
 	// A message given twice in one wake is no wake pi² made: neither is proven.
 	const messages = refs.filter((ref) => refs.indexOf(ref) === refs.lastIndexOf(ref));
 	return messages.length === 0 ? undefined : { conversation: shown, messages };
+}
+
+/** One `team` item of a wake as the Mac's app is sent it on a transcript page (#1382, projects.md 15.8, "What the apps read"). */
+export type TeamWakeItem = { kind: "team"; ref: string; label?: string; ended?: string; team: TeamWakePart };
+
+const TEAM_ID = /^[pt]-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const HANDOFF_ID = /^h[1-9][0-9]{0,14}$/u;
+
+function ownField(value: unknown, key: string): unknown {
+	return value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+/**
+ * The committed `team` of a wake's item whose ref is `ref`, field by field and only as wakes.ts's `deliverNow` writes it
+ * (teamwake.ts's `wakePart`): undefined where any field is not, never a part of one. The body is the one on the entry,
+ * as given to this conversation; nothing is looked up.
+ */
+function committedTeamPart(value: unknown, ref: string): TeamWakePart | undefined {
+	const message = ownField(value, "message"), kind = ownField(value, "kind"), from = ownField(value, "from");
+	const handoff = ownField(value, "handoff"), outcome = ownField(value, "outcome"), text = ownField(value, "text");
+	if (message !== ref || (kind !== "message" && kind !== "report" && kind !== "ask" && kind !== "cancel")) return undefined;
+	if (typeof from !== "string" || !TEAM_ID.test(from)) return undefined;
+	if (handoff !== null && (typeof handoff !== "string" || !HANDOFF_ID.test(handoff))) return undefined;
+	if (outcome !== undefined && (kind !== "report" || (outcome !== "done" && outcome !== "failed" && outcome !== "blocked" && outcome !== "progress"))) return undefined;
+	if (text !== undefined && (handoff !== null || (kind !== "message" && kind !== "report") || typeof text !== "string" || text.length < 1 || text.length > 20_000)) return undefined;
+	return { message, kind, from, handoff, ...(outcome === undefined ? {} : { outcome }), ...(text === undefined ? {} : { text }) };
+}
+
+/**
+ * The team items wake `entry` gave, shown as conversation `shown` (#1382): those its proven context names
+ * (`teamWakeContext`), in the order the wake holds them, each built field by field from the committed item, never a copy
+ * of the entry's data. Undefined where none is proven. The Mac's app's page has them (`withTeamWake`); they are also
+ * what a device's page would carry for the projection of `data.items[].team`, which is not registered yet.
+ */
+export function teamWakeItems(entry: EntryRecord, shown: number): TeamWakeItem[] | undefined {
+	const context = teamWakeContext(entry, shown);
+	if (context === undefined) return undefined;
+	const items = ownField(entry.data, "items");
+	if (!Array.isArray(items)) return undefined;
+	const found = items.flatMap((one): TeamWakeItem[] => {
+		const ref = ownField(one, "ref"), label = ownField(one, "label"), ended = ownField(one, "ended");
+		if (ownField(one, "kind") !== "team" || typeof ref !== "string" || !context.messages.includes(ref)) return [];
+		const team = committedTeamPart(ownField(one, "team"), ref);
+		if (team === undefined) return [];
+		return [{ kind: "team", ref, ...(typeof label === "string" ? { label } : {}), ...(typeof ended === "string" ? { ended } : {}), team }];
+	});
+	return found.length === 0 ? undefined : found;
+}
+
+/**
+ * Item `item` of `entry` on a page of the Mac's own app (#1382): a wake with the team items it gave (`teamWakeItems`) as
+ * `data.items`; else the item itself. A copy, so that what another connection is sent never changes. Never for an export,
+ * a search, a device or a local connection the engine does not take for the app's: conversationevents.ts asks.
+ */
+export function withTeamWake(entry: EntryRecord, item: Item, shown: number): Item {
+	if (item.kind !== "marker" || item.id !== Number(entry.id)) return item;
+	const items = teamWakeItems(entry, shown);
+	return items === undefined ? item : { ...item, data: { items } };
 }
 
 export function toItem(entry: EntryRecord): Item | undefined {

@@ -37,7 +37,7 @@ import { personOnly } from "../src/answers.ts";
 import { ANSWER_NOT_SENT, DEVICE_LINE_FAILED, forDevice, MAX_FAULT_DETAIL, MAX_HELPER_LINE, MAX_LINE_TO_HELPER, MAX_PHONE_LINE, NOT_AN_ID, PICTURE_TYPES, pictureAnswer, restartWait, RUN_THAT_LASTED, sayFault, SESSION_OVER, sessionLine } from "../src/remote.ts";
 import { NOT_LINKED, NOT_OFFERED, TOO_MANY_PREVIEWS } from "../src/folders.ts";
 import { checkEntryParts, ENTRY_SLOTS, entryPartsForDevice, wireEntryPart, withEntryContext, withoutEntryParts } from "../src/remote.ts";
-import { teamWakeContext } from "../src/transcript.ts";
+import { teamWakeContext, teamWakeItems, toItem, withTeamWake } from "../src/transcript.ts";
 import { WAKE_ENTRY, WAKE_NOTE } from "../src/wakes.ts";
 import { FIRST_COUNT } from "../src/opening.ts";
 import { READ_FOLDER_NOT_OFFERED } from "../src/reach.ts";
@@ -801,6 +801,37 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	assert.equal(teamWakeContext(entry(12, undefined), 12), undefined);
 	assert.deepEqual(teamWakeContext(entry(12, [{ kind: "team", ref: "m6", team: { message: "m5" } }, { kind: "team", ref: "m05", team: { message: "m05" } },
 		{ kind: "answer", ref: "m7", team: { message: "m7" } }, { kind: "team", ref: "m8" }, null, ...good]), 12), { conversation: 12, messages: ["m5"] });
+	// The Mac app's page (#1382 P7c1): the proven team items alone, in the wake's order, each built field by field from the
+	// committed item with the body on the entry; an item with any field not as deliverNow writes it is left out whole.
+	const lead = "t-00000000-0000-4000-8000-000000000001", top = "p-00000000-0000-4000-8000-000000000002";
+	const gave = (ref: string, team: Record<string, unknown>, more: Record<string, unknown> = {}) => ({ kind: "team", ref, label: "team item", ended: "arrived", ...more, team: { message: ref, kind: "message", from: lead, handoff: null, ...team } });
+	const wakeData = [
+		gave("m9", { kind: "report", from: top, outcome: "done", text: "Done as given", extra: "not allowed" }, { extra: "not allowed" }),
+		{ kind: "answer", ref: "n1", label: "the request", ended: "was allowed" },
+		gave("m5", { kind: "ask", handoff: "h3" }),
+		gave("m6", { kind: "ask", text: "an ask has no body" }), gave("m7", { handoff: "h3", text: "a linked body" }),
+		gave("m8", { outcome: "done" }), gave("m10", { from: "Web" }), gave("m11", { text: "" }), gave("m12", { kind: "note" }),
+		gave("m13", { message: "m14" }),
+	];
+	const committed = { id: 3, conversationId: 12, kind: WAKE_ENTRY, data: { items: wakeData, automatic: true, findDelivery: true } } as never;
+	const wanted = [
+		{ kind: "team", ref: "m9", label: "team item", ended: "arrived", team: { message: "m9", kind: "report", from: top, handoff: null, outcome: "done", text: "Done as given" } },
+		{ kind: "team", ref: "m5", label: "team item", ended: "arrived", team: { message: "m5", kind: "ask", from: lead, handoff: "h3" } },
+	];
+	assert.deepEqual(teamWakeItems(committed, 12), wanted);
+	assert.equal(teamWakeItems(committed, 13), undefined, "none for a wake shown under another conversation");
+	assert.equal(teamWakeItems({ ...(committed as object), data: { items: wakeData.slice(3) } } as never, 12), undefined, "none of them as written");
+	const plainWake = toItem(committed)!;
+	assert.ok(!Object.hasOwn(plainWake, "data"), "the generic item, an export's and every other connection's, has none");
+	const teamed = withTeamWake(committed, plainWake, 12);
+	assert.deepEqual(teamed, { ...plainWake, data: { items: wanted } });
+	assert.ok(!Object.hasOwn(plainWake, "data"), "a copy: the shared item unchanged");
+	assert.equal(withTeamWake(committed, plainWake, 13), plainWake);
+	assert.equal(withTeamWake(committed, { ...plainWake, id: 4 }, 12).id, 4, "only the item of that entry");
+	assert.ok(!Object.hasOwn(withTeamWake(committed, { ...plainWake, id: 4 }, 12), "data"));
+	const sentToDevice = JSON.parse(forDevice(JSON.stringify({ event: "conversation", id: 12, items: [withEntryContext(teamed, teamWakeContext(committed, 12))] }))!);
+	assert.deepEqual(sentToDevice.items[0].data.items.map((one: any) => Object.hasOwn(one, "team")), [false, false], "with the slot unregistered, a device would keep each enclosing element: the device's page carries none (P7c2)");
+	step("the Mac app's wake page: only the proven team items, in the wake's order, allowlisted from the committed item with the body on it, an invalid one left out whole, never on the generic item");
 	step("a wake's context for its team slots: made from the committed wake shown, given to that slot's projection for its own matching element alone, a forged one proving nothing, and never sent");
 	step("transcript slots teams add: unresolved team details and unregistered slots stay off the device; none reaches an ordinary local connection; invalid or duplicate registrations stop the engine at its start");
 }
@@ -5834,7 +5865,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		writeFileSync(transcriptFixtures, JSON.stringify({
 			wakes: [...wakeCases.map(([label, mark]) => [mark, [`Wake ${label}`, ...(label === "withheld" ? [] : ["Outside wake text"])]]),
 				// A team wake (#1382 P7a): one item whose team is its ref's, one whose is not.
-				[null, ["Team wake fixture"], [{ kind: "team", ref: "m777", label: "team item", ended: "arrived", team: { message: "m777", kind: "message", from: web, handoff: null } },
+				[null, ["Team wake fixture"], [{ kind: "team", ref: "m777", label: "team item", ended: "arrived", extra: "Element not allowed", team: { message: "m777", kind: "message", from: web, handoff: null, text: "Team body as given", extra: "Part not allowed" } },
 					{ kind: "team", ref: "m778", label: "team item", ended: "arrived", team: { message: "m779", kind: "message", from: web, handoff: null } }]]],
 			tools: toolsCases.map(label => [`outside-${label}`, "mcp__fixture__source", null, label === "withheld" ? [] : [{ type: "text", text: "Outside tool text" }]]),
 		}));
@@ -5894,6 +5925,13 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		}
 		assert.doesNotMatch(bytes, /entryContext/);
 		assert.ok(!itsMac.conversationText.some((line: string) => line.includes("entryContext")), "never on the Mac's feed");
+		// The team items a wake gave (#1382 P7c1): the Mac's own app has the proven one, allowlisted, with the body on the
+		// entry; the phone, whose projection is not registered, the old line exactly, with nothing of them on its feed either.
+		const teamWakeItem = (items: any[] | undefined) => items?.find((item: any) => item.details?.wake?.text?.includes("Team wake fixture"));
+		const onMacWake = await itsMac.until("the team wake whole on the Mac", () => teamWakeItem(itsMac.conversations.get(outsideChat)?.items)?.data);
+		assert.deepEqual(onMacWake, { items: [{ kind: "team", ref: "m777", label: "team item", ended: "arrived", team: { message: "m777", kind: "message", from: web, handoff: null, text: "Team body as given" } }] });
+		for (const event of ["conversation", "conversation.older"]) for (const item of teamWakes(event)) assert.ok(!Object.hasOwn(item, "data"), `${event}: no team items on the device's feed`);
+		for (const word of ["m777", "m778", "Team body as given", "not allowed"]) assert.ok(!bytes.includes(word), `nothing of the team items sent to the phone: ${word}`);
 		for (const privateRef of [goneProject, unknownTeam, unknownWake]) assert.ok(!bytes.includes(privateRef));
 		step("outside-text transcript projection: the visible payload alone is marked, live and paged, and no receipt or pagination signal reaches a device");
 
@@ -5949,6 +5987,18 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 				return one?.details !== null && one?.details !== undefined ? one : undefined;
 			});
 			assert.deepEqual(onMac.details, openedPair, "the Mac's app: the slot as it is");
+			// A wake's team items (#1382 P7c1): the Mac's app alone; an ordinary local connection, and its export, the old line.
+			const teamWakeOf = (items: any[] | undefined) => items?.find((item: any) => item.details?.wake?.text?.includes("Team wake fixture"));
+			await itsMac.call("conversation.open", { id: outsideChat });
+			await ordinary.call("conversation.open", { id: outsideChat });
+			const wakeOnMac = await itsMac.until("the team wake on the Mac", () => teamWakeOf(itsMac.conversations.get(outsideChat)?.items)?.data !== undefined ? teamWakeOf(itsMac.conversations.get(outsideChat)?.items) : undefined);
+			const wakeOnOrdinary = await ordinary.until("the team wake on an ordinary connection", () => teamWakeOf(ordinary.conversations.get(outsideChat)?.items));
+			const { data: wakeData, ...oldWake } = wakeOnMac;
+			assert.deepEqual(wakeData.items.map((one: any) => one.ref), ["m777"]);
+			assert.deepEqual(wakeOnOrdinary, oldWake, "an ordinary local connection: the old wake line exactly");
+			for (const exported of [ordinary.call("conversation.export", { id: outsideChat, format: "json" }), itsMac.call("conversation.export", { id: outsideChat, format: "json" })]) {
+				assert.ok(!(await exported).text.includes("Team body as given"), "no export has a wake's team items");
+			}
 			const onOrdinary = await ordinary.until("the team result on an ordinary connection", () => teamResult(ordinary.conversations.get(teamChat)?.items));
 			const onPhone = await until("the team result on the phone", () => teamResult((third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.event === "conversation" && line.id === teamChat).flatMap((line: any) => line.items)), { over: ended });
 			const { details: _, ...rest } = onMac;
