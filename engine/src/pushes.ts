@@ -10,7 +10,10 @@
 // answered or withdrawn, the device gets a background push so that it takes the notification away. Nothing is pushed
 // of what waited when the engine started (as the Mac's notifications do not), nothing to a revoked or suspended
 // device, and nothing while remote access is off. A device's own settings (`pushes.set`) turn needs, limits and
-// answers off, and quiet a project's needs and answers.
+// answers off, and quiet a project's needs and answers. An item of Needs you a device is not sent (the `needs` event's
+// projection for a device, `needSeen`: a held assignment's limit card on a team list it may not see, 15.13) is never
+// alerted, counted in a Live Activity or named as gone unless an alert about it was sent while it was seen; it is asked
+// again whenever an alert would go, a retry after a hold too.
 //
 // What a push may say is less than what the channel carries (5.7): an alert's text is the card's title and short line,
 // built from the item as a device's copy of it is built, through `maskValue` (key shapes, and the values of the secrets
@@ -35,6 +38,7 @@ import { allProjects, projectOf } from "./projects.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
 import { isSideChat } from "./sidechat.ts";
 import { runsAs } from "./state.ts";
+import { deviceSeesNeedItem } from "./teams.ts";
 import { defineDoc } from "@earendil-works/pi-durable";
 
 // ---- Shapes (docs/iphone.md 7, "What the engine pushes")
@@ -480,6 +484,12 @@ export type PushParts = {
 	/** The settings changed: store them. */
 	saved(settings: Record<string, PushSettings>): void;
 	projectName(id: string): string | undefined;
+	/**
+	 * Whether a paired device is sent this item of Needs you at all: the `needs` event's own projection for a device
+	 * (teams.ts, `deviceSeesNeedItem`; projects.md 15.13), never the Mac's whole list, asked as it is now. It must not
+	 * change the item, which is the Mac's own. What it does not see is never alerted, counted or named as gone.
+	 */
+	needSeen(item: NeedItem): boolean;
 	/** The gate's own judgement of the approval waiting under `id` (answers.ts, `approvalHidden`). */
 	approvalHidden(id: string): boolean;
 	/** A conversation's project and whether it is chat mode's, for the counts. */
@@ -674,11 +684,12 @@ export class Pushes {
 		// What waits before the settings are read is never pushed, as what waited when the engine started is not.
 		if (before === null || !this.#loaded) return;
 		for (const item of items) {
-			if (before.has(item.id)) continue;
+			// One a device is not sent is not owed: becoming seen later is no new item, so it is never alerted.
+			if (before.has(item.id) || !this.#seen(item)) continue;
 			const settingOn = (settings: PushSettings) => settings.needs && (item.projectId === null || !settings.quiet.includes(item.projectId));
 			const make = () => {
 				const current = this.#waiting?.get(item.id);
-				if (current === undefined) return null;
+				if (current === undefined || !this.#seen(current)) return null;
 				const project = current.projectId === null ? undefined : this.#parts.projectName(current.projectId);
 				return needAlert(current, current.kind === "approval" && this.#parts.approvalHidden(current.id), project, this.#parts.now());
 			};
@@ -848,6 +859,31 @@ export class Pushes {
 		return true;
 	}
 
+	/** Whether a device is sent `item` (`needSeen`), as now; what cannot be told is not seen. */
+	#seen(item: NeedItem): boolean {
+		try {
+			return this.#parts.needSeen(item) === true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Whether alert `owed` may still go to `device`: its switch on, and, for an item of Needs you, the item still waiting
+	 * and still one a device is sent. One hidden since it was owed is dropped; owed again after a refusal, its alert never
+	 * reached the phone, so the item is no longer one it was told of, and its going is never named to it.
+	 */
+	#stillOwed(device: string, owed: Owed, settings: PushSettings): boolean {
+		if (!owed.settingOn(settings)) return false;
+		if (owed.need === undefined) return true;
+		const item = this.#waiting?.get(owed.need);
+		if (item === undefined) return false;
+		if (this.#seen(item)) return true;
+		const told = this.#told.get(device);
+		if (told?.includes(owed.need) === true) this.#told.set(device, told.filter((one) => one !== owed.need));
+		return false;
+	}
+
 	// -- Sending
 
 	#owe(owed: Owed): void {
@@ -883,7 +919,8 @@ export class Pushes {
 		let working = 0;
 		for (const project of this.#working?.values() ?? []) if (project === projectId) working += 1;
 		let needs = 0;
-		for (const item of this.#waiting?.values() ?? []) if (item.projectId === projectId) needs += 1;
+		// Only the items a device is sent: a hidden card is never counted (projects.md 15.13).
+		for (const item of this.#waiting?.values() ?? []) if (item.projectId === projectId && this.#seen(item)) needs += 1;
 		return { working: capped(working), needs: capped(needs) };
 	}
 
@@ -945,7 +982,8 @@ export class Pushes {
 		for (const device of devices) {
 			const settings = this.#own(device.id);
 			// Alerts, oldest first.
-			const owed = (this.#owed.get(device.id) ?? []).filter((one) => one.settingOn(settings) && (one.need === undefined || this.#waiting?.has(one.need) === true));
+			// Asked again at every look, a retry after a hold too: an item hidden meanwhile goes no more.
+			const owed = (this.#owed.get(device.id) ?? []).filter((one) => this.#stillOwed(device.id, one, settings));
 			while (owed.length > 0 && ready) {
 				const held = this.#held(device, "alert");
 				// Held until the phone attaches: it reads what waits as it does, so what was held goes no more.
@@ -1200,6 +1238,7 @@ export const devicePushes: Feature = (host, engine) => {
 				)
 				.catch((error) => engine.log("pushes: the devices' settings could not be saved:", error instanceof Error ? error.message : error));
 		},
+		needSeen: (item) => deviceSeesNeedItem(item),
 		projectName: (id) => {
 			// Its own key only: `constructor` and `toString` are no projects.
 			const projects = allProjects();
