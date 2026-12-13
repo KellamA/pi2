@@ -136,7 +136,7 @@ test("rollback and reopen settle one work batch; a new limit holds it without ta
 	const wake = await f.save();
 	await f.dispatch(await f.reserve(wake));
 	const baseline = await f.seen(wake);
-	assert.deepEqual(baseline, { opened: [], labels: [] });
+	assert.deepEqual(baseline, { opened: { issue: [], pull: [] }, labels: [] });
 	f.setObservation(async () => { f.fault(2); return later; });
 	const interrupted = await f.reserve(wake);
 	await f.dispatch(interrupted);
@@ -156,7 +156,7 @@ test("rollback and reopen settle one work batch; a new limit holds it without ta
 	const ticket = await f.reserve(wake, due);
 	const key = await f.dispatch(ticket);
 	assert.deepEqual((await f.read().snapshot(slots, context))?.items, {});
-	assert.deepEqual((await f.seen(wake))?.opened, ['["issue",31]', '["pull",31]']);
+	assert.deepEqual(await f.seen(wake), { opened: { issue: [[31, 31]], pull: [[31, 31]] }, labels: ['["pull",31,"PRIVATE_LABEL_ID"]'] });
 	const envelope = { key, kind: "wakeup", ref: wake.id, label: "work-list wake-up", ended: "fired", text: "",
 		find: { key, revision: wake.revision, binding: ticket.binding, lead: "test-lead", conversation: f.id }, workEvents: events, at };
 	assert.deepEqual(await f.queue(), [envelope]);
@@ -192,6 +192,49 @@ test("rollback and reopen settle one work batch; a new limit holds it without ta
 	assert.doesNotMatch(JSON.stringify([f.published, f.logs, placed]), /PRIVATE_|workEvents/);
 	assert.deepEqual(await f.queue(), []);
 	assert.deepEqual((await f.read().snapshot(Wakes, context))?.woken[f.id], [at]);
+}));
+
+test("unusable SQLite history cannot advance or enqueue a work wake", () => fixture(async (f) => {
+	const indexed = { opened: { issue: [[1, 1]], pull: [] }, labels: [] };
+	const seenRow = async (wake: WakeUp) => (await f.read().snapshot(CheckSeen, context))?.items[wake.id];
+	type SeenRow = NonNullable<Awaited<ReturnType<typeof seenRow>>>;
+	const damaged = [
+		{ workSeen: { opened: Array.from({ length: 10_000 }, (_, i) => JSON.stringify(["issue", i + 3])), labels: [] } },
+		{ workSeen: { ...indexed, opened: { issue: [[1, 3], [3, 5]], pull: [] } } },
+		{ workSeen: { ...indexed, labels: [null] } },
+		{ workSeen: null },
+		{ workSeen: undefined },
+		{ workSeen: indexed, workBinding: undefined },
+		{ workSeen: indexed, workBinding: "not a binding digest" },
+		{ workSeen: indexed, initialized: false },
+	];
+	f.setObservation(later);
+	for (const memory of damaged) {
+		const wake = await f.save();
+		await f.commit(async (tx) => {
+			const { items } = await tx.doc(CheckSeen);
+			const row = { revision: wake.revision, initialized: true, workBinding: wake.allowed!.binding, ...memory };
+			// Missing fields on disk must not be mistaken for a quiet first read.
+			if (row.workBinding === undefined) delete row.workBinding;
+			if (row.workSeen === undefined) delete row.workSeen;
+			items[wake.id] = row as SeenRow;
+		});
+		const before = await seenRow(wake);
+		await f.dispatch(await f.reserve(wake));
+		assert.equal((await f.row(wake)).lastRun?.outcome, "failed");
+		assert.deepEqual(await seenRow(wake), before);
+		assert.deepEqual(await f.queue(), []);
+
+		// A deliberate new revision may discard the old, potentially trimmed flat history.
+		if (memory !== damaged[0]) continue;
+		const fresh = await f.save({ id: wake.id, title: "New revision" });
+		assert.ok(fresh.revision > wake.revision);
+		assert.equal(await f.seen(fresh), undefined);
+		await f.dispatch(await f.reserve(fresh));
+		assert.equal((await f.row(fresh)).lastRun?.outcome, "nothing");
+		assert.deepEqual((await f.seen(fresh))?.opened, { issue: [[31, 31]], pull: [[31, 31]] });
+		assert.deepEqual(await f.queue(), []);
+	}
 }));
 
 test("stale work never advances a live ticket or gives a held batch", () => fixture(async (f) => {
