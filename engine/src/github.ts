@@ -3385,7 +3385,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead };
 
 type ReconcileMode = "active" | "observation";
 
@@ -3788,6 +3788,85 @@ function closingEvidence(issue: GhIssue, intents: Record<string, Intent>, own: C
 		then = { ...issue, labels: [...(issue.labels ?? []), ...(off!.args.remove as string[]).filter(status).map((name) => ({ name }))] };
 	}
 	return { kind: "own", before: itemOf(then, intents, (_row, index) => index === at) };
+}
+
+// ---- Deciding a finish or a close on a checked list (P4d4 of #1377): the read alone, inert, private, no caller
+//
+// What a checked finish or close decides from before any step of its own is admitted: P4d3's evidence, bound in one
+// commit to the call, the caller, the action asked, the issue and the list's committed ledger, under the owner's check.
+// Nothing is admitted, written, staged or published, and nothing is restored from what does not prove itself.
+// - Shapes, then the owner's role, before any read: a finish is an agent's, as the table's holder; a close, as done or
+//   dropped, the list's lead's or the person's (`checkedOwnerRow`), so an agent not the lead closes and reads nothing.
+// - The call's claims are its task's own (`GithubCall`), pinned as `checkedRun` pins them: claimed by another call of
+//   the task or on another binding, the list refuses; a step of another action (a note, a wait's labels, a reopen, a
+//   label made, which a closing never makes) stops unconfirmed. Both before the issue is read and again as it decides.
+// - The issue is read whole and exact (`checkedIssue`); one commit then decides: the claims again, the evidence
+//   (`closingEvidence`) under that commit's ledger (`ledgerIn`) and this call's own ids (`closingOwnOf`), and the
+//   transition under the role the owner's check gives there (`checkedTransitionIn`).
+// - Fails closed. Unproven evidence stops unconfirmed. A closed issue whose reason GitHub gave as neither COMPLETED nor
+//   NOT_PLANNED decides nothing either, claimed or not: P4d3 reads such an issue fresh as every read does, which takes
+//   no reason, or one it does not know, as done and so as held at close; here the merge-closed exception
+//   (`heldAtClose`) is granted only on a positive COMPLETED, never on a reason missing, unknown, malformed or DUPLICATE.
+
+const CLOSING_KINDS: Readonly<Record<string, WriteKind>> = Object.freeze({ [CLOSING_STEP]: "issue.comment", [`${LABELS_STEP}${CLOSING_LABELS}`]: "issue.labels", [CLOSE_STEP]: "issue.close" });
+/** What a checked closing decided from: its evidence's kind, the item before its effects, and the steps it had claimed. */
+type ClosingDecision = Readonly<{ kind: "fresh" | "own"; before: WorkItem; claims: ClosingClaims }>;
+
+/** This call's claims of a closing's steps, read in this commit as `checkedRun` pins them; anything else refuses or stops. */
+async function closingClaimsIn(tx: Tx, site: GithubListSite, call: Call | undefined, id: number): Promise<ClosingClaims> {
+	checkedFolder((await checkListBindingIn(tx, site)).cwd);
+	if (call === undefined) return { comment: false, labels: false, close: false };
+	const claims = await tx.doc(GithubCall, call.api.taskId), steps = claims.steps;
+	if ((claims.call !== "" && claims.call !== call.api.callId) || (claims.site !== "" && claims.site !== callSiteOf(site))) throw new GithubListRefusal(site.target.list);
+	for (const [name, kind] of Object.entries(steps)) {
+		if (!Object.hasOwn(CLOSING_KINDS, name)) throw new UnknownWrite(unknownWords(`${STEP_WORDS[kind] ?? "changing"} #${id}`));
+		if (CLOSING_KINDS[name] !== kind) throw new GithubListRefusal(site.target.list);
+	}
+	return { comment: Object.hasOwn(steps, CLOSING_STEP), labels: Object.hasOwn(steps, `${LABELS_STEP}${CLOSING_LABELS}`), close: Object.hasOwn(steps, CLOSE_STEP) };
+}
+
+/** Whether a closed issue's reason is one that proves its state: GitHub's own COMPLETED or NOT_PLANNED, in any case. */
+function closedUnproven(issue: GhIssue): boolean {
+	if (issue.state.toUpperCase() !== "CLOSED") return false;
+	const reason = typeof issue.stateReason === "string" ? issue.stateReason.toUpperCase() : undefined;
+	return reason !== "COMPLETED" && reason !== "NOT_PLANNED";
+}
+
+/**
+ * The deciding read of a checked finish or close (P4d4), as the model above says: what `asked` is checked from, with
+ * this call's own steps undone exactly, or a refusal. Read only: it reads the issue once and writes nothing.
+ */
+async function checkedClosingRead(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<ClosingDecision> {
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	const given = (typeof asked === "object" && asked !== null ? asked : {}) as Record<string, unknown>;
+	const { action, as, text } = given;
+	if ((action !== "finish" && action !== "close") || (as !== "done" && as !== "dropped") || (action === "finish" && as !== "done") || (text !== undefined && typeof text !== "string")) {
+		throw new TypeError("A closing finishes as done, or closes as done or dropped.");
+	}
+	const wanted: ClosingAsked = Object.freeze({ action, as, text });
+	// The table's own row: a finish is its holder's, and the person holds nothing.
+	if (action === "finish" && by.kind !== "agent") throw new Error("The person cannot use finish. Ask the agent holding the work, or use release or close.");
+	const call = writing.call;
+	const lead = await commit((tx) => checkedRoleIn(tx, site, writing));
+	checkedOwnerRow(lead, by, action);
+	await commit((tx) => closingClaimsIn(tx, site, call, id));
+	const issue = await checkedIssue(site, id);
+	return commit(async (tx) => {
+		const claims = await closingClaimsIn(tx, site, call, id);
+		// Whose each comment is, and which records are this call's, is this commit's own ledger's word, never the mirror's.
+		const intents = (await ledgerIn(tx, site)).intents;
+		const own = call === undefined ? undefined : closingOwnOf(site, call), doubt = new UnknownWrite(unknownWords(`${action === "finish" ? "finishing" : "closing"} #${id}`));
+		// Before the evidence, whose fresh read would take such an issue as done: claimed by this call (as `closingEvidence`
+		// counts a claim), what GitHub took of it is in doubt; claimed by none, the issue decides nothing.
+		if (closedUnproven(issue)) {
+			const claimed = claims.comment || claims.labels || claims.close || (own !== undefined && Object.keys(CLOSING_KINDS).some((name) => Object.hasOwn(intents, own.step(name))));
+			throw claimed ? doubt : new Error(`#${id} was closed on GitHub for a reason pi² cannot read. Show it to see where it stands.`);
+		}
+		const found = closingEvidence(issue, intents, own, by, wanted, claims);
+		if (found.kind === "unproven") throw doubt;
+		await checkedTransitionIn(tx, site, writing, found.before, action, by, agentName);
+		return Object.freeze({ kind: found.kind, before: copy(found.before), claims: Object.freeze({ ...claims }) });
+	});
 }
 
 // ---- Work on GitHub: one row of the table (3.11) as writes

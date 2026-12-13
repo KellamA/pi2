@@ -3315,6 +3315,38 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					}
 					reply = JSON.stringify(out);
 				}
+				else if (admission === "closing-read") {
+					// A checked finish's or close's deciding read (P4d4). A run may first post a closing's own steps, or a note, as one
+					// invocation of the real step runner of its task's call; then the read alone, which writes nothing.
+					await feature.start();
+					const out = [];
+					for (const one of args.runs) {
+						const call = one.task === undefined ? undefined : { api: { taskId: one.task, callId: one.seed, snapshot: harness.snapshot.bind(harness), commit: harness.commit.bind(harness) }, context };
+						const by = one.by === "person" ? { kind: "person" } : one.by;
+						let checks = 0;
+						const writing = { ...(call === undefined ? {} : { call }), checkIn: async () => { if (one.deny === ++checks) throw new Error("not public: not this list's lead"); return one.role ?? { lead: false }; } };
+						try {
+							const at = await harness.commit(tx => resolveGithubListIn(tx, projectId, one.list ?? list), context);
+							const line = by.kind === "agent" ? "*From an agent that was deleted, an agent of the pi² project “" + at.target.project.name + "”.*\\n\\n" : "";
+							const posted = (text, id) => line + text + "\\n\\n<!-- pi2:" + id + " -->";
+							if (one.post !== undefined) {
+								const step = checkedWrites.run(call, async () => {}), asked = one.asked;
+								const words = "**" + (asked.as === "done" ? "Done" : "Dropped") + ".**" + (asked.text ? " " + asked.text : "");
+								if (one.post.includes("note")) await step(at, "note", "issue.comment", id => ({ number: 7, role: "note", by, body: posted("A note", id), summary: "commenting on #7" }));
+								if (one.post.includes("comment")) await step(at, "done", "issue.comment", id => ({ number: 7, role: asked.as, action: asked.action, by, body: posted(words, id), summary: "commenting on #7" }));
+								if (one.post.includes("labels")) await checkedWrites.changeLabels(step, at, "closed", 7, { state: asked.as, tier: "unchanged", extra: [] });
+								if (one.post.includes("close")) await checkedWrites.issueState(step, at, 7, asked.as === "done" ? "completed" : "not planned", { pinned: { was: { state: one.was ?? "in_progress" } } });
+							}
+							// This call's own ids as the read will look for them, beside those the step runner recorded under.
+							const own = call === undefined ? null : checkedWrites.closingOwn(at, call), keys = keysOf(at, one.seed ?? "");
+							const ids = own === null ? null : { origin: own.origin, call: own.call === keys.call ? own.call : null, steps: Object.fromEntries(["done", "labels:closed", "close"].map(name => [name, own.step(name) === keys.step(name) ? own.step(name) : null])) };
+							const decided = await checkedWrites.closingRead(at, one.number ?? 7, by, one.asked, writing);
+							out.push({ kind: decided.kind, state: decided.before.state, holder: decided.before.takenBy?.agentId ?? null, heldAtClose: decided.before.heldAtClose?.agentId ?? null,
+								claims: decided.claims, frozen: Object.isFrozen(decided), checks, ids });
+						} catch (error) { out.push({ refused: error.message, checks }); }
+					}
+					reply = JSON.stringify(out);
+				}
 				else if (admission === "run" || admission === "run-nocall") {
 					// One invocation of the step runner: with the task's call, or as the person's action with none.
 					const call = admission === "run" ? {api: {taskId, callId: seed}, context} : undefined;
@@ -5830,6 +5862,133 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				else doc.lists![aList] = aLedger;
 			});
 			step("a checked reopen changes its status labels, then its state, each once a confirmed call, and nothing else");
+		}
+
+		{
+			// A checked finish's or close's deciding read (P4d4), in the writer's process: nothing in the engine calls it yet. Its
+			// own steps, where a run has any, are posted first by the real step runner of the task's call, so the ids the read
+			// looks for (`closingOwnOf`) are checked against those the runner recorded, not stand-ins as P4d3's tests use.
+			type Decided = { kind?: string; state?: string; holder?: string | null; heldAtClose?: string | null; claims?: { comment: boolean; labels: boolean; close: boolean }; frozen?: boolean; checks: number;
+				ids?: { origin: unknown; call: string | null; steps: Record<string, string | null> } | null; refused?: string };
+			const worker = { kind: "agent" as const, agentId: "worker-b", conversationId: 92 }, other = { kind: "agent" as const, agentId: "worker-c", conversationId: 93 };
+			const finish = { action: "finish", as: "done", text: "Shipped." }, dropping = { action: "close", as: "dropped", text: "Not needed." }, lead = { by: other, role: { lead: true } };
+			const decide = async (runs: object[]) => JSON.parse(String(await writeResult("issue.comment", { runs: runs.map((run) => ({ by: worker, asked: finish, ...run })) }, "closing-read", "closing-read"))) as Decided[];
+			const newTask = () => commit((tx) => tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }));
+			const ran = (since: number) => calls().slice(since).map(({ args }) => args);
+			const sent = (since: number) => ran(since).filter((args) => ["comment", "edit", "create", "close", "reopen"].includes(args[1]!)).map((args) => args[1]);
+			const views = (since: number) => ran(since).filter((args) => args[1] === "view").length;
+			const bSaved = JSON.stringify(repos()[bName]), aSaved = JSON.stringify(repos()[aName]);
+			const ledger = new Set(Object.keys((await bEntry())!.intents)), aLedger = (await journal()).lists?.[aList];
+			const projectName = (await resolve(bList)).target.project.name;
+			const issueOf = (whole: { repos: Record<string, Repo> }) => whole.repos[bName]!.issues.find((one: { number: number }) => one.number === 7);
+			const line = `*From an agent that was deleted, an agent of the pi² project “${projectName}”.*\n\n`;
+			const takeOf = (seed: string, by: typeof worker, n: number) => {
+				const id = intentId(seed, "claim"), body = `${line}Taken by an agent that was deleted, in conversation ${by.conversationId}.\n\n<!-- pi2:${id} -->`, url = `https://github.com/${bName}/issues/7#issuecomment-${n}`;
+				return { id, by, body, url };
+			};
+			const seedTake = ({ id, by, body, url }: ReturnType<typeof takeOf>) => seedLedger((entry) => {
+				entry.intents[id] = { id, action: "issue.comment", args: { number: 7, body, role: "take", by, holder: { agentId: by.agentId, conversationId: by.conversationId } }, at: 1, state: "done", result: { url }, origin: bOrigin, settled: 1e9 };
+			});
+			const took = takeOf("closing-take", worker, 7201);
+			await seedTake(took);
+			// #7 held by worker-b: open and in progress (`null`), or closed with the reason given, `absent` for none given at all.
+			const reset = (reason: unknown = null) => changeStandIn((whole) => {
+				const one = issueOf(whole), open = reason === null;
+				Object.assign(one, { state: open ? "OPEN" : "CLOSED", stateReason: open || reason === "absent" ? null : reason, closedAt: open ? null : "2026-01-02T00:00:00Z",
+					labels: (open ? ["bug", "agent", "in progress"] : ["bug", "agent"]).map((name) => ({ name })), comments: [{ body: took.body, createdAt: "2026-01-01T00:00:00Z", url: took.url }] });
+				if (reason === "absent") delete one.stateReason;
+			});
+			const everyLabel = ["agent", "bug", "backlog", "in progress", "waiting", "blocked", "tier 1", "tier 2", "tier 3", "tier 4"].map((name) => ({ name, color: "ededed", description: "Theirs" }));
+			changeStandIn((whole) => { whole.repos[bName].labels = everyLabel; });
+			const none = { comment: false, labels: false, close: false };
+			const decided = (kind: string, state: string, holder: string | null, heldAtClose: string | null = null, claims = none) => ({ kind, state, holder, heldAtClose, claims, frozen: true, checks: 2 });
+			const shown = ({ ids: _ids, ...rest }: Decided) => rest;
+			const holderOnly = "Only the holder can finish #7. Tell the orchestrator in your report.", leadOnly = "Only this list's lead can close its work. Tell it in your report.";
+			const unconfirmed = (what: string) => `pi² could not tell whether GitHub took this (${what} #7). Look at the repository before trying again.`;
+			const unread = "#7 was closed on GitHub for a reason pi² cannot read. Show it to see where it stands.";
+			const first = calls().length;
+
+			reset();
+			let from = calls().length;
+			const [holder, own, rival, foreign] = [await newTask(), await newTask(), await newTask(), await newTask()];
+			let out = await decide([{ task: holder, seed: "closing-holder" }, lead, { ...lead, asked: dropping }, { by: "person", asked: dropping }, { asked: dropping }, { by: "person" },
+				{ deny: 1 }, { role: { lead: "yes" } }, { asked: { action: "finish", as: "dropped" } }, { number: 0 }]);
+			assert.deepEqual(out.map(shown), [decided("fresh", "in_progress", "worker-b"), { refused: holderOnly, checks: 2 }, decided("fresh", "in_progress", "worker-b"), decided("fresh", "in_progress", "worker-b"),
+				{ refused: leadOnly, checks: 1 }, { refused: "The person cannot use finish. Ask the agent holding the work, or use release or close.", checks: 0 },
+				{ refused: "not public: not this list's lead", checks: 1 }, { refused: `Unknown list: ${bList}`, checks: 1 },
+				{ refused: "A closing finishes as done, or closes as done or dropped.", checks: 0 }, { refused: "Unknown work item: #0", checks: 0 }]);
+			assert.deepEqual([sent(from), views(from)], [[], 4], "read once each where the role allows it, and nothing written");
+			step("a checked closing's read: the holder finishes an open #7, the lead and the person close it; the lead finishes nothing it does not hold, an agent not the lead closes and reads nothing, and the person finishes nothing");
+
+			reset("COMPLETED");
+			from = calls().length;
+			out = await decide([{}, lead, { ...lead, asked: dropping }]);
+			assert.deepEqual(out.map(shown), [decided("fresh", "done", null, "worker-b"), { refused: holderOnly, checks: 2 }, { refused: "#7 is done. Reopen it first.", checks: 2 }]);
+			for (const reason of ["completed", null, "absent", "UNKNOWN", "DUPLICATE", "duplicate", 1]) {
+				reset(reason ?? "absent");
+				if (reason === null) changeStandIn((whole) => { issueOf(whole).stateReason = null; });
+				out = await decide([{}, { ...lead, asked: dropping }]);
+				assert.deepEqual(out.map(shown), reason === "completed" ? [decided("fresh", "done", null, "worker-b"), { refused: "#7 is done. Reopen it first.", checks: 2 }] : [{ refused: unread, checks: 1 }, { refused: unread, checks: 1 }],
+					`closed with the reason ${String(reason)}`);
+			}
+			reset("NOT_PLANNED");
+			out = await decide([{}]);
+			assert.deepEqual(out.map(shown), [{ refused: "#7 is dropped. Reopen it first.", checks: 2 }]);
+			assert.deepEqual(sent(from), [], "nothing written");
+			step("a merge-closed #7 is its holder's alone to finish, and only on a positive COMPLETED: a reason missing, unknown, malformed or DUPLICATE grants no hold at close, and NOT_PLANNED none either");
+
+			reset();
+			from = calls().length;
+			const mine = { task: own, seed: "closing-own" };
+			out = await decide([{ ...mine, post: ["comment"] }, mine, { ...mine, post: ["labels", "close"] }, mine, { ...mine, by: other }, { ...mine, ...lead, asked: dropping }, { ...mine, asked: { ...finish, text: "Other words." } }]);
+			const all = { comment: true, labels: true, close: true };
+			assert.deepEqual(out.map(shown), [decided("own", "in_progress", "worker-b", null, { ...none, comment: true }), decided("own", "in_progress", "worker-b", null, { ...none, comment: true }),
+				decided("own", "in_progress", "worker-b", null, all), decided("own", "in_progress", "worker-b", null, all),
+				{ refused: unconfirmed("finishing"), checks: 1 }, { refused: unconfirmed("closing"), checks: 1 }, { refused: unconfirmed("finishing"), checks: 1 }]);
+			assert.deepEqual([sent(from), issueOf({ repos: repos() }).state, issueOf({ repos: repos() }).stateReason], [["comment", "edit", "close"], "CLOSED", "COMPLETED"], "only the runner's own steps wrote, each once");
+			// The ids the read looks for are those the step runner recorded its steps under, on this list's ledger, for this call.
+			const ownCall = hash(JSON.stringify([top, bList, "closing-own"])), recorded = (await bEntry())!.intents;
+			const stepNames = ["done", "labels:closed", "close"] as const;
+			assert.deepEqual(out[0]!.ids, { origin: bOrigin, call: ownCall, steps: Object.fromEntries(stepNames.map((name) => [name, intentId("closing-own", name)])) });
+			assert.deepEqual(stepNames.map((name) => [recorded[intentId("closing-own", name)]?.action, recorded[intentId("closing-own", name)]?.state, recorded[intentId("closing-own", name)]?.args.call, recorded[intentId("closing-own", name)]?.origin]),
+				[["issue.comment", "done", ownCall, bOrigin], ["issue.labels", "done", ownCall, bOrigin], ["issue.close", "done", ownCall, bOrigin]]);
+			step("a holder's finish run again reads its own Done, labels and close, recorded by the real step runner under the ids closingOwnOf gives, as the open, held #7 they changed; another actor, action or words proves nothing");
+
+			from = calls().length;
+			changeStandIn((whole) => { issueOf(whole).stateReason = "DUPLICATE"; });
+			out = await decide([mine, { ...mine, list: aList }, { task: own, seed: "closing-own-again" }]);
+			assert.deepEqual(out.map(shown), [{ refused: unconfirmed("finishing"), checks: 1 }, { refused: `Unknown list: ${aList}`, checks: 1 }, { refused: `Unknown list: ${bList}`, checks: 1 }]);
+			assert.deepEqual([sent(from), views(from)], [[], 1], "the claims pinned elsewhere are refused before any read");
+			step("its own close found with a reason that proves nothing stops unconfirmed; the call read on another list, or another call of its task, is refused before any read");
+
+			reset();
+			from = calls().length;
+			const theirs = { task: rival, seed: "closing-rival" }, rivalTake = takeOf("closing-rival-take", other, 7202);
+			out = await decide([{ ...theirs, post: ["comment"] }]);
+			await seedTake(rivalTake);
+			changeStandIn((whole) => { issueOf(whole).comments.push({ body: rivalTake.body, createdAt: "2026-01-03T00:00:00Z", url: rivalTake.url }); });
+			out = [...out, ...await decide([theirs, {}, { by: other }])];
+			assert.deepEqual(out.map(shown), [decided("own", "in_progress", "worker-b", null, { ...none, comment: true }), { refused: unconfirmed("finishing"), checks: 1 },
+				{ refused: holderOnly, checks: 2 }, decided("fresh", "in_progress", "worker-c")]);
+			assert.deepEqual(sent(from), ["comment"]);
+			step("a rival's take after its own Done restores nothing: the finish run again stops unconfirmed, and read fresh, as every read reads it, the rival holds #7 and the old holder finishes nothing");
+
+			reset();
+			from = calls().length;
+			out = await decide([{ task: foreign, seed: "closing-foreign", post: ["note"] }]);
+			assert.deepEqual(out.map(shown), [{ refused: unconfirmed("commenting on"), checks: 1 }]);
+			assert.deepEqual([sent(from), views(from)], [["comment"], 0], "the note alone, and no read");
+			step("a call that claimed another action's step, run again as a finish, stops unconfirmed before any read");
+
+			assert.equal(calls().slice(first).filter(({ args }) => ["comment", "edit", "close", "reopen", "create"].includes(args[1]!)).length, 5, "the read wrote nothing: only the runner's own steps did");
+			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
+			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
+			await commit(async (tx) => {
+				const doc = await tx.doc(Github) as unknown as GithubDoc;
+				if (aLedger === undefined) delete doc.lists![aList];
+				else doc.lists![aList] = aLedger;
+			});
+			step("a checked closing's deciding read reads its issue once and writes nothing");
 		}
 
 		{
