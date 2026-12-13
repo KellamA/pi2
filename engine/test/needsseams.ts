@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -2139,6 +2139,127 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		}
 		const event = await commit((tx) => teamsEventIn(tx, "mac"));
 		assert.ok(!Object.hasOwn(event.projects[projectId]!, "answered"), "no part is active");
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+	});
+
+	// What the cutover's refresh hook may call in a commit of its own as time passes; nothing calls it here but the test.
+	await t.test("the dormant expiry of the words a device's copy is cut from: only once no reader shows the row", async () => {
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		await run([980]);
+		const DAY = 86_400_000;
+		type Receipt = NonNullable<NeedsDoc["leadReceipts"]>[string];
+		const stored = async () => structuredClone((await read().snapshot(Needs, ctx)) as unknown as NeedsDoc);
+		const without = (doc: NeedsDoc, keys: string[]) => {
+			const expected = structuredClone(doc);
+			for (const key of keys) delete expected.leadReceipts![key]!.whole;
+			return expected;
+		};
+		// The documents each commit stores, as the real store publishes them.
+		const written: string[] = [];
+		const observation = read().observeCommits({
+			advance: ({ changes }) => { for (const change of changes) if (change.type === "document" || change.type === "document.copy") written.push(change.record.kind); },
+			end() {},
+		});
+		const expire = async (now: number) => {
+			const before = await stored();
+			written.length = 0;
+			const result = await commit(async (tx) => expireLeadWords(await needsIn(tx), now));
+			assert.deepEqual(written, result.changed ? ["pi2.needs"] : [], result.changed ? "pi2.needs alone is stored" : "nothing is stored when nothing is due");
+			const after = await stored();
+			if (!result.changed) assert.deepEqual(after, before);
+			if (result.next !== undefined) assert.ok(Number.isSafeInteger(result.next) && result.next > now, "strictly after now");
+			return { result, before, after };
+		};
+		try {
+			assert.deepEqual((await expire(Date.now())).result, { changed: false }, "no receipts");
+			// Two real claims: one whose answer was cut, so its receipt keeps the words, and one with nothing cut.
+			const key = `ghp_${"E".repeat(36)}`;
+			const long = `${"e".repeat(1_990)} ${key} done`;
+			const cut = await ask();
+			const cutStatus = await take(cut, "expiry-cut", { text: long });
+			const uncut = await ask();
+			const uncutStatus = await take(uncut, "expiry-uncut", { text: "Later" });
+			const real = (await stored()).leadReceipts!;
+			const keyOf = (need: string) => Object.keys(real).find((key) => real[key]!.row.need === need)!;
+			const cutKey = keyOf(cut), uncutKey = keyOf(uncut);
+			assert.deepEqual([real[cutKey]!.whole, real[uncutKey]!.whole], [{ answer: long }, {}], "words kept only where they were cut");
+			const at = real[cutKey]!.row.at, later = real[uncutKey]!.row.at;
+			assert.ok(Number.isSafeInteger(at) && later >= at);
+
+			// At `at`, copies of the cut receipt: past the 7 days or with no time, words go; at the edge, after `at`, or with
+			// none to keep (`{}`, or no `whole`), they stay. Every other field of every receipt stays as it was.
+			const copy = (need: string, time: unknown, whole?: Receipt["whole"]): Receipt => {
+				const { whole: _whole, ...rest } = structuredClone(real[cutKey]!);
+				return { ...rest, row: { ...rest.row, need, at: time as number }, ...(whole === undefined ? {} : { whole }) };
+			};
+			const askedBy = "F".repeat(120);
+			const fixtures: Record<string, Receipt> = {
+				old: copy("n900", at - 7 * DAY - 1, { answer: long }),
+				oldHalf: copy("n901", at - 7 * DAY - 0.5, { askedBy }),
+				oldEmpty: copy("n902", at - 8 * DAY, {}),
+				oldAbsent: copy("n903", at - 8 * DAY),
+				edge: copy("n904", at - 7 * DAY, { answer: long, askedBy }),
+				future: copy("n905", at + 1_000, { answer: long }),
+				none: copy("n906", null, { answer: long }),
+				text: copy("n907", String(at), { askedBy }),
+				array: copy("n908", [at], { answer: long, askedBy }),
+				noneEmpty: copy("n909", null, {}),
+			};
+			await commit(async (tx) => { Object.assign((await needsIn(tx)).leadReceipts!, structuredClone(fixtures)); });
+			assert.deepEqual((await expire(Number.NaN)).result, { changed: false }, "no time given, nothing taken");
+			const first = await expire(at);
+			assert.deepEqual(first.result, { changed: true, next: at + 1 }, "next: the first whole millisecond after the edge's 7 days");
+			assert.deepEqual(first.after, without(first.before, ["old", "oldHalf", "none", "text", "array"]), "those words alone");
+			assert.deepEqual((await expire(at)).result, { changed: false, next: at + 1 }, "again: nothing due, nothing stored");
+			const second = await expire(at + 1);
+			assert.deepEqual(second.result, { changed: true, next: at + 7 * DAY + 1 }, "the edge's words go the millisecond after it");
+			assert.deepEqual(second.after, without(second.before, ["edge"]));
+			assert.deepEqual((await expire(at + 1)).result, { changed: false, next: at + 7 * DAY + 1 });
+			await commit(async (tx) => {
+				const doc = await needsIn(tx);
+				for (const name of Object.keys(fixtures)) delete doc.leadReceipts![name];
+			});
+
+			// The real receipts as the clock goes on past the cut row's 7 days: its words go, and nothing anyone is shown then
+			// or later changes, nor the refresh's digest and next time, nor a replay.
+			const T = at + 7 * DAY + 1;
+			const rowsOf = (viewer: "mac" | "device", now: number) => commit(async (tx) =>
+				leadAnsweredPart(maskForDevice, () => now)(tx, viewer, projectId, (await teamsEventIn(tx, viewer, false)).projects[projectId]!));
+			const views = async () => {
+				const seen: unknown[] = [];
+				for (const now of [T, T + DAY]) seen.push(await commit((tx) => leadAnswerRefreshIn(tx, now)), await rowsOf("mac", now), await rowsOf("device", now));
+				return seen;
+			};
+			const macBack = await rowsOf("mac", later), deviceBack = await rowsOf("device", later);
+			assert.deepEqual(deviceBack.map(({ need }) => need), [uncut, cut]);
+			assert.equal(deviceBack[1]!.answer, `${"e".repeat(1_990)} [key hid…`, "masked whole, then cut");
+			const before = await views();
+			const forward = await expire(T);
+			assert.deepEqual(forward.result, { changed: true }, "the cut row's words go, and nothing uncut is timed");
+			assert.deepEqual(forward.after, without(forward.before, [cutKey]));
+			assert.deepEqual(forward.after.leadReceipts![uncutKey]!.whole, {}, "an uncut receipt keeps its empty words");
+			assert.deepEqual(await views(), before, "the digest, its next time and both clients' rows, then and a day on");
+			assert.equal(await take(cut, "expiry-cut", unread), cutStatus, "replay is unchanged");
+			assert.equal(await take(uncut, "expiry-uncut", unread), uncutStatus);
+			assert.deepEqual(await stored(), forward.after, "and changes nothing");
+			assert.deepEqual((await expire(T + DAY)).result, { changed: false });
+
+			// The clock put back: the Mac's rows are the stored ones, as before; a device's leaves the cut row out, where
+			// masking the words as cut would keep a part of the key, and still shows the uncut one.
+			assert.deepEqual(await rowsOf("mac", later), macBack, "the Mac's rows as they were");
+			assert.equal(macBack[1]!.answer, `${"e".repeat(1_990)} ghp_EEEE…`);
+			assert.match(maskForDevice(macBack[1]!.answer), /ghp_E/, "masking after the cut would leak a part");
+			const deviceNow = await rowsOf("device", later);
+			assert.deepEqual(deviceNow, deviceBack.filter(({ need }) => need !== cut), "the cut row left out, the uncut one as it was");
+			assert.doesNotMatch(JSON.stringify(deviceNow), /ghp_|eeee/);
+			observation.detach();
+			await restart();
+			await boot();
+			assert.deepEqual(await stored(), forward.after, "as stored, after a reopen");
+			assert.equal(await take(cut, "expiry-cut", unread), cutStatus);
+		} finally {
+			observation.detach();
+		}
 		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
 	});
 }));

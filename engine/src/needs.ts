@@ -1103,6 +1103,37 @@ export async function leadAnswerRefreshIn(tx: Tx, now: number): Promise<{ digest
 	return { ...(digest === undefined ? {} : { digest }), ...(next === undefined ? {} : { next }) };
 }
 
+/**
+ * Dormant, for the cutover's refresh hook; nothing calls it yet. In `doc`, at `now`, takes off a receipt's `whole` (the
+ * words its row shortened, kept only so that a device's copy is masked before it is cut) once no reader would show that
+ * row at `now`: its time is not a finite number, or is strictly more than 7 days before `now`. A row exactly 7 days old,
+ * one dated after `now`, a `whole` with neither words (`{}`, nothing was cut) and a receipt without one keep what they
+ * have. Nothing else changes: no row, status, refs or receipt (what is kept is `saveLeadReceipt`'s), and `doc` is not
+ * touched unless `changed`, so a commit that finds nothing due writes nothing. If the same row is read later at an
+ * earlier time (a clock put back), a device reads it as a legacy receipt and leaves it out rather than mask the cut
+ * words; the Mac's row is the stored one, as before.
+ *
+ * `next`: the earliest time a receipt still keeping such words would lose them, the first whole millisecond after its
+ * inclusive 7 days; absent when none keeps any. A `now` that is not a finite number takes nothing.
+ */
+export function expireLeadWords(doc: NeedsDoc, now: number): { changed: boolean; next?: number } {
+	if (!answerTime(now)) return { changed: false };
+	let changed = false, next: number | undefined;
+	for (const receipt of Object.values(doc.leadReceipts ?? {})) {
+		const whole: unknown = isObject(receipt) ? receipt.whole : undefined;
+		if (!isObject(whole) || (!Object.hasOwn(whole, "answer") && !Object.hasOwn(whole, "askedBy"))) continue;
+		const at: unknown = (receipt.row as Partial<AnsweredRow> | undefined)?.at;
+		if (!answerTime(at) || at < now - 7 * DAY) {
+			delete receipt.whole;
+			changed = true;
+			continue;
+		}
+		const due = Math.floor(at + 7 * DAY) + 1;
+		if (next === undefined || due < next) next = due;
+	}
+	return { changed, ...(next === undefined ? {} : { next }) };
+}
+
 /** The wake intent and replay receipt are committed with the same stored take the person uses. */
 export async function claimAsLead(id: string | undefined, answer: { text?: string; choice?: string }, by: LeadNeedCaller, arriveLeadAnswerIn: ArriveLeadAnswerIn): Promise<string> {
 	if (running === undefined) throw new Error("Needs you is not running");
