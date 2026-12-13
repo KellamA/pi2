@@ -24,7 +24,7 @@ import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText, teamH
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
-import { addTeamNews, pinTeamIn, putMember, putTeam, storedTeamIn, Teams, wireWatcher, type WorkRef } from "../src/teams.ts";
+import { addTeamNews, isWatcher, pinTeamIn, putMember, putTeam, storedTeamIn, Teams, wireWatcher, type WorkRef } from "../src/teams.ts";
 import { type Handoff, Handoffs, recordTeamCallIn, TeamCallReceipts } from "../src/teamtool.ts";
 import { teamArrival } from "../src/teamwake.ts";
 import { TeamWork, resolveLocalWorkItemIn } from "../src/teamwork.ts";
@@ -724,23 +724,39 @@ wireWatcher(async (id, tx) => {
 		const row = (teamId: string, state: TeamUnderRow["state"]): TeamUnderRow => ({ teamId, state });
 		const expected = [row(paused, "paused"), row(waiting, "waiting"), row(idle, "idle"), row(otherTeam, "idle")];
 		const consulted: string[] = [];
-		const status = (id = current) => commit((tx) => statusIn(tx, id));
-		const statusIn = (tx: Tx, id = current) => teamUnderIn(tx, id, async (from, site) => {
-			consulted.push(site.teamId);
-			if (from !== tx || site.projectId !== projectId || site.conversationId !== childChats[site.teamId] ||
-				site.lead !== (site.teamId === otherTeam ? otherLead : `lead-${site.teamId}`)) return;
-			if (site.teamId === failed) throw new Error("unreadable state source");
-			if (site.teamId === noState) return;
-			if (site.teamId === waiting) return "waiting"; // Fixture evidence; no claim about the runtime's waiting rules.
-			if (site.teamId === otherTeam && (await from.doc(LiveDoc, cid(site.conversationId))).run !== undefined) return "working";
-			return "idle";
+		const readersFor = (tx: Tx, id = current): NonNullable<Parameters<typeof teamUnderIn>[2]> => ({
+			watcherProofIn: async (from, site) => {
+				assert.equal(from, tx, "the classifier must receive the original transaction");
+				assert.deepEqual(site, { projectId, teamId: team, lead, conversationId: id });
+				// The test classifier is wired above. Only call it when all its inputs are available.
+				if (readWatcherEvidence && !await from.hasDoc(WatcherEvidence)) return;
+				return await isWatcher(site.teamId, from) ? "watcher" : "non-watcher";
+			},
+			stateIn: async (from, site) => {
+				consulted.push(site.teamId);
+				if (from !== tx || site.projectId !== projectId || site.conversationId !== childChats[site.teamId] ||
+					site.lead !== (site.teamId === otherTeam ? otherLead : `lead-${site.teamId}`)) return;
+				if (site.teamId === failed) throw new Error("unreadable state source");
+				if (site.teamId === noState) return;
+				if (site.teamId === waiting) return "waiting"; // Fixture evidence; no claim about the runtime's waiting rules.
+				if (site.teamId === otherTeam && (await from.doc(LiveDoc, cid(site.conversationId))).run !== undefined) return "working";
+				return "idle";
+			},
 		});
+		const statusIn = (tx: Tx, id = current) => teamUnderIn(tx, id, readersFor(tx, id));
+		const status = (id = current) => commit((tx) => statusIn(tx, id));
 		assert.equal(await status(), undefined, "preview off does not consult the source");
 		await preview();
 		const writes: string[] = [];
 		const observer = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map(({ type }) => type)), end: () => {} });
 		try {
-			assert.deepEqual(await commit((tx) => teamUnderIn(tx, current)), [row(paused, "paused")], "without the source only proved pause is shown");
+			await commit(async (tx) => {
+				const { watcherProofIn, stateIn } = readersFor(tx);
+				assert.equal(await teamUnderIn(tx, current), undefined, "even a paused child is hidden without watcher proof");
+				assert.equal(await teamUnderIn(tx, current, { stateIn }), undefined, "a state reader does not replace watcher proof");
+				assert.equal(await teamUnderIn(tx, current, { stateIn, watcherProofIn: async () => { throw new Error("unreadable watcher evidence"); } }), undefined);
+				assert.deepEqual(await teamUnderIn(tx, current, { watcherProofIn }), [row(paused, "paused")], "a proved non-watcher sees only stored pause without a state reader");
+			});
 			assert.deepEqual(await status(root), undefined);
 			assert.deepEqual(await status(earlier), undefined);
 			assert.deepEqual(await status(9_999_999), undefined);
@@ -761,6 +777,23 @@ wireWatcher(async (id, tx) => {
 			watcher = undefined;
 			observer.detach();
 		}
+		const missingAgain = new Error("roll back staged watcher evidence");
+		readWatcherEvidence = true;
+		try {
+			await assert.rejects(commit(async (tx) => {
+				assert.equal(await statusIn(tx), undefined);
+				const evidence = await tx.doc(WatcherEvidence);
+				evidence.watcher = true;
+				assert.deepEqual(await statusIn(tx), [], "the classifier sees a watcher staged in this transaction");
+				assert.deepEqual(consulted, [], "no child status is read without positive non-watcher proof");
+				evidence.watcher = false;
+				assert.deepEqual(await statusIn(tx), expected, "the classifier sees changed, staged evidence on the original transaction");
+				await tx.retireDoc(WatcherEvidence);
+				assert.equal(await statusIn(tx), undefined, "retired evidence is not a non-watcher");
+				throw missingAgain;
+			}), missingAgain);
+			assert.equal(await read().snapshot(WatcherEvidence, BACKGROUND_CONTEXT), undefined);
+		} finally { readWatcherEvidence = false; }
 		await restart();
 		assert.deepEqual(await status(), expected);
 		const discard = new Error("roll back staged status and placement changes");

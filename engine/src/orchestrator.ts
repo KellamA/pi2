@@ -32,7 +32,7 @@
 // `project` section's texts for a team. Where teams are on for no project (the preview off, or no team), none of it
 // adds a field, a line, a timer or a document: what is kept of leads here is read only from projects where teams are on.
 
-import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, InboxDoc, type JsonObject, LiveDoc, type SessionDocToken, type Tx } from "@earendil-works/pi-durable";
+import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unknownTeamWords } from "./devices.ts";
@@ -560,18 +560,24 @@ const stateRecord = (value: unknown): Record<string, unknown> | undefined =>
 const stateTime = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 export type TeamUnderRow = { teamId: string; state: "working" | "idle" | "paused" | "waiting" };
-type UnpausedLeadStateIn = (tx: Tx, site: Readonly<{ projectId: string; teamId: string; lead: string; conversationId: number }>) =>
-	Promise<Exclude<TeamUnderRow["state"], "paused"> | undefined>;
+type TeamUnderSite = Readonly<{ projectId: string; teamId: string; lead: string; conversationId: number }>;
+type TeamUnderReaders = {
+	/** Prove the receiver's classification in this transaction without creating documents. Unknown is not non-watcher. */
+	watcherProofIn?: (tx: Tx, site: TeamUnderSite) => Promise<"watcher" | "non-watcher" | undefined>;
+	stateIn?: (tx: Tx, site: TeamUnderSite) => Promise<Exclude<TeamUnderRow["state"], "paused"> | undefined>;
+};
 
 /**
- * Dormant status of direct child leads, for the exact current non-watcher below the top (15.11). Unreadable standing
- * yields no snapshot; a child without proved status is omitted. A stored pause is evidence on its own. For other
- * states, the optional reader must prove the exact child's working/idle/waiting state from documents in this `tx`,
- * without creating documents. Nothing supplies it yet: `team list` uses the engine's in-memory busy set, not an
- * authoritative same-transaction reading of activity and whether the lead is waiting. Neither a missing source nor
- * the absence of a run alone means idle.
+ * Dormant status of direct child leads, for the exact current non-watcher below the top (15.11). Both readers get
+ * the original `tx`. Watcher proof needs a classification of the exact live receiver from its lead's sources, own-data
+ * declarations, wake-ups and outside-text marks in that transaction. `isWatcher` alone is not such proof: its default
+ * is false when unwired and the wired classifier can acquire absent documents. With no proof, there is no snapshot.
+ *
+ * After non-watcher proof, a stored pause proves `paused`. Other states need the exact child's working/idle/waiting
+ * evidence in `tx` without creating documents. Neither `team list`'s in-memory busy set nor the absence of a run
+ * proves idle. A child without proved status is omitted. Neither reader is wired here.
  */
-export async function teamUnderIn(tx: Tx, conversationId: number, stateIn?: UnpausedLeadStateIn): Promise<TeamUnderRow[] | undefined> {
+export async function teamUnderIn(tx: Tx, conversationId: number, readers: TeamUnderReaders = {}): Promise<TeamUnderRow[] | undefined> {
 	try {
 		if (!stateTime(conversationId) || conversationId === 0 || !await tx.hasDoc(Library) || !await tx.hasDoc(Projects) ||
 			!await tx.hasDoc(Teams) || !await tx.hasDoc(Agents)) return;
@@ -602,21 +608,12 @@ export async function teamUnderIn(tx: Tx, conversationId: number, stateIn?: Unpa
 		const standing = await teamOfConversation(conversationId, tx);
 		const team = standing?.team;
 		if (standing?.current !== true || team === undefined || !teamStateId.test(team) || !await activeIn(tx, projectId, team)) return;
-		if (!currentLead(team, entry.teams[team]!, conversationId)) return;
+		const receiver = entry.teams[team]!;
+		if (!currentLead(team, receiver, conversationId)) return;
 		if ((await pathOf(team, tx)).slice(1).some((id) => entry.teams[id]!.paused !== undefined)) return;
-		// The watcher classifier can acquire auxiliary singletons. If one is absent, leave it absent rather than
-		// making it to establish standing for this status read.
-		const watcherTx = new Proxy(tx, {
-			get(target, method) {
-				if (method === "doc") return async (token: SessionDocToken<JsonObject>) => {
-					if (!await target.hasDoc(token)) throw new Error("Watcher evidence is absent");
-					return target.doc(token);
-				};
-				const value = Reflect.get(target, method, target);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		});
-		if (await isWatcher(team, watcherTx)) return [];
+		const proof = await readers.watcherProofIn?.(tx, { projectId, teamId: team, lead: receiver.lead, conversationId });
+		if (proof === "watcher") return [];
+		if (proof !== "non-watcher") return;
 
 		const rows: { row: TeamUnderRow; createdAt: number }[] = [];
 		for (const [teamId, child] of Object.entries(entry.teams)) {
@@ -634,7 +631,7 @@ export async function teamUnderIn(tx: Tx, conversationId: number, stateIn?: Unpa
 						(pause.by !== "person" && pause.by !== "team" && pause.by !== "all" && pause.by !== "preview")) continue;
 					state = "paused";
 				} else {
-					const read = await stateIn?.(tx, { projectId, teamId, lead: child.lead, conversationId: chat });
+					const read = await readers.stateIn?.(tx, { projectId, teamId, lead: child.lead, conversationId: chat });
 					if (read !== "working" && read !== "idle" && read !== "waiting") continue;
 					state = read;
 				}
