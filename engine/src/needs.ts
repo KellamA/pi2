@@ -104,9 +104,11 @@ type NeedOrigin = {
  */
 type CardOrigin = { projectId: string; team: string; by: { person: true } | { agentId: string; conversationId: number } };
 /**
- * What a card's owner gives `putTeamNeed`: the origin, or `proposal`, the id of the waiting proposed lead or change a
- * plan's item comes from, whose stored origin the item takes as it is (never the plan's requester). A proposal that is
- * no longer waiting, or has none, leaves the item unresolved.
+ * What a card's owner gives `putTeamNeed`: the origin, or `proposal`, the Needs you card id ("n12") of the waiting
+ * `teamLead` or `teamSettings` card a plan's item comes from, never a stored plan's or another proposal's own id. The item
+ * takes that card's stored origin as it is, never the plan's requester; a card no longer waiting, stored under another
+ * id, or with none, leaves the item unresolved. This proves only whose the origin is: before a plan's items are
+ * activated, their caller must still prove that the plan came from that card and keeps its target.
  */
 export type TeamCardOrigin = CardOrigin | { proposal: string };
 export type NeedsDoc = {
@@ -358,9 +360,11 @@ export function putTeamNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, origin?: Te
 }
 
 const BAD_ORIGIN = "This card's origin is not valid.";
-const isId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 200;
+// Ids are opaque and whole: a project agent's is its name's slug and a UUID, which can pass 200 characters. They are
+// checked against the committed records, never cut.
+const isId = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 const hasExactly = (value: unknown, keys: readonly string[]): value is Record<string, unknown> =>
-	isObject(value) && Object.keys(value).sort().join("\n") === [...keys].sort().join("\n");
+	isObject(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 
 /** The origin's form, copied to plain scalars: no other field is kept, and nothing of what is wrong is echoed. */
 function checkedCardOrigin(given: { kind: string; projectId: string }, origin: unknown): TeamCardOrigin {
@@ -391,7 +395,8 @@ function copiedCardOrigin(origin: Record<string, unknown>): CardOrigin | undefin
 async function cardOriginIn(tx: Tx, doc: NeedsDoc, projectId: string, origin: TeamCardOrigin): Promise<CardOrigin | undefined> {
 	if ("proposal" in origin) {
 		const source = Object.hasOwn(doc.registeredItems ?? {}, origin.proposal) ? doc.registeredItems![origin.proposal] : undefined;
-		if (source === undefined || !PROPOSAL_KINDS.has(source.kind) || source.projectId !== projectId || !Object.hasOwn(doc.origins ?? {}, source.id)) return;
+		if (source === undefined || source.id !== origin.proposal || !PROPOSAL_KINDS.has(source.kind) || source.projectId !== projectId ||
+			!Object.hasOwn(doc.origins ?? {}, source.id)) return;
 		const inherited = doc.origins![source.id]!.card;
 		return inherited === undefined || inherited.projectId !== projectId ? undefined : copiedCardOrigin(detached(inherited));
 	}

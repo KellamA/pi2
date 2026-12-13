@@ -2670,6 +2670,16 @@ await test("a person-only card's private origin, in SQLite: given by its owner a
 		await putTeam(tx, otherTeamFixture(ids));
 	});
 	await commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[otherTeam]!.removedAt = 5; });
+	// A project agent's id is its name's slug and a UUID: opaque, and here past 200 characters.
+	const longLead = `${"long-slug-".repeat(17)}00000000-0000-4000-8000-000000000001`;
+	assert.ok(longLead.length > 200);
+	const longConversation = await commit(async (tx) => {
+		const { agents } = await tx.doc(Agents);
+		agents[longLead] = { ...agents[lead]!, id: longLead, name: "Long" };
+		const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+		(await tx.doc(Library)).conversations[id] = meta("Long", { projectId, agentId: longLead });
+		return id;
+	});
 	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
 	const sent: unknown[] = [], logged: unknown[] = [];
 	const boot = async () => {
@@ -2714,6 +2724,11 @@ await test("a person-only card's private origin, in SQLite: given by its owner a
 		["teamLead", { ...fromLead, by: { agentId: lead, conversationId: ids.current + 0.5 } }],
 		["teamLead", { proposal: led.id }], ["teamRule", { proposal: led.id }],
 		["teamPlanItem", { proposal: led.id, projectId }], ["teamPlanItem", { proposal: "" }],
+		// Own keys, by count and name: never a joined key, nor one inherited from a prototype.
+		["teamLead", { "projectId\nteam": projectId, by: fromLead.by }],
+		["teamLead", Object.assign(Object.create({ team }), { projectId, by: fromLead.by })],
+		// A whole long id is still checked against the records: this conversation runs as another agent.
+		["teamLead", { ...fromLead, by: { agentId: longLead, conversationId: ids.current } }],
 	] as const) {
 		const given = kind === "question" ? { kind, projectId, conversationId: ids.root, callId: null, question: "Asked?" } : card(kind);
 		await assert.rejects(put(given as never, origin as never), refused, `${kind}: ${JSON.stringify(origin)}`);
@@ -2745,6 +2760,22 @@ await test("a person-only card's private origin, in SQLite: given by its owner a
 	assert.deepEqual(doc.origins?.[item.id], { card: fromLead }, "a plan's item takes its proposal's origin, not its requester's or its frame's");
 	assert.deepEqual(doc.origins?.[check.id], { card: fromLead });
 	for (const unresolved of [fromPlain, fromRemoval, fromItem, fromNothing]) assert.equal(doc.origins?.[unresolved.id], undefined);
+	const fromLong: TeamCardOrigin = { projectId, team, by: { agentId: longLead, conversationId: longConversation } };
+	const longLed = await put(card("teamSettings"), fromLong);
+	const longItem = await put(card("workWake"), { proposal: longLed.id });
+	// A card kept under a key that is not its own id is no waiting proposal, even with that id's origin stored.
+	const alias = `${longLed.id}-alias`;
+	await commit(async (tx) => {
+		const items = (await needsIn(tx)).registeredItems!;
+		items[alias] = JSON.parse(JSON.stringify(items[longLed.id]));
+	});
+	const aliased = await put(card("teamPlanItem"), { proposal: alias });
+	await commit(async (tx) => { delete (await needsIn(tx)).registeredItems![alias]; });
+	doc = await stored();
+	assert.deepEqual(doc.origins?.[longLed.id], { card: fromLong }, "a long proposer's id is kept whole");
+	assert.deepEqual(doc.origins?.[longItem.id], { card: fromLong }, "and taken whole by a plan's item");
+	assert.equal(doc.origins?.[aliased.id], undefined);
+	assert.equal(doc.origins?.[alias], undefined);
 	await commit((tx) => withdrawNeed(tx, led.id).then(() => undefined));
 	doc = await stored();
 	assert.equal(doc.origins?.[led.id], undefined, "a withdrawn card's origin goes with it");
@@ -2765,7 +2796,9 @@ await test("a person-only card's private origin, in SQLite: given by its owner a
 	assert.equal((await stored()).origins?.[removal.id], undefined, "a taken card's origin goes with it");
 	await restart();
 	await boot();
-	assert.deepEqual(Object.keys((await stored()).origins ?? {}).sort(), [item.id, check.id].sort());
+	const reopened = (await stored()).origins ?? {};
+	assert.deepEqual(Object.keys(reopened).sort(), [item.id, check.id, longLed.id, longItem.id].sort());
+	assert.deepEqual(reopened[longItem.id], { card: fromLong }, "a derived long id kept whole through a reopen");
 	step("a claim takes a card's origin with it, and keeps it on a kept card");
 
 	const twins = await commit(async (tx) => JSON.parse(JSON.stringify([
@@ -2776,6 +2809,6 @@ await test("a person-only card's private origin, in SQLite: given by its owner a
 	const [withOrigin, without] = twins.map(({ id }) => registeredNeedItems().find((row) => row.id === id)!);
 	assert.deepEqual({ ...withOrigin, id: "" }, { ...without, id: "" }, "a card with an origin is sent exactly as one without");
 	const wire = JSON.stringify([registeredNeedItems(), needItems(), sent, logged]);
-	assert.doesNotMatch(wire, new RegExp(`${lead}|${team}|origins|"card"|"by"|"person"`));
+	assert.doesNotMatch(wire, new RegExp(`${lead}|${longLead}|${team}|origins|"card"|"by"|"person"`));
 	step("no projection, event or log carries an origin");
 }));
