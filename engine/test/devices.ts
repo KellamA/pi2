@@ -8775,29 +8775,44 @@ try {
 				const { id } = await app.call("endpoints.save", { name: "Refresh Box", baseUrl: `http://127.0.0.1:${(standIn.address() as { port: number }).port}/v1`, api: "openai-responses", models: [{ id: "original" }], key });
 				for (const method of ["providers.refresh", "providers.seen"]) assert.equal((await ask(method, { id })).error, ONLY_ON_THE_MAC);
 				assert.equal(asked, 0);
-				const lineAfter = async (after: number) => until("the changed provider event on the phone", () =>
-					remote.sessionLines.get(session)?.slice(after).findLast((line) => line.event === "providers" && line.models.some((m: any) => m.provider === id && m.id === "first-new")));
+				// The phone's lines come in the order the Mac wrote them, but apart from the Mac's own replies: a Mac call has
+				// returned before the phone has read what it changed. So each state is waited for by what it is, after the line of
+				// the state before it, and the refused round, whose event looks like the one before, by the phone's own answers
+				// on either side of it (#1614).
+				const phoneLines = () => remote.sessionLines.get(session) ?? [];
+				const firstNew = (line: any) => line.event === "providers" ? line.models.find((m: any) => m.provider === id && m.id === "first-new") : undefined;
+				const phoneAt = (what: string, after: number, hidden: boolean) => until(what, () => {
+					const at = phoneLines().findIndex((line, index) => index > after && firstNew(line)?.hidden === hidden);
+					return at < 0 ? undefined : at;
+				});
 				const macModel = (modelId: string) => app.events.providers.models.find((m: any) => m.provider === id && m.id === modelId);
 				const shown = { provider: id, modelId: "first-new" };
+				const beforeRefresh = phoneLines().length - 1;
 				await app.call("providers.refresh", { id });
-				const shownAfter = remote.sessionLines.get(session)!.length;
 				await app.call("providers.setHiddenModels", { id, hidden: [] });
-				assert.equal((await lineAfter(shownAfter)).models.find((m: any) => m.provider === id && m.id === shown.modelId).hidden, false);
+				const added = await phoneAt("the refresh's new entry, hidden, on the phone", beforeRefresh, true);
+				const shownAt = await phoneAt("the new entry shown on the phone", added, false);
 				assert.equal((await ask("settings.setAgentDefault", { model: shown })).result.model.modelId, shown.modelId);
 				assert.equal(typeof (await ask("conversation.create", { chat: true, model: shown })).result.id, "number");
 				omit = true;
 				await app.call("providers.refresh", { id });
 				assert.deepEqual([macModel(shown.modelId).found, macModel(shown.modelId).new, macModel(shown.modelId).unlisted, macModel(shown.modelId).hidden], ["refresh", true, true, true]);
+				const unlistedAt = await phoneAt("the entry hidden again on the phone once the listing leaves it out", shownAt, true);
 				assert.equal((await ask("settings.setAgentDefault", { model: shown })).error, MODEL_NOT_OFFERED);
-				assert.equal((await ask("conversation.create", { chat: true, model: shown })).error, `Unknown model: ${id}/${shown.modelId}`);
+				const unknown = await ask("conversation.create", { chat: true, model: shown });
+				assert.equal(unknown.error, `Unknown model: ${id}/${shown.modelId}`);
+				const beforeRefusal = phoneLines().indexOf(unknown);
+				assert.ok(beforeRefusal > unlistedAt, "the phone's answer comes after the listing it was refused by");
 				refuse = true;
-				const failedAfter = remote.sessionLines.get(session)!.length;
 				const answer = await app.call("providers.refresh", { id });
-				const device = await lineAfter(failedAfter);
+				const stillRefused = await ask("settings.setAgentDefault", { model: shown });
+				assert.equal(stillRefused.error, MODEL_NOT_OFFERED);
+				const device = phoneLines().slice(beforeRefusal + 1, phoneLines().indexOf(stillRefused)).findLast((line) => firstNew(line) !== undefined);
+				assert.ok(device, "the refused round's own providers event, between the phone's answers before and after it");
 				const provider = app.events.providers.providers.find((p: any) => p.id === id);
 				assert.equal(typeof provider.refreshedAt, "number");
 				assert.match(provider.refreshFailed, /Refused/);
-				assert.equal(device.models.find((m: any) => m.provider === id && m.id === shown.modelId).hidden, true);
+				assert.equal(firstNew(device).hidden, true);
 				const serialized = JSON.stringify(device);
 				for (const field of ["refreshedAt", "refreshFailed", "found", "new", "unlisted", "keyUnconfirmed"]) assert.ok(!serialized.includes(`"${field}":`), field);
 				for (const value of [answer, device, provider]) for (const fragment of [key, "fixture-device", "private-value-1594"]) assert.ok(!JSON.stringify(value).includes(fragment));
