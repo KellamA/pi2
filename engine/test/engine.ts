@@ -717,6 +717,11 @@ try {
 		assert.equal(listed.isError, false, listed.text);
 		assert.match(listed.text, new RegExp(`- ${scout}: Scout, “Scout: look around”\\. Idle[^\\n]*\\n  Used: 1 request\\b`));
 		assert.match(listed.text, new RegExp(`- ${forge}: Forge, .*Idle.*${left.id} \`sleep 3600\`[^\\n]*\\n  Used: 3 requests\\b`));
+		assert.deepEqual(listed.details, { action: "list", count: 2, archived: 0 });
+		assert.doesNotMatch(listed.text, /more open sub-chats/);
+		const explicit = await subChats({ action: "list", chats: [forge] });
+		assert.match(explicit.text, new RegExp(`^- ${forge}: .*\\n  Used: 3 requests\\b`));
+		assert.doesNotMatch(explicit.text, /Plan limits|cursor:/);
 
 		// Not one that is working, or waiting on the person.
 		await client.call("submit", { id: forge, text: "/bash echo waits-for-you" });
