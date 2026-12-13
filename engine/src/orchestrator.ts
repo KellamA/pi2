@@ -376,6 +376,58 @@ export function stateText(snapshot: StateSnapshot): string {
 	].join("\n");
 }
 
+// ---- State words for an ordinary lead below the top (15.11)
+
+/** A direct child status with both counts already proved for this receiver; a status read alone is not enough. */
+export type CountedTeamUnderRow = TeamUnderRow & { needs: number; proposals: number };
+
+const teamStateToken = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]+$/u.test(id);
+const teamStateClockTime = (at: unknown): at is number => stateTime(at) && Number.isFinite(new Date(at).getTime());
+
+/** Callers prove the scope and supply the whole list in order. Missing fields never become text or count toward the cap. */
+function teamStatePart<Row>(
+	rows: readonly Readonly<Row>[], label: string, line: (row: Readonly<Row>) => string | undefined, layout: "inline" | "lines" = "inline",
+): string | undefined {
+	if (rows.length === 0) return `${label}: none.`;
+	const shown: string[] = [];
+	let more = 0;
+	for (const row of rows) {
+		const text = line(row);
+		if (text === undefined) continue;
+		if (shown.length < LISTED) shown.push(text);
+		else more++;
+	}
+	// Do not turn wholly incomplete evidence into a claim that the part is empty.
+	if (shown.length === 0) return;
+	if (more > 0) shown.push(`and ${more} more`);
+	return layout === "inline" ? `${label}: ${shown.join("; ")}.` : `${shown.join(".\n")}.`;
+}
+
+export function formatTeamWorking(rows: readonly Readonly<TeamWorkingRow>[]): string | undefined {
+	return teamStatePart(rows, "Working now", ({ conversation, agent, since, limitUntil }) => {
+		if (!stateTime(conversation) || conversation === 0 || !teamStateToken(agent) || !teamStateClockTime(since) ||
+			(limitUntil !== null && !teamStateClockTime(limitUntil))) return;
+		const status = limitUntil === null ? `since ${clock(since)}` : `held by a provider limit until ${clock(limitUntil)}`;
+		return `conversation ${conversation} (agent ${agent}), ${status}`;
+	});
+}
+
+export function formatTeamReports(rows: readonly Readonly<TeamReportRow>[]): string | undefined {
+	return teamStatePart(rows, "Reports not read", ({ conversation, at, outcome }) => {
+		if (!stateTime(conversation) || conversation === 0 || !teamStateClockTime(at) ||
+			(outcome !== "answered" && outcome !== "failed" && outcome !== "stopped")) return;
+		return `sub-chat ${conversation} ${outcomeWords(outcome)} at ${clock(at)}`;
+	});
+}
+
+export function formatTeamUnder(rows: readonly Readonly<CountedTeamUnderRow>[]): string | undefined {
+	return teamStatePart(rows, "Under", ({ teamId, state, needs, proposals }) => {
+		if (!teamStateToken(teamId) || (state !== "working" && state !== "idle" && state !== "paused" && state !== "waiting") ||
+			!stateTime(needs) || !stateTime(proposals)) return;
+		return `Team ${teamId}: ${state}; ${needs} ${needs === 1 ? "needs" : "need"} the person; ${proposals} ${proposals === 1 ? "proposal" : "proposals"} waiting`;
+	}, "lines");
+}
+
 // ---- The state, from the documents
 
 let host: Host | undefined;

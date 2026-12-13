@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { CATCH_UP_ROOM, catchUp, formatLegacyTeamNews, NEWS_KEPT, packTeamCatchUp, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamReports, formatTeamUnder, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
@@ -98,6 +98,73 @@ function step(name: string): void {
 	const crowd = { ...none, working: Array.from({ length: 33 }, (_, n) => ({ chat: n + 1, agent: "W", title: "T", since: at, limitUntil: null })) };
 	assert.match(stateText(crowd), /; and 3 more; sub_chats lists them\.\n/);
 	step("the state block says none for each empty part, and lists whole up to 30 entries");
+}
+
+// ---- Inert state formatting below the top, from already proved rows (15.11)
+
+{
+	const at = (hour: number, minute: number) => new Date(2026, 10, 19, hour, minute).getTime();
+	const prose = "DO NOT SHOW: title, display name, report, question or proposal text";
+	const working = Object.freeze([
+		Object.freeze({ conversation: 14, agent: "a1", since: at(13, 40), limitUntil: null, title: prose, name: prose }),
+		Object.freeze({ conversation: 7, agent: "a-Mixed_2", since: at(13, 50), limitUntil: at(15, 30), error: prose }),
+	]);
+	const reports = Object.freeze([
+		Object.freeze({ conversation: 15, at: at(14, 10), outcome: "failed", text: prose }),
+		Object.freeze({ conversation: 15, at: at(14, 20), outcome: "answered", title: prose }),
+		Object.freeze({ conversation: 5, at: at(14, 25), outcome: "stopped", agent: prose }),
+	] as const satisfies readonly (TeamReportRow & Record<string, unknown>)[]);
+	const under = Object.freeze([
+		Object.freeze({ teamId: "t-123", state: "idle", needs: 1, proposals: 3, name: prose }),
+		Object.freeze({ teamId: "t-001", state: "paused", needs: 0, proposals: 0, text: prose }),
+		Object.freeze({ teamId: "t-012", state: "working", needs: 2, proposals: 1 }),
+		Object.freeze({ teamId: "t-004", state: "waiting", needs: 1, proposals: 0 }),
+	] as const satisfies readonly (CountedTeamUnderRow & Record<string, unknown>)[]);
+
+	assert.equal(formatTeamWorking([]), "Working now: none.");
+	assert.equal(formatTeamReports([]), "Reports not read: none.");
+	assert.equal(formatTeamUnder([]), "Under: none.");
+	assert.equal(formatTeamWorking(working), "Working now: conversation 14 (agent a1), since 13:40; conversation 7 (agent a-Mixed_2), held by a provider limit until 15:30.");
+	assert.equal(formatTeamReports(reports), "Reports not read: sub-chat 15 failed at 14:10; sub-chat 15 answered at 14:20; sub-chat 5 was stopped at 14:25.");
+	assert.equal(formatTeamUnder(under), [
+		"Team t-123: idle; 1 needs the person; 3 proposals waiting.",
+		"Team t-001: paused; 0 need the person; 0 proposals waiting.",
+		"Team t-012: working; 2 need the person; 1 proposal waiting.",
+		"Team t-004: waiting; 1 needs the person; 0 proposals waiting.",
+	].join("\n"));
+
+	const { teamId, state, needs, proposals } = under[0];
+	const incomplete = [
+		{ teamId, state, needs }, { teamId, state, proposals },
+		{ teamId, state: "unknown", needs, proposals },
+		...[null, "0", -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].flatMap((invalid) => [
+			{ teamId, state, needs: invalid, proposals }, { teamId, state, needs, proposals: invalid },
+		]),
+	] as unknown as CountedTeamUnderRow[];
+	assert.equal(formatTeamUnder(incomplete), undefined, "unknown evidence is not an empty part or a row with invented counts");
+	assert.equal(formatTeamUnder([...incomplete, ...under]), formatTeamUnder(under));
+	const noOutcome = { conversation: 2, at: at(14, 10), outcome: prose } as unknown as TeamReportRow;
+	assert.equal(formatTeamReports([noOutcome]), undefined, "an unrecognized outcome is not 'was stopped'");
+	const noLimitEvidence = { conversation: 2, agent: "a2", since: at(14, 10) } as TeamWorkingRow;
+	assert.equal(formatTeamWorking([noLimitEvidence]), undefined, "an unproved limit field is not a proved absence of a limit");
+
+	// Given order is creation order, not id order. Only eligible rows count toward either side of the cap.
+	const ids = Array.from({ length: 33 }, (_, i) => 99 - i);
+	const runs = ids.map((conversation) => ({ ...working[0]!, conversation }));
+	const unread = ids.map((conversation) => ({ ...reports[0], conversation }));
+	const children = ids.map((id) => ({ ...under[0], teamId: `t-${id}` }));
+	const first = ids.slice(0, 30);
+	const runText = `Working now: ${first.map((id) => `conversation ${id} (agent a1), since 13:40`).join("; ")}`;
+	const reportText = `Reports not read: ${first.map((id) => `sub-chat ${id} failed at 14:10`).join("; ")}`;
+	const underText = first.map((id) => `Team t-${id}: idle; 1 needs the person; 3 proposals waiting.`).join("\n");
+	assert.equal(formatTeamWorking(runs.slice(0, 30)), `${runText}.`);
+	assert.equal(formatTeamWorking([noLimitEvidence, ...runs]), `${runText}; and 3 more.`);
+	assert.equal(formatTeamReports(unread.slice(0, 30)), `${reportText}.`);
+	assert.equal(formatTeamReports([...unread.slice(0, 29), noOutcome, ...unread.slice(29)]), `${reportText}; and 3 more.`);
+	assert.equal(formatTeamUnder(children.slice(0, 30)), underText);
+	assert.equal(formatTeamUnder([...children.slice(0, 31), ...incomplete]), `${underText}\nand 1 more.`);
+	assert.equal(formatTeamUnder([...children, ...incomplete]), `${underText}\nand 3 more.`);
+	step("team state parts format ordered ids and proved statuses only, with an exact eligible remainder after 30");
 }
 
 // ---- Inert catch-up packing below the top, from already rendered rows (15.11)
