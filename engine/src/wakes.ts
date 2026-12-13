@@ -157,8 +157,6 @@ let ready = false;
 const following = new Set<string>();
 /** Steers this engine is waiting on to be placed or let go (`steered`). In memory: `start` picks them up again. */
 const steering = new Set<string>();
-/** Steers being checked for a queue left stranded with no run (`withdrawStranded`). In memory. */
-const withdrawing = new Set<string>();
 /** Waiting for what arrives in a conversation: `sub_chats` with `wait`. */
 const listeners = new Map<number, Set<() => void>>();
 const delivering = new Set<number>();
@@ -1024,8 +1022,6 @@ function followSteer(key: string): void {
 	const running = engine;
 	void (async () => {
 		try {
-			// Before waiting, which lets the harness schedule: a steer from before #1621 no run will take is withdrawn first.
-			await withdrawStranded(key, running);
 			const submission = await running.harness().submission(Number(key) as unknown as SubmissionId, running.context());
 			const settled = submission === undefined ? undefined : await submission.wait(running.context());
 			const unplaced = settled !== undefined && settled.status === "unanswered" && (settled as { entry?: unknown }).entry === undefined;
@@ -1049,44 +1045,48 @@ function followSteer(key: string): void {
 }
 
 /**
- * Steer `key` was submitted before #1621 bound a worker's answer to its run, and so outlived the run it steered: a run
- * that ended at its turn limit or on an error left it queued, where the worker's next input or Continue would take it,
- * or the person's message start a run with it. Withdraw it, with the harness's own `abortSubmission`, only when this
- * commit proves every part of that: the steer kept in `steered` carries only answers, for a sub-chat; its submission is
- * that sub-chat's, still queued with no entry (so no model has read it), with the request id `steer` gave it; the
- * sub-chat has no run going; and its queue holds it as an unbound steer marked as a steered wake. Withdrawn, it settles
- * unanswered with no entry, and `followSteer` relays its answers to the parent once, as for any lost steer; a crash
- * between the two commits leaves it settled, and the next start relays it. Nothing else in the queue is touched.
+ * Withdraw every worker's answer an engine from before #1621 steered and left queued, before the harness can schedule
+ * anything: main.ts awaits this right after `Harness.open`, before any feature starts, any submission is waited on,
+ * and `resume()`. Such a steer was not bound to a run, so whichever run the worker had next would take it, or the
+ * person's message start one with it, and no record says which run asked: a run the last engine left going is not
+ * proven its asker either. So it goes to the parent instead, never to the worker.
  *
- * Without that proof it is left as it was. Submission ids are never compared, so nothing is ordered by a guess. A run
- * that starts between this read and the withdrawal either placed it already (`already_placed`: kept, never relayed),
- * or has not reached it, and then the answer goes to the parent rather than into a run that is not proven its asker.
+ * One commit for each kept steer proves all of it: the steer kept in `steered` carries only answers, for a sub-chat,
+ * none with the run that asked (`relay.submissionId`, which every answer steered since #1621 has); its submission is
+ * that sub-chat's, still queued with no entry (so no model has read it), with the request id `steer` gave it; and its
+ * queue holds it as a steer bound to no run (`boundRun`), marked as a steered wake. Then the harness's own
+ * `abortSubmission` withdraws it: it settles unanswered with no entry, and `followSteer`, once the engine is ready,
+ * relays its answers to the parent once, as for any lost steer. A crash between the two leaves it settled, and the next
+ * start relays it. Without that proof a steer is left as it was; a placed or bound one, an ordinary input or anything
+ * else in the queue is never touched. Submission ids are never compared, so nothing is ordered by a guess.
+ *
+ * Nothing can schedule meanwhile, so the run cannot reach it first. A commit that fails throws, and with it the start:
+ * an engine that went on would let the worker's run take an answer it was not proven to have asked. An ordinary start,
+ * with nothing kept in `steered`, reads one document.
  */
-async function withdrawStranded(key: string, running: Engine): Promise<void> {
-	if (withdrawing.has(key)) return;
-	withdrawing.add(key);
-	try {
-		const worker = await running.harness().commit(async (tx) => {
+export async function withdrawLegacyAnswers(running: Pick<Engine, "harness" | "context" | "log">): Promise<void> {
+	const harness = running.harness();
+	const context = running.context();
+	const unproven = (kept: SteeredRecord | undefined): kept is SteeredRecord => kept !== undefined && kept.items.length > 0 &&
+		kept.items.every((item) => item.kind === "answer" && item.relay !== undefined && item.relay.submissionId === undefined);
+	const steered = (await harness.snapshot(Wakes, context))?.steered ?? {};
+	for (const key of Object.keys(steered).filter((each) => unproven(steered[each]))) {
+		const worker = await harness.commit(async (tx) => {
 			const kept = (await tx.doc(Wakes)).steered?.[key];
-			if (kept === undefined || kept.items.length === 0 || !kept.items.every((item) => item.kind === "answer" && item.relay !== undefined)) return undefined;
+			if (!unproven(kept)) return undefined;
 			const id = kept.conversationId as unknown as ConversationId;
 			if ((await tx.doc(Library)).conversations[String(kept.conversationId)]?.parent === undefined) return undefined;
 			const record = await tx.submission(Number(key) as unknown as SubmissionId);
 			if (record === undefined || record.type !== "input" || record.status !== "queued" || record.entry !== undefined || record.conversationId !== id) return undefined;
 			if (record.requestId !== `steer:${kept.conversationId}:${kept.items[0]!.key}`) return undefined;
-			if ((await tx.doc(LiveDoc, id)).run !== undefined) return undefined;
 			const queued = (await tx.doc(InboxDoc, id)).items.find((item) => item.id === record.id);
 			if (queued === undefined || queued.mode !== "steer" || queued.boundRun !== undefined) return undefined;
 			const entry = queued.entry as { kind?: unknown; data?: { steered?: unknown } } | undefined;
 			return entry?.kind === WAKE_ENTRY && entry.data?.steered === true ? id : undefined;
-		}, running.context());
-		if (worker === undefined) return;
-		const result = await running.harness().abortSubmission(Number(key) as unknown as SubmissionId, running.context(), worker);
-		running.log("sub-chat", Number(worker), "had a queued answer from before its run was bound, with no run to take it:", result === "aborted" ? "withdrawn" : result);
-	} catch (error) {
-		running.log("could not check a queued answer given to sub-chat as it worked:", error instanceof Error ? error.message : error);
-	} finally {
-		withdrawing.delete(key);
+		}, context);
+		if (worker === undefined) continue;
+		const result = await harness.abortSubmission(Number(key) as unknown as SubmissionId, context, worker);
+		running.log("sub-chat", Number(worker), "had a queued answer from before its run was bound, with no run proven to have asked it:", result === "aborted" ? "withdrawn" : result);
 	}
 }
 
@@ -1239,8 +1239,6 @@ export const wakes: Feature = (given, running) => {
 		},
 		greeting: () => [event()],
 		runsChanged: (working) => {
-			// At start too, before the engine listens: an old steer whose run has ended goes now, not into the next input.
-			for (const [key, kept] of Object.entries(mirror.steered ?? {})) if (!working.has(kept.conversationId)) void withdrawStranded(key, running);
 			for (const id of Object.keys(mirror.arrived)) if (!working.has(Number(id))) void deliver(Number(id));
 		},
 		usageChanged: () => {
