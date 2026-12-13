@@ -1151,6 +1151,36 @@ await fixture(async (store) => {
 }, "moved-unmarked");
 
 await fixture(async (store) => {
+	const f = await placement(store, true, Date.now(), () => true);
+	let unavailable = true, failedReads = 0;
+	wireProjectSpend(async () => {
+		if (unavailable) { failedReads++; throw new Error("earlier spend reading failed"); }
+		return 0;
+	});
+	const key = await store.commit(async (tx) => {
+		const key = await queueTeamIn(tx, f.root, f.earlier, "Earlier automatic message");
+		await arriveIn(tx, f.current, item("person-answer", "answer"), { person: true });
+		return key;
+	});
+	const pending = await f.queue(f.earlier);
+	await arrivedIn(f.current);
+	const person = await f.given(f.current, "person-answer", "a sibling's failed admission must not block the person's answer");
+	assert.ok(failedReads > 0, "placement tried the earlier sibling's spend reading");
+	assert.deepEqual(person.data, { items: [{ kind: "answer", ref: "person-answer", label: "person-answer", ended: "arrived" }] });
+	assert.deepEqual(await f.queue(f.current), []);
+	assert.deepEqual(await f.queue(f.earlier), pending, "the failed sibling is neither taken nor rewritten");
+	assert.equal((await f.doc()).woken[f.current]?.length, 1);
+
+	unavailable = false;
+	await arrivedIn(f.earlier);
+	const automatic = await f.given(f.current, key, "the earlier item is given after its reading recovers");
+	assert.match(JSON.stringify(automatic.model), /Earlier automatic message/);
+	assert.equal(await f.entry(f.earlier, key), undefined, "the earlier conversation isn't started");
+	assert.deepEqual((await f.doc()).arrived, {});
+	assert.equal((await f.doc()).woken[f.current]?.length, 2, "each item was given in exactly one wake");
+}, "sibling admission read failure");
+
+await fixture(async (store) => {
 	const f = await placement(store);
 	f.moveClock();
 	const goodOrigin = await store.commit(async (tx) => {
