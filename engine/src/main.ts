@@ -115,7 +115,7 @@ import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargetsNow } from "./projectagents.ts";
 import { syncWorkForInput } from "./work.ts";
-import { pinTeamIn, teamOf, teamsOnFrom } from "./teams.ts";
+import { pinTeamIn, teamOf, teamsFieldsForDevice, teamsOnFrom } from "./teams.ts";
 import { markStorageCommits } from "./storagecommit.ts";
 import { engineBuild, ignoredLine, ignoredTestSwitches, testCopySuffix, testSwitch } from "./testswitches.ts";
 
@@ -735,7 +735,15 @@ await wireDevices({
 		const meta = library.conversations[String(id)];
 		return meta?.deleted || meta?.sideChat !== undefined ? undefined : meta?.title;
 	}, sideChat: (id) => library.conversations[String(id)]?.sideChat?.projectId,
-	needProject: (id) => needItems().find((item) => item.id === id)?.projectId ?? undefined,
+	// Only a card the device is sent (the `needs` projection, teams.ts, on a copy): a hidden one is logged as a missing id
+	// (projects.md 15.13).
+	needProject: (id) => {
+		const item = needItems().find((one) => one.id === id);
+		if (item === undefined) return undefined;
+		const shown: Record<string, unknown> = { items: [JSON.parse(JSON.stringify(item))] };
+		teamsFieldsForDevice(shown);
+		return (shown.items as unknown[]).length === 1 ? item.projectId ?? undefined : undefined;
+	},
 	project: (id) => {
 		const projects = allProjects();
 		const project = Object.hasOwn(projects, id) ? projects[id] : undefined;

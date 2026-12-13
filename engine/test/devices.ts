@@ -5656,6 +5656,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.deepEqual(await onPhone(), [seen, mailed], "the phone only those on a list it may see");
 		const absent1383 = (await phone.ask("needs.answer", { id: "n99999", answer: leave })).error;
 		assert.equal(absent1383, gone1383);
+		assert.deepEqual(await mailbox(second, "needs.answer", { id: "n99999", answer: leave }), { outcome: "failed", why: absent1383 }, "a missing id from the mailbox");
 		for (const id of [ofRemoved, ofNone]) {
 			assert.equal((await phone.ask("needs.answer", { id, answer: leave })).error, absent1383, `Leave on ${id}, hidden: as for an id that is not there`);
 			assert.equal((await phone.ask("needs.answer", { id, answer: { kind: "limit", start: true } })).error, absent1383, `Start Anyway on ${id}, hidden`);
@@ -5671,6 +5672,19 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.deepEqual((await phone.ask("needs.answer", { id: seen, answer: leave })).result, {}, "seen again: the phone's Leave taken");
 		assert.deepEqual(await mailbox(second, "needs.answer", { id: mailed, answer: leave }), { outcome: "done", why: undefined }, "and the mailbox's");
 		assert.deepEqual(await onMac(), [ofRemoved, ofNone], "the two seen cards claimed, the hidden ones still waiting");
+		// The devices' log: every answer that did not go through, to a missing id or a hidden card, live or from the mailbox,
+		// with the same words and no project; the two taken name the card's project, as before.
+		const answers = await logOf("needs.answer");
+		const detail = ({ summary, labels, logTargets, why, outcome }: DeviceLogEntry) => JSON.stringify({ summary, labels, logTargets, why, outcome });
+		const notTaken = answers.filter((entry) => entry.outcome !== "done");
+		assert.deepEqual([...new Set(notTaken.map((entry) => entry.path))].sort(), ["mailbox", "relay"], "refusals on both paths");
+		assert.deepEqual([...new Set(notTaken.map(detail))], [JSON.stringify({ summary: "Answered under Needs you", outcome: "failed" })], "hidden and missing alike: the generic words, no project, no reason kept");
+		const taken = answers.filter((entry) => entry.outcome === "done");
+		assert.deepEqual(taken.map((entry) => entry.path).sort(), ["mailbox", "relay"]);
+		for (const entry of taken) {
+			assert.equal(entry.summary, `Answered under Needs you in project ${shop.slice(0, 8)}`, `the visible card's project, by ${entry.path}`);
+			assert.deepEqual(entry.labels, [{ kind: "projectName", value: shopName }]);
+		}
 		step("a held assignment's limit card on a team list a phone may not see, or no longer may, is refused as gone to its Leave and Start Anyway, live and from the mailbox, and left waiting; one it may see is left as before");
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
