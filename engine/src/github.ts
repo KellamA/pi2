@@ -1163,7 +1163,7 @@ export type GithubListRole = Readonly<{ lead: boolean }>;
 
 /**
  * What a checked list's writes are made under (P4b2), inert until P7's owner supplies it: nothing in the engine passes
- * one yet. With it, `apply` makes a note (P4b3) and refuses every other write. `checkIn` is the owner's authority, the
+ * one yet. With it, `apply` makes a note (P4b3) or an edit (P4b4) and refuses every other write. `checkIn` is the owner's authority, the
  * one trusted check of committed state (P7): run in each commit that decides a transition, and again in the commit that
  * records the result, it throws to refuse and answers the caller's role, which alone decides the table's rows the
  * orchestrator may make, never the project's top. `appliedIn` stages what the owner keeps of the result (its news, its
@@ -1187,9 +1187,17 @@ async function checkedRoleIn(tx: Tx, site: GithubListSite, writing: GithubListWr
 	return lead;
 }
 
+// The owner's actions of 15.6: the shared transition check leaves them to the caller, so a checked list's own check
+// makes them its lead's alone, from the role the owner's check gave in the same commit, never the project's top.
+const OWNER_ACTIONS: ReadonlySet<WorkAction> = new Set<WorkAction>(["assign", "close", "reopen", "edit", "classify"]);
+function checkedOwnerRow(lead: boolean, by: Who, action: WorkAction): void {
+	if (by.kind === "agent" && !lead && OWNER_ACTIONS.has(action)) throw new Error(`Only this list's lead can ${action} its work. Tell it in your report.`);
+}
+
 /** The shared transition check on a checked list, under the role the owner's check gave in this commit (P4b3's). */
 async function checkedTransitionIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, item: WorkItem, action: WorkAction, by: Who, names?: (id: string) => string): Promise<void> {
 	const lead = await checkedRoleIn(tx, site, writing);
+	checkedOwnerRow(lead, by, action);
 	checkWorkTransition(site.target.project, item, action, by, names, lead);
 }
 
@@ -1222,7 +1230,36 @@ const NOTE_UNRECORDED = "GitHub took the note, but pi² could not record it. Che
 const NOTE_MAY_HAVE_POSTED = "GitHub may have taken the note already: check the repository before posting again.";
 
 /**
- * A note on a checked list (P4b3), the one write its backend makes yet. The owner's check and the exact binding come
+ * A task's call that answered already: its own receipt of this exact list and item, after the owner's check, and
+ * nothing else. A receipt of another list, one kept without a list, or of another item is refused. Undefined: none.
+ */
+async function checkedReceipt(site: GithubListSite, call: Call, id: number): Promise<WorkItem | undefined> {
+	const kept = await workReceiptOf(call);
+	if (kept === undefined) return undefined;
+	if (kept.list !== site.target.list) throw new Error(PERMISSION_CHANGED);
+	if (kept.refused !== undefined) throw new Error(kept.refused);
+	const item = kept.item;
+	if (item == null || item.id !== id) throw new Error(PERMISSION_CHANGED);
+	return copy(item);
+}
+
+/**
+ * The staging of a write GitHub confirmed, with a task's call its receipt. A task's call run again stages it then; a
+ * person's new attempt would make the write again, so its failure says GitHub took it, in the action's fixed words.
+ */
+async function stageConfirmed(site: GithubListSite, writing: GithubListWriting, result: { before: WorkItem; item: WorkItem }, unrecorded: string, mayHave: string): Promise<void> {
+	try {
+		await commit((tx) => checkedAppliedIn(tx, site, writing, result, { item: result.item }), writing.call);
+	} catch (error) {
+		if (writing.call !== undefined) throw error;
+		if (!(error instanceof GithubListRefusal)) throw new Error(unrecorded);
+		error.message = `${error.message} ${mayHave}`;
+		throw error;
+	}
+}
+
+/**
+ * A note on a checked list (P4b3), one of the two writes its backend makes yet. The owner's check and the exact binding come
  * first, before any read; a task's call that answered already is given its own receipt of this exact list after that
  * check, and nothing else: a receipt of another list, or one kept without a list, is refused. Otherwise the issue is
  * read whole and exact (`checkedIssue`), never from the listing, and its transition checked in a commit under the role
@@ -1240,14 +1277,8 @@ async function checkedNote(site: GithubListSite, id: number | null, by: Who, arg
 	const call = writing.call;
 	await commit((tx) => checkedRoleIn(tx, site, writing));
 	if (call !== undefined) {
-		const kept = await workReceiptOf(call);
-		if (kept !== undefined) {
-			if (kept.list !== site.target.list) throw new Error(PERMISSION_CHANGED);
-			if (kept.refused !== undefined) throw new Error(kept.refused);
-			const item = kept.item;
-			if (item === null || item.id !== id) throw new Error(PERMISSION_CHANGED);
-			return copy(item);
-		}
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
 	}
 	const issue = await checkedIssue(site, id);
 	const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(NOTE_STEP);
@@ -1262,17 +1293,82 @@ async function checkedNote(site: GithubListSite, id: number | null, by: Who, arg
 	const after = workTransition(before, id, "note", by, { text: plain(posted(own ?? "0".repeat(16))) }, Date.now());
 	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, before, "note", by, agentName));
 	await step(site, NOTE_STEP, "issue.comment", (intent) => ({ number: id, role: "note", by: copy(by), body: posted(intent), summary: `commenting on #${id}` }));
-	try {
-		await commit((tx) => checkedAppliedIn(tx, site, writing, { before, item: after }, { item: after }), call);
-	} catch (error) {
-		// A task's call run again finds its comment and stages it then; a person's new attempt would post another.
-		if (call !== undefined) throw error;
-		if (!(error instanceof GithubListRefusal)) throw new Error(NOTE_UNRECORDED);
-		error.message = `${error.message} ${NOTE_MAY_HAVE_POSTED}`;
-		throw error;
-	}
+	// A task's call run again finds its comment and stages it then; a person's new attempt would post another.
+	await stageConfirmed(site, writing, { before, item: after }, NOTE_UNRECORDED, NOTE_MAY_HAVE_POSTED);
 	await readCheckedSoon(site);
 	return copy(after);
+}
+
+const EDIT_STEP = "edit";
+const EDIT_UNRECORDED = "GitHub took the edit, but pi² could not record it. Check the issue before editing it again.";
+const EDIT_MAY_HAVE_POSTED = "GitHub may have taken the edit already: check the issue before editing it again.";
+
+/**
+ * An edit on a checked list (P4b4), under the note's rules: the shapes and limits of what is given, the owner's check
+ * (an agent only as the list's lead) and the exact binding first, before any read; a call that answered already gets
+ * its own receipt alone; the issue read whole and exact; the edit one step of `checkedRun`; staging and receipt in one
+ * commit once GitHub confirmed it, and only then the list read again. The words are the flat edit's: the title and the
+ * text as given, made public, the text between the line and the marker pi² filed it with, and nothing written when
+ * neither would change.
+ *
+ * That no-op is real only for a call with no claim of its edit, in its task or its list's ledger. Once claimed, a
+ * call run again is always the claimed step, observed and never sent again, even when the issue already reads as
+ * asked (its own edit, landed with its answer lost): the words are made again from the issue as it is now and must be
+ * the very ones recorded, so a later edit or other words stop unconfirmed, and a write in doubt is looked for, never
+ * taken as done. What the issue said before is kept on the intent as `was`, so a call run again stages the change it
+ * made rather than none; the item staged and answered is the issue with the words as posted.
+ */
+async function checkedEdit(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	// The shapes and limits of what is given, as the flat edit checks them, on a stand-in item before any check or read.
+	workTransition({ id, title: "-", text: "", state: "open", tier: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: null }, id, "edit", by, args, 0);
+	const call = writing.call;
+	checkedOwnerRow(await commit((tx) => checkedRoleIn(tx, site, writing)), by, "edit");
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	const issue = await checkedIssue(site, id);
+	const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(EDIT_STEP);
+	await readMirror();
+	const { now, claimed, was } = await commit(async (tx) => {
+		const now = issueItem(issue, ledgerOf(site).intents);
+		await checkedTransitionIn(tx, site, writing, now, "edit", by, agentName);
+		if (call === undefined) return { now, claimed: false, was: undefined };
+		const recorded = intentOf(entryOf(await githubIn(tx), site), site, own!);
+		const kept = recorded?.args.was as { title?: unknown; text?: unknown } | undefined;
+		return {
+			now,
+			claimed: recorded !== undefined || Object.hasOwn((await tx.doc(GithubCall, call.api.taskId)).steps, EDIT_STEP),
+			was: typeof kept?.title === "string" && typeof kept.text === "string" ? { title: kept.title, text: kept.text } : undefined,
+		};
+	});
+	// The flat edit's words, from the issue as it is now.
+	const body = issue.body ?? "";
+	const asked = workTransition(now, id, "edit", by, args, 0);
+	const head = AGENT_LINE.exec(body)?.[0] ?? "";
+	const tail = MARKER.exec(body)?.[0];
+	const edited = publicText(`${head}${asked.text}${tail === undefined ? "" : `\n\n${tail}`}`);
+	const title = publicText(asked.title);
+	const asPosted = (from: WorkItem) => {
+		const item: WorkItem = { ...copy(from), title, text: plain(edited) };
+		if (JSON.stringify(item) !== JSON.stringify(from)) item.updatedAt = Date.now();
+		return item;
+	};
+	if (!claimed && title === now.title && edited === body) {
+		// A real no-op: nothing sent, so nothing to read again, and a failed staging is no word about GitHub.
+		const item = asPosted(now);
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: now, item }, { item }), call);
+		return copy(item);
+	}
+	const before = was === undefined ? now : { ...now, ...was };
+	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, now, "edit", by, agentName));
+	// Claimed, `was` is the record's own, or none, which no recorded edit matches.
+	await step(site, EDIT_STEP, "issue.edit", () => ({ number: id, role: "edit", by: copy(by), title, body: edited, was: claimed ? was : { title: now.title, text: now.text }, summary: `editing #${id}` }));
+	const item = asPosted(before);
+	await stageConfirmed(site, writing, { before, item }, EDIT_UNRECORDED, EDIT_MAY_HAVE_POSTED);
+	await readCheckedSoon(site);
+	return copy(item);
 }
 
 /**
@@ -1283,8 +1379,9 @@ async function checkedNote(site: GithubListSite, id: number | null, by: Who, arg
  * `show` reads the exact issue (`checkedIssue`) and publishes nothing, so a late read never lands over a newer or absent
  * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
  * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
- * through `show`, so no stale row decides one. A note is made under `writing` alone (`checkedNote`); every other write,
- * finishing and assignment come later, and are refused here with no check or read, as a note is without `writing`.
+ * through `show`, so no stale row decides one. A note (`checkedNote`) and an edit (`checkedEdit`) are made under
+ * `writing` alone; every other write, finishing and assignment come later, and are refused here with no check or read,
+ * as a note or an edit is without `writing`.
  */
 function githubListBackend(writing?: GithubListWriting): WorkBackend {
 	const siteOf = async (target: WorkListTarget) => {
@@ -1325,8 +1422,8 @@ function githubListBackend(writing?: GithubListWriting): WorkBackend {
 			return answer(site, (current) => issueItem(issue, ledgerOf(current).intents));
 		},
 		apply: async (target, action, id, by, args) => {
-			if (action !== "note" || typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
-			return checkedNote(await siteOf(target), id, by, args, writing);
+			if ((action !== "note" && action !== "edit") || typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
+			return (action === "note" ? checkedNote : checkedEdit)(await siteOf(target), id, by, args, writing);
 		},
 	};
 }
