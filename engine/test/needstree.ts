@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { type JsonObject, LiveDoc, type SessionDocToken, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { claim, defineNeedKind, deviceSeesNeedIn, leadAnswerSiteIn, leadNeedIn, type NeedDeviceProof, type NeedItem, needItems, needs, needsIn, onAnswer, putTeamNeed, teamsNeedItems, teamsNeedsYouTool } from "../src/needs.ts";
@@ -222,7 +222,16 @@ test("unwired Teams Needs you", async (t) => {
 		commit<T>(edit: (tx: Tx) => Promise<T>): Promise<T> {
 			const run = chain.then(async () => {
 				const draft = structuredClone(docs);
-				const value = await edit({ doc: async (token: Parameters<typeof key>[0] & { definition: { initial(): unknown } }, id?: number) => draft[key(token, id)] ??= token.definition.initial() } as unknown as Tx);
+				const value = await edit({
+					hasDoc: async (token: SessionDocToken<JsonObject>) => {
+						const definition = token.definition;
+						if (definition.scope !== "session" || ("family" in definition && definition.family === true)) {
+							throw new TypeError(`Tx.hasDoc() takes a session singleton, not ${definition.kind}`);
+						}
+						return Object.hasOwn(draft, key(token));
+					},
+					doc: async (token: Parameters<typeof key>[0] & { definition: { initial(): unknown } }, id?: number) => draft[key(token, id)] ??= token.definition.initial(),
+				} as unknown as Tx);
 				beforeCommit?.(draft);
 				docs = draft;
 				return value;
