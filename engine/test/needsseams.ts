@@ -6,12 +6,13 @@
 // claim's preparation seam; the real limit handler tests that a prepared assignment stays bound to its exact card.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -1969,6 +1970,152 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		const after = await events();
 		assert.deepEqual([answeredOf(after.mac), answeredOf(after.device), answeredOf(after.socket)], [undefined, undefined, undefined], "unwired again");
 		noPart(after, "unwired");
+	});
+
+	// What a wake-up runtime hook reads at cutover to keep the part fresh as time passes; nothing calls it here but the test.
+	await t.test("the dormant refresh: the Mac's history digest and the next time either client's may change, reading only", async () => {
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		await run([970]);
+		const DAY = 86_400_000;
+		const stores = async () => JSON.stringify(await Promise.all([Needs, Teams, Projects, Library, Agents, Wakes, LeadWakes].map((doc) => read().snapshot(doc as never, ctx))));
+		const refresh = async (now: number) => {
+			const before = await stores();
+			const result = await commit((tx) => leadAnswerRefreshIn(tx, now));
+			assert.equal(await stores(), before, "the refresh changes nothing");
+			assert.ok(Object.keys(result).every((key) => key === "digest" || key === "next"), "no other field");
+			if (result.digest !== undefined) assert.match(result.digest, /^[0-9a-f]{64}$/);
+			if (result.next !== undefined) assert.ok(Number.isSafeInteger(result.next) && result.next > now, "strictly after now");
+			return result;
+		};
+		const rowsOf = (viewer: "mac" | "device", now: number) => commit(async (tx) =>
+			leadAnsweredPart(maskForDevice, () => now)(tx, viewer, projectId, (await teamsEventIn(tx, viewer, false)).projects[projectId]!));
+		const digestOf = async (now: number) => {
+			const rows = await rowsOf("mac", now);
+			return rows.length === 0 ? undefined : createHash("sha256").update(JSON.stringify(["pi2.answered.mac", [[projectId, rows]]]), "utf8").digest("hex");
+		};
+		// Copies of the one receipt the real claim below writes.
+		const addReceipts = (make: (receipt: NonNullable<NeedsDoc["leadReceipts"]>[string]) => Record<string, unknown>) => commit(async (tx) => {
+			const doc = await needsIn(tx);
+			Object.assign(doc.leadReceipts!, make(Object.values(doc.leadReceipts!).find(({ row }) => row.need === id)!));
+		});
+		const dropReceipts = (keep: (key: string) => boolean) => commit(async (tx) => {
+			const doc = await needsIn(tx);
+			for (const key of Object.keys(doc.leadReceipts!)) if (!keep(key)) delete doc.leadReceipts![key];
+		});
+
+		// No history, or the preview off: nothing to show and nothing to wake for.
+		const now0 = Date.now();
+		assert.deepEqual(await refresh(now0), {}, "no history");
+
+		const key = `ghp_${"Q".repeat(36)}`;
+		const id = await ask();
+		const status = await take(id, "refresh", { text: `Later ${key}` });
+		const at = (await receipts())[0]!.row.at, edge = at + 7 * DAY + 1;
+		const first = await refresh(at);
+		assert.deepEqual(first, { digest: await digestOf(at), next: edge }, "the Mac's rows by project; the millisecond the row leaves the 7 days");
+		assert.equal((await rowsOf("mac", at)).length, 1);
+		for (const kept of [id, "Later", key, "Merge now?", "Forge", projectId, lead]) assert.ok(!JSON.stringify(first).includes(kept), `opaque: ${kept}`);
+
+		// Equal projections, equal digests: replay, time passing within the window, a name the row does not carry.
+		assert.equal(await take(id, "refresh", unread), status);
+		assert.deepEqual(await refresh(at), first, "replay changes nothing");
+		assert.deepEqual(await refresh(at + 5), first, "time alone, inside the window");
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.name = "Renamed lead"; });
+		assert.deepEqual(await refresh(edge - 1), first, "the last millisecond of the 7 days, and a name not in the row");
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.name = lead; });
+		assert.deepEqual(await refresh(edge), {}, "aged out: no digest, and nothing left to wait for");
+		assert.deepEqual(await rowsOf("mac", edge), [], "as the reader has it");
+
+		// Hidden or out of the tree: no change of the digest. A receipt the Mac does not show still counts for `next`; one
+		// of a project the Mac's tree does not have, or with a time that is not one, never does.
+		await addReceipts((receipt) => ({
+			foreign: { ...receipt, refs: { ...receipt.refs, projectId: "foreign" }, row: { ...receipt.row, need: "n800", at: at + 1 } },
+			null: { ...receipt, row: { ...receipt.row, need: "n801", at: null } },
+			text: { ...receipt, row: { ...receipt.row, need: "n802", at: "soon" } },
+		}));
+		assert.deepEqual(await refresh(at), first, "another project's receipt and invalid times");
+		// A time JavaScript would compare as a number but that is not one (15.4: `at` is a number), a string or an array
+		// holding it, is no time: never shown to either client, never timed, and never counted against the 100 newest,
+		// even when there are more than 100 of them, all newer than the one valid row and inside its window.
+		await addReceipts((receipt) => Object.fromEntries(Array.from({ length: 101 }, (_, i) => [
+			[`string-${i}`, { ...receipt, row: { ...receipt.row, need: `n${1_100 + i}`, at: String(at + 2 + i) } }],
+			[`array-${i}`, { ...receipt, row: { ...receipt.row, need: `n${1_300 + i}`, at: [at + 2 + i] } }],
+		]).flat()));
+		const damaged = await commit(async (tx) => Object.values((await needsIn(tx)).leadReceipts!).filter(({ row }) => typeof row.at !== "number").length);
+		assert.equal(damaged, 204, "stored as written, with the null and text above");
+		for (const t of [at, at + 2, at + 200]) {
+			for (const viewer of ["mac", "device"] as const) assert.deepEqual((await rowsOf(viewer, t)).map(({ need }) => need), [id], `only the valid row (${viewer}, ${t - at})`);
+			assert.deepEqual(await refresh(t), first, `no digest change and no timer from them (${t - at})`);
+		}
+		assert.deepEqual(await rowsOf("mac", edge - 1), await rowsOf("mac", at), "the inclusive 7 days still hold");
+		assert.deepEqual(await refresh(edge), {}, "and the valid row still leaves at its edge, with nothing left to wait for");
+		await dropReceipts((key) => !key.startsWith("string-") && !key.startsWith("array-"));
+		await addReceipts((receipt) => ({ unseen: { ...receipt, refs: { ...receipt.refs, asker: -1 }, row: { ...receipt.row, need: "n803", at: at + 3 } } }));
+		assert.deepEqual(await refresh(at), { digest: first.digest, next: at + 3 }, "an unseen receipt changes no digest, but may come due");
+		assert.deepEqual(await refresh(at + 3), { digest: first.digest, next: edge }, "due and still unseen");
+		await dropReceipts((key) => key !== "unseen");
+
+		// A receipt dated after now comes due at its own time, and then counts for the Mac's rows and its own edge.
+		await addReceipts((receipt) => ({ future: { ...receipt, row: { ...receipt.row, need: "n804", at: at + 1_000 } } }));
+		assert.deepEqual(await refresh(at), { ...first, next: at + 1_000 }, "not shown before it is due");
+		const due = await refresh(at + 1_000);
+		assert.deepEqual(due, { digest: await digestOf(at + 1_000), next: edge });
+		assert.notEqual(due.digest, first.digest);
+		assert.deepEqual((await rowsOf("mac", at + 1_000)).map(({ need }) => need), ["n804", id]);
+		assert.deepEqual(await refresh(edge), { digest: await digestOf(edge), next: at + 1_000 + 7 * DAY + 1 }, "the older row leaves first");
+		assert.deepEqual((await rowsOf("mac", edge)).map(({ need }) => need), ["n804"]);
+
+		// No loop: each next is strictly later, and they run out.
+		let now = at - 1, steps = 0;
+		const seen: number[] = [];
+		for (let result = await refresh(now); result.next !== undefined; result = await refresh(now)) {
+			seen.push(now = result.next);
+			assert.ok(++steps <= 10, "a bounded walk");
+		}
+		assert.deepEqual(seen, [at, at + 1_000, edge, at + 1_000 + 7 * DAY + 1]);
+		await dropReceipts((key) => key !== "future");
+
+		// The Mac's history alone makes the digest: a row a device is not shown changes nothing of it, and a device's window,
+		// cut after its own visibility, reaching older than the Mac's 100 still gives the time it changes.
+		await addReceipts((receipt) => Object.fromEntries(Array.from({ length: 100 }, (_, i) =>
+			[`mac-${i}`, { ...receipt, row: { ...receipt.row, need: `n${900 + i}`, team: otherTeam, at: at + 10 + i } }])));
+		await changeTree(({ teams }) => { teams[otherTeam]!.madeBy = { kind: "unreadable" } as never; });
+		try {
+			const macOnly = await rowsOf("mac", at + 200);
+			assert.deepEqual(macOnly.map(({ need }) => need), Array.from({ length: 100 }, (_, i) => `n${999 - i}`), "the Mac's 100 newest leave out the oldest");
+			assert.deepEqual((await rowsOf("device", at + 200)).map(({ need }) => need), [id], "the device's window reaches it");
+			const window = await refresh(at + 200);
+			assert.deepEqual(window, { digest: await digestOf(at + 200), next: edge }, "the device's older row sets next");
+			const after = await refresh(edge);
+			assert.deepEqual((await rowsOf("device", edge)), [], "the device's history changed");
+			assert.deepEqual(after, { digest: window.digest, next: at + 10 + 7 * DAY + 1 }, "and the Mac's did not");
+			await changeTree(({ teams }) => { teams[otherTeam]!.madeBy = { kind: "person" }; });
+			assert.deepEqual(await refresh(at + 200), window, "seen by the device too: the Mac's digest is the same");
+		} finally {
+			await changeTree(({ teams }) => { teams[otherTeam]!.madeBy = { kind: "person" }; });
+		}
+
+		// Hidden from both, the digest goes, and next stays bounded by the receipts.
+		await commit(async (tx) => { (await tx.doc(Library)).conversations[worker]!.archivedAt = 1; });
+		assert.deepEqual(await refresh(at + 200), { next: edge }, "an asker put away");
+		await commit(async (tx) => { delete (await tx.doc(Library)).conversations[worker]!.archivedAt; });
+
+		// The preview off: nothing, whatever is stored.
+		await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		assert.deepEqual(await refresh(at + 200), {}, "the preview off");
+		await preview();
+
+		// It never reads the event's parts, its own included, and wires nothing: the part stays off and can be wired.
+		const unwire = wireTeamsPartIn("answered", () => assert.fail("the refresh read the event's parts"));
+		try {
+			assert.equal((await refresh(at + 200)).digest, (await refresh(at + 200)).digest);
+			assert.ok((await refresh(at + 200)).digest);
+		} finally {
+			unwire();
+		}
+		const event = await commit((tx) => teamsEventIn(tx, "mac"));
+		assert.ok(!Object.hasOwn(event.projects[projectId]!, "answered"), "no part is active");
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
 	});
 }));
 
