@@ -55,6 +55,7 @@ import {
 	syncWorkForInput,
 	unknownItem,
 	type WorkAction,
+	type WorkBackend,
 	type WorkItem,
 	type WorkListTarget,
 	type WorkState,
@@ -885,7 +886,10 @@ async function exactIssue(repository: string, number: number, cwd: string): Prom
 	return undefined;
 }
 
-/** One exact issue of `repository`, as a title and state alone: undefined only when GitHub says there is no such issue. */
+/**
+ * One exact issue of `repository`, as a title and state alone: undefined only when GitHub says there is no such issue,
+ * or the number is a pull request's.
+ */
 async function viewExactIssue(repository: string, number: number, cwd: string): Promise<ItemFound | undefined> {
 	const issue = await exactIssue(repository, number, cwd);
 	if (issue === undefined) return undefined;
@@ -1136,6 +1140,75 @@ export async function readGithubList(site: GithubListSite, force = false): Promi
  */
 function readCheckedSoon(site: GithubListSite): Promise<void> {
 	return readGithubList(site, true).catch(() => {});
+}
+
+/**
+ * A checked list's issues as the listing holds them now, attributed by its own ledger alone: `current` must be the
+ * binding checked in this commit. A project's checked list shares its bucket with the flat listing, and either reader
+ * may have published there last, so every row is projected again here (`projectCached`): a row another origin
+ * published keeps its title and state, never its holder, filer or notes' authors. Undefined when it was never read.
+ */
+function checkedRows(current: GithubListSite): WorkItem[] | undefined {
+	const owner = current.scope === "team" ? current.target.owner : undefined;
+	const listing = listingFor(projectIdOf(current), repoName(current.repository), owner);
+	if (listing === undefined) return undefined;
+	return projectCached(listing, ledgerOf(current)).issues.map(({ origin: _origin, ...item }) => item);
+}
+
+const CHECKED_READ_ONLY = "This team's GitHub work list cannot be changed here yet.";
+
+/**
+ * The read side of a checked list's backend (P4b1), no caller yet: `list` and `show` on the exact list the target names,
+ * as it is bound now, never the project's top repository. The target is resolved again and must name the same owner;
+ * every answer is made in a commit that proves that binding again, after the last read. `list` reads through the
+ * checked listing (`readGithubList`), which alone publishes, with its own failure state and note (`githubListNote`).
+ * `show` reads the exact issue (`checkedIssue`) and publishes nothing, so a late read never lands over a newer or absent
+ * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
+ * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
+ * through `show`, so no stale row decides one. Writing, finishing and assignment are P4b2's: refused here, with no read.
+ */
+function githubListBackend(): WorkBackend {
+	const siteOf = async (target: WorkListTarget) => {
+		const site = await commit((tx) => resolveGithubListIn(tx, target.project?.id, target.list));
+		if (site.target.owner !== target.owner) throw new GithubListRefusal(target.list);
+		return site;
+	};
+	const answer = async <T>(site: GithubListSite, read: (current: GithubListSite) => T) => {
+		await readMirror();
+		return inListBinding(site, read);
+	};
+	const stale = async <T>(site: GithubListSite, error: unknown, kept: (current: GithubListSite) => T | undefined): Promise<T> => {
+		if (!(error instanceof GhError)) throw error;
+		const found = await answer(site, kept);
+		if (found === undefined) throw error;
+		return found;
+	};
+	return {
+		list: async (target, { states: wanted }) => {
+			const site = await siteOf(target);
+			const rows = (current: GithubListSite) => checkedRows(current)?.filter((item) => wanted === undefined || wanted.includes(item.state));
+			try {
+				await readGithubList(site);
+			} catch (error) {
+				return stale(site, error, rows);
+			}
+			return answer(site, (current) => rows(current) ?? []);
+		},
+		show: async (target, id, finishing) => {
+			if (finishing !== undefined) throw new Error(CHECKED_READ_ONLY);
+			const site = await siteOf(target);
+			let issue: GhIssue;
+			try {
+				issue = await checkedIssue(site, id);
+			} catch (error) {
+				return stale(site, error, (current) => checkedRows(current)?.find((item) => item.id === id));
+			}
+			return answer(site, (current) => issueItem(issue, ledgerOf(current).intents));
+		},
+		apply: async () => {
+			throw new Error(CHECKED_READ_ONLY);
+		},
+	};
 }
 
 /** The checked note, for a later list consumer. No flat event or note reads checked status. */
@@ -2214,8 +2287,9 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 	};
 }
 
-// The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon };
+// The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
+// checked backend's read side (P4b1), which P4b2 completes with its writes.
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend };
 
 type ReconcileMode = "active" | "observation";
 
