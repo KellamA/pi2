@@ -36,6 +36,8 @@ import { projectTools } from "../src/projecttools.ts";
 import { AGENT_IN_FOLDER } from "../src/projectagents.ts";
 import { type AgentProfile, Agents, Library, type Meta } from "../src/state.ts";
 import { TEAM_FEATURES } from "../src/teamfeatures.ts";
+import { wakeups } from "../src/wakeups.ts";
+import { watchers } from "../src/watchers.ts";
 import { Memory } from "../src/knowledge.ts";
 import { checkWriterIn, Work } from "../src/work.ts";
 import { listNamed, projectNamed, describeDeviceAction, teamNamed, unknownListWords, wakeupNamed } from "../src/devices.ts";
@@ -122,6 +124,10 @@ assert.equal(TEAM_FEATURES[0], teams);
 assert.equal(FEATURES.indexOf(teams), FEATURES.length - TEAM_FEATURES.length, "teams' features are spread once, at the end");
 assert.ok(FEATURES.findIndex((feature) => feature.name === "github") < FEATURES.indexOf(teams), "after github, so teams' greetings come last (4.4)");
 step("teams' features are spread once into FEATURES, after github");
+assert.equal(TEAM_FEATURES.filter((feature) => feature === watchers).length, 1, "the actual watcher feature is registered once");
+assert.equal(FEATURES.filter((feature) => feature === watchers).length, 1, "and spread into FEATURES once");
+assert.equal(TEAM_FEATURES.indexOf(watchers), TEAM_FEATURES.indexOf(wakeups) + 1, "in piece 11's reserved place, after wake-ups");
+step("the watcher feature (piece 11) is registered exactly once, in its reserved place");
 
 // A phone's rows (#1462, iphone.md 4.6): the list reads on a channel, unlogged; the switch off narrows and on widens, as
 // on the Mac (the owner's answer 1); neither waits in the mailbox. On the socket the switch is the app's both ways while
@@ -1948,6 +1954,11 @@ try {
 	assert.deepEqual(await client.call("teams.setPreview", { on: false }), {});
 	assert.equal(storedText("pi2.teams"), undefined, "stored data: turning off a preview never on stores nothing");
 	await assert.rejects(client.call("teams.setPreview", { on: "on" }), { message: "on must be true or false" });
+	// told() waits for both replies to finish, but the greeting uses the separately batched usage summary.
+	const tokens = client.conversations.get(made.conversation).state.usage.tokens;
+	await client.until("usage from both prompt replies", () =>
+		client.events.usage?.conversations?.some((row: { id: number; tokens: number }) => row.id === made.conversation && row.tokens === tokens),
+	);
 	const off = await greeting();
 	const others = storedOthers();
 	step("stored data: a project made, its conversation answered, the list read and the preview turned off: no pi2.teams document");
@@ -2057,6 +2068,50 @@ try {
 	});
 	step("an old widening Undo card cannot replay an Undo already taken, even after the setting returns to its before-value");
 
+	// The actual watcher feature (piece 11), registered once in FEATURES and not taken out here as the two fixtures below
+	// take it out, on this engine with the preview on (#1381). No kind registered yet supplies a find, so the lead's current
+	// conversation is marked as given outside text in the store, with the engine stopped (15.9, reason 3): no tool server,
+	// wake-up or provider is reached. The scripted demo model answers.
+	await stop(running);
+	client.close();
+	const marked = JSON.parse(storedText("pi2.teams")!);
+	Object.assign(marked.projects[made.id].teams[web], { conversation: ofLead, outsideTextIn: [ofLead] });
+	assert.equal(marked.preview.on, true);
+	storeTeams(marked);
+	client = await startAgain();
+	const OUTSIDE = "This conversation has already received text from outside the project.";
+	const watcherRow = await client.until("the watcher's row", () => client.events.teams.projects[made.id]?.teams[0]?.watcher ?? undefined);
+	assert.deepEqual(watcherRow, { why: [OUTSIDE] }, "the row says why, in piece 11's fixed words");
+	assert.deepEqual((await client.call("teams.list")).projects[made.id].teams[0].watcher, { why: [OUTSIDE] });
+	await client.call("conversation.open", { id: ofLead });
+	const watcherTools = (JSON.parse((await client.told(ofLead)).full.slice(5)).tools as any[]).map((tool) => tool.name);
+	assert.ok(watcherTools.includes("propose"), watcherTools.join(" "));
+	assert.deepEqual(watcherTools.filter((name) => !["work", "propose", "team", "needs_you"].includes(name)), [], "the allow-list alone: no shell, files or other tool");
+	const FORK_HELD = "This conversation holds text from outside the project, so it cannot be forked: a fork would read it with tools.";
+	const lastOf = (id: number) => client.conversations.get(id).items.at(-1).id;
+	const libraryBefore = storedText("pi2.library");
+	await assert.rejects(client.call("conversation.fork", { id: ofLead, entryId: lastOf(ofLead) }), { message: FORK_HELD });
+	assert.equal(storedText("pi2.library"), libraryBefore, "stored data: no fork made");
+	// The flat control: the orchestrator's conversation, of no team, offered as before and forked as before.
+	await client.call("conversation.open", { id: made.conversation });
+	const flatTools = (JSON.parse((await client.told(made.conversation)).full.slice(5)).tools as any[]).map((tool) => tool.name);
+	assert.ok(!flatTools.includes("propose") && flatTools.length > 4, flatTools.join(" "));
+	assert.equal(typeof (await client.call("conversation.fork", { id: made.conversation, entryId: lastOf(made.conversation) })).id, "number");
+	step("in a real engine, the preview on: the registered watcher feature makes a marked lead's conversation a watcher, offers it the allow-list alone and refuses its fork; the orchestrator's conversation as before");
+
+	// The same documents with the preview off: nothing of the watcher shown, its conversation still held, the flat one not.
+	await stop(running);
+	client.close();
+	storeTeams({ ...marked, preview: { on: false, at: marked.preview.at } });
+	client = await startAgain();
+	assert.deepEqual(client.events.teams, { event: "teams", preview: false, projects: {} }, "wire data: nothing of the watcher");
+	assert.deepEqual(await client.call("teams.list"), { preview: false, projects: {} });
+	await client.call("conversation.open", { id: ofLead });
+	await client.call("conversation.open", { id: made.conversation });
+	await assert.rejects(client.call("conversation.fork", { id: ofLead, entryId: lastOf(ofLead) }), { message: "Teams are off. Turn on the teams preview to write to this conversation." });
+	assert.equal(typeof (await client.call("conversation.fork", { id: made.conversation, entryId: lastOf(made.conversation) })).id, "number");
+	step("the preview off: the event and list show nothing of the watcher; its retained conversation is still not forked, the orchestrator's is");
+
 	// A stored team that cannot be read (a restored or damaged document: its switches left out), the preview off.
 	await stop(running);
 	client.close();
@@ -2133,12 +2188,18 @@ try {
 import { join } from "node:path";
 import { FEATURES } from ${source("features.ts")};
 import { retainedTeamConversation, retainedTeamConversationIn, wireTopCheck, wireWatcher } from ${source("teams.ts")};
+import { watchers } from ${source("watchers.ts")};
 import { Agents, Library } from ${source("state.ts")};
 import { Projects } from ${source("projects.ts")};
 const folder = process.env.TEAMS_SEAMS;
 const said = (what) => appendFileSync(join(folder, "seen.jsonl"), JSON.stringify(what) + "\\n");
 const control = () => { try { return JSON.parse(readFileSync(join(folder, "control.json"), "utf8")); } catch { return {}; } };
 const mark = async (tx, id, what) => { const meta = (await tx.doc(Library)).conversations[String(id)]; if (meta !== undefined) meta.title = meta.title + " " + what; };
+// This fixture stands in for piece 11's seams itself, so the actual watcher feature, registered once, is taken out of
+// FEATURES by its identity before the engine starts; its own wiring would otherwise be refused as a second.
+const watcherAt = FEATURES.indexOf(watchers);
+if (watcherAt < 0 || FEATURES.indexOf(watchers, watcherAt + 1) >= 0) throw new Error("The actual watcher feature is not in FEATURES exactly once.");
+FEATURES.splice(watcherAt, 1);
 wireTopCheck(async (tx, projectId, agentId) => { said({ top: agentId, there: (await tx.doc(Agents)).agents[agentId] !== undefined, conversation: (await tx.doc(Projects)).projects[projectId]?.conversation ?? null, role: (await tx.doc(Agents)).agents[agentId]?.role ?? null }); return control().top === agentId ? "The test refuses this orchestrator." : undefined; });
 wireWatcher((teamId, tx) => { said({ watcher: teamId, inCommit: tx !== undefined }); return control().watcher === teamId; });
 FEATURES.push((host) => {
@@ -2523,6 +2584,7 @@ import { InboxDoc } from ${JSON.stringify(new URL("./harness/inbox.js", import.m
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 import { FEATURES } from ${source("features.ts")};
 import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams, wireWatcher } from ${source("teams.ts")};
+import { watchers } from ${source("watchers.ts")};
 import { wireProjectSpend } from ${source("projectlimits.ts")};
 import { Projects } from ${source("projects.ts")};
 import { leadSubmitGate } from ${source("wakeadmission.ts")};
@@ -2539,6 +2601,11 @@ let driven = null;
 const fileClock = () => { try { return JSON.parse(readFileSync(join(folder, "clock.json"), "utf8")).at; } catch { return null; } };
 wireFreshClock(() => driven ?? fileClock() ?? Date.now());
 let watcher, unreadableStanding;
+// This fixture stands in for piece 11's "who is a watcher" itself, so the actual watcher feature, registered once, is
+// taken out of FEATURES by its identity before the engine starts; its own wiring would otherwise be refused as a second.
+const watcherAt = FEATURES.indexOf(watchers);
+if (watcherAt < 0 || FEATURES.indexOf(watchers, watcherAt + 1) >= 0) throw new Error("The actual watcher feature is not in FEATURES exactly once.");
+FEATURES.splice(watcherAt, 1);
 wireWatcher((teamId) => {
 	if (teamId === unreadableStanding) throw new Error("The test's standing read failed.");
 	return teamId === watcher;

@@ -8,12 +8,12 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { DEFAULT_ORCHESTRATOR, PROJECT_ARCHIVED, Projects } from "../src/projects.ts";
+import { DEFAULT_ORCHESTRATOR, type Project, PROJECT_ARCHIVED, Projects, type Who } from "../src/projects.ts";
 import { TEAM_SWITCHES, Teams, type Team } from "../src/teams.ts";
 import { TeamWork } from "../src/teamwork.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents } from "../src/state.ts";
-import { recordWork, Work, type WorkItem } from "../src/work.ts";
+import { checkWorkTransition, recordWork, Work, type WorkAction, type WorkItem } from "../src/work.ts";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-work-"));
@@ -92,6 +92,50 @@ const refusal = (tool: { isError: boolean; text: string }, why: RegExp) => {
 	assert.equal(tool.isError, true, tool.text);
 	assert.match(tool.text, why);
 };
+
+{
+	// The shared transition check (P4b2 of #1377): on a checked list the owner's committed check supplies the caller's
+	// lead role, true or false, in place of the project's top; left out, the flat rule holds. A pure check: nothing runs.
+	const project = { id: "p-role", orchestratorId: "orch", conversation: 5 } as unknown as Project;
+	const agent = (agentId: string, conversationId: number): Who => ({ kind: "agent", agentId, conversationId });
+	const top = agent("orch", 5), lead = agent("lead", 9), holder = agent("worker", 12), person: Who = { kind: "person" };
+	const item = (state: WorkItem["state"], takenBy: WorkItem["takenBy"]): WorkItem => ({ id: 3, title: "Role", text: "", state, tier: null, takenBy, notes: [],
+		result: null, filedBy: person, createdAt: 1, updatedAt: 1, closedAt: null });
+	const held = item("in_progress", { agentId: "worker", conversationId: 12 }), outside = item("in_progress", null);
+	const paused = { ...held, state: "waiting" as const };
+	const outcome = (on: WorkItem, action: WorkAction, by: Who, role?: boolean) => {
+		const before = JSON.stringify(on);
+		try {
+			checkWorkTransition(project, on, action, by, (id) => id, role);
+			return "ok";
+		} catch (error) {
+			return (error as Error).message;
+		} finally {
+			assert.equal(JSON.stringify(on), before, "the check changes nothing");
+		}
+	};
+	const holderOnly = "Only the holder can release #3. Tell the orchestrator in your report.";
+	// The flat rule, left as it was: the project's orchestrator releases and resumes; any other agent only what it holds.
+	assert.deepEqual([outcome(held, "release", top), outcome(held, "release", lead), outcome(held, "release", holder), outcome(held, "release", person)],
+		["ok", holderOnly, "ok", "ok"]);
+	// The owner's lead, given true, acts as the orchestrator does; the project's orchestrator, given false, does not.
+	assert.deepEqual([outcome(held, "release", lead, true), outcome(paused, "resume", lead, true), outcome(held, "release", top, false), outcome(paused, "resume", top, false), outcome(held, "release", holder, false)],
+		["ok", "ok", holderOnly, "Only the holder can resume #3. Tell the orchestrator in your report.", "ok"]);
+	assert.equal(outcome(paused, "resume", top), "ok");
+	// A role loosens no holder-only row and no take of what is held, and changes nothing for the person.
+	assert.deepEqual(["wait", "block", "finish"].map((action) => outcome(held, action as WorkAction, lead, true)),
+		["wait", "block", "finish"].map((action) => `Only the holder can ${action} #3. Tell the orchestrator in your report.`));
+	assert.match(outcome(held, "take", lead, true), /^#3 is taken by worker/);
+	assert.deepEqual([outcome(held, "release", person, false), outcome(held, "release", person, true), outcome(held, "wait", holder, false)], ["ok", "ok", "ok"]);
+	// Taken outside the tool: the given role decides who may hand it over, and what the refusal tells the caller to do.
+	assert.deepEqual([outcome(outside, "release", lead, true), outcome(outside, "release", top, undefined)], ["ok", "ok"]);
+	assert.match(outcome(outside, "release", top, false), /Keep it with what took it, or ask the orchestrator to release it/);
+	assert.match(outcome(outside, "take", lead, true), /Release it first/);
+	assert.match(outcome(outside, "take", top, false), /Keep it with what took it/);
+	// Only a literal true is a lead: no other value is read as one.
+	assert.equal(outcome(held, "release", lead, "yes" as unknown as boolean), holderOnly);
+	step("the shared transition check takes the owner's lead role, true or false, and keeps the flat rule without one");
+}
 
 try {
 	client = await Client.connect(engine, home);

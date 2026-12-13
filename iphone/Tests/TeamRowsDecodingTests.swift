@@ -1,6 +1,8 @@
 import EngineKit
 import Foundation
+import Observation
 import PiModels
+import Synchronization
 import Testing
 @testable import pi2
 
@@ -91,31 +93,33 @@ struct TeamRowsDecodingTests {
 
     @Test func aMalformedOptionalCollectionDoesNotHideTheRestOfItsRow() throws {
         let reading = try row(#"""
-            ,"handoffs":[{"id":"h1","projectId":"p","from":"p","to":"t","title":"Ship","refs":[],"state":"open",
-            "thread":[],"createdAt":1,"updatedAt":2,"closedAt":null,"messages":[],"evidence":{}}],
+            ,"handoffs":{"rows":[{"id":"h1","projectId":"p","from":"p","to":"t","title":"Ship","titleBy":"agent","refs":[],"state":"open",
+            "thread":[],"createdAt":1,"updatedAt":2,"closedAt":null,"earlierMessages":0,"messages":[],"evidence":{}}],"omitted":0},
             "data":{"withNotes":{"rules":{"items":[]},"notes":{"revision":5,"items":[]}},
             "withRules":{"rules":{"revision":4,"items":[]},"notes":{"revision":5,"items":{}}}}
             """#)
-        #expect(reading.handoffs?.map(\.id) == ["h1"] && reading.handoffs?.first?.evidence == nil)
+        #expect(reading.handoffs?.rows.map(\.id) == ["h1"] && reading.handoffs?.rows.first?.evidence == nil)
         #expect(reading.data?["withNotes"]?.rules == nil && reading.data?["withNotes"]?.notes?.revision == 5)
         #expect(reading.data?["withRules"]?.notes == nil && reading.data?["withRules"]?.rules?.revision == 4)
     }
 
     @Test func laterRowsKeepClaimsSeparateFromEvidenceAndNamesAtClaim() throws {
         let reading = try row(#"""
-            ,"handoffs":[{"id":"h1","projectId":"p","from":"p","to":"t","title":"Ship","refs":[{"list":"pi2:p","number":7}],
-            "state":"future-state","thread":["m2","m1"],"createdAt":1,"updatedAt":2,"closedAt":null,"messages":[
-            {"id":"m2","kind":"report","text":"Lead's words","outcome":"done","at":2,"given":null},
-            {"id":"bad","kind":"ask","text":"","at":2},{"id":"m1","kind":"future-message","text":"Later","at":3,"given":{"by":"read","at":4,"conversationId":21}}],
-            "evidence":[{"ref":{"list":"pi2:p","number":7},"state":"unknown","pulls":[{"list":"gh:acme/code","number":8,"merged":null,"checks":"future-checks"},{"list":"x","number":9,"checks":"passed"}],"at":null}]}],
-            "reports":[{"id":"m3","projectId":"p","from":{"team":"t","agentId":"a","conversationId":21,"callId":"call"},"to":"person","kind":"report","handoff":null,"text":"Watcher's words","at":2,"given":null}],
+            ,"handoffs":{"rows":[{"id":"h1","projectId":"p","from":"p","to":"t","title":"Ship","titleBy":"agent","refs":[{"list":"pi2:p","number":7}],
+            "state":"future-state","thread":["m2","m1"],"createdAt":1,"updatedAt":2,"closedAt":null,"earlierMessages":0,"messages":[
+            {"id":"m2","kind":"report","text":"Lead's words","textBy":"agent","outcome":"done","at":2,"given":null},
+            {"id":"bad","kind":"ask","text":"","textBy":"agent","at":2},
+            {"id":"m1","kind":"future-message","text":"Later","textBy":"agent","at":3,"given":{"by":"read","at":4,"conversationId":21}}],
+            "evidence":[{"ref":{"list":"pi2:p","number":7},"state":"unknown","pulls":[{"list":"gh:acme/code","number":8,"merged":null,"checks":"future-checks"},{"list":"x","number":9,"checks":"passed"}],"at":null}]}],"omitted":2},
+            "reports":{"rows":[{"id":"m3","projectId":"p","from":{"team":"t","agentId":"a","conversationId":21,"callId":"call"},"to":"person","kind":"report","handoff":null,"text":"Watcher's words","textBy":"agent","at":2,"given":null}],"omitted":1},
             "proposals":[{"id":"q1","projectId":"p","watcher":"t","agentId":"a","conversationId":21,"callId":"call","list":"pi2:p","title":"File","text":"Watcher's proposal","sameAs":7,
             "at":2,"state":"future-decision","review":{"above":"p","need":"n1","revision":3,"turn":4},"decision":{"by":"turn","at":5,"ref":{"list":"pi2:p","number":8},"intent":"i1"}}],
             "answered":[{"need":"n1","kind":"decision","question":"Ship?","askedBy":"a","lead":"l","team":"t","confirmedName":"Claim name","answer":"Yes","at":2},
             {"need":"n2","kind":"future-answer","question":"When?","askedBy":"a","lead":"l","answer":"Now","at":3}],
             "lookOvers":[{"watcher":"t","conversation":31,"proposals":["q2","q1"],"state":"future-review","at":2}]
             """#)
-        let handoff = try #require(reading.handoffs?.first)
+        let handoff = try #require(reading.handoffs?.rows.first)
+        #expect(reading.handoffs?.omitted == 2 && handoff.earlierMessages == 0 && handoff.titleBy == .agent)
         #expect(handoff.state == "future-state" && handoff.closedAt == nil && handoff.refs.first?.number == 7)
         #expect(handoff.thread == ["m2", "m1"] && handoff.messages.map(\.id) == handoff.thread)
         #expect(handoff.messages.first?.outcome == "done" && handoff.messages.first?.text == "Lead's words" && handoff.messages.first?.given == nil)
@@ -123,7 +127,8 @@ struct TeamRowsDecodingTests {
         let evidence = try #require(handoff.evidence?.first)
         #expect(evidence.ref == handoff.refs.first && evidence.state == "unknown" && evidence.at == nil)
         #expect(evidence.pulls.map(\.number) == [8] && evidence.pulls.first?.merged == nil && evidence.pulls.first?.checks == "future-checks")
-        let report = try #require(reading.reports?.first)
+        let report = try #require(reading.reports?.rows.first)
+        #expect(reading.reports?.omitted == 1 && report.textBy == .agent && report.textCut == nil)
         #expect(report.to == "person" && report.from.team == "t" && report.from.agentId == "a" && report.from.callId == "call" && report.from.conversationId == 21)
         #expect(report.handoff == nil && report.given == nil && report.text == "Watcher's words")
         let proposal = try #require(reading.proposals?.first)
@@ -132,6 +137,29 @@ struct TeamRowsDecodingTests {
         #expect(reading.answered?.map(\.confirmedName) == ["Claim name", nil] && reading.answered?.map(\.answer) == ["Yes", "Now"])
         #expect(reading.answered?.last?.kind == "future-answer" && reading.answered?.last?.team == nil)
         #expect(reading.lookOvers?.first?.state == "future-review" && reading.lookOvers?.first?.conversation == 31 && reading.lookOvers?.first?.proposals == ["q2", "q1"])
+    }
+
+    @MainActor @Test func reportPreviewUpdatesThePhoneOnlyWhenItsReadingChanges() async throws {
+        let parts = #"""
+            ,"reports":{"rows":[{"id":"m3","projectId":"p","from":{"team":"t","agentId":"a","conversationId":21,"callId":"call"},
+            "to":"person","kind":"report","handoff":null,"text":"See ~/notes","textBy":"agent","textCut":true,"at":2,"given":null}],"omitted":1}
+            """#
+        func line(_ parts: String) -> String {
+            (#"{"event":"teams","# + event(parts).dropFirst()).components(separatedBy: .newlines).joined()
+        }
+        let (session, wire) = try await TeamsScreenTests.session(line(parts))
+        let first = try #require(session.engine.teams?.projects["p"])
+        #expect(try first == row(parts))
+        #expect(first.reports?.rows.first?.textCut == true && first.reports?.rows.first?.text == "See ~/notes")
+        let changed = Mutex(false)
+        withObservationTracking { _ = session.engine.teams } onChange: { changed.withLock { $0 = true } }
+        wire.play(line(parts))
+        #expect(!changed.withLock { $0 })
+        wire.play(line(parts.replacingOccurrences(of: #""omitted":1"#, with: #""omitted":2"#)))
+        #expect(changed.withLock { $0 })
+        #expect(session.engine.teams?.projects["p"]?.reports?.omitted == 2)
+        wire.play(line(""))
+        #expect(session.engine.teams?.projects["p"] != nil && session.engine.teams?.projects["p"]?.reports == nil)
     }
 
     @Test func teamDataKeepsOwnRevisionsBindingsAndNullableAuthorship() throws {

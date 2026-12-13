@@ -10,7 +10,7 @@ import type { Feature } from "./features.ts";
 import { McpServers, type McpToolReceipt } from "./mcp.ts";
 import { Projects, type Project } from "./projects.ts";
 import { copy } from "./reach.ts";
-import { Agents, type AgentProfile, Library } from "./state.ts";
+import { Agents, type AgentProfile, Library, type Meta } from "./state.ts";
 import { maskForDevice } from "./teamtool.ts";
 import {
 	aboveOf,
@@ -28,6 +28,7 @@ import {
 	type Team,
 	Teams,
 	type TeamsDoc,
+	wireFreshMoved,
 	wireTeamCheck,
 	wireTeamRow,
 	wireTeamsPart,
@@ -36,8 +37,8 @@ import {
 	type WorkRef,
 } from "./teams.ts";
 import { wakeAdmissionIn, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
-import { approvedFind, wakeKind, type WakeUp, Wakeups } from "./wakeups.ts";
-import { type Arrived, pruneWakeSeen, WAKE_ENTRY, Wakes, type WakesDoc } from "./wakes.ts";
+import { approvedFind, wakeKind, type WakeUp, Wakeups, wireFoundSources } from "./wakeups.ts";
+import { type Arrived, mayHaveTeamWakeScope, pruneWakeSeen, reloadWakes, WAKE_ENTRY, Wakes, type WakesDoc, wireWatcherCheck } from "./wakes.ts";
 import { type FindReceipt, takeWatcherFinds } from "./watcherfinds.ts";
 
 type OutsideOwner = { projectId: string; team: string };
@@ -281,6 +282,23 @@ export async function watcherCheckIn(tx: Tx, conversation: number, item: Arrived
 	return standing.kind === "lead" && standing.target.conversationId === conversation && validFindIn(tx, wake, receipt, standing.target);
 }
 
+// Both fences of a waiting find, wired by this engine's watcher feature: the current lead's check where a wake is placed
+// (`wireWatcherCheck`) and the move at Start fresh (`wireFreshMoved`). Until both are, main.ts places no find.
+let findFences = false;
+// A notice taken by an ordinary input's placement, a commit the wakes feature did not make: its mirror is read again.
+let noticesTaken = false;
+
+/**
+ * Whether main.ts's input placement looks for finds in the conversation of `meta`, decided with no read and no await.
+ * False is reliable: no fences yet, no project, a sub-chat, or a project with no teams record, none of which is ever a
+ * lead's destination (`wakeTargetIn`). A conversation not known yet, or teams not yet loaded, is looked at in the commit.
+ */
+export function watcherFindsMayWait(meta: Pick<Meta, "projectId" | "parent"> | undefined): boolean {
+	if (!findFences) return false;
+	if (meta === undefined) return true;
+	return meta.projectId !== undefined && meta.parent === undefined && mayHaveTeamWakeScope(meta.projectId);
+}
+
 /** Call once at actual input placement, never at enqueue or wake notification. Both ordinary inputs and wakes use it. */
 export async function placeWatcherFindsIn(tx: Tx, conversation: number, now: number): Promise<void> {
 	const standing = await wakeTargetIn(tx, conversation);
@@ -315,6 +333,7 @@ export async function placeWatcherFindsIn(tx: Tx, conversation: number, now: num
 		} catch { throw new Error(CHECK_FAILED); } // Do not log a storage diagnostic that might quote the entry.
 		wake.pending = batch.pending;
 		// Consume only notices for the runs actually given. A held run keeps its own notice.
+		if (rest.length !== waiting.length) noticesTaken = true;
 		if (rest.length > 0) arrived[conversation] = rest;
 		else delete arrived[conversation];
 	}
@@ -633,16 +652,81 @@ export const watchers: Feature = (host, engine) => {
 	};
 
 	// HookApi and DocumentReader expose no read-only transaction. Bracket the reads with the session's synchronous
-	// publication stamp: even an A → B → A change to a policy document invalidates the sample. A second drift closes it.
-	let policyRevision: number | undefined;
+	// publication stamps: even an A → B → A change to a policy document invalidates the sample. A second drift closes it.
+	// Teams has a stamp of its own: with the preview off as both reads saw it, `scope` decides from the retained lineage,
+	// marks and look-over alone, and `committedFacts` reads no other policy document. So a sample across which only
+	// Projects, Agents or Wakeups changed still holds then; any Teams change or copy, a preview turned on, or an ended
+	// observer does not. Without this, churn there took every tool from ordinary conversations with teams off.
+	let policyRevision: number | undefined, teamsRevision: number | undefined;
 	const policyKinds = new Set([Teams.definition.kind, Projects.definition.kind, Agents.definition.kind, Wakeups.definition.kind]);
+	// The one observer is attached by whichever comes first, the first sample or `start`: an earlier feature's start can set
+	// recovered calls going (background.ts writes down a command the last engine left), and they are offered and called
+	// through these samples before this start. Attached synchronously, before the sample's first read; never again once
+	// the Session has ended it. Until `start`, a commit only moves the stamps: `start` makes the first reads itself.
+	let observing: "no" | "live" | "ended" = "no", started = false;
+	const queued = new Set<"rows" | "proposals" | "wakes">();
+	const observe = () => {
+		if (observing !== "no") return;
+		const harness = engine.harness();
+		observing = "live";
+		policyRevision = teamsRevision = 0;
+		// `advance` may not call the Session: it stamps synchronously and queues each read for after the dispatch.
+		// Queued work is dropped once the observer has ended; a read already under way is discarded by its counter.
+		const queue = (what: "rows" | "proposals" | "wakes") => {
+			if (queued.size === 0) queueMicrotask(() => {
+				const now = [...queued];
+				queued.clear();
+				if (policyRevision === undefined) return;
+				if (now.includes("rows")) void refreshRows().catch(() => engine.log(CHECK_FAILED));
+				if (now.includes("proposals")) void refreshProposals(true);
+				if (now.includes("wakes")) void reloadWakes().catch(() => engine.log(CHECK_FAILED));
+			});
+			queued.add(what);
+		};
+		try {
+			harness.observeCommits({
+				advance: ({ changes }) => {
+					if (policyRevision === undefined) return;
+					const kinds = new Set(changes.flatMap((one) => one.type === "document" || one.type === "document.copy" ? [one.record.kind] : []));
+					const policy = [...kinds].some((kind) => policyKinds.has(kind));
+					if (policy) {
+						policyRevision++;
+						if (kinds.has(Teams.definition.kind)) teamsRevision!++;
+					}
+					// Before the start nothing is read back, and a taken notice waits, as with no observer at all.
+					if (!started) return;
+					if (policy) queue("rows");
+					if (kinds.has(Proposals.definition.kind)) queue("proposals");
+					// After the input's commit, as wakes.ts reads back a tool's commit; never inside it.
+					if (noticesTaken && changes.some((one) => one.type === "document" && one.record.kind === Wakes.definition.kind)) {
+						noticesTaken = false;
+						queue("wakes");
+					}
+				},
+				end: () => { observing = "ended"; policyRevision = teamsRevision = undefined; proposalView = undefined; proposalRead++; refresh++; },
+			});
+		} catch (error) {
+			// Not attached: the samples stay closed, and the next one tries again.
+			if (observing === "live") { observing = "no"; policyRevision = teamsRevision = undefined; }
+			throw error;
+		}
+	};
 	const committedScope = async (id: number, read: DocumentReader, context: Context) => {
+		observe();
 		for (let attempt = 0; attempt < 2; attempt++) {
-			const revision = policyRevision;
-			if (revision === undefined) break;
+			const revision = policyRevision, teamsAt = teamsRevision;
+			if (revision === undefined || teamsAt === undefined) break;
 			const facts = await committedFacts(read, context);
-			const retained = await retainedTeamConversation(id, read);
+			// The retained lookup passes over a read that fails, as if nothing were retained: here that closes the sample.
+			let failed = false;
+			const noted = (method: "snapshot" | "snapshotAsOf") => (...args: unknown[]) => {
+				try { return (read[method] as (...all: unknown[]) => Promise<unknown>).apply(read, args).catch((error: unknown) => { failed = true; throw error; }); }
+				catch (error) { failed = true; throw error; }
+			};
+			const retained = await retainedTeamConversation(id, { snapshot: noted("snapshot"), snapshotAsOf: noted("snapshotAsOf") } as unknown as DocumentReader);
+			if (failed || policyRevision === undefined || teamsRevision === undefined) break;
 			if (revision === policyRevision) return scope(facts, id, retained);
+			if (teamsAt === teamsRevision && facts.doc.preview?.on !== true && !retained.preview) return scope(facts, id, retained);
 		}
 		throw new Error(CHECK_FAILED);
 	};
@@ -745,6 +829,12 @@ export const watchers: Feature = (host, engine) => {
 		}
 	});
 
+	// Last, so that a second construction is refused above before either is wired; the flag only once both are.
+	wireWatcherCheck(watcherCheckIn);
+	wireFreshMoved(watcherFindsMovedIn);
+	findFences = true;
+	let foundWired = false;
+
 	return {
 		tools: [propose],
 		toolNames: async (_access, agent, { subChat, conversationId }) => {
@@ -761,19 +851,16 @@ export const watchers: Feature = (host, engine) => {
 				owners = outsideOwners;
 			} catch { engine.log(CHECK_FAILED); } // Unknown index: every owner is looked up, never assumed safe.
 			readOutsideCalls = callsReader((id) => engine.harness().snapshot(OutsideCalls, id, engine.context()), owners);
-			policyRevision = 0;
-			engine.harness().observeCommits({
-				advance: ({ changes }) => {
-					if (policyRevision !== undefined && changes.some((one) => (one.type === "document" || one.type === "document.copy") && policyKinds.has(one.record.kind))) {
-						policyRevision++;
-						void refreshRows().catch(() => engine.log(CHECK_FAILED));
-					}
-					if (changes.some((one) => (one.type === "document" || one.type === "document.copy") && one.record.kind === Proposals.definition.kind)) {
-						void refreshProposals(true);
-					}
-				},
-				end: () => { policyRevision = undefined; proposalView = undefined; proposalRead++; },
-			});
+			// Only now may a wake-up tell a lead what it found: both fences are wired and entries can be marked as outside.
+			if (!foundWired && findFences) {
+				wireFoundSources((tx, teamId) => sourceRefusal(tx, teamId, serverName));
+				foundWired = true;
+			}
+			// The observer a sample attached already is kept, with its stamps: a start, or a second one, resets nothing.
+			observe();
+			// An ended Session is not observed again, and its views stay cleared.
+			if (observing === "ended") return;
+			started = true;
 			await Promise.all([refreshRows(), refreshProposals()]);
 		},
 		narrowTools: async (names, id, read) => {

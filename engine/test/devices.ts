@@ -24,7 +24,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type ConversationId, createRegistry, Harness, MemoryStorage, type SubmissionId, type SubmissionRecord } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, defineDoc, Harness, MemoryStorage, type SubmissionId, type SubmissionRecord } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { allowsHiddenApproval, checkDeviceLists, deviceLogged, type DevicePath, HIDDEN_FROM_THE_PHONE, deviceMay, devicePlacement, type DeviceSession, MAX_TYPED_FROM_A_DEVICE, ONLY_FROM_THE_HELPER, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, PERSON_REQUESTS, typedRefusal } from "../src/answers.ts";
 import { bundledTeam, TEAM_FILE, TEAM_FILE_MOST } from "../src/devices.ts";
@@ -36,7 +36,9 @@ import { attachChallenge, checkAttach, offerPresenceKey, PRESENCE_BY_NEITHER_KEY
 import { personOnly } from "../src/answers.ts";
 import { ANSWER_NOT_SENT, DEVICE_LINE_FAILED, forDevice, MAX_FAULT_DETAIL, MAX_HELPER_LINE, MAX_LINE_TO_HELPER, MAX_PHONE_LINE, NOT_AN_ID, PICTURE_TYPES, pictureAnswer, restartWait, RUN_THAT_LASTED, sayFault, SESSION_OVER, sessionLine } from "../src/remote.ts";
 import { NOT_LINKED, NOT_OFFERED, TOO_MANY_PREVIEWS } from "../src/folders.ts";
-import { checkEntryParts, ENTRY_SLOTS, entryPartsForDevice, wireEntryPart, withoutEntryParts } from "../src/remote.ts";
+import { checkEntryParts, ENTRY_SLOTS, entryPartsForDevice, wireEntryPart, withEntryContext, withoutEntryParts } from "../src/remote.ts";
+import { teamWakeContext, teamWakeItems, toItem, withTeamWake } from "../src/transcript.ts";
+import { WAKE_ENTRY, WAKE_NOTE } from "../src/wakes.ts";
 import { FIRST_COUNT } from "../src/opening.ts";
 import { READ_FOLDER_NOT_OFFERED } from "../src/reach.ts";
 import { forgetEverySecret, forgetSecrets, knowSecrets, LEAST_SECRET, RETIRED_KEPT, SECRET_HIDDEN, secretCount, secretSpans } from "../src/secrets.ts";
@@ -744,7 +746,8 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	// A registration is one piece's: a slot not reserved, or one registered twice, stops the engine as remote.ts loads.
 	assert.throws(() => checkEntryParts([wireEntryPart("outsideText", () => true), wireEntryPart("outsideText", () => true)]), { message: "The transcript's slot outsideText is registered already: one piece owns it." });
 	assert.throws(() => checkEntryParts([wireEntryPart("data.items[].text" as never, () => true)]), { message: "A transcript entry has no slot data.items[].text for teams to fill." });
-	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst ENTRY_PARTS = checkEntryParts\(\[\n\twireEntryPart\("details", teamResultDetailsForDevice\),[^\n]*\n(?:\twireEntryPart\("outsideText", outsideTextForDevice\),[^\n]*\n)?(\t\/\/ [^\n]*\n)*\]\);\n/, "remote.ts's list has no unowned registrations");
+	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst ENTRY_PARTS = checkEntryParts\(\[\n\twireEntryPart\("details", teamResultDetailsForDevice\),[^\n]*\n(?:\twireEntryPart\("outsideText", outsideTextForDevice\),[^\n]*\n)?(?:\twireEntryPart\("data\.items\[\]\.team", teamWakePartForDevice\),[^\n]*\n)?(\t\/\/ [^\n]*\n)*\]\);\n/, "remote.ts's list has no unowned registrations");
+	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst teamWakePartForDevice: EntryPartForDevice = \(value, sees, wake\) => projectPagedTeamWakePart\(value, publishedHandoffs\(\), sees, wake\);\n/, "piece 12's registration is the paged projection over the followed hand-offs alone");
 	// What a registration does, through a list of this test's own: its own slot's value alone, with the lookup, before the
 	// masks; a projection that says nothing, or throws, leaves its slot out.
 	const handed: unknown[] = [];
@@ -757,8 +760,106 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	]);
 	const fields = { event: "conversation", items: withSlots() };
 	entryPartsForDevice(fields, parts);
-	assert.deepEqual(handed, [[true, "function"], (withSlots()[2] as any).data.items[0].team]);
-	assert.deepEqual(fields.items, [without[0], { ...without[1], outsideText: true }, { ...without[2], data: { items: [{ kind: "team", ref: "h1", team: { message: "m1" } }, { kind: "answer", ref: "n1" }, 7] } }, without[3]]);
+	// A team item an entry holds is never projected, registered or not (#1382 P7c2): a device's come from a proven context.
+	assert.deepEqual(handed, [[true, "function"]]);
+	assert.deepEqual(fields.items, [without[0], { ...without[1], outsideText: true }, without[2], without[3]]);
+
+	// What a device's page path proved of a wake (#1382 P7a, P7c2) reaches the projection of `data.items[].team` alone: the
+	// candidates it carries in the context, never on the entry, each with its proof only where its ref is its part's message
+	// and one the committed wake holds; `data.items` is made of what the projection gives, in order, and only that. The
+	// context is taken off every entry, made by this engine or not, and never sent.
+	const teamPart = { message: "m5", kind: "message", from: "t-1", handoff: null, text: "a body" };
+	const wakeItem = () => ({ id: 5, kind: "marker", text: "Woken" });
+	const candidates = () => [
+		{ ref: "m5", label: "a label", ended: "ended", team: { ...teamPart } }, { ref: "m7", team: { ...teamPart } },
+		{ ref: "m8", team: { ...teamPart, message: "m8" } }, { ref: "m9", team: { ...teamPart, message: "m9" } }, { ref: "m10", team: { ...teamPart, message: "m10" } },
+	];
+	const messages = ["m5", "m7", "m8", "m9", "m10"];
+	const contexts: unknown[] = [];
+	const teamParts = checkEntryParts([wireEntryPart("data.items[].team", (_value, _sees, wake) => {
+		contexts.push(wake);
+		if (wake?.message === "m9") throw new Error("cannot be resolved");
+		return wake === undefined || wake.message === "m8" ? undefined : { message: wake.message };
+	})]);
+	const plain = wakeItem();
+	assert.equal(withEntryContext(plain, undefined), plain, "no context: the item itself");
+	const carried = withEntryContext(plain, { conversation: 12, messages, items: candidates() });
+	assert.deepEqual(plain, wakeItem(), "the item given is not changed");
+	assert.deepEqual((carried as any)["pi2.entryContext"].items[0], { ref: "m5", team: teamPart }, "each candidate's ref and team alone");
+	const contextLine = { event: "conversation.older", id: 99, items: [JSON.parse(JSON.stringify(carried))] };
+	entryPartsForDevice(contextLine, teamParts);
+	assert.deepEqual(contexts, [{ conversation: 12, message: "m5" }, { conversation: 12, message: "m8" }, { conversation: 12, message: "m9" }, { conversation: 12, message: "m10" }],
+		"proven for each matching candidate alone");
+	assert.deepEqual(contextLine.items[0], { ...wakeItem(), data: { items: [{ kind: "team", ref: "m5", team: { message: "m5" } }, { kind: "team", ref: "m10", team: { message: "m10" } }] } },
+		"only what the projection gave, in order, with nothing else of a candidate");
+	const none = { event: "conversation", id: 99, items: [JSON.parse(JSON.stringify(withEntryContext(plain, { conversation: 12, messages, items: candidates().slice(1, 4) })))] };
+	entryPartsForDevice(none, teamParts);
+	assert.deepEqual(none.items[0], wakeItem(), "none given: no data, no count, the ordinary line");
+	// An entry holding a `data` of its own keeps it, without its team slots: the candidates never replace it.
+	const holding = { event: "conversation", id: 99, items: [JSON.parse(JSON.stringify(withEntryContext({ ...plain, data: { items: [{ kind: "team", ref: "m5", team: teamPart }] } }, { conversation: 12, messages, items: candidates() })))] };
+	entryPartsForDevice(holding, teamParts);
+	assert.deepEqual(holding.items[0], { ...wakeItem(), data: { items: [{ kind: "team", ref: "m5" }] } });
+	// A candidate whose ref the wake does not hold proves nothing of the context.
+	const stray = { event: "conversation", id: 99, items: [withEntryContext(plain, { conversation: 12, messages: ["m5"], items: [{ ref: "m5", team: teamPart }, { ref: "m6", team: { ...teamPart, message: "m6" } }] })] };
+	contexts.length = 0;
+	entryPartsForDevice(stray, teamParts);
+	assert.deepEqual([contexts, stray.items[0]], [[], wakeItem()]);
+	contexts.length = 0;
+	const forged = { ...wakeItem(), "pi2.entryContext": { token: "guessed", conversation: 12, messages: ["m5"], items: [{ ref: "m5", team: teamPart }] } };
+	const forgedLine = { event: "conversation", id: 99, items: [forged] };
+	entryPartsForDevice(forgedLine, teamParts);
+	assert.deepEqual([contexts, forgedLine.items[0]], [[], wakeItem()], "a context this engine did not make proves nothing, and is taken off");
+	// The real registration, with no hand-offs followed in this process: absent, so nothing of the candidates is sent.
+	for (const event of ["conversation", "conversation.older"]) {
+		const sent = forDevice(JSON.stringify({ event, id: 99, items: [carried, forged] }))!;
+		assert.ok(!sent.includes("entryContext") && !sent.includes("a body") && !sent.includes("data"), `${event}: neither context nor an unfollowed team item is sent: ${sent}`);
+	}
+	// Made only from a committed wake in the conversation shown: a parent's wake under a fork, or another version's, has none.
+	const entry = (conversationId: number, items: unknown, kind = WAKE_ENTRY) => ({ id: 3, conversationId, kind, data: { items } }) as never;
+	const good = [{ kind: "team", ref: "m5", team: { message: "m5" } }];
+	assert.deepEqual(teamWakeContext(entry(12, good), 12), { conversation: 12, messages: ["m5"] });
+	assert.equal(teamWakeContext(entry(12, good), 13), undefined, "a copied parent entry shown under a fork");
+	assert.equal(teamWakeContext(entry(12, good, WAKE_NOTE), 12), undefined, "not a wake");
+	assert.equal(teamWakeContext(entry(12, [...good, ...good]), 12), undefined, "a message given twice");
+	assert.equal(teamWakeContext(entry(12, good), 0), undefined);
+	assert.equal(teamWakeContext(entry(12, undefined), 12), undefined);
+	assert.deepEqual(teamWakeContext(entry(12, [{ kind: "team", ref: "m6", team: { message: "m5" } }, { kind: "team", ref: "m05", team: { message: "m05" } },
+		{ kind: "answer", ref: "m7", team: { message: "m7" } }, { kind: "team", ref: "m8" }, null, ...good]), 12), { conversation: 12, messages: ["m5"] });
+	// The Mac app's page (#1382 P7c1): the proven team items alone, in the wake's order, each built field by field from the
+	// committed item with the body on the entry; an item with any field not as deliverNow writes it is left out whole.
+	const lead = "t-00000000-0000-4000-8000-000000000001", top = "p-00000000-0000-4000-8000-000000000002";
+	const gave = (ref: string, team: Record<string, unknown>, more: Record<string, unknown> = {}) => ({ kind: "team", ref, label: "team item", ended: "arrived", ...more, team: { message: ref, kind: "message", from: lead, handoff: null, ...team } });
+	const wakeData = [
+		gave("m9", { kind: "report", from: top, outcome: "done", text: "Done as given", extra: "not allowed" }, { extra: "not allowed" }),
+		{ kind: "answer", ref: "n1", label: "the request", ended: "was allowed" },
+		gave("m5", { kind: "ask", handoff: "h3" }),
+		gave("m6", { kind: "ask", text: "an ask has no body" }), gave("m7", { handoff: "h3", text: "a linked body" }),
+		gave("m8", { outcome: "done" }), gave("m10", { from: "Web" }), gave("m11", { text: "" }), gave("m12", { kind: "note" }),
+		gave("m13", { message: "m14" }),
+	];
+	const committed = { id: 3, conversationId: 12, kind: WAKE_ENTRY, data: { items: wakeData, automatic: true, findDelivery: true } } as never;
+	const wanted = [
+		{ kind: "team", ref: "m9", label: "team item", ended: "arrived", team: { message: "m9", kind: "report", from: top, handoff: null, outcome: "done", text: "Done as given" } },
+		{ kind: "team", ref: "m5", label: "team item", ended: "arrived", team: { message: "m5", kind: "ask", from: lead, handoff: "h3" } },
+	];
+	assert.deepEqual(teamWakeItems(committed, 12), wanted);
+	assert.equal(teamWakeItems(committed, 13), undefined, "none for a wake shown under another conversation");
+	assert.equal(teamWakeItems({ ...(committed as object), data: { items: wakeData.slice(3) } } as never, 12), undefined, "none of them as written");
+	const plainWake = toItem(committed)!;
+	assert.ok(!Object.hasOwn(plainWake, "data"), "the generic item, an export's and every other connection's, has none");
+	const teamed = withTeamWake(committed, plainWake, 12);
+	assert.deepEqual(teamed, { ...plainWake, data: { items: wanted } });
+	assert.ok(!Object.hasOwn(plainWake, "data"), "a copy: the shared item unchanged");
+	assert.equal(withTeamWake(committed, plainWake, 13), plainWake);
+	assert.equal(withTeamWake(committed, { ...plainWake, id: 4 }, 12).id, 4, "only the item of that entry");
+	assert.ok(!Object.hasOwn(withTeamWake(committed, { ...plainWake, id: 4 }, 12), "data"));
+	const proof = { ...teamWakeContext(committed, 12)!, items: teamWakeItems(committed, 12)! };
+	const sentToDevice = JSON.parse(forDevice(JSON.stringify({ event: "conversation", id: 12, items: [withEntryContext(teamed, proof)] }))!);
+	assert.deepEqual(sentToDevice.items[0].data.items.map((one: any) => Object.hasOwn(one, "team")), [false, false], "a team item an entry holds is never a device's: its slot is left out (P7c2)");
+	const plainToDevice = JSON.parse(forDevice(JSON.stringify({ event: "conversation.older", id: 12, items: [withEntryContext(plainWake, proof)] }))!);
+	assert.deepEqual(plainToDevice.items[0], JSON.parse(JSON.stringify(plainWake)), "no hand-offs followed: the ordinary wake line exactly");
+	step("the Mac app's wake page: only the proven team items, in the wake's order, allowlisted from the committed item with the body on it, an invalid one left out whole, never on the generic item");
+	step("a wake's context for its team slots: made from the committed wake shown, carrying its candidates, each given to that slot's projection with its own proof alone, only what it gives sent, a forged one proving nothing, and never sent");
 	step("transcript slots teams add: unresolved team details and unregistered slots stay off the device; none reaches an ordinary local connection; invalid or duplicate registrations stop the engine at its start");
 }
 
@@ -1061,7 +1162,9 @@ class Phone {
 
 // ---- Sealed items from the mailbox, against a real store, through a restart (4.3)
 
-{
+// A function of its own, called where the block stood, to keep the module's top level small: grown past a size, it
+// crashed V8's Maglev on arm64 part way through the run (Check failed: is_int26(x), #1638).
+async function sealedItemsFromTheMailbox(): Promise<void> {
 	const folder = mkdtempSync(join(work, "store-"));
 	const phone = new Phone();
 	phone.id = `dev_${b64url(randomBytes(16))}`;
@@ -1346,6 +1449,7 @@ class Phone {
 	step("a suspension is stored in the same write as its entry in the log, never before it");
 	step(`the devices' log: a method it does not know is "unknown", every field cut short, refusals made one entry with a count, one device's flood of ${flood} pushes out neither another's entries nor its own pairing, and entries wait in memory but for urgent ones and a stop`);
 }
+await sealedItemsFromTheMailbox();
 
 // ---- #712's security read (#1088): a device checked again at the last moment, the rate of what the log records, what
 // the log keeps apart, a revocation owed to the relay, and an approval that reads otherwise than it runs
@@ -3120,7 +3224,8 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 // the next code when nothing is kept with it; with phones paired, nothing is forgotten on the relay's word, no code opens
 // and starting again is offered and works.
 
-{
+// A function of its own, as the sealed items' case above is, to keep the module's top level small (#1638).
+async function pairingTheRelayDoesNotKnow(): Promise<void> {
 	const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "unknown-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 	const at = "ws://127.0.0.1:9/v1";
 	const rewire = () => wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
@@ -3706,6 +3811,7 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	Object.assign(remoteHooks, saved);
 	await harness.close(context);
 }
+await pairingTheRelayDoesNotKnow();
 
 // ---- A new Face ID key against a real store (#786): the log's kept share, and the races of a save under way
 
@@ -5068,8 +5174,8 @@ FEATURES.push(() => ({ tools: [{ name: "transcript_fixture", description: "Add t
       for (const [callId, toolName, details, content = [{ type: "text", text: callId }]] of rows.tools ?? rows) await tx.appendEntry(ToolResultEntry, api.conversationId, { model: [{
         role: "toolResult", toolCallId: callId, toolName, content, details, timestamp: Date.now(), isError: false,
       }], data: {} });
-      for (const [outside, shown] of rows.wakes ?? []) await tx.appendEntry(api.conversationId, { kind: WAKE_ENTRY,
-        data: { findDelivery: true, ...(outside ? { outside } : {}) }, model: [{ role: "user", timestamp: 1, content: shown.map(text => ({ type: "text", text })) }] });
+      for (const [outside, shown, items] of rows.wakes ?? []) await tx.appendEntry(api.conversationId, { kind: WAKE_ENTRY,
+        data: { findDelivery: true, ...(outside ? { outside } : {}), ...(items ? { items } : {}) }, model: [{ role: "user", timestamp: 1, content: shown.map(text => ({ type: "text", text })) }] });
     }, context);
     return { output: [{ type: "text", text: "Transcript fixtures added." }] };
   },
@@ -5078,6 +5184,8 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 import { defineWakeKind, Wakeups, wakeups } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
 import { Devices } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "devices.ts")).href)};
 // Interpose only after remote's real door hands the request to its handler. The acting commit still uses remote's actual adapter.
+// The actual watcher feature, once, before the engine starts: its start reads the outside receipts stored below.
+if (!FEATURES.includes(watchers)) FEATURES.splice(FEATURES.indexOf(wakeups) + 1, 0, watchers);
 const pos = FEATURES.indexOf(wakeups);
 FEATURES[pos] = (host, engine) => {
   const feature = wakeups(host, engine), off = feature.handlers["wakeups.turnOff"];
@@ -5133,7 +5241,7 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
       return {};
     }, engine.context());
     if (fixture) {
-      const { sessions, teams, hold, refuse, outside } = fixture;
+      const { sessions, teams, hold, refuse, feed } = fixture;
       const targets = [...clients].filter(one => sessions.includes(one.device?.session));
       for (const { socket } of targets) {
         if (hold === true) {
@@ -5141,12 +5249,8 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
           socket.write = line => { if (!line.startsWith('{"event":"teams",')) held.get(socket).call(socket, line); };
         } else if (hold === false) { socket.write = held.get(socket); held.delete(socket); }
       }
-      if (outside) {
-        const store = engine.harness();
-        const snapshot = store.snapshot.bind(store);
-        store.snapshot = (token, ...args) => token.definition.kind === "pi2.outsideOwners" ? Promise.resolve({ owners: { [outside.id]: true } })
-          : token.definition.kind === "pi2.outsideCalls" && Number(args[0]) === outside.id ? Promise.resolve({ calls: outside.calls }) : snapshot(token, ...args);
-        await watchers(host, engine).start();
+      // What reaches each session before the device projection, to compare with what the device is sent.
+      if (feed) {
         for (const one of targets) {
           const write = one.socket.write.bind(one.socket);
           one.socket.write = line => { appendFileSync(${JSON.stringify(fixtureFeed)}, line); return write(line); };
@@ -5215,7 +5319,8 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 	let mac: App | undefined;
 	const ended = () => (child !== undefined && (child.exitCode !== null || child.signalCode !== null) ? "the engine ended" : undefined);
 	const startIt = async () => {
-		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer }, stdio: ["ignore", "ignore", "pipe"] });
+		// No device fault here (#895's is the first engine's): this engine's phone answers with `inbox.answer` too (#1383).
+		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer, PI2_DEVICE_FAULT: "" }, stdio: ["ignore", "ignore", "pipe"] });
 		engines.push(child);
 		child.stderr!.resume();
 		mac = await App.connect(child, teamsHome);
@@ -5226,8 +5331,16 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		mac?.close();
 		if (child !== undefined) await stop(child);
 	};
+	// A watcher's MCP dispatch stores these two (watchers.ts); written here as it writes them, for the feature's start to read.
+	type OutsideOwner = { projectId: string; team: string };
+	const OutsideCalls = defineDoc<{ calls: Record<string, OutsideOwner> }>({
+		kind: "pi2.outsideCalls", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ calls: {} }), checkpointWhen: () => true,
+	});
+	const OutsideOwners = defineDoc<{ owners: Record<string, true> }>({
+		kind: "pi2.outsideOwners", version: 1, scope: "session", initial: () => ({ owners: {} }), checkpointWhen: () => true,
+	});
 	/** Write `pi2.teams` with the engine stopped, in place of what it holds. */
-	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[], work?: TeamWorkDoc, handoffs?: HandoffsDoc) => {
+	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[], work?: TeamWorkDoc, handoffs?: HandoffsDoc, outside?: { id: number; calls: Record<string, OutsideOwner> }) => {
 		const store = await Harness.open(await openNodeSqliteStorage(join(teamsHome, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 		await store.commit(async (tx) => {
 			const stored = (await tx.doc(Teams)) as unknown as Record<string, unknown>;
@@ -5236,6 +5349,10 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			if (wakes !== undefined) (await tx.doc(Wakeups)).items = Object.fromEntries(wakes.map((wake) => [wake.id, wake]));
 			if (work !== undefined) (await tx.doc(TeamWork)).lists = work.lists;
 			if (handoffs !== undefined) Object.assign(await tx.doc(Handoffs), handoffs);
+			if (outside !== undefined) {
+				Object.assign((await tx.doc(OutsideCalls, outside.id as unknown as ConversationId)).calls, outside.calls);
+				(await tx.doc(OutsideOwners)).owners[outside.id] = true;
+			}
 		}, context);
 		await store.close(context);
 	};
@@ -5347,9 +5464,12 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const hidden = (await itsMac.call("agents.duplicate", { id: forge })).id as string;
 		const { id: scoutChat } = await itsMac.call("conversation.create", { agentId: scout, model: { provider: "demo", modelId: "demo-1" } });
 		const { id: hiddenChat } = await itsMac.call("conversation.create", { agentId: hidden, model: { provider: "demo", modelId: "demo-1" } });
+		// Made before the restart, so that its outside receipts are stored with the engine stopped (below) and read as it starts.
+		const { id: outsideChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
 		await stopIt();
 		const web = `t-${randomUUID()}`;
 		const gone = `t-${randomUUID()}`;
+		const scope = { projectId: shop, team: web };
 		const switches = Object.fromEntries(["startAgents", "fileWork", "closeWork", "makeAgents", "addRules", "merge", "release", "passLimits", "answerQuestions"].map((name) => [name, true]));
 		const teamOf = (id: string, lead: string, extra: Record<string, unknown> = {}) => ({ id, projectId: shop, lead, above: shop, conversation: null, earlier: [], list: "own", withoutAsking: switches, madeBy: { kind: "person" }, createdAt: 2, updatedAt: 2, ...extra });
 		const stored = {
@@ -5430,11 +5550,21 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			const id = `m${i}`;
 			handoffs.messages[id] = { ...visibleReport, id, from: { ...from, team: gone }, at: at + i, text: "Hidden report" };
 		}
+		// What the team wake fixture below gave (#1382 P7c2), as deliverNow commits it: a message between teams the phone sees,
+		// given by a wake in the conversation shown; one from a team it does not see; one never given; one given elsewhere;
+		// one whose committed kind is not the wake's. None is a report to the person, so none is in the teams event.
+		const wakeGiven = (id: string, extra: Record<string, unknown> = {}) => ({ ...linked, id, from: { ...from, team: web }, to: shop, handoff: null,
+			kind: "message" as const, text: "Committed words, never sent", given: { by: "wake" as const, at, conversationId: outsideChat }, ...extra });
+		handoffs.messages.m777 = wakeGiven("m777");
+		handoffs.messages.m780 = wakeGiven("m780", { from: { ...from, team: gone } });
+		handoffs.messages.m781 = wakeGiven("m781", { given: null });
+		handoffs.messages.m782 = wakeGiven("m782", { given: { by: "wake", at, conversationId: outsideChat + 1000 } });
+		handoffs.messages.m783 = wakeGiven("m783", { kind: "ask" });
 		await storeTeams(stored, [wake, { ...wake, id: "u13", team: gone },
 			{ ...wake, id: "u14", kind: "work", spec: { list: `pi2:${gone}`, events: ["itemOpened"] } }], { lists: { [`pi2:${web}`]: { next: 2, items: {
 			1: { id: 1, title: "An unseen agent filed this", text: "Hidden author marker", state: "open", tier: null,
 				filedBy: { kind: "agent", agentId: hidden, conversationId: hiddenChat }, takenBy: null, notes: [], result: null, createdAt: 1, updatedAt: 1, closedAt: null },
-		} } } }, handoffs);
+		} } } }, handoffs, { id: outsideChat, calls: { "call:outside-visible": scope, "call:outside-withheld": scope, "call:orphan-receipt": scope } });
 		itsMac = await startIt();
 		const second = await until("the teams engine's second pi² Remote", () => (itsRemotes[1] !== undefined && itsRemotes[1].standIn !== null ? itsRemotes[1] : undefined), { over: ended });
 		await second.event("start");
@@ -5662,7 +5792,25 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			assert.equal((await phone.ask("needs.answer", { id, answer: { kind: "limit", start: true } })).error, absent1383, `Start Anyway on ${id}, hidden`);
 			assert.deepEqual(await mailbox(second, "needs.answer", { id, answer: leave }), { outcome: "failed", why: absent1383 }, `Leave on ${id} from the mailbox`);
 		}
-		assert.deepEqual(await onMac(), [ofRemoved, ofNone, seen, mailed], "no hidden card claimed");
+		// The Inbox's two answers carry the same proof (#1383, the T1 of #1622's read): a stored card the phone names with
+		// `inbox.decide` or `inbox.answer` is answered as `needs.answer` answers it, hidden or missing alike, live and from the
+		// mailbox, rather than by its kind; one it may see, and the Mac's own answer, are refused by kind as before.
+		const inboxAnswers: [string, Record<string, unknown>][] = [["inbox.decide", { decision: "deny" }], ["inbox.answer", { text: "An answer from the phone" }]];
+		for (const id of ["n99999", ofRemoved, ofNone]) for (const [method, rest] of inboxAnswers) {
+			assert.equal((await phone.ask(method, { id, ...rest })).error, absent1383, `${method} on ${id}: as for an id that is not there`);
+			assert.deepEqual(await mailbox(second, method, { id, ...rest }), { outcome: "failed", why: absent1383 }, `${method} on ${id} from the mailbox`);
+		}
+		const notAnApproval = "This is a start held back by a limit, not a request for approval";
+		assert.equal((await phone.ask("inbox.decide", { id: seen, decision: "deny" })).error, notAnApproval, "a card the phone may see: refused by its kind, as before");
+		assert.deepEqual(await mailbox(second, "inbox.answer", { id: mailed, text: "An answer from the phone" }), { outcome: "failed", why: "This is a start held back by a limit, not a question" }, "and from the mailbox");
+		await assert.rejects(itsMac.call("inbox.decide", { id: ofRemoved, decision: "deny" }), { message: notAnApproval }, "the Mac's own answer to a card the phone may not see, as before");
+		for (const [method, summary] of [["inbox.decide", "Answered an approval"], ["inbox.answer", "Answered a question"]]) {
+			const entries = await logOf(method!);
+			assert.deepEqual([...new Set(entries.map((entry) => entry.path))].sort(), ["mailbox", "relay"], `${method}: logged on both paths`);
+			// Its targets and reason too, as for `needs.answer` below (#1631's read, N1): a kind's reason or a project kept for
+			// the card it may see, and not for the hidden one, would tell the two apart.
+			assert.deepEqual([...new Set(entries.map(({ summary, labels, logTargets, why, outcome }) => JSON.stringify({ summary, labels, logTargets, why, outcome })))], [JSON.stringify({ summary, outcome: "failed" })], `${method}: hidden, missing and seen alike, the generic line, no target or reason kept`);
+		}
 		// The team's list changed after the card was shown: the commit's reading decides, and changed back, it is seen again.
 		await wireFixture({ teamList: { projectId: shop, team: web, list: "above" } });
 		assert.equal((await phone.ask("needs.answer", { id: seen, answer: leave })).error, absent1383, "its list no longer the team's own: gone");
@@ -5689,6 +5837,65 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
 		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names only admitted lists by id; off refused while a lead is there");
+
+		// A stored question the phone may see, answered with `inbox.answer` (#1631's read, T3): its kind is that route's own, so
+		// the answer is proved as `needs.answer`'s is and then taken, live and from the mailbox, each once. It is a card of
+		// `needs_you`, stored, not one of the Inbox's own items, which hold a call and are answered as before.
+		const { id: askingChat } = await itsMac.call("conversation.create", { agentId: forge, model: { provider: "demo", modelId: "demo-1" } });
+		await itsMac.call("conversation.open", { id: askingChat });
+		const asking = () => itsMac.conversations.get(askingChat);
+		const idle = () => asking()?.state?.busy === false;
+		const wakesOf = () => (asking()?.items ?? []).filter((item: any) => item.kind === "marker" && String(item.text).startsWith("pi² woke the agent"));
+		const storedQuestions = () => ((itsMac.events.needs?.items ?? []) as any[]).filter((item) => item.kind === "question" && item.conversationId === askingChat);
+		// What `needs.answer` took before this, by whichever earlier step: none of it is taken here.
+		const needsTakenBefore = (await logOf("needs.answer")).filter((entry) => entry.outcome === "done").length;
+		const askStored = async (question: string) => {
+			await itsMac.call("submit", { id: askingChat, text: `/tool needs_you ${JSON.stringify({ action: "ask", question })}` });
+			const need = await itsMac.until(`the stored question “${question}”`, () => storedQuestions().find((item) => item.question === question));
+			await itsMac.until("its asker idle", idle);
+			return need;
+		};
+		const liveQuestion = await askStored("Ship the phone's build today?");
+		const queuedQuestion = await askStored("Ship the Outbox's build today?");
+		for (const need of [liveQuestion, queuedQuestion]) {
+			assert.equal(need.projectId, shop);
+			assert.match(need.id, /^n\d+$/, "a stored card's id");
+			assert.equal(need.blocking, false, "it holds no call");
+			assert.ok(!((itsMac.events.inbox?.items ?? []) as any[]).some((item) => item.id === need.id), "not among the Inbox's own items");
+		}
+		const questionsOnPhone = async () => ((await phone.ask("needs.list", { projectId: shop })).result.items as any[]).filter((item) => item.kind === "question" && item.conversationId === askingChat).map((item) => item.id);
+		assert.deepEqual(await questionsOnPhone(), [liveQuestion.id, queuedQuestion.id], "both sent to the phone");
+		const answerWords = "Yes, before noon";
+		const wokenWith = async (need: any, count: number) => {
+			await itsMac.until(`the agent woken for “${need.question}”`, () => wakesOf().length === count && idle());
+			assert.ok(String(wakesOf().at(-1).details?.wake?.text).endsWith(`The person answered your question “${need.question}”: ${answerWords}.`), "woken with the phone's words");
+		};
+		assert.deepEqual((await phone.ask("inbox.answer", { id: liveQuestion.id, text: answerWords })).result, {}, "the phone's live answer: taken");
+		await wokenWith(liveQuestion, 1);
+		assert.deepEqual(await mailbox(second, "inbox.answer", { id: queuedQuestion.id, text: answerWords }), { outcome: "done", why: undefined }, "the mailbox's answer: taken");
+		await wokenWith(queuedQuestion, 2);
+		assert.deepEqual(storedQuestions(), [], "both gone from the Mac");
+		assert.deepEqual(await questionsOnPhone(), [], "and from the phone");
+		// No second take, by any route or path: each as an id that is not there.
+		for (const need of [liveQuestion, queuedQuestion]) {
+			const again: [string, Record<string, unknown>][] = [["inbox.answer", { id: need.id, text: "Again" }], ["needs.answer", { id: need.id, answer: { kind: "question", text: "Again" } }]];
+			for (const [method, params] of again) {
+				assert.equal((await phone.ask(method, params)).error, absent1383, `${method} again on ${need.id}`);
+				assert.deepEqual(await mailbox(second, method, params), { outcome: "failed", why: absent1383 }, `${method} again on ${need.id} from the mailbox`);
+			}
+			await assert.rejects(itsMac.call("inbox.answer", { id: need.id, text: "Again" }), { message: absent1383 }, "nor the Mac's");
+		}
+		assert.equal(wakesOf().length, 2, "woken once for each answer");
+		// The devices' log: each taken answer once, by its path, in today's line; every second answer the generic failed one.
+		const inboxAnswered = await logOf("inbox.answer");
+		const inboxTaken = inboxAnswered.filter((entry) => entry.outcome === "done");
+		assert.deepEqual(inboxTaken.map((entry) => entry.path).sort(), ["mailbox", "relay"], "each taken answer logged once");
+		assert.deepEqual([...new Set(inboxTaken.map(detail))], [JSON.stringify({ summary: "Answered a question", outcome: "done" })], "today's line");
+		assert.deepEqual([...new Set(inboxAnswered.filter((entry) => entry.outcome !== "done").map(detail))], [JSON.stringify({ summary: "Answered a question", outcome: "failed" })], "inbox.answer not taken: the generic line");
+		const needsAnswered = await logOf("needs.answer");
+		assert.equal(needsAnswered.filter((entry) => entry.outcome === "done").length, needsTakenBefore, "no needs.answer taken here");
+		assert.deepEqual([...new Set(needsAnswered.filter((entry) => entry.outcome !== "done").map(detail))], [JSON.stringify({ summary: "Answered under Needs you", outcome: "failed" })], "needs.answer not taken: the generic line");
+		step("a stored question the phone may see, answered with inbox.answer live and from the mailbox: proved and taken once each, the agent woken once with the words, a second answer by any route gone, and today's line logged");
 
 		// Team result transcript projection, on the first live line and on an older page of the same real conversation.
 		const isTeam = (item: any) => item.kind === "tool" && item.name === "team" && !String(item.callId).startsWith("fixture-");
@@ -5765,9 +5972,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assertFixtures(older.items, "older");
 		step("team result transcript projection: only the first message of a committed hand-off between visible teams, on a live result and on an older page, not in live tools");
 
-		const { id: outsideChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
 		const { result: { id: wakeup } } = await phone.ask("wakeups.save", { wakeup: { ...draft, kind: "test-empty", on: false } });
-		const scope = { projectId: shop, team: web };
 		const receipt = { ...scope, kind: "wake", wakeup, block: 1 };
 		const goneProject = "p-private-receipt", unknownTeam = "t-private-receipt", unknownWake = "u987654";
 		const wakeCases = [
@@ -5777,11 +5982,23 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			["hidden-wake", { ...receipt, wakeup: "u14" }], ["unknown-wake", { ...receipt, wakeup: unknownWake }],
 		] as const;
 		const toolsCases = ["visible", "ordinary", "withheld"] as const;
+		const wakeTeam = (ref: string, team: Record<string, unknown> = {}, more: Record<string, unknown> = {}) =>
+			({ kind: "team", ref, label: "team item", ended: "arrived", ...more, team: { message: ref, kind: "message", from: web, handoff: null, ...team } });
+		const teamBody = `Team body as given ${key}`;
+		const unseenTeamItems = [wakeTeam("m780", { from: gone, text: "Hidden team body" }), ...["m781", "m782", "m783"].map(ref => wakeTeam(ref, { text: "Damaged team body" })),
+			wakeTeam("m784", { text: "Absent team body" })];
 		writeFileSync(transcriptFixtures, JSON.stringify({
-			wakes: wakeCases.map(([label, mark]) => [mark, [`Wake ${label}`, ...(label === "withheld" ? [] : ["Outside wake text"])]]),
+			wakes: [...wakeCases.map(([label, mark]) => [mark, [`Wake ${label}`, ...(label === "withheld" ? [] : ["Outside wake text"])]]),
+				// A team wake (#1382 P7a, P7c2): one item whose team is its ref's and whose committed message the phone may see, one
+				// whose team is not its ref's, one from a team the phone does not see, three whose committed message does not match
+				// (never given, given elsewhere, another kind) and one with none; then a wake with none the phone may see.
+				[null, ["Team wake fixture"], [wakeTeam("m777", { text: teamBody, extra: "Part not allowed" }, { extra: "Element not allowed" }),
+					{ kind: "team", ref: "m778", label: "team item", ended: "arrived", team: { message: "m779", kind: "message", from: web, handoff: null } },
+					...unseenTeamItems]],
+				[null, ["Hidden team wake"], unseenTeamItems.filter(item => ["m780", "m781", "m784"].includes(item.ref))]],
 			tools: toolsCases.map(label => [`outside-${label}`, "mcp__fixture__source", null, label === "withheld" ? [] : [{ type: "text", text: "Outside tool text" }]]),
 		}));
-		await wireFixture({ sessions: [phone.session], outside: { id: outsideChat, calls: { "call:outside-visible": scope, "call:outside-withheld": scope, "call:orphan-receipt": scope } } });
+		await wireFixture({ sessions: [phone.session], feed: true });
 		const outsideLines = () => (second.sessionLines.get(phone.session) ?? []).filter(line => line.id === outsideChat && ["conversation", "conversation.older"].includes(line.event));
 		const checkOutside = (items: any[]) => {
 			for (const [label] of wakeCases) {
@@ -5817,12 +6034,66 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const incoming = readFileSync(fixtureFeed, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(isPage);
 		const prefix = `{"session":${JSON.stringify(phone.session)},"message":`;
 		const sent = second.lines.filter(line => line.startsWith(prefix)).map(line => line.slice(prefix.length, -1));
-		assert.deepEqual(sent.filter(line => isPage(JSON.parse(line))).map(line => line.replaceAll(',"outsideText":true', "")), incoming.map(line => {
+		// This process follows no hand-offs, so its projection sends no team item: the phone's lines are those exactly but for
+		// the team wake's `data`, kept here to check below.
+		const isFixtureWake = (item: any) => item?.details?.wake?.text?.includes("Team wake fixture") === true;
+		const sentTeamItems: [string, unknown][] = [];
+		assert.deepEqual(sent.filter(line => isPage(JSON.parse(line))).map(line => {
+			const parsed = JSON.parse(line);
+			for (const item of parsed.items ?? []) {
+				delete item.outsideText;
+				if (isFixtureWake(item)) {
+					sentTeamItems.push([parsed.event, item.data]);
+					delete item.data;
+				}
+			}
+			return JSON.stringify(parsed);
+		}), incoming.map(line => {
 			for (const item of line.items ?? []) delete item.outsideText;
 			return forDevice(JSON.stringify(line));
 		}));
+		// The team items a wake gave (#1382 P7c2), live and on an older page: the one between teams the phone sees, committed
+		// as given by this wake in this conversation, alone, as `{ kind, ref, team }`, its body masked as every text is.
+		assert.deepEqual([...new Set(sentTeamItems.map(([event]) => event))].sort(), ["conversation", "conversation.older"], "the team wake sent live and paged");
+		for (const [event, data] of sentTeamItems) {
+			const items = (data as any)?.items;
+			assert.equal(items?.length, 1, `${event}: one team item sent: ${JSON.stringify(data)}`);
+			const { text, ...part } = items[0].team;
+			assert.deepEqual({ ...items[0], team: part }, { kind: "team", ref: "m777", team: { message: "m777", kind: "message", from: web, handoff: null } }, `${event}: the visible item alone, field by field`);
+			assert.ok(typeof text === "string" && text.startsWith("Team body as given ") && !text.includes(key), `${event}: the body as given, masked: ${text}`);
+		}
+		const phoneWakes = (words: string) => outsideLines().flatMap(line => line.items.map((item: any) => [line.event, item]))
+			.filter(([, item]) => item.details?.wake?.text?.includes(words));
+		const hiddenWakes = phoneWakes("Hidden team wake");
+		assert.deepEqual([...new Set(hiddenWakes.map(([event]) => event))].sort(), ["conversation", "conversation.older"], "the wake with none visible sent live and paged");
+		for (const [event, item] of hiddenWakes) assert.ok(!Object.hasOwn(item, "data") && item.text.startsWith("pi² woke the agent"), `${event}: none visible: the ordinary wake line, no data`);
 		const bytes = sent.join("\n");
 		assert.doesNotMatch(bytes, /"outsideText":\{|"block":|pi2\.outsideCalls|pi2\.outsideOwners|call:outside-|orphan-receipt/);
+		// The wake's context (#1382 P7a): on the device's own feed before its projection, for the team wake committed in the
+		// conversation shown, on the live line and on an older page, and on no line the phone or the Mac is sent.
+		const teamWakes = (event: string) => incoming.filter(line => line.event === event).flatMap(line => line.items ?? [])
+			.filter((item: any) => item.details?.wake?.text?.includes("Team wake fixture"));
+		const given = (ref: string, from: string, text: string) => ({ ref, team: { message: ref, kind: "message", from, handoff: null, text } });
+		const candidates = [given("m777", web, teamBody), given("m780", gone, "Hidden team body"), ...["m781", "m782", "m783"].map(ref => given(ref, web, "Damaged team body")),
+			given("m784", web, "Absent team body")];
+		for (const event of ["conversation", "conversation.older"]) {
+			const found = teamWakes(event);
+			assert.ok(found.length > 0, `the team wake on the feed: ${event}`);
+			for (const item of found) {
+				const { token, ...proven } = item["pi2.entryContext"] ?? {};
+				assert.deepEqual([typeof token, proven], ["string", { conversation: outsideChat, messages: candidates.map(({ ref }) => ref), items: candidates }], `${event}: the context and its candidates`);
+			}
+		}
+		assert.doesNotMatch(bytes, /entryContext/);
+		assert.ok(!itsMac.conversationText.some((line: string) => line.includes("entryContext")), "never on the Mac's feed");
+		// The team items a wake gave (#1382 P7c1): the Mac's own app has every proven one, allowlisted, with the body on the
+		// entry, as before; the device's feed has none on the entry itself, only in the context its projection takes off.
+		const teamWakeItem = (items: any[] | undefined) => items?.find((item: any) => item.details?.wake?.text?.includes("Team wake fixture"));
+		const onMacWake = await itsMac.until("the team wake whole on the Mac", () => teamWakeItem(itsMac.conversations.get(outsideChat)?.items)?.data);
+		assert.deepEqual(onMacWake, { items: candidates.map(({ ref, team }) => ({ kind: "team", ref, label: "team item", ended: "arrived", team })) });
+		for (const event of ["conversation", "conversation.older"]) for (const item of teamWakes(event)) assert.ok(!Object.hasOwn(item, "data"), `${event}: no team items on the device's feed`);
+		for (const word of ["m778", "m779", "m780", "m781", "m782", "m783", "m784", "Hidden team body", "Damaged team body", "Absent team body", "Committed words", "not allowed", key])
+			assert.ok(!bytes.includes(word), `nothing of the team items the phone may not see is sent to it: ${word}`);
 		for (const privateRef of [goneProject, unknownTeam, unknownWake]) assert.ok(!bytes.includes(privateRef));
 		step("outside-text transcript projection: the visible payload alone is marked, live and paged, and no receipt or pagination signal reaches a device");
 
@@ -5878,6 +6149,18 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 				return one?.details !== null && one?.details !== undefined ? one : undefined;
 			});
 			assert.deepEqual(onMac.details, openedPair, "the Mac's app: the slot as it is");
+			// A wake's team items (#1382 P7c1): the Mac's app alone; an ordinary local connection, and its export, the old line.
+			const teamWakeOf = (items: any[] | undefined) => items?.find((item: any) => item.details?.wake?.text?.includes("Team wake fixture"));
+			await itsMac.call("conversation.open", { id: outsideChat });
+			await ordinary.call("conversation.open", { id: outsideChat });
+			const wakeOnMac = await itsMac.until("the team wake on the Mac", () => teamWakeOf(itsMac.conversations.get(outsideChat)?.items)?.data !== undefined ? teamWakeOf(itsMac.conversations.get(outsideChat)?.items) : undefined);
+			const wakeOnOrdinary = await ordinary.until("the team wake on an ordinary connection", () => teamWakeOf(ordinary.conversations.get(outsideChat)?.items));
+			const { data: wakeData, ...oldWake } = wakeOnMac;
+			assert.deepEqual(wakeData.items.map((one: any) => one.ref), ["m777", "m780", "m781", "m782", "m783", "m784"], "the Mac's app: every proven item, seen by a phone or not");
+			assert.deepEqual(wakeOnOrdinary, oldWake, "an ordinary local connection: the old wake line exactly");
+			for (const exported of [ordinary.call("conversation.export", { id: outsideChat, format: "json" }), itsMac.call("conversation.export", { id: outsideChat, format: "json" })]) {
+				assert.ok(!(await exported).text.includes("Team body as given"), "no export has a wake's team items");
+			}
 			const onOrdinary = await ordinary.until("the team result on an ordinary connection", () => teamResult(ordinary.conversations.get(teamChat)?.items));
 			const onPhone = await until("the team result on the phone", () => teamResult((third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.event === "conversation" && line.id === teamChat).flatMap((line: any) => line.items)), { over: ended });
 			const { details: _, ...rest } = onMac;
