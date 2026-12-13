@@ -1148,6 +1148,113 @@ try {
 	gitIn("checkout", "-q", "feature");
 	step("update_pull_request keeps every Fixes line whatever the new text says, with or without a title, and a Part of line for another number takes none off; a Part of line for its own takes that one off");
 
+	// ---- The marker and opener update_pull_request keeps are this pull request's own (#1624): never the first marker in its
+	// text when that is a quote, nor an opening of another number or one not finished; a stored opener alone still counts.
+	{
+		const idOf = (mark: string) => /pi2:([0-9a-f]{16})/.exec(mark)![1]!;
+		const bodyOf = (number: number) => widgets().pulls.find((one: any) => one.number === number).body as string;
+		const setBody = (number: number, body: string) => changeStandIn((whole) => void (whole.repos["example/widgets"].pulls.find((one: any) => one.number === number).body = body));
+		const handPull = (name: string, body: string) => {
+			let number = 0;
+			changeStandIn((whole) => {
+				const repo = whole.repos["example/widgets"];
+				number = repo.next;
+				repo.next = number + 1;
+				const at = new Date().toISOString();
+				repo.pulls.push({
+					number, title: name, url: `https://github.com/example/widgets/pull/${number}`, headRefName: name, headRepositoryOwner: { login: "example" }, isCrossRepository: false,
+					baseRefName: "main", author: { login: "stand-in" }, state: "OPEN", isDraft: false, statusCheckRollup: [], mergeable: "MERGEABLE", body, comments: [],
+					createdAt: at, updatedAt: at, closedAt: null, mergedAt: null,
+				});
+			});
+			return number;
+		};
+		const url = (number: number) => `https://github.com/example/widgets/pull/${number}`;
+		const noRecord = (number: number) => new RegExp(`^Pull request #${number} was not opened by this project's work tool: pi² has no record of it`);
+
+		// Its own marker after a quoted one of another pull request this project opened: its own is kept, and the quote goes
+		// with the old text, where the first marker was kept before.
+		setBody(fromFileNumber, `${agentLineText}\n\n> As #${twoNumber} said: ${twoMarker}\n\n${openingMarker}`);
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: fromFileNumber, text: "Its own marker." })), `Updated the text of pull request #${fromFileNumber} “From a file”, keeping the line naming its agent and pi²'s marker: ${pullUrl}`);
+		assert.equal(bodyOf(fromFileNumber), `${agentLineText}\n\nIts own marker.\n\n${openingMarker}`);
+		refusal(await client.work(reviewer, "update_pull_request", { id: fromFileNumber, title: "Mine" }), new RegExp(`^Only conversation ${worker}, which opened pull request #${fromFileNumber}, or the orchestrator`));
+
+		// A pull request made by hand quoting a marker of an opening of another number: the quote grants no one, the
+		// conversation that opened that one and the orchestrator alike.
+		const quoting = handPull("quoting", `Made by hand, like #${twoNumber}.\n\n${twoMarker}`);
+		const editsBefore = prEdits();
+		for (const who of [worker, fresh]) {
+			refusal(await client.work(who, "update_pull_request", { id: quoting, text: "Mine now" }), noRecord(quoting));
+			refusal(await client.work(who, "update_pull_request", { id: quoting, title: "Mine now" }), noRecord(quoting));
+		}
+		// Its own marker taken off, a quote left: the opening is known, and not carried.
+		const fromFileBody = bodyOf(fromFileNumber);
+		setBody(fromFileNumber, `${agentLineText}\n\nEdited by hand.\n\n> ${twoMarker}`);
+		refusal(await client.work(worker, "update_pull_request", { id: fromFileNumber, title: "Gone" }), new RegExp(`^Pull request #${fromFileNumber}'s text no longer has the marker pi² opened it with, only markers of something else`));
+		setBody(fromFileNumber, fromFileBody);
+
+		// The ledger changed as older or odd records leave it: an opener with no stored record, a stored opener the opening
+		// does not name, an opening whose intent was let go, an opening not finished, and two openings of one number.
+		const unfinished = handPull("unfinished", "Opened, maybe.\n\n<!-- pi2:1624000000000001 -->");
+		const forge = (id: string, number: number, state: Intent["state"]): Intent => ({
+			id, action: "pr.create", at: Date.now(), state, result: { number, url: url(number) },
+			args: { by: { kind: "agent", agentId: workerId, conversationId: worker }, role: "pull_request", head: "x", base: "main", title: "x", body: `x\n\n<!-- pi2:${id} -->`, openedBy: worker },
+		});
+		await offline(async (harness) => {
+			await harness.commit(async (tx) => {
+				const entry = ((await tx.doc(Github)) as unknown as GithubDoc).projects[projectId]!;
+				assert.equal(entry.openedBy[String(withIdNumber)]?.conversationId, worker);
+				delete entry.openedBy[String(withIdNumber)];
+				entry.openedBy[String(severalNumber)]!.conversationId = reviewer;
+				assert.equal(entry.intents[idOf(prefixMarker)]?.state, "done");
+				delete entry.intents[idOf(prefixMarker)];
+				entry.intents["1624000000000001"] = forge("1624000000000001", unfinished, "unknown");
+				entry.intents["1624000000000002"] = forge("1624000000000002", inPassingNumber, "done");
+			}, context);
+		});
+		for (const id of [worker, fresh, reviewer]) await client.call("conversation.open", { id });
+
+		// No stored opener: the opening that answered this number names its conversation.
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: withIdNumber, text: "Opener from its opening." })), `Updated the text of pull request #${withIdNumber} “With an id”, keeping the line naming its agent, Fixes #${pathy.id} and pi²'s marker: ${url(withIdNumber)}`);
+		assert.equal(bodyOf(withIdNumber), `${agentLineText}\n\nOpener from its opening.\n\nFixes #${pathy.id}\n\n${withIdMarker}`);
+		refusal(await client.work(reviewer, "update_pull_request", { id: withIdNumber, title: "Mine" }), new RegExp(`^Only conversation ${worker}, which opened`));
+
+		// Records that disagree name nobody, the orchestrator included: a stored opener the opening does not name, two openings.
+		const disagree = (number: number) => new RegExp(`^pi²'s records disagree about who opened pull request #${number}, so update_pull_request leaves it alone\\.`);
+		for (const who of [worker, reviewer, fresh]) {
+			refusal(await client.work(who, "update_pull_request", { id: severalNumber, title: "Whose?" }), disagree(severalNumber));
+			refusal(await client.work(who, "update_pull_request", { id: inPassingNumber, text: "Whose?" }), disagree(inPassingNumber));
+			// An opening not finished proves nothing, though its marker is the text's and it names a number.
+			refusal(await client.work(who, "update_pull_request", { id: unfinished, text: "Mine now" }), noRecord(unfinished));
+		}
+		assert.equal(prEdits(), editsBefore + 1, "no gh pr edit for a refusal");
+		// Settled as not made, as the person would, so that later counts of what is unknown are as they were.
+		const unsure = (await client.call("github.unknown", { projectId })).unknown;
+		assert.deepEqual(unsure.map((one: any) => one.intent), ["1624000000000001"]);
+		await client.call("github.settle", { projectId, intent: "1624000000000001", happened: false });
+		assert.deepEqual((await client.call("github.unknown", { projectId })).unknown, []);
+
+		// An older opening whose intent was let go: the stored opener alone says who may, and its marker is the one in the
+		// text no record claims for anything else, after a quote of another opening's too.
+		const prefixUrl = url(prefixNumber);
+		setBody(prefixNumber, `${agentLineText}\n\n> ${twoMarker}\n\nFixes #${pathy.id}\n\n${prefixMarker}`);
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: prefixNumber, title: "Legacy" })), `Updated the title of pull request #${prefixNumber} “Legacy”: ${prefixUrl}`);
+		assert.equal(said(await client.work(fresh, "update_pull_request", { id: prefixNumber, text: "Legacy text." })), `Updated the text of pull request #${prefixNumber} “Legacy”, keeping the line naming its agent, Fixes #${pathy.id} and pi²'s marker: ${prefixUrl}`);
+		assert.equal(bodyOf(prefixNumber), `${agentLineText}\n\nLegacy text.\n\nFixes #${pathy.id}\n\n${prefixMarker}`);
+		refusal(await client.work(reviewer, "update_pull_request", { id: prefixNumber, title: "Mine" }), new RegExp(`^Only conversation ${worker}, which opened`));
+		// Two markers no record claims: which is its own cannot be told, so the title may change and the text may not.
+		const twoUnclaimed = `${agentLineText}\n\n> <!-- pi2:0123456789abcdef -->\n\nFixes #${pathy.id}\n\n${prefixMarker}`;
+		setBody(prefixNumber, twoUnclaimed);
+		refusal(await client.work(worker, "update_pull_request", { id: prefixNumber, title: "Legacy, again", text: "Which marker?" }), new RegExp(`^pi² cannot tell which marker in pull request #${prefixNumber}'s text is the one it was opened with, so update_pull_request changes only its title\\.`));
+		assert.equal(said(await client.work(worker, "update_pull_request", { id: prefixNumber, title: "Legacy, again" })), `Updated the title of pull request #${prefixNumber} “Legacy, again”: ${prefixUrl}`);
+		assert.equal(bodyOf(prefixNumber), twoUnclaimed, "its text as it was");
+		// Only markers of something else: its own is gone.
+		setBody(prefixNumber, `${agentLineText}\n\n> ${twoMarker}`);
+		refusal(await client.work(worker, "update_pull_request", { id: prefixNumber, title: "Gone" }), new RegExp(`^Pull request #${prefixNumber}'s text no longer has the marker pi² opened it with`));
+		assert.equal(prEdits(), editsBefore + 4, "one gh pr edit for each change made");
+		step("update_pull_request keeps the marker and opener of this very opening: a quote ahead of its own is dropped and grants no one; an opener stored alone or an opening alone counts; records that disagree, an unfinished opening, two unclaimed markers for a text, or its own marker gone are refused (#1624)");
+	}
+
 	// ---- A first read reads everything, and what is closed comes brief until it is opened (#599)
 	const secondFolder = realpathSync(mkdtempSync(join(tmpdir(), "pi2-github-anew-")));
 	const { id: anew } = await client.call("projects.create", { folder: secondFolder, name: "Widgets anew" });

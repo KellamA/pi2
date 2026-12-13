@@ -2732,6 +2732,48 @@ const closes = (number: number, text: string) => closingPhrases(text).some((one)
 const closingWarning = ({ issue, words }: { issue: number; words: string }) =>
 	`GitHub will close #${issue} when this merges, because the text says "${words}". If that is not meant, reword it and use update_pull_request.`;
 
+/** A whole positive number, as a record keeps one: "7" is not 7. */
+const wholeNumber = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+/**
+ * What pi²'s own records of this project say about pull request `number`, whose text is `body` (#1624): who opened it,
+ * and which of the markers in its text is the one it was opened with, never a marker it merely quotes.
+ *
+ * The opening is a done `pr.create` intent of this project's ledger whose own answer named this very number (and, where
+ * it kept direct evidence, evidence of the same pull request): one still pending, unknown or failed, or one that opened
+ * another pull request, proves nothing, whatever its marker says or wherever it sits in the text. Its marker counts only
+ * while the text still carries it. The stored opener (`openedBy`), written from that same answer, proves who opened it
+ * by itself, as for an older opening whose intent has since been let go: its marker is then the one marker in the text
+ * that no record of the ledger claims for anything else; with two or more such, which is its own cannot be told, so the
+ * text is left alone though the title may change. Two openings, or an opener the opening does not name, are records that
+ * disagree: they name nobody. A marker copied from outside this Mac's records, the original taken off, can still pass
+ * for an old opening's own here: it is only kept text then, since the stored opener alone said who may.
+ */
+function openingOf(entry: GithubEntry | undefined, site: JournalSite, body: string, number: number):
+	{ kind: "none" } | { kind: "disagree" } | { kind: "gone" } | { kind: "opened"; openedBy: number; opening?: Intent; mark?: string } {
+	if (entry === undefined) return { kind: "none" };
+	const openings = Object.values(entry.intents).filter((intent) => {
+		if (!acceptsOrigin(site, intent.origin) || intent.action !== "pr.create" || intent.state !== "done" || !wholeNumber(intent.args.openedBy)) return false;
+		const answered = (intent.result ?? {}) as { number?: unknown; url?: unknown };
+		if (answered.number !== number) return false;
+		const address = typeof answered.url === "string" ? itemAddress(answered.url) : null;
+		if (address !== null && (address.kind !== "pull" || address.number !== number)) return false;
+		return intent.created === undefined || (intent.created.kind === "pull" && intent.created.number === number);
+	});
+	const kept = Object.hasOwn(entry.openedBy, String(number)) ? entry.openedBy[String(number)] : undefined;
+	const stored = kept !== undefined && acceptsOrigin(site, kept.origin) && wholeNumber(kept.conversationId) ? kept.conversationId : undefined;
+	const openers = new Set([...openings.map((intent) => intent.args.openedBy as number), ...(stored === undefined ? [] : [stored])]);
+	if (openings.length > 1 || openers.size > 1) return { kind: "disagree" };
+	const openedBy = [...openers][0];
+	if (openedBy === undefined) return { kind: "none" };
+	const carried = [...new Set(Array.from(body.matchAll(MARKERS), (found) => found[1]!))];
+	const opening = openings[0];
+	if (opening !== undefined) return carried.includes(opening.id) ? { kind: "opened", openedBy, opening, mark: marker(opening.id) } : { kind: "gone" };
+	const unclaimed = carried.filter((id) => !Object.hasOwn(entry.intents, id));
+	if (unclaimed.length === 0) return { kind: "gone" };
+	return { kind: "opened", openedBy, ...(unclaimed.length === 1 ? { mark: marker(unclaimed[0]!) } : {}) };
+}
+
 /**
  * Replace the text (and the title, if given) of open pull request `number`, which this project's tool opened (#823),
  * putting back what opening added: the line naming its agent, each issue it closed, and its marker, as they were. Only
@@ -2743,18 +2785,22 @@ async function updatePull(project: Project, number: number, by: Who, args: Recor
 	if (given === undefined && retitled === "") throw new Error("Give the pull request's new text, in text or text_file, or a new title.");
 	const pr = await viewPull(project, number);
 	const body = pr.body ?? "";
-	const tail = MARKER.exec(body);
-	if (tail === null) throw new Error(`Pull request #${number} was not opened with the work tool: its text has no pi² marker, so there is nothing of the tool's to keep. Edit it on GitHub, or with gh pr edit.`);
+	if (!MARKER.test(body)) throw new Error(`Pull request #${number} was not opened with the work tool: its text has no pi² marker, so there is nothing of the tool's to keep. Edit it on GitHub, or with gh pr edit.`);
 	await readMirror();
-	const entry = matchedEntry(mirror, project);
-	const opening = intentOf(entry, project, tail[1]!);
-	const opener = entry?.openedBy[String(number)];
-	const openedBy = (opener?.origin === undefined ? opener?.conversationId : undefined) ?? (opening?.action === "pr.create" && typeof opening.args.openedBy === "number" ? opening.args.openedBy : undefined);
-	if (openedBy === undefined) throw new Error(`Pull request #${number} was not opened by this project's work tool: pi² has no record of it, so update_pull_request leaves it alone. Edit it on GitHub, or with gh pr edit.`);
+	// Which marker is its own, and who opened it, from this project's records of this very pull request (#1624): never
+	// the first marker in the text, which may be one it quotes, nor an opening of another number.
+	const found = openingOf(matchedEntry(mirror, project), project, body, number);
+	if (found.kind === "none") throw new Error(`Pull request #${number} was not opened by this project's work tool: pi² has no record of it, so update_pull_request leaves it alone. Edit it on GitHub, or with gh pr edit.`);
+	if (found.kind === "disagree") throw new Error(`pi²'s records disagree about who opened pull request #${number}, so update_pull_request leaves it alone. Edit it on GitHub, or with gh pr edit.`);
+	if (found.kind === "gone") throw new Error(`Pull request #${number}'s text no longer has the marker pi² opened it with, only markers of something else, so update_pull_request leaves it alone. Edit it on GitHub, or with gh pr edit.`);
+	const { openedBy, opening, mark } = found;
 	const state = pr.state.toUpperCase();
 	if (state === "MERGED" || state === "CLOSED") throw new Error(`Pull request #${number} is ${state.toLowerCase()}, so its text stays as it is.`);
 	if (!orchestrates(project, by) && !(by.kind === "agent" && by.conversationId === openedBy)) {
 		throw new Error(`Only conversation ${openedBy}, which opened pull request #${number}, or the orchestrator can update it. Tell the orchestrator in your report.`);
+	}
+	if (given !== undefined && mark === undefined) {
+		throw new Error(`pi² cannot tell which marker in pull request #${number}'s text is the one it was opened with, so update_pull_request changes only its title. Edit its text on GitHub, or with gh pr edit.`);
 	}
 
 	const title = retitled === "" ? pr.title : publicText(retitled);
@@ -2779,7 +2825,7 @@ async function updatePull(project: Project, number: number, by: Who, args: Recor
 			kept.push(`Fixes #${issue}`);
 		}
 		kept.push("pi²'s marker");
-		edited = publicText(`${head}${said}\n\n${tail[0]}`);
+		edited = publicText(`${head}${said}\n\n${mark!}`);
 	}
 	if (title === pr.title && edited === body) return { text: `Pull request #${number} “${title}” already says that: nothing changed.`, title };
 	await write(project, key, "pr.edit", { call, by, number, role: "update_pull_request", title, body: edited, summary: `updating pull request #${number}` }, check);
