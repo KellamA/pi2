@@ -243,6 +243,7 @@ try {
 	// ---- Given to a run that is stopped before it took the answer in: it goes to the orchestrator instead
 
 	const gs = gate();
+	const again = gate();
 	const [stopping] = await c.tools(oc, `/tools ${JSON.stringify([handOff(asks("Tabs or spaces?", gs), "Style")])}`);
 	const style = stopping!.details.conversationId as number;
 	const styleQuestion = await c.until("its question", () => c.needFrom(style));
@@ -250,14 +251,23 @@ try {
 	await c.call("needs.answer", { id: styleQuestion.id, answer: { kind: "question", text: "Tabs" } });
 	await c.until("given to its run", () => !c.waitingFor(style));
 	await c.call("abort", { id: style });
-	await c.until("the orchestrator woken with it instead", () => c.markers(oc, "pi² woke").some((row, index) => index >= beforeStop && /Worker's question “Tabs or spaces\?”/.test(row.text)));
-	const instead = c.markers(oc, "pi² woke").find((row) => /Worker's question “Tabs or spaces\?”/.test(row.text))!;
+	// The worker is given a new run at once, which holds until the end: the lost answer must not be steered into it (#1621).
+	await c.call("submit", { id: style, text: `/tools ${JSON.stringify([{ name: "bash", arguments: { command: `${again.wait}; echo again`, timeout: 600 } }])}` });
+	const tabs = (row: Event) => /Worker's question “Tabs or spaces\?”/.test(row.text);
+	await c.until("the orchestrator woken with it instead", () => c.markers(oc, "pi² woke").some((row, index) => index >= beforeStop && tabs(row)));
+	const instead = c.markers(oc, "pi² woke").find(tabs)!;
 	assert.match(instead.details.wake.text, new RegExp(`The person answered the question Worker asked in sub-chat ${style} “Style”: “Tabs or spaces\\?”\n\nTheir answer: Tabs\.`));
-	await c.call("conversation.open", { id: style });
-	await c.until("the worker's transcript", () => c.idle(style) && c.items(style, "tool").length > 0);
-	assert.equal(c.markers(style, "pi² told the agent").length, 0, "the worker never took it in");
 	await c.until("the orchestrator idle", () => c.idle(oc));
-	step("an answer given to a run that is stopped before it took it in goes to the orchestrator instead");
+	await c.call("conversation.open", { id: style });
+	await c.until("the worker's new run holding", () => c.conversations.get(style)?.state?.busy === true);
+	again.open();
+	await c.until("the worker's new run ended", () => c.idle(style) && c.items(style, "tool").some((item) => /again/.test(item.text)));
+	assert.equal(c.markers(style, "pi² told the agent").length, 0, "the worker never took it in, in the stopped run or the new one");
+	assert.equal(c.markers(oc, "pi² woke").filter(tabs).length, 1, "the orchestrator is woken with it once");
+	const steers = readFileSync(engineLog, "utf8").split("\n").filter((line) => line.includes(`gave sub-chat ${style} while it worked`));
+	assert.equal(steers.length, 1, `steered once, not again after the Stop:\n${steers.join("\n")}`);
+	await c.until("the orchestrator idle", () => c.idle(oc));
+	step("an answer given to a run that is stopped before it took it in goes to the orchestrator once, and never to the worker's next run");
 
 	// ---- A run handed a piece of work: the card names it, and so does the answer that goes to the orchestrator
 

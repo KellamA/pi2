@@ -121,8 +121,13 @@ export type WakesDoc = {
 	 * Answers given to a worker's run as it worked (#507), by the submission that steers it, until the run takes it in: a
 	 * run that ends first (stopped, failed) never places it, and what it carried goes to the worker's parent instead.
 	 */
-	steered?: Record<string, { conversationId: number; items: Arrived[] }>;
+	steered?: Record<string, SteeredRecord>;
 };
+/**
+ * `at`: the time the steer was counted in `woken` for the worker, so that a steer its run never took in can take back
+ * exactly that count (#1621). Absent in a record kept before it, whose count is kept.
+ */
+type SteeredRecord = { conversationId: number; items: Arrived[]; at?: number };
 type Doc = WakesDoc;
 const empty = (): Doc => ({ watching: {}, arrived: {}, woken: {}, held: {}, seen: {} });
 
@@ -427,21 +432,33 @@ function workerDone(id: number): boolean {
  */
 async function relay(id: number): Promise<void> {
 	if (engine === undefined) return;
-	const parent = engine.library().conversations[String(id)]?.parent;
 	const to = await commitWakes(async (tx, doc) => {
 		const list = doc.arrived[String(id)] ?? [];
 		if (list.length === 0) return undefined;
 		delete doc.arrived[String(id)];
 		delete doc.held[String(id)];
-		const moving = list.filter((item) => item.relay !== undefined);
-		if (parent === undefined || moving.length === 0) return undefined;
-		const { to } = await answerGoesTo(tx, parent);
-		const given = moving.map(({ relay, ...item }) => ({ ...item, label: relay!.label, text: relay!.text }));
-		doc.arrived[String(to)] = [...(doc.arrived[String(to)] ?? []), ...given];
-		return to;
+		return relayIn(tx, doc, id, list);
 	});
-	if (to === undefined) return;
-	engine.log("sub-chat", id, "had ended, so the person's answer goes to conversation", to);
+	if (to !== undefined) handedOn(id, to);
+}
+
+/**
+ * The rules `relay` moves by, for `list`, taken from worker `id` in this commit: what carries `relay` goes to the
+ * conversation that handed it the work, in those words, and the rest is let go. The conversation it went to, if any.
+ */
+async function relayIn(tx: Tx, doc: Doc, id: number, list: Arrived[]): Promise<number | undefined> {
+	const parent = engine?.library().conversations[String(id)]?.parent;
+	const moving = list.filter((item) => item.relay !== undefined);
+	if (parent === undefined || moving.length === 0) return undefined;
+	const { to } = await answerGoesTo(tx, parent);
+	const given = moving.map(({ relay, ...item }) => ({ ...item, label: relay!.label, text: relay!.text }));
+	doc.arrived[String(to)] = [...(doc.arrived[String(to)] ?? []), ...given];
+	return to;
+}
+
+/** After the commit that relayed worker `id`'s answers to `to`: a wait there looks again, and `to` is woken if it can be. */
+function handedOn(id: number, to: number): void {
+	engine?.log("sub-chat", id, "had ended, so the person's answer goes to conversation", to);
 	for (const listener of [...(listeners.get(to) ?? [])]) listener();
 	void deliver(to);
 }
@@ -884,9 +901,10 @@ async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draf
 			? await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data: { ...data, automatic: true } }, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${id}:${items[0]!.key}` } as never)
 			: await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${id}:${items[0]!.key}` } as never);
 		await syncWorkForInput(tx, conv.id, conversations[String(id)]);
-		doc.steered = { ...(doc.steered ?? {}), [String(submission)]: { conversationId: id, items } };
+		const at = Date.now();
+		doc.steered = { ...(doc.steered ?? {}), [String(submission)]: { conversationId: id, items, at } };
 		delete doc.arrived[String(id)];
-		doc.woken[String(id)] = [...(doc.woken[String(id)] ?? []).filter((at) => at > Date.now() - HOUR), Date.now()];
+		doc.woken[String(id)] = [...(doc.woken[String(id)] ?? []).filter((each) => each > at - HOUR), at];
 		delete doc.held[String(id)];
 		const projects = await tx.doc(Projects);
 		for (const item of items) {
@@ -898,8 +916,13 @@ async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draf
 
 /**
  * Wait for steer `key` (a submission) to be taken in by the worker's run, or let go with it (#507): one the run never
- * placed, because it was stopped or failed first, gives what it carried back to the worker's list, which then goes to
- * its parent, its run having ended.
+ * placed, because it was stopped or failed first, is lost, and what it carried goes to the worker's parent at once, by
+ * `relay`'s rules, in the commit that forgets the steer, so once (#1621). It is never steered again, to that run or to
+ * another the worker has started since, and the worker's other arrivals stay where they are.
+ *
+ * The hourly count: the steer was counted for the worker when it was submitted. Placed, that count stands. Lost, as the
+ * settlement proves (`unanswered` with no entry), that one count is taken back, so the answer counts once, for the
+ * conversation its relayed wake is placed in. A record with no time, or a submission no longer found, keeps it.
  */
 function followSteer(key: string): void {
 	if (engine === undefined || steering.has(key)) return;
@@ -909,22 +932,34 @@ function followSteer(key: string): void {
 		try {
 			const submission = await running.harness().submission(Number(key) as unknown as SubmissionId, running.context());
 			const settled = submission === undefined ? undefined : await submission.wait(running.context());
-			const lost = settled === undefined || (settled.status === "unanswered" && (settled as { entry?: unknown }).entry === undefined);
-			const back = await change((doc) => {
+			const unplaced = settled !== undefined && settled.status === "unanswered" && (settled as { entry?: unknown }).entry === undefined;
+			const lost = settled === undefined || unplaced;
+			const moved = await commitWakes(async (tx, doc) => {
 				const kept = doc.steered?.[key];
 				if (kept === undefined) return undefined;
 				delete doc.steered![key];
 				if (!lost) return undefined;
-				doc.arrived[String(kept.conversationId)] = [...kept.items, ...(doc.arrived[String(kept.conversationId)] ?? [])];
-				return kept.conversationId;
+				if (unplaced && kept.at !== undefined) uncount(doc, kept.conversationId, kept.at);
+				const to = await relayIn(tx, doc, kept.conversationId, kept.items);
+				return to === undefined ? undefined : { from: kept.conversationId, to };
 			});
-			if (back !== undefined) void deliver(back);
+			if (moved !== undefined) handedOn(moved.from, moved.to);
 		} catch (error) {
 			running.log("could not follow the answer given to sub-chat as it worked:", error instanceof Error ? error.message : error);
 		} finally {
 			steering.delete(key);
 		}
 	})();
+}
+
+/** Take back the one count in `woken` a steer made at `at`, if the hour or the person's message has not already. */
+function uncount(doc: Doc, id: number, at: number): void {
+	const list = doc.woken[String(id)] ?? [];
+	const index = list.indexOf(at);
+	if (index < 0) return;
+	const rest = list.filter((_, each) => each !== index);
+	if (rest.length === 0) delete doc.woken[String(id)];
+	else doc.woken[String(id)] = rest;
 }
 
 /** A conversation put away is never woken: what it waited for, and what arrived for it, is let go. */
