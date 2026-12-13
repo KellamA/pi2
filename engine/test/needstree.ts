@@ -483,12 +483,21 @@ test("unwired Teams Needs you", async (t) => {
 		const tree = () => docs["pi2.teams"].projects.p;
 		tree().teams["t-api"].list = "own";
 		tree().teams["t-gone"] = { ...team("t-gone", "api", "p", 3), list: "own", removedAt: 1 };
-		const hold = (callId: string, list: string) => harness.commit((tx) => putTeamNeed(tx, {
-			projectId: "p", conversationId: 3, callId, kind: "limit", start: { input: "LIMIT WORDS", list } as never, limit: { id: "reading" } as never,
+		const hold = (callId: string, list: string, projectId = "p", conversationId = 3) => harness.commit((tx) => putTeamNeed(tx, {
+			projectId, conversationId, callId, kind: "limit", start: { input: "LIMIT WORDS", list } as never, limit: { id: "reading" } as never,
 		}));
 		const visible = (await hold("sight-visible", "pi2:t-api")).id;
 		const removed = (await hold("sight-removed", "pi2:t-gone")).id;
 		const projectList = (await hold("sight-project", "pi2:p")).id;
+		// What cannot be resolved is seen by none of the three, in every state (#1631's read, T2): a team list of no team there
+		// is, the visible team's list on a card of another project, and that list on a card whose project is not text, as a
+		// damaged document could hold it.
+		const ofNoTeam = (await hold("sight-no-team", "pi2:t-00000000-0000-4000-8000-000000000000")).id;
+		const ofAnother = (await hold("sight-another", "pi2:t-api", "flat", 20)).id;
+		const notText = (await hold("sight-not-text", "pi2:t-api")).id;
+		docs["pi2.needs"].items[notText].projectId = 7;
+		const unresolved = [ofNoTeam, ofAnother, notText];
+		const held = [visible, removed, projectList, ...unresolved];
 		await baseFeature.start!();
 		const sight = async () => {
 			const items = needItems();
@@ -502,7 +511,7 @@ test("unwired Teams Needs you", async (t) => {
 				return out;
 			});
 			assert.deepEqual(Object.keys(proved).sort(), items.map((item) => item.id).sort(), "the Mac's items are the stored cards, one for one");
-			assert.ok([visible, removed, projectList].every((id) => Object.hasOwn(pushed, id)));
+			assert.ok(held.every((id) => Object.hasOwn(pushed, id)));
 			assert.deepEqual(pushed, Object.fromEntries(items.map((item) => [item.id, projected.has(item.id)])), "the push gate keeps what the projection sends");
 			assert.deepEqual(proved, pushed, "claim's proof sees what the device is sent, card by card");
 			return pushed;
@@ -530,20 +539,21 @@ test("unwired Teams Needs you", async (t) => {
 				set();
 				await teamsFeature.start!();
 				const seen = await sight();
-				const expected = Object.fromEntries(Object.keys(seen).map((id) => [id, id === visible ? visibleSeen : id === removed ? removedSeen : true]));
-				assert.deepEqual(seen, expected, `${state}: only the team lists' cards follow the teams; every other card, a limit on the project's own list among them, is seen`);
+				const expected = Object.fromEntries(Object.keys(seen).map((id) => [id, id === visible ? visibleSeen : id === removed ? removedSeen : !unresolved.includes(id)]));
+				assert.deepEqual(seen, expected, `${state}: only the team lists' cards follow the teams, and what cannot be resolved is not seen; every other card, a limit on the project's own list among them, is seen`);
 				seenBy.length = 0;
-				const answered = [await leave(visible), await leave(removed), await leave(projectList)];
-				assert.deepEqual(answered, [visibleSeen ? unhandled : gone, removedSeen ? unhandled : gone, unhandled], `${state}: claim refuses as gone exactly what the device is not sent`);
-				assert.deepEqual(seenBy, [[visible, seen[visible]], [removed, seen[removed]], [projectList, seen[projectList]]], `${state}: claim asked the proof of the same cards, and was answered as the device is sent`);
-				assert.ok([visible, removed, projectList].every((id) => needItems().some((item) => item.id === id)), `${state}: nothing taken`);
+				const answered: string[] = [];
+				for (const id of held) answered.push(await leave(id));
+				assert.deepEqual(answered, [visibleSeen ? unhandled : gone, removedSeen ? unhandled : gone, unhandled, gone, gone, gone], `${state}: claim refuses as gone exactly what the device is not sent`);
+				assert.deepEqual(seenBy, held.map((id) => [id, seen[id]]), `${state}: claim asked the proof of the same cards, and was answered as the device is sent`);
+				assert.ok(held.every((id) => needItems().some((item) => item.id === id)), `${state}: nothing taken`);
 			}
 		} finally {
 			docs = before;
 			await teamsFeature.start!();
 			await baseFeature.start!();
 		}
-		assert.ok(![visible, removed, projectList].some((id) => needItems().some((item) => item.id === id)), "put back: none of its cards is left");
+		assert.ok(!held.some((id) => needItems().some((item) => item.id === id)), "put back: none of its cards is left");
 	});
 
 	await t.test("one projection reads one side of a concurrent team move", async () => {
