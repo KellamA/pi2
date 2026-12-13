@@ -30,7 +30,7 @@ import { projectAgentsTeam } from "./projectagents.ts";
 import { allProjects, inProject, PERMISSION_CHANGED, type Project, PROJECT_ARCHIVED, Projects } from "./projects.ts";
 import { Agents, Library, type Meta, runsAs } from "./state.ts";
 import { retainedTeamConversation, storedProjectTeamsIn, storedTeamIn, teamOfConversation, teamRecord, teamsOn } from "./teams.ts";
-import { type Arrived, commitWakes, heard, reloadWakes, reportArrival, resultText, wakeUp, type Watch, watchedRuns, Wakes } from "./wakes.ts";
+import { type Arrived, commitWakes, heard, reloadWakes, reportArrival, resultText, wakeUp, type Watch, watchedRuns, Wakes, type WakesDoc } from "./wakes.ts";
 import { type ChangeBy, inverseOf, type Op, record } from "./changes.ts";
 
 // ---- The document (3.10)
@@ -53,6 +53,8 @@ export type Report = {
 	work: number | null;
 	/** Null while the run goes on. */
 	ended: { at: number; outcome: "answered" | "failed" | "stopped" } | null;
+	/** Below the top only: prepared text, still watched until the batch can enter the wake queue. */
+	pending?: Arrived;
 	/**
 	 * Null until it is delivered: given to the orchestrator once, by exactly one of these, in the commit that gives it.
 	 * `wake`: a wake carried it. `wait`: `delegate` waiting for it, or `sub_chats` with `wait`, returned it. `read`:
@@ -224,6 +226,77 @@ const clock = (at: number) => {
 };
 const outcomeWords = (outcome: NonNullable<Report["ended"]>["outcome"]) => (outcome === "answered" ? "answered" : outcome === "failed" ? "failed" : "was stopped");
 const agentName = (report: Report) => host?.agent(report.agentId)?.name ?? "an agent that was deleted";
+const reportOrder = (a: Report, b: Report) => a.ended!.at - b.ended!.at || a.submissionId - b.submissionId;
+const watchOf = (wakes: WakesDoc, report: Report) => Object.values(wakes.watching).find((each) => each.kind === "subchat" && each.submissionId === report.submissionId);
+const finishWatch = (wakes: WakesDoc, watch: Watch, now: number) => {
+	delete wakes.watching[watch.key];
+	wakes.seen[watch.key] = now;
+};
+
+function endedIn(report: Report, outcome: NonNullable<Report["ended"]>["outcome"], list: Report[], now: number) {
+	if (report.ended !== null) return;
+	// Failure's cut-off uses the recorded end order, not the order in which text finishes loading.
+	let at = now;
+	if (report.batch !== null) for (const other of list) {
+		if (other.team === report.team && other.batch === report.batch && other.ended !== null) at = Math.max(at, other.ended.at + 1);
+	}
+	report.ended = { at, outcome };
+}
+
+async function settleLeadEnd(tx: Tx, site: ReportSite | undefined, report: Report, list: Report[], wakes: WakesDoc, now: number,
+	departure?: { batch: string; wake: "all" | "failure" }): Promise<Settled> {
+	const none = { give: false, wake: [] };
+	if (site === undefined) return none;
+	const watch = watchOf(wakes, report);
+	const batchId = departure?.batch ?? report.batch;
+	// A taken or withdrawn member need no longer have a watch. Its surviving siblings still carry the choice.
+	const batch = batchId === null ? [report] : list.filter((each) => each.team === site.team && each.batch === batchId);
+	const choice = departure?.wake ?? watch?.wake ?? (batchId === null ? undefined : batch.map((row) => watchOf(wakes, row)?.wake).find((mode) => mode !== undefined));
+	if (watch === undefined && choice === undefined) return none;
+	const mode = choice ?? (site.project.settings.wakeOnReports ? "each" : "never");
+	const forget = (row: Report, watch: Watch) => {
+		delete row.pending;
+		finishWatch(wakes, watch, now);
+	};
+	const unfinished = (row: Report) => row.pending === undefined && row.delivered === null && watchOf(wakes, row) !== undefined;
+	let ready = [report];
+	if (mode === "all") {
+		if (batch.some((each) => each.ended === null && each.delivered === null && watchOf(wakes, each) !== undefined)) return none;
+		ready = batch.filter((each) => each.ended !== null).sort(reportOrder);
+		if (departure === undefined && watch !== undefined && ready.length > 0 && unfinished(ready.at(-1)!)) return none;
+	} else if (mode === "failure") {
+		ready = batch.filter((each) => each.ended !== null).sort(reportOrder);
+		const failure = ready.find((each) => each.ended!.outcome !== "answered");
+		if (failure === undefined) {
+			if (!batch.some((each) => each.ended === null && each.delivered === null && watchOf(wakes, each) !== undefined)) for (const each of ready) {
+				const ownWatch = watchOf(wakes, each);
+				if (ownWatch !== undefined) forget(each, ownWatch);
+			}
+			return none;
+		}
+		if (departure === undefined && watch !== undefined && report.ended !== null && reportOrder(report, failure) > 0) forget(report, watch);
+		if (unfinished(failure)) return none;
+		ready = ready.filter((each) => reportOrder(each, failure) <= 0);
+	} else {
+		if (watch === undefined || report.delivered !== null || waited.has(report.submissionId)) return none;
+		if (mode === "never") { forget(report, watch); return none; }
+		// A direct end decision without text can describe the wake, but must not consume its watch.
+		if (report.pending === undefined) return { give: false, to: site.conversation, wake: [report.submissionId] };
+	}
+	const queued = new Set(Object.values(wakes.arrived).flatMap((items) => items.map((item) => item.report)));
+	const items: Arrived[] = [];
+	for (const each of ready) {
+		const ownWatch = watchOf(wakes, each);
+		if (ownWatch === undefined || each.pending === undefined || each.delivered !== null || waited.has(each.submissionId)) continue;
+		if (each !== report && (await leadRecipient(site.project.id, each, tx))?.conversation !== site.conversation) continue;
+		if (!queued.has(each.submissionId)) items.push(copy(each.pending));
+		forget(each, ownWatch);
+	}
+	if (items.length === 0) return none;
+	const to = site.conversation;
+	wakes.arrived[to] = [...(wakes.arrived[to] ?? []), ...items].sort((a, b) => a.at - b.at);
+	return { give: false, to, wake: items.map((item) => item.report!) };
+}
 
 /** The line of news for a report not delivered when its run ended (6.4). */
 const newsLine = (report: Report) => `Sub-chat ${report.conversationId} “${report.title}” (${agentName(report)}) ${outcomeWords(report.ended!.outcome)} at ${clock(report.ended!.at)}; not read yet.`;
@@ -251,8 +324,11 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 	const wakes = await tx.doc(Wakes);
 	const now = Date.now();
 
-	const deliver = async (by: "wake" | "wait" | "read", conversationId: number) => {
+	const deliver = async (by: "wake" | "wait" | "read", conversationId: number): Promise<Settled> => {
 		report.delivered = { by, at: now, conversationId };
+		const watch = report.team === undefined ? undefined : watchOf(wakes, report);
+		if (report.team !== undefined) delete report.pending;
+		if (watch !== undefined) finishWatch(wakes, watch, now);
 		// It is not waiting in a wake any more, and is no longer news.
 		for (const [key, list] of Object.entries(wakes.arrived)) {
 			const rest = list.filter((item) => item.report !== submissionId);
@@ -265,25 +341,34 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 			const news = projects.news[projectId];
 			if (news !== undefined && news.some(isNewsOf(report))) projects.news[projectId] = news.filter((each) => !isNewsOf(report)(each));
 		}
+		const batch = report.batch;
+		if (by !== "wake" && watch !== undefined && batch !== null && (watch.wake === "all" || watch.wake === "failure")) {
+			return { ...await settleLeadEnd(tx, lead, report, doc.projects[projectId] as Report[], wakes, now, { batch, wake: watch.wake }), give: true };
+		}
+		return { give: true, wake: [] };
 	};
 
 	if (ask.by === "wait") {
 		if (report.delivered !== null) return { give: ask.again === true && report.delivered.by === "wait" && (lead === undefined || report.delivered.conversationId === ask.conversationId), wake: [] };
-		await deliver("wait", ask.conversationId);
-		return { give: true, wake: [] };
+		return await deliver("wait", ask.conversationId);
 	}
 	if (ask.by === "read") {
 		if (report.delivered !== null || report.ended === null || waited.has(submissionId)) return { give: false, wake: [] };
-		await deliver("read", ask.conversationId);
-		return { give: true, wake: [] };
+		return await deliver("read", ask.conversationId);
 	}
 	if (ask.by === "wake") {
-		if (report.delivered !== null || (await reportPastLimit(tx, projectId, ask.conversationId))) return { give: false, wake: [] };
-		await deliver("wake", ask.conversationId);
-		return { give: true, wake: [] };
+		// Below the top, placement has already checked the receiving lead's next model. Do not veto it on the stored model.
+		if (report.delivered !== null || (report.team === undefined ? await reportPastLimit(tx, projectId, ask.conversationId) : waited.has(submissionId))) return { give: false, wake: [] };
+		return await deliver("wake", ask.conversationId);
 	}
 
 	// The run ended.
+	if (report.team !== undefined) {
+		const list = doc.projects[projectId] as Report[];
+		if (report.ended === null && ask.outcome === undefined) return { give: false, wake: [] };
+		if (ask.outcome !== undefined) endedIn(report, ask.outcome, list, now);
+		return settleLeadEnd(tx, lead, report, list, wakes, now);
+	}
 	if (report.ended === null) {
 		if (ask.outcome === undefined) return { give: false, wake: [] };
 		report.ended = { at: now, outcome: ask.outcome };
@@ -297,9 +382,9 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 	if (report.delivered !== null || waited.has(submissionId)) return { give: false, wake: [] };
 	const list = doc.projects[projectId] as Report[];
 	let give: Report[] = [];
-	const to = report.team === undefined ? watch?.conversationId : lead?.conversation;
+	const to = watch?.conversationId;
 	if (watch !== undefined && to !== undefined && !(await reportPastLimit(tx, projectId, to))) {
-		const project = lead?.project ?? inProject(watch.conversationId);
+		const project = inProject(watch.conversationId);
 		const mode: ReportWake = project === undefined ? "each" : (watch.wake ?? (project.settings.wakeOnReports ? "each" : "never"));
 		const batch = report.batch === null ? [report] : list.filter((each) => each.team === report.team && each.batch === report.batch);
 		if (mode === "each") give = [report];
@@ -472,6 +557,38 @@ function follow(report: Report): void {
 	})();
 }
 
+async function endedLead(report: Report, outcome: NonNullable<Report["ended"]>["outcome"] | undefined, settled?: SettledSubmissionRecord): Promise<void> {
+	const running = engine!;
+	const submissionId = report.submissionId;
+	// A committed end and its still-live watch let startup retry a text lookup interrupted by shutdown.
+	const kept = await running.harness().commit(async (tx) => {
+		const doc = await tx.doc(Reports) as ReportsDoc;
+		const found = locate(doc, submissionId);
+		if (found === undefined) return;
+		const row = found.report;
+		if (outcome !== undefined) endedIn(row, outcome, doc.projects[found.projectId]!, Date.now());
+		if (row.ended === null) return;
+		const prepare = row.delivered === null && !waited.has(submissionId) && watchOf(await tx.doc(Wakes), row) !== undefined;
+		return prepare || row.batch !== null ? { row: copy(row), prepare } : undefined;
+	}, running.context());
+	let to: number | undefined;
+	if (kept !== undefined) {
+		const item = kept.prepare ? (kept.row.pending ?? await arrival(kept.row, settled)) : undefined;
+		to = await commitWakes(async (tx, wakes) => {
+			const row = locate(await tx.doc(Reports) as ReportsDoc, submissionId)?.report;
+			if (row === undefined) return;
+			if (item !== undefined && row.delivered === null && !waited.has(submissionId) && watchOf(wakes, row) !== undefined) row.pending ??= item;
+			return (await settle(tx, submissionId, { by: "end" })).to;
+		});
+	}
+	await reload();
+	const parent = host?.conversations()[String(report.conversationId)]?.parent;
+	if (parent !== undefined) heard(parent);
+	const current = (await teamRecord(report.team!))?.conversation ?? null;
+	if (current !== null && current !== parent) heard(current);
+	if (to !== undefined) wakeUp(to);
+}
+
 /**
  * Run `submissionId` ended (`settled`), or, with no `settled`, something about it changed since it ended (a watch made
  * for it late): `settle` decides, and the wake it asks for is put where wakes.ts hands it over.
@@ -480,6 +597,7 @@ async function ended(submissionId: number, settled?: SettledSubmissionRecord | "
 	const report = reportOf(submissionId);
 	if (report === undefined || engine === undefined) return;
 	const outcome = settled === "again" ? undefined : outcomeOf(settled);
+	if (report.team !== undefined) return endedLead(report, outcome, settled === "again" ? undefined : settled);
 	// The texts a wake may carry, made first: this run's and those of its batch that ended and were not given yet.
 	const texts = new Map<number, Arrived>();
 	const ending = { ...report, ended: report.ended ?? { at: Date.now(), outcome: outcome ?? "failed" } };
@@ -644,7 +762,8 @@ async function chooseWake(projectId: string, chats: number[], when: ReportWake, 
 					: `${chatsWord(ids)} are one batch: you will be woken only if one fails or is stopped, once, with the reports of those that ended before it; the others wait for you unread.`;
 		}
 	})();
-	return { text: [said, ...notes].join(" "), ...(change === undefined ? {} : { change }) };
+	const late = caller?.site.team !== undefined && batch !== null ? ["If a report's text is not ready when the wake is given, that report can wake you separately later."] : [];
+	return { text: [said, ...late, ...notes].join(" "), ...(change === undefined ? {} : { change }) };
 }
 
 /**
@@ -659,21 +778,54 @@ export async function wakeChoicesIn(tx: Tx, submissions: number[]): Promise<({ w
 	});
 }
 
+/** Reconsider the old batch after watches were removed or changed in this transaction. The caller gates flat watches. */
+export async function reportWatchesLeftIn(tx: Tx, wakes: WakesDoc, departed: readonly Watch[]): Promise<number[]> {
+	const doc = await tx.doc(Reports) as ReportsDoc;
+	const targets = new Set<number>();
+	const batches = new Set<string>();
+	for (const watch of departed) {
+		const row = locate(doc, watch.submissionId ?? -1)?.report;
+		if (row?.team === undefined || row.batch !== watch.batch || watchOf(wakes, row) !== undefined) continue;
+		// A cancelled run that has not ended no longer belongs to the batch. Its later failure cannot trigger the old choice.
+		if (row.ended === null) row.batch = null;
+		delete row.pending;
+	}
+	for (const watch of departed) {
+		if (watch.submissionId === undefined || watch.batch === undefined || (watch.wake !== "all" && watch.wake !== "failure")) continue;
+		const found = locate(doc, watch.submissionId);
+		if (found?.report.team === undefined || batches.has(watch.batch)) continue;
+		const site = await leadRecipient(found.projectId, found.report, tx);
+		if (site === undefined) continue;
+		batches.add(watch.batch);
+		const { to } = await settleLeadEnd(tx, site, found.report, doc.projects[found.projectId]!, wakes, Date.now(), { batch: watch.batch, wake: watch.wake });
+		if (to !== undefined) targets.add(to);
+	}
+	return [...targets];
+}
+
 /** Set the waking of runs, in the commit `tx`: what `reports` `wake` does, and the operation `wake.choice` (changes.ts). */
 export async function setWakeChoicesIn(tx: Tx, choices: { submissionId: number; wake: ReportWake | null; batch: string | null }[]): Promise<void> {
 	const wakes = await tx.doc(Wakes);
 	const doc = (await tx.doc(Reports)) as ReportsDoc;
+	const departed: Watch[] = [];
+	const changed: number[] = [];
 	for (const choice of choices) {
 		const stored = Object.values(wakes.watching).find((each) => each.kind === "subchat" && each.submissionId === choice.submissionId);
+		const kept = locate(doc, choice.submissionId)?.report;
 		if (stored !== undefined) {
+			if (kept?.team !== undefined && (kept.batch !== choice.batch || (stored.wake ?? null) !== choice.wake)) {
+				if (stored.batch !== undefined && stored.batch !== choice.batch) departed.push(copy(stored));
+				if (kept.ended !== null && kept.pending !== undefined) changed.push(kept.submissionId);
+			}
 			if (choice.wake === null) delete stored.wake;
 			else stored.wake = choice.wake;
 			if (choice.batch === null) delete stored.batch;
 			else stored.batch = choice.batch;
 		}
-		const kept = locate(doc, choice.submissionId)?.report;
 		if (kept !== undefined) kept.batch = choice.batch;
 	}
+	if (departed.length > 0) await reportWatchesLeftIn(tx, wakes, departed);
+	for (const id of changed) await settle(tx, id, { by: "end" });
 }
 
 // ---- The orchestrator's tool (5.6)
@@ -712,22 +864,38 @@ function reportsTool() {
 			const describe = (report: Report) => `sub-chat ${report.conversationId} “${report.title}” (${agentName(report)})`;
 
 			if (action === "list") {
-				const unread = mine()
-					.filter((each) => each.ended !== null && each.delivered === null)
-					.sort((a, b) => a.ended!.at - b.ended!.at);
-				const runs = mine().filter((each) => each.ended === null);
-				const watches = watchedRuns();
+				const scoped = site.team === undefined ? null : await api.commit(async (tx) => {
+					const now = await currentSite(tx, site.project.id, caller);
+					if (!sameSite(site, now)) return undefined;
+					const library = (await tx.doc(Library)).conversations;
+					const rows = copy(((await tx.doc(Reports)).projects[site.project.id] ?? []).filter((row) => ownsReport(now, row, library)));
+					const wakes = await tx.doc(Wakes);
+					const labels = new Map<number, string>();
+					for (const [origin, items] of Object.entries(wakes.arrived)) for (const item of items) {
+						if (item.report === undefined) continue;
+						labels.set(item.report, item.placementHold?.why === "limit" ? "; wake held by a project limit"
+							: item.placementHold !== undefined || wakes.held[origin] !== undefined || wakes.held[String(caller)] !== undefined ? "; wake held" : "; wake queued");
+					}
+					return { rows, labels, watches: copy(Object.values(wakes.watching)), wakeOnReports: now.project.settings.wakeOnReports };
+				}, context);
+				if (scoped === undefined) return changed();
+				const unread = (scoped?.rows ?? mine()).filter((each) => each.ended !== null && each.delivered === null).sort((a, b) => a.ended!.at - b.ended!.at);
+				const runs = (scoped?.rows ?? mine()).filter((each) => each.ended === null);
+				const watches = scoped?.watches ?? watchedRuns();
 				const lines: string[] = [];
 				if (unread.length > 0) {
 					lines.push(`Reports not read yet (${unread.length}):`);
-					for (const report of unread) lines.push(`- ${capital(describe(report))} ${outcomeWords(report.ended!.outcome)} at ${clock(report.ended!.at)}.`);
+					for (const report of unread) {
+						const state = scoped === null ? "" : scoped.labels.get(report.submissionId) ?? "; no wake queued";
+						lines.push(`- ${capital(describe(report))} ${outcomeWords(report.ended!.outcome)} at ${clock(report.ended!.at)}${state}.`);
+					}
 					lines.push("reports with action read gives them.");
 				} else lines.push("No report is waiting to be read.");
 				if (runs.length > 0) {
 					lines.push("", `Working now (${runs.length}):`);
 					for (const report of runs) {
 						const watch = watches.find((each) => each.submissionId === report.submissionId);
-						const mode = watch === undefined ? undefined : wakeFor(watch);
+						const mode = watch === undefined ? undefined : scoped === null ? wakeFor(watch) : (watch.wake ?? (scoped.wakeOnReports ? "each" : "never"));
 						const others = report.batch === null ? [] : runs.filter((each) => each.batch === report.batch && each !== report).map((each) => each.conversationId);
 						const batch = others.length === 0 ? "" : ` (one batch with ${others.length === 1 ? "sub-chat" : "sub-chats"} ${listed(others)})`;
 						const how =
@@ -745,9 +913,11 @@ function reportsTool() {
 						lines.push(`- ${capital(describe(report))}: ${how}.`);
 					}
 				}
-				const past = await api.commit(async (tx) => await stillHere(tx) ? reportPastLimit(tx, site.project.id, caller) : undefined, context);
-				if (past === undefined) return changed();
-				if (past) lines.push("", "The project is past one of its limits, so no report wakes you now: they wait for you unread.");
+				if (site.team === undefined) {
+					const past = await api.commit(async (tx) => await stillHere(tx) ? reportPastLimit(tx, site.project.id, caller) : undefined, context);
+					if (past === undefined) return changed();
+					if (past) lines.push("", "The project is past one of its limits, so no report wakes you now: they wait for you unread.");
+				}
 				return { output: text(lines.join("\n")), details: { action, unread: unread.length, working: runs.length } };
 			}
 
@@ -824,11 +994,24 @@ export const reports: Feature = (given, running) => {
 		},
 		start: async () => {
 			await reload();
+			const preparedIn = (doc: ReportsDoc) => new Set(Object.values(doc.projects).flatMap((list) => list.filter((row) => row.team !== undefined && row.pending !== undefined).map((row) => row.submissionId)));
+			let prepared = preparedIn(mirror);
 			// A commit by anyone that changes the document (a wake that carried a report, in wakes.ts) is read back.
 			running.harness().observeCommits({
 				advance: ({ changes }) => {
 					const touched = changes.some((one: CommitChange) => (one.type === "document" || one.type === "document.copy") && one.record.kind === "pi2.reports");
 					if (touched) void reload().catch((error) => running.log("could not read the reports again:", error instanceof Error ? error.message : error));
+					// A choice Undo can queue the old batch while the lead is idle, without a tool or run ending to retry it.
+					const reports = changes.find((one) => one.type === "document" && one.kind === "change" && one.record.kind === "pi2.reports");
+					if (reports?.type !== "document" || reports.kind !== "change") return;
+					const before = prepared;
+					prepared = preparedIn(reports.value as ReportsDoc);
+					const wakes = changes.find((one) => one.type === "document" && one.kind === "change" && one.record.kind === "pi2.wakes");
+					if (before.size === 0 || wakes?.type !== "document" || wakes.kind !== "change") return;
+					const targets = Object.entries((wakes.value as WakesDoc).arrived).filter(([, items]) => items.some((item) => item.report !== undefined && before.has(item.report) && !prepared.has(item.report)));
+					if (targets.length > 0) void reloadWakes().then(() => {
+						for (const [id] of targets) wakeUp(Number(id));
+					}).catch((error) => running.log("could not retry a report wake:", error instanceof Error ? error.message : error));
 				},
 				end: () => {},
 			});

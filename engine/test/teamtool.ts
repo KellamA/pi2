@@ -19,6 +19,7 @@ import { checkTeamCallerIn, giveTeamItems, Handoffs, type HandoffsDoc, pruneHand
 	teamCallKey, type TeamCallReceipt, TeamCallReceipts, teamItemText, type TeamListReaders, type TeamWriteArgs } from "../src/teamtool.ts";
 import * as projections from "../src/teamtool.ts";
 import { assembleTeamWake, teamArrival, teamWakeId } from "../src/teamwake.ts";
+import { projectTeamWakePart } from "../src/teamwakefordevice.ts";
 import { arriveIn, wakeMarker, Wakes, type Arrived } from "../src/wakes.ts";
 
 const contextTask = defineTask({
@@ -1095,6 +1096,138 @@ const eventDoc = (rows: projections.Handoff[] = [eventHandoff]): HandoffsDoc => 
 	m3: { ...eventMessages[1]!, from: lead, to: root.team, projectId: root.team, handoff: "h1" },
 } });
 const retention = 30 * 86_400_000, eventNow = retention + 10;
+
+const wakeProject = "p-00000000-0000-0000-0000-000000000001";
+const foreignWakeProject = "p-00000000-0000-0000-0000-000000000002";
+const wakeTop = { ...root, team: wakeProject };
+const wakeSees = (target: DeviceTarget) => "team" in target && target.projectId === wakeProject &&
+	(target.team === wakeProject || target.team === lead.team);
+
+await test("visible shapes are explicit and retain the given body, not a later body", () => store(async ({ commit, task, write, doc }) => {
+	const taskId = await task();
+	const down = { ...opening, projectId: wakeProject, from: wakeTop };
+	const up = { ...report, projectId: wakeProject, to: wakeProject };
+	const opened = await write(taskId, down);
+	const handoff = opened.handoff!;
+	const asked = await write(taskId, { ...follow, projectId: wakeProject, from: { ...wakeTop, callId: "ask" }, handoff, text: "Linked ask" });
+	const reported = await write(taskId, { ...up, handoff, outcome: "blocked" });
+	const cancelled = await write(taskId, { ...follow, kind: "cancel", projectId: wakeProject, from: { ...wakeTop, callId: "cancel" }, handoff });
+	const informed = await write(taskId, { ...down, from: { ...wakeTop, callId: "inform" }, inform: true, text: "I" });
+	const body = "R".repeat(20_000);
+	const unasked = await write(taskId, { ...up, from: { ...lead, callId: "unasked" }, handoff: undefined, text: body });
+	const ids = [opened, asked, reported, cancelled, informed, unasked].map(({ message }) => message);
+	await commit(async (tx) => {
+		const { messages } = await tx.doc(Handoffs);
+		for (const id of ids) {
+			const row = messages[id]!;
+			row.given = { by: "wake", at: 2, conversationId: row.to === wakeProject ? root.conversationId : lead.conversationId };
+		}
+	}, context);
+	const given = (await doc())!;
+	const receipts = ids.map((id) => {
+		const message = given.messages[id]!;
+		return { message, handoff: message.handoff === null ? undefined : given.handoffs[message.handoff], sender: "Lead" };
+	});
+	const parts = assembleTeamWake(receipts.map(({ message }) => ({ ...teamArrival(message), at: message.at })), receipts);
+	await commit(async (tx) => {
+		const { messages, handoffs } = await tx.doc(Handoffs);
+		messages[informed.message]!.text = "Later inform";
+		messages[unasked.message]!.text = "Later report";
+		handoffs[handoff]!.title = "Later title";
+	}, context);
+	const committed = await doc();
+	assert.deepEqual(parts.map(({ team }) => projectTeamWakePart(Object.freeze({ ...team,
+		to: "not a wire field", title: "private", refs: [leadRef], given: { conversationId: 99 }, extra: { secret: "not sent" },
+	}), committed, wakeSees)), [
+		{ message: opened.message, kind: "message", from: wakeProject, handoff },
+		{ message: asked.message, kind: "ask", from: wakeProject, handoff },
+		{ message: reported.message, kind: "report", from: lead.team, handoff, outcome: "blocked" },
+		{ message: cancelled.message, kind: "cancel", from: wakeProject, handoff },
+		{ message: informed.message, kind: "message", from: wakeProject, handoff: null, text: "I" },
+		{ message: unasked.message, kind: "report", from: lead.team, handoff: null, text: body },
+	]);
+	const withoutBody = { message: informed.message, kind: "message", from: wakeProject, handoff: null };
+	assert.deepEqual(projectTeamWakePart(withoutBody, committed, wakeSees), withoutBody);
+	for (const text of [null, 42, "", body + "R"]) {
+		assert.equal(projectTeamWakePart({ ...withoutBody, text }, committed, wakeSees), undefined);
+	}
+}));
+
+function wakeLinkFixture() {
+	const link = { ...eventHandoff, projectId: wakeProject, from: wakeProject };
+	const doc = eventDoc([link]);
+	const row = doc.messages.m2 = { ...doc.messages.m2!, from: wakeTop, projectId: wakeProject, given: { ...eventGiven, by: "wake" } };
+	const value = { message: row.id, kind: row.kind, from: row.from.team, handoff: row.handoff };
+	return { doc, row, link, value };
+}
+
+await test("hidden sender or recipient and missing/foreign message or hand-off omit slot", () => {
+	const { doc, row, link, value } = wakeLinkFixture();
+	assert.deepEqual(projectTeamWakePart(value, doc, wakeSees), value);
+	for (const hidden of [value.from, row.to]) {
+		const sees = (target: DeviceTarget) => wakeSees(target) && "team" in target && target.team !== hidden;
+		assert.equal(projectTeamWakePart(value, doc, sees), undefined, hidden);
+	}
+	assert.equal(projectTeamWakePart(value, doc, () => { throw new Error("unreadable teams"); }), undefined);
+	const damagedViews: Record<string, HandoffsDoc | undefined> = {
+		unreadable: undefined,
+		prunedMessage: { ...doc, messages: {} },
+		inheritedMessage: { ...doc, messages: Object.create(doc.messages) },
+		wrongMessageId: { ...doc, messages: { m2: { ...row, id: "m3" } } },
+		foreignMessage: { ...doc, messages: { m2: { ...row, projectId: foreignWakeProject } } },
+		wrongSender: { ...doc, messages: { m2: { ...row, from: lead } } },
+		prunedHandoff: { ...doc, handoffs: {} },
+		wrongHandoffId: { ...doc, handoffs: { h1: { ...link, id: "h2" } } },
+		foreignHandoff: { ...doc, handoffs: { h1: { ...link, projectId: foreignWakeProject } } },
+		prunedThread: { ...doc, handoffs: { h1: { ...link, thread: ["m3"] } } },
+		wrongThread: { ...doc, handoffs: { h1: { ...link, thread: ["m3", "m2"] } } },
+		wrongDirection: { ...doc, handoffs: { h1: { ...link, from: link.to, to: link.from } } },
+	};
+	for (const [why, damaged] of Object.entries(damagedViews)) assert.equal(projectTeamWakePart(value, damaged, wakeSees), undefined, why);
+
+	// Matching a key in a damaged store still does not make its id safe to emit.
+	for (const message of ["m02", "m2\n", "m9007199254740992"]) {
+		const damaged = { ...doc, messages: { [message]: { ...row, id: message } }, handoffs: { h1: { ...link, thread: [message] } } };
+		assert.equal(projectTeamWakePart({ ...value, message }, damaged, wakeSees), undefined, JSON.stringify(message));
+	}
+	for (const handoff of ["h01", "h1\n", "h1000000000000000"]) {
+		const damaged = { ...doc, messages: { m2: { ...row, handoff } }, handoffs: { [handoff]: { ...link, id: handoff } } };
+		assert.equal(projectTeamWakePart({ ...value, handoff }, damaged, wakeSees), undefined, JSON.stringify(handoff));
+	}
+	for (const bad of [null, [value], Object.create(value), { ...value, kind: "ask" }, { ...value, handoff: null }, { ...value, text: "No linked body" }]) {
+		assert.equal(projectTeamWakePart(bad, doc, wakeSees), undefined);
+	}
+	for (const change of [{ kind: "other" }, { kind: "ask", handoff: null }, { kind: "cancel", handoff: null },
+		{ handoff: undefined }, { outcome: "done" }]) {
+		const damaged = { ...doc, messages: { m2: { ...row, ...change } } } as HandoffsDoc;
+		assert.equal(projectTeamWakePart({ ...value, ...change }, damaged, wakeSees), undefined);
+	}
+	const childToChild = { ...link, from: apiTeam, to: webTeam, projectId: foreignWakeProject };
+	const site = { ...doc, messages: { m2: { ...row, from: lead, to: webTeam, projectId: foreignWakeProject } }, handoffs: { h1: childToChild } };
+	const candidate = { ...value, from: apiTeam };
+	const sees = (target: DeviceTarget) => "team" in target && (target.team === apiTeam ||
+		(target.team === webTeam && (target.projectId === undefined || target.projectId === wakeProject)));
+	assert.deepEqual(projectTeamWakePart(candidate, site, () => true), candidate);
+	assert.equal(projectTeamWakePart(candidate, site, sees), undefined, "a child resolved only in another project");
+});
+
+await test("read receipt and person-only report cannot project", () => {
+	const { doc, row, value } = wakeLinkFixture();
+	assert.deepEqual(projectTeamWakePart(value, doc, wakeSees), value);
+	for (const given of [eventGiven, null, { ...eventGiven, by: "wake" as const, conversationId: 0 },
+		{ ...eventGiven, by: "wake" as const, at: NaN }]) {
+		assert.equal(projectTeamWakePart(value, { ...doc, messages: { m2: { ...row, given } } }, wakeSees), undefined);
+	}
+	const unasked = { ...row, kind: "report" as const, handoff: null, from: lead, to: wakeProject };
+	const reportPart = { message: row.id, kind: "report", from: lead.team, handoff: null, text: "Attributed report" };
+	assert.deepEqual(projectTeamWakePart(reportPart, { ...doc, messages: { m2: unasked } }, wakeSees), reportPart);
+	const person = { ...unasked, to: "person" };
+	assert.equal(projectTeamWakePart(reportPart, { ...doc, messages: { m2: person } }, () => true), undefined);
+	for (const [outcome, committed] of [["done", "blocked"], [undefined, "blocked"], ["blocked", undefined], ["unknown", "unknown"]] as const) {
+		const reportDoc = { ...doc, messages: { m2: { ...unasked, outcome: committed } } } as HandoffsDoc;
+		assert.equal(projectTeamWakePart({ ...reportPart, outcome }, reportDoc, wakeSees), undefined);
+	}
+});
 
 await test("Mac hand-off rows keep thread order but don't project messages from another project or hand-off", () => {
 	const [first, second] = eventMessages;

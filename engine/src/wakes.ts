@@ -24,7 +24,7 @@ import { type Host, subChatResult } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { answerGoesTo } from "./orchestrator.ts";
 import { addNews, allProjects, type LimitReading, Projects, projectOf } from "./projects.ts";
-import { latestReport, type ReportWake, reportOf, reportWatched, settle, unreadReports, wakeFor } from "./reports.ts";
+import { latestReport, type ReportWake, reportOf, reportWatched, reportWatchesLeftIn, settle, unreadReports, wakeFor } from "./reports.ts";
 import { Library, type Meta } from "./state.ts";
 import { subChatActivity } from "./subchats.ts";
 import { STANDING_UNREADABLE, storedProjectTeamsIn, Teams } from "./teams.ts";
@@ -485,9 +485,16 @@ export async function nextSubChats(conversationId: number, chats: number[] | und
 			const loose = unread.filter((item) => !list.some((each) => each.report === item.report));
 			if (mine.length === 0 && loose.length === 0) return [];
 			const given: Arrived[] = [];
+			let siblings: Set<number> | undefined;
 			// A report is given only if `settle` says so, and taken from wherever it waits.
-			for (const item of [...mine, ...loose]) if (item.report === undefined || (await settle(tx, item.report, { by: "wait", conversationId })).give) given.push(item);
-			const rest = (doc.arrived[String(conversationId)] ?? []).filter((item) => !wanted(item));
+			for (const item of [...mine, ...loose]) {
+				if (item.report === undefined) { given.push(item); continue; }
+				const settled = await settle(tx, item.report, { by: "wait", conversationId });
+				if (settled.give) given.push(item);
+				for (const id of settled.wake) (siblings ??= new Set()).add(id);
+			}
+			// An untargeted wait also matches the siblings this commit just queued; it has not taken those.
+			const rest = (doc.arrived[String(conversationId)] ?? []).filter((item) => !wanted(item) || (item.report !== undefined && siblings?.has(item.report)));
 			if (rest.length === 0) delete doc.arrived[String(conversationId)];
 			else doc.arrived[String(conversationId)] = rest;
 			if (loose.length > 0) given.sort((a, b) => a.at - b.at);
@@ -948,7 +955,8 @@ async function letGoLegacy(id: number, why: "archived" | "deleted", change: <T>(
 
 /** The person stopped a conversation's agent, or turned waking off for one thing: `cancel` names what. */
 async function cancel(id: number, key: string | undefined): Promise<void> {
-	const dropped = await change((doc) => {
+	let targets: number[] = [];
+	const dropped = await commitWakes((tx, doc) => {
 		const watches = Object.values(doc.watching).filter((each) => each.conversationId === id && (key === undefined || each.key === key));
 		for (const each of watches) {
 			delete doc.watching[each.key];
@@ -959,9 +967,14 @@ async function cancel(id: number, key: string | undefined): Promise<void> {
 		const rest = arrived.filter((item) => !taken.includes(item));
 		if (rest.length === 0) delete doc.arrived[String(id)];
 		else doc.arrived[String(id)] = rest;
-		return [...taken.map((item) => item.label), ...watches.map((each) => each.label)];
+		const labels = [...taken.map((item) => item.label), ...watches.map((each) => each.label)];
+		// The report is kept before its watch is made. The mirror gates the extra document reads; the hook checks committed standing.
+		const departed = watches.filter((watch) => watch.batch !== undefined && reportOf(watch.submissionId)?.team !== undefined);
+		if (departed.length === 0) return labels;
+		return reportWatchesLeftIn(tx, doc, departed).then((to) => { targets = to; return labels; });
 	});
 	if (dropped.length > 0) await note(id, { cancelled: dropped });
+	for (const target of targets) wakeUp(target);
 }
 
 /** What the transcript shows for a `WAKE_ENTRY`: "pi² woke the agent: sub-chat 12 “Fix login” answered". */

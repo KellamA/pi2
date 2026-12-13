@@ -981,9 +981,10 @@ async function newSubChat(tx: Tx, project: Project, target: AgentProfile, agent:
 }
 
 /** The branch named for a piece of work (#596): `work-12-tidy-the-login`, or `work-12` when its title has no words. */
-export function branchForWork(item: Pick<WorkItem, "id" | "title">): string {
+export function branchForWork(item: Pick<WorkItem, "id" | "title">, listNamespace?: string): string {
 	const slug = branchSlug(item.title);
-	return slug === "" ? `work-${item.id}` : `work-${item.id}-${slug}`;
+	const number = listNamespace === undefined ? `work-${item.id}` : `work-${listNamespace}-${item.id}`;
+	return slug === "" ? number : `${number}-${slug}`;
 }
 
 /** `worktree` and `from` of an assignment, checked as `delegate` checks them (#596). */
