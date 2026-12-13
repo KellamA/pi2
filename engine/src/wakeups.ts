@@ -304,6 +304,32 @@ export function freshDeviceTeams(projects: unknown): boolean {
 
 const answersIn = (view: Readonly<TeamsEvent>) => Object.values(view.projects).some(({ answered }) => Array.isArray(answered) && answered.length > 0);
 
+/**
+ * What the Mac's own answered history is now, as a digest only that reader can make, and when it next changes by itself
+ * (the oldest answer ageing out): read in the refresh's commit, at its clock. An absent digest is no history. Nothing of
+ * it is stored in the views, given to a device or put in an event: a changed digest only sends the shared `teams` event
+ * once, so that the Mac's app reads `teams.list` again.
+ */
+export type MacHistoryRead = (tx: Tx, now: number) => Promise<{ digest?: string; next?: number }>;
+let macHistory: MacHistoryRead | undefined;
+/** Dormant until a reader is wired; one at a time. */
+export function wireMacHistory(read: MacHistoryRead): () => void {
+	if (macHistory !== undefined) throw new Error("The Mac's history reader is wired already: one piece owns it.");
+	macHistory = read;
+	return () => { if (macHistory === read) macHistory = undefined; };
+}
+/** A malformed answer fails the whole read, as any read of the views does; a deadline not strictly later is none. */
+async function macHistoryIn(tx: Tx, now: number): Promise<{ digest?: string; next?: number }> {
+	const read = macHistory;
+	if (read === undefined) return {};
+	const answer: unknown = await read(tx, now);
+	if (answer === null || typeof answer !== "object") throw new Error("The Mac's history reader gave no answer.");
+	const { digest, next } = answer as { digest?: unknown; next?: unknown };
+	if (digest !== undefined && typeof digest !== "string") throw new Error("The Mac's history reader gave no digest.");
+	return { ...(digest === undefined ? {} : { digest }),
+		...(typeof next === "number" && Number.isFinite(next) && next > now ? { next } : {}) };
+}
+
 export async function wakeViewer(client?: Client): Promise<TeamsViewer> {
 	if (client?.device !== undefined) return "device";
 	return client !== undefined && (await mayAnswer(client)).allowed ? "mac" : "socket";
@@ -327,11 +353,13 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 	};
 	let views: WakeViews | undefined, kept: Readonly<WakeupsDoc> | undefined, seen = 0;
 	let serialized: string | undefined, wakesLine: string | undefined, refreshQueued = false;
-	let announceTeams: (() => void) | undefined;
-	function publish(next: WakeViews | undefined, legacyWakes?: ReturnType<typeof wakesEventOf>) {
+	// The Mac's history as last read (private, never published), and when it next ages out.
+	let macDigest: string | undefined, historyNext: number | undefined;
+	let announceTeams: ((force?: boolean) => void) | undefined;
+	function publish(next: WakeViews | undefined, legacyWakes?: ReturnType<typeof wakesEventOf>, force = false) {
 		committedViews = next;
 		delivery?.publish(next);
-		announceTeams?.();
+		announceTeams?.(force);
 		const event = next?.wakes ?? legacyWakes;
 		if (event === undefined || (next === undefined && wakesLine === undefined)) return;
 		const line = next === undefined ? undefined : JSON.stringify(event);
@@ -355,7 +383,8 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 	const arm = () => {
 		clearTimeout(timer);
 		if (!ready || stopped || previewOff) return;
-		let at = views?.next ?? Infinity;
+		// Reaching the history's deadline only reads again: tick dispatches nothing that is not due by itself.
+		let at = Math.min(views?.next ?? Infinity, historyNext ?? Infinity);
 		if (views !== undefined) for (const wake of Object.values(kept?.items ?? {})) {
 			if (wake.on && wake.allowed && wake.nextRunAt !== null && !dispatching.has(wake.id) && wakeKind(wake.kind)) at = Math.min(at, Math.max(wake.nextRunAt, retry.get(wake.id) ?? 0));
 		}
@@ -365,33 +394,45 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 		const version = ++seen, proof = freshDevice;
 		try {
 			const hasStore = await snapshot() !== undefined;
-			const read = await commit<{ preview: boolean; next?: WakeViews; doc?: Readonly<WakeupsDoc>; legacyWakes?: ReturnType<typeof wakesEventOf> }>(async (tx) => {
+			type Read = { preview: boolean; next?: WakeViews; doc?: Readonly<WakeupsDoc>; legacyWakes?: ReturnType<typeof wakesEventOf>; history?: { digest?: string; next?: number } };
+			const read = await commit<Read>(async (tx) => {
 				const preview = (await storedProjectTeamsIn(tx, "")).preview;
 				const now = clock();
-				const legacy = async () => ({ preview, legacyWakes: wakesLine === undefined ? undefined : wakesEventOf(await tx.doc(Wakes), now) });
+				const legacy = async (history?: Read["history"]) => ({ preview, history, legacyWakes: wakesLine === undefined ? undefined : wakesEventOf(await tx.doc(Wakes), now) });
 				if (!preview) return legacy();
 				const doc = hasStore ? copy(await tx.doc(Wakeups)) : undefined;
 				const built = await wakeViewsIn(tx, now, hasStore, undefined, false);
-				if (built === undefined) return legacy();
+				// Never from teams.list: only this read, with the preview and the views, at the same clock.
+				const history = await macHistoryIn(tx, now);
+				if (built === undefined) return legacy(history);
 				const { mac: _, ...next } = built;
-				return { preview, next, doc };
+				return { preview, next, doc, history };
 			});
 			if (version !== seen || stopped) return;
 			previewOff = !read.preview;
 			views = read.next;
 			kept = read.doc;
+			// Off, there is no history to follow; on again, a digest read is new to the Mac only if it differs from none.
+			const digest = read.history?.digest;
+			const force = read.preview && digest !== macDigest;
+			macDigest = digest;
+			historyNext = read.history?.next;
 			// An unchanged timestamp for the next expiry is not wire data.
 			const line = JSON.stringify(views === undefined ? null : { ...views, next: undefined });
 			if (line !== serialized) {
 				serialized = line;
 				// Before publishing, so that what the delivery sends at once already holds.
 				if (views !== undefined) prove(proof, views.device.projects);
-				publish(views, read.legacyWakes);
-			} else if (committedViews !== undefined && !freshDevice.has(committedViews.device.projects)) {
-				// The same rows read fresh again: the committed view holds once more. Only the device's delivery is told, and
-				// only when there is answered history whose sending depended on it.
-				prove(proof, committedViews.device.projects);
-				if (freshDevice.has(committedViews.device.projects) && answersIn(committedViews.device)) delivery?.publish(committedViews);
+				publish(views, read.legacyWakes, force);
+			} else {
+				if (committedViews !== undefined && !freshDevice.has(committedViews.device.projects)) {
+					// The same rows read fresh again: the committed view holds once more. Only the device's delivery is told, and
+					// only when there is answered history whose sending depended on it.
+					prove(proof, committedViews.device.projects);
+					if (freshDevice.has(committedViews.device.projects) && answersIn(committedViews.device)) delivery?.publish(committedViews);
+				}
+				// Only the Mac's history changed: the shared event, the same for everyone, sent once so the Mac reads again.
+				if (force) announceTeams?.(true);
 			}
 			arm();
 		} catch {
@@ -401,6 +442,8 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			kept = undefined;
 			serialized = undefined;
 			committedViews = undefined;
+			// The digest is kept: the next good read is compared with what was last known.
+			historyNext = undefined;
 			delivery?.invalidate?.();
 			clearTimeout(timer);
 			engine.log("Could not read the wake-up views.");
@@ -455,6 +498,7 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 					clearTimeout(timer);
 					views = kept = undefined;
 					serialized = undefined;
+					macDigest = historyNext = undefined;
 					publish(undefined);
 					void refresh();
 				},
@@ -498,6 +542,7 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			broadcastWatchers.delete(legacyWake);
 			clearTimeout(timer);
 			committedViews = views = undefined;
+			macDigest = historyNext = undefined;
 			delivery?.invalidate?.();
 			await runner.stop();
 		},
