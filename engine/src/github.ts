@@ -1411,8 +1411,11 @@ async function afterConfirmed<T>(writing: GithubListWriting, unrecorded: string,
  * or resume run again: the shared parse of the whole issue under `intents`, the deciding commit's own ledger, with the
  * one row that parse proves this call's step posted left out, as `beforeFinish` leaves out its Done. It goes only when
  * its intent is this call's comment of `role` on this issue by `by`, and the comment still holds exactly the text the
- * intent posted: one changed since, even at its own address, is read as every read reads it. A comment is never left
- * out for the marker it carries first. Rows go after the parse, never comments before it, so nothing left out can make
+ * intent posted: one changed since, even at its own address, is read as every read reads it. With no address recorded
+ * (an older record, or an answer lost), the parse proved it by its text as P1 compares texts (`normalText`), so a
+ * comment GitHub holds with other line ends or space around it is that text too, and goes (N3a of #1639's review): kept,
+ * it would be counted beside the note as posted. A comment is never left out for the marker it carries first. Rows go
+ * after the parse, never comments before it, so nothing left out can make
  * another comment proved: a comment quoting this call's marker ahead of its own (a real take among them), a copy, and
  * copies too alike to tell apart keep exactly what every read gives them, which grants an unproved copy no holder. The
  * person's own action, with no call, has posted nothing of its own before its one invocation reads the issue.
@@ -1420,7 +1423,10 @@ async function afterConfirmed<T>(writing: GithubListWriting, unrecorded: string,
 function withoutOwnComment(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): WorkItem {
 	const own = ownCommentIntent(site, issue, intents, call, step, role, by), comments = issue.comments ?? [];
 	if (own === undefined) return issueItem(issue, intents);
-	return itemOf(issue, intents, (row, at) => row.intent === own && comments[at]?.body === own.args.body);
+	const recorded = (own.result as { url?: unknown } | null | undefined)?.url, posted = own.args.body as string;
+	const addressed = typeof recorded === "string" && recorded !== "";
+	const asPosted = (body: string | undefined) => body === posted || (!addressed && typeof body === "string" && normalText(body) === normalText(posted));
+	return itemOf(issue, intents, (row, at) => row.intent === own && asPosted(comments[at]?.body));
 }
 
 /** This call's own intent of `step` in `intents`, if it is its comment of `role` on this issue by `by` (withoutOwnComment). */

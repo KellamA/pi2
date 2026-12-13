@@ -5604,9 +5604,72 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual([sent(from), labelsOf()], [[labelled(["blocked"], ["in progress"])], ["bug", "agent", "tier 3", "blocked"]], "the reason is not posted again; the state is changed once");
 			step("a note, wait or block run again whose comment lost its marker at its recorded address stages the person's comment as theirs, once, with no note in its old words, no credit and no holder");
 
+			// A note or a reason GitHub took whose record has no address (an older record, or an answer lost), that GitHub holds with
+			// other line ends or space around it (N3a of #1639's review): the shared parse proves it this call's by its one text as
+			// P1 compares texts (`normalText`), so it is left out as the comment as posted is, and staged and kept once, in the
+			// words posted, with the transition checked against the issue before it. Copies of it, alike, still prove nothing.
+			const crlf = (body: string) => `${body.replace(/\n/g, "\r\n")}\r\n`, spaced = (body: string) => `${body}\n  \n`;
+			const reshape = (body: string, to: (body: string) => string) => changeStandIn((whole) => { issueOf(whole).comments.find((one: { body: string }) => one.body === body).body = to(body); });
+			const addressless = (id: string) => seedLedger((entry) => { delete entry.intents[id]!.result; });
+			const [shapedNote, lostNote, shapedWait, shapedBlock] = [await newTask(), await newTask(), await newTask(), await newTask()];
+			const shapedId = intentId("own-note-shaped", "note"), shapedPosted = noteBody("own-note-shaped"), shapedRun = { task: shapedNote, seed: "own-note-shaped" };
+			reset("in progress");
+			out = await runs([{ ...shapedRun, failApplied: true }]);
+			assert.equal(out[0]!.refused, "not public: staging failed");
+			await addressless(shapedId);
+			reshape(shapedPosted, crlf);
+			// Two copies, the one as GitHub has it and the other as posted, cannot be told apart: neither is left out, as before.
+			assert.deepEqual(await probe(shapedRun, (whole) => { issueOf(whole).comments.push({ body: shapedPosted, createdAt: "2026-01-06T00:00:00Z", url: address(7501) }); }),
+				[person("A checked note"), person("A checked note"), agent("A checked note")], "copies alike stay the person's");
+			from = calls().length;
+			out = await runs([shapedRun, shapedRun]);
+			assert.deepEqual(out.map(({ notes, staged, receipt: kept, seen }) => [notes, staged, kept?.notes, seen.at(-1)]), [
+				[[agent("A checked note")], 1, 1, `applied:${bList}:7:1`],
+				[[agent("A checked note")], 0, 1, "check"]], "its one note, other line ends and all, counted once in what is staged and kept");
+			assert.deepEqual([sent(from), (await bEntry())!.intents[shapedId]!.args.body], [[], shapedPosted], "nothing posted again, and the record keeps the words posted");
+
+			// Its answer lost: the decision reads the write still pending, with no address, and the call run again looks for it
+			// by the same proof, never posting it again.
+			const lostId = intentId("own-note-shaped-lost", "note"), lostPosted = noteBody("own-note-shaped-lost"), lostShapedRun = { task: lostNote, seed: "own-note-shaped-lost" };
+			reset("in progress");
+			out = await runs([{ ...lostShapedRun, after: { on: "comment" } }]);
+			assert.match(String(out[0]!.refused), /the answer was lost/);
+			assert.equal((await bEntry())!.intents[lostId]!.state, "pending");
+			reshape(lostPosted, spaced);
+			from = calls().length;
+			out = await runs([lostShapedRun]);
+			assert.deepEqual(out.map(({ notes, staged, receipt: kept }) => [notes, staged, kept?.notes]), [[[agent("A checked note")], 1, 1]], "found once, staged once");
+			assert.deepEqual([sent(from), (await bEntry())!.intents[lostId]!.state], [[], "done"], "looked for, never posted again");
+
+			// A wait whose reason and state GitHub both took, and a block whose state was refused after its reason: each reason
+			// once, the state changed once, and the hold the transition is checked against the take's, as before the reason.
+			const shapedWaitPosted = reasonBody("own-reason-shaped", "Waiting", "Held"), shapedWaitRun = { task: shapedWait, seed: "own-reason-shaped", op: "wait", args: { text: "Held" } };
+			reset("in progress");
+			out = await runs([{ ...shapedWaitRun, failApplied: true }]);
+			assert.equal(out[0]!.refused, tookBoth);
+			await addressless(intentId("own-reason-shaped", "pause"));
+			reshape(shapedWaitPosted, crlf);
+			from = calls().length;
+			out = await runs([shapedWaitRun, shapedWaitRun]);
+			assert.deepEqual(out, [
+				{ id: 7, state: "waiting", holder: "worker-b", notes: [agent("Held")], seen: [...checks(3), `applied:${bList}:7:in_progress>waiting:1:worker-b`], staged: 1, receipt: receipt("waiting", 1) },
+				{ id: 7, state: "waiting", holder: "worker-b", notes: [agent("Held")], seen: checks(1), staged: 0, receipt: receipt("waiting", 1) }], "its reason once");
+			assert.deepEqual(sent(from), [], "nothing sent again");
+			const shapedBlockPosted = reasonBody("own-reason-shaped-block", "Blocked", "Stuck"), shapedBlockRun = { task: shapedBlock, seed: "own-reason-shaped-block", op: "block", args: { text: "Stuck" } };
+			reset("in progress");
+			out = await runs([{ ...shapedBlockRun, deny: 5 }]);
+			assert.equal(out[0]!.refused, "GitHub took the reason on #7, and its state may not have changed. Check the issue before trying again.");
+			await addressless(intentId("own-reason-shaped-block", "pause"));
+			reshape(shapedBlockPosted, spaced);
+			from = calls().length;
+			out = await runs([shapedBlockRun]);
+			assert.deepEqual(out, [{ id: 7, state: "blocked", holder: "worker-b", notes: [agent("Stuck")], seen: [...checks(5), `applied:${bList}:7:in_progress>blocked:1:worker-b`], staged: 1, receipt: receipt("blocked", 1) }]);
+			assert.deepEqual([sent(from), labelsOf()], [[labelled(["blocked"], ["in progress"])], ["bug", "agent", "tier 3", "blocked"]], "the reason is not posted again; the state is changed once");
+			step("a note, wait or block run again whose comment GitHub took with no address recorded, held with other line ends or space around it, counts it once, sending nothing twice");
+
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
-			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] === "comment").length, 11, "each comment posted once");
+			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] === "comment").length, 15, "each comment posted once");
 		}
 
 		{
