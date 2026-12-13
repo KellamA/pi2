@@ -3385,7 +3385,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels };
 
 type ReconcileMode = "active" | "observation";
 
@@ -3600,8 +3600,10 @@ function labelWant(want: unknown): LabelWant {
  * `labels:<name>`: "changed" once GitHub confirmed this call's change, now or as the call recorded it before;
  * "unchanged" when no claim was found and the issue already reads as asked, with nothing admitted or written.
  * `after`, the caller's (P4d2), is the change's own step's hook, observed or sent, which tells it what GitHub may hold.
+ * `vet`, the caller's (P4d6), is given the issue this invocation read for a change not claimed, before any no-op or
+ * delta is made from it: what it throws stops the change with nothing admitted, so the read it passed is the one decided from.
  */
-async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, name: string, number: number, want: unknown, after?: StepHooks["after"]): Promise<"changed" | "unchanged"> {
+async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, name: string, number: number, want: unknown, after?: StepHooks["after"], vet?: (issue: GhIssue) => Promise<void>): Promise<"changed" | "unchanged"> {
 	const asked = labelWant(want);
 	if (typeof name !== "string" || !LABELS_NAME.test(name)) throw new TypeError("A label change needs a step name of its own.");
 	if (!Number.isSafeInteger(number) || number < 1) throw unknownItem(Number(number));
@@ -3617,6 +3619,7 @@ async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, nam
 		return "changed";
 	}
 	const issue = await checkedIssue(site, number);
+	await vet?.(issue);
 	// Only a whole answer tells what the issue has: a status label past gh's first page could make a false no-op or delta.
 	const have = checkedLabelNames(issue.labels);
 	if (have === undefined) throw new GhOutputError("GitHub did not give the issue's labels whole: pi² changes them only when it can read them all.");
@@ -3923,6 +3926,91 @@ async function checkedClosingComment(site: GithubListSite, id: number | null, by
 	}
 }
 
+// ---- A finish or a close on a checked list, its status labels (P4d6 of #1377): inert, private, no caller
+//
+// The flat path's second step of a finish or a close, after its comment and nothing after it: no close, no staging, no
+// receipt, and no backend action, which still refuses both.
+// - After the comment alone. P4d5 (`checkedClosingComment`) decides and posts or observes the comment first, from one
+//   copy of what was asked and who asks, made before any check; anything it refuses is refused as it said it. Only once
+//   GitHub confirmed the comment are the labels looked at, through the step P4d5 answers, so every admission and
+//   dispatch proves the owner's role and the list's binding again, live, and the issue's number is the one P4d5 bound.
+// - The status labels alone (`checkedLabelsChanged`, the step `labels:closed`), asked as P4d3 reads them back: the
+//   state done or dropped, as asked, the tier unchanged, nothing extra. A closed state has no status label, so nothing
+//   is added and no label is ever made; the tier, `agent` and every name pi² does not keep stay as they are.
+// - A new change is vetted on the very read it is decided from, before any no-op or delta (`vet`), in one commit under
+//   that commit's ledger (`ledgerIn`): this call's own comment, exactly as recorded, and nothing claiming after it
+//   (`closingEvidence`, with the comment claimed); the item before it as P4d5 decided it, the same state and holder; or,
+//   closed since, closed as asked, never for another reason or one GitHub gave as neither. A call proves its comment by
+//   its own ids (`closingOwnOf`); the person's action, which has no task, by the ids its one invocation recorded the
+//   comment under, read back through its own step, never a call or a task made up for it. Anything else stops with
+//   nothing admitted.
+// - Claimed already, the change is only observed through its record, never sent again (P4c3); a closing whose close was
+//   claimed with no labels claimed found them as asked then, so no labels step runs after its state.
+// - Once the comment is confirmed, a failure says what GitHub may hold of the labels, in fixed words alone (`closedPartly`).
+
+/** What a checked closing's labels answer: P4d5's, the labels' outcome, and the step to go on with. */
+type ClosingUnlabelled = Readonly<{ kind: "fresh" | "own"; before: WorkItem; claims: ClosingClaims; labels: "changed" | "unchanged"; step: CheckedStep }>;
+
+/** The status labels of a checked finish or close taken off (P4d6), after its comment, as the model above says, and nothing after them. */
+async function checkedClosingLabels(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<ClosingUnlabelled> {
+	const given = (typeof asked === "object" && asked !== null ? asked : {}) as Record<string, unknown>;
+	const wanted = Object.freeze({ action: given.action, as: given.as, text: given.text }) as ClosingAsked, who = copy(by);
+	const call = writing.call;
+	const commented = await checkedClosingComment(site, id, who, wanted, writing);
+	const decided = copy(commented.before), number = decided.id;
+	let labels: Held = commented.claims.labels ? "may" : "none";
+	const answer = (outcome: "changed" | "unchanged") => Object.freeze({ kind: commented.kind, before: copy(decided), claims: Object.freeze({ ...commented.claims, labels: commented.claims.labels || outcome === "changed" }), labels: outcome, step: commented.step });
+	try {
+		if (commented.claims.close && !commented.claims.labels) return answer("unchanged");
+		const doubt = () => new UnknownWrite(unknownWords(`${wanted.action === "finish" ? "finishing" : "closing"} #${number}`));
+		// This invocation's own comment, by its call's ids, or the person's by the key its one invocation recorded it under.
+		const own = call !== undefined ? closingOwnOf(site, call) : await (async (): Promise<ClosingOwn> => {
+			const key = (await commented.step.claimed(site, CLOSING_STEP, "issue.comment")).intent?.args.call;
+			if (typeof key !== "string") throw doubt();
+			return { origin: originOf(site), call: key, step: (name: string) => stepKeyOf(key, name) };
+		})();
+		const vet = (issue: GhIssue) => commit(async (tx) => {
+			const claims = await closingClaimsIn(tx, site, call, number);
+			if (claims.labels || claims.close) throw doubt();
+			// Whose each comment is, and which records are this call's, is this commit's own ledger's word, never the mirror's.
+			const found = closingEvidence(issue, (await ledgerIn(tx, site)).intents, own, who, wanted, { ...claims, comment: true });
+			if (found.kind !== "own") throw doubt();
+			const now = found.before, closed = issue.state.toUpperCase() === "CLOSED";
+			const same = now.state === decided.state && JSON.stringify([now.takenBy, now.heldAtClose ?? null]) === JSON.stringify([decided.takenBy, decided.heldAtClose ?? null]);
+			if (!same && !(closed && now.state === wanted.as)) throw new Error(`#${number} changed on GitHub after its closing comment.`);
+		});
+		const told: StepHooks["after"] = async (outcome) => {
+			if (!("error" in outcome)) {
+				labels = "took";
+				return outcome.result;
+			}
+			if (outcome.observed || !(outcome.error instanceof GhError && outcome.error.kind === "refused")) labels = "may";
+			throw outcome.error;
+		};
+		return answer(await checkedLabelsChanged(commented.step, site, CLOSING_LABELS, number, { state: wanted.as, tier: "unchanged", extra: [] }, told, vet));
+	} catch (error) {
+		throw closedPartly(error, site.target.list, number, labels);
+	}
+}
+
+/**
+ * A refusal once GitHub took a closing's comment, told so in fixed words, as `reopenedPartly` tells a reopen's: a list
+ * bound otherwise stays that refusal, a write pi² could not tell stays unconfirmed, each with the words after its own,
+ * and anything else gives the fixed words alone, none of what failed.
+ */
+function closedPartly(error: unknown, list: string, id: number, labels: Held): unknown {
+	const words = labels === "none" ? `GitHub took the closing comment on #${id}, but pi² did not change its labels.`
+		: labels === "may" ? `GitHub took the closing comment on #${id}, and may have taken its labels already.` : `GitHub took the closing comment and the labels on #${id}, but pi² could not record it.`;
+	const said = `${words} Check the issue before trying again.`;
+	if (error instanceof GithubListRefusal) {
+		const refusal = new GithubListRefusal(list);
+		refusal.message = `${refusal.message} ${said}`;
+		return refusal;
+	}
+	if (error instanceof UnknownWrite) return new UnknownWrite(`${error.message} ${said}`, { cause: error });
+	return new Error(said);
+}
+
 // ---- Work on GitHub: one row of the table (3.11) as writes
 
 /** The key of a call's intents, and each step's intent id. Made from the call's id, so a call run again finds them. */
@@ -3930,8 +4018,10 @@ const teamKey = (site: JournalSite, key: string) => isChecked(site) && site.scop
 const intentLock = (site: JournalSite, id: string) => isChecked(site) ? JSON.stringify([projectIdOf(site), site.target.list, id]) : id;
 function keysOf(site: JournalSite, seed: string) {
 	const call = createHash("sha256").update(teamKey(site, seed) ?? `${projectIdOf(site)}\n${seed}`).digest("hex").slice(0, 16);
-	return { call, step: (step: string) => createHash("sha256").update(`${call}\n${step}`).digest("hex").slice(0, 16) };
+	return { call, step: (step: string) => stepKeyOf(call, step) };
 }
+/** A step's intent id, from its call's key alone. */
+const stepKeyOf = (call: string, step: string) => createHash("sha256").update(`${call}\n${step}`).digest("hex").slice(0, 16);
 
 /** The issue for this finish's admission only: its own Done must not erase the hold it is being checked against. */
 function beforeFinish(site: JournalSite, issue: GhIssue, by: Who, call: Call, intents = intentsOf(site)): WorkItem {

@@ -3348,14 +3348,24 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							// This call's own ids as the read will look for them, beside those the step runner recorded under.
 							const own = call === undefined ? null : checkedWrites.closingOwn(at, call), keys = keysOf(at, one.seed ?? "");
 							const ids = own === null ? null : { origin: own.origin, call: own.call === keys.call ? own.call : null, steps: Object.fromEntries(["done", "labels:closed", "close"].map(name => [name, own.step(name) === keys.step(name) ? own.step(name) : null])) };
-							// Just after a gh command of this run answered: the list bound otherwise, or its answer lost.
+							// Just after a gh command of this run answered: the list bound otherwise, #7 changed by someone else on GitHub
+							// (a comment dropped by its index, one pushed, fields set: straight into the stand-in's state), or its answer lost.
 							if (one.after !== undefined) globalThis.afterGh = async (argv) => {
 								if (argv?.[1] !== one.after.on) return;
 								globalThis.afterGh = undefined;
 								if (one.after.drift) await drift();
+								else if (one.after.change !== undefined) {
+									const stateFile = ${JSON.stringify(state)}, saved = JSON.parse(readFileSync(stateFile, "utf8")), { drop, push, set } = one.after.change;
+									const issue = saved.repos[site.repository.owner + "/" + site.repository.name].issues.find(row => row.number === 7);
+									if (drop !== undefined) issue.comments.splice(drop, 1);
+									if (push !== undefined) issue.comments.push(push);
+									Object.assign(issue, set ?? {});
+									writeFileSync(stateFile + ".theirs", JSON.stringify(saved));
+									renameSync(stateFile + ".theirs", stateFile);
+								}
 								else throw new Error("not public: the answer was lost");
 							};
-							const decided = await (one.op === "comment" ? checkedWrites.closingComment : checkedWrites.closingRead)(at, one.number ?? 7, by, one.asked, writing);
+							const decided = await (one.op === "comment" ? checkedWrites.closingComment : one.op === "labels" ? checkedWrites.closingLabels : checkedWrites.closingRead)(at, one.number ?? 7, by, one.asked, writing);
 							let then;
 							if (one.then !== undefined) {
 								// The labels' change as a later piece will make it, or a bare step that asks for no proof of its own.
@@ -3364,7 +3374,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 								catch (error) { then = "refused: " + error.message; }
 							}
 							out.push({ kind: decided.kind, state: decided.before.state, holder: decided.before.takenBy?.agentId ?? null, heldAtClose: decided.before.heldAtClose?.agentId ?? null,
-								claims: decided.claims, frozen: Object.isFrozen(decided) && Object.isFrozen(decided.claims), checks, ids, ...(then === undefined ? {} : { then }) });
+								claims: decided.claims, frozen: Object.isFrozen(decided) && Object.isFrozen(decided.claims), checks, ids, ...(then === undefined ? {} : { then }), ...(decided.labels === undefined ? {} : { labels: decided.labels }) });
 						} catch (error) { out.push({ refused: error.message, checks }); }
 						finally { globalThis.afterGh = undefined; }
 					}
@@ -5892,7 +5902,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			// own steps, where a run has any, are posted first by the real step runner of the task's call, so the ids the read
 			// looks for (`closingOwnOf`) are checked against those the runner recorded, not stand-ins as P4d3's tests use.
 			type Decided = { kind?: string; state?: string; holder?: string | null; heldAtClose?: string | null; claims?: { comment: boolean; labels: boolean; close: boolean }; frozen?: boolean; checks: number;
-				ids?: { origin: unknown; call: string | null; steps: Record<string, string | null> } | null; refused?: string };
+				ids?: { origin: unknown; call: string | null; steps: Record<string, string | null> } | null; refused?: string; labels?: string };
 			const worker = { kind: "agent" as const, agentId: "worker-b", conversationId: 92 }, other = { kind: "agent" as const, agentId: "worker-c", conversationId: 93 };
 			const finish = { action: "finish", as: "done", text: "Shipped." }, dropping = { action: "close", as: "dropped", text: "Not needed." }, lead = { by: other, role: { lead: true } };
 			const decide = async (runs: object[]) => JSON.parse(String(await writeResult("issue.comment", { runs: runs.map((run) => ({ by: worker, asked: finish, ...run })) }, "closing-read", "closing-read"))) as Decided[];
@@ -6117,6 +6127,109 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(out.map(shown), [{ ...decided("fresh", "in_progress", "worker-b", null, commented), checks: 4, then: `refused: Unknown list: ${bList}` }]);
 			assert.deepEqual(sent(from), ["comment", "comment", "edit", "comment"], "GitHub took the comment; the list bound otherwise since, the next step sends nothing");
 			step("the step a closing's comment answers goes on with the same call, and every later step proves the role and the binding again as they are then");
+
+			// The closing's status labels (P4d6): after its comment alone, through the step it answers, by the real step runner.
+			const partly = (labels: "none" | "may") => labels === "none" ? "GitHub took the closing comment on #7, but pi² did not change its labels. Check the issue before trying again."
+				: "GitHub took the closing comment on #7, and may have taken its labels already. Check the issue before trying again.";
+			const labelsNow = () => (issueOf({ repos: repos() }).labels as { name: string }[]).map((one) => one.name);
+			const unlabelled = { ...commented, labels: true };
+			const off = (as: string, remove: string[], seed: string) => ({ number: 7, want: { state: as, tier: "unchanged", extra: [] }, add: [], remove, summary: "labelling #7", call: callOf(seed) });
+			const labelsRun = async (seed: string, more: object = {}) => ({ task: await newTask(), seed, op: "labels", ...more });
+			const stamp = "2026-01-03T00:00:00Z";
+
+			reset();
+			changeStandIn((whole) => { issueOf(whole).labels.push({ name: "tier 2" }); });
+			from = calls().length;
+			const unlabel = await labelsRun("closing-unlabel");
+			out = await decide([unlabel, unlabel]);
+			assert.deepEqual(out.map(shown), [{ ...decided("fresh", "in_progress", "worker-b", null, unlabelled), checks: 6, labels: "changed" }, { ...decided("own", "in_progress", "worker-b", null, unlabelled), labels: "changed" }]);
+			assert.deepEqual([sent(from), labelsNow()], [["comment", "edit"], ["bug", "agent", "tier 2"]], "the status label alone taken off, once; run again, both observed and nothing sent");
+			assert.deepEqual(ran(from).filter((args) => args[1] === "edit" || args[0] === "label"), [["issue", "edit", "7", "--repo", bName, "--remove-label", "in progress"]], "no label read or made");
+			assert.deepEqual((await intentNow("closing-unlabel", "labels:closed"))!.args, off("done", ["in progress"], "closing-unlabel"));
+			reset("COMPLETED");
+			from = calls().length;
+			const merged = await labelsRun("closing-merged");
+			out = await decide([merged, merged]);
+			assert.deepEqual(out.map(shown), [{ ...decided("fresh", "done", null, "worker-b", commented), checks: 4, labels: "unchanged" }, { ...decided("own", "done", null, "worker-b", commented), labels: "unchanged" }]);
+			assert.deepEqual([sent(from), await intentNow("closing-merged", "labels:closed")], [["comment"], undefined], "a merge-closed #7 has no status label to take off: nothing admitted, run again or not");
+			step("a checked closing takes its status labels off after its comment, once, and nothing else; with none to take off it admits nothing; run again, it only observes");
+
+			reset();
+			from = calls().length;
+			const drop = await labelsRun("closing-drop", { ...lead, asked: dropping });
+			out = await decide([drop, { ...drop, asked: { action: "close", as: "done" } }]);
+			reset();
+			out = [...out, ...await decide([{ by: "person", asked: dropping, op: "labels" }])];
+			assert.deepEqual(out.map(shown), [{ ...decided("fresh", "in_progress", "worker-b", null, unlabelled), checks: 6, labels: "changed" }, { refused: unconfirmed("closing"), checks: 1 },
+				{ ...decided("fresh", "in_progress", "worker-b", null, unlabelled), checks: 6, labels: "changed" }]);
+			assert.deepEqual((await intentNow("closing-drop", "labels:closed"))!.args, off("dropped", ["in progress"], "closing-drop"));
+			const personSaid = commentsNow().at(-1)!.body;
+			const intentsNow = Object.values((await journal()).lists![bList]!.intents);
+			const personKey = intentsNow.find((one) => one.args.body === personSaid)!.args.call as string;
+			assert.match(personSaid, /^\*\*Dropped\.\*\* Not needed\.\n\n<!-- pi2:[0-9a-f]{16} -->$/, "the person's own words, with no line naming an agent");
+			assert.deepEqual(intentsNow.filter((one) => one.args.call === personKey).map((one) => [one.action, one.state, one.args.by ?? null, one.args.want ?? null, one.args.remove ?? null]),
+				[["issue.comment", "done", { kind: "person" }, null, null], ["issue.labels", "done", null, { state: "dropped", tier: "unchanged", extra: [] }, ["in progress"]]]);
+			assert.deepEqual([sent(from), labelsNow()], [["comment", "edit", "comment", "edit"], ["bug", "agent"]]);
+			step("the lead's close and the person's, as dropped, take the labels off as dropped; a call that took them off as dropped, asked as done, stops unconfirmed; the person's own comment proves its labels' step, with no task made up for it");
+
+			// Someone changes #7 on GitHub just after the comment: nothing admitted for the labels, and the words say what GitHub holds.
+			const rivalOnLabels = takeOf("closing-labels-rival-take", other, 7204);
+			await seedTake(rivalOnLabels);
+			// Each: what changed, the words, and whether the call run again, deciding afresh from what GitHub shows then, goes on.
+			const changedRuns: [object, string, boolean][] = [
+				[{ change: { push: { body: rivalOnLabels.body, createdAt: stamp, url: rivalOnLabels.url } } }, `${unconfirmed("finishing")} ${partly("none")}`, false],
+				[{ change: { drop: -1 } }, `${unconfirmed("finishing")} ${partly("none")}`, false],
+				[{ change: { drop: 0 } }, partly("none"), false],
+				[{ change: { set: { labels: [{ name: "bug" }, { name: "agent" }, { name: "waiting" }] } } }, partly("none"), true],
+				[{ change: { set: { state: "CLOSED", stateReason: "NOT_PLANNED", closedAt: stamp } } }, partly("none"), false],
+				[{ change: { set: { state: "CLOSED", stateReason: "DUPLICATE", closedAt: stamp } } }, `${unconfirmed("finishing")} ${partly("none")}`, false],
+				[{ drift: true }, `Unknown list: ${bList} ${partly("none")}`, true],
+			];
+			for (const [index, [after, refused, again]] of changedRuns.entries()) {
+				reset();
+				from = calls().length;
+				const run = await labelsRun(`closing-changed-${index}`);
+				try { out = await decide([{ ...run, after: { on: "comment", ...after } }]); }
+				finally { await setTeam((row) => { row.list = bRepo; }); }
+				assert.deepEqual(out, [{ refused, checks: 4 }], `changed after the comment: ${JSON.stringify(after)}`);
+				assert.deepEqual([sent(from), labelsNow().some((name) => name === "in progress" || name === "waiting"), await intentNow(`closing-changed-${index}`, "labels:closed")], [["comment"], true, undefined],
+					`nothing admitted for the labels: ${JSON.stringify(after)}`);
+				out = await decide([run]);
+				assert.deepEqual([out[0]!.labels ?? "stopped", sent(from)], again ? ["changed", ["comment", "edit"]] : ["stopped", ["comment"]], `run again: ${JSON.stringify([after, out])}`);
+			}
+			reset();
+			from = calls().length;
+			out = await decide([{ by: "person", asked: dropping, op: "labels", after: { on: "comment", change: { drop: -1 } } }]);
+			assert.deepEqual([out, sent(from), labelsNow().includes("in progress")], [[{ refused: `${unconfirmed("closing")} ${partly("none")}`, checks: 4 }], ["comment"], true], "the person's own comment gone: nothing admitted");
+			reset();
+			from = calls().length;
+			out = await decide([await labelsRun("closing-closed-since", { after: { on: "comment", change: { set: { state: "CLOSED", stateReason: "COMPLETED", closedAt: stamp } } } })]);
+			assert.deepEqual(out.map(shown), [{ ...decided("fresh", "in_progress", "worker-b", null, unlabelled), checks: 6, labels: "changed" }]);
+			assert.deepEqual([sent(from), labelsNow()], [["comment", "edit"], ["bug", "agent"]], "closed as asked since, by a merge say: its status label still goes");
+			step("before a new labels step, its own comment exactly and nothing after it, the same state and holder, or closed since only as asked: a rival's take, the comment gone, the holder or state changed, another reason or one unread, or the list bound otherwise, admit nothing");
+
+			reset();
+			from = calls().length;
+			const lost = await labelsRun("closing-labels-lost"), gone = await labelsRun("closing-labels-gone");
+			out = await decide([{ ...lost, after: { on: "edit" } }]);
+			assert.deepEqual([out.map(shown), labelsNow(), (await intentNow("closing-labels-lost", "labels:closed"))?.state], [[{ refused: partly("may"), checks: 6 }], ["bug", "agent"], "pending"], "GitHub took the labels, their answer lost");
+			out = await decide([lost]);
+			assert.deepEqual(out.map(shown), [{ ...decided("own", "in_progress", "worker-b", null, unlabelled), labels: "changed" }]);
+			assert.deepEqual([sent(from), (await intentNow("closing-labels-lost", "labels:closed"))?.state], [["comment", "edit"], "done"], "found when its call ran again, never sent again");
+			reset();
+			from = calls().length;
+			out = await decide([{ ...gone, after: { on: "edit" } }]);
+			changeStandIn((whole) => { issueOf(whole).labels.push({ name: "in progress" }); });
+			out = [...out, ...await decide([gone, gone])];
+			const inDoubt = `pi² could not tell whether GitHub took this (labelling #7). Look at the repository before trying again. ${partly("may")}`;
+			assert.deepEqual(out.map(shown), [{ refused: partly("may"), checks: 6 }, { refused: inDoubt, checks: 2 }, { refused: inDoubt, checks: 2 }]);
+			assert.deepEqual([sent(from), labelsNow().filter((name) => name === "in progress").length], [["comment", "edit"], 1], "labels in doubt are never taken off again, nor taken as done");
+			reset();
+			from = calls().length;
+			out = await decide([await labelsRun("closing-closed-first", { post: ["comment", "close"] })]);
+			assert.deepEqual(out.map(shown), [{ ...decided("own", "in_progress", "worker-b", null, { ...commented, close: true }), labels: "unchanged" }]);
+			assert.deepEqual(sent(from), ["comment", "close"], "a close claimed with no labels claimed: no labels step after the state");
+			step("labels whose answer was lost are found when the call runs again, and never sent again; not found, they stop unconfirmed in fixed words; nothing is ever taken off after a claimed close");
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
 			await commit(async (tx) => {
