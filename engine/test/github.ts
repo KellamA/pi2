@@ -20,7 +20,7 @@ import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { Handoffs } from "../src/teamtool.ts";
-import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type Intent, issueItem, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, type RetainedRefCheck, readGithubList, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
+import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type Intent, issueItem, openObservation, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, type RetainedRefCheck, readGithubList, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -138,21 +138,23 @@ const calls = (): { args: string[]; cwd: string }[] => readFileSync(`${state}.lo
 const listingFile = join(home, "github.json");
 const issueFields = "number,title,body,state,stateReason,labels,url,createdAt,updatedAt,closedAt,comments";
 const pullFields = "number,title,url,headRefName,headRepositoryOwner,isCrossRepository,baseRefName,author,state,isDraft,statusCheckRollup,mergeable,body,comments";
-const listArgs = (readAt: number, name: string) => {
+// A checked read asks the same questions, its open pull requests with their labels too (#1389's open observation).
+const listArgs = (readAt: number, name: string, checked = false) => {
 	const since = `closed:>=${new Date(readAt - 7 * 86_400_000).toISOString().slice(0, 10)}`;
 	return [
 		["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", issueFields],
 		["issue", "list", "--repo", name, "--state", "closed", "--search", since, "--limit", "200", "--json", "number,title,state,stateReason,labels,url,createdAt,updatedAt,closedAt"],
-		["pr", "list", "--repo", name, "--state", "open", "--limit", "200", "--json", pullFields],
+		["pr", "list", "--repo", name, "--state", "open", "--limit", "200", "--json", checked ? `${pullFields},labels` : pullFields],
 		["pr", "list", "--repo", name, "--state", "closed", "--search", since, "--limit", "200", "--json", "number,title,url,headRefName,headRepositoryOwner,isCrossRepository,baseRefName,author,state,isDraft"],
 	];
 };
-const changeArgs = (readAt: number, name: string) => {
+// A checked read's open issues come with their labels as well as their numbers.
+const changeArgs = (readAt: number, name: string, checked = false) => {
 	const since = `updated:>=${new Date(readAt - 10 * 60_000).toISOString().replace(/\.\d{3}Z$/, "+00:00")}`;
 	return [
-		["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", "number"],
+		["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", checked ? "number,labels" : "number"],
 		["issue", "list", "--repo", name, "--state", "all", "--search", since, "--limit", "200", "--json", issueFields],
-		listArgs(readAt, name)[2]!,
+		listArgs(readAt, name, checked)[2]!,
 		["pr", "list", "--repo", name, "--state", "closed", "--search", since, "--limit", "200", "--json", pullFields],
 	];
 };
@@ -1435,8 +1437,10 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			for (const [name, text, fixes] of [[aName, "A", 7], [bName, "B", 70]] as const) {
 				const repo: Repo = whole.repos[name] = empty();
 				const stamped = new Date().toISOString();
-				repo.issues = [{ number: 7, title: text, body: `${text} issue text\n\n<!-- pi2:${marker} -->`, state: "OPEN", labels: [], url: `https://github.com/${name}/issues/7`, createdAt: stamped, updatedAt: stamped }];
-				repo.pulls = [{ number: 8, title: text, body: `Fixes #${fixes}`, state: "OPEN", url: `https://github.com/${name}/pull/8`, headRefName: "feature", baseRefName: "main", updatedAt: stamped }];
+				// Labels as gh answers them, with GitHub's opaque ids, which only a checked read's private observation reads.
+				const labels = [{ id: `LA_kwDOfixture${text}7`, name: "triage", description: "", color: "ededed" }];
+				repo.issues = [{ number: 7, title: text, body: `${text} issue text\n\n<!-- pi2:${marker} -->`, state: "OPEN", labels, url: `https://github.com/${name}/issues/7`, createdAt: stamped, updatedAt: stamped }];
+				repo.pulls = [{ number: 8, title: text, body: `Fixes #${fixes}`, state: "OPEN", labels: [{ ...labels[0], id: `LA_kwDOfixture${text}8` }], url: `https://github.com/${name}/pull/8`, headRefName: "feature", baseRefName: "main", updatedAt: stamped }];
 			}
 		});
 		const resolve = (list: unknown, id = top, connection?: Connection) => commit((tx) => resolveGithubListIn(tx, id, list, connection));
@@ -1450,6 +1454,15 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const aReply = () => (listingFeature.greeting!()[0] as any).projects[top];
 		const assertCommands = (from: number, argv: string[][], cwd: string) =>
 			assert.deepEqual(calls().slice(from).map(({ args, cwd }) => [args, cwd]).sort(), argv.map((args) => [args, cwd]).sort());
+		// What a checked read saw open stays with the read: no label id, label or observation in a row, on disk, in an event or a note.
+		const assertOpenUnexposed = async (site: GithubListSite) => {
+			const shown = [disk(), JSON.stringify(listingFeature.greeting!()), await githubListNote(site)].join("\n");
+			assert.doesNotMatch(shown, /LA_kwDOfixture/, "a label id reached a listing, an event or a note");
+			for (const bucket of Object.values<any>(buckets())) {
+				assert.ok(!Object.hasOwn(bucket, "open"));
+				for (const row of [...bucket.issues, ...bucket.pulls]) for (const key of ["labels", "open", "items"]) assert.ok(!Object.hasOwn(row, key), `a row has ${key}`);
+			}
+		};
 		const started = () => readFileSync(`${state}.started`, "utf8");
 		const held = (name: string) => until(`the stand-in holds ${name}`, () => existsSync(`${state}.blocked.${name}`));
 		const repositories = JSON.stringify(repos());
@@ -1647,7 +1660,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			await Promise.all([blocked, shared]);
 		}
 		const bCached = buckets()[bName];
-		assertCommands(beforeB, listArgs(bCached.readAt, bName), ownerFolder);
+		assertCommands(beforeB, listArgs(bCached.readAt, bName, true), ownerFolder);
 		step("owner cwd and explicit --repo, including an inherited list");
 		assert.deepEqual(Object.keys(buckets()).sort(), [bName, aName].sort());
 		assert.deepEqual([aCached, bCached].map(({ issues, pulls }) => [issues[0].id, issues[0].text, issues[0].filedBy, pulls[0].number, pulls[0].work, pulls[0].openedBy]),
@@ -1656,6 +1669,36 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		await readGithubList(b);
 		assert.equal(started(), afterB, "the inherited list warmed its owner's cache");
 		step("same # in two repositories reads into two buckets");
+		await assertOpenUnexposed(b);
+		step("a checked whole read asks open pull requests' labels and keeps them from rows, disk, events and notes");
+
+		{
+			const label = (id: unknown, name = "triage") => ({ id, name, description: "", color: "ededed" });
+			const [newer, older] = ["LA_kwDOAbCd1234", "MDU6TGFiZWwxMjM0NTY3OA=="];
+			const seen = openObservation([{ number: 7, title: "T", labels: [label(older, "in progress"), label(newer)] }, { number: 9, labels: [] }], [{ number: 8, author: { login: "someone" }, labels: [label(newer)] }]);
+			assert.deepEqual(seen, { items: [{ kind: "issue", number: 7, labels: [newer, older].sort() }, { kind: "issue", number: 9, labels: [] }, { kind: "pull", number: 8, labels: [newer] }], labels: true });
+			assert.ok(Object.isFrozen(seen) && Object.isFrozen(seen!.items) && seen!.items.every((item) => Object.isFrozen(item) && Object.isFrozen(item.labels)));
+			assert.doesNotMatch(JSON.stringify(seen), /triage|in progress|someone|title|author/, "only kind, number and label ids");
+			const fine = { number: 1, labels: [] };
+			const many = (length: number, from = 1) => Array.from({ length }, (_, at) => ({ number: from + at, labels: [] }));
+			for (const [issues, pulls, why] of [
+				[{}, [], "issues not a list"], [[], null, "pulls not a list"], [[{ number: 0, labels: [] }], [], "zero"], [[{ number: -3 }], [], "negative"],
+				[[{ number: 1.5 }], [], "fraction"], [[{ number: "7" }], [], "text"], [[{ number: Number.NaN }], [], "NaN"], [[{ number: 2 ** 53 }], [], "unsafe"],
+				[[null], [], "null item"], [[{ labels: [] }], [], "no number"], [[fine, fine], [], "an issue twice"], [[], [fine, fine], "a pull twice"],
+				[[fine], [fine], "an issue and a pull share a number"], [many(1000), [], "1000 open issues may be cut short"], [[], many(200), "200 open pulls may be cut short"],
+			] as [unknown, unknown, string][]) assert.equal(openObservation(issues, pulls), undefined, why);
+			assert.equal(openObservation(many(999), many(199, 1000))?.labels, true, "just under both limits is whole");
+			for (const [labels, why] of [
+				[undefined, "missing"], [null, "null"], [newer, "not a list"], [[{ name: "triage" }], "a name, never an id"], [[label("")], "empty id"],
+				[[label(7)], "id not text"], [[label("LA kw")], "id with a space"], [[label(newer), label(newer)], "one id twice"], [[null], "null label"],
+				[Array.from({ length: 100 }, (_, at) => label(`LA_${at}`)), "100 labels may be cut short"],
+			] as [unknown, string][]) {
+				assert.deepEqual(openObservation([{ number: 5, labels }], [{ number: 6, labels: [] }]),
+					{ items: [{ kind: "issue", number: 5 }, { kind: "pull", number: 6, labels: [] }], labels: false }, `labels unavailable, numbers kept: ${why}`);
+			}
+			assert.equal(openObservation([{ number: 5, labels: Array.from({ length: 99 }, (_, at) => label(`LA_${at}`)) }], [])?.labels, true);
+		}
+		step("an open observation counts numbers and label ids only when whole; labels unavailable is not numbers incomplete");
 
 		const failPull = (gate: string) => {
 			holdIssue(gate, bName, "all");
@@ -1679,7 +1722,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			letGo("failure-sibling");
 			await Promise.all([failure, joined]);
 		}
-		assertCommands(beforeFailure, changeArgs(bCached.readAt, bName), ownerFolder);
+		assertCommands(beforeFailure, changeArgs(bCached.readAt, bName, true), ownerFolder);
 		const rateNote = await githubListNote(b);
 		assert.match(rateNote, /It is not newer: GitHub's rate limit is reached/);
 		assert.equal(await githubListNote(inherited), rateNote);
@@ -1710,7 +1753,10 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		await readListing(noFolder, true);
 		assertCommands(beforeFallback, changeArgs(oldA.readAt, aName), realpathSync(home));
 		await setProject((row) => { row.folder = folder; });
+		const beforeClean = calls().length, sinceClean = buckets()[bName].readAt;
 		await readGithubList(b, true);
+		assertCommands(beforeClean, changeArgs(sinceClean, bName, true), ownerFolder);
+		await assertOpenUnexposed(b);
 		const cleanNote = await githubListNote(b), cleanReadAt = buckets()[bName].readAt;
 		assert.doesNotMatch(cleanNote, /not newer/);
 		step("a missing owner folder refuses checked reads without gh; flat reads still use engine home");
@@ -1726,7 +1772,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				letGo(gate);
 				await stale;
 			}
-			assertCommands(before, changeArgs(cleanReadAt, bName), ownerFolder);
+			assertCommands(before, changeArgs(cleanReadAt, bName, true), ownerFolder);
 			assert.equal(disk(), bytes);
 			await setTeam((row) => { row.list = bRepo; });
 			assert.equal(await githubListNote(b), cleanNote, "restoring the binding reveals no uncommitted read or failure");
@@ -1762,7 +1808,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.match(await githubListNote(otherOwner), /never read/);
 		let from = calls().length;
 		await readGithubList(otherOwner);
-		assertCommands(from, listArgs(buckets()[bName].readAt, bName), childFolder);
+		assertCommands(from, listArgs(buckets()[bName].readAt, bName, true), childFolder);
 		assert.deepEqual(buckets()[bName].issues.map((row: any) => row.id), [7]);
 		await setTeam((row) => { row.list = "above"; }, inherits);
 		const topB = await setProject((row) => { row.repository = bRepo; });
@@ -1776,7 +1822,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.match(await githubListNote(b), /never read/);
 		from = calls().length;
 		await readGithubList(b);
-		assertCommands(from, listArgs(buckets()[bName].readAt, bName), ownerFolder);
+		assertCommands(from, listArgs(buckets()[bName].readAt, bName, true), ownerFolder);
 		assert.equal(buckets()[bName].projectionOwner, owner);
 		assert.equal(buckets()[bName].pulls[0].openedBy, null);
 		step("transfer between team owners, team to top and top to team each rebuilds the projection whole");
@@ -1973,7 +2019,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const start = calls().length;
 			const since = buckets()[aName].readAt;
 			await readGithubList(a, true);
-			assertCommands(start, changeArgs(since, aName), folder);
+			assertCommands(start, changeArgs(since, aName, true), folder);
 			assert.equal(buckets()[aName].pulls[0].partial, true);
 		} finally { detail.release(); await viewingPull; }
 		assert.equal(aReply().pulls[0].partial, undefined);
@@ -2145,7 +2191,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			changeStandIn((whole) => { whole.repos[aName].issues.push({ ...closed(11, base + 3600_000), updatedAt: new Date(base).toISOString() }); });
 			const before = calls().length, since = buckets()[aName].readAt;
 			assert.equal(await writeResult("issue.edit", { base }, side, side, aList), "done");
-			assertCommands(before, [...changeArgs(since, aName), ...changeArgs(since, aName)], folder);
+			assertCommands(before, [...changeArgs(since, aName), ...changeArgs(since, aName, true)], folder);
 			assert.deepEqual(buckets()[aName].issues.map(({ id }: { id: number }) => id), [11], "only the older batch's fetched row can land after expiry");
 		}
 		changeStandIn((whole) => { whole.repos[aName].issues = originalIssues; });

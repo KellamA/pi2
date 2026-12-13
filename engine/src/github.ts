@@ -1228,23 +1228,80 @@ const byNumber = { issues: (a: ListedItem, b: ListedItem) => b.id - a.id, pulls:
 const closedState = (item: WorkItem) => item.state === "done" || item.state === "dropped";
 /** The most a question for closed or changed items answers; a read that meets it reads everything instead. */
 const LIST_LIMIT = 200;
+/** The most the question for open issues answers. */
+const OPEN_ISSUES_LIMIT = 1000;
+
+// ---- What a checked read saw open, for a work-list wake-up (15.8, #1389)
+
+// Only a checked read asks for labels where it did not already: on its open pull requests, whole and incremental, and on
+// its incremental open issues; its whole open issues already have them. Labels are read here alone, never into a row.
+const pullFieldsOf = (source: ListingSource) => source.checked ? `${PULL_FIELDS},labels` : PULL_FIELDS;
+const openIssueFieldsOf = (source: ListingSource) => source.checked ? "number,labels" : "number";
+/** gh asks for an item's first 100 labels and does not say whether there were more, so 100 may be a page cut short. */
+const LABELS_SEEN = 100;
+/** GitHub's own id of a label (`LA_…`, or an older `MDU6…`), opaque and never its name. */
+const LABEL_ID = /^[A-Za-z0-9_=+/-]{1,200}$/;
+
+/** An item open when a checked read asked: its kind, its number, and its labels' ids when every one was answered. */
+export type OpenSeen = Readonly<{ kind: "issue" | "pull"; number: number; labels?: readonly string[] }>;
+/** What one checked read saw open. `labels` is false when any item's labels could not all be told: it then has none. */
+export type OpenObservation = Readonly<{ items: readonly OpenSeen[]; labels: boolean }>;
+
+/**
+ * What a checked read's own open answers say is open, for #1389's wake-ups, taken from the answers as gh gave them and
+ * not from any row. Undefined when the numbers cannot be told whole: an answer that is not a list, a number that is not
+ * an issue's, one number twice (issues and pull requests share them), or as many as the question's limit, which may be
+ * cut short; then nothing in it counts. An item whose labels are missing, malformed or perhaps cut short has no `labels`,
+ * never names in place of ids, and the observation says its labels are not whole.
+ */
+export function openObservation(issues: unknown, pulls: unknown): OpenObservation | undefined {
+	if (!Array.isArray(issues) || !Array.isArray(pulls) || issues.length >= OPEN_ISSUES_LIMIT || pulls.length >= LIST_LIMIT) return undefined;
+	const numbers = new Set<number>();
+	const items: OpenSeen[] = [];
+	let whole = true;
+	for (const [kind, answers] of [["issue", issues], ["pull", pulls]] as const) {
+		for (const answer of answers as unknown[]) {
+			const number = (answer as { number?: unknown } | null)?.number;
+			if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 || numbers.has(number)) return undefined;
+			numbers.add(number);
+			const labels = labelIds((answer as { labels?: unknown }).labels);
+			if (labels === undefined) whole = false;
+			items.push(Object.freeze(labels === undefined ? { kind, number } : { kind, number, labels }));
+		}
+	}
+	return Object.freeze({ items: Object.freeze(items), labels: whole });
+}
+
+function labelIds(labels: unknown): readonly string[] | undefined {
+	if (!Array.isArray(labels) || labels.length >= LABELS_SEEN) return undefined;
+	const ids = new Set<string>();
+	for (const label of labels as unknown[]) {
+		const id = (label as { id?: unknown } | null)?.id;
+		if (typeof id !== "string" || !LABEL_ID.test(id) || ids.has(id)) return undefined;
+		ids.add(id);
+	}
+	return Object.freeze([...ids].sort());
+}
 
 /**
  * Everything the listing holds, read again (#599): four questions, asked together, so a read takes as long as the
  * slowest of them rather than all four one after another. The closed ones come brief (`ISSUE_BRIEF`, `PULL_BRIEF`).
  */
-async function readWhole(source: ListingSource, began: number): Promise<ListingRows> {
+async function readWhole(source: ListingSource, began: number): Promise<ListingRows & { open?: OpenObservation }> {
 	const { name } = source;
 	const cwd = source.cwd();
 	const since = new Date(began - CLOSED_FOR_MS).toISOString().slice(0, 10);
 	const [openIssues, closedIssues, openPulls, closedPulls] = await listAnswers([
-		listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", ISSUE_FIELDS], cwd),
+		listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", String(OPEN_ISSUES_LIMIT), "--json", ISSUE_FIELDS], cwd),
 		listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "closed", "--search", `closed:>=${since}`, "--limit", String(LIST_LIMIT), "--json", ISSUE_BRIEF], cwd),
-		listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", PULL_FIELDS], cwd),
+		listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", pullFieldsOf(source)], cwd),
 		listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "closed", "--search", `closed:>=${since}`, "--limit", String(LIST_LIMIT), "--json", PULL_BRIEF], cwd),
 	] as const, source.checked);
+	// Private to the read's answer, for a later publication; never a row's.
+	const observed = source.checked ? { open: openObservation(openIssues, openPulls) } : {};
 	const { intents, openedBy, origin } = await source.ledger();
 	return {
+		...observed,
 		issues: [...openIssues.map((issue) => checkedRow(issueItem(issue, intents), origin)), ...closedIssues.map((issue): ListedItem => checkedRow({ ...issueItem(issue, intents), partial: true }, origin))].sort(byNumber.issues),
 		pulls: [...openPulls.map((pull) => checkedRow(pullOf(pull, intents, openedBy), origin)), ...closedPulls.map((pull): ListedPull => checkedRow({ ...pullOf(pull, intents, openedBy), partial: true }, origin))].sort(byNumber.pulls),
 	};
@@ -1257,16 +1314,16 @@ async function readWhole(source: ListingSource, began: number): Promise<ListingR
  * Undefined when only a whole read can tell: more changed than one answer holds, GitHub would not take the question,
  * or an issue opened or closed that the question for changes has not seen yet.
  */
-async function readChanges(source: ListingSource, since: number, began: number, clock: ListingClock): Promise<(ListingRows & { fetched: Set<string>; expired: Set<string>; snapshot: number }) | undefined> {
+async function readChanges(source: ListingSource, since: number, began: number, clock: ListingClock): Promise<(ListingRows & { fetched: Set<string>; expired: Set<string>; snapshot: number; open?: OpenObservation }) | undefined> {
 	const { name } = source;
 	const cwd = source.cwd();
 	const changed = `updated:>=${searchTime(since - SEARCH_LAG_MS)}`;
 	let answers: [{ number: number }[], GhIssue[], GhPull[], GhPull[]];
 	try {
 		answers = await listAnswers([
-			listJson<{ number: number }[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", "1000", "--json", "number"], cwd),
+			listJson<{ number: number }[]>(["issue", "list", "--repo", name, "--state", "open", "--limit", String(OPEN_ISSUES_LIMIT), "--json", openIssueFieldsOf(source)], cwd),
 			listJson<GhIssue[]>(["issue", "list", "--repo", name, "--state", "all", "--search", changed, "--limit", String(LIST_LIMIT), "--json", ISSUE_FIELDS], cwd),
-			listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", PULL_FIELDS], cwd),
+			listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "open", "--limit", String(LIST_LIMIT), "--json", pullFieldsOf(source)], cwd),
 			// Whole, as the changed issues are: few change between two reads, and one merged a moment ago may be open on the page.
 			listJson<GhPull[]>(["pr", "list", "--repo", name, "--state", "closed", "--search", changed, "--limit", String(LIST_LIMIT), "--json", PULL_FIELDS], cwd),
 		] as const, source.checked);
@@ -1276,6 +1333,8 @@ async function readChanges(source: ListingSource, since: number, began: number, 
 	}
 	const [openNow, changedIssues, openPulls, closedPulls] = answers;
 	if (changedIssues.length >= LIST_LIMIT || closedPulls.length >= LIST_LIMIT) return undefined;
+	// From the raw open answers alone, never from the cached rows they are merged into below.
+	const observed = source.checked ? { open: openObservation(openNow, openPulls) } : {};
 	const ledger = await source.ledger();
 	const current = source.current();
 	if (current === undefined) return undefined;
@@ -1303,7 +1362,7 @@ async function readChanges(source: ListingSource, since: number, began: number, 
 		fetched.add(`p${pull.number}`);
 		pulls.set(pull.number, checkedRow(pullOf(pull, intents, openedBy), origin));
 	}
-	return { issues: [...issues.values()].sort(byNumber.issues), pulls: [...pulls.values()].sort(byNumber.pulls), fetched, expired, snapshot };
+	return { issues: [...issues.values()].sort(byNumber.issues), pulls: [...pulls.values()].sort(byNumber.pulls), fetched, expired, snapshot, ...observed };
 }
 
 /**
