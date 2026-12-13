@@ -20,7 +20,7 @@ import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { Handoffs } from "../src/teamtool.ts";
-import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type GithubOpenRead, type GithubWorkSnapshot, githubWorkSiteDigestIn, type Intent, issueItem, openObservation, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, pullLines, type RetainedRefCheck, readGithubList, readGithubOpen, readGithubWorkSnapshot, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
+import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type GithubOpenRead, type GithubWorkSnapshot, githubWorkSiteDigestIn, type Intent, issueItem, openObservation, pullOf, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, pullLines, type RetainedRefCheck, readGithubList, readGithubOpen, readGithubWorkSnapshot, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -224,6 +224,77 @@ const offline = async (edit: (harness: Harness) => Promise<void>) => {
 };
 
 try {
+	// ---- Whose comments are pi²'s (#1624): only the one an intent posted on that very item, by one rule everywhere
+	{
+		type Issue = Parameters<typeof issueItem>[0];
+		type Comment = NonNullable<Issue["comments"]>[number];
+		const t = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+		const forge = { kind: "agent", agentId: "forge", conversationId: 14 }, anvil = { kind: "agent", agentId: "anvil", conversationId: 15 };
+		const intents: Record<string, Intent> = {};
+		let ids = 0;
+		const address = (kind: string, number: number, repo = "example/widgets") => `https://github.com/${repo}/${kind}/${number}#issuecomment-${++ids}`;
+		/** A comment as pi² posts it and the intent that posted it, its address recorded unless `recorded` is false (an older record, or a write on its way). */
+		const post = (id: string, number: number, role: string, by: typeof forge, text: string, minute: number, { pull = false, recorded = true, state = "done" as Intent["state"], repo = "example/widgets" } = {}): Comment => {
+			const body = `*From ${by.agentId}, an agent of the pi² project “Widgets”.*\n\n${text}\n\n<!-- pi2:${id} -->`;
+			const url = address(pull ? "pull" : "issues", number, repo);
+			const holder = role === "take" || role === "release" ? { holder: { agentId: by.agentId, conversationId: by.conversationId } } : {};
+			const review = role === "review" ? { verdict: "approve", agentName: by.agentId } : {};
+			intents[id] = { id, action: pull ? "pr.comment" : "issue.comment", args: { by, number, role, body, ...holder, ...review }, at: minute, state, ...(recorded ? { result: { url } } : {}) };
+			return { body, createdAt: t(minute), url };
+		};
+		/** The same text posted by someone else, on `number`, later. */
+		const copied = (comment: Comment, number: number, minute: number, pull = false): Comment => ({ ...comment, createdAt: t(minute), url: address(pull ? "pull" : "issues", number) });
+		const issue = (number: number, comments: Comment[], closed = false): Issue => ({
+			number, title: `Issue ${number}`, body: "", state: closed ? "CLOSED" : "OPEN", stateReason: closed ? "COMPLETED" : null, labels: closed ? [] : [{ name: "in progress" }],
+			url: `https://github.com/example/widgets/issues/${number}`, createdAt: t(0), updatedAt: t(0), comments,
+		} as Issue);
+		const held = (one: Issue, from = intents) => issueItem(one, from).takenBy;
+		const forgeHolds = { agentId: "forge", conversationId: 14 }, anvilHolds = { agentId: "anvil", conversationId: 15 };
+
+		const take1 = post("1000000000000001", 1, "take", forge, "Taken by forge, in conversation 14.", 1);
+		const one = issue(1, [take1]);
+		const two = issue(2, [copied(take1, 2, 2)]);
+		assert.deepEqual(held(one), forgeHolds);
+		assert.equal(held(two), null, "another issue's take, copied, holds nothing");
+		assert.deepEqual(issueItem(two, intents).notes.map(({ by, text }) => [by.kind, text]), [["person", "Taken by forge, in conversation 14."]], "and is the person's note");
+		const closedTwo = issue(2, [copied(take1, 2, 2)], true);
+		assert.equal(issueItem(closedTwo, intents).heldAtClose, undefined, "nor held when it closed");
+
+		// The same issue: a later copy of a take that was released counts for nothing; a release copied from elsewhere releases nothing.
+		const take3 = post("1000000000000003", 3, "take", forge, "Taken by forge, in conversation 14.", 1);
+		const release3 = post("1000000000000004", 3, "release", forge, "Released: forge no longer works on it.", 5);
+		assert.equal(held(issue(3, [take3, release3, copied(take3, 3, 9)])), null, "a duplicate of a released take");
+		assert.equal(held(issue(3, [take3, release3, { ...copied(take3, 3, 9), body: `> ${take3.body}` }])), null, "a quote of it");
+		const take6 = post("1000000000000006", 6, "take", forge, "Taken by forge, in conversation 14.", 1);
+		assert.deepEqual(held(issue(6, [take6, copied(release3, 6, 5)])), forgeHolds, "another issue's release lets go of nothing here");
+
+		// No address recorded: a take still on its way, or an older record, counts by its text, once; an edited one does not.
+		const take4 = post("1000000000000007", 4, "take", anvil, "Taken by anvil, in conversation 15.", 1, { recorded: false, state: "pending" });
+		const later4 = post("1000000000000008", 4, "take", forge, "Taken by forge, in conversation 14.", 3, { recorded: false, state: "pending" });
+		assert.deepEqual(held(issue(4, [take4, later4])), anvilHolds, "the earlier take on its way holds, as the race check weighs it");
+		const old5 = post("1000000000000009", 5, "take", forge, "Taken by forge, in conversation 14.", 1, { recorded: false });
+		assert.deepEqual(held(issue(5, [old5])), forgeHolds, "an older record with no address still holds");
+		assert.equal(held(issue(5, [{ ...old5, body: old5.body!.replace("Taken by forge", "Taken by forge (edited)") }])), null, "but not with other text");
+		const release5 = post("100000000000000a", 5, "release", forge, "Released: forge no longer works on it.", 4, { recorded: false });
+		assert.equal(held(issue(5, [old5, release5, copied(old5, 5, 6)])), null, "a later copy of an unrecorded take is not it");
+
+		// A renamed repository keeps its comments' ids: a recorded take still holds.
+		const take10 = post("100000000000000b", 10, "take", forge, "Taken by forge, in conversation 14.", 1, { repo: "example/old-widgets" });
+		assert.deepEqual(held(issue(10, [{ ...take10, url: take10.url!.replace("old-widgets", "widgets") }])), forgeHolds);
+
+		// Kind: a pull request's finding is the pull request's, not an issue's of the same number, nor another pull request's.
+		const finding = post("100000000000000c", 8, "review", anvil, "**Approved.** Looks right.", 2, { pull: true });
+		const pullRequest = (number: number, comments: Comment[]) => pullOf({ number, title: "P", url: `https://github.com/example/widgets/pull/${number}`, headRefName: "f", baseRefName: "main", state: "OPEN", body: "", comments } as Parameters<typeof pullOf>[0], intents, undefined);
+		assert.deepEqual(pullRequest(8, [finding]).findings.map(({ agentName, verdict, text }) => [agentName, verdict, text]), [["anvil", "approve", "Looks right."]]);
+		assert.deepEqual(pullRequest(9, [copied(finding, 9, 3, true)]).findings, [], "copied onto another pull request");
+		assert.deepEqual(issueItem(issue(8, [copied(finding, 8, 3)]), intents).notes.map(({ by }) => by.kind), ["person"], "copied onto the issue of its number");
+
+		// A checked list's ledger keeps its intents with their origin: the same rule.
+		const ledger = Object.fromEntries(Object.entries(intents).map(([id, intent]) => [id, { ...intent, origin: { projectId: "p", list: "gh:example/widgets", owner: "t" } }]));
+		assert.deepEqual([held(one, ledger), held(two, ledger), held(issue(6, [take6, copied(release3, 6, 5)]), ledger)], [forgeHolds, null, forgeHolds]);
+		step("a comment is pi²'s only on the item its intent commented on, and only the comment it posted (#1624)");
+	}
+
 	// ---- A new data folder
 	assert.deepEqual(await client.until("greetings", () => client.events.github), { event: "github", projects: {} });
 	assert.ok(client.order.indexOf("work") < client.order.indexOf("github"), "github comes after work (4.4)");
@@ -671,6 +742,9 @@ try {
 		const at = new Date().toISOString();
 		const url = `https://github.com/example/widgets/issues/${number}`;
 		const comments = [{ id: "IC_1", author: { login: "stand-in" }, body: "Picked up by an agent session on branch `fix-it`.", createdAt: at, url: `${url}#issuecomment-1` }];
+		// The Worker's own take of #1, copied here and quoted, names no holder of this one (#1624).
+		const take = repo.issues.find((one: any) => one.number === 1).comments.findLast((one: any) => one.body.includes("Taken by Worker"));
+		comments.push({ ...take, id: "IC_2", createdAt: at, url: `${url}#issuecomment-2` }, { ...take, id: "IC_3", body: `> ${take.body}`, createdAt: at, url: `${url}#issuecomment-3` });
 		repo.issues.push({ number, title: "Taken with the script", body: "_Opened by an agent session on branch `fix-it`._", state: "OPEN", stateReason: null, labels: [{ name: "agent" }, { name: "in progress" }], url, createdAt: at, updatedAt: at, closedAt: null, comments, author: { login: "stand-in" } });
 	});
 	const outside = /was taken outside the work tool \(with scripts\/issue, or on GitHub by hand\), so the tool knows no holder for it\./;
@@ -695,7 +769,9 @@ try {
 	assert.equal(said(await client.work(worker, "resume", { id: scripted })), `Resumed #${scripted} “Taken with the script”: in progress, held by you.`);
 	const resumed = await client.until("resumed in the listing", () => client.github(projectId)?.issues?.find((one: any) => one.id === scripted && one.state === "in_progress" && one.notes.some((note: any) => note.text === "On the person")));
 	assert.match(widgets().issues.find((one) => one.number === scripted).comments.at(-1).body, new RegExp(`\\n\\nResumed by Worker, in conversation ${worker}\\.\\n\\n<!-- pi2:`));
-	assert.deepEqual(resumed.notes.map((note: any) => note.text).filter((text: string) => !text.startsWith("Picked up")), ["On the person"], "the line is no note");
+	assert.deepEqual(resumed.notes.map((note: any) => note.text).filter((text: string) => !text.startsWith("Picked up") && !/Taken by Worker/.test(text)), ["On the person"], "the line is no note");
+	assert.deepEqual(resumed.notes.filter((note: any) => /Taken by Worker/.test(note.text)).map((note: any) => note.by.kind), ["person", "person"], "the copied take and its quote are the person's notes");
+	assert.deepEqual(resumed.takenBy, { agentId: workerId, conversationId: worker });
 
 	// A path in this Mac's home folder is posted as ~, in a note, a title and a text.
 	const homeFolder = process.env.HOME!;
