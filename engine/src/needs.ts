@@ -685,6 +685,14 @@ export function answerText(question: string, answer: string): string {
 const NEWS_CHARS = 300;
 
 /**
+ * The advice that ends an answer relayed to the conversation that handed worker `chat` the work, the person's or a
+ * lead's for them (#1621): that `agent` was not given it, never that its run has ended, since a later run may be going.
+ */
+const notGivenAdvice = (agent: string, chat: number) =>
+	`This answer has not been given to ${agent}, whose sub-chat may still be working: check whether it is before you continue it. ` +
+	`To carry on with the answer, continue the sub-chat: delegate with chat: ${chat}.`;
+
+/**
  * What the conversation that handed worker `need.conversationId` the work is given, when the answer is not given to the
  * worker (#507): whose question it was, where and on what, what was asked, what the person answered, and how to continue
  * the sub-chat. It does not say the run has ended, since an answer can go while a run of the worker is still going (one
@@ -701,9 +709,7 @@ export function relayWords(need: { conversationId: number; question: string; wor
 	return {
 		label: `${agent}'s question ${quoted(need.question)} in sub-chat ${chat}`,
 		text:
-			`The person answered the question ${agent} asked in ${place}: “${need.question}”\n\n${given}\n\n` +
-			`This answer has not been given to ${agent}, whose sub-chat may still be working: check whether it is before you continue it. ` +
-			`To carry on with the answer, continue the sub-chat: delegate with chat: ${chat}.`,
+			`The person answered the question ${agent} asked in ${place}: “${need.question}”\n\n${given}\n\n${notGivenAdvice(agent, chat)}`,
 		news: `The person answered ${agent}'s question in sub-chat ${chat}: “${excerpt}”`,
 	};
 }
@@ -1065,7 +1071,9 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 			const end = /[.!?…)”"']$/.test(said.trimEnd()) ? "" : ".";
 			const text = `Answered by ${name}, your lead, not by the person. Your question: “${taken.question}” Its ${choice ? "choice" : "answer"}: ${said}${end}`;
 			const conversationId = taken.conversationId;
-			const relay = sub ? { label, text: `Answer for sub-chat ${conversationId}${taken.work === undefined ? "" : ` (on #${taken.work})`}:\n\n${text}\n\nSub-chat ${conversationId}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${conversationId}.` } : undefined;
+			// For the parent if the run that asked is not the one going when it is given (#1621): the lead's words, then the
+			// person's answer's advice, which never says that run has ended.
+			const relay = sub ? { label, text: `Answer for sub-chat ${conversationId}${taken.work === undefined ? "" : ` (on #${taken.work})`}:\n\n${text}\n\n${notGivenAdvice(asker.agentName ? askedBy : "its agent", conversationId)}` } : undefined;
 			await arriveLeadAnswerIn(tx, { needId: taken.id, conversationId, label, text, ...(relay === undefined ? {} : { relay, submissionId: facts!.submissionId! }) });
 			const shownAnswer = displayAnswer(said), shownAskedBy = wholePrefix(askedBy, ASKED_BY_CHARS);
 			saveLeadReceipt(doc, key, { status, refs: { projectId, asker: conversationId, answerer: by.conversationId }, row: {
@@ -1085,15 +1093,26 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 }
 
 /**
- * Dormant: nothing passes it to `claimAsLead` until cutover. A lead's answer to a lead that asked arrives in the claim's
- * commit as the person's answer does (`answer:<id>`, so once, after a restart too), but not marked the person's: the
- * project's limits hold it (15.8, 15.10), and it adds no news. A sub-chat's answer, which carries its run's submission
- * and a relay for an ended run, is refused, so the claim rolls back and the card waits, until steering that exact run
- * is proved.
+ * Dormant: nothing passes it to `claimAsLead` until cutover. A lead's answer arrives in the claim's commit as the
+ * person's answer does (`answer:<id>`, so once, after a restart too), but not marked the person's: no `person` or
+ * `confirmed` mark, so the project's limits hold it (15.8, 15.10), and no news.
+ *
+ * To a lead that asked, it is a wake of that conversation. To a sub-chat (#507), it takes the person's answer's way
+ * there (wakes.ts, `Relay`): it steers only the run that asked, `submissionId`, which the claim proved is the run going,
+ * and otherwise goes once to the parent in the relay's words. `submissionId` stays inside the relay, which never leaves
+ * the engine. Nothing is guessed: a sub-chat's answer must come with both the asking run, still the run going in this
+ * commit, and a relay; a lead's with neither. Anything else throws, so the claim rolls back and the card waits.
  */
 export const leadAnswerArrivalIn: ArriveLeadAnswerIn = async (tx, { needId, conversationId, submissionId, label, text, relay }) => {
-	if (submissionId !== undefined || relay !== undefined) throw new Error(`${needId} was asked in a sub-chat, which a lead's answer cannot reach yet: leave it for the person.`);
-	await arriveIn(tx, conversationId, { key: `answer:${needId}`, kind: "answer", ref: needId, label, ended: "was answered", text });
+	const subChat = (await tx.doc(Library)).conversations[String(conversationId)]?.parent !== undefined;
+	const proved = subChat && relay !== undefined && typeof relay.label === "string" && relay.label !== "" && typeof relay.text === "string" && relay.text !== ""
+		&& Number.isSafeInteger(submissionId) && submissionId! > 0
+		&& (await tx.doc(LiveDoc, conversationId as ConversationId)).run?.inputs[0] === submissionId;
+	if (subChat ? !proved : submissionId !== undefined || relay !== undefined) {
+		throw new Error(`pi² cannot prove where the answer to ${needId} goes: leave it for the person.`);
+	}
+	const item = { key: `answer:${needId}`, kind: "answer" as const, ref: needId, label, ended: "was answered", text };
+	await arriveIn(tx, conversationId, subChat ? { ...item, relay: { label: relay!.label, text: relay!.text, submissionId } } : item);
 };
 
 // ---- The list, as sent

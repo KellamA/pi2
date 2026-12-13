@@ -1239,7 +1239,8 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		const text = "Answered by Web, your lead, not by the person. Your question: “Merge now?” Its choice: Later.";
 		const label = `Answer to ${id}`;
 		assert.deepEqual(await queue(), [{ needId: id, conversationId: worker, submissionId: 901, label, text,
-			relay: { label, text: `Answer for sub-chat ${worker}:\n\n${text}\n\nSub-chat ${worker}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${worker}.` } }]);
+			relay: { label, text: `Answer for sub-chat ${worker}:\n\n${text}\n\nThis answer has not been given to Forge, whose sub-chat may still be working: ` +
+				`check whether it is before you continue it. To carry on with the answer, continue the sub-chat: delegate with chat: ${worker}.` } }]);
 		assert.deepEqual(await list(), []);
 		await commit(async (tx) => { const doc = await needsIn(tx); assert.equal(doc.items[id], undefined); assert.equal(doc.origins, undefined); });
 		await assert.rejects(claim(id, { kind: "decision", choice: "c1" }), { message: GONE });
@@ -1255,8 +1256,9 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 	});
 
 	// Placement of an unmarked `answer` arrival (held by limits, preview off and pause, moved by Start fresh) is
-	// wakeplacement.ts's: it reads only the item's `person` mark, never its kind or who put it.
-	await t.test("the dormant arrival gives a lead asker an unmarked answer wake once, and refuses a sub-chat's", async () => {
+	// wakeplacement.ts's: it reads only the item's `person` mark, never its kind or who put it. So is steering a sub-chat's
+	// run with it, or relaying it to the parent, by its private `relay` (P5f2a); here, what the claim commits for both.
+	await t.test("the dormant arrival gives a lead asker an unmarked wake, and a sub-chat's run its bound answer, once each", async () => {
 		const real = (id: string | undefined, callId: string, answer: { text?: string; choice?: string } = { text: "Later" }) =>
 			claimAsLead(id, answer, caller(callId), leadAnswerArrivalIn);
 		const wakes = async () => { const doc = await read().snapshot(Wakes, ctx); return { arrived: doc?.arrived ?? {}, seen: doc?.seen ?? {} }; };
@@ -1293,20 +1295,87 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		assert.deepEqual(await once(), first, "replay adds no second wake");
 		assert.equal((await receipts()).filter(({ row }) => row.need === id).length, 1);
 
+		// A proof that is missing, partial, forged or not this conversation's is never guessed at: the claim rolls back whole
+		// and the card waits, so that it can still be answered. No receipt is kept, so the same call is judged again.
+		type Input = Parameters<ArriveLeadAnswerIn>[1];
+		const tamper = (change: (input: Input) => Input): ArriveLeadAnswerIn => (tx, input) => leadAnswerArrivalIn(tx, change(input));
+		const unproved = (id: string) => `pi² cannot prove where the answer to ${id} goes: leave it for the person.`;
+		const unchanged = async (id: string, judged: () => Promise<unknown>, message: string, why: string, listed = true) => {
+			const before = [await storedCard(id), await receipts(), await wakes(), await queue(), await shared()];
+			for (const _ of [1, 2]) await assert.rejects(judged(), { message }, why);
+			assert.deepEqual([await storedCard(id), await receipts(), await wakes(), await queue(), await shared()], before,
+				`${why}: the card, its origin, receipts, wakes and news are as they were`);
+			assert.equal((await list()).some((row) => row.id === id), listed, `${why}: listed while it can be answered`);
+		};
+		const forged = await ask(apiLead);
+		for (const [why, change] of [
+			["a lead asker's answer with a run", (input) => ({ ...input, submissionId: 901 })],
+			["a lead asker's answer with a relay", (input) => ({ ...input, relay: { label: "x", text: "y" } })],
+		] as [string, (input: Input) => Input][]) await unchanged(forged, () => claimAsLead(forged, { text: "Later" }, caller(why), tamper(change)), unproved(forged), why);
+		await real(forged, "forged-then-real");
+		const leads = (await wakes()).arrived[String(apiLead)]!;
+		assert.deepEqual(leads.map(({ key, relay }) => ({ key, relay })), [{ key, relay: undefined }, { key: `answer:${forged}`, relay: undefined }], "the card was not lost");
+
 		const sub = await ask();
-		const [card, receiptCount, seen] = [await storedCard(sub), (await receipts()).length, Object.keys((await wakes()).seen)];
-		const workerWakes = (await wakes()).arrived[String(worker)];
-		await assert.rejects(real(sub, "sub-chat"),
-			{ message: `${sub} was asked in a sub-chat, which a lead's answer cannot reach yet: leave it for the person.` });
-		assert.equal(await storedCard(sub), card, "the card and its origin are as they were");
-		assert.ok((await list()).some((row) => row.id === sub));
-		assert.equal((await receipts()).length, receiptCount);
-		assert.deepEqual(Object.keys((await wakes()).seen), seen);
-		assert.deepEqual((await wakes()).arrived[String(worker)], workerWakes);
-		assert.deepEqual(await queue(), queued);
-		await assert.rejects(real(sub, "sub-chat"), { message: `${sub} was asked in a sub-chat, which a lead's answer cannot reach yet: leave it for the person.` },
-			"no receipt was kept, so the same call is judged again");
-		await commit((tx) => withdrawNeed(tx, sub));
+		for (const [why, change] of [
+			["no relay", ({ relay: _, ...input }) => input],
+			["no asking run", ({ submissionId: _, ...input }) => input],
+			["neither", ({ relay: _, submissionId: __, ...input }) => input],
+			["another run", (input) => ({ ...input, submissionId: 903 })],
+			["not a run", (input) => ({ ...input, submissionId: 901.5 })],
+			["an empty relay", (input) => ({ ...input, relay: { ...input.relay!, text: "" } })],
+		] as [string, (input: Input) => Input][]) await unchanged(sub, () => claimAsLead(sub, { text: "Later" }, caller(why), tamper(change)), unproved(sub), why);
+		// The claim's own predicate still decides first: a replaced run is refused before any arrival is tried.
+		await run([902]);
+		await unchanged(sub, () => real(sub, "replaced", unread),
+			`Sub-chat ${worker}'s run has ended, so your answer would come back to you: continue the sub-chat with delegate, or leave ${sub} for the person.`, "a replaced run", false);
+		await run([901, 903]);
+		assert.ok((await list()).some((row) => row.id === sub), "listed again once the run that asked is going");
+
+		// Proved: the lead's words, bound in the private relay to the run that asked and going (901), never to the hand-off
+		// (903), with the person's answer's advice for the parent. No person, confirmed reading or news, and no new start.
+		const [beforeSub, workerBefore] = [await shared(), (await wakes()).arrived[String(worker)] ?? []];
+		const subStatus = await real(sub, "sub-chat");
+		assert.equal(subStatus, `Answered ${sub} for the person. Sub-chat ${worker} is told it was you, not the person; the person sees it in the card's history.`);
+		const advice = `This answer has not been given to Forge, whose sub-chat may still be working: check whether it is before you continue it. To carry on with the answer, continue the sub-chat: delegate with chat: ${worker}.`;
+		const bound = async () => {
+			const doc = await wakes();
+			const given = (doc.arrived[String(worker)] ?? []).filter((each) => each.ref === sub);
+			assert.deepEqual(given, [{ key: `answer:${sub}`, kind: "answer", ref: sub, label: `Answer to ${sub}`, ended: "was answered", text,
+				relay: { label: `Answer to ${sub}`, text: `Answer for sub-chat ${worker}:\n\n${text}\n\n${advice}`, submissionId: 901 }, at: given[0]?.at }],
+				"exactly the lead's words and relay: no person, news or confirmed reading");
+			assert.deepEqual(doc.arrived[String(worker)], [...workerBefore, ...given], "one arrival, after what was there");
+			assert.equal(typeof doc.seen[`answer:${sub}`], "number");
+			assert.deepEqual(doc.arrived[String(apiLead)], leads);
+			return given;
+		};
+		const given = await bound();
+		assert.equal(await shared(), beforeSub, "no team or project news");
+		assert.deepEqual(await queue(), queued, "the stand-in relay is not used");
+		assert.deepEqual((await read().snapshot(LiveDoc, worker as ConversationId, ctx))?.run?.inputs, [901, 903], "no new start");
+		const subReceipts = (await receipts()).filter(({ row }) => row.need === sub);
+		assert.equal(subReceipts.length, 1);
+		assert.ok(!JSON.stringify(subReceipts).includes("submissionId") && ![subStatus, text, ...(await list()).map((row) => JSON.stringify(row))].some((words) => words.includes("901")),
+			"the asking run is kept in the relay alone");
+		await commit(async (tx) => { const doc = await needsIn(tx); assert.equal(doc.items[sub], undefined); assert.equal(doc.origins?.[sub], undefined); });
+		await assert.rejects(claim(sub, { kind: "question", text: "Person" }), { message: GONE });
+		await restart();
+		await boot();
+		assert.equal(await real(sub, "sub-chat", unread), subStatus, "the same call replays its receipt after reopening");
+		await assert.rejects(real(sub, "another-sub-call", { text: "Again" }), { message: GONE });
+		assert.deepEqual(await bound(), given, "replay adds no second arrival");
+		assert.equal((await receipts()).filter(({ row }) => row.need === sub).length, 1);
+
+		// The person's own answer to a sub-chat is as it was: marked theirs, with news for when it is given, the same run in
+		// its relay, and the same advice for the parent.
+		const personal = await ask();
+		await claim(personal, { kind: "question", text: "Person" });
+		const theirs = (await wakes()).arrived[String(worker)]!.filter((each) => each.ref === personal);
+		assert.equal(theirs.length, 1);
+		const [mine] = theirs;
+		assert.deepEqual({ person: mine!.person, label: mine!.label, text: mine!.text, submissionId: mine!.relay?.submissionId, news: mine!.relay?.news?.projectId },
+			{ person: true, label: "the question “Merge now?”", text: answerText("Merge now?", "Person"), submissionId: 901, news: projectId });
+		assert.ok(mine!.relay!.text.startsWith(`The person answered the question Forge asked in sub-chat ${worker}`) && mine!.relay!.text.endsWith(`\n\n${advice}`));
 	});
 
 	await t.test("rolls back the take, origin, receipt and fixture wake together; delivery isn't clipped", async () => {
