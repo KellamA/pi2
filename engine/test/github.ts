@@ -2202,6 +2202,11 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					if (probed) { const signal = probed; probed = undefined; signal(); }
 					return result;
 				};
+				// The engine's mirror of pi2.github, made to differ from what is committed (P4c7): only readMirror snapshots it.
+				if (key === "snapshot") return async (...args) => {
+					const value = await target.snapshot(...args);
+					return args[0]?.definition?.kind === "pi2.github" && value !== undefined && globalThis.mirrorAs !== undefined ? globalThis.mirrorAs(structuredClone(value)) : value;
+				};
 				const value = Reflect.get(target, key, target);
 				return typeof value === "function" ? value.bind(target) : value;
 			}});
@@ -2427,6 +2432,16 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 								return one.change === undefined ? undefined : { change: one.change };
 							} };
 						if (one.legacy) await harness.commit(tx => workReceipt(tx, call, { item: null, text: "A legacy answer" }), context);
+						// A mirror older than the commit (its take not read yet), or one whose take names another holder.
+						if (one.mirror !== undefined) globalThis.mirrorAs = (doc) => {
+							for (const entry of Object.values(doc.lists ?? {})) {
+								const take = entry.intents[one.mirror.take];
+								if (take === undefined) continue;
+								if (one.mirror.as === "stale") delete entry.intents[one.mirror.take];
+								else take.args = { ...take.args, by: { kind: "agent", agentId: "worker-c", conversationId: 93 }, holder: { agentId: "worker-c", conversationId: 93 } };
+							}
+							return doc;
+						};
 						if (one.drift) await drift();
 						if (one.after !== undefined) globalThis.afterGh = async (argv) => {
 							if (argv?.[1] !== one.after.on) return;
@@ -2443,7 +2458,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 								: stated ? { id: item.id, state: item.state, holder: item.takenBy?.agentId ?? null, notes: item.notes.map(note => [note.by.kind, note.text]) }
 								: { id: item.id, notes: item.notes.map(note => [note.by.kind, note.text]) };
 						} catch (error) { ran = { refused: error.message }; }
-						finally { globalThis.afterGh = undefined; }
+						finally { globalThis.afterGh = undefined; globalThis.mirrorAs = undefined; }
 						const kept = call === undefined ? undefined : await workReceiptOf(call);
 						out.push({ ...ran, seen, staged: await staged() - before,
 							receipt: kept === undefined ? null : { list: kept.list ?? null, listName: kept.listName ?? null, change: kept.change ?? null, notes: kept.item?.notes.length ?? null, ...(one.op === "classify" ? { tier: kept.item?.tier ?? null } : {}), ...(stated ? { state: kept.item?.state ?? null } : {}) } });
@@ -4243,6 +4258,19 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual([labelsOf(), sent(from).length], [["bug", "agent", "tier 3", "waiting"], 2]);
 			step("a list bound otherwise after the state's change and before the receipt is told what GitHub took; bound as it was, the call stages from its record; a refused send stays in doubt");
 
+			from = calls().length;
+			reset();
+			const otherMirror = { take: takeId, as: "other" }, staleMirror = { take: takeId, as: "stale" };
+			const [mirrored, behind, holding] = [await newTask(), await newTask(), await newTask()];
+			out = await pauses([{ task: mirrored, seed: "pause-mirror-other", by: "other", mirror: otherMirror, args: {} },
+				{ task: behind, seed: "pause-mirror-stale", mirror: staleMirror, args: { text: "Committed" } }, { task: holding, seed: "pause-mirror-holder", op: "block", mirror: otherMirror, args: {} }]);
+			assert.deepEqual(out, [
+				{ refused: "Only the holder can wait #7. Tell the orchestrator in your report.", seen: checks(2), staged: 0, receipt: null },
+				{ id: 7, state: "waiting", holder: "worker-b", notes: [["agent", "Committed"]], seen: [...checks(7), applied("in_progress", "waiting", 1)], staged: 1, receipt: receipt("waiting", 1) },
+				{ id: 7, state: "blocked", holder: "worker-b", notes: [["agent", "Committed"]], seen: [...checks(5), applied("waiting", "blocked", 1)], staged: 1, receipt: receipt("blocked", 1) }]);
+			assert.deepEqual([sent(from), commentsOf()], [[commented(reason("pause-mirror-stale", "Committed")), labelled(["waiting"], ["in progress"]), labelled(["blocked"], ["waiting"])], [took, reason("pause-mirror-stale", "Committed")]]);
+			step("who holds is the deciding commit's ledger's word: a mirror naming another holder confers nothing on it and takes nothing from the holder, and a mirror without the take refuses no one");
+
 			assert.ok(calls().slice(first).filter(({ args }) => args[1] === "edit").every(({ args }) => args.slice(5).every((arg) => ["--add-label", "--remove-label", "waiting", "blocked", "in progress"].includes(arg))), "only status labels added or taken off");
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
@@ -4376,6 +4404,18 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.match(String(out[1]!.refused), unconfirmed("commenting on"));
 			assert.deepEqual([sent(from).length, labelsOf()], [2, ["bug", "agent", "tier 3", "waiting"]], "the wait's steps are not the resume's");
 			step("a call that claimed a wait's steps, run again as a resume, stops unconfirmed before any read or write");
+
+			from = calls().length;
+			reset();
+			const otherMirror = { take: takeId, as: "other" }, staleMirror = { take: takeId, as: "stale" };
+			const [mirrored, behind, holding] = [await newTask(), await newTask(), await newTask()];
+			out = await resumes([{ task: mirrored, seed: "resume-mirror-other", by: "other", mirror: otherMirror }, { task: behind, seed: "resume-mirror-stale", mirror: staleMirror }]);
+			assert.deepEqual(out, [{ refused: "Only the holder can resume #7. Tell the orchestrator in your report.", seen: checks(2), staged: 0, receipt: null }, resumedB([...checks(7), applied("waiting")])]);
+			reset("blocked");
+			out = await resumes([{ task: holding, seed: "resume-mirror-holder", mirror: otherMirror }]);
+			assert.deepEqual(out, [resumedB([...checks(7), applied("blocked")])]);
+			assert.deepEqual(sent(from), [commented(resumed("resume-mirror-stale")), labelled(["in progress"], ["waiting"]), commented(resumed("resume-mirror-holder")), labelled(["in progress"], ["blocked"])]);
+			step("a resume's holder is the deciding commit's ledger's word: a mirror naming another holder confers nothing on it, and neither it nor one without the take refuses the holder");
 
 			assert.ok(calls().slice(first).filter(({ args }) => args[1] === "edit").every(({ args }) => args.slice(5).every((arg) => ["--add-label", "--remove-label", "waiting", "blocked", "in progress"].includes(arg))), "only status labels added or taken off");
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });

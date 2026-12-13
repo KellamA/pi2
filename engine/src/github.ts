@@ -447,14 +447,23 @@ function matchedEntry(doc: GithubDoc, site: JournalSite): GithubEntry | undefine
 	return sameRepository(entry?.repository, site.repository) ? entry : undefined;
 }
 
-function ledgerOf(site: JournalSite): ListingLedger {
-	const entry = entryOf(mirror, site);
+/** The ledger of `site` in `doc`: its own repository's records alone, and on a checked site those of its origin alone. */
+function ledgerFrom(doc: GithubDoc, site: JournalSite): ListingLedger {
+	const entry = entryOf(doc, site);
 	const origin = isChecked(site) ? originOf(site) : undefined;
 	const selected = <T extends { origin?: CheckedOrigin }>(records: Record<string, T>) => !Object.values(records).some((record) => !sameOrigin(record.origin, origin))
 		? records : Object.fromEntries(Object.entries(records).filter(([, record]) => sameOrigin(record.origin, origin)));
 	// Unchecked opener lookups keep their old fallback, but never cross the origin boundary.
 	return { intents: sameRepository(entry?.repository, site.repository) ? selected(entry!.intents) : {}, openedBy: entry === undefined ? undefined : selected(entry.openedBy), origin };
 }
+/** The ledger as the engine's mirror last read it: for listings and the flat path, never for a checked holder decision. */
+const ledgerOf = (site: JournalSite): ListingLedger => ledgerFrom(mirror, site);
+/**
+ * The ledger as this very commit holds it (`ledgerFrom`), for a decision made in it: never the mirror, which another
+ * read may have replaced since, or which may predate a record this commit sees. Copied, so nothing read from it (a
+ * holder, a note's author, a filer) is the commit's live draft once it ends.
+ */
+const ledgerIn = async (tx: Tx, site: JournalSite): Promise<ListingLedger> => copy(ledgerFrom(await githubIn(tx), site));
 const intentsOf = (site: JournalSite) => ledgerOf(site).intents;
 const openerOf = (site: JournalSite, number: number) => ledgerOf(site).openedBy?.[String(number)];
 function projectedPull(site: JournalSite, pull: GhPull): PullRequest {
@@ -1460,6 +1469,8 @@ async function checkedClassify(site: GithubListSite, id: number | null, by: Who,
 // - Authority on every new invocation. The owner's role first, before any read; the transition under it in its own
 //   commit; each new step admitted and sent under it again (the labels with `reprove`); the staging under it once more.
 //   An invocation that only observes what it claimed still passes the first two, so a narrowed role writes nothing.
+// - Who holds the issue is read from the comments with the ledger of the commit that decides (`ledgerIn`): this list's
+//   origin alone, as that commit holds it, never the mirror, which a read before it filled and anything may replace.
 // - Partial effects are told. Only the holder (an agent) waits or blocks, as the table says; the person is refused
 //   before anything. Whoever reads a refusal after the comment was claimed or the state changed is told what GitHub
 //   may hold, in fixed words that name nothing of what failed.
@@ -1533,7 +1544,8 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 		const read = own === undefined ? issue : { ...issue, comments: (issue.comments ?? []).filter((comment) => MARKER.exec(comment.body ?? "")?.[1] !== own) };
 		await readMirror();
 		before = await commit(async (tx) => {
-			const now = issueItem(read, ledgerOf(site).intents);
+			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
+			const now = issueItem(read, (await ledgerIn(tx, site)).intents);
 			const item = was === undefined ? now : { ...now, state: was };
 			await checkedTransitionIn(tx, site, writing, item, action, by, agentName);
 			return item;
@@ -1646,7 +1658,8 @@ async function checkedResume(site: GithubListSite, id: number | null, by: Who, a
 		const read = own === undefined ? issue : { ...issue, comments: (issue.comments ?? []).filter((comment) => MARKER.exec(comment.body ?? "")?.[1] !== own) };
 		await readMirror();
 		before = await commit(async (tx) => {
-			const now = issueItem(read, ledgerOf(site).intents);
+			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
+			const now = issueItem(read, (await ledgerIn(tx, site)).intents);
 			const item = was === undefined ? now : { ...now, state: was };
 			await checkedTransitionIn(tx, site, writing, item, "resume", by, agentName);
 			return item;
