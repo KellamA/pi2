@@ -30,8 +30,8 @@ import type { Engine, Feature } from "./features.ts";
 import { allProjects, inProject, type LimitReading, Projects, type Start, type SwitchName } from "./projects.ts";
 import { latestReport } from "./reports.ts";
 import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
-import { askedInOf, type CardOrigin, leadNeedRefusal, needStatus, PERSON_ONLY_KINDS, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "./needstree.ts";
-import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
+import { askedInOf, type CardOrigin, leadNeedRefusal, needStatus, PERSON_ONLY_KINDS, type LeadNeed, type NeedAnswerSite, type NeedAsker, type PersonOnlyCardReader } from "./needstree.ts";
+import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, retainedTeamConversationIn, storedProjectTeamsIn, storedTeamIn, storedTeamOfAgentIn, type Team, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
@@ -873,6 +873,79 @@ export async function leadAnswerSiteIn(tx: Tx, conversationId: number): Promise<
 	if ((await tx.doc(Projects)).projects[by.projectId]?.archivedAt !== undefined) return;
 	const team = by.path.at(-1) ?? null;
 	return { projectId: by.projectId, team, current: true, answerQuestions: !by.watcher && (await effectiveSwitches(team?.id ?? by.projectId, tx)).answerQuestions };
+}
+
+/** Distinct conversation ids, copied, or nothing. */
+const conversationIds = (value: unknown): number[] | undefined =>
+	Array.isArray(value) && value.every((id) => Number.isSafeInteger(id) && id > 0) && new Set(value).size === value.length ? [...value] : undefined;
+
+/**
+ * Who reads, for `personOnlyCardFor` (needstree.ts; 15.4, Agent tools and state; 15.11's `teamSnapshot`; #1383), as
+ * committed in `tx`, which is the facts' read token: the exact current conversation of the project's orchestrator or of a
+ * team's lead, where teams are on, with its agent, its team and the conversations its place spoke in before (Start
+ * fresh). Anything else gives nothing, never facts in part: a sub-chat, a version, a chat or side chat, a look-over, a
+ * watcher's conversation, an earlier one (never its current one in its place), a removed team or agent, a placement that
+ * does not fit, a conversation or project that is missing or put away, or anything that cannot be read. The switch to
+ * answer for the person is not asked: it is not what a lead may see. Read from the records alone, never a card or its
+ * frame. Unwired: no model read calls it yet.
+ */
+export async function personOnlyReaderIn(tx: Tx, conversationId: number): Promise<PersonOnlyCardReader | undefined> {
+	try {
+		return await readerIn(tx, conversationId);
+	} catch {
+		return undefined;
+	}
+}
+
+async function readerIn(tx: Tx, conversationId: number): Promise<PersonOnlyCardReader | undefined> {
+	if (!Number.isSafeInteger(conversationId) || conversationId <= 0) return;
+	const { conversations } = await tx.doc(Library), key = String(conversationId);
+	const meta = Object.hasOwn(conversations, key) ? conversations[key] : undefined;
+	if (meta === undefined || putAway(conversations, conversationId) || meta.parent !== undefined || meta.version === true || meta.chat === true ||
+		meta.sideChat !== undefined) return;
+	const projectId = meta.projectId;
+	if (!isId(projectId)) return;
+	const { projects } = await tx.doc(Projects);
+	const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
+	if (project?.id !== projectId || project.deletedAt !== undefined || project.archivedAt !== undefined) return;
+	const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
+	if (!preview || entry === undefined || !(await teamsOn(projectId, tx))) return;
+	const { agents } = await tx.doc(Agents);
+	const agentId = runsAs(meta, agents);
+	if (!isId(agentId)) return;
+	const agent = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+	if (agent === undefined || agent.id !== agentId || agent.projectId !== projectId || agent.removedAt !== undefined) return;
+
+	// Whose it is, by every record of the project that names it, removed teams among them: one, and as its current one.
+	const records: (typeof project | Team)[] = [project, ...Object.values(entry.teams)];
+	if (records.some((one) => conversationIds(one.earlier) === undefined)) return;
+	const holders = records.filter((one) => one.conversation === conversationId || one.earlier.includes(conversationId));
+	if (holders.length !== 1 || holders[0]!.conversation !== conversationId) return;
+	const team = holders[0] === project ? undefined : holders[0] as Team;
+	const pins = entry.conversationTeams ?? {};
+	const pin = Object.hasOwn(pins, key) ? pins[key] : undefined;
+	if (team === undefined) {
+		if (agentId !== project.orchestratorId || pin !== undefined) return;
+	} else {
+		if (team.projectId !== projectId || team.removedAt !== undefined || team.lead !== agentId || team.id === projectId || (pin !== undefined && pin !== team.id)) return;
+		const [root, ...line] = await pathOf(team.id, tx);
+		if (root !== projectId || line.at(-1) !== team.id) return;
+		for (const id of line) {
+			const row = await storedTeamIn(tx, id);
+			if (row?.projectId !== projectId || row.removedAt !== undefined) return;
+		}
+	}
+	const teamId = team?.id ?? projectId;
+	// The same standing by the reads a lead's authority uses: its conversation's, and its agent's placement.
+	const standing = await teamOfConversation(conversationId, tx);
+	if (standing?.team !== teamId || !standing.current || (await teamOf(conversationId, tx)) !== teamId) return;
+	if ((await storedTeamOfAgentIn(tx, projectId, agentId)) !== team?.id || (await unavailableTeamPlacement(projectId, agentId, tx))) return;
+	const retained = await retainedTeamConversationIn(tx, conversationId);
+	if (retained.lookOver || retained.marked || (await isWatcher(teamId, tx))) return;
+	return {
+		read: tx, projectId, on: true, team: team?.id ?? null, current: true, watcher: false, agentId, conversationId,
+		chain: [conversationId], earlier: conversationIds((team ?? project).earlier)!,
+	};
 }
 
 /** Policy facts for part 4's claim and part 14's placement, never a card or a source of its words. */

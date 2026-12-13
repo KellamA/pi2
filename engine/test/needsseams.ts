@@ -12,15 +12,16 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, personOnlyReaderIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
-import { putMember, putTeam, teams, Teams, type TeamsDoc, type TeamsEvent, teamsEventIn, type TeamsRow, type TeamsViewer, wireTeamsPartIn, wireWatcher } from "../src/teams.ts";
+import { type CardOrigin, type PersonOnlyCardFacts, personOnlyCardFor, personOnlyCardsFor } from "../src/needstree.ts";
+import { putMember, putTeam, teams, Teams, type TeamsDoc, type TeamsEvent, teamsEventIn, type TeamsRow, type TeamsViewer, wireRetainedLookOver, wireTeamsPartIn, wireWatcher } from "../src/teams.ts";
 import { maskForDevice, type TeamActionHandler, type TeamCaller, type TeamWriteSite } from "../src/teamtool.ts";
 import { Wakes } from "../src/wakes.ts";
 import { until } from "./patience.ts";
-import { lead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, withWakeStore } from "./wakefixtures.ts";
+import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, top as orchestratorAgent, withWakeStore } from "./wakefixtures.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -1182,6 +1183,9 @@ await test("carry the exact device proof to an assignment's preparation only", a
 // Only the relay is substituted, but where the dormant real arrival is tried. Takes, rolls back, concurrent claims and
 // reopened receipts use SQLite.
 const LeadWakes = defineDoc({ kind: "test.leadWakes", version: 1, scope: "session", initial: () => ({ queued: [] as Parameters<ArriveLeadAnswerIn>[1][] }), checkpointWhen: () => true });
+// Who is a watcher, once for this file: the team named here, if any.
+let watcher: string | undefined;
+wireWatcher((id) => id === watcher);
 await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, read, preview, restart }) => {
 	const ctx = BACKGROUND_CONTEXT;
 	const ids = await commit(projectIn);
@@ -1196,8 +1200,6 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		await putMember(tx, projectId, "forge", team);
 		return id;
 	});
-	let watcher: string | undefined;
-	wireWatcher((id) => id === watcher);
 	const changeTree = (fn: (tree: NonNullable<TeamsDoc["projects"][string]>) => void) =>
 		commit(async (tx) => fn((await tx.doc(Teams)).projects[projectId]!));
 	await changeTree(({ teams }) => Object.assign(teams[team]!, { confirmedName: "Web" }));
@@ -2811,4 +2813,139 @@ await test("a person-only card's private origin, in SQLite: given by its owner a
 	const wire = JSON.stringify([registeredNeedItems(), needItems(), sent, logged]);
 	assert.doesNotMatch(wire, new RegExp(`${lead}|${longLead}|${team}|origins|"card"|"by"|"person"`));
 	step("no projection, event or log carries an origin");
+}));
+
+// The reader's side of 15.4's filter (#1383, part C1), from what is committed: built in a commit, whose transaction is the
+// read token, and given with synthetic cards of that same commit to needstree.ts's filter. No model read calls either yet,
+// and no card's facts are built here.
+await test("a person-only card's reader, in SQLite: the exact current lead or orchestrator, in the commit it reads", () => withWakeStore(async ({ commit, preview }) => {
+	const ids = await commit(projectIn);
+	const { root, earlier, current: web, other: apiLead } = ids;
+	const made = await commit(async (tx) => {
+		await putTeam(tx, teamFixture(ids));
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+		const { agents } = await tx.doc(Agents);
+		agents.forge = { ...agents[lead]!, id: "forge", name: "Forge" };
+		await putMember(tx, projectId, "forge", team);
+		const chat = async (extra: Partial<Meta>) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			(await tx.doc(Library)).conversations[id] = meta("Chat", { projectId, ...extra });
+			return id;
+		};
+		return {
+			sub: await chat({ agentId: "forge", parent: web }), earlierSub: await chat({ agentId: "forge", parent: earlier }),
+			own: await chat({ agentId: lead }), topOwn: await chat({ agentId: orchestratorAgent }),
+			version: await chat({ agentId: lead, parent: web, version: true }),
+		};
+	});
+	const lookOver = new Set<number>();
+	wireRetainedLookOver((id) => lookOver.has(id));
+	// A reader as its facts are, with whether its token is the commit it was read in.
+	const readersIn = async (tx: Tx, conversations: readonly number[]) => {
+		const found = [];
+		for (const id of conversations) {
+			const reader = await personOnlyReaderIn(tx, id);
+			found.push(reader && { ...reader, read: reader.read === tx });
+		}
+		return found;
+	};
+	const leads = [root, web, apiLead];
+	assert.deepEqual(await commit((tx) => readersIn(tx, leads)), [undefined, undefined, undefined], "nothing with the preview off");
+	await preview();
+
+	const facts = { read: true, projectId, on: true, current: true, watcher: false };
+	const baseline = [
+		{ ...facts, team: null, agentId: orchestratorAgent, conversationId: root, chain: [root], earlier: [] },
+		{ ...facts, team, agentId: lead, conversationId: web, chain: [web], earlier: [earlier] },
+		{ ...facts, team: otherTeam, agentId: otherLead, conversationId: apiLead, chain: [apiLead], earlier: [] },
+	];
+	assert.deepEqual(await commit((tx) => readersIn(tx, leads)), baseline);
+	const others = [earlier, made.sub, made.earlierSub, made.own, made.topOwn, made.version, 99_999, 0, -1, 1.5, Number.NaN];
+	assert.deepEqual(await commit((tx) => readersIn(tx, others)), others.map(() => undefined));
+	await commit(async (tx) => {
+		(await tx.doc(Teams)).projects[projectId]!.answerQuestions = true;
+		for (const one of [team, otherTeam]) (await tx.doc(Teams)).projects[projectId]!.teams[one]!.withoutAsking.answerQuestions = true;
+	});
+	assert.deepEqual(await commit((tx) => readersIn(tx, leads)), baseline, "answering for the person is not what a lead sees");
+	step("the orchestrator's and each lead's current conversation read as themselves; an earlier one, a sub-chat or another gives nothing");
+
+	// A change in the commit that reads, rolled back after: what it takes away gives nothing, and the rest is as it was.
+	const changed = async (name: string, change: (tx: Tx) => unknown, gone: readonly number[]) => {
+		let found: unknown[] = [];
+		await assert.rejects(commit(async (tx) => {
+			await change(tx);
+			found = await readersIn(tx, leads);
+			throw new Error("rolled back");
+		}), { message: "rolled back" });
+		assert.deepEqual(found, leads.map((id, i) => gone.includes(id) ? undefined : baseline[i]), name);
+	};
+	const tree = async (tx: Tx) => (await tx.doc(Teams)).projects[projectId]!;
+	const library = async (tx: Tx) => (await tx.doc(Library)).conversations;
+	const theProject = async (tx: Tx) => (await tx.doc(Projects)).projects[projectId]!;
+	await changed("preview off", async (tx) => { (await tx.doc(Teams)).preview!.on = false; }, leads);
+	await changed("its team removed", async (tx) => { (await tree(tx)).teams[team]!.removedAt = 5; }, leads);
+	await changed("the team under removed", async (tx) => { (await tree(tx)).teams[otherTeam]!.removedAt = 5; }, [apiLead]);
+	await changed("its agent removed", async (tx) => { (await tx.doc(Agents)).agents[lead]!.removedAt = 5; }, [web]);
+	await changed("another lead named", async (tx) => { (await tree(tx)).teams[team]!.lead = "forge"; }, [web]);
+	await changed("its agent placed elsewhere", async (tx) => { (await tree(tx)).members[lead] = otherTeam; }, [web]);
+	await changed("the orchestrator placed in a team", async (tx) => { (await tree(tx)).members[orchestratorAgent] = team; }, [root]);
+	await changed("pinned to another team", async (tx) => { (await tree(tx)).conversationTeams = { [web]: otherTeam, [root]: team }; }, [web, root]);
+	await changed("named by a second record", async (tx) => {
+		const { teams } = await tree(tx);
+		teams["t-kept"] = { ...teams[team]!, id: "t-kept", earlier: [], removedAt: 5 };
+	}, [web]);
+	await changed("unreadable", async (tx) => { (await tree(tx)).members = "damaged" as never; }, leads);
+	await changed("project archived", async (tx) => { (await theProject(tx)).archivedAt = 5; }, leads);
+	await changed("project deleted", async (tx) => { (await theProject(tx)).deletedAt = 5; }, leads);
+	await changed("outside text", async (tx) => { (await tree(tx)).teams[team]!.outsideTextIn = [web]; }, [web]);
+	for (const [field, value] of [["archivedAt", 5], ["deleted", true], ["parent", root], ["version", true], ["chat", true], ["sideChat", { projectId }]] as const) {
+		await changed(field, async (tx) => { Object.assign((await library(tx))[web]!, { [field]: value }); }, [web]);
+	}
+	await changed("its conversation gone", async (tx) => { delete (await library(tx))[web]; }, [web]);
+	for (const [one, gone] of [[team, web], [otherTeam, apiLead], [projectId, root]] as const) {
+		watcher = one;
+		await changed(`watcher ${one}`, () => undefined, [gone]);
+	}
+	watcher = undefined;
+	lookOver.add(web);
+	await changed("a look-over", () => undefined, [web]);
+	lookOver.clear();
+	assert.deepEqual(await commit((tx) => readersIn(tx, leads)), baseline, "each change was rolled back");
+	step("preview, team, agent, placement, readable records, project, conversation, watcher and look-over: each must hold");
+
+	// Synthetic cards, as part B takes them: for the team directly under the top, and for the one under that.
+	const card = (id: string, path: string[], by: CardOrigin["by"], chain?: number[]): Omit<PersonOnlyCardFacts, "read"> => ({
+		id, kind: "teamLead", projectId, pending: true, origin: { projectId, team: path.at(-1)!, by }, target: { projectId, path },
+		proposer: "agentId" in by ? { projectId, agentId: by.agentId, chain: chain! } : undefined,
+	});
+	const proposed = (id: string, path: string[], agentId: string, chain: number[]) => card(id, path, { agentId, conversationId: chain[0]! }, chain);
+	const cards = [
+		card("n1", [team], { person: true }),
+		proposed("n2", [team], lead, [web]),
+		proposed("n3", [team], orchestratorAgent, [made.topOwn]),
+		card("n4", [team, otherTeam], { person: true }),
+		proposed("n5", [team, otherTeam], otherLead, [apiLead]),
+		proposed("n6", [team, otherTeam], lead, [made.own]),
+		proposed("n7", [team, otherTeam], "forge", [made.earlierSub, earlier]),
+		proposed("n8", [team, otherTeam], "forge", [made.sub, web]),
+	];
+	const shownTo = (conversation: number) => commit(async (tx) => {
+		const reader = await personOnlyReaderIn(tx, conversation);
+		return reader && personOnlyCardsFor(cards.map((one) => ({ ...one, read: tx })), reader).map(({ id }) => id);
+	});
+	assert.deepEqual(await shownTo(root), ["n1", "n2"], "the orchestrator: not its own agent's proposal");
+	assert.deepEqual(await shownTo(web), ["n4", "n5"], "the lead: not its agent's, nor a sub-chat of its current or earlier conversation's");
+	assert.deepEqual(await shownTo(apiLead), [], "nothing for a team not directly under it");
+	for (const one of [earlier, made.sub, made.own]) assert.equal(await shownTo(one), undefined);
+	const stale = (await commit((tx) => personOnlyReaderIn(tx, web)))!;
+	assert.equal(await commit((tx) => personOnlyCardFor({ ...cards[3]!, read: tx }, stale)), undefined, "a reader of another commit sees nothing");
+	step("with part B: shown to the lead directly above, never to the proposer's agent or a run speaking as it");
+
+	// Start fresh: the lead's place moves to another conversation, and the one before is earlier.
+	await commit(async (tx) => Object.assign((await tree(tx)).teams[team]!, { conversation: made.own, earlier: [earlier, web] }));
+	assert.deepEqual(await commit((tx) => readersIn(tx, [web, made.own])),
+		[undefined, { ...baseline[1], conversationId: made.own, chain: [made.own], earlier: [earlier, web] }], "never the current one in an earlier one's place");
+	assert.equal(await shownTo(web), undefined);
+	assert.deepEqual(await shownTo(made.own), ["n4", "n5"], "a sub-chat of what is now earlier still speaks as the lead");
+	step("after Start fresh the new conversation reads, with the one before among its earlier ones; the one before reads nothing");
 }));
