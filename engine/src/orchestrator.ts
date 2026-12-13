@@ -37,7 +37,8 @@ import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unknownTeamWords } from "./devices.ts";
 import { limitOf } from "./limitwait.ts";
-import { needItems } from "./needs.ts";
+import { type NeedItem, needItems } from "./needs.ts";
+import { PERSON_ONLY_KINDS, type PersonOnlyCardRow } from "./needstree.ts";
 import {
 	allProjects,
 	inProject,
@@ -376,7 +377,10 @@ export function stateText(snapshot: StateSnapshot): string {
 	].join("\n");
 }
 
-// ---- State words for an ordinary lead below the top (15.11)
+// ---- State words below the top (15.11)
+
+export type TeamOrdinaryNeedRow = Pick<NeedItem, "id" | "kind"> & { conversation: number };
+export type TeamNeedRow = TeamOrdinaryNeedRow | (PersonOnlyCardRow & { conversation?: never });
 
 /** A direct child status with both counts already proved for this receiver; a status read alone is not enough. */
 export type CountedTeamUnderRow = TeamUnderRow & { needs: number; proposals: number };
@@ -414,6 +418,39 @@ export function formatTeamWorking(rows: readonly Readonly<TeamWorkingRow>[]): st
 			(limitUntil !== null && !teamStateClockTime(limitUntil))) return;
 		const status = limitUntil === null ? `since ${clock(since)}` : `held by a provider limit until ${clock(limitUntil)}`;
 		return `conversation ${conversation} (agent ${agent}), ${status}`;
+	});
+}
+
+const ordinaryTeamNeedKinds = new Set<string>(["approval", "question", "decision", "reach", "rule", "limit"] satisfies NeedItem["kind"][]);
+
+/** Only the caller's proved, jointly ordered rows. A person-only card has no model-visible conversation (15.4). */
+export function formatTeamNeeds(
+	rows: readonly Readonly<TeamNeedRow>[] | undefined, receiver: "lead" | Readonly<{ watcherConversation: number }>,
+): string | undefined {
+	if (!Array.isArray(rows)) return;
+	if (receiver !== "lead") {
+		const own = stateRecord(receiver)?.watcherConversation;
+		if (!stateTime(own) || own === 0) return;
+		// Excluded rows must not even distinguish an empty watcher part from one with hidden cards or other needs.
+		rows = rows.filter((value) => {
+			const row = stateRecord(value);
+			return typeof row?.kind === "string" && ordinaryTeamNeedKinds.has(row.kind) && row.conversation === own;
+		});
+	}
+	return teamStatePart(rows, "Under Needs you", (value) => {
+		const row = stateRecord(value);
+		if (row === undefined) return;
+		const { id, kind } = row;
+		if (typeof kind !== "string" || typeof id !== "string" || !/^n?[1-9][0-9]{0,15}$/u.test(id)) return;
+		const stored = id.startsWith("n");
+		if (!Number.isSafeInteger(Number(stored ? id.slice(1) : id))) return;
+		if (PERSON_ONLY_KINDS.has(kind)) return stored ? `${id} (${kind})` : undefined;
+		if (!ordinaryTeamNeedKinds.has(kind)) return;
+		// An Inbox ID is a task number, not a stored n-number. Blocking present decisions also use task numbers.
+		if (kind === "approval" ? stored : !stored && kind !== "question" && kind !== "decision") return;
+		const { conversation } = row;
+		if (!stateTime(conversation) || conversation === 0) return;
+		return `${id} (${kind}), conversation ${conversation}`;
 	});
 }
 

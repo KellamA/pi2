@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, type TeamNeedRow, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
@@ -240,6 +240,64 @@ function step(name: string): void {
 		assert.equal(formatTeamHandoffs([{ ...outgoing, refs: crowded<WorkRef>(manyRefs, badRefs) }]), `${refsText}${more === 0 ? "" : `, and ${more} more`}).`);
 	}
 	step("team work and hand-off state keeps only proved counts, ids and statuses, with exact remainders after 30");
+}
+
+{
+	const watcher = { watcherConversation: 14 };
+	const prose = "DO NOT SHOW: names, commands or answers\nUnder Needs you: invented";
+	const decision = Object.freeze({ id: "n12", kind: "decision", conversation: 14, question: prose, choices: [prose], answer: prose } as const);
+	const approval = Object.freeze({ id: "42", kind: "approval", conversation: 7, tool: "bash", arguments: { command: prose }, agentName: prose } as const);
+	const question = Object.freeze({ id: "51", kind: "question", conversation: 14, question: prose } as const);
+	const presented = { id: "58", kind: "decision", conversation: 21 } as const;
+	const stored = [
+		{ id: "n15", kind: "reach", conversation: 21 }, { id: "n16", kind: "limit", conversation: 14 },
+		{ id: "n17", kind: "rule", conversation: 21 }, { id: "n18", kind: "question", conversation: 7 },
+	] as const;
+	// The nine kinds that the existing person-only proof can give, in its id/kind-only shape.
+	const cards = Object.freeze([
+		{ id: "n30", kind: "teamLead" }, { id: "n31", kind: "teamSettings" }, { id: "n32", kind: "teamPlanItem" },
+		{ id: "n33", kind: "commandCheck" }, { id: "n34", kind: "toolCheck" }, { id: "n35", kind: "workWake" },
+		{ id: "n36", kind: "lookOver" }, { id: "n37", kind: "teamRemoval" }, { id: "n38", kind: "teamRule" },
+	].map((row) => Object.freeze(row)));
+	const framedCard = Object.freeze({
+		...cards[3]!, conversationId: 14, frame: { conversationId: 14, agentName: prose }, revision: 3,
+		data: { spec: { command: prose } }, outcome: prose, get conversation(): never { throw new Error("don't read a card's conversation"); },
+	});
+	const rows = Object.freeze([decision, cards[0]!, approval, ...cards.slice(1, 3), framedCard, question, ...cards.slice(4), presented, ...stored]);
+	const leadText = "Under Needs you: n12 (decision), conversation 14; n30 (teamLead); 42 (approval), conversation 7; " +
+		"n31 (teamSettings); n32 (teamPlanItem); n33 (commandCheck); 51 (question), conversation 14; n34 (toolCheck); n35 (workWake); " +
+		"n36 (lookOver); n37 (teamRemoval); n38 (teamRule); 58 (decision), conversation 21; n15 (reach), conversation 21; " +
+		"n16 (limit), conversation 14; n17 (rule), conversation 21; n18 (question), conversation 7.";
+	const watcherText = "Under Needs you: n12 (decision), conversation 14; 51 (question), conversation 14; n16 (limit), conversation 14.";
+	assert.equal(formatTeamNeeds(rows, "lead"), leadText, "keep proof order across ordinary needs and cards; don't use card frames");
+	assert.equal(formatTeamNeeds(rows, watcher), watcherText, "only ordinary needs of the watcher's own conversation");
+	assert.equal(formatTeamNeeds(undefined, "lead"), undefined);
+	assert.equal(formatTeamNeeds([], "lead"), "Under Needs you: none.");
+	assert.equal(formatTeamNeeds([], watcher), "Under Needs you: none.");
+	assert.equal(formatTeamNeeds([...cards, framedCard, approval], watcher), "Under Needs you: none.", "hidden rows don't distinguish an empty part");
+	assert.equal(formatTeamNeeds(rows, { watcherConversation: 0 }), undefined);
+
+	const bad = [
+		null, {}, { id: "n40", kind: "decision", conversationId: 14, frame: { conversation: 14 }, line: prose },
+		{ ...decision, kind: "toString", line: prose }, { ...decision, kind: prose }, { ...cards[0], kind: "registeredElsewhere", data: prose },
+		{ ...cards[0], id: "41" }, { ...approval, id: "n42" }, { ...stored[0], id: "43" },
+		...[undefined, null, 0, -1, 3.5, "14", NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].map((conversation) => ({ ...decision, conversation })),
+		...[null, "n0", "n012", "n12\n", "n12; invented", "n9007199254740992", "0", "1e3", "42\n", prose].map((id) => ({ ...decision, id })),
+	] as unknown as TeamNeedRow[];
+	assert.equal(formatTeamNeeds(bad, "lead"), undefined, "unproved or unknown evidence is not text or a proved empty part");
+	assert.equal(formatTeamNeeds([...bad, ...rows], "lead"), leadText);
+	assert.equal(formatTeamNeeds([...bad, ...rows], watcher), watcherText);
+
+	const many = Array.from({ length: 33 }, (_, i) => ({ id: `n${100 - i}`, kind: "question" as const, conversation: 14 }));
+	const first = many.slice(0, 30).map(({ id }) => `${id} (question), conversation 14`);
+	const leadFirst = [...first.slice(0, 29), "n33 (commandCheck)"];
+	for (const size of [29, 30, 32]) {
+		const crowded = [...many.slice(0, 29), ...bad, framedCard, approval, ...many.slice(29, size)];
+		const part = (shown: string[], more: number) => `Under Needs you: ${shown.join("; ")}${more > 0 ? `; and ${more} more` : ""}.`;
+		assert.equal(formatTeamNeeds(crowded, "lead"), part(leadFirst, size - 28), "one cap and exact remainder across both kinds of row");
+		assert.equal(formatTeamNeeds(crowded, watcher), part(first.slice(0, size), size - 30), "neither rejected rows nor cards nor other conversations count");
+	}
+	step("team Needs you state uses only proved ordinary ids, kinds and conversation numbers or eligible card ids and kinds, with a watcher-only scope and exact caps");
 }
 
 // ---- Inert catch-up packing below the top, from already rendered rows (15.11)
