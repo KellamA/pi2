@@ -1431,6 +1431,69 @@ for (const [loss, { words, lose }] of Object.entries(losses)) for (const at of [
 	}));
 }
 
+// Two of the proof's guards pinned each by itself, with a card the proof's own sight passes in every commit it is asked:
+// a hidden list is gone, whatever else changed; a site read with another binding is a changed list.
+const counting = (proof: NeedDeviceProof, sight: boolean[], seesIn = proof.seesIn): NeedDeviceProof =>
+	({ ...proof, seesIn: async (tx, need) => { const seen = await seesIn(tx, need); sight.push(seen); return seen; } });
+const hideApiList = (a: AssignmentFixture, hidden: boolean) => a.commit(async (tx) => {
+	const team = (await storedEntry(tx)).teams[api.owner]!;
+	if (hidden) team.removedAt = 2;
+	else delete team.removedAt;
+});
+for (const at of ["first", "worktree"] as const) test(`Start Anyway from a device: its list hidden at the ${at} is gone, though the proof still sees the card`, () => withAssignment(async (a) => {
+	try {
+		const card = await heldCard(a);
+		const live: Live = { sees: true, asked: 0 }, sight: boolean[] = [];
+		// The real sight of a team-list card asks its list too; this one sees the card whatever the list, so that the list's
+		// own check, and nothing else, answers.
+		const proof = counting(liveProof(live), sight, async () => true);
+		const hide = () => hideApiList(a, true);
+		if (at === "first") await hide();
+		await assert.rejects(prepareTeamCard(cardParts(a, stepping(at === "worktree" ? hide : undefined)), card, "phone-1", proof), gone,
+			"gone, though the person's site there changed too");
+		assert.equal(await a.commit((tx) => deviceSeesNeedIn(tx, card)), false, "the list is hidden from the device");
+		assert.ok(sight.length > 0 && sight.every((seen) => seen), "the proof saw the card in every commit it was asked");
+		// At the worktree: the first commit, the assignment's first check, early admission and child, then, its own check of
+		// the step having refused, the commit that asks the proof again; in each, the card passed.
+		assert.equal(sight.length, at === "first" ? 1 : 5, "and was asked in the commit that refused");
+		assert.equal((await a.children()).length, at === "first" ? 0 : 1);
+		await hideApiList(a, false);
+		await heldUntouched(a, card);
+		const started = await takeAndLaunch(a, card, (await prepareTeamCard(cardParts(a), card, "phone-1", liveProof(live))).assignment);
+		assert.ok("item" in started, "its list seen again, the same card starts");
+	} finally { wireProjectSpend(async () => 0); }
+}));
+for (const at of ["worktree", "launch"] as const) test(`Start Anyway from a device: a site read with another binding at the ${at} is a changed list, though the proof still sees the card`, () => withAssignment(async (a) => {
+	try {
+		const card = await heldCard(a);
+		const live: Live = { sees: true, asked: 0 }, sight: boolean[] = [];
+		const proof = counting(liveProof(live), sight);
+		// The fixture's site is the person's own, as `work.ts` reads it, until it is read with another binding; the stored
+		// tree, the card, its list and item, and so the assignment's own checks, stay as they were.
+		let rebound = false;
+		const base = cardParts(a, stepping(at === "worktree" ? async () => { rebound = true; } : undefined));
+		const parts: TeamCardParts = { ...base, siteIn: async (tx, p, list) => {
+			const site = await base.siteIn(tx, p, list);
+			return rebound ? { ...site, binding: `${site.binding} rebound` } : site;
+		} };
+		const pending = prepareTeamCard(parts, card, "phone-1", proof);
+		if (at === "worktree") await assert.rejects(pending, assignChanged);
+		else {
+			const { assignment } = await pending;
+			rebound = true;
+			const asked = sight.length;
+			await assert.rejects(takeAndLaunch(a, card, assignment), assignChanged);
+			assert.equal(sight.length, asked + 1, "the launch's commit asked the card's sight");
+		}
+		assert.ok(sight.length > 0 && sight.every((seen) => seen), "the proof saw the card in every commit it was asked");
+		assert.equal(await a.commit((tx) => deviceSeesNeedIn(tx, card)), true, "its list is still the device's to see");
+		assert.equal((await a.children()).length, 1);
+		await heldUntouched(a, card);
+		const started = await takeAndLaunch(a, card, (await prepareTeamCard(cardParts(a), card, "phone-1", proof)).assignment);
+		assert.ok("item" in started, "with the site as first read, the same card starts");
+	} finally { wireProjectSpend(async () => 0); }
+}));
+
 test("Start Anyway on the Mac asks no device anything, as before", () => withAssignment(async (a) => {
 	try {
 		const card = await heldCard(a);
