@@ -19,8 +19,8 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type ConversationId, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
@@ -103,7 +103,14 @@ function step(name: string): void {
 // ---- The dormant team state reads, from SQLite without an engine or model
 
 let watcher: string | undefined;
-wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
+let readWatcherEvidence = false;
+const WatcherEvidence = defineDoc<{ watcher: boolean }>({
+	kind: "test.watcher-evidence", scope: "session", version: 1, initial: () => ({ watcher: false }), checkpointWhen: () => true,
+});
+wireWatcher(async (id, tx) => {
+	assert.ok(tx);
+	return readWatcherEvidence ? (await tx.doc(WatcherEvidence)).watcher : watcher === id;
+});
 
 {
 	const cid = (id: number) => id as unknown as ConversationId;
@@ -676,6 +683,106 @@ wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
 		assert.equal(await status(other), undefined, "a stored list does not grant standing with preview off");
 	});
 	step("the dormant work read follows the exact local singleton and staged edits, with only parent counts for a watcher");
+}
+
+{
+	const cid = (id: number) => id as unknown as ConversationId;
+	const idFor = (n: number) => `t-00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+	const [paused, waiting, idle, grandchild, sibling, removed, foreign, missing, noState, failed, malformed] =
+		Array.from({ length: 11 }, (_, i) => idFor(i + 3));
+	const held = defineTask({ name: "test.under-state", version: 1, initial: () => ({ phase: "held" as const }),
+		phases: { held: async () => assert.fail("the fixture task is not registered") }, abort: async () => assert.fail("the fixture never schedules a task") });
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		assert.equal(await commit((tx) => teamUnderIn(tx, 1)), undefined);
+		assert.equal(await read().snapshot(Library, BACKGROUND_CONTEXT), undefined, "a cold read creates no Library");
+		assert.equal(await read().snapshot(Teams, BACKGROUND_CONTEXT), undefined, "a cold read creates no Teams");
+		const leads = await commit(projectIn);
+		const { root, current, earlier, other } = leads;
+		const secret = "DO NOT SHOW: private team and lead words";
+		const pause = { by: "person", at: 10 } as const;
+		const childChats = await commit(async (tx) => {
+			await teamIn(tx, leads);
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team, createdAt: 30 });
+			const { agents } = await tx.doc(Agents);
+			const { conversations } = await tx.doc(Library);
+			const chats: Record<string, number> = { [otherTeam]: other };
+			for (const [id, above, createdAt] of [[idle, team, 20], [waiting, team, 20], [paused, team, 5],
+				[grandchild, otherTeam, 2], [sibling, projectId, 1], [removed, team, 1], [foreign, team, 1],
+				[missing, team, 1], [noState, team, 1], [failed, team, 1], [malformed, team, 1]] as const) {
+				const agent = `lead-${id}`;
+				const chat = id === missing ? 9_999_999 : Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+				agents[agent] = { ...agents[lead]!, id: agent, name: secret };
+				if (id !== missing) conversations[chat] = { ...conversations[current]!, agentId: agent, title: secret };
+				await putTeam(tx, teamFixture(leads, { id, above, lead: agent, conversation: chat, earlier: [], createdAt,
+					...(id === paused ? { paused: pause } : {}), ...(id === removed ? { removedAt: 1 } : {}) }));
+				chats[id] = chat;
+			}
+			conversations[chats[foreign]!]!.projectId = "p-foreign";
+			Object.assign((await tx.doc(Teams)).projects[projectId]!.teams[malformed]!, { paused: { by: secret, at: 1 } });
+			return chats;
+		});
+		const row = (teamId: string, state: TeamUnderRow["state"]): TeamUnderRow => ({ teamId, state });
+		const expected = [row(paused, "paused"), row(waiting, "waiting"), row(idle, "idle"), row(otherTeam, "idle")];
+		const consulted: string[] = [];
+		const status = (id = current) => commit((tx) => statusIn(tx, id));
+		const statusIn = (tx: Tx, id = current) => teamUnderIn(tx, id, async (from, site) => {
+			consulted.push(site.teamId);
+			if (from !== tx || site.projectId !== projectId || site.conversationId !== childChats[site.teamId] ||
+				site.lead !== (site.teamId === otherTeam ? otherLead : `lead-${site.teamId}`)) return;
+			if (site.teamId === failed) throw new Error("unreadable state source");
+			if (site.teamId === noState) return;
+			if (site.teamId === waiting) return "waiting"; // Fixture evidence; no claim about the runtime's waiting rules.
+			if (site.teamId === otherTeam && (await from.doc(LiveDoc, cid(site.conversationId))).run !== undefined) return "working";
+			return "idle";
+		});
+		assert.equal(await status(), undefined, "preview off does not consult the source");
+		await preview();
+		const writes: string[] = [];
+		const observer = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map(({ type }) => type)), end: () => {} });
+		try {
+			assert.deepEqual(await commit((tx) => teamUnderIn(tx, current)), [row(paused, "paused")], "without the source only proved pause is shown");
+			assert.deepEqual(await status(root), undefined);
+			assert.deepEqual(await status(earlier), undefined);
+			assert.deepEqual(await status(9_999_999), undefined);
+			assert.deepEqual(consulted, []);
+			watcher = team;
+			assert.deepEqual(await status(), [], "watchers do not consult child status");
+			assert.deepEqual(consulted, []);
+			watcher = waiting;
+			assert.deepEqual(await status(), expected, "only exact states and ids, including a child's watcher status without words");
+			assert.deepEqual(consulted.splice(0).sort(), [otherTeam, waiting, idle, noState, failed].sort());
+			readWatcherEvidence = true;
+			assert.equal(await status(), undefined, "missing watcher evidence is not a non-watcher");
+			assert.equal(await read().snapshot(WatcherEvidence, BACKGROUND_CONTEXT), undefined);
+			assert.deepEqual(consulted, []);
+			assert.deepEqual(writes, [], "no entries, wakes, cards, or documents are written");
+		} finally {
+			readWatcherEvidence = false;
+			watcher = undefined;
+			observer.detach();
+		}
+		await restart();
+		assert.deepEqual(await status(), expected);
+		const discard = new Error("roll back staged status and placement changes");
+		await assert.rejects(commit(async (tx) => {
+			const taskId = await tx.createTask(held, null, { ownership: { kind: "conversation" }, conversationId: cid(other) });
+			(await tx.doc(LiveDoc, cid(other))).run = { taskId, inputs: [], turns: 0 };
+			assert.deepEqual(await statusIn(tx), [...expected.slice(0, -1), row(otherTeam, "working")], "staged source evidence uses this transaction");
+			await putTeam(tx, otherTeamFixture(leads));
+			assert.deepEqual(await statusIn(tx), expected.slice(0, -1), "a staged move removes visibility");
+			const { conversations } = await tx.doc(Library);
+			const fresh = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[fresh] = { ...conversations[current]!, freshFrom: current };
+			await teamIn(tx, leads, { conversation: fresh, earlier: [earlier, current] });
+			assert.equal(await statusIn(tx), undefined, "do not redirect the old lead to its replacement");
+			assert.deepEqual(await statusIn(tx, fresh), expected.slice(0, -1));
+			(await tx.doc(Teams)).preview!.on = false;
+			assert.equal(await statusIn(tx, fresh), undefined, "preview loss is visible in the same transaction");
+			throw discard;
+		}), discard);
+		assert.deepEqual(await status(), expected, "no staged status or scope is kept after rollback");
+	});
+	step("the dormant under read shows only proved direct lead states without words, writes, counts or watcher reads");
 }
 
 // ---- A real engine

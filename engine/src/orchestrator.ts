@@ -32,7 +32,7 @@
 // `project` section's texts for a team. Where teams are on for no project (the preview off, or no team), none of it
 // adds a field, a line, a timer or a document: what is kept of leads here is read only from projects where teams are on.
 
-import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, InboxDoc, type JsonObject, LiveDoc, type SessionDocToken, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unknownTeamWords } from "./devices.ts";
@@ -68,6 +68,7 @@ import {
 	isWatcher,
 	listNow,
 	listOwner,
+	pathOf,
 	pinnedTeamOf,
 	pinTeamIn,
 	putTeam,
@@ -76,6 +77,7 @@ import {
 	storedProjectTeamsIn,
 	storedTeamIn,
 	type Team,
+	Teams,
 	type TeamSwitch,
 	teamName,
 	teamOf,
@@ -556,6 +558,96 @@ export async function teamReportsIn(tx: Tx, conversationId: number): Promise<Tea
 const stateRecord = (value: unknown): Record<string, unknown> | undefined =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const stateTime = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+export type TeamUnderRow = { teamId: string; state: "working" | "idle" | "paused" | "waiting" };
+type UnpausedLeadStateIn = (tx: Tx, site: Readonly<{ projectId: string; teamId: string; lead: string; conversationId: number }>) =>
+	Promise<Exclude<TeamUnderRow["state"], "paused"> | undefined>;
+
+/**
+ * Dormant status of direct child leads, for the exact current non-watcher below the top (15.11). Unreadable standing
+ * yields no snapshot; a child without proved status is omitted. A stored pause is evidence on its own. For other
+ * states, the optional reader must prove the exact child's working/idle/waiting state from documents in this `tx`,
+ * without creating documents. Nothing supplies it yet: `team list` uses the engine's in-memory busy set, not an
+ * authoritative same-transaction reading of activity and whether the lead is waiting. Neither a missing source nor
+ * the absence of a run alone means idle.
+ */
+export async function teamUnderIn(tx: Tx, conversationId: number, stateIn?: UnpausedLeadStateIn): Promise<TeamUnderRow[] | undefined> {
+	try {
+		if (!stateTime(conversationId) || conversationId === 0 || !await tx.hasDoc(Library) || !await tx.hasDoc(Projects) ||
+			!await tx.hasDoc(Teams) || !await tx.hasDoc(Agents)) return;
+		const { conversations } = await tx.doc(Library);
+		const projectId = conversations[conversationId]?.projectId;
+		if (typeof projectId !== "string") return;
+		const { projects } = await tx.doc(Projects);
+		const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
+		if (project?.id !== projectId || project.archivedAt !== undefined || project.deletedAt !== undefined) return;
+		const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
+		if (!preview || entry === undefined) return;
+		const { agents } = await tx.doc(Agents);
+		const frozen = (entry as typeof entry & { frozenConversations?: Record<string, true> }).frozenConversations;
+		// Prove the binding from Library and Teams, not a pin, a wake destination, or a conversation table read
+		// (which is unavailable after a table write in the placement transaction).
+		const currentLead = (id: string, row: Team, chat: number) => {
+			const meta = conversations[chat];
+			const profile = Object.hasOwn(agents, row.lead) ? agents[row.lead] : undefined;
+			const pin = entry.conversationTeams?.[chat];
+			if (row.id !== id || row.projectId !== projectId || row.removedAt !== undefined || row.conversation !== chat ||
+				!Array.isArray(row.earlier) || row.earlier.includes(chat) || row.lead === project.orchestratorId ||
+				profile?.id !== row.lead || profile.projectId !== projectId || profile.removedAt !== undefined || entry.members[row.lead] !== id ||
+				meta?.projectId !== projectId || isPutAway(meta) || meta.parent !== undefined || meta.chat || meta.version || meta.sideChat !== undefined ||
+				frozen?.[chat] === true || (pin !== undefined && pin !== id) ||
+				runsAs(meta, agents, (key) => key !== undefined && projects[key]?.deletedAt !== undefined) !== row.lead) return false;
+			return true;
+		};
+		const standing = await teamOfConversation(conversationId, tx);
+		const team = standing?.team;
+		if (standing?.current !== true || team === undefined || !teamStateId.test(team) || !await activeIn(tx, projectId, team)) return;
+		if (!currentLead(team, entry.teams[team]!, conversationId)) return;
+		if ((await pathOf(team, tx)).slice(1).some((id) => entry.teams[id]!.paused !== undefined)) return;
+		// The watcher classifier can acquire auxiliary singletons. If one is absent, leave it absent rather than
+		// making it to establish standing for this status read.
+		const watcherTx = new Proxy(tx, {
+			get(target, method) {
+				if (method === "doc") return async (token: SessionDocToken<JsonObject>) => {
+					if (!await target.hasDoc(token)) throw new Error("Watcher evidence is absent");
+					return target.doc(token);
+				};
+				const value = Reflect.get(target, method, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		if (await isWatcher(team, watcherTx)) return [];
+
+		const rows: { row: TeamUnderRow; createdAt: number }[] = [];
+		for (const [teamId, child] of Object.entries(entry.teams)) {
+			const { conversation: chat, createdAt } = child;
+			if (child.above !== team || child.projectId !== projectId || child.removedAt !== undefined ||
+				!teamStateId.test(teamId) || !stateTime(createdAt) || !stateTime(chat) || chat === 0) continue;
+			try {
+				if (!currentLead(teamId, child, chat) || !await activeIn(tx, projectId, teamId)) continue;
+				const binding = await teamOfConversation(chat, tx);
+				if (binding?.team !== teamId || !binding.current) continue;
+				let state: TeamUnderRow["state"];
+				if (child.paused !== undefined) {
+					const pause = stateRecord(child.paused);
+					if (pause === undefined || !stateTime(pause.at) ||
+						(pause.by !== "person" && pause.by !== "team" && pause.by !== "all" && pause.by !== "preview")) continue;
+					state = "paused";
+				} else {
+					const read = await stateIn?.(tx, { projectId, teamId, lead: child.lead, conversationId: chat });
+					if (read !== "working" && read !== "idle" && read !== "waiting") continue;
+					state = read;
+				}
+				rows.push({ row: { teamId, state }, createdAt });
+			} catch {
+				// A failed child read says nothing about its state, or the state of another child.
+			}
+		}
+		return rows.sort((a, b) => a.createdAt - b.createdAt || (a.row.teamId < b.row.teamId ? -1 : 1)).map(({ row }) => row);
+	} catch {
+		return undefined;
+	}
+}
 
 type HeldWorkState = "in_progress" | "waiting" | "blocked";
 export type TeamWorkSnapshot = {
