@@ -2,6 +2,8 @@
 // accepted it at a boundary within that run, and never another: when the run ends first it settles unanswered with no
 // entry, in the commit that ends it. A real SQLite harness in a throwaway folder and pi-ai's faux model, whose every
 // call waits for this file to answer it; no providers, sockets, Keychain or pi² engine. Nothing in pi² opts in yet.
+// The last cases close the session while a bound steer waits and open it again from the same SQLite file, with and
+// without the host's `checkQueuedInput` hook.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,7 +16,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { obj, str } from "@earendil-works/pi-schema";
 
 type Reply = ReturnType<typeof fauxAssistantMessage>;
-type Call = { users: string[]; release: (message: Reply) => void };
+type Call = { users: string[]; signal?: AbortSignal; release: (message: Reply) => void };
 const home = mkdtempSync(join(tmpdir(), "pi2-boundsteer-"));
 const faux = fauxProvider({ provider: "stand-in", models: [{ id: "m" }] });
 const models = createModels();
@@ -22,8 +24,8 @@ models.setProvider(faux.provider);
 const calls: Call[] = [];
 let waiting: ((call: Call) => void) | undefined;
 const textOf = (content: unknown) => typeof content === "string" ? content : (content as { text?: string }[]).map((part) => part.text ?? "").join("");
-faux.setResponses(Array.from({ length: 200 }, () => ((ctx: { messages: { role: string; content: unknown }[] }) => new Promise<Reply>((release) => {
-	const call = { users: ctx.messages.filter((message) => message.role === "user").map((message) => textOf(message.content)), release };
+faux.setResponses(Array.from({ length: 200 }, () => ((ctx: { messages: { role: string; content: unknown }[] }, options?: { signal?: AbortSignal }) => new Promise<Reply>((release) => {
+	const call = { users: ctx.messages.filter((message) => message.role === "user").map((message) => textOf(message.content)), signal: options?.signal, release };
 	if (waiting === undefined) calls.push(call);
 	else { const take = waiting; waiting = undefined; take(call); }
 })) as never));
@@ -37,7 +39,8 @@ registry.install(extension);
 // Holds what was not the person's while `holding`, as pi²'s project limits do through `checkQueuedInput`.
 let holding = false;
 const settings: HarnessSettings = { checkQueuedInput: async (_tx, _id, origin) => !(holding && origin?.person === false) };
-const harness = await Harness.open(await openNodeSqliteStorage(join(home, "session.sqlite")), { registry, models, settings }, context);
+const open = async (chosen: HarnessSettings) => Harness.open(await openNodeSqliteStorage(join(home, "session.sqlite")), { registry, models, settings: chosen }, context);
+let harness = await open(settings);
 const model = { provider: "stand-in", modelId: "m" };
 let made = 0;
 const make = (maxTurns?: number) => (made++, harness).createConversation({ ownership: { kind: "ownerless" },
@@ -68,6 +71,89 @@ async function idle(conversation: Conversation) {
 	assert.equal((await harness.snapshot(LiveDoc, conversation.id, context))?.run, undefined);
 }
 const queued = async (conversation: Conversation) => ((await harness.snapshot(InboxDoc, conversation.id, context))?.items ?? []).map((item) => item.id);
+const runOf = async (conversation: Conversation) => (await harness.snapshot(LiveDoc, conversation.id, context))?.run?.inputs[0];
+/** Has the bound steer `id` name another run than the one it was accepted into, as a stale stored item would. */
+const rebind = (conversation: Conversation, id: SubmissionId) => harness.commit(async (tx) => {
+	const item = (await tx.doc(InboxDoc, conversation.id)).items.find((queuedItem) => queuedItem.id === id);
+	assert.ok(item !== undefined && item.mode === "steer" && typeof item.boundRun === "number");
+	item.boundRun = (item.boundRun + 1000) as SubmissionId;
+}, context);
+
+/**
+ * Close the session while `call` waits on the stand-in model and open it again with `next`. The call is answered only
+ * once the close has aborted it, so the answer is never taken and the run's task is written back to go on.
+ */
+async function restartDuring(call: Call, conversation: Conversation, next: HarnessSettings) {
+	assert.ok(call.signal !== undefined, "the stand-in model is given the call's signal");
+	const closing = harness.close(context);
+	const signal = call.signal;
+	if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+	call.release(fauxAssistantMessage("cut off"));
+	await closing;
+	harness = await open(next);
+	harness.resume(); // as the engine does once it has opened the session: go on with the runs it left
+	const reopened = await harness.conversation(conversation.id, context);
+	assert.ok(reopened !== undefined);
+	return reopened as Conversation;
+}
+
+/** A bound steer stored when the session restarts is still its run's alone: placed by it, once, or ended with it. */
+async function restarts(label: string, next: HarnessSettings) {
+	// Placed: the run it was bound to goes on after the restart and takes it at its next boundary, exactly once; a stored
+	// bound steer naming another run is not placed with it, and ends at that boundary with no entry.
+	{
+		const conversation = await make();
+		const task = await submit(conversation, followUp(`${label} task`));
+		const call = await nextCall();
+		const answer = await submit(conversation, bound(`${label}-KEPT`));
+		const stale = await submit(conversation, bound(`${label}-STALE`));
+		await rebind(conversation, stale);
+		assert.equal(await runOf(conversation), task);
+		const resumed = await restartDuring(call, conversation, next);
+		assert.equal(await runOf(resumed), task, "the same run goes on");
+		assert.deepEqual(await queued(resumed), [answer, stale]);
+		assert.equal((await record(answer)).status, "queued");
+		const again = await nextCall();
+		assert.deepEqual(again.users, [`${label} task`], "the cut-off call is made again, with nothing placed yet");
+		again.release(toolUse());
+		const second = await nextCall();
+		assert.equal(second.users.at(-1), `${label}-KEPT`);
+		assert.equal(second.users.filter((text) => text === `${label}-KEPT`).length, 1);
+		assert.ok(!second.users.includes(`${label}-STALE`));
+		assert.equal((await record(answer)).status, "placed");
+		await ended(stale);
+		assert.deepEqual(await queued(resumed), []);
+		second.release(fauxAssistantMessage("done"));
+		await idle(resumed);
+		const placed = await record(answer);
+		assert.equal(placed.status, "done");
+		assert.notEqual(placed.entry, undefined);
+		await ended(stale);
+	}
+	// Not taken: the resumed run answers with no boundary in between, so the steer ends with it, with no entry, and
+	// neither starts a run nor joins the person's next one.
+	{
+		const conversation = await make();
+		const task = await submit(conversation, followUp(`${label} task`));
+		const call = await nextCall();
+		const answer = await submit(conversation, bound(`${label}-LOST`));
+		const resumed = await restartDuring(call, conversation, next);
+		assert.equal(await runOf(resumed), task);
+		assert.deepEqual(await queued(resumed), [answer]);
+		const again = await nextCall();
+		assert.ok(!again.users.includes(`${label}-LOST`));
+		again.release(fauxAssistantMessage("done"));
+		await idle(resumed);
+		await ended(answer);
+		assert.deepEqual(await queued(resumed), []);
+		await submit(resumed, followUp(`${label} next`));
+		const after = await nextCall();
+		assert.ok(!after.users.includes(`${label}-LOST`), "no later run takes it");
+		after.release(fauxAssistantMessage("ok"));
+		await resumed.waitForIdle(context);
+		await ended(answer);
+	}
+}
 const guard = setTimeout(() => { console.error(`boundsteer: no progress for 60 s, in case ${made}`); process.exit(2); }, 60_000);
 
 try {
@@ -236,17 +322,39 @@ try {
 		await submit(conversation, followUp("task"));
 		const call = await nextCall();
 		const answer = await submit(conversation, bound("ANSWER-WRONG-RUN"));
-		await harness.commit(async (tx) => {
-			const item = (await tx.doc(InboxDoc, conversation.id)).items.find((queuedItem) => queuedItem.id === answer);
-			assert.ok(item !== undefined && item.mode === "steer" && typeof item.boundRun === "number");
-			item.boundRun = (item.boundRun + 1000) as SubmissionId;
-		}, context);
+		await rebind(conversation, answer);
 		call.release(toolUse());
 		const second = await nextCall();
 		assert.ok(!second.users.includes("ANSWER-WRONG-RUN"));
 		await ended(answer);
 		second.release(fauxAssistantMessage("ok"));
 		await conversation.waitForIdle(context);
+	}
+
+	// Restarts, with the hook, then as a control with none: the boundary's own placement, which no case above reaches.
+	await restarts("HOOKED", settings);
+	await harness.close(context);
+	harness = await open({});
+	await restarts("PLAIN", {});
+	// Without the hook, a bound steer is placed within its run as with it, and ends with a run that ends first. `holding`
+	// is on and the steers are not the person's, so their placement shows that no hook was asked.
+	{
+		holding = true;
+		const conversation = await make();
+		await submit(conversation, followUp("task"));
+		const first = await nextCall();
+		const one = await submit(conversation, bound("PLAIN-BOUND-1", automatic));
+		const two = await submit(conversation, bound("PLAIN-BOUND-2", automatic));
+		first.release(toolUse());
+		const second = await nextCall();
+		assert.equal(second.users.at(-1), "PLAIN-BOUND-1");
+		assert.ok(!second.users.includes("PLAIN-BOUND-2"), "one steer a boundary");
+		second.release(fauxAssistantMessage("done"));
+		await idle(conversation);
+		assert.equal((await record(one)).status, "done");
+		await ended(two);
+		assert.deepEqual(await queued(conversation), []);
+		holding = false;
 	}
 	console.log("boundsteer: ok");
 } catch (error) {
