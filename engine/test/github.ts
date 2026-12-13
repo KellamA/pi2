@@ -768,6 +768,45 @@ try {
 	assert.deepEqual(durable.openedBy, { conversationId: worker }, "openedBy kept durably");
 	step("killed between an intent and its write: unknown, reported, settled by the person; between the write and its record: found, not made twice");
 
+	// A note's comment made before the crash is found again by its one exact text; quoted, changed or copied before the
+	// restart, it is not taken for it: the write is unknown, and nothing is posted again (#1624).
+	for (const how of ["exact", "quoted", "changed", "twice"] as const) {
+		const text = `Noted before the crash: ${how}.`;
+		const before = client.results(worker, "work").length;
+		changeStandIn((whole) => void (whole.block = { match: text, when: "after" }));
+		await client.call("submit", { id: worker, text: `/tool work ${JSON.stringify({ action: "note", id: 4, text })}` });
+		await client.until("the stand-in held after the comment", () => existsSync(`${state}.blocked`) || undefined);
+		const mine = () => widgets().issues.find((one) => one.number === 4).comments.filter((one: any) => one.body.includes(text));
+		assert.equal(mine().length, 1, "posted once before the crash");
+		const pid = Number(readFileSync(`${state}.blocked`, "utf8"));
+		blockedPids.push(pid);
+		client.close();
+		await stop(engine, "SIGKILL");
+		process.kill(pid, "SIGKILL");
+		rmSync(`${state}.blocked`);
+		changeStandIn((whole) => {
+			delete whole.block;
+			const comments = whole.repos["example/widgets"].issues.find((one: any) => one.number === 4).comments;
+			const posted = comments.find((one: any) => one.body.includes(text));
+			if (how === "quoted") posted.body = `> ${posted.body.replaceAll("\n", "\n> ")}`;
+			if (how === "changed") posted.body = posted.body.replace("Noted before", "Edited before");
+			if (how === "twice") comments.push({ ...posted, id: `${posted.id}-copy`, url: `${posted.url}0` });
+		});
+		const count = mine().length;
+		engine = start();
+		client = await Client.connect(engine, home);
+		await client.call("conversation.open", { id: worker });
+		const answer = await client.until(`the note run again (${how})`, () => !client.conversations.get(worker)?.state.busy && client.results(worker, "work").length > before && client.results(worker, "work").at(-1));
+		if (how === "exact") said(answer);
+		else refusal(answer, /^pi² could not tell whether GitHub took this \(commenting on #4\)\. Look at the repository before trying again\.$/);
+		assert.equal(mine().length, count, `not posted again (${how})`);
+		const unknowns = (await client.call("github.unknown", { projectId })).unknown;
+		assert.equal(unknowns.length, how === "exact" ? 0 : 1);
+		for (const one of unknowns) await client.call("github.settle", { projectId, intent: one.intent, happened: true });
+		await client.until("settled", () => client.github(projectId)?.unknown?.length === 0);
+	}
+	step("a note made before a crash is found by its one exact text; quoted, changed or copied, it is unknown and not posted again (#1624)");
+
 	// ---- An issue taken with scripts/issue, resuming, closing, and paths from this Mac (#604)
 	let scripted = 0;
 	changeStandIn((whole) => {
@@ -1305,8 +1344,8 @@ try {
 	assert.equal(interrupted.issue().comments.length, interrupted.before.comments.length + 1);
 	step("a finish restarted after its own Done comment removes the status label and closes without posting twice");
 
-	// Its Done changed on GitHub before the replay, keeping its marker and address: not its own any more, so not left out
-	// to admit the finish, which ends the hold and is refused (#1624).
+	// Its Done changed on GitHub before the replay, keeping its marker and address: its write recorded no address yet, so
+	// changed text is no proof of it, and the replay is told it cannot tell, rather than admitted by it (#1624).
 	const changed = await afterDone("Restart after the Done changed");
 	changeStandIn((whole) => {
 		const done = whole.repos["example/widgets"].issues.find((one: any) => one.number === changed.number).comments.at(-1);
@@ -1315,12 +1354,16 @@ try {
 	const doneUrl = changed.issue().comments.at(-1).url;
 	await restartFinish();
 	const changedResult = await client.until("the resumed finish answered", changed.result);
-	refusal(changedResult, /it was taken outside the work tool/);
+	refusal(changedResult, new RegExp(`^pi² could not tell whether GitHub took this \\(commenting on #${changed.number}\\)\\. Look at the repository before trying again\\.$`));
+	const changedUnknown = (await client.call("github.unknown", { projectId })).unknown;
+	assert.equal(changedUnknown.length, 1);
+	await client.call("github.settle", { projectId, intent: changedUnknown[0].intent, happened: true });
+	await client.until("settled", () => client.github(projectId)?.unknown?.length === 0);
 	assert.equal(changed.issue().state, "OPEN");
 	assert.ok(changed.issue().labels.some((label: any) => label.name === "in progress"));
 	assert.equal(changed.issue().comments.length, changed.before.comments.length + 1, "nothing posted again");
 	assert.deepEqual([changed.issue().comments.at(-1).url, /, and edited\n\n<!-- pi2:[0-9a-f]{16} -->$/.test(changed.issue().comments.at(-1).body)], [doneUrl, true]);
-	step("a finish replayed after its Done was changed at the same address and marker is not admitted by it");
+	step("a finish replayed after its Done was changed at the same address and marker is not admitted by it: it cannot tell, and posts nothing again");
 
 	await closeWork(true);
 	const outcomes = [];
@@ -2734,6 +2777,61 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.equal((await bEntry())?.intents[lostId]?.state, "done");
 		assert.equal(JSON.stringify(repos()[aName]), aRepo);
 		step("team locks do not collide, and observation can recover a previously unknown marker");
+
+		{
+			// A comment's write is recovered only by P1's proof (#1624): the comment at its recorded address, else the one on
+			// its item whose text is exactly its own. A quote, changed text, a miss or two such comments leave it unresolved.
+			const kept = JSON.stringify(repos()[bName]);
+			const who = { kind: "agent", agentId: "list-b-agent", conversationId: 202 };
+			const cases = ["exact", "changed", "quoted", "missing", "twice", "recorded", "recorded-copy", "recorded-elsewhere"] as const;
+			const made: Record<string, string | undefined> = {};
+			for (const pull of [false, true]) {
+				const action = pull ? "pr.comment" : "issue.comment", number = pull ? 8 : 7;
+				const item = (whole: any) => pull ? whole.repos[bName].pulls[0] : whole.repos[bName].issues[0];
+				const address = (n: number) => `${item({ repos: repos() }).url}#issuecomment-${9000 + n}`;
+				const comments: any[] = [], ids: Record<string, string> = {};
+				let n = 0;
+				const add = (body: string) => { const url = address(++n); comments.push({ id: `IC_${9000 + n}`, author: { login: "stand-in" }, body, createdAt: new Date().toISOString(), url }); return url; };
+				await seedLedger((entry) => {
+					for (const name of cases) {
+						const id = ids[name] = intentId(`comment:${name}`, action), body = bodyFor(`A note: ${name}.`, `comment:${name}`, action);
+						const recorded = name.startsWith("recorded");
+						if (name === "exact" || name === "recorded") made[`${action} ${name}`] = add(body);
+						if (name === "changed") add(body.replace("A note", "An edited note"));
+						if (name === "quoted") add(`> ${body.replaceAll("\n", "\n> ")}\n\nQuoted.`);
+						if (name === "twice" || name === "recorded-copy") { add(body); add(body); }
+						// The recorded address is not this item's comment: an exact copy here does not stand in for it.
+						const url = name === "recorded" ? made[`${action} ${name}`] : name === "recorded-copy" ? comments.at(-1).url : name === "recorded-elsewhere" ? (add(body), address(500)) : undefined;
+						// An unresolved write that recorded its address, as an unknown one recovered by observation.
+						entry.intents[id] = { id, action, args: { by: who, number, role: "note", body, summary: `commenting on #${number}` }, at: 1, state: recorded ? "unknown" : "pending", origin: bOrigin, ...(url === undefined ? {} : { result: { url } }) };
+					}
+				});
+				changeStandIn((whole) => { item(whole).comments = comments; });
+				const before = JSON.stringify(repos()[bName]), gh = started();
+				from = calls().length;
+				await reconcileGithubList(liveB, "active");
+				assert.ok(calls().slice(from).every(({ args }) => args[1] === "view" || args[1] === "list"), "recovery only looks");
+				assert.ok(calls().slice(from).some(({ args }) => args.join(" ") === [pull ? "pr" : "issue", "view", String(number), "--repo", bName, "--json", "comments"].join(" ")));
+				assert.notEqual(started(), gh);
+				assert.equal(JSON.stringify(repos()[bName]), before, "nothing written");
+				const ledger = (await bEntry())!.intents;
+				assert.deepEqual(Object.fromEntries(cases.map((name) => [name, ledger[ids[name]!]?.state])), {
+					exact: "done", changed: "pending", quoted: "pending", missing: "pending", twice: "pending", recorded: "done", "recorded-copy": "done", "recorded-elsewhere": "unknown",
+				}, action);
+				assert.deepEqual(ledger[ids.exact!]!.result, { url: made[`${action} exact`] }, "the genuine comment's own address");
+				assert.deepEqual(ledger[ids.recorded!]!.result, { url: made[`${action} recorded`] });
+				assert.equal(ledger[ids.exact!]!.created, undefined, "a look's find is no direct evidence");
+				// Read as a work item, the ambiguous copies are not both pi²'s: the first is taken as posted, as P1 reads it.
+				if (!pull) {
+					const read = issueItem({ ...item({ repos: repos() }), labels: [] }, ledger);
+					assert.deepEqual(read.notes.map(({ by }) => by.kind), ["agent", "person", "person", "agent", "person", "agent", "person", "agent", "person"]);
+				}
+				await seedLedger((entry) => { for (const name of cases) delete entry.intents[ids[name]!]; });
+			}
+			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(kept); });
+			assert.equal(JSON.stringify(repos()[bName]), kept);
+		}
+		step("a comment's recovery confirms only its recorded address or its one exact text; a quote, changed text, a miss or two copies stay unresolved and are not written again (#1624)");
 
 		const unchangedB = JSON.stringify(repos()[bName]);
 		const beforeRevoked = started();

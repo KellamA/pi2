@@ -1818,9 +1818,14 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 		}
 		case "issue.comment":
 		case "pr.comment": {
-			const { comments } = json<{ comments?: GhComment[] }>(await gh([intent.action === "pr.comment" ? "pr" : "issue", "view", String(args.number), ...repo, "--json", "comments"], cwd));
-			const found = (comments ?? []).find((comment) => has(comment.body));
-			return found === undefined ? undefined : { result: { url: found.url ?? "" } };
+			const kind = intent.action === "pr.comment" ? "pull" : "issue";
+			const { comments } = json<{ comments?: GhComment[] }>(await gh([kind === "pull" ? "pr" : "issue", "view", String(args.number), ...repo, "--json", "comments"], cwd));
+			// P1's proof, not the first marker (#1624): the comment at the address its write recorded, else the one comment
+			// on this item whose text is exactly its own. A quote, a changed text or two such comments prove nothing, so the
+			// write stays unresolved rather than being confirmed by another's comment; nothing is written again either way.
+			const found = (comments ?? []).filter((comment) => postedBy(intent, comment, kind, args.number as number));
+			const url = found.length === 1 ? found[0]!.url : undefined;
+			return typeof url === "string" && url !== "" ? { result: { url } } : undefined;
 		}
 		case "pr.create": {
 			const branch = String(args.head).replace(/^[^:]*:/, "");
