@@ -63,6 +63,7 @@ import {
 	WORK_TIERS,
 	Work,
 	workNews,
+	workListLabelIn,
 	workNewsText,
 	workReceipt,
 	workReceiptOf,
@@ -1161,18 +1162,19 @@ const CHECKED_READ_ONLY = "This team's GitHub work list cannot be changed here y
 export type GithubListRole = Readonly<{ lead: boolean }>;
 
 /**
- * What a checked list's writes will be made under (P4b2), inert until P4b3's note and edit and P7's owner supply it:
- * nothing passes one yet, and `apply` refuses every write with or without it. `checkIn` is the owner's authority, the
+ * What a checked list's writes are made under (P4b2), inert until P7's owner supplies it: nothing in the engine passes
+ * one yet. With it, `apply` makes a note (P4b3) and refuses every other write. `checkIn` is the owner's authority, the
  * one trusted check of committed state (P7): run in each commit that decides a transition, and again in the commit that
  * records the result, it throws to refuse and answers the caller's role, which alone decides the table's rows the
  * orchestrator may make, never the project's top. `appliedIn` stages what the owner keeps of the result (its news, its
- * record of changes) in that same commit as the call's receipt, so both land or neither does. `call` is the task's,
- * as `checkedRun` takes it; without one there is no receipt to keep.
+ * record of changes, whose number it may answer as `change`) in that same commit as the call's receipt, so both land
+ * or neither does. `call` is the task's, as `checkedRun` takes it. The person's own action has none, and none is made
+ * up for it: its result is staged all the same, with no receipt to keep.
  */
 export type GithubListWriting = Readonly<{
 	call?: Call;
 	checkIn: (tx: Tx) => Promise<GithubListRole>;
-	appliedIn?: (tx: Tx, site: GithubListSite, result: { before: WorkItem | null; item: WorkItem }) => Promise<void>;
+	appliedIn?: (tx: Tx, site: GithubListSite, result: { before: WorkItem | null; item: WorkItem }) => Promise<void | { change?: number }>;
 }>;
 
 /** The owner's role, run in this commit: anything but a literal true or false refuses, and nothing stands in for it. */
@@ -1191,13 +1193,73 @@ async function checkedTransitionIn(tx: Tx, site: GithubListSite, writing: Github
 	checkWorkTransition(site.target.project, item, action, by, names, lead);
 }
 
-/** A checked call's receipt and the owner's staging of its result, in one commit, after the owner's check again. */
+/** The change number the owner's staging answered, if any: a positive whole number, or nothing at all. */
+function stagedChange(staged: unknown): number | undefined {
+	if (staged === undefined) return undefined;
+	const change = typeof staged === "object" && staged !== null ? (staged as { change?: unknown }).change : null;
+	if (change === undefined) return undefined;
+	if (typeof change !== "number" || !Number.isSafeInteger(change) || change < 1) throw new TypeError("A checked list's staging answered no change number.");
+	return change;
+}
+
+/**
+ * The owner's staging of a checked result, after the owner's check again, and with a task's call its receipt, in this
+ * one commit: the change number the staging answered, and the list's name as answers give it, go in the receipt.
+ */
 async function checkedAppliedIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, result: { before: WorkItem | null; item: WorkItem }, receipt: Parameters<typeof workReceipt>[2]): Promise<void> {
-	const call = writing?.call;
-	if (call === undefined) throw new Error(CHECKED_READ_ONLY);
 	await checkedRoleIn(tx, site, writing);
-	await checkedWorkReceiptIn(tx, site, call, receipt);
-	await writing?.appliedIn?.(tx, site, copy(result));
+	const change = stagedChange(await writing!.appliedIn?.(tx, site, copy(result)));
+	const call = writing!.call;
+	if (call === undefined) return;
+	const { listName } = await workListLabelIn(tx, site.target);
+	await checkedWorkReceiptIn(tx, site, call, { ...receipt, ...(change === undefined ? {} : { change }), ...(listName === undefined ? {} : { listName }) });
+}
+
+const NOTE_STEP = "note";
+
+/**
+ * A note on a checked list (P4b3), the one write its backend makes yet. The owner's check and the exact binding come
+ * first, before any read; a task's call that answered already is given its own receipt of this exact list after that
+ * check, and nothing else: a receipt of another list, or one kept without a list, is refused. Otherwise the issue is
+ * read whole and exact (`checkedIssue`), never from the listing, and its transition checked in a commit under the role
+ * the owner's check gives there. The comment is one step of `checkedRun`, pinned to this binding and checked again by
+ * the owner before admission and dispatch; a call run again observes its recorded comment, never sends it twice, and
+ * stops on any doubt or on arguments other than those recorded. Only once GitHub confirmed it is the result staged with
+ * its receipt (`checkedAppliedIn`), and only then is the list read again. The item is the issue read without this
+ * call's own comment, with the note as posted, so a call run again neither counts it twice nor posts new words as old.
+ */
+async function checkedNote(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	const text = args.text;
+	if (typeof text !== "string" || text.trim() === "") throw new Error("text must say what to note");
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	const call = writing.call;
+	await commit((tx) => checkedRoleIn(tx, site, writing));
+	if (call !== undefined) {
+		const kept = await workReceiptOf(call);
+		if (kept !== undefined) {
+			if (kept.list !== site.target.list) throw new Error(PERMISSION_CHANGED);
+			if (kept.refused !== undefined) throw new Error(kept.refused);
+			const item = kept.item;
+			if (item === null || item.id !== id) throw new Error(PERMISSION_CHANGED);
+			return copy(item);
+		}
+	}
+	const issue = await checkedIssue(site, id);
+	const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(NOTE_STEP);
+	const read = own === undefined ? issue : { ...issue, comments: (issue.comments ?? []).filter((comment) => MARKER.exec(comment.body ?? "")?.[1] !== own) };
+	await readMirror();
+	const before = await commit(async (tx) => {
+		const item = issueItem(read, ledgerOf(site).intents);
+		await checkedTransitionIn(tx, site, writing, item, "note", by, agentName);
+		return item;
+	});
+	const posted = (intent: string) => compose(site.target.project, by, text, intent);
+	const after = workTransition(before, id, "note", by, { text: plain(posted(own ?? "0".repeat(16))) }, Date.now());
+	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, before, "note", by, agentName));
+	await step(site, NOTE_STEP, "issue.comment", (intent) => ({ number: id, role: "note", by: copy(by), body: posted(intent), summary: `commenting on #${id}` }));
+	await commit((tx) => checkedAppliedIn(tx, site, writing, { before, item: after }, { item: after }), call);
+	await readCheckedSoon(site);
+	return copy(after);
 }
 
 /**
@@ -1208,10 +1270,10 @@ async function checkedAppliedIn(tx: Tx, site: GithubListSite, writing: GithubLis
  * `show` reads the exact issue (`checkedIssue`) and publishes nothing, so a late read never lands over a newer or absent
  * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
  * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
- * through `show`, so no stale row decides one. Writing, finishing and assignment come later (P4b3 on): refused here,
- * with no read, whatever `writing` holds; it is taken now only so that the contract (`GithubListWriting`) has its seam.
+ * through `show`, so no stale row decides one. A note is made under `writing` alone (`checkedNote`); every other write,
+ * finishing and assignment come later, and are refused here with no check or read, as a note is without `writing`.
  */
-function githubListBackend(_writing?: GithubListWriting): WorkBackend {
+function githubListBackend(writing?: GithubListWriting): WorkBackend {
 	const siteOf = async (target: WorkListTarget) => {
 		const site = await commit((tx) => resolveGithubListIn(tx, target.project?.id, target.list));
 		if (site.target.owner !== target.owner) throw new GithubListRefusal(target.list);
@@ -1249,8 +1311,9 @@ function githubListBackend(_writing?: GithubListWriting): WorkBackend {
 			}
 			return answer(site, (current) => issueItem(issue, ledgerOf(current).intents));
 		},
-		apply: async () => {
-			throw new Error(CHECKED_READ_ONLY);
+		apply: async (target, action, id, by, args) => {
+			if (action !== "note" || typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
+			return checkedNote(await siteOf(target), id, by, args, writing);
 		},
 	};
 }
@@ -2289,13 +2352,14 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 		const args: Record<string, unknown> = { ...make(id), call: keys.call };
 		const live: WriteCheck = async (tx) => { await pinnedIn(tx, site, name, kind); };
 		// Observe only the operation the call recorded: arguments made again now are no evidence of what was admitted,
-		// so a step whose own intent is gone, or is not this call's write to this number, stops unconfirmed, with no look.
+		// so a step whose own intent is gone, or is not this call's write with these very arguments, stops unconfirmed,
+		// with no look: what it would answer is the recorded write's, never the new arguments'.
 		const observe = async () => {
 			await commit(async (tx) => {
 				await pinnedIn(tx, site, name, kind);
 				const was = intentOf(entryOf(await githubIn(tx), site), site, id);
 				if (was === undefined || was.observationOnly === true || was.action !== kind || was.args.call !== keys.call
-					|| (Object.hasOwn(args, "number") && was.args.number !== args.number)) throw new UnknownWrite(unknownWords(String(was?.args.summary ?? kind)));
+					|| JSON.stringify(was.args) !== JSON.stringify(args)) throw new UnknownWrite(unknownWords(String(was?.args.summary ?? kind)));
 			});
 			return writeChecked(site, id, kind, args); // With no check, a record gone meanwhile is refused, never made.
 		};
