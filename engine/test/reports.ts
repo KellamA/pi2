@@ -22,7 +22,7 @@ import type { Engine } from "../src/features.ts";
 import { heed } from "../src/heed.ts";
 import { projectLimits, reportPastLimit } from "../src/projectlimits.ts";
 import { defaultProjectSettings, type Project, Projects, type ProjectsDoc, projects } from "../src/projects.ts";
-import { type Report, Reports, type ReportsDoc, type ReportWake, reportOf, reports, settle, stageReportRun, waitForRun } from "../src/reports.ts";
+import { type Report, Reports, type ReportsDoc, type ReportWake, reportOf, reports, setWakeChoicesIn, settle, stageReportRun, waitForRun } from "../src/reports.ts";
 import { Agents, Inbox, Library, type Meta } from "../src/state.ts";
 import type { Team, TeamsDoc } from "../src/teams.ts";
 import { wakeAdmissionIn } from "../src/wakeadmission.ts";
@@ -185,6 +185,24 @@ function step(name: string): void {
 	assert.deepEqual(trace, ["pi2.wakes", "pi2.reports", "pi2.projects", "pi2.wakes", "pi2.projects", "snapshot pi2.wakes"]);
 	assert.equal(docs.wakes.arrived[1], undefined);
 	step("flat cancel and wait keep main's commands, document awaits, and bytes");
+
+	docs.projects.projects.p1!.settings.limits.dailySpend = null;
+	const a = report(401, 11), b = report(402, 12);
+	docs.reports.projects.p1!.push(a, b);
+	for (const row of [a, b]) {
+		const watching = watch(row.submissionId, row.conversationId);
+		docs.wakes.watching[watching.key] = watching;
+	}
+	await setWakeChoicesIn(tx, [a, b].map(({ submissionId }) => ({ submissionId, wake: "all", batch: "choice" })));
+	assert.deepEqual(await end(a.submissionId, "answered"), { give: false, wake: [] });
+	assert.ok(a.pending);
+	await setWakeChoicesIn(tx, [{ submissionId: b.submissionId, wake: "each", batch: null }]);
+	assert.equal(a.pending, undefined, "moving B settles A's prepared text in the choice commit");
+	assert.equal(docs.wakes.watching["delegate:401"], undefined);
+	assert.equal(docs.wakes.watching["delegate:402"]?.wake, "each");
+	assert.equal(b.ended, null);
+	assert.ok(Object.values(docs.wakes.arrived).flat().some((item) => item.report === a.submissionId));
+	step("moving B to each queues prepared A in the same flat choice commit");
 }
 
 await withWakeStore(async ({ commit, read, preview }) => {
@@ -929,6 +947,7 @@ try {
 	assert.equal(c().wakes(top).length, 1);
 	step("a wait takes a held top report without a later wake");
 
+	let freshTop = top;
 	for (const [id, pid, agent, suffix] of [[oc, projectId, "Worker", "Flat"], [top, teamed, "Top Worker", "Top"]] as const) {
 		await c().call("conversation.open", { id });
 		if (id === oc) {
@@ -954,7 +973,7 @@ try {
 		let recipient: number = id;
 		if (id === top) {
 			await held(last.chat, top, true);
-			recipient = (await c().call("projects.startFresh", { id: teamed })).conversation;
+			recipient = freshTop = (await c().call("projects.startFresh", { id: teamed })).conversation;
 			await c().call("conversation.open", { id: recipient });
 			await held(last.chat, recipient, true);
 			assert.match((await c().tool(recipient, `/tool reports ${JSON.stringify({ action: "read", chats: [last.chat] })}`)).text, /original-LastTop/);
@@ -976,6 +995,51 @@ try {
 		} else assert.match(await c().woken(id, n + 2), /“LateFlat” answered/);
 		assert.ok(!stillWatched());
 		step(`${suffix} top: late batch member survives restart and wakes once${id === top ? " at the fresh top, without repeating the read sibling" : ""}`);
+	}
+
+	for (const [id, pid, agent, suffix] of [[oc, projectId, "Worker", "Flat"], [freshTop, teamed, "Top Worker", "Top"]] as const) {
+		await c().call("conversation.open", { id });
+		const row = (chat: number) => stored<ReportsDoc>("pi2.reports").projects[pid]!.find((row) => row.conversationId === chat)!;
+		const watch = (chat: number) => Object.values(stored<WakesDoc>("pi2.wakes").watching).find((watch) => watch.submissionId === row(chat).submissionId);
+		const choose = (when: ReportWake, chats: number[]) => c().tool(id, `/tool reports ${JSON.stringify({ action: "wake", when, chats })}`);
+		await c().call("projects.set", { id: pid, settings: { wakeOnReports: true } });
+		for (const road of ["Choice", "Cancel", "Undo", "Failure"] as const) {
+			const aTitle = `Surviving${road}${suffix}`, bTitle = `Departing${road}${suffix}`;
+			const a = await prepare(id, aTitle, agent), b = await prepare(id, bTitle, agent);
+			const picked = await choose(road === "Failure" ? "failure" : "all", [a.chat, b.chat]);
+			assert.equal(picked.isError, false, picked.text);
+			const n = c().wakes(id).length;
+			await a.release();
+			await c().until("the old batch has prepared A", () => row(a.chat).pending);
+			assert.ok(watch(a.chat));
+			assert.equal(queue()[id], undefined);
+			if (road === "Choice") assert.equal((await choose("each", [b.chat])).isError, false);
+			else if (road === "Undo") await c().call("changes.undo", { id: picked.details.change });
+			else await c().call("wakes.cancel", { conversationId: id, key: watch(b.chat)!.key });
+			const givesA = road !== "Failure", givesB = road === "Choice" || road === "Undo";
+			assert.equal(row(a.chat).pending, undefined, `${road} settles A in the choice commit, without B ending or an engine restart`);
+			assert.equal(watch(a.chat), undefined);
+			assert.equal(row(b.chat).ended, null);
+			if (givesA) assert.equal(await c().woken(id, n + 1), `pi² woke the agent: sub-chat ${a.chat} “${aTitle}” answered`);
+			else assert.equal(row(a.chat).delivered, null);
+			if (road === "Choice" || road === "Failure") await restart([oc, freshTop]);
+			assert.equal(watch(a.chat), undefined, "startup has no old watch to retry");
+			if (road === "Failure") await c().call("abort", { id: b.chat });
+			else await b.release();
+			if (givesB) assert.equal(await c().woken(id, n + 2), `pi² woke the agent: sub-chat ${b.chat} “${bTitle}” answered`);
+			else {
+				await c().until("the cancelled run ends unread", () => row(b.chat).ended);
+				assert.equal(watch(b.chat), undefined);
+				assert.equal(row(b.chat).delivered, null);
+				if (!givesA) {
+					assert.equal(row(b.chat).ended?.outcome, "stopped");
+					assert.match((await c().tool(id, `/tool reports ${JSON.stringify({ action: "read", chats: [a.chat] })}`)).text, new RegExp(`original-${aTitle}`));
+					assert.equal(row(a.chat).delivered?.by, "read");
+				}
+				assert.equal(c().wakes(id).length, n + Number(givesA));
+			}
+			step(`${suffix} top: ${road} settles the old batch at the change, not on restart`);
+		}
 	}
 
 	console.log("PASS");

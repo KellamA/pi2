@@ -995,7 +995,14 @@ async function letGoLegacy(id: number, why: "archived" | "deleted", change: <T>(
 async function cancel(id: number, key: string | undefined): Promise<void> {
 	let targets: number[] = [];
 	const dropped = await commitWakes((tx, doc) => {
-		const watches = Object.values(doc.watching).filter((each) => each.conversationId === id && (key === undefined || each.key === key));
+		const watching = Object.values(doc.watching);
+		const watches = watching.filter((each) => each.conversationId === id && (key === undefined || each.key === key));
+		// No report read for unrelated flat cancellations. Batch peers come from the live watches, not the mirror.
+		const departed = watches.filter((watch) => {
+			if (watch.kind !== "subchat" || watch.batch === undefined) return false;
+			const report = reportOf(watch.submissionId);
+			return report?.team !== undefined || report?.pending !== undefined || watching.some((peer) => peer !== watch && peer.batch === watch.batch);
+		});
 		for (const each of watches) {
 			delete doc.watching[each.key];
 			doc.seen[each.key] = Date.now();
@@ -1006,8 +1013,6 @@ async function cancel(id: number, key: string | undefined): Promise<void> {
 		if (rest.length === 0) delete doc.arrived[String(id)];
 		else doc.arrived[String(id)] = rest;
 		const labels = [...taken.map((item) => item.label), ...watches.map((each) => each.label)];
-		// The report is kept before its watch is made. The mirror gates the extra document reads; the hook checks committed standing.
-		const departed = watches.filter((watch) => watch.batch !== undefined && reportOf(watch.submissionId)?.team !== undefined);
 		if (departed.length === 0) return labels;
 		return reportWatchesLeftIn(tx, doc, departed).then((to) => { targets = to; return labels; });
 	});

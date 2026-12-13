@@ -7,7 +7,8 @@
 // When a run ends and no wait asks for it, its watch's `wake` decides (wakes.ts keeps the watch), or else the project's
 // `wakeOnReports`, the person's switch (8.2): `each` wakes as today, `never` wakes nobody, `all` wakes once when its
 // batch's last run has ended, `failure` only at the batch's first run that failed or was stopped. A report that woke
-// nobody stays undelivered, for `reports` `read`. The top team also gets a line of news for the catch-up (#466).
+// nobody stays undelivered, for `reports` `read`. A choice or cancellation that changes a batch settles the prepared
+// survivors in that commit. The top team also gets a line of news for the catch-up (#466).
 //
 // Outside a project, and in an archived or deleted project, nothing here changes anything: a run
 // there has no report, or its report wakes as wakes.md says.
@@ -779,13 +780,13 @@ export async function wakeChoicesIn(tx: Tx, submissions: number[]): Promise<({ w
 }
 
 /** Reconsider the old batch after watches were removed or changed in this transaction. The caller gates flat watches. */
-export async function reportWatchesLeftIn(tx: Tx, wakes: WakesDoc, departed: readonly Watch[]): Promise<number[]> {
-	const doc = await tx.doc(Reports) as ReportsDoc;
+export async function reportWatchesLeftIn(tx: Tx, wakes: WakesDoc, departed: readonly Watch[], reports?: ReportsDoc): Promise<number[]> {
+	const doc = reports ?? await tx.doc(Reports) as ReportsDoc;
 	const targets = new Set<number>();
 	const batches = new Set<string>();
 	for (const watch of departed) {
 		const row = locate(doc, watch.submissionId ?? -1)?.report;
-		if (row?.team === undefined || row.batch !== watch.batch || watchOf(wakes, row) !== undefined) continue;
+		if (row === undefined || row.batch !== watch.batch || watchOf(wakes, row) !== undefined) continue;
 		// A cancelled run that has not ended no longer belongs to the batch. Its later failure cannot trigger the old choice.
 		if (row.ended === null) row.batch = null;
 		delete row.pending;
@@ -793,7 +794,19 @@ export async function reportWatchesLeftIn(tx: Tx, wakes: WakesDoc, departed: rea
 	for (const watch of departed) {
 		if (watch.submissionId === undefined || watch.batch === undefined || (watch.wake !== "all" && watch.wake !== "failure")) continue;
 		const found = locate(doc, watch.submissionId);
-		if (found?.report.team === undefined || batches.has(watch.batch)) continue;
+		if (found === undefined || batches.has(watch.batch)) continue;
+		if (found.report.team === undefined) {
+			batches.add(watch.batch);
+			// Use the same veto, recipient and queue as at an ordinary top end. An unprepared survivor
+			// keeps its watch; its own end will still settle it, with text, against the new membership.
+			const survivors = doc.projects[found.projectId]!.filter((row) => row.team === undefined && row.batch === watch.batch && row.pending !== undefined).sort(reportOrder);
+			for (const row of survivors) {
+				if (row.pending === undefined || watchOf(wakes, row) === undefined) continue;
+				const { to } = await settle(tx, row.submissionId, { by: "end" });
+				if (to !== undefined) targets.add(to);
+			}
+			continue;
+		}
 		const site = await leadRecipient(found.projectId, found.report, tx);
 		if (site === undefined) continue;
 		batches.add(watch.batch);
@@ -813,7 +826,7 @@ export async function setWakeChoicesIn(tx: Tx, choices: { submissionId: number; 
 		const stored = Object.values(wakes.watching).find((each) => each.kind === "subchat" && each.submissionId === choice.submissionId);
 		const kept = locate(doc, choice.submissionId)?.report;
 		if (stored !== undefined) {
-			if (kept?.team !== undefined && (kept.batch !== choice.batch || (stored.wake ?? null) !== choice.wake)) {
+			if (kept !== undefined && (kept.batch !== choice.batch || (stored.wake ?? null) !== choice.wake)) {
 				if (stored.batch !== undefined && stored.batch !== choice.batch) departed.push(copy(stored));
 				if (kept.ended !== null && kept.pending !== undefined) changed.push(kept.submissionId);
 			}
@@ -824,7 +837,7 @@ export async function setWakeChoicesIn(tx: Tx, choices: { submissionId: number; 
 		}
 		if (kept !== undefined) kept.batch = choice.batch;
 	}
-	if (departed.length > 0) await reportWatchesLeftIn(tx, wakes, departed);
+	if (departed.length > 0) await reportWatchesLeftIn(tx, wakes, departed, doc);
 	for (const id of changed) await settle(tx, id, { by: "end" });
 }
 
@@ -994,21 +1007,37 @@ export const reports: Feature = (given, running) => {
 		},
 		start: async () => {
 			await reload();
-			const preparedIn = (doc: ReportsDoc) => new Set(Object.values(doc.projects).flatMap((list) => list.filter((row) => row.team !== undefined && row.pending !== undefined).map((row) => row.submissionId)));
-			let prepared = preparedIn(mirror);
+			const preparedIn = (doc: ReportsDoc) => new Map(Object.entries(doc.projects).flatMap(([projectId, list]) =>
+				list.filter((row) => row.pending !== undefined).map((row) => [row.submissionId, { projectId, team: row.team }] as const)));
+			let previous = mirror;
+			let prepared = preparedIn(previous);
 			// A commit by anyone that changes the document (a wake that carried a report, in wakes.ts) is read back.
 			running.harness().observeCommits({
 				advance: ({ changes }) => {
 					const touched = changes.some((one: CommitChange) => (one.type === "document" || one.type === "document.copy") && one.record.kind === "pi2.reports");
 					if (touched) void reload().catch((error) => running.log("could not read the reports again:", error instanceof Error ? error.message : error));
-					// A choice Undo can queue the old batch while the lead is idle, without a tool or run ending to retry it.
+					// Undo can queue prepared reports while their owner is idle, with no tool or end to retry them.
 					const reports = changes.find((one) => one.type === "document" && one.kind === "change" && one.record.kind === "pi2.reports");
 					if (reports?.type !== "document" || reports.kind !== "change") return;
-					const before = prepared;
-					prepared = preparedIn(reports.value as ReportsDoc);
+					const before = prepared, old = previous;
+					previous = reports.value as ReportsDoc;
+					prepared = preparedIn(previous);
 					const wakes = changes.find((one) => one.type === "document" && one.kind === "change" && one.record.kind === "pi2.wakes");
 					if (before.size === 0 || wakes?.type !== "document" || wakes.kind !== "change") return;
-					const targets = Object.entries((wakes.value as WakesDoc).arrived).filter(([, items]) => items.some((item) => item.report !== undefined && before.has(item.report) && !prepared.has(item.report)));
+					const changedBatches = new Map<string, boolean>();
+					const targets = Object.entries((wakes.value as WakesDoc).arrived).filter(([, items]) => items.some((item) => {
+						if (item.report === undefined || prepared.has(item.report)) return false;
+						const prior = before.get(item.report);
+						if (prior === undefined || prior.team !== undefined) return prior !== undefined;
+						// Ordinary top ends already publish their wakes. Only recheck when a choice changed membership.
+						const { projectId } = prior;
+						if (!changedBatches.has(projectId)) {
+							const batches = new Map(old.projects[projectId]?.map((row) => [row.submissionId, row.batch]));
+							changedBatches.set(projectId, previous.projects[projectId]?.some((row) =>
+								row.team === undefined && batches.has(row.submissionId) && batches.get(row.submissionId) !== row.batch) ?? false);
+						}
+						return changedBatches.get(projectId) === true;
+					}));
 					if (targets.length > 0) void reloadWakes().then(() => {
 						for (const [id] of targets) wakeUp(Number(id));
 					}).catch((error) => running.log("could not retry a report wake:", error instanceof Error ? error.message : error));
