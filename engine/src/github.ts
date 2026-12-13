@@ -737,13 +737,22 @@ export function editedIssueBody(body: string, number: number, intents: Record<st
 
 /** An issue as a work item (3.11). */
 export function issueItem(issue: GhIssue, intents: Record<string, Intent>): WorkItem {
+	return itemOf(issue, intents);
+}
+
+/**
+ * An issue as a work item, with the rows of the shared parse that `leaveOut` names (by the row and its comment's index)
+ * left out after the parse, never before it: so what is left out cannot make another comment proved (`withoutOwnComment`).
+ */
+function itemOf(issue: GhIssue, intents: Record<string, Intent>, leaveOut?: (row: Parsed, at: number) => boolean): WorkItem {
 	const labels = (issue.labels ?? []).map((label) => label.name);
 	const closed = issue.state.toUpperCase() === "CLOSED";
 	const reason = (issue.stateReason ?? "").toUpperCase();
 	const state: WorkState = closed
 		? reason === "NOT_PLANNED" || reason === "DUPLICATE" ? "dropped" : "done"
 		: labels.includes("in progress") ? "in_progress" : labels.includes("waiting") ? "waiting" : labels.includes("blocked") ? "blocked" : "open";
-	const comments = parseComments(issue.comments, intents, "issue", issue.number);
+	const parsed = parseComments(issue.comments, intents, "issue", issue.number);
+	const comments = leaveOut === undefined ? parsed : parsed.filter((row, at) => !leaveOut(row, at));
 	const held = state === "in_progress" || state === "waiting" || state === "blocked";
 	const done = [...comments].reverse().find((comment) => comment.role === "done" || comment.text.startsWith("**Done.**"));
 	const createdAt = time(issue.createdAt) ?? 0;
@@ -1395,6 +1404,26 @@ async function afterConfirmed<T>(writing: GithubListWriting, unrecorded: string,
 }
 
 /**
+ * Issue `issue` as a work item before this call's own comment of `step` (P4c9 of #1377), for a checked note, wait, block
+ * or resume run again: the shared parse of the whole issue under `intents`, the deciding commit's own ledger, with the
+ * one row that parse proves this call's step posted left out, as `beforeFinish` leaves out its Done. It goes only when
+ * its intent is this call's comment of `role` on this issue by `by`, and the comment still holds exactly the text the
+ * intent posted: one changed since, even at its own address, is read as every read reads it. A comment is never left
+ * out for the marker it carries first. Rows go after the parse, never comments before it, so nothing left out can make
+ * another comment proved: a comment quoting this call's marker ahead of its own (a real take among them), a copy, and
+ * copies too alike to tell apart keep exactly what every read gives them, which grants an unproved copy no holder. The
+ * person's own action, with no call, has posted nothing of its own before its one invocation reads the issue.
+ */
+function withoutOwnComment(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): WorkItem {
+	if (call === undefined) return issueItem(issue, intents);
+	const keys = keysOf(site, call.api.callId), id = keys.step(step), comments = issue.comments ?? [];
+	const own = Object.hasOwn(intents, id) ? intents[id] : undefined, writer = whoOf(own?.args.by), caller = whoOf(by);
+	if (own === undefined || own.action !== "issue.comment" || (own.state !== "done" && own.state !== "pending") || own.args.call !== keys.call || own.args.number !== issue.number
+		|| own.args.role !== role || typeof own.args.body !== "string" || writer === undefined || JSON.stringify(writer) !== JSON.stringify(caller)) return issueItem(issue, intents);
+	return itemOf(issue, intents, (row, at) => row.intent === own && comments[at]?.body === own.args.body);
+}
+
+/**
  * A note on a checked list (P4b3), one of the two writes its backend makes yet. The owner's check and the exact binding come
  * first, before any read; a task's call that answered already is given its own receipt of this exact list after that
  * check, and nothing else: a receipt of another list, or one kept without a list, is refused. Otherwise the issue is
@@ -1404,7 +1433,8 @@ async function afterConfirmed<T>(writing: GithubListWriting, unrecorded: string,
  * stops on any doubt or on arguments other than those recorded. Only once GitHub confirmed it is the result staged with
  * its receipt (`checkedAppliedIn`), and only then is the list read again; a person's note whose staging then fails says
  * GitHub took it, since nothing runs it again for them. The item is the issue read without this
- * call's own comment, with the note as posted, so a call run again neither counts it twice nor posts new words as old.
+ * call's own comment (`withoutOwnComment`, under the deciding commit's ledger), with the note as posted, so a call run
+ * again neither counts it twice nor posts new words as old.
  */
 async function checkedNote(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
 	const text = args.text;
@@ -1418,10 +1448,9 @@ async function checkedNote(site: GithubListSite, id: number | null, by: Who, arg
 	}
 	const issue = await checkedIssue(site, id);
 	const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(NOTE_STEP);
-	const read = own === undefined ? issue : { ...issue, comments: (issue.comments ?? []).filter((comment) => MARKER.exec(comment.body ?? "")?.[1] !== own) };
-	await readMirror();
 	const before = await commit(async (tx) => {
-		const item = issueItem(read, ledgerOf(site).intents);
+		// Who wrote each comment is this commit's own ledger's word, never the mirror's, which may be older or another's.
+		const item = withoutOwnComment(site, issue, (await ledgerIn(tx, site)).intents, call, NOTE_STEP, "note", by);
 		await checkedTransitionIn(tx, site, writing, item, "note", by, agentName);
 		return item;
 	});
@@ -1663,11 +1692,10 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 		if (labelled.claimed && (was === undefined || (!noted.claimed && said !== undefined))) await otherwise(labelsStep, "issue.labels");
 		const issue = await checkedIssue(site, id);
 		const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(PAUSE_STEP);
-		const read = own === undefined ? issue : { ...issue, comments: (issue.comments ?? []).filter((comment) => MARKER.exec(comment.body ?? "")?.[1] !== own) };
 		await readMirror();
 		before = await commit(async (tx) => {
 			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
-			const now = issueItem(read, (await ledgerIn(tx, site)).intents);
+			const now = withoutOwnComment(site, issue, (await ledgerIn(tx, site)).intents, call, PAUSE_STEP, action, by);
 			const item = was === undefined ? now : { ...now, state: was };
 			await checkedTransitionIn(tx, site, writing, item, action, by, agentName);
 			return item;
@@ -1776,12 +1804,10 @@ async function checkedResume(site: GithubListSite, id: number | null, by: Who, a
 		const was = labelled.claimed ? stateBeforeChange(labelled.intent, id, "in_progress") : undefined;
 		if (labelled.claimed && (was === undefined || !noted.claimed)) await otherwise(labelsStep, "issue.labels");
 		const issue = await checkedIssue(site, id);
-		const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(RESUME_STEP);
-		const read = own === undefined ? issue : { ...issue, comments: (issue.comments ?? []).filter((comment) => MARKER.exec(comment.body ?? "")?.[1] !== own) };
 		await readMirror();
 		before = await commit(async (tx) => {
 			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
-			const now = issueItem(read, (await ledgerIn(tx, site)).intents);
+			const now = withoutOwnComment(site, issue, (await ledgerIn(tx, site)).intents, call, RESUME_STEP, "resume", by);
 			const item = was === undefined ? now : { ...now, state: was };
 			await checkedTransitionIn(tx, site, writing, item, "resume", by, agentName);
 			return item;

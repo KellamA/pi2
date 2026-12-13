@@ -5192,6 +5192,132 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		}
 
 		{
+			// A checked note, wait, block or resume run again (P4c9): only its own comment, as the shared parse proves it with
+			// the deciding commit's ledger and with the very text it posted, is left out of the issue it is checked against; never
+			// a comment whose first marker is its own, as a real take quoting it, a copy, or a copy that makes a write ambiguous.
+			type Ran = { id?: number; state?: string; holder?: string | null; notes?: [string, string][]; refused?: string; seen: string[]; staged: number; receipt: { list: string | null; listName: string | null; change: number | null; notes: number | null; state?: string | null } | null };
+			const receipt = (state: string, notes: number) => ({ list: bList, listName: bName, change: null, notes, state });
+			const runs = async (list: object[]) => JSON.parse(String(await writeResult("issue.labels", { runs: list }, "own-marker", "note"))) as Ran[];
+			const newTask = () => commit((tx) => tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }));
+			const ran = (since: number) => calls().slice(since).map(({ args, cwd }) => [args, cwd] as const);
+			const sent = (since: number) => ran(since).filter(([args]) => args[1] === "comment" || args[1] === "edit" || args[1] === "create");
+			const bSaved = JSON.stringify(repos()[bName]), ledger = new Set(Object.keys((await bEntry())!.intents));
+			const projectName = (await resolve(bList)).target.project.name;
+			const issueOf = (whole: { repos: Record<string, Repo> }) => whole.repos[bName]!.issues.find((one: { number: number }) => one.number === 7);
+			const labelsOf = () => issueOf({ repos: repos() }).labels.map(({ name }: { name: string }) => name);
+			const commentsOf = () => (issueOf({ repos: repos() }).comments ?? []).map(({ body }: { body: string }) => body);
+			const line = `*From an agent that was deleted, an agent of the pi² project “${projectName}”.*\n\n`;
+			const worker = { kind: "agent" as const, agentId: "worker-b", conversationId: 92 }, other = { kind: "agent" as const, agentId: "worker-c", conversationId: 93 };
+			const takeId = intentId("own-take", "claim"), took = `${line}Taken by an agent that was deleted, in conversation 92.\n\n<!-- pi2:${takeId} -->`;
+			const address = (n: number) => `https://github.com/${bName}/issues/7#issuecomment-${n}`;
+			// A real take by another agent, a day after the first, whose words quote `quoted` ahead of its own marker.
+			const theirTake = (seed: string, quoted: string) => {
+				const id = intentId(seed, "claim");
+				return { id, text: `> <!-- pi2:${quoted} -->\n\nTaken by an agent that was deleted, in conversation 93.`, body: `${line}> <!-- pi2:${quoted} -->\n\nTaken by an agent that was deleted, in conversation 93.\n\n<!-- pi2:${id} -->` };
+			};
+			const seedTake = (id: string, body: string, by: typeof worker, url?: string) => seedLedger((entry) => {
+				entry.intents[id] = { id, action: "issue.comment", args: { number: 7, body, role: "take", by, holder: { agentId: by.agentId, conversationId: by.conversationId } }, at: 1, state: "done", ...(url === undefined ? {} : { result: { url } }), origin: bOrigin, settled: 1e9 };
+			});
+			const addComment = (body: string, url: string, at = "2026-01-02T00:00:00Z") => changeStandIn((whole) => { issueOf(whole).comments.push({ body, createdAt: at, url }); });
+			const everyLabel = ["agent", "bug", "backlog", "in progress", "waiting", "blocked", "tier 1", "tier 2", "tier 3", "tier 4"].map((name) => ({ name, color: "ededed", description: "Theirs" }));
+			const reset = (status: string) => changeStandIn((whole) => {
+				Object.assign(issueOf(whole), { state: "OPEN", stateReason: null, labels: ["bug", "agent", status, "tier 3"].map((name) => ({ name })),
+					comments: [{ body: took, createdAt: "2026-01-01T00:00:00Z", url: address(7003) }] });
+			});
+			const labelled = (add: string[], remove: string[]) => [["issue", "edit", "7", "--repo", bName, "--add-label", add.join(","), "--remove-label", remove.join(",")], ownerFolder] as const;
+			const checks = (count: number) => Array(count).fill("check");
+			await seedTake(takeId, took, worker, address(7003));
+			changeStandIn((whole) => { whole.repos[bName].labels = everyLabel; });
+			const first = calls().length;
+
+			reset("in progress");
+			const paused = await newTask(), wait = { task: paused, seed: "own-wait", op: "wait", args: { text: "Quoted" } };
+			const ownWait = intentId("own-wait", "pause"), waitBody = `${line}**Waiting:** Quoted\n\n<!-- pi2:${ownWait} -->`;
+			let out = await runs([{ ...wait, deny: 5 }]);
+			assert.equal(out[0]!.refused, "GitHub took the reason on #7, and its state may not have changed. Check the issue before trying again.");
+			assert.deepEqual(commentsOf(), [took, waitBody]);
+			const quoting = theirTake("own-their-take", ownWait);
+			await seedTake(quoting.id, quoting.body, other, address(7103));
+			addComment(quoting.body, address(7103));
+			from = calls().length;
+			out = await runs([wait]);
+			assert.deepEqual(out, [{ refused: "GitHub may have taken the reason on #7 already. Check the issue before trying again.", seen: checks(2), staged: 0, receipt: null }],
+				"worker-c's take quoting the wait's marker first still holds, so worker-b no longer may wait");
+			assert.deepEqual([sent(from), labelsOf()], [[], ["bug", "agent", "in progress", "tier 3"]]);
+			step("a wait run again is checked against a real take that quotes its own marker ahead of its own: that holder stands, and nothing is changed");
+
+			// The same take with no address, copied exactly: neither copy is pi²'s, so neither holds, and both stay the person's.
+			await seedLedger((entry) => { delete entry.intents[quoting.id]!.result; });
+			changeStandIn((whole) => {
+				const comments = issueOf(whole).comments;
+				comments.splice(-1, 1, { body: quoting.body, createdAt: "2026-01-02T00:00:00Z", url: address(7104) }, { body: quoting.body, createdAt: "2026-01-02T00:01:00Z", url: address(7105) });
+			});
+			from = calls().length;
+			out = await runs([wait]);
+			assert.deepEqual([out[0]!.state, out[0]!.holder, out[0]!.notes, out[0]!.staged, out[0]!.receipt], ["waiting", "worker-b", [["person", quoting.text], ["person", quoting.text], ["agent", "Quoted"]], 1, receipt("waiting", 3)],
+				"the copies are kept as the person's, grant worker-c nothing, and the wait's own reason is counted once");
+			assert.equal(out[0]!.seen.at(-1), `applied:${bList}:7:in_progress>waiting:3:worker-b`);
+			assert.deepEqual(sent(from), [labelled(["waiting"], ["in progress"])], "the reason is not posted again");
+			step("a wait run again keeps the copies that make a take ambiguous as the person's, grants them no holder, and leaves out only its own reason");
+
+			reset("waiting");
+			const resuming = await newTask(), resume = { task: resuming, seed: "own-resume", op: "resume", args: {} };
+			const ownResume = intentId("own-resume", "resume"), resumeBody = `${line}Resumed by an agent that was deleted, in conversation 92.\n\n<!-- pi2:${ownResume} -->`;
+			out = await runs([{ ...resume, deny: 5 }]);
+			assert.equal(out[0]!.refused, "GitHub took the resume comment on #7, and its state may not have changed. Check the issue before trying again.");
+			const quotingResume = theirTake("own-their-resume-take", ownResume);
+			await seedTake(quotingResume.id, quotingResume.body, other, address(7106));
+			addComment(quotingResume.body, address(7106));
+			from = calls().length;
+			out = await runs([resume]);
+			assert.deepEqual(out, [{ refused: "GitHub may have taken the resume comment on #7 already. Check the issue before trying again.", seen: checks(2), staged: 0, receipt: null }]);
+			assert.deepEqual([sent(from), labelsOf()], [[], ["bug", "agent", "waiting", "tier 3"]]);
+			// worker-c's take gone, and the resume's own line edited since: read as any read reads it, which names no note.
+			changeStandIn((whole) => {
+				const comments = issueOf(whole).comments;
+				comments.splice(-1, 1);
+				comments.find((one: { body: string }) => one.body === resumeBody).body = resumeBody.replace("conversation 92.", "conversation 92, edited.");
+			});
+			from = calls().length;
+			out = await runs([resume]);
+			assert.deepEqual([out[0]!.state, out[0]!.holder, out[0]!.notes, out[0]!.staged, out[0]!.receipt], ["in_progress", "worker-b", [], 1, receipt("in_progress", 0)]);
+			assert.deepEqual(sent(from), [labelled(["in progress"], ["waiting"])], "the line is not posted again");
+			step("a resume run again is checked against a real take quoting its own marker; once that is gone, its line edited since is no note, and it stages once");
+
+			reset("in progress");
+			const noteBody = (seed: string, text = "A checked note") => `${line}${text}\n\n<!-- pi2:${intentId(seed, "note")} -->`;
+			const [copied, edited, lost, mirrored] = [await newTask(), await newTask(), await newTask(), await newTask()];
+			const copiedRun = { task: copied, seed: "own-note-copied" }, editedRun = { task: edited, seed: "own-note-edited" }, lostRun = { task: lost, seed: "own-note-lost" };
+			out = await runs([{ ...copiedRun, failApplied: true }, { ...editedRun, failApplied: true }, { ...lostRun, after: { on: "comment" } }]);
+			assert.deepEqual(out.map(({ refused }) => refused).slice(0, 2), ["not public: staging failed", "not public: staging failed"]);
+			assert.match(String(out[2]!.refused), /the answer was lost/);
+			changeStandIn((whole) => {
+				const comments = issueOf(whole).comments;
+				comments.find((one: { body: string }) => one.body === noteBody("own-note-edited")).body = noteBody("own-note-edited", "Edited words");
+				// The person's exact copies: one of a note whose address is recorded, one of the note whose answer was lost.
+				comments.push({ body: noteBody("own-note-copied"), createdAt: "2026-01-03T00:00:00Z", url: address(7201) }, { body: noteBody("own-note-lost"), createdAt: "2026-01-03T00:00:00Z", url: address(7202) });
+			});
+			const person = (text: string) => ["person", text], agent = (text: string) => ["agent", text];
+			from = calls().length;
+			out = await runs([copiedRun, editedRun, lostRun, { task: mirrored, seed: "own-note-mirror", mirror: { take: takeId, as: "stale" } }]);
+			// What every read gives the others: the edited note is its call's, at its address; the copy of the lost one, and the
+			// lost one itself, cannot be told apart, so both are the person's, as is the copy of the note with an address.
+			const others = [agent("A checked note"), agent("Edited words"), person("A checked note"), person("A checked note"), person("A checked note")];
+			assert.deepEqual(out.slice(0, 2).map(({ notes, staged }) => [notes, staged]), [
+				[[...others.slice(1), agent("A checked note")], 1],
+				[[...others, agent("A checked note")], 1]], "a copy is the person's note, and an own note edited since is read as GitHub has it");
+			assert.match(String(out[2]!.refused), /^pi² could not tell whether GitHub took this \(commenting on #7\)/, "two exact copies of the lost note prove neither, and it is not posted again");
+			assert.deepEqual([out[2]!.staged, out[2]!.receipt], [0, null]);
+			assert.deepEqual([out[3]!.notes, out[3]!.staged], [[...others, agent("A checked note")], 1], "the take is the deciding commit's ledger's, whatever the mirror holds");
+			assert.deepEqual(sent(from).map(([args]) => args.at(-1)), [noteBody("own-note-mirror")], "only the new note is posted");
+			step("a note run again leaves out only its own note as posted: a copy of it, and the note edited since, are read as GitHub has them; two copies of one whose answer was lost stay unconfirmed");
+
+			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); });
+			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
+			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] === "comment").length, 6, "each comment posted once");
+		}
+
+		{
 			const bBefore = repos()[bName]!, ledgerBefore = new Set(Object.keys((await bEntry())!.intents));
 			const authorOf = async (kind: "issue" | "pull", number: number, ref: object = {}) =>
 				recordedGithubAuthor(await journal(), { projectId: top, list: bList, owner, repository: bRepo, kind, number, ...ref });
