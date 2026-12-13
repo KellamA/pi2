@@ -672,26 +672,43 @@ function whoOf(by: unknown): Who | undefined {
 	return undefined;
 }
 
+/** The marker in the place pi² puts its own, at the end of a text: the one plain() leaves out of what a person reads. */
+const TRAILING_MARKER = /<!-- pi2:([0-9a-f]{16}) -->\s*$/;
+
 /**
- * Who filed an issue, by pi²'s own record (#1624): a done `issue.create` intent whose marker the text carries and whose
- * own answer named this very issue's number. A marker alone proves nothing, since anyone can copy a text: one copied
- * from another issue, a pull request's or a comment's intent, one still unresolved, and one with no record left are the
- * person's, as an issue filed outside pi² is. Older records, from before a create kept its evidence, count by the
- * number they answered; records that disagree about who filed this number name nobody.
+ * Who filed issue #`number`, whose text is `body`, by pi²'s own record (#1624), and which marker an edit of it keeps:
+ * one rule for both, so that an edit never changes who the issue shows as filed by. A filing is a done `issue.create`
+ * intent of these records (this project's, or a checked list's ledger) whose marker the text carries and whose own
+ * answer named this very number. A marker alone proves nothing, since anyone can copy a text: one copied from another
+ * issue, a pull request's or a comment's intent, one still unresolved, and one with no record left (never kept, or
+ * trimmed since) are the person's, as an issue filed outside pi² is. Older records, from before a create kept its
+ * evidence, count by the number they answered. Every marker is weighed, not the first alone, so a genuine filing whose
+ * text quotes another marker ahead of its own is still its own.
+ *
+ * `marker` is the id an edit puts back at the end of the new text. With one filer, a marker of its filing: the one at
+ * the end if that is one, else the last. With none, or records that disagree about who filed this number (which name
+ * nobody), the marker at the end only if it is no filing of this number: kept where it was, it is text that proves
+ * nothing, as it did before the edit, and a quoted marker from earlier in the text is never moved there. A marker that
+ * is not in the text is never added, from this issue's records or another's.
  */
-function filerOf(issue: GhIssue, intents: Record<string, Intent>): Who {
-	const filers = new Map<string, Who>();
-	for (const [, id] of (issue.body ?? "").matchAll(MARKERS)) {
+export function filingOf(body: string, number: number, intents: Record<string, Intent>): { by: Who; marker: string | undefined } {
+	const filings: { id: string; by: Who }[] = [];
+	for (const [, id] of body.matchAll(MARKERS)) {
 		const intent = Object.hasOwn(intents, id!) ? intents[id!] : undefined;
 		if (intent === undefined || intent.action !== "issue.create" || intent.state !== "done") continue;
-		const number = (intent.result as { number?: unknown } | undefined)?.number;
-		if (typeof number !== "number" || !Number.isSafeInteger(number) || number !== issue.number) continue;
-		if (intent.created !== undefined && (intent.created.kind !== "issue" || intent.created.number !== number)) continue;
+		const answered = (intent.result as { number?: unknown } | undefined)?.number;
+		if (typeof answered !== "number" || !Number.isSafeInteger(answered) || answered !== number) continue;
+		if (intent.created !== undefined && (intent.created.kind !== "issue" || intent.created.number !== answered)) continue;
 		const by = whoOf(intent.args.by);
-		if (by !== undefined) filers.set(JSON.stringify(by), by);
+		if (by !== undefined) filings.push({ id: id!, by });
 	}
-	return filers.size === 1 ? [...filers.values()][0]! : { kind: "person" };
+	const trailing = TRAILING_MARKER.exec(body)?.[1];
+	const filers = new Set(filings.map(({ by }) => JSON.stringify(by)));
+	if (filers.size === 1) return { by: filings[0]!.by, marker: filings.some(({ id }) => id === trailing) ? trailing : filings.at(-1)!.id };
+	return { by: { kind: "person" }, marker: trailing !== undefined && !filings.some(({ id }) => id === trailing) ? trailing : undefined };
 }
+
+const filerOf = (issue: GhIssue, intents: Record<string, Intent>): Who => filingOf(issue.body ?? "", issue.number, intents).by;
 
 /** An issue as a work item (3.11). */
 export function issueItem(issue: GhIssue, intents: Record<string, Intent>): WorkItem {
@@ -2565,11 +2582,12 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			await comment("note", "note", text ?? "");
 			break;
 		case "edit": {
-			// The text keeps the line and the marker pi² filed it with, so who filed it is still known.
+			// The text keeps the line and the marker pi² filed it with, so who filed it is still known: the marker of the
+			// filing its listing shows, never the first in the text, which may be a quote (#1624).
 			const body = issue?.body ?? "";
 			const head = AGENT_LINE.exec(body)?.[0] ?? "";
-			const tail = MARKER.exec(body)?.[0];
-			const edited = publicText(`${head}${after.text}${tail === undefined ? "" : `\n\n${tail}`}`);
+			const tail = filingOf(body, number!, beforeIntent).marker;
+			const edited = publicText(`${head}${after.text}${tail === undefined ? "" : `\n\n${marker(tail)}`}`);
 			const title = publicText(after.title);
 			if (title !== before!.title || edited !== body) await write(project, step("edit"), "issue.edit", { ...base, number, title, body: edited, summary: `editing #${number}` }, checkIntent);
 			break;

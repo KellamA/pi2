@@ -27,7 +27,7 @@ import { Agents, Library } from "../src/state.ts";
 import { listNow, TEAM_SWITCHES, teams, Teams, type Team } from "../src/teams.ts";
 import { type Call, type PullAction, workReceiptOf } from "../src/work.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
-import { pullOf } from "../src/github.ts";
+import { filingOf, pullOf } from "../src/github.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
 const ghFolder = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
@@ -385,6 +385,36 @@ try {
 		const checked = Object.fromEntries(Object.entries(intents).map(([id, intent]) => [id, { ...intent, origin: { projectId: "p", list: "gh:example/widgets", owner: "t" } }]));
 		assert.deepEqual([filer(20, filed20, checked), filer(21, filed20, checked), filer(22, older22, checked), filer(23, pull23, checked)], [forge, person, forge, person], "a checked list's ledger, the same rule");
 		step("an issue is pi²'s filing only by the create that answered its own number (#1624)");
+
+		// Which marker an edit keeps (#1624): the filing's its listing shows, by the same rule, so an edit never changes who
+		// filed it. `edited` is the flat edit's text; `prior` the rule it replaced, the first marker in the text.
+		const agentLine = /^\*From .*?, an agent of the pi² project “[^”]*”\.\*\s*\n?/;
+		const tailed = (body: string, text: string, tail: string | undefined) => `${agentLine.exec(body)?.[0] ?? ""}${text}${tail === undefined ? "" : `\n\n<!-- pi2:${tail} -->`}`;
+		const textOf = (number: number, body: string) => issueItem({ ...issue(number, []), body }, intents).text;
+		const edited = (number: number, body: string, text = textOf(number, body), from = intents) => tailed(body, text, filingOf(body, number, from).marker);
+		const prior = (number: number, body: string, text = textOf(number, body)) => tailed(body, text, /<!-- pi2:([0-9a-f]{16}) -->/.exec(body)?.[1]);
+		const kept = (number: number, body: string, from = intents) => filingOf(body, number, from).marker;
+		const quoting = older22.replace("Text.", "Text quoting <!-- pi2:2000000000000020 --> and <!-- pi2:0123456789abcdef -->.");
+		assert.deepEqual([filer(22, quoting), kept(22, quoting)], [forge, "2000000000000022"], "a genuine filing quoting markers ahead of its own");
+		assert.equal(edited(22, quoting), quoting, "a title alone leaves its text as it was");
+		assert.deepEqual([filer(22, edited(22, quoting, "New.")), filer(22, edited(22, quoting, "New.", checked), checked)], [forge, forge], "its text edited, still its filing");
+		assert.deepEqual([filer(22, prior(22, quoting)), filer(22, prior(22, quoting, "New."))], [person, person], "the first marker lost it, title alone too");
+		const after = `${older22}\n\n> later, quoting <!-- pi2:2000000000000020 -->`;
+		assert.deepEqual([filer(22, after), kept(22, after), filer(22, edited(22, after, "New."))], [forge, "2000000000000022", forge], "its own ahead of a quote put after it");
+		assert.deepEqual([kept(22, older22), edited(22, older22)], ["2000000000000022", older22], "its own alone, at the end, as it was");
+		// What proves nothing stays where it was and proves nothing after; nothing is moved to the end or added.
+		const outside = "Filed on GitHub, quoting <!-- pi2:2000000000000022 --> in passing.";
+		assert.deepEqual([kept(50, outside), edited(50, outside, "New."), filer(50, prior(50, outside, "New."))], [undefined, "New.", person], "filed outside pi², a quote in its text is never moved to the end");
+		assert.deepEqual([kept(21, filed20), filer(21, edited(21, filed20, "New."))], ["2000000000000020", person], "another issue's marker copied to the end: left there, no one's");
+		assert.deepEqual([kept(26, "x\n\n<!-- pi2:20000000000000ff -->"), kept(20, filed20, {}), filer(20, edited(20, filed20, "New.", {}), {})], ["20000000000000ff", "2000000000000020", person], "no record of it, or none left: left where it was, no one's");
+		assert.deepEqual([kept(25, create("2000000000000049", 25, { state: "unknown" })), kept(60, "No marker."), edited(60, "No marker.", "New.")], ["2000000000000049", undefined, "New."], "an unresolved create's left where it was; none is never one");
+		assert.deepEqual([kept(30, twice), filer(30, edited(30, twice, "New."))], [undefined, person], "records that disagree: neither is put back, and the issue stays no one's");
+		const disagreeing = `${twice}\n\n> quoting <!-- pi2:0123456789abcdef -->`;
+		assert.deepEqual([kept(30, disagreeing), filer(30, edited(30, disagreeing, "New."))], ["0123456789abcdef", person], "or a marker that proves nothing, at the end");
+		const agreeing = `${create("2000000000000032", 32)}\n<!-- pi2:2000000000000033 -->`;
+		create("2000000000000033", 32);
+		assert.deepEqual([filer(32, agreeing), kept(32, agreeing), filer(32, edited(32, agreeing, "New."))], [forge, "2000000000000033", forge], "two records that agree: the one at the end");
+		step("an edit keeps the marker of the filing its listing shows, never a quote ahead of it; what proves nothing is never moved to the end or added, and two records that disagree are neither kept (#1624)");
 	}
 
 	// ---- A new data folder
@@ -461,6 +491,25 @@ try {
 	assert.deepEqual(widgets().issues[0].labels.map((label: any) => label.name).sort(), ["agent", "backlog", "cloud model"]);
 	issueLabels(["agent", "backlog", "tier 2"]);
 	await client.work(reviewer, "show", { id: 1 });
+	// An edit keeps the marker of the filing the listing shows, not the first in the text (#1624): filed quoting a marker
+	// ahead of its own, the issue is still the Worker's after its title, then its text, are edited, and edited back.
+	{
+		const original = widgets().issues[0].body as string;
+		const own = /<!-- pi2:([0-9a-f]{16}) -->$/.exec(original)![1]!;
+		const quoted = "<!-- pi2:0123456789abcdef -->";
+		const quoting = original.replace("They are grey.", `They are grey, as ${quoted} says.`);
+		changeStandIn((whole) => {
+			whole.repos["example/widgets"].issues[0].body = quoting;
+		});
+		const filer = { kind: "agent", agentId: workerId, conversationId: worker };
+		const titled = await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue, quoted" });
+		assert.deepEqual([titled.item.filedBy, titled.item.title, widgets().issues[0].body], [filer, "Make widgets blue, quoted", quoting], "a title alone: the text as it was");
+		const texted = await client.call("work.act", { projectId, id: 1, action: "edit", text: `Still grey, as ${quoted} says.` });
+		assert.deepEqual([texted.item.filedBy, widgets().issues[0].body], [filer, `*From Worker, an agent of the pi² project “Widgets”.*\n\nStill grey, as ${quoted} says.\n\n<!-- pi2:${own} -->`]);
+		assert.equal(said(await client.work(parent, "edit", { id: 1, title: "Make widgets blue", text: "They are grey." })).startsWith("Edited #1"), true);
+		assert.deepEqual([widgets().issues[0].body, widgets().issues[0].title], [original, "Make widgets blue"], "edited back by the orchestrator, as filed");
+		step("an edit keeps the filing's own marker after a quoted one, its title alone and its text, and the issue stays its filer's (#1624)");
+	}
 	const { items, readAt } = await client.call("work.list", { projectId });
 	assert.equal(items[0].tier, 2);
 	assert.deepEqual(items.map((item: any) => item.id), [1]);
