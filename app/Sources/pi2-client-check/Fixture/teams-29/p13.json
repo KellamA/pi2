@@ -1,0 +1,21 @@
+{
+  "teamID": "t-release", "wakeID": "queue",
+  "lead": {"id":"release", "name":"Release agent", "description":"", "color":"blue", "instructions":"", "access":"ask", "delegates":[], "createdAt":0,
+    "variables":[{"name":"RELEASE","set":true},{"name":"REGION","set":false},{"name":"RELEASE","set":true}]},
+  "above": {"id":"platform", "name":"Platform agent", "description":"", "color":"blue", "instructions":"", "access":"ask", "delegates":[], "createdAt":0,
+    "variables":[{"name":"ANCESTOR","set":true}]},
+  "result": {"error":"pi² cannot make this kind of wake-up yet."},
+  "asking": {"id":"queue","asking":"n-check"},
+  "event": "teams", "preview": true, "projects": {"p13": {
+    "depth":3, "answerQuestions":false, "members":{"platform":"t-platform","release":"t-release"},
+    "teams":[
+      {"id":"t-platform","projectId":"p13","above":"p13","lead":"platform","confirmedName":"Platform","level":1,"conversation":null,"earlier":[],
+       "watcher":null,"list":"own","listNow":"pi2:t-platform","folderNow":"/work/platform","withoutAsking":{},"effective":{},"madeBy":{"kind":"person"},"createdAt":0,"updatedAt":0},
+      {"id":"t-release","projectId":"p13","above":"t-platform","lead":"release","confirmedName":"Releases","level":2,"conversation":null,"earlier":[],
+       "watcher":null,"list":"above","listNow":"pi2:t-platform","folderNow":"/work/platform","withoutAsking":{},"effective":{},"madeBy":{"kind":"person"},"createdAt":0,"updatedAt":0}
+    ],
+    "wakeups":[{"id":"queue","projectId":"p13","team":"t-release","kind":"command","title":"Release queue","words":"Look at the release queue.",
+      "spec":{"command":"printf preview","when":"changed","variables":["REGION","REMOVED"]},"every":15,"tell":"found","on":true,"allowed":false,"asking":null,"revision":2,
+      "nextRunAt":null,"lastRun":null,"failures":0,"found":[],"pending":0,"wokenThisHour":0,"createdAt":0,"updatedAt":0,"createdBy":{"kind":"person"}}]
+  }}
+}

@@ -1,0 +1,28 @@
+{
+  "event": "teams",
+  "preview": true,
+  "projects": {
+    "p1": {
+      "depth": 3, "answerQuestions": false, "members": {"web": "t-web", "watch": "t-watch", "paused": "t-paused"},
+      "teams": [
+        {"id": "t-web", "projectId": "p1", "lead": "web", "above": "p1", "conversation": 21, "earlier": [19],
+         "confirmedName": "Web platform", "level": 1, "watcher": null,
+         "list": "own", "listNow": "pi2:t-web", "folderNow": null, "withoutAsking": {}, "effective": {},
+         "madeBy": {"kind": "person"}, "createdAt": 1796572800000, "updatedAt": 1796572800000},
+        {"id": "t-watch", "projectId": "p1", "lead": "watch", "above": "t-web", "conversation": null, "earlier": [],
+         "confirmedName": "Web platform", "level": 2, "watcher": {"why": ["Reads outside text"]},
+         "list": "above", "listNow": "pi2:t-web", "folderNow": null, "withoutAsking": {}, "effective": {},
+         "madeBy": {"kind": "proposal", "agentId": "web", "need": "n1", "conversationId": 21},
+         "createdAt": 1796659200000, "updatedAt": 1796659200000},
+        {"id": "t-paused", "projectId": "p1", "lead": "paused", "above": "p1", "conversation": 40, "earlier": [],
+         "confirmedName": "Release review", "level": 1, "watcher": null, "paused": {"by": "person", "at": 1796659200000},
+         "list": "above", "listNow": "pi2:p1", "folderNow": null, "withoutAsking": {}, "effective": {},
+         "madeBy": {"kind": "joined", "project": "release-source"}, "createdAt": 1796572800000, "updatedAt": 1796659200000}
+      ],
+      "adoptions": [
+        {"teamId": "t-paused", "formerProject": "release-source", "canReverse": true},
+        {"teamId": "t-web", "formerProject": "web-source", "canReverse": false}
+      ]
+    }
+  }
+}
