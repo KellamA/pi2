@@ -1,6 +1,8 @@
 import EngineKit
 import Foundation
+import Observation
 import PiModels
+import Synchronization
 
 @MainActor
 func checkTeams(fixture: URL) async {
@@ -54,7 +56,8 @@ func checkTeams(fixture: URL) async {
     project["removed"] = [removed]
     // The wire normally excludes removed rows from `teams`. Check the sidebar excludes one even if received here.
     project["teams"] = teams + [removed]
-    for part in ["handoffs", "reports", "proposals", "answered", "lookOvers"] { project[part] = [] as [String] }
+    for part in ["proposals", "answered", "lookOvers"] { project[part] = [] as [String] }
+    for part in ["handoffs", "reports"] { project[part] = ["rows": [] as [String], "omitted": 0] }
     let wake: [String: Any] = ["id": "u1", "projectId": "p1", "team": ids[0], "title": "Check", "words": "It fired", "kind": "future-check",
                                "every": 5, "tell": "fired", "on": false, "allowed": false, "asking": NSNull(), "revision": 1, "nextRunAt": NSNull(),
                                "lastRun": NSNull(), "failures": 0, "found": [], "pending": 1, "wokenThisHour": 0, "createdAt": 1, "updatedAt": 2,
@@ -86,7 +89,8 @@ func checkTeams(fixture: URL) async {
     } else { failures.append("Mac receive path needs explicit Mac context") }
     expect(later.teams[0].lookOverActive == "person" && later.teams[0].sharedWithYou?.first?.ownerTeam == ids[1]
            && later.teams[1].folderNow == nil, "later team fields and null folders")
-    expect(later.handoffs == [] && later.reports == [] && later.proposals == [] && later.answered == []
+    expect(later.handoffs?.rows == [] && later.handoffs?.omitted == 0 && later.reports?.rows == [] && later.reports?.omitted == 0
+           && later.proposals == [] && later.answered == []
            && later.lookOvers == [] && later.data?[ids[0]]?.notes?.items == [] && later.data?[ids[0]]?.rules == nil, "sent-empty parts stay empty, missing rules stay absent")
     expect(later.topPaused == false && later.teams[1].paused?.at == 51 && later.removed?.first?.removedAt == 50,
            "top pause is independent of a paused child, and tombstones retain their removal timestamp")
@@ -263,6 +267,99 @@ func checkTeams(fixture: URL) async {
     #if os(macOS) && (PI2_DEVELOPMENT || DEBUG)
     await checkTeams29WakeDetails()
     #endif
+    checkTeamEventPreviews()
+}
+
+@MainActor
+private func checkTeamEventPreviews() {
+    let session = EngineSession<NoDraft>(), transport = Loopback()
+    session.connect(transport)
+    typealias Object = [String: Any]
+    func expect(_ condition: Bool, _ what: String) {
+        if !condition { fail("Teams event previews: \(what)") }
+    }
+    func publish(_ handoffs: Any?, _ reports: Any?) -> TeamsRow {
+        var project: Object = ["depth": 3, "answerQuestions": false, "teams": [], "members": [:]]
+        project["handoffs"] = handoffs
+        project["reports"] = reports
+        let content: Object = ["preview": true, "projects": ["p1": project]]
+        let body = try! JSONSerialization.data(withJSONObject: content)
+        let wire = try! JSONSerialization.data(withJSONObject: content.merging(["event": "teams"]) { _, event in event })
+        transport.play(String(decoding: wire, as: UTF8.self))
+        let mac = try! TeamWireAudience.mac.decoder().decode(TeamsEvent.self, from: body)
+        let phone = try! TeamWireAudience.device.decoder().decode(TeamsEvent.self, from: wire)
+        expect(session.teams == mac && mac == phone, "Mac event, Mac list and phone event decode the same preview fields")
+        guard let row = phone.projects["p1"] else { fail("Teams event previews: the project was dropped") }
+        return row
+    }
+    func changing(_ row: Object, _ fields: Object) -> Object { row.merging(fields) { _, value in value } }
+    func without(_ row: Object, _ key: String) -> Object { row.filter { $0.key != key } }
+    func part(_ rows: [Object], _ omitted: Int) -> Object { ["rows": rows, "omitted": omitted] }
+
+    // readHandoffRows keeps the newest 20 messages; neither client reconstructs the older words from thread ids.
+    let thread = (1...21).map { "m\($0)" }
+    var messages: [Object] = thread.dropFirst().map { ["id": $0, "kind": "message", "text": "More work", "textBy": "agent", "at": 2, "given": NSNull()] }
+    messages[19] = changing(messages[19], ["kind": "report", "text": String(repeating: "a", count: 200),
+                                         "textCut": true, "outcome": "progress", "given": ["by": "read", "at": 3, "conversationId": 21]])
+    let handoff: Object = ["id": "h1", "projectId": "p1", "from": "p1", "to": "t1", "title": "Check again", "titleBy": "agent",
+                           "refs": [["list": "pi2:p1", "number": 7]], "state": "open", "thread": thread,
+                           "createdAt": 1, "updatedAt": 2, "closedAt": NSNull(), "earlierMessages": 1, "messages": messages]
+    let report: Object = ["id": "m22", "projectId": "p1", "from": ["team": "t1", "agentId": "watcher", "conversationId": 21, "callId": "call"],
+                          "to": "person", "kind": "report", "handoff": NSNull(), "text": String(repeating: "b", count: 1_000),
+                          "textBy": "agent", "textCut": true, "at": 4, "given": NSNull()]
+    let short = changing(without(report, "textCut"), ["id": "m23", "text": "See ~/notes", "at": 3])
+    let handoffs = part([handoff], 2), reports = part([report, short], 3)
+    let first = publish(handoffs, reports)
+    let opened = first.handoffs?.rows.first, shown = first.reports?.rows.first
+    expect(first.handoffs?.omitted == 2 && first.reports?.omitted == 3, "keep both engine omission counts")
+    expect(opened?.title == "Check again" && opened?.titleBy == .agent && opened?.earlierMessages == 1
+           && opened?.thread == thread && opened?.messages.map(\.id) == Array(thread.dropFirst()), "keep the attributed title and ordered message window")
+    expect(opened?.messages.allSatisfy { $0.textBy == .agent } == true && opened?.messages.first?.textCut == nil
+           && opened?.messages.last?.textCut == true && opened?.messages.last?.text.count == 200
+           && opened?.messages.last?.outcome == "progress" && opened?.messages.last?.given?.conversationId == 21, "keep message preview metadata")
+    expect(first.reports?.rows.map(\.id) == ["m22", "m23"] && shown?.textBy == .agent && shown?.textCut == true
+           && shown?.text.count == 1_000 && shown?.from.agentId == "watcher" && shown?.handoff == nil && shown?.given == nil
+           && first.reports?.rows.last?.textCut == nil && first.reports?.rows.last?.text == "See ~/notes", "keep report previews in wire order")
+
+    let changed = Mutex(false)
+    withObservationTracking { _ = session.teams } onChange: { changed.withLock { $0 = true } }
+    expect(publish(handoffs, reports) == first && !changed.withLock { $0 }, "equal events don't republish")
+    expect(publish(part([handoff], 3), reports) != first && changed.withLock { $0 }, "an omission-only update publishes")
+    expect(publish(part([changing(handoff, ["earlierMessages": 0])], 2), reports) != first, "the earlier count participates in equality")
+    expect(publish(handoffs, part([without(report, "textCut"), short], 3)) != first, "a cut-marker-only update changes the reading")
+
+    let last = changing(messages[19], ["outcome": "future-outcome"])
+    let badMessages = [without(last, "textBy"), changing(last, ["textBy": "person"]), changing(last, ["textCut": false]),
+                       changing(last, ["textCut": NSNull()]), without(last, "given")]
+    let mixed = changing(handoff, ["messages": [messages[0]] + badMessages + [last]])
+    let badHandoffs = [without(handoff, "messages"), without(handoff, "earlierMessages"), changing(handoff, ["earlierMessages": -1]),
+                       changing(handoff, ["earlierMessages": 1.5]), without(handoff, "titleBy"), changing(handoff, ["titleBy": "person"])]
+    let fullRead: Object = ["id": "m24", "at": 5, "text": "The entire report", "textBy": "agent"]
+    let badReports = [fullRead, without(report, "textBy"), changing(report, ["textBy": 1]), changing(report, ["textCut": "true"]), without(report, "handoff")]
+    let isolated = publish(part(badHandoffs + [mixed], 2), part([report] + badReports + [short], 3))
+    expect(isolated.handoffs?.rows.map(\.id) == ["h1"] && isolated.handoffs?.omitted == 2
+           && isolated.handoffs?.rows.first?.messages.map(\.id) == ["m2", "m21"]
+           && isolated.handoffs?.rows.first?.messages.last?.outcome == "future-outcome", "bad hand-offs and messages drop locally; unknown outcomes survive")
+    expect(isolated.reports == first.reports, "bad reports and full reads don't become previews or change the omission count")
+    let noValidHandoffs = publish(part(badHandoffs, 2), part([changing(report, ["outcome": "future-outcome"])], 3))
+    expect(noValidHandoffs.handoffs?.rows == [] && noValidHandoffs.handoffs?.omitted == 2
+           && noValidHandoffs.reports?.rows.first?.outcome == "future-outcome", "all bad rows still leave the engine count; unknown report outcomes survive")
+    let arrays = publish([handoff], [report])
+    expect(arrays.handoffs == nil && arrays.reports == nil, "bare arrays aren't a wire preview collection")
+    let malformedParts: [Any] = [["rows": []], ["omitted": 0], ["rows": [:], "omitted": 0],
+                                 ["rows": [], "omitted": -1], ["rows": [], "omitted": 0.5], ["rows": [], "omitted": "1"],
+                                 ["rows": [], "omitted": 9_007_199_254_740_992], ["rows": [], "omitted": NSNull()]]
+    for malformed in malformedParts {
+        let row = publish(malformed, reports)
+        expect(row.handoffs == nil && row.reports == first.reports, "a malformed hand-off envelope does not erase reports")
+        let other = publish(handoffs, malformed)
+        expect(other.reports == nil && other.handoffs == first.handoffs, "a malformed report envelope does not erase hand-offs")
+    }
+    let missing = publish(nil, nil)
+    let empty = publish(part([], 0), part([], 0))
+    expect(missing.handoffs == nil && missing.reports == nil && missing != empty, "missing parts replace the old snapshot and differ from sent-empty")
+    expect(empty.handoffs?.rows == [] && empty.reports?.rows == [], "present-empty envelopes are readable")
+    print("pi2-client-check: bounded Teams hand-off and watcher report previews on both client decoders")
 }
 
 @MainActor

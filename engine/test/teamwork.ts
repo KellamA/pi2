@@ -11,20 +11,21 @@ import { createModels } from "@earendil-works/pi-ai";
 import { AgentDoc, createRegistry, defineTask, Harness, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { giveWorktree, type Host } from "../src/extensions.ts";
-import { Needs, type NeedsDoc } from "../src/needs.ts";
+import { claim, deviceSeesNeedIn, GONE, Needs, needs, type NeedDeviceProof, type NeedsDoc, withdrawNeed } from "../src/needs.ts";
+import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { admit, wireProjectSpend } from "../src/projectlimits.ts";
 import { Reports } from "../src/reports.ts";
 import { prepareTeamAssignment, type TeamAssignArgs, type TeamAssignDeps } from "../src/teamworkassign.ts";
 import { Wakes } from "../src/wakes.ts";
 import type { Engine } from "../src/features.ts";
 import { defaultProjectSettings, Projects, type Project, type Who } from "../src/projects.ts";
-import { Agents, Library, type Meta } from "../src/state.ts";
+import { Agents, Inbox, Library, type Meta } from "../src/state.ts";
 import { allWorktrees, listBranchSlug, madeWorktrees, makeWorktree, removeWorktree, worktreeOf, worktrees } from "../src/worktrees.ts";
 import { pinnedTeamOf, pinTeamIn, Teams, teams, TEAM_SWITCHES, wireWatcher, type Team, type ProjectTeams } from "../src/teams.ts";
 import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAction, type TeamWorkAuthorization, type TeamWorkInvocation, type TeamWorkSite } from "../src/teamworkpolicy.ts";
 import { localWork, resolveLocalWorkItemIn, TeamWork, type LocalWorkTarget, type LocalWorkWrite } from "../src/teamwork.ts";
 import { Handoffs, runTeamWrite, type ResolveTeamRef, type TeamCaller } from "../src/teamtool.ts";
-import { actedAnswer, branchForWork, createTeamWorkAdapters, githubListShim, listWorkBackend, prepareWorkResolvers, readWork, replayListWork, teamWorkNewsLine, wireGithubWork, Work, work, workListLabelIn, workNewsText, workReceipt, workReceiptOf, type Call, type WorkAction, type WorkItem, type WorkState } from "../src/work.ts";
+import { actedAnswer, branchForWork, createTeamWorkAdapters, githubListShim, listWorkBackend, prepareTeamCard, prepareWorkResolvers, readWork, replayListWork, type TeamCardParts, teamWorkNewsLine, wireGithubWork, Work, work, workListLabelIn, workNewsText, workReceipt, workReceiptOf, type Call, type WorkAction, type WorkItem, type WorkState } from "../src/work.ts";
 
 const project: Project = { id: "p-shop", name: "Shop", folder: null, repository: null, orchestratorId: "shop", conversation: 11, earlier: [], settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1 };
 const list = (owner: string): LocalWorkTarget => ({ project, list: `pi2:${owner}`, owner });
@@ -1292,6 +1293,154 @@ for (const wasOutside of [false, true]) test(`Start Anyway ${wasOutside ? "prese
 	}
 }));
 
+// ---- Start Anyway from a paired device (#1383 P5d2): work.ts's own preparation of a card on a team's own list, with the
+// real policy, assignment and device projections. The proof is a stand-in for the exact client `claim` proved (needs.ts).
+type Live = { standing?: string; sees: boolean; asked: number; throws?: "standing" | "sight" };
+const liveProof = (live: Live, device = "phone-1"): NeedDeviceProof => ({
+	device,
+	standingIn: async () => {
+		live.asked++;
+		if (live.throws === "standing") throw new Error("the proof's own standing words");
+		return live.standing;
+	},
+	seesIn: async (tx, need) => {
+		if (live.throws === "sight") throw new Error("the proof's own sight words");
+		return live.sees && await deviceSeesNeedIn(tx, need);
+	},
+});
+const gone = { message: GONE };
+/** A worktree that, like the real one, checks the start again at its step, after `during` has run. */
+const stepping = (during: () => Promise<void> = async () => {}, reason?: string): NonNullable<TeamAssignDeps["worktree"]> => ({
+	give: async (...args: Parameters<typeof giveWorktree>) => {
+		await during();
+		if (reason !== undefined) return reason;
+		await args[5]?.("worktree");
+		return undefined;
+	},
+	drop: async () => {},
+});
+const cardParts = (a: AssignmentFixture, worktree = stepping()): TeamCardParts => ({
+	project: (id) => id === project.id ? project : undefined,
+	commit: a.commit,
+	siteIn: (tx, p, list) => checkTeamWorkIn(tx, p.id, person, "assign", list),
+	prepare: (site, item, card, checkIn) => prepareTeamAssignment(site, person, item, { agentId: card.start.agentId }, {
+		read: a.read(), context, agentChange: async () => ({}), card, checkIn, outside: () => false, overBudget: () => undefined, log() {}, worktree,
+	}),
+});
+/** Item #2 on the API team's list, filed by an agent of the web team, so that a device sees it while it sees that agent. */
+type HeldCard = Awaited<ReturnType<typeof heldCard>>;
+const needsOf = async (tx: Tx) => (await tx.doc(Needs)) as unknown as NeedsDoc;
+/** As `claim` launches it: in the commit that takes the card off the list (needs.ts, `takeStoredIn`), then settled. */
+async function takeAndLaunch(a: AssignmentFixture, card: HeldCard, assignment: Awaited<ReturnType<typeof prepareTeamAssignment>>) {
+	let committed = false;
+	try {
+		const result = await a.commit(async (tx) => {
+			delete (await needsOf(tx)).items[card.id];
+			return assignment.launchIn(tx);
+		});
+		committed = true;
+		return result;
+	} finally { await assignment.settle(committed); }
+}
+async function heldCard(a: AssignmentFixture) {
+	await a.commit((tx) => localWork.applyIn(tx, api, "file", null, other, { title: "Second", text: "Filed by web" }));
+	wireProjectSpend(async () => 6);
+	await a.budget(5);
+	const never = async () => assert.fail("a held start makes no worktree");
+	assert.ok("limit" in await a.launch(await a.prepare(apiLead, { worktree: "branch" }, { worktree: { give: never, drop: never } }, { list: api.list, number: 2 })));
+	const card = Object.values((await a.read().snapshot(Needs, context) as unknown as NeedsDoc).items).find((need) => need.kind === "limit");
+	assert.ok(card?.kind === "limit" && card.start.work === 2);
+	return card;
+}
+const heldUntouched = async (a: AssignmentFixture, card: Awaited<ReturnType<typeof heldCard>>) => {
+	assert.deepEqual((await a.read().snapshot(Needs, context) as unknown as NeedsDoc).items[card.id], card, "the card still waits, as it was");
+	assert.equal((await localWork.show(a.read(), context, api, 2)).takenBy, null);
+	const rows = (await a.read().snapshot(Library, context))!.conversations;
+	assert.ok((await a.children()).every((id) => rows[id]?.deleted === true), "whatever was made for the start is gone");
+};
+
+test("Start Anyway from a device: a visible card starts only with the device's exact proof, asked in every commit", () => withAssignment(async (a) => {
+	try {
+		const card = await heldCard(a);
+		const live: Live = { sees: true, asked: 0 };
+		await assert.rejects(prepareTeamCard(cardParts(a), card, "phone-1"), assignChanged, "a device's id alone proves nothing");
+		await assert.rejects(prepareTeamCard(cardParts(a), card, "phone-2", liveProof(live)), assignChanged, "another device's proof");
+		assert.equal(live.asked, 0);
+		await heldUntouched(a, card);
+		assert.deepEqual(await a.children(), []);
+		const { site, assignment } = await prepareTeamCard(cardParts(a), card, "phone-1", liveProof(live));
+		assert.equal(site.target.list, api.list);
+		// The first commit, then the assignment's own: its first check, early admission, the child, the worktree's step.
+		assert.equal(live.asked, 5);
+		const started = await takeAndLaunch(a, card, assignment);
+		assert.equal(live.asked, 6, "and again in the launch's commit");
+		assert.ok("item" in started);
+		assert.deepEqual([started.item.id, started.item.takenBy?.agentId], [2, worker.agentId]);
+		assert.equal((await localWork.show(a.read(), context, api, 1)).takenBy, null, "only the card's own item");
+	} finally { wireProjectSpend(async () => 0); }
+}));
+
+const changeCard = (a: AssignmentFixture, card: HeldCard) => a.commit(async (tx) => {
+	const stored = (await needsOf(tx)).items[card.id];
+	assert.ok(stored?.kind === "limit");
+	stored.limit.used = 7;
+});
+// What the device's proof decides is answered as `claim` answers it, gone (3.9); what it still sees changed, as a changed list.
+const losses: Record<string, { words: { message: string }; lose(live: Live, a: AssignmentFixture, card: HeldCard): () => Promise<void> }> = {
+	revoked: { words: gone, lose: (live) => async () => { live.standing = "No such device is paired with this Mac."; } },
+	"standing throws": { words: gone, lose: (live) => async () => { live.throws = "standing"; } },
+	"card hidden": { words: gone, lose: (live) => async () => { live.sees = false; } },
+	"sight throws": { words: gone, lose: (live) => async () => { live.throws = "sight"; } },
+	"card withdrawn": { words: gone, lose: (_live, a, card) => () => a.commit(async (tx) => { delete (await needsOf(tx)).items[card.id]; }) },
+	"card changed and hidden": { words: gone, lose: (live, a, card) => async () => { live.sees = false; await changeCard(a, card); } },
+	"card changed": { words: assignChanged, lose: (_live, a, card) => () => changeCard(a, card) },
+	"item hidden": { words: assignChanged, lose: (_live, a) => () => a.commit(async (tx) => { (await tx.doc(Library)).conversations[other.conversationId]!.projectId = "p-away"; }) },
+};
+const regained = (live: Live, a: AssignmentFixture, card: HeldCard) => a.commit(async (tx) => {
+	delete live.standing;
+	delete live.throws;
+	live.sees = true;
+	(await tx.doc(Library)).conversations[other.conversationId]!.projectId = project.id;
+	(await needsOf(tx)).items[card.id] = card;
+});
+// A card withdrawn or changed before the launch's commit is `claim`'s to refuse there, before anything here is asked.
+for (const [loss, { words, lose }] of Object.entries(losses)) for (const at of ["first", "worktree", "worktree failure", ...(loss.startsWith("card withdrawn") || loss.startsWith("card changed") ? [] : ["launch" as const])] as const) {
+	test(`Start Anyway from a device: ${loss} at the ${at} is refused as ${words === gone ? "gone" : "a changed list"} and leaves nothing`, () => withAssignment(async (a) => {
+		try {
+			const card = await heldCard(a);
+			const live: Live = { sees: true, asked: 0 };
+			const hide = lose(live, a, card);
+			if (at === "first") await hide();
+			const parts = cardParts(a, stepping(at === "worktree" || at === "worktree failure" ? hide : undefined, at === "worktree failure" ? "the branch exists" : undefined));
+			const pending = prepareTeamCard(parts, card, "phone-1", liveProof(live));
+			if (at !== "launch") await assert.rejects(pending, words);
+			else {
+				const { assignment } = await pending;
+				await hide();
+				await assert.rejects(takeAndLaunch(a, card, assignment), words);
+			}
+			assert.equal((await a.children()).length, at === "first" ? 0 : 1);
+			await regained(live, a, card);
+			await heldUntouched(a, card);
+			if (at === "worktree failure") {
+				await assert.rejects(prepareTeamCard(cardParts(a, stepping(undefined, "the branch exists")), card, "phone-1", liveProof(live)), /nothing was handed over: the branch exists/, "seen, the refusal's own words");
+			}
+			const started = await takeAndLaunch(a, card, (await prepareTeamCard(cardParts(a), card, "phone-1", liveProof(live))).assignment);
+			assert.ok("item" in started, "seen again, the same card starts");
+		} finally { wireProjectSpend(async () => 0); }
+	}));
+}
+
+test("Start Anyway on the Mac asks no device anything, as before", () => withAssignment(async (a) => {
+	try {
+		const card = await heldCard(a);
+		await losses["item hidden"]!.lose({ sees: true, asked: 0 }, a, card)();
+		const started = await takeAndLaunch(a, card, (await prepareTeamCard(cardParts(a), card)).assignment);
+		assert.ok("item" in started, "what a device may see does not hold the person's own start");
+		await assert.rejects(prepareTeamCard(cardParts(a), { ...card, projectId: "p-gone" }), assignChanged);
+	} finally { wireProjectSpend(async () => 0); }
+}));
+
 test("socket confirmation for an otherwise identical #1 on another list cannot be spent here", () => withAssignment(async ({ prepare, commit, launch, budget, parent }) => {
 	wireProjectSpend(async () => 6);
 	try {
@@ -1583,4 +1732,50 @@ for (const caseOf of ["a successful launch", "settlement without launch", "a lau
 	assert.deepEqual(await children(), ids);
 	assert.deepEqual(await Promise.all(ids.map(input)), previousInputs);
 	await operation.settle(caseOf === "a successful launch");
+}));
+
+// Last in the file: it wires Needs you's and the limit kind's handlers, which are the module's own, not the fixture's.
+test("Start Anyway from a device: a card withdrawn once prepared is gone in claim's own commit, and the preparation is dropped once", () => withAssignment(async (a) => {
+	try {
+		const card = await heldCard(a);
+		assert.ok("limit" in await a.launch(await a.prepare(apiLead, {}, { invocation: { ...invocation, call: "other" } })));
+		const before = await a.read().snapshot(Needs, context) as unknown as NeedsDoc;
+		const kept = Object.keys(before.items).filter((id) => id !== card.id);
+		assert.equal(kept.length, 1, "another card waits beside it");
+		const quiet = () => Promise.all([a.read().snapshot(Wakes, context), a.read().snapshot(Reports, context)]);
+		const wakesAndReports = await quiet();
+		// claim, the limit kind's preparer and handler as the engine installs them; the assignment's start would launch.
+		const library = (await a.read().snapshot(Library, context))!;
+		const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+		const engine = { harness: a.read, context: () => context, library: () => library, agents: () => ({}), broadcast() {}, log() {} } as unknown as Engine;
+		installLimitAnswers(host, engine);
+		await needs(host, engine).start!(); // Reads both cards as stored.
+		const made: number[] = [], dropped: number[] = [], settled: boolean[] = [];
+		const worktree = { ...stepping(), drop: async (id: number) => { dropped.push(id); } };
+		const parts = cardParts(a, worktree);
+		const withdrawing: TeamCardParts = { ...parts, prepare: async (...args) => {
+			const assignment = await parts.prepare(...args);
+			made.push(...await a.children());
+			await a.commit((tx) => withdrawNeed(tx, card.id).then(() => undefined));
+			return assignment;
+		} };
+		onLimitAssignment(async () => assert.fail("a withdrawn card launches nothing"), (need, device, proof) => prepareTeamCard(withdrawing, need, device, proof)
+			.then((value) => ({ value, settle: (committed: boolean) => { settled.push(committed); return value.assignment.settle(committed); } })));
+		const live: Live = { sees: true, asked: 0 };
+		await assert.rejects(claim(card.id, { kind: "limit", start: true }, liveProof(live)), gone);
+		assert.equal(made.length, 1, "the preparation made its sub-chat before the card went");
+		// claim's proof, prepareTeamCard's first commit, the assignment's four, then claim's take, which finds it gone.
+		assert.equal(live.asked, 7);
+		assert.deepEqual(settled, [false], "settled once, as not committed");
+		assert.deepEqual(dropped, made, "its worktree dropped once");
+		const rows = (await a.read().snapshot(Library, context))!.conversations;
+		assert.equal(rows[made[0]!]?.deleted, true);
+		assert.equal(rows[made[0]!]?.subChatTask, undefined, "never handed over");
+		assert.deepEqual((await a.commit((tx) => tx.scanEntries({ conversationId: made[0] as unknown as ConversationId }, 10))).items, [], "no input");
+		for (const id of [1, 2]) assert.equal((await localWork.show(a.read(), context, api, id)).takenBy, null, "no claim");
+		assert.deepEqual(await quiet(), wakesAndReports, "no report or watch");
+		const after = await a.read().snapshot(Needs, context) as unknown as NeedsDoc;
+		assert.deepEqual(Object.keys(after.items), kept, "only the withdrawn card is gone");
+		assert.deepEqual(after.items[kept[0]!], before.items[kept[0]!]);
+	} finally { wireProjectSpend(async () => 0); }
 }));

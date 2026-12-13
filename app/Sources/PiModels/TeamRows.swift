@@ -13,9 +13,41 @@ private struct OrderedTeamRows<Row: Decodable & Equatable & Sendable>: Decodable
     }
 }
 
+/// A bounded reading. Only the engine counts omissions; a bad row never changes that count.
+public struct TeamEventRows<Row: Decodable & Equatable & Sendable>: Decodable, Equatable, Sendable {
+    public let rows: [Row]
+    public let omitted: Int
+
+    private enum CodingKeys: String, CodingKey { case rows, omitted }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        rows = try fields.decode(OrderedTeamRows<Row>.self, forKey: .rows).items
+        omitted = try fields.teamEventCount(.omitted)
+    }
+}
+
+public enum TeamTextAttribution: String, Decodable, Equatable, Sendable {
+    case agent
+}
+
+private extension KeyedDecodingContainer {
+    func teamEventCount(_ key: Key) throws -> Int {
+        try teamInteger(key, in: 0...9_007_199_254_740_991)
+    }
+
+    func teamPreviewCut(_ key: Key) throws -> Bool? {
+        guard let cut = try teamOptional(Bool.self, key) else { return nil }
+        guard cut else { throw teamInvalid(key) }
+        return cut
+    }
+}
+
 public struct HandoffRow: Decodable, Equatable, Identifiable, Sendable {
     public let id, projectId, from, to, title, state: String
+    public let titleBy: TeamTextAttribution
     public let thread: [String]
+    public let earlierMessages: Int
     public let createdAt, updatedAt: Double
     public var closedAt: Double? { close.value }
     public var refs: [TeamWorkRef] { references.items }
@@ -28,7 +60,7 @@ public struct HandoffRow: Decodable, Equatable, Identifiable, Sendable {
     private let history: OrderedTeamRows<HandoffMessage>
     private let observations: OrderedTeamRows<HandOffEvidence>?
     private enum CodingKeys: String, CodingKey {
-        case id, projectId, from, to, title, state, thread, createdAt, updatedAt
+        case id, projectId, from, to, title, titleBy, state, thread, earlierMessages, createdAt, updatedAt
         case close = "closedAt", references = "refs", history = "messages", observations = "evidence"
     }
 
@@ -39,8 +71,10 @@ public struct HandoffRow: Decodable, Equatable, Identifiable, Sendable {
         from = try fields.decode(String.self, forKey: .from)
         to = try fields.decode(String.self, forKey: .to)
         title = try fields.decode(String.self, forKey: .title)
+        titleBy = try fields.decode(TeamTextAttribution.self, forKey: .titleBy)
         state = try fields.decode(String.self, forKey: .state)
         thread = try fields.decode([String].self, forKey: .thread)
+        earlierMessages = try fields.teamEventCount(.earlierMessages)
         createdAt = try fields.decode(Double.self, forKey: .createdAt)
         updatedAt = try fields.decode(Double.self, forKey: .updatedAt)
         close = try fields.decode(TeamNullable<Double>.self, forKey: .close)
@@ -52,12 +86,31 @@ public struct HandoffRow: Decodable, Equatable, Identifiable, Sendable {
 
 public struct HandoffMessage: Decodable, Equatable, Identifiable, Sendable {
     public let id, kind, text: String
+    public let textBy: TeamTextAttribution
+    public let textCut: Bool?
     public let outcome: String?
     public let at: Double
-    public var given: TeamMessage.Delivery? { delivery.value }
+    public let given: TeamMessageDelivery?
 
-    private let delivery: TeamNullable<TeamMessage.Delivery>
-    private enum CodingKeys: String, CodingKey { case id, kind, text, outcome, at, delivery = "given" }
+    private enum CodingKeys: String, CodingKey { case id, kind, text, textBy, textCut, outcome, at, given }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        kind = try fields.decode(String.self, forKey: .kind)
+        text = try fields.decode(String.self, forKey: .text)
+        textBy = try fields.decode(TeamTextAttribution.self, forKey: .textBy)
+        textCut = try fields.teamPreviewCut(.textCut)
+        outcome = try fields.decodeIfPresent(String.self, forKey: .outcome)
+        at = try fields.decode(Double.self, forKey: .at)
+        given = try fields.decode(TeamMessageDelivery?.self, forKey: .given)
+    }
+}
+
+public struct TeamMessageDelivery: Decodable, Equatable, Sendable {
+    public let by: String
+    public let at: Double
+    public let conversationId: Int
 }
 
 public struct HandOffEvidence: Decodable, Equatable, Sendable {
@@ -78,26 +131,39 @@ public struct HandOffEvidence: Decodable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey { case ref, state, linked = "pulls", observed = "at" }
 }
 
-public struct TeamMessage: Decodable, Equatable, Identifiable, Sendable {
+/// A watcher report preview in the event, not the full `teams.report` reply.
+public struct WatcherReportRow: Decodable, Equatable, Identifiable, Sendable {
     public struct Sender: Decodable, Equatable, Sendable {
         public let team, agentId, callId: String
-        public let conversationId: Int
-    }
-    public struct Delivery: Decodable, Equatable, Sendable {
-        public let by: String
-        public let at: Double
         public let conversationId: Int
     }
 
     public let id, projectId, to, kind, text: String
     public let from: Sender
+    public let textBy: TeamTextAttribution
+    public let textCut: Bool?
     public let outcome: String?
     public let at: Double
-    public var handoff: String? { link.value }
-    public var given: Delivery? { delivery.value }
-    private let link: TeamNullable<String>
-    private let delivery: TeamNullable<Delivery>
-    private enum CodingKeys: String, CodingKey { case id, projectId, from, to, kind, text, outcome, at, link = "handoff", delivery = "given" }
+    public let handoff: String?
+    public let given: TeamMessageDelivery?
+
+    private enum CodingKeys: String, CodingKey { case id, projectId, from, to, kind, text, textBy, textCut, outcome, at, handoff, given }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        projectId = try fields.decode(String.self, forKey: .projectId)
+        from = try fields.decode(Sender.self, forKey: .from)
+        to = try fields.decode(String.self, forKey: .to)
+        kind = try fields.decode(String.self, forKey: .kind)
+        text = try fields.decode(String.self, forKey: .text)
+        textBy = try fields.decode(TeamTextAttribution.self, forKey: .textBy)
+        textCut = try fields.teamPreviewCut(.textCut)
+        outcome = try fields.decodeIfPresent(String.self, forKey: .outcome)
+        at = try fields.decode(Double.self, forKey: .at)
+        handoff = try fields.decode(String?.self, forKey: .handoff)
+        given = try fields.decode(TeamMessageDelivery?.self, forKey: .given)
+    }
 }
 
 public enum TeamWireAudience: Sendable {
