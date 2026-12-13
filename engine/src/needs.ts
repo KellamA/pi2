@@ -708,7 +708,10 @@ async function wakeWith(tx: Tx, need: StoredNeed & { question: string; work?: nu
 		const agent = (agentId === undefined ? undefined : agents[agentId]?.name) ?? "an agent that was deleted";
 		const words = relayWords(need, agent, meta.title, said);
 		const text = answerText(need.question, said);
-		const relay = { label: words.label, text: words.text, news: { projectId: need.projectId, text: words.news } };
+		// The run that asked, read before `takeStoredIn` clears the card's origin: only that run is steered with it (#1621).
+		// Private to the wake's `relay`, which never leaves the engine and is stripped when the answer goes to the parent.
+		const asked = (await needsIn(tx)).origins?.[need.id]?.submissionId;
+		const relay = { label: words.label, text: words.text, news: { projectId: need.projectId, text: words.news }, ...(asked === undefined ? {} : { submissionId: asked }) };
 		await arriveIn(tx, need.conversationId, { key: `answer:${need.id}`, kind: "answer", ref: need.id, label: named(need.question), ended: "was answered", text, relay }, { person: true });
 		return { after: () => arrivedIn(need.conversationId) };
 	}

@@ -19,7 +19,7 @@
 // is not started again.
 
 import { awaitWithContext, type Context } from "@earendil-works/chord/context";
-import { ConversationBusy, type ConversationId, ConversationIdle, type Conversation, defineDoc, type SettledSubmissionRecord, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
+import { ConversationBusy, type ConversationId, ConversationIdle, type Conversation, defineDoc, LiveDoc, type SettledSubmissionRecord, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
 import { type Host, subChatResult } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { answerGoesTo } from "./orchestrator.ts";
@@ -101,9 +101,11 @@ type Arrival = Pick<Arrived, "key" | "kind" | "ref" | "label" | "ended" | "text"
 /**
  * An answer to what a worker (a sub-chat) put under Needs you (#507): what goes to the conversation that handed it the
  * work in its place, if the worker's run has ended before it is given; and the line of news for the project's
- * orchestrator when it is given to the worker itself (docs/projects.md, 6.4).
+ * orchestrator when it is given to the worker itself (docs/projects.md, 6.4). `submissionId`: the run that asked, from
+ * the card's private origin (needs.ts), so that only that run is steered with it (#1621). Engine-owned: never sent,
+ * shown, logged or given to a model, and stripped with the rest of `relay` when the answer goes to the parent.
  */
-export type Relay = { label: string; text: string; news: { projectId: string; text: string } };
+export type Relay = { label: string; text: string; news: { projectId: string; text: string }; submissionId?: number };
 /** Keep the older run's reason separate from its advice, which can be out of date at handover. */
 type SubChatFailure = { submissionId: number; withoutAdvice: string; usage: string };
 /** Why a conversation is not woken for now: the person stopped it, the hourly cap, or the budget. */
@@ -456,6 +458,34 @@ async function relayIn(tx: Tx, doc: Doc, id: number, list: Arrived[]): Promise<n
 	return to;
 }
 
+/** An answer that run `run` of its worker did not ask: asked in another run of it, or with no run going (#1621). */
+const askedInAnotherRun = (item: Arrived, run: number | undefined) => item.relay?.submissionId !== undefined && item.relay.submissionId !== run;
+/**
+ * The fallback for an answer whose card kept no asking run (one put before #1621): nothing proves which run asked it,
+ * and a busy worker is no proof, so it is never steered or started on a guess. It goes to the parent, as a relay.
+ */
+const askerUnproven = (item: Arrived) => item.relay !== undefined && item.relay.submissionId === undefined;
+
+/**
+ * Move what arrived for worker `id` that its run going now cannot be given, proved against that run's first input in
+ * `tx`, to its parent by `relayIn`'s rules, once, in this commit: answers another run asked, and those whose asker is
+ * unproven. The rest stay, in order. The conversation they went to, if any.
+ */
+async function relayNotThisRunIn(tx: Tx, doc: Doc, id: number): Promise<number | undefined> {
+	const list = copy(doc.arrived[String(id)] ?? []);
+	if (!list.some((item) => item.relay !== undefined)) return undefined;
+	const run = (await tx.doc(LiveDoc, id as unknown as ConversationId)).run?.inputs[0] as number | undefined;
+	const moving = list.filter((item) => askedInAnotherRun(item, run) || askerUnproven(item));
+	if (moving.length === 0) return undefined;
+	const rest = list.filter((item) => !moving.includes(item));
+	if (rest.length > 0) doc.arrived[String(id)] = rest;
+	else {
+		delete doc.arrived[String(id)];
+		if (doc.held[String(id)]?.why !== "stopped") delete doc.held[String(id)];
+	}
+	return relayIn(tx, doc, id, moving);
+}
+
 /** After the commit that relayed worker `id`'s answers to `to`: a wait there looks again, and `to` is woken if it can be. */
 function handedOn(id: number, to: number): void {
 	engine?.log("sub-chat", id, "had ended, so the person's answer goes to conversation", to);
@@ -645,6 +675,13 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 	if (worker && workerDone(id)) return relay(id);
 	const gone = putAway(id);
 	if (gone !== undefined) return letGo(id, gone);
+	if (worker) {
+		// An answer another run of the worker asked is never held behind the run going now, its Stop, budget or cap: it
+		// goes to the parent at once. `steer` proves the rest against the run again as it steers (#1621).
+		const to = await commitWakes((tx, doc) => relayNotThisRunIn(tx, doc, id));
+		if (to !== undefined) handedOn(id, to);
+		if ((mirror.arrived[String(id)] ?? []).length === 0) return;
+	}
 	// Delivered when the answer ends: the end of a run is a change to what is running, which looks again.
 	if (!worker && engine.busy(id)) return;
 	const held = mirror.held[String(id)];
@@ -669,8 +706,9 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 	const last = recent.length + 1 === WAKES_PER_HOUR;
 	let woke = false;
 	if (worker) {
+		let given: Awaited<ReturnType<typeof steer>>;
 		try {
-			woke = await steer(id, conv, context);
+			given = await steer(id, conv, context);
 		} catch (error) {
 			// The run ended between looking and steering: the answer goes to the parent after all.
 			if (error instanceof ConversationIdle || error instanceof ConversationBusy) return relay(id);
@@ -678,8 +716,9 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 		}
 		mirror = copy((await harness.snapshot(Wakes, context)) ?? empty());
 		announce();
+		if (given.to !== undefined) handedOn(id, given.to);
 		for (const key of Object.keys(mirror.steered ?? {})) followSteer(key);
-		if (woke) engine.log("gave sub-chat", id, "while it worked:", waiting.map((item) => item.label).join(", "));
+		if (given.steered.length > 0) engine.log("gave sub-chat", id, "while it worked:", given.steered.join(", "));
 		return;
 	}
 	try {
@@ -894,12 +933,17 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
  * or it settles unanswered with no entry when the run ends first, whether it answered, failed or was stopped, so it
  * never starts the worker again or waits for its Continue, and `followSteer` relays it. Anything else here steers as
  * before. A run that has answered and only finishes up refuses it as idle.
+ *
+ * Only the run that asked is steered with an answer, proved in this commit against its first input (#1621): what
+ * another run asked, or what has no proven asker, goes to the parent in the same commit instead, and is not counted
+ * for the worker. The labels steered, and the conversation the rest went to, if any.
  */
-async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draft: never): Promise<unknown> }, context: Context): Promise<boolean> {
+async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draft: never): Promise<unknown> }, context: Context): Promise<{ steered: string[]; to?: number }> {
 	return engine!.harness().commit(async (tx) => {
 		const doc = await tx.doc(Wakes);
+		const to = await relayNotThisRunIn(tx, doc, id);
 		const items = copy(doc.arrived[String(id)] ?? []);
-		if (items.length === 0) return false;
+		if (items.length === 0) return { steered: [], to };
 		const content = items.map((item) => item.text).join("\n\n---\n\n");
 		const data = { items: items.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })), steered: true };
 		const { conversations } = await tx.doc(Library);
@@ -918,7 +962,7 @@ async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draf
 		for (const item of items) {
 			if (item.relay !== undefined && projects.projects[item.relay.news.projectId] !== undefined) await addNews(tx, item.relay.news.projectId, { kind: "need", text: item.relay.news.text, ref: item.ref });
 		}
-		return true;
+		return { steered: items.map((item) => item.label), to };
 	}, context);
 }
 

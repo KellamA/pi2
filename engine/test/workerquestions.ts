@@ -8,7 +8,9 @@
 // continue the sub-chat, and the worker is not started again. Two workers' questions answered in the other order each
 // reach the worker that asked. A question withdrawn, and one whose sub-chat is archived, leave nothing waiting. An
 // answer given to a run that ends before it takes it in, by answering or at its turn limit, is bound to that run
-// (#1621): it goes to the orchestrator once, and neither starts the worker again nor waits for its Continue.
+// (#1621): it goes to the orchestrator once, and neither starts the worker again nor waits for its Continue. An answer
+// to an earlier run's question, given while a new run of the worker goes, goes to the orchestrator, and the new run
+// is given only its own (#1621).
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
@@ -388,6 +390,49 @@ try {
 	assert.equal(c.markers(oc, "pi² woke").filter(ranged).length, 1, "the orchestrator is woken with it once");
 	assert.equal(steersOf(ports), 1, "steered once");
 	step("an answer given to a run that fails at its turn limit before taking it in goes to the orchestrator once, and Continue does not bring it back");
+
+	// ---- A new run goes when the earlier run's question is answered: the orchestrator gets that one, the run its own (#1621)
+
+	const storage = (await c.tools(oc, `/tools ${JSON.stringify([handOff(asks("Which database?"), "Storage")])}`))[0]!.details.conversationId as number;
+	const database = await c.until("the first run's question", () => c.needFrom(storage));
+	await c.until("the first run ended", () => typeof c.reportOf(projectId, storage)?.ended?.at === "number");
+	const firstRun = c.reportOf(projectId, storage)!.submissionId;
+	await c.until("the orchestrator idle", () => c.idle(oc));
+	const gn = gate();
+	const continued = await c.tool(oc, `/tool delegate ${JSON.stringify({ agent: "Worker", chat: storage, task: asks("Which cache?", gn), wait: false })}`);
+	assert.equal(continued.isError, false, continued.text);
+	const cache = await c.until("the new run's question", () => c.needs.find((need) => need.conversationId === storage && need.question === "Which cache?"));
+	await c.until("the new run at its step", () => c.reportOf(projectId, storage)?.submissionId !== firstRun && c.reportOf(projectId, storage)?.ended === null);
+	assert.equal(c.needFrom(storage)!.id, database.id, "the first run's question still waits");
+	const databased = (row: Event) => /Worker's question “Which database\?”/.test(row.text);
+	// Answered together, so the first run's may wait for the worker beside the new run's: each still goes where it belongs.
+	await c.call("needs.answer", { id: database.id, answer: { kind: "question", text: "Postgres" } });
+	await c.call("needs.answer", { id: cache.id, answer: { kind: "question", text: "Redis" } });
+	// Given to the new run instead, it would never reach the orchestrator: that ends the wait at once.
+	const intoNewRun = () => readFileSync(engineLog, "utf8").split("\n").some((line) => line.includes(`gave sub-chat ${storage} while it worked`) && line.includes("Which database?"));
+	await c.until("the orchestrator woken with the first run's", () => {
+		if (intoNewRun()) throw new Error("The first run's answer was steered into the new run");
+		return c.markers(oc, "pi² woke").some(databased);
+	});
+	await c.until("the new run given its own", () => steersOf(storage) === 1 && !c.waitingFor(storage));
+	const toOrchestrator = c.markers(oc, "pi² woke").find(databased)!.details.wake.text as string;
+	assert.match(
+		toOrchestrator,
+		new RegExp(`The person answered the question Worker asked in sub-chat ${storage} “Storage”: “Which database\\?”\n\nTheir answer: Postgres\\.\n\nWorker's run had ended, so it has not been told\\.`),
+	);
+	assert.doesNotMatch(toOrchestrator, /Redis|Which cache/, "the new run's answer does not go with it");
+	assert.equal(c.reportOf(projectId, storage)!.ended, null, "while the new run still goes");
+	await c.until("the orchestrator idle", () => c.idle(oc));
+	gn.open();
+	await c.until("the new run answered", () => c.reportOf(projectId, storage)?.ended?.outcome === "answered");
+	await c.call("conversation.open", { id: storage });
+	await c.until("the worker's transcript, ended", () => c.idle(storage) && c.items(storage, "assistant").some((item) => /^You said: "The person answered your question “Which cache\?”: Redis\."/.test(item.text)));
+	assert.deepEqual(c.markers(storage, "pi² told the agent").map((row) => row.text), ["pi² told the agent as it worked: the question “Which cache?” was answered"], "the new run took its own in, and only its own");
+	assert.doesNotMatch(JSON.stringify(c.conversations.get(storage).items), /Postgres/, "the worker is never given the first run's answer");
+	assert.equal(c.markers(oc, "pi² woke").filter(databased).length, 1, "the orchestrator is woken with it once");
+	assert.equal(steersOf(storage), 1, "steered once");
+	assert.ok(!c.waitingFor(storage) && c.needFrom(storage) === undefined, "and nothing waits");
+	step("an earlier run's question answered while a new run goes goes to the orchestrator once, and the new run is given only its own answer");
 
 	console.log("PASS");
 	passed = true;
