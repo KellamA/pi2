@@ -2372,9 +2372,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					const top = agent(project.orchestratorId, project.conversation), lead = agent("lead-b", 91), worker = agent("worker-b", 92);
 					const item = { id: 7, title: "Held", text: "", state: "in_progress", tier: null, takenBy: { agentId: "worker-b", conversationId: 92 }, notes: [], result: null, filedBy: { kind: "person" }, createdAt: 1, updatedAt: 1, closedAt: null };
 					const transition = (role, by, action = "release", at = site) => tried(() => harness.commit(tx => checkedWrites.transitionIn(tx, at, role === undefined ? undefined : writing(role), item, action, by), context));
-					// Every write but a note and an edit is refused with the contract in hand, before its owner's check, any read or any gh.
+					// Every write but a note, an edit and a classify is refused with the contract in hand, before its owner's check, any read or any gh.
 					const backend = checkedWrites.lists(writing({ lead: true }));
-					for (const [op, number] of [["take", 7], ["classify", 7], ["file", null], ["release", 7]]) await tried(() => backend.apply({ project, list, owner: site.target.owner }, op, number, lead, { text: "A note" }));
+					for (const [op, number] of [["take", 7], ["reopen", 7], ["file", null], ["release", 7]]) await tried(() => backend.apply({ project, list, owner: site.target.owner }, op, number, lead, { text: "A note" }));
 					out.push(seen.splice(0));
 					// The role the owner's check gave in this commit decides the rows the orchestrator may make, never the project's top.
 					await transition({ lead: true }, lead);
@@ -2418,7 +2418,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						const writing = { ...(call === undefined ? {} : { call }),
 							checkIn: async () => { const at = ++checks; seen.push("check"); if (one.deny === at) throw new Error("not public: not this list's lead"); return one.role ?? { lead: false }; },
 							appliedIn: async (tx, at, result) => {
-								seen.push("applied:" + at.target.list + ":" + result.item.id + ":" + (one.op === "edit" ? result.before.title + ">" + result.item.title : result.item.notes.length));
+								seen.push("applied:" + at.target.list + ":" + result.item.id + ":" + (one.op === "edit" ? result.before.title + ">" + result.item.title : one.op === "classify" ? result.before.tier + ">" + result.item.tier : result.item.notes.length));
 								const doc = await tx.doc(Claim, taskId);
 								doc.steps.staged = (doc.steps.staged ?? 0) + 1;
 								if (one.failApplied) throw new Error("not public: staging failed");
@@ -2437,12 +2437,12 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						let ran;
 						try {
 							const item = await checkedWrites.lists(one.unwritten ? undefined : writing).apply(target, one.op ?? "note", one.number === undefined ? 7 : one.number, by, one.args ?? { text: one.text ?? "A checked note" });
-							ran = one.op === "edit" ? { id: item.id, title: item.title, text: item.text } : { id: item.id, notes: item.notes.map(note => [note.by.kind, note.text]) };
+							ran = one.op === "edit" ? { id: item.id, title: item.title, text: item.text } : one.op === "classify" ? { id: item.id, tier: item.tier } : { id: item.id, notes: item.notes.map(note => [note.by.kind, note.text]) };
 						} catch (error) { ran = { refused: error.message }; }
 						finally { globalThis.afterGh = undefined; }
 						const kept = call === undefined ? undefined : await workReceiptOf(call);
 						out.push({ ...ran, seen, staged: await staged() - before,
-							receipt: kept === undefined ? null : { list: kept.list ?? null, listName: kept.listName ?? null, change: kept.change ?? null, notes: kept.item?.notes.length ?? null } });
+							receipt: kept === undefined ? null : { list: kept.list ?? null, listName: kept.listName ?? null, change: kept.change ?? null, notes: kept.item?.notes.length ?? null, ...(one.op === "classify" ? { tier: kept.item?.tier ?? null } : {}) } });
 					}
 					reply = JSON.stringify(out);
 				}
@@ -3670,7 +3670,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.equal(await workReceiptOf(callFor("contract")), undefined);
 			const out = JSON.parse(String(await writeResult("issue.view", {}, "contract", "contract"))) as unknown[];
 			const checks = (count: number) => Array(count).fill("check");
-			assert.deepEqual(out.slice(0, 5), [readOnly, readOnly, readOnly, readOnly, []], "every write but a note and an edit is refused, before the owner's check");
+			assert.deepEqual(out.slice(0, 5), [readOnly, readOnly, readOnly, readOnly, []], "every write but a note, an edit and a classify is refused, before the owner's check");
 			assert.deepEqual(out.slice(5, 15), ["ok", holderOnly("release"), holderOnly("wait"), "ok", readOnly, unknownB, unknownB, "refused: not public: not this list's lead", unknownB, checks(8)],
 				"the owner's lead, given true, releases what another holds; the project's orchestrator, given false, does not; no role, no write");
 			step("a checked transition takes the lead role from the owner's check in its commit, never the project's top or a clone of the site");
@@ -3731,7 +3731,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 
 			from = calls().length;
 			const legacy = await newTask();
-			out = await notes([{ unwritten: true }, { op: "take" }, { op: "classify" }, { op: "file", number: null }, { op: "release" }, { op: "finish" },
+			out = await notes([{ unwritten: true }, { op: "take" }, { op: "reopen" }, { op: "file", number: null }, { op: "release" }, { op: "finish" },
 				{ text: "  " }, { number: 0 }, { number: 8.5 }, { owner: top }, { deny: 1 }, { role: { lead: "yes" } }, { task: legacy, seed: "note-legacy", legacy: true }]);
 			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen.length, staged]), [...Array(6).fill([readOnly, 0, 0]),
 				["text must say what to note", 0, 0], ["Unknown work item: #0", 0, 0], ["Unknown work item: #8.5", 0, 0], [unknownB, 0, 0],
@@ -3974,6 +3974,144 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				else doc.lists![aList] = aLedger;
 			});
 			step("a checked edit writes one edit a confirmed call, and nothing else");
+		}
+
+		{
+			// A classify on a checked list (P4c4), in the writer's process: nothing in the engine passes the writing contract yet.
+			type Ran = { id?: number; tier?: number | null; refused?: string; seen: string[]; staged: number; receipt: { list: string | null; listName: string | null; change: number | null; tier?: number | null } | null };
+			const classifies = async (runs: object[]) => JSON.parse(String(await writeResult("issue.labels", { runs: runs.map((run) => ({ op: "classify", ...run })) }, "classify", "note"))) as Ran[];
+			const newTask = () => commit((tx) => tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }));
+			const ran = (since: number) => calls().slice(since).map(({ args, cwd }) => [args, cwd] as const);
+			const views = (since: number) => ran(since).filter(([args]) => args[1] === "view");
+			const sent = (since: number) => ran(since).filter(([args]) => args[1] === "edit" || args[1] === "create");
+			const refreshed = (since: number) => ran(since).filter(([args]) => args[0] !== "label" && args[1] === "list");
+			const bSaved = JSON.stringify(repos()[bName]), aSaved = JSON.stringify(repos()[aName]);
+			const ledger = new Set(Object.keys((await bEntry())!.intents)), aLedger = (await journal()).lists?.[aList];
+			const aSite = await resolve(aList), aTarget = { list: aList, owner: aSite.target.owner }, aFolder = aSite.cwd;
+			const issueView = (repository = bName) => [["issue", "view", "7", "--repo", repository, "--json", issueFields], repository === bName ? ownerFolder : aFolder] as const;
+			const look = [["issue", "view", "7", "--repo", bName, "--json", "title,body,state,stateReason,labels"], ownerFolder] as const;
+			const labelled = (add: string[], remove: string[], repository = bName) => [["issue", "edit", "7", "--repo", repository,
+				...(add.length === 0 ? [] : ["--add-label", add.join(",")]), ...(remove.length === 0 ? [] : ["--remove-label", remove.join(",")])], repository === bName ? ownerFolder : aFolder] as const;
+			const everyLabel = ["agent", "bug", "backlog", "in progress", "waiting", "blocked", "tier 1", "tier 2", "tier 3", "tier 4"].map((name) => ({ name, color: "ededed", description: "Theirs" }));
+			const setLabels = (labels: string[], repository = bName) => changeStandIn((whole) => { whole.repos[repository].issues.find((one: { number: number }) => one.number === 7).labels = labels.map((name) => ({ name })); });
+			const labelsOf = (repository = bName) => repos()[repository]!.issues.find((one: { number: number }) => one.number === 7).labels.map(({ name }: { name: string }) => name);
+			const unknownB = `Unknown list: ${bList}`, lead = { lead: true }, readOnly = "This team's GitHub work list cannot be changed here yet.";
+			const unconfirmed = /^pi² could not tell whether GitHub took this \(labelling #7\)/;
+			const checks = (count: number) => Array(count).fill("check");
+			const applied = (was: number | null, now: number | null, list = bList) => `applied:${list}:7:${was}>${now}`;
+			const receipt = (tier: number | null, change: number | null = null) => ({ list: bList, listName: bName, change, notes: 0, tier });
+			const restore = () => setTeam((row) => { row.list = bRepo; });
+			changeStandIn((whole) => { for (const name of [aName, bName]) whole.repos[name].labels = everyLabel; });
+			setLabels(["bug", "in progress", "tier 3"]);
+			setLabels(["backlog"], aName);
+			const first = calls().length;
+
+			from = calls().length;
+			let out = await classifies([{ by: "person", args: { tier: 2 } }, { by: "person", ...aTarget, args: { tier: 1 } }]);
+			assert.deepEqual(out, [
+				{ id: 7, tier: 2, seen: [...checks(5), applied(3, 2)], staged: 1, receipt: null },
+				{ id: 7, tier: 1, seen: [...checks(5), applied(null, 1, aList)], staged: 1, receipt: null }]);
+			assert.deepEqual([labelsOf(), labelsOf(aName)], [["bug", "in progress", "tier 2"], ["backlog", "tier 1"]], "the status and unrelated labels stay");
+			assert.deepEqual([views(from), sent(from)], [[issueView(), issueView(), issueView(aName), issueView(aName)], [labelled(["tier 2"], ["tier 3"]), labelled(["tier 1"], [], aName)]]);
+			const order = ran(from).map(([args]) => args[0] !== "label" && args[1] === "list" ? args[3] : args[1]);
+			assert.deepEqual(order.filter((one, at) => one !== order[at - 1]), ["view", "list", "edit", bName, "view", "list", "edit", aName], "each list is read again only after its own change");
+			step("a classify sets the tier of its own list's #7, of two, by its tier labels alone, then reads that list again");
+
+			from = calls().length;
+			const cleared = await newTask(), clear = { task: cleared, seed: "classify-clear", role: lead, args: { tier: null } };
+			out = await classifies([{ ...clear, change: 41 }, { ...clear, args: { tier: 4 } }]);
+			assert.deepEqual(out, [
+				{ id: 7, tier: null, seen: [...checks(5), applied(2, null)], staged: 1, receipt: receipt(null, 41) },
+				{ id: 7, tier: null, seen: ["check"], staged: 0, receipt: receipt(null, 41) }]);
+			assert.deepEqual([labelsOf(), views(from), sent(from)], [["bug", "in progress"], [issueView(), issueView()], [labelled([], ["tier 2"])]]);
+			assert.ok(refreshed(from).length > 0);
+			step("the list's lead clears a tier, keeping the status; its call run again is given its own receipt, not a tier asked anew");
+
+			// Two tier labels read as the hardest: asking for it is no no-op, since the other comes off.
+			setLabels(["bug", "tier 2", "tier 3"]);
+			from = calls().length;
+			out = await classifies([{ by: "person", args: { tier: 2 } }]);
+			assert.deepEqual(out, [{ id: 7, tier: 2, seen: [...checks(5), applied(2, 2)], staged: 1, receipt: null }]);
+			assert.deepEqual([labelsOf(), sent(from)], [["bug", "tier 2"], [labelled([], ["tier 3"])]]);
+			assert.equal(refreshed(from).length > 0 && refreshed(from).every(([args]) => args[3] === bName), true);
+			from = calls().length;
+			const quiet = await newTask();
+			out = await classifies([{ by: "person", args: { tier: 2 } }, { by: "person", failApplied: true, args: { tier: 2 } }, { task: quiet, seed: "classify-quiet", role: lead, args: { tier: 2 } }]);
+			assert.deepEqual(out, [
+				{ id: 7, tier: 2, seen: [...checks(3), applied(2, 2)], staged: 1, receipt: null },
+				{ refused: "not public: staging failed", seen: [...checks(3), applied(2, 2)], staged: 0, receipt: null },
+				{ id: 7, tier: 2, seen: [...checks(3), applied(2, 2)], staged: 1, receipt: receipt(2) }]);
+			assert.deepEqual(ran(from), Array(6).fill(issueView()), "a no-op reads the issue whole, and nothing again");
+			assert.equal((await bEntry())?.intents[intentId("classify-quiet", "labels:tier")], undefined);
+			step("a tier another tier label hides is changed, never taken as a no-op; a real no-op writes and reads nothing again, and its failed staging keeps its own words");
+
+			from = calls().length;
+			out = await classifies([{ args: { tier: 1 } }, { role: lead, args: { tier: 5 } }, { role: lead, args: {} }, { role: lead, number: 0, args: { tier: 1 } },
+				{ unwritten: true, role: lead, args: { tier: 1 } }, { deny: 1, role: lead, args: { tier: 1 } }, { owner: top, role: lead, args: { tier: 1 } }]);
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen.length, staged]), [
+				["Only this list's lead can classify its work. Tell it in your report.", 1, 0], ["tier must be 1, 2, 3, 4, or null", 0, 0], ["tier must be 1, 2, 3, 4, or null", 0, 0],
+				["Unknown work item: #0", 0, 0], [readOnly, 0, 0], ["not public: not this list's lead", 1, 0], [unknownB, 0, 0]]);
+			assert.deepEqual(ran(from), [], "no command");
+			step("an agent the owner's check does not make its lead, a tier out of shape, a bad number, no contract, a refused role or another owner is refused before any read");
+
+			from = calls().length;
+			const lost = await newTask(), unsure = { task: lost, seed: "classify-lost", role: lead, args: { tier: 1 } };
+			out = await classifies([{ ...unsure, after: { on: "edit" } }, unsure, unsure]);
+			assert.deepEqual([out[0]!.seen, out[0]!.staged, out[0]!.receipt], [checks(4), 0, null]);
+			assert.match(String(out[0]!.refused), /the answer was lost/);
+			assert.deepEqual(out.slice(1), [
+				{ id: 7, tier: 1, seen: [...checks(3), applied(2, 1)], staged: 1, receipt: receipt(1) },
+				{ id: 7, tier: 1, seen: ["check"], staged: 0, receipt: receipt(1) }], "staged once as the change it made, though the issue reads as asked");
+			assert.deepEqual([views(from), sent(from)], [[issueView(), issueView(), issueView(), look], [labelled(["tier 1"], ["tier 2"])]]);
+			assert.equal((await bEntry())?.intents[intentId("classify-lost", "labels:tier")]?.state, "done");
+			step("a classify whose answer was lost is the claimed change when the call runs again: looked for, never sent again, staged once from its record");
+
+			from = calls().length;
+			const changed = await newTask(), other = { task: changed, seed: "classify-changed", role: lead };
+			out = await classifies([{ ...other, failApplied: true, args: { tier: 4 } }, { ...other, args: { tier: 3 } }, { ...other, args: { tier: 4 } }]);
+			assert.deepEqual(out.map(({ refused, seen, staged, receipt }) => [refused, seen, staged, receipt]), [
+				["not public: staging failed", [...checks(5), applied(1, 4)], 0, null], [out[1]!.refused, checks(2), 0, null],
+				[undefined, [...checks(3), applied(1, 4)], 1, receipt(4)]]);
+			assert.match(String(out[1]!.refused), unconfirmed);
+			assert.deepEqual([labelsOf(), sent(from)], [["bug", "tier 4"], [labelled(["tier 4"], ["tier 1"])]], "nothing sent again, for the tier claimed or another");
+			const denied = await newTask(), doubt = { task: denied, seed: "classify-denied", role: lead, args: { tier: 3 } };
+			out = await classifies([{ ...doubt, deny: 4 }, doubt]);
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen, staged]), [[PERMISSION_CHANGED, checks(4), 0], [out[1]!.refused, checks(2), 0]]);
+			assert.match(String(out[1]!.refused), unconfirmed);
+			assert.deepEqual([labelsOf(), sent(from).length], [["bug", "tier 4"], 1]);
+			assert.equal((await bEntry())?.intents[intentId("classify-denied", "labels:tier")]?.state, "unknown");
+			step("a call run again after a rolled-back staging stages its recorded change; for another tier, or after a refused send, it stops unconfirmed and sends nothing");
+
+			from = calls().length;
+			const drifted = await newTask(), moved = { task: drifted, seed: "classify-drifted", role: lead, args: { tier: 3 } };
+			try { out = await classifies([{ ...moved, after: { on: "edit", drift: true } }, moved]); }
+			finally { await restore(); }
+			assert.deepEqual(out, [{ refused: unknownB, seen: checks(4), staged: 0, receipt: null }, { refused: unknownB, seen: [], staged: 0, receipt: null }]);
+			out = await classifies([moved]);
+			assert.deepEqual(out, [{ id: 7, tier: 3, seen: [...checks(3), applied(4, 3)], staged: 1, receipt: receipt(3) }]);
+			assert.deepEqual(sent(from), [labelled(["tier 3"], ["tier 4"])]);
+			step("a list bound otherwise after its change wins over the result: nothing staged, until it is bound as it was, then staged from its record");
+
+			// A person has no call to run again: once GitHub took the tier, a staging that fails says so, in words of its own.
+			from = calls().length;
+			try { out = await classifies([{ by: "person", failApplied: true, args: { tier: 1 } }, { by: "person", after: { on: "edit", drift: true }, args: { tier: 2 } }]); }
+			finally { await restore(); }
+			assert.deepEqual(out, [
+				{ refused: "GitHub took the tier, but pi² could not record it. Check the issue before classifying it again.", seen: [...checks(5), applied(3, 1)], staged: 0, receipt: null },
+				{ refused: `${unknownB} GitHub may have taken the tier already: check the issue before classifying it again.`, seen: checks(4), staged: 0, receipt: null }]);
+			assert.deepEqual([labelsOf(), sent(from), refreshed(from)], [["bug", "tier 2"], [labelled(["tier 1"], ["tier 3"]), labelled(["tier 2"], ["tier 1"])], []]);
+			step("a person's classify GitHub took whose staging fails says so in fixed words, with no staging, refresh or resend");
+
+			assert.ok(calls().slice(first).every(({ args }) => args[0] !== "issue" || args[1] !== "edit" || args.every((arg) => !["--title", "--body", "--label"].includes(arg))), "an issue changed by its labels alone");
+			assert.ok(calls().slice(first).filter(({ args }) => args[1] === "edit").every(({ args }) => args.slice(6).join(",").split(",").every((name) => /^tier [1-4]$/.test(name) || name.startsWith("--"))), "only tier labels added or taken off");
+			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
+			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
+			await commit(async (tx) => {
+				const doc = await tx.doc(Github) as unknown as GithubDoc;
+				if (aLedger === undefined) delete doc.lists![aList];
+				else doc.lists![aList] = aLedger;
+			});
+			step("a checked classify changes only tier labels, once a confirmed call, and nothing else");
 		}
 
 		{

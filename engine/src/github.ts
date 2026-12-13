@@ -1163,7 +1163,7 @@ export type GithubListRole = Readonly<{ lead: boolean }>;
 
 /**
  * What a checked list's writes are made under (P4b2), inert until P7's owner supplies it: nothing in the engine passes
- * one yet. With it, `apply` makes a note (P4b3) or an edit (P4b4) and refuses every other write. `checkIn` is the owner's authority, the
+ * one yet. With it, `apply` makes a note (P4b3), an edit (P4b4) or a classify (P4c4) and refuses every other write. `checkIn` is the owner's authority, the
  * one trusted check of committed state (P7): run in each commit that decides a transition, and again in the commit that
  * records the result, it throws to refuse and answers the caller's role, which alone decides the table's rows the
  * orchestrator may make, never the project's top. `appliedIn` stages what the owner keeps of the result (its news, its
@@ -1248,8 +1248,13 @@ async function checkedReceipt(site: GithubListSite, call: Call, id: number): Pro
  * person's new attempt would make the write again, so its failure says GitHub took it, in the action's fixed words.
  */
 async function stageConfirmed(site: GithubListSite, writing: GithubListWriting, result: { before: WorkItem; item: WorkItem }, unrecorded: string, mayHave: string): Promise<void> {
+	await afterConfirmed(writing, unrecorded, mayHave, () => commit((tx) => checkedAppliedIn(tx, site, writing, result, { item: result.item }), writing.call));
+}
+
+/** A step after GitHub confirmed a write: for the person, whose new attempt would write again, a failure says GitHub took it. */
+async function afterConfirmed<T>(writing: GithubListWriting, unrecorded: string, mayHave: string, run: () => Promise<T>): Promise<T> {
 	try {
-		await commit((tx) => checkedAppliedIn(tx, site, writing, result, { item: result.item }), writing.call);
+		return await run();
 	} catch (error) {
 		if (writing.call !== undefined) throw error;
 		if (!(error instanceof GithubListRefusal)) throw new Error(unrecorded);
@@ -1371,6 +1376,73 @@ async function checkedEdit(site: GithubListSite, id: number | null, by: Who, arg
 	return copy(item);
 }
 
+const CLASSIFY_STEP = "tier";
+const CLASSIFY_UNRECORDED = "GitHub took the tier, but pi² could not record it. Check the issue before classifying it again.";
+const CLASSIFY_MAY_HAVE_POSTED = "GitHub may have taken the tier already: check the issue before classifying it again.";
+
+/**
+ * The tier an issue read as before this call's recorded label change, from the record alone: the tier labels it took
+ * off, and the one it asked for unless it had to add it. Undefined when the record is not this item's change to `tier`.
+ */
+function tierBeforeChange(intent: Intent | undefined, id: number, tier: WorkItem["tier"]): WorkItem["tier"] | undefined {
+	const args = intent?.args;
+	const want = args?.want as { state?: unknown; tier?: unknown } | undefined;
+	if (args === undefined || args.number !== id || want?.tier !== tier || want.state !== null || !Array.isArray(args.add) || !Array.isArray(args.remove)) return undefined;
+	const had = new Set((args.remove as unknown[]).filter((name) => typeof name === "string" && Object.hasOwn(TIER_LABELS, name)));
+	if (tier !== null && !(args.add as unknown[]).includes(tierLabel(tier))) had.add(tierLabel(tier));
+	return WORK_TIERS.find((one) => had.has(tierLabel(one))) ?? null;
+}
+
+/**
+ * A classify on a checked list (P4c4), under the edit's rules: the tier's shape, the owner's check (an agent only as
+ * the list's lead) and the exact binding first, before any read; a call that answered already gets its own receipt
+ * alone; the issue read whole and exact, its transition checked under the role the owner's check gives. The tier is
+ * changed by its labels alone (`checkedLabelsChanged`, the step `labels:tier`), which leaves the status labels and
+ * every name pi² does not keep as they are, makes a tier label the repository lacks first, and decides a no-op only
+ * for a call with no claim of its change, from its own whole read of the labels: never from the tier read here, which
+ * a second tier label can hide. A claimed change is observed by its record, never sent again, even when the issue
+ * already reads as asked. What the item read as before is the record's (`tierBeforeChange`), so a call run again
+ * stages the change it made rather than none; a real no-op stages no change, writes nothing and reads nothing again.
+ * The item staged and answered is the issue as this call read it with the tier asked for: the task's evidence. The
+ * list read again afterwards is the display's, and never stands in for it.
+ */
+async function checkedClassify(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	// The tier's shape, as the flat classify checks it, on a stand-in item before any check or read.
+	const tier = workTransition({ id, title: "-", text: "", state: "open", tier: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: null }, id, "classify", by, args, 0).tier;
+	const call = writing.call;
+	checkedOwnerRow(await commit((tx) => checkedRoleIn(tx, site, writing)), by, "classify");
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	const issue = await checkedIssue(site, id);
+	await readMirror();
+	const now = await commit(async (tx) => {
+		const item = issueItem(issue, ledgerOf(site).intents);
+		await checkedTransitionIn(tx, site, writing, item, "classify", by, agentName);
+		return item;
+	});
+	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, now, "classify", by, agentName));
+	const outcome = await checkedLabelsChanged(step, site, CLASSIFY_STEP, id, { state: null, tier, extra: [] });
+	if (outcome === "unchanged") {
+		// A real no-op, told from the labels read whole just now: nothing sent, so nothing to read again, no change
+		// staged, and a failed staging is no word about GitHub.
+		const item = { ...copy(now), tier };
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: item, item }, { item }), call);
+		return copy(item);
+	}
+	// GitHub took the change: what it read as before is the record's, looked up on the call's pinned binding.
+	const recorded = await afterConfirmed(writing, CLASSIFY_UNRECORDED, CLASSIFY_MAY_HAVE_POSTED, () => step.claimed(site, `${LABELS_STEP}${CLASSIFY_STEP}`, "issue.labels"));
+	const was = tierBeforeChange(recorded.intent, id, tier);
+	const before: WorkItem = was === undefined ? copy(now) : { ...copy(now), tier: was };
+	const item: WorkItem = { ...copy(before), tier };
+	if (item.tier !== before.tier) item.updatedAt = Date.now();
+	await stageConfirmed(site, writing, { before, item }, CLASSIFY_UNRECORDED, CLASSIFY_MAY_HAVE_POSTED);
+	await readCheckedSoon(site);
+	return copy(item);
+}
+
 /**
  * The read side of a checked list's backend (P4b1), no caller yet: `list` and `show` on the exact list the target names,
  * as it is bound now, never the project's top repository. The target is resolved again and must name the same owner;
@@ -1379,9 +1451,9 @@ async function checkedEdit(site: GithubListSite, id: number | null, by: Who, arg
  * `show` reads the exact issue (`checkedIssue`) and publishes nothing, so a late read never lands over a newer or absent
  * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
  * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
- * through `show`, so no stale row decides one. A note (`checkedNote`) and an edit (`checkedEdit`) are made under
- * `writing` alone; every other write, finishing and assignment come later, and are refused here with no check or read,
- * as a note or an edit is without `writing`.
+ * through `show`, so no stale row decides one. A note (`checkedNote`), an edit (`checkedEdit`) and a classify
+ * (`checkedClassify`) are made under `writing` alone; every other write, finishing and assignment come later, and are
+ * refused here with no check or read, as a note, an edit or a classify is without `writing`.
  */
 function githubListBackend(writing?: GithubListWriting): WorkBackend {
 	const siteOf = async (target: WorkListTarget) => {
@@ -1422,8 +1494,8 @@ function githubListBackend(writing?: GithubListWriting): WorkBackend {
 			return answer(site, (current) => issueItem(issue, ledgerOf(current).intents));
 		},
 		apply: async (target, action, id, by, args) => {
-			if ((action !== "note" && action !== "edit") || typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
-			return (action === "note" ? checkedNote : checkedEdit)(await siteOf(target), id, by, args, writing);
+			if ((action !== "note" && action !== "edit" && action !== "classify") || typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
+			return (action === "note" ? checkedNote : action === "edit" ? checkedEdit : checkedClassify)(await siteOf(target), id, by, args, writing);
 		},
 	};
 }
