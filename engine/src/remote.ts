@@ -1013,8 +1013,55 @@ export type EntrySlot = (typeof ENTRY_SLOTS)[number];
  * carries looked up through `sees` (teams.ts's `deviceSees`, projects.md 15.13); undefined leaves the slot out. It is
  * given its own slot's value alone.
  */
-export type EntryPartForDevice = (value: unknown, sees: (target: DeviceTarget) => boolean) => unknown;
+export type EntryPartForDevice = (value: unknown, sees: (target: DeviceTarget) => boolean, wake?: TeamSlotContext) => unknown;
 export type EntryPart = { slot: EntrySlot; forDevice: EntryPartForDevice };
+
+/**
+ * What the engine proved of the wake an already paged entry is (#1382), for a device's feed alone: made in
+ * conversationevents.ts's page path once the page's boundaries are fixed (transcript.ts's `teamWakeContext`), from the
+ * committed entry and the conversation actually shown, never from what a client sent or the feed's id. `conversation` is
+ * the conversation the wake was committed in, which is the one shown (a parent's entry shown under a fork, or a chat's
+ * earlier version, has none); `messages`, the team items the committed wake holds whose `team.message` is their `ref`.
+ */
+export type EntryWakeContext = { conversation: number; messages: readonly string[] };
+/**
+ * What the projection of `data.items[].team` is given beside its value, and only where its element of `data.items` is a
+ * `team` item whose `ref` is the value's `message` and is among the proven wake's: the conversation that wake was
+ * committed in, and that message. Absent, the projection cannot tell the wake is genuine, and leaves the slot out.
+ */
+export type TeamSlotContext = { readonly conversation: number; readonly message: string };
+
+// The context rides on the item from the page path to `forDevice` under this key, and is taken off by
+// `entryPartsForDevice` before anything else reads the line: never sent, never on the Mac's or a local feed. Only a value
+// holding this engine's own token, which never leaves it, counts, so nothing an entry holds can stand in for one.
+const ENTRY_CONTEXT = "pi2.entryContext";
+const CONTEXT_TOKEN = randomBytes(16).toString("hex");
+const MESSAGE_ID = /^m[1-9][0-9]{0,15}$/u;
+
+/** Item `item` carrying `context` for a device's page: a copy, so that what another connection is sent never changes. */
+export function withEntryContext<T extends object>(item: T, context: EntryWakeContext | undefined): T {
+	if (context === undefined) return item;
+	return { ...item, [ENTRY_CONTEXT]: { token: CONTEXT_TOKEN, conversation: context.conversation, messages: [...context.messages] } };
+}
+
+/** Takes the context off `item`, whatever it holds, and gives it back only where this engine made it. */
+function takeEntryContext(item: Record<string, unknown>): EntryWakeContext | undefined {
+	if (!Object.hasOwn(item, ENTRY_CONTEXT)) return undefined;
+	const held = recordOf(item[ENTRY_CONTEXT]);
+	delete item[ENTRY_CONTEXT];
+	const { token, conversation, messages } = held ?? {};
+	if (token !== CONTEXT_TOKEN || typeof conversation !== "number" || !Number.isSafeInteger(conversation) || conversation <= 0 ||
+		!Array.isArray(messages) || !messages.every((one) => typeof one === "string" && MESSAGE_ID.test(one))) return undefined;
+	return { conversation, messages: messages as string[] };
+}
+
+/** The context of one element `on` of `data.items` whose `team` is `value`, or undefined where it is not proven. */
+function teamSlotContext(context: EntryWakeContext | undefined, on: Record<string, unknown>, value: unknown): TeamSlotContext | undefined {
+	const ref = on.ref;
+	if (context === undefined || on.kind !== "team" || typeof ref !== "string" || !context.messages.includes(ref)) return undefined;
+	const message = recordOf(value)?.message;
+	return message === ref ? Object.freeze({ conversation: context.conversation, message: ref }) : undefined;
+}
 
 /** One registration of the list below: slot `slot`, as `forDevice` projects it for a device. */
 export function wireEntryPart(slot: EntrySlot, forDevice: EntryPartForDevice): EntryPart {
@@ -1052,10 +1099,10 @@ const ENTRY_PARTS = checkEntryParts([
  * A `team` result left without its `details` has them as null, as a result with none has (transcript.ts). With `write`
  * false, nothing is changed.
  */
-function eachEntrySlot(item: Record<string, unknown>, visit: (slot: EntrySlot, value: unknown) => unknown, write = true): void {
+function eachEntrySlot(item: Record<string, unknown>, visit: (slot: EntrySlot, value: unknown, on: Record<string, unknown>) => unknown, write = true): void {
 	const put = (on: Record<string, unknown>, key: string, slot: EntrySlot, empty?: null) => {
 		if (!Object.hasOwn(on, key)) return;
-		const value = visit(slot, on[key]);
+		const value = visit(slot, on[key], on);
 		if (!write) return;
 		if (value !== undefined) on[key] = value;
 		else if (empty === null) on[key] = null;
@@ -1092,18 +1139,21 @@ function holdsEntrySlot(item: Record<string, unknown>): boolean {
 /**
  * The items of a `conversation` or `conversation.older` event as a device is sent them, in place on a copy of the line,
  * before the masks: each slot of each entry already there through its registration in `parts`, with `deviceSees`, and left
- * out where none is registered, its projection says nothing, or it throws. Nothing else of an entry changes.
+ * out where none is registered, its projection says nothing, or it throws. `data.items[].team`'s is also given what the
+ * page path proved of its wake (`TeamSlotContext`), which is taken off every entry here, made by this engine or not.
+ * Nothing else of an entry changes.
  */
 export function entryPartsForDevice(fields: Record<string, unknown>, parts: ReadonlyMap<EntrySlot, EntryPartForDevice> = ENTRY_PARTS, sees: (target: DeviceTarget) => boolean = deviceSees): void {
 	if (!Array.isArray(fields.items)) return;
 	for (const one of fields.items) {
 		const item = recordOf(one);
 		if (item === undefined) continue;
-		eachEntrySlot(item, (slot, value) => {
+		const context = takeEntryContext(item);
+		eachEntrySlot(item, (slot, value, on) => {
 			const forDevice = parts.get(slot);
 			if (forDevice === undefined) return undefined;
 			try {
-				return forDevice(value, sees);
+				return slot === "data.items[].team" ? forDevice(value, sees, teamSlotContext(context, on, value)) : forDevice(value, sees);
 			} catch {
 				// Unresolved is unseen: the slot is left out.
 				return undefined;

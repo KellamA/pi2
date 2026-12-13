@@ -12,7 +12,9 @@ import { LOCAL_RETRY_ENTRY } from "./localrun.ts";
 import { NETWORK_RESUMED_ENTRY } from "./networkwait.ts";
 import { projectItem } from "./orchestrator.ts";
 import { sideChatItem } from "./sidechat.ts";
+import type { EntryWakeContext } from "./remote.ts";
 import { SUBCHATS_ENTRY, subChatsMarker } from "./subchats.ts";
+import { isMessageId } from "./teamwakefordevice.ts";
 import { THINKING_RETRY_ENTRY } from "./thinkingretry.ts";
 import type { OutsideCallLookup, OutsideEntryMark } from "./watchers.ts";
 import { WAKE_ENTRY, WAKE_NOTE, wakeMarker, wakeMarkerDetails, wakeNoteMarker } from "./wakes.ts";
@@ -100,6 +102,26 @@ export function withOutsideText(entry: EntryRecord, item: Item, device: boolean,
 	}
 	if (mark === undefined || (device && (!payload || mark === true))) return item;
 	return { ...item, outsideText: device ? mark : true };
+}
+
+/**
+ * What a device's page may say of the wake `entry` is (#1382), shown as conversation `shown` (the version shown, never the
+ * feed's id): read from the committed entry alone, once the page is cut. Only a wake committed in the conversation shown
+ * has any, since a fork, or a chat's version, shows its parent's entries as given to the parent; and only its team items
+ * whose stored `team.message` is their `ref`, each once. Undefined where none is proven.
+ */
+export function teamWakeContext(entry: EntryRecord, shown: number): EntryWakeContext | undefined {
+	if (entry.kind !== WAKE_ENTRY || !Number.isSafeInteger(shown) || shown <= 0 || Number(entry.conversationId) !== shown) return undefined;
+	const items = (entry.data as { items?: unknown } | null | undefined)?.items;
+	if (!Array.isArray(items)) return undefined;
+	const refs = items.flatMap((one) => {
+		const item = one !== null && typeof one === "object" && !Array.isArray(one) ? (one as { kind?: unknown; ref?: unknown; team?: unknown }) : undefined;
+		const team = item?.team !== null && typeof item?.team === "object" ? (item.team as { message?: unknown }) : undefined;
+		return item?.kind === "team" && isMessageId(item.ref) && team?.message === item.ref ? [item.ref] : [];
+	});
+	// A message given twice in one wake is no wake pi² made: neither is proven.
+	const messages = refs.filter((ref) => refs.indexOf(ref) === refs.lastIndexOf(ref));
+	return messages.length === 0 ? undefined : { conversation: shown, messages };
 }
 
 export function toItem(entry: EntryRecord): Item | undefined {

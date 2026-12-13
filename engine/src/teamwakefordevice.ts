@@ -1,11 +1,12 @@
 import type { HandoffsDoc } from "./teamtool.ts";
 import type { TeamWakePart } from "./teamwake.ts";
 import type { DeviceTarget } from "./teams.ts";
+import type { TeamSlotContext } from "./remote.ts";
 
 const SCOPE_ID = /^[pt]-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const HANDOFF_ID = /^h[1-9][0-9]{0,14}$/u;
 
-function isMessageId(id: unknown): id is string {
+export function isMessageId(id: unknown): id is string {
 	return typeof id === "string" && /^m[1-9][0-9]{0,15}$/u.test(id) && Number.isSafeInteger(Number(id.slice(1)));
 }
 
@@ -27,6 +28,22 @@ function isWakeReceipt(value: unknown): boolean {
 /** For an already visible entry; its caller supplies the committed view and applies ordinary masks afterwards. */
 export function projectTeamWakePart(value: unknown, doc: Readonly<HandoffsDoc> | undefined,
 	sees: (target: DeviceTarget) => boolean): TeamWakePart | undefined {
+	return project(value, doc, sees);
+}
+
+/**
+ * As `projectTeamWakePart`, on a device's page, where `wake` is what the page path proved of the enclosing wake
+ * (remote.ts's `TeamSlotContext`): absent, the slot is left out; present, the message must be its and the committed
+ * receipt's conversation must be the one that wake was committed in and is shown, so a slot copied onto another wake, or
+ * a parent's wake shown under a fork, projects nothing.
+ */
+export function projectPagedTeamWakePart(value: unknown, doc: Readonly<HandoffsDoc> | undefined,
+	sees: (target: DeviceTarget) => boolean, wake: TeamSlotContext | undefined): TeamWakePart | undefined {
+	return wake === undefined ? undefined : project(value, doc, sees, wake);
+}
+
+function project(value: unknown, doc: Readonly<HandoffsDoc> | undefined,
+	sees: (target: DeviceTarget) => boolean, wake?: TeamSlotContext): TeamWakePart | undefined {
 	try {
 		const message = field(value, "message"), kind = field(value, "kind"), handoff = field(value, "handoff");
 		const from = field(value, "from"), outcome = field(value, "outcome"), text = field(value, "text");
@@ -41,6 +58,7 @@ export function projectTeamWakePart(value: unknown, doc: Readonly<HandoffsDoc> |
 		const row = field(field(doc, "messages"), message);
 		if (field(row, "id") !== message || field(row, "kind") !== kind || field(field(row, "from"), "team") !== from ||
 			field(row, "handoff") !== handoff || field(row, "outcome") !== outcome || !isWakeReceipt(field(row, "given"))) return undefined;
+		if (wake !== undefined && (wake.message !== message || field(field(row, "given"), "conversationId") !== wake.conversation)) return undefined;
 		const projectId = field(row, "projectId"), to = field(row, "to");
 		// Top teams are project ids. Unqualified checks could resolve either end in a different project.
 		if (typeof projectId !== "string" || !projectId.startsWith("p-") || !SCOPE_ID.test(projectId) ||

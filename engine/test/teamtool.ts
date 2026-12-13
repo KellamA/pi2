@@ -19,7 +19,7 @@ import { checkTeamCallerIn, giveTeamItems, Handoffs, type HandoffsDoc, pruneHand
 	teamCallKey, type TeamCallReceipt, TeamCallReceipts, teamItemText, type TeamListReaders, type TeamWriteArgs } from "../src/teamtool.ts";
 import * as projections from "../src/teamtool.ts";
 import { assembleTeamWake, teamArrival, teamWakeId } from "../src/teamwake.ts";
-import { projectTeamWakePart } from "../src/teamwakefordevice.ts";
+import { projectPagedTeamWakePart, projectTeamWakePart } from "../src/teamwakefordevice.ts";
 import { arriveIn, wakeMarker, Wakes, wakes as wakesFeature, type Arrived } from "../src/wakes.ts";
 import { projectIn, teamIn, withWakeStore } from "./wakefixtures.ts";
 
@@ -1296,6 +1296,16 @@ await test("read receipt and person-only report cannot project", () => {
 		const reportDoc = { ...doc, messages: { m2: { ...unasked, outcome: committed } } } as HandoffsDoc;
 		assert.equal(projectTeamWakePart({ ...reportPart, outcome }, reportDoc, wakeSees), undefined);
 	}
+});
+
+await test("a paged slot projects only on the wake proven for its own conversation (#1382 P7a)", () => {
+	const { doc, value } = wakeLinkFixture();
+	const wake = { conversation: eventGiven.conversationId, message: value.message };
+	assert.deepEqual(projectPagedTeamWakePart(value, doc, wakeSees, wake), value);
+	assert.equal(projectPagedTeamWakePart(value, doc, wakeSees, undefined), undefined, "no proven wake");
+	assert.equal(projectPagedTeamWakePart(value, doc, wakeSees, { ...wake, conversation: wake.conversation + 1 }), undefined, "a wake shown in another conversation, a fork's included");
+	assert.equal(projectPagedTeamWakePart(value, doc, wakeSees, { ...wake, message: "m3" }), undefined, "another item's proof");
+	assert.equal(projectPagedTeamWakePart(value, doc, () => false, wake), undefined, "still only between teams the device sees");
 });
 
 await test("Mac hand-off rows keep thread order but don't project messages from another project or hand-off", () => {
