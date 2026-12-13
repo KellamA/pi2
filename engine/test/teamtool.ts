@@ -1521,6 +1521,124 @@ await test("the dormant reader lists through listLeadNeedsIn: eligible items onl
 	assert.ok((await list(2, "real", read)).endsWith(lines.join("\n")), "a replay keeps its first answer");
 }));
 
+// #1383, part C5: 15.4's person-only cards in a team list's totals, before any reader is wired: the counts are passed in,
+// as a cutover would pass them, and the actual filtered function only in a fixture here.
+import { defineNeedKind, Needs, personOnlyCardCountsIn, putTeamNeed, type TeamCardOrigin } from "../src/needs.ts";
+
+const needsWords = (n: number) => `${n} ${n === 1 ? "needs" : "need"} the person`;
+/** The lines of `text`, each team line named in `changes` with its total changed from the first number to the second. */
+const totals = (text: string, changes: Record<string, readonly [number, number]>) => text.split("\n").map((line) => {
+	for (const [name, [from, to]] of Object.entries(changes)) {
+		if (!line.startsWith(`${name} (`)) continue;
+		assert.ok(line.includes(needsWords(from)), line);
+		return line.replace(needsWords(from), needsWords(to));
+	}
+	return line;
+}).join("\n");
+
+await test("person-only counts add to a team directly under the caller alone, read once per fresh list in its commit", () => lists(async ({ list, change }) => {
+	const reads: unknown[] = [], same: boolean[] = [];
+	let countTx: Tx | undefined;
+	const counted = (counts: Record<string, number>) => ({
+		leadState: async (tx: Tx, id: string) => { same.push(tx === countTx); return listFacts.leadState(tx, id); },
+		personOnlyCounts: async (tx: Tx, site: Readonly<{ conversationId: number }>) => { countTx = tx; reads.push(site); return new Map(Object.entries(counts)); },
+	});
+	const never = { personOnlyCounts: async () => assert.fail("counts read where the list reads nothing") };
+	const plain = { 1: await list(1, "plain-top"), 2: await list(2, "plain-api"), 4: await list(4, "plain-payments") };
+	assert.match(plain[1], /^Feedback \(a watcher, under you\): idle; 3 proposals waiting; 1 question for the person\.$/mu);
+	assert.match(plain[2], /^Beside you: Web \(working, 2 need the person\)\.$/mu);
+
+	// Beside, deeper, a watcher, the caller's own team, its project and an unknown id: none of them adds anything.
+	const top = await list(1, "top", counted({ [apiTeam]: 2, [webTeam]: 1, [paymentsTeam]: 5, [watcherTeam]: 4, [root.team]: 7, "t-unknown": 3 }));
+	assert.equal(top, totals(plain[1], { API: [1, 3], Web: [2, 3] }));
+	const api = await list(2, "api", counted({ [paymentsTeam]: 2, [webTeam]: 3, [watcherTeam]: 3, [apiTeam]: 9, [root.team]: 4 }));
+	assert.equal(api, totals(plain[2], { Payments: [0, 2] }));
+	assert.equal(await list(4, "payments", counted({ [apiTeam]: 5, [paymentsTeam]: 5, [webTeam]: 5 })), plain[4]);
+	assert.deepEqual(reads, [{ conversationId: 1 }, { conversationId: 2 }, { conversationId: 4 }], "once each, for the site's own conversation");
+	assert.ok(same.length > 0 && same.every(Boolean), "in the list's own commit");
+	for (const [i, value] of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53].entries()) {
+		assert.equal(await list(1, `odd-${i}`, counted({ [apiTeam]: value, [webTeam]: value })), plain[1], `a count of ${value} adds nothing`);
+	}
+	assert.equal(await list(1, "empty-top", counted({})), plain[1]);
+	assert.equal(await list(2, "empty-api", counted({})), plain[2]);
+
+	const before = reads.length;
+	assert.equal(await list(1, "top", never), top, "a replay answers from its receipt and reads no counts");
+	assert.equal(await list(2, "api", counted({ [paymentsTeam]: 9 })), api);
+	assert.equal(reads.length, before);
+	assert.equal(await list(1, "top-again", counted({ [apiTeam]: 2, [webTeam]: 1 })), top, "a fresh list with the same counts says the same");
+	assert.equal(reads.length, before + 1);
+	await assert.rejects(list(6, "earlier", never), { message: notLead });
+	await assert.rejects(list(5, "watcher", never), { message: watcherOnly });
+	await change(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+	await assert.rejects(list(1, "off", never), { message: notLead });
+	await change(async (tx) => { (await tx.doc(Teams)).preview!.on = true; });
+}));
+
+const cardKinds = ["teamLead", "teamSettings", "teamRule", "teamRemoval", "lookOver"];
+for (const kind of cardKinds) defineNeedKind(kind as never, { named: `a ${kind} fixture`, check: () => false, item: () => ({}) } as never);
+
+await test("team list counts a lead's visible person-only cards through the filtered function, in SQLite", () => lists(async ({ list, commit, snapshot, reopen }) => {
+	const wired = { personOnlyCounts: (tx: Tx, { conversationId }: Readonly<{ conversationId: number }>) => personOnlyCardCountsIn(tx, conversationId) };
+	const listAll = async (prefix: string, facts: Partial<TeamListReaders> = {}) =>
+		[await list(1, `${prefix}-top`, facts), await list(2, `${prefix}-api`, facts), await list(4, `${prefix}-payments`, facts)];
+	const plain = await listAll("plain");
+	assert.deepEqual(await listAll("none", wired), plain, "nothing stored, nothing counted");
+	assert.equal(await snapshot(Needs, context), undefined, "and Needs is left absent");
+
+	// Every frame names Web's conversation and every payload Web: neither is an origin.
+	let at = 10;
+	const put = (kind: string, origin: TeamCardOrigin) => commit(async (tx) => (await putTeamNeed(tx,
+		{ kind, projectId: root.team, conversationId: 3, callId: null, createdAt: at++, data: { label: "Card", team: webTeam } } as never, origin)).id, context);
+	const from = (team: string, by: { person: true } | { agentId: string; conversationId: number }) => ({ projectId: root.team, team, by });
+	const person = { person: true } as const;
+	const apiByPerson = await put("teamLead", from(apiTeam, person));
+	await put("teamSettings", from(apiTeam, { agentId: "web", conversationId: 3 }));
+	const webByTop = await put("teamRule", from(webTeam, { agentId: root.agentId, conversationId: 1 }));
+	const webByPerson = await put("teamRemoval", from(webTeam, person));
+	await put("teamRemoval", from(paymentsTeam, person));
+	await put("teamSettings", from(paymentsTeam, { agentId: lead.agentId, conversationId: 2 }));
+	await put("lookOver", from(watcherTeam, person));
+	const counts = (conversationId: number) => commit(async (tx) => [...await personOnlyCardCountsIn(tx, conversationId)].sort(), context);
+	assert.deepEqual([await counts(1), await counts(2), await counts(4)], [[[apiTeam, 2], [webTeam, 1], [watcherTeam, 1]].sort(), [[paymentsTeam, 1]], []],
+		"the filter's own counts: its proposer's cards hidden from each reader");
+	const expected = [
+		totals(plain[0]!, { API: [1, 3], Web: [2, 3] }),
+		totals(plain[1]!, { Payments: [0, 1] }),
+		plain[2]!,
+	];
+	const stored = JSON.stringify(await snapshot(Needs, context));
+	const counted = await listAll("counted", wired);
+	assert.deepEqual(counted, expected, "under the proved direct target alone: never deeper, beside, a watcher's line or a proposer's own");
+	for (const [i, text] of counted.entries()) {
+		assert.equal(text.split("\n").length, plain[i]!.split("\n").length, "no line more");
+		assert.doesNotMatch(text, /\bn[0-9]|Card|card|teamLead|teamSettings|teamRule|teamRemoval|lookOver|origin/, "no id, kind, payload or origin");
+	}
+	assert.equal(JSON.stringify(await snapshot(Needs, context)), stored, "listing stores nothing in Needs");
+
+	assert.deepEqual(await listAll("again", wired), expected, "a repeated list counts the same");
+	await put("teamLead", from(webTeam, { agentId: lead.agentId, conversationId: 2 }));
+	assert.deepEqual(await listAll("counted", wired), expected, "a replay keeps its receipt's text");
+	assert.equal(await list(1, "later", wired), totals(plain[0]!, { API: [1, 3], Web: [2, 4] }), "a fresh list counts the new card");
+	assert.equal(await list(2, "later-api", wired), expected[1], "never beside the lead that proposed it");
+
+	const cards = async (change: (registered: Record<string, unknown>) => void) => commit(async (tx) => {
+		const doc = await tx.doc(Needs);
+		change(doc.registeredItems as Record<string, unknown>);
+	}, context);
+	await cards((registered) => { registered[`${apiByPerson}-alias`] = JSON.parse(JSON.stringify(registered[apiByPerson])); });
+	assert.equal(await list(1, "key-alias", wired), totals(plain[0]!, { API: [1, 2], Web: [2, 4] }), "a card kept under a second key counts for neither");
+	await cards((registered) => { delete registered[`${apiByPerson}-alias`]; (registered[webByTop] as { id: string }).id = webByPerson; });
+	assert.equal(await list(1, "id-alias", wired), totals(plain[0]!, { API: [1, 3], Web: [2, 3] }), "nor a card whose id another record holds");
+	await cards((registered) => { (registered[webByTop] as { id: string }).id = webByTop; });
+	const whole = totals(plain[0]!, { API: [1, 3], Web: [2, 4] });
+	assert.equal(await list(1, "restored", wired), whole);
+
+	await reopen();
+	assert.equal(await list(1, "reopened", wired), whole, "the same after a restart");
+	assert.equal(await list(1, "restored", wired), whole, "and a replay from before it too");
+}));
+
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 const numbered = (n: number, make: (i: number) => unknown) => Array.from({ length: n }, (_, i) => make(i));
 
