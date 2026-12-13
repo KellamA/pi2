@@ -2325,3 +2325,102 @@ await test("tool write, receipt and arrival are atomic; restart before notify re
 	await placed(ids.root);
 	assert.equal((await docs())[2]!.woken[ids.root]?.length, 1, "a successful write wakes without restarting");
 }));
+
+await test("a failed post-commit wake notification preserves the receipt and refresh", async (t) => {
+	for (const [name, failures] of [["transient", 1], ["persistent", Infinity]] as const) await t.test(name, () => withWakeStore(async ({ commit, read, restart, preview }) => {
+		const ids = await commit(projectIn);
+		const task = await commit(async (tx) => {
+			await teamIn(tx, ids);
+			return tx.createTask(contextTask, null, { ownership: { kind: "conversation" }, conversationId: ids.root as never });
+		});
+		await preview();
+		let remaining = 0, wakeReads = 0, approvals = 0;
+		const events: unknown[] = [], deliveryLogs: unknown[][] = [], noticeLogs: unknown[][] = [], refreshes: string[] = [];
+		const boot = async () => {
+			const h = read(), library = (await h.snapshot(Library, context))!;
+			const snapshot = ((...args: unknown[]) => {
+				if (args[0] === Wakes) {
+					wakeReads++;
+					if (remaining > 0) {
+						remaining--;
+						return Promise.reject(new Error("private fixture snapshot diagnostic"));
+					}
+				}
+				return Reflect.apply(h.snapshot, h, args);
+			}) as Harness["snapshot"];
+			await wakesFeature({ ready: Promise.resolve() } as Host, {
+				harness: () => ({ snapshot, commit: h.commit.bind(h), observeCommits: h.observeCommits.bind(h), conversation: h.conversation.bind(h) }),
+				context: () => context, library: () => library, busy: () => false, overBudget: () => undefined,
+				broadcast: (event: unknown) => events.push(event), log: (...args: unknown[]) => deliveryLogs.push(args),
+			} as unknown as Engine).start!();
+		};
+		const callId = "notice", docs = async () => ({ handoffs: await read().snapshot(Handoffs, context),
+			receipts: await read().snapshot(TeamCallReceipts, task, context), wakes: (await read().snapshot(Wakes, context))! });
+		const args = { ...msg, lead: "test-lead" };
+		const run = (replay = false) => {
+			const site = { conversationId: ids.root, task, callId, context,
+				api: { commit: read().commit.bind(read()), snapshot: read().snapshot.bind(read()), memo: async () => assert.fail("no Inbox in this test") },
+				followed: async () => { refreshes.push("follow"); }, changed: async (force?: boolean) => { assert.equal(force, true); refreshes.push("refresh"); },
+				linksChanged: async () => assert.fail("an opening refreshes the hand-offs event"), log: (...args: unknown[]) => noticeLogs.push(args) };
+			return runTeamWrite(site, replay ? { action: "message" } : args, resolve, async (call, name) => {
+				assert.equal(replay, false, "replay does not ask for approval");
+				approvals++;
+				return { ok: true, by: "approval", receipt: { task: call.id, call: call.callId, conversation: call.conversationId, name } };
+			});
+		};
+		const replayUnchanged = async () => {
+			const before = await docs(), sideEffects = () => [wakeReads, events.length, deliveryLogs.length, noticeLogs.length, [...refreshes], approvals];
+			const counts = sideEffects();
+			assert.deepEqual(await run(true), result);
+			assert.deepEqual(await docs(), before);
+			assert.deepEqual(sideEffects(), counts, "replay neither notifies nor refreshes nor asks");
+		};
+		const placed = async () => {
+			for (let turn = 0; deliveryLogs.length === 0 && turn < 1_000; turn++) await nextTurn();
+			assert.deepEqual(deliveryLogs, [["woke conversation", ids.current, "for", "team item"]]);
+		};
+		await boot();
+		const before = wakeReads;
+		remaining = failures;
+		const result = await run();
+		const written = await docs(), receipt = written.receipts!.results[teamCallKey(callId)]!;
+		assert.deepEqual(result, { text: receipt.text, details: { handoff: "h1", message: "m2" } });
+		assert.equal(approvals, 1);
+		assert.deepEqual(refreshes, ["follow", "refresh"], "the writer still follows and refreshes");
+		assert.deepEqual(written.receipts!.results, { [teamCallKey(callId)]: receipt });
+		assert.deepEqual(Object.keys(written.handoffs!.handoffs), ["h1"]);
+		assert.deepEqual(written.handoffs!.handoffs.h1!.thread, ["m2"]);
+		assert.deepEqual(Object.keys(written.handoffs!.messages), ["m2"]);
+		assert.deepEqual(Object.keys(written.wakes.seen), ["team:m2"]);
+		assert.deepEqual(noticeLogs, failures === 1 ? [["Could not notify a team wake; trying once more."]]
+			: [["Could not notify a team wake; trying once more."], ["Could not notify a team wake."]]);
+		if (failures === 1) {
+			await placed();
+			assert.equal(wakeReads - before, 3, "one failed read, one recovered notice, one read after delivery");
+		} else {
+			assert.equal(wakeReads - before, 2, "a failed recovery is not repeated");
+			assert.deepEqual(events, []);
+			assert.deepEqual(deliveryLogs, []);
+			const row = written.handoffs!.messages.m2!, queued = written.wakes.arrived[ids.current]![0]!;
+			assert.equal(row.given, null);
+			assert.deepEqual(written.wakes.arrived, { [ids.current]: [{ ...teamArrival(row), at: queued.at }] });
+			assert.deepEqual(written.wakes.woken, {});
+		}
+		await replayUnchanged();
+		const beforeRestart = await docs();
+		await restart();
+		assert.deepEqual(await docs(), beforeRestart);
+		remaining = 0;
+		await boot();
+		await placed();
+		const after = await docs();
+		assert.equal(after.handoffs!.messages.m2!.given?.by, "wake");
+		assert.deepEqual(after.wakes.arrived, {});
+		assert.deepEqual(after.wakes.seen, written.wakes.seen, "no new arrival on retry or restart");
+		assert.equal(after.wakes.woken[ids.current]?.length, 1);
+		assert.deepEqual(after.receipts, written.receipts);
+		assert.deepEqual(after.handoffs!.handoffs, written.handoffs!.handoffs);
+		if (failures === 1) assert.deepEqual(after, beforeRestart, "a placed wake is not placed again at boot");
+		await replayUnchanged();
+	}));
+});
