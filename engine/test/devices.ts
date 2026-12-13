@@ -5111,12 +5111,27 @@ import { clients } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname,
 import { WAKE_ENTRY } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakes.ts")).href)};
 import { watchers } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "watchers.ts")).href)};
 import { Teams } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teams.ts")).href)};
+import { Projects } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "projects.ts")).href)};
+import { putNeed } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "needs.ts")).href)};
 FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
   const feature = work(host, engine), file = feature.handlers["work.create"];
   const held = new Map();
   // Drive the real device wire from a test-only Mac call, without adding a request a phone can send.
   feature.handlers["work.create"] = async (params, client) => {
     const fixture = !client?.device && params.wireFixture;
+    // A held assignment's limit card on a list, and a team's list changed, each in a commit of its own (#1383 part 5c1).
+    if (fixture?.limitCard) return engine.harness().commit(async (tx) => {
+      const { projectId, list, agentId } = fixture.limitCard;
+      const conversationId = (await tx.doc(Projects)).projects[projectId].conversation;
+      const start = { by: { kind: "person" }, agentId, agentName: "Forge", kind: "assign", list, parent: conversationId, chat: null, work: 2, title: "Held team work", task: "", options: {} };
+      const limit = { id: "fixture-reading-" + list, limit: "dailySpend", reason: "The fixture's limit", provider: null, window: null, used: 2, max: 1, resetsAt: null };
+      return { id: (await putNeed(tx, { kind: "limit", projectId, conversationId, callId: null, start, limit })).id };
+    }, engine.context());
+    if (fixture?.teamList) return engine.harness().commit(async (tx) => {
+      const { projectId, team, list } = fixture.teamList;
+      (await tx.doc(Teams)).projects[projectId].teams[team].list = list;
+      return {};
+    }, engine.context());
     if (fixture) {
       const { sessions, teams, hold, refuse, outside } = fixture;
       const targets = [...clients].filter(one => sessions.includes(one.device?.session));
@@ -5629,6 +5644,34 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			assert.deepEqual(JSON.parse(readFileSync(standingResult, "utf8")), { checked: true, unchanged: true });
 			rmSync(standingResult);
 		}
+		// A held assignment's limit card on a team list the phone may not see (#1383 part 5c1): never claimed from the phone,
+		// Leave included, on either path, in the same words as an id that is not there; one it may see, as before.
+		const gone1383 = "This is no longer waiting: it was answered or withdrawn.";
+		const holdOn = async (list: string) => (await wireFixture({ limitCard: { projectId: shop, list, agentId: forge } })).id as string;
+		const onMac = async () => ((await itsMac.call("needs.list", { projectId: shop })).items as any[]).filter((item) => item.kind === "limit").map((item) => item.id);
+		const onPhone = async () => ((await phone.ask("needs.list", { projectId: shop })).result.items as any[]).filter((item) => item.kind === "limit").map((item) => item.id);
+		const leave = { kind: "limit", start: false };
+		const ofRemoved = await holdOn(`pi2:${gone}`), ofNone = await holdOn(`pi2:t-${randomUUID()}`), seen = await holdOn(target.list), mailed = await holdOn(target.list);
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone, seen, mailed], "the Mac is shown every card");
+		assert.deepEqual(await onPhone(), [seen, mailed], "the phone only those on a list it may see");
+		const absent1383 = (await phone.ask("needs.answer", { id: "n99999", answer: leave })).error;
+		assert.equal(absent1383, gone1383);
+		for (const id of [ofRemoved, ofNone]) {
+			assert.equal((await phone.ask("needs.answer", { id, answer: leave })).error, absent1383, `Leave on ${id}, hidden: as for an id that is not there`);
+			assert.equal((await phone.ask("needs.answer", { id, answer: { kind: "limit", start: true } })).error, absent1383, `Start Anyway on ${id}, hidden`);
+			assert.deepEqual(await mailbox(second, "needs.answer", { id, answer: leave }), { outcome: "failed", why: absent1383 }, `Leave on ${id} from the mailbox`);
+		}
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone, seen, mailed], "no hidden card claimed");
+		// The team's list changed after the card was shown: the commit's reading decides, and changed back, it is seen again.
+		await wireFixture({ teamList: { projectId: shop, team: web, list: "above" } });
+		assert.equal((await phone.ask("needs.answer", { id: seen, answer: leave })).error, absent1383, "its list no longer the team's own: gone");
+		assert.deepEqual(await mailbox(second, "needs.answer", { id: mailed, answer: leave }), { outcome: "failed", why: absent1383 }, "and from the mailbox");
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone, seen, mailed], "nothing claimed");
+		await wireFixture({ teamList: { projectId: shop, team: web, list: "own" } });
+		assert.deepEqual((await phone.ask("needs.answer", { id: seen, answer: leave })).result, {}, "seen again: the phone's Leave taken");
+		assert.deepEqual(await mailbox(second, "needs.answer", { id: mailed, answer: leave }), { outcome: "done", why: undefined }, "and the mailbox's");
+		assert.deepEqual(await onMac(), [ofRemoved, ofNone], "the two seen cards claimed, the hidden ones still waiting");
+		step("a held assignment's limit card on a team list a phone may not see, or no longer may, is refused as gone to its Leave and Start Anyway, live and from the mailbox, and left waiting; one it may see is left as before");
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
 		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names only admitted lists by id; off refused while a lead is there");
