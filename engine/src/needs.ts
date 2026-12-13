@@ -1061,6 +1061,18 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 	return result.status;
 }
 
+/**
+ * Dormant: nothing passes it to `claimAsLead` until cutover. A lead's answer to a lead that asked arrives in the claim's
+ * commit as the person's answer does (`answer:<id>`, so once, after a restart too), but not marked the person's: the
+ * project's limits hold it (15.8, 15.10), and it adds no news. A sub-chat's answer, which carries its run's submission
+ * and a relay for an ended run, is refused, so the claim rolls back and the card waits, until steering that exact run
+ * is proved.
+ */
+export const leadAnswerArrivalIn: ArriveLeadAnswerIn = async (tx, { needId, conversationId, submissionId, label, text, relay }) => {
+	if (submissionId !== undefined || relay !== undefined) throw new Error(`${needId} was asked in a sub-chat, which a lead's answer cannot reach yet: leave it for the person.`);
+	await arriveIn(tx, conversationId, { key: `answer:${needId}`, kind: "answer", ref: needId, label, ended: "was answered", text });
+};
+
 // ---- The list, as sent
 
 /** The agent a conversation runs as (state.ts, `runsAs`): its `agentId`, but for a conversation carried over. */
