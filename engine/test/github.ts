@@ -5451,9 +5451,44 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(sent(from).map(([args]) => args.at(-1)), [noteBody("own-note-mirror")], "only the new note is posted");
 			step("a note run again leaves out only its own note as posted: a copy of it is the person's, the note edited since is its one note as GitHub has it, and two copies of one whose answer was lost stay unconfirmed");
 
+			// A wait's or a block's reason edited on GitHub since it was posted, still at the address its intent recorded (P4c13):
+			// run again, the call stages that one reason as GitHub has it, where it is, never beside it in the words it posted.
+			const reasonBody = (seed: string, said: string, text: string) => `${line}**${said}:** ${text}\n\n<!-- pi2:${intentId(seed, "pause")} -->`;
+			const editReason = (seed: string, said: string, was: string, now: string, copyAt?: number) => changeStandIn((whole) => {
+				const comments = issueOf(whole).comments;
+				comments.find((one: { body: string }) => one.body === reasonBody(seed, said, was)).body = reasonBody(seed, said, now);
+				// The person's exact copy of the words as posted, which the recorded address proves nothing of.
+				if (copyAt !== undefined) comments.push({ body: reasonBody(seed, said, was), createdAt: "2026-01-04T00:00:00Z", url: address(copyAt) });
+			});
+			const [unstagedWait, cutBlock] = [await newTask(), await newTask()];
+			const waitRun = { task: unstagedWait, seed: "own-reason-staging", op: "wait", args: { text: "On review" } }, blockRun = { task: cutBlock, seed: "own-reason-cut", op: "block", args: { text: "Cut" } };
+			reset("in progress");
+			out = await runs([{ ...waitRun, failApplied: true }]);
+			assert.equal(out[0]!.refused, "GitHub took the reason and the change of state on #7, but pi² could not record it. Check the issue before trying again.");
+			editReason("own-reason-staging", "Waiting", "On review", "On the owner's review", 7301);
+			from = calls().length;
+			out = await runs([waitRun, waitRun]);
+			assert.deepEqual(out, [
+				{ id: 7, state: "waiting", holder: "worker-b", notes: [agent("On the owner's review"), person("**Waiting:** On review")], seen: [...checks(3), `applied:${bList}:7:in_progress>waiting:2:worker-b`], staged: 1, receipt: receipt("waiting", 2) },
+				{ id: 7, state: "waiting", holder: "worker-b", notes: [agent("On the owner's review"), person("**Waiting:** On review")], seen: checks(1), staged: 0, receipt: receipt("waiting", 2) }],
+				"its reason once, as GitHub has it, and the person's copy of the words posted stays theirs");
+			assert.deepEqual(sent(from), [], "nothing sent again");
+			reset("in progress");
+			out = await runs([{ ...blockRun, deny: 5 }]);
+			assert.equal(out[0]!.refused, "GitHub took the reason on #7, and its state may not have changed. Check the issue before trying again.");
+			editReason("own-reason-cut", "Blocked", "Cut", "Cut, edited");
+			from = calls().length;
+			out = await runs([blockRun]);
+			assert.deepEqual(out, [{ id: 7, state: "blocked", holder: "worker-b", notes: [agent("Cut, edited")], seen: [...checks(5), `applied:${bList}:7:in_progress>blocked:1:worker-b`], staged: 1, receipt: receipt("blocked", 1) }]);
+			assert.deepEqual([sent(from), labelsOf()], [[labelled(["blocked"], ["in progress"])], ["bug", "agent", "tier 3", "blocked"]], "the reason is not posted again; the state is changed once");
+			const pauseIntents = (await bEntry())!.intents;
+			assert.deepEqual([pauseIntents[intentId("own-reason-staging", "pause")]!.args.body, pauseIntents[intentId("own-reason-cut", "pause")]!.args.body],
+				[reasonBody("own-reason-staging", "Waiting", "On review"), reasonBody("own-reason-cut", "Blocked", "Cut")], "each step's record keeps the words it posted");
+			step("a wait or block run again whose reason was edited since at its recorded address stages that one reason as GitHub has it, beside the person's copy of the old words, and sends nothing twice");
+
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
-			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] === "comment").length, 6, "each comment posted once");
+			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] === "comment").length, 8, "each comment posted once");
 		}
 
 		{

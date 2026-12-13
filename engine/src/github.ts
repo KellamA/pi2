@@ -1434,16 +1434,17 @@ function ownCommentIntent(site: JournalSite, issue: GhIssue, intents: Record<str
 }
 
 /**
- * A checked note run again whose own note was edited on GitHub since it was posted (P4c12 of #1377): the issue before
- * and after it, when the shared parse still proves the note this call's by the address its intent recorded, and that
- * comment no longer holds the words posted. `before` leaves out that one row after the parse, as withoutOwnComment
- * does; `item` is the parse whole, with the note where it is and in the words GitHub has now, so the note is staged once,
- * as it is, never beside a made-up note in its old words, posted again, or dropped. The intent keeps the words posted,
- * which the step is still checked by. Only the address proves it: a note with no address recorded, or no longer at it,
- * is read as every read reads it; and copies, of the old words or new, stay the person's, granting nothing.
+ * A checked note, wait or block run again whose own comment of `step` and `role` was edited on GitHub since it was
+ * posted (P4c12 and P4c13 of #1377): the issue before and after it, when the shared parse still proves the comment this
+ * call's by the address its intent recorded, and that comment no longer holds the words posted. `before` leaves out that
+ * one row after the parse, as withoutOwnComment does; `item` is the parse whole, with the note (a wait's or a block's
+ * reason) where it is and in the words GitHub has now, so it is staged once, as it is, never beside a made-up note in
+ * its old words, posted again, or dropped. The intent keeps the words posted, which the step is still checked by. Only
+ * the address proves it: a comment with no address recorded, or no longer at it, is read as every read reads it; and
+ * copies, of the old words or new, stay the person's, granting nothing.
  */
-function ownNoteEdited(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, by: Who): { before: WorkItem; item: WorkItem } | undefined {
-	const own = ownCommentIntent(site, issue, intents, call, NOTE_STEP, "note", by);
+function ownCommentEdited(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): { before: WorkItem; item: WorkItem } | undefined {
+	const own = ownCommentIntent(site, issue, intents, call, step, role, by);
 	const recorded = (own?.result as { url?: unknown } | null | undefined)?.url;
 	if (own === undefined || typeof recorded !== "string" || recorded === "") return undefined;
 	const comments = issue.comments ?? [];
@@ -1465,7 +1466,7 @@ function ownNoteEdited(site: JournalSite, issue: GhIssue, intents: Record<string
  * GitHub took it, since nothing runs it again for them. The item is the issue read without this
  * call's own comment (`withoutOwnComment`, under the deciding commit's ledger), with the note as posted, so a call run
  * again neither counts it twice nor posts new words as old; or, when its own note was edited on GitHub since and is
- * still proved at its recorded address, that one note as GitHub has it (`ownNoteEdited`).
+ * still proved at its recorded address, that one note as GitHub has it (`ownCommentEdited`).
  */
 async function checkedNote(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
 	const text = args.text;
@@ -1482,7 +1483,7 @@ async function checkedNote(site: GithubListSite, id: number | null, by: Who, arg
 	const { before, edited } = await commit(async (tx) => {
 		// Who wrote each comment is this commit's own ledger's word, never the mirror's, which may be older or another's.
 		const intents = (await ledgerIn(tx, site)).intents;
-		const edited = ownNoteEdited(site, issue, intents, call, by);
+		const edited = ownCommentEdited(site, issue, intents, call, NOTE_STEP, "note", by);
 		const item = edited?.before ?? withoutOwnComment(site, issue, intents, call, NOTE_STEP, "note", by);
 		await checkedTransitionIn(tx, site, writing, item, "note", by, agentName);
 		return { before: item, edited: edited?.item };
@@ -1651,7 +1652,9 @@ async function checkedClassify(site: GithubListSite, id: number | null, by: Who,
 // - The state before is the record's. Once its labels are claimed, the issue reads as waiting or blocked already, so
 //   the transition is checked against the state the record took off (`stateBeforeChange`), never the state now, and
 //   the change is staged as the one it made. The call's own comment is left out of the issue as read, so its reason is
-//   counted once. A record gone, or one of another state, stops unconfirmed before any check or write.
+//   counted once; edited on GitHub since, and still proved at its recorded address, the reason staged is that one as
+//   GitHub has it (`ownCommentEdited`), as a note's is. A record gone, or one of another state, stops unconfirmed
+//   before any check or write.
 // - Authority on every new invocation. The owner's role first, before any read; the transition under it in its own
 //   commit; each new step admitted and sent under it again (the labels with `reprove`); the staging under it once more.
 //   An invocation that only observes what it claimed still passes the first two, so a narrowed role writes nothing.
@@ -1687,7 +1690,8 @@ function stateBeforeChange(intent: Intent | undefined, id: number, state: WorkSt
  * the call's claims, the issue read whole and exact, the transition checked against the state before this call's own
  * change, the reason posted and the status labels changed, each once; staging and receipt in one commit once GitHub
  * confirmed both, and only then the list read again. The item staged and answered is the issue as this call read it,
- * its own comment left out, with the state asked for and the reason as posted.
+ * its own comment left out, with the state asked for and the reason as posted, or, edited since at its recorded
+ * address, as GitHub has it.
  */
 async function checkedPause(site: GithubListSite, id: number | null, action: "wait" | "block", by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
 	if (by.kind !== "agent") throw new Error(`The person cannot use ${action}. Ask the agent holding the work, or use release or close.`);
@@ -1728,13 +1732,16 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 		const issue = await checkedIssue(site, id);
 		const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(PAUSE_STEP);
 		await readMirror();
-		before = await commit(async (tx) => {
+		const decided = await commit(async (tx) => {
 			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
-			const now = withoutOwnComment(site, issue, (await ledgerIn(tx, site)).intents, call, PAUSE_STEP, action, by);
+			const intents = (await ledgerIn(tx, site)).intents;
+			const edited = ownCommentEdited(site, issue, intents, call, PAUSE_STEP, action, by);
+			const now = edited?.before ?? withoutOwnComment(site, issue, intents, call, PAUSE_STEP, action, by);
 			const item = was === undefined ? now : { ...now, state: was };
 			await checkedTransitionIn(tx, site, writing, item, action, by, agentName);
-			return item;
+			return { item, edited: edited?.item };
 		});
+		before = decided.item;
 		const body = (intent: string) => compose(site.target.project, by, said!, intent);
 		if (said !== undefined) {
 			await step(site, PAUSE_STEP, "issue.comment", (intent) => ({ number: id, role: action, by: copy(by), body: body(intent), summary: `commenting on #${id}` }), {
@@ -1748,8 +1755,15 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 		}
 		changed = (await checkedLabelsChanged(step, site, PAUSE_LABELS, id, { state, tier: "unchanged", extra: [] })) === "changed";
 		// The reason as an item reads it back (`issueItem`), without the line naming the agent and the marker.
-		const reason = said === undefined ? {} : { text: plain(body(own ?? "0".repeat(16))).replace(/^\*\*(Waiting|Blocked):\*\*\s*/, "") };
-		const item = workTransition(before, id, action, by, reason, Date.now());
+		const reason = said === undefined || decided.edited !== undefined ? {} : { text: plain(body(own ?? "0".repeat(16))).replace(/^\*\*(Waiting|Blocked):\*\*\s*/, "") };
+		const at = Date.now();
+		const item = workTransition(before, id, action, by, reason, at);
+		if (decided.edited !== undefined) {
+			// Its own reason edited since: that one reason as GitHub has it, where it is, not the words posted beside it as a
+			// second. The state and the holder stay the transition's, from the issue before this call's change.
+			item.notes = copy(decided.edited.notes);
+			item.updatedAt = at;
+		}
 		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: before!, item }, { item }), call);
 		if (touched || changed || labelled.claimed) await readCheckedSoon(site);
 		return copy(item);
