@@ -25,7 +25,9 @@
 //
 // Who holds an issue is read from pi²'s own comments: the newest "Taken by" comment whose holder no later "Released"
 // comment names, while the issue is in progress, waiting or blocked. Two takes at once cannot be one commit on GitHub:
-// each reads the issue again after its "Taken by", and the later one lets go ("Released") and is refused.
+// each reads the issue again after its "Taken by", and the later one lets go ("Released") and is refused. A comment is
+// pi²'s only when its marker names an intent that commented on that very item, and it is the comment that intent
+// posted (#1624): a marker copied or quoted onto this or another issue is no one's but the person's.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -518,12 +520,10 @@ async function entryIn(tx: Tx, site: JournalSite): Promise<GithubEntry> {
 
 // ---- Reading issues and pull requests
 
-type Parsed = { at: number; url: string; by: Who; role: string | undefined; text: string; holder?: { agentId: string; conversationId: number | null }; intent?: Intent };
+type Parsed = { at: number; url: string; by: Who; role: string | undefined; text: string; holder?: { agentId: string; conversationId: number | null }; intent?: Intent; copyOf?: Intent };
 
-function parseComment(comment: GhComment, intents: Record<string, Intent>): Parsed {
+function parseComment(comment: GhComment, intent: Intent | undefined): Parsed {
 	const body = comment.body ?? "";
-	const id = MARKER.exec(body)?.[1];
-	const intent = id === undefined ? undefined : intents[id];
 	const args = intent?.args ?? {};
 	return {
 		at: time(comment.createdAt) ?? 0,
@@ -534,6 +534,68 @@ function parseComment(comment: GhComment, intents: Record<string, Intent>): Pars
 		...(args.holder === undefined ? {} : { holder: args.holder as Parsed["holder"] }),
 		...(intent === undefined ? {} : { intent }),
 	};
+}
+
+/** A comment's id on GitHub, from its address, which stays the same when the repository is renamed; else the address. */
+const commentId = (url: string) => /#issuecomment-(\d+)$/.exec(url)?.[1] ?? url;
+/** A comment's text as P1's proof compares it: its line ends and the space around it do not count. */
+const normalText = (text: string) => text.replace(/\r\n/g, "\n").trim();
+
+/**
+ * For each of `comments`, on `kind` #`number`, the one intent proved to have posted it, if any (#1624): an intent whose
+ * marker the comment carries, that commented on that kind of item with that number, and whose write recorded this
+ * comment's address or, where it recorded none (a write still on its way, or an older record), whose text is exactly
+ * this comment's. Every marker a comment carries is weighed, not its first alone, so a genuine note or finding quoting an
+ * earlier marker ahead of its own is still its own, and the quoted marker, as any marker that proves nothing (a quote, a
+ * copy, another item's), is only text. A comment two intents would prove is no one's. Each comment's markers, address
+ * and text are read once and looked up, so the work grows with the text, not with its markers times its length.
+ */
+function provedBy(comments: readonly GhComment[], intents: Record<string, Intent>, kind: "issue" | "pull", number: number): (Intent | undefined)[] {
+	const action = kind === "pull" ? "pr.comment" : "issue.comment";
+	const marks = comments.map((comment) => new Set(Array.from((comment.body ?? "").matchAll(MARKERS), (found) => found[1]!)));
+	const byAddress = new Map<string, string[]>(), byText = new Map<string, string[]>();
+	const add = (map: Map<string, string[]>, key: string, id: string) => {
+		const ids = map.get(key);
+		if (ids === undefined) map.set(key, [id]);
+		else ids.push(id);
+	};
+	const weighed = new Set<string>();
+	for (const ids of marks) for (const id of ids) {
+		if (weighed.has(id)) continue;
+		weighed.add(id);
+		const intent = Object.hasOwn(intents, id) ? intents[id] : undefined;
+		if (intent === undefined || intent.action !== action || intent.args.number !== number) continue;
+		const recorded = (intent.result as { url?: unknown } | null | undefined)?.url;
+		if (typeof recorded === "string" && recorded !== "") add(byAddress, commentId(recorded), id);
+		else if (typeof intent.args.body === "string") add(byText, normalText(intent.args.body), id);
+	}
+	return comments.map((comment, i) => {
+		const url = typeof comment.url === "string" && comment.url !== "" ? comment.url : undefined;
+		const atAddress = url === undefined ? undefined : byAddress.get(commentId(url));
+		const ofText = byText.size === 0 ? undefined : byText.get(normalText(comment.body ?? ""));
+		const proving = [...(atAddress ?? []), ...(ofText ?? [])].filter((id) => marks[i]!.has(id));
+		return proving.length === 1 ? intents[proving[0]!] : undefined;
+	});
+}
+
+/**
+ * The comments of `kind` #`number`, oldest first, each with the intent that posted it, if pi² did. One rule for every
+ * read of an item, its race check and a finish's admission, and the rule look() recovers a comment's write by. An intent
+ * posts one comment: the one provedBy names it for, at the address it recorded, or, with none recorded, the one comment
+ * whose text is exactly its own. Two or more such comments cannot be told apart, since a copy is as exact as the
+ * original (#1624): none of them is pi²'s, so none names a holder, releases, closes or is attributed. Each is the
+ * person's, with `copyOf` naming the intent for a take's race check alone.
+ */
+function parseComments(comments: GhComment[] | null | undefined, intents: Record<string, Intent>, kind: "issue" | "pull", number: number): Parsed[] {
+	const list = comments ?? [];
+	const posted = provedBy(list, intents, kind, number);
+	const found = new Map<Intent, number>();
+	for (const intent of posted) if (intent !== undefined) found.set(intent, (found.get(intent) ?? 0) + 1);
+	return list.map((comment, i) => {
+		const intent = posted[i];
+		if (intent === undefined || found.get(intent) === 1) return parseComment(comment, intent);
+		return { ...parseComment(comment, undefined), copyOf: intent };
+	});
 }
 
 const sameHolder = (a: Parsed["holder"], b: Parsed["holder"]) => a !== undefined && b !== undefined && a.agentId === b.agentId && a.conversationId === b.conversationId;
@@ -602,6 +664,68 @@ function heldAtClose(comments: Parsed[]): WorkItem["takenBy"] {
 	return holderOf(take);
 }
 
+const MARKERS = new RegExp(MARKER.source, "g");
+
+/** A recorded actor as the `Who` it names, or nothing for a shape that names none. */
+function whoOf(by: unknown): Who | undefined {
+	const one = by as Record<string, unknown> | null | undefined;
+	if (one?.kind === "person") return { kind: "person" };
+	if (one?.kind === "agent" && typeof one.agentId === "string" && one.agentId !== "" && Number.isSafeInteger(one.conversationId)) return { kind: "agent", agentId: one.agentId, conversationId: one.conversationId as number };
+	return undefined;
+}
+
+/** The marker in the place pi² puts its own, at the end of a text: the one plain() leaves out of what a person reads. */
+const TRAILING_MARKER = /<!-- pi2:([0-9a-f]{16}) -->\s*$/;
+
+/**
+ * Who filed issue #`number`, whose text is `body`, by pi²'s own record (#1624), and which marker an edit of it keeps:
+ * one rule for both, so that an edit never changes who the issue shows as filed by. A filing is a done `issue.create`
+ * intent of these records (this project's, or a checked list's ledger) whose marker the text carries and whose own
+ * answer named this very number. A marker alone proves nothing, since anyone can copy a text: one copied from another
+ * issue, a pull request's or a comment's intent, one still unresolved, and one with no record left (never kept, or
+ * trimmed since) are the person's, as an issue filed outside pi² is. Older records, from before a create kept its
+ * evidence, count by the number they answered. Every marker is weighed, not the first alone, so a genuine filing whose
+ * text quotes another marker ahead of its own is still its own.
+ *
+ * `marker` is the id an edit puts back at the end of the new text. With one filer, a marker of its filing: the one at
+ * the end if that is one, else the last. With none, or records that disagree about who filed this number (which name
+ * nobody), the marker at the end only if it is no filing of this number: kept where it was, it is text that proves
+ * nothing, as it did before the edit, and a quoted marker from earlier in the text is never moved there. A marker that
+ * is not in the text is never added, from this issue's records or another's.
+ */
+export function filingOf(body: string, number: number, intents: Record<string, Intent>): { by: Who; marker: string | undefined } {
+	const filings: { id: string; by: Who }[] = [];
+	for (const [, id] of body.matchAll(MARKERS)) {
+		const intent = Object.hasOwn(intents, id!) ? intents[id!] : undefined;
+		if (intent === undefined || intent.action !== "issue.create" || intent.state !== "done") continue;
+		const answered = (intent.result as { number?: unknown } | undefined)?.number;
+		if (typeof answered !== "number" || !Number.isSafeInteger(answered) || answered !== number) continue;
+		if (intent.created !== undefined && (intent.created.kind !== "issue" || intent.created.number !== answered)) continue;
+		const by = whoOf(intent.args.by);
+		if (by !== undefined) filings.push({ id: id!, by });
+	}
+	const trailing = TRAILING_MARKER.exec(body)?.[1];
+	const filers = new Set(filings.map(({ by }) => JSON.stringify(by)));
+	if (filers.size === 1) return { by: filings[0]!.by, marker: filings.some(({ id }) => id === trailing) ? trailing : filings.at(-1)!.id };
+	return { by: { kind: "person" }, marker: trailing !== undefined && !filings.some(({ id }) => id === trailing) ? trailing : undefined };
+}
+
+const filerOf = (issue: GhIssue, intents: Record<string, Intent>): Who => filingOf(issue.body ?? "", issue.number, intents).by;
+
+/**
+ * The text an edit of issue #`number` posts, whose text on GitHub is `body`; `text` the new text, or undefined when the
+ * edit gives none (a title alone), as workTransition tells them apart: blank is a text. With none, the text is the one
+ * on GitHub as it is, every marker where it was, so a title alone never changes who filed it, makes one of two filers
+ * that disagree the only one, or puts a marker in twice (#1624). With one, the line naming the agent that filed it and
+ * the marker of its filing (filingOf) are kept around the new text.
+ */
+export function editedIssueBody(body: string, number: number, intents: Record<string, Intent>, text: string | undefined): string {
+	if (text === undefined) return publicText(body);
+	const head = AGENT_LINE.exec(body)?.[0] ?? "";
+	const tail = filingOf(body, number, intents).marker;
+	return publicText(`${head}${text}${tail === undefined ? "" : `\n\n${marker(tail)}`}`);
+}
+
 /** An issue as a work item (3.11). */
 export function issueItem(issue: GhIssue, intents: Record<string, Intent>): WorkItem {
 	const labels = (issue.labels ?? []).map((label) => label.name);
@@ -610,10 +734,9 @@ export function issueItem(issue: GhIssue, intents: Record<string, Intent>): Work
 	const state: WorkState = closed
 		? reason === "NOT_PLANNED" || reason === "DUPLICATE" ? "dropped" : "done"
 		: labels.includes("in progress") ? "in_progress" : labels.includes("waiting") ? "waiting" : labels.includes("blocked") ? "blocked" : "open";
-	const comments = (issue.comments ?? []).map((comment) => parseComment(comment, intents));
+	const comments = parseComments(issue.comments, intents, "issue", issue.number);
 	const held = state === "in_progress" || state === "waiting" || state === "blocked";
 	const done = [...comments].reverse().find((comment) => comment.role === "done" || comment.text.startsWith("**Done.**"));
-	const filed = MARKER.exec(issue.body ?? "")?.[1];
 	const createdAt = time(issue.createdAt) ?? 0;
 	const closedHolder = state === "done" ? heldAtClose(comments) : null;
 	return {
@@ -627,7 +750,7 @@ export function issueItem(issue: GhIssue, intents: Record<string, Intent>): Work
 			.filter((comment) => !BOOKKEEPING.has(comment.role ?? "") && !(comment.role === undefined && comment.text.startsWith("**Done.**")))
 			.map((comment) => ({ at: comment.at, by: comment.by, text: comment.role === "wait" || comment.role === "block" ? comment.text.replace(/^\*\*(Waiting|Blocked):\*\*\s*/, "") : comment.text })),
 		result: state === "done" && done !== undefined ? done.text.replace(/^\*\*Done\.\*\*\s*/, "") || null : null,
-		filedBy: (filed === undefined ? undefined : (intents[filed]?.args.by as Who | undefined)) ?? { kind: "person" },
+		filedBy: filerOf(issue, intents),
 		createdAt,
 		updatedAt: time(issue.updatedAt) ?? createdAt,
 		closedAt: closed ? (time(issue.closedAt) ?? null) : null,
@@ -688,8 +811,7 @@ export function pullOf(pull: GhPull, intents: Record<string, Intent>, openedBy: 
 		checks: checksOf(pull.statusCheckRollup),
 		failingChecks: failingChecksOf(pull.statusCheckRollup),
 		mergeable: pull.mergeable === "MERGEABLE" ? "yes" : pull.mergeable === "CONFLICTING" ? "no" : "unknown",
-		findings: (pull.comments ?? [])
-			.map((comment) => parseComment(comment, intents))
+		findings: parseComments(pull.comments, intents, "pull", pull.number)
 			.filter((comment) => comment.role === "review" && comment.intent !== undefined)
 			// The finding's own words are the comment pi² posted without the verdict line it began with (#573).
 			.map((comment) => ({
@@ -2073,24 +2195,30 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 	if (isChecked(site)) await commit((tx) => still?.(tx) ?? checkedIntentIn(tx, site, intent.id));
 	const { repo, cwd } = journalCommand(site);
 	const args = intent.args;
-	const has = (body: string | undefined) => body?.includes(marker(intent.id)) === true;
 	switch (intent.action) {
-		case "issue.create": {
-			const recent = json<{ number: number; body?: string; url: string }[]>(await gh(["issue", "list", ...repo, "--state", "all", "--limit", "30", "--json", "number,body,url"], cwd));
-			const found = recent.find((issue) => has(issue.body));
-			return found === undefined ? undefined : { result: { number: found.number, url: found.url } };
+		case "issue.create":
+		case "pr.create": {
+			// The same one read each has always made, GitHub's newest first, with each one's title too.
+			const pull = intent.action === "pr.create";
+			const scope = pull ? ["pr", "list", ...repo, "--state", "all", "--head", String(args.head).replace(/^[^:]*:/, "")] : ["issue", "list", ...repo, "--state", "all"];
+			const listed = json<unknown>(await gh([...scope, "--limit", String(CREATE_LOOK_LIMIT), "--json", "number,title,body,url"], cwd));
+			const made = madeBy(intent, listed, pull ? "pull" : "issue", isChecked(site) ? site.repository : repositoryOf(site));
+			return made === undefined ? undefined : { result: made };
 		}
 		case "issue.comment":
 		case "pr.comment": {
-			const { comments } = json<{ comments?: GhComment[] }>(await gh([intent.action === "pr.comment" ? "pr" : "issue", "view", String(args.number), ...repo, "--json", "comments"], cwd));
-			const found = (comments ?? []).find((comment) => has(comment.body));
-			return found === undefined ? undefined : { result: { url: found.url ?? "" } };
-		}
-		case "pr.create": {
-			const branch = String(args.head).replace(/^[^:]*:/, "");
-			const pulls = json<{ number: number; body?: string; url: string }[]>(await gh(["pr", "list", ...repo, "--state", "all", "--head", branch, "--limit", "30", "--json", "number,body,url"], cwd));
-			const found = pulls.find((pull) => has(pull.body));
-			return found === undefined ? undefined : { result: { number: found.number, url: found.url } };
+			const kind = intent.action === "pr.comment" ? "pull" : "issue";
+			const { comments } = json<{ comments?: GhComment[] }>(await gh([kind === "pull" ? "pr" : "issue", "view", String(args.number), ...repo, "--json", "comments"], cwd));
+			// P1's proof, not the first marker (#1624): the comment at the address its write recorded, else the one comment
+			// on this item whose text is exactly its own. A quote, a changed text or two such comments prove nothing, so the
+			// write stays unresolved rather than being confirmed by another's comment; nothing is written again either way.
+			// Weighed against the whole ledger, as every read weighs it, so that the one comment it recovers is the one every
+			// read then calls pi²'s, whatever other markers that comment quotes ahead of its own.
+			const list = comments ?? [];
+			const proved = provedBy(list, { ...intentsOf(site), [intent.id]: intent }, kind, args.number as number);
+			const found = list.filter((_, i) => proved[i]?.id === intent.id);
+			const url = found.length === 1 ? found[0]!.url : undefined;
+			return typeof url === "string" && url !== "" ? { result: { url } } : undefined;
 		}
 		case "pr.edit": {
 			const now = json<{ title: string; body?: string }>(await gh(["pr", "view", String(args.number), ...repo, "--json", "title,body"], cwd));
@@ -2123,6 +2251,56 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 	}
 }
 
+/**
+ * How many items a create's look reads, GitHub's newest first: the one read it has always made, and its cap. A reply of
+ * this many or more may have left the original out, so it proves nothing (#1624).
+ */
+const CREATE_LOOK_LIMIT = 30;
+
+/** An issue's or a pull request's address on github.com, as GitHub gives it: its owner, name, kind and number, or null. */
+function itemAddress(url: string): { owner: string; name: string; kind: "issue" | "pull"; number: number } | null {
+	const link = URL.parse(url);
+	const path = link?.origin === "https://github.com" && link.search === "" && link.hash === "" ? /^\/([^/]+)\/([^/]+)\/(issues|pull)\/([1-9]\d*)$/.exec(link.pathname) : null;
+	return path === null ? null : { owner: path[1]!, name: path[2]!, kind: path[3] === "issues" ? "issue" : "pull", number: Number(path[4]) };
+}
+
+/**
+ * What create `intent` made, among `listed`, the newest issues of the repository or pull requests of its head (#1624): the
+ * one item whose title and text are exactly the ones it sent, marker and all, at a valid address of that kind and number,
+ * and the first item to carry its marker, since the marker is new to GitHub with the create and anything quoting or
+ * copying it comes later. Two exact items cannot be told apart, as two exact comments cannot (P1), and an earlier item
+ * carrying the marker with other words may be the original changed since, its exact twin a copy: either way nothing is
+ * found, so the create stays unresolved and is not made again. Only a whole reply is weighed: every item of it a
+ * well-formed item of `repository` and `kind`, its number its address's and no other's, so that a malformed or foreign
+ * row can neither hide a carrier nor stand for one. And only a partial one: the look reads at most `CREATE_LOOK_LIMIT`
+ * items, and an item it did not read is not absent, so a full reply, whatever its items' times, leaves the create
+ * unresolved too (a busy repository's interrupted create may then need settling by hand). A repository renamed since
+ * pi² recorded its name answers with the new one, and is unresolved the same way.
+ */
+function madeBy(intent: Intent, listed: unknown, kind: "issue" | "pull", repository: Repository): { number: number; url: string } | undefined {
+	const { title, body } = intent.args;
+	const mark = marker(intent.id);
+	if (!Array.isArray(listed) || listed.length >= CREATE_LOOK_LIMIT || typeof title !== "string" || typeof body !== "string" || !body.includes(mark)) return undefined;
+	type Item = { number: number; title: string; body: string; url: string };
+	const numbers = new Set<number>();
+	for (const item of listed as unknown[]) {
+		const row = (typeof item === "object" && item !== null ? item : {}) as Partial<Record<keyof Item, unknown>>;
+		const { number, url } = row;
+		if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 || numbers.has(number)) return undefined;
+		if (typeof row.title !== "string" || typeof row.body !== "string" || typeof url !== "string") return undefined;
+		const address = itemAddress(url);
+		if (address === null || address.kind !== kind || address.number !== number || !sameRepository({ owner: address.owner, name: address.name }, repository)) return undefined;
+		numbers.add(number);
+	}
+	const items = listed as Item[];
+	const carrying = items.filter((item) => item.body.includes(mark));
+	const exact = carrying.filter((item) => item.title.trim() === title.trim() && normalText(item.body) === normalText(body));
+	if (exact.length !== 1) return undefined;
+	const found = exact[0]!;
+	if (carrying.some((item) => item.number < found.number)) return undefined;
+	return { number: found.number, url: found.url };
+}
+
 const CREATED_KIND: Partial<Record<WriteKind, CreatedEvidence["kind"]>> = { "issue.create": "issue", "pr.create": "pull" };
 
 /**
@@ -2137,10 +2315,9 @@ function directEvidence(site: JournalSite, intent: Intent, result: unknown): Cre
 		: by?.kind === "agent" && typeof by.agentId === "string" && by.agentId !== "" && Number.isSafeInteger(by.conversationId) ? "agent" : undefined;
 	const { number, url } = (result ?? {}) as { number?: unknown; url?: unknown };
 	if (author === undefined || typeof url !== "string" || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) return undefined;
-	const link = URL.parse(url);
-	const path = link?.origin === "https://github.com" && link.search === "" && link.hash === "" ? /^\/([^/]+)\/([^/]+)\/(issues|pull)\/([1-9]\d*)$/.exec(link.pathname) : null;
-	if (path === null || path[3] !== (kind === "issue" ? "issues" : "pull") || Number(path[4]) !== number) return undefined;
-	if (!sameRepository({ owner: path[1]!, name: path[2]! }, site.repository)) return undefined;
+	const address = itemAddress(url);
+	if (address === null || address.kind !== kind || address.number !== number) return undefined;
+	if (!sameRepository({ owner: address.owner, name: address.name }, site.repository)) return undefined;
 	return { repository: copy(site.repository), kind, number, author };
 }
 
@@ -2567,11 +2744,11 @@ function beforeFinish(site: JournalSite, issue: GhIssue, by: Who, call: Call, in
 	const own = (intent: Intent | undefined) => intent !== undefined && (intent.state === "done" || intent.state === "pending") && intent.args.call === keys.call && intent.args.number === issue.number;
 	if (!own(done) || done?.action !== "issue.comment" || done.args.role !== "done" || by.kind !== "agent" || writer?.kind !== "agent" || writer.agentId !== by.agentId || writer.conversationId !== by.conversationId) return issueItem(issue, intents);
 	const comments = issue.comments ?? [];
-	const index = comments.findIndex((comment) => MARKER.exec(comment.body ?? "")?.[1] === done.id && comment.body === done.args.body);
-	if (index < 0 || comments.slice(index + 1).some((comment) => {
-		const { role, text } = parseComment(comment, intents);
-		return role === "take" || role === "release" || role === "done" || role === "dropped" || text.startsWith("**Done.**");
-	})) return issueItem(issue, intents);
+	// Its own Done is found as every read finds pi²'s comments (#1624), and only with the text it posted: one changed
+	// since, even at the same address, is not left out to admit the finish.
+	const parsed = parseComments(comments, intents, "issue", issue.number);
+	const index = parsed.findIndex((comment, i) => comment.intent?.id === done.id && comments[i]!.body === done.args.body);
+	if (index < 0 || parsed.slice(index + 1).some(({ role, text }) => role === "take" || role === "release" || role === "done" || role === "dropped" || text.startsWith("**Done.**"))) return issueItem(issue, intents);
 	const withoutDone = { ...issue, comments: comments.filter((_, i) => i !== index) };
 	const labels = issue.labels ?? [];
 	const removed = intents[keys.step("labels:done:undefined")];
@@ -2746,12 +2923,30 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			claim = intentsOf(project)[claimKey]!;
 			// Two takes at once: the earlier "Taken by" of another holder stands, and this one lets go.
 			const fresh = await viewIssue(project, number!);
-			const comments = (fresh.comments ?? []).map((one) => parseComment(one, intentsOf(project)));
-			const mine = comments.findIndex((one) => one.intent?.id === claimKey);
-			// Read back before GitHub lists its own comment, the claim counts as made now.
-			const upTo = mine === -1 ? [...comments, { at: Date.now(), url: "", by, role: "take", text: "", holder: claim.args.holder as Parsed["holder"], intent: claim }] : comments.slice(0, mine + 1);
-			const held = holding(standing(upTo));
-			const rival = held !== undefined && !sameHolder(held.holder, claim.args.holder as Parsed["holder"]) ? held : undefined;
+			const parsed = parseComments(fresh.comments, intentsOf(project), "issue", number!);
+			const now = Date.now();
+			const rivalIn = (comments: Parsed[]) => {
+				const mine = comments.findIndex((one) => one.intent?.id === claimKey);
+				// Read back before GitHub lists its own comment, the claim counts as made now.
+				const upTo = mine === -1 ? [...comments, { at: now, url: "", by, role: "take", text: "", holder: claim.args.holder as Parsed["holder"], intent: claim }] : comments.slice(0, mine + 1);
+				const held = holding(standing(upTo));
+				return held !== undefined && !sameHolder(held.holder, claim.args.holder as Parsed["holder"]) ? held : undefined;
+			};
+			// A take whose comment has exact copies names no holder at any read, yet may be another take still on its way
+			// (#1624). A second check alone weighs the first of them, the original, as that take, so that this one gives way to
+			// it rather than both holding. It only adds a rival to the ordinary check's, never clears one: weighed, it can make
+			// a later take give way to it and so stop standing in this one's way. A release or a close that cannot be told
+			// from its copies is not weighed, which can only keep a take standing.
+			let rival = rivalIn(parsed);
+			if (rival === undefined) {
+				const firsts = new Set<Intent>();
+				const comments = parsed.map((one, i) => {
+					if (one.copyOf?.args.role !== "take" || firsts.has(one.copyOf)) return one;
+					firsts.add(one.copyOf);
+					return parseComment(fresh.comments![i]!, one.copyOf);
+				});
+				if (firsts.size > 0) rival = rivalIn(comments);
+			}
 			if (rival !== undefined) {
 				await comment("lost", "release", `Released: ${names(holder.agentId)} did not take it after all.`, { holder: claim.args.holder });
 				readSoon(project);
@@ -2820,11 +3015,10 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			await comment("note", "note", text ?? "");
 			break;
 		case "edit": {
-			// The text keeps the line and the marker pi² filed it with, so who filed it is still known.
+			// The text keeps the line and the marker pi² filed it with, so who filed it is still known: the marker of the
+			// filing its listing shows, never the first in the text, which may be a quote; a title alone keeps it whole (#1624).
 			const body = issue?.body ?? "";
-			const head = AGENT_LINE.exec(body)?.[0] ?? "";
-			const tail = MARKER.exec(body)?.[0];
-			const edited = publicText(`${head}${after.text}${tail === undefined ? "" : `\n\n${tail}`}`);
+			const edited = editedIssueBody(body, number!, beforeIntent, text === undefined ? undefined : after.text);
 			const title = publicText(after.title);
 			if (title !== before!.title || edited !== body) await write(project, step("edit"), "issue.edit", { ...base, number, title, body: edited, summary: `editing #${number}` }, checkIntent);
 			break;
@@ -2987,6 +3181,56 @@ const closes = (number: number, text: string) => closingPhrases(text).some((one)
 const closingWarning = ({ issue, words }: { issue: number; words: string }) =>
 	`GitHub will close #${issue} when this merges, because the text says "${words}". If that is not meant, reword it and use update_pull_request.`;
 
+/** A whole positive number, as a record keeps one: "7" is not 7. */
+const wholeNumber = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+/**
+ * What pi²'s own records of this project say about pull request `number`, whose text is `body` (#1624): who opened it,
+ * and which of the markers in its text is the one it was opened with, never a marker it merely quotes.
+ *
+ * The opening is a done `pr.create` intent of this project's ledger whose own answer named this very number: one still
+ * pending, unknown or failed, or one that opened another pull request, proves nothing, whatever its marker says or
+ * wherever it sits in the text. An address the answer gave must be a pull request of that number in this ledger's
+ * repository, and direct evidence it kept must name the same; an older record that kept no address counts by its number
+ * alone. One whose address is malformed, or names another kind, number or evidence, proves nothing. One naming that
+ * number in another repository may be the same pull request answered under a name GitHub has since given it, or kept
+ * from before (a rename): it counts only beside a stored opener, written from the same answer, never alone. Its marker
+ * counts only while the text still carries it. The stored opener (`openedBy`) proves who opened it
+ * by itself, as for an older opening whose intent has since been let go: its marker is then the one marker in the text
+ * that no record of the ledger claims for anything else; with two or more such, which is its own cannot be told, so the
+ * text is left alone though the title may change. Two openings, or an opener the opening does not name, are records that
+ * disagree: they name nobody. A marker copied from outside this Mac's records, the original taken off, can still pass
+ * for an old opening's own here: it is only kept text then, since the stored opener alone said who may.
+ */
+function openingOf(entry: GithubEntry | undefined, site: JournalSite, body: string, number: number):
+	{ kind: "none" } | { kind: "disagree" } | { kind: "gone" } | { kind: "opened"; openedBy: number; opening?: Intent; mark?: string } {
+	if (entry === undefined) return { kind: "none" };
+	const kept = Object.hasOwn(entry.openedBy, String(number)) ? entry.openedBy[String(number)] : undefined;
+	const stored = kept !== undefined && acceptsOrigin(site, kept.origin) && wholeNumber(kept.conversationId) ? kept.conversationId : undefined;
+	const openings = Object.values(entry.intents).filter((intent) => {
+		if (!acceptsOrigin(site, intent.origin) || intent.action !== "pr.create" || intent.state !== "done" || !wholeNumber(intent.args.openedBy)) return false;
+		const answered = (intent.result ?? {}) as { number?: unknown; url?: unknown };
+		if (answered.number !== number) return false;
+		const created = intent.created;
+		if (created !== undefined && (created.kind !== "pull" || created.number !== number || !sameRepository(created.repository, entry.repository))) return false;
+		// An older record kept no address: its number is its answer. One it kept, whatever it is, is weighed.
+		if (answered.url === undefined) return true;
+		const address = typeof answered.url === "string" ? itemAddress(answered.url) : null;
+		if (address === null || address.kind !== "pull" || address.number !== number) return false;
+		return sameRepository({ owner: address.owner, name: address.name }, entry.repository) || stored !== undefined;
+	});
+	const openers = new Set([...openings.map((intent) => intent.args.openedBy as number), ...(stored === undefined ? [] : [stored])]);
+	if (openings.length > 1 || openers.size > 1) return { kind: "disagree" };
+	const openedBy = [...openers][0];
+	if (openedBy === undefined) return { kind: "none" };
+	const carried = [...new Set(Array.from(body.matchAll(MARKERS), (found) => found[1]!))];
+	const opening = openings[0];
+	if (opening !== undefined) return carried.includes(opening.id) ? { kind: "opened", openedBy, opening, mark: marker(opening.id) } : { kind: "gone" };
+	const unclaimed = carried.filter((id) => !Object.hasOwn(entry.intents, id));
+	if (unclaimed.length === 0) return { kind: "gone" };
+	return { kind: "opened", openedBy, ...(unclaimed.length === 1 ? { mark: marker(unclaimed[0]!) } : {}) };
+}
+
 /**
  * Replace the text (and the title, if given) of open pull request `number`, which this project's tool opened (#823),
  * putting back what opening added: the line naming its agent, each issue it closed, and its marker, as they were. Only
@@ -2998,18 +3242,22 @@ async function updatePull(project: Project, number: number, by: Who, args: Recor
 	if (given === undefined && retitled === "") throw new Error("Give the pull request's new text, in text or text_file, or a new title.");
 	const pr = await viewPull(project, number);
 	const body = pr.body ?? "";
-	const tail = MARKER.exec(body);
-	if (tail === null) throw new Error(`Pull request #${number} was not opened with the work tool: its text has no pi² marker, so there is nothing of the tool's to keep. Edit it on GitHub, or with gh pr edit.`);
+	if (!MARKER.test(body)) throw new Error(`Pull request #${number} was not opened with the work tool: its text has no pi² marker, so there is nothing of the tool's to keep. Edit it on GitHub, or with gh pr edit.`);
 	await readMirror();
-	const entry = matchedEntry(mirror, project);
-	const opening = intentOf(entry, project, tail[1]!);
-	const opener = entry?.openedBy[String(number)];
-	const openedBy = (opener?.origin === undefined ? opener?.conversationId : undefined) ?? (opening?.action === "pr.create" && typeof opening.args.openedBy === "number" ? opening.args.openedBy : undefined);
-	if (openedBy === undefined) throw new Error(`Pull request #${number} was not opened by this project's work tool: pi² has no record of it, so update_pull_request leaves it alone. Edit it on GitHub, or with gh pr edit.`);
+	// Which marker is its own, and who opened it, from this project's records of this very pull request (#1624): never
+	// the first marker in the text, which may be one it quotes, nor an opening of another number.
+	const found = openingOf(matchedEntry(mirror, project), project, body, number);
+	if (found.kind === "none") throw new Error(`Pull request #${number} was not opened by this project's work tool: pi² has no record of it, so update_pull_request leaves it alone. Edit it on GitHub, or with gh pr edit.`);
+	if (found.kind === "disagree") throw new Error(`pi²'s records disagree about who opened pull request #${number}, so update_pull_request leaves it alone. Edit it on GitHub, or with gh pr edit.`);
+	if (found.kind === "gone") throw new Error(`Pull request #${number}'s text no longer has the marker pi² opened it with, only markers of something else, so update_pull_request leaves it alone. Edit it on GitHub, or with gh pr edit.`);
+	const { openedBy, opening, mark } = found;
 	const state = pr.state.toUpperCase();
 	if (state === "MERGED" || state === "CLOSED") throw new Error(`Pull request #${number} is ${state.toLowerCase()}, so its text stays as it is.`);
 	if (!orchestrates(project, by) && !(by.kind === "agent" && by.conversationId === openedBy)) {
 		throw new Error(`Only conversation ${openedBy}, which opened pull request #${number}, or the orchestrator can update it. Tell the orchestrator in your report.`);
+	}
+	if (given !== undefined && mark === undefined) {
+		throw new Error(`pi² cannot tell which marker in pull request #${number}'s text is the one it was opened with, so nothing was changed. Ask for a new title alone to change only its title; edit its text on GitHub, or with gh pr edit.`);
 	}
 
 	const title = retitled === "" ? pr.title : publicText(retitled);
@@ -3034,7 +3282,7 @@ async function updatePull(project: Project, number: number, by: Who, args: Recor
 			kept.push(`Fixes #${issue}`);
 		}
 		kept.push("pi²'s marker");
-		edited = publicText(`${head}${said}\n\n${tail[0]}`);
+		edited = publicText(`${head}${said}\n\n${mark!}`);
 	}
 	if (title === pr.title && edited === body) return { text: `Pull request #${number} “${title}” already says that: nothing changed.`, title };
 	await write(project, key, "pr.edit", { call, by, number, role: "update_pull_request", title, body: edited, summary: `updating pull request #${number}` }, check);

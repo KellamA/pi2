@@ -1260,7 +1260,11 @@ function projectNeedItems(framing?: AskedInBy, doc = current, inbox = wired?.inb
 		const { id, projectId, conversationId, callId: _, createdAt, ...rest } = need;
 		// Earlier confirmations are private to the card handler; only the reading now asking is on the wire.
 		if (rest.kind === "limit") delete rest.confirmed;
-		return { ...base(id, conversationId, projectId, false, createdAt), ...rest } as NeedItem;
+		const frame = base(id, conversationId, projectId, false, createdAt);
+		// A limit on a team's own list is a device's to see only in its own stored project (`deviceSeesNeedIn`). A damaged card
+		// with none borrows no conversation's project, so the projection and the pushes leave out what claim answers as gone.
+		if ((projectId as unknown) == null && teamListOf(need) !== undefined) frame.projectId = null;
+		return { ...frame, ...rest } as NeedItem;
 	});
 	return [...waiting, ...stored].sort(oldestFirst);
 }
@@ -1555,11 +1559,17 @@ function deviceProofOf(client: Client): NeedDeviceProof {
  * is not seen. Every other card is sent whole, its `askedIn` aside, and so is seen.
  */
 export async function deviceSeesNeedIn(tx: Tx, need: Readonly<AnyStoredNeed>): Promise<boolean> {
-	if (need.kind !== "limit") return true;
+	const list = teamListOf(need);
+	if (list === undefined) return true;
+	return typeof need.projectId === "string" && await deviceSeesWorkListIn(tx, need.projectId, list);
+}
+
+/** The team's own list (`pi2:t-…`) a limit card's start is held on, if it is one. */
+function teamListOf(need: Readonly<AnyStoredNeed>): string | undefined {
+	if (need.kind !== "limit") return undefined;
 	const start: unknown = need.start;
 	const list = typeof start === "object" && start !== null && !Array.isArray(start) ? (start as { list?: unknown }).list : undefined;
-	if (typeof list !== "string" || !list.startsWith("pi2:t-")) return true;
-	return typeof need.projectId === "string" && await deviceSeesWorkListIn(tx, need.projectId, list);
+	return typeof list === "string" && list.startsWith("pi2:t-") ? list : undefined;
 }
 
 /** Whether project `id` exists, is not deleted, and (unless `archived` allows it) is not archived. */

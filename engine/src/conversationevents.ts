@@ -24,13 +24,13 @@ import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
 import { isLegacySideChat, modelShown, noModelWords, UNKNOWN_DEVICE_CONVERSATION } from "./sidechat.ts";
 import { agentOf, type Meta, type ModelRef } from "./state.ts";
-import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, textOf, toItem, wakeLabel, withOutsideText } from "./transcript.ts";
+import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, teamWakeContext, teamWakeItems, textOf, toItem, wakeLabel, withOutsideText, withTeamWake } from "./transcript.ts";
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
 import { points, versionsAllowed } from "./versions.ts";
 import { WAKE_ENTRY } from "./wakes.ts";
 import { type OutsideCallLookup, outsideCallsReader } from "./watchers.ts";
 import { mayAnswer } from "./mayanswer.ts";
-import { withoutEntryParts } from "./remote.ts";
+import { type EntryWakeContext, withEntryContext, withoutEntryParts } from "./remote.ts";
 import { setupMarkdown } from "./worktrees.ts";
 
 // What this file uses of the running engine, handed over by main.ts once it has them (`wireConversationEvents`).
@@ -178,16 +178,17 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	// (remote.ts's `forDevice`). Where the app check is asked for an entry this connection is sent, and answers that it is
 	// the app's, everything it was sent of the conversation is sent again, whole, once (`sendAgain`).
 	let sentAgain = false;
+	const askAgain = (asked: Promise<boolean>) => {
+		if (sentAgain) return;
+		sentAgain = true;
+		asked
+			.then((app) => (app && client.subscriptions.get(id) === subscription && !client.socket.destroyed ? sendAgain() : undefined))
+			.catch((error) => log("could not send conversation", id, "again whole:", error instanceof Error ? error.message : error));
+	};
 	const itemOf = (entry: EntryRecord) => {
 		const item = toItem(entry);
 		if (item === undefined || client.device !== undefined) return item;
-		return slotsFor(client, item, (asked) => {
-			if (sentAgain) return;
-			sentAgain = true;
-			asked
-				.then((app) => (app && client.subscriptions.get(id) === subscription && !client.socket.destroyed ? sendAgain() : undefined))
-				.catch((error) => log("could not send conversation", id, "again whole:", error instanceof Error ? error.message : error));
-		});
+		return slotsFor(client, item, askAgain);
 	};
 	/** The oldest entry a read of older entries sent of this list (`readOlder`), which `sendAgain` sends again down to. */
 	let oldestRead: number | undefined;
@@ -225,16 +226,44 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	const entriesById = (entries: readonly EntryRecord[]): Entries => new Map(entries.map((entry) => [Number(entry.id), entry]));
 	// Only the items already chosen for this page are looked up and decorated. The original items and their JSON
 	// continue to determine its boundaries, including the boundaries a device can observe before slot projection.
-	const markPage = (items: Item[], entries?: Entries): Item[] | Promise<Item[]> => {
-		if (outside === undefined || entries === undefined) return items;
+	// Every page's entries are kept whether or not outside text is read: a device's for the wake context below, a local
+	// connection's for the team items a wake gave, which the Mac's own app alone is sent.
+	const device = client.device !== undefined;
+	/**
+	 * A local connection's page as it is sent (#1382): each wake with the team items it gave (transcript.ts's
+	 * `withTeamWake`) where the connection is known to be the app's; else the page as it is, the old wake line. While the
+	 * app check is still asked, that is sent, and the conversation again whole once it says the app's (`askAgain`).
+	 */
+	const forApp = (page: Item[], raw: EntryRecord[], shown: number): Item[] => {
+		const teamed = page.map((item, index) => withTeamWake(raw[index]!, item, shown));
+		if (teamed.every((item, index) => item === page[index])) return page;
+		const verdict = slotVerdict(client);
+		if (verdict.known === true) return teamed;
+		if (verdict.known === undefined) askAgain(verdict.asked);
+		return page;
+	};
+	const markPage = (items: Item[], entries: Entries | undefined, shown: number): Item[] | Promise<Item[]> => {
+		if (entries === undefined) return items;
 		const raw = items.map(({ id }) => entries.get(id)!);
+		// A device's page alone: the wake each item is, proven from its committed entry and the conversation shown
+		// (`shown`, the view's own, not the feed's id), for the projection of `data.items[].team` (remote.ts), which takes
+		// it off again before anything is sent. The team items that wake gave (#1382 P7c2, `teamWakeItems`) ride inside the
+		// context as the candidates of that projection, never on the entry the page holds. A copy of an item that has one;
+		// every other item as it is.
+		const proven = (entry: EntryRecord): EntryWakeContext | undefined => {
+			const context = teamWakeContext(entry, shown);
+			return context === undefined ? undefined : { ...context, items: teamWakeItems(entry, shown) ?? [] };
+		};
+		const placed = (page: Item[]) => page.map((item, index) => withEntryContext(item, proven(raw[index]!)));
+		if (outside === undefined) return device ? placed(items) : forApp(items, raw, shown);
 		const mark = (calls?: OutsideCallLookup) => {
-			const device = client.device !== undefined;
 			const marked = items.map((item, index) => withOutsideText(raw[index]!, item, device, calls));
-			if (device || marked.every((item, index) => item === items[index])) return marked;
+			if (device) return placed(marked);
+			if (marked.every((item, index) => item === items[index])) return forApp(marked, raw, shown);
 			const verdict = slotVerdict(client);
-			if (verdict.known !== undefined) return verdict.known ? marked : items;
-			return verdict.asked.then((app) => app ? marked : items);
+			if (verdict.known !== undefined) return forApp(verdict.known ? marked : items, raw, shown);
+			// Answered by now, so the team items are decided by the same verdict, never asked again.
+			return verdict.asked.then((app) => forApp(app ? marked : items, raw, shown));
 		};
 		const read = outside(raw);
 		return read === undefined ? mark() : read.then(mark);
@@ -242,6 +271,8 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	/** The entries of the list sent last that the app has still to be sent, oldest first, and their JSON. */
 	let older: Item[] = [];
 	let olderEntries: Entries | undefined;
+	/** The conversation shown whose list `older` is of, for its pages' wake context. */
+	let olderShown = 0;
 	let olderJSON = new ItemJSON<Item>();
 	let sending: NodeJS.Immediate | undefined;
 	const sendOlder = () => {
@@ -261,7 +292,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 				}
 				sendOlder();
 			};
-			const part = markPage(older.slice(start), olderEntries);
+			const part = markPage(older.slice(start), olderEntries, olderShown);
 			if (part instanceof Promise) void part.then(deliver).catch((error) => {
 				sending = undefined;
 				log("could not send older conversation entries", id, error instanceof Error ? error.message : "");
@@ -278,7 +309,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		if (shown.entries.length > 0 || forceReset) lastSent = shown.entries.at(-1)?.id;
 		const items = fresh.map(itemOf).filter((item) => item !== undefined);
 		const state = stateOf(shown, library.conversations[String(id)]);
-		const entries = outside === undefined ? undefined : entriesById(fresh);
+		const entries = entriesById(fresh);
 		const split = reset && newestFirst;
 		const json = split ? new ItemJSON<Item>() : undefined;
 		const resetList = () => { below = shown.before; lists++; };
@@ -300,10 +331,11 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 			olderJSON = json;
 			older = rest;
 			olderEntries = rest.length > 0 ? entries : undefined;
+			olderShown = Number(shown.conversation.id);
 			if (!client.socket.destroyed) client.socket.write(`${json.line({ event: "conversation", id, reset, state, earlier: rest.length, more: below !== undefined }, page)}\n`);
 			sendOlder();
 		};
-		const page = markPage(split ? items.slice(start) : items, entries);
+		const page = markPage(split ? items.slice(start) : items, entries, Number(shown.conversation.id));
 		if (page instanceof Promise) return page.then(deliver);
 		deliver(page);
 	};
@@ -333,10 +365,10 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		if (from === undefined || conv === undefined) return { more: false };
 		const list = lists;
 		const json = new ItemJSON<Item>();
-		const entries = outside === undefined ? undefined : new Map<number, EntryRecord>();
+		const entries = new Map<number, EntryRecord>();
 		const read = olderPart(
 			(cursor) => conv.entries({ maxEntryId: from, order: "descending" }, 100, cursor as never, context),
-			entries === undefined ? itemOf : (entry) => {
+			(entry) => {
 				const item = itemOf(entry);
 				if (item !== undefined) entries.set(item.id, entry);
 				return item;
@@ -350,7 +382,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 			const current = () => list === lists && client.subscriptions.get(id) === subscription;
 			// Started over meanwhile, or closed: the new list says what is older than it.
 			if (!current()) return { more: below !== undefined };
-			const marked = markPage(part.items, entries);
+			const marked = markPage(part.items, entries, Number(conv.id));
 			let items: Item[];
 			if (marked instanceof Promise) {
 				reading = marked;

@@ -2068,6 +2068,50 @@ try {
 	});
 	step("an old widening Undo card cannot replay an Undo already taken, even after the setting returns to its before-value");
 
+	// The actual watcher feature (piece 11), registered once in FEATURES and not taken out here as the two fixtures below
+	// take it out, on this engine with the preview on (#1381). No kind registered yet supplies a find, so the lead's current
+	// conversation is marked as given outside text in the store, with the engine stopped (15.9, reason 3): no tool server,
+	// wake-up or provider is reached. The scripted demo model answers.
+	await stop(running);
+	client.close();
+	const marked = JSON.parse(storedText("pi2.teams")!);
+	Object.assign(marked.projects[made.id].teams[web], { conversation: ofLead, outsideTextIn: [ofLead] });
+	assert.equal(marked.preview.on, true);
+	storeTeams(marked);
+	client = await startAgain();
+	const OUTSIDE = "This conversation has already received text from outside the project.";
+	const watcherRow = await client.until("the watcher's row", () => client.events.teams.projects[made.id]?.teams[0]?.watcher ?? undefined);
+	assert.deepEqual(watcherRow, { why: [OUTSIDE] }, "the row says why, in piece 11's fixed words");
+	assert.deepEqual((await client.call("teams.list")).projects[made.id].teams[0].watcher, { why: [OUTSIDE] });
+	await client.call("conversation.open", { id: ofLead });
+	const watcherTools = (JSON.parse((await client.told(ofLead)).full.slice(5)).tools as any[]).map((tool) => tool.name);
+	assert.ok(watcherTools.includes("propose"), watcherTools.join(" "));
+	assert.deepEqual(watcherTools.filter((name) => !["work", "propose", "team", "needs_you"].includes(name)), [], "the allow-list alone: no shell, files or other tool");
+	const FORK_HELD = "This conversation holds text from outside the project, so it cannot be forked: a fork would read it with tools.";
+	const lastOf = (id: number) => client.conversations.get(id).items.at(-1).id;
+	const libraryBefore = storedText("pi2.library");
+	await assert.rejects(client.call("conversation.fork", { id: ofLead, entryId: lastOf(ofLead) }), { message: FORK_HELD });
+	assert.equal(storedText("pi2.library"), libraryBefore, "stored data: no fork made");
+	// The flat control: the orchestrator's conversation, of no team, offered as before and forked as before.
+	await client.call("conversation.open", { id: made.conversation });
+	const flatTools = (JSON.parse((await client.told(made.conversation)).full.slice(5)).tools as any[]).map((tool) => tool.name);
+	assert.ok(!flatTools.includes("propose") && flatTools.length > 4, flatTools.join(" "));
+	assert.equal(typeof (await client.call("conversation.fork", { id: made.conversation, entryId: lastOf(made.conversation) })).id, "number");
+	step("in a real engine, the preview on: the registered watcher feature makes a marked lead's conversation a watcher, offers it the allow-list alone and refuses its fork; the orchestrator's conversation as before");
+
+	// The same documents with the preview off: nothing of the watcher shown, its conversation still held, the flat one not.
+	await stop(running);
+	client.close();
+	storeTeams({ ...marked, preview: { on: false, at: marked.preview.at } });
+	client = await startAgain();
+	assert.deepEqual(client.events.teams, { event: "teams", preview: false, projects: {} }, "wire data: nothing of the watcher");
+	assert.deepEqual(await client.call("teams.list"), { preview: false, projects: {} });
+	await client.call("conversation.open", { id: ofLead });
+	await client.call("conversation.open", { id: made.conversation });
+	await assert.rejects(client.call("conversation.fork", { id: ofLead, entryId: lastOf(ofLead) }), { message: "Teams are off. Turn on the teams preview to write to this conversation." });
+	assert.equal(typeof (await client.call("conversation.fork", { id: made.conversation, entryId: lastOf(made.conversation) })).id, "number");
+	step("the preview off: the event and list show nothing of the watcher; its retained conversation is still not forked, the orchestrator's is");
+
 	// A stored team that cannot be read (a restored or damaged document: its switches left out), the preview off.
 	await stop(running);
 	client.close();

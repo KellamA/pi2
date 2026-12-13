@@ -1,7 +1,7 @@
 // The team tool, hand-off store and teams event parts (docs/projects.md 15.3–15.5).
 import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import { defineDoc, defineTool, type Harness, type TaskId, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
+import { defineDoc, defineTool, type Harness, type Observation, type TaskId, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
 import { isPutAway } from "./archive.ts";
 import { maskKeys } from "./devices.ts";
@@ -9,8 +9,10 @@ import type { Engine, Feature } from "./features.ts";
 import { Needs, type NeedsDoc } from "./needs.ts";
 import { checkSwitchIn, PERMISSION_CHANGED, Projects, requireSwitch, type SwitchAsk, switchSiteIn } from "./projects.ts";
 import { Agents, Library, runsAs } from "./state.ts";
-import { aboveOf, deviceSees, directlyUnder, isWatcher, listNow, listOwner, listsOf, parseRef, pathOf, resolveItem, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, wireTeamsPart, wireTeamsReport, type DeviceTarget, type Team, type WorkRef } from "./teams.ts";
-import { Wakes } from "./wakes.ts";
+import { aboveOf, addTeamNews, deviceSees, directlyUnder, isWatcher, listNow, listOwner, listsOf, parseRef, pathOf, resolveItem, storedProjectTeamsIn, storedTeamIn, teamName, teamOf, teamOfConversation, teamsOn, teamsUnder, wireTeamsPart, wireTeamsReport, type DeviceTarget, type Team, type WorkRef } from "./teams.ts";
+import { teamArrival } from "./teamwake.ts";
+import { wakeTargetIn } from "./wakeadmission.ts";
+import { arriveIn, arrivedIn, Wakes } from "./wakes.ts";
 
 export type Handoff = {
 	id: string;
@@ -78,6 +80,16 @@ export type TeamEventRows<T> = { rows: T[]; omitted: number };
 type DeviceSees = (target: DeviceTarget) => boolean;
 let committedHandoffs: (() => Readonly<HandoffsDoc> | undefined) | undefined;
 
+/**
+ * The transcript projections' read of the hand-offs: the document as memory adopted its newest commit, never older than
+ * any entry a device is being sent (`teamTool`'s `follow`), or undefined while that cannot be shown: before the feature
+ * follows the document, after it stopped, and while the document is absent. For a device's projection of an entry only,
+ * never for authority: a `team` result's `details` and a wake's `data.items[].team` (remote.ts's registrations).
+ */
+export function publishedHandoffs(): Readonly<HandoffsDoc> | undefined {
+	return committedHandoffs?.();
+}
+
 function isMessageId(id: unknown): id is string {
 	return typeof id === "string" && /^m[1-9][0-9]{0,15}$/u.test(id) && Number.isSafeInteger(Number(id.slice(1)));
 }
@@ -88,7 +100,7 @@ export function teamResultDetailsForDevice(value: unknown, sees: DeviceSees): Te
 	const { handoff, message } = value as Record<string, unknown>;
 	if (typeof handoff !== "string" || !/^h[1-9][0-9]{0,14}$/u.test(handoff) ||
 		!isMessageId(message) || Number(message.slice(1)) > MAX_OPENING_MESSAGE) return undefined;
-	const doc = committedHandoffs?.();
+	const doc = publishedHandoffs();
 	const row = doc?.handoffs?.[handoff], opener = doc?.messages?.[message];
 	if (row?.id !== handoff || !Array.isArray(row.thread) || row.thread[0] !== message ||
 		opener?.id !== message || opener.handoff !== row.id || !sees({ team: row.from }) || !sees({ team: row.to })) return undefined;
@@ -439,6 +451,8 @@ export type TeamWriteSite = Pick<SwitchAsk, "conversationId" | "callId" | "conte
 	api: Pick<Harness, "commit" | "snapshot"> & SwitchAsk["api"];
 	changed?(force?: boolean): Promise<void>;
 	linksChanged?(): Promise<void>;
+	/** Settles once the hand-offs this write committed are followed for transcript links, before anything is woken. */
+	followed?(): Promise<void>;
 };
 export type ResolveTeamRef = (tx: Tx, caller: Readonly<TeamCaller>, text: string) => Promise<WorkRef | undefined>;
 export type TeamWriteResult = { text: string; details?: { handoff: string; message: string } };
@@ -551,18 +565,46 @@ function startQuestion(call: TeamCall): string {
 		: "Send a message to a lead directly under this one, opening a hand-off.";
 }
 
-async function writePrepared(tx: Tx, task: TaskId, { call, name }: Awaited<ReturnType<typeof prepare>>): Promise<TeamCallReceipt> {
-	const sender = call.kind === "cancel" ? await confirmedName(tx, call.projectId, call.from.team) : undefined;
-	return recordTeamCallIn(tx, task, call, (message, handoff) => {
+async function ingressIn(tx: Tx, { projectId, from, to, kind }: TeamCall) {
+	const origin = await wakeTargetIn(tx, from.conversationId, true);
+	if (origin.kind !== "lead" || origin.target.projectId !== projectId || origin.target.team !== from.team ||
+		origin.target.lead !== from.agentId || origin.target.conversationId !== from.conversationId) throw new Error(PERMISSION_CHANGED);
+	const sender = from.team === projectId ? undefined : await storedTeamIn(tx, from.team);
+	const recipient = to === "person" ? sender?.above : to;
+	if (recipient === undefined || recipient === from.team) throw new Error(PERMISSION_CHANGED);
+	const row = recipient === projectId ? undefined : await storedTeamIn(tx, recipient);
+	if (kind === "report" ? sender?.above !== recipient : row?.above !== from.team) throw new Error(PERMISSION_CHANGED);
+	const id = recipient === projectId ? (await tx.doc(Projects)).projects[projectId]?.conversation
+		: row?.projectId === projectId ? row.conversation : undefined;
+	if (id == null) throw new Error(PERMISSION_CHANGED);
+	// This checks standing, not admission. A paused destination can receive an arrival, but cannot run it.
+	const destination = await wakeTargetIn(tx, id, true);
+	if (destination.kind !== "lead" || destination.target.projectId !== projectId || destination.target.team !== recipient ||
+		destination.target.conversationId !== id) throw new Error(PERMISSION_CHANGED);
+	return { target: destination.target, wake: to !== "person" && (kind !== "report" || sender?.wakeAbove !== false) };
+}
+
+async function writePrepared(tx: Tx, task: TaskId, { call, name }: Awaited<ReturnType<typeof prepare>>, { target, wake }: Awaited<ReturnType<typeof ingressIn>>) {
+	const statusOnly = call.to === "person";
+	const sender = call.kind === "cancel" || statusOnly ? await confirmedName(tx, call.projectId, call.from.team) : undefined;
+	const above = statusOnly ? await confirmedName(tx, call.projectId, target.team) : undefined;
+	const receipt = await recordTeamCallIn(tx, task, call, (message, handoff) => {
 		const label = handoff === undefined ? undefined : `${handoff.id} “${handoff.title}”`;
 		switch (call.kind) {
-			case "message": return `${label === undefined ? `Told ${name}.` : `Opened ${label} for ${name}.`} ${name} reads it with team list: pi² does not wake it for this yet.`;
-			case "report": return call.to === "person" ? "Reported to the person. Orchestrator is told only that you reported."
+			case "message": return label === undefined ? `Told ${name}.` : `Opened ${label} for ${name}. ${name} is given it now, or once the project's limits allow, and reports back to you with team.`;
+			case "report": return statusOnly ? `Reported to the person. ${above} is told only that you reported.`
 				: `Reported${label === undefined ? "" : ` ${message.outcome} on ${label}`} to ${name}.`;
 			case "ask": return `Asked ${name} how ${handoff!.id} stands; its report will come back to you.`;
 			case "cancel": return `${sender} cancelled ${label}: stop work on it.`;
 		}
 	});
+	if (wake || statusOnly) {
+		const message = (await tx.doc(Handoffs)).messages[receipt.message]!;
+		if (wake) await arriveIn(tx, target.conversationId, teamArrival(message));
+		else await addTeamNews(tx, target.team, { kind: "team", ref: message.id, at: message.at,
+			text: `${sender} reported to the person at ${listTime(message.at, message.at)}.` });
+	}
+	return { receipt, notify: wake ? target.conversationId : undefined };
 }
 
 /** Pass the committed receipt of this successful call, or none for a failure or an old entry. */
@@ -576,14 +618,12 @@ function resultOf(receipt: TeamCallReceipt): TeamWriteResult {
 	return details === undefined ? { text: receipt.text } : { text: receipt.text, details };
 }
 
-async function startSiteIn(tx: Tx, caller: TeamCaller, site: TeamWriteSite, call: TeamCall): Promise<string> {
-	const target = await storedTeamIn(tx, call.to);
-	if (target?.projectId !== caller.projectId || target.removedAt !== undefined || target.paused !== undefined) throw new Error(PERMISSION_CHANGED);
-	return JSON.stringify([await switchSiteIn(tx, caller.projectId, site.conversationId, caller.agentId, true), target.id, target.lead, target.above,
-		await confirmedName(tx, caller.projectId, target.id), await listNow(target.id, tx)]);
+async function startSiteIn(tx: Tx, caller: TeamCaller, site: TeamWriteSite, { target }: Awaited<ReturnType<typeof ingressIn>>): Promise<string> {
+	return JSON.stringify([await switchSiteIn(tx, caller.projectId, site.conversationId, caller.agentId, true), target.team, target.lead, target.conversationId,
+		await confirmedName(tx, caller.projectId, target.team), await listNow(target.team, tx)]);
 }
 
-/** No offering, admission, delivery or projection. The tool task supplies identity, never the model. */
+/** The tool task supplies identity, never the model. */
 let prepareWorkRefs: ((site: TeamWriteSite) => Promise<ResolveTeamRef>) | undefined;
 export function wireWorkRefPreparation(prepare: NonNullable<typeof prepareWorkRefs>): void { prepareWorkRefs = prepare; }
 
@@ -605,35 +645,38 @@ export async function runTeamWrite(site: TeamWriteSite, args: TeamWriteArgs, res
 		const caller = await checkTeamCallerIn(tx, conversationId, action);
 		if (action === "report" || action === "cancel") {
 			const replay = (await tx.doc(TeamCallReceipts, task)).results[key];
-			return { watcher: caller.watcher, wrote: replay === undefined, receipt: replay !== undefined ? ownedReceipt(replay, fromFor(caller, site)) : await writePrepared(tx, task, await prepare(tx, caller, site, frozen, resolve)) };
+			if (replay !== undefined) return { receipt: ownedReceipt(replay, fromFor(caller, site)) };
+			const prepared = await prepare(tx, caller, site, frozen, resolve);
+			return { ...await writePrepared(tx, task, prepared, await ingressIn(tx, prepared.call)), wrote: true, watcher: caller.watcher };
 		}
 		const prepared = await prepare(tx, caller, site, frozen, resolve);
-		return { question: startQuestion(prepared.call), call: prepared.call, site: await startSiteIn(tx, caller, site, prepared.call) };
+		return { question: startQuestion(prepared.call), call: prepared.call, site: await startSiteIn(tx, caller, site, await ingressIn(tx, prepared.call)) };
 	}, context);
-	if (plan.receipt !== undefined) {
-		if (plan.wrote) {
-			if (plan.receipt.handoff !== null || plan.watcher) await site.changed?.(true);
+	const finish = async ({ receipt, wrote, watcher, notify }: { receipt: TeamCallReceipt; wrote?: boolean; watcher?: boolean; notify?: number }) => {
+		// A write can create the document. Follow it before the wake it queued can be given, or the result returned.
+		if (wrote) await site.followed?.();
+		if (notify !== undefined) await arrivedIn(notify);
+		if (wrote) {
+			if (receipt.handoff !== null || watcher) await site.changed?.(true);
 			else await site.linksChanged?.();
 		}
-		return resultOf(plan.receipt);
-	}
+		return resultOf(receipt);
+	};
+	if (plan.receipt !== undefined) return finish(plan);
 	const permission = await askSwitch({ conversationId, id: String(task), callId, tool: "team", arguments: frozen, api, context }, "startAgents", plan.question);
 	if (!permission.ok) throw new Error(permission.reason);
-	const { receipt, wrote } = await api.commit(async (tx) => {
+	const written = await api.commit(async (tx) => {
 		const caller = await checkTeamCallerIn(tx, conversationId, action).catch(() => { throw new Error(PERMISSION_CHANGED); });
 		const replay = (await tx.doc(TeamCallReceipts, task)).results[key];
-		if (replay !== undefined) return { receipt: ownedReceipt(replay, fromFor(caller, site)), wrote: false };
-		if (await startSiteIn(tx, caller, site, plan.call) !== plan.site) throw new Error(PERMISSION_CHANGED);
+		if (replay !== undefined) return { receipt: ownedReceipt(replay, fromFor(caller, site)) };
+		const ingress = await ingressIn(tx, plan.call);
+		if (await startSiteIn(tx, caller, site, ingress) !== plan.site) throw new Error(PERMISSION_CHANGED);
 		await checkSwitchIn(tx, { conversationId, task: String(task), call: callId }, "startAgents", permission);
 		const prepared = await prepare(tx, caller, site, frozen, resolve, true);
 		if (!isDeepStrictEqual(prepared.call, plan.call)) throw new Error(PERMISSION_CHANGED);
-		return { receipt: await writePrepared(tx, task, { ...prepared, call: plan.call }), wrote: true };
+		return { ...await writePrepared(tx, task, prepared, ingress), wrote: true };
 	}, context);
-	if (wrote) {
-		if (receipt.handoff !== null) await site.changed?.(true);
-		else await site.linksChanged?.();
-	}
-	return resultOf(receipt);
+	return finish(written);
 }
 
 export type GivenTeamItem = { message: Readonly<TeamMessage>; handoff?: Readonly<HandoffLabel>; sender: string };
@@ -999,10 +1042,64 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 	let committed: Readonly<HandoffsDoc> | undefined, revision = 0, stopped = false;
 	let timer: ReturnType<typeof setTimeout> | undefined, pending: boolean | undefined;
 	let refreshing: Promise<void> | undefined, refreshEvent: boolean | undefined;
-	// Keep the last lists usable while transcript links wait for a read of the newest publication.
-	let publication = 0, linksReadable = false;
 	let observer: ReturnType<Harness["observeCommits"]> | undefined;
-	const readCommitted = () => linksReadable ? committed : undefined;
+	// What transcript links read: set only by the document's own observer (`follow`), never by a read that may be older.
+	let linkView: { doc: Readonly<HandoffsDoc> | undefined } | undefined;
+	let following: Observation<Readonly<HandoffsDoc>> | undefined, attaching: Promise<void> | undefined;
+	let followAgain = false, generation = 0;
+	const readCommitted = () => linkView?.doc;
+	/**
+	 * Follow the document as memory adopts each commit. The Session advances a document observer and every conversation
+	 * view in one synchronous pass over its own observers, at adoption (a held commit's too), and a view's watch never
+	 * calls its listener inline (pi-durable's `followCommits` and `WatchHandle.start`). So by the time conversationevents.ts
+	 * has an entry to send, and a device's projection reads this view, it holds that entry's commit: a wake entry and the
+	 * receipt given with it, or a result and the opener committed before it. The commit observer below, a microtask after
+	 * storage, has no such order with watch listeners. Absent, there is nothing to follow until a commit creates it: the
+	 * write that created it awaits following (`followed`) before it gives its wake or returns its result, so the first of
+	 * each is read against a followed value; the commit observer only follows one made by any other path.
+	 */
+	const follow = (): Promise<void> => {
+		if (stopped || following !== undefined) return Promise.resolve();
+		if (attaching !== undefined) {
+			followAgain = true;
+			return attaching;
+		}
+		const turn = ++generation;
+		let latest: typeof linkView, attached = false, ended = false;
+		const failed = (error: unknown) => {
+			attaching = undefined;
+			engine.log("could not follow team hand-offs:", error instanceof Error ? error.message : String(error));
+		};
+		try {
+			attaching = engine.harness().observeDoc(Handoffs, {
+				advance: (call) => {
+					if (turn !== generation) return;
+					// Calls can come before the attachment resolves. A retired document shows its last value, no longer there.
+					latest = { doc: call.kind === "value" && !call.retired ? call.value : undefined };
+					if (attached) linkView = latest;
+				},
+				end: () => {
+					ended = true;
+					if (turn !== generation) return;
+					following = undefined;
+					linkView = undefined;
+				},
+			}, engine.context()).then((observation) => {
+				attaching = undefined;
+				const again = followAgain;
+				followAgain = false;
+				if (observation === undefined) return again ? follow() : undefined;
+				if (stopped || turn !== generation || ended) {
+					observation.detach();
+					return;
+				}
+				following = observation;
+				attached = true;
+				linkView = latest ?? { doc: observation.value };
+			}, failed);
+		} catch (error) { failed(error); }
+		return attaching ?? Promise.resolve();
+	};
 	const readSites = new WeakMap<object, Readonly<HandoffsDoc> | undefined>();
 	const snapshotAt = (site: object) => {
 		if (!readSites.has(site)) readSites.set(site, committed);
@@ -1037,14 +1134,16 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 	const refresh = async (force?: boolean | "links"): Promise<void> => {
 		if (stopped) return;
 		if (typeof force === "boolean") refreshEvent = force || refreshEvent === true;
-		const turn = ++revision, publishedAtStart = publication;
-		const reading = engine.harness().snapshot(Handoffs, engine.context());
+		const turn = ++revision, joining = attaching;
+		const snapshot = engine.harness().snapshot(Handoffs, engine.context());
+		// A document just created is followed before this read lands, so a write's links are readable when its tool returns.
+		const reading = joining === undefined ? snapshot : snapshot.then(async (found) => { await joining; return found; });
 		refreshing = reading.then((found) => {
 			if (stopped) return;
 			// If a later read supersedes this one, the opening result must still wait for publication.
 			if (turn !== revision) return refreshing;
-			committed = found;
-			linksReadable = observer !== undefined && publishedAtStart === publication;
+			// The followed value is never older than this read; a read that landed late must not replace it.
+			committed = following !== undefined ? linkView?.doc : found;
 			const next = refreshEvent;
 			refreshEvent = undefined;
 			if (force === undefined) announceHandoffs();
@@ -1054,7 +1153,6 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 			}
 		}, (error) => {
 			if (turn !== revision) return refreshing;
-			linksReadable = false;
 			throw error;
 		});
 		return refreshing;
@@ -1065,7 +1163,7 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 		name: "team", description: DESCRIPTION, parameters, replay: "safe",
 		execute: async (args, api, context): Promise<ToolExecutionResult> => {
 			const site: TeamWriteSite = { api, context, conversationId: Number(api.conversationId), task: api.taskId, callId: api.callId,
-				changed: (force = false) => refreshed(force), linksChanged: () => refreshed("links") };
+				changed: (force = false) => refreshed(force), linksChanged: () => refreshed("links"), followed: follow };
 			const textResult = (text: string, isError?: true) => ({ output: [{ type: "text" as const, text }], ...(isError ? { isError } : {}) });
 			try {
 				const { action } = args;
@@ -1112,21 +1210,28 @@ export const teamTool = (host: Parameters<Feature>[0], engine: Engine, interval 
 			}
 		},
 		start: () => {
-			observer = engine.harness().observeCommits({
+			const observing = observer = engine.harness().observeCommits({
+				// pi-durable's contract: only record here, never call the Session. Its reads run a microtask later.
 				advance: ({ changes }) => {
 					if (!changes.some((change) => (change.type === "document" || change.type === "document.copy") && change.record.kind === Handoffs.definition.kind)) return;
-					publication++;
-					linksReadable = false;
-					void refreshed("links");
+					queueMicrotask(() => {
+						if (stopped || observer !== observing) return;
+						// Only a document absent when last looked for is not followed yet. It stays unreadable until followed.
+						if (following === undefined) void follow();
+						void refreshed("links");
+					});
 				},
-				end: () => { observer = undefined; linksReadable = false; },
+				end: () => { observer = undefined; },
 			});
-			return refresh();
+			return Promise.all([follow(), refresh()]).then(() => undefined);
 		},
 		stopping: async () => {
 			stopped = true;
+			generation++;
 			observer?.detach();
-			linksReadable = false;
+			following?.detach();
+			following = undefined;
+			linkView = undefined;
 			clearTimeout(timer);
 			unwireReport();
 			if (committedHandoffs === readCommitted) committedHandoffs = undefined;
