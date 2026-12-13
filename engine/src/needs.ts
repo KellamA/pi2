@@ -30,7 +30,7 @@ import type { Engine, Feature } from "./features.ts";
 import { allProjects, inProject, type LimitReading, Projects, type Start, type SwitchName } from "./projects.ts";
 import { latestReport } from "./reports.ts";
 import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
-import { askedInOf, type CardOrigin, leadNeedRefusal, needStatus, PERSON_ONLY_KINDS, type LeadNeed, type NeedAnswerSite, type NeedAsker, type PersonOnlyCardFacts, type PersonOnlyCardReader } from "./needstree.ts";
+import { askedInOf, type CardOrigin, leadNeedRefusal, needStatus, PERSON_ONLY_KINDS, type LeadNeed, type NeedAnswerSite, type NeedAsker, type PersonOnlyCardFacts, type PersonOnlyCardReader, type PersonOnlyCardRow, personOnlyCardsFor } from "./needstree.ts";
 import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, retainedTeamConversationIn, storedProjectTeamsIn, storedTeamIn, storedTeamOfAgentIn, type Team, Teams, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
@@ -1045,6 +1045,62 @@ async function cardProposerIn(tx: Tx, projectId: string, by: { agentId: string; 
 	}
 	if (runsAs(conversations[String(by.conversationId)], agents) !== by.agentId) return;
 	return { projectId, agentId: by.agentId, chain };
+}
+
+/** What a model's read shows of the person-only cards: the first rows, and how many more of those it may see. */
+export type PersonOnlyCardList = { rows: PersonOnlyCardRow[]; more: number };
+
+/**
+ * The person-only cards (15.4, Agent tools and state; 15.11's `teamSnapshot`; #1383) a model's read in `conversationId`
+ * may show, as committed in `tx`: its reader proved by `personOnlyReaderIn`, whose project alone is looked in, and each
+ * card's facts built by `personOnlyCardFactsIn` in the same transaction, given to `personOnlyCardsFor`. Only what that
+ * shows is then sorted, oldest first (as stored, then by id), cut to `limit`, and counted in `more`: a card left out
+ * takes no place and is not counted, and no total of what is stored is given. A row is an id and a kind alone, never a
+ * payload, frame, revision or outcome, and no authority to answer it. A card that more than one stored record answers to
+ * (its key, or its own id, kept twice, among the person-only cards or the built-in ones) is left out with every record
+ * that shares it, even where only one of them resolves. Anything that cannot be read gives nothing. Changes nothing:
+ * `pi2.needs` is read, once a reader is proved, as the leads' other reads of it are (`listLeadNeedsIn`), which store it
+ * empty in a store that has none yet. Unwired: no model read calls it yet.
+ */
+export async function personOnlyCardsIn(tx: Tx, conversationId: number, limit = Number.POSITIVE_INFINITY): Promise<PersonOnlyCardList> {
+	try {
+		return await cardsIn(tx, conversationId, limit);
+	} catch {
+		return { rows: [], more: 0 };
+	}
+}
+
+async function cardsIn(tx: Tx, conversationId: number, limit: number): Promise<PersonOnlyCardList> {
+	const none: PersonOnlyCardList = { rows: [], more: 0 };
+	if (limit !== Number.POSITIVE_INFINITY && !(Number.isSafeInteger(limit) && limit >= 0)) return none;
+	const reader = await personOnlyReaderIn(tx, conversationId);
+	if (reader === undefined) return none;
+	const doc = await needsIn(tx);
+	if (!isObject(doc.items) || (doc.registeredItems !== undefined && !isObject(doc.registeredItems))) return none;
+	const registered: Record<string, unknown> = doc.registeredItems ?? {};
+
+	// Who answers to each name: a record by the key it is kept under and by the id it holds, which need not agree.
+	const named = new Map<string, number>();
+	for (const records of [doc.items as Record<string, unknown>, registered]) {
+		for (const [key, record] of Object.entries(records)) {
+			const own = isObject(record) && typeof record.id === "string" ? record.id : key;
+			for (const name of new Set([key, own])) named.set(name, (named.get(name) ?? 0) + 1);
+		}
+	}
+	const createdAt = new Map<string, number>();
+	const cards: PersonOnlyCardFacts[] = [];
+	for (const [key, record] of Object.entries(registered)) {
+		if (!isObject(record) || record.projectId !== reader.projectId || typeof record.kind !== "string" || !PERSON_ONLY_KINDS.has(record.kind)) continue;
+		if (record.id !== key || named.get(key) !== 1 || typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)) continue;
+		const facts = await personOnlyCardFactsIn(tx, reader.projectId, key);
+		if (facts === undefined || facts.id !== key) continue;
+		createdAt.set(key, record.createdAt);
+		cards.push(facts);
+	}
+	const shown = personOnlyCardsFor(cards, reader).filter(({ id }) => createdAt.has(id));
+	shown.sort((a, b) => createdAt.get(a.id)! - createdAt.get(b.id)! || a.id.localeCompare(b.id, "en", { numeric: true }));
+	const rows = shown.slice(0, limit);
+	return { rows, more: shown.length - rows.length };
 }
 
 /** Policy facts for part 4's claim and part 14's placement, never a card or a source of its words. */
