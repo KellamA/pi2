@@ -1163,7 +1163,7 @@ export type GithubListRole = Readonly<{ lead: boolean }>;
 
 /**
  * What a checked list's writes are made under (P4b2), inert until P7's owner supplies it: nothing in the engine passes
- * one yet. With it, `apply` makes a note (P4b3), an edit (P4b4), a classify (P4c4), a wait or a block (P4c5) and refuses every other write. `checkIn` is the owner's authority, the
+ * one yet. With it, `apply` makes a note (P4b3), an edit (P4b4), a classify (P4c4), a wait or a block (P4c5), a resume (P4c6) and refuses every other write. `checkIn` is the owner's authority, the
  * one trusted check of committed state (P7): run in each commit that decides a transition, and again in the commit that
  * records the result, it throws to refuse and answers the caller's role, which alone decides the table's rows the
  * orchestrator may make, never the project's top. `appliedIn` stages what the owner keeps of the result (its news, its
@@ -1512,6 +1512,7 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 		await checkedTransitionIn(tx, site, writing, before, action, by, agentName);
 	});
 	const labelsStep = `${LABELS_STEP}${PAUSE_LABELS}`;
+	const foreign = await foreignClaims(call, (name) => name === PAUSE_STEP || name === labelsStep || name.startsWith(LABEL_STEP));
 	const noted = await step.claimed(site, PAUSE_STEP, "issue.comment");
 	const labelled = await step.claimed(site, labelsStep, "issue.labels");
 	// What GitHub may hold by now, for the words of a refusal: the reason touched (claimed before, or admitted now) or
@@ -1523,6 +1524,7 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 		throw new UnknownWrite(unknownWords(kind === "issue.comment" ? `commenting on #${id}` : `labelling #${id}`));
 	};
 	try {
+		for (const [name, kind] of foreign) await otherwise(name, kind);
 		if (noted.claimed && said === undefined) await otherwise(PAUSE_STEP, "issue.comment");
 		const was = labelled.claimed ? stateBeforeChange(labelled.intent, id, state) : undefined;
 		if (labelled.claimed && (was === undefined || (!noted.claimed && said !== undefined))) await otherwise(labelsStep, "issue.labels");
@@ -1560,18 +1562,29 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 }
 
 /**
- * A refusal after GitHub may hold part of a wait or a block, told so in fixed words, as a new error: the one given is
- * never changed, and none of its words reach the answer but pi²'s own. A list bound otherwise stays that refusal of
- * this list, and a write pi² could not tell stays unconfirmed, each with the words after its own; anything else (the
- * owner's staging, gh, a check) gives the fixed words alone. One before any of it, or one that says itself that pi²
- * could not tell with nothing confirmed, is passed on as it is.
+ * The steps a task's call claimed for another action than the one it runs now (`owns` names its own), with their
+ * kinds: none for the person's own action, whose claims live with its one invocation. Each is observed against what is
+ * asked now, which no record matches, so a call run again as another action stops unconfirmed before it reads or sends.
  */
-function pausedPartly(error: unknown, list: string, id: number, { touched, posted, claimed, changed }: { touched: boolean; posted: boolean; claimed: boolean; changed: boolean }): unknown {
+async function foreignClaims(call: Call | undefined, owns: (name: string) => boolean): Promise<[string, WriteKind][]> {
+	if (call === undefined) return [];
+	const steps = await commit(async (tx) => copy((await tx.doc(GithubCall, call.api.taskId)).steps));
+	return Object.entries(steps).filter(([name]) => !owns(name));
+}
+
+/**
+ * A refusal after GitHub may hold part of a wait, a block or a resume, told so in fixed words, as a new error: the one
+ * given is never changed, and none of its words reach the answer but pi²'s own. A list bound otherwise stays that
+ * refusal of this list, and a write pi² could not tell stays unconfirmed, each with the words after its own; anything
+ * else (the owner's staging, gh, a check) gives the fixed words alone. One before any of it, or one that says itself
+ * that pi² could not tell with nothing confirmed, is passed on as it is. `comment` names the action's comment.
+ */
+function pausedPartly(error: unknown, list: string, id: number, { touched, posted, claimed, changed }: { touched: boolean; posted: boolean; claimed: boolean; changed: boolean }, comment = "the reason"): unknown {
 	if (!changed && !posted && (error instanceof UnknownWrite || (!touched && !claimed))) return error;
-	const may = touched && claimed ? "the reason and the change of state" : touched ? "the reason" : "the change of state";
+	const may = touched && claimed ? `${comment} and the change of state` : touched ? comment : "the change of state";
 	const words = changed
-		? `GitHub took ${posted ? "the reason and " : ""}the change of state on #${id}, but pi² could not record it.`
-		: posted ? `GitHub took the reason on #${id}, and its state may not have changed.` : `GitHub may have taken ${may} on #${id} already.`;
+		? `GitHub took ${posted ? `${comment} and ` : ""}the change of state on #${id}, but pi² could not record it.`
+		: posted ? `GitHub took ${comment} on #${id}, and its state may not have changed.` : `GitHub may have taken ${may} on #${id} already.`;
 	const said = `${words} Check the issue before trying again.`;
 	if (error instanceof GithubListRefusal) {
 		const refusal = new GithubListRefusal(list);
@@ -1584,6 +1597,80 @@ function pausedPartly(error: unknown, list: string, id: number, { touched, poste
 	return new Error(said);
 }
 
+// ---- Resuming on a checked list (P4c6 of #1377): inert, private, no caller
+//
+// The flat path's two steps, in its order: one line, "Resumed by …", as a comment (no note, and naming no holder),
+// then the status labels alone, to in progress (the step `labels:status`). The wait's model holds, with these readings:
+// - Who may is the table's: the holder, the list's lead (the role the owner's check gives in the commit that decides,
+//   never the project's top) and the person. The holder after is the one before, never the caller.
+// - The line is always posted, so status labels claimed with no line claimed stop unconfirmed, as does a record of
+//   them that is not this item's change to in progress (a wait's, say). A step the call claimed for another action (a
+//   wait's reason, a note, an edit, a tier) stops unconfirmed before any read or send.
+// - Run again once its labels are claimed, the issue reads as in progress, and the line it posted is on it: the
+//   transition is proven against the state the record took off and the issue without that line, under the authority
+//   of this invocation, so neither its own marker nor an old receipt stands in for who may resume now.
+
+const RESUME_STEP = "resume";
+
+/** A resume on a checked list (P4c6), under the wait's rules as the model above reads them. */
+async function checkedResume(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	// What is given, as the flat action checks it, on a stand-in item before any check or read.
+	workTransition({ id, title: "-", text: "", state: "waiting", tier: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: null }, id, "resume", by, args, 0);
+	const call = writing.call;
+	await commit((tx) => checkedRoleIn(tx, site, writing));
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	let before: WorkItem | undefined;
+	const step = checkedRun(call, async (tx) => {
+		if (before === undefined) throw new GithubListRefusal(site.target.list);
+		await checkedTransitionIn(tx, site, writing, before, "resume", by, agentName);
+	});
+	const labelsStep = `${LABELS_STEP}${PAUSE_LABELS}`;
+	const foreign = await foreignClaims(call, (name) => name === RESUME_STEP || name === labelsStep || name.startsWith(LABEL_STEP));
+	const noted = await step.claimed(site, RESUME_STEP, "issue.comment");
+	const labelled = await step.claimed(site, labelsStep, "issue.labels");
+	let touched = noted.claimed, posted = false, changed = false;
+	const otherwise = async (name: string, kind: WriteKind) => {
+		await step(site, name, kind, () => ({ number: id, asked: "otherwise" }));
+		throw new UnknownWrite(unknownWords(kind === "issue.comment" ? `commenting on #${id}` : `labelling #${id}`));
+	};
+	try {
+		for (const [name, kind] of foreign) await otherwise(name, kind);
+		const was = labelled.claimed ? stateBeforeChange(labelled.intent, id, "in_progress") : undefined;
+		if (labelled.claimed && (was === undefined || !noted.claimed)) await otherwise(labelsStep, "issue.labels");
+		const issue = await checkedIssue(site, id);
+		const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(RESUME_STEP);
+		const read = own === undefined ? issue : { ...issue, comments: (issue.comments ?? []).filter((comment) => MARKER.exec(comment.body ?? "")?.[1] !== own) };
+		await readMirror();
+		before = await commit(async (tx) => {
+			const now = issueItem(read, ledgerOf(site).intents);
+			const item = was === undefined ? now : { ...now, state: was };
+			await checkedTransitionIn(tx, site, writing, item, "resume", by, agentName);
+			return item;
+		});
+		// One line, as the flat path posts it (#604), naming who resumed it: never the holder, which does not change.
+		const whoDid = by.kind === "agent" ? `${agentName(by.agentId)}, in conversation ${by.conversationId}` : "the person";
+		await step(site, RESUME_STEP, "issue.comment", (intent) => ({ number: id, role: "resume", by: copy(by), body: compose(site.target.project, by, `Resumed by ${whoDid}.`, intent), summary: `commenting on #${id}` }), {
+			after: async (outcome) => {
+				touched = true;
+				if ("error" in outcome) throw outcome.error;
+				posted = true;
+				return outcome.result;
+			},
+		});
+		changed = (await checkedLabelsChanged(step, site, PAUSE_LABELS, id, { state: "in_progress", tier: "unchanged", extra: [] })) === "changed";
+		const item = workTransition(before, id, "resume", by, {}, Date.now());
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: before!, item }, { item }), call);
+		await readCheckedSoon(site);
+		return copy(item);
+	} catch (error) {
+		throw pausedPartly(error, site.target.list, id, { touched, posted, claimed: labelled.claimed, changed }, "the resume comment");
+	}
+}
+
 /**
  * The read side of a checked list's backend (P4b1), no caller yet: `list` and `show` on the exact list the target names,
  * as it is bound now, never the project's top repository. The target is resolved again and must name the same owner;
@@ -1593,7 +1680,7 @@ function pausedPartly(error: unknown, list: string, id: number, { touched, poste
  * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
  * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
  * through `show`, so no stale row decides one. A note (`checkedNote`), an edit (`checkedEdit`), a classify
- * (`checkedClassify`), a wait and a block (`checkedPause`) are made under `writing` alone; every other write, finishing
+ * (`checkedClassify`), a wait and a block (`checkedPause`) and a resume (`checkedResume`) are made under `writing` alone; every other write, finishing
  * and assignment come later, and are refused here with no check or read, as each of those is without `writing`.
  */
 function githubListBackend(writing?: GithubListWriting): WorkBackend {
@@ -1637,6 +1724,7 @@ function githubListBackend(writing?: GithubListWriting): WorkBackend {
 		apply: async (target, action, id, by, args) => {
 			if (typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
 			if (action === "wait" || action === "block") return checkedPause(await siteOf(target), id, action, by, args, writing);
+			if (action === "resume") return checkedResume(await siteOf(target), id, by, args, writing);
 			if (action !== "note" && action !== "edit" && action !== "classify") throw new Error(CHECKED_READ_ONLY);
 			return (action === "note" ? checkedNote : action === "edit" ? checkedEdit : checkedClassify)(await siteOf(target), id, by, args, writing);
 		},
