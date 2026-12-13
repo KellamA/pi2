@@ -1323,7 +1323,7 @@ export type GithubListRole = Readonly<{ lead: boolean }>;
 
 /**
  * What a checked list's writes are made under (P4b2), inert until P7's owner supplies it: nothing in the engine passes
- * one yet. With it, `apply` makes a note (P4b3), an edit (P4b4), a classify (P4c4), a wait or a block (P4c5), a resume (P4c6) and refuses every other write. `checkIn` is the owner's authority, the
+ * one yet. With it, `apply` makes a note (P4b3), an edit (P4b4), a classify (P4c4), a wait or a block (P4c5), a resume (P4c6), a reopen (P4d2) and refuses every other write. `checkIn` is the owner's authority, the
  * one trusted check of committed state (P7): run in each commit that decides a transition, and again in the commit that
  * records the result, it throws to refuse and answers the caller's role, which alone decides the table's rows the
  * orchestrator may make, never the project's top. `appliedIn` stages what the owner keeps of the result (its news, its
@@ -1942,6 +1942,162 @@ async function checkedResume(site: GithubListSite, id: number | null, by: Who, a
 	}
 }
 
+// ---- Reopening on a checked list (P4d2 of #1377): inert, private, no caller
+//
+// The flat path's two steps, in its order, and no comment: the status labels alone to `backlog` (the step
+// `labels:reopen`, which leaves the tier, `agent` and every name pi² does not keep as they are), then the issue's state
+// (`checkedIssueState`, the step `reopen`), each once, on the call's pinned binding. The state model:
+// - Who and from what. The table's row: the person, or an agent only as the list's lead (the role the owner's check gives
+//   in the commit that decides, never the project's top), from done or dropped alone. No holder after.
+// - What a closed issue was is GitHub's word, never its labels. An issue reads done or dropped by being closed and its
+//   reason; its status labels say nothing of it (a closed issue has none, as #604 leaves it), so a labels record proves
+//   no state before, and `stateBeforeChange` is not used here.
+// - What each claim of this call proves, on a call run again (a lost answer, a restart, a refused staging):
+//   - none: nothing sent. Decided from the issue read now, under the ledger of the commit that decides (`ledgerIn`).
+//   - the labels alone: they may have landed, and nothing else. The issue still closed is still GitHub's word for what
+//     it was; open now, it was reopened by someone else, pi² cannot tell what it was closed as, and the transition's own
+//     refusal stops the call, told that GitHub may hold the labels. Nothing is made up and nothing staged.
+//   - the reopen, with or without the labels: the issue may read open by this call's own write, so what it was is the
+//     record's alone (`was`: done or dropped, and when it closed), kept on the reopen's intent when it was admitted from
+//     the issue as the deciding commit read it, and passed back exactly as recorded, which the step compares. The issue
+//     is read as it was closed then (`closedAs`), not as it reads now. A reopen claimed with no labels claimed means the
+//     invocation that claimed it found them as asked: no labels step runs again, so nothing is ever written after the
+//     state, or decided from a newer read.
+//   - a record gone, one of another number or with no `was`, a labels record not this item's change to open, or a step
+//     of another action (a close, a comment, a wait's labels; `foreignClaims`): stops unconfirmed before any read, with
+//     nothing sent. A claimed step is only observed, never sent again, even when the issue reads as asked.
+// - Authority on every invocation. The owner's role first, before any read; the transition under it in its own commit;
+//   each new step admitted and sent under it again (`reprove`); the staging under it once more. An invocation that only
+//   observes what it claimed passes the first two as well, so a role narrowed since writes and stages nothing. The
+//   record's `was` grants nothing: it says only what state the transition is checked from.
+// - Staged once, after both are confirmed: the item is the issue as decided, reopened by the table's transition, staged
+//   with the call's receipt in one commit, and only then is the list read again. Found open by someone else at the
+//   state's step ("unchanged"), pi² did not reopen it: nothing staged, and never answered as reopened.
+// - Partial effects are told in fixed words that name nothing of what failed (`reopenedPartly`): what GitHub took (the
+//   labels, the reopen) and what it may hold, from what this invocation confirmed or sent and what the call claimed.
+
+const REOPEN_LABELS = "reopen";
+const REOPEN_WANT: LabelWant = Object.freeze({ state: "open", tier: "unchanged", extra: Object.freeze([]) });
+/** What a reopened issue was closed as, as the reopen's record keeps it: its state, and when it closed. */
+type ClosedWas = { state: "done" | "dropped"; closedAt: number | null };
+
+/** The record's `was`, made again in its one shape, if the intent is this issue's reopen and keeps one; else undefined. */
+function closedBefore(intent: Intent | undefined, id: number): ClosedWas | undefined {
+	const args = intent?.args, was = args?.was as Record<string, unknown> | null | undefined;
+	if (intent?.action !== "issue.reopen" || args?.number !== id || typeof was !== "object" || was === null || Object.keys(was).length !== 2) return undefined;
+	const { state, closedAt } = was;
+	if ((state !== "done" && state !== "dropped") || (closedAt !== null && (typeof closedAt !== "number" || !Number.isSafeInteger(closedAt) || closedAt < 0))) return undefined;
+	return { state, closedAt };
+}
+
+/** Whether a labels record is this issue's change to open, and of nothing else (`labelWant`'s one shape). */
+function reopenLabelled(intent: Intent | undefined, id: number): boolean {
+	return intent?.action === "issue.labels" && intent.args.number === id && JSON.stringify(intent.args.want) === JSON.stringify(labelWant(REOPEN_WANT));
+}
+
+/** The issue as it read when closed as `was` says, whatever it reads now: the shared parse, by the deciding commit's ledger. */
+function closedAs(issue: GhIssue, intents: Record<string, Intent>, was: ClosedWas): WorkItem {
+	const item = issueItem({ ...issue, state: "CLOSED", stateReason: was.state === "done" ? "COMPLETED" : "NOT_PLANNED" }, intents);
+	return { ...item, closedAt: was.closedAt };
+}
+
+/** What GitHub may hold of one step: nothing this call sent, maybe (claimed, or sent with no clear answer), or taken. */
+type Held = "none" | "may" | "took";
+const STEP_WORDS: Partial<Record<WriteKind, string>> = { "issue.comment": "commenting on", "issue.labels": "labelling", "issue.reopen": "reopening", "issue.close": "closing", "issue.edit": "editing" };
+
+/**
+ * A reopen on a checked list (P4d2), as the model above says: the given shapes and the owner's check (an agent only as
+ * the list's lead) before any read, a call that answered already given its own receipt alone; then its claims, the
+ * issue read whole and exact, the transition checked from the state before, the labels and the state each once, and the
+ * staging and receipt in one commit once GitHub confirmed both.
+ */
+async function checkedReopen(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
+	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
+	// What is given, as the flat action checks it, on a stand-in item before any check or read.
+	workTransition({ id, title: "-", text: "", state: "done", tier: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: 0 }, id, "reopen", by, args, 0);
+	const call = writing.call;
+	const lead = await commit((tx) => checkedRoleIn(tx, site, writing));
+	if (call !== undefined) {
+		const kept = await checkedReceipt(site, call, id);
+		if (kept !== undefined) return kept;
+	}
+	let before: WorkItem | undefined;
+	const step = checkedRun(call, async (tx) => {
+		if (before === undefined) throw new GithubListRefusal(site.target.list);
+		await checkedTransitionIn(tx, site, writing, before, "reopen", by, agentName);
+	});
+	const labelsStep = `${LABELS_STEP}${REOPEN_LABELS}`;
+	const foreign = await foreignClaims(call, (name) => name === REOPEN_STEP || name === labelsStep || name.startsWith(LABEL_STEP));
+	const labelled = await step.claimed(site, labelsStep, "issue.labels");
+	const reopened = await step.claimed(site, REOPEN_STEP, "issue.reopen");
+	const held: { labels: Held; reopen: Held } = { labels: labelled.claimed ? "may" : "none", reopen: reopened.claimed ? "may" : "none" };
+	// A claimed step asked for otherwise: observed against what is asked now, which no record matches, so it stops unconfirmed.
+	const otherwise = async (name: string, kind: WriteKind) => {
+		await step(site, name, kind, () => ({ number: id, asked: "otherwise" }));
+		throw new UnknownWrite(unknownWords(`${STEP_WORDS[kind] ?? "changing"} #${id}`));
+	};
+	// How a step's write went, observed or sent now: GitHub's own refusal of a send made now holds nothing; anything else may.
+	const told = (which: keyof typeof held): StepHooks["after"] => async (outcome) => {
+		if (!("error" in outcome)) {
+			held[which] = "took";
+			return outcome.result;
+		}
+		if (outcome.observed || !(outcome.error instanceof GhError && outcome.error.kind === "refused")) held[which] = "may";
+		throw outcome.error;
+	};
+	try {
+		// Only the list's lead or the person, before any read; a role narrowed since is told what GitHub may hold already.
+		checkedOwnerRow(lead, by, "reopen");
+		for (const [name, kind] of foreign) await otherwise(name, kind);
+		const was = reopened.claimed ? closedBefore(reopened.intent, id) : undefined;
+		if (reopened.claimed && was === undefined) await otherwise(REOPEN_STEP, "issue.reopen");
+		if (labelled.claimed && !reopenLabelled(labelled.intent, id)) await otherwise(labelsStep, "issue.labels");
+		const issue = await checkedIssue(site, id);
+		before = await commit(async (tx) => {
+			// Who holds it, filed it and wrote each note is this commit's own ledger's word, never the mirror's.
+			const intents = (await ledgerIn(tx, site)).intents;
+			const item = was === undefined ? issueItem(issue, intents) : closedAs(issue, intents, was);
+			await checkedTransitionIn(tx, site, writing, item, "reopen", by, agentName);
+			return item;
+		});
+		const decided = before;
+		// Labels first, as the flat path; skipped only when the reopen was claimed without them, as the model says.
+		if (!reopened.claimed || labelled.claimed) await checkedLabelsChanged(step, site, REOPEN_LABELS, id, REOPEN_WANT, told("labels"));
+		const pinned: ClosedWas = was ?? { state: decided.state as ClosedWas["state"], closedAt: decided.closedAt };
+		const state = await checkedIssueState(step, site, id, "open", { pinned: { was: { state: pinned.state, closedAt: pinned.closedAt } }, after: told("reopen") });
+		if (state === "unchanged") throw new Error(`#${id} was reopened on GitHub meanwhile, and not by pi². Show it to see where it stands.`);
+		const item = workTransition(decided, id, "reopen", by, {}, Date.now());
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: decided, item }, { item }), call);
+		await readCheckedSoon(site);
+		return copy(item);
+	} catch (error) {
+		throw reopenedPartly(error, site.target.list, id, held);
+	}
+}
+
+/**
+ * A refusal after GitHub may hold part of a reopen, told so in fixed words, as `pausedPartly` tells a wait's: a list bound
+ * otherwise stays that refusal, a write pi² could not tell stays unconfirmed, each with the words after its own, and
+ * anything else gives the fixed words alone. One with nothing held, or one that says itself that pi² could not tell with
+ * nothing taken, is passed on as it is.
+ */
+function reopenedPartly(error: unknown, list: string, id: number, held: Readonly<{ labels: Held; reopen: Held }>): unknown {
+	const took = held.labels === "took" || held.reopen === "took";
+	if (!took && (error instanceof UnknownWrite || (held.labels === "none" && held.reopen === "none"))) return error;
+	const words = held.reopen === "took" ? `GitHub reopened #${id}, but pi² could not record it.`
+		: held.labels === "took" ? held.reopen === "may" ? `GitHub took the labels on #${id}, and may have reopened it already.` : `GitHub took the labels on #${id}, but pi² did not reopen it.`
+		: held.reopen === "may" ? held.labels === "may" ? `GitHub may have taken the labels on #${id} and reopened it already.` : `GitHub may have reopened #${id} already.`
+		: `GitHub may have taken the labels on #${id} already.`;
+	const said = `${words} Check the issue before trying again.`;
+	if (error instanceof GithubListRefusal) {
+		const refusal = new GithubListRefusal(list);
+		refusal.message = `${refusal.message} ${said}`;
+		return refusal;
+	}
+	if (error instanceof UnknownWrite) return new UnknownWrite(`${error.message} ${said}`, { cause: error });
+	return new Error(said);
+}
+
 /**
  * The read side of a checked list's backend (P4b1), no caller yet: `list` and `show` on the exact list the target names,
  * as it is bound now, never the project's top repository. The target is resolved again and must name the same owner;
@@ -1951,7 +2107,7 @@ async function checkedResume(site: GithubListSite, id: number | null, by: Who, a
  * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
  * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
  * through `show`, so no stale row decides one. A note (`checkedNote`), an edit (`checkedEdit`), a classify
- * (`checkedClassify`), a wait and a block (`checkedPause`) and a resume (`checkedResume`) are made under `writing` alone; every other write, finishing
+ * (`checkedClassify`), a wait and a block (`checkedPause`), a resume (`checkedResume`) and a reopen (`checkedReopen`) are made under `writing` alone; every other write, finishing
  * and assignment come later, and are refused here with no check or read, as each of those is without `writing`.
  */
 function githubListBackend(writing?: GithubListWriting): WorkBackend {
@@ -1996,6 +2152,7 @@ function githubListBackend(writing?: GithubListWriting): WorkBackend {
 			if (typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
 			if (action === "wait" || action === "block") return checkedPause(await siteOf(target), id, action, by, args, writing);
 			if (action === "resume") return checkedResume(await siteOf(target), id, by, args, writing);
+			if (action === "reopen") return checkedReopen(await siteOf(target), id, by, args, writing);
 			if (action !== "note" && action !== "edit" && action !== "classify") throw new Error(CHECKED_READ_ONLY);
 			return (action === "note" ? checkedNote : action === "edit" ? checkedEdit : checkedClassify)(await siteOf(target), id, by, args, writing);
 		},
@@ -3442,8 +3599,9 @@ function labelWant(want: unknown): LabelWant {
  * Change issue `number`'s labels on a checked list, as `want` asks, by `step` (the call's `checkedRun`), as the step
  * `labels:<name>`: "changed" once GitHub confirmed this call's change, now or as the call recorded it before;
  * "unchanged" when no claim was found and the issue already reads as asked, with nothing admitted or written.
+ * `after`, the caller's (P4d2), is the change's own step's hook, observed or sent, which tells it what GitHub may hold.
  */
-async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, name: string, number: number, want: unknown): Promise<"changed" | "unchanged"> {
+async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, name: string, number: number, want: unknown, after?: StepHooks["after"]): Promise<"changed" | "unchanged"> {
 	const asked = labelWant(want);
 	if (typeof name !== "string" || !LABELS_NAME.test(name)) throw new TypeError("A label change needs a step name of its own.");
 	if (!Number.isSafeInteger(number) || number < 1) throw unknownItem(Number(number));
@@ -3455,7 +3613,7 @@ async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, nam
 		const was = prior.intent?.args;
 		const same = was !== undefined && was.number === number && JSON.stringify(was.want) === JSON.stringify(asked);
 		const args = same ? pinned(was.add, was.remove) : pinned(null, null);
-		await step(site, stepName, "issue.labels", () => args);
+		await step(site, stepName, "issue.labels", () => args, after === undefined ? undefined : { after });
 		return "changed";
 	}
 	const issue = await checkedIssue(site, number);
@@ -3465,7 +3623,7 @@ async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, nam
 	const { add, remove } = labelChange([...have], asked.state, asked.tier === "unchanged" ? undefined : asked.tier, [...asked.extra]);
 	if (add.length === 0 && remove.length === 0) return "unchanged";
 	for (const label of add) await checkedLabelMade(step, site, label);
-	await step(site, stepName, "issue.labels", () => pinned(add, remove), { reprove: true });
+	await step(site, stepName, "issue.labels", () => pinned(add, remove), { reprove: true, ...(after === undefined ? {} : { after }) });
 	return "changed";
 }
 
@@ -3497,13 +3655,15 @@ const UNCHANGED_STATE = Symbol("unchanged");
  * Close issue `number` of a checked list as `want` ("completed" or "not planned"), or reopen it ("open"), by `step` (the call's `checkedRun`), as the
  * model above says: "changed" once GitHub confirmed this call's write, now or as the call recorded it before;
  * "unchanged" when no claim was found and the issue already reads as open or closed as asked, with nothing admitted.
+ * `more` is the caller's (P4d2): `pinned`, what it keeps on the step's record besides the write, recorded with it and
+ * compared with it as every argument is, so a call run again passes exactly what it recorded; `after`, the step's hook.
  */
-async function checkedIssueState(step: CheckedStep, site: GithubListSite, number: number, want: unknown): Promise<"changed" | "unchanged"> {
+async function checkedIssueState(step: CheckedStep, site: GithubListSite, number: number, want: unknown, more: Readonly<{ pinned?: Record<string, unknown>; after?: StepHooks["after"] }> = {}): Promise<"changed" | "unchanged"> {
 	if (want !== "completed" && want !== "not planned" && want !== "open") throw new TypeError("pi² closes an issue only as completed or not planned, or reopens it.");
 	if (!Number.isSafeInteger(number) || number < 1) throw unknownItem(Number(number));
 	const close = want !== "open";
 	const [name, kind]: [string, WriteKind] = close ? [CLOSE_STEP, "issue.close"] : [REOPEN_STEP, "issue.reopen"];
-	const asked = close ? { number, reason: want, summary: `closing #${number}` } : { number, summary: `reopening #${number}` };
+	const asked = close ? { number, reason: want, ...more.pinned, summary: `closing #${number}` } : { number, ...more.pinned, summary: `reopening #${number}` };
 	// The other action claimed by this call: observed against what is asked now, which no record matches, so it stops unconfirmed.
 	const [otherName, otherKind]: [string, WriteKind] = close ? [REOPEN_STEP, "issue.reopen"] : [CLOSE_STEP, "issue.close"];
 	if ((await step.claimed(site, otherName, otherKind)).claimed) {
@@ -3512,6 +3672,7 @@ async function checkedIssueState(step: CheckedStep, site: GithubListSite, number
 	}
 	const answer = await step(site, name, kind, () => asked, {
 		reprove: true,
+		...(more.after === undefined ? {} : { after: more.after }),
 		before: async () => {
 			// `checkedIssue` gives only an issue whose state GitHub gave as open or closed.
 			const closed = (await checkedIssue(site, number)).state.toUpperCase() === "CLOSED";

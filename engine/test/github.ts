@@ -3009,7 +3009,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					const transition = (role, by, action = "release", at = site) => tried(() => harness.commit(tx => checkedWrites.transitionIn(tx, at, role === undefined ? undefined : writing(role), item, action, by), context));
 					// Every write but a note, an edit, a classify, a wait and a block is refused with the contract in hand, before its owner's check, any read or any gh.
 					const backend = checkedWrites.lists(writing({ lead: true }));
-					for (const [op, number] of [["take", 7], ["reopen", 7], ["file", null], ["release", 7]]) await tried(() => backend.apply({ project, list, owner: site.target.owner }, op, number, lead, { text: "A note" }));
+					for (const [op, number] of [["take", 7], ["assign", 7], ["file", null], ["release", 7]]) await tried(() => backend.apply({ project, list, owner: site.target.owner }, op, number, lead, { text: "A note" }));
 					out.push(seen.splice(0));
 					// The role the owner's check gave in this commit decides the rows the orchestrator may make, never the project's top.
 					await transition({ lead: true }, lead);
@@ -3049,7 +3049,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					const staged = async () => (await harness.snapshot(Claim, taskId, context))?.steps.staged ?? 0;
 					for (const one of args.runs) {
 						const seen = [], call = one.task === undefined ? undefined : { api: { taskId: one.task, callId: one.seed, snapshot: harness.snapshot.bind(harness), commit: harness.commit.bind(harness) }, context };
-						const stated = one.op === "wait" || one.op === "block" || one.op === "resume";
+						const stated = one.op === "wait" || one.op === "block" || one.op === "resume" || one.op === "reopen";
 						let checks = 0;
 						const writing = { ...(call === undefined ? {} : { call }),
 							checkIn: async () => { const at = ++checks; seen.push("check"); if (one.deny === at) throw new Error("not public: not this list's lead"); return one.role ?? { lead: false }; },
@@ -3081,6 +3081,13 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							if (argv?.[1] !== one.after.on) return;
 							globalThis.afterGh = undefined;
 							if (one.after.drift) await drift();
+							// Someone else reopens #7 on GitHub just after this command answered: straight into the stand-in's state.
+							else if (one.after.reopened) {
+								const stateFile = ${JSON.stringify(state)}, saved = JSON.parse(readFileSync(stateFile, "utf8"));
+								Object.assign(saved.repos[site.repository.owner + "/" + site.repository.name].issues.find(issue => issue.number === 7), { state: "OPEN", stateReason: "REOPENED", closedAt: null });
+								writeFileSync(stateFile + ".theirs", JSON.stringify(saved));
+								renameSync(stateFile + ".theirs", stateFile);
+							}
 							else throw new Error("not public: the answer was lost");
 						};
 						const whose = (item) => item == null ? null : { holder: item.takenBy?.agentId ?? null, filedBy: item.filedBy.kind === "agent" ? item.filedBy.agentId : item.filedBy.kind, notes: item.notes.map(note => [note.by.kind, note.text]) };
@@ -4683,7 +4690,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 
 			from = calls().length;
 			const legacy = await newTask();
-			out = await notes([{ unwritten: true }, { op: "take" }, { op: "reopen" }, { op: "file", number: null }, { op: "release" }, { op: "finish" },
+			out = await notes([{ unwritten: true }, { op: "take" }, { op: "assign" }, { op: "file", number: null }, { op: "release" }, { op: "finish" },
 				{ text: "  " }, { number: 0 }, { number: 8.5 }, { owner: top }, { deny: 1 }, { role: { lead: "yes" } }, { task: legacy, seed: "note-legacy", legacy: true }]);
 			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen.length, staged]), [...Array(6).fill([readOnly, 0, 0]),
 				["text must say what to note", 0, 0], ["Unknown work item: #0", 0, 0], ["Unknown work item: #8.5", 0, 0], [unknownB, 0, 0],
@@ -5455,6 +5462,166 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				else doc.lists![aList] = aLedger;
 			});
 			step("a checked resume posts its line and changes its status labels each once a confirmed call, and nothing else");
+		}
+
+		{
+			// A reopen on a checked list (P4d2), in the writer's process: nothing in the engine passes the writing contract yet.
+			type Ran = { id?: number; state?: string; holder?: string | null; notes?: [string, string][]; refused?: string; seen: string[]; staged: number; receipt: { list: string | null; listName: string | null; change: number | null; notes: number | null; state?: string | null } | null };
+			// By default the list's lead, an agent that holds nothing: the owner's check gives it the lead's role.
+			const reopens = async (runs: object[]) => JSON.parse(String(await writeResult("issue.labels", { runs: runs.map((run) => ({ op: "reopen", args: {}, by: "other", role: { lead: true }, ...run })) }, "reopen", "note"))) as Ran[];
+			const newTask = () => commit((tx) => tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }));
+			const ran = (since: number) => calls().slice(since).map(({ args, cwd }) => [args, cwd] as const);
+			const sent = (since: number) => ran(since).filter(([args]) => ["comment", "edit", "create", "close", "reopen"].includes(args[1]!));
+			const looks = (since: number) => ran(since).filter(([args]) => args[1] === "view" && args.at(-1) !== issueFields).map(([args]) => args.at(-1));
+			const bSaved = JSON.stringify(repos()[bName]), aSaved = JSON.stringify(repos()[aName]);
+			const ledger = new Set(Object.keys((await bEntry())!.intents)), aLedger = (await journal()).lists?.[aList];
+			const aSite = await resolve(aList), aTarget = { list: aList, owner: aSite.target.owner };
+			const issueOf = (whole: { repos: Record<string, Repo> }, repository: string) => whole.repos[repository]!.issues.find((one: { number: number }) => one.number === 7);
+			const labelsOf = (repository = bName) => issueOf({ repos: repos() }, repository).labels.map(({ name }: { name: string }) => name);
+			const stateOf = (repository = bName) => [issueOf({ repos: repos() }, repository).state, issueOf({ repos: repos() }, repository).stateReason];
+			const everyLabel = ["agent", "bug", "backlog", "in progress", "waiting", "blocked", "tier 1", "tier 2", "tier 3", "tier 4"].map((name) => ({ name, color: "ededed", description: "Theirs" }));
+			// #7 closed: as completed (done) or not planned (dropped), with the labels given, or open with `backlog`.
+			const reset = (reason: string | null = "COMPLETED", labels = ["bug", "agent", "tier 3"], repository = bName) => changeStandIn((whole) => {
+				Object.assign(issueOf(whole, repository), { state: reason === null ? "OPEN" : "CLOSED", stateReason: reason, closedAt: reason === null ? null : "2026-01-02T00:00:00Z",
+					labels: labels.map((name) => ({ name })), comments: [] });
+			});
+			const reopened = (repository = bName, cwd = ownerFolder) => [["issue", "reopen", "7", "--repo", repository], cwd] as const;
+			const labelled = (add: string[], remove: string[] = [], repository = bName, cwd = ownerFolder) =>
+				[["issue", "edit", "7", "--repo", repository, ...(add.length === 0 ? [] : ["--add-label", add.join(",")]), ...(remove.length === 0 ? [] : ["--remove-label", remove.join(",")])], cwd] as const;
+			const restore = () => setTeam((row) => { row.list = bRepo; });
+			changeStandIn((whole) => { for (const name of [aName, bName]) whole.repos[name].labels = everyLabel; });
+			const checks = (count: number) => Array(count).fill("check");
+			const applied = (was: string, list = bList) => `applied:${list}:7:${was}>open:0:undefined`;
+			const receipt = (list = bList, listName = bName) => ({ list, listName, change: null, notes: 0, state: "open" });
+			const reopenedB = (seen: string[], staged = 1) => ({ id: 7, state: "open", holder: null, notes: [], seen, staged, receipt: receipt() });
+			const unconfirmed = (what: string) => `pi² could not tell whether GitHub took this (${what} #7). Look at the repository before trying again.`;
+			const leadOnly = "Only this list's lead can reopen its work. Tell it in your report.", isOpen = "#7 is open. Take or assign it first.";
+			const first = calls().length;
+
+			let from = calls().length;
+			reset();
+			const [one, two] = [await newTask(), await newTask()];
+			let out = await reopens([{ task: one, seed: "reopen-lead" }, { task: one, seed: "reopen-lead" }]);
+			assert.deepEqual(out, [reopenedB([...checks(7), applied("done")]), { ...reopenedB(checks(1)), staged: 0 }]);
+			assert.deepEqual([sent(from), labelsOf(), stateOf()], [[labelled(["backlog"]), reopened()], ["bug", "agent", "tier 3", "backlog"], ["OPEN", "REOPENED"]]);
+			from = calls().length;
+			reset("NOT_PLANNED", ["bug", "in progress"]);
+			out = await reopens([{ by: "person" }]);
+			assert.deepEqual(out, [{ ...reopenedB([...checks(7), applied("dropped")]), receipt: null }]);
+			assert.deepEqual([sent(from), labelsOf(), stateOf()], [[labelled(["backlog"], ["in progress"]), reopened()], ["bug", "backlog"], ["OPEN", "REOPENED"]]);
+			step("the list's lead reopens a done #7 and the person a dropped one: the status labels alone to backlog, then the state, each once, no comment, staged once with the call's receipt");
+
+			from = calls().length;
+			reset("COMPLETED", [], aName);
+			out = await reopens([{ task: two, seed: "reopen-a", ...aTarget }, { by: "worker", role: { lead: false } }, { by: "worker", role: { lead: true } }]);
+			assert.deepEqual(out, [{ ...reopenedB([...checks(7), applied("done", aList)]), receipt: receipt(aList, aName) },
+				{ refused: leadOnly, seen: checks(1), staged: 0, receipt: null }, { refused: isOpen, seen: checks(2), staged: 0, receipt: null }]);
+			assert.deepEqual([sent(from), labelsOf(aName), stateOf(aName)], [[labelled(["backlog"], [], aName, aSite.cwd), reopened(aName, aSite.cwd)], ["backlog"], ["OPEN", "REOPENED"]]);
+			assert.ok(ran(from).every(([args, cwd]) => args.includes(aName) ? cwd === aSite.cwd : args[1] === "view" && cwd === ownerFolder), "A's #7 from A's repository and folder; B's only read");
+			step("a reopen acts on the exact list it names, from that list's repository and folder; an agent not the lead is refused before any read, and an open issue is not reopened");
+
+			from = calls().length;
+			reset();
+			out = await reopens([{ deny: 1 }, { unwritten: true }, { owner: top }, { role: { lead: "yes" } }, { number: 0 }, { by: "other", role: { lead: false } }]);
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen.length, staged]), [["not public: not this list's lead", 1, 0],
+				["This team's GitHub work list cannot be changed here yet.", 0, 0], [`Unknown list: ${bList}`, 0, 0], [`Unknown list: ${bList}`, 1, 0], ["Unknown work item: #0", 0, 0], [leadOnly, 1, 0]]);
+			assert.deepEqual([ran(from), stateOf()], [[], ["CLOSED", "COMPLETED"]]);
+			step("a refused or malformed role, no contract, another owner, no item and a role narrowed to an agent are refused before any read or write");
+
+			from = calls().length;
+			reset();
+			const lost = await newTask(), unsure = { task: lost, seed: "reopen-lost" };
+			out = await reopens([{ ...unsure, after: { on: "reopen" } }, { ...unsure, role: { lead: false } }, { ...unsure, number: 8 }, { ...unsure, ...aTarget }, unsure, unsure]);
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen, staged]), [
+				["GitHub took the labels on #7, and may have reopened it already. Check the issue before trying again.", checks(6), 0],
+				["GitHub may have taken the labels on #7 and reopened it already. Check the issue before trying again.", checks(1), 0],
+				[unconfirmed("reopening"), checks(1), 0], [`Unknown list: ${aList}`, checks(1), 0],
+				[undefined, [...checks(3), applied("done")], 1], [undefined, checks(1), 0]]);
+			assert.deepEqual(out.slice(4), [reopenedB([...checks(3), applied("done")]), { ...reopenedB(checks(1)), staged: 0 }], "checked from the state its record kept, though #7 reads open now");
+			assert.deepEqual([sent(from), looks(from), stateOf()], [[labelled(["backlog"]), reopened()], ["title,body,state,stateReason,labels"], ["OPEN", "REOPENED"]]);
+			step("a reopen whose answer was lost says GitHub took its labels; with its role narrowed, on another item or list it stops before any read; as asked it proves the same call's reopen by its record, though the issue is open, and stages once");
+
+			from = calls().length;
+			reset();
+			const tampered = await newTask(), bare = { task: tampered, seed: "reopen-tamper" };
+			out = await reopens([{ ...bare, after: { on: "reopen" } }]);
+			await seedLedger((entry) => { delete entry.intents[intentId("reopen-tamper", "reopen")]!.args.was; });
+			out = [...out, ...await reopens([bare])];
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen.length, staged]), [["GitHub took the labels on #7, and may have reopened it already. Check the issue before trying again.", 6, 0], [unconfirmed("reopening"), 1, 0]]);
+			assert.deepEqual([sent(from), looks(from)], [[labelled(["backlog"]), reopened()], []]);
+			step("a reopen's record without what the issue was closed as proves nothing: run again, it stops unconfirmed before any read, and an open issue's labels never stand in for it");
+
+			from = calls().length;
+			reset();
+			const cut = await newTask(), labels = { task: cut, seed: "reopen-labels-lost" };
+			out = await reopens([{ ...labels, after: { on: "edit" } }, labels]);
+			assert.deepEqual(out, [{ refused: "GitHub may have taken the labels on #7 already. Check the issue before trying again.", seen: checks(4), staged: 0, receipt: null }, reopenedB([...checks(5), applied("done")])]);
+			assert.deepEqual([sent(from), looks(from), stateOf()], [[labelled(["backlog"]), reopened()], ["title,body,state,stateReason,labels"], ["OPEN", "REOPENED"]]);
+			from = calls().length;
+			reset();
+			const opened = await newTask(), theirs = { task: opened, seed: "reopen-theirs" };
+			out = await reopens([{ ...theirs, after: { on: "edit" } }]);
+			// Reopened on GitHub by someone else since: its labels prove nothing of what it was closed as.
+			reset(null, ["bug", "backlog"]);
+			out = [...out, ...await reopens([theirs])];
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen.length, staged]), [["GitHub may have taken the labels on #7 already. Check the issue before trying again.", 4, 0],
+				["GitHub may have taken the labels on #7 already. Check the issue before trying again.", 2, 0]]);
+			assert.deepEqual([sent(from), looks(from), stateOf()], [[labelled(["backlog"])], [], ["OPEN", null]]);
+			step("labels whose answer was lost: run again on the still closed issue, the labels are found and the reopen made once; on one reopened by someone else since, it stops saying GitHub may hold the labels, and stages nothing");
+
+			from = calls().length;
+			reset();
+			const meanwhile = await newTask();
+			out = await reopens([{ task: meanwhile, seed: "reopen-meanwhile", after: { on: "edit", reopened: true } }]);
+			reset("COMPLETED", ["bug", "backlog"]);
+			out = [...out, ...await reopens([{ by: "person", after: { on: "view", reopened: true } }])];
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen.length, staged]), [["GitHub took the labels on #7, but pi² did not reopen it. Check the issue before trying again.", 4, 0],
+				["#7 was reopened on GitHub meanwhile, and not by pi². Show it to see where it stands.", 2, 0]]);
+			assert.deepEqual([sent(from), stateOf()], [[labelled(["backlog"])], ["OPEN", "REOPENED"]]);
+			step("an issue reopened by someone else between this call's labels and its state is not reopened again nor answered as reopened, and what GitHub took is told");
+
+			from = calls().length;
+			reset("NOT_PLANNED");
+			const unstaged = await newTask(), staging = { task: unstaged, seed: "reopen-staging" };
+			out = await reopens([{ ...staging, failApplied: true }, staging]);
+			assert.deepEqual(out, [{ refused: "GitHub reopened #7, but pi² could not record it. Check the issue before trying again.", seen: [...checks(7), applied("dropped")], staged: 0, receipt: null },
+				reopenedB([...checks(3), applied("dropped")])]);
+			assert.deepEqual([sent(from), looks(from), (await bEntry())!.intents[intentId("reopen-staging", "reopen")]?.args.was],
+				[[labelled(["backlog"]), reopened()], [], { state: "dropped", closedAt: Date.parse("2026-01-02T00:00:00Z") }], "nothing sent again, and dropped is the record's word, not the open issue's");
+			step("a staging that fails after GitHub took both steps says so in fixed words; run again, the call stages the state its record kept, once, and sends nothing");
+
+			from = calls().length;
+			reset();
+			const drifted = await newTask(), moved = { task: drifted, seed: "reopen-drift" };
+			try { out = await reopens([{ ...moved, after: { on: "reopen", drift: true } }, moved]); }
+			finally { await restore(); }
+			out = [...out, ...await reopens([moved])];
+			assert.deepEqual(out, [{ refused: `Unknown list: ${bList} GitHub reopened #7, but pi² could not record it. Check the issue before trying again.`, seen: checks(7), staged: 0, receipt: null },
+				{ refused: `Unknown list: ${bList}`, seen: [], staged: 0, receipt: null }, reopenedB([...checks(3), applied("done")])]);
+			assert.deepEqual([sent(from), looks(from)], [[labelled(["backlog"]), reopened()], []]);
+			step("a list bound otherwise after the reopen is told GitHub reopened it; bound as it was, the call stages from its record and sends nothing");
+
+			from = calls().length;
+			reset();
+			const [foreign, then] = [await newTask(), await newTask()], noted = { task: foreign, seed: "reopen-foreign" };
+			out = await reopens([{ ...noted, op: "note", args: { text: "Before" }, failApplied: true }, noted]);
+			reset();
+			out = [...out, ...await reopens([{ task: then, seed: "reopen-then-resume", after: { on: "edit" } }, { task: then, seed: "reopen-then-resume", op: "resume" }])];
+			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen.length, staged]), [["not public: staging failed", 6, 0], [unconfirmed("commenting on"), 1, 0],
+				["GitHub may have taken the labels on #7 already. Check the issue before trying again.", 4, 0], [unconfirmed("labelling"), 1, 0]]);
+			assert.deepEqual([sent(from).map(([args]) => args[1]), looks(from), stateOf()], [["comment", "edit"], [], ["CLOSED", "COMPLETED"]]);
+			step("a call that claimed a note's comment, run again as a reopen, or a reopen's labels, run again as a resume, stops unconfirmed before any read or write");
+
+			assert.equal(calls().slice(first).filter(({ args }) => args[1] === "comment").length, 1, "no comment but the note's: a reopen posts none");
+			assert.ok(calls().slice(first).filter(({ args }) => args[1] === "edit").every(({ args }) => args.slice(5).every((arg) => ["--add-label", "--remove-label", "backlog", "in progress"].includes(arg))), "only status labels added or taken off");
+			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
+			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
+			await commit(async (tx) => {
+				const doc = await tx.doc(Github) as unknown as GithubDoc;
+				if (aLedger === undefined) delete doc.lists![aList];
+				else doc.lists![aList] = aLedger;
+			});
+			step("a checked reopen changes its status labels, then its state, each once a confirmed call, and nothing else");
 		}
 
 		{
