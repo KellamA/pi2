@@ -2034,12 +2034,22 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 			text: { ...receipt, row: { ...receipt.row, need: "n802", at: "soon" } },
 		}));
 		assert.deepEqual(await refresh(at), first, "another project's receipt and invalid times");
-		// A damaged time the reader still compares as a number counts as it does.
-		await addReceipts((receipt) => ({ numeric: { ...receipt, row: { ...receipt.row, need: "n805", at: String(at + 2) } } }));
-		assert.deepEqual(await refresh(at), { ...first, next: at + 2 });
-		assert.deepEqual((await rowsOf("mac", at + 2)).map(({ need }) => need), ["n805", id]);
-		assert.deepEqual(await refresh(at + 2), { digest: await digestOf(at + 2), next: edge });
-		await dropReceipts((key) => key !== "numeric");
+		// A time JavaScript would compare as a number but that is not one (15.4: `at` is a number), a string or an array
+		// holding it, is no time: never shown to either client, never timed, and never counted against the 100 newest,
+		// even when there are more than 100 of them, all newer than the one valid row and inside its window.
+		await addReceipts((receipt) => Object.fromEntries(Array.from({ length: 101 }, (_, i) => [
+			[`string-${i}`, { ...receipt, row: { ...receipt.row, need: `n${1_100 + i}`, at: String(at + 2 + i) } }],
+			[`array-${i}`, { ...receipt, row: { ...receipt.row, need: `n${1_300 + i}`, at: [at + 2 + i] } }],
+		]).flat()));
+		const damaged = await commit(async (tx) => Object.values((await needsIn(tx)).leadReceipts!).filter(({ row }) => typeof row.at !== "number").length);
+		assert.equal(damaged, 204, "stored as written, with the null and text above");
+		for (const t of [at, at + 2, at + 200]) {
+			for (const viewer of ["mac", "device"] as const) assert.deepEqual((await rowsOf(viewer, t)).map(({ need }) => need), [id], `only the valid row (${viewer}, ${t - at})`);
+			assert.deepEqual(await refresh(t), first, `no digest change and no timer from them (${t - at})`);
+		}
+		assert.deepEqual(await rowsOf("mac", edge - 1), await rowsOf("mac", at), "the inclusive 7 days still hold");
+		assert.deepEqual(await refresh(edge), {}, "and the valid row still leaves at its edge, with nothing left to wait for");
+		await dropReceipts((key) => !key.startsWith("string-") && !key.startsWith("array-"));
 		await addReceipts((receipt) => ({ unseen: { ...receipt, refs: { ...receipt.refs, asker: -1 }, row: { ...receipt.row, need: "n803", at: at + 3 } } }));
 		assert.deepEqual(await refresh(at), { digest: first.digest, next: at + 3 }, "an unseen receipt changes no digest, but may come due");
 		assert.deepEqual(await refresh(at + 3), { digest: first.digest, next: edge }, "due and still unseen");

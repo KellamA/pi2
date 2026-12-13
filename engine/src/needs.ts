@@ -940,9 +940,12 @@ function saveLeadReceipt(doc: NeedsDoc, key: string, receipt: LeadReceipt): void
 	}
 }
 
+const answerTime = (at: unknown): at is number => typeof at === "number" && Number.isFinite(at);
+
 /** The newest 100 of the last 7 days that `shown` keeps, each projected by it: what is left out never counts. */
 async function answeredRowsIn(tx: Tx, shown: (receipt: Readonly<LeadReceipt>) => Promise<AnsweredRow | undefined>, now: number): Promise<AnsweredRow[]> {
-	const receipts = Object.values((await needsIn(tx)).leadReceipts ?? {}).filter(({ row }) => row.at >= now - 7 * DAY && row.at <= now);
+	// An answer's time is a number (15.4): a damaged one is no time, before the window, the order or the cap.
+	const receipts = Object.values((await needsIn(tx)).leadReceipts ?? {}).filter(({ row }) => answerTime(row.at) && row.at >= now - 7 * DAY && row.at <= now);
 	const rows: AnsweredRow[] = [];
 	for (const receipt of receipts.sort(newestReceipt)) {
 		const row = await shown(receipt);
@@ -1076,8 +1079,8 @@ const unmasked = (): string => { throw new Error("The Mac's answered history is 
  * - `next`: the earliest time strictly after `now` at which the history may change, for the Mac or a device, by time
  *   alone: a receipt dated after `now` coming due, or one leaving the 7 days (inclusive, so the millisecond after). Every
  *   receipt of a project the Mac's tree has counts, shown or not, since a device's window, cut after its own visibility,
- *   can reach older receipts than the Mac's 100; a time the reader's comparisons do not read as a finite number is
- *   skipped. Absent when nothing is left to change, so a quiet project, or the preview off, never wakes anything.
+ *   can reach older receipts than the Mac's 100; a receipt whose time is not a finite number, which the reader never
+ *   shows, is skipped. Absent when nothing is left to change, so a quiet project, or the preview off, never wakes anything.
  */
 export async function leadAnswerRefreshIn(tx: Tx, now: number): Promise<{ digest?: string; next?: number }> {
 	const tree = await teamsEventIn(tx, "mac", false);
@@ -1089,11 +1092,10 @@ export async function leadAnswerRefreshIn(tx: Tx, now: number): Promise<{ digest
 	let next: number | undefined;
 	const later = (at: number) => { if (at > now && (next === undefined || at < next)) next = at; };
 	for (const { row, refs } of Object.values((await needsIn(tx)).leadReceipts ?? {})) {
-		// As the reader's comparisons read a stored time: a damaged one that is still a number to them counts too.
-		const at = Number(row.at);
-		if (!Object.hasOwn(tree.projects, refs.projectId) || !Number.isFinite(at)) continue;
-		later(Math.ceil(at));
-		later(Math.floor(at + 7 * DAY) + 1);
+		// Only a time the reader takes: a damaged one is never shown, so it never changes anything.
+		if (!Object.hasOwn(tree.projects, refs.projectId) || !answerTime(row.at)) continue;
+		later(Math.ceil(row.at));
+		later(Math.floor(row.at + 7 * DAY) + 1);
 	}
 	const digest = shown.length === 0 ? undefined : createHash("sha256").update(JSON.stringify(["pi2.answered.mac", shown]), "utf8").digest("hex");
 	return { ...(digest === undefined ? {} : { digest }), ...(next === undefined ? {} : { next }) };
