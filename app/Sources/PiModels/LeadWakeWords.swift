@@ -137,14 +137,16 @@ public final class LeadWakeDetailRead {
     public struct Input: Equatable, Sendable {
         public let route: LeadPageRoute
         private let event: TeamsEvent
+        private let arrival: UInt64
         private let connection: ObjectIdentifier
 
-        public init?(route: LeadPageRoute, event: TeamsEvent?, connection: ObjectIdentifier?, selected: Bool) {
+        public init?(route: LeadPageRoute, event: TeamsEvent?, arrival: UInt64, connection: ObjectIdentifier?, selected: Bool) {
             guard selected, let connection, let event,
                   case .page = route.destination(preview: event.preview, in: event.visibleProject(route.projectID))
             else { return nil }
             self.route = route
             self.event = event
+            self.arrival = arrival
             self.connection = connection
         }
     }

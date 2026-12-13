@@ -94,6 +94,7 @@ import { dueForArchive, isArchived, isDeleted, isPutAway, migrateDeleted } from 
 import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
+import { cancelDestinationReportsIn } from "./reports.ts";
 import { earlierLeadIn, leadFenced, oneAtATime, orchestratorConversation, placeInput, refuseEarlier, refuseEarlierLead, tellOrchestrator } from "./orchestrator.ts";
 import {
 	checkSideChatCarryOn,
@@ -902,11 +903,14 @@ async function takeSwitch(id: ConversationId): Promise<void> {
 }
 
 /** Changes a conversation's record in the library; a chat's version changes the chat's. */
-async function editMeta(id: ConversationId, change: (meta: Meta) => void): Promise<void> {
+async function editMeta(id: ConversationId, change: (meta: Meta) => void, puttingAway = false): Promise<void> {
 	const key = chatOf(id);
 	await harness.commit(async (tx) => {
 		const meta = (await tx.doc(Library)).conversations[String(key)];
-		if (meta !== undefined) change(meta);
+		if (meta === undefined) return;
+		const cancellation = puttingAway ? cancelDestinationReportsIn(tx, Number(key), meta) : undefined;
+		if (cancellation !== undefined) await cancellation;
+		change(meta);
 	}, context);
 }
 
@@ -962,7 +966,7 @@ async function archiveConversation(id: number): Promise<void> {
 	await conv.abort(context);
 	await editMeta(conv.id, (m) => {
 		if (m.archivedAt === undefined) m.archivedAt = Date.now();
-	});
+	}, true);
 }
 
 /** Archive what has gone unused for as long as the person chose. Conversations that are working or waiting are left. */
@@ -1404,7 +1408,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	"conversation.delete": async (params) => {
 		const conv = await conversation(params.id);
 		await conv.abort(context);
-		await editMeta(conv.id, (meta) => void (meta.deleted = true));
+		await editMeta(conv.id, (meta) => void (meta.deleted = true), true);
 		return {};
 	},
 	/** Continue with an Agent (#289): `{ id, agentId, cwd?, text? }`, answered with the new conversation's `{ id }`. */

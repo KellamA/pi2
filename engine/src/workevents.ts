@@ -69,6 +69,7 @@ export function makeWorkWakeKind(source: WorkWakeSource = localSource): WakeKind
 	return {
 		isCheck: false,
 		carriesOutsideText: false,
+		firedOnly: true,
 		async check(tx, spec, target) { await binding(tx, spec, target); },
 		binding,
 		async run(ticket, bound, signal) {
@@ -86,6 +87,7 @@ export function makeWorkWakeKind(source: WorkWakeSource = localSource): WakeKind
 			const observed = observations.get(result);
 			if (result.partial || !observed || observed.ticket !== ticket || observed.signal.aborted) return failed;
 			const { spec, snapshot } = observed;
+			if (snapshot.rows.some(({ number }) => !Number.isSafeInteger(number) || number < 1)) return failed;
 			const first = diffWorkSnapshot(spec, snapshot)!;
 			// An overfull live set cannot be replayed quietly with a bounded baseline.
 			if (first.seen.opened.length > openedLimit) return { failed: "The work list has too many open items." };
@@ -102,7 +104,6 @@ export function makeWorkWakeKind(source: WorkWakeSource = localSource): WakeKind
 				if (row) { delete row.workSeen; delete row.workBinding; }
 			}
 			const prepared = {
-				// P4 will queue these tuples here, not through the generic find/words path.
 				workEvents: next.events,
 				find: { found: [] },
 				prove(current: BoundWake) {
