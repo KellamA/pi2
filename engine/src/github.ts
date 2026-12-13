@@ -536,35 +536,57 @@ function parseComment(comment: GhComment, intent: Intent | undefined): Parsed {
 
 /** A comment's id on GitHub, from its address, which stays the same when the repository is renamed; else the address. */
 const commentId = (url: string) => /#issuecomment-(\d+)$/.exec(url)?.[1] ?? url;
-const sameText = (a: string, b: string) => a.replace(/\r\n/g, "\n").trim() === b.replace(/\r\n/g, "\n").trim();
+/** A comment's text as P1's proof compares it: its line ends and the space around it do not count. */
+const normalText = (text: string) => text.replace(/\r\n/g, "\n").trim();
 
 /**
- * Whether `comment`, on `kind` #`number`, is the one `intent` posted (#1624): an intent that commented on that kind of
- * item with that number, and the comment its write recorded or, where it recorded none (a write still on its way, or
- * an older record), one with its text exactly. A marker alone, copied or quoted onto this item or another, is not.
+ * For each of `comments`, on `kind` #`number`, the one intent proved to have posted it, if any (#1624): an intent whose
+ * marker the comment carries, that commented on that kind of item with that number, and whose write recorded this
+ * comment's address or, where it recorded none (a write still on its way, or an older record), whose text is exactly
+ * this comment's. Every marker a comment carries is weighed, not its first alone, so a genuine note or finding quoting an
+ * earlier marker ahead of its own is still its own, and the quoted marker, as any marker that proves nothing (a quote, a
+ * copy, another item's), is only text. A comment two intents would prove is no one's. Each comment's markers, address
+ * and text are read once and looked up, so the work grows with the text, not with its markers times its length.
  */
-function postedBy(intent: Intent, comment: GhComment, kind: "issue" | "pull", number: number): boolean {
-	if (intent.action !== (kind === "pull" ? "pr.comment" : "issue.comment") || intent.args.number !== number) return false;
-	const recorded = (intent.result as { url?: unknown } | null | undefined)?.url;
-	if (typeof recorded === "string" && recorded !== "") return typeof comment.url === "string" && comment.url !== "" && commentId(recorded) === commentId(comment.url);
-	return typeof intent.args.body === "string" && sameText(intent.args.body, comment.body ?? "");
+function provedBy(comments: readonly GhComment[], intents: Record<string, Intent>, kind: "issue" | "pull", number: number): (Intent | undefined)[] {
+	const action = kind === "pull" ? "pr.comment" : "issue.comment";
+	const marks = comments.map((comment) => new Set(Array.from((comment.body ?? "").matchAll(MARKERS), (found) => found[1]!)));
+	const byAddress = new Map<string, string[]>(), byText = new Map<string, string[]>();
+	const add = (map: Map<string, string[]>, key: string, id: string) => {
+		const ids = map.get(key);
+		if (ids === undefined) map.set(key, [id]);
+		else ids.push(id);
+	};
+	const weighed = new Set<string>();
+	for (const ids of marks) for (const id of ids) {
+		if (weighed.has(id)) continue;
+		weighed.add(id);
+		const intent = Object.hasOwn(intents, id) ? intents[id] : undefined;
+		if (intent === undefined || intent.action !== action || intent.args.number !== number) continue;
+		const recorded = (intent.result as { url?: unknown } | null | undefined)?.url;
+		if (typeof recorded === "string" && recorded !== "") add(byAddress, commentId(recorded), id);
+		else if (typeof intent.args.body === "string") add(byText, normalText(intent.args.body), id);
+	}
+	return comments.map((comment, i) => {
+		const url = typeof comment.url === "string" && comment.url !== "" ? comment.url : undefined;
+		const atAddress = url === undefined ? undefined : byAddress.get(commentId(url));
+		const ofText = byText.size === 0 ? undefined : byText.get(normalText(comment.body ?? ""));
+		const proving = [...(atAddress ?? []), ...(ofText ?? [])].filter((id) => marks[i]!.has(id));
+		return proving.length === 1 ? intents[proving[0]!] : undefined;
+	});
 }
 
 /**
  * The comments of `kind` #`number`, oldest first, each with the intent that posted it, if pi² did. One rule for every
  * read of an item, its race check and a finish's admission, and the rule look() recovers a comment's write by. An intent
- * posts one comment: the one at the address it recorded, or, with none recorded, the one comment whose text is exactly its
- * own. Two or more such comments cannot be told apart, since a copy is as exact as the original (#1624): none of them
- * is pi²'s, so none names a holder, releases, closes or is attributed. Each is the person's, with `copyOf` naming the
- * intent for a take's race check alone.
+ * posts one comment: the one provedBy names it for, at the address it recorded, or, with none recorded, the one comment
+ * whose text is exactly its own. Two or more such comments cannot be told apart, since a copy is as exact as the
+ * original (#1624): none of them is pi²'s, so none names a holder, releases, closes or is attributed. Each is the
+ * person's, with `copyOf` naming the intent for a take's race check alone.
  */
 function parseComments(comments: GhComment[] | null | undefined, intents: Record<string, Intent>, kind: "issue" | "pull", number: number): Parsed[] {
 	const list = comments ?? [];
-	const posted = list.map((comment) => {
-		const id = MARKER.exec(comment.body ?? "")?.[1];
-		const intent = id === undefined || !Object.hasOwn(intents, id) ? undefined : intents[id];
-		return intent !== undefined && postedBy(intent, comment, kind, number) ? intent : undefined;
-	});
+	const posted = provedBy(list, intents, kind, number);
 	const found = new Map<Intent, number>();
 	for (const intent of posted) if (intent !== undefined) found.set(intent, (found.get(intent) ?? 0) + 1);
 	return list.map((comment, i) => {
@@ -1831,7 +1853,11 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 			// P1's proof, not the first marker (#1624): the comment at the address its write recorded, else the one comment
 			// on this item whose text is exactly its own. A quote, a changed text or two such comments prove nothing, so the
 			// write stays unresolved rather than being confirmed by another's comment; nothing is written again either way.
-			const found = (comments ?? []).filter((comment) => postedBy(intent, comment, kind, args.number as number));
+			// Weighed against the whole ledger, as every read weighs it, so that the one comment it recovers is the one every
+			// read then calls pi²'s, whatever other markers that comment quotes ahead of its own.
+			const list = comments ?? [];
+			const proved = provedBy(list, { ...intentsOf(site), [intent.id]: intent }, kind, args.number as number);
+			const found = list.filter((_, i) => proved[i]?.id === intent.id);
 			const url = found.length === 1 ? found[0]!.url : undefined;
 			return typeof url === "string" && url !== "" ? { result: { url } } : undefined;
 		}
@@ -2414,7 +2440,12 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			// (#1624). Here alone the first of them, the original, is weighed as that take, so that this one gives way to it
 			// rather than both holding: letting go is safe where holding is not. A release or a close that cannot be told from
 			// its copies is not weighed, which can only keep a take standing.
-			const comments = parsed.map((one, i) => one.copyOf?.args.role === "take" && parsed.findIndex((other) => other.copyOf === one.copyOf) === i ? parseComment(fresh.comments![i]!, one.copyOf) : one);
+			const firsts = new Set<Intent>();
+			const comments = parsed.map((one, i) => {
+				if (one.copyOf?.args.role !== "take" || firsts.has(one.copyOf)) return one;
+				firsts.add(one.copyOf);
+				return parseComment(fresh.comments![i]!, one.copyOf);
+			});
 			const mine = comments.findIndex((one) => one.intent?.id === claimKey);
 			// Read back before GitHub lists its own comment, the claim counts as made now.
 			const upTo = mine === -1 ? [...comments, { at: Date.now(), url: "", by, role: "take", text: "", holder: claim.args.holder as Parsed["holder"], intent: claim }] : comments.slice(0, mine + 1);
