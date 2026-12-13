@@ -1453,8 +1453,15 @@ function ownCommentIntent(site: JournalSite, issue: GhIssue, intents: Record<str
  * whoever's every read makes it, the person's as a rule, and is never left out: `before` and `item` are both the parse
  * whole, which the transition is checked against, so it is staged once as GitHub has it and not beside the words
  * posted as a second note. The one thing inferred is that the comment is there, and only from the one comment of
- * the issue at the issue-comment id its intent recorded: an address that names no issue comment, none recorded, two
- * comments at that id, or none, prove nothing, and the call is read as withoutOwnComment reads it.
+ * the issue at the issue-comment id its intent recorded: an address that names no issue comment, none recorded, or two
+ * comments at that id prove nothing, and the call is read as withoutOwnComment reads it.
+ *
+ * None at that id, for a write GitHub confirmed (`done`) at an address of this issue's comments (N3b of #1639's review):
+ * the comment may be deleted, or only missing from this read, which proves neither. `before` and `item` are again the
+ * parse whole, so nothing is stood in for it: not the words posted, which would be staged and kept as a note the issue
+ * does not hold. Nothing else is inferred from its absence: the holder and the transition's check are the parse's, as
+ * for any read, and the intent keeps its words and address, so the comment, read again, is proved this call's as before.
+ * A write not confirmed, or an address of another issue or none, is read as withoutOwnComment reads it.
  */
 function ownCommentEdited(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): { before: WorkItem; item: WorkItem } | undefined {
 	const own = ownCommentIntent(site, issue, intents, call, step, role, by);
@@ -1468,7 +1475,9 @@ function ownCommentEdited(site: JournalSite, issue: GhIssue, intents: Record<str
 		return { before: itemOf(issue, intents, (_row, index) => index === at), item: issueItem(issue, intents) };
 	}
 	const id = issueCommentId(recorded, issue.number);
-	if (id === undefined || comments.filter((one) => typeof one.url === "string" && issueCommentId(one.url, issue.number) === id).length !== 1) return undefined;
+	if (id === undefined) return undefined;
+	const atId = comments.filter((one) => typeof one.url === "string" && issueCommentId(one.url, issue.number) === id).length;
+	if (atId > 1 || (atId === 0 && own.state !== "done")) return undefined;
 	const whole = issueItem(issue, intents);
 	return { before: whole, item: copy(whole) };
 }
@@ -1494,7 +1503,8 @@ function issueCommentId(url: string, number: number): string | undefined {
  * GitHub took it, since nothing runs it again for them. The item is the issue read without this
  * call's own comment (`withoutOwnComment`, under the deciding commit's ledger), with the note as posted, so a call run
  * again neither counts it twice nor posts new words as old; or, when its own note was edited on GitHub since and is
- * still proved at its recorded address, that one note as GitHub has it (`ownCommentEdited`).
+ * still proved at its recorded address, that one note as GitHub has it, and when GitHub confirmed it at an address of
+ * this issue that the read no longer holds, the issue as read, with no note stood in for it (`ownCommentEdited`).
  */
 async function checkedNote(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
 	const text = args.text;
@@ -1683,7 +1693,8 @@ async function checkedClassify(site: GithubListSite, id: number | null, by: Who,
 //   the transition is checked against the state the record took off (`stateBeforeChange`), never the state now, and
 //   the change is staged as the one it made. The call's own comment is left out of the issue as read, so its reason is
 //   counted once; edited on GitHub since, and still proved at its recorded address, the reason staged is that one as
-//   GitHub has it (`ownCommentEdited`), as a note's is. A record gone, or one of another state, stops unconfirmed
+//   GitHub has it (`ownCommentEdited`), as a note's is; confirmed at an address of the issue the read no longer holds,
+//   no reason is stood in for it. A record gone, or one of another state, stops unconfirmed
 //   before any check or write.
 // - Authority on every new invocation. The owner's role first, before any read; the transition under it in its own
 //   commit; each new step admitted and sent under it again (the labels with `reprove`); the staging under it once more.
