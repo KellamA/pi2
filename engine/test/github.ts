@@ -2961,7 +2961,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						try {
 							const at = await harness.commit(tx => resolveGithubListIn(tx, projectId, one.list ?? list), context);
 							out.push(one.labels !== undefined ? await checkedWrites.changeLabels(step, at, one.labels.name ?? "status", one.labels.number ?? 7, one.labels.want)
-								: one.label !== undefined ? await checkedWrites.makeLabel(step, at, one.label) : await step(at, one.name, one.action, () => one.args));
+								: one.label !== undefined ? await checkedWrites.makeLabel(step, at, one.label)
+								: one.state !== undefined ? await checkedWrites.issueState(step, at, one.state.number ?? 7, one.state.want) : await step(at, one.name, one.action, () => one.args));
 						} catch (error) { out.push("refused: " + error.message); }
 						finally { globalThis.afterGh = undefined; }
 					}
@@ -4372,6 +4373,134 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				"never --force, and an issue edited only by the labels it adds and takes off");
 			assert.equal(JSON.stringify((await journal()).projects), flatBefore, "the project's own ledger is untouched");
 			step("checked label changes leave unrelated labels and the flat ledger alone");
+		}
+
+		{
+			// An exact issue closed or reopened on a checked list (P4d1), in the writer's process: no caller in the engine yet.
+			type Ended = { out: unknown[]; checks: number; claims: Record<string, string> | null };
+			const tasks = new Map<string, number>();
+			const taskOf = async (seed: string) => {
+				if (!tasks.has(seed)) tasks.set(seed, Number(await commit((tx) => tx.createTask(task, null, { ownership: { kind: "conversation" }, conversationId }))));
+				return tasks.get(seed)!;
+			};
+			const end = async (seed: string, steps: object[], more: object = {}) =>
+				JSON.parse(String(await writeResult("label.make", { steps, ...more, task: await taskOf(seed) }, seed, "make-label"))) as Ended;
+			const ending = (want: unknown, more: object = {}) => ({ state: { want, ...more } });
+			const view = ["issue", "view", "7", "--repo", bName, "--json", issueFields];
+			const looked = ["issue", "view", "7", "--repo", bName, "--json", "title,body,state,stateReason,labels"];
+			const closing = (reason: string) => ["issue", "close", "7", "--repo", bName, "--reason", reason];
+			const reopening = ["issue", "reopen", "7", "--repo", bName];
+			const ran = (since: number) => calls().slice(since).map(({ args, cwd }) => [args, cwd]);
+			const only = (...argv: string[][]) => argv.map((args) => [args, ownerFolder]);
+			const seven = (repository = bName) => repos()[repository]!.issues.find((one: { number: number }) => one.number === 7);
+			const setIssue = (state: string, stateReason: string | null) => changeStandIn((whole) => {
+				Object.assign(whole.repos[bName].issues.find((one: { number: number }) => one.number === 7), { state, stateReason, closedAt: state === "CLOSED" ? new Date().toISOString() : null });
+			});
+			const issueNow = () => [seven().state, seven().stateReason];
+			const intentFor = async (seed: string, name = "close") => (await bEntry())?.intents[intentId(seed, name)];
+			const unconfirmed = (what = "closing #7") => `refused: pi² could not tell whether GitHub took this (${what}). Look at the repository before trying again.`;
+			const bSaved = JSON.stringify(repos()[bName]), aSaved = JSON.stringify(seven(aName)), ledger = new Set(Object.keys((await bEntry())!.intents));
+			const flatBefore = JSON.stringify((await journal()).projects), first = calls().length;
+			let out: Ended;
+			try {
+				setIssue("OPEN", null);
+				from = calls().length;
+				const shape = "refused: pi² closes an issue only as completed or not planned, or reopens it.";
+				out = await end("state-own", [ending("closed"), ending("duplicate"), ending(null), ending("completed", { number: 0 })]);
+				assert.deepEqual([out.out, out.checks, out.claims, ran(from)], [[shape, shape, shape, "refused: Unknown work item: #0"], 0, null, []]);
+				step("a close asks for completed or not planned, a reopen for open, on an issue's number: anything else starts no read, check or claim");
+
+				from = calls().length;
+				out = await end("state-completed", [ending("completed")]);
+				assert.deepEqual([out.out, out.checks, out.claims, issueNow()], [["changed"], 2, { close: "issue.close" }, ["CLOSED", "COMPLETED"]]);
+				out = await end("state-reopen", [ending("open")]);
+				assert.deepEqual([out.out, out.checks, out.claims, issueNow()], [["changed"], 2, { reopen: "issue.reopen" }, ["OPEN", "REOPENED"]]);
+				out = await end("state-dropped", [ending("not planned")]);
+				assert.deepEqual([out.out, out.checks, out.claims, issueNow()], [["changed"], 2, { close: "issue.close" }, ["CLOSED", "NOT_PLANNED"]]);
+				out = await end("state-person", [ending("open")], { person: true });
+				assert.deepEqual([out.out, out.checks, out.claims, issueNow()], [["changed"], 2, null, ["OPEN", "REOPENED"]]);
+				assert.deepEqual(ran(from), only(view, closing("completed"), view, reopening, view, closing("not planned"), view, reopening));
+				const dropped = await intentFor("state-dropped");
+				assert.deepEqual([dropped?.state, dropped?.action, dropped?.args.number, dropped?.args.reason], ["done", "issue.close", 7, "not planned"]);
+				step("an issue is closed as completed or not planned, or reopened, once, from its own list's repository and folder, after its state is read afresh, under the call's authority at its admission and its send");
+
+				from = calls().length;
+				out = await end("state-open", [ending("open")]);
+				assert.deepEqual([out.out, out.checks, out.claims], [["unchanged"], 0, null]);
+				// As a merge's "Fixes #7" leaves it: closed as completed, whatever reason is asked now.
+				setIssue("CLOSED", "COMPLETED");
+				out = await end("state-merged", [ending("not planned"), ending("completed")]);
+				assert.deepEqual([out.out, out.checks, out.claims], [["unchanged", "unchanged"], 0, null]);
+				assert.deepEqual([ran(from), await intentFor("state-open", "reopen"), await intentFor("state-merged"), issueNow()], [only(view, view, view), undefined, undefined, ["CLOSED", "COMPLETED"]]);
+				step("an issue already open, or closed as anything, by a merge too, with no claim of the step, is read and left: nothing admitted, checked or written");
+
+				setIssue("CLOSED", "NOT_PLANNED");
+				from = calls().length;
+				out = await end("state-completed", [ending("completed")]);
+				assert.deepEqual([out.out, out.checks], [["changed"], 0], "its recorded close answers, though the issue reads otherwise now");
+				for (const [seed, other, what] of [["state-completed", ending("not planned"), undefined], ["state-completed", ending("completed", { number: 8 }), undefined],
+					["state-completed", ending("open"), undefined], ["state-reopen", ending("completed"), "reopening #7"]] as const) {
+					out = await end(seed, [other, ending("open")]);
+					assert.deepEqual([out.out, out.checks], [[unconfirmed(what), unconfirmed(what)], 0], JSON.stringify(other));
+				}
+				assert.deepEqual([ran(from), issueNow()], [[], ["CLOSED", "NOT_PLANNED"]], "a call run again with another action, number or reason reads nothing and sends nothing");
+				step("a call run again observes the very write it recorded, by its action, number and reason; asked otherwise it stops unconfirmed, reading and sending nothing");
+
+				setIssue("OPEN", null);
+				from = calls().length;
+				out = await end("state-lost", [{ ...ending("not planned"), after: { group: "issue", on: "close" } }, ending("open")]);
+				assert.equal(out.out.length, 2);
+				assert.match(String(out.out[0]), /^refused: GitHub did not answer clearly: the answer was lost$/);
+				assert.equal(out.out[1], out.out[0], "a close in doubt stops the invocation");
+				assert.deepEqual([ran(from), (await intentFor("state-lost"))?.state], [only(view, closing("not planned")), "pending"]);
+				// Reopened since, or closed for another reason (a merge's), the look proves nothing, and nothing is sent again.
+				for (const [state, reason] of [["OPEN", "REOPENED"], ["CLOSED", "COMPLETED"]] as const) {
+					setIssue(state, reason);
+					from = calls().length;
+					out = await end("state-lost", [ending("not planned")]);
+					assert.deepEqual([out.out, out.checks, ran(from), (await intentFor("state-lost"))?.state, issueNow()], [[unconfirmed()], 0, only(looked), "pending", [state, reason]]);
+				}
+				setIssue("CLOSED", "NOT_PLANNED");
+				from = calls().length;
+				out = await end("state-lost", [ending("not planned")]);
+				assert.deepEqual([out.out, out.checks, ran(from), (await intentFor("state-lost"))?.state], [["changed"], 0, only(looked), "done"], "found by its reason");
+				step("a close whose answer was lost is looked for by the call run again: reopened since or closed for another reason it stays unconfirmed, as asked it is confirmed, and it is never sent twice");
+
+				setIssue("OPEN", null);
+				from = calls().length;
+				out = await end("state-deny", [ending("completed")], { deny: 1 });
+				assert.deepEqual([out.out, out.checks, out.claims], [["refused: not public: narrowed"], 1, null]);
+				out = await end("state-deny", [ending("completed")], { deny: 2 });
+				assert.deepEqual([out.out, out.checks, out.claims], [[`refused: ${PERMISSION_CHANGED}`], 2, { close: "issue.close" }]);
+				out = await end("state-deny", [ending("completed")]);
+				assert.deepEqual([out.out, out.checks], [[unconfirmed()], 0], "a send refused locally stays in doubt: looked for, never sent");
+				assert.deepEqual([ran(from), issueNow()], [only(view, view, looked), ["OPEN", null]]);
+				step("authority refused at the step's admission or its send closes nothing, and a refused send is never taken as done");
+
+				from = calls().length;
+				try { out = await end("state-drift", [{ ...ending("completed"), after: { group: "issue", on: "view", drift: true } }]); }
+				finally { await setTeam((row) => { row.list = bRepo; }); }
+				assert.deepEqual([out.out, out.checks, out.claims], [[`refused: Unknown list: ${bList}`], 0, null]);
+				out = await end("state-dropped", [{ ...ending("not planned"), list: aList }, { ...ending("open"), list: aList }]);
+				assert.deepEqual([out.out, out.checks], [Array(2).fill(`refused: Unknown list: ${aList}`), 0], "a call pinned to B closes or reopens nothing on A");
+				assert.deepEqual([ran(from), issueNow(), JSON.stringify(seven(aName))], [only(view), ["OPEN", null], aSaved]);
+				step("a binding changed during the state's read, or another list than the call's, admits and sends nothing, in either repository");
+
+				for (const state of ["MERGED", undefined]) {
+					changeStandIn((whole) => { whole.repos[bName].issues.find((one: { number: number }) => one.number === 7).state = state; });
+					from = calls().length;
+					out = await end(`state-unsure-${state}`, [ending("completed"), ending("open")]);
+					const unsure = "refused: GitHub did not give the requested issue's title and state.";
+					assert.deepEqual([out.out, out.checks, out.claims, ran(from)], [[unsure, unsure], 0, null, only(view)], String(state));
+				}
+				step("an issue whose state GitHub did not give as open or closed is no answer: nothing admitted, closed or reopened");
+			} finally {
+				changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); });
+				await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
+			}
+			assert.ok(calls().slice(first).every(({ args, cwd }) => args[0] === "issue" && args[2] === "7" && args.includes(bName) && cwd === ownerFolder), "only B's #7, from B's folder");
+			assert.equal(JSON.stringify((await journal()).projects), flatBefore, "the project's own ledger is untouched");
+			step("checked closes and reopens touch only their own list's issue, and leave the flat ledger alone");
 		}
 
 		{

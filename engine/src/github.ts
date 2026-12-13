@@ -3228,7 +3228,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState };
 
 type ReconcileMode = "active" | "observation";
 
@@ -3467,6 +3467,58 @@ async function checkedLabelsChanged(step: CheckedStep, site: GithubListSite, nam
 	for (const label of add) await checkedLabelMade(step, site, label);
 	await step(site, stepName, "issue.labels", () => pinned(add, remove), { reprove: true });
 	return "changed";
+}
+
+// ---- Closing or reopening an exact issue on a checked list (P4d1 of #1377): inert, private, no caller
+//
+// The flat path's last step of a finish, a close and a reopen, as one step of a call's `checkedRun`: `issue.close` with
+// its reason (completed, or not planned) as the step `close`, or `issue.reopen` as the step `reopen`, on one exact issue
+// of the call's pinned binding. The comment and the labels before it, the transition, its staging and its receipt are
+// the caller's (P4d2); this decides only whether the issue's open or closed state is written, and writes it once.
+// - The state is read afresh, as the flat path reads it after its labels: the issue whole and exact (`checkedIssue`),
+//   by the list's own repository from its own folder, with the binding checked before and after, and only once no claim
+//   of the step was found (the step's `before`). A state GitHub did not give as open or closed is no answer: the step
+//   stops, and nothing is admitted. Already closed, as anything (a merge's "Fixes #N" among them), is not closed again,
+//   and already open is not reopened: nothing admitted, checked or written.
+// - A claim first, then a no-op. A call that claimed either step before (this invocation or an earlier one, restarted
+//   or not) observes its recorded intent, even when the issue now reads as asked (its own write, landed with its answer
+//   lost), and only when the record is this very write: its action, number and reason. Asked otherwise (the other
+//   action, another number or reason), or with its record gone, it stops unconfirmed, with nothing read or sent.
+// - Nothing is tried again. A lost answer, a refusal, a look that misses (reopened since, or closed for another reason)
+//   or a binding changed ends the invocation, and `look` confirms a close only by its reason, a reopen only by open.
+// - Authority. The step reproves the call's authority in its own admission and its dispatch's last guard (`reprove`),
+//   as a label change does: no new right, and an earlier step's admission never stands in for it.
+
+const CLOSE_STEP = "close";
+const REOPEN_STEP = "reopen";
+const UNCHANGED_STATE = Symbol("unchanged");
+
+/**
+ * Close issue `number` of a checked list as `want` ("completed" or "not planned"), or reopen it ("open"), by `step` (the call's `checkedRun`), as the
+ * model above says: "changed" once GitHub confirmed this call's write, now or as the call recorded it before;
+ * "unchanged" when no claim was found and the issue already reads as open or closed as asked, with nothing admitted.
+ */
+async function checkedIssueState(step: CheckedStep, site: GithubListSite, number: number, want: unknown): Promise<"changed" | "unchanged"> {
+	if (want !== "completed" && want !== "not planned" && want !== "open") throw new TypeError("pi² closes an issue only as completed or not planned, or reopens it.");
+	if (!Number.isSafeInteger(number) || number < 1) throw unknownItem(Number(number));
+	const close = want !== "open";
+	const [name, kind]: [string, WriteKind] = close ? [CLOSE_STEP, "issue.close"] : [REOPEN_STEP, "issue.reopen"];
+	const asked = close ? { number, reason: want, summary: `closing #${number}` } : { number, summary: `reopening #${number}` };
+	// The other action claimed by this call: observed against what is asked now, which no record matches, so it stops unconfirmed.
+	const [otherName, otherKind]: [string, WriteKind] = close ? [REOPEN_STEP, "issue.reopen"] : [CLOSE_STEP, "issue.close"];
+	if ((await step.claimed(site, otherName, otherKind)).claimed) {
+		await step(site, otherName, otherKind, () => ({ number, asked: "otherwise" }));
+		throw new UnknownWrite(unknownWords(close ? `reopening #${number}` : `closing #${number}`));
+	}
+	const answer = await step(site, name, kind, () => asked, {
+		reprove: true,
+		before: async () => {
+			// `checkedIssue` gives only an issue whose state GitHub gave as open or closed.
+			const closed = (await checkedIssue(site, number)).state.toUpperCase() === "CLOSED";
+			return closed === close ? { answer: UNCHANGED_STATE } : undefined;
+		},
+	});
+	return answer === UNCHANGED_STATE ? "unchanged" : "changed";
 }
 
 // ---- Work on GitHub: one row of the table (3.11) as writes
