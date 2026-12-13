@@ -9,8 +9,8 @@ import { checkAnswer, claim, GONE, Needs, needs, registeredNeedItems, teamsNeeds
 import { Projects, projects } from "../src/projects.ts";
 import { Agents, Inbox, Library } from "../src/state.ts";
 import { deviceSeesIn, putTeam, Teams } from "../src/teams.ts";
-import type { TeamCaller, TeamWriteSite } from "../src/teamtool.ts";
-import { askWakeupIn, defineWakeKind, deleteWakeupIn, disallowWakeups, saveWakeupIn, shownOf, wakeKind, Wakeups, type WakeDraft, type WakeUp } from "../src/wakeups.ts";
+import { checkTeamCallerIn, type TeamCaller, type TeamWriteSite } from "../src/teamtool.ts";
+import { askWakeupIn, defineWakeKind, deleteWakeupIn, disallowWakeups, saveWakeupIn, shownOf, wakeKind, wakeSiteIn, Wakeups, type WakeDraft, type WakeUp } from "../src/wakeups.ts";
 import { putWorkWakeCardIn, registerWorkWakeCardsForFixture, workWakeProposalRules } from "../src/workeventcards.ts";
 import type { WorkWakeSpec } from "../src/workeventdelta.ts";
 import { bindLocalWorkSiteIn } from "../src/workeventlocal.ts";
@@ -566,6 +566,36 @@ test("proposal Allow refuses stale proposer standing, direct scope, current lead
 	}
 	await f.projectCards();
 	assert.deepEqual(await claim(id, answer), {});
+}));
+
+test("proposal Allow refuses a valid replacement lead without consuming the card; Deny still works", () => fixture(async (f) => {
+	const { wakeup: unrelated } = await f.commit((tx) => f.pendingIn(tx, { spec: localSpec, title: "Unrelated wake-up" }));
+	assert.equal(unrelated.allowed, null);
+	const id = proposalId(await f.propose("replaced-lead", team, { spec: localSpec }, topCaller, f.ids.root));
+	const waiting = await f.waiting(), stored = waiting[id], before = await f.wakes();
+	assert.ok(stored?.kind === "workWake");
+	assert.equal(stored.data.card.lead, lead);
+	assert.equal(stored.conversationId, f.ids.current);
+	assert.deepEqual(before, { items: { [unrelated.id]: unrelated }, next: 3 });
+
+	// Replace only the target lead. The top can still propose to this direct child, and its own list is still readable.
+	const replacement = { ...scope, lead: otherLead, conversationId: f.ids.other };
+	await f.commit(async (tx) => {
+		await teamIn(tx, f.ids, { lead: otherLead, conversation: f.ids.other, earlier: [f.ids.earlier, f.ids.current] });
+		assert.deepEqual(await checkTeamCallerIn(tx, f.ids.root, "propose"), topCaller);
+		assert.deepEqual(await wakeSiteIn(tx, scope), replacement);
+		assert.equal((await bindLocalWorkSiteIn(tx, replacement, localSpec.list))?.owner, team);
+	});
+	await f.projectCards();
+	await assert.rejects(claim(id, answer), changed);
+	await f.restart();
+	assert.deepEqual(await f.waiting(), waiting);
+	assert.deepEqual(await f.wakes(), before);
+
+	await f.projectCards();
+	assert.deepEqual(await claim(id, deny), {});
+	assert.deepEqual(await f.waiting(), {});
+	assert.deepEqual(await f.wakes(), before);
 }));
 
 test("proposal Allow rolls back after a final proof fails and never overwrites a reserved-id collision", () => fixture(async (f) => {
