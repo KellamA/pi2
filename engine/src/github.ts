@@ -364,10 +364,12 @@ type ListingClock = { name: string; owner?: string; published: number; batch: nu
 const listingClocks = new Map<string, Map<string, ListingClock>>();
 let listingStart = 0;
 
+const clockKey = (name: string, owner?: string) => owner === undefined ? name : JSON.stringify([name, owner]);
+
 function listingClock(projectId: string, name: string, owner?: string) {
 	let clocks = listingClocks.get(projectId);
 	if (clocks === undefined) listingClocks.set(projectId, clocks = new Map());
-	const key = owner === undefined ? name : JSON.stringify([name, owner]);
+	const key = clockKey(name, owner);
 	let clock = clocks.get(key);
 	if (clock === undefined) clocks.set(key, clock = { name, owner, published: 0, batch: 0, full: 0, rows: new Map() });
 	return { clock, current: () => clocks.get(key) === clock };
@@ -1283,6 +1285,52 @@ function labelIds(labels: unknown): readonly string[] | undefined {
 	return Object.freeze([...ids].sort());
 }
 
+// Kept in memory only, never on disk or in a row: by the clock the read published on (a detach or a change of the
+// repository retires the clock, and these with it) and by the read's exact binding.
+type OpenCapture = { ordinal: number; open?: OpenObservation };
+const openCaptures = new WeakMap<ListingClock, Map<string, OpenCapture>>();
+
+/** Whether the read started at `ordinal` is still the listing's newest word: no later read or single row published since. */
+function newestOn(clock: ListingClock, ordinal: number): boolean {
+	return clock.batch === ordinal && [...clock.rows.values()].every((stamp) => stamp <= ordinal);
+}
+
+/** After a checked read's publication committed: what it saw open, or that it could not tell, while it is the newest. */
+function keepOpen(clock: ListingClock, ordinal: number, current: () => boolean, key: string, open: OpenObservation | undefined): void {
+	if (!current() || !newestOn(clock, ordinal)) return;
+	let kept = openCaptures.get(clock);
+	if (kept === undefined) openCaptures.set(clock, kept = new Map());
+	kept.set(key, { ordinal, open });
+}
+
+/** `ok` only with a whole observation from the newest read of this exact binding; otherwise one of two fixed words. */
+export type GithubOpenRead = Readonly<{ state: "ok"; open: OpenObservation }> | Readonly<{ state: "partial" | "failed" }>;
+const OPEN_PARTIAL: GithubOpenRead = Object.freeze({ state: "partial" });
+const OPEN_FAILED: GithubOpenRead = Object.freeze({ state: "failed" });
+
+/**
+ * What is open on a checked list, for a work-list wake-up (15.8, #1389), no caller yet. It reads as `work list` does,
+ * at most once a minute and joined to a read under way, and never reads again to fill a gap: within the minute it
+ * answers from the last checked read of this exact binding only if that read is still the newest on its listing. A
+ * flat read or a single row since, a read that could not tell every number, or none at all is `partial`; a failed
+ * read is `failed` until a later one succeeds. A binding lost or changed is refused, as `readGithubList` refuses it.
+ */
+export async function readGithubOpen(site: GithubListSite): Promise<GithubOpenRead> {
+	let failed = false;
+	try {
+		await readGithubList(site);
+	} catch (error) {
+		if (error instanceof GithubListRefusal) throw error;
+		failed = true;
+	}
+	return inListBinding(site, ({ target, scope, repository }, key) => {
+		if (failed || checkedStates.has(key)) return OPEN_FAILED;
+		const clock = listingClocks.get(target.project.id)?.get(clockKey(repoName(repository), scope === "team" ? target.owner : undefined));
+		const kept = clock === undefined ? undefined : openCaptures.get(clock)?.get(key);
+		return kept?.open !== undefined && newestOn(clock!, kept.ordinal) ? Object.freeze({ state: "ok" as const, open: kept.open }) : OPEN_PARTIAL;
+	});
+}
+
 /**
  * Everything the listing holds, read again (#599): four questions, asked together, so a read takes as long as the
  * slowest of them rather than all four one after another. The closed ones come brief (`ISSUE_BRIEF`, `PULL_BRIEF`).
@@ -1474,7 +1522,10 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 			if (checked === undefined && !sameRepository(liveRepository, repository)) return;
 			// Main accepts a case-only rename at this point, then prunes by the exact spelling on save.
 			const pruneOldSpelling = checked === undefined && repoName(liveRepository!) !== name;
-			if ((checked === undefined ? publish() : await checked.apply(publish)) || pruneOldSpelling) {
+			const published = checked === undefined ? publish() : await checked.apply(publish);
+			// Committed by now; anything published since has made this read no longer the newest, and it then keeps nothing.
+			if (published && checked !== undefined) keepOpen(clock, ordinal, current, key, read.open);
+			if (published || pruneOldSpelling) {
 				const saving = saveListings();
 				if (saving !== undefined) await saving;
 			}
@@ -1482,6 +1533,8 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 			if (owner === undefined) writeAttempt.exit(() => void reconcileAll(checked?.site ?? project));
 		} catch (error) {
 			if (checked !== undefined) {
+				// A failed or stale read leaves no earlier read's observation standing for this binding.
+				openCaptures.get(clock)?.delete(key);
 				if (!(error instanceof GithubListRefusal)) await checked.apply(() => { failed(error); });
 			} else {
 				engine?.log("could not read GitHub for project", project.id, error instanceof Error ? error.message : error);

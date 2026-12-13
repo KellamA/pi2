@@ -20,7 +20,7 @@ import type { Client as Connection } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { Handoffs } from "../src/teamtool.ts";
-import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type Intent, issueItem, openObservation, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, type RetainedRefCheck, readGithubList, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
+import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type GithubOpenRead, type Intent, issueItem, openObservation, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, pullLines, type RetainedRefCheck, readGithubList, readGithubOpen, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
 import { allProjects, defaultProjectSettings, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -1791,6 +1791,127 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		await detachWhile("detach-fallback");
 		clearGh();
 		step("a stale read publishes neither a success nor a failure and never starts a full fallback");
+
+		{
+			// #1389's open observation: only the newest checked read of the exact binding, and never a read to fill a gap.
+			const savedRepos = repos();
+			const count = () => started().trim().split("\n").length;
+			const ids = (labels: { id: string }[]) => labels.map(({ id }) => id).sort();
+			const seenIn = (name: string) => {
+				const { issues, pulls } = repos()[name] as any;
+				return [...issues.filter((one: any) => one.state === "OPEN").map((one: any) => ({ kind: "issue", number: one.number, labels: ids(one.labels) })),
+					...pulls.filter((one: any) => one.state === "OPEN").map((one: any) => ({ kind: "pull", number: one.number, labels: ids(one.labels) }))]
+					.sort((x, y) => x.number - y.number);
+			};
+			const answered = async (site: GithubListSite, state: GithubOpenRead["state"]) => {
+				const before = count();
+				const answer = await readGithubOpen(site);
+				assert.equal(count(), before, "no gh within the minute, to fill a gap or otherwise");
+				assert.equal(answer.state, state);
+				assert.ok(Object.isFrozen(answer));
+				return answer.state === "ok" ? answer.open : undefined;
+			};
+			const whole = async (site: GithubListSite, name: string) => {
+				const open = (await answered(site, "ok"))!;
+				assert.ok(Object.isFrozen(open) && Object.isFrozen(open.items));
+				assert.deepEqual([...open.items].sort((x, y) => x.number - y.number), seenIn(name));
+				assert.equal(open.labels, true);
+				return open;
+			};
+			try {
+				await readGithubList(b, true); // Whole once more, since the open #9 older than the last read was not in it.
+				let from = count();
+				await readGithubList(b, true);
+				const oneRead = count() - from;
+				const seen = await whole(b, bName);
+				assert.equal(await answered(inherited, "ok"), seen, "an inherited list is the same exact binding");
+				await assertOpenUnexposed(b);
+
+				// A read under way is joined, not repeated, and what it saw is what is answered.
+				changeStandIn((w) => { w.repos[bName].pulls[0].labels = [{ id: "LA_kwDOfixtureJoined", name: "joined", description: "", color: "ededed" }]; });
+				holdIssue("open-joined", bName);
+				from = count();
+				const forced = readGithubList(b, true);
+				let joined: Promise<GithubOpenRead> | undefined;
+				try {
+					await held("open-joined");
+					clearGh();
+					joined = readGithubOpen(b);
+				} finally { letGo("open-joined"); }
+				await forced;
+				const after = await joined!;
+				assert.equal(count() - from, oneRead, "the accessor joined the read under way");
+				assert.ok(after.state === "ok" && after.open !== seen);
+				assert.deepEqual(await whole(b, bName), after.open);
+				step("a checked read's open observation is answered from the newest read of the exact binding, joined, frozen and off disk");
+
+				changeStandIn((w) => { w.fail = { match: `pr list --repo ${bName} --state open`, kind: "rate_limited" }; });
+				await assert.rejects(readGithubList(b, true), { kind: "rate_limited" });
+				clearGh();
+				await answered(b, "failed");
+				await answered(inherited, "failed");
+				const missing = join(folder, "missing-open");
+				renameSync(ownerFolder, missing);
+				try { await answered(b, "failed"); }
+				finally { renameSync(missing, ownerFolder); }
+				await readGithubList(b, true);
+				await whole(b, bName);
+				step("a failed read answers failed until a later one succeeds, never the earlier good observation");
+
+				changeStandIn((w) => { w.repos[bName].pulls[0].number = 7; });
+				await readGithubList(b, true);
+				await answered(b, "partial");
+				changeStandIn((w) => {
+					w.repos[bName].pulls = savedRepos[bName]!.pulls;
+					w.repos[bName].issues[0].labels = Array.from({ length: 100 }, (_, at) => ({ id: `LA_kwDOfixtureCut${at}`, name: `cut ${at}`, description: "", color: "ededed" }));
+				});
+				await readGithubList(b, true);
+				const cut = (await answered(b, "ok"))!;
+				assert.equal(cut.labels, false);
+				assert.deepEqual(cut.items.find(({ kind, number }) => kind === "issue" && number === 7), { kind: "issue", number: 7 });
+				await assertOpenUnexposed(b);
+				changeStandIn((w) => { w.repos = structuredClone(savedRepos); });
+				step("numbers not whole answer partial; labels not whole are said, with no ids for that item");
+
+				await readGithubList(b, true);
+				await whole(b, bName);
+				holdIssue("open-detached", bName);
+				const stale = assert.rejects(readGithubList(b, true), GithubListRefusal);
+				void stale.catch(() => {});
+				try {
+					await held("open-detached");
+					clearGh();
+					await setTeam((row) => { row.list = "own"; });
+					await assert.rejects(readGithubOpen(b), GithubListRefusal);
+				} finally {
+					letGo("open-detached");
+					await stale;
+				}
+				await setTeam((row) => { row.list = bRepo; });
+				await answered(b, "partial");
+				step("a detach retires the observation: a restored binding answers partial from its warm cache until its next read");
+
+				await readGithubList(a, true);
+				await whole(a, aName);
+				holdIssue("open-older", aName, "all");
+				const older = readGithubList(a, true);
+				try {
+					await held("open-older");
+					clearGh();
+					await readListing(attached, true);
+				} finally { letGo("open-older"); }
+				await older;
+				await answered(a, "partial");
+				await readGithubList(a, true);
+				await whole(a, aName);
+				await pullLines(attached, 8, (text) => text);
+				await answered(a, "partial");
+				step("a newer flat read or single row, even under an older checked read that ends later, leaves partial, not the old success");
+			} finally {
+				clearGh();
+				changeStandIn((w) => { w.repos = savedRepos; });
+			}
+		}
 
 		// A new owner cannot inherit freshness or unchanged closed rows, even with the exact same repo spelling.
 		changeStandIn((whole) => {
