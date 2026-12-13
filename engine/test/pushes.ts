@@ -968,6 +968,33 @@ const goneNamed = (pushes: Push[]) => pushes.map((push) => [...(push as Extract<
 }
 
 {
+	// The same with one card: the refused alert's item was all the gone push named, so its refusal leaves nothing to name,
+	// and no empty gone push goes when the hold ends. The hold itself stands, and a later item's going is named as ever.
+	const { pushes, later, sentOf } = world();
+	pushes.needs([]);
+	const card = need();
+	pushes.needs([card]);
+	const [refusedAlert] = sentOf("alert");
+	pushes.needs([]);
+	later(GONE_TOGETHER_MS);
+	const [gone] = sentOf("background");
+	assert.deepEqual(goneNamed([gone!]), [[card.id]], "already handed on with the card");
+	assert.equal(pushes.refused(refusedAlert!.id, "push-later"), true);
+	assert.equal(pushes.refused(gone!.id, "push-later"), true);
+	later(MINUTE);
+	assert.equal(sentOf("background").length, 1, "nothing left to name: no empty gone push once the hold ends");
+	later(HOUR);
+	assert.equal(sentOf("background").length, 1, "nor ever after");
+	const next = need();
+	pushes.needs([next]);
+	assert.equal(sentOf("alert").length, 2, "a new card's alert goes");
+	pushes.needs([]);
+	later(GONE_TOGETHER_MS);
+	assert.deepEqual(goneNamed(sentOf("background").slice(1)), [[next.id]], "and its going is named");
+	step("a gone push of one card refused after that card's alert was refused sends no empty gone push");
+}
+
+{
 	// A retry that goes counts as told again; and a hold until the phone attaches keeps its own rule.
 	const { state, pushes, later, sentOf } = world();
 	pushes.needs([]);
