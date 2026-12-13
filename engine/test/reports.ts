@@ -1158,6 +1158,40 @@ try {
 		step(`teams-on top: ${mode} excludes a run whose earlier parent was deleted and pruned, and delivers A and C once`);
 	}
 
+	for (const [operation, mode] of [["archive", "all"], ["archive", "failure"], ["delete", "all"]] as const) {
+		const title = `${operation}-${mode}`;
+		const a = await prepare(freshTop, `${title}-A`, "Top Worker");
+		const b = await prepare(freshTop, `${title}-B`, "Top Worker");
+		const picked = await c().tool(freshTop, `/tool reports ${JSON.stringify({ action: "wake", when: mode, chats: [a.chat, b.chat] })}`);
+		assert.equal(picked.isError, false, picked.text);
+		await a.release();
+		await c().until("A's report is prepared", () => saved(a.chat)?.pending);
+		assert.equal(queue()[freshTop], undefined);
+		assert.equal(saved(b.chat)?.ended, null);
+		assert.ok(watching(a.chat) && watching(b.chat));
+		const n = c().wakes(freshTop).length;
+		await c().call(`conversation.${operation}`, { id: freshTop });
+		assert.equal(saved(a.chat)?.pending, undefined, "putting the destination away clears prepared text in its commit");
+		assert.ok(!watching(a.chat) && !watching(b.chat));
+		// Archive cleanup may already have stopped B; both orders must leave its report unread.
+		await c().call("abort", { id: b.chat });
+		await c().until("B's report settled with its destination put away", () => saved(b.chat)?.ended);
+		assert.equal(saved(b.chat)?.ended?.outcome, "stopped");
+		if (operation === "archive") await c().call("conversation.unarchive", { id: freshTop });
+		await restart(operation === "archive" ? [freshTop] : []);
+		assert.ok(!watching(a.chat) && !watching(b.chat));
+		assert.equal(queue()[freshTop], undefined);
+		assert.equal(saved(a.chat)?.delivered, null);
+		assert.equal(saved(b.chat)?.delivered, null);
+		if (operation === "archive") {
+			assert.equal(c().wakes(freshTop).length, n);
+			assert.match((await c().tool(freshTop, `/tool reports ${JSON.stringify({ action: "read", chats: [a.chat] })}`)).text, new RegExp(`original-${title}-A`));
+			assert.match((await c().tool(freshTop, `/tool reports ${JSON.stringify({ action: "read", chats: [b.chat] })}`)).text, /stopped without an answer/);
+			assert.equal(c().wakes(freshTop).length, n);
+		}
+		step(`${operation} of the current teamed top cancels ${mode} before anything arrives, including across restart`);
+	}
+
 	console.log("PASS");
 	passed = true;
 } finally {

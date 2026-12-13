@@ -996,7 +996,11 @@ function letGo(id: number, why: "archived" | "deleted"): Promise<void> {
 		if (doc.arrived[String(id)]?.some((item) => item.placementHold !== undefined)) throw teamed;
 		if (project !== undefined) await requireLegacyIn(tx, id);
 		return edit(doc);
-	})));
+	})), async () => {
+		// The library commit can cancel report watches even when there is no arrival to place.
+		await reloadWakes();
+		await deliverTeamed(id, giveTeamItems);
+	});
 }
 
 async function letGoLegacy(id: number, why: "archived" | "deleted", change: <T>(edit: (doc: Doc) => T) => Promise<T>): Promise<void> {
