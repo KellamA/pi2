@@ -9,11 +9,13 @@ import type { Tx } from "@earendil-works/pi-durable";
 import { CheckSeen } from "../src/checks.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { Github, type GithubDoc, github, githubWorkSiteDigestIn, readGithubList, resolveGithubListIn } from "../src/github.ts";
+import { Github, type GithubDoc, github, githubWorkSiteDigestIn, readGithubList, reconcileGithubList, resolveGithubListIn } from "../src/github.ts";
+import { orchestrator } from "../src/orchestrator.ts";
 import { Projects, projects } from "../src/projects.ts";
+import { Agents, Library } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
-import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
+import { createWakeRunner, finishRunIn, type RunRequest } from "../src/wakeupruns.ts";
 import { saveWakeupIn, wakeKind, Wakeups } from "../src/wakeups.ts";
 import { wakes, Wakes } from "../src/wakes.ts";
 import type { WorkWakeSpec } from "../src/workeventdelta.ts";
@@ -66,8 +68,8 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			assert.equal(call.cwd, cwd);
 		}
 	}
-	function hold(name: string) {
-		keep({ block: { match: openIssue, when: "before", name } });
+	function hold(name: string, match = openIssue) {
+		keep({ block: { match, when: "before", name } });
 		return {
 			async entered() {
 				const until = performance.now() + 60_000;
@@ -91,9 +93,13 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			} } };
 		});
 		await preview();
-		const host = { ready: new Promise(() => {}) } as Host;
-		const engine = { home, harness: read, context: () => context, broadcast() {}, log() {} } as unknown as Engine;
-		// Runtime calls are stand-ins; leave the GitHub feature's background observers and timers unstarted.
+		const library = (await read().snapshot(Library, context))!;
+		const agents = (await read().snapshot(Agents, context))!.agents;
+		const host = { ready: new Promise(() => {}), conversations: () => library.conversations, inbox: { list: () => [] },
+			agentChange: async () => ({}) } as unknown as Host;
+		const engine = { home, harness: read, context: () => context, library: () => library, agents: () => agents,
+			broadcast() {}, log() {}, libraryChanged() {}, stateChanged() {} } as unknown as Engine;
+		// Only exercise GitHub reads and durable arrivals; no background GitHub observers or wake placement.
 		const projectFeature = projects(host, engine);
 		await projectFeature.start!();
 		wakes(host, engine);
@@ -109,7 +115,9 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			const value = Reflect.get(current, key, current);
 			return typeof value === "function" ? value.bind(current) : value;
 		} });
-		github(host, { ...engine, harness: () => backend });
+		// The backend's own log, kept: each recovery of a write it could not find says so once, when it ends.
+		const logged: string[] = [];
+		github(host, { ...engine, harness: () => backend, log: (...words: unknown[]) => { logged.push(words.join(" ")); } });
 		registerWorkWakeKind(source); // This fixture alone, not a production activation.
 		const target = { ...scope, lead, conversationId: ids.current };
 		const bind = (input = spec, to = target) => commit((tx) => source.bindIn(tx, input, to));
@@ -128,7 +136,7 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 		const { wakeup: wake } = await commit((tx) => saveWakeupIn(tx, {
 			...scope, kind: "work", title: "PRIVATE_WAKE_TITLE", words: "PRIVATE_WORDS", spec, every: 5, on: true, tell: "fired",
 		}));
-		const run = async (request = wake) => {
+		const run = async (request: RunRequest = wake) => {
 			const reserved = await runner.reserve(request);
 			assert.ok(reserved.ok, JSON.stringify(reserved));
 			assert.deepEqual(await runner.dispatch(reserved.ticket), { ok: true });
@@ -268,13 +276,123 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			assert.equal(calls().length, from + 4);
 		});
 
+		await t.test("a timer's snapshot starts no recovery; an explicit cold read keeps its own, joined or not, once", async () => {
+			// #1389's review of #1625: a project-scope list's cold read used to recover every write in doubt on its ledger,
+			// whoever asked. A pending close of A's #7 that GitHub does not show: each recovery looks once and leaves it pending.
+			const listA = `gh:${aName}`, look = `issue view 7 --repo ${aName}`;
+			const siteA = await commit((tx) => resolveGithubListIn(tx, projectId, listA));
+			const timer = await bind({ ...spec, list: listA }, { projectId, team: projectId, lead: top, conversationId: ids.root });
+			const pending = { id: "unrelated-close", action: "issue.close", args: { number: 7, reason: "completed", summary: "closing #7" }, at: 1, state: "pending",
+				origin: { projectId, list: listA, owner: siteA.target.owner } } as const;
+			const ledger = (intents: Record<string, unknown>) => commit(async (tx) => {
+				const doc = await tx.doc(Github) as unknown as GithubDoc;
+				doc.projects[projectId] ??= { repository: a, intents: {}, openedBy: {} };
+				doc.projects[projectId]!.checked = { [listA]: { repository: a, intents: intents as never, openedBy: {} } };
+			});
+			const journal = async () => JSON.stringify((await read().snapshot(Github, context)) ?? null);
+			const views = () => calls().filter(({ args }) => args.join(" ").startsWith(look)).length;
+			const recoveries = () => logged.filter((line) => line.startsWith("could not settle a GitHub write:")).length;
+			const listed = (from: number) => {
+				const added = calls().slice(from).filter(({ args }) => args[1] === "list");
+				assert.ok(added.every(({ args, cwd }) => args[2] === "--repo" && args[3] === aName && cwd === home));
+				return added.length;
+			};
+			const until = async (what: string, done: () => boolean) => {
+				const limit = performance.now() + 60_000;
+				while (!done()) {
+					assert.ok(performance.now() < limit, what);
+					await pause(5);
+				}
+			};
+			// Into the backend's listing: past its first commit, which checks the binding, then joined to the read under way.
+			const entering = async <T>(start: () => Promise<T>) => {
+				const reached = new Promise<void>((resolve) => { onGithubCommit = resolve; });
+				const started = start();
+				await Promise.race([reached, started.then(() => assert.fail("never reached GitHub's listing"))]);
+				await pause(0);
+				return { started }; // Not awaited here: it ends only once the held read is let go.
+			};
+			await ledger({ [pending.id]: pending });
+			try {
+				const seeded = await journal();
+				let gate = hold("timer-alone", look);
+				advance();
+				let from = calls().length;
+				assert.equal((await source.read(timer, signal())).state, "complete");
+				assert.equal(listed(from), 4, "the timer's snapshot read the list cold");
+				assert.deepEqual([views(), recoveries(), await journal()], [0, 0, seeded], "no look and no settlement from the snapshot");
+				// Were a look left running by the snapshot, it would hold the intent, and this recovery would pass it by.
+				const explicit = reconcileGithubList(siteA, "active");
+				await gate.entered();
+				gate.release();
+				await explicit;
+				assert.deepEqual([views(), recoveries(), await journal()], [1, 1, seeded], "the one look is the recovery asked for");
+				keep();
+
+				advance();
+				from = calls().length;
+				await readGithubList(siteA);
+				assert.equal(listed(from), 4);
+				await until("an explicit cold read recovers", () => recoveries() === 2);
+				assert.equal(views(), 2);
+
+				// Explicit cold reads joining a timer's read under way get the recovery it left out, once between them.
+				advance();
+				gate = hold("timer-first", `issue list --repo ${aName} --state open`);
+				from = calls().length;
+				const first = source.read(timer, signal());
+				const joined: Promise<void>[] = [];
+				try {
+					await gate.entered();
+					for (let i = 0; i < 2; i++) joined.push((await entering(() => readGithubList(siteA))).started);
+				} finally { gate.release(); }
+				assert.equal((await first).state, "complete");
+				await Promise.all(joined);
+				assert.equal(listed(from), 4, "one read for all three");
+				await until("the joined explicit reads recover", () => recoveries() === 3);
+				keep();
+				await reconcileGithubList(siteA, "active"); // Passed by only if a second recovery of the join still held it.
+				assert.deepEqual([views(), recoveries()], [4, 4], "one recovery for the join, then the one asked for");
+
+				// A timer joining an explicit cold read under way neither adds a recovery nor takes it away.
+				advance();
+				gate = hold("explicit-first", `issue list --repo ${aName} --state open`);
+				from = calls().length;
+				const started = readGithubList(siteA);
+				let late: ReturnType<typeof source.read> | undefined;
+				try {
+					await gate.entered();
+					late = (await entering(() => source.read(timer, signal()))).started;
+				} finally { gate.release(); }
+				await started;
+				assert.equal((await late!).state, "complete");
+				assert.equal(listed(from), 4);
+				await until("the explicit read recovers", () => recoveries() === 5);
+				keep();
+				await reconcileGithubList(siteA, "active");
+				assert.deepEqual([views(), recoveries()], [6, 6]);
+
+				// Warm, neither reads nor recovers, as before.
+				from = calls().length;
+				await readGithubList(siteA);
+				assert.equal((await source.read(timer, signal())).state, "complete");
+				assert.equal(calls().length, from);
+				assert.equal(recoveries(), 6);
+				assert.equal(await journal(), seeded, "no recovery settled anything it could not find");
+			} finally {
+				keep();
+				await ledger({});
+			}
+		});
+
 		await t.test("a rejected poll preserves history for the exact earlier binding", async () => {
 			// Set up a GitHub-list owner that inherits its folder. Exercise only projects.set for the moves.
 			await commit((tx) => teamIn(tx, ids, { list: b }));
 			const setProjectFolder = (value: string) => projectFeature.handlers!["projects.set"]!({ id: projectId, folder: value }, undefined as never);
-			const { wakeup } = await commit((tx) => saveWakeupIn(tx, {
+			const draft = {
 				...scope, kind: "work", title: "folder move", words: "PRIVATE_WORDS", spec: numbersOnly, every: 5, on: true, tell: "fired",
-			}));
+			} as const;
+			const { wakeup } = await commit((tx) => saveWakeupIn(tx, draft));
 			const history = async () => (await read().snapshot(CheckSeen, context))?.items[wakeup.id];
 			const work = async () => (await read().snapshot(Wakeups, context))?.items[wakeup.id];
 			const events = async () => (await queue()).filter(({ ref }) => ref === wakeup.id).flatMap(({ workEvents }) => workEvents ?? []);
@@ -305,9 +423,12 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			batch(from, bName, home);
 			assert.deepEqual(await events(), [], "do not deliver a poll across folder drift");
 			const rejected = await work();
-			assert.equal(rejected?.lastRun?.outcome, "failed");
-			assert.equal(rejected?.revision, wakeup.revision);
-			assert.deepEqual(rejected?.allowed, wakeup.allowed);
+			assert.ok(rejected);
+			assert.deepEqual(rejected.lastRun, { at: now, outcome: "failed", why: "The check could not finish." });
+			assert.equal(rejected.failures, 1);
+			assert.equal(rejected.nextRunAt, now + 5 * 60_000);
+			assert.equal(rejected.revision, wakeup.revision);
+			assert.deepEqual(rejected.allowed, wakeup.allowed);
 			const afterDrift = await history();
 
 			// Restore the original binding before another launch, still without editing the wake-up.
@@ -315,6 +436,7 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			advance();
 			keep();
 			await run(wakeup);
+			assert.equal((await work())?.failures, 0, "the first complete poll after return clears the failure");
 			const afterReturn = await events();
 			advance();
 			issues[historical] = item(bName, 20);
@@ -335,6 +457,133 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			assert.equal(calls().length, beforeReserve);
 			assert.equal((await work())?.allowed, null);
 			assert.equal((await history())?.workSeen, undefined);
+
+			// The person's save reapproves this non-check at the new binding. #22 is already open there.
+			advance();
+			issues[historical] = { ...item(bName, 20), state: "CLOSED" };
+			issues.push(item(bName, 22));
+			keep();
+			const { wakeup: reapproved } = await commit((tx) => saveWakeupIn(tx, { ...draft, id: wakeup.id }));
+			assert.ok(reapproved.allowed);
+			assert.notEqual(reapproved.allowed.binding, wakeup.allowed?.binding);
+			await run(reapproved);
+			batch(beforeReserve, bName, moved);
+			assert.equal((await work())?.lastRun?.outcome, "nothing");
+			assert.deepEqual(await events(), afterReturn, "do not wake for items already open at reapproval");
+			const baseline = await history();
+			assert.equal(baseline?.revision, reapproved.revision);
+			const opened = baseline?.workSeen?.opened;
+			assert.ok(opened);
+			assert.ok(opened.includes('["issue",22]'));
+			assert.ok(!opened.includes('["issue",20]'), "do not carry closed history from the old binding");
+
+			advance();
+			issues.push(item(bName, 23));
+			keep();
+			const beforeNew = calls().length;
+			await run(reapproved);
+			batch(beforeNew, bName, moved);
+			assert.equal((await work())?.lastRun?.outcome, "found");
+			assert.deepEqual(await events(), [...afterReturn, { kind: "itemOpened", list, number: 23, author: "unknown" }]);
+		});
+
+		await t.test("Start Fresh during a held poll preserves history for the same lead and list", async () => {
+			const freshFeature = orchestrator(host, engine);
+			const { cwd } = await commit((tx) => resolveGithubListIn(tx, projectId, list));
+			const { wakeup } = await commit((tx) => saveWakeupIn(tx, {
+				...scope, kind: "work", title: "Start Fresh", words: "PRIVATE_WORDS", spec, every: 5, on: true, tell: "fired",
+			}));
+			assert.ok(wakeup.allowed);
+			const history = async () => (await read().snapshot(CheckSeen, context))?.items[wakeup.id];
+			const work = async () => (await read().snapshot(Wakeups, context))?.items[wakeup.id];
+			const arrivals = async (id: number) => ((await read().snapshot(Wakes, context))?.arrived[id] ?? [])
+				.filter(({ ref }) => ref === wakeup.id).map(({ find, workEvents }) => ({ conversation: find?.conversation, workEvents }));
+			const issues = repos[bName]!.issues;
+			const oldIssue = issues.length;
+			advance();
+			issues.push(item(bName, 30));
+			keep();
+			await run(wakeup);
+			advance();
+			issues[oldIssue] = { ...item(bName, 30), state: "CLOSED" };
+			keep();
+			await run(wakeup);
+			const before = await history();
+			assert.ok(before?.workSeen);
+			assert.ok(before.workSeen.opened.includes('["issue",30]'), "history retains a closed issue");
+			assert.ok(before.workSeen.labels.includes('["issue",7,"LA_original"]'), "history includes the last complete label snapshot");
+			assert.deepEqual(await arrivals(ids.current), []);
+
+			const due = (await work())?.nextRunAt;
+			assert.ok(due);
+			now = due;
+			issues[oldIssue] = item(bName, 30); // Reopening old work must not wake the fresh conversation.
+			issues.push(item(bName, 31));
+			const from = calls().length;
+			const gate = hold("start-fresh"), polling = run({ ...wakeup, due });
+			let fresh: number;
+			try {
+				await gate.entered();
+				({ conversation: fresh } = await freshFeature.handlers!["teams.startFresh"]!({ teamId: team, conversation: ids.current, lead }, undefined as never) as { conversation: number });
+				assert.notEqual(fresh, ids.current);
+				const row = (await read().snapshot(Teams, context))?.projects[projectId]?.teams[team];
+				assert.deepEqual([row?.conversation, row?.lead, row?.earlier.at(-1)], [fresh, lead, ids.current]);
+			} finally {
+				advance(); // Rejection schedules from completion, not the old due time.
+				gate.release();
+				await polling;
+			}
+			batch(from, bName, cwd);
+			const discarded = { history: await history(), old: await arrivals(ids.current), fresh: await arrivals(fresh) };
+			const rejected = await work();
+			assert.ok(rejected);
+			assert.deepEqual(rejected.lastRun, { at: now, outcome: "failed", why: "The check could not finish." });
+			assert.equal(rejected.failures, 1);
+			assert.equal(rejected.nextRunAt, now + 5 * 60_000);
+			assert.equal(rejected.heldDue, undefined);
+			assert.equal(rejected.revision, wakeup.revision);
+			assert.deepEqual(rejected.allowed, wakeup.allowed, "Start Fresh does not reapprove the work list");
+			assert.deepEqual(await runner.reserve({ ...wakeup, due }), { ok: false, why: "changed" }, "the old occurrence is spent");
+
+			now = rejected.nextRunAt;
+			keep();
+			await run({ ...wakeup, due: now });
+			batch(from + 4, bName, cwd);
+			const resumed = await work();
+			assert.equal(resumed?.failures, 0, "the next successful occurrence clears the failure");
+			const next = { outcome: resumed?.lastRun?.outcome, old: await arrivals(ids.current), fresh: await arrivals(fresh) };
+			advance();
+			await run(wakeup);
+			const notice = { conversation: fresh, workEvents: [{ kind: "itemOpened", list, number: 31, author: "unknown" }] };
+			assert.deepEqual({ discarded, next, repeated: (await work())?.lastRun?.outcome, queued: await arrivals(fresh) }, {
+				discarded: { history: before, old: [], fresh: [] },
+				next: { outcome: "found", old: [], fresh: [notice] },
+				repeated: "nothing", queued: [notice],
+			});
+
+			const retained = await history(), waiting = await arrivals(fresh);
+			const count = calls().length;
+			advance();
+			issues.push(item(bName, 32));
+			const missing = hold("missing-current"), late = run(wakeup);
+			const setCurrent = (conversation: number | null) => commit(async (tx) => {
+				(await tx.doc(Teams)).projects[projectId]!.teams[team]!.conversation = conversation;
+			});
+			try {
+				await missing.entered();
+				await setCurrent(null); // The claimed poll no longer has a current conversation to deliver to.
+			} finally {
+				missing.release();
+				try { await late; } finally { await setCurrent(fresh); }
+			}
+			batch(count, bName, cwd);
+			const withoutCurrent = await work();
+			assert.deepEqual(withoutCurrent?.lastRun, { at: now, outcome: "failed", why: "The check could not finish." });
+			assert.equal(withoutCurrent?.failures, 1);
+			assert.equal(withoutCurrent?.nextRunAt, now + 5 * 60_000);
+			assert.deepEqual(await history(), retained);
+			assert.deepEqual(await arrivals(ids.current), []);
+			assert.deepEqual(await arrivals(fresh), waiting, "the discarded poll does not disturb committed arrivals");
 		});
 	} finally {
 		if (previous === undefined) delete process.env.PI2_GH;
