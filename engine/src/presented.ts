@@ -41,7 +41,7 @@ import type { Engine, Feature } from "./features.ts";
 import { unlessMessaged } from "./heed.ts";
 import { chatOf, versions } from "./indexes.ts";
 import { locateReadable, readFolderRefusal, readScope, rootOf, type ReadScope } from "./look.ts";
-import { MAX_CHOICE, MAX_CHOICES, MAX_QUESTION, MIN_CHOICES, onPresentationEnded, type PresentationEnd, type PresentedAnswer, putNeed } from "./needs.ts";
+import { MAX_CHOICE, MAX_CHOICES, MAX_QUESTION, MIN_CHOICES, onPresentationEnded, type PresentationEnd, type PresentedAnswer, putAskedDecision } from "./needs.ts";
 import { runOffThread } from "./offthread.ts";
 import { inProject } from "./projects.ts";
 import { conversationScratch, scratchPath } from "./scratch.ts";
@@ -1377,7 +1377,8 @@ export const presentedWith = (run: CopyRun, clock: () => number = () => performa
 					if (checked.question !== null) {
 						let need = String(api.taskId);
 						if (!checked.question.wait) {
-							const put = await putNeed(tx, {
+							// A sub-chat's card keeps the run that asked, privately; only a new version puts a card, never a replay.
+							const put = await putAskedDecision(tx, {
 								kind: "decision",
 								projectId: project!.id,
 								conversationId: conversation,
@@ -1386,7 +1387,7 @@ export const presentedWith = (run: CopyRun, clock: () => number = () => performa
 								choices: checked.question.choices,
 								words: true,
 								presentation: { conversationId: folder, presentation: id, version: number },
-							});
+							}, api.taskId);
 							need = put.id;
 						}
 						question = { text: checked.question.text, choices: checked.question.choices, words: true, need, answer: null };
