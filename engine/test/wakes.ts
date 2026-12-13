@@ -11,16 +11,20 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
-import type { ConversationId, Tx } from "@earendil-works/pi-durable";
+import { ConversationBusy, defineTask, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { deviceSeesIn, putTeam } from "../src/teams.ts";
+import { wireProjectSpend } from "../src/projectlimits.ts";
+import { Projects, projects } from "../src/projects.ts";
+import { deviceSeesIn, putTeam, Teams, wireWatcher } from "../src/teams.ts";
+import { Handoffs, recordTeamCallIn, runTeamList, type TeamCall } from "../src/teamtool.ts";
+import { teamArrival } from "../src/teamwake.ts";
 import { Library } from "../src/state.ts";
 import { leadCountsForDevice, leadCountsIn, wakeCountsChangeAt, wakePlacementsIn, wokenThisHour } from "../src/wakeuprows.ts";
-import { arrivedIn, WAKE_ENTRY, WAKE_HOUR_MS, Wakes, wakeMarker, wakeMarkerDetails, wakeNoteMarker, wakes, wakesEventOf } from "../src/wakes.ts";
+import { arrivedIn, arriveIn, WAKE_ENTRY, WAKE_HOUR_MS, WAKE_NOTE, Wakes, wakeMarker, wakeMarkerDetails, wakeNoteMarker, wakes, wakesEventOf } from "../src/wakes.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain } from "./patience.ts";
-import { otherTeam, otherTeamFixture, projectIn, team, teamIn, withWakeStore } from "./wakefixtures.ts";
+import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
 
 // Lead counts from committed wakes. This mode never starts an engine process.
 await withWakeStore(async ({ commit, preview, restart }) => {
@@ -217,6 +221,204 @@ await withWakeStore(async ({ commit, read }) => {
 			{ items: [{ kind: "answer", ref: "old", label: "answer", ended: "answered" }] }, "flat placement retains the exact entry without an automatic mark");
 	} finally { lookup.mock.restore(); }
 });
+
+// Run placement against real SQLite, with a handle that can refuse after staging the input and entry.
+const teamChat = (id: number) => id as unknown as ConversationId;
+const teamTask = defineTask({ name: "test.team-wake", version: 1, initial: () => ({ phase: "held" as const }),
+	phases: { held: async () => assert.fail("receipt fixture is not scheduled") }, abort: async () => assert.fail("receipt fixture is not aborted") });
+const failures: unknown[] = [];
+async function teamCase(name: string, run: (f: Awaited<ReturnType<typeof teamPlacement>>) => Promise<void>) {
+	try {
+		await withWakeStore(async (store) => {
+			try { await run(await teamPlacement(store)); } finally { mock.restoreAll(); }
+		});
+		console.log(`ok  ${name}`);
+	} catch (error) { failures.push(new Error(name, { cause: error })); }
+}
+wireWatcher((id) => id === otherTeam);
+
+async function teamPlacement({ commit, read, preview, restart }: Parameters<Parameters<typeof withWakeStore>[0]>[0]) {
+	const ids = await commit(projectIn), { root, current, other } = ids, context = BACKGROUND_CONTEXT;
+	await commit(async (tx) => { await teamIn(tx, ids); await putTeam(tx, otherTeamFixture(ids)); });
+	await preview();
+	const library = (await read().snapshot(Library, context))!;
+	const task = await commit((tx) => tx.createTask(teamTask, null, { ownership: { kind: "conversation" }, conversationId: teamChat(root) }));
+	const queue = async (call: TeamCall, at: number, to: number, also?: number) => commit(async (tx) => {
+		const receipt = await recordTeamCallIn(tx, task, call, () => "Kept", at);
+		const arrival = teamArrival((await tx.doc(Handoffs)).messages[receipt.message]!);
+		await arriveIn(tx, to, arrival);
+		if (also !== undefined) {
+			const { arrived } = await tx.doc(Wakes);
+			arrived[also] = [...(arrived[also] ?? []), { ...arrival, at }];
+		}
+		return receipt;
+	});
+	const info = (text: string): Extract<TeamCall, { kind: "message" }> => ({ kind: "message", inform: true, projectId, from: { team: projectId, agentId: top, conversationId: root, callId: text }, to: team, text });
+	const report = (text: string): Extract<TeamCall, { kind: "report" }> => ({ kind: "report", projectId, from: { team, agentId: lead, conversationId: current, callId: text }, to: projectId, text });
+	const list = (conversationId: number) => runTeamList({ api: read(), context, task, callId: "list", conversationId }, {}, {
+		leadState: async () => "idle", needsPerson: async () => 0, listName: async () => "Own", watcherCounts: async () => ({ proposals: 0, questions: 0 }),
+	});
+	const state = async () => ({ wakes: (await read().snapshot(Wakes, context))!, rows: (await read().snapshot(Handoffs, context))! });
+	const entries = (id: number) => commit(async (tx) => (await tx.scanEntries({ conversationId: teamChat(id) }, 20)).items.filter((row) => row.kind === WAKE_ENTRY || row.kind === WAKE_NOTE));
+	let lookup: (() => Promise<unknown>) | undefined, refuse = false;
+	let finished: ((error?: unknown) => void) | undefined;
+	const setup = async () => {
+		const h = read(), original = h.commit.bind(h);
+		mock.method(h, "commit", async (fn: Parameters<typeof h.commit>[0], ctx: typeof context) => {
+			try {
+				const result = await original(fn, ctx);
+				if (typeof result === "object" && result !== null && "to" in result) finished?.();
+				return result;
+			} catch (error) { finished?.(error); throw error; }
+		});
+		mock.method(h, "conversation", async (id: ConversationId) => {
+			const hook = lookup; lookup = undefined;
+			await hook?.();
+			return { id, async submit(tx: Tx, draft: { content: string; entry: { kind: string; data: Record<string, never> } }) {
+				await tx.appendEntry(id, { ...draft.entry, model: [{ role: "user", content: draft.content, timestamp: Date.now() }] });
+				if (refuse) throw new ConversationBusy(id);
+			} };
+		});
+		const host = { ready: Promise.resolve(), conversations: () => library.conversations } as Host;
+		const engine = { harness: read, context: () => context, library: () => library, busy: () => false, overBudget: () => undefined,
+			log() {}, broadcast() {}, hasSubmitGates: () => true } as unknown as Engine;
+		await projects(host, engine).start!();
+		await wakes(host, engine).start!();
+	};
+	const attempt = async (action: () => Promise<unknown>) => {
+		const done = new Promise<unknown>((resolve) => { finished = resolve; });
+		await action();
+		const result = await done;
+		finished = undefined;
+		// Let the delivery finish publishing its committed queue before the next attempt.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		return result;
+	};
+	await setup();
+	return { ...ids, commit, queue, info, report, list, state, entries,
+		enablePreview: () => attempt(() => commit(async (tx) => { (await tx.doc(Teams)).preview!.on = true; })),
+		tryWake: (id: number) => attempt(() => arrivedIn(id)), onLookup: (fn: typeof lookup) => { lookup = fn; },
+		refuse: (value: boolean) => { refuse = value; }, boot: async () => { mock.restoreAll(); await restart(); return attempt(setup); },
+		watcherReport: (text: string): TeamCall => ({ kind: "report", projectId, from: { team: otherTeam, agentId: otherLead, conversationId: other, callId: text }, to: "person", text }),
+	};
+}
+
+await teamCase("wake links only to given team items", async (f) => {
+	const { root, current, earlier } = f;
+	const opener = await f.queue({ ...f.info("Opening"), inform: false, title: "Saved carts" }, 1, current);
+	let info!: Awaited<ReturnType<typeof f.queue>>;
+	const read = await f.queue(f.info("Read during lookup"), 3, current, earlier);
+	await f.commit(async (tx) => {
+		await arriveIn(tx, earlier, { key: "answer:1", kind: "answer", ref: "1", label: "answer", ended: "answered", text: "Person's answer" }, { person: true });
+		(await tx.doc(Wakes)).arrived[earlier]!.push({ key: "team:m99", kind: "team", ref: "m99", label: "team item", ended: "arrived", at: 1, text: "Missing item body" });
+	});
+	// Real list commit between destination lookup and the recheck. Leave one replayed envelope to prove the receipt also excludes it.
+	f.onLookup(async () => {
+		assert.match((await f.list(current)).text, /Read during lookup/);
+		info = await f.queue(f.info("Inform body"), 2, earlier);
+		await f.commit(async (tx) => {
+			const { arrived } = await tx.doc(Wakes), { messages } = await tx.doc(Handoffs);
+			arrived[earlier]!.push({ ...teamArrival(messages[read.message]!), at: 7 });
+		});
+	});
+	assert.equal(await f.tryWake(earlier), undefined);
+	assert.deepEqual(await f.entries(earlier), []);
+	const [wake] = await f.entries(current);
+	assert.deepEqual(wake?.data, { automatic: true, items: [
+		{ kind: "team", ref: info.message, label: "team item", ended: "arrived", team: { message: info.message, kind: "message", from: projectId, handoff: null, text: "Inform body" } },
+		{ kind: "answer", ref: "1", label: "answer", ended: "answered" },
+	] });
+	assert.match(JSON.stringify(wake?.model), /Orchestrator tells you:.*Inform body.*Person's answer/);
+	assert.doesNotMatch(JSON.stringify(wake), /Read during lookup|Missing item body|Opening/);
+	const linked = await f.queue({ ...f.report("Linked body"), handoff: opener.handoff!, outcome: "done" }, 5, root);
+	const unasked = await f.queue(f.report("Unasked body"), 4, root);
+	const watcher = await f.queue(f.watcherReport("Person-only watcher body"), 3, root);
+	const wrong = await f.queue({ ...f.watcherReport("Watcher to lead body"), to: projectId }, 3, root);
+	const foreign = await f.queue(f.report("Foreign body"), 3, root);
+	await f.commit(async (tx) => { (await tx.doc(Handoffs)).messages[foreign.message]!.projectId = "p-foreign"; });
+	assert.equal(await f.tryWake(root), undefined);
+	const [report] = await f.entries(root);
+	assert.deepEqual((report?.data as { items: { team: unknown }[] }).items.map(({ team }) => team), [
+		{ message: unasked.message, kind: "report", from: team, handoff: null, text: "Unasked body" },
+		{ message: linked.message, kind: "report", from: team, handoff: opener.handoff, outcome: "done" },
+	]);
+	assert.match(JSON.stringify(report?.model), /reported:.*Unasked body.*reported done on.*Saved carts.*Linked body/);
+	assert.doesNotMatch(JSON.stringify(report), /watcher body|Watcher to lead body|Foreign body/);
+	const { wakes: doc, rows } = await f.state();
+	assert.deepEqual(doc.arrived, {});
+	assert.equal(doc.woken[current]?.length, 1);
+	assert.equal(rows.messages[read.message]?.given?.by, "read");
+	assert.equal(rows.messages[watcher.message]?.given, null);
+	assert.equal(rows.messages[wrong.message]?.given, null);
+	assert.equal(rows.messages[foreign.message]?.given, null, "a foreign row is neither given nor deleted");
+});
+
+await teamCase("busy submit rolls back giving, and restart gives once", async (f) => {
+	const { current } = f;
+	const { message } = await f.queue(f.info("After restart"), 1, current);
+	const before = await f.state();
+	f.refuse(true);
+	assert.ok(await f.tryWake(current) instanceof ConversationBusy);
+	assert.deepEqual(await f.state(), before);
+	assert.deepEqual(await f.entries(current), []);
+	f.refuse(false);
+	assert.equal(await f.boot(), undefined);
+	const { rows, wakes: doc } = await f.state();
+	assert.equal(rows.messages[message]?.given?.by, "wake");
+	assert.equal(rows.messages[message]?.given?.conversationId, current);
+	assert.deepEqual(doc.arrived, {});
+	assert.equal(doc.woken[current]?.length, 1);
+	assert.equal((await f.entries(current)).length, 1);
+});
+
+await teamCase("only the admitted subset is given when a wake splits at a project limit", async (f) => {
+	const { current } = f;
+	let spend = 10;
+	wireProjectSpend(async () => spend);
+	try {
+		const { message } = await f.queue(f.info("Held team body"), 1, current);
+		await f.commit(async (tx) => {
+			(await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = 5;
+			await arriveIn(tx, current, { key: "answer:split", kind: "answer", ref: "split", label: "answer", ended: "answered", text: "Person bypass" }, { person: true });
+		});
+		assert.equal(await f.tryWake(current), undefined);
+		const held = await f.state();
+		assert.equal(held.rows.messages[message]?.given, null);
+		assert.deepEqual(held.wakes.arrived[current]?.map(({ ref, placementHold }) => [ref, placementHold?.why]), [[message, "limit"]]);
+		const [wake] = await f.entries(current);
+		assert.deepEqual(wake?.data, { items: [{ kind: "answer", ref: "split", label: "answer", ended: "answered" }] });
+		assert.doesNotMatch(JSON.stringify(wake), /Held team body/);
+		spend = 0;
+		assert.equal(await f.tryWake(current), undefined);
+		const after = await f.state();
+		assert.equal(after.rows.messages[message]?.given?.by, "wake");
+		assert.deepEqual(after.wakes.arrived, {});
+		assert.equal(after.wakes.woken[current]?.length, 2);
+	} finally { wireProjectSpend(async () => 0); }
+});
+
+await teamCase("preview off retains; stale adjacency drops once at its earlier origin", async (f) => {
+	const { current, earlier } = f;
+	const { message } = await f.queue(f.info("Stale private body"), 1, earlier, current);
+	await f.commit(async (tx) => {
+		await teamIn(tx, f, { above: otherTeam, paused: { at: 1, by: "person" } });
+		(await tx.doc(Teams)).preview!.on = false;
+	});
+	assert.equal(await f.tryWake(earlier), undefined);
+	assert.equal((await f.state()).rows.messages[message]?.given, null);
+	assert.equal((await f.state()).wakes.arrived[earlier]?.[0]?.ref, message);
+	assert.deepEqual(await f.entries(earlier), []);
+	assert.equal(await f.enablePreview(), undefined);
+	const { rows, wakes: doc } = await f.state();
+	assert.equal(rows.messages[message], undefined);
+	assert.deepEqual(doc.arrived, {});
+	assert.deepEqual(doc.woken, {});
+	const notes = await f.entries(earlier);
+	assert.deepEqual(notes.map((note) => [note.kind, wakeNoteMarker(note.data)]), [[WAKE_NOTE, "A team item was not given because the leads are no longer directly above and under each other."]]);
+	assert.doesNotMatch(JSON.stringify(notes), /Stale private body/);
+	assert.deepEqual(await f.entries(current), []);
+});
+if (failures.length !== 0) throw new AggregateError(failures, "Team wake placement");
 
 if (process.argv[2] === "lead-counts") process.exit(0);
 

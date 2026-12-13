@@ -54,6 +54,7 @@ export const Wakeups = defineDoc<WakeupsDoc>({
 export type WakeKind = {
 	isCheck: boolean;
 	carriesOutsideText: boolean;
+	firedOnly?: true;
 	forDevice?(spec: WakeUp["spec"]): unknown;
 	putCardIn?(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget): Promise<WakeCard>;
 	check(tx: Tx, spec: WakeUp["spec"], team: WakeTarget): Promise<void>;
@@ -118,6 +119,7 @@ export async function saveWakeupIn(tx: Tx, draft: WakeDraft, by: WakeUp["created
 	const fields = fieldsOf(draft);
 	const kind = wakeKind(fields.kind);
 	if (kind === undefined) throw new Error("pi² cannot make this kind of wake-up yet.");
+	if (kind.firedOnly && fields.tell !== "fired") throw new WakeKindRefusal("A work-list wake-up must use tell: fired.");
 	if (fields.tell === "found") throw new Error("pi² cannot yet tell a lead what a check found.");
 	const validate = async <T>(read: () => Promise<T>): Promise<T> => {
 		try { return await read(); }

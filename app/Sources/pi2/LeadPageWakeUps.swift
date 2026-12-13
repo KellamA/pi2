@@ -80,7 +80,7 @@ struct LeadPageWakeUps: View {
         let event = engine.session.teams
         guard event?.preview == true, engine.session.status == .connected,
               let transport = engine.session.transport else { return nil }
-        return LeadWakeDetailRead.Input(route: route, event: picture?.event ?? event,
+        return LeadWakeDetailRead.Input(route: route, event: picture?.event ?? event, arrival: engine.session.teamsArrival,
                                        connection: ObjectIdentifier(transport), selected: isSelected() &&
                                        model.shownProject == route.projectID && model.hubs.tab(route.projectID) == .teams)
     }
@@ -260,8 +260,8 @@ struct LeadPageWakeUps: View {
     }
 }
 
-/// P1's board fixture still lacks an audience. Read this sample for these rows only,
-/// only in a throwaway copy. A sample never sends a list request or changes a wake-up.
+/// Read this sample for these rows only, in a throwaway copy.
+/// A sample never sends a list request or changes a wake-up.
 @MainActor
 private enum LeadWakePicture {
     struct Sample {
@@ -284,7 +284,7 @@ private enum LeadWakePicture {
         if !read {
             read = true
             if let data = try? Data(contentsOf: folder.appendingPathComponent("lead-page-p12.json")),
-               let fixture = try? TeamWireAudience.mac.decoder().decode(DetailFixture.self, from: data) {
+               let fixture = try? TeamWireAudience.macSummaryDecoder().decode(DetailFixture.self, from: data) {
                 event = fixture.summary
                 reply = fixture.reply
             } else if let data = (try? Data(contentsOf: folder.appendingPathComponent("lead-page-p10.json"))) ??
