@@ -2064,7 +2064,7 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
 		// Labels first, as the flat path; skipped only when the reopen was claimed without them, as the model says.
 		if (!reopened.claimed || labelled.claimed) await checkedLabelsChanged(step, site, REOPEN_LABELS, id, REOPEN_WANT, told("labels"));
 		const pinned: ClosedWas = was ?? { state: decided.state as ClosedWas["state"], closedAt: decided.closedAt };
-		const state = await checkedIssueState(step, site, id, "open", { pinned: { was: { state: pinned.state, closedAt: pinned.closedAt } }, after: told("reopen") });
+		const state = await checkedIssueState(step, site, id, "open", { was: { state: pinned.state, closedAt: pinned.closedAt }, after: told("reopen") });
 		if (state === "unchanged") throw new Error(`#${id} was reopened on GitHub meanwhile, and not by pi². Show it to see where it stands.`);
 		const item = workTransition(decided, id, "reopen", by, {}, Date.now());
 		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: decided, item }, { item }), call);
@@ -3385,7 +3385,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels, closingState: checkedClosingState };
 
 type ReconcileMode = "active" | "observation";
 
@@ -3658,15 +3658,22 @@ const UNCHANGED_STATE = Symbol("unchanged");
  * Close issue `number` of a checked list as `want` ("completed" or "not planned"), or reopen it ("open"), by `step` (the call's `checkedRun`), as the
  * model above says: "changed" once GitHub confirmed this call's write, now or as the call recorded it before;
  * "unchanged" when no claim was found and the issue already reads as open or closed as asked, with nothing admitted.
- * `more` is the caller's (P4d2): `pinned`, what it keeps on the step's record besides the write, recorded with it and
- * compared with it as every argument is, so a call run again passes exactly what it recorded; `after`, the step's hook.
+ * `more` is the caller's (P4d2): `was`, what the issue was before, kept on the step's record under that one key beside
+ * the write, so it can never stand for the number, the reason or the summary, and compared with it as every argument
+ * is, so a call run again passes exactly what it recorded; `after`, the step's hook; `vet` (P4d7), given the very read
+ * the state is decided from, before any no-op or admission, so what it throws stops the step with nothing admitted.
+ * Anything else in `more` is refused before any read.
  */
-async function checkedIssueState(step: CheckedStep, site: GithubListSite, number: number, want: unknown, more: Readonly<{ pinned?: Record<string, unknown>; after?: StepHooks["after"] }> = {}): Promise<"changed" | "unchanged"> {
+async function checkedIssueState(step: CheckedStep, site: GithubListSite, number: number, want: unknown, more: Readonly<{ was?: Record<string, unknown>; after?: StepHooks["after"]; vet?: (issue: GhIssue) => Promise<void> }> = {}): Promise<"changed" | "unchanged"> {
 	if (want !== "completed" && want !== "not planned" && want !== "open") throw new TypeError("pi² closes an issue only as completed or not planned, or reopens it.");
 	if (!Number.isSafeInteger(number) || number < 1) throw unknownItem(Number(number));
+	const { was, after, vet, ...rest } = (typeof more === "object" && more !== null ? more : {}) as Record<string, unknown>;
+	if (Object.keys(rest).length !== 0 || (was !== undefined && (typeof was !== "object" || was === null || Array.isArray(was)))
+		|| (after !== undefined && typeof after !== "function") || (vet !== undefined && typeof vet !== "function")) throw new TypeError("pi² keeps only what the issue was beside its state's change.");
 	const close = want !== "open";
 	const [name, kind]: [string, WriteKind] = close ? [CLOSE_STEP, "issue.close"] : [REOPEN_STEP, "issue.reopen"];
-	const asked = close ? { number, reason: want, ...more.pinned, summary: `closing #${number}` } : { number, ...more.pinned, summary: `reopening #${number}` };
+	const kept = was === undefined ? {} : { was: copy(was) };
+	const asked = close ? { number, reason: want, ...kept, summary: `closing #${number}` } : { number, ...kept, summary: `reopening #${number}` };
 	// The other action claimed by this call: observed against what is asked now, which no record matches, so it stops unconfirmed.
 	const [otherName, otherKind]: [string, WriteKind] = close ? [REOPEN_STEP, "issue.reopen"] : [CLOSE_STEP, "issue.close"];
 	if ((await step.claimed(site, otherName, otherKind)).claimed) {
@@ -3675,10 +3682,12 @@ async function checkedIssueState(step: CheckedStep, site: GithubListSite, number
 	}
 	const answer = await step(site, name, kind, () => asked, {
 		reprove: true,
-		...(more.after === undefined ? {} : { after: more.after }),
+		...(after === undefined ? {} : { after: after as StepHooks["after"] }),
 		before: async () => {
-			// `checkedIssue` gives only an issue whose state GitHub gave as open or closed.
-			const closed = (await checkedIssue(site, number)).state.toUpperCase() === "CLOSED";
+			// `checkedIssue` gives only an issue whose state GitHub gave as open or closed; vetted before it decides anything.
+			const issue = await checkedIssue(site, number);
+			await (vet as ((issue: GhIssue) => Promise<void>) | undefined)?.(issue);
+			const closed = issue.state.toUpperCase() === "CLOSED";
 			return closed === close ? { answer: UNCHANGED_STATE } : undefined;
 		},
 	});
@@ -3951,6 +3960,14 @@ async function checkedClosingComment(site: GithubListSite, id: number | null, by
 /** What a checked closing's labels answer: P4d5's, the labels' outcome, and the step to go on with. */
 type ClosingUnlabelled = Readonly<{ kind: "fresh" | "own"; before: WorkItem; claims: ClosingClaims; labels: "changed" | "unchanged"; step: CheckedStep }>;
 
+/** This invocation's own closing steps' ids: a call's by its own ids, the person's by the key its one invocation recorded its comment under. */
+async function closingOwnFor(step: CheckedStep, site: GithubListSite, call: Call | undefined, doubt: () => Error): Promise<ClosingOwn> {
+	if (call !== undefined) return closingOwnOf(site, call);
+	const key = (await step.claimed(site, CLOSING_STEP, "issue.comment")).intent?.args.call;
+	if (typeof key !== "string") throw doubt();
+	return { origin: originOf(site), call: key, step: (name: string) => stepKeyOf(key, name) };
+}
+
 /** The status labels of a checked finish or close taken off (P4d6), after its comment, as the model above says, and nothing after them. */
 async function checkedClosingLabels(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<ClosingUnlabelled> {
 	const given = (typeof asked === "object" && asked !== null ? asked : {}) as Record<string, unknown>;
@@ -3963,12 +3980,7 @@ async function checkedClosingLabels(site: GithubListSite, id: number | null, by:
 	try {
 		if (commented.claims.close && !commented.claims.labels) return answer("unchanged");
 		const doubt = () => new UnknownWrite(unknownWords(`${wanted.action === "finish" ? "finishing" : "closing"} #${number}`));
-		// This invocation's own comment, by its call's ids, or the person's by the key its one invocation recorded it under.
-		const own = call !== undefined ? closingOwnOf(site, call) : await (async (): Promise<ClosingOwn> => {
-			const key = (await commented.step.claimed(site, CLOSING_STEP, "issue.comment")).intent?.args.call;
-			if (typeof key !== "string") throw doubt();
-			return { origin: originOf(site), call: key, step: (name: string) => stepKeyOf(key, name) };
-		})();
+		const own = await closingOwnFor(commented.step, site, call, doubt);
 		const vet = (issue: GhIssue) => commit(async (tx) => {
 			const claims = await closingClaimsIn(tx, site, call, number);
 			if (claims.labels || claims.close) throw doubt();
@@ -3998,8 +4010,11 @@ async function checkedClosingLabels(site: GithubListSite, id: number | null, by:
  * bound otherwise stays that refusal, a write pi² could not tell stays unconfirmed, each with the words after its own,
  * and anything else gives the fixed words alone, none of what failed.
  */
-function closedPartly(error: unknown, list: string, id: number, labels: Held): unknown {
-	const words = labels === "none" ? `GitHub took the closing comment on #${id}, but pi² did not change its labels.`
+function closedPartly(error: unknown, list: string, id: number, labels: Held, close?: Held): unknown {
+	const words = close === "took" ? `GitHub took the closing comment on #${id} and closed it, but pi² could not record it.`
+		: close === "may" ? `GitHub took the closing comment on #${id}, and may have closed it already.`
+		: close === "none" ? `GitHub took the closing comment${labels === "took" ? " and the labels" : ""} on #${id}, but pi² did not close it.`
+		: labels === "none" ? `GitHub took the closing comment on #${id}, but pi² did not change its labels.`
 		: labels === "may" ? `GitHub took the closing comment on #${id}, and may have taken its labels already.` : `GitHub took the closing comment and the labels on #${id}, but pi² could not record it.`;
 	const said = `${words} Check the issue before trying again.`;
 	if (error instanceof GithubListRefusal) {
@@ -4009,6 +4024,75 @@ function closedPartly(error: unknown, list: string, id: number, labels: Held): u
 	}
 	if (error instanceof UnknownWrite) return new UnknownWrite(`${error.message} ${said}`, { cause: error });
 	return new Error(said);
+}
+
+// ---- A finish or a close on a checked list, its state (P4d7 of #1377): inert, private, no caller
+//
+// The flat path's last step of a finish or a close, after its comment and its labels, and nothing after it: no staging,
+// no receipt, and no backend action, which still refuses both.
+// - After the labels alone. P4d6 (`checkedClosingLabels`) decides, posts or observes the comment and the labels first,
+//   from one copy of what was asked and who asks, made here before any check and passed on unchanged; anything it
+//   refuses is refused as it said it. The issue's number is the one the decision bound, and the step every admission and
+//   dispatch goes through is the one P4d5 answers, which proves the owner's role and the list's binding again, live.
+// - The state alone (`checkedIssueState`, the step `close`), with the reason asked (completed for done, not planned for
+//   dropped) and `was` alone beside it: the open state decided, as P4d3 reads it back. Nothing the caller keeps can stand
+//   for the number or the reason.
+// - The very read the state is decided from is vetted before any no-op or send (`vet`), in one commit under that
+//   commit's ledger (`ledgerIn`) and the owner's check again (`checkedTransitionIn`): this call's own comment exactly,
+//   with its labels as recorded and nothing claiming after them (`closingEvidence`); no status label on the issue, so
+//   none came back after the labels' step; and either the same open state and holder as decided, which alone sends the
+//   close once, or the issue closed already exactly as asked (COMPLETED for done, NOT_PLANNED for dropped), which sends
+//   nothing: never a close twice, never for another reason or one GitHub gave as neither, and never a close of an issue
+//   decided closed (a merge's, #604) and reopened since. Anything else stops with nothing admitted.
+// - Claimed already, the close is only observed through its record, never sent again (P4d1), whatever the issue reads.
+// - A failure says what GitHub may hold in fixed words alone (`closedPartly`): the comment and labels it took, and the close.
+
+/** What a checked closing's state answers: P4d6's, the state's outcome, and the step a later piece goes on with. */
+type ClosingClosed = Readonly<{ kind: "fresh" | "own"; before: WorkItem; claims: ClosingClaims; labels: "changed" | "unchanged"; state: "changed" | "unchanged"; step: CheckedStep }>;
+
+/** The state of a checked finish or close (P4d7), after its comment and labels, as the model above says, and nothing after it. */
+async function checkedClosingState(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<ClosingClosed> {
+	// What was asked and who asks, copied once before any check, and the same copies all the way through.
+	const given = (typeof asked === "object" && asked !== null ? asked : {}) as Record<string, unknown>;
+	const wanted = Object.freeze({ action: given.action, as: given.as, text: given.text }) as ClosingAsked, who = Object.freeze(copy(by));
+	const call = writing.call;
+	const unlabelled = await checkedClosingLabels(site, id, who, wanted, writing);
+	const decided = Object.freeze(copy(unlabelled.before)), number = decided.id, labels: Held = unlabelled.labels === "changed" ? "took" : "none";
+	let close: Held = unlabelled.claims.close ? "may" : "none";
+	const answer = (outcome: "changed" | "unchanged") => Object.freeze({ kind: unlabelled.kind, before: copy(decided), claims: Object.freeze({ ...unlabelled.claims, close: unlabelled.claims.close || outcome === "changed" }),
+		labels: unlabelled.labels, state: outcome, step: unlabelled.step });
+	try {
+		const doubt = () => new UnknownWrite(unknownWords(`${wanted.action === "finish" ? "finishing" : "closing"} #${number}`));
+		if (number !== id) throw doubt();
+		const own = await closingOwnFor(unlabelled.step, site, call, doubt);
+		const vet = (issue: GhIssue) => commit(async (tx) => {
+			const claims = await closingClaimsIn(tx, site, call, number);
+			// The labels as this invocation left them: a call's by its task's claims, the person's by what its one invocation did.
+			if (claims.close || (call !== undefined && (!claims.comment || claims.labels !== unlabelled.claims.labels))) throw doubt();
+			const found = closingEvidence(issue, (await ledgerIn(tx, site)).intents, own, who, wanted, { comment: true, labels: unlabelled.claims.labels, close: false });
+			if (found.kind !== "own") throw doubt();
+			const now = found.before, closed = issue.state.toUpperCase() === "CLOSED", names = checkedLabelNames(issue.labels);
+			if (names === undefined) throw new GhOutputError("GitHub did not give the issue's labels whole: pi² closes it only when it can read them all.");
+			const same = OPEN_STATES.has(decided.state) && now.state === decided.state
+				&& JSON.stringify([now.takenBy, now.heldAtClose ?? null]) === JSON.stringify([decided.takenBy, decided.heldAtClose ?? null]);
+			if (names.some((name) => Object.hasOwn(STATUS_LABELS, name)) || (closed ? now.state !== wanted.as : !same)) throw new Error(`#${number} changed on GitHub after its closing comment.`);
+			// The owner's role again, from the item decided, before a no-op is answered as well as before a send.
+			await checkedTransitionIn(tx, site, writing, decided, wanted.action, who, agentName);
+		});
+		const told: StepHooks["after"] = async (outcome) => {
+			if (!("error" in outcome)) {
+				close = "took";
+				return outcome.result;
+			}
+			if (outcome.observed || !(outcome.error instanceof GhError && outcome.error.kind === "refused")) close = "may";
+			throw outcome.error;
+		};
+		// `was` alone: the open state decided, as P4d3 reads it back; a closed one is never sent, as the vet makes sure.
+		const state = await checkedIssueState(unlabelled.step, site, number, wanted.as === "done" ? "completed" : "not planned", { was: { state: decided.state }, after: told, vet });
+		return answer(state);
+	} catch (error) {
+		throw closedPartly(error, site.target.list, number, labels, close);
+	}
 }
 
 // ---- Work on GitHub: one row of the table (3.11) as writes
