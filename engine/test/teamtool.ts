@@ -18,7 +18,9 @@ import { deviceSeesIn, putTeam, teams, Teams, wireItemResolver, wireWatcher, typ
 import { checkTeamCallerIn, giveTeamItems, Handoffs, type HandoffsDoc, pruneHandoffs, recordTeamCallIn, runTeamList, runTeamWrite, type ResolveTeamRef, type TeamCall,
 	teamCallKey, type TeamCallReceipt, TeamCallReceipts, teamItemText, type TeamListReaders, type TeamWriteArgs } from "../src/teamtool.ts";
 import * as projections from "../src/teamtool.ts";
-import { Wakes, type Arrived } from "../src/wakes.ts";
+import { assembleTeamWake, teamArrival, teamWakeId } from "../src/teamwake.ts";
+import { projectTeamWakePart } from "../src/teamwakefordevice.ts";
+import { arriveIn, wakeMarker, Wakes, type Arrived } from "../src/wakes.ts";
 
 const contextTask = defineTask({
 	name: "test.handoff-call", version: 1, initial: () => ({ phase: "held" as const }),
@@ -651,6 +653,120 @@ async function listFixture(f: Awaited<ReturnType<typeof teamFixture>>) {
 	return { ...f, list, give, write, arrived, wakes: () => f.snapshot(Wakes, context) };
 }
 
+await test("stable team key and status-only queue envelope", () => store(async (fixture) => {
+	const { commit, task, reopen } = fixture;
+	const taskId = await task();
+	const queue = () => commit(async (tx) => {
+		const receipt = await recordTeamCallIn(tx, taskId, opening, answer, 1);
+		const message = (await tx.doc(Handoffs)).messages[receipt.message]!;
+		const envelope = teamArrival(message);
+		await arriveIn(tx, lead.conversationId, envelope);
+		return envelope;
+	}, context);
+	const envelope = await queue();
+	assert.deepEqual(envelope, { key: "team:m2", kind: "team", ref: "m2", label: "team item", ended: "arrived", text: "" });
+	assert.equal(teamWakeId(envelope), "m2");
+	assert.equal(wakeMarker({ items: [envelope] }), "pi² woke the agent: team item arrived");
+	for (const item of [{ ...envelope, kind: "wakeup" as const }, { ...envelope, key: "team:m3" }, { ...envelope, ref: "m3" },
+		...["", "m02", "m0", "m2\n", "m9007199254740992"].map((ref) => ({ ...envelope, ref, key: `team:${ref}` }))]) {
+		assert.equal(teamWakeId(item), undefined);
+	}
+	await reopen();
+	assert.deepEqual(await queue(), envelope);
+	const queued = (await fixture.snapshot(Wakes, context))?.arrived[String(lead.conversationId)];
+	assert.deepEqual(queued, [{ ...envelope, at: queued?.[0]?.at }]);
+}));
+
+function snapshotGiven(commit: Fixture["commit"], to: number, items: Parameters<typeof giveTeamItems>[1]) {
+	return commit(async (tx) => {
+		const { given } = await giveTeamItems(tx, items, to);
+		// A test may compare against later store contents; the giving transaction's overlays cannot outlive it.
+		return JSON.parse(JSON.stringify(given)) as typeof given;
+	}, context);
+}
+
+await test("only given ids join an ordered mixed batch", () => lists(async ({ write, change, doc, reopen, commit }) => {
+	const at = dec7(13);
+	await change(async (tx) => { (await tx.doc(Handoffs)).next = 8; });
+	const inform = (text: string, sent: number) => write(text, { ...opening, inform: true, text }, sent);
+	const late = await inform("Latest", at + 3);
+	const nine = await inform("First at the same time", at + 2);
+	const ten = await inform("Second at the same time", at + 2);
+	const old = await inform("Oldest", at);
+	const extra = await inform("No envelope", at);
+	const read = await inform("Already read", at);
+	const pending = await inform("Not given", at);
+	await reopen();
+	const readReceipts = await snapshotGiven(commit, 2, { ids: [read.message], by: "read", at });
+	const given = await snapshotGiven(commit, 2, { ids: [late, ten, nine, old, extra, read].map(({ message }) => message), at });
+	const saved = (await doc())!.messages;
+	const candidate = ({ message }: TeamCallReceipt): Arrived => ({ ...teamArrival(saved[message]!), at: at + 50, text: "Not the given body" });
+	const before: Arrived = { ...candidate(late), kind: "background", at: at - 1, text: "Legacy text" };
+	const between: Arrived = { ...before, key: "chat:5", ref: "5", kind: "subchat", at: at + 1 };
+	const earlierLegacy: Arrived = { ...between, key: "chat:6", ref: "6", at: at - 2 };
+	const after: Arrived = { ...between, key: "chat:7", ref: "7", at: at + 3 };
+	const watcher = { ...saved[extra.message]!, id: "m90", to: "person", kind: "report" as const };
+	const items = [candidate(late), before, candidate(ten), between, candidate(nine), earlierLegacy, after, candidate(old),
+		{ ...candidate(late), at: at + 100 }, { ...candidate(extra), ref: pending.message }, candidate(read), candidate(pending),
+		{ ...candidate(extra), key: "team:m91", ref: "m91" }, { ...teamArrival(watcher), at }];
+	const receipts = [...given].reverse().concat(readReceipts, [
+		{ message: saved[pending.message]!, sender: "Orchestrator" }, { message: watcher, sender: "Watcher" },
+	]);
+	const unchanged = JSON.stringify({ items, receipts });
+	const entries = assembleTeamWake(items, receipts);
+	assert.deepEqual(entries.map(({ item }) => item.key), [before.key, `team:${old.message}`, between.key, earlierLegacy.key,
+		`team:${nine.message}`, `team:${ten.message}`, after.key, `team:${late.message}`]);
+	assert.deepEqual(entries.filter(({ item }) => item.kind !== "team"), [before, between, earlierLegacy, after].map((item) => ({ item })));
+	assert.deepEqual(entries.filter(({ team }) => team !== undefined).map(({ item, team }) => [item.ref, item.at, item.text, team!.message]),
+		[old, nine, ten, late].map(({ message }) => [message, at + 50, `Orchestrator tells you:\n${saved[message]!.text}`, message]));
+	assert.equal(JSON.stringify({ items, receipts }), unchanged);
+}));
+
+await test("inform/unasked carry given body, linked items never do", () => lists(async ({ write, commit, change }) => {
+	const opened = await write("open", opening);
+	const handoff = opened.handoff!, label = `${handoff} “Saved carts”`;
+	const asked = await write("ask", { ...follow, handoff, text: "How about tests?" });
+	const linked = await write("linked", { ...report, handoff, outcome: "blocked" });
+	const cancelled = await write("cancel", { ...follow, kind: "cancel", handoff, text: "Scope changed" });
+	const informed = await write("inform", { ...opening, inform: true, text: "I" });
+	const body = "R".repeat(20_000);
+	const unasked = await write("unasked", { ...report, handoff: undefined, text: body });
+	const down = await snapshotGiven(commit, 2, { ids: [opened, asked, cancelled, informed].map(({ message }) => message) });
+	const up = await snapshotGiven(commit, 1, { ids: [linked.message, unasked.message] });
+	await change(async (tx) => {
+		const { messages, handoffs } = await tx.doc(Handoffs);
+		messages[informed.message]!.text = "Later inform";
+		messages[unasked.message]!.text = "Later report";
+		handoffs[handoff]!.title = "Later title";
+	});
+	const assemble = (given: typeof down) => assembleTeamWake(given.map(({ message }) => ({ ...teamArrival(message), at: message.at })), given);
+	const forLead = assemble(down), forTop = assemble(up);
+	assert.deepEqual(forLead.map(({ item }) => item.text), [`Orchestrator gave you ${label}:\n${opening.text}`,
+		`Orchestrator asks how ${label} stands. Answer with team report.\nHow about tests?`,
+		`Orchestrator cancelled ${label}: stop work on it.\nScope changed`, "Orchestrator tells you:\nI"]);
+	assert.deepEqual(forTop.map(({ item }) => item.text), [`API reported blocked on ${label}:\nUpdate`, `API reported:\n${body}`]);
+	assert.deepEqual(forLead.map(({ team }) => team), [
+		{ message: opened.message, kind: "message", from: root.team, handoff },
+		{ message: asked.message, kind: "ask", from: root.team, handoff },
+		{ message: cancelled.message, kind: "cancel", from: root.team, handoff },
+		{ message: informed.message, kind: "message", from: root.team, handoff: null, text: "I" },
+	]);
+	assert.deepEqual(forTop.map(({ team }) => team), [
+		{ message: linked.message, kind: "report", from: lead.team, handoff, outcome: "blocked" },
+		{ message: unasked.message, kind: "report", from: lead.team, handoff: null, text: body },
+	]);
+	for (const text of ["", body + "R"]) {
+		assert.deepEqual(assemble([{ ...up[1]!, message: { ...up[1]!.message, text } }])[0]?.team,
+			{ message: unasked.message, kind: "report", from: lead.team, handoff: null });
+	}
+	for (const kind of ["ask", "cancel"] as const) {
+		assert.deepEqual(assemble([{ ...up[1]!, message: { ...up[1]!.message, kind, outcome: "done" } }])[0]?.team,
+			{ message: unasked.message, kind, from: lead.team, handoff: null });
+	}
+	assert.equal(wakeMarker({ items: [...forLead, ...forTop].map(({ item, team }) => ({ ...item, team })) }),
+		`pi² woke the agent: ${Array(6).fill("team item arrived").join("; ")}`);
+}));
+
 await test("list renders the five parts in contract words; beside you shows state alone", () => lists(async ({ list, write, change }) => {
 	await change(async (tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[webTeam]!.list = "above"; });
 	const incoming = await write("from-root", { ...opening, title: "Order history" });
@@ -980,6 +1096,138 @@ const eventDoc = (rows: projections.Handoff[] = [eventHandoff]): HandoffsDoc => 
 	m3: { ...eventMessages[1]!, from: lead, to: root.team, projectId: root.team, handoff: "h1" },
 } });
 const retention = 30 * 86_400_000, eventNow = retention + 10;
+
+const wakeProject = "p-00000000-0000-0000-0000-000000000001";
+const foreignWakeProject = "p-00000000-0000-0000-0000-000000000002";
+const wakeTop = { ...root, team: wakeProject };
+const wakeSees = (target: DeviceTarget) => "team" in target && target.projectId === wakeProject &&
+	(target.team === wakeProject || target.team === lead.team);
+
+await test("visible shapes are explicit and retain the given body, not a later body", () => store(async ({ commit, task, write, doc }) => {
+	const taskId = await task();
+	const down = { ...opening, projectId: wakeProject, from: wakeTop };
+	const up = { ...report, projectId: wakeProject, to: wakeProject };
+	const opened = await write(taskId, down);
+	const handoff = opened.handoff!;
+	const asked = await write(taskId, { ...follow, projectId: wakeProject, from: { ...wakeTop, callId: "ask" }, handoff, text: "Linked ask" });
+	const reported = await write(taskId, { ...up, handoff, outcome: "blocked" });
+	const cancelled = await write(taskId, { ...follow, kind: "cancel", projectId: wakeProject, from: { ...wakeTop, callId: "cancel" }, handoff });
+	const informed = await write(taskId, { ...down, from: { ...wakeTop, callId: "inform" }, inform: true, text: "I" });
+	const body = "R".repeat(20_000);
+	const unasked = await write(taskId, { ...up, from: { ...lead, callId: "unasked" }, handoff: undefined, text: body });
+	const ids = [opened, asked, reported, cancelled, informed, unasked].map(({ message }) => message);
+	await commit(async (tx) => {
+		const { messages } = await tx.doc(Handoffs);
+		for (const id of ids) {
+			const row = messages[id]!;
+			row.given = { by: "wake", at: 2, conversationId: row.to === wakeProject ? root.conversationId : lead.conversationId };
+		}
+	}, context);
+	const given = (await doc())!;
+	const receipts = ids.map((id) => {
+		const message = given.messages[id]!;
+		return { message, handoff: message.handoff === null ? undefined : given.handoffs[message.handoff], sender: "Lead" };
+	});
+	const parts = assembleTeamWake(receipts.map(({ message }) => ({ ...teamArrival(message), at: message.at })), receipts);
+	await commit(async (tx) => {
+		const { messages, handoffs } = await tx.doc(Handoffs);
+		messages[informed.message]!.text = "Later inform";
+		messages[unasked.message]!.text = "Later report";
+		handoffs[handoff]!.title = "Later title";
+	}, context);
+	const committed = await doc();
+	assert.deepEqual(parts.map(({ team }) => projectTeamWakePart(Object.freeze({ ...team,
+		to: "not a wire field", title: "private", refs: [leadRef], given: { conversationId: 99 }, extra: { secret: "not sent" },
+	}), committed, wakeSees)), [
+		{ message: opened.message, kind: "message", from: wakeProject, handoff },
+		{ message: asked.message, kind: "ask", from: wakeProject, handoff },
+		{ message: reported.message, kind: "report", from: lead.team, handoff, outcome: "blocked" },
+		{ message: cancelled.message, kind: "cancel", from: wakeProject, handoff },
+		{ message: informed.message, kind: "message", from: wakeProject, handoff: null, text: "I" },
+		{ message: unasked.message, kind: "report", from: lead.team, handoff: null, text: body },
+	]);
+	const withoutBody = { message: informed.message, kind: "message", from: wakeProject, handoff: null };
+	assert.deepEqual(projectTeamWakePart(withoutBody, committed, wakeSees), withoutBody);
+	for (const text of [null, 42, "", body + "R"]) {
+		assert.equal(projectTeamWakePart({ ...withoutBody, text }, committed, wakeSees), undefined);
+	}
+}));
+
+function wakeLinkFixture() {
+	const link = { ...eventHandoff, projectId: wakeProject, from: wakeProject };
+	const doc = eventDoc([link]);
+	const row = doc.messages.m2 = { ...doc.messages.m2!, from: wakeTop, projectId: wakeProject, given: { ...eventGiven, by: "wake" } };
+	const value = { message: row.id, kind: row.kind, from: row.from.team, handoff: row.handoff };
+	return { doc, row, link, value };
+}
+
+await test("hidden sender or recipient and missing/foreign message or hand-off omit slot", () => {
+	const { doc, row, link, value } = wakeLinkFixture();
+	assert.deepEqual(projectTeamWakePart(value, doc, wakeSees), value);
+	for (const hidden of [value.from, row.to]) {
+		const sees = (target: DeviceTarget) => wakeSees(target) && "team" in target && target.team !== hidden;
+		assert.equal(projectTeamWakePart(value, doc, sees), undefined, hidden);
+	}
+	assert.equal(projectTeamWakePart(value, doc, () => { throw new Error("unreadable teams"); }), undefined);
+	const damagedViews: Record<string, HandoffsDoc | undefined> = {
+		unreadable: undefined,
+		prunedMessage: { ...doc, messages: {} },
+		inheritedMessage: { ...doc, messages: Object.create(doc.messages) },
+		wrongMessageId: { ...doc, messages: { m2: { ...row, id: "m3" } } },
+		foreignMessage: { ...doc, messages: { m2: { ...row, projectId: foreignWakeProject } } },
+		wrongSender: { ...doc, messages: { m2: { ...row, from: lead } } },
+		prunedHandoff: { ...doc, handoffs: {} },
+		wrongHandoffId: { ...doc, handoffs: { h1: { ...link, id: "h2" } } },
+		foreignHandoff: { ...doc, handoffs: { h1: { ...link, projectId: foreignWakeProject } } },
+		prunedThread: { ...doc, handoffs: { h1: { ...link, thread: ["m3"] } } },
+		wrongThread: { ...doc, handoffs: { h1: { ...link, thread: ["m3", "m2"] } } },
+		wrongDirection: { ...doc, handoffs: { h1: { ...link, from: link.to, to: link.from } } },
+	};
+	for (const [why, damaged] of Object.entries(damagedViews)) assert.equal(projectTeamWakePart(value, damaged, wakeSees), undefined, why);
+
+	// Matching a key in a damaged store still does not make its id safe to emit.
+	for (const message of ["m02", "m2\n", "m9007199254740992"]) {
+		const damaged = { ...doc, messages: { [message]: { ...row, id: message } }, handoffs: { h1: { ...link, thread: [message] } } };
+		assert.equal(projectTeamWakePart({ ...value, message }, damaged, wakeSees), undefined, JSON.stringify(message));
+	}
+	for (const handoff of ["h01", "h1\n", "h1000000000000000"]) {
+		const damaged = { ...doc, messages: { m2: { ...row, handoff } }, handoffs: { [handoff]: { ...link, id: handoff } } };
+		assert.equal(projectTeamWakePart({ ...value, handoff }, damaged, wakeSees), undefined, JSON.stringify(handoff));
+	}
+	for (const bad of [null, [value], Object.create(value), { ...value, kind: "ask" }, { ...value, handoff: null }, { ...value, text: "No linked body" }]) {
+		assert.equal(projectTeamWakePart(bad, doc, wakeSees), undefined);
+	}
+	for (const change of [{ kind: "other" }, { kind: "ask", handoff: null }, { kind: "cancel", handoff: null },
+		{ handoff: undefined }, { outcome: "done" }]) {
+		const damaged = { ...doc, messages: { m2: { ...row, ...change } } } as HandoffsDoc;
+		assert.equal(projectTeamWakePart({ ...value, ...change }, damaged, wakeSees), undefined);
+	}
+	const childToChild = { ...link, from: apiTeam, to: webTeam, projectId: foreignWakeProject };
+	const site = { ...doc, messages: { m2: { ...row, from: lead, to: webTeam, projectId: foreignWakeProject } }, handoffs: { h1: childToChild } };
+	const candidate = { ...value, from: apiTeam };
+	const sees = (target: DeviceTarget) => "team" in target && (target.team === apiTeam ||
+		(target.team === webTeam && (target.projectId === undefined || target.projectId === wakeProject)));
+	assert.deepEqual(projectTeamWakePart(candidate, site, () => true), candidate);
+	assert.equal(projectTeamWakePart(candidate, site, sees), undefined, "a child resolved only in another project");
+});
+
+await test("read receipt and person-only report cannot project", () => {
+	const { doc, row, value } = wakeLinkFixture();
+	assert.deepEqual(projectTeamWakePart(value, doc, wakeSees), value);
+	for (const given of [eventGiven, null, { ...eventGiven, by: "wake" as const, conversationId: 0 },
+		{ ...eventGiven, by: "wake" as const, at: NaN }]) {
+		assert.equal(projectTeamWakePart(value, { ...doc, messages: { m2: { ...row, given } } }, wakeSees), undefined);
+	}
+	const unasked = { ...row, kind: "report" as const, handoff: null, from: lead, to: wakeProject };
+	const reportPart = { message: row.id, kind: "report", from: lead.team, handoff: null, text: "Attributed report" };
+	assert.deepEqual(projectTeamWakePart(reportPart, { ...doc, messages: { m2: unasked } }, wakeSees), reportPart);
+	const person = { ...unasked, to: "person" };
+	assert.equal(projectTeamWakePart(reportPart, { ...doc, messages: { m2: person } }, () => true), undefined);
+	for (const [outcome, committed] of [["done", "blocked"], [undefined, "blocked"], ["blocked", undefined], ["unknown", "unknown"]] as const) {
+		const reportDoc = { ...doc, messages: { m2: { ...unasked, outcome: committed } } } as HandoffsDoc;
+		assert.equal(projectTeamWakePart({ ...reportPart, outcome }, reportDoc, wakeSees), undefined);
+	}
+});
 
 await test("Mac hand-off rows keep thread order but don't project messages from another project or hand-off", () => {
 	const [first, second] = eventMessages;

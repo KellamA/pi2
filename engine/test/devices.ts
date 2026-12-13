@@ -726,7 +726,7 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	assert.deepEqual(ENTRY_SLOTS, ["details", "outsideText", "data.items[].team", "data.loop"], "the four reserved slots");
 	for (const event of ["conversation", "conversation.older"]) {
 		const sent = JSON.parse(forDevice(JSON.stringify({ event, id: 9, items: withSlots() }))!);
-		assert.deepEqual(sent.items, without, `${event}: unresolved details and the three unregistered slots are omitted; the rest is unchanged`);
+		assert.deepEqual(sent.items, without, `${event}: registered slots without resolvable receipts, and unregistered slots, are omitted`);
 	}
 	// The client-only envelope: an ordinary local connection is sent each entry without them, and no other is changed.
 	const given = withSlots();
@@ -744,7 +744,7 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	// A registration is one piece's: a slot not reserved, or one registered twice, stops the engine as remote.ts loads.
 	assert.throws(() => checkEntryParts([wireEntryPart("outsideText", () => true), wireEntryPart("outsideText", () => true)]), { message: "The transcript's slot outsideText is registered already: one piece owns it." });
 	assert.throws(() => checkEntryParts([wireEntryPart("data.items[].text" as never, () => true)]), { message: "A transcript entry has no slot data.items[].text for teams to fill." });
-	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst ENTRY_PARTS = checkEntryParts\(\[\n\twireEntryPart\("details", teamResultDetailsForDevice\),[^\n]*\n(\t\/\/ [^\n]*\n)*\]\);\n/, "remote.ts's list is checked as it loads, and registers only team details");
+	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst ENTRY_PARTS = checkEntryParts\(\[\n\twireEntryPart\("details", teamResultDetailsForDevice\),[^\n]*\n(?:\twireEntryPart\("outsideText", outsideTextForDevice\),[^\n]*\n)?(\t\/\/ [^\n]*\n)*\]\);\n/, "remote.ts's list has no unowned registrations");
 	// What a registration does, through a list of this test's own: its own slot's value alone, with the lookup, before the
 	// masks; a projection that says nothing, or throws, leaves its slot out.
 	const handed: unknown[] = [];
@@ -5021,6 +5021,9 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	const standingMode = join(teamsHome, "standing-mode");
 	const standingResult = join(teamsHome, "standing-result");
 	const transcriptFixtures = join(teamsHome, "transcript-fixtures");
+	const fixtureFeed = join(teamsHome, "outside-feed");
+	const noWakeView = join(teamsHome, "no-wake-view");
+	writeFileSync(noWakeView, "");
 	const peerRestoreFails = join(teamsHome, "peer-restore-fails");
 	const reportHome = (process.env.HOME || homedir()).replace(/\/+$/, "");
 	// Plain ends make the masker compare the whole value: a scrubbed path cannot match without restoring homeAt.
@@ -5036,6 +5039,14 @@ knowSecrets("test:teams.report", [${JSON.stringify(reportSecret)}]);
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 import { ToolResultEntry } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
 import { Server } from "node:net";
+import { ChildProcess } from "node:child_process";
+let helperWire;
+const spawn = ChildProcess.prototype.spawn;
+ChildProcess.prototype.spawn = function (options) {
+  const result = spawn.call(this, options);
+  if (options.args.includes(${JSON.stringify(itsStandIn)})) helperWire = this.stdio[3];
+  return result;
+};
 const emit = Server.prototype.emit;
 Server.prototype.emit = function (event, ...args) {
   const flag = ${JSON.stringify(peerRestoreFails)};
@@ -5054,9 +5065,11 @@ FEATURES.push(() => ({ tools: [{ name: "transcript_fixture", description: "Add t
   execute: async (_args, api, context) => {
     const rows = JSON.parse(readFileSync(${JSON.stringify(transcriptFixtures)}, "utf8"));
     await api.commit(async (tx) => {
-      for (const [callId, toolName, details] of rows) await tx.appendEntry(ToolResultEntry, api.conversationId, { model: [{
-        role: "toolResult", toolCallId: callId, toolName, content: [{ type: "text", text: callId }], details, timestamp: Date.now(), isError: false,
+      for (const [callId, toolName, details, content = [{ type: "text", text: callId }]] of rows.tools ?? rows) await tx.appendEntry(ToolResultEntry, api.conversationId, { model: [{
+        role: "toolResult", toolCallId: callId, toolName, content, details, timestamp: Date.now(), isError: false,
       }], data: {} });
+      for (const [outside, shown] of rows.wakes ?? []) await tx.appendEntry(api.conversationId, { kind: WAKE_ENTRY,
+        data: { findDelivery: true, ...(outside ? { outside } : {}) }, model: [{ role: "user", timestamp: 1, content: shown.map(text => ({ type: "text", text })) }] });
     }, context);
     return { output: [{ type: "text", text: "Transcript fixtures added." }] };
   },
@@ -5068,6 +5081,7 @@ import { Devices } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname,
 const pos = FEATURES.indexOf(wakeups);
 FEATURES[pos] = (host, engine) => {
   const feature = wakeups(host, engine), off = feature.handlers["wakeups.turnOff"];
+  if (existsSync(${JSON.stringify(noWakeView)})) feature.start = undefined;
   feature.handlers["wakeups.turnOff"] = async (params, client) => {
     const flag = ${JSON.stringify(standingMode)};
     if (!client?.device || !existsSync(flag)) return off(params, client);
@@ -5093,10 +5107,50 @@ FEATURES[pos] = (host, engine) => {
 };
 import { work } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "work.ts")).href)};
 import { TeamWork } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teamwork.ts")).href)};
+import { clients } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "clients.ts")).href)};
+import { WAKE_ENTRY } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakes.ts")).href)};
+import { watchers } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "watchers.ts")).href)};
 import { Teams } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teams.ts")).href)};
 FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
   const feature = work(host, engine), file = feature.handlers["work.create"];
+  const held = new Map();
+  // Drive the real device wire from a test-only Mac call, without adding a request a phone can send.
   feature.handlers["work.create"] = async (params, client) => {
+    const fixture = !client?.device && params.wireFixture;
+    if (fixture) {
+      const { sessions, teams, hold, refuse, outside } = fixture;
+      const targets = [...clients].filter(one => sessions.includes(one.device?.session));
+      for (const { socket } of targets) {
+        if (hold === true) {
+          held.set(socket, socket.write);
+          socket.write = line => { if (!line.startsWith('{"event":"teams",')) held.get(socket).call(socket, line); };
+        } else if (hold === false) { socket.write = held.get(socket); held.delete(socket); }
+      }
+      if (outside) {
+        const store = engine.harness();
+        const snapshot = store.snapshot.bind(store);
+        store.snapshot = (token, ...args) => token.definition.kind === "pi2.outsideOwners" ? Promise.resolve({ owners: { [outside.id]: true } })
+          : token.definition.kind === "pi2.outsideCalls" && Number(args[0]) === outside.id ? Promise.resolve({ calls: outside.calls }) : snapshot(token, ...args);
+        await watchers(host, engine).start();
+        for (const one of targets) {
+          const write = one.socket.write.bind(one.socket);
+          one.socket.write = line => { appendFileSync(${JSON.stringify(fixtureFeed)}, line); return write(line); };
+        }
+      }
+      let refused = 0;
+      const write = helperWire.write;
+      try {
+        if (refuse) helperWire.write = function (line, ...args) {
+          if (typeof line === "string" && line.startsWith('{"session":' + JSON.stringify(sessions[0]) + ',"message":{"event":"teams",')) {
+            refused++; throw new Error("fixture helper refused the line");
+          }
+          return write.call(this, line, ...args);
+        };
+        if (teams) for (const one of targets) one.socket.write(JSON.stringify(teams) + "\\n");
+      } catch (error) { if (error.message !== "fixture helper refused the line") throw error; }
+      finally { helperWire.write = write; }
+      return { targets: targets.length, refused };
+    }
     const flag = ${JSON.stringify(standingMode)};
     if (!client?.device || !existsSync(flag)) return file(params, client);
     const mode = readFileSync(flag, "utf8"); rmSync(flag);
@@ -5174,21 +5228,23 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		let itsMac = await startIt();
 		await itsMac.call("devices.set", { on: true });
 		await itsMac.call("devices.set", { preview: true, relayAddress: "ws://127.0.0.1:9/v1" });
-		const opened = itsMac.call("devices.pairStart");
+		const firstPair = itsMac.call("devices.pairStart");
 		const helper = await until("the teams engine's pi² Remote", () => (itsRemotes[0] !== undefined && itsRemotes[0].standIn !== null ? itsRemotes[0] : undefined), { over: ended });
 		const pairing = helper.pairing;
-		const { payload } = await opened;
-		const secret = Buffer.from(new URL(payload).searchParams.get("s")!, "base64url");
-		const itsPhone = new Phone("A teams iPhone");
-		const binding = randomBytes(32);
-		const claimChallenge = randomBytes(32);
-		await helper.call("remote.pairClaim", { claim: itsPhone.claim(pairing, binding, claimChallenge), binding: b64url(binding), challenge: b64url(claimChallenge), path: "relay" });
-		const digits = String(createHmac("sha256", secret).update(Buffer.concat([Buffer.from("pi2-digits"), Buffer.from([0]), binding])).digest().readUInt32BE(0) % 1_000_000).padStart(6, "0");
-		itsPhone.id = (await itsMac.call("devices.pairConfirm", { digits })).device;
-		const attachVia = async (via: Remote) => {
+		const pairPhone = async (name: string, opened = itsMac.call("devices.pairStart")) => {
+			const { payload } = await opened;
+			const secret = Buffer.from(new URL(payload).searchParams.get("s")!, "base64url");
+			const device = new Phone(name), binding = randomBytes(32), challenge = randomBytes(32);
+			await helper.call("remote.pairClaim", { claim: device.claim(pairing, binding, challenge), binding: b64url(binding), challenge: b64url(challenge), path: "relay" });
+			const digits = String(createHmac("sha256", secret).update(Buffer.concat([Buffer.from("pi2-digits"), Buffer.from([0]), binding])).digest().readUInt32BE(0) % 1_000_000).padStart(6, "0");
+			device.id = (await itsMac.call("devices.pairConfirm", { digits })).device;
+			return device;
+		};
+		const itsPhone = await pairPhone("A teams iPhone", firstPair);
+		const attachVia = async (via: Remote, device = itsPhone) => {
 			const channel = randomBytes(32);
 			const challenge = (await via.call("remote.attachBegin")).result.challenge;
-			const session = (await via.call("remote.attach", { attach: itsPhone.attach({ pairing, challenge, binding: channel }), binding: b64url(channel), path: "relay" })).result.session as string;
+			const session = (await via.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: channel }), binding: b64url(channel), path: "relay" })).result.session as string;
 			const teamsEvent = (preview: boolean) => until("the teams event on the phone", () => via.sessionLines.get(session)?.findLast((line) => line.event === "teams" && line.preview === preview), { over: ended });
 			return { session, ask: (method: string, params: Record<string, unknown> = {}) => via.inSession(session, method, params), teamsEvent };
 		};
@@ -5205,6 +5261,19 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		let phone = await attachVia(helper);
 		assert.deepEqual(await phone.teamsEvent(false), { event: "teams", preview: false, projects: {} }, "the teams event is placed for a device");
 		assert.deepEqual((await phone.ask("teams.list")).result, { preview: false, projects: {} });
+		const wireFixture = (fixture: object) => itsMac.call("work.create", { wireFixture: fixture });
+		const teamsCount = (via: Remote, session: string) => via.sessionLines.get(session)?.filter(line => line.event === "teams").length;
+		const peerDevice = await pairPhone("Another teams iPhone"), peer = await attachVia(helper, peerDevice);
+		await peer.teamsEvent(false);
+		const sessions = [phone.session, peer.session];
+		const counts = () => sessions.map(session => teamsCount(helper, session));
+		const firstLines = counts();
+		assert.deepEqual(firstLines, [1, 1], "each new session gets its greeting");
+		const offer = (to: string[], preview: boolean, refuse = false) => wireFixture({ sessions: to, refuse,
+			teams: { event: "teams", preview, projects: preview ? {} : { "p-hidden-fixture": { reports: { rows: [{ text: "hidden report" }] } } } } });
+		assert.deepEqual(await offer(sessions, false), { targets: 2, refused: 0 });
+		await peer.ask("engine.info");
+		assert.deepEqual(counts(), firstLines, "hidden-only report with no wake view does not send another teams line");
 		const { id: chat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
 		assert.ok("result" in (await phone.ask("submit", { id: chat, text: "From the phone" })));
 		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true, device: { mailbox: false } }, kind: "submit" }, "a phone's live message: the person, by a channel");
@@ -5218,8 +5287,22 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 
 		// The preview from the phone: on widens (the Mac told, the log keeps it apart), off narrows; neither by the mailbox.
 		const before = itsMac.devicesEvents.length;
+		await wireFixture({ sessions, hold: true });
 		assert.deepEqual((await phone.ask("teams.setPreview", { on: true })).result, {});
 		assert.equal((await itsMac.notice("widening", before)).text, "Turned the teams preview on", "the Mac tells the person");
+		await itsMac.until("teams preview on", () => itsMac.events.teams?.preview === true);
+		await wireFixture({ sessions, hold: false });
+		assert.deepEqual(await offer([phone.session], true, true), { targets: 1, refused: 1 });
+		await phone.ask("engine.info");
+		assert.deepEqual(counts(), firstLines);
+		await offer([phone.session], true);
+		await phone.ask("engine.info");
+		assert.deepEqual(counts(), [firstLines[0]! + 1, firstLines[1]], "retry after refusal and different last visible lines on two devices");
+		await offer(sessions, true);
+		await peer.teamsEvent(true);
+		assert.deepEqual(counts(), firstLines.map(count => count! + 1), "the changed projection reaches only the device that has not seen it");
+		await itsMac.call("devices.revoke", { device: peerDevice.id });
+		rmSync(noWakeView);
 		// Exactly { on } and exactly {}, from a phone as from the Mac: refused in fixed words, nothing changed.
 		assert.equal((await phone.ask("teams.setPreview", { on: false, projectId: "p-anything" })).error, "teams.setPreview takes on alone, true or false.");
 		assert.equal((await phone.ask("teams.list", { projectId: "p-anything" })).error, "teams.list takes no parameters.");
@@ -5411,6 +5494,12 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const waking = await until("the phone's committed wake counts", () => second.sessionLines.get(phone.session)?.findLast((line) => line.event === "wakes" && line.leadCounts !== undefined), { over: ended });
 		assert.deepEqual(waking.leadCounts[String(scoutChat)], { thisHour: 0, today: 0 });
 		assert.equal(Object.hasOwn(waking.leadCounts, chat), false, "a flat conversation gives no count key");
+		const beforeHidden = teamsCount(second, phone.session);
+		const changed = structuredClone(itsMac.events.teams);
+		changed.projects[shop].reports.rows.find((row: any) => row.text === "Hidden report").text = "Hidden report changed";
+		await wireFixture({ sessions: [phone.session], teams: changed });
+		await phone.ask("engine.info");
+		assert.equal(teamsCount(second, phone.session), beforeHidden, "hidden-only change with a wake view");
 		assert.equal(Object.hasOwn(JSON.parse(forDevice(JSON.stringify({ event: "wakes", items: [], held: [], leadCounts: { [scoutChat]: { thisHour: 1, today: 3 } } }))!), "leadCounts"), false,
 			"common wire counts are never used as phone counts");
 		const macListed = await itsMac.call("teams.list");
@@ -5441,6 +5530,8 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			const [macUpdated, scriptUpdated] = await Promise.all([update(itsMac), update(script)]);
 			assert.deepEqual(scriptUpdated, macUpdated);
 			assert.deepEqual({ ...macUpdated, updatedAt: safeWake.updatedAt }, safeWake);
+			await until("the changed visible wake-up on the phone", () => second.sessionLines.get(phone.session)?.some(line =>
+				line.event === "teams" && line.projects[shop]?.wakeups?.[0]?.updatedAt === macUpdated.updatedAt), { over: ended });
 		} finally { script.close(); rmSync(notTheApp); }
 		const draft = { projectId: shop, team: web, title: "No registered check", words: "Look", kind: "tool", spec: {}, every: 1, tell: "fired", on: true };
 		const widening = itsMac.devicesEvents.length;
@@ -5616,6 +5707,67 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		assert.deepEqual(teamResult(older.items).details, openedPair);
 		assertFixtures(older.items, "older");
 		step("team result transcript projection: only the first message of a committed hand-off between visible teams, on a live result and on an older page, not in live tools");
+
+		const { id: outsideChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
+		const { result: { id: wakeup } } = await phone.ask("wakeups.save", { wakeup: { ...draft, kind: "test-empty", on: false } });
+		const scope = { projectId: shop, team: web };
+		const receipt = { ...scope, kind: "wake", wakeup, block: 1 };
+		const goneProject = "p-private-receipt", unknownTeam = "t-private-receipt", unknownWake = "u987654";
+		const wakeCases = [
+			["visible", receipt], ["old", null], ["withheld", receipt],
+			["hidden-project", { ...receipt, projectId: otherProject }], ["unknown-project", { ...receipt, projectId: goneProject }],
+			["hidden-team", { ...receipt, team: gone }], ["unknown-team", { ...receipt, team: unknownTeam }],
+			["hidden-wake", { ...receipt, wakeup: "u14" }], ["unknown-wake", { ...receipt, wakeup: unknownWake }],
+		] as const;
+		const toolsCases = ["visible", "ordinary", "withheld"] as const;
+		writeFileSync(transcriptFixtures, JSON.stringify({
+			wakes: wakeCases.map(([label, mark]) => [mark, [`Wake ${label}`, ...(label === "withheld" ? [] : ["Outside wake text"])]]),
+			tools: toolsCases.map(label => [`outside-${label}`, "mcp__fixture__source", null, label === "withheld" ? [] : [{ type: "text", text: "Outside tool text" }]]),
+		}));
+		await wireFixture({ sessions: [phone.session], outside: { id: outsideChat, calls: { "call:outside-visible": scope, "call:outside-withheld": scope, "call:orphan-receipt": scope } } });
+		const outsideLines = () => (second.sessionLines.get(phone.session) ?? []).filter(line => line.id === outsideChat && ["conversation", "conversation.older"].includes(line.event));
+		const checkOutside = (items: any[]) => {
+			for (const [label] of wakeCases) {
+				const item = items.find(row => row.details?.wake?.text?.includes(`Wake ${label}`));
+				assert.ok(item, `wake row sent: ${label}`);
+				assert.equal(Object.hasOwn(item, "outsideText"), label === "visible", `wake mark: ${label}`);
+				if (label === "visible") assert.equal(item.outsideText, true);
+			}
+			for (const label of toolsCases) {
+				const item = items.find(row => row.callId === `outside-${label}`);
+				assert.ok(item, `tool row sent: ${label}`);
+				assert.equal(item.text, label === "withheld" ? "" : "Outside tool text");
+				assert.equal(Object.hasOwn(item, "outsideText"), label === "visible", `tool mark: ${label}`);
+				if (label === "visible") assert.equal(item.outsideText, true);
+			}
+		};
+		await itsMac.call("conversation.open", { id: outsideChat });
+		assert.ok("result" in await phone.ask("conversation.open", { id: outsideChat }));
+		await itsMac.call("submit", { id: outsideChat, text: "/tool transcript_fixture {}" });
+		const liveOutside = () => outsideLines().flatMap(line => line.items);
+		await until("outside fixtures live", () => liveOutside().some(item => item.callId === "outside-withheld"), { over: ended });
+		checkOutside(liveOutside());
+		await itsMac.until("outside fixture turn finished", () => !itsMac.conversations.get(outsideChat).state.busy);
+		await itsMac.call("submit", { id: outsideChat, text: `/tools ${JSON.stringify(calls)}` });
+		await itsMac.until("outside fixture older than the tail", () => itsMac.conversations.get(outsideChat).items.filter((item: any) => item.name === "bulk").length === FIRST_COUNT + 5 && !itsMac.conversations.get(outsideChat).state.busy);
+		await phone.ask("conversation.close", { id: outsideChat });
+		await phone.ask("conversation.open", { id: outsideChat, newestFirst: true, tail: true });
+		const page = await phone.ask("conversation.older", { id: outsideChat });
+		assert.equal(typeof page.result?.more, "boolean");
+		checkOutside(outsideLines().filter(line => line.event === "conversation.older").flatMap(line => line.items));
+		// Feed the same lines through the old projection (no slot) and compare whole serialized events, not just the items.
+		const isPage = (line: any) => line.id === page.id || (line.id === outsideChat && ["conversation", "conversation.older"].includes(line.event));
+		const incoming = readFileSync(fixtureFeed, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(isPage);
+		const prefix = `{"session":${JSON.stringify(phone.session)},"message":`;
+		const sent = second.lines.filter(line => line.startsWith(prefix)).map(line => line.slice(prefix.length, -1));
+		assert.deepEqual(sent.filter(line => isPage(JSON.parse(line))).map(line => line.replaceAll(',"outsideText":true', "")), incoming.map(line => {
+			for (const item of line.items ?? []) delete item.outsideText;
+			return forDevice(JSON.stringify(line));
+		}));
+		const bytes = sent.join("\n");
+		assert.doesNotMatch(bytes, /"outsideText":\{|"block":|pi2\.outsideCalls|pi2\.outsideOwners|call:outside-|orphan-receipt/);
+		for (const privateRef of [goneProject, unknownTeam, unknownWake]) assert.ok(!bytes.includes(privateRef));
+		step("outside-text transcript projection: the visible payload alone is marked, live and paged, and no receipt or pagination signal reaches a device");
 
 		// Only leads the phone is not sent (a team under a removed one): turning the preview off is taken, and its refusal
 		// can tell the phone nothing of them.
@@ -8775,29 +8927,44 @@ try {
 				const { id } = await app.call("endpoints.save", { name: "Refresh Box", baseUrl: `http://127.0.0.1:${(standIn.address() as { port: number }).port}/v1`, api: "openai-responses", models: [{ id: "original" }], key });
 				for (const method of ["providers.refresh", "providers.seen"]) assert.equal((await ask(method, { id })).error, ONLY_ON_THE_MAC);
 				assert.equal(asked, 0);
-				const lineAfter = async (after: number) => until("the changed provider event on the phone", () =>
-					remote.sessionLines.get(session)?.slice(after).findLast((line) => line.event === "providers" && line.models.some((m: any) => m.provider === id && m.id === "first-new")));
+				// The phone's lines come in the order the Mac wrote them, but apart from the Mac's own replies: a Mac call has
+				// returned before the phone has read what it changed. So each state is waited for by what it is, after the line of
+				// the state before it, and the refused round, whose event looks like the one before, by the phone's own answers
+				// on either side of it (#1614).
+				const phoneLines = () => remote.sessionLines.get(session) ?? [];
+				const firstNew = (line: any) => line.event === "providers" ? line.models.find((m: any) => m.provider === id && m.id === "first-new") : undefined;
+				const phoneAt = (what: string, after: number, hidden: boolean) => until(what, () => {
+					const at = phoneLines().findIndex((line, index) => index > after && firstNew(line)?.hidden === hidden);
+					return at < 0 ? undefined : at;
+				});
 				const macModel = (modelId: string) => app.events.providers.models.find((m: any) => m.provider === id && m.id === modelId);
 				const shown = { provider: id, modelId: "first-new" };
+				const beforeRefresh = phoneLines().length - 1;
 				await app.call("providers.refresh", { id });
-				const shownAfter = remote.sessionLines.get(session)!.length;
 				await app.call("providers.setHiddenModels", { id, hidden: [] });
-				assert.equal((await lineAfter(shownAfter)).models.find((m: any) => m.provider === id && m.id === shown.modelId).hidden, false);
+				const added = await phoneAt("the refresh's new entry, hidden, on the phone", beforeRefresh, true);
+				const shownAt = await phoneAt("the new entry shown on the phone", added, false);
 				assert.equal((await ask("settings.setAgentDefault", { model: shown })).result.model.modelId, shown.modelId);
 				assert.equal(typeof (await ask("conversation.create", { chat: true, model: shown })).result.id, "number");
 				omit = true;
 				await app.call("providers.refresh", { id });
 				assert.deepEqual([macModel(shown.modelId).found, macModel(shown.modelId).new, macModel(shown.modelId).unlisted, macModel(shown.modelId).hidden], ["refresh", true, true, true]);
+				const unlistedAt = await phoneAt("the entry hidden again on the phone once the listing leaves it out", shownAt, true);
 				assert.equal((await ask("settings.setAgentDefault", { model: shown })).error, MODEL_NOT_OFFERED);
-				assert.equal((await ask("conversation.create", { chat: true, model: shown })).error, `Unknown model: ${id}/${shown.modelId}`);
+				const unknown = await ask("conversation.create", { chat: true, model: shown });
+				assert.equal(unknown.error, `Unknown model: ${id}/${shown.modelId}`);
+				const beforeRefusal = phoneLines().indexOf(unknown);
+				assert.ok(beforeRefusal > unlistedAt, "the phone's answer comes after the listing it was refused by");
 				refuse = true;
-				const failedAfter = remote.sessionLines.get(session)!.length;
 				const answer = await app.call("providers.refresh", { id });
-				const device = await lineAfter(failedAfter);
+				const stillRefused = await ask("settings.setAgentDefault", { model: shown });
+				assert.equal(stillRefused.error, MODEL_NOT_OFFERED);
+				const device = phoneLines().slice(beforeRefusal + 1, phoneLines().indexOf(stillRefused)).findLast((line) => firstNew(line) !== undefined);
+				assert.ok(device, "the refused round's own providers event, between the phone's answers before and after it");
 				const provider = app.events.providers.providers.find((p: any) => p.id === id);
 				assert.equal(typeof provider.refreshedAt, "number");
 				assert.match(provider.refreshFailed, /Refused/);
-				assert.equal(device.models.find((m: any) => m.provider === id && m.id === shown.modelId).hidden, true);
+				assert.equal(firstNew(device).hidden, true);
 				const serialized = JSON.stringify(device);
 				for (const field of ["refreshedAt", "refreshFailed", "found", "new", "unlisted", "keyUnconfirmed"]) assert.ok(!serialized.includes(`"${field}":`), field);
 				for (const value of [answer, device, provider]) for (const fragment of [key, "fixture-device", "private-value-1594"]) assert.ok(!JSON.stringify(value).includes(fragment));

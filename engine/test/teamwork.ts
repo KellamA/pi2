@@ -1,14 +1,16 @@
-// The unwired local work backend on its own SQLite session. No engine, sockets or Keychain.
+// Local work and feature seams on their own SQLite session. No engine process, sockets or Keychain.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { test } from "node:test";
-import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { AgentDoc, createRegistry, defineTask, Harness, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { Host } from "../src/extensions.ts";
+import { giveWorktree, type Host } from "../src/extensions.ts";
 import { Needs, type NeedsDoc } from "../src/needs.ts";
 import { admit, wireProjectSpend } from "../src/projectlimits.ts";
 import { Reports } from "../src/reports.ts";
@@ -16,12 +18,13 @@ import { prepareTeamAssignment, type TeamAssignArgs, type TeamAssignDeps } from 
 import { Wakes } from "../src/wakes.ts";
 import type { Engine } from "../src/features.ts";
 import { defaultProjectSettings, Projects, type Project, type Who } from "../src/projects.ts";
-import { Agents, Library } from "../src/state.ts";
+import { Agents, Library, type Meta } from "../src/state.ts";
+import { allWorktrees, listBranchSlug, madeWorktrees, makeWorktree, removeWorktree, worktreeOf, worktrees } from "../src/worktrees.ts";
 import { pinnedTeamOf, pinTeamIn, Teams, teams, TEAM_SWITCHES, wireWatcher, type Team, type ProjectTeams } from "../src/teams.ts";
 import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAction, type TeamWorkAuthorization, type TeamWorkInvocation, type TeamWorkSite } from "../src/teamworkpolicy.ts";
 import { localWork, resolveLocalWorkItemIn, TeamWork, type LocalWorkTarget, type LocalWorkWrite } from "../src/teamwork.ts";
 import { Handoffs, runTeamWrite, type ResolveTeamRef, type TeamCaller } from "../src/teamtool.ts";
-import { actedAnswer, createTeamWorkAdapters, githubListShim, listWorkBackend, prepareWorkResolvers, readWork, replayListWork, teamWorkNewsLine, wireGithubWork, Work, work, workListLabelIn, workNewsText, workReceipt, workReceiptOf, type Call, type WorkAction, type WorkItem, type WorkState } from "../src/work.ts";
+import { actedAnswer, branchForWork, createTeamWorkAdapters, githubListShim, listWorkBackend, prepareWorkResolvers, readWork, replayListWork, teamWorkNewsLine, wireGithubWork, Work, work, workListLabelIn, workNewsText, workReceipt, workReceiptOf, type Call, type WorkAction, type WorkItem, type WorkState } from "../src/work.ts";
 
 const project: Project = { id: "p-shop", name: "Shop", folder: null, repository: null, orchestratorId: "shop", conversation: 11, earlier: [], settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1 };
 const list = (owner: string): LocalWorkTarget => ({ project, list: `pi2:${owner}`, owner });
@@ -34,7 +37,7 @@ const ref = (target: LocalWorkTarget, number = 1) => ({ list: target.list, numbe
 
 async function fixture(run: (f: {
 	commit: <T>(edit: (tx: Tx) => Promise<T>) => Promise<T>;
-	read: () => Harness; reopen: () => Promise<void>;
+	read: () => Harness; reopen: () => Promise<void>; home: string;
 }) => Promise<void>): Promise<void> {
 	const home = mkdtempSync(join(tmpdir(), "pi2-team-work-"));
 	let harness: Harness | undefined;
@@ -46,7 +49,7 @@ async function fixture(run: (f: {
 	}
 	try {
 		await reopen();
-		await run({ commit: (edit) => read().commit(edit, context), read, reopen });
+		await run({ commit: (edit) => read().commit(edit, context), read, reopen, home });
 	} finally {
 		try { await harness?.close(context); }
 		finally { rmSync(home, { recursive: true, force: true }); }
@@ -269,9 +272,9 @@ function withPolicy(run: (f: {
 	check: PolicyCheck;
 	recheck: PolicyRecheck;
 	commit: <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
-	read: () => Harness;
+	read: () => Harness; reopen: () => Promise<void>; home: string;
 }) => Promise<void>) {
-	return fixture(async ({ commit, read }) => {
+	return fixture(async ({ commit, read, reopen, home }) => {
 		await commit(async (tx) => {
 			const projects = (await tx.doc(Projects)).projects;
 			projects[project.id] = project;
@@ -294,9 +297,186 @@ function withPolicy(run: (f: {
 		await teams({} as Host, { harness: read, context: () => context, broadcast() {}, log() {} } as unknown as Engine).start!();
 		const check: PolicyCheck = (by, action, list, ids = invocation) => commit((tx) => checkTeamWorkIn(tx, project.id, by, action, list, ids));
 		const recheck: PolicyRecheck = (by, action, list, site, authorization, ids = invocation) => commit((tx) => recheckTeamWorkWriteIn(tx, project.id, by, action, list, site, ids, authorization));
-		await run({ check, recheck, commit, read });
+		await run({ check, recheck, commit, read, reopen, home });
 	});
 }
+
+// A real checkout and the feature's own handlers, without an engine process. Trace Git at the
+// recording commit so the asynchronous branches scan can't be mistaken for creation work.
+async function withTrees(home: string, read: () => Harness, testTrees: (trees: ReturnType<typeof treeFixture>) => Promise<void>) {
+	const bin = join(home, "bin"), trace = join(home, "git-argv");
+	const git = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+	mkdirSync(bin);
+	writeFileSync(trace, "");
+	writeFileSync(join(bin, "git"), `#!/bin/sh
+set -eu
+{ printf '%s\\0' "$(/bin/pwd -P)" "$@"; printf '\\n'; } >> "$TREE_TEST_TRACE"
+exec "$TREE_TEST_GIT" "$@"
+`, { mode: 0o700 });
+	const env = {
+		PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, TREE_TEST_TRACE: trace, TREE_TEST_GIT: git,
+		GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+		GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+	};
+	const previous = Object.keys(env).map((key) => [key, process.env[key]] as const);
+	Object.assign(process.env, env);
+	try {
+		await testTrees(treeFixture(realpathSync(home), read, git, trace));
+	} finally {
+		for (const [key, value] of previous) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+}
+
+function treeFixture(home: string, read: () => Harness, git: string, trace: string) {
+	const conversations: Record<string, Meta> = {};
+	const events: unknown[] = [], errors: unknown[] = [];
+	const saves: string[][][] = [];
+	const load = () => ({
+		snapshot: read().snapshot.bind(read()),
+		conversation: read().conversation.bind(read()),
+		commit: <T>(edit: (tx: Tx) => Promise<T>, ctx: Context) => {
+			saves.push(readFileSync(trace, "utf8").split("\n").slice(0, -1).map((line) => line.split("\0").slice(0, -1)));
+			return read().commit(edit, ctx);
+		},
+	});
+	const feature = () => worktrees({} as Host, {
+		home, harness: load, context: () => context, library: () => ({ conversations }), agents: () => ({}), apps: () => 0, busy: () => false,
+		broadcast: (event: unknown) => events.push(event),
+		log: (...args: unknown[]) => { if (!/^worktree (made|removed) for conversation$/.test(String(args[0]))) errors.push(args); },
+	} as unknown as Engine);
+	const run = (cwd: string, ...args: string[]) => execFileSync(git, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	function repo(name: string) {
+		const dir = join(home, name);
+		mkdirSync(dir);
+		run(dir, "init", "-q", "-b", "main", "--template=");
+		run(dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "first");
+		return { dir, head: run(dir, "rev-parse", "HEAD") };
+	}
+	async function chat(cwd: string, title: string) {
+		const { id } = await read().createConversation({ ownership: { kind: "ownerless" }, agent: { cwd } }, context);
+		conversations[String(id)] = { title, access: "ask", createdAt: 1, updatedAt: 1 };
+		return Number(id);
+	}
+	const refresh = async (parts: ReturnType<typeof worktrees>) => {
+		await parts.handlers!["branches.refresh"]!({});
+		assert.deepEqual(errors, []);
+	};
+	function checkout(dir: string, stem: string) {
+		const hash = createHash("sha256").update(join(dir, ".git")).digest("hex").slice(0, 6);
+		return join(home, "worktrees", `${basename(dir)}-${hash}`, stem);
+	}
+	return { feature, repo, chat, checkout, run, refresh, conversations, events, saves, trace: () => readFileSync(trace, "utf8"), clearTrace: () => writeFileSync(trace, "") };
+}
+
+test("List labels have a bounded Git-safe slug, including a label with no ASCII words", () => {
+	assert.equal(listBranchSlug(" -- API/Shop__4..Build -- "), "api-shop-4-build");
+	assert.equal(listBranchSlug("ABCDEF0123".repeat(5)), "abcdef0123".repeat(4));
+	assert.equal(listBranchSlug(`${"A".repeat(39)} / rest`), "a".repeat(39));
+	assert.equal(listBranchSlug("東京 🔧 --"), "list");
+});
+
+test("Exact list and item survive a worktree record reload independent of the branch spelling", () => withPolicy(async ({ check, commit, read, reopen, home }) => {
+	await commit(async (tx) => {
+		for (const target of [api, web]) await localWork.applyIn(tx, target, "file", null, person, { title: "First item" });
+	});
+	await withTrees(home, read, async (f) => {
+		const parts = f.feature();
+		const expected: Record<string, unknown> = {};
+		for (const [target, requested] of [[api, undefined], [web, "chosen/review"]] as const) {
+			const site = await check(person, "assign", target.list);
+			const item = await localWork.show(read(), context, target, 1);
+			const { dir, head } = f.repo(target.owner);
+			const id = await f.chat(dir, "First item");
+			const ref = { list: site.target.list, number: item.id, label: target.owner === api.owner ? "Api" : "Other" };
+			const branch = requested ?? "pi2/first-item";
+			const path = f.checkout(dir, requested === undefined ? "pi2-first-item" : "chosen-review");
+			let made: Awaited<ReturnType<typeof makeWorktree>>;
+			try { made = await makeWorktree(id, requested, undefined, undefined, ref); }
+			finally { await f.refresh(parts); }
+			assert.deepEqual(made, { path, branch });
+			assert.ok(f.run(dir, "worktree", "list", "--porcelain").split("\n\n").includes(`worktree ${path}\nHEAD ${head}\nbranch refs/heads/${branch}`));
+			expected[id] = { path, branch, repo: dir, work: { list: target.list, number: 1 } };
+			ref.list = "not-the-saved-list";
+		}
+		await reopen();
+		const restarted = f.feature();
+		await restarted.start!();
+		await f.refresh(restarted);
+		const saved = await allWorktrees(read(), context);
+		assert.deepEqual(Object.fromEntries(Object.entries(saved).map(([id, { path, branch, repo, work }]) => [id, { path, branch, repo, work }])), expected);
+		for (const id of Object.keys(expected)) {
+			assert.deepEqual(await worktreeOf(read(), Number(id), context), saved[id]);
+			await assert.rejects(makeWorktree(Number(id), "not-a-second-tree", undefined), /already has a worktree/);
+		}
+	});
+}));
+
+test("An untagged record retains its old bytes and tagged records do not project WorkRefs", () => fixture(async ({ home, read }) => {
+	await withTrees(home, read, async (f) => {
+		const { dir, head } = f.repo("shop");
+		const parts = f.feature();
+		const legacy = await f.chat(dir, "Legacy"), tagged = await f.chat(dir, "Tagged");
+		const ref = { list: "pi2:t-api", number: 1 };
+		const placed: { path: string; branch: string }[] = [];
+		for (const [id, branch, stem] of [[legacy, "pi2/legacy", "pi2-legacy"], [tagged, "explicit", "explicit"]] as const) {
+			const path = f.checkout(dir, stem);
+			const started = Date.now();
+			f.clearTrace();
+			let result: unknown;
+			try {
+				result = id === legacy ? await parts.handlers!["worktree.create"]!({ id }) : await makeWorktree(id, branch, undefined, undefined, ref);
+			} finally { await f.refresh(parts); }
+			assert.deepEqual(result, { path, branch });
+			assert.deepEqual(f.saves.splice(0), [[
+				[dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"],
+				[dir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+				[dir, "check-ref-format", "--branch", branch],
+				...(id === legacy ? [] : [[dir, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`]]),
+				[dir, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
+				[dir, "symbolic-ref", "--quiet", "--short", "HEAD"],
+				[dir, "worktree", "list", "--porcelain", "-z"],
+				[dir, "branch", "--no-track", "--", branch, head],
+				[dir, "worktree", "add", "--quiet", "--", path, branch],
+				[path, "rev-parse", "HEAD"],
+			]]);
+			const record = (await worktreeOf(read(), id, context))!;
+			const { createdAt } = record;
+			assert.ok(Number.isSafeInteger(createdAt) && createdAt >= started && createdAt <= Date.now());
+			const { dev, ino, birthtimeNs } = lstatSync(path, { bigint: true });
+			const old = { path, branch, repo: dir, origin: dir, base: "main", baseCommit: head, createdAt, checkoutId: `${dev}:${ino}:${birthtimeNs}` };
+			assert.equal(JSON.stringify(record), JSON.stringify(id === legacy ? old : { ...old, work: ref }));
+			assert.equal(Object.hasOwn(record, "work"), id === tagged);
+			const section = parts.sections!.find(({ key }) => key === "worktree")!;
+			const prompt = await section.render({ conversationId: id as unknown as ConversationId, read: read() } as unknown as Parameters<typeof section.render>[0], context);
+			assert.equal(prompt, [
+				`This conversation works in a git worktree of its own: ${path}, on the branch ${branch}, made from main.`,
+				`Other agents may be working in other worktrees of the same repository at the same time, so keep to this folder: commit your work to its branch, do not check out a branch another worktree has, and do not change the main checkout at ${dir}. Once ${branch} is merged, you may start a new branch here from main for your next piece of work.`,
+				"Do not use `git stash`: every worktree of the repository shares its stashes.",
+				"Files git ignores (installed packages, build output, local settings) are not copied into a new worktree; set them up here if the work needs them.",
+			].join(" "));
+			placed.push({ path, branch });
+		}
+		assert.deepEqual(await madeWorktrees(read(), context), placed.map(({ path }) => ({ path, repo: dir })));
+		const status = ({ path, branch }: typeof placed[number]) => ({
+			repo: "shop", root: path, branch, head: head.slice(0, 7), worktree: true, managed: true, upstream: null,
+			ahead: 0, behind: 0, base: "main", unmerged: 0, defaultBranch: null, unmergedDefault: null,
+			changes: 0, conflicts: 0, operation: null, added: 0, removed: 0, state: "clean",
+		});
+		const [first, second] = placed;
+		assert.ok(first && second);
+		const current = { event: "branches", conversations: { [legacy]: status(first), [tagged]: status(second) }, leftBehind: [] };
+		assert.equal(JSON.stringify(f.events.at(-1)), JSON.stringify(current));
+		assert.deepEqual(parts.greeting!(), [current]);
+		f.conversations[tagged]!.archivedAt = 1;
+		await f.refresh(parts);
+		assert.deepEqual(parts.greeting!(), [{ event: "branches", conversations: { [legacy]: status(first) }, leftBehind: [
+			{ id: tagged, title: "Tagged", reason: "archived", status: status(second) },
+		] }]);
+	});
+}));
 
 const readEngine = (read: () => Harness) => ({ harness: read, context: () => context, agents: () => ({}) }) as unknown as Engine;
 const apiCaller: TeamCaller = { projectId: project.id, agentId: apiLead.agentId, team: api.owner, watcher: false };
@@ -869,13 +1049,14 @@ test("a move, Start Fresh, a changed list or preview-off cannot keep an old site
 }));
 
 const assignChanged = { message: "The list changed while this was being started. Look at it again." };
-function withAssignment(run: (f: {
-	commit: <T>(edit: (tx: Tx) => Promise<T>) => Promise<T>; read: () => Harness; check: PolicyCheck;
-	prepare: (by?: Who, args?: Partial<TeamAssignArgs>, extra?: Partial<TeamAssignDeps>) => ReturnType<typeof prepareTeamAssignment>;
+type AssignmentFixture = {
+	commit: <T>(edit: (tx: Tx) => Promise<T>) => Promise<T>; read: () => Harness; check: PolicyCheck; home: string;
+	prepare: (by?: Who, args?: Partial<TeamAssignArgs>, extra?: Partial<TeamAssignDeps>, selection?: { list: string; number: number }) => ReturnType<typeof prepareTeamAssignment>;
 	launch: (operation: Awaited<ReturnType<typeof prepareTeamAssignment>>) => ReturnType<Awaited<ReturnType<typeof prepareTeamAssignment>>["launchIn"]>;
 	budget: (max: number) => Promise<void>; children: () => Promise<number[]>; parent: number;
-}) => Promise<void>, parentPin: string | null = api.owner) {
-	return withPolicy(async ({ commit, check, read }) => {
+};
+function withAssignment(run: (f: AssignmentFixture) => Promise<void>, parentPin: string | null = api.owner) {
+	return withPolicy(async ({ commit, check, read, home }) => {
 		const { parent, original } = await commit(async (tx) => {
 			const parent = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
 			const team = (await storedEntry(tx)).teams[api.owner]!;
@@ -886,11 +1067,12 @@ function withAssignment(run: (f: {
 			if (parentPin !== null) await pinTeamIn(tx, project.id, parent, { teamId: parentPin });
 			return { parent, original: (await localWork.applyIn(tx, api, "file", null, person, { title: "First", text: "Item body" })).item };
 		});
-		const prepare = async (by = person as Who, args: Partial<TeamAssignArgs> = {}, extra: Partial<TeamAssignDeps> = {}) => {
+		const prepare: AssignmentFixture["prepare"] = async (by = person, args = {}, extra = {}, selection) => {
 			if (by === apiLead) by = agent(apiLead.agentId, parent);
 			const ids = by.kind === "agent" ? extra.invocation ?? invocation : undefined;
-			const site = await commit((tx) => checkTeamWorkIn(tx, project.id, by, "assign", api.list, ids));
-			return prepareTeamAssignment(site, by, original, { agentId: worker.agentId, ...args }, {
+			const site = await commit((tx) => checkTeamWorkIn(tx, project.id, by, "assign", selection?.list ?? api.list, ids));
+			const item = selection === undefined ? original : await localWork.show(read(), context, site.target, selection.number);
+			return prepareTeamAssignment(site, by, item, { agentId: worker.agentId, ...args }, {
 				read: read(), context, agentChange: async () => ({}), invocation: ids, authorize: async () => switchOn(site),
 				outside: () => false, overBudget: () => undefined, log() {}, ...extra,
 			});
@@ -905,7 +1087,7 @@ function withAssignment(run: (f: {
 		};
 		const budget = (max: number) => commit(async (tx) => { (await tx.doc(Projects)).projects[project.id]!.settings.limits.dailySpend = max; });
 		const children = async () => Object.entries((await read().snapshot(Library, context))!.conversations).filter(([, meta]) => meta.parent === parent).map(([id]) => Number(id));
-		await run({ commit, read, check, prepare, launch, budget, children, parent });
+		await run({ commit, read, check, prepare, launch, budget, children, parent, home });
 	});
 }
 
@@ -1132,27 +1314,226 @@ for (const by of [person, apiLead]) test(`a new breach at launch also holds an a
 	assert.deepEqual(await children(), []);
 }));
 
-test("assignment plans the default work branch, the agent's one branch, or none with false, and drops abandoned children", () => withAssignment(async ({ commit, parent, prepare, launch, read }) => {
-	// The current checkout is only read by repoOf; no git worktree or branch is made by this fixture.
-	const folder = process.cwd();
-	await commit(async (tx) => { (await tx.doc(Projects)).projects[project.id]!.folder = folder; });
-	const branches: string[] = [], abandoned: number[] = [], dropped: number[] = [];
-	const worktree = {
-		give: async (_read: unknown, id: number, branch: string) => { abandoned.push(id); branches.push(branch); return undefined; },
-		drop: async (id: number) => { dropped.push(id); },
-	};
-	await (await prepare(person, {}, { worktree })).settle(false);
-	await commit(async (tx) => { (await tx.doc(Agents)).agents.worker!.worktree = true; });
-	await (await prepare(person, {}, { worktree })).settle(false);
-	assert.deepEqual(dropped, abandoned);
-	const library = await read().snapshot(Library, context);
-	for (const id of abandoned) assert.equal(library?.conversations[id]?.deleted, true);
-	const placed = await launch(await prepare(person, { worktree: false }, { worktree }));
+type TreeFixture = ReturnType<typeof treeFixture>;
+const chatId = (id: number) => id as unknown as ConversationId;
+const childFolder = async (read: () => Harness, id: number) => (await read().snapshot(AgentDoc, chatId(id), context))?.cwd;
+const mutations = /\0(?:branch\0(?:--no-track|-D)|worktree\0(?:add|remove)|update-ref)\0/;
+
+function withAssignmentTrees(run: (a: AssignmentFixture, f: TreeFixture, worktree: NonNullable<TeamAssignDeps["worktree"]>) => Promise<void>) {
+	return withAssignment((a) => withTrees(a.home, a.read, async (f) => {
+		const parts = f.feature();
+		const worktree = {
+			give: (async (read, id, ...args) => {
+				f.conversations[id] = (await a.read().snapshot(Library, context))!.conversations[id]!;
+				return giveWorktree(read, id, ...args);
+			}) satisfies typeof giveWorktree,
+			drop: async (id: number) => {
+				if (await worktreeOf(a.read(), id, context) !== undefined) await removeWorktree(id, { force: true, deleteBranch: true });
+				delete f.conversations[id];
+			},
+		};
+		try { await run(a, f, worktree); }
+		finally { await f.refresh(parts); }
+	}));
+}
+
+async function placeAssignment(a: AssignmentFixture, target: LocalWorkTarget, dir: string) {
+	return a.commit(async (tx) => {
+		const isTop = target.owner === project.id;
+		const owner = isTop ? top : target.owner === api.owner ? apiLead : other;
+		const parent = owner === apiLead ? a.parent : Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+		const { conversations } = await tx.doc(Library);
+		const { agents } = await tx.doc(Agents);
+		conversations[parent] = { ...conversations[owner.conversationId]! };
+		const agentId = owner === apiLead ? worker.agentId : `${owner.agentId}-worker`;
+		agents[agentId] = { ...agents.worker!, id: agentId, cwd: dir };
+		if (isTop) Object.assign((await tx.doc(Projects)).projects[project.id]!, { folder: dir, conversation: parent });
+		else {
+			const row = await storedEntry(tx);
+			Object.assign(row.teams[target.owner]!, { folder: dir, conversation: parent });
+			row.members[agentId] = target.owner;
+		}
+		(await tx.doc(AgentDoc, chatId(parent))).cwd = dir;
+		return { agentId, parent };
+	});
+}
+
+async function fileTwelve(a: AssignmentFixture, target: LocalWorkTarget) {
+	return a.commit(async (tx) => {
+		const existing = target === api ? 1 : 0;
+		for (let i = existing; i < 12; i++) await localWork.applyIn(tx, target, "file", null, person, title("Saved carts"));
+		return ref(target, 12);
+	});
+}
+
+const teamBranch = (target: LocalWorkTarget, slug: string, tail: string) =>
+	`work-list-${createHash("sha256").update(target.list).digest("hex").slice(0, 16)}-${slug}-${tail}`;
+
+async function placedChild(a: AssignmentFixture, operation: ReturnType<AssignmentFixture["prepare"]>) {
+	const placed = await a.launch(await operation);
 	assert.ok("item" in placed);
-	const child = placed.item.takenBy!.conversationId as unknown as ConversationId;
-	assert.equal((await read().snapshot(AgentDoc, child, context))?.cwd, folder);
-	assert.notEqual(Number(child), parent);
-	assert.deepEqual(branches, ["work-1-first", ""]);
+	return placed.item.takenBy!.conversationId;
+}
+
+test("Same-titled #12 on project and API lists in one repo plans `work-12-saved-carts` and `work-api-12-saved-carts` (subject to Q3) with different exact WorkRefs", () => withAssignmentTrees(async (a, f, worktree) => {
+	const { dir, head } = f.repo("same-repo");
+	assert.equal(branchForWork({ id: 12, title: "Saved carts" }), "work-12-saved-carts");
+	assert.equal(branchForWork({ id: 12, title: "🔧" }), "work-12");
+	for (const [target, branch] of [[shop, "work-12-saved-carts"], [api, teamBranch(api, "api", "12-saved-carts")]] as const) {
+		const { agentId, parent } = await placeAssignment(a, target, dir);
+		const work = await fileTwelve(a, target);
+		const id = await placedChild(a, a.prepare(person, { agentId }, { worktree, agentChange: async () => {
+			// Naming came from the checked placement, not from a reread after configuring the agent.
+			await a.commit(async (tx) => { (await tx.doc(Agents)).agents.api!.name = target === api ? "Renamed" : "API"; });
+			return {};
+		} }, work));
+		const path = f.checkout(dir, branch);
+		const saved = await worktreeOf(a.read(), id, context);
+		assert.deepEqual([saved?.branch, saved?.work, saved?.path, saved?.baseCommit], [branch, work, path, head]);
+		assert.equal((await a.read().snapshot(Library, context))?.conversations[id]?.parent, parent);
+		assert.equal(await childFolder(a.read, id), path);
+		assert.ok(f.run(dir, "worktree", "list", "--porcelain").split("\n\n").includes(`worktree ${path}\nHEAD ${head}\nbranch refs/heads/${branch}`));
+	}
+}));
+
+test("Same-normalized list labels cannot reuse one default branch", () => withAssignmentTrees(async (a, f, worktree) => {
+	const { dir, head } = f.repo("labels");
+	const apiPlace = await placeAssignment(a, api, dir), webPlace = await placeAssignment(a, web, dir);
+	const apiWork = await fileTwelve(a, api), webWork = await fileTwelve(a, web);
+	const names = (apiName: string, webName: string) => a.commit(async (tx) => {
+		const { agents } = await tx.doc(Agents);
+		agents.api!.name = apiName;
+		agents.other!.name = webName;
+	});
+	const foreign = teamBranch(api, "api-ops", "12-saved-carts");
+	await names("API / Ops", "api-ops");
+	f.run(dir, "branch", foreign);
+	f.clearTrace();
+	await assert.rejects(a.prepare(person, apiPlace, { worktree }, apiWork), /already exists/);
+	assert.doesNotMatch(f.trace(), mutations);
+	assert.equal(f.run(dir, "rev-parse", foreign), head);
+	assert.equal((await localWork.show(a.read(), context, api, 12)).takenBy, null);
+	const webBranch = teamBranch(web, "api-ops", "12-saved-carts");
+	const id = await placedChild(a, a.prepare(person, webPlace, { worktree }, webWork));
+	const saved = await worktreeOf(a.read(), id, context);
+	assert.deepEqual([saved?.branch, saved?.work], [webBranch, webWork]);
+	assert.notEqual(webBranch, foreign);
+
+	for (const [name, slug] of [["🔧", "list"], ["12 / API", "12-api"]]) {
+		await names(name!, "api-ops");
+		const give: typeof giveWorktree = async (_read, _id, branch, _from, _context, _step, work) => {
+			assert.equal(branch, teamBranch(api, slug!, "12-saved-carts"));
+			assert.notEqual(branch, branchForWork({ id: 12, title: `${slug}-12-saved-carts` }));
+			assert.deepEqual(work, apiWork);
+			return undefined;
+		};
+		await (await a.prepare(person, apiPlace, { worktree: { ...worktree, give } }, apiWork)).settle(false);
+	}
+}));
+
+test("A list shared by inheritance still assigns from its owner’s parent worktree in the other repo and subfolder, not the top checkout", () => withAssignmentTrees(async (a, f, worktree) => {
+	const topRepo = f.repo("top"), teamRepo = f.repo("team");
+	const sub = join(teamRepo.dir, "api");
+	mkdirSync(sub);
+	writeFileSync(join(sub, "readme"), "API\n");
+	f.run(teamRepo.dir, "add", "api/readme");
+	f.run(teamRepo.dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Add API folder");
+	const parentTree = join(a.home, "lead-checkout");
+	f.run(teamRepo.dir, "worktree", "add", "-qb", "lead", parentTree);
+	f.run(parentTree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "Lead's own commit");
+	await placeAssignment(a, shop, topRepo.dir);
+	await placeAssignment(a, api, sub);
+	const parentCwd = join(realpathSync(parentTree), "api");
+	await a.commit(async (tx) => { (await tx.doc(AgentDoc, chatId(a.parent))).cwd = parentCwd; });
+	await assert.rejects(a.prepare(shared, {}, { worktree }), /shares Api's list: only Api assigns/);
+	const branch = teamBranch(api, "api", "1-first");
+	const give: typeof giveWorktree = async (...args) => {
+		assert.equal(await childFolder(a.read, args[1]), parentCwd);
+		return worktree.give(...args);
+	};
+	const id = await placedChild(a, a.prepare(apiLead, {}, { worktree: { ...worktree, give } }));
+	const saved = await worktreeOf(a.read(), id, context);
+	assert.deepEqual([saved?.repo, saved?.origin, saved?.branch, saved?.base, saved?.baseCommit, saved?.work],
+		[teamRepo.dir, parentCwd, branch, "lead", f.run(parentTree, "rev-parse", "HEAD"), ref(api)]);
+	assert.equal(await childFolder(a.read, id), join(f.checkout(teamRepo.dir, branch), "api"));
+	assert.equal(f.run(topRepo.dir, "branch", "--list"), "* main");
+}));
+
+test("Explicit branch/from and the agent’s one automatic branch carry the checked list ref; false makes none", () => withAssignmentTrees(async (a, f, worktree) => {
+	const { dir, head } = f.repo("options");
+	await placeAssignment(a, api, dir);
+	f.run(dir, "tag", "older");
+	f.run(dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "New tip");
+	const next = await fileTwelve(a, api);
+	const explicit = await placedChild(a, a.prepare(person, { worktree: " chosen/review ", from: " older " }, { worktree }, next));
+	const saved = await worktreeOf(a.read(), explicit, context);
+	assert.deepEqual([saved?.branch, saved?.base, saved?.baseCommit, saved?.work], ["chosen/review", "older", head, next]);
+	assert.equal(await giveWorktree(a.read(), explicit, "ignored", undefined, context, undefined, next), undefined);
+	for (const wrong of [ref(api), ref(web, 12)]) {
+		assert.match((await giveWorktree(a.read(), explicit, "ignored", undefined, context, undefined, wrong))!, /not made for this work item/);
+		assert.deepEqual(await worktreeOf(a.read(), explicit, context), saved);
+	}
+	await a.commit(async (tx) => { (await tx.doc(Agents)).agents.worker!.worktree = true; });
+	const automatic = await placedChild(a, a.prepare(person, {}, { worktree }));
+	const auto = await worktreeOf(a.read(), automatic, context);
+	assert.deepEqual([auto?.branch, auto?.work], ["pi2/first", ref(api)]);
+	const none = await placedChild(a, a.prepare(person, { worktree: false }, { worktree }, ref(api, 2)));
+	assert.equal(await childFolder(a.read, none), dir);
+	assert.deepEqual(Object.keys(await allWorktrees(a.read(), context)).map(Number).sort(), [explicit, automatic].sort());
+}));
+
+test("Held start resumes the same list and cannot create/claim after a binding change", () => withAssignmentTrees(async (a, f, worktree) => {
+	const { dir } = f.repo("held");
+	await placeAssignment(a, api, dir);
+	const sibling = await f.chat(dir, "Unrelated worktree");
+	const kept = await makeWorktree(sibling, "keep", undefined);
+	const retained = await allWorktrees(a.read(), context);
+	assert.equal(await giveWorktree(a.read(), sibling, "ignored", undefined, context), undefined);
+	assert.match((await giveWorktree(a.read(), sibling, "ignored", undefined, context, undefined, ref(api)))!, /not made for this work item/);
+	await a.budget(5);
+	wireProjectSpend(async () => 6);
+	const bind = (list: Team["list"]) => a.commit(async (tx) => { (await storedEntry(tx)).teams[api.owner]!.list = list; });
+	try {
+		f.clearTrace();
+		assert.ok("limit" in await a.launch(await a.prepare(apiLead, {}, { worktree })));
+		assert.deepEqual(await a.children(), []);
+		assert.doesNotMatch(f.trace(), mutations);
+		const needs = await a.read().snapshot(Needs, context) as unknown as NeedsDoc;
+		const card = Object.values(needs.items).find((need) => need.kind === "limit");
+		assert.ok(card?.kind === "limit");
+		assert.deepEqual([card.start.list, card.start.work, card.start.parent], [api.list, 1, a.parent]);
+		const branch = teamBranch(api, "api", "1-first");
+		for (const at of ["worktree", "launch"] as const) {
+			const give: typeof giveWorktree = async (...args) => {
+				if (at === "worktree") await bind("above");
+				return worktree.give(...args);
+			};
+			f.clearTrace();
+			const pending = a.prepare(person, {}, { card, worktree: { ...worktree, give } });
+			if (at === "worktree") {
+				await assert.rejects(pending, /The list changed while this was being started/);
+				assert.doesNotMatch(f.trace(), mutations);
+			} else {
+				const operation = await pending;
+				const id = (await a.children()).at(-1)!;
+				assert.deepEqual((await worktreeOf(a.read(), id, context))?.work, ref(api));
+				await bind("above");
+				await assert.rejects(a.launch(operation), assignChanged);
+			}
+			await bind("own");
+			const id = (await a.children()).at(-1)!;
+			const rows = (await a.read().snapshot(Library, context))!.conversations;
+			assert.equal(rows[id]?.deleted, true);
+			assert.equal(rows[a.parent]?.deleted, undefined);
+			assert.deepEqual(await allWorktrees(a.read(), context), retained);
+			assert.equal(f.run(kept.path, "branch", "--show-current"), kept.branch);
+			assert.equal(f.run(dir, "branch", "--list", branch), "");
+			assert.equal((await localWork.show(a.read(), context, api, 1)).takenBy, null);
+		}
+		const id = await placedChild(a, a.prepare(person, {}, { card, worktree }));
+		const saved = await worktreeOf(a.read(), id, context);
+		assert.deepEqual([saved?.branch, saved?.work], [branch, ref(api)]);
+	} finally { wireProjectSpend(async () => 0); }
 }));
 
 test("a worktree failure or aborted launch leaves no claim, input, report or watch", () => withAssignment(async ({ prepare, commit, children, read, parent }) => {

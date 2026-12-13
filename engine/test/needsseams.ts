@@ -11,11 +11,12 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnsweredIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnsweredIn, leadAnsweredPart, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
-import { putMember, putTeam, teams, Teams, type TeamsDoc, wireWatcher } from "../src/teams.ts";
+import { putMember, putTeam, teams, Teams, type TeamsDoc, teamsEventIn, type TeamsRow, type TeamsViewer, wireWatcher } from "../src/teams.ts";
+import { maskForDevice } from "../src/teamtool.ts";
 import { Wakes } from "../src/wakes.ts";
 import { until } from "./patience.ts";
 import { lead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, withWakeStore } from "./wakefixtures.ts";
@@ -847,6 +848,213 @@ await test("prepare only Start Anyway on an assignment, bound to the whole card"
 	});
 });
 
+// ---- A paired device's proof for a stored card (part 5b): no caller passes one yet
+
+await test("prove a device's standing, then its sight of the card as committed, before telling it anything", async (t) => {
+	type LimitCard = Extract<StoredNeed, { kind: "limit" }>;
+	type Verdict = "yes" | "no" | "throws" | "truthy";
+	assert.ok(limit.kind === "limit");
+	const readingChanged = { message: "The limit reading changed. Look at it again before allowing this start." };
+	const stored = (id: string) => docs.get("pi2.needs").items[id] ?? docs.get("pi2.needs").registeredItems?.[id];
+	const putBuiltIn = async (given: any) => {
+		const row = await put(given);
+		await until("the card read back", () => storedNeeds().some(({ id }) => id === row.id));
+		return row;
+	};
+	const putLimit = () => putBuiltIn({ kind: "limit", projectId: "p1", conversationId: 1, callId: null, start: { ...start, kind: "assign", work: 1 }, limit: limit.limit }) as Promise<LimitCard>;
+	const changeCard = (id: string, edit: (card: any) => void) => harness.commit(async (tx) => {
+		const doc = await needsIn(tx);
+		edit(doc.items[id] ?? doc.registeredItems![id]);
+	});
+	/** A proof the test answers call by call, recording each check, the card it was shown, and that both ran in one commit. */
+	function proving(trace: string[], standing: (call: number) => Verdict = () => "yes", sight: (call: number, card: any) => Verdict = () => "yes") {
+		let standings = 0, sights = 0, at: Tx | undefined;
+		const seen: unknown[] = [];
+		const proof: NeedDeviceProof = {
+			device: "proved-device",
+			async standingIn(tx) {
+				at = tx;
+				trace.push("standing");
+				const verdict = standing(++standings);
+				if (verdict === "throws") throw new Error("the socket closed");
+				return verdict === "yes" ? undefined : "Open pi² with Face ID again.";
+			},
+			async seesIn(tx, card) {
+				assert.equal(tx, at, "sight is asked in the standing's own commit");
+				trace.push("sees");
+				seen.push(structuredClone(card));
+				(card as { projectId: string }).projectId = "changed only the copy";
+				const verdict = sight(++sights, card);
+				if (verdict === "throws") throw new Error("unresolved");
+				return verdict === "truthy" ? "yes" as unknown as boolean : verdict === "yes";
+			},
+		};
+		return { proof, seen, calls: () => [standings, sights] };
+	}
+
+	await t.test("allowed: proved before preparing and again in the taking commit, on copies", async () => {
+		const row = await putCard();
+		const trace: string[] = [];
+		const { proof, seen } = proving(trace);
+		const value = { prepared: true };
+		onPrepare(TEST_KIND, async (card, _answer, device) => {
+			assert.deepEqual(card, row);
+			assert.equal(device, "proved-device");
+			trace.push("prepare");
+			return { value, async settle(committed) { trace.push(`settle:${committed}`); } };
+		});
+		onAnswer(TEST_KIND, async (_tx, taken, _answer, prepared) => {
+			assert.deepEqual(taken, row, "the proof changed its copy, not the card");
+			assert.equal(prepared, value);
+			trace.push("handler");
+			return undefined;
+		});
+		assert.deepEqual(await claim(row.id, answer, proof), {});
+		assert.deepEqual(trace, ["standing", "sees", "prepare", "standing", "sees", "handler", "settle:true"]);
+		assert.deepEqual(seen, [row, row]);
+		assert.equal(stored(row.id), undefined);
+	});
+
+	for (const [what, standing, sight, checks] of [
+		["the standing is refused", () => "no", undefined, ["standing"]],
+		["the standing check throws", () => "throws", undefined, ["standing"]],
+		["the card is hidden", undefined, () => "no", ["standing", "sees"]],
+		["the sight check throws", undefined, () => "throws", ["standing", "sees"]],
+		["the sight check answers other than true", undefined, () => "truthy", ["standing", "sees"]],
+		["the card is withdrawn, still cached", undefined, undefined, ["standing"]],
+	] as [string, (() => Verdict) | undefined, (() => Verdict) | undefined, string[]][]) await t.test(`before preparing, ${what}: GONE, nothing prepared or handled`, async () => {
+		const row = await putCard();
+		const trace: string[] = [];
+		onPrepare(TEST_KIND, async () => assert.fail("nothing is prepared without proof"));
+		onAnswer(TEST_KIND, async () => assert.fail("no handler without proof"));
+		const withdrawn = checks.length === 1 && standing === undefined ? harness.commit((tx) => withdrawNeed(tx, row.id)) : undefined;
+		await assert.rejects(claim(row.id, answer, proving(trace, standing, sight).proof), { message: GONE });
+		await withdrawn;
+		assert.deepEqual(trace, checks);
+		assert.deepEqual(stored(row.id), withdrawn === undefined ? row : undefined);
+	});
+
+	await t.test("a changed reading is told only once the card is proved", async () => {
+		onLimitAssignment(async () => assert.fail("not started"), async () => assert.fail("not prepared"));
+		for (const sight of ["no", "yes"] as const) {
+			const row = await putLimit();
+			const changed = changeCard(row.id, (card) => { card.limit.id = "r2"; }); // Committed before the claim's proof, not yet cached.
+			await assert.rejects(claim(row.id, { kind: "limit", start: true }, proving([], undefined, () => sight).proof), sight === "no" ? { message: GONE } : readingChanged);
+			await changed;
+			assert.equal(stored(row.id).limit.id, "r2");
+		}
+	});
+
+	for (const [what, standing, sight, checks] of [
+		["the standing is lost", (n) => n === 1 ? "yes" : "no", undefined, ["standing"]],
+		["the standing check throws", (n) => n === 1 ? "yes" : "throws", undefined, ["standing"]],
+		["the card is hidden", undefined, (n) => n === 1 ? "yes" : "no", ["standing", "sees"]],
+		["the committed card moved out of sight", undefined, (_n, card) => card.data.label === "moved" ? "no" : "yes", ["standing", "sees"]],
+	] as [string, ((n: number) => Verdict) | undefined, ((n: number, card: any) => Verdict) | undefined, string[]][]) await t.test(`at the taking commit, ${what}: GONE, no handler, settled false`, async () => {
+		const row = await putCard();
+		const trace: string[] = [];
+		const moves = what.includes("moved");
+		onPrepare(TEST_KIND, async () => {
+			if (moves) await changeCard(row.id, (card) => { card.data.label = "moved"; });
+			trace.push("prepare");
+			return { value: 1, async settle(committed) { trace.push(`settle:${committed}`); } };
+		});
+		onAnswer(TEST_KIND, async () => assert.fail("no handler without proof"));
+		await assert.rejects(claim(row.id, answer, proving(trace, standing, sight).proof), { message: GONE });
+		assert.deepEqual(trace, ["standing", "sees", "prepare", ...checks, "settle:false"]);
+		assert.deepEqual(stored(row.id), moves ? { ...row, data: { ...row.data, label: "moved" } } : row);
+	});
+
+	await t.test("the committed card is prepared under proof, never a different cached one; unproved, the cache as before", async () => {
+		const row = await putCard();
+		const preparedFrom: string[] = [];
+		onPrepare(TEST_KIND, async (card) => { preparedFrom.push(card.data.label); return undefined; });
+		onAnswer(TEST_KIND, async () => { throw new Error("kept"); });
+		const moved = changeCard(row.id, (card) => { card.data.label = "moved"; });
+		await assert.rejects(claim(row.id, answer, proving([]).proof), { message: "kept" });
+		await moved;
+		await until("the move cached", () => shownLabel(row.id) === "moved");
+		const again = changeCard(row.id, (card) => { card.data.label = "again"; });
+		await assert.rejects(claim(row.id, answer), { message: "kept" });
+		await again;
+		assert.deepEqual(preparedFrom, ["moved", "moved"]);
+	});
+
+	await t.test("after waiting on another claim, the proof is asked again: lost, or the card drifted meanwhile", async () => {
+		const row = await putCard();
+		const ready = gate(), go = gate();
+		const preparedFrom: string[] = [];
+		onPrepare(TEST_KIND, async (card) => {
+			preparedFrom.push(card.data.label);
+			if (preparedFrom.length > 1) return undefined;
+			ready.resolve();
+			await go.promise;
+			throw new Error("the first could not prepare");
+		});
+		onAnswer(TEST_KIND, async (_tx, taken) => { assert.equal(taken.data.label, "drifted"); return undefined; });
+		const first = claim(row.id, answer);
+		await ready.promise;
+		let standing: Verdict = "yes";
+		const lostTrace: string[] = [], keptTrace: string[] = [];
+		const lost = assert.rejects(claim(row.id, answer, proving(lostTrace, () => standing).proof), { message: GONE });
+		const kept = claim(row.id, answer, proving(keptTrace).proof);
+		await changeCard(row.id, (card) => { card.data.label = "drifted"; });
+		assert.deepEqual([lostTrace, keptTrace], [[], []], "both wait their turn before any proof");
+		standing = "no";
+		go.resolve();
+		await assert.rejects(first, { message: "the first could not prepare" });
+		await lost;
+		assert.deepEqual(await kept, {});
+		assert.deepEqual(preparedFrom, [data.label, "drifted"]);
+		assert.deepEqual([lostTrace, keptTrace], [["standing"], ["standing", "sees", "standing", "sees"]]);
+		assert.equal(stored(row.id), undefined);
+	});
+
+	await t.test("with no preparer the one taking commit proves before the answer's form is checked", async () => {
+		const trace: string[] = [];
+		onAnswer("rule", async () => { trace.push("handler"); return undefined; });
+		const row = await putBuiltIn({ kind: "rule", projectId: "p1", conversationId: 1, callId: null, text: "Proved", binds: "everyone", why: null });
+		const wrong = { kind: "question", text: "not told it is a rule" } as const;
+		await assert.rejects(claim(row.id, wrong, proving(trace, undefined, () => "no").proof), { message: GONE });
+		await assert.rejects(claim(row.id, wrong, proving(trace, () => "no").proof), { message: GONE });
+		assert.deepEqual(trace, ["standing", "sees", "standing"]);
+		await assert.rejects(claim(row.id, wrong, proving([]).proof), { message: "This is a proposed rule, not a question" });
+		trace.length = 0;
+		assert.deepEqual(await claim(row.id, { kind: "rule", accept: false }, proving(trace).proof), {});
+		assert.deepEqual(trace, ["standing", "sees", "handler"]);
+	});
+
+	await t.test("Leave on a limit card is proved before preparing and at the taking commit", async () => {
+		onLimitAssignment(async () => assert.fail("Leave starts nothing"), async () => assert.fail("Leave prepares nothing"));
+		const leave = { kind: "limit", start: false } as const;
+		for (const [standing, sight, checks] of [
+			[() => "no", undefined, ["standing"]],
+			[undefined, (n) => n === 1 ? "yes" : "no", ["standing", "sees", "standing", "sees"]],
+			[(n) => n === 1 ? "yes" : "throws", undefined, ["standing", "sees", "standing"]],
+		] as [((n: number) => Verdict) | undefined, ((n: number) => Verdict) | undefined, string[]][]) {
+			const row = await putLimit();
+			const trace: string[] = [];
+			await assert.rejects(claim(row.id, leave, proving(trace, standing, sight).proof), { message: GONE });
+			assert.deepEqual(trace, checks);
+			assert.deepEqual(stored(row.id), row);
+		}
+		const row = await putLimit();
+		const trace: string[] = [];
+		assert.deepEqual(await claim(row.id, leave, proving(trace).proof), {});
+		assert.deepEqual(trace, ["standing", "sees", "standing", "sees"]);
+		assert.equal(stored(row.id), undefined);
+	});
+
+	await t.test("the Inbox's items are not the proof's: answered as before", async () => {
+		const waiting = asked({ id: "60", kind: "question", tool: "ask_user", question: "Proved?", conversationId: 4 });
+		await until("the question waits", () => inbox.get("60") !== undefined);
+		const { proof, calls } = proving([], () => "no", () => "no");
+		assert.deepEqual(await claim("60", { kind: "question", text: "yes" }, proof), {});
+		assert.equal(await waiting, "yes");
+		assert.deepEqual(calls(), [0, 0]);
+	});
+});
+
 // Only the relay is substituted. Takes, rolls back, concurrent claims and reopened receipts use SQLite.
 const LeadWakes = defineDoc({ kind: "test.leadWakes", version: 1, scope: "session", initial: () => ({ queued: [] as Parameters<ArriveLeadAnswerIn>[1][] }), checkpointWhen: () => true });
 await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, read, preview, restart }) => {
@@ -1159,4 +1367,247 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		assert.equal(await take(keep, "keep", unread), status);
 		await assert.rejects(take(cap, "cap", unread), { message: GONE });
 	});
+
+	await t.test("the recipient's answered part masks a device's words before cutting, drops unseen rows before its bounds", async () => {
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		await run([940]);
+		const part = leadAnsweredPart(maskForDevice);
+		const view = (viewer: TeamsViewer, options: { mask?: (text: string) => string; now?: number; project?: string; row?: (row: TeamsRow) => TeamsRow } = {}) => commit(async (tx) => {
+			const row = (await teamsEventIn(tx, viewer, false)).projects[projectId]!;
+			const read = options.mask === undefined && options.now === undefined ? part : leadAnsweredPart(options.mask ?? maskForDevice, () => options.now ?? Date.now());
+			return read(tx, viewer, options.project ?? projectId, options.row?.(row) ?? row);
+		});
+		const needsOf = async (viewer: TeamsViewer, options?: Parameters<typeof view>[1]) => (await view(viewer, options)).map(({ need }) => need);
+		const setName = (name: string) => commit(async (tx) => { (await tx.doc(Agents)).agents.forge!.name = name; });
+		// Synthetic key shapes across each cut: what is cut first and masked after keeps a part of the key.
+		const key = (c: string) => `ghp_${c.repeat(36)}`;
+		const name = `${"F".repeat(90)} ${key("B")}`;
+		const crossing = `${"a".repeat(1_990)} ${key("A")} done`;
+		const pair = `${"b".repeat(1_984)} ${key("D")}-🪶tail`; // Masked, the pair straddles the cut.
+		await setName(name);
+		const first = await ask();
+		const status = await take(first, "part-first", { text: crossing });
+		await setName("Forge");
+		const second = await ask();
+		await take(second, "part-second", { text: pair });
+		assert.equal(await take(first, "part-first", unread), status, "replay is unchanged");
+		assert.ok((await queue()).some((item) => item.needId === first && item.text.endsWith(`Its answer: ${crossing}.`)), "delivery is whole");
+		const stored = Object.fromEntries((await receipts()).map((receipt) => [receipt.row.need, receipt]));
+		assert.deepEqual(stored[first]!.whole, { answer: crossing, askedBy: name });
+		assert.deepEqual(stored[second]!.whole, { answer: pair });
+		const macFirst = `${"a".repeat(1_990)} ghp_AAAA…`;
+		assert.equal(stored[first]!.row.answer, macFirst);
+		assert.match(maskForDevice(macFirst), /ghp_A/, "masking after the cut would leak a part");
+		const mac = await view("mac");
+		const at = (need: string) => stored[need]!.row.at;
+		const common = { kind: "question", question: "Merge now?", lead, team, confirmedName: "Renamed" };
+		assert.deepEqual(mac, [
+			{ need: second, ...common, askedBy: "Forge", answer: `${pair.slice(0, 1_999)}…`, at: at(second) },
+			{ need: first, ...common, askedBy: name.slice(0, 100), answer: macFirst, at: at(first) },
+		]);
+		assert.deepEqual(await view("socket"), mac);
+		const device = await view("device");
+		assert.deepEqual(device, [
+			{ need: second, kind: "question", question: "Merge now?", askedBy: "Forge", lead, team, confirmedName: "Renamed", answer: `${"b".repeat(1_984)} [key hidden]-…`, at: at(second) },
+			{ need: first, kind: "question", question: "Merge now?", askedBy: `${"F".repeat(90)} [key hidd`, lead, team, confirmedName: "Renamed", answer: `${"a".repeat(1_990)} [key hid…`, at: at(first) },
+		]);
+		for (const row of device) {
+			assert.ok(row.answer.length <= 2_000 && (row.answer as string & { isWellFormed(): boolean }).isWellFormed());
+			assert.doesNotMatch(JSON.stringify(row), /ghp_|whole/);
+		}
+		assert.deepEqual(await view("device", { mask: (text) => `${text}!` }), [], "a cut the transport's mask would change is left out");
+
+		// Stale and hidden references, each put back after.
+		const hidden = async (what: string, change: (tx: Tx) => Promise<void>, undo: (tx: Tx) => Promise<void>) => {
+			await commit(change);
+			for (const viewer of ["mac", "device"] as const) assert.deepEqual(await needsOf(viewer), [], `${what} (${viewer})`);
+			await commit(undo);
+			assert.deepEqual(await needsOf("device"), [second, first], `${what} put back`);
+		};
+		const library = async (tx: Tx) => (await tx.doc(Library)).conversations;
+		await hidden("asker put away", async (tx) => { (await library(tx))[worker]!.archivedAt = 1; }, async (tx) => { delete (await library(tx))[worker]!.archivedAt; });
+		await hidden("answerer put away", async (tx) => { (await library(tx))[web]!.deleted = true; }, async (tx) => { delete (await library(tx))[web]!.deleted; });
+		await hidden("asker moved", async (tx) => { (await library(tx))[worker]!.projectId = "elsewhere"; }, async (tx) => { (await library(tx))[worker]!.projectId = projectId; });
+		const tree = async (tx: Tx) => (await tx.doc(Teams)).projects[projectId]!;
+		await hidden("team removed", async (tx) => { (await tree(tx)).teams[team]!.removedAt = 1; }, async (tx) => { delete (await tree(tx)).teams[team]!.removedAt; });
+		const agents = async (tx: Tx) => (await tx.doc(Agents)).agents;
+		await hidden("lead removed", async (tx) => { (await agents(tx))[lead]!.removedAt = 1; }, async (tx) => { delete (await agents(tx))[lead]!.removedAt; });
+		await hidden("lead of no project", async (tx) => { delete (await agents(tx))[lead]!.projectId; }, async (tx) => { (await agents(tx))[lead]!.projectId = projectId; });
+		// Never the top team by fallback: each case leaves the answering team in place.
+		await hidden("asker's agent missing", async (tx) => { delete (await agents(tx)).forge; }, async (tx) => { (await agents(tx)).forge = { ...(await agents(tx))[lead]!, id: "forge", name: "Forge" }; });
+		await hidden("asker's agent removed", async (tx) => { (await agents(tx)).forge!.removedAt = 1; }, async (tx) => { delete (await agents(tx)).forge!.removedAt; });
+		await hidden("asker runs as no agent", async (tx) => { delete (await library(tx))[worker]!.agentId; }, async (tx) => { (await library(tx))[worker]!.agentId = "forge"; });
+		await hidden("asker's dangling membership", async (tx) => { (await tree(tx)).members.forge = "t-missing"; }, async (tx) => { (await tree(tx)).members.forge = team; });
+		const third = "t-00000000-0000-0000-0000-000000000003";
+		await hidden("asker's retained link under a removed team", async (tx) => {
+			const entry = await tree(tx);
+			entry.teams[third] = { ...entry.teams[otherTeam]!, id: third, above: otherTeam, lead: "forge" };
+			entry.teams[otherTeam]!.removedAt = 1;
+			entry.members.forge = third;
+		}, async (tx) => {
+			const entry = await tree(tx);
+			delete entry.teams[third];
+			delete entry.teams[otherTeam]!.removedAt;
+			entry.members.forge = team;
+		});
+		await hidden("lead's dangling membership", async (tx) => { (await tree(tx)).members[lead] = "t-missing"; }, async (tx) => { (await tree(tx)).members[lead] = team; });
+		await hidden("answerer runs as another agent", async (tx) => { (await library(tx))[web]!.agentId = "forge"; }, async (tx) => { (await library(tx))[web]!.agentId = lead; });
+		// What still holds: a renamed lead, the answer from what is now an earlier conversation, and the top by its role.
+		await commit(async (tx) => {
+			(await agents(tx))[lead]!.name = "Renamed lead";
+			Object.assign((await tree(tx)).teams[team]!, { conversation: earlier, earlier: [web] });
+		});
+		assert.deepEqual(await needsOf("device"), [second, first]);
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			const receipt = Object.values(doc.leadReceipts!).find(({ row }) => row.need === first)!;
+			const { team: _team, confirmedName: _name, ...row } = receipt.row;
+			const at = Object.values(doc.leadReceipts!).find(({ row }) => row.need === second)!.row.at; // Ties sort by number.
+			doc.leadReceipts!.top = { ...receipt, refs: { ...receipt.refs, answerer: top }, row: { ...row, need: "n700", lead: "test-top", at } };
+		});
+		for (const viewer of ["mac", "device"] as const) assert.deepEqual(await needsOf(viewer), ["n700", second, first], `a legitimate top placement (${viewer})`);
+		await commit(async (tx) => { (await library(tx))[top]!.agentId = "forge"; });
+		for (const viewer of ["mac", "device"] as const) assert.deepEqual(await needsOf(viewer), [second, first], `top answerer runs as another agent (${viewer})`);
+		await commit(async (tx) => { (await library(tx))[top]!.agentId = "test-top"; });
+		await commit(async (tx) => {
+			delete (await needsIn(tx)).leadReceipts!.top;
+			(await agents(tx))[lead]!.name = lead;
+			Object.assign((await tree(tx)).teams[team]!, { conversation: web, earlier: [earlier] });
+		});
+		const withoutTeam = (row: TeamsRow) => ({ ...row, teams: row.teams.filter(({ id }) => id !== team) });
+		assert.deepEqual(await needsOf("device", { row: withoutTeam }), [], "a team the recipient's row leaves out");
+		assert.deepEqual(await needsOf("mac", { project: "elsewhere" }), [], "another project's row");
+
+		// Limits: unseen rows go before the 7 days and 100 rows bound; legacy receipts and raw stored fields.
+		const now = Date.now() + 10_000;
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			const receipt = doc.leadReceipts![Object.keys(doc.leadReceipts!).find((key) => doc.leadReceipts![key]!.row.need === first)!]!;
+			for (let i = 0; i < 104; i++) doc.leadReceipts![`limit-${i}`] = { ...receipt,
+				refs: { ...receipt.refs, asker: i >= 100 ? -1 : worker }, row: { ...receipt.row, need: `n${300 + i}`, at: now - 500 + i } };
+			doc.leadReceipts!.old = { ...receipt, row: { ...receipt.row, need: "n500", at: now - 7 * 86_400_000 - 1 } };
+			doc.leadReceipts!.future = { ...receipt, row: { ...receipt.row, need: "n501", at: now + 1 } };
+		});
+		const newest = Array.from({ length: 100 }, (_, i) => `n${399 - i}`);
+		for (const viewer of ["mac", "device"] as const) assert.deepEqual(await needsOf(viewer, { now }), newest);
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			for (const key of Object.keys(doc.leadReceipts!)) if (key.startsWith("limit-") || key === "old" || key === "future") delete doc.leadReceipts![key];
+			const cut = Object.values(doc.leadReceipts!).find(({ row }) => row.need === first)!;
+			const { whole: _cut, ...legacyCut } = cut;
+			const { whole: _short, ...legacyShort } = Object.values(doc.leadReceipts!).find(({ row }) => row.need === second)!;
+			const tied = legacyShort.row.at; // Ties sort by number, so the order is fixed.
+			doc.leadReceipts!.legacyCut = { ...legacyCut, row: { ...legacyCut.row, need: "n600", at: tied } };
+			doc.leadReceipts!.legacyShort = { ...legacyShort, row: { ...legacyShort.row, need: "n601", answer: `Short ${key("C")}`, raw: "not sent" } as never };
+		});
+		assert.deepEqual(await needsOf("mac"), ["n601", "n600", second, first]);
+		const legacy = await view("device");
+		assert.deepEqual(legacy.map(({ need }) => need), ["n601", second, first], "a legacy row that may have been cut is left out");
+		assert.equal(legacy[0]!.answer, "Short [key hidden]");
+		for (const viewer of ["mac", "device"] as const) for (const row of await view(viewer)) {
+			assert.deepEqual(Object.keys(row), ["need", "kind", "question", "askedBy", "lead", "team", "confirmedName", "answer", "at"]);
+		}
+	});
+}));
+
+// The stand-in harness above keeps what is assigned; SQLite's draft copies it, so the first card must go in with its bucket.
+await test("a first registered card is stored in a fresh SQLite store, beside legacy items and origins", () => withWakeStore(async ({ commit, read, restart }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const stored = async () => (await read().snapshot(Needs, ctx)) as unknown as NeedsDoc;
+	const { root } = await commit(projectIn);
+	const legacy = await commit(async (tx) => {
+		const row = await putNeed(tx, { projectId, conversationId: root, callId: null, kind: "question", question: "Legacy" });
+		(await needsIn(tx)).origins = { [row.id]: { asked: "needs_you" } };
+		return row;
+	});
+	const before = await stored();
+	assert.equal(before.registeredItems, undefined, "the store is fresh: no registered bucket yet");
+	const cardOf = (label: string) => ({ ...given, projectId, conversationId: root, callId: null, data: { ...data, label } });
+	// What it returns is the draft's own, unreadable once its commit has settled.
+	const withdraw = (id: string) => commit(async (tx) => JSON.parse(JSON.stringify(await withdrawNeed(tx, id) ?? null)) as unknown);
+	const first = await commit((tx) => putNeed(tx, cardOf("First")));
+	const unchanged = (doc: NeedsDoc) => {
+		assert.deepEqual(doc.items, before.items, "legacy items stay where they were");
+		assert.deepEqual(doc.origins, { [legacy.id]: { asked: "needs_you" } }, "the first origin stays");
+	};
+	const afterFirst = await stored();
+	assert.deepEqual(afterFirst.registeredItems, { [first.id]: { ...cardOf("First"), id: first.id } });
+	unchanged(afterFirst);
+	await restart();
+	assert.deepEqual((await stored()).registeredItems, { [first.id]: { ...cardOf("First"), id: first.id } }, "the first card survives a reopen");
+	const second = await commit((tx) => putNeed(tx, cardOf("Second")));
+	assert.deepEqual(Object.keys((await stored()).registeredItems ?? {}).sort(), [first.id, second.id].sort());
+	assert.deepEqual(await withdraw(first.id), { ...cardOf("First"), id: first.id });
+	await restart();
+	const afterWithdraw = await stored();
+	assert.deepEqual(afterWithdraw.registeredItems, { [second.id]: { ...cardOf("Second"), id: second.id } });
+	unchanged(afterWithdraw);
+	assert.deepEqual(await withdraw(second.id), { ...cardOf("Second"), id: second.id });
+	await restart();
+	const afterLast = await stored();
+	assert.deepEqual(Object.keys(afterLast.registeredItems ?? {}), [], "the last card is withdrawn too");
+	unchanged(afterLast);
+	assert.equal(await withdraw(second.id), null);
+}));
+
+// The proof's copies of a card are taken from SQLite's draft, which the stand-in harness above does not have.
+await test("a device's proof on a real SQLite draft: allowed, hidden, withdrawn while prepared", () => withWakeStore(async ({ commit, read }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const { root } = await commit(projectIn);
+	const library = (await read().snapshot(Library, ctx))!;
+	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const engine = { harness: read, context: () => ctx, library: () => library, agents: () => ({}), broadcast() {}, log() {} } as unknown as Engine;
+	await projects(host, engine).start!();
+	await needs(host, engine).start!();
+	const stored = async (id: string) => ((await read().snapshot(Needs, ctx)) as unknown as NeedsDoc).registeredItems?.[id];
+	const putCard = async (label: string) => {
+		const row = JSON.parse(JSON.stringify(await commit((tx) => putNeed(tx, { ...given, projectId, conversationId: root, callId: null, data: { ...data, label } }))));
+		await until("the card read back", () => registeredNeedItems().some(({ id }) => id === row.id));
+		return row;
+	};
+	const proving = (trace: string[], sees: (card: any) => boolean = () => true): NeedDeviceProof => ({
+		device: "proved-device",
+		async standingIn() { trace.push("standing"); return undefined; },
+		async seesIn(_tx, card) {
+			trace.push(`sees:${(card as { data: { label: string } }).data.label}`);
+			(card as { data: { label: string } }).data.label = "changed only the copy";
+			return sees(card);
+		},
+	});
+	const settled: boolean[] = [];
+	const prepareWith = (during?: (id: string) => Promise<unknown>) => onPrepare(TEST_KIND, async (card, _answer, device) => {
+		assert.equal(device, "proved-device");
+		card.data.label = "changed only the preparer's copy";
+		await during?.(card.id);
+		return { value: card.id, async settle(committed) { settled.push(committed); } };
+	});
+
+	const allowed = await putCard("Allowed");
+	const trace: string[] = [];
+	prepareWith();
+	onAnswer(TEST_KIND, async (_tx, taken, _answer, prepared) => {
+		assert.deepEqual(taken, allowed);
+		assert.equal(prepared, allowed.id);
+		trace.push("handler");
+		return undefined;
+	});
+	assert.deepEqual(await claim(allowed.id, answer, proving(trace)), {});
+	assert.deepEqual(trace, ["standing", "sees:Allowed", "standing", "sees:Allowed", "handler"], "each check had a fresh copy");
+	assert.deepEqual(settled, [true]);
+	assert.equal(await stored(allowed.id), undefined);
+
+	onAnswer(TEST_KIND, async () => assert.fail("no handler without proof"));
+	const hidden = await putCard("Hidden");
+	prepareWith(async () => assert.fail("nothing is prepared for a hidden card"));
+	await assert.rejects(claim(hidden.id, answer, proving([], () => false)), { message: GONE });
+	assert.deepEqual(await stored(hidden.id), hidden);
+
+	const withdrawn = await putCard("Withdrawn");
+	settled.length = 0;
+	prepareWith((id) => commit((tx) => withdrawNeed(tx, id).then(() => undefined)));
+	const lateTrace: string[] = [];
+	await assert.rejects(claim(withdrawn.id, answer, proving(lateTrace)), { message: GONE });
+	assert.deepEqual(lateTrace, ["standing", "sees:Withdrawn", "standing"]);
+	assert.deepEqual(settled, [false]);
+	assert.equal(await stored(withdrawn.id), undefined);
 }));

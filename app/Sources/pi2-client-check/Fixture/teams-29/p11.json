@@ -1,0 +1,28 @@
+{
+  "teams": {"event": "teams", "preview": true, "projects": {"p11": {
+    "depth": 3, "answerQuestions": false, "members": {"web": "t-web", "review": "t-review"},
+    "teams": [
+      {"id": "t-web", "projectId": "p11", "lead": "web", "above": "p11", "conversation": 21, "earlier": [],
+       "confirmedName": "Web platform", "level": 1, "watcher": null, "list": "own", "listNow": "pi2:t-web",
+       "folderNow": null, "withoutAsking": {}, "effective": {}, "madeBy": {"kind": "person"}, "createdAt": 1796572800000, "updatedAt": 1796572800000},
+      {"id": "t-review", "projectId": "p11", "lead": "review", "above": "p11", "conversation": 40, "earlier": [],
+       "confirmedName": "Release review", "level": 1, "watcher": null, "paused": {"by": "person", "at": 1796659200000},
+       "list": "above", "listNow": "pi2:p11", "folderNow": null, "withoutAsking": {}, "effective": {},
+       "madeBy": {"kind": "person"}, "createdAt": 1796572800000, "updatedAt": 1796659200000}
+    ]
+  }}},
+  "schedules": [
+    {"id": "morning", "title": "Morning brief", "agentId": "template", "projectAgentId": "web", "lead": "t-web",
+     "prompt": "Summarize open work before the daily check-in.", "repeat": {"kind": "daily", "hour": 7, "minute": 0},
+     "enabled": true, "nextRunAt": 1796713200000},
+    {"id": "held", "title": "Release notes", "agentId": "template", "projectAgentId": "web",
+     "prompt": "Gather changes for the release notes.", "repeat": {"kind": "weekly", "weekday": 5, "hour": 14, "minute": 30},
+     "enabled": true, "holdReason": "This schedule's agent now leads a team: allow this schedule again on its page."},
+    {"id": "off", "title": "Afternoon follow-up", "agentId": "web",
+     "prompt": "Look for feedback on open work.", "repeat": {"kind": "daily", "hour": 16, "minute": 0}, "enabled": false},
+    {"id": "review", "title": "Review queue", "agentId": "review", "lead": "t-review",
+     "prompt": "Summarize releases awaiting review.", "repeat": {"kind": "interval", "minutes": 60}, "enabled": true},
+    {"id": "away", "title": "Other agent's schedule", "agentId": "web", "projectAgentId": "other", "lead": "t-web",
+     "prompt": "Summarize a different queue.", "repeat": {"kind": "interval", "minutes": 10}, "enabled": true}
+  ]
+}

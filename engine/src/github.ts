@@ -25,7 +25,9 @@
 //
 // Who holds an issue is read from pi²'s own comments: the newest "Taken by" comment whose holder no later "Released"
 // comment names, while the issue is in progress, waiting or blocked. Two takes at once cannot be one commit on GitHub:
-// each reads the issue again after its "Taken by", and the later one lets go ("Released") and is refused.
+// each reads the issue again after its "Taken by", and the later one lets go ("Released") and is refused. A comment is
+// pi²'s only when its marker names an intent that commented on that very item, and it is the comment that intent
+// posted (#1624): a marker copied or quoted onto this or another issue is no one's but the person's.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -529,10 +531,8 @@ async function entryIn(tx: Tx, site: JournalSite): Promise<GithubEntry> {
 
 type Parsed = { at: number; url: string; by: Who; role: string | undefined; text: string; holder?: { agentId: string; conversationId: number | null }; intent?: Intent };
 
-function parseComment(comment: GhComment, intents: Record<string, Intent>): Parsed {
+function parseComment(comment: GhComment, intent: Intent | undefined): Parsed {
 	const body = comment.body ?? "";
-	const id = MARKER.exec(body)?.[1];
-	const intent = id === undefined ? undefined : intents[id];
 	const args = intent?.args ?? {};
 	return {
 		at: time(comment.createdAt) ?? 0,
@@ -543,6 +543,38 @@ function parseComment(comment: GhComment, intents: Record<string, Intent>): Pars
 		...(args.holder === undefined ? {} : { holder: args.holder as Parsed["holder"] }),
 		...(intent === undefined ? {} : { intent }),
 	};
+}
+
+/** A comment's id on GitHub, from its address, which stays the same when the repository is renamed; else the address. */
+const commentId = (url: string) => /#issuecomment-(\d+)$/.exec(url)?.[1] ?? url;
+const sameText = (a: string, b: string) => a.replace(/\r\n/g, "\n").trim() === b.replace(/\r\n/g, "\n").trim();
+
+/**
+ * Whether `comment`, on `kind` #`number`, is the one `intent` posted (#1624): an intent that commented on that kind of
+ * item with that number, and the comment its write recorded or, where it recorded none (a write still on its way, or
+ * an older record), one with its text exactly. A marker alone, copied or quoted onto this item or another, is not.
+ */
+function postedBy(intent: Intent, comment: GhComment, kind: "issue" | "pull", number: number): boolean {
+	if (intent.action !== (kind === "pull" ? "pr.comment" : "issue.comment") || intent.args.number !== number) return false;
+	const recorded = (intent.result as { url?: unknown } | null | undefined)?.url;
+	if (typeof recorded === "string" && recorded !== "") return typeof comment.url === "string" && comment.url !== "" && commentId(recorded) === commentId(comment.url);
+	return typeof intent.args.body === "string" && sameText(intent.args.body, comment.body ?? "");
+}
+
+/**
+ * The comments of `kind` #`number`, oldest first, each with the intent that posted it, if pi² did. One rule for every
+ * read of an item, its race check and a finish's admission. An intent posts one comment: of several that carry its
+ * marker, the one it posted, or, with none recorded, the first whose text is its own (a copy can only come later).
+ */
+function parseComments(comments: GhComment[] | null | undefined, intents: Record<string, Intent>, kind: "issue" | "pull", number: number): Parsed[] {
+	const used = new Set<string>();
+	return (comments ?? []).map((comment) => {
+		const id = MARKER.exec(comment.body ?? "")?.[1];
+		const intent = id === undefined || used.has(id) || !Object.hasOwn(intents, id) ? undefined : intents[id];
+		const own = intent !== undefined && postedBy(intent, comment, kind, number) ? intent : undefined;
+		if (own !== undefined) used.add(id!);
+		return parseComment(comment, own);
+	});
 }
 
 const sameHolder = (a: Parsed["holder"], b: Parsed["holder"]) => a !== undefined && b !== undefined && a.agentId === b.agentId && a.conversationId === b.conversationId;
@@ -611,6 +643,37 @@ function heldAtClose(comments: Parsed[]): WorkItem["takenBy"] {
 	return holderOf(take);
 }
 
+const MARKERS = new RegExp(MARKER.source, "g");
+
+/** A recorded actor as the `Who` it names, or nothing for a shape that names none. */
+function whoOf(by: unknown): Who | undefined {
+	const one = by as Record<string, unknown> | null | undefined;
+	if (one?.kind === "person") return { kind: "person" };
+	if (one?.kind === "agent" && typeof one.agentId === "string" && one.agentId !== "" && Number.isSafeInteger(one.conversationId)) return { kind: "agent", agentId: one.agentId, conversationId: one.conversationId as number };
+	return undefined;
+}
+
+/**
+ * Who filed an issue, by pi²'s own record (#1624): a done `issue.create` intent whose marker the text carries and whose
+ * own answer named this very issue's number. A marker alone proves nothing, since anyone can copy a text: one copied
+ * from another issue, a pull request's or a comment's intent, one still unresolved, and one with no record left are the
+ * person's, as an issue filed outside pi² is. Older records, from before a create kept its evidence, count by the
+ * number they answered; records that disagree about who filed this number name nobody.
+ */
+function filerOf(issue: GhIssue, intents: Record<string, Intent>): Who {
+	const filers = new Map<string, Who>();
+	for (const [, id] of (issue.body ?? "").matchAll(MARKERS)) {
+		const intent = Object.hasOwn(intents, id!) ? intents[id!] : undefined;
+		if (intent === undefined || intent.action !== "issue.create" || intent.state !== "done") continue;
+		const number = (intent.result as { number?: unknown } | undefined)?.number;
+		if (typeof number !== "number" || !Number.isSafeInteger(number) || number !== issue.number) continue;
+		if (intent.created !== undefined && (intent.created.kind !== "issue" || intent.created.number !== number)) continue;
+		const by = whoOf(intent.args.by);
+		if (by !== undefined) filers.set(JSON.stringify(by), by);
+	}
+	return filers.size === 1 ? [...filers.values()][0]! : { kind: "person" };
+}
+
 /** An issue as a work item (3.11). */
 export function issueItem(issue: GhIssue, intents: Record<string, Intent>): WorkItem {
 	const labels = (issue.labels ?? []).map((label) => label.name);
@@ -619,10 +682,9 @@ export function issueItem(issue: GhIssue, intents: Record<string, Intent>): Work
 	const state: WorkState = closed
 		? reason === "NOT_PLANNED" || reason === "DUPLICATE" ? "dropped" : "done"
 		: labels.includes("in progress") ? "in_progress" : labels.includes("waiting") ? "waiting" : labels.includes("blocked") ? "blocked" : "open";
-	const comments = (issue.comments ?? []).map((comment) => parseComment(comment, intents));
+	const comments = parseComments(issue.comments, intents, "issue", issue.number);
 	const held = state === "in_progress" || state === "waiting" || state === "blocked";
 	const done = [...comments].reverse().find((comment) => comment.role === "done" || comment.text.startsWith("**Done.**"));
-	const filed = MARKER.exec(issue.body ?? "")?.[1];
 	const createdAt = time(issue.createdAt) ?? 0;
 	const closedHolder = state === "done" ? heldAtClose(comments) : null;
 	return {
@@ -636,7 +698,7 @@ export function issueItem(issue: GhIssue, intents: Record<string, Intent>): Work
 			.filter((comment) => !BOOKKEEPING.has(comment.role ?? "") && !(comment.role === undefined && comment.text.startsWith("**Done.**")))
 			.map((comment) => ({ at: comment.at, by: comment.by, text: comment.role === "wait" || comment.role === "block" ? comment.text.replace(/^\*\*(Waiting|Blocked):\*\*\s*/, "") : comment.text })),
 		result: state === "done" && done !== undefined ? done.text.replace(/^\*\*Done\.\*\*\s*/, "") || null : null,
-		filedBy: (filed === undefined ? undefined : (intents[filed]?.args.by as Who | undefined)) ?? { kind: "person" },
+		filedBy: filerOf(issue, intents),
 		createdAt,
 		updatedAt: time(issue.updatedAt) ?? createdAt,
 		closedAt: closed ? (time(issue.closedAt) ?? null) : null,
@@ -697,8 +759,7 @@ export function pullOf(pull: GhPull, intents: Record<string, Intent>, openedBy: 
 		checks: checksOf(pull.statusCheckRollup),
 		failingChecks: failingChecksOf(pull.statusCheckRollup),
 		mergeable: pull.mergeable === "MERGEABLE" ? "yes" : pull.mergeable === "CONFLICTING" ? "no" : "unknown",
-		findings: (pull.comments ?? [])
-			.map((comment) => parseComment(comment, intents))
+		findings: parseComments(pull.comments, intents, "pull", pull.number)
 			.filter((comment) => comment.role === "review" && comment.intent !== undefined)
 			// The finding's own words are the comment pi² posted without the verdict line it began with (#573).
 			.map((comment) => ({
@@ -2417,9 +2478,14 @@ async function look(site: JournalSite, intent: Intent, still?: (tx: Tx) => Promi
 		}
 		case "issue.comment":
 		case "pr.comment": {
-			const { comments } = json<{ comments?: GhComment[] }>(await gh([intent.action === "pr.comment" ? "pr" : "issue", "view", String(args.number), ...repo, "--json", "comments"], cwd));
-			const found = (comments ?? []).find((comment) => has(comment.body));
-			return found === undefined ? undefined : { result: { url: found.url ?? "" } };
+			const kind = intent.action === "pr.comment" ? "pull" : "issue";
+			const { comments } = json<{ comments?: GhComment[] }>(await gh([kind === "pull" ? "pr" : "issue", "view", String(args.number), ...repo, "--json", "comments"], cwd));
+			// P1's proof, not the first marker (#1624): the comment at the address its write recorded, else the one comment
+			// on this item whose text is exactly its own. A quote, a changed text or two such comments prove nothing, so the
+			// write stays unresolved rather than being confirmed by another's comment; nothing is written again either way.
+			const found = (comments ?? []).filter((comment) => postedBy(intent, comment, kind, args.number as number));
+			const url = found.length === 1 ? found[0]!.url : undefined;
+			return typeof url === "string" && url !== "" ? { result: { url } } : undefined;
 		}
 		case "pr.create": {
 			const branch = String(args.head).replace(/^[^:]*:/, "");
@@ -3144,11 +3210,11 @@ function beforeFinish(site: JournalSite, issue: GhIssue, by: Who, call: Call, in
 	const own = (intent: Intent | undefined) => intent !== undefined && (intent.state === "done" || intent.state === "pending") && intent.args.call === keys.call && intent.args.number === issue.number;
 	if (!own(done) || done?.action !== "issue.comment" || done.args.role !== "done" || by.kind !== "agent" || writer?.kind !== "agent" || writer.agentId !== by.agentId || writer.conversationId !== by.conversationId) return issueItem(issue, intents);
 	const comments = issue.comments ?? [];
-	const index = comments.findIndex((comment) => MARKER.exec(comment.body ?? "")?.[1] === done.id && comment.body === done.args.body);
-	if (index < 0 || comments.slice(index + 1).some((comment) => {
-		const { role, text } = parseComment(comment, intents);
-		return role === "take" || role === "release" || role === "done" || role === "dropped" || text.startsWith("**Done.**");
-	})) return issueItem(issue, intents);
+	// Its own Done is found as every read finds pi²'s comments (#1624), and only with the text it posted: one changed
+	// since, even at the same address, is not left out to admit the finish.
+	const parsed = parseComments(comments, intents, "issue", issue.number);
+	const index = parsed.findIndex((comment, i) => comment.intent?.id === done.id && comments[i]!.body === done.args.body);
+	if (index < 0 || parsed.slice(index + 1).some(({ role, text }) => role === "take" || role === "release" || role === "done" || role === "dropped" || text.startsWith("**Done.**"))) return issueItem(issue, intents);
 	const withoutDone = { ...issue, comments: comments.filter((_, i) => i !== index) };
 	const labels = issue.labels ?? [];
 	const removed = intents[keys.step("labels:done:undefined")];
@@ -3323,7 +3389,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			claim = intentsOf(project)[claimKey]!;
 			// Two takes at once: the earlier "Taken by" of another holder stands, and this one lets go.
 			const fresh = await viewIssue(project, number!);
-			const comments = (fresh.comments ?? []).map((one) => parseComment(one, intentsOf(project)));
+			const comments = parseComments(fresh.comments, intentsOf(project), "issue", number!);
 			const mine = comments.findIndex((one) => one.intent?.id === claimKey);
 			// Read back before GitHub lists its own comment, the claim counts as made now.
 			const upTo = mine === -1 ? [...comments, { at: Date.now(), url: "", by, role: "take", text: "", holder: claim.args.holder as Parsed["holder"], intent: claim }] : comments.slice(0, mine + 1);

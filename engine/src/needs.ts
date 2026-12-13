@@ -30,7 +30,7 @@ import { allProjects, inProject, type LimitReading, Projects, type Start, type S
 import { latestReport } from "./reports.ts";
 import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
 import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "./needstree.ts";
-import { addTeamNews, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfConversation, teamRecord, teamsOn, unavailableTeamPlacement } from "./teams.ts";
+import { addTeamNews, deviceSeesIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
@@ -210,6 +210,19 @@ export type AnswerResult = Record<string, never> | { held: true; limit: LimitRea
 export type AnswerHandler<K extends StoredKind> = (tx: Tx, need: Extract<AnyStoredNeed, { kind: K }>, answer: Extract<NeedAnswer, { kind: K }>, prepared?: unknown) => Promise<AnswerOutcome | undefined>;
 export type PreparedAnswer = { value: unknown; settle(committed: boolean): Promise<void> };
 type AnswerPreparer<K extends StoredKind> = (need: Extract<AnyStoredNeed, { kind: K }>, answer: NeedAnswer, device?: string) => Promise<PreparedAnswer | undefined> | undefined;
+/**
+ * A paired device's proof for its answer to a stored card (15.13, piece 13 part 5b), built by the live device caller
+ * from the one authenticated client that sent the answer, so that this file imports nothing of the channel's (remote.ts
+ * imports this one). `standingIn` is that exact client's live standing in the commit given (`liveDeviceStandingIn`),
+ * undefined when it stands; `seesIn`, whether `device` may see the card as committed there, given a copy. `claim` asks
+ * both, standing first, before anything is prepared or said of the card, and again in the commit that takes it. The
+ * Inbox's items are not this proof's: they are answered as before.
+ */
+export type NeedDeviceProof = {
+	device: string;
+	standingIn(tx: Tx): Promise<string | undefined>;
+	seesIn(tx: Tx, need: Readonly<AnyStoredNeed>): Promise<boolean>;
+};
 
 // ---- Words
 
@@ -333,8 +346,12 @@ async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: type
 	if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${given.projectId}`);
 	const need = { ...given, id: `n${doc.next}`, createdAt: given.createdAt ?? Date.now() } as AnyStoredNeed;
 	doc.next += 1;
-	const items: Record<string, AnyStoredNeed> = registered ? (doc.registeredItems ??= {}) : doc.items;
-	items[need.id] = need;
+	// Assign the first card with the bucket; a durable draft copies the object assigned to it.
+	if (registered && doc.registeredItems === undefined) doc.registeredItems = { [need.id]: need as RegisteredStoredNeed };
+	else {
+		const items: Record<string, AnyStoredNeed> = registered ? doc.registeredItems! : doc.items;
+		items[need.id] = need;
+	}
 	if (placed !== undefined) await placed(tx, doc, need, ask === undefined ? undefined : { forPerson: ask.forPerson, submissionId });
 	return need;
 }
@@ -505,9 +522,17 @@ function checkStored(need: AnyStoredNeed, answer: NeedAnswer): void {
  *
  * An approval or `ask_user` question answers the call that waits on it, as `inbox.decide` and `inbox.answer` did. A
  * stored need is taken in one commit with what its kind's handler (`onAnswer`) does.
+ *
+ * `from`: the paired device that answers, by its id as today, or with a `NeedDeviceProof` (no caller passes one yet;
+ * 5c wires it). With a proof, a stored card is proved, its device's standing then the card as committed, after any
+ * other claim of it ends and before a preparer or a changed reading is told anything, and again in the commit that
+ * takes it, before the answer's form is checked or its handler runs, for Leave as for Start. Any failure answers GONE
+ * and leaves the card as it was; what a preparer made is settled as not committed.
  */
-export async function claim(id: string, answer: NeedAnswer, device?: string): Promise<AnswerResult> {
+export async function claim(id: string, answer: NeedAnswer, from?: string | NeedDeviceProof): Promise<AnswerResult> {
 	if (wired === undefined || running === undefined) throw new Error("Needs you is not running");
+	const proof = typeof from === "object" ? from : undefined;
+	const device = proof?.device ?? (typeof from === "string" ? from : undefined);
 	if (wired.inbox.get(id) !== undefined) {
 		if (wired.inbox.take(id, (item) => inboxAnswer(item, answer)) === undefined) throw new Error(GONE);
 		return {};
@@ -525,10 +550,12 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 		// From a paired device: the agent's save this answer makes holds a folder it adds for the agent to read to what that
 		// device may add, at the write itself (agentrequests.ts, #1464).
 		if (device !== undefined) actingForDevice(tx, device);
+		if (proof !== undefined) await standsIn(tx, proof);
 		const doc = await needsIn(tx);
-		const items: Record<string, AnyStoredNeed> = doc.items[id] === undefined ? doc.registeredItems ?? doc.items : doc.items;
+		const items = bucketOf(doc, id);
 		const need = items[id];
 		if (need === undefined) throw new Error(GONE);
+		if (proof !== undefined) await seenIn(tx, proof, need);
 		checkStored(need, answer);
 		checkReading(need);
 		const handler = handlers.get(need.kind) as AnswerHandler<StoredKind> | undefined;
@@ -551,7 +578,14 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 				done();
 			};
 			if (previous !== undefined) await previous;
-			const latest = current.items[id] ?? current.registeredItems?.[id];
+			// Under a device's proof, the card is proved and read as committed after any wait, and only that card is prepared.
+			const latest = proof === undefined ? current.items[id] ?? current.registeredItems?.[id] : await engine.harness().commit(async (tx) => {
+				await standsIn(tx, proof);
+				const need = bucketOf(await needsIn(tx), id)[id];
+				if (need === undefined) throw new Error(GONE);
+				await seenIn(tx, proof, need);
+				return detached(need);
+			}, engine.context());
 			if (latest === undefined) throw new Error(GONE);
 			checkReading(latest);
 			const pending = prepare?.(structuredClone(latest) as never, answer, device);
@@ -577,6 +611,26 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 	}
 	await outcome?.after?.();
 	return outcome?.held === undefined ? {} : { held: true, limit: outcome.held };
+}
+
+/** The bucket card `id` is kept in: the built-in items, or the registered kinds' once it is not among them. */
+const bucketOf = (doc: NeedsDoc, id: string): Record<string, AnyStoredNeed> => doc.items[id] === undefined ? doc.registeredItems ?? doc.items : doc.items;
+
+/** A plain copy of what a commit's draft holds: a durable draft is a proxy, which `structuredClone` cannot copy. */
+const detached = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+/** A device whose live standing fails, or whose check throws, is told only that the card is gone. */
+async function standsIn(tx: Tx, proof: NeedDeviceProof): Promise<void> {
+	let stands = false;
+	try { stands = (await proof.standingIn(tx)) === undefined; } catch { /* No proof, and nothing of why. */ }
+	if (!stands) throw new Error(GONE);
+}
+
+/** A card the device may not see, as committed in `tx`, is answered as one that is not there. */
+async function seenIn(tx: Tx, proof: NeedDeviceProof, need: AnyStoredNeed): Promise<void> {
+	let seen = false;
+	try { seen = (await proof.seesIn(tx, detached(need))) === true; } catch { /* Unresolved is unseen. */ }
+	if (!seen) throw new Error(GONE);
 }
 
 async function takeStoredIn<N extends AnyStoredNeed>(doc: NeedsDoc, items: Record<string, AnyStoredNeed>, id: string, need: N, act: (taken: N) => Promise<AnswerOutcome | undefined>): Promise<AnswerOutcome | undefined> {
@@ -784,7 +838,11 @@ export type AnsweredRow = {
 	need: string; kind: "question" | "decision"; question: string; askedBy: string;
 	lead: string; team?: string; confirmedName?: string; answer: string; at: number;
 };
-type LeadReceipt = { status: string; row: AnsweredRow; refs: { projectId: string; asker: number; answerer: number } };
+/**
+ * `whole` keeps, privately, the bounded words a row shortened (the answer, up to 20,000 characters, and who asked), so
+ * that a device's copy is masked before it is cut. Never sent. A receipt without it predates it (legacy).
+ */
+type LeadReceipt = { status: string; row: AnsweredRow; refs: { projectId: string; asker: number; answerer: number }; whole?: { answer?: string; askedBy?: string } };
 export type ArriveLeadAnswerIn = (tx: Tx, input: {
 	needId: string; conversationId: number; submissionId?: number; label: string; text: string; relay?: { label: string; text: string };
 }) => Promise<void>;
@@ -827,7 +885,8 @@ function leadAnswer(need: QuestionOrDecision, answer: { text?: string; choice?: 
 }
 
 const wholePrefix = (text: string, end: number) => text.slice(0, end).replace(/[\uD800-\uDBFF]$/, "");
-const displayAnswer = (answer: string) => answer.length <= 2_000 ? answer : `${wholePrefix(answer, 1_999)}…`;
+const ANSWERED_CHARS = 2_000, ASKED_BY_CHARS = 100;
+const displayAnswer = (answer: string) => answer.length <= ANSWERED_CHARS ? answer : `${wholePrefix(answer, ANSWERED_CHARS - 1)}…`;
 const DAY = 86_400_000;
 const newestReceipt = (a: LeadReceipt, b: LeadReceipt) => b.row.at - a.row.at || Number(b.row.need.slice(1)) - Number(a.row.need.slice(1));
 
@@ -843,18 +902,107 @@ function saveLeadReceipt(doc: NeedsDoc, key: string, receipt: LeadReceipt): void
 	}
 }
 
-/** Cutover supplies live reference visibility for the recipient; a stored label does not establish visibility. */
-export async function leadAnsweredIn(tx: Tx, visible: (tx: Tx, refs: Readonly<LeadReceipt["refs"]>, row: Readonly<AnsweredRow>) => Promise<boolean>, now = Date.now()): Promise<AnsweredRow[]> {
+/** The newest 100 of the last 7 days that `shown` keeps, each projected by it: what is left out never counts. */
+async function answeredRowsIn(tx: Tx, shown: (receipt: Readonly<LeadReceipt>) => Promise<AnsweredRow | undefined>, now: number): Promise<AnsweredRow[]> {
 	const receipts = Object.values((await needsIn(tx)).leadReceipts ?? {}).filter(({ row }) => row.at >= now - 7 * DAY && row.at <= now);
 	const rows: AnsweredRow[] = [];
-	for (const { row, refs } of receipts.sort(newestReceipt)) {
-		if (!(await visible(tx, refs, row))) continue;
-		const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = row;
-		rows.push({ need, kind, question, askedBy, lead, ...(team === undefined ? {} : { team }),
-			...(confirmedName === undefined ? {} : { confirmedName }), answer, at });
+	for (const receipt of receipts.sort(newestReceipt)) {
+		const row = await shown(receipt);
+		if (row === undefined) continue;
+		rows.push(row);
 		if (rows.length === 100) break;
 	}
 	return rows;
+}
+
+/** Cutover supplies live reference visibility for the recipient; a stored label does not establish visibility. */
+export async function leadAnsweredIn(tx: Tx, visible: (tx: Tx, refs: Readonly<LeadReceipt["refs"]>, row: Readonly<AnsweredRow>) => Promise<boolean>, now = Date.now()): Promise<AnsweredRow[]> {
+	return answeredRowsIn(tx, async ({ row, refs }) => {
+		if (!(await visible(tx, refs, row))) return;
+		const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = row;
+		return { need, kind, question, askedBy, lead, ...(team === undefined ? {} : { team }),
+			...(confirmedName === undefined ? {} : { confirmedName }), answer, at };
+	}, now);
+}
+
+const wellFormed = (text: string) => (text as string & { toWellFormed(): string }).toWellFormed();
+
+/**
+ * Whether a receipt's references hold now, in commit `tx`, for this recipient (15.13): its project exactly; the asker's
+ * and answerer's conversations live in it and not put away, the answerer's still run as the lead; the asker's and the
+ * lead's agents active in it with a placement that still resolves (never the top team by fallback); the answering team
+ * and both agents' teams live in it, in the recipient's projected row and, for a device, seen through `deviceSeesIn`.
+ * Unresolved is unseen.
+ */
+async function answeredShownIn(tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>, receipt: Readonly<LeadReceipt>): Promise<boolean> {
+	const { refs, row: answered } = receipt;
+	if (refs.projectId !== projectId) return false;
+	const { conversations } = await tx.doc(Library);
+	for (const id of [refs.asker, refs.answerer]) {
+		const meta = Object.hasOwn(conversations, String(id)) ? conversations[String(id)] : undefined;
+		if (meta?.projectId !== projectId || putAway(conversations, id)) return false;
+	}
+	const teamShown = async (id: string | undefined): Promise<boolean> => {
+		if (id === undefined) return false;
+		if (id !== projectId) {
+			const stored = await storedTeamIn(tx, id);
+			if (stored?.projectId !== projectId || stored.removedAt !== undefined || !row.teams.some((one) => one.id === id)) return false;
+		}
+		return viewer !== "device" || deviceSeesIn(tx, { team: id, projectId });
+	};
+	if (answered.team !== undefined && !(await teamShown(answered.team))) return false;
+	const { agents } = await tx.doc(Agents);
+	const { projects } = await tx.doc(Projects);
+	const deleted = (id: string | undefined) => id === undefined || !Object.hasOwn(projects, id) || projects[id]!.deletedAt !== undefined;
+	// teamOfAgent reads a missing or dangling placement as the top team; only a placement that still resolves counts.
+	const placedShown = async (agentId: string | undefined): Promise<boolean> => {
+		const agent = agentId !== undefined && Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+		if (agent?.projectId !== projectId || agent.removedAt !== undefined) return false;
+		try {
+			if (await unavailableTeamPlacement(projectId, agentId!, tx)) return false;
+		} catch {
+			return false;
+		}
+		return teamShown(await teamOfAgent(agentId!, tx));
+	};
+	const runs = (id: number) => runsAs(conversations[String(id)], agents, deleted);
+	return runs(refs.answerer) === answered.lead && await placedShown(answered.lead) && placedShown(runs(refs.asker));
+}
+
+/**
+ * A device's copy of the row's words, masked whole and only then cut, or undefined to leave the row out: a legacy
+ * receipt whose words may already have been cut, or a cut the transport's own second mask would change.
+ */
+function answeredForDevice(receipt: Readonly<LeadReceipt>, mask: (text: string) => string): Pick<AnsweredRow, "question" | "askedBy" | "answer"> & { confirmedName?: string } | undefined {
+	const { row, whole } = receipt;
+	if (whole === undefined && ((row.answer.length >= ANSWERED_CHARS - 1 && row.answer.endsWith("…")) || row.askedBy.length >= ASKED_BY_CHARS - 1)) return;
+	const masked = {
+		question: displayAnswer(mask(wellFormed(row.question))),
+		askedBy: wholePrefix(mask(wellFormed(whole?.askedBy ?? row.askedBy)), ASKED_BY_CHARS),
+		answer: displayAnswer(mask(wellFormed(whole?.answer ?? row.answer))),
+		...(row.confirmedName === undefined ? {} : { confirmedName: mask(wellFormed(row.confirmedName)) }),
+	};
+	if (Object.values(masked).some((text) => mask(text) !== text)) return;
+	return masked;
+}
+
+/**
+ * The `answered` part for one recipient, to be wired as `wireTeamsPartIn("answered", leadAnsweredPart(maskForDevice))`
+ * at cutover; nothing wires it yet. Read in the recipient's commit, after its tree projection (`row`): unseen receipts
+ * go before the 7 days and 100 rows bound, and each row is built field by field. A device's words are masked with the
+ * device sanitizer given (teamtool.ts's `maskForDevice`, passed in to keep needs.ts out of an import cycle) before
+ * they are cut; the Mac's are the stored ones. Delivered answers, status and replay are not read or changed.
+ */
+export function leadAnsweredPart(mask: (text: string) => string, now: () => number = Date.now) {
+	return (tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[]> => answeredRowsIn(tx, async (receipt) => {
+		if (!(await answeredShownIn(tx, viewer, projectId, row, receipt))) return;
+		const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = receipt.row;
+		const words = viewer === "device" ? answeredForDevice(receipt, mask)
+			: { question: wellFormed(question), askedBy: wellFormed(askedBy), answer: wellFormed(answer), ...(confirmedName === undefined ? {} : { confirmedName: wellFormed(confirmedName) }) };
+		if (words === undefined) return;
+		return { need, kind, question: words.question, askedBy: words.askedBy, lead, ...(team === undefined ? {} : { team }),
+			...(words.confirmedName === undefined ? {} : { confirmedName: words.confirmedName }), answer: words.answer, at };
+	}, now());
 }
 
 /** The wake intent and replay receipt are committed with the same stored take the person uses. */
@@ -890,11 +1038,12 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 			const conversationId = taken.conversationId;
 			const relay = sub ? { label, text: `Answer for sub-chat ${conversationId}${taken.work === undefined ? "" : ` (on #${taken.work})`}:\n\n${text}\n\nSub-chat ${conversationId}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${conversationId}.` } : undefined;
 			await arriveLeadAnswerIn(tx, { needId: taken.id, conversationId, label, text, ...(relay === undefined ? {} : { relay, submissionId: facts!.submissionId! }) });
+			const shownAnswer = displayAnswer(said), shownAskedBy = wholePrefix(askedBy, ASKED_BY_CHARS);
 			saveLeadReceipt(doc, key, { status, refs: { projectId, asker: conversationId, answerer: by.conversationId }, row: {
-				need: taken.id, kind: taken.kind, question: taken.question, askedBy: wholePrefix(askedBy, 100), lead,
+				need: taken.id, kind: taken.kind, question: taken.question, askedBy: shownAskedBy, lead,
 				...(team === null ? {} : { team: team.id, ...(team.confirmedName ? { confirmedName: team.confirmedName } : {}) }),
-				answer: displayAnswer(said), at: Date.now(),
-			} });
+				answer: shownAnswer, at: Date.now(),
+			}, whole: { ...(shownAnswer === said ? {} : { answer: said }), ...(shownAskedBy === askedBy ? {} : { askedBy: wholePrefix(askedBy, MAX_ANSWER) }) } });
 			return undefined;
 		});
 		return { status, conversationId: need.conversationId };
