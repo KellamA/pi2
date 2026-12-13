@@ -5025,6 +5025,10 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	const noWakeView = join(teamsHome, "no-wake-view");
 	writeFileSync(noWakeView, "");
 	const peerRestoreFails = join(teamsHome, "peer-restore-fails");
+	// What leads answered for the person (#1383): rows a test-only part gives the device's reads while this file is there,
+	// each `at` as `ago` before the read; and how the next device teams.list answer is handed back (`answered-mode`).
+	const answeredFixture = join(teamsHome, "answered-fixture");
+	const answeredMode = join(teamsHome, "answered-mode");
 	const reportHome = (process.env.HOME || homedir()).replace(/\/+$/, "");
 	// Plain ends make the masker compare the whole value: a scrubbed path cannot match without restoring homeAt.
 	const reportSecret = `aaaaaaaa${reportHome}/sensitive-report-endBBBBBBBB`;
@@ -5191,6 +5195,32 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
       if (checked) await flip(false);
       writeFileSync(${JSON.stringify(standingResult)}, JSON.stringify({ checked, unchanged: before === await snapshot() }));
     }
+  };
+  return feature;
+};
+// A test-only answered part, the device's reads alone (nothing wires the real one yet): through the real runtime's reads
+// and proof, so that what remote.ts makes of it is the final phone filter's own work.
+import { teams, wireTeamsPartIn } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teams.ts")).href)};
+wireTeamsPartIn("answered", (_tx, viewer, projectId) => {
+  if (viewer !== "device" || !existsSync(${JSON.stringify(answeredFixture)})) return undefined;
+  const given = JSON.parse(readFileSync(${JSON.stringify(answeredFixture)}, "utf8"))[projectId];
+  const now = Date.now();
+  return Array.isArray(given) ? given.map((row) => row !== null && typeof row === "object" && typeof row.ago === "number" ? (({ ago, ...rest }) => ({ ...rest, at: now - ago }))(row) : row) : given;
+});
+FEATURES[FEATURES.indexOf(teams)] = (host, engine) => {
+  const feature = teams(host, engine), list = feature.handlers["teams.list"];
+  feature.handlers["teams.list"] = async (params, client) => {
+    const flag = ${JSON.stringify(answeredMode)};
+    if (!client?.device || !existsSync(flag)) return list(params, client);
+    const mode = readFileSync(flag, "utf8"); rmSync(flag);
+    const read = await list(params, client);
+    // Equal rows, not that object; the same rows in a projects object of its own; or that object, made stale.
+    if (mode === "copy") return structuredClone(read);
+    if (mode === "wrapped") return { preview: read.preview, projects: { ...read.projects } };
+    const touch = (on) => engine.harness().commit(async (tx) => { const doc = await tx.doc(Teams); if (on) doc.fixtureTouch = true; else delete doc.fixtureTouch; }, engine.context());
+    await touch(true);
+    await touch(false);
+    return read;
   };
   return feature;
 };
@@ -5594,6 +5624,52 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			assert.ok(denied.some((entry) => entry.summary === action && entry.why === "Unknown wake-up." && entry.labels === undefined));
 			assert.ok(!["u13", "u14", "u94"].some((id) => JSON.stringify(denied).includes(id)), "refused ids do not enter the audit log");
 		}
+		// What leads answered for the person (#1383), as the final phone filter makes it of a fresh device read: the test-only
+		// part's rows, each field checked again and the row made again, nothing private; beside the wake-ups here, without below.
+		const DAY_MS = 86_400_000;
+		const answeredRow = (need: string, extra: Record<string, unknown> = {}) => ({ need, kind: "question", question: "Merge now or after the release?",
+			askedBy: "Forge", lead: scout, answer: "After the release.", ago: 60_000, ...extra });
+		const fixtureRows = [
+			answeredRow("n901", { team: web, confirmedName: "Web", answer: `After ${key}`, refs: { projectId: shop, asker: hiddenChat, answerer: scoutChat },
+				whole: { answer: "private whole words" }, status: "private status", secretly: "private field" }),
+			answeredRow("n902", { kind: "decision", lead: "orchestrator-of-shop", ago: 7 * DAY_MS - 60_000 }),
+			answeredRow("n903", { ago: 7 * DAY_MS + 60_000 }), answeredRow("n904", { ago: -60_000 }), answeredRow("n905", { ago: 0.5 }),
+			answeredRow("n906", { team: gone }), answeredRow("n907", { team: shop }), answeredRow("n908", { team: `t-${randomUUID()}` }),
+			answeredRow("n909", { team: otherProject }), answeredRow("n910", { team: null }), answeredRow("n911", { team: web, confirmedName: 3 }),
+			answeredRow("n912", { confirmedName: "A name with no team" }), answeredRow("n913", { kind: "approval" }), answeredRow("n0914"), answeredRow("x915"),
+			answeredRow("n916", { question: 7 }), answeredRow("n917", { answer: null }), answeredRow("n918", { ago: undefined, at: "yesterday" }),
+			answeredRow("n919", { lead: "" }), answeredRow("n920", { askedBy: "F".repeat(101) }), answeredRow("n901", { question: "The same need again" }),
+			"not a row", null, [],
+			...Array.from({ length: 110 }, (_, i) => answeredRow(`n${1000 + i}`, { ago: 120_000 + i })),
+		];
+		const words = { question: "Merge now or after the release?", askedBy: "Forge" };
+		const shownRows = [
+			{ need: "n901", kind: "question", ...words, lead: scout, team: web, confirmedName: "Web", answer: `After ${KEY_HIDDEN}` },
+			{ need: "n902", kind: "decision", ...words, lead: "orchestrator-of-shop", answer: "After the release." },
+			...Array.from({ length: 98 }, (_, i) => ({ need: `n${1000 + i}`, kind: "question", ...words, lead: scout, answer: "After the release." })),
+		];
+		const answeredOf = (projects: any) => projects?.[shop]?.answered;
+		const withoutAt = (rows: any[]) => rows.map(({ at, ...row }) => {
+			assert.ok(Number.isSafeInteger(at) && at <= Date.now() && at >= Date.now() - 7 * DAY_MS - 60_000, `at ${at}`);
+			return row;
+		});
+		const lastTeams = () => second.sessionLines.get(phone.session)?.findLast((line) => line.event === "teams");
+		writeFileSync(answeredFixture, JSON.stringify({ [shop]: fixtureRows }));
+		const withWake = (await phone.ask("teams.list")).result;
+		assert.deepEqual(withoutAt(answeredOf(withWake.projects)), shownRows, "teams.list: only the rows that hold, made again, 100 at most");
+		assert.ok(!/private|secretly|refs|whole|sk-ant/.test(JSON.stringify(answeredOf(withWake.projects))), "nothing private, the key masked");
+		assert.deepEqual(withWake.projects[shop].wakeups.map((one: any) => one.id), [wake.id], "beside the project's wake-ups");
+		writeFileSync(answeredMode, "stale");
+		const staleRead = (await phone.ask("teams.list")).result;
+		assert.equal(Object.hasOwn(staleRead.projects[shop], "answered"), false, "a read a later commit could have made stale: none");
+		assert.deepEqual(staleRead.projects[shop].wakeups.map((one: any) => one.id), [wake.id], "its wake-ups still sent");
+		const liveWithWake = await until("answered history on the phone's teams event", () => {
+			const line = lastTeams();
+			return answeredOf(line?.projects) !== undefined ? line : undefined;
+		}, { over: ended });
+		assert.deepEqual(withoutAt(answeredOf(liveWithWake.projects)), shownRows, "the teams event, through the same filter");
+		assert.deepEqual(liveWithWake.projects[shop].wakeups.map((one: any) => one.id), [wake.id]);
+		assert.equal(Object.hasOwn(itsMac.events.teams.projects[shop], "answered"), false, "the Mac's event has none of the device's");
 		assert.equal((await phone.ask("wakeups.runNow", { id: wake.id })).error, "Turn this wake-up on first: it is off.");
 		assert.deepEqual((await phone.ask("schedules.runNow", { id: scheduleId })).result, { conversationId: scoutChat });
 		assert.deepEqual((await phone.ask("wakeups.delete", { id: wake.id })).result, {});
@@ -5606,6 +5682,41 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		for (const [method, summary] of [["wakeups.turnOff", `Turned wake-up u12 of team ${web.slice(0, 8)} off (project ${shop.slice(0, 8)})`],
 			["wakeups.delete", `Deleted wake-up u12 of team ${web.slice(0, 8)} (project ${shop.slice(0, 8)})`]])
 			assert.ok((await logOf(method!)).some((entry) => entry.outcome === "done" && entry.summary === summary && entry.labels === undefined));
+		// Answered history with no wake-up in the project: carried by itself, on the list and on the event.
+		const noWake = (await phone.ask("teams.list")).result;
+		assert.equal(Object.hasOwn(noWake.projects[shop], "wakeups"), false);
+		assert.deepEqual(withoutAt(answeredOf(noWake.projects)), shownRows, "teams.list with no wake-up");
+		const liveNoWake = await until("answered history on the teams event with no wake-up", () => {
+			const line = lastTeams();
+			return line !== undefined && line.projects[shop]?.wakeups === undefined && answeredOf(line.projects) !== undefined ? line : undefined;
+		}, { over: ended });
+		assert.deepEqual(withoutAt(answeredOf(liveNoWake.projects)), shownRows, "the event with no wake-up");
+		// Equal rows that are not that very object of a fresh read: a copy, or its rows in a projects object of its own.
+		for (const mode of ["copy", "wrapped"]) {
+			writeFileSync(answeredMode, mode);
+			const read = (await phone.ask("teams.list")).result;
+			assert.equal(Object.hasOwn(read.projects[shop], "answered"), false, `${mode}: none`);
+			assert.deepEqual(read.projects[shop].teams, noWake.projects[shop].teams, `${mode}: the rest as before`);
+		}
+		// A shared teams line that carries answered rows of its own: the device is sent its own fresh view's rows, never the line's.
+		await wireFixture({ sessions: [phone.session], teams: { event: "teams", preview: true, projects: { [shop]: { ...itsMac.events.teams.projects[shop],
+			answered: [{ ...answeredRow("n990", { answer: "shared-line-marker" }), ago: undefined, at: Date.now() }] } } } });
+		await phone.ask("engine.info");
+		assert.ok(!JSON.stringify(second.sessionLines.get(phone.session)).includes("shared-line-marker"), "no shared line's rows reach the phone");
+		assert.deepEqual(withoutAt(answeredOf(lastTeams()!.projects)), shownRows);
+		// Read again unchanged after all of it: nothing above changed the view it was made from.
+		assert.deepEqual(withoutAt(answeredOf((await phone.ask("teams.list")).result.projects)), shownRows, "the device's view unchanged");
+		writeFileSync(answeredFixture, JSON.stringify({ [shop]: { rows: fixtureRows } }));
+		assert.equal(Object.hasOwn((await phone.ask("teams.list")).result.projects[shop], "answered"), false, "a part that is not a list: none");
+		rmSync(answeredFixture);
+		// A commit, so that the committed view is read again without the part's rows.
+		writeFileSync(answeredMode, "stale");
+		await phone.ask("teams.list");
+		await until("the phone's teams event without answered history", () => {
+			const line = lastTeams();
+			return line !== undefined && answeredOf(line.projects) === undefined ? line : undefined;
+		}, { over: ended });
+		step("teams from a phone: what leads answered, only from that very object of a fresh device read, field by field, a week back and 100 at most, of teams it sees in that project; with wake-ups and without; never a stale read, a copy, a wrapper or a shared line's rows");
 		// Piece 6 opens the existing work rows for a visible team list only, not the GitHub rows.
 		const shopName = itsMac.events.projects.projects.find((one: any) => one.id === shop).name as string;
 		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, title: "Filed from the phone" })), "a legacy write");
