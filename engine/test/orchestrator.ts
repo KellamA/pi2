@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamWorkingIn } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
@@ -30,6 +30,7 @@ import { teamArrival } from "../src/teamwake.ts";
 import { TeamWork, resolveLocalWorkItemIn } from "../src/teamwork.ts";
 import { wakeTargetIn } from "../src/wakeadmission.ts";
 import { Wakes } from "../src/wakes.ts";
+import { Work, type WorkItem } from "../src/work.ts";
 import { EngineClient, exited, leaveOut, running, standInApp, stop, testKeychain } from "./patience.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, teamIn, top, withWakeStore } from "./wakefixtures.ts";
 
@@ -472,6 +473,105 @@ wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
 		assert.deepEqual(await rows(fresh), [expected[2]], "the new exact lead can read its team's hand-off");
 	});
 	step("the dormant hand-off read gives exact live status and readable refs, without delivery or document creation");
+}
+
+{
+	const own = `pi2:${team}`, below = `pi2:${otherTeam}`, inherited = `pi2:${projectId}`;
+	const privateText = "DO NOT SHOW: work title, body, notes, result, or holder display name";
+	const item = (id: number, state: WorkItem["state"], takenBy: WorkItem["takenBy"] = null): WorkItem => ({
+		id, state, takenBy, title: privateText, text: privateText, tier: null,
+		filedBy: { kind: "person" }, notes: [{ at: 1, by: { kind: "person" }, text: privateText }], result: privateText,
+		createdAt: 1, updatedAt: 1, closedAt: state === "done" || state === "dropped" ? 1 : null,
+	});
+	const list = (...items: WorkItem[]) => ({ items: Object.fromEntries(items.map((row) => [row.id, row])), next: Math.max(0, ...items.map((row) => row.id)) + 1 });
+	const empty = { open: 0, in_progress: 0, waiting: 0, blocked: 0 };
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		const leads = await commit(projectIn);
+		const { root, earlier, current, other } = leads;
+		await commit(async (tx) => {
+			await teamIn(tx, leads);
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team, list: "above" });
+		});
+		await preview();
+		assert.equal(await commit((tx) => teamWorkIn(tx, current)), undefined);
+		assert.equal(await read().snapshot(TeamWork, BACKGROUND_CONTEXT), undefined, "no missing team document is opened");
+		assert.equal(await read().snapshot(Work, BACKGROUND_CONTEXT), undefined, "no fallback to the project document");
+
+		const bulk = Array.from({ length: 35 }, (_, n) => 5_000_000_000 + n);
+		await commit(async (tx) => {
+			const { lists } = await tx.doc(TeamWork);
+			const who = { agentId: lead, conversationId: current };
+			Object.assign(who, { name: privateText });
+			lists[own] = list(...[...bulk].reverse().map((id) => item(id, "in_progress", who)),
+				item(3, "blocked"), item(2, "waiting", who), item(1, "open"), item(4, "done"), item(5, "dropped"));
+			// A retired list may still have records; it must never shadow the current binding.
+			lists[below] = list(item(2, "blocked", { agentId: otherLead, conversationId: other }));
+			(await tx.doc(Work)).projects[projectId] = list(item(2, "in_progress", { agentId: top, conversationId: root }), item(6, "open"), item(7, "open"));
+			(await tx.doc(Agents)).agents[lead]!.name = privateText;
+		});
+		const status = (id = current) => commit(async (tx) => teamWorkIn(tx, id, { projectWork: await tx.doc(Work), teamWork: await tx.doc(TeamWork) }));
+		const expected: TeamWorkSnapshot = {
+			list: own, counts: { ...empty, open: 1, in_progress: bulk.length, waiting: 1, blocked: 1 }, held: [
+				{ ref: { list: own, number: 2 }, state: "waiting", agent: lead },
+				{ ref: { list: own, number: 3 }, state: "blocked", agent: null },
+				...bulk.map((number): TeamWorkSnapshot["held"][number] => ({ ref: { list: own, number }, state: "in_progress", agent: lead })),
+			],
+		};
+		const topStatus: TeamWorkSnapshot = { list: inherited, counts: { ...empty, open: 2, in_progress: 1 }, held: [
+			{ ref: { list: inherited, number: 2 }, state: "in_progress", agent: top },
+		] };
+		const writes: string[] = [];
+		const observer = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map(({ type }) => type)), end: () => {} });
+		try {
+			assert.deepEqual(await status(), expected, "only status and recorded ids, sorted by number and not capped");
+			assert.deepEqual(await status(other), expected, "an inheriting lead reads the ancestor's team list, not a retired list");
+			assert.equal(await status(root), undefined, "no team rows for the top");
+			assert.equal(await status(earlier), undefined, "no retargeting an earlier lead");
+			assert.equal(await status(9_999_999), undefined, "no output for an unknown conversation");
+			assert.equal(await commit(async (tx) => teamWorkIn(tx, current, { projectWork: await tx.doc(Work) })), undefined, "no fallback to another known document");
+			watcher = team;
+			assert.deepEqual(await status(), { ...topStatus, held: [] }, "a watcher gets the parent list's counts, not its own list or any refs");
+			watcher = otherTeam;
+			assert.deepEqual(await status(other), { ...expected, held: [] }, "a watcher can inherit the parent team's local list");
+			assert.deepEqual(writes, [], "no changes, deliveries, or newly created documents");
+		} finally {
+			watcher = undefined;
+			observer.detach();
+		}
+		await restart();
+		assert.deepEqual(await status(), expected, "the same committed status after reopening SQLite");
+		await commit((tx) => teamIn(tx, leads, { list: "above" }));
+		assert.deepEqual(await status(), topStatus, "the new binding has the project list's different item at the same number");
+		assert.deepEqual(await status(other), topStatus, "inheritance follows more than one level");
+		await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.repository = { owner: "example", name: "synthetic" }; });
+		assert.equal(await status(), undefined, "no local fallback for an inherited GitHub list");
+		assert.equal(await status(other), undefined);
+		watcher = team;
+		try { assert.equal(await status(), undefined, "no GitHub counts for a watcher either"); }
+		finally { watcher = undefined; }
+		await commit((tx) => teamIn(tx, leads));
+		assert.deepEqual(await status(), expected, "reattaching the local list reads its exact stored records");
+		await commit(async (tx) => {
+			const { lists } = await tx.doc(TeamWork);
+			lists[own]!.items[2]!.state = "blocked";
+			lists[own]!.items[3]!.state = "open";
+		});
+		assert.deepEqual(await status(), { ...expected, counts: { ...expected.counts, open: 2, waiting: 0 }, held: [
+			{ ref: { list: own, number: 2 }, state: "blocked", agent: lead }, ...expected.held.slice(2),
+		] }, "work changes are read from the committed list, not a mirror");
+		await commit(async (tx) => { delete (await tx.doc(TeamWork)).lists[own]; });
+		assert.deepEqual(await status(), { list: own, counts: empty, held: [] }, "a known empty local list has zero counts");
+		await commit(async (tx) => { (await tx.doc(Library)).conversations[current]!.agentId = otherLead; });
+		assert.equal(await status(), undefined, "a mismatched current lead cannot read status");
+		await commit(async (tx) => {
+			(await tx.doc(Library)).conversations[current]!.agentId = lead;
+			Object.assign((await tx.doc(Teams)).projects[projectId]!, { frozenConversations: { [current]: true } });
+		});
+		assert.equal(await status(), undefined, "lost placement fences off even an otherwise current lead");
+		await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		assert.equal(await status(other), undefined, "a stored list does not grant standing with preview off");
+	});
+	step("the dormant work read gives the exact committed local list's status, and only counts to a watcher");
 }
 
 // ---- A real engine

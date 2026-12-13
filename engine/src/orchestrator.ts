@@ -66,6 +66,8 @@ import {
 	folderNow,
 	freshMoved,
 	isWatcher,
+	listNow,
+	listOwner,
 	pinnedTeamOf,
 	pinTeamIn,
 	putTeam,
@@ -88,10 +90,11 @@ import {
 	type WorkRef,
 } from "./teams.ts";
 import { type AgentProfile, Agents, Library, type Meta, runsAs } from "./state.ts";
+import type { TeamWorkDoc } from "./teamwork.ts";
 import { checkTeamWorkIn } from "./teamworkpolicy.ts";
 import { wakeTargetIn } from "./wakeadmission.ts";
 import { reloadWakes, wakeUp, Wakes } from "./wakes.ts";
-import { Work, type WorkState } from "./work.ts";
+import { Work, type WorkDoc, type WorkState } from "./work.ts";
 
 // ---- Entries
 
@@ -550,13 +553,73 @@ export async function teamReportsIn(tx: Tx, conversationId: number): Promise<Tea
 		.map(({ conversation, at, outcome }) => ({ conversation, at, outcome }));
 }
 
+const stateRecord = (value: unknown): Record<string, unknown> | undefined =>
+	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+const stateTime = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+type HeldWorkState = "in_progress" | "waiting" | "blocked";
+export type TeamWorkSnapshot = {
+	list: string;
+	counts: Record<"open" | HeldWorkState, number>;
+	held: { ref: WorkRef; state: HeldWorkState; agent: string | null }[];
+};
+type LocalWorkStateSource = { projectWork?: Readonly<WorkDoc>; teamWork?: Readonly<TeamWorkDoc> };
+
+/**
+ * Inert status of the exact effective local list (the list above a watcher). Only pass backing documents already
+ * available in this transaction, with no work changes staged: localWork.listIn opens a missing document, and neither
+ * a published mirror nor a snapshot taken outside this transaction proves what is here. No source means no status.
+ */
+export async function teamWorkIn(tx: Tx, conversationId: number, source?: LocalWorkStateSource): Promise<TeamWorkSnapshot | undefined> {
+	const site = await teamStateReceiverIn(tx, conversationId);
+	if (site === undefined || source === undefined) return;
+	const { projectId, team, lead, watcher, entry } = site;
+	try {
+		const meta = (await tx.doc(Library)).conversations[conversationId];
+		if (meta === undefined || meta.chat || meta.version || meta.sideChat !== undefined) return;
+		const list = await listNow(watcher ? entry.teams[team]!.above : team, tx);
+		if (!/^pi2:[pt]-[a-zA-Z0-9_-]+$/u.test(list)) return;
+		const { target, caller } = await checkTeamWorkIn(tx, projectId, { kind: "agent", agentId: lead, conversationId }, "list", list);
+		const { owner } = target;
+		// The read policy can resolve names and, for leads, other lists. Neither is the binding of this state row.
+		if (caller?.team !== team || caller.role !== (watcher ? "watcher" : "lead") || target.list !== list ||
+			list !== `pi2:${owner}` || await listOwner(list, tx) !== owner) return;
+		const top = owner === projectId;
+		if (!list.startsWith(top ? "pi2:p-" : "pi2:t-")) return;
+		const lists = stateRecord(top ? source.projectWork?.projects : source.teamWork?.lists);
+		if (lists === undefined) return;
+
+		const counts = { open: 0, in_progress: 0, waiting: 0, blocked: 0 };
+		const held: TeamWorkSnapshot["held"] = [];
+		const key = top ? owner : list;
+		// A known local list does not get its own row until its first filing.
+		if (!Object.hasOwn(lists, key)) return { list, counts, held };
+		const items = stateRecord(stateRecord(lists[key])?.items);
+		if (items === undefined) return;
+		for (const [key, saved] of Object.entries(items)) {
+			const item = stateRecord(saved);
+			if (item === undefined) return;
+			const { id, state } = item;
+			if (!stateTime(id) || id === 0 || String(id) !== key) return;
+			if (state === "done" || state === "dropped") continue;
+			if (state !== "open" && state !== "in_progress" && state !== "waiting" && state !== "blocked") return;
+			counts[state]++;
+			if (watcher || state === "open") continue;
+			const holder = stateRecord(item.takenBy);
+			const agent = typeof holder?.agentId === "string" && /^[a-zA-Z0-9_-]+$/u.test(holder.agentId) &&
+				stateTime(holder.conversationId) && holder.conversationId > 0 ? holder.agentId : null;
+			held.push({ ref: { list, number: id }, state, agent });
+		}
+		return { list, counts, held: held.sort((a, b) => a.ref.number - b.ref.number) };
+	} catch {
+		return undefined;
+	}
+}
+
 export type TeamHandoffRow = { id: string; from: string; to: string; state: "open" | "blocked"; refs: WorkRef[] };
 
 type HandoffStateSource = Readonly<Pick<HandoffsDoc, "handoffs">>;
 type HasWorkRefIn = (tx: Tx, ref: Readonly<WorkRef>) => Promise<boolean>;
-const stateRecord = (value: unknown): Record<string, unknown> | undefined =>
-	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-const stateTime = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const teamStateId = /^t-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 /**
