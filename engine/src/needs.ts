@@ -1104,7 +1104,8 @@ export async function leadAnswerRefreshIn(tx: Tx, now: number): Promise<{ digest
 }
 
 /**
- * Dormant, for the cutover's refresh hook; nothing calls it yet. In `doc`, at `now`, takes off a receipt's `whole` (the
+ * Needs' own maintenance calls it, as it starts, as `pi2.needs` changes and at its timer (`planLeadWordsExpiry`); it
+ * shows, wires and registers nothing. In `doc`, at `now`, takes off a receipt's `whole` (the
  * words its row shortened, kept only so that a device's copy is masked before it is cut) once no reader would show that
  * row at `now`: its time is not a finite number, or is strictly more than 7 days before `now`. A row exactly 7 days old,
  * one dated after `now`, a `whole` with neither words (`{}`, nothing was cut) and a receipt without one keep what they
@@ -1362,7 +1363,101 @@ async function reload(): Promise<void> {
 	const stored = (await running.harness().snapshot(Needs, running.context())) as NeedsDoc | undefined;
 	if (read !== reads) return;
 	current = stored === undefined ? emptyNeeds() : structuredClone(stored);
+	planLeadWordsExpiry();
 	announce();
+}
+
+// ---- The words a device's copy is cut from, taken off as their rows leave the 7 days (#1383 P5f3d10b)
+//
+// Maintenance only, wherever Needs runs, the Teams preview on or off: nothing reads Teams, and no row, status, receipt
+// or replay changes (`expireLeadWords`). It runs as Needs starts, whenever `pi2.needs` is read again, and at one timer,
+// in a commit of its own that looks with its own clock. With no words kept, nothing is written and no timer set.
+
+/** The longest the timer waits before the commit looks again, so that a far-off time or a moved clock is caught up. */
+const EXPIRY_WAIT = DAY;
+/** How long after a failed commit it is tried again. */
+const EXPIRY_RETRY = 60_000;
+/** Each start and stop makes a new generation: what an earlier one queued or timed does nothing. */
+let expiryGeneration = 0;
+let expiryEngine: Engine | undefined;
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+/** The generation whose commit is going, if any, and whether something asked to look again meanwhile. */
+let expiryBusy: number | undefined;
+let expiryAgain = false;
+
+/** A new generation for `engine`'s Needs: whatever an earlier one (another engine's, before a restart) left is let go. */
+function startLeadWordsExpiry(engine: Engine): number {
+	endLeadWordsExpiry();
+	expiryEngine = engine;
+	return expiryGeneration;
+}
+
+/** Stops what `generation` started, if it is still the one going, and nothing a later start began. */
+function stopLeadWordsExpiry(generation: number | undefined): void {
+	if (generation === expiryGeneration) endLeadWordsExpiry();
+}
+
+function endLeadWordsExpiry(): void {
+	expiryGeneration++;
+	expiryEngine = undefined;
+	clearTimeout(expiryTimer);
+	expiryTimer = undefined;
+	expiryAgain = false;
+}
+
+/** From the receipts as last read, on copies so that `current` is never changed: take the words off now, or time it. */
+function planLeadWordsExpiry(): void {
+	if (expiryEngine === undefined) return;
+	const copies = Object.fromEntries(Object.entries(current.leadReceipts ?? {}).map(([key, receipt]) => [key, isObject(receipt) ? { ...receipt } : receipt]));
+	const { changed, next } = expireLeadWords({ items: {}, next: 1, leadReceipts: copies }, Date.now());
+	if (changed) expireLeadWordsNow();
+	else armLeadWordsExpiry(next, expiryGeneration);
+}
+
+function armLeadWordsExpiry(next: number | undefined, generation: number): void {
+	if (generation !== expiryGeneration || expiryEngine === undefined) return;
+	clearTimeout(expiryTimer);
+	expiryTimer = undefined;
+	if (next === undefined) return;
+	const timer = setTimeout(() => {
+		// A timer replaced, or of a generation stopped since, does nothing.
+		if (timer !== expiryTimer || generation !== expiryGeneration) return;
+		expiryTimer = undefined;
+		expireLeadWordsNow();
+	}, Math.min(EXPIRY_WAIT, Math.max(0, next - Date.now())));
+	timer.unref();
+	expiryTimer = timer;
+}
+
+/** One commit at a time, with its own clock; the timer is set again from what it found, never from the time it was set. */
+function expireLeadWordsNow(): void {
+	const engine = expiryEngine, generation = expiryGeneration;
+	if (engine === undefined) return;
+	if (expiryBusy === generation) {
+		expiryAgain = true;
+		return;
+	}
+	expiryBusy = generation;
+	clearTimeout(expiryTimer);
+	expiryTimer = undefined;
+	void (async () => {
+		try {
+			const { changed, next } = await engine.harness().commit(async (tx) =>
+				generation === expiryGeneration ? expireLeadWords(await needsIn(tx), Date.now()) : { changed: false }, engine.context());
+			// What it wrote is read back (`reload`), which times what is left; with nothing written, nothing is read back.
+			if (!changed) armLeadWordsExpiry(next, generation);
+		} catch (error) {
+			if (generation !== expiryGeneration) return;
+			engine.log("could not take off the words of leads' answers past 7 days:", error instanceof Error ? error.message : error);
+			armLeadWordsExpiry(Date.now() + EXPIRY_RETRY, generation);
+		} finally {
+			if (expiryBusy === generation) expiryBusy = undefined;
+			if (generation === expiryGeneration && expiryAgain) {
+				expiryAgain = false;
+				planLeadWordsExpiry();
+			}
+		}
+	})();
 }
 
 /** Withdraw in one commit every stored need `gone` picks; nothing is written when none is. */
@@ -1503,8 +1598,10 @@ function putAway(conversations: Record<string, Meta>, id: number): boolean {
 export const needs: Feature = (host, engine) => {
 	wired = host;
 	running = engine;
+	let expiry: number | undefined;
 	return {
 		start: async () => {
+			expiry = startLeadWordsExpiry(engine);
 			await reload();
 			engine.harness().observeCommits({
 				advance: ({ changes }) => {
@@ -1519,9 +1616,11 @@ export const needs: Feature = (host, engine) => {
 						})().catch((error) => engine.log("could not withdraw the needs of a deleted project:", error instanceof Error ? error.message : error));
 					}
 				},
-				end: () => {},
+				// No later commit is seen, so what was read is not followed: the expiry stops with it.
+				end: () => stopLeadWordsExpiry(expiry),
 			});
 		},
+		stopping: async () => stopLeadWordsExpiry(expiry),
 		greeting: () => [needsEvent()],
 		tools: [needsYouTool()],
 		teamTools: [teamsNeedsYouTool()],

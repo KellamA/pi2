@@ -1188,13 +1188,20 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 	await changeTree(({ teams }) => Object.assign(teams[team]!, { confirmedName: "Web" }));
 	await preview();
 	const waitingInbox = new Inbox();
-	const boot = async () => {
+	let booted!: ReturnType<typeof needs>;
+	const sent: unknown[] = [], logged: unknown[][] = [];
+	// Needs takes leads' words past 7 days off by itself as it runs. The readers' fixtures below keep such words on purpose,
+	// so it is stopped as each boot starts it, no words being due then, and tried live in a subtest of its own.
+	const boot = async (live = false) => {
 		const library = (await read().snapshot(Library, ctx))!;
 		const agents = (await read().snapshot(Agents, ctx))!.agents;
 		const host = { inbox: waitingInbox, conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
-		const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} } as unknown as Engine;
+		const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents,
+			broadcast(message: unknown) { sent.push(message); }, log(...words: unknown[]) { logged.push(words); } } as unknown as Engine;
 		await projects(host, engine).start!();
-		await needs(host, engine).start!();
+		booted = needs(host, engine);
+		await booted.start!();
+		if (!live) await booted.stopping!();
 	};
 	await boot();
 	const tool = teamsNeedsYouTool();
@@ -2139,6 +2146,153 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		}
 		const event = await commit((tx) => teamsEventIn(tx, "mac"));
 		assert.ok(!Object.hasOwn(event.projects[projectId]!, "answered"), "no part is active");
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+	});
+
+	// Needs' own maintenance (#1383 P5f3d10b): the words kept beside a cut row go once it leaves the 7 days, as Needs
+	// starts, as pi2.needs changes and at one unref'd timer, the preview off too; nothing else changes, nothing is sent,
+	// and with no such words nothing is written or timed. Stopped, ended or replaced by a restart, nothing earlier acts.
+	await t.test("the live expiry of leads' words: at startup, on a change and at its one timer, then stopped", async (t) => {
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		await run([985]);
+		const DAY = 86_400_000, HOUR = 3_600_000;
+		const realNow = Date.now.bind(Date);
+		let shift = 0;
+		t.mock.method(Date, "now", () => realNow() + shift);
+		// needs.ts's timers, told apart by where they are set; the harness's and the test's own go through untouched.
+		const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+		type Timer = { ms: number; fire: () => void; timer: ReturnType<typeof setTimeout>; done: boolean };
+		const timers: Timer[] = [];
+		t.mock.method(globalThis, "setTimeout", ((fn: () => void, ms: number, ...rest: unknown[]) => {
+			if (!/\bat armLeadWordsExpiry \(/.test(new Error().stack ?? "")) return realSet(fn, ms, ...rest);
+			const entry = { ms, done: false } as Timer;
+			entry.fire = () => { entry.done = true; fn(); };
+			entry.timer = realSet(entry.fire, ms);
+			timers.push(entry);
+			return entry.timer;
+		}) as typeof setTimeout);
+		t.mock.method(globalThis, "clearTimeout", ((timer: ReturnType<typeof setTimeout>) => {
+			for (const entry of timers) if (entry.timer === timer) entry.done = true;
+			realClear(timer);
+		}) as typeof clearTimeout);
+		const armed = () => timers.filter(({ done }) => !done);
+		const fire = (entry: Timer) => { realClear(entry.timer); entry.fire(); };
+		const stored = async () => structuredClone((await read().snapshot(Needs, ctx)) as unknown as NeedsDoc);
+		const without = (doc: NeedsDoc, keys: string[]) => {
+			const expected = structuredClone(doc);
+			for (const key of keys) delete expected.leadReceipts![key]!.whole;
+			return expected;
+		};
+		let written: string[] = [], observation: { detach(): void } | undefined;
+		const observe = () => {
+			written = [];
+			observation = read().observeCommits({ advance: ({ changes }) => {
+				for (const change of changes) if (change.type === "document" || change.type === "document.copy") written.push(change.record.kind);
+			}, end() {} });
+		};
+		// Commits run in order: one queued behind any the expiry began has seen it end.
+		const drain = () => commit(async () => {});
+
+		// Real claims, one cut and one not, and copies of the cut one: past the 7 days, due in an hour, and dated ahead.
+		const long = `${"l".repeat(1_990)} ghp_${"L".repeat(36)} done`;
+		const cut = await ask(), uncut = await ask();
+		const cutStatus = await take(cut, "live-cut", { text: long }), uncutStatus = await take(uncut, "live-uncut");
+		const real = (await stored()).leadReceipts!;
+		const cutKey = Object.keys(real).find((key) => real[key]!.row.need === cut)!;
+		const copy = (need: string, at: number, whole: object) => ({ ...structuredClone(real[cutKey]!), row: { ...real[cutKey]!.row, need, at }, whole });
+		const now = Date.now();
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			doc.leadReceipts = { ...doc.leadReceipts, old: copy("n990", now - 8 * DAY, { answer: long }),
+				soon: copy("n991", now - 7 * DAY + HOUR, { askedBy: "F".repeat(120) }), ahead: copy("n992", now + 3 * DAY, { answer: long }) };
+			(await tx.doc(Teams)).preview!.on = false;
+		});
+		assert.deepEqual(armed(), [], "stopped at boot: nothing timed");
+		const before = await stored();
+
+		// At startup, the preview off: the old words go in one write of pi2.needs alone; the hour's are timed, unref'd.
+		await restart();
+		observe();
+		sent.length = logged.length = 0;
+		await boot(true);
+		await until("the startup's expiry", () => written.length > 0 && armed().length === 1);
+		await drain();
+		assert.deepEqual(written, ["pi2.needs"]);
+		assert.deepEqual(await stored(), without(before, ["old"]), "those words alone");
+		const [hour] = armed();
+		assert.ok(hour!.ms <= HOUR && hour!.ms > HOUR - 60_000, `about an hour (${hour!.ms})`);
+		assert.equal(hour!.timer.hasRef(), false, "unref'd");
+		assert.ok(sent.every((message) => !/leadReceipts|whole|ghp_/.test(JSON.stringify(message))), "nothing of them is sent");
+		const sentAfterStart = sent.length;
+
+		// A change of pi2.needs that keeps due words is followed in a commit of its own; the timer is set again, still one.
+		await commit(async (tx) => { (await needsIn(tx)).leadReceipts!.later = copy("n993", Date.now() - 9 * DAY, { answer: long }); });
+		await until("the change's expiry", () => written.length === 3 && armed().length === 1);
+		await drain();
+		assert.deepEqual(written, ["pi2.needs", "pi2.needs", "pi2.needs"]);
+		const changed = await stored();
+		assert.equal(changed.leadReceipts!.later!.whole, undefined);
+		assert.deepEqual(changed, without({ ...structuredClone(before), leadReceipts: { ...before.leadReceipts, later: changed.leadReceipts!.later! } }, ["old"]));
+		const [replaced] = armed();
+		assert.notEqual(replaced, hour, "set again");
+
+		// At the timer, an hour on: the commit looks with its own clock, and sets it again from what it found, capped at a day.
+		shift += HOUR;
+		fire(replaced!);
+		await until("the timer's expiry", () => written.length === 4 && armed().length === 1);
+		await drain();
+		assert.deepEqual(await stored(), without(changed, ["soon"]));
+		const [day] = armed();
+		assert.equal(day!.ms, DAY, "the cut row's 7 days, capped at a day");
+		assert.equal(day!.timer.hasRef(), false);
+		// A timer replaced does nothing; the capped one, with nothing due, looks and writes nothing.
+		fire(hour!);
+		fire(day!);
+		await drain();
+		await until("set again", () => armed().length === 1);
+		assert.equal(written.length, 4, "nothing due, nothing written");
+		assert.equal(armed()[0]!.ms, DAY);
+		assert.equal(sent.length, sentAfterStart, "no needs event for what is not in it");
+		assert.deepEqual(logged, []);
+
+		// Stopped: no timer, a timer it had does nothing, and a change of pi2.needs is no longer followed.
+		const last = armed()[0]!;
+		await booted.stopping!();
+		assert.deepEqual(armed(), []);
+		last.fire();
+		const marker = await commit(async (tx) => {
+			(await needsIn(tx)).leadReceipts!.stopped = copy("n994", Date.now() - 9 * DAY, { answer: long });
+			return (await putNeed(tx, { kind: "question", projectId, conversationId: top, callId: null, question: "Marker" })).id;
+		});
+		await until("read again", () => needItems().some(({ id }) => id === marker));
+		await drain();
+		assert.equal(written.length, 5, "the change alone");
+		assert.deepEqual(armed(), []);
+		await commit((tx) => withdrawNeed(tx, marker).then(() => undefined));
+
+		// A restart: what was due goes as Needs starts again. With no words left, nothing is written and nothing timed.
+		observation?.detach();
+		await restart();
+		observe();
+		await boot(true);
+		await until("the restart's expiry", () => written.length === 1 && armed().length === 1);
+		await drain();
+		assert.equal((await stored()).leadReceipts!.stopped!.whole, undefined);
+		await commit(async (tx) => { for (const receipt of Object.values((await needsIn(tx)).leadReceipts!)) if (receipt.row.need !== cut) receipt.whole = {}; else delete receipt.whole; });
+		await until("nothing timed", () => armed().length === 0);
+		observation?.detach();
+		await restart();
+		observe();
+		await boot(true);
+		await drain();
+		assert.deepEqual([written, armed()], [[], []], "no words: no write and no timer");
+
+		// Replay as it was, the preview on again; then each boot stops it once more.
+		await preview();
+		assert.equal(await take(cut, "live-cut", unread), cutStatus);
+		assert.equal(await take(uncut, "live-uncut", unread), uncutStatus);
+		observation?.detach();
+		await booted.stopping!();
 		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
 	});
 
