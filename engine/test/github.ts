@@ -4184,7 +4184,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const between = await newTask(), cut = { task: between, seed: "pause-between", op: "block", args: { text: "Cut" } };
 			out = await pauses([{ ...cut, deny: 5 }, cut, cut]);
 			assert.deepEqual(out, [
-				{ refused: `${lead} ${partial}`, seen: checks(5), staged: 0, receipt: null },
+				{ refused: partial, seen: checks(5), staged: 0, receipt: null },
 				{ id: 7, state: "blocked", holder: "worker-b", notes: [["agent", "Cut"]], seen: [...checks(5), applied("in_progress", "blocked", 1)], staged: 1, receipt: receipt("blocked", 1) },
 				{ id: 7, state: "blocked", holder: "worker-b", notes: [["agent", "Cut"]], seen: checks(1), staged: 0, receipt: receipt("blocked", 1) }]);
 			assert.deepEqual([sent(from), looks(from)], [[commented(reason("pause-between", "Cut", "Blocked")), labelled(["blocked"], ["in progress"])], []], "the reason GitHub answered is not looked for again");
@@ -4195,7 +4195,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const lost = await newTask(), unsure = { task: lost, seed: "pause-lost", args: { text: "Lost" } };
 			out = await pauses([{ ...unsure, after: { on: "edit" } }, { ...unsure, args: { text: "Other" } }, { ...unsure, args: {} }, { ...unsure, op: "block" }, unsure, unsure]);
 			assert.deepEqual([out[0]!.seen, out[0]!.staged, out[0]!.receipt], [checks(6), 0, null]);
-			assert.match(String(out[0]!.refused), new RegExp(`the answer was lost ${partial}$`));
+			assert.equal(out[0]!.refused, partial, "gh's words stay out of a partial answer");
 			assert.deepEqual(out.slice(1, 4).map(({ seen, staged }) => [seen, staged]), [[checks(2), 0], [checks(1), 0], [checks(1), 0]], "a step asked otherwise stops before any write");
 			for (const [at, what] of [[1, "commenting on"], [2, "commenting on"], [3, "labelling"]] as const) assert.match(String(out[at]!.refused), unconfirmed(what));
 			assert.deepEqual(out.slice(4), [
@@ -4214,6 +4214,16 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(out.map(({ seen, staged }) => [seen, staged]), [[checks(4), 0], [checks(1), 0], [[...checks(3), applied("in_progress", "waiting", 0)], 1]]);
 			assert.deepEqual([sent(from), commentsOf()], [[labelled(["waiting"], ["in progress"])], [took]], "no reason posted after the state");
 			step("a reason first given once the state's change is claimed stops unconfirmed before any read or post; without it the call stages its change once");
+
+			from = calls().length;
+			reset();
+			const unstaged = await newTask(), staging = { task: unstaged, seed: "pause-staging", args: { text: "Staged later" } };
+			out = await pauses([{ ...staging, failApplied: true }, staging]);
+			assert.deepEqual(out, [
+				{ refused: "GitHub took the reason and the change of state on #7, but pi² could not record it. Check the issue before trying again.", seen: [...checks(7), applied("in_progress", "waiting", 1)], staged: 0, receipt: null },
+				{ id: 7, state: "waiting", holder: "worker-b", notes: [["agent", "Staged later"]], seen: [...checks(3), applied("in_progress", "waiting", 1)], staged: 1, receipt: receipt("waiting", 1) }]);
+			assert.deepEqual([sent(from), looks(from)], [[commented(reason("pause-staging", "Staged later")), labelled(["waiting"], ["in progress"])], []], "nothing sent again");
+			step("a staging that fails after GitHub took both steps answers in fixed words alone, none of the owner's; run again, the call stages from its record and sends nothing");
 
 			from = calls().length;
 			reset();

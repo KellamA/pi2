@@ -1555,24 +1555,33 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 		if (touched || changed || labelled.claimed) await readCheckedSoon(site);
 		return copy(item);
 	} catch (error) {
-		throw pausedPartly(error, id, { touched, posted, claimed: labelled.claimed, changed });
+		throw pausedPartly(error, site.target.list, id, { touched, posted, claimed: labelled.claimed, changed });
 	}
 }
 
 /**
- * A refusal after GitHub may hold part of a wait or a block, told so in fixed words; one before any of it, or one that
- * says itself that pi² could not tell, as it is.
+ * A refusal after GitHub may hold part of a wait or a block, told so in fixed words, as a new error: the one given is
+ * never changed, and none of its words reach the answer but pi²'s own. A list bound otherwise stays that refusal of
+ * this list, and a write pi² could not tell stays unconfirmed, each with the words after its own; anything else (the
+ * owner's staging, gh, a check) gives the fixed words alone. One before any of it, or one that says itself that pi²
+ * could not tell with nothing confirmed, is passed on as it is.
  */
-function pausedPartly(error: unknown, id: number, { touched, posted, claimed, changed }: { touched: boolean; posted: boolean; claimed: boolean; changed: boolean }): unknown {
+function pausedPartly(error: unknown, list: string, id: number, { touched, posted, claimed, changed }: { touched: boolean; posted: boolean; claimed: boolean; changed: boolean }): unknown {
 	if (!changed && !posted && (error instanceof UnknownWrite || (!touched && !claimed))) return error;
 	const may = touched && claimed ? "the reason and the change of state" : touched ? "the reason" : "the change of state";
 	const words = changed
 		? `GitHub took ${posted ? "the reason and " : ""}the change of state on #${id}, but pi² could not record it.`
 		: posted ? `GitHub took the reason on #${id}, and its state may not have changed.` : `GitHub may have taken ${may} on #${id} already.`;
 	const said = `${words} Check the issue before trying again.`;
-	if (!(error instanceof Error)) return new Error(said);
-	error.message = `${error.message} ${said}`;
-	return error;
+	if (error instanceof GithubListRefusal) {
+		const refusal = new GithubListRefusal(list);
+		refusal.message = `${refusal.message} ${said}`;
+		return refusal;
+	}
+	// Its words are pi²'s own (`unknownWords`), made where the write was in doubt.
+	if (error instanceof UnknownWrite) return new UnknownWrite(`${error.message} ${said}`, { cause: error });
+	// No cause either: what failed stays out of the answer and of anything that reads it.
+	return new Error(said);
 }
 
 /**
