@@ -94,7 +94,21 @@ type NeedOrigin = {
 	forPerson?: true;
 	submissionId?: number;
 	news?: { recipient: string; quote?: true };
+	/** Only on a card of the nine person-only kinds, and only as its owner gave it to `putTeamNeed` (15.4). */
+	card?: CardOrigin;
 };
+/**
+ * Who a card of the nine person-only kinds (15.4) came from: the exact project and team it is for, and the person, or
+ * the agent and the conversation that proposed it. Never read from the card's payload or display frame; a card without
+ * one is unresolved, and #1384's model reads leave it out. Not sent, counted or shown anywhere.
+ */
+type CardOrigin = { projectId: string; team: string; by: { person: true } | { agentId: string; conversationId: number } };
+/**
+ * What a card's owner gives `putTeamNeed`: the origin, or `proposal`, the id of the waiting proposed lead or change a
+ * plan's item comes from, whose stored origin the item takes as it is (never the plan's requester). A proposal that is
+ * no longer waiting, or has none, leaves the item unresolved.
+ */
+export type TeamCardOrigin = CardOrigin | { proposal: string };
 export type NeedsDoc = {
 	items: Record<string, StoredNeed>;
 	next: number;
@@ -250,6 +264,9 @@ const KINDS: readonly BuiltinNeedKind[] = ["approval", "question", "decision", "
 const PERSON_ONLY_KINDS: ReadonlySet<string> = new Set([
 	"teamLead", "teamSettings", "teamPlanItem", "commandCheck", "toolCheck", "workWake", "lookOver", "teamRemoval", "teamRule",
 ]);
+// The proposals whose plans' items inherit their origin, and the kinds of card a plan puts (15.4, 15.7).
+const PROPOSAL_KINDS: ReadonlySet<string> = new Set(["teamLead", "teamSettings"]);
+const PLAN_KINDS: ReadonlySet<string> = new Set(["teamPlanItem", "commandCheck", "toolCheck", "workWake"]);
 const DECISIONS: readonly ApprovalAnswer[] = ["once", "always", "rule", "deny"];
 /** How each kind is named in a refusal. */
 const NAMED: Record<BuiltinNeedKind, string> & Partial<Record<RegisteredKind, string>> = {
@@ -330,11 +347,64 @@ export function putNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<AnySto
 	return insertNeed(tx, given);
 }
 
-/** Unwired Teams producers opt in here, without stamping needs_you provenance. */
+/**
+ * Unwired Teams producers opt in here, without stamping needs_you provenance. `origin`, a card of the nine person-only
+ * kinds only, is kept privately with a new card; a card found again for its call keeps what it was put with.
+ */
 export function putTeamNeed(tx: Tx, given: NeedToPut<StoredNeed>): Promise<StoredNeed>;
-export function putTeamNeed(tx: Tx, given: NeedToPut<RegisteredStoredNeed>): Promise<RegisteredStoredNeed>;
-export function putTeamNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<AnyStoredNeed> {
-	return insertNeed(tx, given, recordNeedNews);
+export function putTeamNeed(tx: Tx, given: NeedToPut<RegisteredStoredNeed>, origin?: TeamCardOrigin): Promise<RegisteredStoredNeed>;
+export function putTeamNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, origin?: TeamCardOrigin): Promise<AnyStoredNeed> {
+	return insertNeed(tx, given, recordNeedNews, undefined, origin === undefined ? undefined : checkedCardOrigin(given, origin));
+}
+
+const BAD_ORIGIN = "This card's origin is not valid.";
+const isId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 200;
+const hasExactly = (value: unknown, keys: readonly string[]): value is Record<string, unknown> =>
+	isObject(value) && Object.keys(value).sort().join("\n") === [...keys].sort().join("\n");
+
+/** The origin's form, copied to plain scalars: no other field is kept, and nothing of what is wrong is echoed. */
+function checkedCardOrigin(given: { kind: string; projectId: string }, origin: unknown): TeamCardOrigin {
+	if (!PERSON_ONLY_KINDS.has(given.kind)) throw new Error(BAD_ORIGIN);
+	if (hasExactly(origin, ["proposal"])) {
+		if (!PLAN_KINDS.has(given.kind) || !isId(origin.proposal)) throw new Error(BAD_ORIGIN);
+		return { proposal: origin.proposal };
+	}
+	const card = hasExactly(origin, ["projectId", "team", "by"]) ? copiedCardOrigin(origin) : undefined;
+	if (card === undefined || card.projectId !== given.projectId) throw new Error(BAD_ORIGIN);
+	return card;
+}
+
+function copiedCardOrigin(origin: Record<string, unknown>): CardOrigin | undefined {
+	const { projectId, team, by } = origin;
+	if (!isId(projectId) || !isId(team)) return;
+	if (hasExactly(by, ["person"]) && by.person === true) return { projectId, team, by: { person: true } };
+	if (hasExactly(by, ["agentId", "conversationId"]) && isId(by.agentId) && Number.isSafeInteger(by.conversationId) && (by.conversationId as number) > 0) {
+		return { projectId, team, by: { agentId: by.agentId, conversationId: by.conversationId as number } };
+	}
+}
+
+/**
+ * A new card's origin, as committed in `tx`: one given is checked against the records (its team live in its project, its
+ * agent's conversation in that project and run as that agent), and refused if it does not fit; an inherited one is the
+ * waiting proposal's own, or none.
+ */
+async function cardOriginIn(tx: Tx, doc: NeedsDoc, projectId: string, origin: TeamCardOrigin): Promise<CardOrigin | undefined> {
+	if ("proposal" in origin) {
+		const source = Object.hasOwn(doc.registeredItems ?? {}, origin.proposal) ? doc.registeredItems![origin.proposal] : undefined;
+		if (source === undefined || !PROPOSAL_KINDS.has(source.kind) || source.projectId !== projectId || !Object.hasOwn(doc.origins ?? {}, source.id)) return;
+		const inherited = doc.origins![source.id]!.card;
+		return inherited === undefined || inherited.projectId !== projectId ? undefined : copiedCardOrigin(detached(inherited));
+	}
+	if (origin.team !== projectId) {
+		const team = await storedTeamIn(tx, origin.team);
+		if (team?.projectId !== projectId || team.removedAt !== undefined) throw new Error(BAD_ORIGIN);
+	}
+	if ("agentId" in origin.by) {
+		const { conversations } = await tx.doc(Library), key = String(origin.by.conversationId);
+		const meta = Object.hasOwn(conversations, key) ? conversations[key] : undefined;
+		if (meta?.projectId !== projectId || runsAs(meta, (await tx.doc(Agents)).agents) !== origin.by.agentId) throw new Error(BAD_ORIGIN);
+	}
+	return origin;
 }
 
 /**
@@ -348,7 +418,7 @@ export async function putAskedDecision(tx: Tx, given: NeedToPut<Extract<StoredNe
 	return (await insertNeed(tx, given, undefined, { forPerson: false, taskId })) as StoredNeed;
 }
 
-async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: typeof recordNeedNews, ask?: { forPerson: boolean; taskId: TaskId }): Promise<AnyStoredNeed> {
+async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: typeof recordNeedNews, ask?: { forPerson: boolean; taskId: TaskId }, origin?: TeamCardOrigin): Promise<AnyStoredNeed> {
 	const doc = await needsIn(tx);
 	const registered = registeredKinds.has(given.kind);
 	if (!registered && !isBuiltinStoredKind(given.kind)) throw new Error("This need kind is not registered");
@@ -364,6 +434,8 @@ async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: type
 	}
 	const project = (await tx.doc(Projects)).projects[given.projectId];
 	if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${given.projectId}`);
+	// Only for a new card, after the call's earlier one is returned as it was: never added to or changed on one waiting.
+	const card = origin === undefined ? undefined : await cardOriginIn(tx, doc, given.projectId, origin);
 	const need = { ...given, id: `n${doc.next}`, createdAt: given.createdAt ?? Date.now() } as AnyStoredNeed;
 	doc.next += 1;
 	// Assign the first card with the bucket; a durable draft copies the object assigned to it.
@@ -371,6 +443,11 @@ async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: type
 	else {
 		const items: Record<string, AnyStoredNeed> = registered ? doc.registeredItems! : doc.items;
 		items[need.id] = need;
+	}
+	if (card !== undefined) {
+		// A new id has no origin yet; assign the first entry with the bucket, as below.
+		if (doc.origins === undefined) doc.origins = { [need.id]: { card } };
+		else doc.origins[need.id] = { card };
 	}
 	if (placed !== undefined) await placed(tx, doc, need, ask === undefined ? undefined : { forPerson: ask.forPerson, submissionId });
 	// Flat, or Teams off for the project: the run alone, which grants no lead authority (no `asked`).

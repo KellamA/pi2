@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -537,6 +537,18 @@ assert.throws(() => defineNeedKind(TEST_KIND, replacement), { message: `Need kin
 assert.doesNotThrow(() => checkAnswer(answer), "the first check still accepts");
 assert.throws(() => checkAnswer({ kind: TEST_KIND, allow: "replacement" }), { message: "The answer to a test card is not in the right form." });
 step("registration rejects built-in kinds and duplicates; a rejected replacement changes neither the name nor the check");
+
+// Fixtures stand in for the nine person-only kinds' owners, which are not wired here: each defined once, by the first
+// test to need it, with the test card's projection and an answer of its own kind.
+const personOnlyDefined = new Set<string>();
+function definePersonOnlyKind(kind: string): string {
+	const named = `a ${kind} fixture`;
+	if (personOnlyDefined.has(kind)) return named;
+	defineNeedKind(kind as typeof TEST_KIND, { ...definition, named,
+		check: (input): input is typeof answer => input.kind === kind && typeof input.allow === "boolean" && Object.keys(input).length === 2 });
+	personOnlyDefined.add(kind);
+	return named;
+}
 
 const card = await harness.commit(async (tx) => Object.assign(await putNeed(tx, given), { provenance: "engine-only" }));
 assert.deepEqual(await harness.commit((tx) => putNeed(tx, given)), card, "registered puts also replay by call id");
@@ -1549,8 +1561,7 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 			doc.registeredItems = {};
 			const cards = [];
 			for (const kind of personOnlyKinds) {
-				const named = `a ${kind} fixture`;
-				defineNeedKind(kind as typeof TEST_KIND, { ...definition, named });
+				const named = definePersonOnlyKind(kind);
 				cards.push({ id: (await put({ kind, data })).id, reason: `is ${named}` });
 			}
 			for (const [fields, reason] of [
@@ -2645,4 +2656,126 @@ await test("a worker's flat needs_you keeps its exact asking run privately, in S
 	assert.deepEqual((await stored()).origins, { [again]: { submissionId: 904 } }, "withdrawn and taken cards leave no run behind");
 	await commit((tx) => withdrawNeed(tx, again));
 	assert.equal((await stored()).origins, undefined);
+}));
+
+// The origin of a card of the nine person-only kinds (15.4) is the engine's own, given only by the card's owner through
+// `putTeamNeed`, never read from the card's payload or frame. It is kept privately with a new card, exactly as given or
+// as the waiting proposal a plan's item comes from has it, and goes with the card. Nothing sent or shown changes.
+await test("a person-only card's private origin, in SQLite: given by its owner alone, kept as put, gone with its card", () => withWakeStore(async ({ commit, read, restart }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const stored = async () => (await read().snapshot(Needs, ctx)) as unknown as NeedsDoc;
+	const ids = await commit(projectIn);
+	await commit(async (tx) => {
+		await putTeam(tx, teamFixture(ids));
+		await putTeam(tx, otherTeamFixture(ids));
+	});
+	await commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[otherTeam]!.removedAt = 5; });
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	const sent: unknown[] = [], logged: unknown[] = [];
+	const boot = async () => {
+		const library = (await read().snapshot(Library, ctx))!;
+		const agents = (await read().snapshot(Agents, ctx))!.agents;
+		const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+		const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents,
+			broadcast(...given: unknown[]) { sent.push(given); }, log(...given: unknown[]) { logged.push(given); } } as unknown as Engine;
+		await projects(host, engine).start!();
+		await needs(host, engine).start!();
+	};
+	await boot();
+	// The frame names the top's conversation, and the payload a proposer of its own: neither is the origin.
+	const payload = { label: "Card", internal: "payload", proposer: { team: otherTeam, agentId: "payload-agent", conversationId: ids.other } };
+	const card = (kind: string, more: object = {}) => ({ kind, projectId, conversationId: ids.root, callId: null, createdAt: 60, data: payload, ...more }) as never;
+	const put = (given: never, origin?: TeamCardOrigin) => commit(async (tx) => JSON.parse(JSON.stringify(await putTeamNeed(tx, given, origin))) as { id: string });
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	const fromPerson: TeamCardOrigin = { projectId, team: projectId, by: { person: true } };
+
+	const led = await put(card("teamLead", { callId: "lead-call" }), fromLead);
+	const plain = await put(card("teamLead", { callId: "plain-call" }));
+	const removal = await put(card("teamRemoval"), fromPerson);
+	let doc = await stored();
+	assert.deepEqual(doc.origins, { [led.id]: { card: fromLead }, [removal.id]: { card: fromPerson } },
+		"as given, beside a frame and payload that say otherwise; a card put without one has none");
+	assert.deepEqual(doc.registeredItems?.[led.id], { ...(card("teamLead", { callId: "lead-call" }) as object), id: led.id }, "the card itself is as given");
+	step("an owner's origin is kept privately as given, never taken from the card's frame or payload");
+
+	const refused = { message: "This card's origin is not valid." };
+	const { by: _by, ...leadTarget } = fromLead;
+	for (const [kind, origin] of [
+		["testCard", fromLead], ["question", fromLead],
+		["teamLead", { ...fromLead, name: "extra" }], ["teamLead", leadTarget], ["teamLead", null],
+		["teamLead", { ...fromLead, by: { agentId: lead, conversationId: ids.current, agentName: "extra" } }],
+		["teamLead", { ...fromLead, by: { person: true, agentId: lead, conversationId: ids.current } }],
+		["teamLead", { ...fromLead, by: { person: false } }], ["teamLead", { ...fromLead, by: {} }],
+		["teamLead", { ...fromLead, projectId: "p-elsewhere" }], ["teamLead", { ...fromLead, team: "" }],
+		["teamLead", { ...fromLead, team: "t-unknown" }], ["teamLead", { ...fromLead, team: otherTeam }],
+		["teamLead", { ...fromLead, by: { agentId: lead, conversationId: ids.root } }],
+		["teamLead", { ...fromLead, by: { agentId: lead, conversationId: 99_999 } }],
+		["teamLead", { ...fromLead, by: { agentId: lead, conversationId: String(ids.current) } }],
+		["teamLead", { ...fromLead, by: { agentId: lead, conversationId: ids.current + 0.5 } }],
+		["teamLead", { proposal: led.id }], ["teamRule", { proposal: led.id }],
+		["teamPlanItem", { proposal: led.id, projectId }], ["teamPlanItem", { proposal: "" }],
+	] as const) {
+		const given = kind === "question" ? { kind, projectId, conversationId: ids.root, callId: null, question: "Asked?" } : card(kind);
+		await assert.rejects(put(given as never, origin as never), refused, `${kind}: ${JSON.stringify(origin)}`);
+	}
+	await assert.rejects(commit(async (tx) => {
+		await putTeamNeed(tx, card("teamRule"), fromLead);
+		throw new Error("rolled back");
+	}), { message: "rolled back" });
+	assert.deepEqual(await stored(), doc, "a refused or rolled-back put leaves no card, no origin and no id taken");
+	step("only the nine kinds take an origin, in its exact form and fitting the records; refused or rolled back, nothing stays");
+
+	assert.deepEqual(await put(card("teamLead", { callId: "lead-call" }), fromPerson), led);
+	assert.deepEqual(await put(card("teamLead", { callId: "lead-call" }), { ...fromLead, team: otherTeam }), led);
+	assert.deepEqual(await put(card("teamLead", { callId: "plain-call" }), fromLead), plain);
+	assert.deepEqual(await stored(), doc, "the call's card is found again as it was: no origin changed or added later");
+	await restart();
+	await boot();
+	assert.deepEqual((await stored()).origins, doc.origins, "kept through a reopen");
+	assert.deepEqual(await put(card("teamLead", { callId: "plain-call" }), fromLead), plain, "and still not added after it");
+	step("a repeated put returns its card without changing or adding its origin, before and after a reopen");
+
+	const item = await put(card("teamPlanItem", { conversationId: ids.other }), { proposal: led.id });
+	const check = await put(card("commandCheck"), { proposal: led.id });
+	const fromPlain = await put(card("teamPlanItem"), { proposal: plain.id });
+	const fromRemoval = await put(card("workWake"), { proposal: removal.id });
+	const fromItem = await put(card("toolCheck"), { proposal: item.id });
+	const fromNothing = await put(card("teamPlanItem"), { proposal: "n999" });
+	doc = await stored();
+	assert.deepEqual(doc.origins?.[item.id], { card: fromLead }, "a plan's item takes its proposal's origin, not its requester's or its frame's");
+	assert.deepEqual(doc.origins?.[check.id], { card: fromLead });
+	for (const unresolved of [fromPlain, fromRemoval, fromItem, fromNothing]) assert.equal(doc.origins?.[unresolved.id], undefined);
+	await commit((tx) => withdrawNeed(tx, led.id).then(() => undefined));
+	doc = await stored();
+	assert.equal(doc.origins?.[led.id], undefined, "a withdrawn card's origin goes with it");
+	assert.deepEqual(doc.origins?.[item.id], { card: fromLead }, "an item keeps the origin it took");
+	const late = await put(card("teamPlanItem"), { proposal: led.id });
+	assert.equal((await stored()).origins?.[late.id], undefined, "a proposal no longer waiting gives none");
+	step("a plan's items inherit only a waiting proposal's own origin; else they stay unresolved");
+
+	let keep = true;
+	onAnswer("teamRemoval" as never, async (_tx, taken: object) => {
+		assert.equal(JSON.stringify(taken).includes(lead), false, "the handler's card carries no origin");
+		return keep ? { keep: true } : undefined;
+	});
+	await claim(removal.id, { kind: "teamRemoval", allow: true } as never);
+	assert.deepEqual((await stored()).origins?.[removal.id], { card: fromPerson }, "a kept card keeps its origin");
+	keep = false;
+	await claim(removal.id, { kind: "teamRemoval", allow: true } as never);
+	assert.equal((await stored()).origins?.[removal.id], undefined, "a taken card's origin goes with it");
+	await restart();
+	await boot();
+	assert.deepEqual(Object.keys((await stored()).origins ?? {}).sort(), [item.id, check.id].sort());
+	step("a claim takes a card's origin with it, and keeps it on a kept card");
+
+	const twins = await commit(async (tx) => JSON.parse(JSON.stringify([
+		await putTeamNeed(tx, card("teamRule", { createdAt: 70 }), fromLead),
+		await putTeamNeed(tx, card("teamRule", { createdAt: 70 })),
+	])) as { id: string }[]);
+	await until("both twins read back", () => twins.every(({ id }) => registeredNeedItems().some((row) => row.id === id)));
+	const [withOrigin, without] = twins.map(({ id }) => registeredNeedItems().find((row) => row.id === id)!);
+	assert.deepEqual({ ...withOrigin, id: "" }, { ...without, id: "" }, "a card with an origin is sent exactly as one without");
+	const wire = JSON.stringify([registeredNeedItems(), needItems(), sent, logged]);
+	assert.doesNotMatch(wire, new RegExp(`${lead}|${team}|origins|"card"|"by"|"person"`));
+	step("no projection, event or log carries an origin");
 }));
