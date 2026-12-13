@@ -473,6 +473,8 @@ type Report = {
 	work: number | null;
 	/** Null while the run goes on. */
 	ended: { at: number; outcome: "answered" | "failed" | "stopped" } | null;
+	/** Prepared report text kept internally while the batch waits; its watch stays in place until the report is queued or no longer needs a wake. */
+	pending?: Arrived;
 	/**
 	 * Null until it is delivered: given to the orchestrator once, by exactly one of these, in the commit that gives it.
 	 * `wake`: a wake carried it. `wait`: `delegate` waiting for it, or `sub_chats` with `wait`, returned it. `read`:
@@ -501,10 +503,14 @@ batch?: string;
 3. `reports` `read` takes it: delivered by `read`.
 4. When the run ends and no wait is asking, its watch's `wake` (or the project's setting: on is `each`, off is `never`) decides:
    - `each`: it wakes the orchestrator's current conversation, as a wake does today; delivered by `wake` in the commit that submits the wake.
-   - `all`: nothing until every run of the batch has ended; then one wake gives every report of the batch not delivered yet, oldest first.
+   - `all`: nothing until every run still in the batch has ended; then a wake gives the batch's finished reports that are still watched and not yet delivered, oldest first.
    - `failure`: an answered run wakes nobody. The first run that failed or was stopped wakes the orchestrator with its report, and with the batch's reports that ended before it; the batch's later runs wake nobody.
    - `never`: it wakes nobody.
 5. A report that woke nobody stays undelivered: the next catch-up names it in one line ([6.4](#64-the-catch-up-and-the-state-block)), and its text comes with `reports` (`read`).
+
+If changing or cancelling a wake takes a run out of a waiting batch, pi² checks the old batch again. Undo restores the previous wake choice for runs still being watched and also checks any batch they leave. Finished reports that still qualify can be queued without waiting for the run that left to finish or for pi² to restart. For example, an `all` batch can wake once all the remaining runs have finished, but cancelling a wake does not count as a failure in a `failure` batch.
+
+If you update pi² while a batch from an older version is still waiting, its already finished reports that no longer have watches won't be included in the automatic wake. They still show in catch-up and can be read with `reports` (`read`).
 
 A wake is queued, held (the budget, the hourly cap, the person's Stop) or delayed exactly as [wakes.md](wakes.md) says; a report in a wake not yet submitted is not delivered, and a `read` or a wait that comes first takes it instead, so it is never given twice. Past a project limit, a report wakes nobody ([8.3](#83-limits-and-the-one-admission-check)): it stays undelivered until the orchestrator's next turn or a `read`.
 
