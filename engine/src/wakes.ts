@@ -887,6 +887,13 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 /**
  * Give what arrived for worker `id` to its run going now, as the next input it reads (a steer), with the line of news
  * for the orchestrator, in one commit. Throws `ConversationIdle` when no run is going, having written nothing.
+ *
+ * The person's answers to what the worker put under Needs you (`relay`; needs.ts) are the only arrivals a worker gets,
+ * since nothing watches a sub-chat and every other producer wakes a conversation of its own. Such a steer is bound to
+ * the run that accepts it (`boundToRun`, scripts/patch-inputs.ts, #1621): that run takes it at a boundary within it,
+ * or it settles unanswered with no entry when the run ends first, whether it answered, failed or was stopped, so it
+ * never starts the worker again or waits for its Continue, and `followSteer` relays it. Anything else here steers as
+ * before. A run that has answered and only finishes up refuses it as idle.
  */
 async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draft: never): Promise<unknown> }, context: Context): Promise<boolean> {
 	return engine!.harness().commit(async (tx) => {
@@ -897,9 +904,10 @@ async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draf
 		const data = { items: items.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })), steered: true };
 		const { conversations } = await tx.doc(Library);
 		const gates = engine!.hasSubmitGates?.(id, tx);
+		const bound = items.every((item) => item.kind === "answer" && item.relay !== undefined) ? { boundToRun: true } : {};
 		const submission = gates && await gates && items.some(({ person }) => person !== true)
-			? await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data: { ...data, automatic: true } }, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${id}:${items[0]!.key}` } as never)
-			: await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${id}:${items[0]!.key}` } as never);
+			? await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data: { ...data, automatic: true } }, whenBusy: "steer", whenIdle: "reject", ...bound, requestId: `steer:${id}:${items[0]!.key}` } as never)
+			: await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "steer", whenIdle: "reject", ...bound, requestId: `steer:${id}:${items[0]!.key}` } as never);
 		await syncWorkForInput(tx, conv.id, conversations[String(id)]);
 		const at = Date.now();
 		doc.steered = { ...(doc.steered ?? {}), [String(submission)]: { conversationId: id, items, at } };

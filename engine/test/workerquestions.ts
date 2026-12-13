@@ -6,7 +6,9 @@
 // asks and carries on, and the answer reaches it while its run goes, steering it, with a line of news for the
 // orchestrator. A worker asks and ends, and the answer goes to the orchestrator, with whose question it was and how to
 // continue the sub-chat, and the worker is not started again. Two workers' questions answered in the other order each
-// reach the worker that asked. A question withdrawn, and one whose sub-chat is archived, leave nothing waiting.
+// reach the worker that asked. A question withdrawn, and one whose sub-chat is archived, leave nothing waiting. An
+// answer given to a run that ends before it takes it in, by answering or at its turn limit, is bound to that run
+// (#1621): it goes to the orchestrator once, and neither starts the worker again nor waits for its Continue.
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
@@ -315,6 +317,77 @@ try {
 	assert.equal(c.markers(oc, "pi² woke").length, quiet, "nobody is woken");
 	assert.ok(!c.waitingFor(oc) && !c.waitingFor(tables), "and nothing waits to be given");
 	step("a question withdrawn, and one whose sub-chat is archived before the answer, leave nothing waiting and wake nobody");
+
+	// The cases below look for their own lines only, so a report that wakes the orchestrator beside them changes nothing.
+	const steersOf = (chat: number) => readFileSync(engineLog, "utf8").split("\n").filter((line) => line.includes(`gave sub-chat ${chat} while it worked`)).length;
+
+	// ---- Two answers given to a run with one boundary left: it takes the first there, and the second ends with it (#1621)
+
+	// Steers are placed one a boundary: both wait for the step the worker is taking, the first is placed after it, and the
+	// second waits for the next boundary, which the run's answer makes its last.
+	const gr = gate();
+	const release = (await c.tools(oc, `/tools ${JSON.stringify([handOff(`/tools ${JSON.stringify([
+		{ name: "needs_you", arguments: { action: "ask", question: "Which branch?" } },
+		{ name: "needs_you", arguments: { action: "ask", question: "Which tag?" } },
+		{ name: "bash", arguments: { command: `${gr.wait}; echo built`, timeout: 600 } },
+	])}`, "Release")])}`))[0]!.details.conversationId as number;
+	const [branch, tag] = await c.until("both its questions", () => {
+		const mine = ["Which branch?", "Which tag?"].map((question) => c.needs.find((need) => need.conversationId === release && need.question === question));
+		return mine.every((need) => need !== undefined) ? mine : undefined;
+	});
+	await c.until("the worker at its step", () => c.reportOf(projectId, release)?.ended === null);
+	await c.call("needs.answer", { id: branch!.id, answer: { kind: "question", text: "main" } });
+	await c.until("the first given to its run", () => steersOf(release) === 1);
+	await c.call("needs.answer", { id: tag!.id, answer: { kind: "question", text: "v2.0" } });
+	await c.until("the second given to its run", () => steersOf(release) === 2);
+	const runOfRelease = c.reportOf(projectId, release)!.submissionId;
+	const tagged = (row: Event) => /Worker's question “Which tag\?”/.test(row.text);
+	gr.open();
+	await c.until("the run answered", () => c.reportOf(projectId, release)?.ended?.outcome === "answered");
+	await c.until("the orchestrator woken with the second", () => c.markers(oc, "pi² woke").some(tagged));
+	assert.match(
+		c.markers(oc, "pi² woke").find(tagged)!.details.wake.text,
+		new RegExp(`The person answered the question Worker asked in sub-chat ${release} “Release”: “Which tag\\?”\n\nTheir answer: v2\\.0\\.\n\nWorker's run had ended, so it has not been told\\.`),
+	);
+	await c.until("the orchestrator idle", () => c.idle(oc));
+	await c.call("conversation.open", { id: release });
+	await c.until("the worker's transcript, ended", () => c.idle(release) && c.items(release, "assistant").some((item) => /^You said: "The person answered your question “Which branch\?”/.test(item.text)));
+	assert.deepEqual(c.markers(release, "pi² told the agent").map((row) => row.text), ["pi² told the agent as it worked: the question “Which branch?” was answered"], "the run took the first in, and only the first");
+	assert.equal(c.reportOf(projectId, release)!.submissionId, runOfRelease, "the second started no run of the worker");
+	assert.equal(c.markers(oc, "pi² woke").filter(tagged).length, 1, "the orchestrator is woken with it once");
+	assert.ok(!c.waitingFor(release), "and nothing waits for the worker");
+	step("of two answers given to a run with one boundary left, it takes the first, and the second goes to the orchestrator once as the run ends");
+
+	// ---- Given to a run that fails at its turn limit before taking it in: the orchestrator gets it, Continue does not (#1621)
+
+	const limitedTemplate = (await c.call("agents.save", { agent: { name: "Limited", description: "One turn", access: "full", cwd: work, maxTurns: 1 } })).id as string;
+	const limited = (await c.call("projects.addAgent", { projectId, template: limitedTemplate })).id as string;
+	await c.until("the project's Limited", () => c.events.agents.agents.find((agent: Event) => agent.id === limited));
+	const gl = gate();
+	const ports = (await c.tools(oc, `/tools ${JSON.stringify([{ name: "delegate", arguments: { agent: "Limited", task: asks("Which port range?", gl), title: "Ports", wait: false } }])}`))[0]!.details.conversationId as number;
+	const range = await c.until("its question", () => c.needFrom(ports));
+	await c.until("the worker at its step", () => c.reportOf(projectId, ports)?.ended === null);
+	await c.call("conversation.open", { id: ports });
+	await c.call("needs.answer", { id: range.id, answer: { kind: "question", text: "9000 to 9100" } });
+	await c.until("given to its run", () => steersOf(ports) === 1);
+	const ranged = (row: Event) => /Limited's question “Which port range\?”/.test(row.text);
+	gl.open();
+	await c.until("stopped at its turn limit", () => c.idle(ports) && c.conversations.get(ports)?.state?.failure?.reason === "turn_limit");
+	await c.until("the orchestrator woken with it", () => c.markers(oc, "pi² woke").some(ranged));
+	assert.match(
+		c.markers(oc, "pi² woke").find(ranged)!.details.wake.text,
+		new RegExp(`The person answered the question Limited asked in sub-chat ${ports} “Ports”: “Which port range\\?”\n\nTheir answer: 9000 to 9100\\.\n\nLimited's run had ended, so it has not been told\\.`),
+	);
+	await c.until("the orchestrator idle", () => c.idle(oc));
+	assert.ok(!c.waitingFor(ports), "nothing waits for the worker");
+	const answered = c.items(ports, "assistant").length;
+	await c.call("continue", { id: ports });
+	await c.until("the continued run ended", () => c.idle(ports) && c.items(ports, "assistant").length > answered);
+	assert.match(c.items(ports, "assistant").at(-1)!.text, /^Done\. The tool returned: [^]*built/, "Continue goes on from the step, with no answer placed");
+	assert.equal(c.markers(ports, "pi² told the agent").length, 0, "the worker never took it in, in the failed run or its Continue");
+	assert.equal(c.markers(oc, "pi² woke").filter(ranged).length, 1, "the orchestrator is woken with it once");
+	assert.equal(steersOf(ports), 1, "steered once");
+	step("an answer given to a run that fails at its turn limit before taking it in goes to the orchestrator once, and Continue does not bring it back");
 
 	console.log("PASS");
 	passed = true;
