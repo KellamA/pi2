@@ -27,7 +27,7 @@ import { Agents, Library } from "../src/state.ts";
 import { listNow, TEAM_SWITCHES, teams, Teams, type Team } from "../src/teams.ts";
 import { type Call, type PullAction, workReceiptOf } from "../src/work.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
-import { filingOf, pullOf } from "../src/github.ts";
+import { editedIssueBody, filingOf, pullOf } from "../src/github.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
 const ghFolder = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
@@ -387,12 +387,16 @@ try {
 		step("an issue is pi²'s filing only by the create that answered its own number (#1624)");
 
 		// Which marker an edit keeps (#1624): the filing's its listing shows, by the same rule, so an edit never changes who
-		// filed it. `edited` is the flat edit's text; `prior` the rule it replaced, the first marker in the text.
+		// filed it. `edited` is the flat edit's own text (editedIssueBody), with no text for a title alone. The stand-ins
+		// of the rules it replaced rebuilt a title alone from the text as read, around the first marker (`prior`) or, at
+		// 842e42ef, around filingOf's (`rebuilt`).
 		const agentLine = /^\*From .*?, an agent of the pi² project “[^”]*”\.\*\s*\n?/;
 		const tailed = (body: string, text: string, tail: string | undefined) => `${agentLine.exec(body)?.[0] ?? ""}${text}${tail === undefined ? "" : `\n\n<!-- pi2:${tail} -->`}`;
 		const textOf = (number: number, body: string) => issueItem({ ...issue(number, []), body }, intents).text;
-		const edited = (number: number, body: string, text = textOf(number, body), from = intents) => tailed(body, text, filingOf(body, number, from).marker);
+		const edited = (number: number, body: string, text?: string, from = intents) => editedIssueBody(body, number, from, text);
 		const prior = (number: number, body: string, text = textOf(number, body)) => tailed(body, text, /<!-- pi2:([0-9a-f]{16}) -->/.exec(body)?.[1]);
+		const rebuilt = (number: number, body: string) => tailed(body, textOf(number, body), filingOf(body, number, intents).marker);
+		const count = (body: string, id: string) => body.split(`<!-- pi2:${id} -->`).length - 1;
 		const kept = (number: number, body: string, from = intents) => filingOf(body, number, from).marker;
 		const quoting = older22.replace("Text.", "Text quoting <!-- pi2:2000000000000020 --> and <!-- pi2:0123456789abcdef -->.");
 		assert.deepEqual([filer(22, quoting), kept(22, quoting)], [forge, "2000000000000022"], "a genuine filing quoting markers ahead of its own");
@@ -401,7 +405,15 @@ try {
 		assert.deepEqual([filer(22, prior(22, quoting)), filer(22, prior(22, quoting, "New."))], [person, person], "the first marker lost it, title alone too");
 		const after = `${older22}\n\n> later, quoting <!-- pi2:2000000000000020 -->`;
 		assert.deepEqual([filer(22, after), kept(22, after), filer(22, edited(22, after, "New."))], [forge, "2000000000000022", forge], "its own ahead of a quote put after it");
-		assert.deepEqual([kept(22, older22), edited(22, older22)], ["2000000000000022", older22], "its own alone, at the end, as it was");
+		assert.deepEqual([edited(22, after), count(edited(22, after), "2000000000000022"), count(edited(22, after), "2000000000000020")], [after, 1, 1], "a title alone: its own once, the quote after it kept");
+		assert.deepEqual([prior(22, after), rebuilt(22, after)].map((body) => [count(body, "2000000000000022"), count(body, "2000000000000020")]), [[2, 0], [2, 0]], "rebuilt, its own was put in twice and the quote dropped");
+		assert.deepEqual([kept(22, older22), edited(22, older22), edited(22, older22, "Text.")], ["2000000000000022", older22, older22], "its own alone, at the end, as it was, a title alone or the same text");
+		assert.deepEqual([edited(22, older22, ""), filer(22, edited(22, older22, ""))], ["*From forge, an agent of the pi² project “Widgets”.*\n\n\n\n<!-- pi2:2000000000000022 -->", forge], "a blank text is a text, as workTransition has it");
+		const home = process.env.HOME ?? "";
+		if (home.length > 1) {
+			const atHome = older22.replace("Text.", `Notes in ${home}/notes.`);
+			assert.deepEqual([edited(22, atHome), edited(22, atHome, `Moved from ${home}/notes.`)], [older22.replace("Text.", "Notes in ~/notes."), older22.replace("Text.", "Moved from ~/notes.")], "the home folder turned into ~, a title alone too");
+		}
 		// What proves nothing stays where it was and proves nothing after; nothing is moved to the end or added.
 		const outside = "Filed on GitHub, quoting <!-- pi2:2000000000000022 --> in passing.";
 		assert.deepEqual([kept(50, outside), edited(50, outside, "New."), filer(50, prior(50, outside, "New."))], [undefined, "New.", person], "filed outside pi², a quote in its text is never moved to the end");
@@ -409,6 +421,8 @@ try {
 		assert.deepEqual([kept(26, "x\n\n<!-- pi2:20000000000000ff -->"), kept(20, filed20, {}), filer(20, edited(20, filed20, "New.", {}), {})], ["20000000000000ff", "2000000000000020", person], "no record of it, or none left: left where it was, no one's");
 		assert.deepEqual([kept(25, create("2000000000000049", 25, { state: "unknown" })), kept(60, "No marker."), edited(60, "No marker.", "New.")], ["2000000000000049", undefined, "New."], "an unresolved create's left where it was; none is never one");
 		assert.deepEqual([kept(30, twice), filer(30, edited(30, twice, "New."))], [undefined, person], "records that disagree: neither is put back, and the issue stays no one's");
+		assert.deepEqual([edited(30, twice), filer(30, edited(30, twice))], [twice, person], "a title alone: both left where they were, still no one's");
+		assert.deepEqual([filer(30, prior(30, twice)), filer(30, rebuilt(30, twice)), count(prior(30, twice), "2000000000000031")], [forge, forge, 2], "rebuilt, the marker left in the text gave the other filer sole credit");
 		const disagreeing = `${twice}\n\n> quoting <!-- pi2:0123456789abcdef -->`;
 		assert.deepEqual([kept(30, disagreeing), filer(30, edited(30, disagreeing, "New."))], ["0123456789abcdef", person], "or a marker that proves nothing, at the end");
 		const agreeing = `${create("2000000000000032", 32)}\n<!-- pi2:2000000000000033 -->`;
@@ -508,7 +522,43 @@ try {
 		assert.deepEqual([texted.item.filedBy, widgets().issues[0].body], [filer, `*From Worker, an agent of the pi² project “Widgets”.*\n\nStill grey, as ${quoted} says.\n\n<!-- pi2:${own} -->`]);
 		assert.equal(said(await client.work(parent, "edit", { id: 1, title: "Make widgets blue", text: "They are grey." })).startsWith("Edited #1"), true);
 		assert.deepEqual([widgets().issues[0].body, widgets().issues[0].title], [original, "Make widgets blue"], "edited back by the orchestrator, as filed");
-		step("an edit keeps the filing's own marker after a quoted one, its title alone and its text, and the issue stays its filer's (#1624)");
+		const issueEdits = () => calls().filter(({ args }) => args[0] === "issue" && args[1] === "edit").length;
+		const edits = issueEdits();
+		assert.equal((await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue" })).item.filedBy.agentId, workerId);
+		assert.equal(issueEdits(), edits, "the same title alone: nothing written");
+
+		// A title alone leaves the text whole: the filing's own marker ahead of a quote put after it is not put in twice
+		// and the quote is not dropped, where the text rebuilt from what a person reads of it did both.
+		const later = `${original}\n\n> later, quoting ${quoted}`;
+		changeStandIn((whole) => {
+			whole.repos["example/widgets"].issues[0].body = later;
+		});
+		const laterTitled = await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue, quoted later" });
+		assert.deepEqual([laterTitled.item.filedBy, widgets().issues[0].body, issueEdits()], [filer, later, edits + 1], "a title alone after a quote put after its own: the text whole");
+
+		// Two records that disagree about who filed #1 name no one, and a title alone leaves them so (#1624): rebuilt, the
+		// marker left in what a person reads gave the Worker sole credit. The Reviewer's record is made here as no tool can.
+		const other = "0fedcba987654321";
+		await offline(async (harness) => {
+			await harness.commit(async (tx) => {
+				const entry = ((await tx.doc(Github)) as unknown as GithubDoc).projects[projectId]!;
+				entry.intents[other] = { id: other, action: "issue.create", args: { by: { kind: "agent", agentId: reviewerId, conversationId: reviewer }, title: "Make widgets blue", body: "" }, at: 1, state: "done", result: { number: 1, url: widgets().issues[0].url } };
+			}, context);
+		});
+		for (const id of [parent, worker, reviewer, localParent, localWorker]) await client.call("conversation.open", { id });
+		const disputed = `${original}\n<!-- pi2:${other} -->`;
+		changeStandIn((whole) => {
+			whole.repos["example/widgets"].issues[0].body = disputed;
+		});
+		const disputedTitled = await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue, disputed" });
+		assert.deepEqual([disputedTitled.item.filedBy, widgets().issues[0].body, issueEdits()], [{ kind: "person" }, disputed, edits + 2], "a title alone: both markers once, where they were, and no one's still");
+		const disputedTexted = await client.call("work.act", { projectId, id: 1, action: "edit", text: "They are grey." });
+		assert.deepEqual([disputedTexted.item.filedBy, widgets().issues[0].body], [{ kind: "person" }, original.replace(/\n\n<!-- pi2:[0-9a-f]{16} -->$/, "")], "a text: neither put back, no one's still");
+		changeStandIn((whole) => {
+			Object.assign(whole.repos["example/widgets"].issues[0], { body: original, title: "Make widgets blue" });
+		});
+		assert.deepEqual((await client.call("work.act", { projectId, id: 1, action: "edit", title: "Make widgets blue" })).item.filedBy, filer, "put back as filed on GitHub, the Worker's again");
+		step("an edit keeps the filing's own marker after a quoted one, its title alone and its text, and the issue stays its filer's; a title alone keeps the text whole, two filers that disagree no one's (#1624)");
 	}
 	const { items, readAt } = await client.call("work.list", { projectId });
 	assert.equal(items[0].tier, 2);
