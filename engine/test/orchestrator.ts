@@ -368,10 +368,35 @@ wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
 				await putTeam(tx, teamFixture(leads, { id, above, lead: peer, conversation: null, earlier: [], ...(id === removed ? { removedAt: 1 } : {}) }));
 			}
 		});
-		assert.equal(await commit((tx) => teamHandoffsIn(tx, current, undefined)), undefined, "preview off grants no standing");
+		const withHandoffAccess = (tx: Tx, access: (method: "hasDoc" | "doc") => void): Tx => new Proxy(tx, {
+			get(target, method) {
+				const value = Reflect.get(target, method, target);
+				if (typeof value !== "function") return value;
+				return (...args: unknown[]) => {
+					if ((method === "hasDoc" || method === "doc") && args[0] === Handoffs) access(method);
+					return Reflect.apply(value, target, args);
+				};
+			},
+		});
+		const access: string[] = [];
+		const traced = (id = current) => commit((tx) => teamHandoffsIn(withHandoffAccess(tx, (method) => access.push(method)), id));
+		assert.equal(await traced(), undefined, "preview off grants no standing");
+		assert.equal(access.length, 0, "without standing there is no presence check or document read");
 		await preview();
-		assert.deepEqual(await commit((tx) => teamHandoffsIn(tx, current, undefined)), []);
-		assert.equal(await read().snapshot(Handoffs, BACKGROUND_CONTEXT), undefined, "the empty read does not create pi2.handoffs");
+		assert.deepEqual(await traced(), []);
+		assert.deepEqual(access.splice(0), ["hasDoc"], "absence is checked without opening the document");
+		const saved = () => read().snapshot(Handoffs, BACKGROUND_CONTEXT);
+		assert.equal(await saved(), undefined, "the empty read does not create pi2.handoffs");
+
+		const staged: TeamHandoffRow = { id: "h1", from: projectId, to: team, state: "blocked", refs: [] };
+		const rollback = new Error("roll back the first hand-off");
+		await assert.rejects(commit(async (tx) => {
+			(await tx.doc(Handoffs)).handoffs[staged.id] = { ...staged, projectId, title: privateText, thread: [], createdAt: 1, updatedAt: 1, closedAt: null };
+			assert.deepEqual(await teamHandoffsIn(tx, current), [staged], "the read sees the hand-off before its first commit");
+			throw rollback;
+		}), rollback);
+		assert.deepEqual(await commit((tx) => teamHandoffsIn(tx, current)), [], "the rolled-back hand-off is no longer visible");
+		assert.equal(await saved(), undefined, "the rollback leaves no singleton behind");
 
 		const probes: WorkRef[] = [];
 		const hasRef = async (tx: Tx, ref: Readonly<WorkRef>) => {
@@ -379,7 +404,7 @@ wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
 			assert.ok(ref.list === own || ref.list === childList, "never look up a hidden, foreign, or retired list");
 			return await resolveLocalWorkItemIn(tx, ref) !== undefined;
 		};
-		const rowsIn = async (tx: Tx, id = current) => teamHandoffsIn(tx, id, await tx.doc(Handoffs), hasRef);
+		const rowsIn = (tx: Tx, id = current) => teamHandoffsIn(tx, id, hasRef);
 		const rows = (id = current) => commit((tx) => rowsIn(tx, id));
 		const task = await commit(async (tx) => {
 			const task = await tx.createTask(held, null, { ownership: { kind: "conversation" }, conversationId: root as unknown as ConversationId });
@@ -432,7 +457,6 @@ wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
 			...Array.from({ length: 34 }, (_, i): TeamHandoffRow => ({ id: `h${40 + i}`, from: team, to: otherTeam, state: "open", refs: [] })),
 		];
 		const watches = () => read().snapshot(Wakes, BACKGROUND_CONTEXT);
-		const saved = () => read().snapshot(Handoffs, BACKGROUND_CONTEXT);
 		const receipt = () => read().snapshot(TeamCallReceipts, task, BACKGROUND_CONTEXT);
 		const before = await Promise.all([saved(), watches(), receipt()]);
 		const writes: string[] = [];
@@ -441,12 +465,15 @@ wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
 			assert.deepEqual(await rows(), expected, "exact projection with no title, body, nested extra fields, or cap");
 			assert.deepEqual(probes, [{ list: childList, number: 1 }, { list: own, number: 2 }, { list: own, number: 1 }, { list: own, number: 3 }]);
 			assert.deepEqual(await rows(), expected, "unread messages still leave the same status");
-			assert.equal(await rows(root), undefined);
-			assert.equal(await rows(earlier), undefined);
-			assert.equal(await rows(9_999_999), undefined);
+			assert.deepEqual(await traced(), expected.map((row) => ({ ...row, refs: [] })), "without item proof only the statuses are read");
+			assert.deepEqual(access.splice(0), ["hasDoc", "doc"], "presence is checked before opening");
+			assert.equal(await traced(root), undefined);
+			assert.equal(await traced(earlier), undefined);
+			assert.equal(await traced(9_999_999), undefined);
 			assert.equal((await rows(other))?.some(({ id }) => id === "h1"), false);
 			watcher = team;
-			assert.deepEqual(await rows(), [], "a watcher cannot see any hand-off rows");
+			assert.deepEqual(await traced(), [], "a watcher cannot see any hand-off rows");
+			assert.equal(access.length, 0, "ineligible receivers do not check presence or read pi2.handoffs, even when it exists");
 			watcher = otherTeam;
 			assert.deepEqual(await rows(), [expected[2]], "a watcher cannot be a hand-off counterparty");
 			assert.deepEqual(await Promise.all([saved(), watches(), receipt()]), before);
@@ -457,6 +484,14 @@ wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
 		}
 		await restart();
 		assert.deepEqual(await rows(), expected, "closing and reopening SQLite does not change status");
+		for (const failed of ["hasDoc", "doc"] as const) {
+			const unreadable = new Error(`cannot ${failed} for pi2.handoffs`);
+			await assert.rejects(commit((tx) => teamHandoffsIn(withHandoffAccess(tx, (method) => {
+				access.push(method);
+				if (method === failed) throw unreadable;
+			}), current)), unreadable, "an unreadable singleton is not an empty or cached result");
+			assert.deepEqual(access.splice(0), failed === "hasDoc" ? ["hasDoc"] : ["hasDoc", "doc"]);
+		}
 		const fresh = await commit(async (tx) => {
 			await putTeam(tx, { ...otherTeamFixture(leads), above: team, list: "above" });
 			const withoutChildList = expected.map((row) => ({ ...row, refs: row.refs.filter((ref) => ref.list !== childList) }));
@@ -472,7 +507,7 @@ wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
 		assert.equal(await rows(current), undefined, "do not retarget a stale receiver");
 		assert.deepEqual(await rows(fresh), [expected[2]], "the new exact lead can read its team's hand-off");
 	});
-	step("the dormant hand-off read gives exact live status and readable refs, without delivery or document creation");
+	step("the dormant hand-off read follows SQLite and staged writes, without delivery, creation or watcher access");
 }
 
 {

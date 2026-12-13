@@ -56,7 +56,7 @@ import {
 import { projectAgentsTeam } from "./projectagents.ts";
 import { agentsTool } from "./projecttools.ts";
 import { type Report, Reports } from "./reports.ts";
-import type { HandoffsDoc } from "./teamtool.ts";
+import { Handoffs } from "./teamtool.ts";
 import {
 	activeIn,
 	deviceSees,
@@ -618,29 +618,28 @@ export async function teamWorkIn(tx: Tx, conversationId: number, source?: LocalW
 
 export type TeamHandoffRow = { id: string; from: string; to: string; state: "open" | "blocked"; refs: WorkRef[] };
 
-type HandoffStateSource = Readonly<Pick<HandoffsDoc, "handoffs">>;
 type HasWorkRefIn = (tx: Tx, ref: Readonly<WorkRef>) => Promise<boolean>;
 const teamStateId = /^t-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 /**
- * Inert status read. `source` must be from this transaction, not a prior snapshot or the app's published hand-offs.
- * The caller supplies it only when it already has the document: Tx.doc creates a missing document, and a separate
- * snapshot inside the commit can deadlock. Likewise `hasRefIn` may check only work already available to read in tx.
- * With no source there are no rows; with no item proof there are no refs. Neither read gives a hand-off or its text.
+ * Dormant status read for the exact receiving lead. A missing singleton is empty; a failed read is not a miss.
+ * `hasRefIn` may check only work already available to read in tx. Neither read gives a hand-off or its text.
  */
-export async function teamHandoffsIn(tx: Tx, conversationId: number, source: HandoffStateSource | undefined,
-	hasRefIn?: HasWorkRefIn): Promise<TeamHandoffRow[] | undefined> {
+export async function teamHandoffsIn(tx: Tx, conversationId: number, hasRefIn?: HasWorkRefIn): Promise<TeamHandoffRow[] | undefined> {
 	const site = await teamStateReceiverIn(tx, conversationId);
 	if (site === undefined) return;
 	if (site.watcher) return [];
 	const { projectId, team, lead, entry } = site;
 	const meta = (await tx.doc(Library)).conversations[conversationId];
 	if (meta === undefined || meta.chat || meta.version || meta.sideChat !== undefined) return;
-	const handoffs = stateRecord(source?.handoffs);
-	if (handoffs === undefined) return [];
-
 	const receiver = entry.teams[team];
 	if (!teamStateId.test(team) || receiver?.id !== team || receiver.conversation !== conversationId) return;
+
+	// `doc` would create an absent singleton. Both reads must use the transaction, including its staged writes.
+	if (!await tx.hasDoc(Handoffs)) return [];
+	const handoffs = stateRecord((await tx.doc(Handoffs)).handoffs);
+	if (handoffs === undefined) return;
+
 	const peers = new Map<string, boolean>();
 	const livePeer = async (id: string) => {
 		const cached = peers.get(id);
