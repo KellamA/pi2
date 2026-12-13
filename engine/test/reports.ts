@@ -22,7 +22,7 @@ import type { Engine } from "../src/features.ts";
 import { heed } from "../src/heed.ts";
 import { projectLimits, reportPastLimit } from "../src/projectlimits.ts";
 import { defaultProjectSettings, type Project, Projects, type ProjectsDoc, projects } from "../src/projects.ts";
-import { type Report, Reports, type ReportsDoc, type ReportWake, reports, settle, stageReportRun, waitForRun } from "../src/reports.ts";
+import { type Report, Reports, type ReportsDoc, type ReportWake, reportOf, reports, settle, stageReportRun, waitForRun } from "../src/reports.ts";
 import { Agents, Inbox, Library, type Meta } from "../src/state.ts";
 import type { Team, TeamsDoc } from "../src/teams.ts";
 import { wakeAdmissionIn } from "../src/wakeadmission.ts";
@@ -59,6 +59,7 @@ function step(name: string): void {
 		broadcast: () => {},
 		log: () => {},
 		agents: () => ({}),
+		library: () => ({ conversations }),
 	} as unknown as Engine;
 	const host = { inbox: new Inbox(async () => false), conversations: () => conversations, working: () => false, features: [], agent: () => ({ name: "Worker" }) } as unknown as Host;
 	await projects(host, standIn).start!();
@@ -87,6 +88,10 @@ function step(name: string): void {
 		return ({ "pi2.reports": docs.reports, "pi2.wakes": docs.wakes, "pi2.projects": docs.projects })[kind];
 	} } as never;
 	const news = () => docs.projects.news.p1 ?? [];
+	const end = (id: number, outcome: NonNullable<Report["ended"]>["outcome"]) => {
+		const row = docs.reports.projects.p1!.find((row) => row.submissionId === id)!;
+		return settle(tx, id, { by: "end", outcome, item: reportArrival(row, { failed: false, text: `run ${id}` }, 0) });
+	};
 
 	// The project's default (off): an end wakes nobody, and is news once.
 	assert.deepEqual(await settle(tx, 101, { by: "end", outcome: "answered" }), { give: false, wake: [] });
@@ -104,11 +109,12 @@ function step(name: string): void {
 		assert.equal((await settle(tx, 101, ask)).give, false, ask.by);
 	}
 	// A batch of three with all: nothing until the last has ended, then every one not given, oldest first.
-	assert.deepEqual(await settle(tx, 103, { by: "end", outcome: "failed" }), { give: false, wake: [] });
+	assert.deepEqual(await end(103, "failed"), { give: false, wake: [] });
+	assert.ok(docs.wakes.watching["delegate:103"], "an ended member keeps its watch until it has an arrival");
 	assert.equal((await settle(tx, 102, { by: "read", conversationId: 1 })).give, false, "a run going is not read");
-	assert.deepEqual(await settle(tx, 102, { by: "end", outcome: "answered" }), { give: false, wake: [] });
+	assert.deepEqual(await end(102, "answered"), { give: false, wake: [] });
 	assert.equal((await settle(tx, 102, { by: "read", conversationId: 1 })).give, true, "read meanwhile");
-	assert.deepEqual(await settle(tx, 104, { by: "end", outcome: "stopped" }), { give: false, to: 1, wake: [103, 104] });
+	assert.deepEqual(await end(104, "stopped"), { give: false, to: 1, wake: [103, 104] });
 	assert.equal(news().length, 2, "each end not delivered then is news");
 	// The wake carries them: each is given once, and its news goes.
 	assert.equal((await settle(tx, 103, { by: "wake", conversationId: 1 })).give, true);
@@ -122,9 +128,11 @@ function step(name: string): void {
 	// failure: answers wake nobody; the first failure wakes with those before it; later runs nobody.
 	docs.reports.projects.p1!.push(report(201, 11, "f"), report(202, 12, "f"), report(203, 13, "f"), report(204, 14));
 	for (const each of [watch(201, 11, "failure", "f"), watch(202, 12, "failure", "f"), watch(203, 13, "failure", "f"), watch(204, 14, "each")]) docs.wakes.watching[each.key] = each;
-	assert.deepEqual(await settle(tx, 201, { by: "end", outcome: "answered" }), { give: false, wake: [] });
-	assert.deepEqual(await settle(tx, 202, { by: "end", outcome: "failed" }), { give: false, to: 1, wake: [201, 202] });
-	assert.deepEqual(await settle(tx, 203, { by: "end", outcome: "stopped" }), { give: false, wake: [] });
+	assert.deepEqual(await end(201, "answered"), { give: false, wake: [] });
+	assert.deepEqual(await end(202, "failed"), { give: false, to: 1, wake: [201, 202] });
+	assert.deepEqual(await end(203, "stopped"), { give: false, wake: [] });
+	assert.deepEqual(docs.wakes.arrived[1]?.map((item) => item.report), [201, 202]);
+	delete docs.wakes.arrived[1];
 	// each, chosen for one run, overrides the project's switch.
 	assert.deepEqual(await settle(tx, 204, { by: "end", outcome: "answered" }), { give: false, to: 1, wake: [204] });
 	// The project's switch on: a run with no choice of its own wakes, as today.
@@ -134,26 +142,13 @@ function step(name: string): void {
 	assert.deepEqual(await settle(tx, 301, { by: "end", outcome: "answered" }), { give: false, to: 1, wake: [301] });
 	step("settle: each end, read, wait and wake decided in one place; each report given once; news added and taken away");
 
-	// Main's flat end checks the limit before queuing and leaves news; placement checks it again.
-	docs.projects.projects.p1!.settings.limits.dailySpend = 0;
-	docs.reports.projects.p1!.push(report(302, 11));
-	docs.wakes.watching["delegate:302"] = watch(302, 11, "each");
-	trace.length = 0;
-	assert.deepEqual(await settle(tx, 302, { by: "end", outcome: "answered" }), { give: false, wake: [] });
-	assert.deepEqual(trace, ["pi2.reports", "pi2.wakes", "pi2.projects", "pi2.projects"]);
-	trace.length = 0;
-	assert.deepEqual(await settle(tx, 302, { by: "wake", conversationId: 1 }), { give: false, wake: [] });
-	assert.deepEqual(trace, ["pi2.reports", "pi2.projects", "pi2.wakes", "pi2.projects"]);
-	assert.equal(docs.reports.projects.p1!.at(-1)!.delivered, null);
-	step("flat settle at a limit keeps main's document awaits and decisions");
-
 	const notes: unknown[] = [];
 	const waking = wakesFeature({ ...host, ready: new Promise(() => {}) }, {
 		...standIn, harness: () => ({
 			commit: async (fn: (value: typeof tx) => unknown) => fn(tx),
 			snapshot: async ({ definition: { kind } }: { definition: { kind: string } }) => {
 				trace.push(`snapshot ${kind}`);
-				return kind === "pi2.wakes" ? docs.wakes : undefined;
+				return kind === "pi2.wakes" ? docs.wakes : kind === "pi2.teams" ? { projects: { neighbor: {} } } : undefined;
 			},
 			conversation: async () => { trace.push("conversation"); return { submit: async (draft: unknown) => { notes.push(draft); trace.push("submit"); } }; },
 			observeCommits: () => ({ detach() {} }),
@@ -162,7 +157,24 @@ function step(name: string): void {
 	const toCancel = watch(303, 13, "all", "flat-batch");
 	docs.wakes.watching[toCancel.key] = toCancel;
 	docs.reports.projects.p1!.push(report(303, 13, "flat-batch"));
+	await reports({ ...host, ready: new Promise(() => {}) }, {
+		...standIn, harness: () => ({ snapshot: async () => ({ projects: { p1: [report(303, 13, "flat-batch")] } }), observeCommits: () => ({ detach() {} }) }),
+	} as unknown as Engine).start!();
+	assert.equal(reportOf(303)?.batch, "flat-batch", "the cancel gate sees a real flat report in the mirror");
 	await waking.start!();
+	// Main's flat end checks the limit before queuing and leaves news; placement checks it again.
+	docs.projects.projects.p1!.settings.limits.dailySpend = 0;
+	docs.reports.projects.p1!.push(report(302, 11));
+	docs.wakes.watching["delegate:302"] = watch(302, 11, "each");
+	trace.length = 0;
+	assert.deepEqual(await end(302, "answered"), { give: false, wake: [] });
+	assert.deepEqual(trace, ["pi2.reports", "pi2.wakes", "pi2.projects", "pi2.projects"]);
+	trace.length = 0;
+	assert.deepEqual(await settle(tx, 302, { by: "wake", conversationId: 1 }), { give: false, wake: [] });
+	assert.deepEqual(trace, ["pi2.reports", "pi2.projects", "pi2.wakes", "pi2.projects"]);
+	assert.equal(docs.reports.projects.p1!.at(-1)!.delivered, null);
+	step("flat settle at a limit keeps main's document awaits and decisions");
+
 	trace.length = 0;
 	assert.deepEqual(await waking.handlers!["wakes.cancel"]!({ conversationId: 1, key: toCancel.key }, undefined as never), {});
 	assert.deepEqual(trace, ["pi2.wakes", "snapshot pi2.wakes", "conversation", "submit"]);
@@ -228,6 +240,15 @@ await withWakeStore(async ({ commit, read, preview }) => {
 		assert.equal((await wakeAdmissionIn(tx, ids.current)).kind, "lead");
 		assert.equal(await reportPastLimit(tx, testProject, ids.current), true);
 		assert.equal((await settle(tx, another.submissionId, byWake(ids.current))).give, true);
+		const topRun = { ...run, submissionId: 129 };
+		(await tx.doc(AgentDoc, ids.root as unknown as ConversationId)).model = model;
+		await stageReportRun(tx, testProject, topRun);
+		assert.equal((await settle(tx, topRun.submissionId, byWake(ids.root))).refused, true, "a top row with another lead's lineage cannot be given");
+		const library = (await tx.doc(Library)).conversations;
+		library[ids.other]!.parent = ids.root;
+		assert.equal(await reportPastLimit(tx, testProject, ids.root), true);
+		assert.equal((await settle(tx, topRun.submissionId, byWake(ids.root))).give, true, "the admitted top wake also ignores the stored model");
+		library[ids.other]!.parent = ids.earlier;
 	});
 	step("an admitted tracked wake uses the next model, not the stored model, and rechecks ownership");
 	await commit(async (tx) => {
@@ -397,7 +418,7 @@ mkdirSync(work);
 mkdirSync(folder);
 /** A sub-chat's task: a command that waits for `g`, then says `word`. */
 const task = (g: { wait: string }, word: string) => `/timeout 600 ${g.wait}; echo ${word}`;
-const handOffCall = (text: string, title: string, wait = false) => ({ name: "delegate", arguments: { agent: "Worker", task: text, title, ...(wait ? {} : { wait: false }) } });
+const handOffCall = (text: string, title: string, wait = false, agent = "Worker") => ({ name: "delegate", arguments: { agent, task: text, title, ...(wait ? {} : { wait: false }) } });
 
 const boot = () => {
 	const log = openSync(engineLog, "a");
@@ -621,6 +642,7 @@ try {
 	await c().tool(oc, `/tool reports ${JSON.stringify({ action: "wake", chats: restartChats, when: "all" })}`);
 	restartGates[0]!.open();
 	await c().until("the first ended", () => c().ended(projectId, restartChats[0]!));
+	assert.ok(!Object.hasOwn(c().reportOf(projectId, restartChats[0]!)!, "pending"), "prepared text is not on the flat report event");
 	const before = c().events.reports.projects[projectId].length;
 	c().close();
 	engine.kill("SIGTERM");
@@ -675,8 +697,8 @@ try {
 	};
 	const queue = () => stored<WakesDoc>("pi2.wakes").arrived;
 	const list = (id: number) => c().tool(id, '/tool reports {"action":"list"}');
-	const prepare = async (id: number, title: string) => {
-		const result = await c().tool(id, `/tools ${JSON.stringify([handOffCall(`/ask Release ${title}?`, title)])}`);
+	const prepare = async (id: number, title: string, agent?: string) => {
+		const result = await c().tool(id, `/tools ${JSON.stringify([handOffCall(`/ask Release ${title}?`, title, false, agent)])}`);
 		assert.equal(result.isError, false, result.text);
 		const chat = result.details.conversationId as number;
 		const ask = await c().until(`question from ${title}`, () => c().events.inbox?.items.find((row: Event) => row.kind === "question" && row.conversationId === chat));
@@ -699,6 +721,8 @@ try {
 	const { id: teamed, conversation: top } = await c().call("projects.create", { folder: teamFolder });
 	const add = async (template: string) => (await c().call("projects.addAgent", { projectId: teamed, template })).id as string;
 	const leadAgent = await add(lead), workerAgent = await add(worker);
+	const topWorker = (await c().call("agents.save", { agent: { name: "Top Worker", access: "full", cwd: work } })).id as string;
+	await add(topWorker);
 	const { id: local } = await c().call("conversation.create", { agentId: leadAgent });
 	await c().call("teams.setPreview", { on: true });
 	const team = "t-00000000-0000-4000-8000-000000000001";
@@ -713,9 +737,9 @@ try {
 	await restart([oc, local, top], ["pi2.teams", teams]);
 	await c().call("projects.set", { id: teamed, settings: { wakeOnReports: true } });
 	const saved = (chat: number) => stored<ReportsDoc>("pi2.reports").projects[teamed]?.find((row) => row.conversationId === chat);
-	const held = async (chat: number, owner: number) => {
+	const held = async (chat: number, owner: number, isTop = false) => {
 		const report = await c().until(`ended report for ${chat}`, () => saved(chat)?.ended ? saved(chat) : undefined);
-		assert.equal(report.team, team);
+		assert.equal(report.team, isTop ? undefined : team);
 		assert.equal(report.delivered, null);
 		const queued = () => queue()[owner]?.filter((item) => item.report === report.submissionId);
 		await c().until(`report ${chat} held by the limit`, () => queued()?.some((item) => item.placementHold?.why === "limit"), 8_000);
@@ -880,6 +904,78 @@ try {
 			assert.equal(c().wakes(owner).length, before + 1);
 		}
 		step(`${road} of a member releases the prepared sibling without waiting for that member's end`);
+	}
+
+	const topRun = await prepare(top, "TopLimited", "Top Worker");
+	await limit(teamed, 0.01);
+	await topRun.release();
+	await held(topRun.chat, top, true);
+	assert.equal(c().wakes(top).length, 0);
+	const topList = (await list(top)).text;
+	assert.match(topList, /“TopLimited”.*; wake held by a project limit\./);
+	assert.doesNotMatch(topList, /no report wakes you now/);
+	await limit(teamed, null);
+	await verifyWake(top, 1, topRun.chat, "TopLimited");
+	step("teams-on top gets its real report once on limit clear");
+
+	const topWait = await prepare(top, "TopWait", "Top Worker");
+	await limit(teamed, 0.01);
+	await topWait.release();
+	await held(topWait.chat, top, true);
+	assert.match((await c().tool(top, `/tool sub_chats ${JSON.stringify({ action: "wait", chats: [topWait.chat] })}`)).text, /original-TopWait/);
+	assert.equal(saved(topWait.chat)!.delivered?.by, "wait");
+	await limit(teamed, null);
+	assert.equal(queue()[top], undefined);
+	assert.equal(c().wakes(top).length, 1);
+	step("a wait takes a held top report without a later wake");
+
+	for (const [id, pid, agent, suffix] of [[oc, projectId, "Worker", "Flat"], [top, teamed, "Top Worker", "Top"]] as const) {
+		await c().call("conversation.open", { id });
+		if (id === oc) {
+			assert.equal(JSON.stringify(c().reports(projectId)), JSON.stringify(JSON.parse(flatEvent).projects[projectId]));
+			assert.equal((await list(oc)).text, flatList);
+			await limit(projectId, null);
+			assert.equal(c().wakes(oc).length, 6);
+			assert.equal(queue()[oc], undefined);
+			assert.equal(c().reportOf(projectId, flat.chat)!.delivered, null);
+		}
+		const late = await prepare(id, `Late${suffix}`, agent);
+		const last = await prepare(id, `Last${suffix}`, agent);
+		await c().tool(id, `/tool reports ${JSON.stringify({ action: "wake", when: "all", chats: [late.chat, last.chat] })}`);
+		// Simulate a committed end while the text lookup has not finished. Startup must not wait for that text to queue the sibling.
+		const reports = stored<ReportsDoc>("pi2.reports");
+		const lateRow = reports.projects[pid]!.find((row) => row.conversationId === late.chat)!;
+		lateRow.ended = { at: Date.now(), outcome: "answered" };
+		await restart([id], ["pi2.reports", reports]);
+		const n = c().wakes(id).length;
+		if (id === top) await limit(teamed, 0.01);
+		await last.release();
+		const stillWatched = () => Object.values(stored<WakesDoc>("pi2.wakes").watching).some((watch) => watch.submissionId === lateRow.submissionId);
+		let recipient: number = id;
+		if (id === top) {
+			await held(last.chat, top, true);
+			recipient = (await c().call("projects.startFresh", { id: teamed })).conversation;
+			await c().call("conversation.open", { id: recipient });
+			await held(last.chat, recipient, true);
+			assert.match((await c().tool(recipient, `/tool reports ${JSON.stringify({ action: "read", chats: [last.chat] })}`)).text, /original-LastTop/);
+			assert.equal(saved(last.chat)!.delivered?.by, "read");
+			assert.equal(saved(last.chat)!.delivered?.conversationId, recipient);
+		} else assert.match(await c().woken(id, n + 1), /“LastFlat” answered/);
+		assert.ok(stillWatched(), "only the member whose text was ready could lose its watch");
+		const wakes = stored<WakesDoc>("pi2.wakes");
+		// As if recovery still had the earlier watch target. It is not authority for the teams-on retry.
+		Object.values(wakes.watching).find((watch) => watch.submissionId === lateRow.submissionId)!.conversationId = id;
+		await restart([...new Set([id, recipient])], ["pi2.wakes", wakes]);
+		await late.release();
+		if (id === top) {
+			await held(late.chat, recipient, true);
+			assert.equal(queue()[top], undefined);
+			await limit(teamed, null);
+			await verifyWake(recipient, 1, late.chat, "LateTop");
+			assert.equal(c().wakes(top).length, n);
+		} else assert.match(await c().woken(id, n + 2), /“LateFlat” answered/);
+		assert.ok(!stillWatched());
+		step(`${suffix} top: late batch member survives restart and wakes once${id === top ? " at the fresh top, without repeating the read sibling" : ""}`);
 	}
 
 	console.log("PASS");
