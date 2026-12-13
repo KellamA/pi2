@@ -381,6 +381,9 @@ export function stateText(snapshot: StateSnapshot): string {
 
 export type TeamOrdinaryNeedRow = Pick<NeedItem, "id" | "kind"> & { conversation: number };
 export type TeamNeedRow = TeamOrdinaryNeedRow | (PersonOnlyCardRow & { conversation?: never });
+export type TeamOrdinaryNeedEvidence = TeamOrdinaryNeedRow & { createdAt: number };
+export type TeamCardNeedEvidence = PersonOnlyCardRow & { createdAt: number };
+type TeamNeedReceiver = "lead" | Readonly<{ watcherConversation: number }>;
 
 /** A direct child status with both counts already proved for this receiver; a status read alone is not enough. */
 export type CountedTeamUnderRow = TeamUnderRow & { needs: number; proposals: number };
@@ -422,36 +425,74 @@ export function formatTeamWorking(rows: readonly Readonly<TeamWorkingRow>[]): st
 }
 
 const ordinaryTeamNeedKinds = new Set<string>(["approval", "question", "decision", "reach", "rule", "limit"] satisfies NeedItem["kind"][]);
+const isOrdinaryTeamNeedKind = (kind: unknown): kind is NeedItem["kind"] => typeof kind === "string" && ordinaryTeamNeedKinds.has(kind);
 
-/** Only the caller's proved, jointly ordered rows. A person-only card has no model-visible conversation (15.4). */
-export function formatTeamNeeds(
-	rows: readonly Readonly<TeamNeedRow>[] | undefined, receiver: "lead" | Readonly<{ watcherConversation: number }>,
-): string | undefined {
-	if (!Array.isArray(rows)) return;
-	if (receiver !== "lead") {
-		const own = stateRecord(receiver)?.watcherConversation;
-		if (!stateTime(own) || own === 0) return;
-		// Excluded rows must not even distinguish an empty watcher part from one with hidden cards or other needs.
-		rows = rows.filter((value) => {
+/** The caller proves scope, card eligibility and creation times, and supplies both lists uncut. A watcher needs no card list.
+ * Missing or wholly rejected evidence is not a proved empty part. Neither order evidence nor a card frame goes into a row. */
+export function projectTeamNeeds(
+	ordinary: readonly Readonly<TeamOrdinaryNeedEvidence>[] | undefined,
+	cards: readonly Readonly<TeamCardNeedEvidence>[] | undefined,
+	receiver: TeamNeedReceiver,
+): TeamNeedRow[] | undefined {
+	if (!Array.isArray(ordinary)) return;
+	const watcher = receiver !== "lead";
+	const own = watcher ? stateRecord(receiver)?.watcherConversation : undefined;
+	if (watcher && (!stateTime(own) || own === 0)) return;
+
+	const byId = new Map<string, { createdAt: number; row: TeamNeedRow } | undefined>();
+	let sawRow = false;
+	const collect = (values: readonly unknown[], card: boolean) => {
+		for (const value of values) {
 			const row = stateRecord(value);
-			return typeof row?.kind === "string" && ordinaryTeamNeedKinds.has(row.kind) && row.conversation === own;
-		});
+			const kind = row?.kind;
+			const ordinaryKind = isOrdinaryTeamNeedKind(kind);
+			const conversation = !card && ordinaryKind ? row?.conversation : undefined;
+			// Hidden rows cannot contribute even a duplicate ID or a remainder to the watcher's part.
+			if (watcher && (!ordinaryKind || conversation !== own)) continue;
+			sawRow = true;
+			const id = row?.id;
+			if (typeof id !== "string" || !/^n?[1-9][0-9]{0,15}$/u.test(id)) continue;
+			const stored = id.startsWith("n");
+			if (!Number.isSafeInteger(Number(stored ? id.slice(1) : id))) continue;
+			// Reserve the exact ID even if this row cannot be projected. A second match rules out every copy.
+			const duplicate = byId.has(id);
+			byId.set(id, undefined);
+			if (duplicate) continue;
+			let projected: TeamNeedRow;
+			if (card) {
+				if (!stored || typeof kind !== "string" || !PERSON_ONLY_KINDS.has(kind)) continue;
+				projected = { id, kind };
+			} else {
+				if (!ordinaryKind || !stateTime(conversation) || conversation === 0) continue;
+				// Inbox tasks, including blocking present decisions, have numeric IDs rather than stored n-numbers.
+				if (kind === "approval" ? stored : !stored && kind !== "question" && kind !== "decision") continue;
+				projected = { id, kind, conversation };
+			}
+			const createdAt = row?.createdAt;
+			if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) continue;
+			byId.set(id, { createdAt, row: projected });
+		}
+	};
+	if (!watcher) {
+		if (!Array.isArray(cards)) return;
+		collect(cards, true);
 	}
-	return teamStatePart(rows, "Under Needs you", (value) => {
-		const row = stateRecord(value);
-		if (row === undefined) return;
-		const { id, kind } = row;
-		if (typeof kind !== "string" || typeof id !== "string" || !/^n?[1-9][0-9]{0,15}$/u.test(id)) return;
-		const stored = id.startsWith("n");
-		if (!Number.isSafeInteger(Number(stored ? id.slice(1) : id))) return;
-		if (PERSON_ONLY_KINDS.has(kind)) return stored ? `${id} (${kind})` : undefined;
-		if (!ordinaryTeamNeedKinds.has(kind)) return;
-		// An Inbox ID is a task number, not a stored n-number. Blocking present decisions also use task numbers.
-		if (kind === "approval" ? stored : !stored && kind !== "question" && kind !== "decision") return;
-		const { conversation } = row;
-		if (!stateTime(conversation) || conversation === 0) return;
-		return `${id} (${kind}), conversation ${conversation}`;
-	});
+	collect(ordinary, false);
+	const ordered = [...byId.values()].filter((entry) => entry !== undefined);
+	if (ordered.length === 0 && sawRow) return;
+	// Match needs.ts's oldestFirst before any shared cap is applied.
+	return ordered.sort((a, b) => a.createdAt - b.createdAt || a.row.id.localeCompare(b.row.id, "en", { numeric: true })).map(({ row }) => row);
+}
+
+export function formatTeamNeeds(
+	ordinary: readonly Readonly<TeamOrdinaryNeedEvidence>[] | undefined,
+	cards: readonly Readonly<TeamCardNeedEvidence>[] | undefined,
+	receiver: TeamNeedReceiver,
+): string | undefined {
+	const rows = projectTeamNeeds(ordinary, cards, receiver);
+	if (rows === undefined) return;
+	return teamStatePart<TeamNeedRow>(rows, "Under Needs you", ({ id, kind, conversation }) =>
+		conversation === undefined ? `${id} (${kind})` : `${id} (${kind}), conversation ${conversation}`);
 }
 
 export function formatTeamReports(rows: readonly Readonly<TeamReportRow>[]): string | undefined {
