@@ -849,8 +849,8 @@ async function checkListBindingIn(tx: Tx, site: GithubListSite): Promise<GithubL
 	return current;
 }
 
-function inListBinding<T>(site: GithubListSite, apply: (current: GithubListSite, key: string) => T): Promise<T> {
-	return commit(async (tx) => apply(await checkListBindingIn(tx, site), bindingOf(site).key));
+function inListBinding<T>(site: GithubListSite, apply: (current: GithubListSite, key: string, tx: Tx) => T): Promise<T> {
+	return commit(async (tx) => apply(await checkListBindingIn(tx, site), bindingOf(site).key, tx));
 }
 
 export type GithubItemObservation = Readonly<{ projectId: string; list: string; number: number; item: ItemFound }>;
@@ -1315,7 +1315,16 @@ const OPEN_FAILED: GithubOpenRead = Object.freeze({ state: "failed" });
  * flat read or a single row since, a read that could not tell every number, or none at all is `partial`; a failed
  * read is `failed` until a later one succeeds. A binding lost or changed is refused, as `readGithubList` refuses it.
  */
-export async function readGithubOpen(site: GithubListSite): Promise<GithubOpenRead> {
+export function readGithubOpen(site: GithubListSite): Promise<GithubOpenRead> {
+	return afterOpenRead(site, (_tx, _current, open) => open);
+}
+
+/**
+ * The one coalesced read, then one commit that checks the exact binding again and judges, from the binding as it is
+ * there (never the caller's copy of the project), whether the read's observation is still the newest: `judge` runs
+ * in that same commit, so what it reads of the journal is as current as the observation it is given.
+ */
+async function afterOpenRead<T>(site: GithubListSite, judge: (tx: Tx, current: GithubListSite, open: GithubOpenRead) => T | Promise<T>): Promise<T> {
 	let failed = false;
 	try {
 		await readGithubList(site);
@@ -1323,12 +1332,75 @@ export async function readGithubOpen(site: GithubListSite): Promise<GithubOpenRe
 		if (error instanceof GithubListRefusal) throw error;
 		failed = true;
 	}
-	return inListBinding(site, ({ target, scope, repository }, key) => {
-		if (failed || checkedStates.has(key)) return OPEN_FAILED;
+	return inListBinding(site, (current, key, tx) => {
+		const { target, scope, repository } = current;
+		if (failed || checkedStates.has(key)) return judge(tx, current, OPEN_FAILED);
 		const clock = listingClocks.get(target.project.id)?.get(clockKey(repoName(repository), scope === "team" ? target.owner : undefined));
 		const kept = clock === undefined ? undefined : openCaptures.get(clock)?.get(key);
-		return kept?.open !== undefined && newestOn(clock!, kept.ordinal) ? Object.freeze({ state: "ok" as const, open: kept.open }) : OPEN_PARTIAL;
+		return judge(tx, current, kept?.open !== undefined && newestOn(clock!, kept.ordinal) ? Object.freeze({ state: "ok" as const, open: kept.open }) : OPEN_PARTIAL);
 	});
+}
+
+// ---- A checked list's open items as a work-list wake-up's snapshot (15.8, #1389), for its GitHub adapter
+//
+// Inert: nothing here registers a kind, judges a lead's reach or decides who may bind a list; the adapter that calls
+// these owns all of that, and checks its own standing in its own commits. What is given is the shape of #1389's
+// `WorkSnapshot` and nothing more. Gates left to their owners, and not claimed here:
+// - Identity is this engine's checked binding (project, owner, list id, the repository's name as GitHub spells it,
+//   folders), not GitHub's stable repository id: a repository renamed or moved under the same name is not told apart
+//   until piece 16 stores that id and this binding takes it.
+// - An opener is only pi²'s own direct create evidence (`recordedGithubAuthor`). GitHub's author association, and so
+//   "collaborator" and "outside", is not read here: that is piece 7's, and until it supplies it an item has no opener.
+// - A label's actor is never told (no reliable structured provenance is read), so it is left out, which reads as unknown.
+
+type GithubWorkAttribution = Readonly<{ recorded: "person" | "agent" }>;
+/** One open item: its kind and number, pi²'s own record of who opened it if any, and its labels' ids when asked for. */
+export type GithubWorkRow = Readonly<{ kind: "issue" | "pull"; number: number; opener?: GithubWorkAttribution; labels?: readonly Readonly<{ id: string }>[] }>;
+export type GithubWorkSnapshot = Readonly<{ state: "complete"; rows: readonly GithubWorkRow[] }> | Readonly<{ state: "partial" | "failed" }>;
+const WORK_PARTIAL: GithubWorkSnapshot = Object.freeze({ state: "partial" });
+const WORK_FAILED: GithubWorkSnapshot = Object.freeze({ state: "failed" });
+const RECORDED: Readonly<Record<"person" | "agent", GithubWorkAttribution>> = Object.freeze({ person: Object.freeze({ recorded: "person" }), agent: Object.freeze({ recorded: "agent" }) });
+
+/**
+ * An opaque digest of the checked site's exact binding, checked again in the caller's own transaction `tx` (no commit
+ * of its own): the same while the project, owner, list, repository and folders it was resolved with are, and refused
+ * with `GithubListRefusal`, as `resolveGithubListIn` refuses, once any has changed or for an object it did not make.
+ */
+export async function githubWorkSiteDigestIn(tx: Tx, site: GithubListSite): Promise<string> {
+	await checkListBindingIn(tx, site);
+	return createHash("sha256").update(JSON.stringify(["pi2.github.workSite", 1, bindingOf(site).key])).digest("hex");
+}
+
+/**
+ * What is open on a checked list, as a work-list wake-up's snapshot: from `readGithubOpen`'s one coalesced read (at most
+ * once a minute, never again to fill a gap), judged in one commit with the binding checked again there and pi²'s own
+ * committed record of who opened each item, indexed once. `failed` for a read that failed or a binding lost, changed
+ * or never checked; `partial` for an observation not whole or no longer the newest, or, with `labels`, any item whose
+ * labels could not all be told. Without `labels` no row has any. Never a title, a name, a login, an error or a path.
+ */
+export async function readGithubWorkSnapshot(site: GithubListSite, { labels }: Readonly<{ labels: boolean }>): Promise<GithubWorkSnapshot> {
+	try {
+		return await afterOpenRead(site, async (tx, current, read): Promise<GithubWorkSnapshot> => {
+			if (read.state !== "ok") return read.state === "partial" ? WORK_PARTIAL : WORK_FAILED;
+			if (labels === true && !read.open.labels) return WORK_PARTIAL;
+			// The origin from the binding checked in this commit, never from the caller's site or its project.
+			const { projectId, list } = bindingOf(current);
+			const evidence: EvidenceSite = { projectId, list, owner: current.target.owner, repository: current.repository };
+			// The committed journal, read only where the mirror has a ledger to read, so that a read never makes pi2.github.
+			const authorOf = evidenceEntries(mirror, evidence).length === 0 ? () => "unknown" as const : recordedAuthorsOf(await githubIn(tx), evidence);
+			const rows = read.open.items.map(({ kind, number, labels: ids }) => {
+				const author = authorOf(kind, number);
+				return Object.freeze({
+					kind, number,
+					...(author === "unknown" ? {} : { opener: RECORDED[author] }),
+					...(labels === true ? { labels: Object.freeze(ids!.map((id) => Object.freeze({ id }))) } : {}),
+				});
+			});
+			return Object.freeze({ state: "complete" as const, rows: Object.freeze(rows) });
+		});
+	} catch {
+		return WORK_FAILED;
+	}
 }
 
 /**
@@ -1755,26 +1827,44 @@ export type RecordedAuthor = "person" | "agent" | "unknown";
  * "unknown". Inert: it reads the document it is given and nothing else.
  */
 export function recordedGithubAuthor(doc: GithubDoc, ref: Readonly<{ projectId: string; list: string; owner: string; repository: Repository; kind: "issue" | "pull"; number: number }>): RecordedAuthor {
-	const { projectId, list, owner, repository, kind, number } = ref;
+	const { kind, number } = ref;
 	if (!Number.isSafeInteger(number) || number < 1 || (kind !== "issue" && kind !== "pull")) return "unknown";
+	return recordedAuthorsOf(doc, ref)(kind, number);
+}
+
+type EvidenceSite = Readonly<{ projectId: string; list: string; owner: string; repository: Repository }>;
+
+/** The ledgers of exactly this list, owner and repository that may hold its direct evidence. */
+function evidenceEntries(doc: GithubDoc, { projectId, list, owner, repository }: EvidenceSite): GithubEntry[] {
 	const own = <T>(records: Record<string, T> | undefined, key: string) => records !== undefined && Object.hasOwn(records, key) ? records[key] : undefined;
 	const project = own(own(doc.projects, projectId)?.checked, list);
 	const team = own(doc.lists, list);
-	const entries = [
+	return [
 		project !== undefined && `gh:${repoName(project.repository)}` === list ? project : undefined,
 		team !== undefined && team.projectId === projectId && team.owner === owner ? team : undefined,
-	].filter((entry) => entry !== undefined && sameRepository(entry.repository, repository));
+	].filter((entry): entry is GithubEntry => entry !== undefined && sameRepository(entry.repository, repository));
+}
+
+/** `recordedGithubAuthor`'s rule, with the ledgers walked once: an index to ask of any number of items afterwards. */
+function recordedAuthorsOf(doc: GithubDoc, site: EvidenceSite): (kind: "issue" | "pull", number: number) => RecordedAuthor {
+	const { projectId, list, owner, repository } = site;
 	const origin: CheckedOrigin = { projectId, list, owner };
-	const authors = new Set<RecordedAuthor>();
-	for (const entry of entries) {
-		for (const intent of Object.values(entry!.intents)) {
+	const authors = new Map<string, Set<RecordedAuthor>>();
+	for (const entry of evidenceEntries(doc, site)) {
+		for (const intent of Object.values(entry.intents)) {
 			const created = intent.created;
-			if (created === undefined || intent.state !== "done" || !sameOrigin(intent.origin, origin) || CREATED_KIND[intent.action] !== kind) continue;
-			if (created.kind !== kind || created.number !== number || (intent.result as { number?: unknown } | undefined)?.number !== number || !sameRepository(created.repository, repository)) continue;
-			if (created.author === "person" || created.author === "agent") authors.add(created.author);
+			if (created === undefined || intent.state !== "done" || !sameOrigin(intent.origin, origin) || CREATED_KIND[intent.action] !== created.kind) continue;
+			if ((intent.result as { number?: unknown } | undefined)?.number !== created.number || !sameRepository(created.repository, repository)) continue;
+			if (created.author !== "person" && created.author !== "agent") continue;
+			const key = `${created.kind} ${created.number}`;
+			const seen = authors.get(key) ?? new Set<RecordedAuthor>();
+			authors.set(key, seen.add(created.author));
 		}
 	}
-	return authors.size === 1 ? [...authors][0]! : "unknown";
+	return (kind, number) => {
+		const seen = authors.get(`${kind} ${number}`);
+		return seen?.size === 1 ? [...seen][0]! : "unknown";
+	};
 }
 
 /**
