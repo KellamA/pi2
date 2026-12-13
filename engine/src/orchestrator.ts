@@ -56,6 +56,7 @@ import {
 import { projectAgentsTeam } from "./projectagents.ts";
 import { agentsTool } from "./projecttools.ts";
 import { type Report, Reports } from "./reports.ts";
+import type { HandoffsDoc } from "./teamtool.ts";
 import {
 	activeIn,
 	deviceSees,
@@ -84,8 +85,10 @@ import {
 	teamsOnFrom,
 	topRefusalIn,
 	wireTeamsShown,
+	type WorkRef,
 } from "./teams.ts";
 import { type AgentProfile, Agents, Library, type Meta, runsAs } from "./state.ts";
+import { checkTeamWorkIn } from "./teamworkpolicy.ts";
 import { wakeTargetIn } from "./wakeadmission.ts";
 import { reloadWakes, wakeUp, Wakes } from "./wakes.ts";
 import { Work, type WorkState } from "./work.ts";
@@ -545,6 +548,87 @@ export async function teamReportsIn(tx: Tx, conversationId: number): Promise<Tea
 	}
 	return rows.sort((a, b) => a.at - b.at || a.conversation - b.conversation || a.submissionId - b.submissionId)
 		.map(({ conversation, at, outcome }) => ({ conversation, at, outcome }));
+}
+
+export type TeamHandoffRow = { id: string; from: string; to: string; state: "open" | "blocked"; refs: WorkRef[] };
+
+type HandoffStateSource = Readonly<Pick<HandoffsDoc, "handoffs">>;
+type HasWorkRefIn = (tx: Tx, ref: Readonly<WorkRef>) => Promise<boolean>;
+const stateRecord = (value: unknown): Record<string, unknown> | undefined =>
+	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+const stateTime = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const teamStateId = /^t-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/**
+ * Inert status read. `source` must be from this transaction, not a prior snapshot or the app's published hand-offs.
+ * The caller supplies it only when it already has the document: Tx.doc creates a missing document, and a separate
+ * snapshot inside the commit can deadlock. Likewise `hasRefIn` may check only work already available to read in tx.
+ * With no source there are no rows; with no item proof there are no refs. Neither read gives a hand-off or its text.
+ */
+export async function teamHandoffsIn(tx: Tx, conversationId: number, source: HandoffStateSource | undefined,
+	hasRefIn?: HasWorkRefIn): Promise<TeamHandoffRow[] | undefined> {
+	const site = await teamStateReceiverIn(tx, conversationId);
+	if (site === undefined) return;
+	if (site.watcher) return [];
+	const { projectId, team, lead, entry } = site;
+	const meta = (await tx.doc(Library)).conversations[conversationId];
+	if (meta === undefined || meta.chat || meta.version || meta.sideChat !== undefined) return;
+	const handoffs = stateRecord(source?.handoffs);
+	if (handoffs === undefined) return [];
+
+	const receiver = entry.teams[team];
+	if (!teamStateId.test(team) || receiver?.id !== team || receiver.conversation !== conversationId) return;
+	const peers = new Map<string, boolean>();
+	const livePeer = async (id: string) => {
+		const cached = peers.get(id);
+		if (cached !== undefined) return cached;
+		const live = (id === projectId || (teamStateId.test(id) && await activeIn(tx, projectId, id))) &&
+			await isWatcher(id, tx).then((watcher) => !watcher, () => false);
+		peers.set(id, live);
+		return live;
+	};
+	const readable = new Map<string, boolean>();
+	const knownRefs = new Map<string, boolean>();
+	const canShow = async (ref: WorkRef, key: string) => {
+		if (hasRefIn === undefined) return false;
+		let allowed = readable.get(ref.list);
+		if (allowed === undefined) {
+			const checked = await checkTeamWorkIn(tx, projectId, { kind: "agent", agentId: lead, conversationId }, "show", ref.list).catch(() => undefined);
+			// A saved list id is not a name or alias for some other list.
+			allowed = checked?.caller?.team === team && checked.caller.role === "lead" && checked.target.list === ref.list;
+			readable.set(ref.list, allowed);
+		}
+		if (!allowed) return false;
+		let known = knownRefs.get(key);
+		if (known === undefined) {
+			try { known = await hasRefIn(tx, { list: ref.list, number: ref.number }) === true; }
+			catch { known = false; }
+			knownRefs.set(key, known);
+		}
+		return known === true;
+	};
+	const rows: { row: TeamHandoffRow; createdAt: number }[] = [];
+	for (const [id, saved] of Object.entries(handoffs)) {
+		const handoff = stateRecord(saved);
+		if (handoff?.id !== id || !/^h[1-9][0-9]{0,14}$/u.test(id) || handoff.projectId !== projectId) continue;
+		const { from, to, state, createdAt, updatedAt, closedAt, refs } = handoff;
+		if (typeof from !== "string" || typeof to !== "string" || from === to || (state !== "open" && state !== "blocked") ||
+			!stateTime(createdAt) || !stateTime(updatedAt) || closedAt !== null || !Array.isArray(refs) ||
+			typeof handoff.title !== "string" || !Array.isArray(handoff.thread) || !handoff.thread.every((key: unknown) => typeof key === "string")) continue;
+		const peer = to === team && receiver.above === from ? from
+			: from === team && Object.hasOwn(entry.teams, to) && entry.teams[to]?.above === team ? to : undefined;
+		if (peer === undefined || !await livePeer(peer)) continue;
+
+		const shown = new Map<string, WorkRef>();
+		for (const value of refs) {
+			const ref = stateRecord(value);
+			if (typeof ref?.list !== "string" || !stateTime(ref.number) || ref.number === 0) continue;
+			const { list, number } = ref, key = JSON.stringify([list, number]);
+			if (!shown.has(key) && await canShow({ list, number }, key)) shown.set(key, { list, number });
+		}
+		rows.push({ row: { id, from, to, state, refs: [...shown.values()].sort((a, b) => a.list < b.list ? -1 : a.list > b.list ? 1 : a.number - b.number) }, createdAt });
+	}
+	return rows.sort((a, b) => a.createdAt - b.createdAt || Number(a.row.id.slice(1)) - Number(b.row.id.slice(1))).map(({ row }) => row);
 }
 
 // ---- Earlier conversations
