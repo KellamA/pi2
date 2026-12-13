@@ -84,7 +84,7 @@ let committedHandoffs: (() => Readonly<HandoffsDoc> | undefined) | undefined;
  * The transcript projections' read of the hand-offs: the document as memory adopted its newest commit, never older than
  * any entry a device is being sent (`teamTool`'s `follow`), or undefined while that cannot be shown: before the feature
  * follows the document, after it stopped, and while the document is absent. For a device's projection of an entry only,
- * never for authority; nothing registers a reader of `data.items[].team` on it yet.
+ * never for authority: a `team` result's `details` and a wake's `data.items[].team` (remote.ts's registrations).
  */
 export function publishedHandoffs(): Readonly<HandoffsDoc> | undefined {
 	return committedHandoffs?.();

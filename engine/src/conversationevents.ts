@@ -24,13 +24,13 @@ import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
 import { isLegacySideChat, modelShown, noModelWords, UNKNOWN_DEVICE_CONVERSATION } from "./sidechat.ts";
 import { agentOf, type Meta, type ModelRef } from "./state.ts";
-import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, teamWakeContext, textOf, toItem, wakeLabel, withOutsideText, withTeamWake } from "./transcript.ts";
+import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, teamWakeContext, teamWakeItems, textOf, toItem, wakeLabel, withOutsideText, withTeamWake } from "./transcript.ts";
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
 import { points, versionsAllowed } from "./versions.ts";
 import { WAKE_ENTRY } from "./wakes.ts";
 import { type OutsideCallLookup, outsideCallsReader } from "./watchers.ts";
 import { mayAnswer } from "./mayanswer.ts";
-import { withEntryContext, withoutEntryParts } from "./remote.ts";
+import { type EntryWakeContext, withEntryContext, withoutEntryParts } from "./remote.ts";
 import { setupMarkdown } from "./worktrees.ts";
 
 // What this file uses of the running engine, handed over by main.ts once it has them (`wireConversationEvents`).
@@ -247,8 +247,14 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		const raw = items.map(({ id }) => entries.get(id)!);
 		// A device's page alone: the wake each item is, proven from its committed entry and the conversation shown
 		// (`shown`, the view's own, not the feed's id), for the projection of `data.items[].team` (remote.ts), which takes
-		// it off again before anything is sent. A copy of an item that has one; every other item as it is.
-		const placed = (page: Item[]) => page.map((item, index) => withEntryContext(item, teamWakeContext(raw[index]!, shown)));
+		// it off again before anything is sent. The team items that wake gave (#1382 P7c2, `teamWakeItems`) ride inside the
+		// context as the candidates of that projection, never on the entry the page holds. A copy of an item that has one;
+		// every other item as it is.
+		const proven = (entry: EntryRecord): EntryWakeContext | undefined => {
+			const context = teamWakeContext(entry, shown);
+			return context === undefined ? undefined : { ...context, items: teamWakeItems(entry, shown) ?? [] };
+		};
+		const placed = (page: Item[]) => page.map((item, index) => withEntryContext(item, proven(raw[index]!)));
 		if (outside === undefined) return device ? placed(items) : forApp(items, raw, shown);
 		const mark = (calls?: OutsideCallLookup) => {
 			const marked = items.map((item, index) => withOutsideText(raw[index]!, item, device, calls));

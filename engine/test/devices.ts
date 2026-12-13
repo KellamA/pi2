@@ -746,7 +746,8 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	// A registration is one piece's: a slot not reserved, or one registered twice, stops the engine as remote.ts loads.
 	assert.throws(() => checkEntryParts([wireEntryPart("outsideText", () => true), wireEntryPart("outsideText", () => true)]), { message: "The transcript's slot outsideText is registered already: one piece owns it." });
 	assert.throws(() => checkEntryParts([wireEntryPart("data.items[].text" as never, () => true)]), { message: "A transcript entry has no slot data.items[].text for teams to fill." });
-	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst ENTRY_PARTS = checkEntryParts\(\[\n\twireEntryPart\("details", teamResultDetailsForDevice\),[^\n]*\n(?:\twireEntryPart\("outsideText", outsideTextForDevice\),[^\n]*\n)?(\t\/\/ [^\n]*\n)*\]\);\n/, "remote.ts's list has no unowned registrations");
+	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst ENTRY_PARTS = checkEntryParts\(\[\n\twireEntryPart\("details", teamResultDetailsForDevice\),[^\n]*\n(?:\twireEntryPart\("outsideText", outsideTextForDevice\),[^\n]*\n)?(?:\twireEntryPart\("data\.items\[\]\.team", teamWakePartForDevice\),[^\n]*\n)?(\t\/\/ [^\n]*\n)*\]\);\n/, "remote.ts's list has no unowned registrations");
+	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst teamWakePartForDevice: EntryPartForDevice = \(value, sees, wake\) => projectPagedTeamWakePart\(value, publishedHandoffs\(\), sees, wake\);\n/, "piece 12's registration is the paged projection over the followed hand-offs alone");
 	// What a registration does, through a list of this test's own: its own slot's value alone, with the lookup, before the
 	// masks; a projection that says nothing, or throws, leaves its slot out.
 	const handed: unknown[] = [];
@@ -759,36 +760,59 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	]);
 	const fields = { event: "conversation", items: withSlots() };
 	entryPartsForDevice(fields, parts);
-	assert.deepEqual(handed, [[true, "function"], (withSlots()[2] as any).data.items[0].team]);
-	assert.deepEqual(fields.items, [without[0], { ...without[1], outsideText: true }, { ...without[2], data: { items: [{ kind: "team", ref: "h1", team: { message: "m1" } }, { kind: "answer", ref: "n1" }, 7] } }, without[3]]);
+	// A team item an entry holds is never projected, registered or not (#1382 P7c2): a device's come from a proven context.
+	assert.deepEqual(handed, [[true, "function"]]);
+	assert.deepEqual(fields.items, [without[0], { ...without[1], outsideText: true }, without[2], without[3]]);
 
-	// What a device's page path proved of a wake (#1382 P7a) reaches the projection of `data.items[].team` alone, and only
-	// for the element whose ref is its value's message and one the committed wake holds; it is taken off every entry,
-	// made by this engine or not, and never sent.
+	// What a device's page path proved of a wake (#1382 P7a, P7c2) reaches the projection of `data.items[].team` alone: the
+	// candidates it carries in the context, never on the entry, each with its proof only where its ref is its part's message
+	// and one the committed wake holds; `data.items` is made of what the projection gives, in order, and only that. The
+	// context is taken off every entry, made by this engine or not, and never sent.
 	const teamPart = { message: "m5", kind: "message", from: "t-1", handoff: null, text: "a body" };
-	const wakeItem = () => ({ id: 5, kind: "marker", text: "Woken", data: { items: [
-		{ kind: "team", ref: "m5", team: { ...teamPart } }, { kind: "team", ref: "m6", team: { ...teamPart, message: "m6" } },
-		{ kind: "team", ref: "m7", team: { ...teamPart } }, { kind: "answer", ref: "m5", team: { ...teamPart } },
-	] } });
+	const wakeItem = () => ({ id: 5, kind: "marker", text: "Woken" });
+	const candidates = () => [
+		{ ref: "m5", label: "a label", ended: "ended", team: { ...teamPart } }, { ref: "m7", team: { ...teamPart } },
+		{ ref: "m8", team: { ...teamPart, message: "m8" } }, { ref: "m9", team: { ...teamPart, message: "m9" } }, { ref: "m10", team: { ...teamPart, message: "m10" } },
+	];
+	const messages = ["m5", "m7", "m8", "m9", "m10"];
 	const contexts: unknown[] = [];
-	const teamParts = checkEntryParts([wireEntryPart("data.items[].team", (_value, _sees, wake) => (contexts.push(wake), wake === undefined ? undefined : { message: wake.message }))]);
+	const teamParts = checkEntryParts([wireEntryPart("data.items[].team", (_value, _sees, wake) => {
+		contexts.push(wake);
+		if (wake?.message === "m9") throw new Error("cannot be resolved");
+		return wake === undefined || wake.message === "m8" ? undefined : { message: wake.message };
+	})]);
 	const plain = wakeItem();
 	assert.equal(withEntryContext(plain, undefined), plain, "no context: the item itself");
-	const carried = withEntryContext(plain, { conversation: 12, messages: ["m5", "m7"] });
+	const carried = withEntryContext(plain, { conversation: 12, messages, items: candidates() });
 	assert.deepEqual(plain, wakeItem(), "the item given is not changed");
+	assert.deepEqual((carried as any)["pi2.entryContext"].items[0], { ref: "m5", team: teamPart }, "each candidate's ref and team alone");
 	const contextLine = { event: "conversation.older", id: 99, items: [JSON.parse(JSON.stringify(carried))] };
 	entryPartsForDevice(contextLine, teamParts);
-	assert.deepEqual(contexts, [{ conversation: 12, message: "m5" }, undefined, undefined, undefined], "proven for the matching element alone");
-	assert.deepEqual(contextLine.items[0].data.items.map((one: any) => one.team), [{ message: "m5" }, undefined, undefined, undefined]);
-	assert.ok(!JSON.stringify(contextLine).includes("entryContext"), "the context taken off");
+	assert.deepEqual(contexts, [{ conversation: 12, message: "m5" }, { conversation: 12, message: "m8" }, { conversation: 12, message: "m9" }, { conversation: 12, message: "m10" }],
+		"proven for each matching candidate alone");
+	assert.deepEqual(contextLine.items[0], { ...wakeItem(), data: { items: [{ kind: "team", ref: "m5", team: { message: "m5" } }, { kind: "team", ref: "m10", team: { message: "m10" } }] } },
+		"only what the projection gave, in order, with nothing else of a candidate");
+	const none = { event: "conversation", id: 99, items: [JSON.parse(JSON.stringify(withEntryContext(plain, { conversation: 12, messages, items: candidates().slice(1, 4) })))] };
+	entryPartsForDevice(none, teamParts);
+	assert.deepEqual(none.items[0], wakeItem(), "none given: no data, no count, the ordinary line");
+	// An entry holding a `data` of its own keeps it, without its team slots: the candidates never replace it.
+	const holding = { event: "conversation", id: 99, items: [JSON.parse(JSON.stringify(withEntryContext({ ...plain, data: { items: [{ kind: "team", ref: "m5", team: teamPart }] } }, { conversation: 12, messages, items: candidates() })))] };
+	entryPartsForDevice(holding, teamParts);
+	assert.deepEqual(holding.items[0], { ...wakeItem(), data: { items: [{ kind: "team", ref: "m5" }] } });
+	// A candidate whose ref the wake does not hold proves nothing of the context.
+	const stray = { event: "conversation", id: 99, items: [withEntryContext(plain, { conversation: 12, messages: ["m5"], items: [{ ref: "m5", team: teamPart }, { ref: "m6", team: { ...teamPart, message: "m6" } }] })] };
 	contexts.length = 0;
-	const forged = { ...wakeItem(), "pi2.entryContext": { token: "guessed", conversation: 12, messages: ["m5"] } };
+	entryPartsForDevice(stray, teamParts);
+	assert.deepEqual([contexts, stray.items[0]], [[], wakeItem()]);
+	contexts.length = 0;
+	const forged = { ...wakeItem(), "pi2.entryContext": { token: "guessed", conversation: 12, messages: ["m5"], items: [{ ref: "m5", team: teamPart }] } };
 	const forgedLine = { event: "conversation", id: 99, items: [forged] };
 	entryPartsForDevice(forgedLine, teamParts);
-	assert.deepEqual([contexts, Object.hasOwn(forgedLine.items[0]!, "pi2.entryContext")], [[undefined, undefined, undefined, undefined], false], "a context this engine did not make proves nothing, and is taken off");
+	assert.deepEqual([contexts, forgedLine.items[0]], [[], wakeItem()], "a context this engine did not make proves nothing, and is taken off");
+	// The real registration, with no hand-offs followed in this process: absent, so nothing of the candidates is sent.
 	for (const event of ["conversation", "conversation.older"]) {
 		const sent = forDevice(JSON.stringify({ event, id: 99, items: [carried, forged] }))!;
-		assert.ok(!sent.includes("entryContext") && !sent.includes("a body"), `${event}: neither context nor the unregistered slot is sent: ${sent}`);
+		assert.ok(!sent.includes("entryContext") && !sent.includes("a body") && !sent.includes("data"), `${event}: neither context nor an unfollowed team item is sent: ${sent}`);
 	}
 	// Made only from a committed wake in the conversation shown: a parent's wake under a fork, or another version's, has none.
 	const entry = (conversationId: number, items: unknown, kind = WAKE_ENTRY) => ({ id: 3, conversationId, kind, data: { items } }) as never;
@@ -829,10 +853,13 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	assert.equal(withTeamWake(committed, plainWake, 13), plainWake);
 	assert.equal(withTeamWake(committed, { ...plainWake, id: 4 }, 12).id, 4, "only the item of that entry");
 	assert.ok(!Object.hasOwn(withTeamWake(committed, { ...plainWake, id: 4 }, 12), "data"));
-	const sentToDevice = JSON.parse(forDevice(JSON.stringify({ event: "conversation", id: 12, items: [withEntryContext(teamed, teamWakeContext(committed, 12))] }))!);
-	assert.deepEqual(sentToDevice.items[0].data.items.map((one: any) => Object.hasOwn(one, "team")), [false, false], "with the slot unregistered, a device would keep each enclosing element: the device's page carries none (P7c2)");
+	const proof = { ...teamWakeContext(committed, 12)!, items: teamWakeItems(committed, 12)! };
+	const sentToDevice = JSON.parse(forDevice(JSON.stringify({ event: "conversation", id: 12, items: [withEntryContext(teamed, proof)] }))!);
+	assert.deepEqual(sentToDevice.items[0].data.items.map((one: any) => Object.hasOwn(one, "team")), [false, false], "a team item an entry holds is never a device's: its slot is left out (P7c2)");
+	const plainToDevice = JSON.parse(forDevice(JSON.stringify({ event: "conversation.older", id: 12, items: [withEntryContext(plainWake, proof)] }))!);
+	assert.deepEqual(plainToDevice.items[0], JSON.parse(JSON.stringify(plainWake)), "no hand-offs followed: the ordinary wake line exactly");
 	step("the Mac app's wake page: only the proven team items, in the wake's order, allowlisted from the committed item with the body on it, an invalid one left out whole, never on the generic item");
-	step("a wake's context for its team slots: made from the committed wake shown, given to that slot's projection for its own matching element alone, a forged one proving nothing, and never sent");
+	step("a wake's context for its team slots: made from the committed wake shown, carrying its candidates, each given to that slot's projection with its own proof alone, only what it gives sent, a forged one proving nothing, and never sent");
 	step("transcript slots teams add: unresolved team details and unregistered slots stay off the device; none reaches an ordinary local connection; invalid or duplicate registrations stop the engine at its start");
 }
 
@@ -5517,6 +5544,16 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			const id = `m${i}`;
 			handoffs.messages[id] = { ...visibleReport, id, from: { ...from, team: gone }, at: at + i, text: "Hidden report" };
 		}
+		// What the team wake fixture below gave (#1382 P7c2), as deliverNow commits it: a message between teams the phone sees,
+		// given by a wake in the conversation shown; one from a team it does not see; one never given; one given elsewhere;
+		// one whose committed kind is not the wake's. None is a report to the person, so none is in the teams event.
+		const wakeGiven = (id: string, extra: Record<string, unknown> = {}) => ({ ...linked, id, from: { ...from, team: web }, to: shop, handoff: null,
+			kind: "message" as const, text: "Committed words, never sent", given: { by: "wake" as const, at, conversationId: outsideChat }, ...extra });
+		handoffs.messages.m777 = wakeGiven("m777");
+		handoffs.messages.m780 = wakeGiven("m780", { from: { ...from, team: gone } });
+		handoffs.messages.m781 = wakeGiven("m781", { given: null });
+		handoffs.messages.m782 = wakeGiven("m782", { given: { by: "wake", at, conversationId: outsideChat + 1000 } });
+		handoffs.messages.m783 = wakeGiven("m783", { kind: "ask" });
 		await storeTeams(stored, [wake, { ...wake, id: "u13", team: gone },
 			{ ...wake, id: "u14", kind: "work", spec: { list: `pi2:${gone}`, events: ["itemOpened"] } }], { lists: { [`pi2:${web}`]: { next: 2, items: {
 			1: { id: 1, title: "An unseen agent filed this", text: "Hidden author marker", state: "open", tier: null,
@@ -5862,11 +5899,20 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			["hidden-wake", { ...receipt, wakeup: "u14" }], ["unknown-wake", { ...receipt, wakeup: unknownWake }],
 		] as const;
 		const toolsCases = ["visible", "ordinary", "withheld"] as const;
+		const wakeTeam = (ref: string, team: Record<string, unknown> = {}, more: Record<string, unknown> = {}) =>
+			({ kind: "team", ref, label: "team item", ended: "arrived", ...more, team: { message: ref, kind: "message", from: web, handoff: null, ...team } });
+		const teamBody = `Team body as given ${key}`;
+		const unseenTeamItems = [wakeTeam("m780", { from: gone, text: "Hidden team body" }), ...["m781", "m782", "m783"].map(ref => wakeTeam(ref, { text: "Damaged team body" })),
+			wakeTeam("m784", { text: "Absent team body" })];
 		writeFileSync(transcriptFixtures, JSON.stringify({
 			wakes: [...wakeCases.map(([label, mark]) => [mark, [`Wake ${label}`, ...(label === "withheld" ? [] : ["Outside wake text"])]]),
-				// A team wake (#1382 P7a): one item whose team is its ref's, one whose is not.
-				[null, ["Team wake fixture"], [{ kind: "team", ref: "m777", label: "team item", ended: "arrived", extra: "Element not allowed", team: { message: "m777", kind: "message", from: web, handoff: null, text: "Team body as given", extra: "Part not allowed" } },
-					{ kind: "team", ref: "m778", label: "team item", ended: "arrived", team: { message: "m779", kind: "message", from: web, handoff: null } }]]],
+				// A team wake (#1382 P7a, P7c2): one item whose team is its ref's and whose committed message the phone may see, one
+				// whose team is not its ref's, one from a team the phone does not see, three whose committed message does not match
+				// (never given, given elsewhere, another kind) and one with none; then a wake with none the phone may see.
+				[null, ["Team wake fixture"], [wakeTeam("m777", { text: teamBody, extra: "Part not allowed" }, { extra: "Element not allowed" }),
+					{ kind: "team", ref: "m778", label: "team item", ended: "arrived", team: { message: "m779", kind: "message", from: web, handoff: null } },
+					...unseenTeamItems]],
+				[null, ["Hidden team wake"], unseenTeamItems.filter(item => ["m780", "m781", "m784"].includes(item.ref))]],
 			tools: toolsCases.map(label => [`outside-${label}`, "mcp__fixture__source", null, label === "withheld" ? [] : [{ type: "text", text: "Outside tool text" }]]),
 		}));
 		await wireFixture({ sessions: [phone.session], feed: true });
@@ -5905,33 +5951,66 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		const incoming = readFileSync(fixtureFeed, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(isPage);
 		const prefix = `{"session":${JSON.stringify(phone.session)},"message":`;
 		const sent = second.lines.filter(line => line.startsWith(prefix)).map(line => line.slice(prefix.length, -1));
-		assert.deepEqual(sent.filter(line => isPage(JSON.parse(line))).map(line => line.replaceAll(',"outsideText":true', "")), incoming.map(line => {
+		// This process follows no hand-offs, so its projection sends no team item: the phone's lines are those exactly but for
+		// the team wake's `data`, kept here to check below.
+		const isFixtureWake = (item: any) => item?.details?.wake?.text?.includes("Team wake fixture") === true;
+		const sentTeamItems: [string, unknown][] = [];
+		assert.deepEqual(sent.filter(line => isPage(JSON.parse(line))).map(line => {
+			const parsed = JSON.parse(line);
+			for (const item of parsed.items ?? []) {
+				delete item.outsideText;
+				if (isFixtureWake(item)) {
+					sentTeamItems.push([parsed.event, item.data]);
+					delete item.data;
+				}
+			}
+			return JSON.stringify(parsed);
+		}), incoming.map(line => {
 			for (const item of line.items ?? []) delete item.outsideText;
 			return forDevice(JSON.stringify(line));
 		}));
+		// The team items a wake gave (#1382 P7c2), live and on an older page: the one between teams the phone sees, committed
+		// as given by this wake in this conversation, alone, as `{ kind, ref, team }`, its body masked as every text is.
+		assert.deepEqual([...new Set(sentTeamItems.map(([event]) => event))].sort(), ["conversation", "conversation.older"], "the team wake sent live and paged");
+		for (const [event, data] of sentTeamItems) {
+			const items = (data as any)?.items;
+			assert.equal(items?.length, 1, `${event}: one team item sent: ${JSON.stringify(data)}`);
+			const { text, ...part } = items[0].team;
+			assert.deepEqual({ ...items[0], team: part }, { kind: "team", ref: "m777", team: { message: "m777", kind: "message", from: web, handoff: null } }, `${event}: the visible item alone, field by field`);
+			assert.ok(typeof text === "string" && text.startsWith("Team body as given ") && !text.includes(key), `${event}: the body as given, masked: ${text}`);
+		}
+		const phoneWakes = (words: string) => outsideLines().flatMap(line => line.items.map((item: any) => [line.event, item]))
+			.filter(([, item]) => item.details?.wake?.text?.includes(words));
+		const hiddenWakes = phoneWakes("Hidden team wake");
+		assert.deepEqual([...new Set(hiddenWakes.map(([event]) => event))].sort(), ["conversation", "conversation.older"], "the wake with none visible sent live and paged");
+		for (const [event, item] of hiddenWakes) assert.ok(!Object.hasOwn(item, "data") && item.text.startsWith("pi² woke the agent"), `${event}: none visible: the ordinary wake line, no data`);
 		const bytes = sent.join("\n");
 		assert.doesNotMatch(bytes, /"outsideText":\{|"block":|pi2\.outsideCalls|pi2\.outsideOwners|call:outside-|orphan-receipt/);
 		// The wake's context (#1382 P7a): on the device's own feed before its projection, for the team wake committed in the
 		// conversation shown, on the live line and on an older page, and on no line the phone or the Mac is sent.
 		const teamWakes = (event: string) => incoming.filter(line => line.event === event).flatMap(line => line.items ?? [])
 			.filter((item: any) => item.details?.wake?.text?.includes("Team wake fixture"));
+		const given = (ref: string, from: string, text: string) => ({ ref, team: { message: ref, kind: "message", from, handoff: null, text } });
+		const candidates = [given("m777", web, teamBody), given("m780", gone, "Hidden team body"), ...["m781", "m782", "m783"].map(ref => given(ref, web, "Damaged team body")),
+			given("m784", web, "Absent team body")];
 		for (const event of ["conversation", "conversation.older"]) {
 			const found = teamWakes(event);
 			assert.ok(found.length > 0, `the team wake on the feed: ${event}`);
 			for (const item of found) {
 				const { token, ...proven } = item["pi2.entryContext"] ?? {};
-				assert.deepEqual([typeof token, proven], ["string", { conversation: outsideChat, messages: ["m777"] }], `${event}: the context`);
+				assert.deepEqual([typeof token, proven], ["string", { conversation: outsideChat, messages: candidates.map(({ ref }) => ref), items: candidates }], `${event}: the context and its candidates`);
 			}
 		}
 		assert.doesNotMatch(bytes, /entryContext/);
 		assert.ok(!itsMac.conversationText.some((line: string) => line.includes("entryContext")), "never on the Mac's feed");
-		// The team items a wake gave (#1382 P7c1): the Mac's own app has the proven one, allowlisted, with the body on the
-		// entry; the phone, whose projection is not registered, the old line exactly, with nothing of them on its feed either.
+		// The team items a wake gave (#1382 P7c1): the Mac's own app has every proven one, allowlisted, with the body on the
+		// entry, as before; the device's feed has none on the entry itself, only in the context its projection takes off.
 		const teamWakeItem = (items: any[] | undefined) => items?.find((item: any) => item.details?.wake?.text?.includes("Team wake fixture"));
 		const onMacWake = await itsMac.until("the team wake whole on the Mac", () => teamWakeItem(itsMac.conversations.get(outsideChat)?.items)?.data);
-		assert.deepEqual(onMacWake, { items: [{ kind: "team", ref: "m777", label: "team item", ended: "arrived", team: { message: "m777", kind: "message", from: web, handoff: null, text: "Team body as given" } }] });
+		assert.deepEqual(onMacWake, { items: candidates.map(({ ref, team }) => ({ kind: "team", ref, label: "team item", ended: "arrived", team })) });
 		for (const event of ["conversation", "conversation.older"]) for (const item of teamWakes(event)) assert.ok(!Object.hasOwn(item, "data"), `${event}: no team items on the device's feed`);
-		for (const word of ["m777", "m778", "Team body as given", "not allowed"]) assert.ok(!bytes.includes(word), `nothing of the team items sent to the phone: ${word}`);
+		for (const word of ["m778", "m779", "m780", "m781", "m782", "m783", "m784", "Hidden team body", "Damaged team body", "Absent team body", "Committed words", "not allowed", key])
+			assert.ok(!bytes.includes(word), `nothing of the team items the phone may not see is sent to it: ${word}`);
 		for (const privateRef of [goneProject, unknownTeam, unknownWake]) assert.ok(!bytes.includes(privateRef));
 		step("outside-text transcript projection: the visible payload alone is marked, live and paged, and no receipt or pagination signal reaches a device");
 
@@ -5994,7 +6073,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			const wakeOnMac = await itsMac.until("the team wake on the Mac", () => teamWakeOf(itsMac.conversations.get(outsideChat)?.items)?.data !== undefined ? teamWakeOf(itsMac.conversations.get(outsideChat)?.items) : undefined);
 			const wakeOnOrdinary = await ordinary.until("the team wake on an ordinary connection", () => teamWakeOf(ordinary.conversations.get(outsideChat)?.items));
 			const { data: wakeData, ...oldWake } = wakeOnMac;
-			assert.deepEqual(wakeData.items.map((one: any) => one.ref), ["m777"]);
+			assert.deepEqual(wakeData.items.map((one: any) => one.ref), ["m777", "m780", "m781", "m782", "m783", "m784"], "the Mac's app: every proven item, seen by a phone or not");
 			assert.deepEqual(wakeOnOrdinary, oldWake, "an ordinary local connection: the old wake line exactly");
 			for (const exported of [ordinary.call("conversation.export", { id: outsideChat, format: "json" }), itsMac.call("conversation.export", { id: outsideChat, format: "json" })]) {
 				assert.ok(!(await exported).text.includes("Team body as given"), "no export has a wake's team items");

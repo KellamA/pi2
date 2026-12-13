@@ -124,7 +124,8 @@ import { type Params, repeated } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
 import { isStorageCommitFailure } from "./storagecommit.ts";
 import { testSwitch } from "./testswitches.ts";
-import { teamResultDetailsForDevice } from "./teamtool.ts";
+import { publishedHandoffs, teamResultDetailsForDevice } from "./teamtool.ts";
+import { projectPagedTeamWakePart } from "./teamwakefordevice.ts";
 import { deviceListRefused, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
 import { type DeviceTarget, deviceSees, teamForLogLine, type TeamsEvent } from "./teams.ts";
 import { wireWakeupDelivery, type WakeViews } from "./wakeups.ts";
@@ -1021,9 +1022,13 @@ export type EntryPart = { slot: EntrySlot; forDevice: EntryPartForDevice };
  * conversationevents.ts's page path once the page's boundaries are fixed (transcript.ts's `teamWakeContext`), from the
  * committed entry and the conversation actually shown, never from what a client sent or the feed's id. `conversation` is
  * the conversation the wake was committed in, which is the one shown (a parent's entry shown under a fork, or a chat's
- * earlier version, has none); `messages`, the team items the committed wake holds whose `team.message` is their `ref`.
+ * earlier version, has none); `messages`, the team items the committed wake holds whose `team.message` is their `ref`;
+ * `items`, the team items of those that wake gave as the page path read them from the committed entry (transcript.ts's
+ * `teamWakeItems`), each its `ref` and `team` alone: the only candidates of `data.items[].team` on a device's page (#1382
+ * P7c2), carried here rather than on the entry, so that nothing of them reaches a device but through the projection.
  */
-export type EntryWakeContext = { conversation: number; messages: readonly string[] };
+export type EntryWakeContext = { conversation: number; messages: readonly string[]; items?: readonly EntryWakeItem[] };
+export type EntryWakeItem = { readonly ref: string; readonly team: unknown };
 /**
  * What the projection of `data.items[].team` is given beside its value, and only where its element of `data.items` is a
  * `team` item whose `ref` is the value's `message` and is among the proven wake's: the conversation that wake was
@@ -1041,7 +1046,9 @@ const MESSAGE_ID = /^m[1-9][0-9]{0,15}$/u;
 /** Item `item` carrying `context` for a device's page: a copy, so that what another connection is sent never changes. */
 export function withEntryContext<T extends object>(item: T, context: EntryWakeContext | undefined): T {
 	if (context === undefined) return item;
-	return { ...item, [ENTRY_CONTEXT]: { token: CONTEXT_TOKEN, conversation: context.conversation, messages: [...context.messages] } };
+	// Each candidate's ref and team alone: its label and ending are the Mac's, never a device's.
+	const items = (context.items ?? []).map(({ ref, team }) => ({ ref, team }));
+	return { ...item, [ENTRY_CONTEXT]: { token: CONTEXT_TOKEN, conversation: context.conversation, messages: [...context.messages], items } };
 }
 
 /** Takes the context off `item`, whatever it holds, and gives it back only where this engine made it. */
@@ -1049,10 +1056,12 @@ function takeEntryContext(item: Record<string, unknown>): EntryWakeContext | und
 	if (!Object.hasOwn(item, ENTRY_CONTEXT)) return undefined;
 	const held = recordOf(item[ENTRY_CONTEXT]);
 	delete item[ENTRY_CONTEXT];
-	const { token, conversation, messages } = held ?? {};
+	const { token, conversation, messages, items } = held ?? {};
 	if (token !== CONTEXT_TOKEN || typeof conversation !== "number" || !Number.isSafeInteger(conversation) || conversation <= 0 ||
 		!Array.isArray(messages) || !messages.every((one) => typeof one === "string" && MESSAGE_ID.test(one))) return undefined;
-	return { conversation, messages: messages as string[] };
+	const proven = messages as string[];
+	if (!Array.isArray(items) || !items.every((one) => typeof recordOf(one)?.ref === "string" && proven.includes(recordOf(one)!.ref as string))) return undefined;
+	return { conversation, messages: proven, items: items.map((one) => ({ ref: one.ref as string, team: one.team })) };
 }
 
 /** The context of one element `on` of `data.items` whose `team` is `value`, or undefined where it is not proven. */
@@ -1084,13 +1093,20 @@ export function checkEntryParts(list: readonly EntryPart[]): ReadonlyMap<EntrySl
 }
 
 /**
+ * A wake's team item as a device is sent it (#1382 P7c2, projects.md 15.8, "What the apps read"): the committed part
+ * against the hand-offs memory has adopted (teamtool.ts's `publishedHandoffs`), only for the wake the page path proved
+ * (`wake`), and only between teams the device sees; else nothing.
+ */
+const teamWakePartForDevice: EntryPartForDevice = (value, sees, wake) => projectPagedTeamWakePart(value, publishedHandoffs(), sees, wake);
+
+/**
  * The protected registration list (projects.md 15.14): one line for each slot, added by the piece that owns it, with its
- * case in engine/test/devices.ts and a second agent's read. None is registered yet, so a device is sent none of them.
+ * case in engine/test/devices.ts and a second agent's read. A slot not registered here is sent to no device.
  */
 const ENTRY_PARTS = checkEntryParts([
 	wireEntryPart("details", teamResultDetailsForDevice), // Piece 9 (#1379).
 	wireEntryPart("outsideText", outsideTextForDevice), // Piece 11 (#1381).
-	// Piece 12 (#1382): wireEntryPart("data.items[].team", …).
+	wireEntryPart("data.items[].team", teamWakePartForDevice), // Piece 12 (#1382).
 	// Piece 22 (#1392): wireEntryPart("data.loop", …).
 ]);
 
@@ -1139,9 +1155,11 @@ function holdsEntrySlot(item: Record<string, unknown>): boolean {
 /**
  * The items of a `conversation` or `conversation.older` event as a device is sent them, in place on a copy of the line,
  * before the masks: each slot of each entry already there through its registration in `parts`, with `deviceSees`, and left
- * out where none is registered, its projection says nothing, or it throws. `data.items[].team`'s is also given what the
- * page path proved of its wake (`TeamSlotContext`), which is taken off every entry here, made by this engine or not.
- * Nothing else of an entry changes.
+ * out where none is registered, its projection says nothing, or it throws. `data.items[].team` is never projected from
+ * what an entry holds, which is left out: a device's wake has it only from the candidates the page path proved and
+ * carried in its context (`EntryWakeContext`), each given with its `TeamSlotContext`, and `data.items` is made of those
+ * its projection gives, in the wake's order, as `{ kind: "team", ref, team }`; with none, the entry has no `data`. The
+ * context is taken off every entry here, made by this engine or not. Nothing else of an entry changes.
  */
 export function entryPartsForDevice(fields: Record<string, unknown>, parts: ReadonlyMap<EntrySlot, EntryPartForDevice> = ENTRY_PARTS, sees: (target: DeviceTarget) => boolean = deviceSees): void {
 	if (!Array.isArray(fields.items)) return;
@@ -1149,17 +1167,43 @@ export function entryPartsForDevice(fields: Record<string, unknown>, parts: Read
 		const item = recordOf(one);
 		if (item === undefined) continue;
 		const context = takeEntryContext(item);
-		eachEntrySlot(item, (slot, value, on) => {
+		eachEntrySlot(item, (slot, value) => {
 			const forDevice = parts.get(slot);
-			if (forDevice === undefined) return undefined;
+			if (forDevice === undefined || slot === "data.items[].team") return undefined;
 			try {
-				return slot === "data.items[].team" ? forDevice(value, sees, teamSlotContext(context, on, value)) : forDevice(value, sees);
+				return forDevice(value, sees);
 			} catch {
 				// Unresolved is unseen: the slot is left out.
 				return undefined;
 			}
 		});
+		const teamItems = provenTeamItems(context, parts.get("data.items[].team"), sees);
+		// A device's page never holds `data` of its own on a wake; were one there, it is left as it is, its slots out.
+		if (teamItems !== undefined && !Object.hasOwn(item, "data")) item.data = { items: teamItems };
 	}
+}
+
+/**
+ * The team items a device is sent of a wake whose page path proved `context`: each candidate with its `TeamSlotContext`,
+ * through `forDevice`, the registered projection of `data.items[].team`; one it leaves out, or that throws, is not sent,
+ * and with none, undefined, so that nothing tells how many there were.
+ */
+function provenTeamItems(context: EntryWakeContext | undefined, forDevice: EntryPartForDevice | undefined,
+	sees: (target: DeviceTarget) => boolean): { kind: "team"; ref: string; team: unknown }[] | undefined {
+	if (context?.items === undefined || forDevice === undefined) return undefined;
+	const found: { kind: "team"; ref: string; team: unknown }[] = [];
+	for (const { ref, team } of context.items) {
+		const wake = teamSlotContext(context, { kind: "team", ref }, team);
+		if (wake === undefined) continue;
+		let part: unknown;
+		try {
+			part = forDevice(team, sees, wake);
+		} catch {
+			continue;
+		}
+		if (part !== undefined) found.push({ kind: "team", ref, team: part });
+	}
+	return found.length === 0 ? undefined : found;
 }
 
 /**
