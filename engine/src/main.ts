@@ -4,7 +4,7 @@
 // "library", "providers", "conversation" (for opened conversations) and "auth" (during a sign-in).
 
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -65,14 +65,14 @@ import { readForAgent, readForSideChat } from "./reading.ts";
 import { sideChatFileRoot } from "./look.ts";
 import { textOf } from "./transcript.ts";
 import { broadcast, type Client, clients, send } from "./clients.ts";
-import { dirtyUsage, overBudget, refreshUsage, scheduleUsageRefresh, Spend, type UsageDocShape, usageById, usageRowsChanged, usageSummary, usageTimer, usageTotals, wireUsage } from "./usage.ts";
+import { dirtyUsage, overBudget, refreshUsage, repriceUsage, scheduleUsageRefresh, Spend, type UsageDocShape, usageById, usageRowsChanged, usageSummary, usageTimer, usageTotals, wireUsage } from "./usage.ts";
 import { checkPersonStart, type Params, repeated, startConfirmation, text } from "./requests.ts";
 import { providerRequests, wireProviderRequests } from "./providerrequests.ts";
 import { addCommandRule, agentRequests, saveAgent, wireAgentRequests } from "./agentrequests.ts";
 import { conversationRequests, wireConversationEvents } from "./conversationevents.ts";
 import { activityEvent, agentsEvent, announceActivity, announceInbox, inboxEvent, libraryEvent, wireAppEvents } from "./appevents.ts";
 import { compactionSettingsEvent, settingsRequests, wireSettingsRequests } from "./settingsrequests.ts";
-import { agentDefaultEvent, announceProviders, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, providersEvent, rememberModel, usable, wireDefaultModel } from "./defaultmodel.ts";
+import { agentDefaultEvent, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, providersEvent, rememberModel, sameModel, usable, wireDefaultModel } from "./defaultmodel.ts";
 import { followAgent, followedModel } from "./followmodel.ts";
 import { armSchedules, runScheduleNow, scheduleRequests, schedulesEvent, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "./scheduleruns.ts";
 import { agents, busyConversations, chatOf, conversationsWithWork, isSubChat, library, refreshBusy, rootOf, setAgents, setLibrary, setVersions, setWorking, versions, working } from "./indexes.ts";
@@ -80,7 +80,7 @@ import { McpServers } from "./mcp.ts";
 import { claim, needItems } from "./needs.ts";
 import { presentedStorage } from "./presented.ts";
 import { ComputerHost, hasApps } from "./computer.ts";
-import { plainProviderError } from "./providererror.ts";
+import { startDailyRefresh } from "./modelrefresh.ts";
 import { DEMO_MODEL, DEMO_PROVIDER, defaultThinking, LOCAL_PROVIDER, Providers } from "./providers.ts";
 import { scheduleLeadGate, Schedules } from "./schedules.ts";
 import { checkQueuedWakeInput } from "./wakeadmission.ts";
@@ -110,6 +110,7 @@ import {
 	sideChatTools,
 	wireSideChat,
 } from "./sidechat.ts";
+import { wireLimitsLifetime } from "./limits.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargetsNow } from "./projectagents.ts";
@@ -177,6 +178,7 @@ let stopWhenStarted = false;
 /** Set by stop(), at the end of this file. Declared up here, since stop() can run before start-up has got that far. */
 let stopping = false;
 const stopLoginShell = new AbortController();
+const engineLifetime = new AbortController();
 function askToStop(signal: NodeJS.Signals): void {
 	if (phase === "running") return void stop();
 	if (phase === "probing") {
@@ -185,6 +187,7 @@ function askToStop(signal: NodeJS.Signals): void {
 	}
 	if (stopWhenStarted) return;
 	stopWhenStarted = true;
+	engineLifetime.abort();
 	log(`told to stop (${signal}) while starting: stopping as soon as start-up is done`);
 	stopLoginShell.abort();
 }
@@ -236,7 +239,19 @@ tidyBackups(home, log); // copies an engine on this data folder stopped while ma
 // Learning the secrets it reads, to mask them in what a phone is sent (secrets.ts); each stored one is read once now.
 const credentials = watchingSecrets(credentialStore(home));
 void knowStoredSecrets(credentials);
-const providers = new Providers(home, credentials, () => deviceId(), { log });
+const providers = new Providers(home, credentials, () => deviceId(), {
+	log,
+	hideNewModels: (id, ids) => {
+		const before = settings.hiddenModels;
+		settings.hiddenModels = { ...before, [id]: [...new Set([...(before?.[id] ?? []), ...ids])] };
+		try {
+			saveSettings();
+		} catch (error) {
+			settings.hiddenModels = before;
+			throw error;
+		}
+	},
+});
 const mcp = new McpServers(home, credentials);
 mcp.log = log;
 // Allow everything (#294), read from the stored conversation rather than the copy the watch keeps, which can lag
@@ -349,6 +364,7 @@ const engine: Engine = {
 	overBudget: () => (overBudget() ? `Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up.` : undefined),
 	providersChanged: () => void providersMoved(),
 };
+wireLimitsLifetime(engineLifetime.signal);
 host.features = FEATURES.map((feature) => feature(host, engine));
 const submitGates = host.features.flatMap((feature) => feature.submitGate === undefined ? [] : [{
 	check: feature.submitGate.bind(feature), applies: feature.submitGateAppliesIn?.bind(feature),
@@ -688,11 +704,23 @@ const settings: {
 		return {};
 	}
 })();
-const saveSettings = () => writeFileSync(settingsPath, JSON.stringify(settings, null, "\t"));
+const saveSettings = () => {
+	const mode = (statSync(settingsPath, { throwIfNoEntry: false })?.mode ?? 0o600) & 0o777;
+	const stage = mkdtempSync(`${settingsPath}.new-`);
+	const temporary = join(stage, "settings.json");
+	try {
+		writeFileSync(temporary, JSON.stringify(settings, null, "\t"), { flag: "wx", mode: 0o600 });
+		// The private staging directory keeps the file private even with the destination's mode.
+		chmodSync(temporary, mode);
+		renameSync(temporary, settingsPath);
+	} finally {
+		try { rmSync(stage, { recursive: true, force: true }); } catch { /* Cleanup does not undo a completed save. */ }
+	}
+};
 // What the files moved out of this one use of it (#753), handed over as soon as it all exists.
-wireUsage({ harness, context, settings, providers, host, log, stopping: () => stopping });
+wireUsage({ harness, context, settings, providers, host, log, stopping: () => engineLifetime.signal.aborted });
 wireSchedules({ harness, context, log, host, takeSwitch, syncTools, agentChange });
-wireProviderRequests({ providers, settings, saveSettings, announceProviders: providersMoved, log, changing: sideChatProvidersMoved });
+wireProviderRequests({ providers, settings, saveSettings, announceProviders: providersMoved, log, changing: sideChatProvidersMoved, signal: engineLifetime.signal });
 wireAgentRequests({ harness, context, log, host });
 wireConversationEvents({ providers, host, context, log, conversation, followedModel, chatWeb });
 wireAppEvents({ settings, inbox, host });
@@ -791,9 +819,19 @@ function sideChatOrchestrator(projectId: string): { model: ModelRef; thinkingLev
  * chat's count of changes moves at once, before the providers are asked anything, so that a check of what is offered
  * begun before it is dropped (sidechat.ts, #1347); then the apps are told, as before.
  */
-function providersMoved(): Promise<void> {
+async function providersMoved(): Promise<void> {
+	const signal = engineLifetime.signal;
+	if (signal.aborted) return;
 	sideChatProvidersMoved();
-	return announceProviders();
+	const event = await providersEvent();
+	if (signal.aborted) return;
+	broadcast(event);
+	const defaults = await agentDefaultEvent();
+	if (signal.aborted) return;
+	broadcast(defaults);
+	repriceUsage();
+	scheduleUsageRefresh();
+	for (const feature of host.features) feature.providersChanged?.();
 }
 
 /** A side chat's tool registrations, before narrowing for the orchestrator agent's access (sidechat.ts). */
@@ -803,6 +841,7 @@ wireSideChat({
 	orchestrator: sideChatOrchestrator,
 	workspace,
 	home,
+	isUnlisted: (model) => providers.isUnlisted(model.provider, model.modelId),
 	// Each provider asked by itself, so that one whose check fails does not hide the others' models.
 	offered: () =>
 		Promise.all(
@@ -832,6 +871,7 @@ async function takeModel(id: ConversationId): Promise<void> {
  * changed): the apps showing one of them are sent its state again, which says the model its next message runs on.
  */
 function followersChanged(): void {
+	if (engineLifetime.signal.aborted) return;
 	for (const client of clients) {
 		for (const [id, subscription] of client.subscriptions) if (followedModel(id, library.conversations[String(id)]) !== undefined) subscription.push();
 	}
@@ -939,7 +979,7 @@ async function createChat(given: unknown, client: Client): Promise<{ id: Convers
 	else {
 		const ref = given as Partial<ModelRef>;
 		if (typeof ref.provider !== "string" || typeof ref.modelId !== "string") throw new Error("model must be { provider, modelId }");
-		if (providers.models.getModel(ref.provider, ref.modelId) === undefined) throw new Error(`Unknown model: ${ref.provider}/${ref.modelId}`);
+		if (providers.models.getModel(ref.provider, ref.modelId) === undefined || providers.isUnlisted(ref.provider, ref.modelId)) throw new Error(`Unknown model: ${ref.provider}/${ref.modelId}`);
 		model = { provider: ref.provider, modelId: ref.modelId };
 		// A script may choose this chat's model, but may not change which model the person's next chat starts with.
 		if ((await mayAnswer(client)).allowed) rememberModel(model, true);
@@ -1382,7 +1422,10 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		// A model or a thinking level chosen for one conversation is its own from then on: in a project it no longer takes
 		// its agent's at each message (`ownModel`). The app chooses them for the agent there, never with this.
 		const chosen = params.model as ModelRef | undefined;
-		if (chosen !== undefined && providers.models.getModel(chosen.provider, chosen.modelId) === undefined) throw new Error(`Unknown model: ${chosen.provider}/${chosen.modelId}`);
+		if (chosen !== undefined && (providers.models.getModel(chosen.provider, chosen.modelId) === undefined ||
+			(providers.isUnlisted(chosen.provider, chosen.modelId) && !sameModel(chosen, (await harness.snapshot(AgentDoc, conv.id, context))?.model)))) {
+			throw new Error(`Unknown model: ${chosen.provider}/${chosen.modelId}`);
+		}
 		if (!chat && (chosen !== undefined || params.thinkingLevel !== undefined) && library.conversations[String(id)]?.ownModel !== true) {
 			await editMeta(conv.id, (meta) => void (meta.ownModel = true));
 		}
@@ -1615,6 +1658,7 @@ Object.assign(
 			if (overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
 		},
 		modelExists: (model) => providers.models.getModel(model.provider, model.modelId) !== undefined,
+		isUnlisted: (model) => providers.isUnlisted(model.provider, model.modelId),
 		syncTools: (conv) => syncTools(conv).catch((error) => log("could not update the tools of conversation", conv.id, error instanceof Error ? error.message : "")),
 		touched: (id) => editMeta(id as unknown as ConversationId, (meta) => void (meta.updatedAt = Date.now())),
 	}),
@@ -1783,14 +1827,13 @@ await harness.commit(async (tx) => {
 }, context);
 await refreshUsage();
 
-// Providers whose list the library refreshes itself (pi-ai's models.refresh()) are asked for it, in the background.
-void providers
-	.refreshCatalogs()
-	.then(async (errors) => {
-		for (const [id, error] of errors) log(`refreshing ${id}'s list of models failed: ${plainProviderError(error.message)}`);
-		await providersMoved();
-	})
-	.catch((error) => log("refreshing the providers' lists of models failed:", error));
+// A development fixture can have stored stand-in credentials without expecting any model requests.
+const testSuffix = testCopySuffix();
+const dailyRefreshEnabled = build !== null || testSuffix !== undefined || testSwitch("PI2_MODEL_REFRESH") === "1";
+const stopDailyRefresh = !stopWhenStarted && dailyRefreshEnabled
+	? startDailyRefresh(providers, { signal: engineLifetime.signal, log, onRefreshed: providersMoved })
+	: undefined;
+if (!dailyRefreshEnabled) log("Automatic model refresh is off for this development engine.");
 
 // ---- Schedules
 
@@ -1809,7 +1852,6 @@ schedulesWatch.start(async (call) => {
 // Only test-copy starts an engine with this switch and the matching copy paths. The fixture implementation is
 // outside src, so an installed engine has neither the handler nor the module, even with the switch in its environment;
 // and a release engine never reads the switch (testswitches.ts).
-const testSuffix = testCopySuffix();
 const fixtureSource = new URL("../scripts/test-copy-fixture.ts", import.meta.url);
 if (testSuffix !== undefined && existsSync(fixtureSource)) {
 	const { fixtureSize, seedTranscript } = await import("../scripts/test-copy-fixture.ts");
@@ -1984,10 +2026,12 @@ sweepOften.unref();
 async function stop(): Promise<void> {
 	if (stopping) return;
 	stopping = true;
+	engineLifetime.abort();
 	// Measure here, not around the signal in another process: that process may not get to run when this one exits.
 	// Scheduling delays inside this stop still count, just as they do toward the app's five-second restore deadline.
 	const began = performance.now();
 	stopLoginShell.abort(); // a shell too slow for start-up and still being listened to
+	stopDailyRefresh?.();
 	stopRemote();
 	server.close();
 	for (const client of clients) client.socket.destroy();

@@ -5,6 +5,7 @@ import type { Providers, RefreshResult } from "./providers.ts";
 const DAY = 24 * 60 * 60 * 1000;
 
 type DailyRefreshOptions = {
+	signal?: AbortSignal;
 	clock?: () => number;
 	/** Schedules one callback and returns a function that takes it off the clock. */
 	setTimer?: (callback: () => void, delay: number) => () => void;
@@ -21,10 +22,11 @@ export function startDailyRefresh(providers: Pick<Providers, "refreshStored">, o
 		return () => clearTimeout(timer);
 	});
 	const stop = new AbortController();
+	const signal = options.signal === undefined ? stop.signal : AbortSignal.any([stop.signal, options.signal]);
 	let cancel: (() => void) | undefined;
 	let due = clock();
 	const wake = () => {
-		if (stop.signal.aborted) return;
+		if (signal.aborted) return;
 		const now = clock();
 		if (now < due) {
 			cancel = setTimer(wake, due - now);
@@ -38,17 +40,17 @@ export function startDailyRefresh(providers: Pick<Providers, "refreshStored">, o
 	}
 	async function run() {
 		try {
-			const result = await providers.refreshStored(stop.signal);
-			if (stop.signal.aborted) return;
+			const result = await providers.refreshStored(signal);
+			if (signal.aborted) return;
 			for (const provider of result.providers) {
-				if (stop.signal.aborted) return;
+				if (signal.aborted) return;
 				if (provider.outcome === "failed") await log(`refreshing ${provider.id}'s list of models failed: ${provider.why}`);
 			}
-			if (!stop.signal.aborted) await options.onRefreshed?.(result);
+			if (!signal.aborted) await options.onRefreshed?.(result);
 		} catch {
-			if (!stop.signal.aborted) await log("pi² could not finish refreshing the providers' lists of models.");
+			if (!signal.aborted) await log("pi² could not finish refreshing the providers' lists of models.");
 		} finally {
-			if (!stop.signal.aborted) cancel = setTimer(wake, Math.max(0, due - clock()));
+			if (!signal.aborted) cancel = setTimer(wake, Math.max(0, due - clock()));
 		}
 	}
 	wake();

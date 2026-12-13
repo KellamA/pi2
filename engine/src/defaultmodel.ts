@@ -40,7 +40,7 @@ export let defaultNow: ModelRef = { provider: DEMO_PROVIDER, modelId: DEMO_MODEL
 export async function providersEvent() {
 	const [list, all] = await Promise.all([providers.listProviders(), providers.listModels()]);
 	// Hidden models stay in the list, marked: settings shows them, the pickers leave them out, and one already in use keeps working.
-	const models = all.map((model) => ({ ...model, hidden: settings.hiddenModels?.[model.provider]?.includes(model.id) === true }));
+	const models = all.map((model) => ({ ...model, hidden: model.hidden === true || settings.hiddenModels?.[model.provider]?.includes(model.id) === true }));
 	return { event: "providers", providers: list, models, defaultModel: await defaultModel(), onboarded: settings.onboarded === true };
 }
 export async function announceProviders(): Promise<void> {
@@ -112,9 +112,10 @@ export async function announceDefault(): Promise<void> {
 	followersChanged();
 }
 
-/** Whether `model`'s provider is connected and offers it now. */
+/** Whether this model can be picked anew, not whether an existing conversation may still run on it. */
 export async function usable(model: ModelRef): Promise<boolean> {
-	return (await providers.models.getAvailable(model.provider).catch(() => [])).some((m) => m.id === model.modelId);
+	const available = await providers.models.getAvailable(model.provider).catch(() => []);
+	return !providers.isUnlisted(model.provider, model.modelId) && available.some((m) => m.id === model.modelId);
 }
 
 /**

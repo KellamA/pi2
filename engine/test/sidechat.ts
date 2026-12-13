@@ -121,7 +121,8 @@ function step(name: string): void {
 	});
 	const model = { provider: "demo", modelId: "demo-1" };
 	const settings: { hiddenModels?: Record<string, string[]> } = {};
-	wireSettingsRequests({ settings, providers: {} as Providers, saveSettings: () => {}, sweepArchive: async () => {} });
+	let unlisted = false;
+	wireSettingsRequests({ settings, providers: { isUnlisted: () => unlisted } as unknown as Providers, saveSettings: () => {}, sweepArchive: async () => {} });
 	let offered = true;
 	wireSideChat({
 		home: tmpdir(), workspace: tmpdir(), tools: () => [], changed: () => {},
@@ -134,6 +135,9 @@ function step(name: string): void {
 	settings.hiddenModels = { demo: [model.modelId] };
 	assert.throws(fresh, { message: MODEL_NOT_OFFERED }, "a model hidden after the catalog check");
 	delete settings.hiddenModels;
+	unlisted = true;
+	assert.throws(fresh, { message: MODEL_NOT_OFFERED }, "a model unlisted after the catalog check");
+	unlisted = false;
 	sideChatProvidersMoved();
 	assert.throws(fresh, { message: MODEL_NOT_OFFERED }, "the provider changed after the catalog check");
 	offered = false;
@@ -340,9 +344,10 @@ writeFileSync(
 // A provider of the test's own on 127.0.0.1 that offers one model and refuses every request with `failWith`'s words.
 let failWith = "PROBE-1271-refusal";
 let failingRequests = 0;
+let listedSideModel = false;
 const failing = createServer((request, response) => {
 	if (request.method === "GET") {
-		response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ object: "list", data: [{ id: "failing", object: "model" }] }));
+		response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ object: "list", data: [{ id: "failing", object: "model" }, ...(listedSideModel ? [{ id: "listed-side", thinking_levels: ["low"] }] : [])] }));
 		return;
 	}
 	failingRequests += 1;
@@ -1501,7 +1506,24 @@ try {
 
 	// ---- Two choices at once both hold: a model held at the availability check while a thinking level is stored (#1347)
 
+	listedSideModel = true;
+	const { id: listingProvider } = await c.call("endpoints.save", { name: "Side Listing", baseUrl: failingUrl, api: "openai-completions", models: [{ id: "failing" }] });
+	await c.call("providers.refresh", { id: listingProvider });
+	const own = { provider: listingProvider, modelId: "listed-side" };
+	await c.call("conversation.configure", { id: anew.id, model: own });
+	listedSideModel = false;
+	await c.call("providers.refresh", { id: listingProvider });
+	const { id: freshSide } = await c.call("sideChat.open", { projectId: N });
+	await c.call("conversation.configure", { id: freshSide, model: demo1 });
+	await assert.rejects(c.call("conversation.configure", { id: freshSide, model: own }), { message: `Model is not available: ${listingProvider}/listed-side` });
+	await c.call("conversation.configure", { id: anew.id, model: own, thinkingLevel: "low" });
+	await c.until("the side chat keeps its unlisted model and takes the new thinking level", () => {
+		const next = c.state(anew.id)?.sideChatModel?.next;
+		return next?.modelId === "listed-side" && next.thinkingLevel === "low";
+	});
 	await c.call("conversation.configure", { id: anew.id, model: demo1 });
+	await c.call("endpoints.remove", { id: listingProvider });
+	step("a Mac side chat may keep its unlisted model but another cannot pick it");
 	const both = (await c.call("projects.create", { folder: null, name: "Both" })).id as string;
 	const bs = (await c.call("sideChat.open", { projectId: both })).id as number;
 	await c.open(bs);

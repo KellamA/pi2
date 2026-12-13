@@ -75,7 +75,19 @@ const answers = (conv: Conv) => conv.items.filter((item) => item.kind === "assis
 const step = (name: string) => console.log(`ok  ${name}`);
 
 // A page for web_fetch to read, served on this Mac to the one address the engine is told it may fetch from here.
+let showRetryModel = true;
 const server = createServer((request, response) => {
+	if (request.url === "/v1/models") {
+		response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: showRetryModel ? [{ id: "retry-model" }] : [] }));
+		return;
+	}
+	if (request.url === "/v1/chat/completions") {
+		request.resume().on("end", () => {
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			response.end(`data: ${JSON.stringify({ id: "retry-fixture", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "From the retry fixture" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+		});
+		return;
+	}
 	if (request.url === "/guide") {
 		response.writeHead(200, { "content-type": "text/html" });
 		response.end("<html><head><title>The Guide</title></head><body><p>Mostly harmless.</p></body></html>");
@@ -257,6 +269,25 @@ try {
 	assert.equal(client.archived.length, 1);
 	await assert.rejects(client.call("conversation.retry", { id: chat, entryId: second.id }), /archived/);
 	step("archiving the chat archives its versions with it");
+
+	const { id: provider } = await client.call("endpoints.save", { name: "Retry Fixture", baseUrl: `http://${address}/v1`, api: "openai-completions", models: [{ id: "original" }] });
+	await client.call("providers.refresh", { id: provider });
+	const model = { provider, modelId: "retry-model" };
+	const { id: kept } = await client.call("conversation.create", { chat: true, model });
+	await client.call("conversation.open", { id: kept });
+	await client.call("submit", { id: kept, text: "Try this" });
+	const onModel = await client.answered(kept, "From the retry fixture");
+	const { id: other } = await client.call("conversation.create", { chat: true, model: { provider: "demo", modelId: "demo-1" } });
+	await client.call("conversation.open", { id: other });
+	await client.call("submit", { id: other, text: "Try another" });
+	const onDemo = await client.answered(other, "Try another");
+	showRetryModel = false;
+	await client.call("providers.refresh", { id: provider });
+	await assert.rejects(client.call("conversation.retry", { id: other, entryId: answers(onDemo)[0]!.id, model }), { message: `Unknown model: ${provider}/retry-model` });
+	const previous = answers(onModel)[0]!.id;
+	await client.call("conversation.retry", { id: kept, entryId: previous, model });
+	await client.until("the retry on the unlisted model", () => client.conversations.get(kept)?.items.some((item) => item.kind === "assistant" && item.id !== previous && item.text === "From the retry fixture"));
+	step("retry refuses a new pick of an unlisted model but can keep the chat's model");
 
 	client.close();
 	await stop(engine);

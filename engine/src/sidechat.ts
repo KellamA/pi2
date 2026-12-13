@@ -150,6 +150,7 @@ type Parts = {
 	home: string;
 	/** By provider: the models it offers now (signed in, and not removed), or undefined where its check failed (#1347). */
 	offered(): Promise<{ provider: string; models: OfferedModel[] | undefined }[]>;
+	isUnlisted?(model: ModelRef): boolean;
 	/** What the model a side chat's next question runs on may have changed: the apps showing one are sent its state again. */
 	changed(): void;
 };
@@ -1155,6 +1156,10 @@ export async function chooseSideChatModel(id: number, meta: Meta, params: Record
 		}
 		if (picked === undefined && coming.from === "none") throw new Error(device === undefined ? NO_SIDE_CHAT_MODEL : MODEL_NOT_OFFERED);
 		const intended = picked ?? coming.next.model;
+		if (device === undefined && picked !== undefined && parts!.isUnlisted?.(picked) &&
+			(coming.from === "none" || coming.next.model.provider !== picked.provider || coming.next.model.modelId !== picked.modelId)) {
+			throw new Error(`Model is not available: ${picked.provider}/${picked.modelId}`);
+		}
 		const entry = checkedOffered(check, intended, device);
 		if (typeof level === "string" && !entry.thinkingLevels.includes(level)) throw new Error(`${intended.modelId} has no thinking level “${level}”.`);
 		const last = picked === undefined ? undefined : { model: picked, thinkingLevel: chosen.thinkingLevel !== undefined ? chosen.thinkingLevel : defaultThinking(picked) };

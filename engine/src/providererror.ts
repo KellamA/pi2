@@ -61,9 +61,25 @@ export function plainProviderError(text: string, max = MAX): string {
 	return own === "" ? plain : `${plain} ${own}`;
 }
 
-/** Shorten text already decoded and scrubbed by the caller, without interpreting it again. */
-export function shortProviderError(text: string, max = MAX): string {
+/** Keep provider text on one line and remove directional controls before masking it. */
+export function normalizeProviderText(text: string): string {
+	return text.replace(/\p{Cc}/gu, " ").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "").replace(/\p{Cs}/gu, "\uFFFD");
+}
+
+/** General redactions, without interpreting JSON or shortening the text. */
+export function redactProviderError(text: string): string {
 	for (const [pattern, replacement] of HIDDEN) text = text.replace(pattern, replacement);
-	const plain = text.replace(/\s+/g, " ").trim();
-	return plain.length > max ? `${plain.slice(0, max - 1).trimEnd()}…` : plain;
+	return text;
+}
+
+/** Clip by UTF-16 length, but never leave half of a character. */
+export function clipProviderText(text: string, max = MAX, suffix = ""): string {
+	if (text.length <= max) return text;
+	const kept = text.slice(0, max - suffix.length).replace(/[\uD800-\uDBFF]$/, "");
+	return kept + suffix;
+}
+
+function shortProviderError(text: string, max: number): string {
+	const plain = redactProviderError(text).replace(/\s+/g, " ").trim();
+	return plain.length <= max ? plain : `${clipProviderText(plain, max - 1).trimEnd()}…`;
 }

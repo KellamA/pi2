@@ -36,7 +36,7 @@ import { fileURLToPath } from "node:url";
  * folder as an older version left it. The demo model's: a price (`PI2_DEMO_COST`, usage.ts), a model that cannot see
  * pictures (`PI2_DEMO_TEXT_MODEL`), a picture model on a stand-in server (`PI2_DEMO_PICTURES`) and its typing speed
  * (`PI2_DEMO_TOKENS_PER_SECOND`, all three providers.ts). `PI2_TEST_COPY` is a throwaway copy's suffix, which
- * `testCopySuffix` checks further against the copy's own folders.
+ * `testCopySuffix` checks further against the copy's own folders. `PI2_MODEL_REFRESH=1` starts the daily model refresh in a development fixture (main.ts).
  *
  * The stand-ins (#743): `PI2_TEST_ALLOW_ADDRESS` (look.ts), `PI2_LIMITS_ANTHROPIC_URL`, `PI2_LIMITS_CODEX_URL` and
  * `PI2_LIMITS_KIMI_URL` (limits.ts), `PI2_AWAKE_PROGRAM` and `PI2_AWAKE_POWER` (keepawake.ts), `PI2_LOCAL_CATALOG`
@@ -97,6 +97,7 @@ export const TEST_SWITCHES = [
 	"PI2_LOCAL_RETRY_MS",
 	"PI2_LOCAL_RUN_RETRY_MS",
 	"PI2_LOCAL_STALL_MS",
+	"PI2_MODEL_REFRESH",
 	"PI2_OUTPUT_WAIT_SECONDS",
 	"PI2_PAIR_UNATTESTED",
 	"PI2_PRESENT_DRAW_MS",
