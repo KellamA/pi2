@@ -494,6 +494,13 @@ try {
 			labels: labels.map((name) => ({ name })), url: "https://github.com/example/widgets/issues/7", createdAt: t(0), updatedAt: t(0), closedAt: state === "open" ? null : t(8), comments,
 		} as Issue);
 		const claimed = (labels = false, close = false, comment = true) => ({ comment, labels, close });
+		/** `one` with `reason` as GitHub's reason for its state, or with none given at all for "absent". */
+		const reasoned = (one: Issue, reason: unknown): Issue => {
+			const { stateReason: _given, ...rest } = one;
+			return (reason === "absent" ? rest : { ...rest, stateReason: reason }) as Issue;
+		};
+		// A closed issue's reasons that prove no state: none, none given, one GitHub may add, a duplicate, and not a string.
+		const unprovenReasons: unknown[] = [null, "absent", "UNKNOWN", "DUPLICATE", 1];
 		const evidence = (one: Issue, ledger: Record<string, Intent>, claims = claimed(), asked = finish, by: Agent = forge, mine: typeof own | null = own): Evidence =>
 			checkedWrites.closing(one, ledger, mine ?? undefined, by, asked, claims);
 		const shown = (found: Evidence) => found.kind === "unproven" ? found.why : [found.kind, found.before.state, found.before.takenBy, found.before.heldAtClose ?? null, found.before.closedAt];
@@ -533,6 +540,8 @@ try {
 		assert.deepEqual([shown(shut), may(shut, "finish", forge)], [["own", "in_progress", forgeHolds, null, null], "ok"], "closed by its own close: the open state it pinned");
 		assert.equal(shown(evidence(issue([taken, done]), ledger, claimed(true, true))), "state", "its close claimed, open again");
 		assert.equal(shown(evidence(issue([taken, done], "dropped"), ledger, claimed(true, true))), "state", "or closed as another reason");
+		for (const reason of unprovenReasons) assert.equal(shown(evidence(reasoned(issue([taken, done], "done"), reason), ledger, claimed(true, true))), "state", `its close claimed, closed with the reason ${String(reason)}`);
+		assert.deepEqual(shown(evidence(reasoned(issue([taken, done], "done"), "completed"), ledger, claimed(true, true))), ["own", "in_progress", forgeHolds, null, null], "its own reason, in any case, as look proves it");
 		step("a holder's finish run again: its own exact Done left out, its labels and close undone from its own records, the holder from the comments");
 
 		// Closed by a merge's "Fixes #N" before the call, or after its comment: GitHub's word, and the merge-closed exception kept.
@@ -549,6 +558,9 @@ try {
 		labelsOff(ledger);
 		mergedBefore(claimed(true));
 		assert.equal(may(evidence(issue(merged.comments!, "dropped"), ledger, claimed(true)), "finish", forge), "#7 is dropped. Reopen it first.", "closed as not planned by someone else: no exception");
+		for (const reason of unprovenReasons) assert.equal(shown(evidence(reasoned(merged, reason), ledger, claimed(true))), "state", `closed by someone else with the reason ${String(reason)}: no hold at close inferred`);
+		assert.deepEqual(shown(evidence(reasoned(merged, "completed"), ledger, claimed(true))), ["own", "done", null, forgeHolds, Date.parse(t(8))], "a positive COMPLETED, in any case, keeps it");
+		assert.deepEqual(unprovenReasons.slice(0, 4).map((reason) => issueItem(reasoned(merged, reason), ledger).state), ["done", "done", "done", "dropped"], "every read's own mapping is unchanged");
 		step("a finish of an issue a merge closed, run again: the hold at close restored for its holder alone, from its own exact Done");
 
 		// The lead's close as dropped: its own Dropped left out, under the role the owner's check gives, never the holder's.
@@ -558,6 +570,8 @@ try {
 		closed(ledger, "dropped");
 		const byLead = evidence(dropped, ledger, claimed(true, true), dropping, lead);
 		assert.deepEqual(shown(byLead), ["own", "in_progress", forgeHolds, null, null]);
+		assert.deepEqual(shown(evidence(reasoned(dropped, "not_planned"), ledger, claimed(true, true), dropping, lead)), ["own", "in_progress", forgeHolds, null, null], "its own NOT_PLANNED, in any case");
+		for (const reason of [...unprovenReasons, "COMPLETED"]) assert.equal(shown(evidence(reasoned(dropped, reason), ledger, claimed(true, true), dropping, lead)), "state", `its close as not planned claimed, closed with the reason ${String(reason)}`);
 		assert.deepEqual([may(byLead, "close", lead, true), may(byLead, "close", lead, false), may(byLead, "close", forge, false)], ["ok", "Only this list's lead can close its work. Tell it in your report.", "Only this list's lead can close its work. Tell it in your report."]);
 		assert.deepEqual([dropping, finish, { ...dropping, as: "done" as const }, { ...dropping, text: "Other words." }].map((asked) => shown(evidence(dropped, ledger, claimed(true, true), asked, asked === dropping ? forge : lead))), ["record", "record", "record", "record"], "another actor, a finish, another reason or other words");
 		step("a lead's close run again: its own Dropped left out, the close its lead's alone by the role checked now; another actor, action, reason or words prove nothing");

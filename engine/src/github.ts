@@ -3702,11 +3702,13 @@ async function checkedIssueState(step: CheckedStep, site: GithubListSite, number
 //   claim of any holder, release, resume, pause or close follows it (a pi² comment, a copy of one, or a summary's words).
 //   Edited, its marker changed, copied, missing or ambiguous, or followed by such a claim, it is "unproven" (comment, or
 //   after): nothing is restored, since what it ended may have ended anyway since.
-// - The state is GitHub's word except where this call's own step made it: closed by its own close, the issue reads as
-//   the open state the record pinned, its status label put back (closed otherwise or open again, "unproven", state); its
+// - The state is GitHub's word except where this call's own step made it: closed by its own close, with exactly the
+//   reason recorded as GitHub gives it (COMPLETED or NOT_PLANNED, as `look` proves it), the issue reads as the open state
+//   the record pinned, its status label put back (closed for another reason, with none, or open again, "unproven",
+//   state); a closed issue with no reason, or one other than those two, proves no state, claimed or not; its
 //   labels taken off on an issue still open with none, the ones the record took off are put back. Closed by anyone else,
-//   a merge before the call or a person after its comment, it reads as GitHub closed it: done keeps the merge-closed
-//   exception (`heldAtClose`), dropped refuses a finish.
+//   a merge before the call or a person after its comment, it reads as GitHub closed it: COMPLETED alone keeps the
+//   merge-closed exception (`heldAtClose`), NOT_PLANNED reads dropped and refuses a finish.
 // - Who holds it, or held it when it closed, is always the parse's, from the comments GitHub holds and the takes the
 //   committed ledger proves: never a holder a record pins, nor the record's `was`, which says only the state. Who may act
 //   from that state is the transition's, under the role the owner's check gives in the deciding commit
@@ -3771,10 +3773,15 @@ function closingEvidence(issue: GhIssue, intents: Record<string, Intent>, own: C
 	if (at < 0 || comments[at]!.body !== body) return unproven("comment");
 	if (parsed.slice(at + 1).some((row) => CLAIMING_ROLES.has(row.role ?? (row.copyOf?.args.role as string | undefined) ?? "") || /^\*\*(Done|Dropped)\.\*\*/.test(row.text))) return unproven("after");
 	const closed = issue.state.toUpperCase() === "CLOSED", status = (name: string) => Object.hasOwn(STATUS_LABELS, name);
-	const reason = (issue.stateReason ?? "").toUpperCase(), closedAs = !closed ? undefined : reason === "NOT_PLANNED" || reason === "DUPLICATE" ? "dropped" : "done";
+	// A closed issue's reason, as `look` proves a close by it: GitHub's own COMPLETED or NOT_PLANNED, in any case, and
+	// nothing else. None, another (DUPLICATE among them) or one not a string proves no state, so nothing is inferred from
+	// it: not a claimed close landing, and not the merge-closed exception (#604), which only a positive COMPLETED keeps.
+	const reason = closed && typeof issue.stateReason === "string" ? issue.stateReason.toUpperCase() : undefined;
+	const closedAs = reason === "COMPLETED" ? "done" : reason === "NOT_PLANNED" ? "dropped" : undefined;
+	if (closed && closedAs === undefined) return unproven("state");
 	let then: GhIssue = issue;
 	if (close) {
-		if (closedAs !== asked.as) return unproven("state");
+		if (!closed || closedAs !== asked.as) return unproven("state");
 		const kept = (issue.labels ?? []).filter((label) => !status(label.name));
 		then = { ...issue, state: "OPEN", stateReason: null, closedAt: null, labels: [...kept, { name: STATUS_OF[was!.state as WorkState]! }] };
 	} else if (labelled !== undefined && !closed && !(issue.labels ?? []).some((label) => status(label.name))) {
