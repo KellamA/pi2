@@ -213,7 +213,11 @@ function specFor(kind: string, value: unknown, device: boolean): RowSpec | undef
 	}
 }
 
-/** Build all views from one transaction and one clock. Never pass the socket or Mac's rows to the device pick. */
+/**
+ * Build all views from one transaction and one clock. Never pass the socket or Mac's rows to the device pick. Stored
+ * parts (`wireTeamsPartIn`) are read for the authenticated Mac and the device alone, each after its own tree projection;
+ * the shared socket view never has one, and without `includeMac` nothing of the Mac's is read.
+ */
 export async function wakeViewsIn(tx: Tx, now: number, storedWakeups: boolean, placements: typeof wakePlacementsIn = wakePlacementsIn, includeMac = true) {
 	const socket = await teamsEventIn(tx, "socket", false).catch(() => { throw new Error(PREVIEW_UNREADABLE); });
 	if (!socket.preview || Object.keys(socket.projects).length === 0) return undefined;
@@ -223,8 +227,8 @@ export async function wakeViewsIn(tx: Tx, now: number, storedWakeups: boolean, p
 		if (found === undefined) memo.set(id, found = placements(tx, id, now));
 		return found;
 	};
-	const mac = includeMac ? await teamsEventIn(tx, "mac", false) : undefined;
-	const device = await teamsEventIn(tx, "device", false);
+	const mac = includeMac ? await teamsEventIn(tx, "mac") : undefined;
+	const device = await teamsEventIn(tx, "device");
 	// The legacy greeting uses the last safe rows. Never feed that cache back into a fresh read.
 	for (const event of [socket, mac, device]) for (const row of Object.values(event?.projects ?? {})) delete row.wakeups;
 	const woke = await tx.doc(Wakes);

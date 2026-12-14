@@ -5131,6 +5131,12 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	const noWakeView = join(teamsHome, "no-wake-view");
 	writeFileSync(noWakeView, "");
 	const peerRestoreFails = join(teamsHome, "peer-restore-fails");
+	// What leads answered for the person (#1383): rows a test-only part gives the device's reads while this file is there,
+	// each `at` as `ago` before the read; and how the next device teams.list answer is handed back (`answered-mode`).
+	const answeredFixture = join(teamsHome, "answered-fixture");
+	const answeredMode = join(teamsHome, "answered-mode");
+	// While this file is there (and the fixture is not), the two real readers of #1383 P5f3d6 answer in the same part.
+	const answeredReal = join(teamsHome, "answered-real");
 	const reportHome = (process.env.HOME || homedir()).replace(/\/+$/, "");
 	// Plain ends make the masker compare the whole value: a scrubbed path cannot match without restoring homeAt.
 	const reportSecret = `aaaaaaaa${reportHome}/sensitive-report-endBBBBBBBB`;
@@ -5181,7 +5187,7 @@ FEATURES.push(() => ({ tools: [{ name: "transcript_fixture", description: "Add t
   },
 }], toolNames: () => ["transcript_fixture"] }));
 FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results, more than the first part of a conversation holds (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "More." }] }) }], toolNames: () => ["bulk"] }));
-import { defineWakeKind, Wakeups, wakeups } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
+import { defineWakeKind, Wakeups, wakeups, wireMacHistory } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
 import { Devices } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "devices.ts")).href)};
 // Interpose only after remote's real door hands the request to its handler. The acting commit still uses remote's actual adapter.
 // The actual watcher feature, once, before the engine starts: its start reads the outside receipts stored below.
@@ -5220,7 +5226,8 @@ import { WAKE_ENTRY } from ${JSON.stringify(pathToFileURL(join(import.meta.dirna
 import { watchers } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "watchers.ts")).href)};
 import { Teams } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teams.ts")).href)};
 import { Projects } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "projects.ts")).href)};
-import { putNeed } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "needs.ts")).href)};
+import { leadAnsweredPart, leadAnswerRefreshIn, needsIn, putNeed } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "needs.ts")).href)};
+import { maskForDevice } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teamtool.ts")).href)};
 FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
   const feature = work(host, engine), file = feature.handlers["work.create"];
   const held = new Map();
@@ -5241,8 +5248,24 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
       (await tx.doc(Teams)).projects[projectId].teams[team].list = list;
       return {};
     }, engine.context());
+    // Receipts of what leads answered, put in pi2.needs as a lead's claim keeps them (null takes one away), and one field
+    // of a team's record (#1383 P5f3d6).
+    if (fixture?.leadReceipts) return engine.harness().commit(async (tx) => {
+      // The draft keeps a copy of what is assigned to it: the whole bucket goes in at once.
+      const doc = await needsIn(tx), kept = { ...doc.leadReceipts };
+      for (const [key, receipt] of Object.entries(fixture.leadReceipts)) if (receipt === null) delete kept[key]; else kept[key] = receipt;
+      doc.leadReceipts = kept;
+      return {};
+    }, engine.context());
+    // The preview stored off: with a lead, the request refuses it (#1383 P5f3d6). It is turned on again by the request.
+    if (fixture?.previewOff) return engine.harness().commit(async (tx) => { (await tx.doc(Teams)).preview.on = false; return {}; }, engine.context());
+    if (fixture?.teamField) return engine.harness().commit(async (tx) => {
+      const { projectId, team, field, value } = fixture.teamField;
+      (await tx.doc(Teams)).projects[projectId].teams[team][field] = value;
+      return {};
+    }, engine.context());
     if (fixture) {
-      const { sessions, teams, hold, refuse, feed } = fixture;
+      const { sessions, teams, hold, refuse, feed, touch } = fixture;
       const targets = [...clients].filter(one => sessions.includes(one.device?.session));
       for (const { socket } of targets) {
         if (hold === true) {
@@ -5257,6 +5280,10 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
           one.socket.write = line => { appendFileSync(${JSON.stringify(fixtureFeed)}, line); return write(line); };
         }
       }
+      // Two commits that change nothing a device is sent, and then the line at once, before the views are read again.
+      if (touch) for (const on of [true, false]) await engine.harness().commit(async (tx) => {
+        const doc = await tx.doc(Teams); if (on) doc.fixtureTouch = true; else delete doc.fixtureTouch;
+      }, engine.context());
       let refused = 0;
       const write = helperWire.write;
       try {
@@ -5300,6 +5327,42 @@ FEATURES[FEATURES.indexOf(work)] = (host, engine) => {
   };
   return feature;
 };
+// A test-only answered part, the device's reads alone (nothing wires the real one yet): through the real runtime's reads
+// and proof, so that what remote.ts makes of it is the final phone filter's own work.
+import { teams, wireTeamsPartIn } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "teams.ts")).href)};
+// The real readers share the one part (only one may be wired): the fixture's rows while it is there, else theirs while
+// answered-real is; the Mac's history reader likewise answers nothing without it.
+const realAnswered = leadAnsweredPart(maskForDevice);
+const realOn = () => existsSync(${JSON.stringify(answeredReal)});
+wireMacHistory((tx, now) => realOn() ? leadAnswerRefreshIn(tx, now) : Promise.resolve({}));
+wireTeamsPartIn("answered", (tx, viewer, projectId, row) => {
+  if (!existsSync(${JSON.stringify(answeredFixture)})) return realOn() ? realAnswered(tx, viewer, projectId, row) : undefined;
+  if (viewer !== "device") return undefined;
+  const given = JSON.parse(readFileSync(${JSON.stringify(answeredFixture)}, "utf8"))[projectId];
+  const now = Date.now();
+  return Array.isArray(given) ? given.map((row) => row !== null && typeof row === "object" && typeof row.ago === "number" ? (({ ago, ...rest }) => ({ ...rest, at: now - ago }))(row) : row) : given;
+});
+FEATURES[FEATURES.indexOf(teams)] = (host, engine) => {
+  const feature = teams(host, engine), list = feature.handlers["teams.list"];
+  feature.handlers["teams.list"] = async (params, client) => {
+    const flag = ${JSON.stringify(answeredMode)};
+    if (!client?.device || !existsSync(flag)) return list(params, client);
+    const mode = readFileSync(flag, "utf8"); rmSync(flag);
+    const read = await list(params, client);
+    // Equal rows, not that object; the same rows in a projects object of its own; or that object, made stale.
+    if (mode === "copy") return structuredClone(read);
+    if (mode === "wrapped") return { preview: read.preview, projects: { ...read.projects } };
+    if (mode.startsWith("mask:")) {
+      knowSecrets("answered-mask-fixture", [mode.slice(5)]);
+      return read;
+    }
+    const touch = (on) => engine.harness().commit(async (tx) => { const doc = await tx.doc(Teams); if (on) doc.fixtureTouch = true; else delete doc.fixtureTouch; }, engine.context());
+    await touch(true);
+    await touch(false);
+    return read;
+  };
+  return feature;
+};
 const inert = { isCheck: false, carriesOutsideText: false, check: async () => {}, binding: async () => ({ digest: "test", handle: null }), run: async () => ({ found: [] }) };
 defineWakeKind("test-empty", inert);
 defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ when: spec.when, variableCount: spec.variables.length }) });
@@ -5320,8 +5383,46 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 	let mac: App | undefined;
 	const ended = () => (child !== undefined && (child.exitCode !== null || child.signalCode !== null) ? "the engine ended" : undefined);
 	const startIt = async () => {
+		// The real claim's own preload (#1383 P5f3d8), after the gate, written here so that the file's top level does not grow
+		// (#1638). From the Mac's own connection alone, `needs.list` with `claimFixture` stores a team as storeTeams stores one,
+		// asks with the real team variant of `needs_you` as a call in that conversation asks, and answers with the real
+		// `teamAnswerAction`, given the caller the team tool checks in a commit of its own and a site with that call's identity.
+		// Nothing registers the handler: the `team` tool still refuses `answer`. Every other `needs.list` is the real one's.
+		const claimGate = join(teamsHome, "claim-gate.mjs");
+		const src = (file: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", file)).href);
+		writeFileSync(claimGate, `import { FEATURES } from ${src("features.ts")};
+import { needs, teamAnswerAction, teamsNeedsYouTool } from ${src("needs.ts")};
+import { Teams } from ${src("teams.ts")};
+import { checkTeamCallerIn } from ${src("teamtool.ts")};
+FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
+  const feature = needs(host, engine), list = feature.handlers["needs.list"];
+  feature.handlers["needs.list"] = async (params, client) => {
+    const fixture = !client?.device && params.claimFixture;
+    if (!fixture) return list(params, client);
+    const store = engine.harness(), context = engine.context();
+    if (fixture.team) return store.commit(async (tx) => {
+      const { projectId, id, record, member } = fixture.team, project = (await tx.doc(Teams)).projects[projectId];
+      if (record === null) delete project.teams[id]; else project.teams[id] = record;
+      project.members[member[0]] = member[1];
+      return {};
+    }, context);
+    if (fixture.ask) {
+      const { conversationId, question, taskId, callId } = fixture.ask;
+      const result = await teamsNeedsYouTool().execute({ action: "ask", question }, { conversationId, taskId, callId }, context);
+      return { need: result.details?.need ?? null, isError: result.isError === true };
+    }
+    const { conversationId, task, callId, need, text } = fixture.answer;
+    const site = Object.freeze({ api: store, context, conversationId, task, callId, changed: async () => {}, linksChanged: async () => {} });
+    try {
+      const caller = Object.freeze(await store.commit((tx) => checkTeamCallerIn(tx, conversationId, "answer"), context));
+      return await teamAnswerAction(caller, { action: "answer", need, text }, site);
+    } catch (error) { return { error: error.message }; }
+  };
+  return feature;
+};
+`);
 		// No device fault here (#895's is the first engine's): this engine's phone answers with `inbox.answer` too (#1383).
-		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer, PI2_DEVICE_FAULT: "" }, stdio: ["ignore", "ignore", "pipe"] });
+		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, "--import", pathToFileURL(claimGate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer, PI2_DEVICE_FAULT: "" }, stdio: ["ignore", "ignore", "pipe"] });
 		engines.push(child);
 		child.stderr!.resume();
 		mac = await App.connect(child, teamsHome);
@@ -5711,6 +5812,52 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			assert.ok(denied.some((entry) => entry.summary === action && entry.why === "Unknown wake-up." && entry.labels === undefined));
 			assert.ok(!["u13", "u14", "u94"].some((id) => JSON.stringify(denied).includes(id)), "refused ids do not enter the audit log");
 		}
+		// What leads answered for the person (#1383), as the final phone filter makes it of a fresh device read: the test-only
+		// part's rows, each field checked again and the row made again, nothing private; beside the wake-ups here, without below.
+		const DAY_MS = 86_400_000;
+		const answeredRow = (need: string, extra: Record<string, unknown> = {}) => ({ need, kind: "question", question: "Merge now or after the release?",
+			askedBy: "Forge", lead: scout, answer: "After the release.", ago: 60_000, ...extra });
+		const fixtureRows = [
+			answeredRow("n901", { team: web, confirmedName: "Web", answer: `After ${KEY_HIDDEN}`, refs: { projectId: shop, asker: hiddenChat, answerer: scoutChat },
+				whole: { answer: "private whole words" }, status: "private status", secretly: "private field" }),
+			answeredRow("n902", { kind: "decision", lead: "orchestrator-of-shop", ago: 7 * DAY_MS - 60_000 }),
+			answeredRow("n903", { ago: 7 * DAY_MS + 60_000 }), answeredRow("n904", { ago: -60_000 }), answeredRow("n905", { ago: 0.5 }),
+			answeredRow("n906", { team: gone }), answeredRow("n907", { team: shop }), answeredRow("n908", { team: `t-${randomUUID()}` }),
+			answeredRow("n909", { team: otherProject }), answeredRow("n910", { team: null }), answeredRow("n911", { team: web, confirmedName: 3 }),
+			answeredRow("n912", { confirmedName: "A name with no team" }), answeredRow("n913", { kind: "approval" }), answeredRow("n0914"), answeredRow("x915"),
+			answeredRow("n916", { question: 7 }), answeredRow("n917", { answer: null }), answeredRow("n918", { ago: undefined, at: "yesterday" }),
+			answeredRow("n919", { lead: "" }), answeredRow("n920", { askedBy: "F".repeat(101) }), answeredRow("n901", { question: "The same need again" }),
+			"not a row", null, [],
+			...Array.from({ length: 110 }, (_, i) => answeredRow(`n${1000 + i}`, { ago: 120_000 + i })),
+		];
+		const words = { question: "Merge now or after the release?", askedBy: "Forge" };
+		const shownRows = [
+			{ need: "n901", kind: "question", ...words, lead: scout, team: web, confirmedName: "Web", answer: `After ${KEY_HIDDEN}` },
+			{ need: "n902", kind: "decision", ...words, lead: "orchestrator-of-shop", answer: "After the release." },
+			...Array.from({ length: 98 }, (_, i) => ({ need: `n${1000 + i}`, kind: "question", ...words, lead: scout, answer: "After the release." })),
+		];
+		const answeredOf = (projects: any) => projects?.[shop]?.answered;
+		const withoutAt = (rows: any[]) => rows.map(({ at, ...row }) => {
+			assert.ok(Number.isSafeInteger(at) && at <= Date.now() && at >= Date.now() - 7 * DAY_MS - 60_000, `at ${at}`);
+			return row;
+		});
+		const lastTeams = () => second.sessionLines.get(phone.session)?.findLast((line) => line.event === "teams");
+		writeFileSync(answeredFixture, JSON.stringify({ [shop]: fixtureRows }));
+		const withWake = (await phone.ask("teams.list")).result;
+		assert.deepEqual(withoutAt(answeredOf(withWake.projects)), shownRows, "teams.list: only the rows that hold, made again, 100 at most");
+		assert.ok(!/private|secretly|refs|whole|sk-ant/.test(JSON.stringify(answeredOf(withWake.projects))), "only the projected words, nothing private");
+		assert.deepEqual(withWake.projects[shop].wakeups.map((one: any) => one.id), [wake.id], "beside the project's wake-ups");
+		writeFileSync(answeredMode, "stale");
+		const staleRead = (await phone.ask("teams.list")).result;
+		assert.equal(Object.hasOwn(staleRead.projects[shop], "answered"), false, "a read a later commit could have made stale: none");
+		assert.deepEqual(staleRead.projects[shop].wakeups.map((one: any) => one.id), [wake.id], "its wake-ups still sent");
+		const liveWithWake = await until("answered history on the phone's teams event", () => {
+			const line = lastTeams();
+			return answeredOf(line?.projects) !== undefined ? line : undefined;
+		}, { over: ended });
+		assert.deepEqual(withoutAt(answeredOf(liveWithWake.projects)), shownRows, "the teams event, through the same filter");
+		assert.deepEqual(liveWithWake.projects[shop].wakeups.map((one: any) => one.id), [wake.id]);
+		assert.equal(Object.hasOwn(itsMac.events.teams.projects[shop], "answered"), false, "the Mac's event has none of the device's");
 		assert.equal((await phone.ask("wakeups.runNow", { id: wake.id })).error, "Turn this wake-up on first: it is off.");
 		assert.deepEqual((await phone.ask("schedules.runNow", { id: scheduleId })).result, { conversationId: scoutChat });
 		assert.deepEqual((await phone.ask("wakeups.delete", { id: wake.id })).result, {});
@@ -5723,6 +5870,303 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 		for (const [method, summary] of [["wakeups.turnOff", `Turned wake-up u12 of team ${web.slice(0, 8)} off (project ${shop.slice(0, 8)})`],
 			["wakeups.delete", `Deleted wake-up u12 of team ${web.slice(0, 8)} (project ${shop.slice(0, 8)})`]])
 			assert.ok((await logOf(method!)).some((entry) => entry.outcome === "done" && entry.summary === summary && entry.labels === undefined));
+		// Answered history with no wake-up in the project: carried by itself, on the list and on the event.
+		const noWake = (await phone.ask("teams.list")).result;
+		assert.equal(Object.hasOwn(noWake.projects[shop], "wakeups"), false);
+		assert.deepEqual(withoutAt(answeredOf(noWake.projects)), shownRows, "teams.list with no wake-up");
+		const liveNoWake = await until("answered history on the teams event with no wake-up", () => {
+			const line = lastTeams();
+			return line !== undefined && line.projects[shop]?.wakeups === undefined && answeredOf(line.projects) !== undefined ? line : undefined;
+		}, { over: ended });
+		assert.deepEqual(withoutAt(answeredOf(liveNoWake.projects)), shownRows, "the event with no wake-up");
+		// Equal rows that are not that very object of a fresh read: a copy, or its rows in a projects object of its own.
+		for (const mode of ["copy", "wrapped"]) {
+			writeFileSync(answeredMode, mode);
+			const read = (await phone.ask("teams.list")).result;
+			assert.equal(Object.hasOwn(read.projects[shop], "answered"), false, `${mode}: none`);
+			assert.deepEqual(read.projects[shop].teams, noWake.projects[shop].teams, `${mode}: the rest as before`);
+		}
+		// A shared teams line that carries answered rows of its own: the device is sent its own fresh view's rows, never the line's.
+		await wireFixture({ sessions: [phone.session], teams: { event: "teams", preview: true, projects: { [shop]: { ...itsMac.events.teams.projects[shop],
+			answered: [{ ...answeredRow("n990", { answer: "shared-line-marker" }), ago: undefined, at: Date.now() }] } } } });
+		await phone.ask("engine.info");
+		assert.ok(!JSON.stringify(second.sessionLines.get(phone.session)).includes("shared-line-marker"), "no shared line's rows reach the phone");
+		assert.deepEqual(withoutAt(answeredOf(lastTeams()!.projects)), shownRows);
+		// Read again unchanged after all of it: nothing above changed the view it was made from.
+		assert.deepEqual(withoutAt(answeredOf((await phone.ask("teams.list")).result.projects)), shownRows, "the device's view unchanged");
+		writeFileSync(answeredFixture, JSON.stringify({ [shop]: { rows: fixtureRows } }));
+		assert.equal(Object.hasOwn((await phone.ask("teams.list")).result.projects[shop], "answered"), false, "a part that is not a list: none");
+		rmSync(answeredFixture);
+		// A commit, so that the committed view is read again without the part's rows.
+		writeFileSync(answeredMode, "stale");
+		await phone.ask("teams.list");
+		await until("the phone's teams event without answered history", () => {
+			const line = lastTeams();
+			return line !== undefined && answeredOf(line.projects) === undefined ? line : undefined;
+		}, { over: ended });
+		step("teams from a phone: what leads answered, only from that very object of a fresh device read, field by field, a week back and 100 at most, of teams it sees in that project; with wake-ups and without; never a stale read, a copy, a wrapper or a shared line's rows");
+
+		// A function of its own: grown by it, the file's top-level body hits a V8 code-size crash (Maglev, arm64) further on.
+		await (async () => {
+			// The two real readers (#1383 P5f3d6), wired by the gate while answered-real is there: the part
+			// (`leadAnsweredPart(maskForDevice)`) and the Mac's history (`leadAnswerRefreshIn`), over receipts kept in pi2.needs as a
+			// lead's claim keeps them: Web's lead answering Forge, with no wake-up left in the project.
+			const { id: askerChat } = await itsMac.call("conversation.create", { agentId: forge, model: { provider: "demo", modelId: "demo-1" } });
+			const cutAnswer = (text: string) => (text.length <= 2_000 ? text : `${text.slice(0, 1_999)}…`);
+			const receiptOf = (need: string, question: string, answer: string) => ({ [JSON.stringify([scoutChat, "task-p5f3d6", `call-${need}`])]: {
+				status: `Answered ${need} for the person. Sub-chat ${askerChat} is told it was you, not the person; the person sees it in the card's history.`,
+				refs: { projectId: shop, asker: askerChat, answerer: scoutChat },
+				row: { need, kind: "question", question, askedBy: "Forge", lead: scout, team: web, confirmedName: "Web", answer: cutAnswer(answer), at: Date.now() },
+				whole: cutAnswer(answer) === answer ? {} : { answer },
+			} });
+			const realRow = (need: string, question: string, answer: string) => ({ need, kind: "question", question, askedBy: "Forge", lead: scout, team: web, confirmedName: "Web", answer });
+			// A key across the 2,000 characters a row keeps: the Mac's row is cut through it, the phone's masked whole and then cut.
+			const said = `${"w".repeat(1_990)} ${key} tail`, asked = `Ship ${reportHome}/notes now?`;
+			const first = receiptOf("n501", asked, said);
+			const macRows = [realRow("n501", asked, cutAnswer(said))];
+			const phoneRows = [realRow("n501", "Ship ~/notes now?", cutAnswer(said.replace(key, KEY_HIDDEN)))];
+			assert.ok(macRows[0]!.answer.endsWith(" sk-ant-Z…") && phoneRows[0]!.answer.endsWith(" [key hid…"));
+			const phoneLines = () => second.sessionLines.get(phone.session)!;
+			const teamsSince = (at: number) => phoneLines().slice(at).filter((line) => line.event === "teams");
+			const untilPhone = (what: string, holds: (line: any) => boolean) => until(what, () => {
+				const line = lastTeams();
+				return line !== undefined && holds(line) ? line : undefined;
+			}, { over: ended });
+			const macAnswered = async () => (await itsMac.call("teams.list")).projects[shop]?.answered;
+			const phoneAnswered = async () => answeredOf((await phone.ask("teams.list")).result.projects);
+			const linesAt = phoneLines().length;
+			writeFileSync(answeredReal, "");
+			await wireFixture({ leadReceipts: first });
+			const live = await untilPhone("the first live change with what a lead answered", (line) => answeredOf(line.projects) !== undefined);
+			assert.deepEqual(withoutAt(answeredOf(live.projects)), phoneRows, "the teams event: the receipt's row, masked before it was cut");
+			assert.equal(Object.hasOwn(live.projects[shop], "wakeups"), false, "no wake-up");
+			const sent = JSON.stringify(phoneLines().slice(linesAt));
+			for (const kept of ["sk-ant", reportHome, "task-p5f3d6", "call-n501", "Sub-chat"]) assert.ok(!sent.includes(kept), `nothing private reaches the phone: ${kept}`);
+			assert.ok(!/"(refs|whole|status|asker|answerer)"/.test(JSON.stringify(answeredOf(live.projects))), "no receipt's own fields");
+			assert.deepEqual(withoutAt(await phoneAnswered()), phoneRows, "teams.list, the same");
+			assert.equal(Object.hasOwn(itsMac.events.teams.projects[shop], "answered"), false, "the shared event has no history");
+			assert.deepEqual(withoutAt(await macAnswered()), macRows, "the Mac's own list: the stored words, unmasked");
+			writeFileSync(notTheApp, "not the app");
+			const reader = await App.connect(child!, teamsHome);
+			try {
+				const greeted = await reader.until("the script's greeting", () => reader.events.teams?.projects?.[shop]);
+				assert.equal(Object.hasOwn(greeted, "answered"), false);
+				assert.equal(Object.hasOwn((await reader.call("teams.list")).projects[shop], "answered"), false, "a script's list: none, not even an empty one");
+			} finally { reader.close(); rmSync(notTheApp); }
+			phone = await attachVia(second);
+			assert.deepEqual(withoutAt(answeredOf((await phone.teamsEvent(true)).projects)), phoneRows, "a paired phone's greeting");
+			// A read a later commit made stale sends none; the committed view, stale too, is sent without it, until the same rows,
+			// read again, prove it and it is sent once more: once, with nothing sent again after it.
+			writeFileSync(answeredMode, "stale");
+			assert.equal(Object.hasOwn((await phone.ask("teams.list")).result.projects[shop], "answered"), false, "a stale read: none");
+			const shared = itsMac.events.teams, staleAt = phoneLines().length;
+			await wireFixture({ sessions: [phone.session], touch: true, teams: { event: "teams", preview: true, projects: {} } });
+			const [stale, proved] = await until("the committed view proved again", () => (teamsSince(staleAt).length >= 2 ? teamsSince(staleAt) : undefined), { over: ended });
+			assert.equal(answeredOf(stale.projects), undefined, "sent while stale: no history");
+			assert.deepEqual(withoutAt(answeredOf(proved.projects)), phoneRows, "the same rows read again: sent again");
+			const { answered: _rows, ...provedRest } = proved.projects[shop];
+			assert.deepEqual(stale.projects[shop], provedRest, "the rest as it was");
+			await wireFixture({ sessions: [phone.session], touch: true });
+			await phone.ask("engine.info");
+			assert.deepEqual(withoutAt(await macAnswered()), macRows);
+			assert.equal(teamsSince(staleAt).length, 2, "no replay: equal reads send nothing more");
+			assert.equal(itsMac.events.teams, shared, "nor the shared event: the Mac's history did not change");
+			// Gone while its asker is put away, back once it is restored; none with the preview off, back once on.
+			await itsMac.call("conversation.archive", { id: askerChat });
+			await untilPhone("the history gone with its asker", (line) => answeredOf(line.projects) === undefined);
+			assert.equal(await phoneAnswered(), undefined);
+			assert.deepEqual(await macAnswered(), [], "gone on the Mac too");
+			await itsMac.call("conversation.unarchive", { id: askerChat });
+			assert.deepEqual(withoutAt(answeredOf((await untilPhone("the history back", (line) => answeredOf(line.projects) !== undefined)).projects)), phoneRows);
+			assert.deepEqual(withoutAt(await macAnswered()), macRows);
+			await wireFixture({ previewOff: true });
+			await untilPhone("the preview off on the phone", (line) => line.preview === false);
+			assert.deepEqual((await phone.ask("teams.list")).result, { preview: false, projects: {} });
+			assert.deepEqual(await itsMac.call("teams.list"), { preview: false, projects: {} });
+			await itsMac.call("teams.setPreview", { on: true });
+			assert.deepEqual(withoutAt(answeredOf((await untilPhone("the history back with the preview", (line) => line.preview === true && answeredOf(line.projects) !== undefined)).projects)), phoneRows);
+			assert.deepEqual(withoutAt(await macAnswered()), macRows);
+			// A team the Mac sees and the phone does not: its rows only the Mac's. A new answer changes the Mac's history alone,
+			// so the shared event is sent again, as it was, for the Mac's app to read its list again; the phone is sent nothing.
+			const madeBy = (value: unknown) => wireFixture({ teamField: { projectId: shop, team: web, field: "madeBy", value } });
+			await madeBy({ kind: "unreadable" });
+			await untilPhone("Web hidden from the phone", (line) => line.projects[shop] !== undefined && !line.projects[shop].teams.some((one: any) => one.id === web));
+			assert.equal(answeredOf(lastTeams()!.projects), undefined, "none of a team it does not see");
+			await itsMac.until("the Mac's event with Web's record", () => itsMac.events.teams?.projects?.[shop]?.teams?.find((one: any) => one.id === web)?.madeBy?.kind === "unreadable");
+			const sharedBefore = itsMac.events.teams, hiddenAt = phoneLines().length;
+			const second1383 = receiptOf("n502", "And the docs?", "Later.");
+			await wireFixture({ leadReceipts: second1383 });
+			await itsMac.until("the shared event sent again", () => itsMac.events.teams !== sharedBefore);
+			assert.deepEqual(itsMac.events.teams, sharedBefore, "the same event, with no history in it");
+			const bothRows = [realRow("n502", "And the docs?", "Later."), macRows[0]];
+			assert.deepEqual(withoutAt(await macAnswered()), bothRows, "the Mac's list has the new row");
+			assert.equal(await phoneAnswered(), undefined, "the phone's has none");
+			assert.equal(teamsSince(hiddenAt).length, 0, "and the phone was sent no line for it");
+			await madeBy({ kind: "person" });
+			const shown = await untilPhone("Web seen again", (line) => answeredOf(line.projects)?.length === 2);
+			assert.deepEqual(withoutAt(answeredOf(shown.projects)), [realRow("n502", "And the docs?", "Later."), phoneRows[0]]);
+			// A confirmed name of 200 characters ending in a key's prefix, 208 once masked (#1383 P5f3d7): the real part cuts it
+			// after the whole mask, so the phone's final filter keeps the row, with no part of the raw suffix; the Mac's keeps it.
+			const asiaName = `${"W".repeat(195)} ASIA`, asiaAt = phoneLines().length;
+			const third1383 = receiptOf("n503", "And the release notes?", "Tomorrow.");
+			Object.values(third1383)[0]!.row.confirmedName = asiaName;
+			await wireFixture({ leadReceipts: third1383 });
+			const asiaRow = { ...realRow("n503", "And the release notes?", "Tomorrow."), confirmedName: `${"W".repeat(195)} ${KEY_HIDDEN.slice(0, 4)}` };
+			const withAsia = await untilPhone("the row with a long confirmed name", (line) => answeredOf(line.projects)?.length === 3);
+			assert.deepEqual(withoutAt(answeredOf(withAsia.projects)), [asiaRow, realRow("n502", "And the docs?", "Later."), phoneRows[0]], "masked whole, then cut to 200");
+			assert.deepEqual(withoutAt(await phoneAnswered()), [asiaRow, realRow("n502", "And the docs?", "Later."), phoneRows[0]], "teams.list, the same");
+			assert.ok(!JSON.stringify(phoneLines().slice(asiaAt)).includes("ASIA"), "no part of the raw suffix reaches the phone");
+			assert.deepEqual((await macAnswered()).map((row: any) => row.confirmedName), [asiaName, "Web", "Web"], "the Mac's list: the stored name");
+
+			// With no intervening commit, learn an artificial value after the real device read, but before the reply.
+			// A second mask on the cut cannot recognize the few characters that fit; only a fresh whole-source read can.
+			const sample = "TangerineFixture", long = `${"w".repeat(1_993)} ${sample} tail`;
+			const maskReceipt = receiptOf("n504", "One more?", long);
+			const masked = cutAnswer(long.replace(sample, SECRET_HIDDEN)), cut = cutAnswer(long);
+			const withMaskRow = [realRow("n504", "One more?", masked), asiaRow, realRow("n502", "And the docs?", "Later."), phoneRows[0]];
+			const checkMask = (line: any, answer: string) => answeredOf(line.projects)?.some((one: any) => one.need === "n504" && one.answer === answer);
+			await wireFixture({ leadReceipts: maskReceipt });
+			await untilPhone("the fixture before the mask changes", (line) => checkMask(line, cut));
+			writeFileSync(answeredMode, `mask:${sample}`);
+			assert.equal(await phoneAnswered(), undefined, "a mask change after projection leaves no answered proof for the reply");
+			await wireFixture({ sessions: [phone.session], teams: { event: "teams", preview: true, projects: {} } });
+			await untilPhone("the cached event after the mask changes", (line) => answeredOf(line.projects) === undefined);
+			assert.deepEqual(withoutAt(await phoneAnswered()), withMaskRow, "a fresh reply masks the whole answer and keeps clean rows");
+			await wireFixture({ sessions: [phone.session], touch: true });
+			const maskEvent = await untilPhone("the fresh event after the mask changes", (line) => checkMask(line, masked));
+			assert.deepEqual(withoutAt(answeredOf(maskEvent.projects)), withMaskRow);
+			step("teams from a phone: new mask rules between read and send drop stale answered history from the reply and event; fresh reads mask whole before the cut");
+
+			// Unwired and taken away, as before this part.
+			rmSync(answeredReal);
+			await wireFixture({ leadReceipts: Object.fromEntries([first, second1383, third1383, maskReceipt].flatMap(Object.keys).map((one) => [one, null])) });
+			await untilPhone("the phone's teams event without the real history", (line) => answeredOf(line.projects) === undefined);
+			assert.equal(Object.hasOwn((await itsMac.call("teams.list")).projects[shop], "answered"), false);
+			step("teams from a phone: the real answered part and the Mac's history reader over stored receipts: the phone's greeting, list and first live change with no wake-up, masked before the cut with nothing private; the Mac's own list unmasked; a script's list none; gone with the asker put away, a hidden team or the preview off and back after; a stale view sent once more when read equal, and nothing replayed; the shared event sent again, with no history, when only the Mac's changed");
+			// A lead is an agent's opaque id (#1383 P5f3d7): a project agent's is its name's slug and a UUID, which can pass 200
+			// characters. Taken whole as nonempty, well-formed text, never cut; the team's visibility, who asked and the private
+			// fields are checked as ever.
+			const longLead = `${"forge-of-the-web-".repeat(10)}${randomUUID()}`;
+			assert.ok(longLead.length > 200);
+			writeFileSync(answeredFixture, JSON.stringify({ [shop]: [
+				answeredRow("n601", { team: web, confirmedName: "Web", lead: longLead, refs: { projectId: shop }, whole: { answer: "private whole words" }, secretly: "private field" }),
+				answeredRow("n602", { lead: longLead }),
+				answeredRow("n603", { team: gone, lead: longLead }), answeredRow("n604", { team: `t-${randomUUID()}`, lead: longLead }),
+				answeredRow("n605", { lead: `${longLead}\uD800` }), answeredRow("n606", { lead: 7 }), answeredRow("n607", { lead: "" }),
+				answeredRow("n608", { lead: longLead, askedBy: "F".repeat(101) }), answeredRow("n609", { lead: longLead, confirmedName: "A name with no team" }),
+			] }));
+			const longRows = [
+				{ need: "n601", kind: "question", ...words, lead: longLead, team: web, confirmedName: "Web", answer: "After the release." },
+				{ need: "n602", kind: "question", ...words, lead: longLead, answer: "After the release." },
+			];
+			const longRead = answeredOf((await phone.ask("teams.list")).result.projects);
+			assert.deepEqual(withoutAt(longRead), longRows, "a long lead's rows kept whole, the others refused as ever");
+			assert.ok(!/private|secretly|refs|whole/.test(JSON.stringify(longRead)), "nothing private");
+
+			// A fresh test part can still supply a row that the transport would rewrite. Neither a rewritten lead id nor
+			// a rewritten answer is history: a later intact row for the same need must not lose its place to either.
+			const intact = [answeredRow("n610", { team: web, confirmedName: "Web" }), answeredRow("n611", { lead: longLead }),
+				answeredRow("n612", { answer: "Keep the release notes." }),
+				...Array.from({ length: 98 }, (_, i) => answeredRow(`n${1200 + i}`, { ago: 120_000 + i }))];
+			writeFileSync(answeredFixture, JSON.stringify({ [shop]: [intact[0],
+				answeredRow("n611", { lead: `fixture-${key}` }), answeredRow("n612", { answer: `After ${key}` }),
+				...intact.slice(1, 99), answeredRow("n613", { answer: `Before ${key}`, ago: 120_096 }), ...intact.slice(99),
+			] }));
+			await wireFixture({ sessions: [phone.session], touch: true });
+			const integrityEvent = await untilPhone("the fresh teams event with the row integrity fixture", (line) => answeredOf(line.projects)?.[0]?.need === "n610");
+			const integrityList = await phoneAnswered();
+			const expected = intact.slice(0, 100).map(({ ago: _ago, ...row }) => row);
+			assert.deepEqual({ event: withoutAt(answeredOf(integrityEvent.projects)), list: withoutAt(integrityList) },
+				{ event: expected, list: expected }, "omit any row the transport would change, before deduplication and the 100-row bound");
+			step("teams from a phone: the event and list omit rows the transport would rewrite, keeping intact duplicates and neighbors within the bound (#1383 P5f3d12)");
+			rmSync(answeredFixture);
+			writeFileSync(answeredMode, "stale");
+			await phone.ask("teams.list");
+			await untilPhone("the phone's teams event without the long lead's rows", (line) => answeredOf(line.projects) === undefined);
+			assert.equal(Object.hasOwn((await phone.ask("teams.list")).result.projects[shop], "answered"), false, "none once the fixture is gone");
+			step("teams from a phone: a lead's long opaque id whole and a long confirmed name masked before its cut, through the final filter (#1383 P5f3d7)");
+
+			// The real claim (#1383 P5f3d8), with no receipt seeded: a question stored by the real team variant of `needs_you` in
+			// the current conversation of a lead directly under Web (Forge, of a team of the test's own, stored as storeTeams
+			// stores one), taken by the real `teamAnswerAction` for a call in Web's lead's current conversation, through the claim's
+			// preload (`claimGate`, in startIt). Web's lead's conversation is given Ask access for it, as a lead must have to call
+			// team. The asking team is paused, so the answer's wake is held, never given: no run starts. Then all of it put back.
+			const claimFixture = (fixture: object) => itsMac.call("needs.list", { claimFixture: fixture });
+			const deep = `t-${randomUUID()}`;
+			const { id: deepChat } = await itsMac.call("conversation.create", { agentId: forge, model: { provider: "demo", modelId: "demo-1" } });
+			const deepTeam = teamOf(deep, forge, { above: web, conversation: deepChat, list: "above", confirmedName: "Deep", paused: { at: Date.now(), by: "person" } });
+			await claimFixture({ team: { projectId: shop, id: deep, record: deepTeam, member: [forge, deep] } });
+			await itsMac.call("conversation.configure", { id: scoutChat, access: "ask" });
+			writeFileSync(answeredReal, "");
+			await untilPhone("the team under Web on the phone", (line) => line.projects[shop]?.teams.some((one: any) => one.id === deep));
+			// What the engine logs from here on: its standard error, which this test reads nowhere else.
+			let engineSaid = "";
+			const hear = (chunk: Buffer) => { engineSaid += chunk.toString("utf8"); };
+			child!.stderr!.on("data", hear);
+			const claimLinesAt = phoneLines().length;
+			const nothingWoken = (why: string) => assert.doesNotMatch(engineSaid, new RegExp(`woke conversation (${deepChat}|${scoutChat}) |gave sub-chat|could not wake`), why);
+			const claimAsked = `Ship ${reportHome}/deep-notes now?`, claimSaid = `After ${key} ships.`;
+			const put = await claimFixture({ ask: { conversationId: deepChat, question: claimAsked, taskId: 8301, callId: "ask-p5f3d8" } });
+			assert.equal(put.isError, false, "the team variant of needs_you put it");
+			const need = put.need as string;
+			const macCard = async () => ((await itsMac.call("needs.list", { projectId: shop })).items as any[]).find((item) => item.id === need);
+			const phoneCard = async () => ((await phone.ask("needs.list", { projectId: shop })).result.items as any[]).find((item) => item.id === need);
+			const card = await macCard();
+			assert.deepEqual([card?.kind, card?.question, card?.conversationId], ["question", claimAsked, deepChat], "a stored question, asked in the team under Web");
+			assert.equal((await phoneCard())?.id, need, "the phone's Needs you has it");
+			const answerFrom = (conversationId: number, callId: string, text: string) => claimFixture({ answer: { conversationId, task: 8302, callId, need, text } });
+			// Refused in the claim's own order: the asker's own lead is not the closest lead above it. Nothing is taken or kept.
+			assert.deepEqual(await answerFrom(deepChat, "call-p5f3d8-own", "Now."), { error: `${need} was not asked in your team: only the person answers it.` });
+			assert.equal((await macCard())?.id, need, "still waiting");
+			assert.deepEqual(await macAnswered(), [], "no row for a refusal");
+			// Taken once by Web's lead, and the same call again answers the same and adds nothing; another call is refused.
+			const status = { text: `Answered ${need} for the person. Deep is told it was you, not the person; the person sees it in the card's history.` };
+			assert.deepEqual(await answerFrom(scoutChat, "call-p5f3d8-answer", claimSaid), status, "the real claim");
+			assert.deepEqual(await answerFrom(scoutChat, "call-p5f3d8-answer", "Different words"), status, "the same call, replayed");
+			assert.deepEqual(await answerFrom(scoutChat, "call-p5f3d8-other", claimSaid), { error: "This is no longer waiting: it was answered or withdrawn." }, "another call");
+			await assert.rejects(itsMac.call("needs.answer", { id: need, answer: { kind: "question", text: "The person, later" } }), { message: "This is no longer waiting: it was answered or withdrawn." });
+			assert.equal(await macCard(), undefined, "gone from the Mac's Needs you");
+			assert.equal(await phoneCard(), undefined, "and from the phone's");
+			// One row, the claim's: the Mac's stored words, the phone's masked; nothing private; none on the shared event or a script's.
+			const claimRow = (question: string, answer: string) => ({ need, kind: "question", question, askedBy: "Deep", lead: scout, team: web, answer });
+			const claimed = await untilPhone("the claim's row on the phone", (line) => answeredOf(line.projects)?.length === 1);
+			const phoneRow = [claimRow("Ship ~/deep-notes now?", `After ${KEY_HIDDEN} ships.`)];
+			assert.deepEqual(withoutAt(answeredOf(claimed.projects)), phoneRow, "the teams event: the claim's row, masked");
+			assert.deepEqual(withoutAt(await phoneAnswered()), phoneRow, "teams.list, the same");
+			assert.deepEqual(withoutAt(await macAnswered()), [claimRow(claimAsked, claimSaid)], "the Mac's own list: the stored words");
+			// The card itself, the person's own question, is sent as written; only the history's copy writes the home folder as ~.
+			const phoneSent = JSON.stringify(phoneLines().slice(claimLinesAt));
+			for (const kept of ["sk-ant", "call-p5f3d8", "Different words", "your lead, not by the person"]) assert.ok(!phoneSent.includes(kept), `nothing private reaches the phone: ${kept}`);
+			assert.ok(!JSON.stringify(phoneLines().slice(claimLinesAt).filter((line) => line.event === "teams")).includes(reportHome), "the teams lines: no home folder");
+			for (const rows of [answeredOf(claimed.projects), await macAnswered()]) assert.ok(!/"(refs|whole|status|asker|answerer|relay|submissionId)"/.test(JSON.stringify(rows)), "no receipt's own fields");
+			assert.equal(Object.hasOwn(itsMac.events.teams.projects[shop], "answered"), false, "the shared event has no history");
+			writeFileSync(notTheApp, "not the app");
+			const script = await App.connect(child!, teamsHome);
+			try {
+				assert.equal(Object.hasOwn(await script.until("the script's greeting", () => script.events.teams?.projects?.[shop]), "answered"), false);
+				assert.equal(Object.hasOwn((await script.call("teams.list")).projects[shop], "answered"), false, "a script's list: none");
+			} finally { script.close(); rmSync(notTheApp); }
+			// Its wake waits, held by the pause: given to no conversation, and no run started for it.
+			const held = await itsMac.until("the answer's wake", () => {
+				const found = itsMac.events.wakes?.items?.filter((item: any) => item.key === `answer:${need}`);
+				return found?.length > 0 ? found : undefined;
+			});
+			assert.deepEqual(held.map((item: any) => [item.conversationId, item.state]), [[deepChat, "arrived"]], "one wake, held for the asker");
+			nothingWoken("nothing woken");
+			// Put back: the asker put away first, so that its held wake can never be given; then the team, Web's lead's access,
+			// the receipt and the reader.
+			await itsMac.call("conversation.archive", { id: deepChat });
+			await untilPhone("the claim's row gone with its asker", (line) => answeredOf(line.projects) === undefined);
+			assert.deepEqual(await macAnswered(), [], "gone on the Mac too");
+			await claimFixture({ team: { projectId: shop, id: deep, record: null, member: [forge, web] } });
+			await itsMac.call("conversation.configure", { id: scoutChat, access: "read" });
+			await wireFixture({ leadReceipts: { [JSON.stringify([scoutChat, 8302, "call-p5f3d8-answer"])]: null } });
+			rmSync(answeredReal);
+			await untilPhone("the phone's teams without the team under Web", (line) => line.projects[shop] !== undefined && !line.projects[shop].teams.some((one: any) => one.id === deep));
+			nothingWoken("still nothing woken");
+			child!.stderr!.off("data", hear);
+			step("teams from a phone: the real claim with no receipt seeded, a stored needs_you question taken by Web's lead with the real team answer: refused from the asker's own lead, once, the same call replayed; one row on the Mac's list unmasked and on the phone's list and event masked, nothing private, none on the shared event or a script's; its wake held, nothing woken");
+		})();
 		// Piece 6 opens the existing work rows for a visible team list only, not the GitHub rows.
 		const shopName = itsMac.events.projects.projects.find((one: any) => one.id === shop).name as string;
 		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, title: "Filed from the phone" })), "a legacy write");

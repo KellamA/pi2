@@ -20,6 +20,7 @@
 // `answer` (wakes.ts). One a worker (a sub-chat) put is given to it while its run goes, and once the run has ended to
 // the conversation that handed it the work, saying whose question it was (#507; wakes.ts, `relay`).
 
+import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { type CommitChange, type ConversationId, defineDoc, defineTool, type JsonObject, LiveDoc, type TaskId, type ToolExecutionResult, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
@@ -30,12 +31,14 @@ import { allProjects, inProject, type LimitReading, Projects, type Start, type S
 import { latestReport } from "./reports.ts";
 import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
 import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "./needstree.ts";
-import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
+import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
-import { arrivedIn, arriveIn } from "./wakes.ts";
+import { arrivedIn, arriveIn, Wakes } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
 import { repeated } from "./requests.ts";
 import { actingForDevice } from "./reach.ts";
+// Types only: teamtool.ts imports this file, and the type import is erased, so no runtime cycle is added.
+import type { TeamActionHandler } from "./teamtool.ts";
 
 // ---- What is stored (3.9)
 
@@ -685,6 +688,14 @@ export function answerText(question: string, answer: string): string {
 const NEWS_CHARS = 300;
 
 /**
+ * The advice that ends an answer relayed to the conversation that handed worker `chat` the work, the person's or a
+ * lead's for them (#1621): that `agent` was not given it, never that its run has ended, since a later run may be going.
+ */
+const notGivenAdvice = (agent: string, chat: number) =>
+	`This answer has not been given to ${agent}, whose sub-chat may still be working: check whether it is before you continue it. ` +
+	`To carry on with the answer, continue the sub-chat: delegate with chat: ${chat}.`;
+
+/**
  * What the conversation that handed worker `need.conversationId` the work is given, when the answer is not given to the
  * worker (#507): whose question it was, where and on what, what was asked, what the person answered, and how to continue
  * the sub-chat. It does not say the run has ended, since an answer can go while a run of the worker is still going (one
@@ -701,9 +712,7 @@ export function relayWords(need: { conversationId: number; question: string; wor
 	return {
 		label: `${agent}'s question ${quoted(need.question)} in sub-chat ${chat}`,
 		text:
-			`The person answered the question ${agent} asked in ${place}: “${need.question}”\n\n${given}\n\n` +
-			`This answer has not been given to ${agent}, whose sub-chat may still be working: check whether it is before you continue it. ` +
-			`To carry on with the answer, continue the sub-chat: delegate with chat: ${chat}.`,
+			`The person answered the question ${agent} asked in ${place}: “${need.question}”\n\n${given}\n\n${notGivenAdvice(agent, chat)}`,
 		news: `The person answered ${agent}'s question in sub-chat ${chat}: “${excerpt}”`,
 	};
 }
@@ -914,7 +923,7 @@ function leadAnswer(need: QuestionOrDecision, answer: { text?: string; choice?: 
 }
 
 const wholePrefix = (text: string, end: number) => text.slice(0, end).replace(/[\uD800-\uDBFF]$/, "");
-const ANSWERED_CHARS = 2_000, ASKED_BY_CHARS = 100;
+const ANSWERED_CHARS = 2_000, ASKED_BY_CHARS = 100, CONFIRMED_NAME_CHARS = 200;
 const displayAnswer = (answer: string) => answer.length <= ANSWERED_CHARS ? answer : `${wholePrefix(answer, ANSWERED_CHARS - 1)}…`;
 const DAY = 86_400_000;
 const newestReceipt = (a: LeadReceipt, b: LeadReceipt) => b.row.at - a.row.at || Number(b.row.need.slice(1)) - Number(a.row.need.slice(1));
@@ -931,9 +940,12 @@ function saveLeadReceipt(doc: NeedsDoc, key: string, receipt: LeadReceipt): void
 	}
 }
 
+const answerTime = (at: unknown): at is number => typeof at === "number" && Number.isFinite(at);
+
 /** The newest 100 of the last 7 days that `shown` keeps, each projected by it: what is left out never counts. */
 async function answeredRowsIn(tx: Tx, shown: (receipt: Readonly<LeadReceipt>) => Promise<AnsweredRow | undefined>, now: number): Promise<AnsweredRow[]> {
-	const receipts = Object.values((await needsIn(tx)).leadReceipts ?? {}).filter(({ row }) => row.at >= now - 7 * DAY && row.at <= now);
+	// An answer's time is a number (15.4): a damaged one is no time, before the window, the order or the cap.
+	const receipts = Object.values((await needsIn(tx)).leadReceipts ?? {}).filter(({ row }) => answerTime(row.at) && row.at >= now - 7 * DAY && row.at <= now);
 	const rows: AnsweredRow[] = [];
 	for (const receipt of receipts.sort(newestReceipt)) {
 		const row = await shown(receipt);
@@ -1000,7 +1012,9 @@ async function answeredShownIn(tx: Tx, viewer: TeamsViewer, projectId: string, r
 
 /**
  * A device's copy of the row's words, masked whole and only then cut, or undefined to leave the row out: a legacy
- * receipt whose words may already have been cut, or a cut the transport's own second mask would change.
+ * receipt whose words may already have been cut, or a cut the transport's own second mask would change. The team's
+ * confirmed name is stored whole (at most 200 characters), but masking can make it longer (a name ending in a key's
+ * prefix): it is cut back to 200 after the mask, as who asked is (#1383 P5f3d7).
  */
 function answeredForDevice(receipt: Readonly<LeadReceipt>, mask: (text: string) => string): Pick<AnsweredRow, "question" | "askedBy" | "answer"> & { confirmedName?: string } | undefined {
 	const { row, whole } = receipt;
@@ -1009,7 +1023,7 @@ function answeredForDevice(receipt: Readonly<LeadReceipt>, mask: (text: string) 
 		question: displayAnswer(mask(wellFormed(row.question))),
 		askedBy: wholePrefix(mask(wellFormed(whole?.askedBy ?? row.askedBy)), ASKED_BY_CHARS),
 		answer: displayAnswer(mask(wellFormed(whole?.answer ?? row.answer))),
-		...(row.confirmedName === undefined ? {} : { confirmedName: mask(wellFormed(row.confirmedName)) }),
+		...(row.confirmedName === undefined ? {} : { confirmedName: wholePrefix(mask(wellFormed(row.confirmedName)), CONFIRMED_NAME_CHARS) }),
 	};
 	if (Object.values(masked).some((text) => mask(text) !== text)) return;
 	return masked;
@@ -1021,9 +1035,25 @@ function answeredForDevice(receipt: Readonly<LeadReceipt>, mask: (text: string) 
  * go before the 7 days and 100 rows bound, and each row is built field by field. A device's words are masked with the
  * device sanitizer given (teamtool.ts's `maskForDevice`, passed in to keep needs.ts out of an import cycle) before
  * they are cut; the Mac's are the stored ones. Delivered answers, status and replay are not read or changed.
+ *
+ * A connection on the engine's socket that is not the Mac's own app (a script) is no recipient of it: its part is
+ * undefined, so its row has no `answered` at all, neither the Mac's rows nor an empty list, and it is decided before
+ * anything is read (no receipt, no clock, no mask). Each other recipient's type stays a list.
  */
-export function leadAnsweredPart(mask: (text: string) => string, now: () => number = Date.now) {
-	return (tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[]> => answeredRowsIn(tx, async (receipt) => {
+export function leadAnsweredPart(mask: (text: string) => string, now: () => number = Date.now): AnsweredPartRead {
+	return ((tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[] | undefined> => viewer === "socket"
+		? Promise.resolve(undefined)
+		: answeredFor(tx, viewer, projectId, row, mask, now)) as AnsweredPartRead;
+}
+
+export type AnsweredPartRead = {
+	(tx: Tx, viewer: "socket", projectId: string, row: Readonly<TeamsRow>): Promise<undefined>;
+	(tx: Tx, viewer: Exclude<TeamsViewer, "socket">, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[]>;
+	(tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>): Promise<AnsweredRow[] | undefined>;
+};
+
+function answeredFor(tx: Tx, viewer: Exclude<TeamsViewer, "socket">, projectId: string, row: Readonly<TeamsRow>, mask: (text: string) => string, now: () => number): Promise<AnsweredRow[]> {
+	return answeredRowsIn(tx, async (receipt) => {
 		if (!(await answeredShownIn(tx, viewer, projectId, row, receipt))) return;
 		const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = receipt.row;
 		const words = viewer === "device" ? answeredForDevice(receipt, mask)
@@ -1032,6 +1062,99 @@ export function leadAnsweredPart(mask: (text: string) => string, now: () => numb
 		return { need, kind, question: words.question, askedBy: words.askedBy, lead, ...(team === undefined ? {} : { team }),
 			...(words.confirmedName === undefined ? {} : { confirmedName: words.confirmedName }), answer: words.answer, at };
 	}, now());
+}
+
+/** The Mac's rows are never masked; a read that asked would be a mistake, not a device's. */
+const unmasked = (): string => { throw new Error("The Mac's answered history is not masked."); };
+
+/**
+ * Dormant, for a wake-up runtime hook at cutover; nothing calls or registers it yet. In commit `tx`, at `now`, what that
+ * hook needs to keep the `answered` part (`leadAnsweredPart`) fresh on both clients as time passes, with no change of
+ * anything:
+ *
+ * - `digest`: an opaque SHA-256 of the Mac's own `answered` history, every project's id with its rows, read exactly as
+ *   `leadAnsweredPart` reads it for the Mac (the same tree projection, visibility, order, 100 rows and 7 days, at
+ *   `now`), so that equal projections give equal digests and the hook asks the Mac to read `teams.list` again only when
+ *   it changed. Absent when the Mac would be shown no row: the preview off, no team record, no history. Nothing of the
+ *   Mac's is put in what a device or another client is sent; the tree is read without the event's parts, so this read
+ *   never reads itself.
+ * - `next`: the earliest time strictly after `now` at which the history may change, for the Mac or a device, by time
+ *   alone: a receipt dated after `now` coming due, or one leaving the 7 days (inclusive, so the millisecond after). Every
+ *   receipt of a project the Mac's tree has counts, shown or not, since a device's window, cut after its own visibility,
+ *   can reach older receipts than the Mac's 100; a receipt whose time is not a finite number, which the reader never
+ *   shows, is skipped. Absent when nothing is left to change, so a quiet project, or the preview off, never wakes anything.
+ */
+export async function leadAnswerRefreshIn(tx: Tx, now: number): Promise<{ digest?: string; next?: number }> {
+	const tree = await teamsEventIn(tx, "mac", false);
+	const shown: [string, AnsweredRow[]][] = [];
+	for (const projectId of Object.keys(tree.projects).sort()) {
+		const rows = await answeredFor(tx, "mac", projectId, tree.projects[projectId]!, unmasked, () => now);
+		if (rows.length > 0) shown.push([projectId, rows]);
+	}
+	let next: number | undefined;
+	const later = (at: number) => { if (at > now && (next === undefined || at < next)) next = at; };
+	for (const { row, refs } of Object.values((await needsIn(tx)).leadReceipts ?? {})) {
+		// Only a time the reader takes: a damaged one is never shown, so it never changes anything.
+		if (!Object.hasOwn(tree.projects, refs.projectId) || !answerTime(row.at)) continue;
+		later(Math.ceil(row.at));
+		later(Math.floor(row.at + 7 * DAY) + 1);
+	}
+	const digest = shown.length === 0 ? undefined : createHash("sha256").update(JSON.stringify(["pi2.answered.mac", shown]), "utf8").digest("hex");
+	return { ...(digest === undefined ? {} : { digest }), ...(next === undefined ? {} : { next }) };
+}
+
+/**
+ * Needs' own maintenance calls it, as it starts, as `pi2.needs` changes and at its timer (`planLeadWordsExpiry`); it
+ * shows, wires and registers nothing. In `doc`, at `now`, takes off a receipt's `whole` (the
+ * words its row shortened, kept only so that a device's copy is masked before it is cut) once no reader would show that
+ * row at `now`: its time is not a finite number, or is strictly more than 7 days before `now`. A row exactly 7 days old,
+ * one dated after `now`, a `whole` with neither words (`{}`, nothing was cut) and a receipt without one keep what they
+ * have. Nothing else changes: no row, status, refs or receipt (what is kept is `saveLeadReceipt`'s), and `doc` is not
+ * touched unless `changed`, so a commit that finds nothing due writes nothing. If the same row is read later at an
+ * earlier time (a clock put back), a device reads it as a legacy receipt and leaves it out rather than mask the cut
+ * words; the Mac's row is the stored one, as before.
+ *
+ * `next`: the earliest time a receipt still keeping such words would lose them, the first whole millisecond after its
+ * inclusive 7 days; absent when none keeps any. A `now` that is not a finite number takes nothing.
+ */
+export function expireLeadWords(doc: NeedsDoc, now: number): { changed: boolean; next?: number } {
+	if (!answerTime(now)) return { changed: false };
+	let changed = false, next: number | undefined;
+	for (const receipt of Object.values(doc.leadReceipts ?? {})) {
+		const whole: unknown = isObject(receipt) ? receipt.whole : undefined;
+		if (!isObject(whole) || (!Object.hasOwn(whole, "answer") && !Object.hasOwn(whole, "askedBy"))) continue;
+		const at: unknown = (receipt.row as Partial<AnsweredRow> | undefined)?.at;
+		if (!answerTime(at) || at < now - 7 * DAY) {
+			delete receipt.whole;
+			changed = true;
+			continue;
+		}
+		const due = Math.floor(at + 7 * DAY) + 1;
+		if (next === undefined || due < next) next = due;
+	}
+	return { changed, ...(next === undefined ? {} : { next }) };
+}
+
+/** Only the original queue can prove a replay still owes a notice. Wakes, not the receipt, owns any later routing. */
+async function queuedLeadAnswerIn(tx: Tx, receipt: LeadReceipt, answerer: number): Promise<number | undefined> {
+	const { asker } = receipt.refs;
+	if (receipt.refs.answerer !== answerer || !Number.isSafeInteger(asker) || asker <= 0) return;
+	const { need } = receipt.row;
+	const list = (await tx.doc(Wakes)).arrived[String(asker)];
+	if (list?.some((item) => item.kind === "answer" && item.key === `answer:${need}` && item.ref === need && item.person !== true)) return asker;
+}
+
+async function noticeLeadAnswer(engine: Engine, asker: number): Promise<void> {
+	if (running !== engine) return;
+	try {
+		await arrivedIn(asker);
+	} catch {
+		// Repeat only the notice: arrivedIn rereads the queue and leaves delivery to Wakes' own commit.
+		engine.log("Could not notify Wakes of a lead answer; trying once more.");
+		if (running !== engine) return;
+		try { await arrivedIn(asker); }
+		catch { engine.log("Could not notify Wakes of a lead answer."); }
+	}
 }
 
 /** The wake intent and replay receipt are committed with the same stored take the person uses. */
@@ -1043,7 +1166,13 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 		const doc = await needsIn(tx);
 		const site = await leadAnswerSiteIn(tx, by.conversationId);
 		const receipt = doc.leadReceipts?.[key];
-		if (site?.current === true && receipt !== undefined && receipt.refs.projectId === site.projectId && receipt.row.need === id) return { status: receipt.status };
+		if (site?.current === true && receipt !== undefined && receipt.refs.projectId === site.projectId && receipt.row.need === id) {
+			const notify = await queuedLeadAnswerIn(tx, receipt, by.conversationId).catch(() => {
+				engine.log("Could not check the wake queue for a lead answer.");
+				return undefined;
+			});
+			return { status: receipt.status, notify };
+		}
 		const facts = id === undefined || site === undefined ? undefined : await leadNeedIn(tx, id);
 		const refusal = leadNeedRefusal(id, site, facts);
 		if (refusal !== undefined) throw new Error(refusal);
@@ -1065,7 +1194,9 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 			const end = /[.!?…)”"']$/.test(said.trimEnd()) ? "" : ".";
 			const text = `Answered by ${name}, your lead, not by the person. Your question: “${taken.question}” Its ${choice ? "choice" : "answer"}: ${said}${end}`;
 			const conversationId = taken.conversationId;
-			const relay = sub ? { label, text: `Answer for sub-chat ${conversationId}${taken.work === undefined ? "" : ` (on #${taken.work})`}:\n\n${text}\n\nSub-chat ${conversationId}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${conversationId}.` } : undefined;
+			// For the parent if the run that asked is not the one going when it is given (#1621): the lead's words, then the
+			// person's answer's advice, which never says that run has ended.
+			const relay = sub ? { label, text: `Answer for sub-chat ${conversationId}${taken.work === undefined ? "" : ` (on #${taken.work})`}:\n\n${text}\n\n${notGivenAdvice(asker.agentName ? askedBy : "its agent", conversationId)}` } : undefined;
 			await arriveLeadAnswerIn(tx, { needId: taken.id, conversationId, label, text, ...(relay === undefined ? {} : { relay, submissionId: facts!.submissionId! }) });
 			const shownAnswer = displayAnswer(said), shownAskedBy = wholePrefix(askedBy, ASKED_BY_CHARS);
 			saveLeadReceipt(doc, key, { status, refs: { projectId, asker: conversationId, answerer: by.conversationId }, row: {
@@ -1075,14 +1206,55 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 			}, whole: { ...(shownAnswer === said ? {} : { answer: said }), ...(shownAskedBy === askedBy ? {} : { askedBy: wholePrefix(askedBy, MAX_ANSWER) }) } });
 			return undefined;
 		});
-		return { status, conversationId: need.conversationId };
+		return { status, reloadNeeds: true, notify: need.conversationId };
 	}, engine.context());
-	if (result.conversationId !== undefined) {
-		await reload();
-		await arrivedIn(result.conversationId);
-	}
+	// Both are after the take. A failed Needs refresh neither undoes it nor prevents the Wakes notice.
+	await Promise.all([
+		result.reloadNeeds ? reload().catch(() => engine.log("Could not refresh Needs you after a lead answer.")) : undefined,
+		result.notify === undefined ? undefined : noticeLeadAnswer(engine, result.notify),
+	]);
 	return result.status;
 }
+
+/**
+ * Dormant: only `teamAnswerAction` passes it to `claimAsLead`, and nothing registers that until cutover. A lead's
+ * answer arrives in the claim's commit as the person's answer does (`answer:<id>`, so once, after a restart too), but not marked the person's: no `person` or
+ * `confirmed` mark, so the project's limits hold it (15.8, 15.10), and no news.
+ *
+ * To a lead that asked, it is a wake of that conversation. To a sub-chat (#507), it takes the person's answer's way
+ * there (wakes.ts, `Relay`): it steers only the run that asked, `submissionId`, which the claim proved is the run going,
+ * and otherwise goes once to the parent in the relay's words. `submissionId` stays inside the relay, which never leaves
+ * the engine. Nothing is guessed: a sub-chat's answer must come with both the asking run, still the run going in this
+ * commit, and a relay; a lead's with neither. Anything else throws, so the claim rolls back and the card waits.
+ */
+export const leadAnswerArrivalIn: ArriveLeadAnswerIn = async (tx, { needId, conversationId, submissionId, label, text, relay }) => {
+	const subChat = (await tx.doc(Library)).conversations[String(conversationId)]?.parent !== undefined;
+	const proved = subChat && relay !== undefined && typeof relay.label === "string" && relay.label !== "" && typeof relay.text === "string" && relay.text !== ""
+		&& Number.isSafeInteger(submissionId) && submissionId! > 0
+		&& (await tx.doc(LiveDoc, conversationId as ConversationId)).run?.inputs[0] === submissionId;
+	if (subChat ? !proved : submissionId !== undefined || relay !== undefined) {
+		throw new Error(`pi² cannot prove where the answer to ${needId} goes: leave it for the person.`);
+	}
+	const item = { key: `answer:${needId}`, kind: "answer" as const, ref: needId, label, ended: "was answered", text };
+	await arriveIn(tx, conversationId, subChat ? { ...item, relay: { label: relay!.label, text: relay!.text, submissionId } } : item);
+};
+
+/**
+ * `team` `answer` (15.5, 15.10), for `registerTeamAction("answer", …)` at cutover; nothing registers it yet, so the
+ * tool still answers "pi² cannot answer questions with team yet." It adds no check, claim or receipt of its own:
+ * `claimAsLead` works out the answering lead again in its commit, refuses in 15.10's order, takes the card once and
+ * keeps the replay receipt. Who answers is the tool execution's own (`site`): the conversation, task and call that
+ * key the receipt. The `caller` the tool checked in an earlier commit may be stale, and the arguments name only the
+ * card and the answer, so neither is read for identity. Each answer field is read once, so what is checked is what is
+ * given; a `need` that is not a string names no card. The status is the whole answer: no details, no other effect.
+ * Telling the team's views that a card left is cutover's, with the registration.
+ */
+export const teamAnswerAction: TeamActionHandler = async (_caller, args, site) => {
+	const { need, text, choice } = args;
+	const answer = { ...(text === undefined ? {} : { text }), ...(choice === undefined ? {} : { choice }) };
+	const by: LeadNeedCaller = { conversationId: site.conversationId, taskId: site.task, callId: site.callId };
+	return { text: await claimAsLead(typeof need === "string" ? need : undefined, answer, by, leadAnswerArrivalIn) };
+};
 
 // ---- The list, as sent
 
@@ -1220,7 +1392,109 @@ async function reload(): Promise<void> {
 	const stored = (await running.harness().snapshot(Needs, running.context())) as NeedsDoc | undefined;
 	if (read !== reads) return;
 	current = stored === undefined ? emptyNeeds() : structuredClone(stored);
+	planLeadWordsExpiry();
 	announce();
+}
+
+// ---- The words a device's copy is cut from, taken off as their rows leave the 7 days (#1383 P5f3d10b)
+//
+// Maintenance only, wherever Needs runs, the Teams preview on or off: nothing reads Teams, and no row, status, receipt
+// or replay changes (`expireLeadWords`). It runs as Needs starts, whenever `pi2.needs` is read again, and at one timer,
+// in a commit of its own that looks with its own clock. With no words kept, nothing is written and no timer set.
+
+/** The longest the timer waits before the commit looks again, so that a far-off time or a moved clock is caught up. */
+const EXPIRY_WAIT = DAY;
+/** How long after a failed commit it is tried again. */
+const EXPIRY_RETRY = 60_000;
+/** Each start and stop makes a new generation: what an earlier one queued or timed does nothing. */
+let expiryGeneration = 0;
+let expiryEngine: Engine | undefined;
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+/** The generation whose commit is going, if any, and whether something asked to look again meanwhile. */
+let expiryBusy: number | undefined;
+let expiryAgain = false;
+/** Counts each plan and each expiry commit begun: a commit's result sets the timer only if nothing was planned since. */
+let expirySchedule = 0;
+/** The newest start's commit observer: an earlier one's queued reads do nothing. */
+let observing = 0;
+
+/** A new generation for `engine`'s Needs: whatever an earlier one (another engine's, before a restart) left is let go. */
+function startLeadWordsExpiry(engine: Engine): number {
+	endLeadWordsExpiry();
+	expiryEngine = engine;
+	return expiryGeneration;
+}
+
+/** Stops what `generation` started, if it is still the one going, and nothing a later start began. */
+function stopLeadWordsExpiry(generation: number | undefined): void {
+	if (generation === expiryGeneration) endLeadWordsExpiry();
+}
+
+function endLeadWordsExpiry(): void {
+	expiryGeneration++;
+	expiryEngine = undefined;
+	clearTimeout(expiryTimer);
+	expiryTimer = undefined;
+	expiryAgain = false;
+}
+
+/** From the receipts as last read, on copies so that `current` is never changed: take the words off now, or time it. */
+function planLeadWordsExpiry(): void {
+	if (expiryEngine === undefined) return;
+	expirySchedule++;
+	const copies = Object.fromEntries(Object.entries(current.leadReceipts ?? {}).map(([key, receipt]) => [key, isObject(receipt) ? { ...receipt } : receipt]));
+	const { changed, next } = expireLeadWords({ items: {}, next: 1, leadReceipts: copies }, Date.now());
+	if (changed) expireLeadWordsNow();
+	else armLeadWordsExpiry(next, expiryGeneration, expirySchedule);
+}
+
+/** Sets the one timer, unless `generation` was stopped or something was planned after `schedule`: never a stale time. */
+function armLeadWordsExpiry(next: number | undefined, generation: number, schedule: number): void {
+	if (generation !== expiryGeneration || schedule !== expirySchedule || expiryEngine === undefined) return;
+	clearTimeout(expiryTimer);
+	expiryTimer = undefined;
+	if (next === undefined) return;
+	const timer = setTimeout(() => {
+		// A timer replaced, or of a generation stopped since, does nothing.
+		if (timer !== expiryTimer || generation !== expiryGeneration) return;
+		expiryTimer = undefined;
+		expireLeadWordsNow();
+	}, Math.min(EXPIRY_WAIT, Math.max(0, next - Date.now())));
+	timer.unref();
+	expiryTimer = timer;
+}
+
+/** One commit at a time, with its own clock; the timer is set again from what it found, never from the time it was set. */
+function expireLeadWordsNow(): void {
+	const engine = expiryEngine, generation = expiryGeneration;
+	if (engine === undefined) return;
+	if (expiryBusy === generation) {
+		expiryAgain = true;
+		return;
+	}
+	expiryBusy = generation;
+	const schedule = ++expirySchedule;
+	clearTimeout(expiryTimer);
+	expiryTimer = undefined;
+	void (async () => {
+		try {
+			const { next } = await engine.harness().commit(async (tx) =>
+				generation === expiryGeneration ? expireLeadWords(await needsIn(tx), Date.now()) : { changed: false }, engine.context());
+			// What it found, unless what it wrote was read back first and timed again (`reload`); so a read-back that fails
+			// loses no later time.
+			armLeadWordsExpiry(next, generation, schedule);
+		} catch {
+			if (generation !== expiryGeneration) return;
+			engine.log("could not take off the words of leads' answers past 7 days; trying again in a minute");
+			armLeadWordsExpiry(Date.now() + EXPIRY_RETRY, generation, schedule);
+		} finally {
+			if (expiryBusy === generation) expiryBusy = undefined;
+			if (generation === expiryGeneration && expiryAgain) {
+				expiryAgain = false;
+				planLeadWordsExpiry();
+			}
+		}
+	})();
 }
 
 /** Withdraw in one commit every stored need `gone` picks; nothing is written when none is. */
@@ -1361,25 +1635,40 @@ function putAway(conversations: Record<string, Meta>, id: number): boolean {
 export const needs: Feature = (host, engine) => {
 	wired = host;
 	running = engine;
+	let expiry: number | undefined;
 	return {
 		start: async () => {
+			const generation = expiry = startLeadWordsExpiry(engine);
+			const observer = ++observing;
+			let ended = false;
+			// Nothing is read or committed inside a commit's advance: what it asks for runs just after, unless this observation
+			// has ended or a later start of Needs has taken its place.
+			const afterAdvance = (work: () => Promise<void>, failed: string) => queueMicrotask(() => {
+				if (ended || observer !== observing) return;
+				work().catch((error) => engine.log(failed, error instanceof Error ? error.message : error));
+			});
 			await reload();
 			engine.harness().observeCommits({
 				advance: ({ changes }) => {
 					const kinds = new Set(changes.filter((one: CommitChange) => one.type === "document" || one.type === "document.copy").map((one: CommitChange) => (one as { record: { kind: string } }).record.kind));
 					// A need put or withdrawn in another feature's commit (#464, #465) is read back.
-					if (kinds.has("pi2.needs")) void reload().catch((error) => engine.log("could not read Needs you again:", error instanceof Error ? error.message : error));
+					if (kinds.has("pi2.needs")) afterAdvance(reload, "could not read Needs you again:");
 					// A project deleted takes its needs with it (3.9).
 					if (kinds.has("pi2.projects")) {
-						void (async () => {
+						afterAdvance(async () => {
 							const projects = (await engine.harness().snapshot(Projects, engine.context()))?.projects ?? {};
 							await withdrawWhere((need) => projects[need.projectId]?.deletedAt !== undefined, "its project was deleted");
-						})().catch((error) => engine.log("could not withdraw the needs of a deleted project:", error instanceof Error ? error.message : error));
+						}, "could not withdraw the needs of a deleted project:");
 					}
 				},
-				end: () => {},
+				// No later commit is seen, so what was read is not followed: this start's expiry stops with it.
+				end: () => {
+					ended = true;
+					stopLeadWordsExpiry(generation);
+				},
 			});
 		},
+		stopping: async () => stopLeadWordsExpiry(expiry),
 		greeting: () => [needsEvent()],
 		tools: [needsYouTool()],
 		teamTools: [teamsNeedsYouTool()],
