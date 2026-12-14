@@ -1,10 +1,15 @@
 // Real wake placement commits in an isolated SQLite harness: no sockets, providers or Keychain.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { mock } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { ConversationIdle, ReadAfterWrite, type TaskId } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
-import { AgentDoc, ConversationBusy, defineTask, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { createModels } from "@earendil-works/pi-ai";
+import { AgentDoc, ConversationBusy, createRegistry, defineTask, Harness, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { changes } from "../src/changes.ts";
 import type { Client } from "../src/clients.ts";
 import { conversationRequests, wireConversationEvents } from "../src/conversationevents.ts";
@@ -834,6 +839,152 @@ await fixture(async (store) => {
 		}
 		await tx.appendEntry(id, { kind: hookKind, data: `hook ${calls.length}` });
 	} });
+}
+
+{
+	type Exists = Parameters<NonNullable<HarnessSettings["placeInput"]>>[3]["conversationExists"];
+	const expired = /Input placement has settled/;
+	const absent = chat(Number.MAX_SAFE_INTEGER);
+	const calls: Awaited<ReturnType<Exists>>[][] = [];
+	let other: ConversationId;
+	let escaped: Exists | undefined;
+	await fixture(async ({ commit, read, restart }) => {
+		const ids = await commit(projectIn);
+		other = chat(ids.other);
+		await restart(); // Read the other conversation from SQLite, not an earlier creation's cached record.
+		const conv = (await read().conversation(chat(ids.current), context))!;
+		const input = (content: string) => ({ type: "input" as const, content });
+		await conv.submit(input("direct"), context);
+		await conv.waitForIdle(context);
+		assert.deepEqual(calls.splice(0), [[true, false]]);
+		await assert.rejects(escaped!(other), expired);
+
+		await commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, conv.id);
+			live.compactions = [{ taskId: "test-exists-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+			await conv.submit(tx, { ...input("queued"), whenBusy: "steer" });
+			delete live.compactions;
+		});
+		assert.deepEqual(calls, [], "enqueue gets no capability");
+		await conv.submit(input("drain"), context);
+		await conv.waitForIdle(context);
+		assert.deepEqual(calls, [[true, false], [true, false]], "both queued inputs prove presence and absence");
+		await assert.rejects(escaped!(absent), expired);
+	}, "placement conversation existence and invocation lifetime", { placeInput: async (tx, id, _now, placement) => {
+		const { conversationExists } = placement;
+		assert.deepEqual(Reflect.ownKeys(placement), ["conversationExists"]);
+		assert.ok(!("conversationExists" in tx));
+		if (escaped !== undefined) await assert.rejects(escaped(id), expired, "the previous callback has closed even in this transaction");
+		calls.push([await conversationExists(other), await conversationExists(absent)]);
+		for (const invalid of [0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, String(id), null]) {
+			await assert.rejects(conversationExists(invalid as ConversationId), TypeError);
+		}
+		escaped = conversationExists;
+	} });
+
+	if (process.argv[2] === undefined || process.argv[2] === "placement conversation existence overlap") {
+		const deferred = <T>() => {
+			let resolve!: (value: T) => void;
+			const promise = new Promise<T>((done) => { resolve = done; });
+			return { promise, resolve };
+		};
+		const home = mkdtempSync(join(tmpdir(), "pi2-placement-exists-"));
+		let harness: Harness | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
+			let placeInput: NonNullable<HarnessSettings["placeInput"]> = async () => {};
+			const h = harness = await Harness.open(storage, {
+				registry: createRegistry(), models: createModels(), settings: { placeInput: (...args) => placeInput(...args) },
+			}, context);
+			const ownership = { kind: "ownerless" } as const;
+			const conv = await h.createConversation({ ownership }, context);
+			const input = (requestId: string) => ({ type: "input" as const, content: requestId, requestId });
+			const mintId = storage.mintId.bind(storage);
+			// Reserve a real SQLite id before starting the submission, then give it to the chosen creation call.
+			const createWithId = (tx: Tx, id: ConversationId, waitForMint?: Promise<void>) => {
+				const mint = mock.method(storage, "mintId", async () => { await waitForMint; return id as Awaited<ReturnType<typeof mintId>>; }, { times: 1 });
+				const creation = tx.createConversation({ ownership });
+				assert.equal(mint.mock.callCount(), 1);
+				return creation;
+			};
+			const heldRead = (target: ConversationId) => {
+				const started = deferred<void>(), release = deferred<void>();
+				const pointRead = storage.conversation.bind(storage);
+				const stub = mock.method(storage, "conversation", async (id: ConversationId, ctx: Context) => {
+					if (id === target) { started.resolve(); await release.promise; }
+					return pointRead(id, ctx);
+				});
+				return { started: started.promise, release: release.resolve, restore: () => stub.mock.restore() };
+			};
+
+			placeInput = async (tx, id, _now, { conversationExists }) => {
+				const created = await tx.createConversation({ ownership });
+				assert.equal(await conversationExists(created.id), undefined, "a fully staged conversation is not published");
+				assert.equal(await conversationExists(id), true, "a different staged id does not obscure an exact read");
+			};
+			await conv.submit(input("already staged"), context);
+			await conv.waitForIdle(context);
+
+			for (const stillMinting of [false, true]) {
+				const id = chat(Number(await mintId()));
+				const gate = heldRead(id), minted = deferred<void>();
+				placeInput = async (tx, _id, _now, { conversationExists }) => {
+					const proof = conversationExists(id);
+					let creating: ReturnType<Tx["createConversation"]> | undefined;
+					try {
+						await Promise.race([gate.started, proof.then(() => assert.fail("lookup did not use the SQLite point read"))]);
+						creating = createWithId(tx, id, minted.promise);
+						if (!stillMinting) { minted.resolve(); await creating; }
+						gate.release();
+						assert.equal(await proof, undefined, stillMinting ? "minting may produce the queried id" : "the id was staged during the read");
+					} finally { gate.release(); minted.resolve(); await creating; }
+				};
+				try { await conv.submit(input(`overlap ${stillMinting}`), context); }
+				finally { gate.release(); gate.restore(); }
+				await conv.waitForIdle(context);
+				assert.equal((await h.conversation(id, context))?.id, id, "unknown is not a false proof and permits creation");
+			}
+
+			const late = chat(Number(await mintId()));
+			const hookKind = "test.placement-miss";
+			const draft = input("invalidated miss");
+			placeInput = async (tx, id, _now, { conversationExists }) => {
+				assert.equal(await conversationExists(late), false);
+				await tx.appendEntry(id, { kind: hookKind, data: "based on the miss" });
+			};
+			await assert.rejects(h.commit(async (tx) => {
+				await conv.submit(tx, draft);
+				await createWithId(tx, late); // A later create, after the capability has expired.
+			}, context), /was found absent at input placement but created in the same commit/);
+			assert.equal(await h.conversation(late, context), undefined);
+			assert.equal(await h.commit((tx) => tx.submissionByRequest(conv.id, draft.requestId), context), undefined);
+			assert.ok(!(await conv.entries({ order: "ascending" }, 20, undefined, context)).items.some(({ kind }) => kind === hookKind));
+
+			const gate = heldRead(late);
+			const invoked = deferred<Exists>();
+			let pending: ReturnType<Exists> | undefined;
+			placeInput = async (_tx, _id, _now, { conversationExists }) => {
+				pending = conversationExists(late);
+				await Promise.race([gate.started, pending.then(() => assert.fail("lookup did not reach the held read"))]);
+				invoked.resolve(conversationExists);
+				// Return without the lookup, which is still waiting for the SQLite read.
+			};
+			let settled = false;
+			const rejected = assert.rejects(conv.submit(input("unfinished lookup"), context), /settled before its pending existence lookups/)
+				.finally(() => { settled = true; });
+			try {
+				const exists = await Promise.race([invoked.promise, rejected.then(() => assert.fail("placement did not run"))]);
+				await assert.rejects(exists(conv.id), expired);
+				assert.equal(settled, false, "transaction settlement drains the outstanding lookup");
+			} finally { gate.release(); await rejected; gate.restore(); }
+			await assert.rejects(pending!, expired, "in-flight work cannot deliver a proof after expiry");
+			console.log("ok  placement conversation existence overlap");
+		} finally {
+			mock.restoreAll();
+			try { await harness?.close(context); }
+			finally { rmSync(home, { recursive: true, force: true }); }
+		}
+	}
 }
 
 await fixture(async (store) => {
