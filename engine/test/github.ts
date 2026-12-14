@@ -3338,15 +3338,18 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							const again = { ...writing, appliedIn: async (...given) => { await writing.appliedIn(...given); return { change: one.overlap.change }; } };
 							const settle = (running) => running.then(item => ({ state: item.state }), error => ({ refused: error.message }));
 							const receiptNow = async () => { const kept = await workReceiptOf(call); return kept === undefined ? null : { change: kept.change ?? null, item: kept.item }; };
-							const first = settle(checkedWrites.lists(gated).apply(target, one.op, 7, by, one.args ?? {}));
+							// The first's answer whole, to tell the winner's item, the replay's receipt, from one the first made up itself.
+							const canon = (value) => JSON.stringify(value, (_key, part) => part !== null && typeof part === "object" && !Array.isArray(part) ? Object.fromEntries(Object.entries(part).sort(([a], [b]) => a < b ? -1 : 1)) : part);
+							const firstRun = checkedWrites.lists(gated).apply(target, one.op, 7, by, one.args ?? {}), first = settle(firstRun);
 							const paused = await Promise.race([atStaging.then(() => true), first.then(() => false)]);
 							const stagedPaused = await staged() - before;
 							const second = paused ? await settle(checkedWrites.lists(again).apply(target, one.op, 7, by, one.args ?? {})) : null;
 							const between = await receiptNow(), stagedBetween = await staged() - before;
 							go();
-							const firstDone = await first, after = await receiptNow();
+							const firstDone = await first, firstItem = await firstRun.catch(() => null), after = await receiptNow();
 							out.push({ paused, stagedPaused, second, stagedBetween, between: between?.change ?? null, first: firstDone, staged: await staged() - before,
-								after: after?.change ?? null, receiptKept: between !== null && JSON.stringify(between) === JSON.stringify(after) });
+								after: after?.change ?? null, receiptKept: between !== null && JSON.stringify(between) === JSON.stringify(after),
+								firstIsWinner: firstItem !== null && between !== null && canon(firstItem) === canon(between.item) });
 							continue;
 						}
 						let ran;
@@ -3459,15 +3462,18 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 									const { action, ...rest } = asked;
 									const settle = (running) => running.then(item => ({ state: item.state, result: item.result }), error => ({ refused: error.message }));
 									const receiptNow = async () => { const kept = await workReceiptOf(call); return kept === undefined ? null : { change: kept.change ?? null, item: kept.item }; };
-									const first = settle(checkedWrites.lists(gated).apply(at.target, action, 7, actor, rest));
+									// The first's answer whole, to tell the winner's item, the replay's receipt, from one the first made up itself.
+									const canon = (value) => JSON.stringify(value, (_key, part) => part !== null && typeof part === "object" && !Array.isArray(part) ? Object.fromEntries(Object.entries(part).sort(([a], [b]) => a < b ? -1 : 1)) : part);
+									const firstRun = checkedWrites.lists(gated).apply(at.target, action, 7, actor, rest), first = settle(firstRun);
 									const paused = await Promise.race([atStaging.then(() => true), first.then(() => false)]);
 									const stagedPaused = await staged() - stagedBefore;
 									const second = paused ? await settle(checkedWrites.lists(again).apply(at.target, action, 7, actor, rest)) : null;
 									const between = await receiptNow(), stagedBetween = await staged() - stagedBefore;
 									go();
-									const firstDone = await first, after = await receiptNow();
+									const firstDone = await first, firstItem = await firstRun.catch(() => null), after = await receiptNow();
 									out.push({ paused, stagedPaused, second, stagedBetween, between: between?.change ?? null, first: firstDone, staged: await staged() - stagedBefore,
-										after: after?.change ?? null, receiptKept: between !== null && JSON.stringify(between) === JSON.stringify(after) });
+										after: after?.change ?? null, receiptKept: between !== null && JSON.stringify(between) === JSON.stringify(after),
+										firstIsWinner: firstItem !== null && between !== null && canon(firstItem) === canon(between.item) });
 									continue;
 								}
 								let item;
@@ -5195,8 +5201,19 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.equal(commentsOn(bName).length, 9);
 			step("a person's note GitHub took whose staging fails says so in fixed words, once, with no staging, receipt, refresh or resend");
 
+			// P4d16: the common staging guard on another checked action, a note run again whole while its first invocation,
+			// its comment confirmed, waits before its staging commit.
+			from = calls().length;
+			const [overlapped] = await notes([{ task: await newTask(), seed: "note-overlap", op: "note", args: { text: "A checked note" }, change: 41, overlap: { change: 42 } }]) as unknown as
+				{ paused: boolean; stagedPaused: number; second: object | null; stagedBetween: number; between: number | null; first: object; staged: number; after: number | null; receiptKept: boolean; firstIsWinner: boolean }[];
+			assert.deepEqual([overlapped!.paused, overlapped!.stagedPaused, overlapped!.stagedBetween, overlapped!.between, overlapped!.staged, overlapped!.after, overlapped!.receiptKept],
+				[true, 0, 1, 42, 1, 42, true], `the replay staged once and its receipt stays: ${JSON.stringify(overlapped)}`);
+			assert.deepEqual([overlapped!.first, overlapped!.firstIsWinner], [overlapped!.second, true], "the first answers the winner's own item");
+			assert.deepEqual(reads(from).filter(([args]) => args[1] === "comment"), [commented(agentBody("note-overlap"))], "the comment sent once");
+			step("a note run again while its first invocation waits before its staging stages once, and the first answers the winner's receipt");
+
 			assert.deepEqual(calls().slice(first).filter(({ args }) => args[1] !== "view" && args[1] !== "list").map(({ args }) => args.slice(0, 5)),
-				[bName, aName, bName, bName, bName, bName, bName, bName, bName, bName].map((repository) => ["issue", "comment", "7", "--repo", repository]), "comments alone, one each");
+				[bName, aName, bName, bName, bName, bName, bName, bName, bName, bName, bName].map((repository) => ["issue", "comment", "7", "--repo", repository]), "comments alone, one each");
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
 			await commit(async (tx) => {
@@ -5927,7 +5944,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 
 			// P4d15 probe: the call run again whole while its first invocation, every step confirmed, waits before its staging commit.
 			type Overlap = { paused: boolean; stagedPaused: number; second: { state?: string; refused?: string } | null; stagedBetween: number; between: number | null;
-				first: { state?: string; refused?: string }; staged: number; after: number | null; receiptKept: boolean };
+				first: { state?: string; refused?: string }; staged: number; after: number | null; receiptKept: boolean; firstIsWinner: boolean };
 			from = calls().length;
 			reset();
 			const [overlapped] = await reopens([{ task: await newTask(), seed: "reopen-overlap", change: 41, overlap: { change: 42 } }]) as unknown as Overlap[];
@@ -5936,6 +5953,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(sent(from), [labelled(["backlog"]), reopened()], "no command sent twice");
 			assert.deepEqual([overlapped!.staged, overlapped!.after, overlapped!.receiptKept], [1, 42, true],
 				`one staged change, and the receipt the replay kept stays as it was: ${JSON.stringify(overlapped)}`);
+			assert.deepEqual([overlapped!.first, overlapped!.firstIsWinner], [{ state: "open" }, true],
+				`the first answers the winner's own item, the replay's receipt, not one of its own: ${JSON.stringify(overlapped)}`);
 			step("a reopen run again while its first invocation waits before its staging stages once, and the first does not stage again or replace its receipt");
 
 			from = calls().length;
@@ -6811,7 +6830,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 
 			// P4d15 probe: the call run again whole while its first invocation, every step confirmed, waits before its staging commit.
 			type Overlap = { paused: boolean; stagedPaused: number; second: { state?: string; refused?: string } | null; stagedBetween: number; between: number | null;
-				first: { state?: string; refused?: string }; staged: number; after: number | null; receiptKept: boolean };
+				first: { state?: string; refused?: string }; staged: number; after: number | null; receiptKept: boolean; firstIsWinner: boolean };
 			reset();
 			from = calls().length;
 			const [overlapped] = await decide([{ op: "done", ...await doneRun("closing-done-overlap", { change: 41, overlap: { change: 42 } }) }]) as unknown as Overlap[];
@@ -6820,6 +6839,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(sent(from), ["comment", "edit", "close"], "no command sent twice");
 			assert.deepEqual([overlapped!.staged, overlapped!.after, overlapped!.receiptKept], [1, 42, true],
 				`one staged change, and the receipt the replay kept stays as it was: ${JSON.stringify(overlapped)}`);
+			assert.deepEqual([overlapped!.first, overlapped!.firstIsWinner], [{ state: "done", result: "Shipped." }, true],
+				`the first answers the winner's own item, the replay's receipt, not one of its own: ${JSON.stringify(overlapped)}`);
 			step("a call run again while its first invocation waits before its staging stages once, and the first does not stage again or replace its receipt");
 
 			const noClosingRecovery = async (prior: Intent) => {

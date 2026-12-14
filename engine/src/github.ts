@@ -68,7 +68,9 @@ import {
 	workListLabelIn,
 	workNewsText,
 	workReceipt,
+	workReceiptIn,
 	workReceiptOf,
+	type WorkReceipt,
 	workTransition,
 	wireGithubWork,
 } from "./work.ts";
@@ -1403,16 +1405,53 @@ async function checkedInvocationIn(tx: Tx, site: GithubListSite, call: Call, acc
 /**
  * The owner's staging of a checked result, after the owner's check again, and with a task's call its receipt, in this
  * one commit: the change number the staging answered, and the list's name as answers give it, go in the receipt.
+ *
+ * A task's call is staged at most once (P4d16 of #1377). The same call run again whole while this invocation waited
+ * for this commit may have staged and kept its receipt already: read live in this commit, after the same checks of
+ * standing, binding and invocation, a receipt kept is checked as a replay checks it (`checkedKeptIn`) and its item
+ * answered as what this call did, with nothing staged or kept again; evidence that does not match refuses. It answers
+ * undefined once this commit has staged. The person's action has no receipt, and stages as before.
  */
-async function checkedAppliedIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, result: { before: WorkItem | null; item: WorkItem }, receipt: Parameters<typeof workReceipt>[2], access?: CheckedStateAccess): Promise<void> {
+async function checkedAppliedIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, result: { before: WorkItem | null; item: WorkItem }, receipt: Parameters<typeof workReceipt>[2], access?: CheckedStateAccess): Promise<WorkItem | undefined> {
 	const lead = await checkedRoleIn(tx, site, writing);
 	if (access !== undefined) checkedOwnerRow(lead, access.by, access.action);
 	const call = writing!.call;
-	if (call !== undefined) await checkedInvocationIn(tx, site, call, access);
+	if (call !== undefined) {
+		await checkedInvocationIn(tx, site, call, access);
+		const won = await checkedKeptIn(tx, site, call, result.item.id, access);
+		if (won !== undefined) return won;
+	}
 	const change = stagedChange(await writing!.appliedIn?.(tx, site, copy(result)));
-	if (call === undefined) return;
+	if (call === undefined) return undefined;
 	const { listName } = await workListLabelIn(tx, site.target);
 	await checkedWorkReceiptIn(tx, site, call, { ...receipt, ...(change === undefined ? {} : { change }), ...(listName === undefined ? {} : { listName }) });
+	return undefined;
+}
+
+/**
+ * A receipt this call kept, as the commit `tx` holds it now, or undefined with none: for a closing, a retained negative
+ * dispatch record refuses it first, as a replay's does; then it must be this exact list's and item's (`keptItem`).
+ */
+async function checkedKeptIn(tx: Tx, site: GithubListSite, call: Call, id: number, access?: CheckedStateAccess): Promise<WorkItem | undefined> {
+	const kept = await workReceiptIn(tx, call);
+	if (kept === undefined) return undefined;
+	await closingReplayFenceIn(tx, site, call, access);
+	return keptItem(kept, site, id);
+}
+
+/** A receipt survives normal journal pruning, but cannot override a retained negative dispatch record of a closing. */
+async function closingReplayFenceIn(tx: Tx, site: GithubListSite, call: Call, access?: CheckedStateAccess): Promise<void> {
+	if (access?.action !== "finish" && access?.action !== "close") return;
+	if (closingDispatchDenied(entryOf(await githubIn(tx), site)?.intents ?? {}, closingOwnOf(site, call))) throw new GithubDispatchRefusal();
+}
+
+/** A kept receipt's answer: a refusal kept is that refusal; another list's, or none or another item, is refused. */
+function keptItem(kept: WorkReceipt, site: GithubListSite, id: number): WorkItem {
+	if (kept.list !== site.target.list) throw new Error(PERMISSION_CHANGED);
+	if (kept.refused !== undefined) throw new Error(kept.refused);
+	const item = kept.item;
+	if (item == null || item.id !== id) throw new Error(PERMISSION_CHANGED);
+	return copy(item);
 }
 
 const NOTE_STEP = "note";
@@ -1433,25 +1472,18 @@ async function checkedReceipt(site: GithubListSite, call: Call, id: number, stat
 	await commit(async (tx) => {
 		if (kept !== undefined && state !== undefined) checkedOwnerRow(await checkedRoleIn(tx, site, state.writing), state.access.by, state.access.action);
 		await checkedInvocationIn(tx, site, call, state?.access, kept === undefined);
-		// A receipt survives normal journal pruning, but cannot override a retained negative dispatch record.
-		if (kept !== undefined && (state?.access.action === "finish" || state?.access.action === "close")) {
-			const entry = entryOf(await githubIn(tx), site);
-			if (closingDispatchDenied(entry?.intents ?? {}, closingOwnOf(site, call))) throw new GithubDispatchRefusal();
-		}
+		if (kept !== undefined) await closingReplayFenceIn(tx, site, call, state?.access);
 	});
-	if (kept === undefined) return undefined;
-	if (kept.refused !== undefined) throw new Error(kept.refused);
-	const item = kept.item;
-	if (item == null || item.id !== id) throw new Error(PERMISSION_CHANGED);
-	return copy(item);
+	return kept === undefined ? undefined : keptItem(kept, site, id);
 }
 
 /**
  * The staging of a write GitHub confirmed, with a task's call its receipt. A task's call run again stages it then; a
  * person's new attempt would make the write again, so its failure says GitHub took it, in the action's fixed words.
+ * What another invocation of the same call staged already is answered in its place (`checkedAppliedIn`).
  */
-async function stageConfirmed(site: GithubListSite, writing: GithubListWriting, result: { before: WorkItem; item: WorkItem }, unrecorded: string, mayHave: string): Promise<void> {
-	await afterConfirmed(writing, unrecorded, mayHave, () => commit((tx) => checkedAppliedIn(tx, site, writing, result, { item: result.item }), writing.call));
+async function stageConfirmed(site: GithubListSite, writing: GithubListWriting, result: { before: WorkItem; item: WorkItem }, unrecorded: string, mayHave: string): Promise<WorkItem | undefined> {
+	return afterConfirmed(writing, unrecorded, mayHave, () => commit((tx) => checkedAppliedIn(tx, site, writing, result, { item: result.item }), writing.call));
 }
 
 /** A step after GitHub confirmed a write: for the person, whose new attempt would write again, a failure says GitHub took it. */
@@ -1592,9 +1624,9 @@ async function checkedNote(site: GithubListSite, id: number | null, by: Who, arg
 	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, before, "note", by, agentName));
 	await step(site, NOTE_STEP, "issue.comment", (intent) => ({ number: id, role: "note", by: copy(by), body: posted(intent), summary: `commenting on #${id}` }));
 	// A task's call run again finds its comment and stages it then; a person's new attempt would post another.
-	await stageConfirmed(site, writing, { before, item: after }, NOTE_UNRECORDED, NOTE_MAY_HAVE_POSTED);
+	const won = await stageConfirmed(site, writing, { before, item: after }, NOTE_UNRECORDED, NOTE_MAY_HAVE_POSTED);
 	await readCheckedSoon(site);
-	return copy(after);
+	return copy(won ?? after);
 }
 
 const EDIT_STEP = "edit";
@@ -1657,17 +1689,17 @@ async function checkedEdit(site: GithubListSite, id: number | null, by: Who, arg
 	if (!claimed && title === now.title && edited === body) {
 		// A real no-op: nothing sent, so nothing to read again, and a failed staging is no word about GitHub.
 		const item = asPosted(now);
-		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: now, item }, { item }), call);
-		return copy(item);
+		const won = await commit((tx) => checkedAppliedIn(tx, site, writing, { before: now, item }, { item }), call);
+		return copy(won ?? item);
 	}
 	const before = was === undefined ? now : { ...now, ...was };
 	const step = checkedRun(call, (tx) => checkedTransitionIn(tx, site, writing, now, "edit", by, agentName));
 	// Claimed, `was` is the record's own, or none, which no recorded edit matches.
 	await step(site, EDIT_STEP, "issue.edit", () => ({ number: id, role: "edit", by: copy(by), title, body: edited, was: claimed ? was : { title: now.title, text: now.text }, summary: `editing #${id}` }));
 	const item = asPosted(before);
-	await stageConfirmed(site, writing, { before, item }, EDIT_UNRECORDED, EDIT_MAY_HAVE_POSTED);
+	const won = await stageConfirmed(site, writing, { before, item }, EDIT_UNRECORDED, EDIT_MAY_HAVE_POSTED);
 	await readCheckedSoon(site);
-	return copy(item);
+	return copy(won ?? item);
 }
 
 const CLASSIFY_STEP = "tier";
@@ -1725,8 +1757,8 @@ async function checkedClassify(site: GithubListSite, id: number | null, by: Who,
 		// A real no-op, told from the labels read whole just now: nothing sent, so nothing to read again, no change
 		// staged, and a failed staging is no word about GitHub.
 		const item = { ...copy(now), tier };
-		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: item, item }, { item }), call);
-		return copy(item);
+		const won = await commit((tx) => checkedAppliedIn(tx, site, writing, { before: item, item }, { item }), call);
+		return copy(won ?? item);
 	}
 	// GitHub took the change: what it read as before is the record's, looked up on the call's pinned binding.
 	const recorded = await afterConfirmed(writing, CLASSIFY_UNRECORDED, CLASSIFY_MAY_HAVE_POSTED, () => step.claimed(site, `${LABELS_STEP}${CLASSIFY_STEP}`, "issue.labels"));
@@ -1734,9 +1766,9 @@ async function checkedClassify(site: GithubListSite, id: number | null, by: Who,
 	const before: WorkItem = was === undefined ? copy(now) : { ...copy(now), tier: was };
 	const item: WorkItem = { ...copy(before), tier };
 	if (item.tier !== before.tier) item.updatedAt = Date.now();
-	await stageConfirmed(site, writing, { before, item }, CLASSIFY_UNRECORDED, CLASSIFY_MAY_HAVE_POSTED);
+	const won = await stageConfirmed(site, writing, { before, item }, CLASSIFY_UNRECORDED, CLASSIFY_MAY_HAVE_POSTED);
 	await readCheckedSoon(site);
-	return copy(item);
+	return copy(won ?? item);
 }
 
 // ---- Waiting and blocked on a checked list (P4c5 of #1377): inert, private, no caller
@@ -1867,9 +1899,9 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 			item.notes = copy(decided.edited.notes);
 			item.updatedAt = at;
 		}
-		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: before!, item }, { item }), call);
+		const won = await commit((tx) => checkedAppliedIn(tx, site, writing, { before: before!, item }, { item }), call);
 		if (touched || changed || labelled.claimed) await readCheckedSoon(site);
-		return copy(item);
+		return copy(won ?? item);
 	} catch (error) {
 		throw pausedPartly(error, site.target.list, id, { touched, posted, claimed: labelled.claimed, changed });
 	}
@@ -1977,9 +2009,9 @@ async function checkedResume(site: GithubListSite, id: number | null, by: Who, a
 		});
 		changed = (await checkedLabelsChanged(step, site, PAUSE_LABELS, id, { state: "in_progress", tier: "unchanged", extra: [] })) === "changed";
 		const item = workTransition(before, id, "resume", by, {}, Date.now());
-		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: before!, item }, { item }), call);
+		const won = await commit((tx) => checkedAppliedIn(tx, site, writing, { before: before!, item }, { item }), call);
 		await readCheckedSoon(site);
-		return copy(item);
+		return copy(won ?? item);
 	} catch (error) {
 		throw pausedPartly(error, site.target.list, id, { touched, posted, claimed: labelled.claimed, changed }, "the resume comment");
 	}
@@ -2186,12 +2218,12 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
 		// The claimed result can come from the journal or a pending look. Neither replaces this invocation's last read.
 		if (observedReopen) vetReopened(await checkedIssue(site, id));
 		const item = workTransition(decided, id, "reopen", by, {}, Date.now());
-		await commit(async (tx) => {
+		const won = await commit(async (tx) => {
 			if (call !== undefined) await requireReopenDispatchIn(tx, site, call, steps);
-			await checkedAppliedIn(tx, site, writing, { before: decided, item }, { item }, access);
+			return checkedAppliedIn(tx, site, writing, { before: decided, item }, { item }, access);
 		}, call);
 		await readCheckedSoon(site);
-		return copy(item);
+		return copy(won ?? item);
 	} catch (error) {
 		throw reopenedPartly(error, site.target.list, id, held);
 	}
@@ -4359,7 +4391,7 @@ async function checkedClosingDone(site: GithubListSite, id: number | null, by: W
 		if (!open) item.closedAt = decided.closedAt;
 		const doubt = () => new UnknownWrite(unknownWords(`${wanted.action === "finish" ? "finishing" : "closing"} #${number}`));
 		const own = await closingOwnFor(closed.step, site, call, doubt);
-		await commit(async (tx) => {
+		const won = await commit(async (tx) => {
 			const claims = await closingClaimsIn(tx, site, call, number);
 			await checkedTransitionIn(tx, site, writing, decided, wanted.action, who, agentName);
 			const entry = entryOf(await githubIn(tx), site);
@@ -4368,10 +4400,10 @@ async function checkedClosingDone(site: GithubListSite, id: number | null, by: W
 				if (intent === undefined) return closed.claims[flag] || claims[flag];
 				return closingDispatchUnavailable(intent) || intent.observationOnly || intent.action !== kind || intent.args.call !== own.call || intent.args.number !== number;
 			})) throw doubt();
-			await checkedAppliedIn(tx, site, writing, { before: decided, item }, { item }, access);
+			return checkedAppliedIn(tx, site, writing, { before: decided, item }, { item }, access);
 		}, call);
 		await readCheckedSoon(site);
-		return copy(item);
+		return copy(won ?? item);
 	} catch (error) {
 		throw closedPartly(error, site.target.list, number, labels, close);
 	}
