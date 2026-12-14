@@ -3329,6 +3329,26 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						const whose = (item) => item == null ? null : { holder: item.takenBy?.agentId ?? null, filedBy: item.filedBy.kind === "agent" ? item.filedBy.agentId : item.filedBy.kind, notes: item.notes.map(note => [note.by.kind, note.text]) };
 						const before = await staged(), target = { project: site.target.project, list: one.list ?? list, owner: one.owner ?? site.target.owner };
 						const by = one.by === "person" ? { kind: "person" } : one.by === "other" ? { kind: "agent", agentId: "worker-c", conversationId: 93 } : { kind: "agent", agentId: "worker-b", conversationId: 92 };
+						if (one.overlap !== undefined) {
+							// P4d15 probe: the first invocation held at its staging commit, the only commit it makes through the call's own
+							// api, so after every step is confirmed and outside any transaction; the same call run again whole meanwhile.
+							let reached, go;
+							const atStaging = new Promise(resolve => { reached = resolve; }), held = new Promise(resolve => { go = resolve; });
+							const gated = { ...writing, call: { ...call, api: { ...call.api, commit: async (...given) => { reached(); await held; return call.api.commit(...given); } } } };
+							const again = { ...writing, appliedIn: async (...given) => { await writing.appliedIn(...given); return { change: one.overlap.change }; } };
+							const settle = (running) => running.then(item => ({ state: item.state }), error => ({ refused: error.message }));
+							const receiptNow = async () => { const kept = await workReceiptOf(call); return kept === undefined ? null : { change: kept.change ?? null, item: kept.item }; };
+							const first = settle(checkedWrites.lists(gated).apply(target, one.op, 7, by, one.args ?? {}));
+							const paused = await Promise.race([atStaging.then(() => true), first.then(() => false)]);
+							const stagedPaused = await staged() - before;
+							const second = paused ? await settle(checkedWrites.lists(again).apply(target, one.op, 7, by, one.args ?? {})) : null;
+							const between = await receiptNow(), stagedBetween = await staged() - before;
+							go();
+							const firstDone = await first, after = await receiptNow();
+							out.push({ paused, stagedPaused, second, stagedBetween, between: between?.change ?? null, first: firstDone, staged: await staged() - before,
+								after: after?.change ?? null, receiptKept: between !== null && JSON.stringify(between) === JSON.stringify(after) });
+							continue;
+						}
 						let ran;
 						try {
 							const item = await checkedWrites.lists(one.unwritten ? undefined : writing).apply(target, one.op ?? "note", one.number === undefined ? 7 : one.number, by, one.args ?? { text: one.text ?? "A checked note" });
@@ -3428,6 +3448,28 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 									if (one.forgetBinding) claims.site = "";
 									if (one.forgetInvocation) delete claims.stateInvocation;
 								}, context);
+								if (one.overlap !== undefined) {
+									// Two invocations of one call at once (P4d15 probe): the first held at its staging commit, the only commit it
+									// makes through the call's own api, so after every step is confirmed and outside any transaction; the same
+									// task's call run again whole meanwhile, its staging answering another change; then the first let go.
+									let reached, go;
+									const atStaging = new Promise(resolve => { reached = resolve; }), held = new Promise(resolve => { go = resolve; });
+									const gated = { ...writing, call: { ...call, api: { ...call.api, commit: async (...given) => { reached(); await held; return call.api.commit(...given); } } } };
+									const again = { ...writing, appliedIn: async (...given) => { await writing.appliedIn(...given); return { change: one.overlap.change }; } };
+									const { action, ...rest } = asked;
+									const settle = (running) => running.then(item => ({ state: item.state, result: item.result }), error => ({ refused: error.message }));
+									const receiptNow = async () => { const kept = await workReceiptOf(call); return kept === undefined ? null : { change: kept.change ?? null, item: kept.item }; };
+									const first = settle(checkedWrites.lists(gated).apply(at.target, action, 7, actor, rest));
+									const paused = await Promise.race([atStaging.then(() => true), first.then(() => false)]);
+									const stagedPaused = await staged() - stagedBefore;
+									const second = paused ? await settle(checkedWrites.lists(again).apply(at.target, action, 7, actor, rest)) : null;
+									const between = await receiptNow(), stagedBetween = await staged() - stagedBefore;
+									go();
+									const firstDone = await first, after = await receiptNow();
+									out.push({ paused, stagedPaused, second, stagedBetween, between: between?.change ?? null, first: firstDone, staged: await staged() - stagedBefore,
+										after: after?.change ?? null, receiptKept: between !== null && JSON.stringify(between) === JSON.stringify(after) });
+									continue;
+								}
 								let item;
 								try {
 									const { action, ...args } = asked;
@@ -5883,6 +5925,19 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual([sent(from), labelsOf(), stateOf()], [[labelled(["backlog"], ["in progress"]), reopened()], ["bug", "backlog"], ["OPEN", "REOPENED"]]);
 			step("the list's lead reopens a done #7 and the person a dropped one: the status labels alone to backlog, then the state, each once, no comment, staged once with the call's receipt");
 
+			// P4d15 probe: the call run again whole while its first invocation, every step confirmed, waits before its staging commit.
+			type Overlap = { paused: boolean; stagedPaused: number; second: { state?: string; refused?: string } | null; stagedBetween: number; between: number | null;
+				first: { state?: string; refused?: string }; staged: number; after: number | null; receiptKept: boolean };
+			from = calls().length;
+			reset();
+			const [overlapped] = await reopens([{ task: await newTask(), seed: "reopen-overlap", change: 41, overlap: { change: 42 } }]) as unknown as Overlap[];
+			assert.deepEqual([overlapped!.paused, overlapped!.stagedPaused, overlapped!.second, overlapped!.stagedBetween, overlapped!.between],
+				[true, 0, { state: "open" }, 1, 42], "the replay ran whole and staged while the first was held at its staging");
+			assert.deepEqual(sent(from), [labelled(["backlog"]), reopened()], "no command sent twice");
+			assert.deepEqual([overlapped!.staged, overlapped!.after, overlapped!.receiptKept], [1, 42, true],
+				`one staged change, and the receipt the replay kept stays as it was: ${JSON.stringify(overlapped)}`);
+			step("a reopen run again while its first invocation waits before its staging stages once, and the first does not stage again or replace its receipt");
+
 			from = calls().length;
 			reset("COMPLETED", [], aName);
 			out = await reopens([{ task: two, seed: "reopen-a", ...aTarget }, { by: "worker", role: { lead: false } }, { by: "worker", role: { lead: true } }]);
@@ -6753,6 +6808,19 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(done.map(timeless), [item("done", "Shipped.", { checks: 12, staged: 1, stagedAs: stagedAs(held), receipt: kept() })]);
 			assert.deepEqual([sent(from), (await intentNow("closing-done-mutated", "close"))!.args], [["comment", "edit", "close"], closeArgs("completed", "in_progress", "closing-done-mutated")]);
 			step("what was asked and who asks are copied once: changed in the caller's own objects meanwhile, the holder's finish is still what is staged and answered");
+
+			// P4d15 probe: the call run again whole while its first invocation, every step confirmed, waits before its staging commit.
+			type Overlap = { paused: boolean; stagedPaused: number; second: { state?: string; refused?: string } | null; stagedBetween: number; between: number | null;
+				first: { state?: string; refused?: string }; staged: number; after: number | null; receiptKept: boolean };
+			reset();
+			from = calls().length;
+			const [overlapped] = await decide([{ op: "done", ...await doneRun("closing-done-overlap", { change: 41, overlap: { change: 42 } }) }]) as unknown as Overlap[];
+			assert.deepEqual([overlapped!.paused, overlapped!.stagedPaused, overlapped!.second, overlapped!.stagedBetween, overlapped!.between],
+				[true, 0, { state: "done", result: "Shipped." }, 1, 42], "the replay ran whole and staged while the first was held at its staging");
+			assert.deepEqual(sent(from), ["comment", "edit", "close"], "no command sent twice");
+			assert.deepEqual([overlapped!.staged, overlapped!.after, overlapped!.receiptKept], [1, 42, true],
+				`one staged change, and the receipt the replay kept stays as it was: ${JSON.stringify(overlapped)}`);
+			step("a call run again while its first invocation waits before its staging stages once, and the first does not stage again or replace its receipt");
 
 			const noClosingRecovery = async (prior: Intent) => {
 				const saved = (await bEntry())!.intents, before = started();
