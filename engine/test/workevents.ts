@@ -18,7 +18,7 @@ const list = `pi2:${team}`, github = "gh:example/project";
 const localSpec: WorkWakeSpec = { list, events: ["itemOpened"] };
 const gitSpec: WorkWakeSpec = { list: github, events: ["itemOpened"] };
 const snapshot = (...numbers: number[]): WorkSnapshot => ({ state: "complete", rows: numbers.map((number) => ({ kind: "issue", number })) });
-const key = (number: number) => JSON.stringify(["issue", number]);
+const issueHistory = (...issue: [number, number][]) => ({ issue, pull: [] });
 const opened = (number: number): WorkEvent => ({ kind: "itemOpened", list: github, number, author: "unknown" });
 const otherMemory = { commandDigest: "command-memory", toolSeen: { "tool-memory": 123 } };
 
@@ -118,7 +118,7 @@ test("binding drift and pi² rejects PR/label", () => withWakeStore(async (store
 	});
 	await run(wake);
 	assert.equal(await last(wake.id), "nothing");
-	assert.deepEqual((await seen(wake.id))?.workSeen?.opened, [key(1)]);
+	assert.deepEqual((await seen(wake.id))?.workSeen?.opened, issueHistory([1, 1]));
 }));
 
 test("complete work result preserves command/tool memory", () => withWakeStore(async (store) => {
@@ -137,7 +137,7 @@ test("complete work result preserves command/tool memory", () => withWakeStore(a
 	await run(wake);
 	assert.deepEqual(source.tuples(), [opened(2)]);
 	assert.deepEqual(await seen(wake.id), { revision: wake.revision, initialized: true, ...otherMemory,
-		workBinding: wake.allowed!.binding, workSeen: { opened: [key(1), key(2)], labels: [] } });
+		workBinding: wake.allowed!.binding, workSeen: { opened: issueHistory([1, 2]), labels: [] } });
 	assert.equal(await last(wake.id), "nothing");
 	assert.equal(await read().snapshot(Wakes, context), undefined, "no generic wake, title or words before P4");
 	await commit((tx) => source.kind.resetIn!(tx, wake.id));
@@ -165,7 +165,7 @@ test("SQLite restart/replay quiet; revision/binding resets", () => withWakeStore
 	source.set(snapshot(2));
 	await run(wake);
 	assert.deepEqual(source.tuples(), []);
-	assert.deepEqual((await seen(wake.id))?.workSeen?.opened, [key(2)]);
+	assert.deepEqual((await seen(wake.id))?.workSeen?.opened, issueHistory([2, 2]));
 
 	// Emulate an approved rebind without a reset hook or revision bump: the stored stamp must still fence history.
 	source.move();
@@ -176,7 +176,7 @@ test("SQLite restart/replay quiet; revision/binding resets", () => withWakeStore
 	source.set(snapshot(3));
 	await run(wake);
 	assert.deepEqual(source.tuples(), []);
-	assert.deepEqual((await seen(wake.id))?.workSeen?.opened, [key(3)]);
+	assert.deepEqual((await seen(wake.id))?.workSeen?.opened, issueHistory([3, 3]));
 }));
 
 test("stale/aborted, partial/failed or rolled-back result never advances", () => withWakeStore(async (store) => {
@@ -229,24 +229,50 @@ test("stale/aborted, partial/failed or rolled-back result never advances", () =>
 	assert.deepEqual(await seen(wake.id), before);
 }));
 
-test("opened history keeps newest keys within its bound", () => withWakeStore(async (store) => {
-	const { save, run, seen, last } = await setup(store);
+test("exact sparse opened history survives SQLite restart beyond the live bound", () => withWakeStore(async (store) => {
+	const { save, run, seen, last, restartRunner } = await setup(store);
 	const source = standIn("work-bound");
-	const wake = await save(source.name, gitSpec);
-	const numbers = Array.from({ length: 10_000 }, (_, i) => i + 1);
-	source.set(snapshot(...numbers));
+	const wake = await save(source.name, { ...gitSpec, events: ["itemOpened", "labelAdded"] });
+	const numbers = Array.from({ length: 10_000 }, (_, i) => 2 * i + 2);
+	source.set(snapshot(...numbers, 4)); // The live bound counts distinct keys.
 	await run(wake);
-	source.set(snapshot(1, 10_001));
+	assert.equal(await last(wake.id), "nothing");
+	assert.deepEqual(source.tuples(), []);
+	source.set(snapshot(4, 20_002));
 	await run(wake);
+	assert.deepEqual(source.tuples(), [opened(20_002)]);
 	const before = await seen(wake.id);
-	assert.deepEqual(before?.workSeen?.opened, [...numbers.slice(2), 1, 10_001].map(key));
-	await run(wake);
-	assert.deepEqual(source.tuples(), [], "an unchanged live set stays quiet at the cap");
-	source.set(snapshot(...numbers, 10_001));
+	const ranges = [...numbers, 20_002].map((n): [number, number] => [n, n]);
+	assert.deepEqual(before?.workSeen, { opened: issueHistory(...ranges), labels: [] });
+	await store.restart();
+	restartRunner();
+	assert.deepEqual(await seen(wake.id), before);
+
+	source.set(snapshot(...numbers, 20_002));
 	await run(wake);
 	assert.equal(await last(wake.id), "failed");
 	assert.deepEqual(await seen(wake.id), before);
-	source.set(snapshot(1, 2, 10_001));
+	source.set(snapshot(2, 4, 20_002));
 	await run(wake);
-	assert.deepEqual(source.tuples(), [opened(2)], "an evicted number can fire on reopening");
+	assert.equal(await last(wake.id), "nothing");
+	assert.deepEqual(source.tuples(), [], "reopened #2 used to be evicted");
+	assert.deepEqual(await seen(wake.id), before);
+
+	source.set(snapshot(2, 3, 7, 20_002));
+	await run(wake);
+	assert.deepEqual(source.tuples(), [opened(3), opened(7)], "lower holes are new, not inferred seen");
+	const labelled: WorkSnapshot = { state: "complete", rows: [{ kind: "issue", number: 2, labels: [{ id: "L2" }] }] };
+	const added: WorkEvent = { kind: "labelAdded", list: github, number: 2, author: "unknown" };
+	source.set(labelled);
+	await run(wake);
+	assert.deepEqual(source.tuples(), [added]);
+	assert.deepEqual((await seen(wake.id))?.workSeen?.labels, ['["issue",2,"L2"]']);
+	await run(wake);
+	assert.deepEqual(source.tuples(), []);
+	source.set(snapshot(2));
+	await run(wake);
+	assert.deepEqual((await seen(wake.id))?.workSeen?.labels, []);
+	source.set(labelled);
+	await run(wake);
+	assert.deepEqual(source.tuples(), [added], "a re-added label fires even on an old number");
 }));
