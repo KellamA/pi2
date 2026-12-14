@@ -22,7 +22,7 @@
 
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
-import { type CommitChange, type ConversationId, defineDoc, defineTool, type JsonObject, LiveDoc, type TaskId, type ToolExecutionResult, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
+import { type CommitChange, type ConversationId, defineDoc, defineTool, type JsonObject, LiveDoc, type SessionDocToken, type TaskId, type ToolExecutionResult, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
@@ -1792,18 +1792,30 @@ export async function teamsNeedItems(): Promise<{ items: NeedItem[]; registered:
 //
 // A card of the nine person-only kinds (needstree.ts) also needs its current revision, which only its owning piece can
 // read: its owner declares a reader here, called in the same commit as the rest, and a card it does not answer for with
-// an exact revision is not shown at all, since nothing else may stand in for it. Its typed payload is shown only with
+// an exact revision is not shown at all, since nothing else may stand in for it. The reader is never given that commit
+// (P5g-1e): only `CommittedEvidence`, frozen copies of the session documents present in it, which can make, change or
+// stage nothing there, and which ends with its call. Its typed payload is shown only with
 // the teams preview on in that same commit and its fields declared; otherwise it is the status-only frame (the engine's
 // frame, its kind and that revision), and its projector is never called (15.4, Projection; 15.12, Preview off).
 
 /** A registered kind's admission to the person's own Needs you, as its reviewed contract declares it: the payload fields shown beside the engine's frame. */
 export type HumanNeedAdmission = { kind: string; fields: readonly string[] };
 /**
- * A person-only kind's owner's reading of a waiting card's exact current revision (a nonnegative safe integer), in the
- * commit `tx` the list is read in, given a copy of the card as stored; anything else, or a throw, and the card is not
- * shown. Nothing else is asked of it: it shows no field.
+ * A person-only kind's owner's reading of a waiting card's exact current revision (a nonnegative safe integer), from
+ * what is committed in the commit the list is read in, given a copy of the card as stored; anything else, or a throw,
+ * and the card is not shown. Nothing else is asked of it: it shows no field.
  */
-export type HumanNeedRevision = { kind: string; revisionIn: (tx: Tx, card: Readonly<RegisteredStoredNeed>) => number | undefined | Promise<number | undefined> };
+export type HumanNeedRevision = { kind: string; revisionIn: (read: CommittedEvidence, card: Readonly<RegisteredStoredNeed>) => number | undefined | Promise<number | undefined> };
+/**
+ * All an owner reads a card's revision from (P5g-1e), in place of the list's commit: a session singleton as that commit
+ * holds it, as a copy frozen throughout, or `undefined` where it holds none. It never makes a missing document, never
+ * hands over a draft or the commit, and takes no document that could migrate what is stored, of another scope, or of a
+ * family; those reject, as does any call once the owner's call has settled. What an owner tries on a copy changes
+ * nothing stored and nothing a later owner reads; every read it started is waited for before the next owner is asked.
+ */
+export type CommittedEvidence = { readonly doc: <T extends JsonObject>(token: SessionDocToken<T>) => Promise<CommittedCopy<T> | undefined> };
+/** A committed document as an owner is given it: a plain copy, read-only throughout. */
+export type CommittedCopy<T> = T extends readonly (infer U)[] ? readonly CommittedCopy<U>[] : T extends object ? { readonly [K in keyof T]: CommittedCopy<T[K]> } : T;
 /** A person-only card with its typed payload withheld: the engine's frame, its kind and its current revision. */
 export type StatusOnlyNeedItem = WireBase & { kind: string; revision: number };
 export type HumanNeedItem = NeedItem | RegisteredNeedItem | StatusOnlyNeedItem;
@@ -1875,12 +1887,62 @@ function revisionReaders(revisions: unknown): ReadonlyMap<string, RevisionIn> {
 
 /** The owner's exact revision of a card, read in `tx`, or nothing: never a value guessed, coerced or read from the card. */
 async function exactRevisionIn(tx: Tx, revisionIn: RevisionIn, need: RegisteredStoredNeed): Promise<number | undefined> {
+	const evidence = evidenceIn(tx);
 	try {
-		const revision: unknown = await revisionIn(tx, structuredClone(need));
+		const revision: unknown = await revisionIn(evidence.read, structuredClone(need));
 		return Number.isSafeInteger(revision) && (revision as number) >= 0 ? (revision as number) : undefined;
 	} catch {
 		return undefined;
+	} finally {
+		await evidence.close();
 	}
+}
+
+const READING_OVER = "This reading is over.";
+
+/** A plain copy, frozen throughout: a write to it throws, in strict code as this is, and changes nothing. */
+function frozenCopy<T>(value: T): T {
+	const freeze = (part: unknown): void => {
+		if (typeof part !== "object" || part === null) return;
+		for (const key of Object.keys(part)) freeze((part as Record<string, unknown>)[key]);
+		Object.freeze(part);
+	};
+	const copy = detached(value);
+	freeze(copy);
+	return copy;
+}
+
+/**
+ * One owner's `CommittedEvidence` in `tx`. A session singleton is read only once `tx.hasDoc` finds it, since `tx.doc`
+ * would make a missing one; a definition with `migrate` is refused before `tx` is asked, since loading an older stored
+ * copy with it would rewrite it in this commit (no engine document has one). `close` ends the reading, then waits for
+ * every read the owner started, awaited or not: one still pending would fail the commit, and every other owner's card.
+ */
+function evidenceIn(tx: Tx): { read: CommittedEvidence; close(): Promise<void> } {
+	let open = true;
+	const started = new Set<Promise<unknown>>();
+	const copyIn = async (token: unknown): Promise<unknown> => {
+		const definition: unknown = isObject(token) ? token.definition : undefined;
+		if (!isObject(definition) || definition.scope !== "session" || definition.family !== undefined || definition.migrate !== undefined) {
+			throw new TypeError("Only a session document is read here.");
+		}
+		const singleton = token as SessionDocToken<JsonObject>;
+		return (await tx.hasDoc(singleton)) ? frozenCopy(await tx.doc(singleton)) : undefined;
+	};
+	const doc = (token: unknown): Promise<unknown> => {
+		const read = open ? copyIn(token) : Promise.reject(new Error(READING_OVER));
+		// Handled here too: a read the owner never awaits must not end the engine with an unhandled rejection.
+		read.catch(() => undefined);
+		if (open) started.add(read);
+		return read;
+	};
+	return {
+		read: Object.freeze({ doc: doc as CommittedEvidence["doc"] }),
+		async close() {
+			open = false;
+			await Promise.allSettled(started);
+		},
+	};
 }
 
 /**

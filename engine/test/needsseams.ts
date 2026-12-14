@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, humanNeedItems, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, personOnlyStateCardsIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedItems, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, type CommittedEvidence, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, humanNeedItems, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, personOnlyStateCardsIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedItems, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -3120,10 +3120,10 @@ await test("person-only cards for the person, in SQLite: the owner's revision, s
 
 	const FRAME = ["id", "projectId", "conversationId", "rootConversationId", "title", "rootTitle", "agentId", "agentName", "blocking", "createdAt"];
 	const revisionOf = new Map([[rule.id, 4], [removal.id, 7]]);
-	const asks: { kind: string; card: Record<string, unknown>; tx: Tx; previewOn: unknown }[] = [];
-	const owner = (kind: string) => ({ kind, revisionIn: async (tx: Tx, given: unknown) => {
+	const asks: { kind: string; card: Record<string, unknown>; read: CommittedEvidence; previewOn: unknown }[] = [];
+	const owner = (kind: string) => ({ kind, revisionIn: async (read: CommittedEvidence, given: unknown) => {
 		const card = given as { id: string; data: { label: string } };
-		asks.push({ kind, card: structuredClone(card) as never, tx, previewOn: (await tx.doc(Teams)).preview?.on });
+		asks.push({ kind, card: structuredClone(card) as never, read, previewOn: (await read.doc(Teams))?.preview?.on });
 		card.data.label = "MUTATED";
 		return revisionOf.get(card.id);
 	} });
@@ -3149,7 +3149,8 @@ await test("person-only cards for the person, in SQLite: the owner's revision, s
 			agentId: orchestratorAgent, agentName: orchestratorAgent, blocking: false, createdAt: 60, kind: "teamRemoval", revision: 7 }, "the engine's frame, not a projector's");
 		assert.equal(builtinsOf(rows), builtins, "the built-ins exactly as framed");
 		assert.deepEqual(asks.map(({ kind }) => kind), ["teamRule", "teamRemoval"]);
-		assert.equal(asks[0]!.tx, asks[1]!.tx, "both owners read in one commit");
+		assert.notEqual(asks[0]!.read, asks[1]!.read, "each owner is given a reading of its own, never the commit");
+		assert.deepEqual(asks.map(({ previewOn }) => previewOn), [true, true]);
 		for (const { card } of asks) {
 			assert.deepEqual(card.data, { label: "Card", internal: "INTERNAL WORDS", revision: 99 }, "the owner is given the card as stored");
 			assert.equal(card.kind, card.id === rule.id ? "teamRule" : "teamRemoval");
@@ -3276,9 +3277,9 @@ await test("the person's list, in SQLite: Needs as committed in the list's own c
 	const hasNeeds = () => commit((tx) => tx.hasDoc(Needs));
 	const asked: string[] = [];
 	// An owner reads in the list's own commit: the card's version as committed there, or else 1, the version its proved target gives.
-	const owners = ["teamRule", "teamRemoval"].map((kind) => ({ kind, revisionIn: async (tx: Tx, given: { id: string }) => {
+	const owners = ["teamRule", "teamRemoval"].map((kind) => ({ kind, revisionIn: async (read: CommittedEvidence, given: { id: string }) => {
 		asked.push(given.id);
-		const stored = (await tx.hasDoc(Needs)) ? (await needsIn(tx)).registeredItems?.[given.id] : undefined;
+		const stored = ((await read.doc(Needs)) as NeedsDoc | undefined)?.registeredItems?.[given.id];
 		return (stored?.data as { version?: number } | undefined)?.version ?? 1;
 	} }));
 	const both = [{ kind: "teamRule", fields: ["label"] }, { kind: "teamRemoval", fields: ["label"] }];
@@ -3387,7 +3388,7 @@ await test("the person's list, in SQLite: a damaged card store fails it; a mispl
 	await until("waiting read back", () => registeredNeedItems().length === 1 && JSON.stringify(needItems().map(({ id }) => id)) === JSON.stringify(builtins));
 
 	const asked: string[] = [];
-	const owners = personOnlyKinds.map((kind) => ({ kind, revisionIn: (_tx: Tx, given: { id: string }) => { asked.push(given.id); return 3; } }));
+	const owners = personOnlyKinds.map((kind) => ({ kind, revisionIn: (_read: CommittedEvidence, given: { id: string }) => { asked.push(given.id); return 3; } }));
 	const declared = personOnlyKinds.map((kind) => ({ kind, fields: ["label"] }));
 	const listed = async (scope?: unknown) => {
 		asked.length = 0;
@@ -3477,6 +3478,125 @@ await test("the person's list, in SQLite: a damaged card store fails it; a mispl
 
 	assert.ok(waiting.answer("1663", "deny"));
 	assert.equal(await approval, "deny");
+}));
+
+// #1383, P5g-1e: an owner reading a card's revision is given no commit, draft or Session, only frozen copies of the
+// session documents present in the list's own commit. A missing one is never made; a write to a copy changes nothing
+// stored and nothing a later owner reads; a document that could migrate, or of another scope, is refused; the reading
+// ends with its owner's call, and waits out what it started; and the list is still one commit.
+const OwnerEvidence = defineDoc({ kind: "test.ownerEvidence", version: 1, scope: "session", initial: () => ({ made: true }), checkpointWhen: () => true });
+await test("an owner's reading, in SQLite: copies of documents present in the list's commit, never the commit", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	await commit((tx) => putTeam(tx, teamFixture(ids)));
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const engineOf = (harness: () => unknown) => ({ harness, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} }) as unknown as Engine;
+	// Needs reaches the store only through this, which counts its commits and has nothing else of the Session.
+	let commits = 0;
+	const counted = {
+		commit: (edit: unknown, given: unknown) => { commits += 1; return read().commit(edit as never, given as never); },
+		observeCommits: (observer: unknown) => read().observeCommits(observer as never),
+		snapshot: (token: unknown, given: unknown) => read().snapshot(token as never, given as never),
+	};
+	await projects(host, engineOf(read)).start!();
+	await needs(host, engineOf(() => counted)).start!();
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	const put = (kind: string, conversationId: number, createdAt: number, origin?: TeamCardOrigin) => commit(async (tx) => (await putTeamNeed(tx,
+		{ kind, projectId, conversationId, callId: null, createdAt, data: { label: "Card" } } as never, origin)).id);
+	const rule = await put("teamRule", ids.current, 60, fromLead);
+	const removal = await put("teamRemoval", ids.root, 61);
+	const asked = await commit(async (tx) => (await putNeed(tx, { kind: "question", projectId, conversationId: ids.current, callId: null, createdAt: 50, question: "Asked below?" })).id);
+	await until("cards read back", () => registeredNeedItems().length === 2 && needItems().some(({ id }) => id === asked));
+	const stored = async () => JSON.stringify(await Promise.all([Teams, Needs, Library, Agents, Projects, OwnerEvidence].map((token) => read().snapshot(token as never, ctx))));
+	const before = await stored();
+	const legacy = JSON.stringify([needItems(), await teamsNeedItems()]);
+	const both = [{ kind: "teamRule", fields: ["label"] }, { kind: "teamRemoval", fields: ["label"] }];
+	const listed = async (first: unknown, later: unknown) => {
+		commits = 0;
+		const rows = (await humanNeedItems(both, undefined, [{ kind: "teamRule", revisionIn: first }, { kind: "teamRemoval", revisionIn: later }] as never)) as unknown as Record<string, unknown>[];
+		assert.equal(commits, 1, "the list is one commit, every owner's reads in it");
+		return rows.map(({ id, revision, label }) => [id, revision, label]);
+	};
+
+	const refusal = "Only a session document is read here.";
+	const forged: [unknown, string][] = [
+		[{ definition: { ...Teams.definition, version: Teams.definition.version + 1, migrate: () => ({ preview: { on: false, at: 0 } }) } }, refusal],
+		[{ definition: { ...OwnerEvidence.definition, migrate: () => ({}) } }, refusal],
+		[{ definition: { ...OwnerEvidence.definition, family: true } }, refusal],
+		[{ definition: { ...OwnerEvidence.definition, scope: "conversation", history: "latest", fork: "current" } }, refusal],
+		[{ definition: { ...OwnerEvidence.definition, scope: "task" } }, refusal],
+		[{ get definition(): never { throw new Error("TOKEN WORDS"); } }, "TOKEN WORDS"],
+		[{}, refusal], [null, refusal], ["pi2.teams", refusal], [Teams.definition, refusal],
+	];
+	const attempt = (write: () => void): string => {
+		try {
+			write();
+			return "written";
+		} catch (error) {
+			return (error as Error).constructor.name;
+		}
+	};
+	const seen: Record<string, unknown>[] = [];
+	let kept: CommittedEvidence | undefined;
+	const first = async (reading: CommittedEvidence, given: { id: string }) => {
+		kept = reading;
+		const teamsCopy = (await reading.doc(Teams)) as any;
+		const needsCopy = (await reading.doc(Needs)) as any;
+		seen.push({
+			keys: Reflect.ownKeys(reading), frozen: Object.isFrozen(reading), previewOn: teamsCopy.preview.on,
+			writes: [
+				attempt(() => { teamsCopy.preview.on = false; }),
+				attempt(() => { delete teamsCopy.preview; }),
+				attempt(() => { needsCopy.registeredItems[given.id].data.label = "MUTATED"; }),
+				attempt(() => { needsCopy.registeredItems[given.id].data.revision = 99; }),
+				attempt(() => { delete needsCopy.registeredItems[given.id]; }),
+				attempt(() => { needsCopy.items.planted = { kind: "question" }; }),
+				attempt(() => { Object.defineProperty(needsCopy.registeredItems[given.id], "kind", { value: "question" }); }),
+			],
+			absent: await reading.doc(OwnerEvidence),
+			refused: await Promise.all(forged.map(([token]) => reading.doc(token as never).then(() => "read", (error: Error) => error.message))),
+		});
+		// Started and never awaited: the list waits for them before the next owner, and they make nothing.
+		void reading.doc(OwnerEvidence);
+		void reading.doc(Teams);
+		void reading.doc({ definition: { ...OwnerEvidence.definition, family: true } } as never);
+		return 4;
+	};
+	const later = async (reading: CommittedEvidence) => {
+		const needsCopy = (await reading.doc(Needs)) as unknown as NeedsDoc;
+		seen.push({ same: reading === kept, previewOn: (await reading.doc(Teams))?.preview?.on, label: (needsCopy.registeredItems![rule]!.data as { label: string }).label,
+			kinds: Object.values(needsCopy.registeredItems!).map(({ kind }) => kind), planted: Object.hasOwn(needsCopy.items, "planted"), absent: await reading.doc(OwnerEvidence) });
+		return 7;
+	};
+	assert.deepEqual(await listed(first, later), [[asked, undefined, undefined], [rule, 4, "Card"], [removal, 7, "Card"]]);
+	assert.deepEqual(seen, [
+		{ keys: ["doc"], frozen: true, previewOn: true, writes: Array(7).fill("TypeError"), absent: undefined, refused: forged.map(([, message]) => message) },
+		{ same: false, previewOn: true, label: "Card", kinds: ["teamRule", "teamRemoval"], planted: false, absent: undefined },
+	]);
+	for (const token of [Teams, Needs, OwnerEvidence]) {
+		await assert.rejects(kept!.doc(token as never), { message: "This reading is over." }, "a reading kept past its owner's call reads nothing");
+	}
+	assert.equal(await stored(), before, "nothing stored was changed by an owner's writes, its refused reads or the reads left running");
+	assert.equal(await commit((tx) => tx.hasDoc(OwnerEvidence)), false, "a document missing from the commit is never made");
+	step("an owner reads frozen copies of present documents alone; a write or a forged document changes nothing, for it or the owner after it");
+
+	// An owner that writes to its copy unguarded throws: its own card is not shown, and the next owner reads as committed.
+	const writer = async (reading: CommittedEvidence) => {
+		((await reading.doc(Teams)) as any).preview.on = false;
+		return 4;
+	};
+	const checker = async (reading: CommittedEvidence) => ((await reading.doc(Teams))?.preview?.on === true ? 7 : undefined);
+	assert.deepEqual(await listed(writer, checker), [[asked, undefined, undefined], [removal, 7, "Card"]]);
+	const creator = async (reading: CommittedEvidence) => ((await reading.doc(OwnerEvidence)) === undefined ? 4 : undefined);
+	assert.deepEqual(await listed(creator, creator), [[asked, undefined, undefined], [rule, 4, "Card"], [removal, 4, "Card"]]);
+	assert.equal(await stored(), before);
+	assert.equal(await commit((tx) => tx.hasDoc(OwnerEvidence)), false);
+	assert.equal(JSON.stringify([needItems(), await teamsNeedItems()]), legacy, "the legacy routes are as before");
+	step("an owner that writes to its copy shows nothing of its own card and nothing to the next owner; the list stays one commit");
 }));
 
 // An excluded waiting proposal must not become visible by passing its origin to a new plan item.
