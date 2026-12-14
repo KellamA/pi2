@@ -18,9 +18,21 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText } from "../src/orchestrator.ts";
-import type { News } from "../src/projects.ts";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type ConversationId, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { type News, Projects } from "../src/projects.ts";
+import { type Report, Reports } from "../src/reports.ts";
+import { Agents, Library, type Meta } from "../src/state.ts";
+import { addTeamNews, pinTeamIn, putMember, putTeam, storedTeamIn, Teams, wireWatcher, type WorkRef } from "../src/teams.ts";
+import { type Handoff, Handoffs, recordTeamCallIn, TeamCallReceipts } from "../src/teamtool.ts";
+import { teamArrival } from "../src/teamwake.ts";
+import { TeamWork, resolveLocalWorkItemIn } from "../src/teamwork.ts";
+import { wakeTargetIn } from "../src/wakeadmission.ts";
+import { Wakes } from "../src/wakes.ts";
+import { Work, type WorkItem } from "../src/work.ts";
 import { EngineClient, exited, leaveOut, running, standInApp, stop, testKeychain } from "./patience.ts";
+import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, teamIn, top, withWakeStore } from "./wakefixtures.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -86,6 +98,480 @@ function step(name: string): void {
 	const crowd = { ...none, working: Array.from({ length: 33 }, (_, n) => ({ chat: n + 1, agent: "W", title: "T", since: at, limitUntil: null })) };
 	assert.match(stateText(crowd), /; and 3 more; sub_chats lists them\.\n/);
 	step("the state block says none for each empty part, and lists whole up to 30 entries");
+}
+
+// ---- The dormant team state reads, from SQLite without an engine or model
+
+let watcher: string | undefined;
+wireWatcher((id, tx) => { assert.ok(tx); return watcher === id; });
+
+{
+	const cid = (id: number) => id as unknown as ConversationId;
+	const worker = "test-worker", sibling = "test-sibling", foreign = "p-foreign";
+	const title = "DO NOT SHOW: worker title or display name";
+	const when = 1_000;
+	const held = defineTask({ name: "test.working-row", version: 1, initial: () => ({ phase: "held" as const }),
+		phases: { held: async () => assert.fail("the fixture task is not registered") }, abort: async () => assert.fail("the fixture never schedules a task") });
+	const makeBusy = async (tx: Tx, id: number) => {
+		const taskId = await tx.createTask(held, null, { ownership: { kind: "conversation" }, conversationId: cid(id) });
+		(await tx.doc(LiveDoc, cid(id))).run = { taskId, inputs: [], turns: 0 };
+	};
+	await withWakeStore(async ({ commit, preview, read }) => {
+		const leads = await commit(projectIn);
+		const { root, current, earlier, other } = leads;
+		await commit(async (tx) => { await teamIn(tx, leads); await putTeam(tx, otherTeamFixture(leads)); });
+		const rows = (id = current) => commit((tx) => teamWorkingIn(tx, id));
+		assert.equal(await rows(), undefined, "preview off grants no standing");
+		await preview();
+
+		const { limit, idle, first, same, bulk } = await commit(async (tx) => {
+			const { agents } = await tx.doc(Agents);
+			const projects = (await tx.doc(Projects)).projects;
+			projects[foreign] = { ...projects[projectId]!, id: foreign, name: "Unrelated", conversation: null, earlier: [] };
+			agents[worker] = { ...agents[lead]!, id: worker, name: title };
+			agents[sibling] = { ...agents[worker]!, id: sibling };
+			await putMember(tx, projectId, worker, team);
+			await putMember(tx, projectId, sibling, otherTeam);
+			const { conversations } = await tx.doc(Library);
+			const make = async (fields: Partial<Meta> = {}, pin: string | null = team, busy = true) => {
+				const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+				conversations[id] = { title, agentId: worker, projectId, access: "ask", createdAt: 50, updatedAt: when, ...fields };
+				if (pin !== null) await pinTeamIn(tx, projectId, id, { teamId: pin });
+				if (busy) await makeBusy(tx, id);
+				return id;
+			};
+			// Even many lower ids in another team cannot crowd out an eligible row; the reader does not cap the list.
+			for (let n = 0; n < 32; n++) await make({ agentId: sibling, createdAt: 0 }, otherTeam);
+			for (const id of [root, current, earlier, other]) await makeBusy(tx, id);
+			await make({ agentId: lead }); // Another conversation of the receiving lead is not a worker.
+			await make({ agentId: top });
+			await make({ agentId: otherLead });
+			await make({ agentId: sibling }); // Pin and current membership disagree, in both directions.
+			await make({}, otherTeam);
+			await make({}, null); // A membership alone is not a placement.
+			await make({ projectId: foreign });
+			await make({ agentId: "missing-agent" });
+			await make({ deleted: true });
+			await make({ archivedAt: 2 });
+			await make({ parent: 9_999_999 });
+			const noTask = await make({}, team, false);
+			(await tx.doc(LiveDoc, cid(noTask))).run = { taskId: "missing" as never, inputs: [], turns: 0 };
+			const idle = await make({}, team, false);
+			const limit = await make({ createdAt: 90 });
+			(await tx.doc(LiveDoc, cid(limit))).generation = { attempt: 1, retry: { at: 2_000, error: "429: " + title } };
+			const first = await make({ createdAt: 10, parent: earlier });
+			(await tx.doc(LiveDoc, cid(first))).generation = { attempt: 1, retry: { at: 2_000, error: "connection lost" } };
+			const same = await make({ createdAt: 10 });
+			const bulk = [];
+			for (let n = 0; n < 30; n++) bulk.push(await make());
+			(await tx.doc(Wakes)).held[current] = { why: "stopped", since: when };
+			await addTeamNews(tx, team, { kind: "change", text: title, ref: team });
+			return { limit, idle, first, same, bulk };
+		});
+		const expected = [first, same, ...bulk, limit].map((conversation) => ({ conversation, agent: worker, since: when, limitUntil: conversation === limit ? 2_000 : null }));
+		const writes: string[] = [];
+		const observed = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map((change) => change.type)), end: () => {} });
+		try {
+			const result = await rows();
+			assert.deepEqual(result, expected, "ordered by creation time then id, with the full filtered count");
+			assert.ok(!JSON.stringify(result).includes(title));
+			assert.deepEqual(await rows(), expected);
+			assert.deepEqual(writes, [], "reading does not append entries, create documents, or consume anything");
+		} finally { observed.detach(); }
+		assert.equal(await rows(root), undefined, "unchanged top path");
+		assert.equal(await rows(9_999_999), undefined, "missing durable conversation");
+		assert.equal(await rows(idle), undefined, "an ordinary worker is not the receiving lead");
+		assert.equal(await rows(earlier), undefined, "a former lead conversation cannot read even when a wake would follow it");
+		assert.deepEqual(await commit((tx) => wakeTargetIn(tx, earlier)), { kind: "lead", target: { projectId, team, lead, conversationId: current } });
+		watcher = team;
+		assert.deepEqual(await rows(), [], "a watcher never gets worker details or counts");
+		watcher = undefined;
+
+		await commit(async (tx) => {
+			const { conversations } = await tx.doc(Library);
+			conversations[current]!.projectId = foreign;
+			assert.equal(await teamWorkingIn(tx, current), undefined, "the receiver's project must still agree in the transaction");
+			conversations[current]!.projectId = projectId;
+			conversations[current]!.agentId = worker;
+			assert.equal(await teamWorkingIn(tx, current), undefined, "a pin does not replace the lead's standing");
+			conversations[current]!.agentId = lead;
+			const record = (await storedTeamIn(tx, team))!;
+			await putTeam(tx, { ...record, paused: { at: when, by: "person" } });
+			assert.equal(await teamWorkingIn(tx, current), undefined);
+			await putTeam(tx, record);
+			const live = await tx.doc(LiveDoc, cid(limit));
+			delete live.run;
+			assert.equal((await teamWorkingIn(tx, current))?.some((row) => row.conversation === limit), false, "stopping the run wins over a leftover retry");
+		});
+
+		const fresh = await commit(async (tx) => {
+			const next = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			const { conversations } = await tx.doc(Library);
+			conversations[next] = { ...conversations[current]!, freshFrom: current };
+			await pinTeamIn(tx, projectId, next, { teamId: team });
+			// Persist the same lineage change as Start Fresh, without scheduling anything in this harness.
+			await putTeam(tx, teamFixture(leads, { conversation: next, earlier: [earlier, current] }));
+			return next;
+		});
+		assert.equal(await rows(current), undefined);
+		assert.deepEqual(await rows(fresh), expected.slice(0, -1), "a still-working child of an earlier lead is not itself earlier");
+		await commit(async (tx) => {
+			(await tx.doc(Teams)).preview!.on = false;
+			assert.equal(await teamWorkingIn(tx, fresh), undefined, "the check sees preview changes in the same transaction");
+		});
+	});
+	step("the dormant lead working read scopes committed runs, hides watcher detail, and never follows a stale receiver");
+}
+
+{
+	const worker = "test-worker", sibling = "test-sibling", foreign = "p-foreign";
+	const privateText = "DO NOT SHOW: report body, worker name, title, or task label";
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		const leads = await commit(projectIn);
+		const { root, current, earlier, other } = leads;
+		await commit(async (tx) => { await teamIn(tx, leads); await putTeam(tx, otherTeamFixture(leads)); });
+		const rows = (id = current) => commit((tx) => teamReportsIn(tx, id));
+		assert.equal(await rows(), undefined, "the preview is required");
+		await preview();
+		assert.deepEqual(await rows(), [], "no reports yields no rows");
+
+		const { currentChild, earlierChild, archived, otherChild, receipt } = await commit(async (tx) => {
+			const { projects } = await tx.doc(Projects);
+			projects[foreign] = { ...projects[projectId]!, id: foreign, conversation: null, earlier: [] };
+			const { agents } = await tx.doc(Agents);
+			agents[worker] = { ...agents[lead]!, id: worker, name: privateText };
+			agents[sibling] = { ...agents[worker]!, id: sibling };
+			await putMember(tx, projectId, worker, team);
+			await putMember(tx, projectId, sibling, otherTeam);
+			const { conversations } = await tx.doc(Library);
+			const make = async (parent: number | undefined, fields: Partial<Meta> = {}, pin: string | null = team) => {
+				const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+				conversations[id] = { title: privateText, agentId: worker, projectId, access: "ask", createdAt: 1, updatedAt: 1, ...(parent === undefined ? {} : { parent }), ...fields };
+				if (pin !== null) await pinTeamIn(tx, projectId, id, { teamId: pin });
+				return id;
+			};
+			const currentChild = await make(current), earlierChild = await make(earlier), archived = await make(current, { archivedAt: 2 });
+			const otherChild = await make(other, { agentId: sibling }, otherTeam);
+			const reports: Report[] = [];
+			let nextSubmission = 100;
+			const add = (conversationId: number, fields: Partial<Report> = {}) => {
+				const report: Report = { submissionId: ++nextSubmission, conversationId, agentId: worker, title: privateText,
+					team, batch: null, work: 41, ended: { at: 20, outcome: "failed" }, delivered: null, ...fields };
+				reports.push(report);
+				return report;
+			};
+			add(earlierChild);
+			const pending = { key: "private-wake", kind: "subchat", ref: String(currentChild), label: privateText,
+				ended: "failed", text: privateText, at: 20, report: nextSubmission + 1 } as const;
+			const receipt = add(currentChild, { pending });
+			add(currentChild, { ended: { at: 10, outcome: "answered" } }); // Another run, not a duplicate.
+			reports.push({ ...receipt });
+			add(archived, { ended: { at: 25, outcome: "stopped" } }); // Archiving a stopped child need not give its report.
+			for (let at = 30; at < 60; at++) add(currentChild, { ended: { at, outcome: "answered" } });
+			for (const by of ["wake", "wait", "read"] as const) {
+				const given = add(currentChild, { delivered: { by, at: 22, conversationId: current } });
+				reports.push({ ...given, delivered: null });
+			}
+			add(currentChild, { ended: null });
+			delete add(currentChild).team; // A flat report has no stored team field.
+			add(currentChild, { team: otherTeam });
+			add(currentChild, { agentId: sibling });
+			add(otherChild, { team: otherTeam, agentId: sibling });
+			add(await make(other)); // Same pin and worker, but a sibling lead owns the parent.
+			add(await make(root));
+			add(await make(await make(current))); // A nested sub-chat does not belong directly to the lead.
+			add(await make(undefined));
+			add(await make(current, {}, null));
+			add(await make(current, {}, otherTeam));
+			add(await make(current, { projectId: foreign }));
+			add(await make(current, { deleted: true }));
+			add(await make(current, { agentId: lead }), { agentId: lead });
+			add(9_999_999);
+			const doc = await tx.doc(Reports);
+			doc.projects[projectId] = reports;
+			doc.projects[foreign] = [{ ...receipt, submissionId: ++nextSubmission }];
+			(await tx.doc(Wakes)).arrived[current] = [pending];
+			await addTeamNews(tx, team, { kind: "report", text: privateText, ref: String(currentChild) });
+			return { currentChild, earlierChild, archived, otherChild, receipt: receipt.submissionId };
+		});
+		const expected = [
+			{ conversation: currentChild, at: 10, outcome: "answered" },
+			{ conversation: currentChild, at: 20, outcome: "failed" },
+			{ conversation: earlierChild, at: 20, outcome: "failed" },
+			{ conversation: archived, at: 25, outcome: "stopped" },
+			...Array.from({ length: 30 }, (_, i) => ({ conversation: currentChild, at: 30 + i, outcome: "answered" })),
+		];
+		const writes: string[] = [];
+		const observed = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map((change) => change.type)), end: () => {} });
+		try {
+			assert.deepEqual(await rows(), expected, "only ordered status fields, with no cap or duplicate runs");
+			assert.deepEqual(await rows(), expected, "reading leaves the same rows unread");
+			assert.deepEqual(await rows(other), [{ conversation: otherChild, at: 20, outcome: "failed" }]);
+			assert.equal(await rows(root), undefined);
+			assert.equal(await rows(earlier), undefined);
+			assert.equal(await rows(currentChild), undefined);
+			assert.equal(await rows(9_999_999), undefined);
+			watcher = team;
+			assert.deepEqual(await rows(), [], "a watcher gets no rows or count");
+			assert.deepEqual(writes, [], "no entries, deliveries, receipts, wakes, or news changed");
+		} finally {
+			watcher = undefined;
+			observed.detach();
+		}
+		await restart();
+		assert.deepEqual(await rows(), expected, "unread status persists across reopen");
+
+		const fresh = await commit(async (tx) => {
+			const fresh = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			const { conversations } = await tx.doc(Library);
+			conversations[fresh] = { ...conversations[current]!, freshFrom: current };
+			await putTeam(tx, teamFixture(leads, { conversation: fresh, earlier: [earlier, current] }));
+			return fresh;
+		});
+		assert.equal(await rows(current), undefined, "no forwarding a stale receiver");
+		assert.deepEqual(await rows(fresh), expected, "the new current conversation inherits the team's earlier parents");
+		await commit(async (tx) => {
+			const report = (await tx.doc(Reports)).projects[projectId]!.find((row) => row.submissionId === receipt)!;
+			report.delivered = { by: "read", at: 99, conversationId: fresh };
+			assert.deepEqual(await teamReportsIn(tx, fresh), expected.filter((row) => row.at !== 20 || row.conversation !== currentChild));
+			// Loss of the earlier parent proof hides only its reports, even if the child is still pinned here.
+			(await tx.doc(Library)).conversations[earlier]!.projectId = foreign;
+			assert.deepEqual(await teamReportsIn(tx, fresh), expected.filter((row) => row.at !== 20));
+			await putMember(tx, projectId, worker, otherTeam);
+			assert.deepEqual(await teamReportsIn(tx, fresh), [], "a moved worker no longer has scope here");
+			assert.deepEqual(await teamReportsIn(tx, other), [{ conversation: otherChild, at: 20, outcome: "failed" }], "a move does not retarget reports");
+			assert.equal((await tx.doc(Reports)).projects[projectId]!.find((row) => row.conversationId === earlierChild)!.delivered, null);
+			(await tx.doc(Teams)).preview!.on = false;
+			assert.equal(await teamReportsIn(tx, fresh), undefined);
+		});
+	});
+	step("the dormant lead report read gives only own unread status, without delivering it or retargeting it");
+}
+
+{
+	const privateText = "DO NOT SHOW: hand-off title, message, or other private words";
+	const own = `pi2:${team}`, childList = `pi2:${otherTeam}`, topList = `pi2:${projectId}`;
+	const extraTeam = (n: number) => `t-00000000-0000-0000-0000-00000000000${n}`;
+	const [sibling, grandchild, removed, unknown] = [3, 4, 5, 6].map(extraTeam) as [string, string, string, string];
+	const held = defineTask({ name: "test.handoff-state", version: 1, initial: () => ({ phase: "held" as const }),
+		phases: { held: async () => assert.fail("the fixture task is not registered") }, abort: async () => assert.fail("the fixture never schedules a task") });
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		const leads = await commit(projectIn);
+		const { root, earlier, current, other } = leads;
+		await commit(async (tx) => {
+			await teamIn(tx, leads);
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team });
+			const { agents } = await tx.doc(Agents);
+			for (const [id, above] of [[sibling, projectId], [grandchild, otherTeam], [removed, team]] as const) {
+				const peer = `lead-${id}`;
+				agents[peer] = { ...agents[lead]!, id: peer };
+				await putTeam(tx, teamFixture(leads, { id, above, lead: peer, conversation: null, earlier: [], ...(id === removed ? { removedAt: 1 } : {}) }));
+			}
+		});
+		assert.equal(await commit((tx) => teamHandoffsIn(tx, current, undefined)), undefined, "preview off grants no standing");
+		await preview();
+		assert.deepEqual(await commit((tx) => teamHandoffsIn(tx, current, undefined)), []);
+		assert.equal(await read().snapshot(Handoffs, BACKGROUND_CONTEXT), undefined, "the empty read does not create pi2.handoffs");
+
+		const probes: WorkRef[] = [];
+		const hasRef = async (tx: Tx, ref: Readonly<WorkRef>) => {
+			probes.push(ref);
+			assert.ok(ref.list === own || ref.list === childList, "never look up a hidden, foreign, or retired list");
+			return await resolveLocalWorkItemIn(tx, ref) !== undefined;
+		};
+		const rowsIn = async (tx: Tx, id = current) => teamHandoffsIn(tx, id, await tx.doc(Handoffs), hasRef);
+		const rows = (id = current) => commit((tx) => rowsIn(tx, id));
+		const task = await commit(async (tx) => {
+			const task = await tx.createTask(held, null, { ownership: { kind: "conversation" }, conversationId: root as unknown as ConversationId });
+			const receipt = await recordTeamCallIn(tx, task, { kind: "message", projectId, from: { team: projectId, agentId: top, conversationId: root, callId: "opener" },
+				to: team, text: privateText, refs: [{ list: topList, number: 1 }] }, () => privateText, 20);
+			const doc = await tx.doc(Handoffs);
+			(await tx.doc(Wakes)).arrived[current] = [{ ...teamArrival(doc.messages[receipt.message]!), at: 20 }];
+			await addTeamNews(tx, team, { kind: "team", text: privateText, ref: "h1" });
+			const { lists } = await tx.doc(TeamWork);
+			for (const list of [own, childList, `pi2:${sibling}`, `pi2:${removed}`]) {
+				const item = (id: number) => ({ id, title: privateText, text: privateText, state: "open" as const, tier: null, takenBy: null, notes: [], result: null,
+					filedBy: { kind: "person" as const }, createdAt: 1, updatedAt: 1, closedAt: null });
+				lists[list] = { items: { 1: item(1), 2: item(2) }, next: 3 };
+			}
+			const add = (n: number, fields: Partial<Handoff> = {}) => {
+				const id = `h${n}`;
+				return doc.handoffs[id] = { id, projectId, from: team, to: otherTeam, title: privateText, state: "open", refs: [],
+					thread: [`m${n + 1}`], createdAt: 30, updatedAt: 31, closedAt: null, ...fields };
+			};
+			// Insert newest first, including two ids whose lexical and numeric order differ.
+			for (let n = 73; n >= 40; n--) add(n, { createdAt: 30 + n, updatedAt: 31 + n });
+			add(10, { createdAt: 10, state: "blocked", refs: [
+				{ list: childList, number: 1 }, { list: own, number: 2 }, { list: own, number: 1 }, { list: own, number: 1 }, { list: own, number: 3 },
+				{ list: `pi2:${sibling}`, number: 1 }, { list: `pi2:${removed}`, number: 1 }, { list: "pi2:p-foreign", number: 1 },
+				{ list: childList, number: 0 }, { list: childList, number: 1.5 }, { list: privateText, number: 1 },
+			] });
+			Object.assign(doc.handoffs.h10!.refs[0]!, { title: privateText });
+			add(9, { createdAt: 10 });
+			add(100, { from: sibling, to: team });
+			add(101, { to: grandchild });
+			add(102, { from: otherTeam, to: grandchild });
+			add(103, { to: removed });
+			add(104, { to: unknown });
+			add(105, { projectId: "p-foreign" });
+			add(106, { state: "ended", closedAt: 30 });
+			add(107, { state: "done", closedAt: 30 });
+			add(108, { id: "h9" });
+			add(109, { to: team });
+			add(110, { closedAt: 30 });
+			add(111, { createdAt: -1 });
+			add(112);
+			Object.assign(doc.handoffs.h112!, { refs: privateText });
+			doc.next = 114;
+			return task;
+		});
+		const expected: TeamHandoffRow[] = [
+			{ id: "h9", from: team, to: otherTeam, state: "open", refs: [] },
+			{ id: "h10", from: team, to: otherTeam, state: "blocked", refs: [{ list: own, number: 1 }, { list: own, number: 2 }, { list: childList, number: 1 }] },
+			{ id: "h1", from: projectId, to: team, state: "open", refs: [] },
+			...Array.from({ length: 34 }, (_, i): TeamHandoffRow => ({ id: `h${40 + i}`, from: team, to: otherTeam, state: "open", refs: [] })),
+		];
+		const watches = () => read().snapshot(Wakes, BACKGROUND_CONTEXT);
+		const saved = () => read().snapshot(Handoffs, BACKGROUND_CONTEXT);
+		const receipt = () => read().snapshot(TeamCallReceipts, task, BACKGROUND_CONTEXT);
+		const before = await Promise.all([saved(), watches(), receipt()]);
+		const writes: string[] = [];
+		const observer = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map(({ type }) => type)), end: () => {} });
+		try {
+			assert.deepEqual(await rows(), expected, "exact projection with no title, body, nested extra fields, or cap");
+			assert.deepEqual(probes, [{ list: childList, number: 1 }, { list: own, number: 2 }, { list: own, number: 1 }, { list: own, number: 3 }]);
+			assert.deepEqual(await rows(), expected, "unread messages still leave the same status");
+			assert.equal(await rows(root), undefined);
+			assert.equal(await rows(earlier), undefined);
+			assert.equal(await rows(9_999_999), undefined);
+			assert.equal((await rows(other))?.some(({ id }) => id === "h1"), false);
+			watcher = team;
+			assert.deepEqual(await rows(), [], "a watcher cannot see any hand-off rows");
+			watcher = otherTeam;
+			assert.deepEqual(await rows(), [expected[2]], "a watcher cannot be a hand-off counterparty");
+			assert.deepEqual(await Promise.all([saved(), watches(), receipt()]), before);
+			assert.deepEqual(writes, [], "no entries, deliveries, new receipts, wakes, or news changed");
+		} finally {
+			watcher = undefined;
+			observer.detach();
+		}
+		await restart();
+		assert.deepEqual(await rows(), expected, "closing and reopening SQLite does not change status");
+		const fresh = await commit(async (tx) => {
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team, list: "above" });
+			const withoutChildList = expected.map((row) => ({ ...row, refs: row.refs.filter((ref) => ref.list !== childList) }));
+			assert.deepEqual(await rowsIn(tx), withoutChildList, "a detached list is hidden, even with its items still stored");
+			await putTeam(tx, otherTeamFixture(leads));
+			assert.deepEqual(await rowsIn(tx), [expected[2]], "reparenting removes the hand-off relationship immediately");
+			const fresh = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			const { conversations } = await tx.doc(Library);
+			conversations[fresh] = { ...conversations[current]!, freshFrom: current };
+			await putTeam(tx, teamFixture(leads, { conversation: fresh, earlier: [earlier, current] }));
+			return fresh;
+		});
+		assert.equal(await rows(current), undefined, "do not retarget a stale receiver");
+		assert.deepEqual(await rows(fresh), [expected[2]], "the new exact lead can read its team's hand-off");
+	});
+	step("the dormant hand-off read gives exact live status and readable refs, without delivery or document creation");
+}
+
+{
+	const own = `pi2:${team}`, below = `pi2:${otherTeam}`, inherited = `pi2:${projectId}`;
+	const privateText = "DO NOT SHOW: work title, body, notes, result, or holder display name";
+	const item = (id: number, state: WorkItem["state"], takenBy: WorkItem["takenBy"] = null): WorkItem => ({
+		id, state, takenBy, title: privateText, text: privateText, tier: null,
+		filedBy: { kind: "person" }, notes: [{ at: 1, by: { kind: "person" }, text: privateText }], result: privateText,
+		createdAt: 1, updatedAt: 1, closedAt: state === "done" || state === "dropped" ? 1 : null,
+	});
+	const list = (...items: WorkItem[]) => ({ items: Object.fromEntries(items.map((row) => [row.id, row])), next: Math.max(0, ...items.map((row) => row.id)) + 1 });
+	const empty = { open: 0, in_progress: 0, waiting: 0, blocked: 0 };
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		const leads = await commit(projectIn);
+		const { root, earlier, current, other } = leads;
+		await commit(async (tx) => {
+			await teamIn(tx, leads);
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team, list: "above" });
+		});
+		await preview();
+		assert.equal(await commit((tx) => teamWorkIn(tx, current)), undefined);
+		assert.equal(await read().snapshot(TeamWork, BACKGROUND_CONTEXT), undefined, "no missing team document is opened");
+		assert.equal(await read().snapshot(Work, BACKGROUND_CONTEXT), undefined, "no fallback to the project document");
+
+		const bulk = Array.from({ length: 35 }, (_, n) => 5_000_000_000 + n);
+		await commit(async (tx) => {
+			const { lists } = await tx.doc(TeamWork);
+			const who = { agentId: lead, conversationId: current };
+			Object.assign(who, { name: privateText });
+			lists[own] = list(...[...bulk].reverse().map((id) => item(id, "in_progress", who)),
+				item(3, "blocked"), item(2, "waiting", who), item(1, "open"), item(4, "done"), item(5, "dropped"));
+			// A retired list may still have records; it must never shadow the current binding.
+			lists[below] = list(item(2, "blocked", { agentId: otherLead, conversationId: other }));
+			(await tx.doc(Work)).projects[projectId] = list(item(2, "in_progress", { agentId: top, conversationId: root }), item(6, "open"), item(7, "open"));
+			(await tx.doc(Agents)).agents[lead]!.name = privateText;
+		});
+		const status = (id = current) => commit(async (tx) => teamWorkIn(tx, id, { projectWork: await tx.doc(Work), teamWork: await tx.doc(TeamWork) }));
+		const expected: TeamWorkSnapshot = {
+			list: own, counts: { ...empty, open: 1, in_progress: bulk.length, waiting: 1, blocked: 1 }, held: [
+				{ ref: { list: own, number: 2 }, state: "waiting", agent: lead },
+				{ ref: { list: own, number: 3 }, state: "blocked", agent: null },
+				...bulk.map((number): TeamWorkSnapshot["held"][number] => ({ ref: { list: own, number }, state: "in_progress", agent: lead })),
+			],
+		};
+		const topStatus: TeamWorkSnapshot = { list: inherited, counts: { ...empty, open: 2, in_progress: 1 }, held: [
+			{ ref: { list: inherited, number: 2 }, state: "in_progress", agent: top },
+		] };
+		const writes: string[] = [];
+		const observer = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map(({ type }) => type)), end: () => {} });
+		try {
+			assert.deepEqual(await status(), expected, "only status and recorded ids, sorted by number and not capped");
+			assert.deepEqual(await status(other), expected, "an inheriting lead reads the ancestor's team list, not a retired list");
+			assert.equal(await status(root), undefined, "no team rows for the top");
+			assert.equal(await status(earlier), undefined, "no retargeting an earlier lead");
+			assert.equal(await status(9_999_999), undefined, "no output for an unknown conversation");
+			assert.equal(await commit(async (tx) => teamWorkIn(tx, current, { projectWork: await tx.doc(Work) })), undefined, "no fallback to another known document");
+			watcher = team;
+			assert.deepEqual(await status(), { ...topStatus, held: [] }, "a watcher gets the parent list's counts, not its own list or any refs");
+			watcher = otherTeam;
+			assert.deepEqual(await status(other), { ...expected, held: [] }, "a watcher can inherit the parent team's local list");
+			assert.deepEqual(writes, [], "no changes, deliveries, or newly created documents");
+		} finally {
+			watcher = undefined;
+			observer.detach();
+		}
+		await restart();
+		assert.deepEqual(await status(), expected, "the same committed status after reopening SQLite");
+		await commit((tx) => teamIn(tx, leads, { list: "above" }));
+		assert.deepEqual(await status(), topStatus, "the new binding has the project list's different item at the same number");
+		assert.deepEqual(await status(other), topStatus, "inheritance follows more than one level");
+		await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.repository = { owner: "example", name: "synthetic" }; });
+		assert.equal(await status(), undefined, "no local fallback for an inherited GitHub list");
+		assert.equal(await status(other), undefined);
+		watcher = team;
+		try { assert.equal(await status(), undefined, "no GitHub counts for a watcher either"); }
+		finally { watcher = undefined; }
+		await commit((tx) => teamIn(tx, leads));
+		assert.deepEqual(await status(), expected, "reattaching the local list reads its exact stored records");
+		await commit(async (tx) => {
+			const { lists } = await tx.doc(TeamWork);
+			lists[own]!.items[2]!.state = "blocked";
+			lists[own]!.items[3]!.state = "open";
+		});
+		assert.deepEqual(await status(), { ...expected, counts: { ...expected.counts, open: 2, waiting: 0 }, held: [
+			{ ref: { list: own, number: 2 }, state: "blocked", agent: lead }, ...expected.held.slice(2),
+		] }, "work changes are read from the committed list, not a mirror");
+		await commit(async (tx) => { delete (await tx.doc(TeamWork)).lists[own]; });
+		assert.deepEqual(await status(), { list: own, counts: empty, held: [] }, "a known empty local list has zero counts");
+		await commit(async (tx) => { (await tx.doc(Library)).conversations[current]!.agentId = otherLead; });
+		assert.equal(await status(), undefined, "a mismatched current lead cannot read status");
+		await commit(async (tx) => {
+			(await tx.doc(Library)).conversations[current]!.agentId = lead;
+			Object.assign((await tx.doc(Teams)).projects[projectId]!, { frozenConversations: { [current]: true } });
+		});
+		assert.equal(await status(), undefined, "lost placement fences off even an otherwise current lead");
+		await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		assert.equal(await status(other), undefined, "a stored list does not grant standing with preview off");
+	});
+	step("the dormant work read gives the exact committed local list's status, and only counts to a watcher");
 }
 
 // ---- A real engine
