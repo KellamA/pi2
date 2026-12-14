@@ -18,16 +18,27 @@
 // may be staged while the lookup is under way. A conversation document, a family member, a task document without a
 // positive safe-integer task id, and any argument beyond the token and that id are refused with a TypeError before
 // anything is read. Nothing in the engine calls it yet.
+//
+// `tx.existingDoc(token [, taskId])` (#1377) takes exactly what `hasDoc()` takes and follows what it follows, but answers
+// with the document: the same live draft `doc()` gives for one that exists, stored or staged here, and `undefined` for
+// one missing or retired. It never creates, mints, retires or migrates, so a draft it opens and the caller leaves
+// unchanged writes and publishes nothing, and a miss or a refusal the caller catches leaves the commit as it was. A
+// stored version other than the token's is refused before anything loads it, since `doc()` would migrate it and store
+// the migration as a base; a write staged here, or a terminal owner, met after any wait is followed or refused as
+// `hasDoc()` does, and an acquisition of `doc()`'s that fails passes on its error. Nothing in the engine calls it yet.
 const durable = "node_modules/@earendil-works/pi-durable/dist/";
 const declaration = `    /** Patched by pi2 (#1642, #1377): whether a session singleton, or a task singleton of exactly this task, exists in this transaction, as stored or staged here; stages nothing. */
     hasDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<boolean>;
     hasDoc<T extends JsonObject>(token: TaskDocToken<T>, taskId: TaskId): Promise<boolean>;
+    /** Patched by pi2 (#1377): the live draft doc() gives for a session singleton, or a task singleton of exactly this task, that exists here; undefined when missing or retired. Creates, retires and migrates nothing. */
+    existingDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<Draft<T> | undefined>;
+    existingDoc<T extends JsonObject>(token: TaskDocToken<T>, taskId: TaskId): Promise<Draft<T> | undefined>;
     retireDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<void>;`;
 const anchor = `    retireDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<void>;`;
 
 export const DOCUMENT_PATCHES = [
 	{
-		why: "ask whether a session or task singleton exists without creating it (#1642, #1377)",
+		why: "ask whether a session or task singleton exists, or open it only if it does, without creating it (#1642, #1377)",
 		file: `${durable}session/transaction.js`,
 		find: `    retireDoc(token, ...args) {`,
 		replace: `    /** Patched by pi2 (engine/scripts/patch-documents.ts, #1642, #1377): whether a session singleton, or a task singleton of exactly this task, exists in this transaction, as stored or as staged here. Stages, creates, allocates and retires nothing, and reads no task. */
@@ -77,8 +88,99 @@ export const DOCUMENT_PATCHES = [
                 return true;
         }
     }
+    /** Patched by pi2 (engine/scripts/patch-documents.ts, #1377): a session singleton, or a task singleton of exactly this task, as this transaction would commit it: the live draft doc() gives, or undefined when missing or retired. Creates, allocates, retires and migrates nothing, and reads no task; a draft left unchanged writes and publishes nothing. */
+    existingDoc(token, ...args) {
+        try {
+            this.#assertOpen();
+            const definition = token.definition;
+            const scope = definition.scope;
+            if ((scope !== "session" && scope !== "task") || definition.family === true)
+                throw new TypeError("Tx.existingDoc() takes a session or task singleton, not " + definition.kind);
+            if (scope === "session" ? args.length !== 0 :
+                args.length !== 1 || !Number.isSafeInteger(args[0]) || args[0] <= 0)
+                throw new TypeError("Tx.existingDoc() takes " + definition.kind + (scope === "session" ? " alone" : " with one positive safe-integer task ID"));
+            const resolved = resolveAddress(definition, args);
+            this.#assertTaskDocumentsOpen(resolved); // the owner check doc() makes first
+            return this.#track(this.#existingDoc(definition, resolved));
+        }
+        catch (error) {
+            return Promise.reject(error);
+        }
+    }
+    async #existingDoc(definition, resolved) {
+        const { id, address } = resolved;
+        // After every wait: settled, or the owner task staged as terminal, refuse; true when something was staged meanwhile.
+        const resumed = () => {
+            this.#assertOpen();
+            this.#assertTaskDocumentsOpen(resolved);
+            return this.#latestDocumentByAddress.has(id);
+        };
+        // Opening another version would migrate it, and the commit would store the migration as a base.
+        const sameVersion = (record, version) => {
+            if (version !== definition.version)
+                throw new Error("Document " + record.id + " (" + record.kind + ") is at version " + version + ", not " + definition.version + ": Tx.existingDoc() does not migrate it");
+        };
+        for (;;) {
+            const latest = this.#latestDocumentByAddress.get(id);
+            if (latest !== undefined) {
+                if (latest.retireOnCommit)
+                    return undefined;
+                let draft;
+                try {
+                    draft = await latest.draftPromise;
+                }
+                catch (error) {
+                    resumed();
+                    if (this.#latestDocumentByAddress.get(id) === latest && !latest.retireOnCommit)
+                        throw error; // the acquisition failed: its error, passed on unchanged
+                    continue;
+                }
+                resumed();
+                if (this.#latestDocumentByAddress.get(id) === latest && !latest.retireOnCommit)
+                    return draft;
+                continue; // retired or replaced while it was acquired: follow that
+            }
+            const gate = this.#host.touch(documentKey(id));
+            if (gate !== undefined) {
+                await gate;
+                if (resumed())
+                    continue;
+            }
+            // Never host.load(), which migrates another version, and which a doc() of this transaction could race:
+            // two loads would install two trackers for one address. The cached document is what it returns.
+            let loaded = this.#host.cached(id);
+            if (loaded === undefined) {
+                const record = await this.#host.storage.findDocument(address, "current", this.#context);
+                if (resumed())
+                    continue;
+                if (record === undefined)
+                    return undefined;
+                const stored = await this.#host.storage.document(record.id, "current", this.#context);
+                if (resumed() || this.#host.cached(id) !== undefined)
+                    continue; // staged or loaded meanwhile: follow that
+                if (stored === undefined)
+                    throw new Error("Current document " + record.id + " (" + record.kind + ") cannot be read");
+                sameVersion(stored.record, stored.version);
+                // As host.load() caches it, at the same version, with nothing awaited between this and the staging.
+                const value = materializeDocumentValue(definition, stored.record, stored.version, stored.value);
+                loaded = { addressId: id, record: stored.record, storedVersion: stored.version, valueVersion: definition.version,
+                    deltasSinceBase: stored.deltasSinceBase, tracker: track(value) };
+                this.#host.install(loaded);
+            }
+            checkRecordScope(definition, loaded.record);
+            sameVersion(loaded.record, loaded.storedVersion);
+            sameVersion(loaded.record, loaded.valueVersion);
+            // Staged only now, with nothing awaited since the last check: a miss or a refusal has staged nothing.
+            const entry = { addressId: id, address, definition, retireOnCommit: false, target: { kind: "loaded", document: loaded } };
+            entry.change = loaded.tracker.beginChange();
+            entry.draftPromise = Promise.resolve(entry.change.state);
+            this.#documents.push(entry);
+            this.#latestDocumentByAddress.set(id, entry);
+            return entry.change.state;
+        }
+    }
     retireDoc(token, ...args) {`,
 	},
-	{ why: "type Tx.hasDoc (#1642, #1377)", file: `${durable}types.d.ts`, find: anchor, replace: declaration },
-	{ why: "type Transaction.hasDoc (#1642, #1377)", file: `${durable}session/transaction.d.ts`, find: anchor, replace: declaration },
+	{ why: "type Tx.hasDoc and Tx.existingDoc (#1642, #1377)", file: `${durable}types.d.ts`, find: anchor, replace: declaration },
+	{ why: "type Transaction.hasDoc and Transaction.existingDoc (#1642, #1377)", file: `${durable}session/transaction.d.ts`, find: anchor, replace: declaration },
 ];
