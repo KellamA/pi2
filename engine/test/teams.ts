@@ -1163,13 +1163,34 @@ await withWakeStore(async ({ commit, read, restart }) => {
 		(await tx.doc(Teams)).projects[newsProject]!.newsOverflow![newsTeam] = printed;
 	});
 
-	const changed = await commit(async (tx) => {
-		// The earlier take freed one ordinary slot; fill it, then force an eviction.
+	const overlapOverflow = async (tx: Tx) => {
+		// The earlier take freed one ordinary slot; fill it without creating overflow.
 		await addTeamNews(tx, newsTeam, { kind: "work", text: "Fill the free slot.", ref: "10" });
-		await addTeamNews(tx, newsTeam, { kind: "work", text: "One more eviction.", ref: "11" });
-		return teamNewsIn(tx, newsTeam);
-	});
-	assert.equal(changed.overflow, printed + 1);
+		const { news, overflow } = await teamNewsIn(tx, newsTeam);
+		assert.equal(overflow, printed);
+		const adding = addTeamNews(tx, newsTeam, { kind: "work", text: "One more eviction.", ref: "11" });
+		// Let the producer enter the Teams lookup first via the already acquired Projects draft,
+		// then acknowledge while the producer is still pending in the very same transaction.
+		await tx.doc(Projects);
+		const [added] = await Promise.all([adding, acknowledgeTeamNewsOverflowIn(tx, newsTeam, overflow)]);
+		const pending = await teamNewsIn(tx, newsTeam);
+		assert.deepEqual(pending, { news: [...news.slice(1), added], overflow: printed + 1 }, "the stale acknowledgement leaves the new arrival and all overflow pending");
+		return pending;
+	};
+	await assert.rejects(commit(async (tx) => {
+		await overlapOverflow(tx);
+		throw new Error("roll back overlapping overflow");
+	}), { message: "roll back overlapping overflow" });
+	await restart();
+	assert.deepEqual(await snapshot(), beforeAck, "rolling back the overlap restores the exact queue and counts");
+
+	const changed = await commit(overlapOverflow);
+	await restart();
+	const afterOverlap = structuredClone(beforeAck);
+	const afterProject = afterOverlap.projects[newsProject]!;
+	afterProject.news[newsTeam] = changed.news;
+	afterProject.newsOverflow![newsTeam] = changed.overflow;
+	assert.deepEqual(await snapshot(), { ...afterOverlap, nextNews: beforeAck.nextNews! + 2 }, "reopening preserves unprinted overflow and unrelated drafts");
 	await noOverflowWrites((tx) => acknowledgeTeamNewsOverflowIn(tx, newsTeam, printed));
 	assert.deepEqual(await commit((tx) => teamNewsIn(tx, newsTeam)), changed, "an old count cannot clear a newer one");
 
@@ -1187,7 +1208,7 @@ await withWakeStore(async ({ commit, read, restart }) => {
 	await replayAck();
 	assert.deepEqual(await snapshot(), cleared, "the counter stays absent across restart");
 	assert.deepEqual(await read().snapshot(Projects, context), top, "acknowledgement does not write top news");
-	step("team news overflow in SQLite: exact acknowledgement only, with rollback, stale and malformed counts, recipient isolation and replay after restart");
+	step("team news overflow in SQLite: exact acknowledgement only, with same-transaction overflow races, rollback, malformed counts, recipient isolation and replay after restart");
 });
 // The SQLite store has been closed; restore the stand-in feature's committed reads for the tests below.
 await committed();

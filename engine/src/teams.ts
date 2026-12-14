@@ -758,9 +758,9 @@ export async function takeTeamNewsIn(tx: Tx, teamId: string, ids: readonly strin
  */
 export async function acknowledgeTeamNewsOverflowIn(tx: Tx, teamId: string, printedCount?: number): Promise<void> {
 	if (printedCount === undefined || !Number.isSafeInteger(printedCount) || printedCount <= 0) return;
-	const found = await newsProjectIn(tx, teamId);
-	// The existing draft suffices; compare and delete without yielding or initializing storage.
-	const overflow = recordOf(found?.project.newsOverflow);
+	const project = newsProjectOf(await newsDraftIn(tx), teamId);
+	// Recheck and delete on the live draft without yielding: another operation can add overflow in this commit.
+	const overflow = recordOf(project?.newsOverflow);
 	if (overflow !== undefined && Object.hasOwn(overflow, teamId) && overflow[teamId] === printedCount) delete overflow[teamId];
 }
 
