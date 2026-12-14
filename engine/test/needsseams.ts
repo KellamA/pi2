@@ -7,6 +7,8 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
@@ -15,7 +17,7 @@ import { type Engine, FEATURES } from "../src/features.ts";
 import { answerText, type ArriveLeadAnswerIn, checkAnswer, type CommittedEvidence, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, humanNeedItems, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, personOnlyStateCardsIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedItems, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
-import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
+import { type AgentProfile, Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
 import { type CardOrigin, leadNeedRefusal, type PersonOnlyCardFacts, personOnlyCardFor, personOnlyCardsFor } from "../src/needstree.ts";
 import { putMember, putTeam, teams, Teams, type TeamsDoc, type TeamsEvent, teamsEventIn, type TeamsRow, type TeamsViewer, wireRetainedLookOver, wireTeamsPartIn, wireWatcher } from "../src/teams.ts";
 import { maskForDevice, type TeamActionHandler, type TeamCaller, type TeamWriteSite } from "../src/teamtool.ts";
@@ -3598,6 +3600,120 @@ await test("an owner's reading, in SQLite: copies of documents present in the li
 	assert.equal(JSON.stringify([needItems(), await teamsNeedItems()]), legacy, "the legacy routes are as before");
 	step("an owner that writes to its copy shows nothing of its own card and nothing to the next owner; the list stays one commit");
 }));
+
+// #1383, P5g-1f: the person's list reads what frames a waiting item (pi2.library, pi2.agents) and its asker's team
+// (pi2.projects, pi2.teams) only where its own commit holds them, since `tx.doc` would make a missing one there and the
+// commit would store it. With something waiting and its conversations or agents not recorded, the list fails before any
+// owner or projector is asked, rather than frame it from nothing or list nothing. With no project or no team recorded,
+// no asker is in a team and the preview is off, so the built-ins are framed exactly as the legacy routes frame them.
+// Each step reads the documents from the store's SQLite file itself.
+await test("the person's list, in SQLite: framing records missing from its commit are never made, and what they would frame fails it", async () => {
+	// Once any store has had `pi2.teams`, as an earlier test's preview did, the teams' reads take it from a commit: so here too, whatever ran before.
+	await withWakeStore(async ({ preview }) => { await preview(); });
+	await withWakeStore(async ({ commit, read, preview }) => {
+		const ctx = BACKGROUND_CONTEXT;
+		definePersonOnlyKind("teamRule");
+		const file = join(process.env.PI2_HOME!, "session.sqlite");
+		const storedKinds = (): string[] => {
+			const db = new DatabaseSync(file, { readOnly: true });
+			try {
+				return (db.prepare("SELECT DISTINCT kind FROM documents ORDER BY kind").all() as { kind: string }[]).map(({ kind }) => JSON.parse(kind) as string);
+			} finally {
+				db.close();
+			}
+		};
+		const framing = ["pi2.library", "pi2.agents", "pi2.projects", "pi2.teams"];
+		const framingStored = () => framing.filter((kind) => storedKinds().includes(kind));
+		// The engine's own copies, kept as the store's records are put, so that the legacy routes frame from the same records.
+		const records = { conversations: {} as Record<string, Meta>, agents: {} as Record<string, AgentProfile> };
+		const waiting = new Inbox();
+		const host = { inbox: waiting, conversations: () => records.conversations, features: [], working: () => false } as unknown as Host;
+		const engine = { harness: read, context: () => ctx, library: () => ({ conversations: records.conversations }), agents: () => records.agents, broadcast() {}, log() {} } as unknown as Engine;
+		const needsPart = needs(host, engine);
+		waiting.onChange = () => needsPart.inboxChanged?.();
+		await needsPart.start!();
+		const asking = await commit(async (tx) => Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id));
+
+		const asked: string[] = [];
+		const owners = [{ kind: "teamRule", revisionIn: (_read: CommittedEvidence, given: { id: string }) => { asked.push(given.id); return 3; } }];
+		const declared = [{ kind: "teamRule", fields: ["label"] }];
+		const UNFRAMED = "What waits for you cannot be shown: its conversations or agents are not recorded.";
+		const refused = async (why: string) => {
+			const kinds = storedKinds();
+			for (const scope of [undefined, projectId]) {
+				asked.length = 0;
+				const from = projectorCalls.length;
+				const outcome = await humanNeedItems(declared, scope, owners as never).then(() => "listed", (error: Error) => error.message);
+				assert.deepEqual(storedKinds(), kinds, `${why}: no document made by the list`);
+				assert.equal(outcome, UNFRAMED, `${why}: refused, never an empty list`);
+				assert.deepEqual([asked, projectorCalls.slice(from)], [[], []], `${why}: no owner or projector asked`);
+			}
+		};
+		const listed = async (why: string) => {
+			const kinds = storedKinds();
+			asked.length = 0;
+			const from = projectorCalls.length;
+			const rows = (await humanNeedItems(declared, undefined, owners as never)) as unknown as Record<string, unknown>[];
+			const seen = { asked: [...asked], projected: projectorCalls.slice(from) };
+			assert.deepEqual(storedKinds(), kinds, `${why}: no document made by the list`);
+			return { rows, ...seen };
+		};
+
+		const approval = waiting.ask({ id: "1383-f", kind: "approval", conversationId: asking, callId: "call-1383-f", tool: "bash", arguments: { command: "make" }, question: null, createdAt: 40 }, api, ctx);
+		assert.deepEqual([storedKinds().includes("pi2.needs"), framingStored()], [false, []], "an approval waits in a store with no Needs and no framing records");
+		await refused("an approval whose conversation is not recorded");
+		assert.deepEqual([storedKinds().includes("pi2.needs"), framingStored()], [false, []], "no Needs and no framing record made");
+		step("an approval waiting with no conversations recorded fails the list, which makes no document");
+
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			doc.items.n1 = { kind: "question", id: "n1", projectId, conversationId: asking, callId: null, createdAt: 50, question: "Asked here?" };
+			doc.registeredItems = { n2: { kind: "teamRule", id: "n2", projectId, conversationId: asking, callId: null, createdAt: 60, data: { label: "Card" } } as never };
+			doc.next = 3;
+		});
+		await until("Needs read back", () => registeredNeedItems().length === 1 && needItems().length === 2);
+		assert.deepEqual(framingStored(), [], "Needs alone is stored");
+		await refused("cards with no conversations or agents recorded");
+		assert.deepEqual(framingStored(), []);
+
+		await commit(async (tx) => { (await tx.doc(Library)).conversations[asking] = meta("Asked here", { projectId, agentId: orchestratorAgent }); });
+		records.conversations = (await read().snapshot(Library, ctx))!.conversations;
+		assert.deepEqual(framingStored(), ["pi2.library"]);
+		await refused("cards with their conversations recorded and no agents");
+		assert.deepEqual(framingStored(), ["pi2.library"], "no agents, projects or teams made");
+		assert.deepEqual(needItems().map(({ id }) => id), ["1383-f", "n1"], "the legacy route lists the built-ins as before");
+		step("cards waiting with their conversations or agents not recorded fail the list before any owner or projector is asked, and nothing is made");
+
+		const profile = { id: orchestratorAgent, name: "Top agent", projectId, description: "", color: "blue", model: null, thinkingLevel: null, instructions: "", access: "ask", cwd: null, delegates: [], maxTurns: null, createdAt: 1 } as unknown as AgentProfile;
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[orchestratorAgent] = profile; });
+		records.agents = (await read().snapshot(Agents, ctx))!.agents;
+		const frame = { projectId, conversationId: asking, rootConversationId: asking, title: "Asked here", rootTitle: "Asked here", agentId: orchestratorAgent, agentName: "Top agent" };
+		const statusOnly = { id: "n2", ...frame, blocking: false, createdAt: 60, kind: "teamRule", revision: 3 };
+		const framedAsBefore = async (why: string, card: Record<string, unknown>, projected: string[], legacy: readonly unknown[]) => {
+			const { rows, ...seen } = await listed(why);
+			assert.deepEqual(rows.slice(0, 2), legacy, `${why}: the built-ins exactly as the legacy route frames them`);
+			assert.deepEqual(rows.slice(2), [card], `${why}: the card`);
+			assert.deepEqual(seen, { asked: ["n2"], projected }, `${why}: its owner asked once`);
+			assert.equal(JSON.stringify(rows).includes("askedIn"), false, `${why}: no asker is in a team`);
+		};
+		await framedAsBefore("with no project or team recorded", statusOnly, [], needItems());
+		assert.deepEqual(framingStored(), ["pi2.library", "pi2.agents"], "no project or team record made");
+
+		await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId] = project(projectId, { orchestratorId: orchestratorAgent, conversation: asking }); });
+		await framedAsBefore("with a project and no team recorded", statusOnly, [], needItems());
+		assert.deepEqual(framingStored(), ["pi2.library", "pi2.agents", "pi2.projects"], "no team record made");
+		step("with no project or no team recorded, the built-ins are framed as before, the card is status-only, and neither record is made");
+
+		await preview();
+		assert.deepEqual(framingStored(), framing);
+		// Typed with the preview on, attributed as the test projection attributes it.
+		await framedAsBefore("with every record", { ...statusOnly, agentId: "projected-agent", label: "Card" }, ["teamRule"], (await teamsNeedItems()).items);
+		step("with every record there, the list frames as the legacy route does and makes nothing");
+
+		assert.ok(waiting.answer("1383-f", "deny"));
+		assert.equal(await approval, "deny");
+	});
+});
 
 // An excluded waiting proposal must not become visible by passing its origin to a new plan item.
 await test("plan origin inheritance uses the same waiting evidence as private reads, in SQLite", async (t) => {

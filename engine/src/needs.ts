@@ -1755,9 +1755,14 @@ async function committedNeedsIn(tx: Tx): Promise<NeedsDoc> {
 	return (await tx.hasDoc(Needs)) ? detached(await needsIn(tx)) : emptyNeeds();
 }
 
+const UNFRAMED = "What waits for you cannot be shown: its conversations or agents are not recorded.";
+
 /**
  * `committed`: project `pi2.needs` as committed in the same commit as the framing and anything `then` reads (the
  * person's list, whose owners read their cards' revisions there). Otherwise `current`, as `teamsNeedItems` reads it.
+ * A committed read makes nothing (P5g-1f): `tx.doc` would make a document missing from the commit, and the commit would
+ * store it. With something waiting and `pi2.library` or `pi2.agents` missing, nothing it frames can be proved, so it
+ * fails before `then` is called, rather than frame from nothing or list nothing.
  */
 async function framedRead<T>(then: (read: FramedRead) => T | Promise<T>, committed = false): Promise<T | undefined> {
 	if (running === undefined) return;
@@ -1769,9 +1774,13 @@ async function framedRead<T>(then: (read: FramedRead) => T | Promise<T>, committ
 		const framing = new Map<number, WireBase["askedIn"]>();
 		// Nothing waits, so there is nothing to frame and no record to read.
 		if (ids.size === 0) return then({ tx, doc, items: [], framing, records: { conversations: {}, agents: {} } });
+		if (committed && !((await tx.hasDoc(Library)) && (await tx.hasDoc(Agents)))) throw new Error(UNFRAMED);
 		const records = { conversations: (await tx.doc(Library)).conversations, agents: (await tx.doc(Agents)).agents };
 		// Resolve current, last-confirmed framing at dispatch (15.11); permission to answer is rechecked separately at claim.
-		for (const id of ids) framing.set(id, await askedInFor(id, tx));
+		// With no project or no team recorded in the commit, no asker is in a team (`askingSite`), and its reads, which
+		// would make either document, are not asked for: a committed read has no `askedIn` to give.
+		const teamed = !committed || ((await tx.hasDoc(Projects)) && (await tx.hasDoc(Teams)));
+		if (teamed) for (const id of ids) framing.set(id, await askedInFor(id, tx));
 		return then({ tx, doc, items: projectNeedItems(framing, doc, inbox, records), framing, records });
 	}, running.context());
 }
@@ -2006,14 +2015,16 @@ async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: un
 	for (const { id } of [...items, ...cards.map(({ frame }) => frame)]) shownIds.set(id, (shownIds.get(id) ?? 0) + 1);
 	const eligible = (row: { id: string; projectId: string | null }) =>
 		shownIds.get(row.id) === 1 && (names.get(row.id) ?? 0) <= 1 && (projectId === undefined || row.projectId === projectId);
-	// The preview as stored in this same commit, by the card's own project; a tree that cannot be read is taken as off.
+	// The preview as stored in this same commit, by the card's own project; a tree that cannot be read is taken as off. With
+	// no `pi2.teams` in the commit it was never turned on, and the tree is not read, which would make the document there.
 	const previews = new Map<string, boolean>();
+	const teamsStored = await tx.hasDoc(Teams);
 	const previewIn = async (cardProject: unknown): Promise<boolean> => {
 		if (typeof cardProject !== "string") return false;
 		if (!previews.has(cardProject)) {
 			let on = false;
 			try {
-				on = (await storedProjectTeamsIn(tx, cardProject)).preview === true;
+				on = teamsStored && (await storedProjectTeamsIn(tx, cardProject)).preview === true;
 			} catch {
 				on = false;
 			}
@@ -2058,7 +2069,9 @@ async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: un
  * Its stored cards are `pi2.needs` as committed in that read's own commit (P5g-1c), never the last reload's copy: an
  * owner's revision is read in the same commit, so it is never put beside a card's words that a commit just changed, nor
  * on a card just withdrawn. A store with no Needs lists none and is left with none; one that cannot be read, or whose
- * waiting cards cannot be, fails the list (P5g-1d), never an empty one in its place.
+ * waiting cards cannot be, fails the list (P5g-1d), never an empty one in its place. The list makes no document (P5g-1f):
+ * with something waiting and no conversations or agents recorded, it fails before any owner or projector is asked; with
+ * no project or no team recorded, it gives no `askedIn`, and with no team recorded, no typed card, as those records say.
  */
 export async function humanNeedItems(admissions: readonly HumanNeedAdmission[], projectId?: string, revisions: readonly HumanNeedRevision[] = []): Promise<HumanNeedItem[]> {
 	return (await framedRead((read) => humanNeedsIn(read, admissions, revisions, projectId), true)) ?? [];
