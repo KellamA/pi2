@@ -1,15 +1,17 @@
 // A real checked listing and wake ticket over isolated SQLite and the two-repository gh stand-in. No engine process.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
 import { CheckSeen } from "../src/checks.ts";
+import type { Client } from "../src/clients.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { Github, type GithubDoc, github, githubWorkSiteDigestIn, readGithubList, reconcileGithubList, resolveGithubListIn } from "../src/github.ts";
+import { Github, type GithubDoc, GithubListRefusal, github, githubWorkSiteDigestIn, readGithubList, readGithubOpen, reconcileGithubList, resolveGithubListIn } from "../src/github.ts";
 import { orchestrator } from "../src/orchestrator.ts";
 import { Projects, projects } from "../src/projects.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -29,6 +31,11 @@ const spec: WorkWakeSpec = { list, events: ["itemOpened", "pullOpened", "labelAd
 const numbersOnly: WorkWakeSpec = { list, events: ["itemOpened"] };
 const label = (id: string, name = "PRIVATE_LABEL") => ({ id, name, color: "ededed" });
 const signal = () => new AbortController().signal;
+function deferred() {
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => { resolve = done; });
+	return { promise, resolve };
+}
 const shellWord = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ commit, read, preview, restart }) => {
@@ -103,13 +110,22 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 		const projectFeature = projects(host, engine);
 		await projectFeature.start!();
 		wakes(host, engine);
-		let onGithubCommit: (() => void) | undefined;
+		let onGithubCommit: (() => void | Promise<void>) | undefined;
+		let journalReads = 0;
 		const backend = new Proxy(read(), { get(_unused, key) {
 			const current = read();
 			if (key === "commit") return async <T>(fn: (tx: Tx) => Promise<T>) => {
-				const result = await commit(fn);
-				onGithubCommit?.();
+				const result = await commit((tx) => fn(new Proxy(tx, { get(target, property) {
+					if (property === "doc") return new Proxy(target.doc, { apply(method, _self, args) {
+						if (args[0] === Github) journalReads++;
+						return Reflect.apply(method, target, args);
+					} });
+					return Reflect.get(target, property, target);
+				} })));
+				const after = onGithubCommit;
 				onGithubCommit = undefined;
+				const held = after?.();
+				if (held !== undefined) await held;
 				return result;
 			};
 			const value = Reflect.get(current, key, current);
@@ -276,7 +292,7 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			assert.equal(calls().length, from + 4);
 		});
 
-		await t.test("a timer's snapshot starts no recovery; an explicit cold read keeps its own, joined or not, once", async () => {
+		await t.test("a timer's snapshot starts no recovery; an explicit cold read keeps its own, joined or not, once", async (recoveryTest) => {
 			// #1389's review of #1625: a project-scope list's cold read used to recover every write in doubt on its ledger,
 			// whoever asked. A pending close of A's #7 that GitHub does not show: each recovery looks once and leaves it pending.
 			const listA = `gh:${aName}`, look = `issue view 7 --repo ${aName}`;
@@ -306,10 +322,10 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			};
 			// Into the backend's listing: past its first commit, which checks the binding, then joined to the read under way.
 			const entering = async <T>(start: () => Promise<T>) => {
-				const reached = new Promise<void>((resolve) => { onGithubCommit = resolve; });
+				// Signal behind the commit's return, so its caller has entered the held listing before we proceed.
+				const reached = new Promise<void>((resolve) => { onGithubCommit = () => queueMicrotask(resolve); });
 				const started = start();
 				await Promise.race([reached, started.then(() => assert.fail("never reached GitHub's listing"))]);
-				await pause(0);
 				return { started }; // Not awaited here: it ends only once the held read is let go.
 			};
 			await ledger({ [pending.id]: pending });
@@ -378,6 +394,83 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 				assert.equal((await source.read(timer, signal())).state, "complete");
 				assert.equal(calls().length, from);
 				assert.equal(recoveries(), 6);
+
+				// As in test/github.ts, replace only the lazy device standing check, not the real list resolver or binding check.
+				const standing = registerHooks({ resolve(specifier, ctx, next) {
+					if (specifier !== "./remote.ts" || ctx.parentURL !== import.meta.resolve("../src/github.ts")) return next(specifier, ctx);
+					return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent("export const liveDeviceStandingIn = (_, client) => client.standing();")}` };
+				} });
+				const deviceSite = async (id: string, postRead?: () => Promise<void>) => {
+					let live = true, checks = 0;
+					const client = {
+						socket: { destroyed: false, write() {}, destroy() {} }, subscriptions: new Map(), shown: new Set<number>(),
+						device: { id, session: "fixture" },
+						async standing() {
+							if (++checks === 3) await postRead?.(); // Resolve, pre-read, then post-read.
+							return live ? undefined : "No live session";
+						},
+					} satisfies Client & { standing: () => Promise<string | undefined> };
+					const site = await commit((tx) => resolveGithubListIn(tx, projectId, listA, client));
+					return { site, checks: () => checks, revoke: () => { live = false; } };
+				};
+				try {
+					for (const withValid of [false, true]) await recoveryTest.test(withValid ? "a refused joiner leaves recovery to the first valid proof" : "the only deliberate joiner loses standing", async () => {
+						const refused = await deviceSite("refused");
+						const valid = withValid ? [await deviceSite("first"), await deviceSite("second")] : [];
+						advance();
+						const from = calls().length, before = journalReads, looked = views(), settled = recoveries();
+						const gate = hold(`standing-${withValid}`, `issue list --repo ${aName} --state open`);
+						// This is the timer's listing path without the adapter's separate reads of the journal for attribution.
+						const timerRead = readGithubOpen(siteA);
+						const joined: Promise<void>[] = [];
+						try {
+							await gate.entered();
+							joined.push((await entering(() => assert.rejects(readGithubList(refused.site), GithubListRefusal))).started);
+							for (const { site } of valid) joined.push((await entering(() => readGithubList(site))).started);
+							assert.deepEqual([refused, ...valid].map((device) => device.checks()), withValid ? [2, 2, 2] : [2]);
+							refused.revoke();
+						} finally { gate.release(); }
+						assert.equal((await timerRead).state, "ok");
+						await Promise.all(joined);
+						const delta = withValid ? 1 : 0;
+						// An unexpected look already entered the journal before the joined binding checks; drain it even on red.
+						if (delta || journalReads > before) await until("the recovery finishes its lookup", () => recoveries() > settled);
+						assert.equal(listed(from), 4);
+						assert.deepEqual([journalReads - before, views() - looked, recoveries() - settled], [delta, delta, delta]);
+						assert.deepEqual([refused, ...valid].map((device) => device.checks()), withValid ? [3, 4, 3] : [3], "only the first valid joiner's proof is checked at the recovery lookup");
+					});
+
+					await recoveryTest.test("at the publication boundary a valid joiner must finish its own binding check", async () => {
+						const published = deferred(), finishPublication = deferred();
+						const checking = deferred(), allow = deferred();
+						const valid = await deviceSite("boundary", () => { checking.resolve(); return allow.promise; });
+						advance();
+						const from = calls().length, before = journalReads, looked = views(), settled = recoveries();
+						const gate = hold("standing-boundary", `issue list --repo ${aName} --state open`);
+						const timerRead = readGithubOpen(siteA);
+						let joined: Promise<void> | undefined, premature: number | undefined;
+						try {
+							await gate.entered();
+							// Join after the timer committed publication, before the shared read can finish.
+							onGithubCommit = () => { published.resolve(); return finishPublication.promise; };
+							gate.release();
+							await Promise.race([published.promise, timerRead.then(() => assert.fail("the timer skipped publication"))]);
+							joined = (await entering(() => readGithubList(valid.site))).started;
+							finishPublication.resolve();
+							await Promise.race([checking.promise, joined.then(() => assert.fail("the joiner skipped its post-read check"))]);
+							premature = journalReads - before;
+						} finally {
+							gate.release();
+							finishPublication.resolve();
+							allow.resolve();
+							await Promise.all([timerRead, joined]);
+						}
+						await until("the boundary join recovers", () => recoveries() > settled);
+						assert.equal((await timerRead).state, "ok");
+						assert.equal(listed(from), 4);
+						assert.deepEqual([premature, journalReads - before, views() - looked, recoveries() - settled, valid.checks()], [0, 1, 1, 1, 4]);
+					});
+				} finally { standing.deregister(); }
 				assert.equal(await journal(), seeded, "no recovery settled anything it could not find");
 			} finally {
 				keep();
