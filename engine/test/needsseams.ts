@@ -6,18 +6,19 @@
 // claim's preparation seam; the real limit handler tests that a prepared assignment stays bound to its exact card.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, GONE, leadAnsweredIn, leadAnsweredPart, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, onAnswer, onPrepare, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
-import { putMember, putTeam, teams, Teams, type TeamsDoc, teamsEventIn, type TeamsRow, type TeamsViewer, wireWatcher } from "../src/teams.ts";
-import { maskForDevice } from "../src/teamtool.ts";
-import { Wakes } from "../src/wakes.ts";
+import { putMember, putTeam, teams, Teams, type TeamsDoc, type TeamsEvent, teamsEventIn, type TeamsRow, type TeamsViewer, wireTeamsPartIn, wireWatcher } from "../src/teams.ts";
+import { maskForDevice, type TeamActionHandler, type TeamCaller, type TeamWriteSite } from "../src/teamtool.ts";
+import { arriveIn, Wakes, wakes as wakesFeature } from "../src/wakes.ts";
 import { until } from "./patience.ts";
 import { lead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, withWakeStore } from "./wakefixtures.ts";
 
@@ -67,7 +68,10 @@ const harness = {
 			notifying = true;
 			try {
 				for (const observer of observers) observer.advance({ changes: [...working.keys()].map((kind) => ({ type: "document", record: { kind } })) });
-			} finally { notifying = false; }
+			} finally {
+				// The reads the observers queued for just after advance run first, and are theirs, not the claim's.
+				queueMicrotask(() => { notifying = false; });
+			}
 			return value;
 		});
 		chain = run.catch(() => {});
@@ -1163,7 +1167,8 @@ await test("carry the exact device proof to an assignment's preparation only", a
 	});
 });
 
-// Only the relay is substituted. Takes, rolls back, concurrent claims and reopened receipts use SQLite.
+// Only the relay is substituted, but where the dormant real arrival is tried. Takes, rolls back, concurrent claims and
+// reopened receipts use SQLite.
 const LeadWakes = defineDoc({ kind: "test.leadWakes", version: 1, scope: "session", initial: () => ({ queued: [] as Parameters<ArriveLeadAnswerIn>[1][] }), checkpointWhen: () => true });
 await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, read, preview, restart }) => {
 	const ctx = BACKGROUND_CONTEXT;
@@ -1186,13 +1191,53 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 	await changeTree(({ teams }) => Object.assign(teams[team]!, { confirmedName: "Web" }));
 	await preview();
 	const waitingInbox = new Inbox();
-	const boot = async () => {
+	let booted!: ReturnType<typeof needs>;
+	const sent: unknown[] = [], logged: unknown[][] = [];
+	// Each store's harness, watched: no read or commit while Needs' own observer advances, and how many reads of pi2.needs
+	// are going (one may be made to fail).
+	let inNeedsAdvance = 0, needsAdvances = 0, readingNeeds = 0, failNeedsRead = false;
+	const duringAdvance: string[] = [];
+	const guarded = new WeakSet<object>();
+	const guard = () => {
+		const harness = read() as unknown as Record<"snapshot" | "commit", (...args: any[]) => Promise<unknown>>;
+		if (guarded.has(harness)) return;
+		guarded.add(harness);
+		const { snapshot, commit } = harness;
+		harness.snapshot = (token: unknown, ...rest: unknown[]) => {
+			if (inNeedsAdvance > 0) duringAdvance.push("snapshot");
+			if (token !== Needs) return snapshot.call(harness, token, ...rest);
+			readingNeeds++;
+			const reading = failNeedsRead ? Promise.reject(new Error("read failed")) : snapshot.call(harness, token, ...rest);
+			failNeedsRead = false;
+			return reading.finally(() => { readingNeeds--; });
+		};
+		harness.commit = (...args: unknown[]) => {
+			if (inNeedsAdvance > 0) duringAdvance.push("commit");
+			return commit.apply(harness, args);
+		};
+	};
+	const watchAdvance = <T>(start: () => Promise<T>) => {
+		const harness = read(), observe = harness.observeCommits;
+		harness.observeCommits = (observer: Parameters<typeof observe>[0]) => observe.call(harness, { ...observer, advance(...args: Parameters<typeof observer.advance>) {
+			inNeedsAdvance++;
+			needsAdvances++;
+			try { observer.advance(...args); } finally { inNeedsAdvance--; }
+		} });
+		return start().finally(() => { harness.observeCommits = observe; });
+	};
+	// Needs takes leads' words past 7 days off by itself as it runs. The readers' fixtures below keep such words on purpose,
+	// so it is stopped as each boot starts it, no words being due then, and tried live in a subtest of its own.
+	const boot = async (live = false) => {
 		const library = (await read().snapshot(Library, ctx))!;
 		const agents = (await read().snapshot(Agents, ctx))!.agents;
 		const host = { inbox: waitingInbox, conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
-		const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} } as unknown as Engine;
+		const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents,
+			broadcast(message: unknown) { sent.push(message); }, log(...words: unknown[]) { logged.push(words); } } as unknown as Engine;
+		guard();
 		await projects(host, engine).start!();
-		await needs(host, engine).start!();
+		booted = needs(host, engine);
+		await watchAdvance(booted.start!);
+		if (!live) await booted.stopping!();
 	};
 	await boot();
 	const tool = teamsNeedsYouTool();
@@ -1238,7 +1283,8 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		const text = "Answered by Web, your lead, not by the person. Your question: “Merge now?” Its choice: Later.";
 		const label = `Answer to ${id}`;
 		assert.deepEqual(await queue(), [{ needId: id, conversationId: worker, submissionId: 901, label, text,
-			relay: { label, text: `Answer for sub-chat ${worker}:\n\n${text}\n\nSub-chat ${worker}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${worker}.` } }]);
+			relay: { label, text: `Answer for sub-chat ${worker}:\n\n${text}\n\nThis answer has not been given to Forge, whose sub-chat may still be working: ` +
+				`check whether it is before you continue it. To carry on with the answer, continue the sub-chat: delegate with chat: ${worker}.` } }]);
 		assert.deepEqual(await list(), []);
 		await commit(async (tx) => { const doc = await needsIn(tx); assert.equal(doc.items[id], undefined); assert.equal(doc.origins, undefined); });
 		await assert.rejects(claim(id, { kind: "decision", choice: "c1" }), { message: GONE });
@@ -1251,6 +1297,129 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		const history = await commit((tx) => leadAnsweredIn(tx, async () => true));
 		assert.deepEqual(history, [{ need: id, kind: "decision", question: "Merge now?", askedBy: "Forge", lead, team, confirmedName: "Web", answer: "Later", at: history[0]?.at }]);
 		assert.equal((await queue()).length, 1);
+	});
+
+	// Placement of an unmarked `answer` arrival (held by limits, preview off and pause, moved by Start fresh) is
+	// wakeplacement.ts's: it reads only the item's `person` mark, never its kind or who put it. So is steering a sub-chat's
+	// run with it, or relaying it to the parent, by its private `relay` (P5f2a); here, what the claim commits for both.
+	await t.test("the dormant arrival gives a lead asker an unmarked wake, and a sub-chat's run its bound answer, once each", async () => {
+		const real = (id: string | undefined, callId: string, answer: { text?: string; choice?: string } = { text: "Later" }) =>
+			claimAsLead(id, answer, caller(callId), leadAnswerArrivalIn);
+		const wakes = async () => { const doc = await read().snapshot(Wakes, ctx); return { arrived: doc?.arrived ?? {}, seen: doc?.seen ?? {} }; };
+		const shared = async () => JSON.stringify([await read().snapshot(Teams, ctx), await read().snapshot(Projects, ctx)]);
+		const storedCard = (id: string) => commit(async (tx) => { const doc = await needsIn(tx); return JSON.stringify([doc.items[id], doc.origins?.[id]]); });
+
+		const id = await ask(apiLead);
+		const { askedBy } = (await list()).find((row) => row.id === id)!;
+		const [before, others, queued] = [await shared(), (await wakes()).arrived[String(worker)], await queue()];
+		assert.equal((await wakes()).arrived[String(apiLead)], undefined);
+		const status = await real(id, "lead-asker");
+		assert.equal(status, `Answered ${id} for the person. ${askedBy} is told it was you, not the person; the person sees it in the card's history.`);
+		const key = `answer:${id}`;
+		const text = "Answered by Renamed, your lead, not by the person. Your question: “Merge now?” Its answer: Later.";
+		const once = async () => {
+			const doc = await wakes();
+			const arrived = doc.arrived[String(apiLead)];
+			assert.deepEqual(arrived, [{ key, kind: "answer", ref: id, label: `Answer to ${id}`, ended: "was answered", text, at: arrived?.[0]?.at }],
+				"exactly the lead's words, not the person's: no person, relay, news or confirmed reading");
+			assert.equal(typeof doc.seen[key], "number");
+			assert.deepEqual(doc.arrived[String(worker)], others);
+			return arrived;
+		};
+		const first = await once();
+		assert.equal(await shared(), before, "no team or project news, and no other change of either");
+		assert.deepEqual(await queue(), queued, "the stand-in relay is not used");
+		assert.equal((await receipts()).filter(({ row }) => row.need === id).length, 1);
+		assert.ok(!(await list()).some((row) => row.id === id));
+		await assert.rejects(claim(id, { kind: "question", text: "Person" }), { message: GONE });
+		await restart();
+		await boot();
+		assert.equal(await real(id, "lead-asker", unread), status, "the same call replays its receipt after reopening");
+		await assert.rejects(real(id, "another-call", { text: "Again" }), { message: GONE });
+		assert.deepEqual(await once(), first, "replay adds no second wake");
+		assert.equal((await receipts()).filter(({ row }) => row.need === id).length, 1);
+
+		// A proof that is missing, partial, forged or not this conversation's is never guessed at: the claim rolls back whole
+		// and the card waits, so that it can still be answered. No receipt is kept, so the same call is judged again.
+		type Input = Parameters<ArriveLeadAnswerIn>[1];
+		const tamper = (change: (input: Input) => Input): ArriveLeadAnswerIn => (tx, input) => leadAnswerArrivalIn(tx, change(input));
+		const unproved = (id: string) => `pi² cannot prove where the answer to ${id} goes: leave it for the person.`;
+		const unchanged = async (id: string, judged: () => Promise<unknown>, message: string, why: string, listed = true) => {
+			const before = [await storedCard(id), await receipts(), await wakes(), await queue(), await shared()];
+			for (const _ of [1, 2]) await assert.rejects(judged(), { message }, why);
+			assert.deepEqual([await storedCard(id), await receipts(), await wakes(), await queue(), await shared()], before,
+				`${why}: the card, its origin, receipts, wakes and news are as they were`);
+			assert.equal((await list()).some((row) => row.id === id), listed, `${why}: listed while it can be answered`);
+		};
+		const forged = await ask(apiLead);
+		for (const [why, change] of [
+			["a lead asker's answer with a run", (input) => ({ ...input, submissionId: 901 })],
+			["a lead asker's answer with a relay", (input) => ({ ...input, relay: { label: "x", text: "y" } })],
+		] as [string, (input: Input) => Input][]) await unchanged(forged, () => claimAsLead(forged, { text: "Later" }, caller(why), tamper(change)), unproved(forged), why);
+		await real(forged, "forged-then-real");
+		const leads = (await wakes()).arrived[String(apiLead)]!;
+		assert.deepEqual(leads.map(({ key, relay }) => ({ key, relay })), [{ key, relay: undefined }, { key: `answer:${forged}`, relay: undefined }], "the card was not lost");
+
+		const sub = await ask();
+		for (const [why, change] of [
+			["no relay", ({ relay: _, ...input }) => input],
+			["no asking run", ({ submissionId: _, ...input }) => input],
+			["neither", ({ relay: _, submissionId: __, ...input }) => input],
+			["another run", (input) => ({ ...input, submissionId: 903 })],
+			["not a run", (input) => ({ ...input, submissionId: 901.5 })],
+			["an empty relay", (input) => ({ ...input, relay: { ...input.relay!, text: "" } })],
+		] as [string, (input: Input) => Input][]) await unchanged(sub, () => claimAsLead(sub, { text: "Later" }, caller(why), tamper(change)), unproved(sub), why);
+		// The claim's own predicate still decides first: a replaced run is refused before any arrival is tried.
+		await run([902]);
+		await unchanged(sub, () => real(sub, "replaced", unread),
+			`Sub-chat ${worker}'s run has ended, so your answer would come back to you: continue the sub-chat with delegate, or leave ${sub} for the person.`, "a replaced run", false);
+		await run([901, 903]);
+		assert.ok((await list()).some((row) => row.id === sub), "listed again once the run that asked is going");
+
+		// Proved: the lead's words, bound in the private relay to the run that asked and going (901), never to the hand-off
+		// (903), with the person's answer's advice for the parent. No person, confirmed reading or news, and no new start.
+		const [beforeSub, workerBefore] = [await shared(), (await wakes()).arrived[String(worker)] ?? []];
+		const subStatus = await real(sub, "sub-chat");
+		assert.equal(subStatus, `Answered ${sub} for the person. Sub-chat ${worker} is told it was you, not the person; the person sees it in the card's history.`);
+		const advice = `This answer has not been given to Forge, whose sub-chat may still be working: check whether it is before you continue it. To carry on with the answer, continue the sub-chat: delegate with chat: ${worker}.`;
+		const bound = async () => {
+			const doc = await wakes();
+			const given = (doc.arrived[String(worker)] ?? []).filter((each) => each.ref === sub);
+			assert.deepEqual(given, [{ key: `answer:${sub}`, kind: "answer", ref: sub, label: `Answer to ${sub}`, ended: "was answered", text,
+				relay: { label: `Answer to ${sub}`, text: `Answer for sub-chat ${worker}:\n\n${text}\n\n${advice}`, submissionId: 901 }, at: given[0]?.at }],
+				"exactly the lead's words and relay: no person, news or confirmed reading");
+			assert.deepEqual(doc.arrived[String(worker)], [...workerBefore, ...given], "one arrival, after what was there");
+			assert.equal(typeof doc.seen[`answer:${sub}`], "number");
+			assert.deepEqual(doc.arrived[String(apiLead)], leads);
+			return given;
+		};
+		const given = await bound();
+		assert.equal(await shared(), beforeSub, "no team or project news");
+		assert.deepEqual(await queue(), queued, "the stand-in relay is not used");
+		assert.deepEqual((await read().snapshot(LiveDoc, worker as ConversationId, ctx))?.run?.inputs, [901, 903], "no new start");
+		const subReceipts = (await receipts()).filter(({ row }) => row.need === sub);
+		assert.equal(subReceipts.length, 1);
+		assert.ok(!JSON.stringify(subReceipts).includes("submissionId") && ![subStatus, text, ...(await list()).map((row) => JSON.stringify(row))].some((words) => words.includes("901")),
+			"the asking run is kept in the relay alone");
+		await commit(async (tx) => { const doc = await needsIn(tx); assert.equal(doc.items[sub], undefined); assert.equal(doc.origins?.[sub], undefined); });
+		await assert.rejects(claim(sub, { kind: "question", text: "Person" }), { message: GONE });
+		await restart();
+		await boot();
+		assert.equal(await real(sub, "sub-chat", unread), subStatus, "the same call replays its receipt after reopening");
+		await assert.rejects(real(sub, "another-sub-call", { text: "Again" }), { message: GONE });
+		assert.deepEqual(await bound(), given, "replay adds no second arrival");
+		assert.equal((await receipts()).filter(({ row }) => row.need === sub).length, 1);
+
+		// The person's own answer to a sub-chat is as it was: marked theirs, with news for when it is given, the same run in
+		// its relay, and the same advice for the parent.
+		const personal = await ask();
+		await claim(personal, { kind: "question", text: "Person" });
+		const theirs = (await wakes()).arrived[String(worker)]!.filter((each) => each.ref === personal);
+		assert.equal(theirs.length, 1);
+		const [mine] = theirs;
+		assert.deepEqual({ person: mine!.person, label: mine!.label, text: mine!.text, submissionId: mine!.relay?.submissionId, news: mine!.relay?.news?.projectId },
+			{ person: true, label: "the question “Merge now?”", text: answerText("Merge now?", "Person"), submissionId: 901, news: projectId });
+		assert.ok(mine!.relay!.text.startsWith(`The person answered the question Forge asked in sub-chat ${worker}`) && mine!.relay!.text.endsWith(`\n\n${advice}`));
 	});
 
 	await t.test("rolls back the take, origin, receipt and fixture wake together; delivery isn't clipped", async () => {
@@ -1480,12 +1649,13 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
 		await run([940]);
 		const part = leadAnsweredPart(maskForDevice);
-		const view = (viewer: TeamsViewer, options: { mask?: (text: string) => string; now?: number; project?: string; row?: (row: TeamsRow) => TeamsRow } = {}) => commit(async (tx) => {
+		// The Mac's and a device's reads keep their list type; only the socket's is undefined (checked below).
+		const view = (viewer: Exclude<TeamsViewer, "socket">, options: { mask?: (text: string) => string; now?: number; project?: string; row?: (row: TeamsRow) => TeamsRow } = {}) => commit(async (tx) => {
 			const row = (await teamsEventIn(tx, viewer, false)).projects[projectId]!;
 			const read = options.mask === undefined && options.now === undefined ? part : leadAnsweredPart(options.mask ?? maskForDevice, () => options.now ?? Date.now());
 			return read(tx, viewer, options.project ?? projectId, options.row?.(row) ?? row);
 		});
-		const needsOf = async (viewer: TeamsViewer, options?: Parameters<typeof view>[1]) => (await view(viewer, options)).map(({ need }) => need);
+		const needsOf = async (viewer: Exclude<TeamsViewer, "socket">, options?: Parameters<typeof view>[1]) => (await view(viewer, options)).map(({ need }) => need);
 		const setName = (name: string) => commit(async (tx) => { (await tx.doc(Agents)).agents.forge!.name = name; });
 		// Synthetic key shapes across each cut: what is cut first and masked after keeps a part of the key.
 		const key = (c: string) => `ghp_${c.repeat(36)}`;
@@ -1513,7 +1683,17 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 			{ need: second, ...common, askedBy: "Forge", answer: `${pair.slice(0, 1_999)}…`, at: at(second) },
 			{ need: first, ...common, askedBy: name.slice(0, 100), answer: macFirst, at: at(first) },
 		]);
-		assert.deepEqual(await view("socket"), mac);
+		// A script on the socket: no part at all, decided before the commit, a receipt, the row, the clock or the mask is read.
+		const untouched = <T extends object>(what: string) => new Proxy({} as T, { get: (_target, key) => assert.fail(`the socket's read touched ${what}.${String(key)}`) });
+		const blind = leadAnsweredPart(() => assert.fail("the socket's read masked"), () => assert.fail("the socket's read asked the clock"));
+		for (const read of [part, blind]) {
+			const socket: Promise<undefined> = read(untouched<Tx>("tx"), "socket", projectId, untouched<TeamsRow>("row"));
+			assert.equal(await socket, undefined);
+			const anyViewer: TeamsViewer = "socket";
+			assert.equal(await read(untouched<Tx>("tx"), anyViewer, "elsewhere", untouched<TeamsRow>("row")), undefined, "as a viewer of the union type");
+		}
+		assert.deepEqual(await commit(async (tx) => part(tx, "socket", projectId, (await teamsEventIn(tx, "socket", false)).projects[projectId]!)), undefined);
+		assert.deepEqual(await view("mac"), mac, "the Mac's read is as it was after the socket's");
 		const device = await view("device");
 		assert.deepEqual(device, [
 			{ need: second, kind: "question", question: "Merge now?", askedBy: "Forge", lead, team, confirmedName: "Renamed", answer: `${"b".repeat(1_984)} [key hidden]-…`, at: at(second) },
@@ -1524,6 +1704,30 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 			assert.doesNotMatch(JSON.stringify(row), /ghp_|whole/);
 		}
 		assert.deepEqual(await view("device", { mask: (text) => `${text}!` }), [], "a cut the transport's mask would change is left out");
+		// A confirmed team name of 193 to 200 characters ending in a key's prefix grows past 200 once masked (#1383 P5f3d7):
+		// cut after the whole mask, as who asked is, stable under the transport's mask, with nothing of the raw suffix; the
+		// Mac's row keeps the stored name.
+		const confirmedAs = (confirmedName: string) => commit(async (tx) => {
+			for (const receipt of Object.values((await needsIn(tx)).leadReceipts ?? {})) receipt.row.confirmedName = confirmedName;
+		});
+		for (const [length, shown] of [[193, `${"W".repeat(188)} [key hidden`], [196, `${"W".repeat(191)} [key hid`], [200, `${"W".repeat(195)} [key`]] as const) {
+			const long = `${"W".repeat(length - 5)} ASIA`;
+			assert.equal(long.length, length);
+			assert.ok(maskForDevice(long).length > 200, "masked, the name grows past 200");
+			await confirmedAs(long);
+			const rows = await view("device");
+			assert.deepEqual(rows.map(({ need }) => need), [second, first], `${length}: no row left out`);
+			for (const row of rows) {
+				assert.equal(row.confirmedName, shown, `${length}: masked whole, then cut to 200`);
+				assert.equal(maskForDevice(row.confirmedName!), row.confirmedName, "the transport's own mask changes nothing");
+				assert.doesNotMatch(JSON.stringify(row), /ASIA|ghp_|whole/);
+				assert.deepEqual(Object.keys(row), ["need", "kind", "question", "askedBy", "lead", "team", "confirmedName", "answer", "at"]);
+			}
+			assert.deepEqual(rows.map(({ confirmedName: _name, ...rest }) => rest), device.map(({ confirmedName: _name, ...rest }) => rest), "the rest as before");
+			assert.deepEqual((await view("mac")).map(({ confirmedName }) => confirmedName), [long, long], "the Mac's rows: the stored name, unmasked");
+		}
+		await confirmedAs("Renamed");
+		assert.deepEqual(await view("device"), device, "the name put back");
 
 		// Stale and hidden references, each put back after.
 		const hidden = async (what: string, change: (tx: Tx) => Promise<void>, undo: (tx: Tx) => Promise<void>) => {
@@ -1598,9 +1802,29 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		});
 		const newest = Array.from({ length: 100 }, (_, i) => `n${399 - i}`);
 		for (const viewer of ["mac", "device"] as const) assert.deepEqual(await needsOf(viewer, { now }), newest);
+		// The cut-off as it holds today, read at a given time: a row exactly 7 days old and one at that time are shown; one a
+		// millisecond older, or dated after it (a clock put back), is not, until the time given reaches it. Nothing sends the
+		// event again as a row ages out or comes due: that expiry is the next part's.
 		await commit(async (tx) => {
 			const doc = await needsIn(tx);
-			for (const key of Object.keys(doc.leadReceipts!)) if (key.startsWith("limit-") || key === "old" || key === "future") delete doc.leadReceipts![key];
+			for (const key of Object.keys(doc.leadReceipts!)) if (key.startsWith("limit-")) delete doc.leadReceipts![key];
+			const receipt = doc.leadReceipts!.old!;
+			doc.leadReceipts!.edgeOld = { ...receipt, row: { ...receipt.row, need: "n502", at: now - 7 * 86_400_000 } };
+			doc.leadReceipts!.edgeNow = { ...receipt, row: { ...receipt.row, need: "n503", at: now } };
+		});
+		for (const viewer of ["mac", "device"] as const) {
+			assert.deepEqual(await needsOf(viewer, { now }), ["n503", second, first, "n502"], `both edges in, past either out (${viewer})`);
+			assert.deepEqual(await needsOf(viewer, { now: now + 1 }), ["n501", "n503", second, first], `the future row once due, the oldest gone (${viewer})`);
+			assert.deepEqual(await needsOf(viewer, { now: now - 1 }), [second, first, "n502", "n500"], `a row at a later time not yet shown, the cut-off's edge with it (${viewer})`);
+		}
+		for (const at of [now, now + 1, now + 8 * 86_400_000]) {
+			const read = leadAnsweredPart(maskForDevice, () => at);
+			assert.equal(await commit(async (tx) => read(tx, "socket", projectId, (await teamsEventIn(tx, "socket", false)).projects[projectId]!)), undefined, `the socket at ${at - now}`);
+		}
+		assert.deepEqual(await needsOf("mac", { now: now + 8 * 86_400_000 }), [], "all aged out when read 8 days on");
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			for (const key of Object.keys(doc.leadReceipts!)) if (["old", "future", "edgeOld", "edgeNow"].includes(key)) delete doc.leadReceipts![key];
 			const cut = Object.values(doc.leadReceipts!).find(({ row }) => row.need === first)!;
 			const { whole: _cut, ...legacyCut } = cut;
 			const { whole: _short, ...legacyShort } = Object.values(doc.leadReceipts!).find(({ row }) => row.need === second)!;
@@ -1615,6 +1839,644 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		for (const viewer of ["mac", "device"] as const) for (const row of await view(viewer)) {
 			assert.deepEqual(Object.keys(row), ["need", "kind", "question", "askedBy", "lead", "team", "confirmedName", "answer", "at"]);
 		}
+	});
+
+	// The handler `team` `answer` registers at cutover, unregistered here: the claim through it is the one above, with the
+	// real arrival, keyed by the tool execution's own conversation, task and call.
+	await t.test("team answer's dormant handler: the call's identity, the claim's order, replay and refusals", async () => {
+		const handler: TeamActionHandler = teamAnswerAction;
+		await run([950]);
+		// The caller the tool checked in an earlier commit, and the tool's harness and hooks, are never touched; the
+		// arguments carry another conversation, task and call, which are never read.
+		const untouched = (what: string) => new Proxy({}, { get: (_target, key) => assert.fail(`the handler read ${what}.${String(key)}`) });
+		const stale = untouched("caller") as TeamCaller;
+		const site = (callId: string, conversationId = web, task = 300 as TaskId) => Object.freeze({ conversationId, task, callId, context: ctx,
+			api: untouched("site.api"), changed: () => assert.fail("changed"), linksChanged: () => assert.fail("linksChanged") }) as unknown as TeamWriteSite;
+		let reads: string[] = [];
+		const forged = { action: "answer", conversationId: apiLead, taskId: 7, task: 7, callId: "forged", team: otherTeam, projectId: "foreign" };
+		const answer = (fields: object, callId: string, conversationId?: number) => {
+			reads = [];
+			const args = new Proxy({ ...forged, ...fields }, { get: (target, key) => { reads.push(String(key)); return Reflect.get(target, key); } });
+			return handler(stale, args as never, site(callId, conversationId));
+		};
+		const readOnce = () => assert.deepEqual(reads, ["need", "text", "choice"], "each answer field read once, and nothing else");
+		const refused = async (fields: object, message: string, callId: string, conversationId?: number) => {
+			await assert.rejects(answer(fields, callId, conversationId), { message }, JSON.stringify(fields));
+			readOnce();
+		};
+		const arrivals = async (id: string) => Object.entries((await read().snapshot(Wakes, ctx))?.arrived ?? {})
+			.flatMap(([conversation, items]) => items.filter((item) => item.ref === id).map((item) => ({ conversation: Number(conversation), ...item })));
+		const receiptsOf = async (id: string) => Object.entries((await read().snapshot(Needs, ctx) as unknown as NeedsDoc).leadReceipts ?? {}).filter(([, { row }]) => row.need === id);
+		const waits = async (id: string, why: string) => {
+			assert.ok((await list()).some((row) => row.id === id), `${why}: still listed`);
+			assert.deepEqual([await arrivals(id), await receiptsOf(id)], [[], []], `${why}: no arrival or receipt`);
+		};
+		const keyOf = (callId: string, conversationId = web, task = 300) => JSON.stringify([conversationId, task, callId]);
+
+		// A decision whose two choices share a label: answered by id, through the sub-chat's bound run.
+		const decision = await ask(worker, { choices: ["Later", "Later"], words: false });
+		assert.deepEqual((await list()).find((row) => row.id === decision)?.choices, [{ id: "c1", label: "Later" }, { id: "c2", label: "Later" }]);
+		for (const [fields, message] of [
+			[{}, "Name the item to answer: need, as n12."],
+			[{ need: "", choice: "c2" }, "Name the item to answer: need, as n12."],
+			[{ need: 12, choice: "c2" }, "Name the item to answer: need, as n12."],
+			[{ need: "n999999", choice: "c2" }, GONE],
+			[{ need: decision, text: "Later", choice: "c2" }, "Give either text or choice, not both."],
+			[{ need: decision, choice: "Later" }, `Choose one of ${decision}'s choices by its id: c1, c2.`],
+			[{ need: decision, choice: 2 }, `Choose one of ${decision}'s choices by its id: c1, c2.`],
+			[{ need: decision }, `Choose one of ${decision}'s choices by its id: c1, c2.`],
+			[{ need: decision, text: "Later" }, `${decision} takes one of its choices, not words.`],
+		] as [object, string][]) await refused(fields, message, "decision");
+		await waits(decision, "malformed fields");
+		// The standing is worked out in the claim's commit, before the answer's form, whatever the caller was.
+		await changeTree(({ teams }) => { teams[team]!.withoutAsking.answerQuestions = false; });
+		await refused({ need: decision, text: "x", choice: "Later" }, `Answering for the person is off for Renamed: ${decision} waits for the person.`, "decision");
+		await changeTree(({ teams }) => { teams[team]!.withoutAsking.answerQuestions = true; });
+		await refused({ need: decision, choice: "c2" }, forbidden(decision), "decision", worker);
+		await refused({ need: decision, choice: "c2" }, forbidden(decision), "decision", earlier);
+		await refused({ choice: "c2" }, "Name the item to answer: need, as n12.", "decision", worker);
+		await waits(decision, "changed standing");
+
+		// The same call, refused until now, is judged afresh: no receipt was kept for a refusal.
+		const status = `Answered ${decision} for the person. Sub-chat ${worker} is told it was you, not the person; the person sees it in the card's history.`;
+		const result = await answer({ need: decision, choice: "c2" }, "decision");
+		readOnce();
+		assert.deepEqual(result, { text: status }, "the status alone, with no details");
+		const text = "Answered by Renamed, your lead, not by the person. Your question: “Merge now?” Its choice: Later.";
+		const label = `Answer to ${decision}`;
+		const given = await arrivals(decision);
+		assert.deepEqual(given, [{ conversation: worker, key: `answer:${decision}`, kind: "answer", ref: decision, label, ended: "was answered", text,
+			relay: { label, text: `Answer for sub-chat ${worker}:\n\n${text}\n\nThis answer has not been given to Forge, whose sub-chat may still be working: ` +
+				`check whether it is before you continue it. To carry on with the answer, continue the sub-chat: delegate with chat: ${worker}.`, submissionId: 950 }, at: given[0]?.at }],
+			"one unmarked arrival, bound to the run that asked");
+		const kept = await receiptsOf(decision);
+		assert.deepEqual(kept.map(([key, { refs }]) => [key, refs]), [[keyOf("decision"), { projectId, asker: worker, answerer: web }]],
+			"one receipt, keyed by the call's own conversation, task and call");
+		assert.ok(!(await list()).some((row) => row.id === decision));
+		await assert.rejects(claim(decision, { kind: "decision", choice: "c1" }), { message: GONE });
+
+		// Replay: the same call answers the same, whatever its arguments now, and adds nothing; any other call is refused.
+		const same = async () => {
+			assert.deepEqual(await answer({ need: decision, choice: "c1" }, "decision"), { text: status });
+			readOnce();
+			assert.deepEqual([await arrivals(decision), await receiptsOf(decision)], [given, kept]);
+		};
+		await same();
+		await refused({ need: decision, choice: "c2" }, GONE, "another-call");
+		await assert.rejects(handler(stale, { action: "answer", need: decision, choice: "c2" }, site("decision", web, 301 as TaskId)), { message: GONE }, "another task");
+		await restart();
+		await boot();
+		await same();
+		// A caller no longer current gets no replay, and nothing changes; once current again, it does.
+		await changeTree(({ teams }) => { teams[team]!.conversation = earlier; teams[team]!.earlier = [web]; });
+		await refused({ need: decision, choice: "c2" }, forbidden(decision), "decision");
+		await changeTree(({ teams }) => { teams[team]!.conversation = web; teams[team]!.earlier = [earlier]; });
+		await same();
+
+		// A question from the lead under it, in words passed through whole: a wake of that lead, with no relay.
+		const question = await ask(apiLead);
+		const { askedBy } = (await list()).find((row) => row.id === question)!;
+		for (const [fields, message] of [
+			[{ need: question }, "An answer must be 1 to 20,000 characters."],
+			[{ need: question, text: "" }, "An answer must be 1 to 20,000 characters."],
+			[{ need: question, text: 5 }, "An answer must be 1 to 20,000 characters."],
+			[{ need: question, text: "x".repeat(20_001) }, "An answer must be 1 to 20,000 characters."],
+			[{ need: question, choice: "c1" }, "An answer must be 1 to 20,000 characters."],
+			[{ need: question, text: "Yes", choice: "c1" }, "Give either text or choice, not both."],
+		] as [object, string][]) await refused(fields, message, "question");
+		await waits(question, "malformed answer");
+		const words = "After the release, “not” before";
+		const answered = await answer({ need: question, text: words }, "question");
+		readOnce();
+		assert.deepEqual(answered, { text: `Answered ${question} for the person. ${askedBy} is told it was you, not the person; the person sees it in the card's history.` });
+		const lead = await arrivals(question);
+		assert.deepEqual(lead, [{ conversation: apiLead, key: `answer:${question}`, kind: "answer", ref: question, label: `Answer to ${question}`, ended: "was answered",
+			text: `Answered by Renamed, your lead, not by the person. Your question: “Merge now?” Its answer: ${words}.`, at: lead[0]?.at }]);
+		assert.deepEqual((await receiptsOf(question)).map(([key]) => key), [keyOf("question")]);
+		assert.deepEqual(await answer({ need: question, text: "Changed" }, "question"), answered);
+		assert.deepEqual(await arrivals(question), lead, "replay adds no second wake");
+	});
+
+	// Cutover's wiring, tried here alone and taken off after: the part in the real event producer, its row made by the real
+	// handler's claim, never written by hand. Each reference, bound and legacy case of the part is the test above's.
+	await t.test("the answered part, wired for this test, through the real event to the Mac and a device after the real handler", async () => {
+		const events = () => commit(async (tx) => ({ mac: await teamsEventIn(tx, "mac"), device: await teamsEventIn(tx, "device"), socket: await teamsEventIn(tx, "socket") }));
+		const answeredOf = (event: TeamsEvent) => event.projects[projectId]?.answered;
+		// A script on the socket is sent the Mac's tree with the part left out, never a property, not even an empty one.
+		const noPart = (shown: { mac: TeamsEvent; socket: TeamsEvent }, why: string) => {
+			for (const row of Object.values(shown.socket.projects)) assert.ok(!Object.hasOwn(row, "answered"), `${why}: the socket's row has no answered`);
+			const withoutPart = structuredClone(shown.mac);
+			for (const row of Object.values(withoutPart.projects)) delete row.answered;
+			assert.deepEqual(shown.socket, withoutPart, `${why}: the socket's event is the Mac's without it`);
+		};
+		const unwire = wireTeamsPartIn("answered", leadAnsweredPart(maskForDevice));
+		try {
+			await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+			await run([960]);
+			const parts = async () => { const { mac, device, socket } = await events(); noPart({ mac, socket }, "parts"); return { mac: answeredOf(mac), device: answeredOf(device) }; };
+			assert.deepEqual(await parts(), { mac: [], device: [] }, "nothing answered yet");
+
+			// A synthetic key across the cut: masked whole for the device, then cut; the Mac's stored words, cut.
+			const key = `ghp_${"A".repeat(36)}`;
+			const words = `${"a".repeat(1_990)} ${key} done`;
+			const id = await ask();
+			const site = Object.freeze({ conversationId: web, task: 400 as TaskId, callId: "event", context: ctx }) as unknown as TeamWriteSite;
+			const answer = () => teamAnswerAction({} as TeamCaller, { action: "answer", need: id, text: words } as never, site);
+			const status = { text: `Answered ${id} for the person. Sub-chat ${worker} is told it was you, not the person; the person sees it in the card's history.` };
+			assert.deepEqual(await answer(), status);
+			const [receipt] = (await receipts()).filter(({ row }) => row.need === id);
+			assert.deepEqual(receipt?.whole, { answer: words }, "the whole words are kept privately");
+			const row = { need: id, kind: "question", question: "Merge now?", askedBy: "Forge", lead, team, confirmedName: "Renamed", at: receipt!.row.at };
+			const shown = await events();
+			noPart(shown, "answered once");
+			assert.ok(Object.keys(shown.socket.projects).includes(projectId), "the socket still has the project's row");
+			assert.deepEqual(answeredOf(shown.mac), [{ ...row, answer: `${"a".repeat(1_990)} ghp_AAAA…` }]);
+			assert.deepEqual(answeredOf(shown.device), [{ ...row, answer: `${"a".repeat(1_990)} [key hid…` }]);
+			const deviceLine = JSON.stringify(answeredOf(shown.device));
+			assert.doesNotMatch(deviceLine, /ghp_/);
+			assert.equal(maskForDevice(deviceLine), deviceLine, "the transport's own mask changes nothing");
+			for (const [viewer, event] of Object.entries(shown)) {
+				const line = JSON.stringify(event);
+				for (const kept of ['"refs"', '"whole"', '"asker"', '"answerer"', '"status"', '"relay"', '"submissionId"', key, words]) {
+					assert.ok(!line.includes(kept), `${viewer}: nothing stored privately is sent (${kept.slice(0, 20)})`);
+				}
+				assert.doesNotMatch(line, /\b960\b/, `${viewer}: not the asking run`);
+			}
+
+			// Replay: the same call answers the same and adds no row to either.
+			assert.deepEqual(await answer(), status);
+			assert.deepEqual(await events(), shown, "replay adds no row");
+			assert.equal((await receipts()).filter(({ row }) => row.need === id).length, 1);
+
+			// Hidden: an asker put away leaves both; a team the device's own tree leaves out (a row it cannot read) leaves the
+			// device's alone, since the part is read after each recipient's projection.
+			const library = async (tx: Tx) => (await tx.doc(Library)).conversations;
+			await commit(async (tx) => { (await library(tx))[worker]!.archivedAt = 1; });
+			assert.deepEqual(await parts(), { mac: [], device: [] }, "an asker put away");
+			await commit(async (tx) => { delete (await library(tx))[worker]!.archivedAt; });
+			assert.deepEqual(await events(), shown);
+			await changeTree(({ teams }) => { teams[team]!.madeBy = { kind: "unreadable" } as never; });
+			const partial = await events();
+			noPart(partial, "a team the device is not sent");
+			assert.ok(partial.mac.projects[projectId]!.teams.some((one) => one.id === team));
+			assert.ok(!partial.device.projects[projectId]!.teams.some((one) => one.id === team));
+			assert.deepEqual(answeredOf(partial.mac), answeredOf(shown.mac));
+			assert.deepEqual(answeredOf(partial.device), [], "a team the device is not sent");
+			await changeTree(({ teams }) => { teams[team]!.madeBy = { kind: "person" }; });
+			assert.deepEqual(await events(), shown);
+
+			// The preview off: nothing of teams, so no part, for either.
+			await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+			const off = { event: "teams", preview: false, projects: {} };
+			assert.deepEqual(await events(), { mac: off, device: off, socket: off });
+			await preview();
+			assert.deepEqual(await parts(), { mac: answeredOf(shown.mac), device: answeredOf(shown.device) });
+		} finally {
+			unwire();
+		}
+		const after = await events();
+		assert.deepEqual([answeredOf(after.mac), answeredOf(after.device), answeredOf(after.socket)], [undefined, undefined, undefined], "unwired again");
+		noPart(after, "unwired");
+	});
+
+	// What a wake-up runtime hook reads at cutover to keep the part fresh as time passes; nothing calls it here but the test.
+	await t.test("the dormant refresh: the Mac's history digest and the next time either client's may change, reading only", async () => {
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		await run([970]);
+		const DAY = 86_400_000;
+		const stores = async () => JSON.stringify(await Promise.all([Needs, Teams, Projects, Library, Agents, Wakes, LeadWakes].map((doc) => read().snapshot(doc as never, ctx))));
+		const refresh = async (now: number) => {
+			const before = await stores();
+			const result = await commit((tx) => leadAnswerRefreshIn(tx, now));
+			assert.equal(await stores(), before, "the refresh changes nothing");
+			assert.ok(Object.keys(result).every((key) => key === "digest" || key === "next"), "no other field");
+			if (result.digest !== undefined) assert.match(result.digest, /^[0-9a-f]{64}$/);
+			if (result.next !== undefined) assert.ok(Number.isSafeInteger(result.next) && result.next > now, "strictly after now");
+			return result;
+		};
+		const rowsOf = (viewer: "mac" | "device", now: number) => commit(async (tx) =>
+			leadAnsweredPart(maskForDevice, () => now)(tx, viewer, projectId, (await teamsEventIn(tx, viewer, false)).projects[projectId]!));
+		const digestOf = async (now: number) => {
+			const rows = await rowsOf("mac", now);
+			return rows.length === 0 ? undefined : createHash("sha256").update(JSON.stringify(["pi2.answered.mac", [[projectId, rows]]]), "utf8").digest("hex");
+		};
+		// Copies of the one receipt the real claim below writes.
+		const addReceipts = (make: (receipt: NonNullable<NeedsDoc["leadReceipts"]>[string]) => Record<string, unknown>) => commit(async (tx) => {
+			const doc = await needsIn(tx);
+			Object.assign(doc.leadReceipts!, make(Object.values(doc.leadReceipts!).find(({ row }) => row.need === id)!));
+		});
+		const dropReceipts = (keep: (key: string) => boolean) => commit(async (tx) => {
+			const doc = await needsIn(tx);
+			for (const key of Object.keys(doc.leadReceipts!)) if (!keep(key)) delete doc.leadReceipts![key];
+		});
+
+		// No history, or the preview off: nothing to show and nothing to wake for.
+		const now0 = Date.now();
+		assert.deepEqual(await refresh(now0), {}, "no history");
+
+		const key = `ghp_${"Q".repeat(36)}`;
+		const id = await ask();
+		const status = await take(id, "refresh", { text: `Later ${key}` });
+		const at = (await receipts())[0]!.row.at, edge = at + 7 * DAY + 1;
+		const first = await refresh(at);
+		assert.deepEqual(first, { digest: await digestOf(at), next: edge }, "the Mac's rows by project; the millisecond the row leaves the 7 days");
+		assert.equal((await rowsOf("mac", at)).length, 1);
+		for (const kept of [id, "Later", key, "Merge now?", "Forge", projectId, lead]) assert.ok(!JSON.stringify(first).includes(kept), `opaque: ${kept}`);
+
+		// Equal projections, equal digests: replay, time passing within the window, a name the row does not carry.
+		assert.equal(await take(id, "refresh", unread), status);
+		assert.deepEqual(await refresh(at), first, "replay changes nothing");
+		assert.deepEqual(await refresh(at + 5), first, "time alone, inside the window");
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.name = "Renamed lead"; });
+		assert.deepEqual(await refresh(edge - 1), first, "the last millisecond of the 7 days, and a name not in the row");
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.name = lead; });
+		assert.deepEqual(await refresh(edge), {}, "aged out: no digest, and nothing left to wait for");
+		assert.deepEqual(await rowsOf("mac", edge), [], "as the reader has it");
+
+		// Hidden or out of the tree: no change of the digest. A receipt the Mac does not show still counts for `next`; one
+		// of a project the Mac's tree does not have, or with a time that is not one, never does.
+		await addReceipts((receipt) => ({
+			foreign: { ...receipt, refs: { ...receipt.refs, projectId: "foreign" }, row: { ...receipt.row, need: "n800", at: at + 1 } },
+			null: { ...receipt, row: { ...receipt.row, need: "n801", at: null } },
+			text: { ...receipt, row: { ...receipt.row, need: "n802", at: "soon" } },
+		}));
+		assert.deepEqual(await refresh(at), first, "another project's receipt and invalid times");
+		// A time JavaScript would compare as a number but that is not one (15.4: `at` is a number), a string or an array
+		// holding it, is no time: never shown to either client, never timed, and never counted against the 100 newest,
+		// even when there are more than 100 of them, all newer than the one valid row and inside its window.
+		await addReceipts((receipt) => Object.fromEntries(Array.from({ length: 101 }, (_, i) => [
+			[`string-${i}`, { ...receipt, row: { ...receipt.row, need: `n${1_100 + i}`, at: String(at + 2 + i) } }],
+			[`array-${i}`, { ...receipt, row: { ...receipt.row, need: `n${1_300 + i}`, at: [at + 2 + i] } }],
+		]).flat()));
+		const damaged = await commit(async (tx) => Object.values((await needsIn(tx)).leadReceipts!).filter(({ row }) => typeof row.at !== "number").length);
+		assert.equal(damaged, 204, "stored as written, with the null and text above");
+		for (const t of [at, at + 2, at + 200]) {
+			for (const viewer of ["mac", "device"] as const) assert.deepEqual((await rowsOf(viewer, t)).map(({ need }) => need), [id], `only the valid row (${viewer}, ${t - at})`);
+			assert.deepEqual(await refresh(t), first, `no digest change and no timer from them (${t - at})`);
+		}
+		assert.deepEqual(await rowsOf("mac", edge - 1), await rowsOf("mac", at), "the inclusive 7 days still hold");
+		assert.deepEqual(await refresh(edge), {}, "and the valid row still leaves at its edge, with nothing left to wait for");
+		await dropReceipts((key) => !key.startsWith("string-") && !key.startsWith("array-"));
+		await addReceipts((receipt) => ({ unseen: { ...receipt, refs: { ...receipt.refs, asker: -1 }, row: { ...receipt.row, need: "n803", at: at + 3 } } }));
+		assert.deepEqual(await refresh(at), { digest: first.digest, next: at + 3 }, "an unseen receipt changes no digest, but may come due");
+		assert.deepEqual(await refresh(at + 3), { digest: first.digest, next: edge }, "due and still unseen");
+		await dropReceipts((key) => key !== "unseen");
+
+		// A receipt dated after now comes due at its own time, and then counts for the Mac's rows and its own edge.
+		await addReceipts((receipt) => ({ future: { ...receipt, row: { ...receipt.row, need: "n804", at: at + 1_000 } } }));
+		assert.deepEqual(await refresh(at), { ...first, next: at + 1_000 }, "not shown before it is due");
+		const due = await refresh(at + 1_000);
+		assert.deepEqual(due, { digest: await digestOf(at + 1_000), next: edge });
+		assert.notEqual(due.digest, first.digest);
+		assert.deepEqual((await rowsOf("mac", at + 1_000)).map(({ need }) => need), ["n804", id]);
+		assert.deepEqual(await refresh(edge), { digest: await digestOf(edge), next: at + 1_000 + 7 * DAY + 1 }, "the older row leaves first");
+		assert.deepEqual((await rowsOf("mac", edge)).map(({ need }) => need), ["n804"]);
+
+		// No loop: each next is strictly later, and they run out.
+		let now = at - 1, steps = 0;
+		const seen: number[] = [];
+		for (let result = await refresh(now); result.next !== undefined; result = await refresh(now)) {
+			seen.push(now = result.next);
+			assert.ok(++steps <= 10, "a bounded walk");
+		}
+		assert.deepEqual(seen, [at, at + 1_000, edge, at + 1_000 + 7 * DAY + 1]);
+		await dropReceipts((key) => key !== "future");
+
+		// The Mac's history alone makes the digest: a row a device is not shown changes nothing of it, and a device's window,
+		// cut after its own visibility, reaching older than the Mac's 100 still gives the time it changes.
+		await addReceipts((receipt) => Object.fromEntries(Array.from({ length: 100 }, (_, i) =>
+			[`mac-${i}`, { ...receipt, row: { ...receipt.row, need: `n${900 + i}`, team: otherTeam, at: at + 10 + i } }])));
+		await changeTree(({ teams }) => { teams[otherTeam]!.madeBy = { kind: "unreadable" } as never; });
+		try {
+			const macOnly = await rowsOf("mac", at + 200);
+			assert.deepEqual(macOnly.map(({ need }) => need), Array.from({ length: 100 }, (_, i) => `n${999 - i}`), "the Mac's 100 newest leave out the oldest");
+			assert.deepEqual((await rowsOf("device", at + 200)).map(({ need }) => need), [id], "the device's window reaches it");
+			const window = await refresh(at + 200);
+			assert.deepEqual(window, { digest: await digestOf(at + 200), next: edge }, "the device's older row sets next");
+			const after = await refresh(edge);
+			assert.deepEqual((await rowsOf("device", edge)), [], "the device's history changed");
+			assert.deepEqual(after, { digest: window.digest, next: at + 10 + 7 * DAY + 1 }, "and the Mac's did not");
+			await changeTree(({ teams }) => { teams[otherTeam]!.madeBy = { kind: "person" }; });
+			assert.deepEqual(await refresh(at + 200), window, "seen by the device too: the Mac's digest is the same");
+		} finally {
+			await changeTree(({ teams }) => { teams[otherTeam]!.madeBy = { kind: "person" }; });
+		}
+
+		// Hidden from both, the digest goes, and next stays bounded by the receipts.
+		await commit(async (tx) => { (await tx.doc(Library)).conversations[worker]!.archivedAt = 1; });
+		assert.deepEqual(await refresh(at + 200), { next: edge }, "an asker put away");
+		await commit(async (tx) => { delete (await tx.doc(Library)).conversations[worker]!.archivedAt; });
+
+		// The preview off: nothing, whatever is stored.
+		await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		assert.deepEqual(await refresh(at + 200), {}, "the preview off");
+		await preview();
+
+		// It never reads the event's parts, its own included, and wires nothing: the part stays off and can be wired.
+		const unwire = wireTeamsPartIn("answered", () => assert.fail("the refresh read the event's parts"));
+		try {
+			assert.equal((await refresh(at + 200)).digest, (await refresh(at + 200)).digest);
+			assert.ok((await refresh(at + 200)).digest);
+		} finally {
+			unwire();
+		}
+		const event = await commit((tx) => teamsEventIn(tx, "mac"));
+		assert.ok(!Object.hasOwn(event.projects[projectId]!, "answered"), "no part is active");
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+	});
+
+	// Needs' own maintenance (#1383 P5f3d10b): the words kept beside a cut row go once it leaves the 7 days, as Needs
+	// starts, as pi2.needs changes and at one unref'd timer, the preview off too; nothing else changes, nothing is sent,
+	// and with no such words nothing is written or timed. Stopped, ended or replaced by a restart, nothing earlier acts.
+	await t.test("the live expiry of leads' words: at startup, on a change and at its one timer, then stopped", async (t) => {
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		await run([985]);
+		const DAY = 86_400_000, HOUR = 3_600_000;
+		const realNow = Date.now.bind(Date);
+		let shift = 0;
+		t.mock.method(Date, "now", () => realNow() + shift);
+		// needs.ts's timers, told apart by where they are set; the harness's and the test's own go through untouched.
+		const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+		type Timer = { ms: number; fire: () => void; timer: ReturnType<typeof setTimeout>; done: boolean };
+		const timers: Timer[] = [];
+		t.mock.method(globalThis, "setTimeout", ((fn: () => void, ms: number, ...rest: unknown[]) => {
+			if (!/\bat armLeadWordsExpiry \(/.test(new Error().stack ?? "")) return realSet(fn, ms, ...rest);
+			const entry = { ms, done: false } as Timer;
+			entry.fire = () => { entry.done = true; fn(); };
+			entry.timer = realSet(entry.fire, ms);
+			timers.push(entry);
+			return entry.timer;
+		}) as typeof setTimeout);
+		t.mock.method(globalThis, "clearTimeout", ((timer: ReturnType<typeof setTimeout>) => {
+			for (const entry of timers) if (entry.timer === timer) entry.done = true;
+			realClear(timer);
+		}) as typeof clearTimeout);
+		const armed = () => timers.filter(({ done }) => !done);
+		const fire = (entry: Timer) => { realClear(entry.timer); entry.fire(); };
+		const stored = async () => structuredClone((await read().snapshot(Needs, ctx)) as unknown as NeedsDoc);
+		const without = (doc: NeedsDoc, keys: string[]) => {
+			const expected = structuredClone(doc);
+			for (const key of keys) delete expected.leadReceipts![key]!.whole;
+			return expected;
+		};
+		let written: string[] = [], observation: { detach(): void } | undefined;
+		const observe = () => {
+			written = [];
+			observation = read().observeCommits({ advance: ({ changes }) => {
+				for (const change of changes) if (change.type === "document" || change.type === "document.copy") written.push(change.record.kind);
+			}, end() {} });
+		};
+		// Commits run in order: one queued behind any the expiry began has seen it end.
+		const drain = () => commit(async () => {});
+
+		// Real claims, one cut and one not, and copies of the cut one: past the 7 days, due in an hour, and dated ahead.
+		const long = `${"l".repeat(1_990)} ghp_${"L".repeat(36)} done`;
+		const cut = await ask(), uncut = await ask();
+		const cutStatus = await take(cut, "live-cut", { text: long }), uncutStatus = await take(uncut, "live-uncut");
+		const real = (await stored()).leadReceipts!;
+		const cutKey = Object.keys(real).find((key) => real[key]!.row.need === cut)!;
+		const copy = (need: string, at: number, whole: object) => ({ ...structuredClone(real[cutKey]!), row: { ...real[cutKey]!.row, need, at }, whole });
+		const now = Date.now();
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			doc.leadReceipts = { ...doc.leadReceipts, old: copy("n990", now - 8 * DAY, { answer: long }),
+				soon: copy("n991", now - 7 * DAY + HOUR, { askedBy: "F".repeat(120) }), ahead: copy("n992", now + 3 * DAY, { answer: long }) };
+			(await tx.doc(Teams)).preview!.on = false;
+		});
+		assert.deepEqual(armed(), [], "stopped at boot: nothing timed");
+		const before = await stored();
+
+		// At startup, the preview off: the old words go in one write of pi2.needs alone; the hour's are timed, unref'd.
+		await restart();
+		observe();
+		sent.length = logged.length = 0;
+		await boot(true);
+		// Written, read back and timed again.
+		const settled = (what: string, writes: number) => until(what, () => written.length === writes && readingNeeds === 0 && armed().length === 1);
+		await settled("the startup's expiry", 1);
+		await drain();
+		assert.deepEqual(written, ["pi2.needs"]);
+		assert.deepEqual(await stored(), without(before, ["old"]), "those words alone");
+		const [hour] = armed();
+		assert.ok(hour!.ms <= HOUR && hour!.ms > HOUR - 60_000, `about an hour (${hour!.ms})`);
+		assert.equal(hour!.timer.hasRef(), false, "unref'd");
+		assert.ok(sent.every((message) => !/leadReceipts|whole|ghp_/.test(JSON.stringify(message))), "nothing of them is sent");
+		const sentAfterStart = sent.length;
+
+		// A change of pi2.needs that keeps due words is followed in a commit of its own, and one due in two hours is timed
+		// after the hour's; the timer is set again, still one.
+		const twoAt = Date.now() - 7 * DAY + 2 * HOUR, twoDue = Math.floor(twoAt + 7 * DAY) + 1;
+		await commit(async (tx) => {
+			const receipts = (await needsIn(tx)).leadReceipts!;
+			receipts.later = copy("n993", Date.now() - 9 * DAY, { answer: long });
+			receipts.two = copy("n995", twoAt, { answer: long });
+		});
+		await settled("the change's expiry", 3);
+		assert.deepEqual(written, ["pi2.needs", "pi2.needs", "pi2.needs"]);
+		const changed = await stored();
+		assert.deepEqual([changed.leadReceipts!.later!.whole, changed.leadReceipts!.two!.whole], [undefined, { answer: long }]);
+		assert.deepEqual(changed, without({ ...structuredClone(before), leadReceipts: { ...before.leadReceipts, later: changed.leadReceipts!.later!, two: changed.leadReceipts!.two! } }, ["old"]));
+		const [replaced] = armed();
+		assert.notEqual(replaced, hour, "set again");
+		assert.ok(replaced!.ms <= HOUR, "still the hour's");
+
+		// At the timer, an hour on, its read-back failing: the commit looks with its own clock, and the time it found for
+		// the two hours' words is kept, exactly, not lost with the read.
+		shift += HOUR;
+		failNeedsRead = true;
+		const firedAt = Date.now();
+		fire(replaced!);
+		await settled("the timer's expiry, its read-back failing", 4);
+		const timedAt = Date.now();
+		assert.equal(failNeedsRead, false, "the read-back was made, and failed");
+		assert.deepEqual(logged, [["could not read Needs you again:", "read failed"]]);
+		const afterHour = await stored();
+		assert.deepEqual(afterHour, without(changed, ["soon"]));
+		const [two] = armed();
+		assert.ok(two!.ms >= twoDue - timedAt && two!.ms <= twoDue - firedAt, `the commit's own next time (${two!.ms})`);
+		assert.equal(two!.timer.hasRef(), false);
+
+		// That timer, an hour later again: read back this time, so timed from the store, capped at a day.
+		shift += HOUR;
+		fire(two!);
+		await settled("the two hours' expiry", 5);
+		assert.deepEqual(await stored(), without(afterHour, ["two"]));
+		const [day] = armed();
+		assert.equal(day!.ms, DAY, "the cut row's 7 days, capped at a day");
+		assert.equal(day!.timer.hasRef(), false);
+		// A timer replaced does nothing; the capped one, with nothing due, looks and writes nothing.
+		fire(hour!);
+		fire(day!);
+		await drain();
+		await until("set again", () => armed().length === 1);
+		assert.equal(written.length, 5, "nothing due, nothing written");
+		assert.equal(armed()[0]!.ms, DAY);
+		assert.equal(sent.length, sentAfterStart, "no needs event for what is not in it");
+		assert.equal(logged.length, 1, "and nothing more logged");
+
+		// Stopped: no timer, a timer it had does nothing, and a change of pi2.needs is no longer followed.
+		const last = armed()[0]!;
+		await booted.stopping!();
+		assert.deepEqual(armed(), []);
+		last.fire();
+		const marker = await commit(async (tx) => {
+			(await needsIn(tx)).leadReceipts!.stopped = copy("n994", Date.now() - 9 * DAY, { answer: long });
+			return (await putNeed(tx, { kind: "question", projectId, conversationId: top, callId: null, question: "Marker" })).id;
+		});
+		await until("read again", () => needItems().some(({ id }) => id === marker));
+		await drain();
+		assert.equal(written.length, 6, "the change alone");
+		assert.deepEqual(armed(), []);
+		await commit((tx) => withdrawNeed(tx, marker).then(() => undefined));
+
+		// A restart: what was due goes as Needs starts again. With no words left, nothing is written and nothing timed.
+		observation?.detach();
+		await restart();
+		observe();
+		await boot(true);
+		await settled("the restart's expiry", 1);
+		await drain();
+		assert.equal((await stored()).leadReceipts!.stopped!.whole, undefined);
+		await commit(async (tx) => { for (const receipt of Object.values((await needsIn(tx)).leadReceipts!)) if (receipt.row.need !== cut) receipt.whole = {}; else delete receipt.whole; });
+		await until("nothing timed", () => armed().length === 0);
+		observation?.detach();
+		await restart();
+		observe();
+		await boot(true);
+		await drain();
+		assert.deepEqual([written, armed()], [[], []], "no words: no write and no timer");
+
+		// Replay as it was, the preview on again; then each boot stops it once more.
+		await preview();
+		assert.equal(await take(cut, "live-cut", unread), cutStatus);
+		assert.equal(await take(uncut, "live-uncut", unread), uncutStatus);
+		observation?.detach();
+		await booted.stopping!();
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		// Through every boot of this test so far, Needs' own observer advanced and read or committed nothing as it did.
+		assert.ok(needsAdvances > 0);
+		assert.deepEqual(duringAdvance, []);
+	});
+
+	// `expireLeadWords` alone, called in the test's own commits; Needs' own maintenance, tried live above, is stopped here.
+	await t.test("the dormant expiry of the words a device's copy is cut from: only once no reader shows the row", async () => {
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		await run([980]);
+		const DAY = 86_400_000;
+		type Receipt = NonNullable<NeedsDoc["leadReceipts"]>[string];
+		const stored = async () => structuredClone((await read().snapshot(Needs, ctx)) as unknown as NeedsDoc);
+		const without = (doc: NeedsDoc, keys: string[]) => {
+			const expected = structuredClone(doc);
+			for (const key of keys) delete expected.leadReceipts![key]!.whole;
+			return expected;
+		};
+		// The documents each commit stores, as the real store publishes them.
+		const written: string[] = [];
+		const observation = read().observeCommits({
+			advance: ({ changes }) => { for (const change of changes) if (change.type === "document" || change.type === "document.copy") written.push(change.record.kind); },
+			end() {},
+		});
+		const expire = async (now: number) => {
+			const before = await stored();
+			written.length = 0;
+			const result = await commit(async (tx) => expireLeadWords(await needsIn(tx), now));
+			assert.deepEqual(written, result.changed ? ["pi2.needs"] : [], result.changed ? "pi2.needs alone is stored" : "nothing is stored when nothing is due");
+			const after = await stored();
+			if (!result.changed) assert.deepEqual(after, before);
+			if (result.next !== undefined) assert.ok(Number.isSafeInteger(result.next) && result.next > now, "strictly after now");
+			return { result, before, after };
+		};
+		try {
+			assert.deepEqual((await expire(Date.now())).result, { changed: false }, "no receipts");
+			// Two real claims: one whose answer was cut, so its receipt keeps the words, and one with nothing cut.
+			const key = `ghp_${"E".repeat(36)}`;
+			const long = `${"e".repeat(1_990)} ${key} done`;
+			const cut = await ask();
+			const cutStatus = await take(cut, "expiry-cut", { text: long });
+			const uncut = await ask();
+			const uncutStatus = await take(uncut, "expiry-uncut", { text: "Later" });
+			const real = (await stored()).leadReceipts!;
+			const keyOf = (need: string) => Object.keys(real).find((key) => real[key]!.row.need === need)!;
+			const cutKey = keyOf(cut), uncutKey = keyOf(uncut);
+			assert.deepEqual([real[cutKey]!.whole, real[uncutKey]!.whole], [{ answer: long }, {}], "words kept only where they were cut");
+			const at = real[cutKey]!.row.at, later = real[uncutKey]!.row.at;
+			assert.ok(Number.isSafeInteger(at) && later >= at);
+
+			// At `at`, copies of the cut receipt: past the 7 days or with no time, words go; at the edge, after `at`, or with
+			// none to keep (`{}`, or no `whole`), they stay. Every other field of every receipt stays as it was.
+			const copy = (need: string, time: unknown, whole?: Receipt["whole"]): Receipt => {
+				const { whole: _whole, ...rest } = structuredClone(real[cutKey]!);
+				return { ...rest, row: { ...rest.row, need, at: time as number }, ...(whole === undefined ? {} : { whole }) };
+			};
+			const askedBy = "F".repeat(120);
+			const fixtures: Record<string, Receipt> = {
+				old: copy("n900", at - 7 * DAY - 1, { answer: long }),
+				oldHalf: copy("n901", at - 7 * DAY - 0.5, { askedBy }),
+				oldEmpty: copy("n902", at - 8 * DAY, {}),
+				oldAbsent: copy("n903", at - 8 * DAY),
+				edge: copy("n904", at - 7 * DAY, { answer: long, askedBy }),
+				future: copy("n905", at + 1_000, { answer: long }),
+				none: copy("n906", null, { answer: long }),
+				text: copy("n907", String(at), { askedBy }),
+				array: copy("n908", [at], { answer: long, askedBy }),
+				noneEmpty: copy("n909", null, {}),
+			};
+			await commit(async (tx) => { Object.assign((await needsIn(tx)).leadReceipts!, structuredClone(fixtures)); });
+			assert.deepEqual((await expire(Number.NaN)).result, { changed: false }, "no time given, nothing taken");
+			const first = await expire(at);
+			assert.deepEqual(first.result, { changed: true, next: at + 1 }, "next: the first whole millisecond after the edge's 7 days");
+			assert.deepEqual(first.after, without(first.before, ["old", "oldHalf", "none", "text", "array"]), "those words alone");
+			assert.deepEqual((await expire(at)).result, { changed: false, next: at + 1 }, "again: nothing due, nothing stored");
+			const second = await expire(at + 1);
+			assert.deepEqual(second.result, { changed: true, next: at + 7 * DAY + 1 }, "the edge's words go the millisecond after it");
+			assert.deepEqual(second.after, without(second.before, ["edge"]));
+			assert.deepEqual((await expire(at + 1)).result, { changed: false, next: at + 7 * DAY + 1 });
+			await commit(async (tx) => {
+				const doc = await needsIn(tx);
+				for (const name of Object.keys(fixtures)) delete doc.leadReceipts![name];
+			});
+
+			// The real receipts as the clock goes on past the cut row's 7 days: its words go, and nothing anyone is shown then
+			// or later changes, nor the refresh's digest and next time, nor a replay.
+			const T = at + 7 * DAY + 1;
+			const rowsOf = (viewer: "mac" | "device", now: number) => commit(async (tx) =>
+				leadAnsweredPart(maskForDevice, () => now)(tx, viewer, projectId, (await teamsEventIn(tx, viewer, false)).projects[projectId]!));
+			const views = async () => {
+				const seen: unknown[] = [];
+				for (const now of [T, T + DAY]) seen.push(await commit((tx) => leadAnswerRefreshIn(tx, now)), await rowsOf("mac", now), await rowsOf("device", now));
+				return seen;
+			};
+			const macBack = await rowsOf("mac", later), deviceBack = await rowsOf("device", later);
+			assert.deepEqual(deviceBack.map(({ need }) => need), [uncut, cut]);
+			assert.equal(deviceBack[1]!.answer, `${"e".repeat(1_990)} [key hid…`, "masked whole, then cut");
+			const before = await views();
+			const forward = await expire(T);
+			assert.deepEqual(forward.result, { changed: true }, "the cut row's words go, and nothing uncut is timed");
+			assert.deepEqual(forward.after, without(forward.before, [cutKey]));
+			assert.deepEqual(forward.after.leadReceipts![uncutKey]!.whole, {}, "an uncut receipt keeps its empty words");
+			assert.deepEqual(await views(), before, "the digest, its next time and both clients' rows, then and a day on");
+			assert.equal(await take(cut, "expiry-cut", unread), cutStatus, "replay is unchanged");
+			assert.equal(await take(uncut, "expiry-uncut", unread), uncutStatus);
+			assert.deepEqual(await stored(), forward.after, "and changes nothing");
+			assert.deepEqual((await expire(T + DAY)).result, { changed: false });
+
+			// The clock put back: the Mac's rows are the stored ones, as before; a device's leaves the cut row out, where
+			// masking the words as cut would keep a part of the key, and still shows the uncut one.
+			assert.deepEqual(await rowsOf("mac", later), macBack, "the Mac's rows as they were");
+			assert.equal(macBack[1]!.answer, `${"e".repeat(1_990)} ghp_EEEE…`);
+			assert.match(maskForDevice(macBack[1]!.answer), /ghp_E/, "masking after the cut would leak a part");
+			const deviceNow = await rowsOf("device", later);
+			assert.deepEqual(deviceNow, deviceBack.filter(({ need }) => need !== cut), "the cut row left out, the uncut one as it was");
+			assert.doesNotMatch(JSON.stringify(deviceNow), /ghp_|eeee/);
+			observation.detach();
+			await restart();
+			await boot();
+			assert.deepEqual(await stored(), forward.after, "as stored, after a reopen");
+			assert.equal(await take(cut, "expiry-cut", unread), cutStatus);
+		} finally {
+			observation.detach();
+		}
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
 	});
 }));
 
@@ -1784,3 +2646,134 @@ await test("a worker's flat needs_you keeps its exact asking run privately, in S
 	await commit((tx) => withdrawNeed(tx, again));
 	assert.equal((await stored()).origins, undefined);
 }));
+
+await test("post-commit lead answer notices", async (t) => {
+	for (const scenario of ["Needs reload fails", "first Wakes notice fails", "same-process replay", "replay after reopening"] as const) {
+		await t.test(scenario, async () => withWakeStore(async ({ commit, read, restart, preview }) => {
+			const ctx = BACKGROUND_CONTEXT;
+			const ids = await commit(projectIn);
+			const { current: answerer, other: asker, earlier } = ids;
+			await commit(async (tx) => {
+				const answering = teamFixture(ids);
+				await putTeam(tx, { ...answering, withoutAsking: { ...answering.withoutAsking, answerQuestions: true } });
+				await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+			});
+			await preview();
+			const logs: unknown[][] = [], events: unknown[] = [];
+			let needsReadToFail = 0, reloadFailures = 0, noticeFailures = 0, wakeReads = 0;
+			const privateError = "synthetic private diagnostic";
+			let ready!: () => void;
+			const boot = async () => {
+				const harness = read(), snapshot = harness.snapshot.bind(harness);
+				const library = (await snapshot(Library, ctx))!;
+				const agents = (await snapshot(Agents, ctx))!.agents;
+				const host = { ready: new Promise<void>((resolve) => { ready = resolve; }), inbox: new Inbox(),
+					conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+				const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents,
+					busy: () => false, overBudget: () => undefined,
+					broadcast: (event: unknown) => events.push(event), log: (...words: unknown[]) => logs.push(words) } as unknown as Engine;
+				await projects(host, engine).start!();
+				await needs(host, engine).start!();
+				await wakesFeature(host, engine).start!();
+				harness.snapshot = ((...args: Parameters<typeof snapshot>) => {
+					const [token] = args;
+					if (Object.is(token, Needs) && needsReadToFail > 0 && --needsReadToFail === 0) {
+						reloadFailures++;
+						return Promise.reject(new Error(privateError));
+					}
+					if (Object.is(token, Wakes)) {
+						wakeReads++;
+						if (noticeFailures > 0) {
+							noticeFailures--;
+							return Promise.reject(new Error(privateError));
+						}
+					}
+					return snapshot(...args);
+				}) as typeof snapshot;
+			};
+			await boot();
+			const asked = await teamsNeedsYouTool().execute({ action: "ask", question: "Merge now?" } as never,
+				{ conversationId: asker, taskId: 71, callId: "ask" } as never, ctx);
+			assert.equal(asked.isError, undefined);
+			const { need } = asked.details as { need: string };
+			const key = `answer:${need}`;
+			const callId = "answer";
+			const answer = (text = "Later", call = callId, task = 100) => teamAnswerAction(undefined as never, { action: "answer", need, text },
+				{ conversationId: answerer, task: task as TaskId, callId: call } as TeamWriteSite);
+			const stored = () => commit(async (tx) => {
+				const { items, leadReceipts } = await needsIn(tx);
+				const { arrived, seen, woken } = await tx.doc(Wakes);
+				const value = { card: items[need], receipts: Object.values(leadReceipts ?? {}), arrived, seen, woken };
+				return JSON.parse(JSON.stringify(value)) as typeof value;
+			});
+			const notices = () => events.filter((event) => (event as { event?: string }).event === "wakes");
+			const expectNotice = () => assert.ok(notices().some((event) => (event as { items: { key: string }[] }).items.some((item) => item.key === key)),
+				"the committed answer reached the Wakes notice");
+			const persistent = scenario === "same-process replay" || scenario === "replay after reopening";
+			// The observer reads first. Fail the explicit post-commit Needs read, not the observer's read.
+			needsReadToFail = scenario === "Needs reload fails" ? 2 : 0;
+			noticeFailures = persistent ? 10 : scenario === "first Wakes notice fails" ? 1 : 0;
+			const initial = await answer().then((result) => ({ result }), (error: Error) => ({ error }));
+			const kept = await stored();
+			assert.equal(kept.card, undefined);
+			assert.equal(kept.receipts.length, 1);
+			const status = { text: kept.receipts[0]!.status };
+			assert.deepEqual(kept.arrived[asker]?.map((item) => item.key), [key]);
+			assert.equal(reloadFailures, scenario === "Needs reload fails" ? 1 : 0);
+			if (persistent) {
+				assert.equal(notices().length, 0, "nothing was notified during the outage");
+				const failedReads = wakeReads;
+				noticeFailures = 0;
+				// A receipt does not authorize finding the answer under another conversation's queue.
+				await commit(async (tx) => {
+					const { arrived } = await tx.doc(Wakes);
+					arrived[earlier] = kept.arrived[asker]!;
+					delete arrived[asker];
+				});
+				const moved = await stored();
+				assert.deepEqual(await answer("Different"), status);
+				assert.equal(wakeReads, failedReads, "no notice for an answer moved off the recorded queue");
+				assert.deepEqual(await stored(), moved);
+				await commit(async (tx) => {
+					const { arrived } = await tx.doc(Wakes);
+					arrived[asker] = kept.arrived[asker]!;
+					delete arrived[earlier];
+				});
+				if (scenario === "replay after reopening") {
+					await restart();
+					await boot();
+				}
+				await assert.rejects(answer("Different", "other-call"), { message: GONE });
+				await assert.rejects(answer("Different", callId, 101), { message: GONE });
+				assert.equal(notices().length, 0, "another call or task cannot recover this receipt");
+				// In the running process startup has seen no pending wake; only a new notice can trigger placement.
+				if (scenario === "same-process replay") ready();
+				assert.deepEqual(await answer("Different"), status);
+				expectNotice();
+				assert.equal(failedReads, 2, "only one retry while notification is failing");
+			} else {
+				expectNotice();
+				assert.equal(wakeReads, scenario === "first Wakes notice fails" ? 2 : 1);
+			}
+			assert.deepEqual(initial, { result: status }, "post-commit failures do not reject success");
+			if (scenario !== "same-process replay") {
+				assert.deepEqual(await stored(), kept, "notice and replay do not change the receipt or queue");
+				ready();
+			}
+			await until("the answer's committed wake placement", () => logs.some(([line, id]) => line === "woke conversation" && id === asker), {
+				over: () => logs.some(([line]) => line === "Could not deliver a wake." || line === "could not wake conversation") ? "wake placement failed" : undefined,
+			});
+			assert.doesNotMatch(JSON.stringify(logs), /synthetic private diagnostic/);
+			const placed = await stored();
+			assert.equal(placed.arrived[asker], undefined);
+			assert.equal(placed.woken[asker]?.length, 1);
+			assert.deepEqual(placed.seen, kept.seen);
+			assert.deepEqual(placed.receipts, kept.receipts);
+			await commit((tx) => arriveIn(tx, asker, { key: "answer:other", kind: "answer", ref: "other", label: "Other", ended: "arrived", text: "Other" }));
+			const unrelated = await stored(), beforeReplay = wakeReads;
+			assert.deepEqual(await answer("Different"), status);
+			assert.equal(wakeReads, beforeReplay, "no notice for a consumed answer, even with other work waiting");
+			assert.deepEqual(await stored(), unrelated);
+		}));
+	}
+});

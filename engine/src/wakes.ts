@@ -109,8 +109,16 @@ type Arrival = Pick<Arrived, "key" | "kind" | "ref" | "label" | "ended" | "text"
  * orchestrator when it is given to the worker itself (docs/projects.md, 6.4). `submissionId`: the run that asked, from
  * the card's private origin (needs.ts), so that only that run is steered with it (#1621). Engine-owned: never sent,
  * shown, logged or given to a model, and stripped with the rest of `relay` when the answer goes to the parent.
+ *
+ * `news` comes only with the person's answer (needs.ts, `wakeWith`). A lead's answer for the person (15.10, `claimAsLead`)
+ * has none: it is not news from the person, and its item carries no `person` or `confirmed` mark, so it steers and is
+ * relayed as an automatic input, and a log never calls it the person's (`personsAnswer`).
  */
-export type Relay = { label: string; text: string; news: { projectId: string; text: string }; submissionId?: number };
+export type Relay = { label: string; text: string; news?: { projectId: string; text: string }; submissionId?: number };
+/** Whether a relayed answer is the person's own: only theirs carries the line of news (`Relay`). */
+const personsAnswer = (relay: Relay) => relay.news !== undefined;
+/** Where answers relayed in one commit went, and whether every one of them was the person's, for the log. */
+type Handed = { to: number; persons: boolean };
 /** Keep the older run's reason separate from its advice, which can be out of date at handover. */
 type SubChatFailure = { submissionId: number; withoutAdvice: string; usage: string };
 /** Why a conversation is not woken for now: the person stopped it, the hourly cap, or the budget. */
@@ -441,28 +449,29 @@ function workerDone(id: number): boolean {
  */
 async function relay(id: number): Promise<void> {
 	if (engine === undefined) return;
-	const to = await commitWakes(async (tx, doc) => {
+	const handed = await commitWakes(async (tx, doc) => {
 		const list = doc.arrived[String(id)] ?? [];
 		if (list.length === 0) return undefined;
 		delete doc.arrived[String(id)];
 		delete doc.held[String(id)];
 		return relayIn(tx, doc, id, list);
 	});
-	if (to !== undefined) handedOn(id, to);
+	if (handed !== undefined) handedOn(id, handed);
 }
 
 /**
  * The rules `relay` moves by, for `list`, taken from worker `id` in this commit: what carries `relay` goes to the
- * conversation that handed it the work, in those words, and the rest is let go. The conversation it went to, if any.
+ * conversation that handed it the work, in those words, and the rest is let go. Each keeps its own marks, so a lead's
+ * answer, with no `person`, is held there as any automatic input. Where they went, if anywhere.
  */
-async function relayIn(tx: Tx, doc: Doc, id: number, list: Arrived[]): Promise<number | undefined> {
+async function relayIn(tx: Tx, doc: Doc, id: number, list: Arrived[]): Promise<Handed | undefined> {
 	const parent = engine?.library().conversations[String(id)]?.parent;
 	const moving = list.filter((item) => item.relay !== undefined);
 	if (parent === undefined || moving.length === 0) return undefined;
 	const { to } = await answerGoesTo(tx, parent);
 	const given = moving.map(({ relay, ...item }) => ({ ...item, label: relay!.label, text: relayText(id, relay!) }));
 	doc.arrived[String(to)] = [...(doc.arrived[String(to)] ?? []), ...given];
-	return to;
+	return { to, persons: moving.every((item) => personsAnswer(item.relay!)) };
 }
 
 /** The last paragraph `relayWords` (needs.ts) wrote before #1621, which said the run had ended, naming its sub-chat. */
@@ -494,7 +503,7 @@ const askerUnproven = (item: Arrived) => item.relay !== undefined && item.relay.
  * `tx`, to its parent by `relayIn`'s rules, once, in this commit: answers another run asked, and those whose asker is
  * unproven. The rest stay, in order. The conversation they went to, if any.
  */
-async function relayNotThisRunIn(tx: Tx, doc: Doc, id: number): Promise<number | undefined> {
+async function relayNotThisRunIn(tx: Tx, doc: Doc, id: number): Promise<Handed | undefined> {
 	const list = copy(doc.arrived[String(id)] ?? []);
 	if (!list.some((item) => item.relay !== undefined)) return undefined;
 	const run = await runIn(tx, id);
@@ -508,7 +517,7 @@ async function relayNotThisRunIn(tx: Tx, doc: Doc, id: number): Promise<number |
 const runIn = async (tx: Tx, id: number) => (await tx.doc(LiveDoc, id as unknown as ConversationId)).run?.inputs[0] as number | undefined;
 
 /** Take `moving` out of `list`, worker `id`'s queue in this commit, to its parent by `relayIn`'s rules; the rest stay. */
-async function moveIn(tx: Tx, doc: Doc, id: number, list: Arrived[], moving: Arrived[]): Promise<number | undefined> {
+async function moveIn(tx: Tx, doc: Doc, id: number, list: Arrived[], moving: Arrived[]): Promise<Handed | undefined> {
 	if (moving.length === 0) return undefined;
 	const rest = list.filter((item) => !moving.includes(item));
 	if (rest.length > 0) doc.arrived[String(id)] = rest;
@@ -527,19 +536,22 @@ async function moveIn(tx: Tx, doc: Doc, id: number, list: Arrived[], moving: Arr
  */
 async function relayEnded(id: number, tried: ReadonlySet<string> = new Set()): Promise<void> {
 	if (engine === undefined) return;
-	const to = await commitWakes(async (tx, doc) => {
+	const handed = await commitWakes(async (tx, doc) => {
 		const list = copy(doc.arrived[String(id)] ?? []);
 		if (list.length === 0) return undefined;
 		const run = await runIn(tx, id);
 		return moveIn(tx, doc, id, list, list.filter((item) => tried.has(item.key) || item.relay?.submissionId === undefined || item.relay.submissionId !== run));
 	});
-	if (to !== undefined) handedOn(id, to);
+	if (handed !== undefined) handedOn(id, handed);
 	if ((mirror.arrived[String(id)] ?? []).length > 0) void deliver(id);
 }
 
-/** After the commit that relayed worker `id`'s answers to `to`: a wait there looks again, and `to` is woken if it can be. */
-function handedOn(id: number, to: number): void {
-	engine?.log("sub-chat", id, "was not given the person's answer; it goes to conversation", to);
+/**
+ * After the commit that relayed worker `id`'s answers to `to`: a wait there looks again, and `to` is woken if it can be.
+ * The log names the person only when every answer relayed was theirs; a lead's answer is logged as an answer alone.
+ */
+function handedOn(id: number, { to, persons }: Handed): void {
+	engine?.log("sub-chat", id, persons ? "was not given the person's answer; it goes to conversation" : "was not given an answer; it goes to conversation", to);
 	for (const listener of [...(listeners.get(to) ?? [])]) listener();
 	void deliver(to);
 }
@@ -740,8 +752,8 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 		if (gone !== undefined || mirror.held[String(id)]?.why === "stopped") return relay(id);
 		// An answer another run of the worker asked, or with no proven asker, is never held behind the run going now, its
 		// budget or cap: it goes to the parent at once, proved against the run committed now (#1621).
-		const to = await commitWakes((tx, doc) => relayNotThisRunIn(tx, doc, id));
-		if (to !== undefined) handedOn(id, to);
+		const handed = await commitWakes((tx, doc) => relayNotThisRunIn(tx, doc, id));
+		if (handed !== undefined) handedOn(id, handed);
 		const left = mirror.arrived[String(id)] ?? [];
 		if (left.length === 0) return;
 		// What is left with an asker, that commit proved the run going asked: that proof wins over `workerDone`'s flags, an
@@ -785,7 +797,7 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 		}
 		mirror = copy((await harness.snapshot(Wakes, context)) ?? empty());
 		announce();
-		if (given.to !== undefined) handedOn(id, given.to);
+		if (given.handed !== undefined) handedOn(id, given.handed);
 		for (const key of Object.keys(mirror.steered ?? {})) followSteer(key);
 		if (given.steered.length > 0) engine.log("gave sub-chat", id, "while it worked:", given.steered.join(", "));
 		return;
@@ -1043,8 +1055,9 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
  * Give what arrived for worker `id` to its run going now, as the next input it reads (a steer), with the line of news
  * for the orchestrator, in one commit. Throws `ConversationIdle` when no run is going, having written nothing.
  *
- * The person's answers to what the worker put under Needs you (`relay`; needs.ts) are the only arrivals a worker gets,
- * since nothing watches a sub-chat and every other producer wakes a conversation of its own. Such a steer is bound to
+ * Answers to what the worker put under Needs you (`relay`; needs.ts), the person's or a lead's for them (15.10), are the
+ * only arrivals a worker gets, since nothing watches a sub-chat and every other producer wakes a conversation of its own.
+ * A lead's has no `person` mark and no news: it is steered on the same bound path, marked automatic where gates apply. Such a steer is bound to
  * the run that accepts it (`boundToRun`, scripts/patch-inputs.ts, #1621): that run takes it at a boundary within it,
  * or it settles unanswered with no entry when the run ends first, whether it answered, failed or was stopped, so it
  * never starts the worker again or waits for its Continue, and `followSteer` relays it. Anything else here steers as
@@ -1052,16 +1065,16 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
  *
  * Only the run that asked is steered with an answer, proved in this commit against its first input (#1621): what
  * another run asked, or what has no proven asker, goes to the parent in the same commit instead, and is not counted
- * for the worker. The labels steered, and the conversation the rest went to, if any. `tried`: the keys of what it
+ * for the worker. The labels steered, and where the rest went, if anywhere. `tried`: the keys of what it
  * tried to give in its last attempt, for a caller it throws to.
  */
-async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draft: never): Promise<unknown> }, context: Context, tried: Set<string>): Promise<{ steered: string[]; to?: number }> {
+async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draft: never): Promise<unknown> }, context: Context, tried: Set<string>): Promise<{ steered: string[]; handed?: Handed }> {
 	return engine!.harness().commit(async (tx) => {
 		tried.clear();
 		const doc = await tx.doc(Wakes);
-		const to = await relayNotThisRunIn(tx, doc, id);
+		const handed = await relayNotThisRunIn(tx, doc, id);
 		const items = copy(doc.arrived[String(id)] ?? []);
-		if (items.length === 0) return { steered: [], to };
+		if (items.length === 0) return { steered: [], handed };
 		for (const item of items) tried.add(item.key);
 		const content = items.map((item) => item.text).join("\n\n---\n\n");
 		const data = { items: items.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })), steered: true };
@@ -1079,9 +1092,10 @@ async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draf
 		delete doc.held[String(id)];
 		const projects = await tx.doc(Projects);
 		for (const item of items) {
-			if (item.relay !== undefined && projects.projects[item.relay.news.projectId] !== undefined) await addNews(tx, item.relay.news.projectId, { kind: "need", text: item.relay.news.text, ref: item.ref });
+			const news = item.relay?.news;
+			if (news !== undefined && projects.projects[news.projectId] !== undefined) await addNews(tx, news.projectId, { kind: "need", text: news.text, ref: item.ref });
 		}
-		return { steered: items.map((item) => item.label), to };
+		return { steered: items.map((item) => item.label), handed };
 	}, context);
 }
 
@@ -1111,10 +1125,10 @@ function followSteer(key: string): void {
 				delete doc.steered![key];
 				if (!lost) return undefined;
 				if (unplaced && kept.at !== undefined) uncount(doc, kept.conversationId, kept.at);
-				const to = await relayIn(tx, doc, kept.conversationId, kept.items);
-				return to === undefined ? undefined : { from: kept.conversationId, to };
+				const handed = await relayIn(tx, doc, kept.conversationId, kept.items);
+				return handed === undefined ? undefined : { from: kept.conversationId, handed };
 			});
-			if (moved !== undefined) handedOn(moved.from, moved.to);
+			if (moved !== undefined) handedOn(moved.from, moved.handed);
 		} catch (error) {
 			running.log("could not follow the answer given to sub-chat as it worked:", error instanceof Error ? error.message : error);
 		} finally {

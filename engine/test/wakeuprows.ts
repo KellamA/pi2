@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { ConversationId } from "@earendil-works/pi-durable";
-import { Teams, wireWakeupTeam } from "../src/teams.ts";
+import { Teams, type TeamsEvent, type TeamsViewer, wireTeamsPart, wireTeamsPartIn, wireWakeupTeam } from "../src/teams.ts";
 import { wakePlacementsIn, wakeUpRowFor, wakeViewsIn, wokenThisHour, type WakeUpRow } from "../src/wakeuprows.ts";
 import { defineWakeKind, Wakeups, type WakeUp } from "../src/wakeups.ts";
 import { WAKE_ENTRY, Wakes } from "../src/wakes.ts";
@@ -137,4 +137,84 @@ await withWakeStore(async ({ commit, preview }) => {
 	assert.equal(rows(after.device), undefined, "no wake-up of a dropped row either");
 	assert.deepEqual(Object.keys(after.deviceLeads), [String(ids.root)], "send-time authorization starts only with projected leads");
 	console.log("ok  rows, counts, visibility and expiry share one committed read");
+});
+
+await withWakeStore(async ({ commit, preview }) => {
+	const ids = await commit(projectIn);
+	await preview();
+	await commit((tx) => teamIn(tx, ids));
+	const now = new Date(2026, 11, 8, 12).getTime();
+	await commit(async (tx) => { (await tx.doc(Wakeups)).items.u1 = { ...commandWake, ...scope }; });
+	// The background cache's last rows, as the runtime wires them: never part of a fresh read, for any recipient.
+	let cached: unknown = [{ id: "stale-cached-row" }];
+	wireTeamsPart("wakeups", () => cached);
+	type Call = { viewer: TeamsViewer; project: string; teams: string[]; wakeups: boolean; sameTx: boolean };
+	const calls: Call[] = [];
+	let reading: object | undefined, fails = false;
+	// A stored part injected for this test only; no production part is wired yet.
+	const unwire = wireTeamsPartIn("answered", (tx, viewer, project, row) => {
+		calls.push({ viewer, project, teams: row.teams.map(({ id }) => id), wakeups: Object.hasOwn(row, "wakeups"), sameTx: tx === reading });
+		if (fails) throw new Error("stored part failed");
+		return viewer === "mac" ? [{ mark: "mac-private" }] : viewer === "device" ? [{ mark: "device-own", teams: row.teams.map(({ id }) => id) }] : [{ mark: "socket-leak" }];
+	});
+	const views = (storedWakeups: boolean, includeMac?: boolean) => commit((tx) => {
+		reading = tx;
+		return wakeViewsIn(tx, now, storedWakeups, async () => [], includeMac);
+	});
+	const part = (event: TeamsEvent | undefined) => event?.projects[projectId]?.answered;
+	const rowIds = (event: TeamsEvent | undefined) => (event?.projects[projectId]?.wakeups as WakeUpRow[] | undefined)?.map(({ id }) => id);
+	try {
+		const both = (await views(true))!;
+		assert.deepEqual(calls.map(({ viewer }) => viewer), ["mac", "device"], "each recipient's own part, never the socket's");
+		assert.ok(calls.every(({ project, sameTx }) => project === projectId && sameTx), "read in the views' own commit");
+		assert.deepEqual(part(both.mac), [{ mark: "mac-private" }]);
+		assert.deepEqual(part(both.device), [{ mark: "device-own", teams: [scope.team] }]);
+		assert.ok(!Object.hasOwn(both.socket.projects[projectId]!, "answered"), "the shared socket view has no stored part");
+		assert.equal(calls.find(({ viewer }) => viewer === "device")?.wakeups, false, "the device's part is read from its projected row");
+		for (const event of [both.mac, both.socket, both.device]) assert.deepEqual(rowIds(event), ["u1"], "fresh rows replace the cached ones");
+		for (const event of [both.socket, both.device]) assert.ok(!JSON.stringify(event).includes("mac-private"), "no Mac payload outside the Mac's view");
+		assert.ok(!JSON.stringify(both).includes("stale-cached-row") && !JSON.stringify(both).includes("socket-leak"));
+
+		calls.length = 0;
+		const background = (await views(true, false))!;
+		assert.deepEqual(calls.map(({ viewer }) => viewer), ["device"], "without the Mac, its part is never read");
+		assert.equal(background.mac, undefined);
+		assert.ok(!JSON.stringify(background).includes("mac-private"), "nothing of the Mac's in the background views");
+		assert.deepEqual(part(background.device), part(both.device));
+		assert.ok(!Object.hasOwn(background.socket.projects[projectId]!, "answered"));
+
+		calls.length = 0;
+		const unstored = (await views(false))!;
+		assert.deepEqual(calls.map(({ viewer }) => viewer), ["mac", "device"]);
+		assert.deepEqual([part(unstored.mac), part(unstored.device), part(unstored.socket)], [part(both.mac), part(both.device), undefined],
+			"the stored part does not depend on stored wake-ups");
+		for (const event of [unstored.mac, unstored.socket, unstored.device]) assert.ok(!Object.hasOwn(event!.projects[projectId]!, "wakeups"), "no cached rows fall back in");
+
+		// The device's own tree projection comes first: a team it is not sent is not in its part's row either.
+		await commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[scope.team]!.madeBy = { kind: "unknown" } as never; });
+		calls.length = 0;
+		const projected = (await views(true))!;
+		assert.deepEqual(calls.map(({ viewer, teams }) => [viewer, teams]), [["mac", [scope.team]], ["device", []]]);
+		assert.deepEqual(part(projected.device), [{ mark: "device-own", teams: [] }]);
+		assert.equal(rowIds(projected.device), undefined);
+		await commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[scope.team]!.madeBy = { kind: "person" }; });
+
+		// A part that cannot be read fails the read; it never falls back to a view without it.
+		fails = true;
+		await assert.rejects(views(true), /stored part failed/);
+		await assert.rejects(views(true, false), /stored part failed/);
+		fails = false;
+
+		await commit(async (tx) => { (await tx.doc(Teams)).preview = { on: false, at: now }; });
+		calls.length = 0;
+		assert.equal(await views(true), undefined, "preview off: no views");
+		assert.deepEqual(calls, [], "and no part is read");
+		await commit(async (tx) => { (await tx.doc(Teams)).preview = { on: true, at: now }; });
+	} finally { unwire(); }
+	calls.length = 0;
+	cached = undefined;
+	const unwired = (await views(true))!;
+	assert.deepEqual(calls, [], "unwired again");
+	assert.deepEqual([part(unwired.mac), part(unwired.device)], [undefined, undefined]);
+	console.log("ok  stored parts reach the authenticated Mac and the device after their own projection, never the socket");
 });
