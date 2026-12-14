@@ -36,6 +36,7 @@ import { type AgentChange, configure, type ConversationId, defineDoc, type Docum
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unknownTeamWords } from "./devices.ts";
+import { limitOf } from "./limitwait.ts";
 import { needItems } from "./needs.ts";
 import {
 	allProjects,
@@ -55,6 +56,7 @@ import {
 import { projectAgentsTeam } from "./projectagents.ts";
 import { agentsTool } from "./projecttools.ts";
 import { type Report, Reports } from "./reports.ts";
+import { Handoffs } from "./teamtool.ts";
 import {
 	activeIn,
 	deviceSees,
@@ -64,13 +66,18 @@ import {
 	folderNow,
 	freshMoved,
 	isWatcher,
+	listNow,
+	listOwner,
+	pathOf,
 	pinnedTeamOf,
 	pinTeamIn,
 	putTeam,
 	retainedTeamConversation,
 	retainedTeamConversationIn,
+	storedProjectTeamsIn,
 	storedTeamIn,
 	type Team,
+	Teams,
 	type TeamSwitch,
 	teamName,
 	teamOf,
@@ -82,8 +89,12 @@ import {
 	teamsOnFrom,
 	topRefusalIn,
 	wireTeamsShown,
+	type WorkRef,
 } from "./teams.ts";
-import { type AgentProfile, Agents, Library, type Meta } from "./state.ts";
+import { type AgentProfile, Agents, Library, type Meta, runsAs } from "./state.ts";
+import { TeamWork } from "./teamwork.ts";
+import { checkTeamWorkIn } from "./teamworkpolicy.ts";
+import { wakeTargetIn } from "./wakeadmission.ts";
 import { reloadWakes, wakeUp, Wakes } from "./wakes.ts";
 import { Work, type WorkState } from "./work.ts";
 
@@ -227,6 +238,114 @@ export function catchUp(news: readonly News[], room = CATCH_UP_ROOM): { text: st
 	const given = candidates.filter((each) => chosen.has(each));
 	const more = candidates.length - given.length;
 	return { text: catchUpText(given, dropped.length, more), given, cleared: new Set([...given, ...dropped].map((each) => each.id)) };
+}
+
+/** An eligible, fully rendered row for a lead below the top, proved by the caller (15.11). */
+export type TeamCatchUpLine = Readonly<{ id: string; order: number; keep?: true; line: string }>;
+
+/** Id data proved separately by a resolver, never the stored `ref`. The formatter checks its shape, not eligibility. */
+export type ResolvedLegacyTeamNewsId = Readonly<
+	| { kind: "report" | "message" | "change" | "limit" | "need"; number: number }
+	| { kind: "work"; list: WorkRef["list"]; number: number }
+	| { kind: "team"; target: "message" | "proposal"; number: number }
+>;
+
+function legacyTeamNewsId(kind: News["kind"], resolved: ResolvedLegacyTeamNewsId | undefined): string | undefined {
+	if (resolved == null || resolved.kind !== kind) return;
+	const { number } = resolved;
+	if (!Number.isSafeInteger(number) || number < 1) return;
+	switch (resolved.kind) {
+		case "report":
+		case "message": return String(number);
+		case "change": return `change:${number}`;
+		case "limit":
+		case "need": return `n${number}`;
+		case "work": {
+			const { list } = resolved;
+			if (typeof list !== "string") return;
+			const local = /^pi2:[pt]-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+			const github = /^gh:(?=[A-Za-z0-9-]{1,39}\/)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/u;
+			if (local.test(list) || github.test(list)) return `${list} #${number}`;
+			return;
+		}
+		case "team":
+			if (resolved.target === "message") return `m${number}`;
+			if (resolved.target === "proposal") return `q${number}`;
+	}
+}
+
+/**
+ * 15.11's last column, only for a legacy row already proved eligible below the top. An unresolved or hidden row
+ * must not be passed here at all. `resolved` is optional only for an eligible row whose id cannot be shown.
+ * The presence of source metadata disqualifies a row from this fallback, even when that metadata is malformed.
+ */
+export function formatLegacyTeamNews(
+	row: Readonly<Pick<News, "id" | "at" | "kind" | "keep">>,
+	resolved?: ResolvedLegacyTeamNewsId,
+): TeamCatchUpLine | undefined {
+	if ("source" in row) return;
+	const { kind } = row;
+	let words: string;
+	switch (kind) {
+		case "report": words = "A report was recorded"; break;
+		case "message": words = "A message was placed"; break;
+		case "change": words = "A setting changed"; break;
+		case "work": words = "Work changed"; break;
+		case "limit": words = "A project limit was reached or answered"; break;
+		case "need": words = "An item under Needs you changed"; break;
+		case "team": words = "There was team news"; break;
+		default: return;
+	}
+	const id = legacyTeamNewsId(kind, resolved);
+	return { id: row.id, order: row.at, ...(row.keep === true ? { keep: true as const } : {}), line: id === undefined ? `- ${words}.` : `- ${words} (${id}).` };
+}
+
+/**
+ * Pack whole lines only, without reading or consuming anything. The caller supplies unique row ids, the verified
+ * team id, and any authorized overflow count. It supplies deferred reports separately so they can only go in as
+ * an oldest-first prefix, never as newest-first news. Equal orders keep input order for keeps and reports, and
+ * reverse it for ordinary news. Lines already include any bullet or attribution; the room is in UTF-16 units.
+ * Empty text means no entry. Only the returned ids and an actually printed overflow count are represented.
+ */
+export function packTeamCatchUp(
+	teamId: string,
+	news: readonly TeamCatchUpLine[],
+	{ deferredReports = [], overflow = 0 }: { deferredReports?: readonly TeamCatchUpLine[]; overflow?: number } = {},
+): { text: string; givenIds: string[]; overflowRepresented: boolean } {
+	const heading = `[pi² — what changed in team ${teamId} since your last input]`;
+	const overflowLine = Number.isSafeInteger(overflow) && overflow > 0 ? `\n(and ${overflow} older ${overflow === 1 ? "change" : "changes"} not listed)` : "";
+	const overflowRepresented = overflowLine !== "" && heading.length + overflowLine.length <= CATCH_UP_ROOM;
+	const overflowFooter = overflowRepresented ? overflowLine : "";
+	let used = heading.length + overflowFooter.length;
+	const oldest = [...news].sort((a, b) => a.order - b.order);
+	const kept = oldest.filter((row) => row.keep === true);
+	const reports = [...deferredReports].sort((a, b) => a.order - b.order);
+	const ordinary = oldest.filter((row) => row.keep !== true).reverse();
+	const ordered = [...kept, ...reports, ...ordinary];
+	const size = (row: TeamCatchUpLine) => 1 + row.line.length;
+	const moreFooter = (count: number) => count === 0 ? "" : `\n…and ${count} more, given at your next turn; reports and work list them now.`;
+
+	let given: TeamCatchUpLine[];
+	// If everything fits, don't reserve a remainder footer that would itself force a row out.
+	if (used + ordered.reduce((sum, row) => sum + size(row), 0) <= CATCH_UP_ROOM) given = ordered;
+	else {
+		given = [];
+		for (const [rows, prefixOnly] of [[kept, true], [reports, true], [ordinary, false]] as const) {
+			for (const row of rows) {
+				if (used + size(row) + moreFooter(ordered.length - given.length - 1).length > CATCH_UP_ROOM) {
+					if (prefixOnly) break;
+					continue;
+				}
+				given.push(row);
+				used += size(row);
+			}
+		}
+	}
+	if (given.length === 0 && !overflowRepresented) return { text: "", givenIds: [], overflowRepresented };
+	const more = moreFooter(ordered.length - given.length);
+	// A header and authorized overflow notice can fit on their own even if the remainder notice does not.
+	const remainder = used + more.length <= CATCH_UP_ROOM ? more : "";
+	return { text: [heading, ...given.map((row) => row.line)].join("\n") + overflowFooter + remainder, givenIds: given.map((row) => row.id), overflowRepresented };
 }
 
 /** The state block's text (6.4): each part "none" when empty, every list whole up to 30 entries. */
@@ -423,6 +542,388 @@ export async function summaryState(tx: Tx, conversationId: number): Promise<stri
 	const project = currentOf(doc, conversationId);
 	if (project === undefined) return undefined;
 	return stateText(await snapshotOf(tx, project, doc.news[project.id] ?? [], Date.now()));
+}
+
+// ---- State rows of a team below the top (15.11)
+
+async function teamStateLeadIn(tx: Tx, conversationId: number) {
+	if (!stateChatId(conversationId) || !await tx.conversation(conversationId as unknown as ConversationId)) return;
+	const standing = await wakeTargetIn(tx, conversationId);
+	// Wake routing follows Start Fresh; a state read never substitutes the new conversation for the one it was asked for.
+	if (standing.kind !== "lead" || standing.target.conversationId !== conversationId) return;
+	const { projectId, team, lead } = standing.target;
+	if (team === projectId) return;
+	const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
+	if (preview && entry !== undefined) return { projectId, team, lead, entry };
+}
+
+async function teamStateReceiverIn(tx: Tx, conversationId: number) {
+	try {
+		const site = await teamStateLeadIn(tx, conversationId);
+		if (site !== undefined) return { ...site, watcher: await isWatcher(site.team, tx) };
+	} catch {
+		// Unreadable standing gives no state.
+		return undefined;
+	}
+}
+
+async function provedTeamStateReceiverIn(tx: Tx, conversationId: number, classify?: TeamWatcherProofIn) {
+	try {
+		// Wake standing, list resolution and the policy recheck all read these singletons.
+		if (classify === undefined || !stateChatId(conversationId) || !await tx.hasDoc(Library) || !await tx.hasDoc(Projects) ||
+			!await tx.hasDoc(Teams) || !await tx.hasDoc(Agents)) return;
+		const site = await teamStateLeadIn(tx, conversationId);
+		if (site === undefined) return;
+		const meta = (await tx.doc(Library)).conversations[conversationId];
+		if (meta === undefined || meta.chat || meta.version || meta.sideChat !== undefined) return;
+		const proof = await classify(tx, { projectId: site.projectId, teamId: site.team, lead: site.lead, conversationId });
+		if (proof === "watcher" || proof === "non-watcher") return { ...site, watcher: proof === "watcher" };
+	} catch {
+		return undefined;
+	}
+}
+
+export type TeamWorkingRow = { conversation: number; agent: string; since: number; limitUntil: number | null };
+
+/**
+ * Dormant, transaction-scoped read for the exact receiving conversation. Undefined without standing; a watcher gets no
+ * rows. A conversation's pin is necessary but not sufficient: a missing profile or a placement disagreement never
+ * makes a worker visible. The whole eligible list is ordered here; only a future renderer should apply the display cap.
+ */
+export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<TeamWorkingRow[] | undefined> {
+	const site = await teamStateReceiverIn(tx, conversationId);
+	if (site === undefined) return;
+	if (site.watcher) return [];
+
+	const { projectId, team, lead, entry } = site;
+	const { projects } = await tx.doc(Projects);
+	const project = projects[projectId]!; // Checked by wakeTargetIn in this transaction.
+	const { conversations } = await tx.doc(Library);
+	const { agents } = await tx.doc(Agents);
+	const leadChats = new Set([conversationId, project.conversation, ...project.earlier]);
+	const leadAgents = new Set([lead, project.orchestratorId]);
+	for (const row of Object.values(entry.teams)) {
+		if (!Array.isArray(row.earlier)) return; // With unreadable lineage we cannot rule out earlier conversations.
+		leadChats.add(row.conversation);
+		for (const earlier of row.earlier) leadChats.add(earlier);
+		leadAgents.add(row.lead);
+	}
+	const working: { row: TeamWorkingRow; createdAt: number }[] = [];
+	for (const [key, meta] of Object.entries(conversations)) {
+		const id = Number(key);
+		if (!Number.isSafeInteger(id) || id <= 0 || String(id) !== key || leadChats.has(id) || meta.projectId !== projectId ||
+			isPutAway(meta) || meta.chat || meta.version || meta.sideChat !== undefined || entry.conversationTeams?.[key] !== team) continue;
+		if (meta.parent !== undefined && conversations[String(meta.parent)]?.projectId !== projectId) continue;
+		const agent = runsAs(meta, agents, (project) => project !== undefined && projects[project]?.deletedAt !== undefined);
+		if (agent === undefined || leadAgents.has(agent) || entry.members[agent] !== team || !Object.hasOwn(agents, agent)) continue;
+		const profile = agents[agent]!;
+		if (profile.id !== agent || profile.projectId !== projectId || profile.removedAt !== undefined) continue;
+
+		const chat = id as unknown as ConversationId;
+		if (!await tx.conversation(chat)) continue;
+		const { run, generation } = await tx.doc(LiveDoc, chat);
+		if (run === undefined) continue;
+		const task = await tx.task(run.taskId);
+		if (task?.conversationId !== chat || task.abortRequested || task.state.status === "terminal") continue;
+		// Only classify a recorded provider retry, never an in-memory hold or a network backoff. No error words leave this read.
+		const retry: ({ at: number; error: string; network?: boolean }) | undefined = generation?.retry;
+		const limitUntil = retry !== undefined && retry.network !== true && Number.isFinite(retry.at) &&
+			typeof retry.error === "string" && limitOf(retry.error, undefined, retry.at) !== undefined ? retry.at : null;
+		working.push({ row: { conversation: id, agent, since: task.startedAt ?? meta.updatedAt, limitUntil }, createdAt: meta.createdAt });
+	}
+	return working.sort((a, b) => a.createdAt - b.createdAt || a.row.conversation - b.row.conversation).map(({ row }) => row);
+}
+
+export type TeamReportRow = { conversation: number; at: number; outcome: NonNullable<Report["ended"]>["outcome"] };
+
+/** Status only, never settlement: the full list, ordered by report time then conversation id for a later cap. */
+export async function teamReportsIn(tx: Tx, conversationId: number): Promise<TeamReportRow[] | undefined> {
+	const site = await teamStateReceiverIn(tx, conversationId);
+	if (site === undefined) return;
+	if (site.watcher) return [];
+
+	const { projectId, team, entry } = site;
+	const { projects } = await tx.doc(Projects);
+	const { conversations } = await tx.doc(Library);
+	const { agents } = await tx.doc(Agents);
+	const reports = (await tx.doc(Reports)).projects[projectId] ?? [];
+	const leadAgents = new Set([projects[projectId]!.orchestratorId, ...Object.values(entry.teams).map((row) => row.lead)]);
+	const earlier = new Set(entry.teams[team]!.earlier);
+	const parents = new Map<number, boolean>([[conversationId, true]]);
+	const ownsParent = async (id: number): Promise<boolean> => {
+		const known = parents.get(id);
+		if (known !== undefined) return known;
+		const meta = conversations[id];
+		const pin = entry.conversationTeams?.[id];
+		const own = earlier.has(id) && meta?.projectId === projectId && meta.parent === undefined && meta.deleted !== true &&
+			(pin === undefined || pin === team) && (await teamOfConversation(id, tx))?.team === team &&
+			Boolean(await tx.conversation(id as unknown as ConversationId));
+		parents.set(id, own);
+		return own;
+	};
+	// One status per run, not per conversation. A recorded delivery takes precedence over any duplicate unread row.
+	const seen = new Set(reports.filter((report) => report.delivered !== null).map((report) => report.submissionId));
+	const rows: (TeamReportRow & { submissionId: number })[] = [];
+	for (const { submissionId, conversationId: conversation, team: owner, agentId, ended } of reports) {
+		if (owner !== team || ended === null || seen.has(submissionId) || !Number.isFinite(ended.at) ||
+			(ended.outcome !== "answered" && ended.outcome !== "failed" && ended.outcome !== "stopped")) continue;
+		const meta = conversations[conversation];
+		if (meta?.projectId !== projectId || meta.parent === undefined || meta.deleted === true || meta.chat || meta.version ||
+			meta.sideChat !== undefined || entry.conversationTeams?.[conversation] !== team) continue;
+		// The report's recorded owner, the child's pin and its current worker placement must agree. None retargets the others.
+		const profile = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+		if (profile?.id !== agentId || profile.projectId !== projectId || profile.removedAt !== undefined || leadAgents.has(agentId) ||
+			entry.members[agentId] !== team || runsAs(meta, agents, (id) => id !== undefined && projects[id]?.deletedAt !== undefined) !== agentId) continue;
+		if (!await ownsParent(meta.parent) || !await tx.conversation(conversation as unknown as ConversationId)) continue;
+		seen.add(submissionId);
+		rows.push({ conversation, at: ended.at, outcome: ended.outcome, submissionId });
+	}
+	return rows.sort((a, b) => a.at - b.at || a.conversation - b.conversation || a.submissionId - b.submissionId)
+		.map(({ conversation, at, outcome }) => ({ conversation, at, outcome }));
+}
+
+const stateRecord = (value: unknown): Record<string, unknown> | undefined =>
+	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+const stateTime = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const stateChatId = (value: unknown): value is number => stateTime(value) && value !== 0;
+
+type TeamStateSite = Readonly<{ projectId: string; teamId: string; lead: string; conversationId: number }>;
+/** Prove the exact lead's classification in the original tx without creating documents. Unknown is not non-watcher. */
+type TeamWatcherProofIn = (tx: Tx, site: TeamStateSite) => Promise<"watcher" | "non-watcher" | undefined>;
+type TeamStateReaders = { watcherProofIn?: TeamWatcherProofIn };
+
+export type TeamUnderRow = { teamId: string; state: "working" | "idle" | "paused" | "waiting" };
+type TeamUnderReaders = TeamStateReaders & {
+	stateIn?: (tx: Tx, site: TeamStateSite) => Promise<Exclude<TeamUnderRow["state"], "paused"> | undefined>;
+};
+
+/**
+ * Dormant status of direct child leads, for the exact current non-watcher below the top (15.11). Both readers get
+ * the original `tx`. Watcher proof needs a classification of the exact live receiver from its lead's sources, own-data
+ * declarations, wake-ups and outside-text marks in that transaction. `isWatcher` alone is not such proof: its default
+ * is false when unwired and it does not bind the exact lead conversation. With no proof, there is no snapshot.
+ *
+ * After non-watcher proof, a stored pause proves `paused`. Other states need the exact child's working/idle/waiting
+ * evidence in `tx` without creating documents. Neither `team list`'s in-memory busy set nor the absence of a run
+ * proves idle. A child without proved status is omitted. Neither reader is wired here.
+ */
+export async function teamUnderIn(tx: Tx, conversationId: number, readers: TeamUnderReaders = {}): Promise<TeamUnderRow[] | undefined> {
+	try {
+		if (!stateTime(conversationId) || conversationId === 0 || !await tx.hasDoc(Library) || !await tx.hasDoc(Projects) ||
+			!await tx.hasDoc(Teams) || !await tx.hasDoc(Agents)) return;
+		const { conversations } = await tx.doc(Library);
+		const projectId = conversations[conversationId]?.projectId;
+		if (typeof projectId !== "string") return;
+		const { projects } = await tx.doc(Projects);
+		const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
+		if (project?.id !== projectId || project.archivedAt !== undefined || project.deletedAt !== undefined) return;
+		const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
+		if (!preview || entry === undefined) return;
+		const { agents } = await tx.doc(Agents);
+		const frozen = (entry as typeof entry & { frozenConversations?: Record<string, true> }).frozenConversations;
+		// Prove the binding from Library and Teams, not a pin, a wake destination, or a conversation table read
+		// (which is unavailable after a table write in the placement transaction).
+		const currentLead = (id: string, row: Team, chat: number) => {
+			const meta = conversations[chat];
+			const profile = Object.hasOwn(agents, row.lead) ? agents[row.lead] : undefined;
+			const pin = entry.conversationTeams?.[chat];
+			if (row.id !== id || row.projectId !== projectId || row.removedAt !== undefined || row.conversation !== chat ||
+				!Array.isArray(row.earlier) || row.earlier.includes(chat) || row.lead === project.orchestratorId ||
+				profile?.id !== row.lead || profile.projectId !== projectId || profile.removedAt !== undefined || entry.members[row.lead] !== id ||
+				meta?.projectId !== projectId || isPutAway(meta) || meta.parent !== undefined || meta.chat || meta.version || meta.sideChat !== undefined ||
+				frozen?.[chat] === true || (pin !== undefined && pin !== id) ||
+				runsAs(meta, agents, (key) => key !== undefined && projects[key]?.deletedAt !== undefined) !== row.lead) return false;
+			return true;
+		};
+		const standing = await teamOfConversation(conversationId, tx);
+		const team = standing?.team;
+		if (standing?.current !== true || team === undefined || !teamStateId.test(team) || !await activeIn(tx, projectId, team)) return;
+		const receiver = entry.teams[team]!;
+		if (!currentLead(team, receiver, conversationId)) return;
+		if ((await pathOf(team, tx)).slice(1).some((id) => entry.teams[id]!.paused !== undefined)) return;
+		const proof = await readers.watcherProofIn?.(tx, { projectId, teamId: team, lead: receiver.lead, conversationId });
+		if (proof === "watcher") return [];
+		if (proof !== "non-watcher") return;
+
+		const rows: { row: TeamUnderRow; createdAt: number }[] = [];
+		for (const [teamId, child] of Object.entries(entry.teams)) {
+			const { conversation: chat, createdAt } = child;
+			if (child.above !== team || child.projectId !== projectId || child.removedAt !== undefined ||
+				!teamStateId.test(teamId) || !stateTime(createdAt) || !stateTime(chat) || chat === 0) continue;
+			try {
+				if (!currentLead(teamId, child, chat) || !await activeIn(tx, projectId, teamId)) continue;
+				const binding = await teamOfConversation(chat, tx);
+				if (binding?.team !== teamId || !binding.current) continue;
+				let state: TeamUnderRow["state"];
+				if (child.paused !== undefined) {
+					const pause = stateRecord(child.paused);
+					if (pause === undefined || !stateTime(pause.at) ||
+						(pause.by !== "person" && pause.by !== "team" && pause.by !== "all" && pause.by !== "preview")) continue;
+					state = "paused";
+				} else {
+					const read = await readers.stateIn?.(tx, { projectId, teamId, lead: child.lead, conversationId: chat });
+					if (read !== "working" && read !== "idle" && read !== "waiting") continue;
+					state = read;
+				}
+				rows.push({ row: { teamId, state }, createdAt });
+			} catch {
+				// A failed child read says nothing about its state, or the state of another child.
+			}
+		}
+		return rows.sort((a, b) => a.createdAt - b.createdAt || (a.row.teamId < b.row.teamId ? -1 : 1)).map(({ row }) => row);
+	} catch {
+		return undefined;
+	}
+}
+
+type HeldWorkState = "in_progress" | "waiting" | "blocked";
+export type TeamWorkSnapshot = {
+	list: string;
+	counts: Record<"open" | HeldWorkState, number>;
+	held: { ref: WorkRef; state: HeldWorkState; agent: string | null }[];
+};
+
+/**
+ * Inert status of the exact effective local list (the list above a watcher). Once the receiving lead's watcher
+ * status is proven, read only the authorized list's backing singleton, including staged writes. A missing work
+ * singleton is empty; a failed or malformed read is unknown.
+ */
+export async function teamWorkIn(tx: Tx, conversationId: number, readers: TeamStateReaders = {}): Promise<TeamWorkSnapshot | undefined> {
+	const site = await provedTeamStateReceiverIn(tx, conversationId, readers.watcherProofIn);
+	if (site === undefined) return;
+	const { projectId, team, lead, watcher, entry } = site;
+	try {
+		const list = await listNow(watcher ? entry.teams[team]!.above : team, tx);
+		if (!/^pi2:[pt]-[a-zA-Z0-9_-]+$/u.test(list)) return;
+		const { target, caller } = await checkTeamWorkIn(tx, projectId, { kind: "agent", agentId: lead, conversationId }, "list", list);
+		const { owner } = target;
+		// The read policy can resolve names and, for leads, other lists. Neither is the binding of this state row.
+		if (caller?.team !== team || caller.role !== (watcher ? "watcher" : "lead") || target.list !== list ||
+			list !== `pi2:${owner}` || await listOwner(list, tx) !== owner) return;
+		const top = owner === projectId;
+		if (!list.startsWith(top ? "pi2:p-" : "pi2:t-")) return;
+		const counts = { open: 0, in_progress: 0, waiting: 0, blocked: 0 };
+		const held: TeamWorkSnapshot["held"] = [];
+		// Acquiring a missing singleton with `doc` would create it.
+		if (!(top ? await tx.hasDoc(Work) : await tx.hasDoc(TeamWork))) return { list, counts, held };
+		const lists = stateRecord(top ? (await tx.doc(Work)).projects : (await tx.doc(TeamWork)).lists);
+		if (lists === undefined) return;
+
+		const key = top ? owner : list;
+		// A known local list does not get its own row until its first filing.
+		if (!Object.hasOwn(lists, key)) return { list, counts, held };
+		const items = stateRecord(stateRecord(lists[key])?.items);
+		if (items === undefined) return;
+		for (const [key, saved] of Object.entries(items)) {
+			const item = stateRecord(saved);
+			if (item === undefined) return;
+			const { id, state } = item;
+			if (!stateTime(id) || id === 0 || String(id) !== key) return;
+			if (state === "done" || state === "dropped") continue;
+			if (state !== "open" && state !== "in_progress" && state !== "waiting" && state !== "blocked") return;
+			counts[state]++;
+			if (watcher || state === "open") continue;
+			const holder = stateRecord(item.takenBy);
+			const agent = typeof holder?.agentId === "string" && /^[a-zA-Z0-9_-]+$/u.test(holder.agentId) &&
+				stateTime(holder.conversationId) && holder.conversationId > 0 ? holder.agentId : null;
+			held.push({ ref: { list, number: id }, state, agent });
+		}
+		return { list, counts, held: held.sort((a, b) => a.ref.number - b.ref.number) };
+	} catch {
+		return undefined;
+	}
+}
+
+export type TeamHandoffRow = { id: string; from: string; to: string; state: "open" | "blocked"; refs: WorkRef[] };
+
+type HasWorkRefIn = (tx: Tx, ref: Readonly<WorkRef>) => Promise<boolean>;
+type TeamHandoffReaders = TeamStateReaders & { topWatcherProofIn?: TeamWatcherProofIn };
+const teamStateId = /^t-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/**
+ * Dormant status read for the exact receiving lead and its positively classified peers. A missing hand-off singleton
+ * is empty; unknown watcher status is not. `hasRefIn` may check only work already available to read in tx. Neither
+ * read gives a hand-off or its text.
+ */
+export async function teamHandoffsIn(tx: Tx, conversationId: number, hasRefIn?: HasWorkRefIn, readers: TeamHandoffReaders = {}): Promise<TeamHandoffRow[] | undefined> {
+	const site = await provedTeamStateReceiverIn(tx, conversationId, readers.watcherProofIn);
+	if (site === undefined) return;
+	if (site.watcher) return [];
+	const { projectId, team, lead, entry } = site;
+	const receiver = entry.teams[team];
+	if (!teamStateId.test(team) || receiver?.id !== team || receiver.conversation !== conversationId) return;
+
+	// `doc` would create an absent singleton. Both reads must use the transaction, including its staged writes.
+	if (!await tx.hasDoc(Handoffs)) return [];
+	const handoffs = stateRecord((await tx.doc(Handoffs)).handoffs);
+	if (handoffs === undefined) return;
+
+	const peerIn = async (id: string) => {
+		try {
+			const top = id === projectId;
+			const peer = top ? (await tx.doc(Projects)).projects[projectId] : Object.hasOwn(entry.teams, id) ? entry.teams[id] : undefined;
+			if (peer === undefined || (!top && !teamStateId.test(id)) || peer.conversation === null) return false;
+			const chat = peer.conversation;
+			if (!stateChatId(chat)) return;
+			// Pause does not end a hand-off. Don't follow a replacement or infer the binding from a pin.
+			const standing = await wakeTargetIn(tx, chat, true);
+			if (standing.kind !== "lead" || standing.target.projectId !== projectId || standing.target.team !== id ||
+				standing.target.conversationId !== chat || standing.target.lead !== ("lead" in peer ? peer.lead : peer.orchestratorId) ||
+				!await tx.conversation(chat as unknown as ConversationId)) return false;
+			const classify = top ? readers.topWatcherProofIn : readers.watcherProofIn;
+			const proof = await classify?.(tx, { projectId, teamId: id, lead: standing.target.lead, conversationId: chat });
+			if (proof === "watcher" || proof === "non-watcher") return proof === "non-watcher";
+		} catch {
+			return undefined;
+		}
+	};
+	const peers = new Map<string, boolean>();
+	const readable = new Map<string, boolean>();
+	const knownRefs = new Map<string, boolean>();
+	const canShow = async (ref: WorkRef, key: string) => {
+		if (hasRefIn === undefined) return false;
+		let allowed = readable.get(ref.list);
+		if (allowed === undefined) {
+			const checked = await checkTeamWorkIn(tx, projectId, { kind: "agent", agentId: lead, conversationId }, "show", ref.list).catch(() => undefined);
+			// A saved list id is not a name or alias for some other list.
+			allowed = checked?.caller?.team === team && checked.caller.role === "lead" && checked.target.list === ref.list;
+			readable.set(ref.list, allowed);
+		}
+		if (!allowed) return false;
+		let known = knownRefs.get(key);
+		if (known === undefined) {
+			try { known = await hasRefIn(tx, { list: ref.list, number: ref.number }) === true; }
+			catch { known = false; }
+			knownRefs.set(key, known);
+		}
+		return known === true;
+	};
+	const rows: { row: TeamHandoffRow; createdAt: number }[] = [];
+	for (const [id, saved] of Object.entries(handoffs)) {
+		const handoff = stateRecord(saved);
+		if (handoff?.id !== id || !/^h[1-9][0-9]{0,14}$/u.test(id) || handoff.projectId !== projectId) continue;
+		const { from, to, state, createdAt, updatedAt, closedAt, refs } = handoff;
+		if (typeof from !== "string" || typeof to !== "string" || from === to || (state !== "open" && state !== "blocked") ||
+			!stateTime(createdAt) || !stateTime(updatedAt) || closedAt !== null || !Array.isArray(refs) ||
+			typeof handoff.title !== "string" || !Array.isArray(handoff.thread) || !handoff.thread.every((key: unknown) => typeof key === "string")) continue;
+		const peer = to === team && receiver.above === from ? from
+			: from === team && Object.hasOwn(entry.teams, to) && entry.teams[to]?.above === team ? to : undefined;
+		if (peer === undefined) continue;
+		const live = peers.get(peer) ?? await peerIn(peer);
+		if (live === undefined) return; // Unknown is not a proved empty or complete status list.
+		peers.set(peer, live);
+		if (!live) continue;
+
+		const shown = new Map<string, WorkRef>();
+		for (const value of refs) {
+			const ref = stateRecord(value);
+			if (typeof ref?.list !== "string" || !stateTime(ref.number) || ref.number === 0) continue;
+			const { list, number } = ref, key = JSON.stringify([list, number]);
+			if (!shown.has(key) && await canShow({ list, number }, key)) shown.set(key, { list, number });
+		}
+		rows.push({ row: { id, from, to, state, refs: [...shown.values()].sort((a, b) => a.list < b.list ? -1 : a.list > b.list ? 1 : a.number - b.number) }, createdAt });
+	}
+	return rows.sort((a, b) => a.createdAt - b.createdAt || Number(a.row.id.slice(1)) - Number(b.row.id.slice(1))).map(({ row }) => row);
 }
 
 // ---- Earlier conversations

@@ -18,9 +18,21 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText } from "../src/orchestrator.ts";
-import type { News } from "../src/projects.ts";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { CATCH_UP_ROOM, catchUp, formatLegacyTeamNews, NEWS_KEPT, packTeamCatchUp, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { type News, Projects } from "../src/projects.ts";
+import { type Report, Reports } from "../src/reports.ts";
+import { Agents, Library, type Meta } from "../src/state.ts";
+import { addTeamNews, isWatcher, pinTeamIn, putMember, putTeam, storedTeamIn, Teams, wireWatcher, type WorkRef } from "../src/teams.ts";
+import { type Handoff, Handoffs, recordTeamCallIn, TeamCallReceipts } from "../src/teamtool.ts";
+import { teamArrival } from "../src/teamwake.ts";
+import { TeamWork, resolveLocalWorkItemIn } from "../src/teamwork.ts";
+import { wakeTargetIn } from "../src/wakeadmission.ts";
+import { Wakes } from "../src/wakes.ts";
+import { Work, type WorkItem } from "../src/work.ts";
 import { EngineClient, exited, leaveOut, running, standInApp, stop, testKeychain } from "./patience.ts";
+import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, teamIn, top, withWakeStore } from "./wakefixtures.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -86,6 +98,915 @@ function step(name: string): void {
 	const crowd = { ...none, working: Array.from({ length: 33 }, (_, n) => ({ chat: n + 1, agent: "W", title: "T", since: at, limitUntil: null })) };
 	assert.match(stateText(crowd), /; and 3 more; sub_chats lists them\.\n/);
 	step("the state block says none for each empty part, and lists whole up to 30 entries");
+}
+
+// ---- Inert catch-up packing below the top, from already rendered rows (15.11)
+
+{
+	const id = "t-123";
+	const heading = `[pi² — what changed in team ${id} since your last input]`;
+	const more = (count: number) => `…and ${count} more, given at your next turn; reports and work list them now.`;
+	const overflowOne = "(and 1 older change not listed)";
+	const empty = { text: "", givenIds: [], overflowRepresented: false };
+	const row = (id: string, order: number, line = `- ${id}`, keep = false): TeamCatchUpLine =>
+		Object.freeze({ id, order, line, ...(keep ? { keep: true as const } : {}) });
+	assert.deepEqual(packTeamCatchUp(id, []), empty);
+	assert.deepEqual(packTeamCatchUp(id, [], { overflow: 0 }), empty);
+	for (const overflow of [-1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+		assert.deepEqual(packTeamCatchUp(id, [], { overflow }), empty, "not an authorized count of older changes");
+	}
+	assert.deepEqual(packTeamCatchUp(id, [], { overflow: 1 }), { text: `${heading}\n${overflowOne}`, givenIds: [], overflowRepresented: true });
+	const longId = id + "x".repeat(CATCH_UP_ROOM - heading.length - overflowOne.length - 1);
+	assert.deepEqual(packTeamCatchUp(longId, [row("pending", 1)], { overflow: 1 }), {
+		text: `[pi² — what changed in team ${longId} since your last input]\n${overflowOne}`, givenIds: [], overflowRepresented: true,
+	});
+	const longer = longId + "x";
+	assert.deepEqual(packTeamCatchUp(longer, [], { overflow: 1 }), empty, "a footer that does not fit is not represented");
+	const small = row("small", 1);
+	assert.deepEqual(packTeamCatchUp(longer, [small], { overflow: 1 }), {
+		text: `[pi² — what changed in team ${longer} since your last input]\n${small.line}`, givenIds: [small.id], overflowRepresented: false,
+	});
+	assert.deepEqual(packTeamCatchUp("x".repeat(CATCH_UP_ROOM), [small], { overflow: 1 }), empty);
+	step("team catch-up has no empty heading and reports overflow only when its supplied count appears");
+
+	const first = row("first", 1, "- café");
+	const emojiRoom = CATCH_UP_ROOM - heading.length - first.line.length - 2;
+	const unicode = row("unicode", 2, "- " + "🐙".repeat(Math.floor((emojiRoom - 2) / 2)) + "é".repeat(emojiRoom % 2));
+	const full = packTeamCatchUp(id, [first, unicode]);
+	assert.deepEqual(full, { text: `${heading}\n${unicode.line}\n${first.line}`, givenIds: [unicode.id, first.id], overflowRepresented: false });
+	assert.equal(full.text.length, CATCH_UP_ROOM, "the full budget includes heading and separators in UTF-16 units");
+	assert.deepEqual(packTeamCatchUp(id, [first, row(unicode.id, unicode.order, unicode.line + "é")]), {
+		text: `${heading}\n${first.line}\n${more(1)}`, givenIds: [first.id], overflowRepresented: false,
+	}, "one code unit over: never split a row to make room for the footer");
+
+	const oversized = row("oversized", 99, "x".repeat(CATCH_UP_ROOM));
+	assert.deepEqual(packTeamCatchUp(id, [oversized]), empty, "an oversized row is not given or dropped");
+	const edgeRoom = CATCH_UP_ROOM - heading.length - overflowOne.length - more(9).length - 3;
+	const edge = row("edge", 1, "x".repeat(edgeRoom));
+	const nine = Array.from({ length: 9 }, (_, n) => row(`pending-${n}`, 2 + n, oversized.line));
+	const partial = packTeamCatchUp(id, [...nine, edge], { overflow: 1 });
+	assert.deepEqual(partial, { text: `${heading}\n${edge.line}\n${overflowOne}\n${more(9)}`, givenIds: [edge.id], overflowRepresented: true });
+	assert.equal(partial.text.length, CATCH_UP_ROOM, "use the actual remainder count, not the two-digit candidate count");
+	const many = Array.from({ length: NEWS_KEPT + 1 }, (_, n) => row(`t${n + 1}`, n));
+	assert.deepEqual(packTeamCatchUp(id, many), {
+		text: [heading, ...many.toReversed().map((row) => row.line)].join("\n"),
+		givenIds: many.toReversed().map((row) => row.id), overflowRepresented: false,
+	}, "the packer does not apply a retention limit or invent an overflow count");
+	step("team catch-up fits whole Unicode rows at the exact limit and counts only the eligible remainder");
+
+	const keep = row("keep", 0, "- The person wrote in conversation 14.", true);
+	const keepTie = row("keep-tie", 0, "- The person wrote in conversation 15.", true);
+	const newerKeep = row("keep-next", 1, "- The person wrote in conversation 16.", true);
+	const ordinary = row("ordinary", 2), ordinaryTie = row("ordinary-tie", 2), oldest = row("oldest", 1);
+	const report = row("m9", 3, "- Team t-999 reported on h12.");
+	const reportTie = row("m10", 3, "- Team t-999 reported on h13.");
+	const reportLater = row("m11", 4, "- Team t-999 reported on h14.");
+	const news = Object.freeze([newerKeep, ordinary, keep, oldest, keepTie, ordinaryTie]);
+	const reports = Object.freeze([reportLater, report, reportTie]);
+	const ordered = [keep, keepTie, newerKeep, report, reportTie, reportLater, ordinaryTie, ordinary, oldest];
+	assert.deepEqual(packTeamCatchUp(id, news, { deferredReports: reports }), {
+		text: [heading, ...ordered.map((row) => row.line)].join("\n"), givenIds: ordered.map((row) => row.id), overflowRepresented: false,
+	});
+
+	const keepRoom = CATCH_UP_ROOM - [heading, "", more(2)].join("\n").length;
+	const largeKeep = row("large-keep", 0, "x".repeat(keepRoom), true);
+	const competing = row("competing", 2, "- " + "x".repeat(100));
+	const crowded = [competing, newerKeep, largeKeep];
+	const priority = packTeamCatchUp(id, crowded);
+	assert.deepEqual(priority, { text: `${heading}\n${largeKeep.line}\n${more(2)}`, givenIds: [largeKeep.id], overflowRepresented: false });
+	assert.deepEqual(packTeamCatchUp(id, crowded.filter((row) => !priority.givenIds.includes(row.id))), {
+		text: `${heading}\n${newerKeep.line}\n${competing.line}`, givenIds: [newerKeep.id, competing.id], overflowRepresented: false,
+	}, "unrepresented rows remain available to pack next time");
+	const blockedKeep = row("blocked-keep", 0, oversized.line, true);
+	const blockedReport = row("blocked-report", 3, oversized.line);
+	const pendingNews = [ordinary, newerKeep, blockedKeep];
+	const pendingReports = [reportLater, report, blockedReport];
+	const packed = packTeamCatchUp(id, pendingNews, { deferredReports: pendingReports, overflow: 20 });
+	assert.deepEqual(packed, {
+		text: `${heading}\n${report.line}\n${ordinary.line}\n(and 20 older changes not listed)\n${more(4)}`,
+		givenIds: [report.id, ordinary.id], overflowRepresented: true,
+	}, "a deferred keep or report blocks later rows of its own kind, not unrelated ordinary news");
+	const remaining = [...pendingNews, ...pendingReports].filter((row) => !packed.givenIds.includes(row.id));
+	assert.deepEqual(remaining.map((row) => row.id), [newerKeep.id, blockedKeep.id, reportLater.id, blockedReport.id]);
+	step("team catch-up orders keeps and reports oldest first, ordinary news newest first, and never skips ahead of a deferred report");
+}
+
+// ---- Inert formatting of eligible legacy team news (15.11, last column)
+
+{
+	const teamId = "t-123";
+	const heading = "[pi² — what changed in team t-123 since your last input]";
+	const unread = (): never => assert.fail("private news field was read");
+	const legacy = (kind: News["kind"], id = "t1", at = 1, keep = false): News => Object.freeze({
+		id, at, kind, ...(keep ? { keep: true as const } : {}),
+		get text(): string { return unread(); },
+		get ref(): string { return unread(); },
+	});
+	const pack = (row: News, resolved?: ResolvedLegacyTeamNewsId) => {
+		const line = formatLegacyTeamNews(row, resolved);
+		return packTeamCatchUp(teamId, line === undefined ? [] : [line]);
+	};
+	const expected = (line: string) => ({ text: `${heading}\n- ${line}`, givenIds: ["t1"], overflowRepresented: false });
+	const local = "pi2:t-12345678-1234-1234-1234-123456789abc";
+	const cases = [
+		[{ kind: "report", number: 14 }, "A report was recorded.", "A report was recorded (14)."],
+		[{ kind: "message", number: 15 }, "A message was placed.", "A message was placed (15)."],
+		[{ kind: "change", number: 16 }, "A setting changed.", "A setting changed (change:16)."],
+		[{ kind: "work", list: local, number: 17 }, "Work changed.", "Work changed (pi2:t-12345678-1234-1234-1234-123456789abc #17)."],
+		[{ kind: "limit", number: 18 }, "A project limit was reached or answered.", "A project limit was reached or answered (n18)."],
+		[{ kind: "need", number: 19 }, "An item under Needs you changed.", "An item under Needs you changed (n19)."],
+		[{ kind: "team", target: "message", number: 20 }, "There was team news.", "There was team news (m20)."],
+		[{ kind: "team", target: "proposal", number: 21 }, "There was team news.", "There was team news (q21)."],
+	] as const satisfies readonly (readonly [ResolvedLegacyTeamNewsId, string, string])[];
+	for (const [resolved, noRef, withRef] of cases) {
+		const row = legacy(resolved.kind);
+		assert.deepEqual(pack(row), expected(noRef));
+		assert.deepEqual(pack(row, resolved), expected(withRef));
+		for (const bad of ["001", "1\n", "1\u0000", "1\u202e", "1e2", 0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+			assert.deepEqual(pack(row, { ...resolved, number: bad as number }), expected(noRef));
+		}
+	}
+	assert.deepEqual(pack(legacy("report"), { kind: "report", number: Number.MAX_SAFE_INTEGER }), expected("A report was recorded (9007199254740991)."));
+	assert.deepEqual(pack(legacy("need"), { kind: "limit", number: 19 }), expected("An item under Needs you changed."), "a proof for a different kind supplies no id");
+	assert.deepEqual(pack(legacy("team"), { kind: "team", target: "handoff", number: 12 } as unknown as ResolvedLegacyTeamNewsId), expected("There was team news."));
+	const work = legacy("work");
+	assert.deepEqual(pack(work, { kind: "work", list: "pi2:p-12345678-1234-1234-1234-123456789abc", number: 12 }), expected("Work changed (pi2:p-12345678-1234-1234-1234-123456789abc #12)."));
+	assert.deepEqual(pack(work, { kind: "work", list: "gh:Octo/Repo-1.2_ok", number: 12 }), expected("Work changed (gh:Octo/Repo-1.2_ok #12)."));
+	for (const list of [
+		"pi2:t-123", "pi2:P-12345678-1234-1234-1234-123456789abc", "acme/pixel",
+		"gh:acme/..", "gh:acme/extra/pixel", "gh:acme/" + "r".repeat(101), "gh:acme/pixel #99", "gh:ac--me/pixel",
+		...["\u0000", "\n", "\r", "\t", "\x1b", "\u2028", "\u2029", "\u202e", " "].map((control) => `gh:acme/pixel${control}`),
+	]) {
+		assert.deepEqual(pack(work, { kind: "work", list, number: 12 }), expected("Work changed."));
+	}
+	step("legacy team news packs the exact seven lines, and only includes a canonical id of the proved kind");
+
+	const empty = { text: "", givenIds: [], overflowRepresented: false };
+	for (const kind of ["unknown", "toString", "__proto__"]) assert.deepEqual(pack(legacy(kind as News["kind"])), empty);
+	const resolved = { kind: "need", number: 19 } as const;
+	const withSource = (source: unknown) => Object.freeze({ id: "t2", at: 2, kind: "need" as const, source,
+		get text(): string { return unread(); }, get ref(): string { return unread(); },
+	}) as News;
+	for (const source of [undefined, null, false, "malformed", {}, { kind: "need", eventKey: "private", needId: "n19" }]) {
+		assert.deepEqual(pack(withSource(source), resolved), empty, "a source field is never treated as legacy");
+	}
+	const sourced = Object.freeze({ id: "t2", at: 2, kind: "need" as const,
+		get source(): never { return unread(); }, get text(): string { return unread(); }, get ref(): string { return unread(); },
+	});
+	assert.deepEqual(pack(sourced, resolved), empty, "do not even evaluate the source field");
+
+	// Stand in for the future selection step: an unresolved/hidden row does not enter the formatter at all.
+	const visible = legacy("message", "t3", 0, true);
+	const queued = [legacy("report", "t4", 4), visible, withSource(null), legacy("need")];
+	const selected = queued.filter((row) => row.id !== "t4");
+	const rows = selected.flatMap((row) => {
+		const line = formatLegacyTeamNews(row);
+		return line === undefined ? [] : [line];
+	});
+	assert.deepEqual(packTeamCatchUp(teamId, rows), {
+		text: `${heading}\n- A message was placed.\n- An item under Needs you changed.`, givenIds: ["t3", "t1"], overflowRepresented: false,
+	}, "only selected eligible rows reach packing; even a visible row with no id can be represented");
+	step("legacy team news excludes unknown, sourced and caller-filtered rows without reading or exposing private fields");
+}
+
+// ---- The dormant team state reads, from SQLite without an engine or model
+
+await withWakeStore(async ({ commit, preview }) => {
+	const chat = await commit(async (tx) => Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id));
+	const nonWatcher = { watcherProofIn: async () => "non-watcher" as const };
+	await commit(async (tx) => {
+		assert.equal(await teamWorkIn(tx, chat, nonWatcher), undefined);
+		assert.equal(await teamHandoffsIn(tx, chat, undefined, nonWatcher), undefined);
+		assert.deepEqual([await tx.hasDoc(Library), await tx.hasDoc(Projects), await tx.hasDoc(Teams), await tx.hasDoc(Agents),
+			await tx.hasDoc(Handoffs), await tx.hasDoc(Work), await tx.hasDoc(TeamWork)], Array(7).fill(false), "a cold read creates no singleton");
+	});
+	const leads = await commit(projectIn);
+	await commit((tx) => teamIn(tx, leads));
+	await preview();
+	await commit(async (tx) => {
+		(await tx.doc(Handoffs)).handoffs.h1 = { id: "h1", projectId, from: projectId, to: team, title: "Private hand-off",
+			state: "open", refs: [], thread: [], createdAt: 1, updatedAt: 1, closedAt: null };
+	});
+	await commit(async (tx) => {
+		assert.equal(await isWatcher(team, tx), false, "the unwired legacy predicate is not proof");
+		assert.equal(await teamWorkIn(tx, leads.current), undefined);
+		assert.equal(await teamHandoffsIn(tx, leads.current), undefined);
+		const unknown = { watcherProofIn: async () => undefined };
+		assert.equal(await teamWorkIn(tx, leads.current, unknown), undefined);
+		assert.equal(await teamHandoffsIn(tx, leads.current, undefined, unknown), undefined);
+		assert.equal((await teamWorkIn(tx, leads.current, nonWatcher))?.list, `pi2:${team}`, "explicit proof works without the legacy classifier");
+	});
+});
+step("the dormant work and hand-off reads fail closed on cold storage and unwired watcher proof");
+
+let watcher: string | undefined;
+let readWatcherEvidence = false;
+const WatcherEvidence = defineDoc<{ watcher: boolean }>({
+	kind: "test.watcher-evidence", scope: "session", version: 1, initial: () => ({ watcher: false }), checkpointWhen: () => true,
+});
+wireWatcher(async (id, tx) => {
+	assert.ok(tx);
+	return readWatcherEvidence ? (await tx.doc(WatcherEvidence)).watcher : watcher === id;
+});
+
+{
+	const cid = (id: number) => id as unknown as ConversationId;
+	const worker = "test-worker", sibling = "test-sibling", foreign = "p-foreign";
+	const title = "DO NOT SHOW: worker title or display name";
+	const when = 1_000;
+	const held = defineTask({ name: "test.working-row", version: 1, initial: () => ({ phase: "held" as const }),
+		phases: { held: async () => assert.fail("the fixture task is not registered") }, abort: async () => assert.fail("the fixture never schedules a task") });
+	const makeBusy = async (tx: Tx, id: number) => {
+		const taskId = await tx.createTask(held, null, { ownership: { kind: "conversation" }, conversationId: cid(id) });
+		(await tx.doc(LiveDoc, cid(id))).run = { taskId, inputs: [], turns: 0 };
+	};
+	await withWakeStore(async ({ commit, preview, read }) => {
+		const leads = await commit(projectIn);
+		const { root, current, earlier, other } = leads;
+		await commit(async (tx) => { await teamIn(tx, leads); await putTeam(tx, otherTeamFixture(leads)); });
+		const rows = (id = current) => commit((tx) => teamWorkingIn(tx, id));
+		assert.equal(await rows(), undefined, "preview off grants no standing");
+		await preview();
+
+		const { limit, idle, first, same, bulk } = await commit(async (tx) => {
+			const { agents } = await tx.doc(Agents);
+			const projects = (await tx.doc(Projects)).projects;
+			projects[foreign] = { ...projects[projectId]!, id: foreign, name: "Unrelated", conversation: null, earlier: [] };
+			agents[worker] = { ...agents[lead]!, id: worker, name: title };
+			agents[sibling] = { ...agents[worker]!, id: sibling };
+			await putMember(tx, projectId, worker, team);
+			await putMember(tx, projectId, sibling, otherTeam);
+			const { conversations } = await tx.doc(Library);
+			const make = async (fields: Partial<Meta> = {}, pin: string | null = team, busy = true) => {
+				const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+				conversations[id] = { title, agentId: worker, projectId, access: "ask", createdAt: 50, updatedAt: when, ...fields };
+				if (pin !== null) await pinTeamIn(tx, projectId, id, { teamId: pin });
+				if (busy) await makeBusy(tx, id);
+				return id;
+			};
+			// Even many lower ids in another team cannot crowd out an eligible row; the reader does not cap the list.
+			for (let n = 0; n < 32; n++) await make({ agentId: sibling, createdAt: 0 }, otherTeam);
+			for (const id of [root, current, earlier, other]) await makeBusy(tx, id);
+			await make({ agentId: lead }); // Another conversation of the receiving lead is not a worker.
+			await make({ agentId: top });
+			await make({ agentId: otherLead });
+			await make({ agentId: sibling }); // Pin and current membership disagree, in both directions.
+			await make({}, otherTeam);
+			await make({}, null); // A membership alone is not a placement.
+			await make({ projectId: foreign });
+			await make({ agentId: "missing-agent" });
+			await make({ deleted: true });
+			await make({ archivedAt: 2 });
+			await make({ parent: 9_999_999 });
+			const noTask = await make({}, team, false);
+			(await tx.doc(LiveDoc, cid(noTask))).run = { taskId: "missing" as never, inputs: [], turns: 0 };
+			const idle = await make({}, team, false);
+			const limit = await make({ createdAt: 90 });
+			(await tx.doc(LiveDoc, cid(limit))).generation = { attempt: 1, retry: { at: 2_000, error: "429: " + title } };
+			const first = await make({ createdAt: 10, parent: earlier });
+			(await tx.doc(LiveDoc, cid(first))).generation = { attempt: 1, retry: { at: 2_000, error: "connection lost" } };
+			const same = await make({ createdAt: 10 });
+			const bulk = [];
+			for (let n = 0; n < 30; n++) bulk.push(await make());
+			(await tx.doc(Wakes)).held[current] = { why: "stopped", since: when };
+			await addTeamNews(tx, team, { kind: "change", text: title, ref: team });
+			return { limit, idle, first, same, bulk };
+		});
+		const expected = [first, same, ...bulk, limit].map((conversation) => ({ conversation, agent: worker, since: when, limitUntil: conversation === limit ? 2_000 : null }));
+		const writes: string[] = [];
+		const observed = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map((change) => change.type)), end: () => {} });
+		try {
+			const result = await rows();
+			assert.deepEqual(result, expected, "ordered by creation time then id, with the full filtered count");
+			assert.ok(!JSON.stringify(result).includes(title));
+			assert.deepEqual(await rows(), expected);
+			assert.deepEqual(writes, [], "reading does not append entries, create documents, or consume anything");
+		} finally { observed.detach(); }
+		assert.equal(await rows(root), undefined, "unchanged top path");
+		assert.equal(await rows(9_999_999), undefined, "missing durable conversation");
+		assert.equal(await rows(idle), undefined, "an ordinary worker is not the receiving lead");
+		assert.equal(await rows(earlier), undefined, "a former lead conversation cannot read even when a wake would follow it");
+		assert.deepEqual(await commit((tx) => wakeTargetIn(tx, earlier)), { kind: "lead", target: { projectId, team, lead, conversationId: current } });
+		watcher = team;
+		assert.deepEqual(await rows(), [], "a watcher never gets worker details or counts");
+		watcher = undefined;
+
+		await commit(async (tx) => {
+			const { conversations } = await tx.doc(Library);
+			conversations[current]!.projectId = foreign;
+			assert.equal(await teamWorkingIn(tx, current), undefined, "the receiver's project must still agree in the transaction");
+			conversations[current]!.projectId = projectId;
+			conversations[current]!.agentId = worker;
+			assert.equal(await teamWorkingIn(tx, current), undefined, "a pin does not replace the lead's standing");
+			conversations[current]!.agentId = lead;
+			const record = (await storedTeamIn(tx, team))!;
+			await putTeam(tx, { ...record, paused: { at: when, by: "person" } });
+			assert.equal(await teamWorkingIn(tx, current), undefined);
+			await putTeam(tx, record);
+			const live = await tx.doc(LiveDoc, cid(limit));
+			delete live.run;
+			assert.equal((await teamWorkingIn(tx, current))?.some((row) => row.conversation === limit), false, "stopping the run wins over a leftover retry");
+		});
+
+		const fresh = await commit(async (tx) => {
+			const next = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			const { conversations } = await tx.doc(Library);
+			conversations[next] = { ...conversations[current]!, freshFrom: current };
+			await pinTeamIn(tx, projectId, next, { teamId: team });
+			// Persist the same lineage change as Start Fresh, without scheduling anything in this harness.
+			await putTeam(tx, teamFixture(leads, { conversation: next, earlier: [earlier, current] }));
+			return next;
+		});
+		assert.equal(await rows(current), undefined);
+		assert.deepEqual(await rows(fresh), expected.slice(0, -1), "a still-working child of an earlier lead is not itself earlier");
+		await commit(async (tx) => {
+			(await tx.doc(Teams)).preview!.on = false;
+			assert.equal(await teamWorkingIn(tx, fresh), undefined, "the check sees preview changes in the same transaction");
+		});
+	});
+	step("the dormant lead working read scopes committed runs, hides watcher detail, and never follows a stale receiver");
+}
+
+{
+	const worker = "test-worker", sibling = "test-sibling", foreign = "p-foreign";
+	const privateText = "DO NOT SHOW: report body, worker name, title, or task label";
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		const leads = await commit(projectIn);
+		const { root, current, earlier, other } = leads;
+		await commit(async (tx) => { await teamIn(tx, leads); await putTeam(tx, otherTeamFixture(leads)); });
+		const rows = (id = current) => commit((tx) => teamReportsIn(tx, id));
+		assert.equal(await rows(), undefined, "the preview is required");
+		await preview();
+		assert.deepEqual(await rows(), [], "no reports yields no rows");
+
+		const { currentChild, earlierChild, archived, otherChild, receipt } = await commit(async (tx) => {
+			const { projects } = await tx.doc(Projects);
+			projects[foreign] = { ...projects[projectId]!, id: foreign, conversation: null, earlier: [] };
+			const { agents } = await tx.doc(Agents);
+			agents[worker] = { ...agents[lead]!, id: worker, name: privateText };
+			agents[sibling] = { ...agents[worker]!, id: sibling };
+			await putMember(tx, projectId, worker, team);
+			await putMember(tx, projectId, sibling, otherTeam);
+			const { conversations } = await tx.doc(Library);
+			const make = async (parent: number | undefined, fields: Partial<Meta> = {}, pin: string | null = team) => {
+				const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+				conversations[id] = { title: privateText, agentId: worker, projectId, access: "ask", createdAt: 1, updatedAt: 1, ...(parent === undefined ? {} : { parent }), ...fields };
+				if (pin !== null) await pinTeamIn(tx, projectId, id, { teamId: pin });
+				return id;
+			};
+			const currentChild = await make(current), earlierChild = await make(earlier), archived = await make(current, { archivedAt: 2 });
+			const otherChild = await make(other, { agentId: sibling }, otherTeam);
+			const reports: Report[] = [];
+			let nextSubmission = 100;
+			const add = (conversationId: number, fields: Partial<Report> = {}) => {
+				const report: Report = { submissionId: ++nextSubmission, conversationId, agentId: worker, title: privateText,
+					team, batch: null, work: 41, ended: { at: 20, outcome: "failed" }, delivered: null, ...fields };
+				reports.push(report);
+				return report;
+			};
+			add(earlierChild);
+			const pending = { key: "private-wake", kind: "subchat", ref: String(currentChild), label: privateText,
+				ended: "failed", text: privateText, at: 20, report: nextSubmission + 1 } as const;
+			const receipt = add(currentChild, { pending });
+			add(currentChild, { ended: { at: 10, outcome: "answered" } }); // Another run, not a duplicate.
+			reports.push({ ...receipt });
+			add(archived, { ended: { at: 25, outcome: "stopped" } }); // Archiving a stopped child need not give its report.
+			for (let at = 30; at < 60; at++) add(currentChild, { ended: { at, outcome: "answered" } });
+			for (const by of ["wake", "wait", "read"] as const) {
+				const given = add(currentChild, { delivered: { by, at: 22, conversationId: current } });
+				reports.push({ ...given, delivered: null });
+			}
+			add(currentChild, { ended: null });
+			delete add(currentChild).team; // A flat report has no stored team field.
+			add(currentChild, { team: otherTeam });
+			add(currentChild, { agentId: sibling });
+			add(otherChild, { team: otherTeam, agentId: sibling });
+			add(await make(other)); // Same pin and worker, but a sibling lead owns the parent.
+			add(await make(root));
+			add(await make(await make(current))); // A nested sub-chat does not belong directly to the lead.
+			add(await make(undefined));
+			add(await make(current, {}, null));
+			add(await make(current, {}, otherTeam));
+			add(await make(current, { projectId: foreign }));
+			add(await make(current, { deleted: true }));
+			add(await make(current, { agentId: lead }), { agentId: lead });
+			add(9_999_999);
+			const doc = await tx.doc(Reports);
+			doc.projects[projectId] = reports;
+			doc.projects[foreign] = [{ ...receipt, submissionId: ++nextSubmission }];
+			(await tx.doc(Wakes)).arrived[current] = [pending];
+			await addTeamNews(tx, team, { kind: "report", text: privateText, ref: String(currentChild) });
+			return { currentChild, earlierChild, archived, otherChild, receipt: receipt.submissionId };
+		});
+		const expected = [
+			{ conversation: currentChild, at: 10, outcome: "answered" },
+			{ conversation: currentChild, at: 20, outcome: "failed" },
+			{ conversation: earlierChild, at: 20, outcome: "failed" },
+			{ conversation: archived, at: 25, outcome: "stopped" },
+			...Array.from({ length: 30 }, (_, i) => ({ conversation: currentChild, at: 30 + i, outcome: "answered" })),
+		];
+		const writes: string[] = [];
+		const observed = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map((change) => change.type)), end: () => {} });
+		try {
+			assert.deepEqual(await rows(), expected, "only ordered status fields, with no cap or duplicate runs");
+			assert.deepEqual(await rows(), expected, "reading leaves the same rows unread");
+			assert.deepEqual(await rows(other), [{ conversation: otherChild, at: 20, outcome: "failed" }]);
+			assert.equal(await rows(root), undefined);
+			assert.equal(await rows(earlier), undefined);
+			assert.equal(await rows(currentChild), undefined);
+			assert.equal(await rows(9_999_999), undefined);
+			watcher = team;
+			assert.deepEqual(await rows(), [], "a watcher gets no rows or count");
+			assert.deepEqual(writes, [], "no entries, deliveries, receipts, wakes, or news changed");
+		} finally {
+			watcher = undefined;
+			observed.detach();
+		}
+		await restart();
+		assert.deepEqual(await rows(), expected, "unread status persists across reopen");
+
+		const fresh = await commit(async (tx) => {
+			const fresh = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			const { conversations } = await tx.doc(Library);
+			conversations[fresh] = { ...conversations[current]!, freshFrom: current };
+			await putTeam(tx, teamFixture(leads, { conversation: fresh, earlier: [earlier, current] }));
+			return fresh;
+		});
+		assert.equal(await rows(current), undefined, "no forwarding a stale receiver");
+		assert.deepEqual(await rows(fresh), expected, "the new current conversation inherits the team's earlier parents");
+		await commit(async (tx) => {
+			const report = (await tx.doc(Reports)).projects[projectId]!.find((row) => row.submissionId === receipt)!;
+			report.delivered = { by: "read", at: 99, conversationId: fresh };
+			assert.deepEqual(await teamReportsIn(tx, fresh), expected.filter((row) => row.at !== 20 || row.conversation !== currentChild));
+			// Loss of the earlier parent proof hides only its reports, even if the child is still pinned here.
+			(await tx.doc(Library)).conversations[earlier]!.projectId = foreign;
+			assert.deepEqual(await teamReportsIn(tx, fresh), expected.filter((row) => row.at !== 20));
+			await putMember(tx, projectId, worker, otherTeam);
+			assert.deepEqual(await teamReportsIn(tx, fresh), [], "a moved worker no longer has scope here");
+			assert.deepEqual(await teamReportsIn(tx, other), [{ conversation: otherChild, at: 20, outcome: "failed" }], "a move does not retarget reports");
+			assert.equal((await tx.doc(Reports)).projects[projectId]!.find((row) => row.conversationId === earlierChild)!.delivered, null);
+			(await tx.doc(Teams)).preview!.on = false;
+			assert.equal(await teamReportsIn(tx, fresh), undefined);
+		});
+	});
+	step("the dormant lead report read gives only own unread status, without delivering it or retargeting it");
+}
+
+{
+	const privateText = "DO NOT SHOW: hand-off title, message, or other private words";
+	const own = `pi2:${team}`, childList = `pi2:${otherTeam}`, topList = `pi2:${projectId}`;
+	const extraTeam = (n: number) => `t-00000000-0000-0000-0000-00000000000${n}`;
+	const [sibling, grandchild, removed, unknown] = [3, 4, 5, 6].map(extraTeam) as [string, string, string, string];
+	const held = defineTask({ name: "test.handoff-state", version: 1, initial: () => ({ phase: "held" as const }),
+		phases: { held: async () => assert.fail("the fixture task is not registered") }, abort: async () => assert.fail("the fixture never schedules a task") });
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		const leads = await commit(projectIn);
+		const { root, earlier, current, other } = leads;
+		await commit(async (tx) => {
+			await teamIn(tx, leads);
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team });
+			const { agents } = await tx.doc(Agents);
+			for (const [id, above] of [[sibling, projectId], [grandchild, otherTeam], [removed, team]] as const) {
+				const peer = `lead-${id}`;
+				agents[peer] = { ...agents[lead]!, id: peer };
+				await putTeam(tx, teamFixture(leads, { id, above, lead: peer, conversation: null, earlier: [], ...(id === removed ? { removedAt: 1 } : {}) }));
+			}
+		});
+		let unknownPeer: string | undefined;
+		const readersFor = (tx: Tx): NonNullable<Parameters<typeof teamHandoffsIn>[3]> => ({
+			watcherProofIn: async (original, site) => {
+				if (original !== tx || site.projectId !== projectId || !await original.hasDoc(Teams)) return;
+				const row = (await original.doc(Teams)).projects[projectId]!.teams[site.teamId];
+				if (row?.lead !== site.lead || row?.conversation !== site.conversationId || unknownPeer === site.teamId) return;
+				return watcher === site.teamId ? "watcher" : "non-watcher";
+			},
+			topWatcherProofIn: async (original, site) => {
+				if (original !== tx || site.projectId !== projectId || site.teamId !== projectId || site.lead !== top || site.conversationId !== root) return;
+				return watcher === projectId ? "watcher" : "non-watcher";
+			},
+		});
+		const status = (id = current) => commit((tx) => teamHandoffsIn(tx, id, undefined, readersFor(tx)));
+		assert.equal(await status(), undefined, "preview off grants no standing");
+		await preview();
+		assert.deepEqual(await status(), []);
+		const saved = () => read().snapshot(Handoffs, BACKGROUND_CONTEXT);
+		assert.equal(await saved(), undefined, "the empty read does not create pi2.handoffs");
+
+		const staged: TeamHandoffRow = { id: "h1", from: projectId, to: team, state: "blocked", refs: [] };
+		const rollback = new Error("roll back the first hand-off");
+		await assert.rejects(commit(async (tx) => {
+			(await tx.doc(Handoffs)).handoffs[staged.id] = { ...staged, projectId, title: privateText, thread: [], createdAt: 1, updatedAt: 1, closedAt: null };
+			assert.deepEqual(await teamHandoffsIn(tx, current, undefined, readersFor(tx)), [staged], "the read sees the hand-off before its first commit");
+			throw rollback;
+		}), rollback);
+		assert.deepEqual(await status(), [], "the rolled-back hand-off is no longer visible");
+		assert.equal(await saved(), undefined, "the rollback leaves no singleton behind");
+
+		const probes: WorkRef[] = [];
+		const hasRef = async (tx: Tx, ref: Readonly<WorkRef>) => {
+			probes.push(ref);
+			assert.ok(ref.list === own || ref.list === childList, "never look up a hidden, foreign, or retired list");
+			return await tx.hasDoc(TeamWork) && await resolveLocalWorkItemIn(tx, ref) !== undefined;
+		};
+		const rowsIn = (tx: Tx, id = current) => teamHandoffsIn(tx, id, hasRef, readersFor(tx));
+		const rows = (id = current) => commit((tx) => rowsIn(tx, id));
+		const task = await commit(async (tx) => {
+			const task = await tx.createTask(held, null, { ownership: { kind: "conversation" }, conversationId: root as unknown as ConversationId });
+			const receipt = await recordTeamCallIn(tx, task, { kind: "message", projectId, from: { team: projectId, agentId: top, conversationId: root, callId: "opener" },
+				to: team, text: privateText, refs: [{ list: topList, number: 1 }] }, () => privateText, 20);
+			const doc = await tx.doc(Handoffs);
+			(await tx.doc(Wakes)).arrived[current] = [{ ...teamArrival(doc.messages[receipt.message]!), at: 20 }];
+			await addTeamNews(tx, team, { kind: "team", text: privateText, ref: "h1" });
+			const { lists } = await tx.doc(TeamWork);
+			for (const list of [own, childList, `pi2:${sibling}`, `pi2:${removed}`]) {
+				const item = (id: number) => ({ id, title: privateText, text: privateText, state: "open" as const, tier: null, takenBy: null, notes: [], result: null,
+					filedBy: { kind: "person" as const }, createdAt: 1, updatedAt: 1, closedAt: null });
+				lists[list] = { items: { 1: item(1), 2: item(2) }, next: 3 };
+			}
+			const add = (n: number, fields: Partial<Handoff> = {}) => {
+				const id = `h${n}`;
+				return doc.handoffs[id] = { id, projectId, from: team, to: otherTeam, title: privateText, state: "open", refs: [],
+					thread: [`m${n + 1}`], createdAt: 30, updatedAt: 31, closedAt: null, ...fields };
+			};
+			// Insert newest first, including two ids whose lexical and numeric order differ.
+			for (let n = 73; n >= 40; n--) add(n, { createdAt: 30 + n, updatedAt: 31 + n });
+			add(10, { createdAt: 10, state: "blocked", refs: [
+				{ list: childList, number: 1 }, { list: own, number: 2 }, { list: own, number: 1 }, { list: own, number: 1 }, { list: own, number: 3 },
+				{ list: `pi2:${sibling}`, number: 1 }, { list: `pi2:${removed}`, number: 1 }, { list: "pi2:p-foreign", number: 1 },
+				{ list: childList, number: 0 }, { list: childList, number: 1.5 }, { list: privateText, number: 1 },
+			] });
+			Object.assign(doc.handoffs.h10!.refs[0]!, { title: privateText });
+			add(9, { createdAt: 10 });
+			add(100, { from: sibling, to: team });
+			add(101, { to: grandchild });
+			add(102, { from: otherTeam, to: grandchild });
+			add(103, { to: removed });
+			add(104, { to: unknown });
+			add(105, { projectId: "p-foreign" });
+			add(106, { state: "ended", closedAt: 30 });
+			add(107, { state: "done", closedAt: 30 });
+			add(108, { id: "h9" });
+			add(109, { to: team });
+			add(110, { closedAt: 30 });
+			add(111, { createdAt: -1 });
+			add(112);
+			Object.assign(doc.handoffs.h112!, { refs: privateText });
+			doc.next = 114;
+			return task;
+		});
+		const expected: TeamHandoffRow[] = [
+			{ id: "h9", from: team, to: otherTeam, state: "open", refs: [] },
+			{ id: "h10", from: team, to: otherTeam, state: "blocked", refs: [{ list: own, number: 1 }, { list: own, number: 2 }, { list: childList, number: 1 }] },
+			{ id: "h1", from: projectId, to: team, state: "open", refs: [] },
+			...Array.from({ length: 34 }, (_, i): TeamHandoffRow => ({ id: `h${40 + i}`, from: team, to: otherTeam, state: "open", refs: [] })),
+		];
+		const watches = () => read().snapshot(Wakes, BACKGROUND_CONTEXT);
+		const receipt = () => read().snapshot(TeamCallReceipts, task, BACKGROUND_CONTEXT);
+		const before = await Promise.all([saved(), watches(), receipt()]);
+		const writes: string[] = [];
+		const observer = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map(({ type }) => type)), end: () => {} });
+		try {
+			assert.deepEqual(await rows(), expected, "exact projection with no title, body, nested extra fields, or cap");
+			assert.deepEqual(probes, [{ list: childList, number: 1 }, { list: own, number: 2 }, { list: own, number: 1 }, { list: own, number: 3 }]);
+			assert.deepEqual(await rows(), expected, "unread messages still leave the same status");
+			assert.deepEqual(await status(), expected.map((row) => ({ ...row, refs: [] })), "without item proof only the statuses are read");
+			assert.equal(await status(root), undefined);
+			assert.equal(await status(earlier), undefined);
+			assert.equal(await status(9_999_999), undefined);
+			assert.equal((await rows(other))?.some(({ id }) => id === "h1"), false);
+			assert.equal(await commit((tx) => teamHandoffsIn(tx, current, hasRef, { watcherProofIn: readersFor(tx).watcherProofIn })),
+				undefined, "the non-top proof is not a fallback for an unproved top peer");
+			unknownPeer = otherTeam;
+			assert.equal(await rows(), undefined, "an unproved peer gives no status, even with a different proved peer");
+			unknownPeer = undefined;
+			watcher = team;
+			assert.deepEqual(await status(), [], "a watcher cannot see any hand-off rows");
+			watcher = otherTeam;
+			assert.deepEqual(await rows(), [expected[2]], "a watcher cannot be a hand-off counterparty");
+			watcher = projectId;
+			assert.deepEqual(await rows(), expected.filter(({ id }) => id !== "h1"), "the top peer's watcher proof also hides its hand-off");
+			assert.deepEqual(await Promise.all([saved(), watches(), receipt()]), before);
+			assert.deepEqual(writes, [], "no entries, deliveries, new receipts, wakes, or news changed");
+		} finally {
+			watcher = undefined;
+			observer.detach();
+		}
+		await restart();
+		assert.deepEqual(await rows(), expected, "closing and reopening SQLite does not change status");
+		await assert.rejects(commit(async (tx) => {
+			const tree = (await tx.doc(Teams)).projects[projectId]!;
+			tree.teams[otherTeam]!.paused = { by: "person", at: 1 };
+			assert.deepEqual(await rowsIn(tx), expected, "a paused peer retains standing for status");
+			(await tx.doc(Library)).conversations[other]!.agentId = lead;
+			assert.deepEqual(await rowsIn(tx), [expected[2]], "a mismatched peer lead is not proved by its team record alone");
+			Object.assign(await tx.doc(Handoffs), { handoffs: null });
+			assert.equal(await rowsIn(tx), undefined, "a malformed singleton is not an empty result");
+			throw rollback;
+		}), rollback);
+		const fresh = await commit(async (tx) => {
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team, list: "above" });
+			const withoutChildList = expected.map((row) => ({ ...row, refs: row.refs.filter((ref) => ref.list !== childList) }));
+			assert.deepEqual(await rowsIn(tx), withoutChildList, "a detached list is hidden, even with its items still stored");
+			await putTeam(tx, otherTeamFixture(leads));
+			assert.deepEqual(await rowsIn(tx), [expected[2]], "reparenting removes the hand-off relationship immediately");
+			const fresh = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			const { conversations } = await tx.doc(Library);
+			conversations[fresh] = { ...conversations[current]!, freshFrom: current };
+			await putTeam(tx, teamFixture(leads, { conversation: fresh, earlier: [earlier, current] }));
+			return fresh;
+		});
+		assert.equal(await rows(current), undefined, "do not retarget a stale receiver");
+		assert.deepEqual(await rows(fresh), [expected[2]], "the new exact lead can read its team's hand-off");
+	});
+	step("the dormant hand-off read follows SQLite and staged writes, without delivery, creation or watcher access");
+}
+
+{
+	const own = `pi2:${team}`, below = `pi2:${otherTeam}`, inherited = `pi2:${projectId}`;
+	const privateText = "DO NOT SHOW: work title, body, notes, result, or holder display name";
+	const item = (id: number, state: WorkItem["state"], takenBy: WorkItem["takenBy"] = null): WorkItem => ({
+		id, state, takenBy, title: privateText, text: privateText, tier: null,
+		filedBy: { kind: "person" }, notes: [{ at: 1, by: { kind: "person" }, text: privateText }], result: privateText,
+		createdAt: 1, updatedAt: 1, closedAt: state === "done" || state === "dropped" ? 1 : null,
+	});
+	const list = (...items: WorkItem[]) => ({ items: Object.fromEntries(items.map((row) => [row.id, row])), next: Math.max(0, ...items.map((row) => row.id)) + 1 });
+	const empty = { open: 0, in_progress: 0, waiting: 0, blocked: 0 };
+	const emptyStatus = (list: string): TeamWorkSnapshot => ({ list, counts: empty, held: [] });
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		const leads = await commit(projectIn);
+		const { root, earlier, current, other } = leads;
+		await commit(async (tx) => {
+			await teamIn(tx, leads);
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team, list: "above" });
+		});
+		const statusIn = (tx: Tx, id = current) => teamWorkIn(tx, id, {
+			watcherProofIn: async (original, site) => {
+				const expectedTeam = id === current ? team : id === other ? otherTeam : undefined;
+				if (original !== tx || site.projectId !== projectId || site.conversationId !== id || site.teamId !== expectedTeam ||
+					site.lead !== (id === current ? lead : otherLead)) return;
+				return watcher === site.teamId ? "watcher" : "non-watcher";
+			},
+		});
+		const status = (id = current) => commit((tx) => statusIn(tx, id));
+		assert.equal(await status(), undefined, "preview off grants no standing");
+		await preview();
+		assert.deepEqual(await status(), emptyStatus(own));
+		const rollback = new Error("roll back the first work in both stores");
+		await assert.rejects(commit(async (tx) => {
+			await teamIn(tx, leads, { list: "above" });
+			assert.deepEqual(await statusIn(tx), emptyStatus(inherited));
+			assert.equal(await tx.hasDoc(Work), false);
+			(await tx.doc(Work)).projects[projectId] = list(item(1, "open"));
+			assert.deepEqual(await statusIn(tx), { ...emptyStatus(inherited), counts: { ...empty, open: 1 } }, "a first project filing in this transaction is visible");
+			assert.equal(await tx.hasDoc(TeamWork), false, "reading the project list did not open the team store");
+			await teamIn(tx, leads);
+			(await tx.doc(TeamWork)).lists[own] = list(item(1, "waiting", { agentId: lead, conversationId: current }));
+			assert.deepEqual(await statusIn(tx), { list: own, counts: { ...empty, waiting: 1 }, held: [
+				{ ref: { list: own, number: 1 }, state: "waiting", agent: lead },
+			] }, "a first team filing in this transaction is visible");
+			throw rollback;
+		}), rollback);
+		assert.deepEqual(await status(), emptyStatus(own), "the staged filing and placement did not survive rollback");
+		assert.equal(await read().snapshot(TeamWork, BACKGROUND_CONTEXT), undefined, "neither the cold read nor the rollback creates pi2.teamWork");
+		assert.equal(await read().snapshot(Work, BACKGROUND_CONTEXT), undefined, "neither the cold read nor the rollback creates pi2.work");
+
+		const bulk = Array.from({ length: 35 }, (_, n) => 5_000_000_000 + n);
+		await commit(async (tx) => {
+			const { lists } = await tx.doc(TeamWork);
+			const who = { agentId: lead, conversationId: current };
+			Object.assign(who, { name: privateText });
+			lists[own] = list(...[...bulk].reverse().map((id) => item(id, "in_progress", who)),
+				item(3, "blocked"), item(2, "waiting", who), item(1, "open"), item(4, "done"), item(5, "dropped"));
+			// A retired list may still have records; it must never shadow the current binding.
+			lists[below] = list(item(2, "blocked", { agentId: otherLead, conversationId: other }));
+			(await tx.doc(Work)).projects[projectId] = list(item(2, "in_progress", { agentId: top, conversationId: root }), item(6, "open"), item(7, "open"));
+			(await tx.doc(Agents)).agents[lead]!.name = privateText;
+		});
+		const expected: TeamWorkSnapshot = {
+			list: own, counts: { ...empty, open: 1, in_progress: bulk.length, waiting: 1, blocked: 1 }, held: [
+				{ ref: { list: own, number: 2 }, state: "waiting", agent: lead },
+				{ ref: { list: own, number: 3 }, state: "blocked", agent: null },
+				...bulk.map((number): TeamWorkSnapshot["held"][number] => ({ ref: { list: own, number }, state: "in_progress", agent: lead })),
+			],
+		};
+		const topStatus: TeamWorkSnapshot = { list: inherited, counts: { ...empty, open: 2, in_progress: 1 }, held: [
+			{ ref: { list: inherited, number: 2 }, state: "in_progress", agent: top },
+		] };
+		const writes: string[] = [];
+		const observer = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map(({ type }) => type)), end: () => {} });
+		try {
+			assert.deepEqual(await status(), expected, "only status and recorded ids, sorted by number and not capped");
+			assert.deepEqual(await status(other), expected, "an inheriting lead reads the ancestor's team list, not a retired list");
+			assert.equal(await status(root), undefined, "no team rows for the top");
+			assert.equal(await status(earlier), undefined, "no retargeting an earlier lead");
+			assert.equal(await status(9_999_999), undefined, "no output for an unknown conversation");
+			readWatcherEvidence = true;
+			await commit(async (tx) => {
+				assert.equal(await teamWorkIn(tx, current), undefined);
+				assert.equal(await teamWorkIn(tx, current, { watcherProofIn: async () => { throw new Error("unreadable watcher evidence"); } }), undefined);
+				assert.equal(await tx.hasDoc(WatcherEvidence), false, "missing proof stops the policy retry before it calls the legacy classifier");
+			});
+			readWatcherEvidence = false;
+			watcher = team;
+			assert.deepEqual(await status(), { ...topStatus, held: [] }, "a watcher gets the parent list's counts, not its own list or any refs");
+			watcher = otherTeam;
+			assert.deepEqual(await status(other), { ...expected, held: [] }, "a watcher can inherit the parent team's local list");
+			assert.deepEqual(writes, [], "no changes, deliveries, or newly created documents");
+		} finally {
+			readWatcherEvidence = false;
+			watcher = undefined;
+			observer.detach();
+		}
+		await restart();
+		assert.deepEqual(await status(), expected, "the same committed team status after reopening SQLite");
+		await commit(async (tx) => {
+			await teamIn(tx, leads, { list: "above" });
+			assert.deepEqual(await statusIn(tx, other), topStatus, "the new inherited binding is visible before it commits");
+			const projectWork = (await tx.doc(Work)).projects[projectId]!;
+			projectWork.items[6]!.state = "done";
+			assert.deepEqual(await statusIn(tx), { ...topStatus, counts: { ...topStatus.counts, open: 1 } }, "staged edits to stored project work count immediately");
+			projectWork.items[6]!.state = "open";
+		});
+		assert.deepEqual(await status(), topStatus, "the new binding has the project list's different item at the same number");
+		assert.deepEqual(await status(other), topStatus, "inheritance follows more than one level");
+		const invalid = new Error("discard deliberately malformed work");
+		await assert.rejects(commit(async (tx) => {
+			Object.assign(await tx.doc(Work), { projects: [] });
+			assert.equal(await statusIn(tx), undefined, "malformed project work does not fall back to stored team work");
+			throw invalid;
+		}), invalid);
+		await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.repository = { owner: "example", name: "synthetic" }; });
+		assert.equal(await status(), undefined, "no local fallback for an inherited GitHub list");
+		assert.equal(await status(other), undefined);
+		watcher = team;
+		try { assert.equal(await status(), undefined, "no GitHub counts for a watcher either"); }
+		finally { watcher = undefined; }
+		await commit((tx) => teamIn(tx, leads));
+		assert.deepEqual(await status(), expected, "reattaching the local list reads its exact stored records");
+		const edited = { ...expected, counts: { ...expected.counts, open: 2, waiting: 0 }, held: [
+			{ ref: { list: own, number: 2 }, state: "blocked", agent: lead }, ...expected.held.slice(2),
+		] };
+		await commit(async (tx) => {
+			const { lists } = await tx.doc(TeamWork);
+			lists[own]!.items[2]!.state = "blocked";
+			lists[own]!.items[3]!.state = "open";
+			assert.deepEqual(await statusIn(tx), edited, "staged edits to stored team work count immediately");
+		});
+		await assert.rejects(commit(async (tx) => {
+			const saved = (await tx.doc(TeamWork)).lists[own]!;
+			saved.items[2]!.id = 98;
+			assert.equal(await statusIn(tx), undefined, "a malformed item makes even partial counts unknown");
+			Object.assign(saved, { items: null });
+			assert.equal(await statusIn(tx), undefined, "a malformed item map is not an empty list");
+			throw invalid;
+		}), invalid);
+		assert.deepEqual(await status(), edited, "committed changes are not read from a mirror");
+		await commit(async (tx) => { delete (await tx.doc(TeamWork)).lists[own]; });
+		assert.deepEqual(await status(), emptyStatus(own), "a proven list with no row in its singleton has zero counts");
+		await commit(async (tx) => { (await tx.doc(Library)).conversations[current]!.agentId = otherLead; });
+		assert.equal(await status(), undefined, "a mismatched current lead cannot read status");
+		await commit(async (tx) => {
+			(await tx.doc(Library)).conversations[current]!.agentId = lead;
+			Object.assign((await tx.doc(Teams)).projects[projectId]!, { frozenConversations: { [current]: true } });
+		});
+		assert.equal(await status(), undefined, "lost placement fences off even an otherwise current lead");
+		await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		assert.equal(await status(other), undefined, "a stored list does not grant standing with preview off");
+	});
+	step("the dormant work read follows the exact local singleton and staged edits, with only parent counts for a watcher");
+}
+
+{
+	const cid = (id: number) => id as unknown as ConversationId;
+	const idFor = (n: number) => `t-00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+	const [paused, waiting, idle, grandchild, sibling, removed, foreign, missing, noState, failed, malformed] =
+		Array.from({ length: 11 }, (_, i) => idFor(i + 3));
+	const held = defineTask({ name: "test.under-state", version: 1, initial: () => ({ phase: "held" as const }),
+		phases: { held: async () => assert.fail("the fixture task is not registered") }, abort: async () => assert.fail("the fixture never schedules a task") });
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		assert.equal(await commit((tx) => teamUnderIn(tx, 1)), undefined);
+		assert.equal(await read().snapshot(Library, BACKGROUND_CONTEXT), undefined, "a cold read creates no Library");
+		assert.equal(await read().snapshot(Teams, BACKGROUND_CONTEXT), undefined, "a cold read creates no Teams");
+		const leads = await commit(projectIn);
+		const { root, current, earlier, other } = leads;
+		const secret = "DO NOT SHOW: private team and lead words";
+		const pause = { by: "person", at: 10 } as const;
+		const childChats = await commit(async (tx) => {
+			await teamIn(tx, leads);
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team, createdAt: 30 });
+			const { agents } = await tx.doc(Agents);
+			const { conversations } = await tx.doc(Library);
+			const chats: Record<string, number> = { [otherTeam]: other };
+			for (const [id, above, createdAt] of [[idle, team, 20], [waiting, team, 20], [paused, team, 5],
+				[grandchild, otherTeam, 2], [sibling, projectId, 1], [removed, team, 1], [foreign, team, 1],
+				[missing, team, 1], [noState, team, 1], [failed, team, 1], [malformed, team, 1]] as const) {
+				const agent = `lead-${id}`;
+				const chat = id === missing ? 9_999_999 : Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+				agents[agent] = { ...agents[lead]!, id: agent, name: secret };
+				if (id !== missing) conversations[chat] = { ...conversations[current]!, agentId: agent, title: secret };
+				await putTeam(tx, teamFixture(leads, { id, above, lead: agent, conversation: chat, earlier: [], createdAt,
+					...(id === paused ? { paused: pause } : {}), ...(id === removed ? { removedAt: 1 } : {}) }));
+				chats[id] = chat;
+			}
+			conversations[chats[foreign]!]!.projectId = "p-foreign";
+			Object.assign((await tx.doc(Teams)).projects[projectId]!.teams[malformed]!, { paused: { by: secret, at: 1 } });
+			return chats;
+		});
+		const row = (teamId: string, state: TeamUnderRow["state"]): TeamUnderRow => ({ teamId, state });
+		const expected = [row(paused, "paused"), row(waiting, "waiting"), row(idle, "idle"), row(otherTeam, "idle")];
+		const consulted: string[] = [];
+		const readersFor = (tx: Tx, id = current): NonNullable<Parameters<typeof teamUnderIn>[2]> => ({
+			watcherProofIn: async (from, site) => {
+				assert.equal(from, tx, "the classifier must receive the original transaction");
+				assert.deepEqual(site, { projectId, teamId: team, lead, conversationId: id });
+				// The test classifier is wired above. Only call it when all its inputs are available.
+				if (readWatcherEvidence && !await from.hasDoc(WatcherEvidence)) return;
+				return await isWatcher(site.teamId, from) ? "watcher" : "non-watcher";
+			},
+			stateIn: async (from, site) => {
+				consulted.push(site.teamId);
+				if (from !== tx || site.projectId !== projectId || site.conversationId !== childChats[site.teamId] ||
+					site.lead !== (site.teamId === otherTeam ? otherLead : `lead-${site.teamId}`)) return;
+				if (site.teamId === failed) throw new Error("unreadable state source");
+				if (site.teamId === noState) return;
+				if (site.teamId === waiting) return "waiting"; // Fixture evidence; no claim about the runtime's waiting rules.
+				if (site.teamId === otherTeam && (await from.doc(LiveDoc, cid(site.conversationId))).run !== undefined) return "working";
+				return "idle";
+			},
+		});
+		const statusIn = (tx: Tx, id = current) => teamUnderIn(tx, id, readersFor(tx, id));
+		const status = (id = current) => commit((tx) => statusIn(tx, id));
+		assert.equal(await status(), undefined, "preview off does not consult the source");
+		await preview();
+		const writes: string[] = [];
+		const observer = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map(({ type }) => type)), end: () => {} });
+		try {
+			await commit(async (tx) => {
+				const { watcherProofIn, stateIn } = readersFor(tx);
+				assert.equal(await teamUnderIn(tx, current), undefined, "even a paused child is hidden without watcher proof");
+				assert.equal(await teamUnderIn(tx, current, { stateIn }), undefined, "a state reader does not replace watcher proof");
+				assert.equal(await teamUnderIn(tx, current, { stateIn, watcherProofIn: async () => { throw new Error("unreadable watcher evidence"); } }), undefined);
+				assert.deepEqual(await teamUnderIn(tx, current, { watcherProofIn }), [row(paused, "paused")], "a proved non-watcher sees only stored pause without a state reader");
+			});
+			assert.deepEqual(await status(root), undefined);
+			assert.deepEqual(await status(earlier), undefined);
+			assert.deepEqual(await status(9_999_999), undefined);
+			assert.deepEqual(consulted, []);
+			watcher = team;
+			assert.deepEqual(await status(), [], "watchers do not consult child status");
+			assert.deepEqual(consulted, []);
+			watcher = waiting;
+			assert.deepEqual(await status(), expected, "only exact states and ids, including a child's watcher status without words");
+			assert.deepEqual(consulted.splice(0).sort(), [otherTeam, waiting, idle, noState, failed].sort());
+			readWatcherEvidence = true;
+			assert.equal(await status(), undefined, "missing watcher evidence is not a non-watcher");
+			assert.equal(await read().snapshot(WatcherEvidence, BACKGROUND_CONTEXT), undefined);
+			assert.deepEqual(consulted, []);
+			assert.deepEqual(writes, [], "no entries, wakes, cards, or documents are written");
+		} finally {
+			readWatcherEvidence = false;
+			watcher = undefined;
+			observer.detach();
+		}
+		const missingAgain = new Error("roll back staged watcher evidence");
+		readWatcherEvidence = true;
+		try {
+			await assert.rejects(commit(async (tx) => {
+				assert.equal(await statusIn(tx), undefined);
+				const evidence = await tx.doc(WatcherEvidence);
+				evidence.watcher = true;
+				assert.deepEqual(await statusIn(tx), [], "the classifier sees a watcher staged in this transaction");
+				assert.deepEqual(consulted, [], "no child status is read without positive non-watcher proof");
+				evidence.watcher = false;
+				assert.deepEqual(await statusIn(tx), expected, "the classifier sees changed, staged evidence on the original transaction");
+				await tx.retireDoc(WatcherEvidence);
+				assert.equal(await statusIn(tx), undefined, "retired evidence is not a non-watcher");
+				throw missingAgain;
+			}), missingAgain);
+			assert.equal(await read().snapshot(WatcherEvidence, BACKGROUND_CONTEXT), undefined);
+		} finally { readWatcherEvidence = false; }
+		await restart();
+		assert.deepEqual(await status(), expected);
+		const discard = new Error("roll back staged status and placement changes");
+		await assert.rejects(commit(async (tx) => {
+			const taskId = await tx.createTask(held, null, { ownership: { kind: "conversation" }, conversationId: cid(other) });
+			(await tx.doc(LiveDoc, cid(other))).run = { taskId, inputs: [], turns: 0 };
+			assert.deepEqual(await statusIn(tx), [...expected.slice(0, -1), row(otherTeam, "working")], "staged source evidence uses this transaction");
+			await putTeam(tx, otherTeamFixture(leads));
+			assert.deepEqual(await statusIn(tx), expected.slice(0, -1), "a staged move removes visibility");
+			const { conversations } = await tx.doc(Library);
+			const fresh = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[fresh] = { ...conversations[current]!, freshFrom: current };
+			await teamIn(tx, leads, { conversation: fresh, earlier: [earlier, current] });
+			assert.equal(await statusIn(tx), undefined, "do not redirect the old lead to its replacement");
+			assert.deepEqual(await statusIn(tx, fresh), expected.slice(0, -1));
+			(await tx.doc(Teams)).preview!.on = false;
+			assert.equal(await statusIn(tx, fresh), undefined, "preview loss is visible in the same transaction");
+			throw discard;
+		}), discard);
+		assert.deepEqual(await status(), expected, "no staged status or scope is kept after rollback");
+	});
+	step("the dormant under read shows only proved direct lead states without words, writes, counts or watcher reads");
 }
 
 // ---- A real engine

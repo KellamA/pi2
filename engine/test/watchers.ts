@@ -16,16 +16,18 @@ import { type Host, pi2Extension } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { McpServers } from "../src/mcp.ts";
 import { FIRST_BYTES, OLDER_BYTES } from "../src/opening.ts";
+import { teamWorkIn } from "../src/orchestrator.ts";
 import { type Project, Projects } from "../src/projects.ts";
 import { entryPartsForDevice, type EntryPartForDevice, type EntrySlot } from "../src/remote.ts";
 import { type AgentProfile, Agents, Library } from "../src/state.ts";
 import { checkTeamCallerIn, maskForDevice } from "../src/teamtool.ts";
 import { checkTeamWorkIn } from "../src/teamworkpolicy.ts";
-import { freshMoved, isWatcher, putMember, putTeam, type Team, teams, Teams, type TeamsDoc, teamsEventIn, TEAM_SWITCHES, topRefusalIn, wireFreshMoved, wireItemResolver, wireRetainedLookOver, type WorkRef } from "../src/teams.ts";
+import { freshMoved, isWatcher, pinTeamIn, putMember, putTeam, type Team, teams, Teams, type TeamsDoc, teamsEventIn, TEAM_SWITCHES, topRefusalIn, wireFreshMoved, wireItemResolver, wireRetainedLookOver, type WorkRef } from "../src/teams.ts";
 import { type Item, toItem, withOutsideText } from "../src/transcript.ts";
 import { arriveIn, WAKE_ENTRY, Wakes, wireWatcherCheck } from "../src/wakes.ts";
 import { allowWakeup, askWakeupIn, defineWakeKind, saveWakeupIn, shownOf, type WakeCard, type WakeDraft, type WakeUp, Wakeups, wakeSiteIn } from "../src/wakeups.ts";
 import { markOutsideText, outsideCallsReader, outsideTextForDevice, placeWatcherFindsIn, type OutsideCallLookup, type Proposal, proposalsIn, sourceRefusal, type WatcherFacts, watcherFindsMayWait, watcherReasons, watchers, watcherToolNames } from "../src/watchers.ts";
+import { lead as stateLead, projectIn, projectId as stateProject, team as stateTeam, teamIn } from "./wakefixtures.ts";
 
 const wakeReason = "A wake-up gives this lead text from outside the project.";
 const serverReason = "A tool server can give this lead text from outside the project.";
@@ -221,6 +223,13 @@ function fixture() {
 			const draft = new Map([...docs].map(([token, value]) => [token, structuredClone(value)]));
 			const appended = [...entries];
 			const result = await edit({
+				hasDoc: async (token: SessionDocToken<JsonObject>) => {
+					const definition = token.definition;
+					if (definition.scope !== "session" || ("family" in definition && definition.family === true)) {
+						throw new TypeError(`Tx.hasDoc() takes a session singleton, not ${definition.kind}`);
+					}
+					return draft.has(keyOf(token));
+				},
 				doc: async (token: unknown, id?: ConversationId) => {
 					if (kindOf(token) === "pi2.outsideCalls" && flags.outsideWrite !== undefined) await flags.outsideWrite();
 					const key = keyOf(token, id);
@@ -384,6 +393,47 @@ test("watcher feature installed only in the fixture", async (t) => {
 	assert.equal(watcherFindsMayWait(undefined), true, "an unknown conversation is looked at in the commit");
 	host.features.push(teamFeature, feature);
 	await teamFeature.start!();
+	await t.test("the installed watcher lookup and work policy recheck leave Wakeups absent in SQLite", async () => {
+		const path = join(home, "watcher-state.sqlite");
+		const open = async () => Harness.open(await openNodeSqliteStorage(path), { registry: createRegistry(), models: createModels() }, context);
+		const session = await open();
+		try {
+			const current = await session.commit(async (tx) => {
+				const ids = await projectIn(tx);
+				(await tx.doc(Teams)).preview = { on: true, at: 1 };
+				await teamIn(tx, ids);
+				await pinTeamIn(tx, stateProject, ids.current, { teamId: stateTeam });
+				return ids.current;
+			}, context);
+			assert.equal(await session.snapshot(Wakeups, context), undefined, "the seeded store has no Wakeups singleton");
+			const statusIn = (tx: Tx, proof: "watcher" | "non-watcher") => teamWorkIn(tx, current, {
+				watcherProofIn: async (original, site) => {
+					if (original === tx && site.projectId === stateProject && site.teamId === stateTeam &&
+						site.conversationId === current && site.lead === stateLead) return proof;
+				},
+			});
+			await session.commit(async (tx) => {
+				assert.equal(await isWatcher(stateTeam, tx), false);
+				assert.equal(await tx.hasDoc(Wakeups), false, "a direct lookup does not open Wakeups");
+				assert.equal((await statusIn(tx, "non-watcher"))?.list, `pi2:${stateTeam}`);
+				assert.equal(await tx.hasDoc(Wakeups), false, "the policy recheck for a non-watcher does not open Wakeups");
+			}, context);
+
+			const rollback = new Error("discard configured MCP source");
+			await assert.rejects(session.commit(async (tx) => {
+				(await tx.doc(Agents)).agents[stateLead]!.mcpServers = ["not-connected"];
+				assert.equal(await isWatcher(stateTeam, tx), true, "the real callback classifies the staged source without contacting it");
+				assert.equal(await statusIn(tx, "non-watcher"), undefined, "the policy recheck rejects an inconsistent classification");
+				assert.equal((await statusIn(tx, "watcher"))?.list, `pi2:${stateProject}`);
+				assert.equal(await tx.hasDoc(Wakeups), false, "the policy recheck for a watcher does not open Wakeups either");
+				throw rollback;
+			}, context), rollback);
+		} finally { await session.close(context); }
+		const reopened = await open();
+		try {
+			assert.equal(await reopened.snapshot(Wakeups, context), undefined, "the read does not persist a blank Wakeups singleton");
+		} finally { await reopened.close(context); }
+	});
 	// Every observer attached from here is the watcher feature's.
 	const watcherObservers = store.observerCount();
 	const readsInWatcherAdvance = () => Object.entries(flags.advanceReads).reduce((sum, [index, count]) => Number(index) >= watcherObservers ? sum + count : sum, 0);
@@ -497,7 +547,10 @@ test("watcher feature installed only in the fixture", async (t) => {
 		assert.equal(await watcherIn(), false);
 		await commit((tx) => saveWake(tx, { kind: "test-work" }));
 		assert.equal(await watcherIn(), false);
-		await commit((tx) => saveWake(tx));
+		await commit(async (tx) => {
+			await saveWake(tx);
+			assert.equal(await isWatcher(WEB, tx), true, "a staged wake counts before its transaction commits");
+		});
 		assert.equal(await watcherIn(), true);
 		const listing = await teamFeature.handlers!["teams.list"]!({}, {} as never) as { projects: Record<string, { teams: { id: string; watcher: unknown }[] }> };
 		assert.deepEqual(listing.projects[PROJECT]?.teams.find((team) => team.id === WEB)?.watcher, { why: [wakeReason] });

@@ -25,16 +25,15 @@
 //   deleted, a member deleted leaves its team, a copy of a team agent stays in its team.
 //
 // A data folder where nothing of teams was done has no `pi2.teams` document, and a read never makes one: a session
-// document read in a commit is stored by that commit even unchanged (pi durable), so a read in `tx` reads it only once
-// this engine knows it exists (`stored`), and every write goes through `writable`, which marks it.
-
+// document acquired in a commit is stored by that commit even unchanged (pi durable). News checks `tx.hasDoc` first;
+// other reads in `tx` use `stored`, which every write through `writable` marks.
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { DocumentReader, Tx } from "@earendil-works/pi-durable";
+import type { CommitObservation, DocumentReader, Tx } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
 import type { Client } from "./clients.ts";
 import type { Engine, Feature } from "./features.ts";
 import type { Host } from "./extensions.ts";
-import { addNews, allProjects, type News, type Project, Projects, type ProjectsDoc, SWITCH_NAMES, type SwitchName } from "./projects.ts";
+import { addNews, allProjects, type News, type NewsInput, type NewsSource, type Project, Projects, type ProjectsDoc, SWITCH_NAMES, type SwitchName } from "./projects.ts";
 import { type AgentProfile, Agents, Library, type Meta, runsAs, scheduleRunsAs } from "./state.ts";
 
 // ---- The document (15.3)
@@ -103,6 +102,8 @@ export type ProjectTeams = {
 	members: Record<string, string>;
 	/** By team id: what its lead has not been told yet (piece 14 delivers it). The top team's news is the project's own `news` (3.2). */
 	news: Record<string, News[]>;
+	/** Ordinary rows evicted for room, by team id. Absent until the first eviction (6.4, 15.11). */
+	newsOverflow?: Record<string, number>;
 	/**
 	 * The orchestrator's switch to answer its own team's questions for the person (the owner's answer 6 of 15.16). Absent:
 	 * off. The person's alone; piece 16's request sets it, by the project's id; piece 13 reads it.
@@ -143,7 +144,7 @@ export const Teams = defineDoc<TeamsDoc>({
 
 /** The depth limit of a project that never set one (15.1, T19). */
 export const DEFAULT_DEPTH = 3;
-/** The most pieces of news kept for one team until piece 14 delivers them (15.3). */
+/** The most ordinary rows kept for one team; `keep` rows do not count toward this limit (15.11). */
 export const MAX_TEAM_NEWS = 200;
 
 // ---- Words (15.2, 15.3)
@@ -173,7 +174,7 @@ let current: TeamsDoc = emptyTeams();
  */
 let stored = false;
 /** The engine's host and the engine, for the conversations and agents as committed. Set as the feature is made. */
-let wired: { host: Host; engine: Engine } | undefined;
+let wired: { host: Host; engine: Engine; stop(): void } | undefined;
 
 /**
  * The documents as committed, or in commit `tx`: `pi2.teams` and `pi2.projects` always, the agents and the conversations
@@ -191,7 +192,7 @@ async function viewOf(tx: Tx | undefined, also: { agents?: true; conversations?:
 	};
 }
 
-/** `pi2.teams` in commit `tx`, to change: the one way to it, which marks it as stored. */
+/** `pi2.teams` in commit `tx`, to change, creating it if needed and marking it as stored. */
 async function writable(tx: Tx): Promise<TeamsDoc> {
 	stored = true;
 	return (await tx.doc(Teams)) as TeamsDoc;
@@ -647,22 +648,120 @@ export async function putMember(tx: Tx, projectId: string, agentId: string, team
 	await runChecks(tx, owner.id);
 }
 
+/** News can run before the feature starts: check the transaction, not `stored`, and never create the document. */
+async function newsDraftIn(tx: Tx): Promise<TeamsDoc | undefined> {
+	if (!await tx.hasDoc(Teams)) return undefined;
+	return (await tx.doc(Teams)) as TeamsDoc;
+}
+
+/** Find the exact stored recipient; a top team has no team record. This lookup grants no standing. */
+function newsProjectOf(doc: TeamsDoc | undefined, teamId: string): ProjectTeams | undefined {
+	for (const [projectId, entry] of Object.entries(recordOf(doc?.projects) ?? {})) {
+		if (projectId === teamId) continue;
+		const project = recordOf(entry);
+		const teams = recordOf(project?.teams);
+		const team = teams !== undefined && Object.hasOwn(teams, teamId) ? recordOf(teams[teamId]) : undefined;
+		if (team?.id === teamId && team.projectId === projectId && recordOf(project?.news) !== undefined) {
+			return entry as ProjectTeams;
+		}
+	}
+	return undefined;
+}
+
+/** Copy only the typed ids, not extra properties that a producer's object might carry. */
+function newsSource(source: NewsSource): NewsSource {
+	const event = { eventKey: source.eventKey, projectId: source.projectId };
+	switch (source.kind) {
+		case "workerReport":
+		case "personMessage": return { ...event, kind: source.kind, conversationId: source.conversationId, submissionId: source.submissionId };
+		case "leadReport": return { ...event, kind: source.kind, teamId: source.teamId, messageId: source.messageId, handoffId: source.handoffId };
+		case "change": return { ...event, kind: source.kind, teamId: source.teamId, changeId: source.changeId };
+		case "work": return { ...event, kind: source.kind, list: source.list, number: source.number };
+		case "limit": return { ...event, kind: source.kind, needId: source.needId };
+		case "need": return { ...event, kind: source.kind, needId: source.needId, conversationId: source.conversationId };
+		case "watcherProposal": return { ...event, kind: source.kind, teamId: source.teamId, proposalId: source.proposalId };
+		case "watcherReport": return { ...event, kind: source.kind, teamId: source.teamId, messageId: source.messageId };
+		case "watcherQuestion":
+		case "lookOver": return { ...event, kind: source.kind, teamId: source.teamId, needId: source.needId };
+		case "handoffEnded": return { ...event, kind: source.kind, teamId: source.teamId, handoffId: source.handoffId };
+	}
+}
+
+/** A draft may hold proxies even in a freshly filtered array. Copy them as JSON, not with structuredClone. */
+const copyNews = <T extends News | News[]>(news: T): T => JSON.parse(JSON.stringify(news)) as T;
+
 /**
- * Store one piece of news for team `teamId`'s lead, in the commit `tx` that makes what it tells of (15.3). For the top
- * team, the project's own news (`addNews`); for a team, its id is "t" and a number, and the team keeps at most 200, the
- * oldest going first. Piece 14 delivers it.
+ * Store one piece of news in the producer's commit (15.11). Below the top, dedup is only for a key still queued for this
+ * recipient, before allocating an id or counting overflow. The producer must prevent replay after delivery or eviction.
+ * Top news still goes through `addNews`, which ignores source and uses the existing w ids, text and retention.
  */
-export async function addTeamNews(tx: Tx, teamId: string, news: { kind: News["kind"]; text: string; ref: string; keep?: true; at?: number }): Promise<News> {
+export async function addTeamNews(tx: Tx, teamId: string, news: NewsInput): Promise<News> {
 	if (Object.hasOwn((await tx.doc(Projects)).projects, teamId)) return addNews(tx, teamId, news);
-	const doc = stored ? await writable(tx) : undefined;
-	const project = Object.values(doc?.projects ?? {}).find((one) => Object.hasOwn(one.teams, teamId));
+	const doc = await newsDraftIn(tx);
+	// Check and update the live queue without yielding: another operation in this transaction can replace it.
+	const project = newsProjectOf(doc, teamId);
 	if (doc === undefined || project === undefined) throw new Error(unknownTeam(teamId));
+	const previous = project.news[teamId] ?? [];
+	const inputSource = news.source;
+	if (inputSource !== undefined) {
+		const queued = previous.find((row) => row.source?.eventKey === inputSource.eventKey);
+		if (queued !== undefined) return copyNews(queued);
+	}
+	const source = inputSource === undefined ? undefined : newsSource(inputSource);
+	stored = true;
 	const next = doc.nextNews ?? 1;
-	const item: News = { id: `t${next}`, at: news.at ?? Date.now(), kind: news.kind, text: news.text, ref: news.ref, ...(news.keep === true ? { keep: true as const } : {}) };
+	const item: News = {
+		id: `t${next}`, at: news.at ?? Date.now(), kind: news.kind, text: source === undefined ? news.text : "", ref: news.ref,
+		...(news.keep === true ? { keep: true as const } : {}), ...(source === undefined ? {} : { source }),
+	};
+	const queued = [...copyNews(previous), item];
+	const dropped = Math.max(0, queued.filter((row) => row.keep !== true).length - MAX_TEAM_NEWS);
+	let remaining = dropped;
+	project.news[teamId] = dropped === 0 ? queued : queued.filter((row) => {
+		if (row.keep === true || remaining === 0) return true;
+		remaining--;
+		return false;
+	});
+	if (dropped > 0) {
+		project.newsOverflow ??= {};
+		project.newsOverflow[teamId] = (project.newsOverflow[teamId] ?? 0) + dropped;
+	}
 	doc.nextNews = next + 1;
-	const kept = [...(project.news[teamId] ?? []), item];
-	project.news[teamId] = kept.slice(Math.max(0, kept.length - MAX_TEAM_NEWS));
-	return item;
+	return copyNews(item);
+}
+
+/** Detached queue in insertion order, even for retained teams. This is storage only, not an eligibility or preview check. */
+export async function teamNewsIn(tx: Tx, teamId: string): Promise<{ news: News[]; overflow: number }> {
+	const project = newsProjectOf(await newsDraftIn(tx), teamId);
+	return { news: copyNews(project?.news[teamId] ?? []), overflow: project?.newsOverflow?.[teamId] ?? 0 };
+}
+
+/** Take only ids represented in this commit's entry. The caller checks delivery eligibility. This never takes overflow. */
+export async function takeTeamNewsIn(tx: Tx, teamId: string, ids: readonly string[]): Promise<void> {
+	if (ids.length === 0) return;
+	const project = newsProjectOf(await newsDraftIn(tx), teamId);
+	if (project === undefined) return;
+	const queued = project.news[teamId];
+	if (queued === undefined) return;
+	const taking = new Set(ids);
+	const kept = queued.filter((row) => !taking.has(row.id));
+	if (kept.length === queued.length) return;
+	stored = true;
+	if (kept.length === 0) delete project.news[teamId];
+	else project.news[teamId] = copyNews(kept);
+}
+
+/**
+ * Acknowledge only the exact overflow count printed for an authorized live recipient in this placement commit (15.11).
+ * The caller must verify the recipient and read, pack and place its notice in that commit; no acknowledgement on a read.
+ * A count is not an id: never cache or replay it, since a later batch of evictions can reach the same count.
+ */
+export async function acknowledgeTeamNewsOverflowIn(tx: Tx, teamId: string, printedCount?: number): Promise<void> {
+	if (printedCount === undefined || !Number.isSafeInteger(printedCount) || printedCount <= 0) return;
+	const project = newsProjectOf(await newsDraftIn(tx), teamId);
+	// Recheck and delete on the live draft without yielding: another operation can add overflow in this commit.
+	const overflow = recordOf(project?.newsOverflow);
+	if (overflow !== undefined && Object.hasOwn(overflow, teamId) && overflow[teamId] === printedCount) delete overflow[teamId];
 }
 
 // ---- The `teams` event (15.4)
@@ -1880,74 +1979,113 @@ export async function pinnedTeamOf(projectId: string, conversationId: number, re
 // ---- The feature
 
 export const teams: Feature = (host, engine) => {
-	wired = { host, engine };
-	let event: TeamsEvent = { event: "teams", preview: false, projects: {} };
+	let observation: CommitObservation | undefined, ended = false;
+	const end = () => { ended = true; observation = undefined; };
+	const stop = () => {
+		const attached = observation;
+		end();
+		attached?.detach();
+	};
+	wired?.stop();
+	wired = { host, engine, stop };
+	let event: TeamsEvent = previewOff();
 	/** The last event broadcast, so that a change that changes nothing in it sends none. */
 	let sent = JSON.stringify(event);
-	/** Counts reads, so that a slow one never replaces a later one's. */
-	let reads = 0;
+	let reads = 0, needsTeams = false, forceSend = false;
+	let latest = Promise.resolve();
 
-	/** The reason last logged that the stored teams cannot be read, so that the log says it once. */
+	/** Read projects from the store: a commit observed here may have changed them before the caches. */
+	const readProjects = () => engine.harness().snapshot(Projects, engine.context());
+	const build = async (found: Readonly<ProjectsDoc> | undefined): Promise<{ event: TeamsEvent; unreadable?: string }> => {
+		const projects = found?.projects ?? {};
+		const teams = current;
+		const why = teams.preview?.on === true ? unreadable(teams, projects) : undefined;
+		if (why !== undefined) return { event: previewOff(), unreadable: why };
+		return { event: await teamsEventOf({ teams, projects: JSON.parse(JSON.stringify(projects)) as Record<string, Project>, agents: {}, conversations: {} }) };
+	};
 	let logged: string | undefined;
-	/**
-	 * The event as committed now: from the store itself, which a commit observed here may have changed before the caches.
-	 * With the preview on and the stored teams unreadable (an engine that started so), the event for the preview off, and
-	 * why, which the log says once; nothing stored is changed. Turning the preview off is the way out.
-	 */
-	const build = async (): Promise<{ event: TeamsEvent; unreadable?: string }> => {
-		const projects = ((await engine.harness().snapshot(Projects, engine.context()))?.projects ?? {}) as Record<string, Project>;
-		const why = current.preview?.on === true ? unreadable(current, projects) : undefined;
-		if (why !== undefined) {
-			if (why !== logged) engine.log(`the teams stored on this Mac cannot be read, so they are shown as if the teams preview were off: ${why}`);
-			logged = why;
-			return { event: previewOff(), unreadable: why };
-		}
-		logged = undefined;
-		return { event: await teamsEventOf({ teams: current, projects: JSON.parse(JSON.stringify(projects)) as Record<string, Project>, agents: {}, conversations: {} }) };
+	const logUnreadable = (why: string | undefined) => {
+		if (why !== undefined && why !== logged) engine.log(`the teams stored on this Mac cannot be read, so they are shown as if the teams preview were off: ${why}`);
+		logged = why;
 	};
 	const readTeams = async (connection?: object) => {
 		const forThis = readFor === undefined ? undefined : await readFor(connection);
-		const built = forThis === undefined ? await build() : { event: forThis };
+		if (forThis !== undefined) return forThis;
+		const read = reads;
+		const built = await build(await readProjects());
+		if (!ended && read === reads) logUnreadable(built.unreadable);
 		if (built.unreadable !== undefined) throw new Error(PREVIEW_UNREADABLE);
 		return built.event;
 	};
-	let forceSend = false;
-	const send = async (force = false) => {
+	const logReload = (error: unknown) => {
+		if (!ended) engine.log("could not read the teams again:", error instanceof Error ? error.message : error);
+	};
+	const refresh = (reloadTeams: boolean, force = false) => {
+		if (ended) return Promise.resolve();
+		// Invalidate a read in flight at publication, but do not enter the Session until after advance returns.
+		// Even a projects-only refresh must pick up a Teams read it supersedes before that read updates the cache.
+		needsTeams ||= reloadTeams;
 		forceSend ||= force;
 		const read = ++reads;
-		const { event: next } = await build();
-		if (read !== reads) return;
-		event = next;
-		updateShown(next);
-		const line = JSON.stringify(next);
-		const changed = line !== sent || (next.preview && forceSend);
-		forceSend = false;
-		if (!changed) return;
-		sent = line;
-		engine.broadcast(next);
+		const fresh = () => !ended && read === reads;
+		return latest = Promise.resolve().then(async () => {
+			if (!fresh()) return;
+			if (needsTeams) {
+				try {
+					const found = await engine.harness().snapshot(Teams, engine.context());
+					if (!fresh()) return;
+					current = found === undefined ? emptyTeams() : (JSON.parse(JSON.stringify(found)) as TeamsDoc);
+					if (found !== undefined) stored = true;
+					needsTeams = false;
+				} catch (error) {
+					if (fresh()) throw error;
+					return;
+				}
+			}
+			try {
+				const projects = await readProjects();
+				if (!fresh()) return;
+				const { event: next, unreadable } = await build(projects);
+				if (!fresh()) return;
+				logUnreadable(unreadable);
+				event = next;
+				updateShown(next);
+				if (!fresh()) return;
+				const line = JSON.stringify(next);
+				const changed = line !== sent || (next.preview && forceSend);
+				forceSend = false;
+				if (!changed) return;
+				sent = line;
+				engine.broadcast(next);
+			} catch (error) {
+				if (fresh()) engine.log("could not send the teams event:", error instanceof Error ? error.message : error);
+			}
+		});
 	};
-	announce = (force) => send(force).catch((error) => engine.log("could not send the teams event:", error instanceof Error ? error.message : error));
-	/** Read `pi2.teams` again, as stored, and tell the apps if what they are sent changed. */
+	announce = (force) => refresh(false, force).catch(logReload);
+	/** Startup and a preview write wait for the event, even if a commit supersedes their read. */
 	const reload = async () => {
-		const found = await engine.harness().snapshot(Teams, engine.context());
-		if (found !== undefined) stored = true;
-		current = found === undefined ? emptyTeams() : (JSON.parse(JSON.stringify(found)) as TeamsDoc);
-		await announce();
+		for (let read = refresh(true); ; read = latest) {
+			await read;
+			if (ended || read === latest) return;
+		}
 	};
 
 	return {
 		start: async () => {
-			await reload();
-			// A team's switches, folder and list follow the project's (15.6, 15.7): its commits are read back too.
-			engine.harness().observeCommits({
+			if (ended) return;
+			// Attach before the first snapshot. A team's switches, folder and list follow the project's (15.6, 15.7).
+			observation ??= engine.harness().observeCommits({
 				advance: ({ changes }) => {
 					const kinds = new Set(changes.flatMap((one) => (one.type === "document" || one.type === "document.copy" ? [one.record.kind] : [])));
-					if (kinds.has("pi2.teams")) void reload().catch((error) => engine.log("could not read the teams again:", error instanceof Error ? error.message : error));
-					else if (kinds.has("pi2.projects")) void announce();
+					const teamsChanged = kinds.has(Teams.definition.kind);
+					if (teamsChanged || kinds.has(Projects.definition.kind)) void refresh(teamsChanged).catch(logReload);
 				},
-				end: () => {},
+				end,
 			});
+			await reload();
 		},
+		stopping: async () => stop(),
 		greeting: () => [event],
 		// Its own checks in an agent's commits (15.3), through the hooks of features.ts.
 		agentDeletingIn,
