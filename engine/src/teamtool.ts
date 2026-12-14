@@ -840,6 +840,14 @@ export type TeamListReaders = {
 	 * read in the list's commit. `conversationId` is the tool call's site, never one worked out from the caller's team.
 	 */
 	answerQuestions?: (tx: Tx, site: Readonly<{ conversationId: number }>) => Promise<readonly Readonly<LeadNeedListRow>[]>;
+	/**
+	 * #1383 (15.4, Agent tools and state): how many person-only cards the list's own conversation may count, by the team
+	 * their proved facts target, as `personOnlyCardCountsIn` (needs.ts) gives them. Read once per fresh list, in its commit,
+	 * after the caller's standing and its receipt, for the tool call's site; never on a replay. Only a team directly under
+	 * the caller, and not a watcher, adds its count to its line's total, once: never a team beside, deeper or the caller's own.
+	 * Unwired: `listReaders` does not pass it yet.
+	 */
+	personOnlyCounts?: (tx: Tx, site: Readonly<{ conversationId: number }>) => Promise<ReadonlyMap<string, number>>;
 };
 
 /**
@@ -904,9 +912,15 @@ export async function runTeamList(site: TeamListSite, _args: unknown, readers: T
 		const { results } = await tx.doc(TeamListReceipts, task);
 		const key = teamCallKey(callId), prior = results[key];
 		if (prior !== undefined) return { text: ownedReceipt(prior, from).text, changed: false };
+		const cards = await readers.personOnlyCounts?.(tx, { conversationId });
 		const { projectId, team } = caller;
 		const tree = await teamTreeIn(tx, projectId, team), { name, children, levels, below } = tree;
 		const above = tree.rows.get(team)?.above, direct = new Set(children.get(team)?.map(({ id }) => id));
+		// Only a team directly under the caller is a proved target; anything else the counts hold adds nothing.
+		const cardsFor = (id: string) => {
+			const n = direct.has(id) ? cards?.get(id) : undefined;
+			return n !== undefined && Number.isSafeInteger(n) && n > 0 ? n : 0;
+		};
 		const doc = await tx.doc(Handoffs);
 		const sent: Handoff[] = [], live = new Map<string, Handoff>(), closedIds = new Set<string>(), open = new Map<string, number>();
 		for (const row of Object.values(doc.handoffs)) {
@@ -952,7 +966,7 @@ export async function runTeamList(site: TeamListSite, _args: unknown, readers: T
 				const { proposals, questions } = await readers.watcherCounts(tx, id);
 				return `${head}a watcher, ${under}): ${state}; ${count(proposals, "proposal")} waiting; ${count(questions, "question")} for the person.`;
 			}
-			return `${head}${under}; level ${levels.get(id)}): ${state}; ${needCount(await readers.needsPerson(tx, id))}; list ${await readers.listName(tx, await listNow(id, tx))}; ${count(open.get(id) ?? 0, "open hand-off")}.`;
+			return `${head}${under}; level ${levels.get(id)}): ${state}; ${needCount(await readers.needsPerson(tx, id) + cardsFor(id))}; list ${await readers.listName(tx, await listNow(id, tx))}; ${count(open.get(id) ?? 0, "open hand-off")}.`;
 		});
 		await section((above === undefined ? [] : children.get(above) ?? []).filter(({ id }) => id !== team), async ({ id }) =>
 			`Beside you: ${name(id)} (${await readers.leadState(tx, id)}, ${needCount(await readers.needsPerson(tx, id))}).`);

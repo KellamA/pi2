@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { type JsonObject, LiveDoc, type SessionDocToken, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { claim, defineNeedKind, deviceSeesNeedIn, leadAnswerSiteIn, leadNeedIn, type NeedDeviceProof, type NeedItem, needItems, needs, needsIn, onAnswer, putTeamNeed, teamsNeedItems, teamsNeedsYouTool } from "../src/needs.ts";
 import { defaultProjectSettings, type News, type Project, projects, SWITCH_NAMES } from "../src/projects.ts";
 import { Inbox, type InboxItem, type Meta } from "../src/state.ts";
 import { deviceSeesNeedItem, teams, Teams, type Team, teamsFieldsForDevice, wireWatcher } from "../src/teams.ts";
-import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "../src/needstree.ts";
+import { askedInOf, leadNeedRefusal, needStatus, PERSON_ONLY_KINDS, personOnlyCardFor, personOnlyCardsFor, type LeadNeed, type NeedAnswerSite, type NeedAsker, type PersonOnlyCardFacts, type PersonOnlyCardReader } from "../src/needstree.ts";
 
 declare module "../src/needs.ts" {
 	interface NeedKindTypes {
@@ -194,6 +194,157 @@ test("news uses fixed status words rather than the card's text", () => {
 	assert.equal(needStatus(lead([web, feedback], true, true), "approval"), "Feedback asked the person a question.");
 });
 
+// #1383 B: a person-only card in a model's read. The facts are what part C reads in one transaction; here they are given.
+// The tree: the top p (orchestrator p, conversation 1, earlier 100), t-web under it (lead web, 2, earlier 200), t-api under
+// t-web (lead api, 3, earlier 300), t-db under t-api (lead db, 5), and the watcher t-feedback under t-web (lead feedback, 4).
+const NINE = ["teamLead", "teamSettings", "teamPlanItem", "commandCheck", "toolCheck", "workWake", "lookOver", "teamRemoval", "teamRule"];
+const reading = {};
+const byApi = { agentId: "api", conversationId: 3 };
+const card = (more: Record<string, unknown> = {}): PersonOnlyCardFacts => ({
+	read: reading, id: "n12", kind: "teamSettings", projectId, pending: true, origin: { projectId, team: "t-api", by: byApi },
+	target: { projectId, path: ["t-web", "t-api"] }, proposer: { projectId, agentId: "api", chain: [3] }, ...more,
+} as PersonOnlyCardFacts);
+const byPerson = (team = "t-api", path = ["t-web", "t-api"]) => card({ origin: { projectId, team, by: { person: true } }, target: { projectId, path }, proposer: undefined });
+const byAgent = (agentId: string, chain: number[], more: Record<string, unknown> = {}) =>
+	card({ origin: { projectId, team: "t-api", by: { agentId, conversationId: chain[0] } }, proposer: { projectId, agentId, chain }, ...more });
+const reader = (more: Record<string, unknown> = {}): PersonOnlyCardReader => ({
+	read: reading, projectId, on: true, team: "t-web", current: true, watcher: false, agentId: "web", conversationId: 2, chain: [2], earlier: [200], ...more,
+} as PersonOnlyCardReader);
+const topReader = reader({ team: null, agentId: "p", conversationId: 1, chain: [1], earlier: [100] });
+const apiReader = reader({ team: "t-api", agentId: "api", conversationId: 3, chain: [3], earlier: [300] });
+const webCard = (by: unknown = { agentId: "web", conversationId: 2 }, chain: number[] | null = [2], agentId = "web") =>
+	card({ origin: { projectId, team: "t-web", by }, target: { projectId, path: ["t-web"] }, proposer: chain === null ? undefined : { projectId, agentId, chain } });
+
+test("the nine person-only kinds are exactly the set the needs tools and origins use", () => {
+	assert.deepEqual([...PERSON_ONLY_KINDS], NINE);
+});
+
+const shown: [string, PersonOnlyCardFacts, PersonOnlyCardReader][] = [
+	...NINE.map((kind): [string, PersonOnlyCardFacts, PersonOnlyCardReader] => [`a waiting ${kind} for t-api, to t-web's current lead`, card({ kind }), reader()]),
+	["the person's origin, distinct from none", byPerson(), reader()],
+	["a plan's item with the origin it inherited from its proposal", card({ kind: "teamPlanItem", id: "n40" }), reader()],
+	["t-api's lead proposed in its conversation before Start fresh", byAgent("api", [300]), reader()],
+	["a sub-chat of t-api's lead proposed", byAgent("forge", [14, 3]), reader()],
+	["a sub-chat of t-api's earlier lead conversation proposed", byAgent("forge", [15, 300]), reader()],
+	["a card for t-web, to the orchestrator above it", webCard(), topReader],
+	["the person's card for t-web, to the orchestrator", webCard({ person: true }, null), topReader],
+	["a card for t-db, to t-api's lead", card({ origin: { projectId, team: "t-db", by: { agentId: "db", conversationId: 5 } }, target: { projectId, path: ["t-web", "t-api", "t-db"] }, proposer: { projectId, agentId: "db", chain: [5] } }), apiReader],
+	["a long opaque proposer id", byAgent(`forge-${"x".repeat(220)}`, [14, 3]), reader()],
+];
+for (const [name, facts, by] of shown) {
+	test(`shown as id and kind only: ${name}`, () => {
+		const row = personOnlyCardFor(facts, by);
+		assert.deepEqual(row, { id: facts.id, kind: facts.kind });
+		assert.deepEqual(Object.keys(row!), ["id", "kind"]);
+	});
+}
+
+const damaged = (value: unknown) => value as never;
+const hidden: [string, PersonOnlyCardFacts, PersonOnlyCardReader][] = [
+	// The card and its kind.
+	["no longer waiting", card({ pending: false }), reader()],
+	["waiting as a damaged flag", card({ pending: "true" }), reader()],
+	["an unknown kind", card({ kind: "teamThing" }), reader()],
+	["a kind that is not text", card({ kind: damaged(["teamLead"]) }), reader()],
+	...["question", "decision", "approval", "reach", "rule", "limit"].map((kind): [string, PersonOnlyCardFacts, PersonOnlyCardReader] => [`the built-in ${kind}, which keeps its own reads`, card({ kind }), reader()]),
+	...["", "12", "n0", "n012", "n12 ", "__proto__"].map((id): [string, PersonOnlyCardFacts, PersonOnlyCardReader] => [`a damaged id ${JSON.stringify(id)}`, card({ id }), reader()]),
+	["an id that is not text", card({ id: damaged(12) }), reader()],
+	["of another project", card({ projectId: "other" }), reader()],
+	["read in another transaction", card({ read: {} }), reader()],
+	["with no reading named", card({ read: damaged(null) }), reader({ read: damaged(null) })],
+	// Its provenance.
+	["no origin: unresolved", card({ origin: undefined }), reader()],
+	["an origin of another project", card({ origin: { projectId: "other", team: "t-api", by: byApi } }), reader()],
+	["an origin with a field more", card({ origin: { projectId, team: "t-api", by: byApi, frame: 1 } }), reader()],
+	["an origin with no team", card({ origin: { projectId, team: "", by: byApi } }), reader()],
+	["an origin by the person, not true", card({ origin: { projectId, team: "t-api", by: { person: 1 } }, proposer: undefined }), reader()],
+	["an origin by both", card({ origin: { projectId, team: "t-api", by: { ...byApi, person: true } } }), reader()],
+	["an origin's conversation not a number", card({ origin: { projectId, team: "t-api", by: { agentId: "api", conversationId: "3" } } }), reader()],
+	["an origin's conversation zero", byAgent("api", [0]), reader()],
+	["an agent's origin whose conversation does not resolve", card({ proposer: undefined }), reader()],
+	["the person's origin with a proposer beside it", card({ origin: { projectId, team: "t-api", by: { person: true } } }), reader()],
+	["a proposer that runs as another agent", card({ proposer: { projectId, agentId: "forge", chain: [3] } }), reader()],
+	["a proposer of another project", card({ proposer: { projectId: "other", agentId: "api", chain: [3] } }), reader()],
+	["a proposer's chain from another conversation", card({ proposer: { projectId, agentId: "api", chain: [4] } }), reader()],
+	["a proposer's chain with a loop", byAgent("forge", [14, 3, 14]), reader()],
+	["a proposer's chain that is not a list", card({ proposer: { projectId, agentId: "api", chain: damaged("3") } }), reader()],
+	["a proposer with a field more", card({ proposer: { projectId, agentId: "api", chain: [3], frame: 2 } }), reader()],
+	// The team it is for.
+	["a team that does not resolve", card({ target: undefined }), reader()],
+	["a path to another team than the origin's", card({ target: { projectId, path: ["t-web", "t-feedback"] } }), reader()],
+	["a path of another project", card({ target: { projectId: "other", path: ["t-web", "t-api"] } }), reader()],
+	["a path with a team twice", card({ target: { projectId, path: ["t-web", "t-api", "t-web", "t-api"] } }), reader()],
+	["a path through the top", card({ target: { projectId, path: [projectId, "t-web", "t-api"] } }), reader()],
+	["a path with an empty team", card({ target: { projectId, path: ["", "t-api"] } }), reader()],
+	["a card for the top, which nothing is above", byPerson(projectId, []), topReader],
+	// Who reads.
+	["Teams off", card(), reader({ on: false })],
+	["not the current conversation", card(), reader({ current: false })],
+	["a watcher", card(), reader({ watcher: true })],
+	["a watcher as the reader, even for the person's card", byPerson("t-feedback", ["t-web", "t-feedback"]), reader({ watcher: true })],
+	["a reader of another project", card(), reader({ projectId: "other" })],
+	["a reader with no agent", card(), reader({ agentId: "" })],
+	["a reader with no conversation", card(), reader({ conversationId: undefined })],
+	["a reader with no chain", card(), reader({ chain: [] })],
+	["a reader whose chain is another conversation's", card(), reader({ chain: [7] })],
+	["a reader with no earlier conversations read", card(), reader({ earlier: undefined })],
+	["a reader whose earlier conversations are damaged", card(), reader({ earlier: ["200"] })],
+	["a reader naming the top as a team", card(), reader({ team: projectId })],
+	["the card's own team's lead", card(), apiReader],
+	["a sibling team's lead", card(), reader({ team: "t-feedback", agentId: "feedback", conversationId: 4, chain: [4], earlier: [] })],
+	["a lead further up", card(), topReader],
+	["a lead further up, for a deeper card", card({ origin: { projectId, team: "t-db", by: { person: true } }, target: { projectId, path: ["t-web", "t-api", "t-db"] }, proposer: undefined }), reader()],
+	["a lead below", webCard({ person: true }, null), apiReader],
+	// The proposer and every run speaking as it.
+	["its proposer, by agent", byAgent("web", [2]), reader()],
+	["its proposer's agent in another conversation", byAgent("web", [50]), reader()],
+	["its proposer, by conversation run as another agent", byAgent("forge", [2]), reader()],
+	["a sub-chat of the reader proposed", byAgent("forge", [14, 2]), reader()],
+	["a sub-chat's sub-chat of the reader proposed", byAgent("forge", [16, 14, 2]), reader()],
+	["the reader's place proposed before Start fresh", byAgent("old-web", [200]), reader()],
+	["a sub-chat of the reader's earlier conversation proposed", byAgent("forge", [15, 200]), reader()],
+	["the reader is a sub-chat of the proposer", byAgent("api", [3]), reader({ conversationId: 17, chain: [17, 3] })],
+	["the orchestrator proposed for t-web", webCard({ agentId: "p", conversationId: 1 }, [1], "p"), topReader],
+	["the orchestrator proposed before Start fresh", webCard({ agentId: "old-p", conversationId: 100 }, [100], "old-p"), topReader],
+	["a plan's item inherited the reader's proposal", byAgent("web", [2], { kind: "teamPlanItem", id: "n41" }), reader()],
+];
+for (const [name, facts, by] of hidden) {
+	test(`hidden: ${name}`, () => {
+		assert.equal(personOnlyCardFor(facts, by), undefined);
+	});
+}
+
+test("damaged facts that throw, or are not objects, are hidden rather than thrown", () => {
+	const throwing = new Proxy(card({ id: "n13" }), { get: (target, key) => { if (key === "origin") throw new Error("damaged"); return Reflect.get(target, key); } });
+	assert.equal(personOnlyCardFor(throwing, reader()), undefined);
+	for (const value of [undefined, null, "n12", [card()]]) {
+		assert.equal(personOnlyCardFor(damaged(value), reader()), undefined);
+		assert.equal(personOnlyCardFor(card(), damaged(value)), undefined);
+	}
+	assert.deepEqual(personOnlyCardsFor(damaged(undefined), reader()), []);
+	assert.deepEqual(personOnlyCardsFor([card(), throwing, damaged(null)], reader()), [{ id: "n12", kind: "teamSettings" }]);
+});
+
+test("a list keeps only what may be shown, as id and kind, before anything is counted", () => {
+	const cards = [
+		card({ id: "n3", kind: "teamRule" }), byAgent("web", [2], { id: "n4" }), card({ id: "n5", pending: false }),
+		card({ id: "n6", kind: "lookOver", origin: undefined }), byPerson(), card({ id: "n7", kind: "question" }),
+		card({ id: "n8" }), card({ id: "n8", kind: "teamRemoval" }),
+	];
+	const rows = personOnlyCardsFor(cards, reader());
+	assert.deepEqual(rows, [{ id: "n3", kind: "teamRule" }, { id: "n12", kind: "teamSettings" }], "an id given twice is conflicting: neither is shown");
+	assert.equal(rows.length, 2);
+	assert.ok(rows.every((row) => !cards.includes(row as never)), "new rows, not the facts");
+	assert.doesNotMatch(JSON.stringify(rows), /origin|proposer|target|pending|read|t-api|\bapi\b/);
+	for (const by of [reader({ watcher: true }), apiReader, topReader, reader({ on: false })]) assert.deepEqual(personOnlyCardsFor(cards, by), []);
+});
+
+test("the facts gate a read alone: a shown card is still refused to a lead's answer with the words it had", () => {
+	assert.deepEqual(personOnlyCardFor(card({ kind: "teamRule" }), reader()), { id: "n12", kind: "teamRule" });
+	const need = { ...question(worker([web, api])), kind: "teamRule", named: "a proposed team rule" };
+	assert.equal(leadNeedRefusal(id, webLead, need), "n12 is a proposed team rule: only the person answers it.");
+});
+
 // The real Needs and Teams code, with a serial rollback-capable document store and real Inbox. No feature cutover.
 test("unwired Teams Needs you", async (t) => {
 	const ctx = BACKGROUND_CONTEXT;
@@ -222,7 +373,16 @@ test("unwired Teams Needs you", async (t) => {
 		commit<T>(edit: (tx: Tx) => Promise<T>): Promise<T> {
 			const run = chain.then(async () => {
 				const draft = structuredClone(docs);
-				const value = await edit({ doc: async (token: Parameters<typeof key>[0] & { definition: { initial(): unknown } }, id?: number) => draft[key(token, id)] ??= token.definition.initial() } as unknown as Tx);
+				const value = await edit({
+					hasDoc: async (token: SessionDocToken<JsonObject>) => {
+						const definition = token.definition;
+						if (definition.scope !== "session" || ("family" in definition && definition.family === true)) {
+							throw new TypeError(`Tx.hasDoc() takes a session singleton, not ${definition.kind}`);
+						}
+						return Object.hasOwn(draft, key(token));
+					},
+					doc: async (token: Parameters<typeof key>[0] & { definition: { initial(): unknown } }, id?: number) => draft[key(token, id)] ??= token.definition.initial(),
+				} as unknown as Tx);
 				beforeCommit?.(draft);
 				docs = draft;
 				return value;
