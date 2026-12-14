@@ -1323,10 +1323,10 @@ export type GithubListRole = Readonly<{ lead: boolean }>;
 
 /**
  * What a checked list's writes are made under (P4b2), inert until P7's owner supplies it: nothing in the engine passes
- * one yet. With it, `apply` makes a note (P4b3), an edit (P4b4), a classify (P4c4), a wait or a block (P4c5), a resume (P4c6), a reopen (P4d2) and refuses every other write. `checkIn` is the owner's authority, the
- * one trusted check of committed state (P7): run in each commit that decides a transition, and again in the commit that
- * records the result, it throws to refuse and answers the caller's role, which alone decides the table's rows the
- * orchestrator may make, never the project's top. `appliedIn` stages what the owner keeps of the result (its news, its
+ * one yet. With it, `apply` makes a note, edit, classify, wait, block, resume, reopen, finish or close. `checkIn` is
+ * the owner's authority for the exact action and actor (P7): run in each commit that decides a transition, and again
+ * when recording or replaying a closing or reopen, it throws if authority is lost and answers the caller's role.
+ * That role alone decides the table's orchestrator rows, never the project's top. `appliedIn` stages the result (news,
  * record of changes, whose number it may answer as `change`) in that same commit as the call's receipt, so both land
  * or neither does. `call` is the task's, as `checkedRun` takes it. The person's own action has none, and none is made
  * up for it: its result is staged all the same, with no receipt to keep.
@@ -1370,12 +1370,15 @@ function stagedChange(staged: unknown): number | undefined {
 	return change;
 }
 
+type CheckedStateAccess = { action: "finish" | "close" | "reopen"; by: Who };
+
 /**
  * The owner's staging of a checked result, after the owner's check again, and with a task's call its receipt, in this
  * one commit: the change number the staging answered, and the list's name as answers give it, go in the receipt.
  */
-async function checkedAppliedIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, result: { before: WorkItem | null; item: WorkItem }, receipt: Parameters<typeof workReceipt>[2]): Promise<void> {
-	await checkedRoleIn(tx, site, writing);
+async function checkedAppliedIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, result: { before: WorkItem | null; item: WorkItem }, receipt: Parameters<typeof workReceipt>[2], access?: CheckedStateAccess): Promise<void> {
+	const lead = await checkedRoleIn(tx, site, writing);
+	if (access !== undefined) checkedOwnerRow(lead, access.by, access.action);
 	const change = stagedChange(await writing!.appliedIn?.(tx, site, copy(result)));
 	const call = writing!.call;
 	if (call === undefined) return;
@@ -1391,12 +1394,20 @@ const NOTE_MAY_HAVE_POSTED = "GitHub may have taken the note already: check the 
 
 /**
  * A task's call that answered already: its own receipt of this exact list and item, after the owner's check, and
- * nothing else. A receipt of another list, one kept without a list, or of another item is refused. Undefined: none.
+ * nothing else. A receipt of another list, one kept without a list, or of another item is refused. A closing or reopen
+ * always claimed a step: the task's pin proves the exact binding, which the list and item alone cannot. Recheck
+ * authority in the same commit as that proof, after the receipt snapshot (which runs outside the commit).
  */
-async function checkedReceipt(site: GithubListSite, call: Call, id: number): Promise<WorkItem | undefined> {
+async function checkedReceipt(site: GithubListSite, call: Call, id: number, state?: { writing: GithubListWriting; access: CheckedStateAccess }): Promise<WorkItem | undefined> {
 	const kept = await workReceiptOf(call);
 	if (kept === undefined) return undefined;
 	if (kept.list !== site.target.list) throw new Error(PERMISSION_CHANGED);
+	if (state !== undefined) await commit(async (tx) => {
+		const { writing, access: { by, action } } = state;
+		checkedOwnerRow(await checkedRoleIn(tx, site, writing), by, action);
+		const claims = await tx.doc(GithubCall, call.api.taskId);
+		if (claims.call !== call.api.callId || claims.site !== callSiteOf(site)) throw new GithubListRefusal(site.target.list);
+	});
 	if (kept.refused !== undefined) throw new Error(kept.refused);
 	const item = kept.item;
 	if (item == null || item.id !== id) throw new Error(PERMISSION_CHANGED);
@@ -2015,12 +2026,8 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
 	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
 	// What is given, as the flat action checks it, on a stand-in item before any check or read.
 	workTransition({ id, title: "-", text: "", state: "done", tier: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: 0 }, id, "reopen", by, args, 0);
-	const call = writing.call;
+	const call = writing.call, access: CheckedStateAccess = { action: "reopen", by };
 	const lead = await commit((tx) => checkedRoleIn(tx, site, writing));
-	if (call !== undefined) {
-		const kept = await checkedReceipt(site, call, id);
-		if (kept !== undefined) return kept;
-	}
 	let before: WorkItem | undefined;
 	const step = checkedRun(call, async (tx) => {
 		if (before === undefined) throw new GithubListRefusal(site.target.list);
@@ -2046,8 +2053,12 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
 		throw outcome.error;
 	};
 	try {
-		// Only the list's lead or the person, before any read; a role narrowed since is told what GitHub may hold already.
+		// Only the list's lead or the person, before a receipt or a GitHub read. Keep any warning from its existing claims.
 		checkedOwnerRow(lead, by, "reopen");
+		if (call !== undefined) {
+			const kept = await checkedReceipt(site, call, id, { writing, access });
+			if (kept !== undefined) return kept;
+		}
 		for (const [name, kind] of foreign) await otherwise(name, kind);
 		const was = reopened.claimed ? closedBefore(reopened.intent, id) : undefined;
 		if (reopened.claimed && was === undefined) await otherwise(REOPEN_STEP, "issue.reopen");
@@ -2067,7 +2078,7 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
 		const state = await checkedIssueState(step, site, id, "open", { was: { state: pinned.state, closedAt: pinned.closedAt }, after: told("reopen") });
 		if (state === "unchanged") throw new Error(`#${id} was reopened on GitHub meanwhile, and not by pi². Show it to see where it stands.`);
 		const item = workTransition(decided, id, "reopen", by, {}, Date.now());
-		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: decided, item }, { item }), call);
+		await commit((tx) => checkedAppliedIn(tx, site, writing, { before: decided, item }, { item }, access), call);
 		await readCheckedSoon(site);
 		return copy(item);
 	} catch (error) {
@@ -2107,8 +2118,9 @@ function reopenedPartly(error: unknown, list: string, id: number, held: Readonly
  * row. Only gh's own failure to answer leaves the last listing's rows standing, as 3.11 lets a read: never a list bound
  * otherwise, an unknown item or a pull request's number. A checked action reads its issue with `checkedIssue`, never
  * through `show`, so no stale row decides one. A note (`checkedNote`), an edit (`checkedEdit`), a classify
- * (`checkedClassify`), a wait and a block (`checkedPause`), a resume (`checkedResume`) and a reopen (`checkedReopen`) are made under `writing` alone; every other write, finishing
- * and assignment come later, and are refused here with no check or read, as each of those is without `writing`.
+ * (`checkedClassify`), a wait and a block (`checkedPause`), a resume (`checkedResume`), a reopen (`checkedReopen`),
+ * and a finish or close (`checkedClosingDone`) are made under `writing` alone. Other writes are refused with no
+ * check or read, as all writes are without `writing`.
  */
 function githubListBackend(writing?: GithubListWriting): WorkBackend {
 	const siteOf = async (target: WorkListTarget) => {
@@ -2153,6 +2165,10 @@ function githubListBackend(writing?: GithubListWriting): WorkBackend {
 			if (action === "wait" || action === "block") return checkedPause(await siteOf(target), id, action, by, args, writing);
 			if (action === "resume") return checkedResume(await siteOf(target), id, by, args, writing);
 			if (action === "reopen") return checkedReopen(await siteOf(target), id, by, args, writing);
+			if (action === "finish" || action === "close") {
+				const asked = { action, as: action === "finish" ? "done" : args.as, text: args.text };
+				return checkedClosingDone(await siteOf(target), id, by, asked, writing);
+			}
 			if (action !== "note" && action !== "edit" && action !== "classify") throw new Error(CHECKED_READ_ONLY);
 			return (action === "note" ? checkedNote : action === "edit" ? checkedEdit : checkedClassify)(await siteOf(target), id, by, args, writing);
 		},
@@ -3385,7 +3401,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels, closingState: checkedClosingState, closingDone: checkedClosingDone };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels, closingState: checkedClosingState };
 
 type ReconcileMode = "active" | "observation";
 
@@ -3854,6 +3870,11 @@ function closingAskedOf(asked: unknown): ClosingAsked {
 	return Object.freeze({ action, as, text });
 }
 
+function checkedClosingActor(action: ClosingAsked["action"], by: Who): void {
+	// The table's own row: a finish is its holder's, and the person holds nothing.
+	if (action === "finish" && by.kind !== "agent") throw new Error("The person cannot use finish. Ask the agent holding the work, or use release or close.");
+}
+
 /**
  * The deciding read of a checked finish or close (P4d4), as the model above says: what `asked` is checked from, with
  * this call's own steps undone exactly, or a refusal. Read only: it reads the issue once and writes nothing.
@@ -3861,8 +3882,7 @@ function closingAskedOf(asked: unknown): ClosingAsked {
 async function checkedClosingRead(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<ClosingDecision> {
 	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
 	const wanted = closingAskedOf(asked), { action } = wanted;
-	// The table's own row: a finish is its holder's, and the person holds nothing.
-	if (action === "finish" && by.kind !== "agent") throw new Error("The person cannot use finish. Ask the agent holding the work, or use release or close.");
+	checkedClosingActor(action, by);
 	const call = writing.call;
 	const lead = await commit((tx) => checkedRoleIn(tx, site, writing));
 	checkedOwnerRow(lead, by, action);
@@ -4102,14 +4122,14 @@ async function checkedClosingState(site: GithubListSite, id: number | null, by: 
 	}
 }
 
-// ---- A finish or a close on a checked list, done (P4d8 of #1377): staged and answered once, inert, private, no caller
+// ---- A finish or a close on a checked list, done (P4d8–P4d10 of #1377): private backend only, no live caller
 //
-// What follows P4d7 (`checkedClosingState`), and nothing else: no backend action, which still refuses both.
+// The checked backend's finish and close call this under its writing contract, and nowhere else dispatches them.
 // - What was asked and who asks are read once and frozen before any check (`closingAskedOf`), and passed on unchanged;
 //   the item decided is frozen as P4d7 answers it, and the item staged is made from it alone.
 // - A task's call that answered already is given its own receipt of this exact list and item (`checkedReceipt`), after
-//   the owner's check and the list's binding, live, and nothing is read or sent. Otherwise P4d7 decides, and posts or
-//   observes every step; what it refuses is passed on in its own words, which say what GitHub may hold, never twice.
+//   the action's current access and exact stored binding are checked, and nothing is read from or sent to GitHub.
+//   Otherwise P4d7 decides and posts or observes every step; its refusals say what GitHub may hold, never twice.
 // - Success only from what the steps prove. Decided open, closed by this call's own close ("changed"). Decided closed,
 //   a finish of an issue closed as completed before it, the merge-closed exception (#604): no close is sent
 //   ("unchanged"), the time it closed stays GitHub's, and the holder's summary is its result. Decided open and found
@@ -4124,14 +4144,16 @@ async function checkedClosingState(site: GithubListSite, id: number | null, by: 
 // - After the effects, a failure says what GitHub holds in fixed words alone (`closedPartly`), none of what failed.
 
 /** A checked finish or close (P4d8): its steps by P4d7, then staged and answered once, as the model above says. */
-async function checkedClosingDone(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<WorkItem> {
+async function checkedClosingDone(site: GithubListSite, id: number | null, by: Who, asked: unknown, writing: GithubListWriting): Promise<WorkItem> {
 	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
 	// What was asked and who asks, copied once before any check, and the same copies all the way through.
 	const wanted = closingAskedOf(asked), who: Who = Object.freeze(copy(by));
-	const call = writing.call;
-	await commit((tx) => checkedRoleIn(tx, site, writing));
+	const call = writing.call, access: CheckedStateAccess = { action: wanted.action, by: who };
+	const lead = await commit((tx) => checkedRoleIn(tx, site, writing));
+	checkedClosingActor(wanted.action, who);
+	checkedOwnerRow(lead, who, wanted.action);
 	if (call !== undefined) {
-		const kept = await checkedReceipt(site, call, id);
+		const kept = await checkedReceipt(site, call, id, { writing, access });
 		if (kept !== undefined) return kept;
 	}
 	const closed = await checkedClosingState(site, id, who, wanted, writing);
@@ -4148,7 +4170,7 @@ async function checkedClosingDone(site: GithubListSite, id: number | null, by: W
 		await commit(async (tx) => {
 			await closingClaimsIn(tx, site, call, number);
 			await checkedTransitionIn(tx, site, writing, decided, wanted.action, who, agentName);
-			await checkedAppliedIn(tx, site, writing, { before: decided, item }, { item });
+			await checkedAppliedIn(tx, site, writing, { before: decided, item }, { item }, access);
 		}, call);
 		await readCheckedSoon(site);
 		return copy(item);
