@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
-import { setTimeout as wait } from "node:timers/promises";
+import { setImmediate as turn, setTimeout as wait } from "node:timers/promises";
 import { ConversationIdle, ReadAfterWrite, type TaskId } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
@@ -841,6 +841,12 @@ await fixture(async (store) => {
 	} });
 }
 
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((done) => { resolve = done; });
+	return { promise, resolve };
+}
+
 {
 	type Exists = Parameters<NonNullable<HarnessSettings["placeInput"]>>[3]["conversationExists"];
 	const expired = /Input placement has settled/;
@@ -883,11 +889,6 @@ await fixture(async (store) => {
 	} });
 
 	if (process.argv[2] === undefined || process.argv[2] === "placement conversation existence overlap") {
-		const deferred = <T>() => {
-			let resolve!: (value: T) => void;
-			const promise = new Promise<T>((done) => { resolve = done; });
-			return { promise, resolve };
-		};
 		const home = mkdtempSync(join(tmpdir(), "pi2-placement-exists-"));
 		let harness: Harness | undefined;
 		try {
@@ -984,6 +985,72 @@ await fixture(async (store) => {
 			try { await harness?.close(context); }
 			finally { rmSync(home, { recursive: true, force: true }); }
 		}
+	}
+}
+
+if (process.argv[2] === undefined || process.argv[2] === "placement conversation existence waits for publication") {
+	const home = mkdtempSync(join(tmpdir(), "pi2-placement-publication-"));
+	let harness: Harness | undefined;
+	try {
+		const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
+		const stored = deferred<void>(), release = deferred<void>();
+		const unrelated = deferred<boolean | undefined>();
+		const absent = chat(Number.MAX_SAFE_INTEGER);
+		let target!: ConversationId;
+		let published = false, matchingSettled = false;
+		const h = harness = await Harness.open(storage, {
+			registry: createRegistry(), models: createModels(), settings: { placeInput: async (_tx, _id, _now, { conversationExists }) => {
+				const matching = conversationExists(target).finally(() => { matchingSettled = true; }).then((found) => {
+					assert.ok(published, "the matching proof cannot precede publication");
+					assert.equal(found, true, "the matching lookup sees the published creation");
+				});
+				// Both reads run in the very same placement callback, before its submission can be admitted.
+				await Promise.all([matching, conversationExists(absent).then(unrelated.resolve)]);
+			} },
+		}, context);
+		const ownership = { kind: "ownerless" } as const;
+		const conv = await h.createConversation({ ownership }, context);
+		const observation = h.observeCommits({ advance: ({ changes }) => {
+			if (changes.some((change) => change.type === "conversation" && change.value.id === target)) published = true;
+		}, end() {} });
+		const persist = storage.commit.bind(storage);
+		mock.method(storage, "commit", async (...args: Parameters<typeof persist>) => {
+			const result = await persist(...args);
+			if (args[0].some((batch) => batch.some((write) => write.type === "conversation" && write.value.id === target))) {
+				// SQLite has committed and released its transaction; only the Session writer's publication is held.
+				stored.resolve();
+				await release.promise;
+			}
+			return result;
+		});
+		const earlier = h.commit(async (tx) => { target = (await tx.createConversation({ ownership })).id; }, context);
+		let submission: Promise<unknown> | undefined;
+		const clock = new AbortController();
+		const deadline = wait(10 * 60_000, undefined, { signal: clock.signal }).then(() => assert.fail("did not reach the pre-publication lookup checkpoint"));
+		try {
+			await Promise.race([stored.promise, deadline, earlier.then(() => assert.fail("creation did not stop before publication"))]);
+			assert.equal((await storage.conversation(target, context))?.id, target, "the row is already readable in SQLite");
+			const placing = submission = conv.submit({ type: "input", content: "probe publication" }, context);
+			assert.equal(await Promise.race([unrelated.promise, deadline, placing.then(() => assert.fail("placement did not run"))]), false,
+				"an unrelated lookup completes before the earlier creation is published");
+			await turn(); // Drain the continuations of any unblocked Node SQLite read, not a timed wait for publication.
+			assert.equal(published, false);
+			assert.equal(matchingSettled, false, "only the matching lookup is still pending");
+			release.resolve();
+			await earlier;
+			await placing;
+			await conv.waitForIdle(context);
+		} finally {
+			clock.abort();
+			release.resolve();
+			await Promise.allSettled([earlier, submission]);
+			observation.detach();
+		}
+		console.log("ok  placement conversation existence waits for publication");
+	} finally {
+		mock.restoreAll();
+		try { await harness?.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
 	}
 }
 
