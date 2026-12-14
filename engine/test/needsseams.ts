@@ -3333,7 +3333,7 @@ await test("the person's list, in SQLite: Needs as committed in the list's own c
 	const repair = (await read().snapshot(Needs, ctx))!.items;
 	await commit(async (tx) => { (await needsIn(tx)).items = null as never; });
 	asked.length = 0;
-	await assert.rejects(listed(), TypeError, "a Needs that cannot be read lists nothing, never the copy");
+	await assert.rejects(listed(), { name: "Error", message: "The cards waiting for you cannot be read." }, "a Needs that cannot be read lists nothing, never the copy");
 	assert.deepEqual(asked, []);
 	await commit(async (tx) => { (await needsIn(tx)).items = repair as never; });
 	assert.deepEqual(labels(registeredNeedItems()), stale, "the copy was still there to fall back on");
@@ -3479,6 +3479,124 @@ await test("the person's list, in SQLite: a damaged card store fails it; a mispl
 	step("a person-only card under an id that is not its own alone is in no list, and its owner and projector are never asked");
 
 	assert.ok(waiting.answer("1663", "deny"));
+	assert.equal(await approval, "deny");
+}));
+
+// #1383, P5g-1g: a person-only card is of its own ids alone. Stored under a key that is not its own card id, or of a
+// conversation given as text, a list or any number but a positive safe integer ("5" or [5] would read as conversation
+// 5), it is not looked up, framed, projected or asked of, and the rest of the list stands. A waiting record that is not
+// an object fails the list with its fixed words, never a raw TypeError or an empty list. The list stores nothing, and
+// the legacy routes are as they were.
+await test("the person's list, in SQLite: a person-only card's ids are proved before any lookup; a damaged record fails it", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	await commit((tx) => putTeam(tx, teamFixture(ids)));
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const waiting = new Inbox();
+	const host = { inbox: waiting, conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} } as unknown as Engine;
+	await projects(host, engine).start!();
+	const needsPart = needs(host, engine);
+	waiting.onChange = () => needsPart.inboxChanged?.();
+	await needsPart.start!();
+
+	const approval = waiting.ask({ id: "1383-g", kind: "approval", conversationId: ids.root, callId: "call-1383-g", tool: "bash", arguments: { command: "make" }, question: null, createdAt: 40 }, api, ctx);
+	const question = await commit(async (tx) => (await putNeed(tx, { kind: "question", projectId, conversationId: ids.current, callId: null, createdAt: 50, question: "Asked below?" })).id);
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	const put = (kind: string, createdAt: number) => commit(async (tx) => (await putTeamNeed(tx,
+		{ kind, projectId, conversationId: ids.current, callId: null, createdAt, data: { label: "Card" } } as never, fromLead)).id);
+	const kept = await put("teamRule", 60);
+	const builtins = ["1383-g", question];
+	await until("waiting read back", () => registeredNeedItems().length === 1 && JSON.stringify(needItems().map(({ id }) => id)) === JSON.stringify(builtins));
+
+	const asked: string[] = [];
+	const owners = personOnlyKinds.map((kind) => ({ kind, revisionIn: (_read: CommittedEvidence, given: { id: string }) => { asked.push(given.id); return 3; } }));
+	const declared = personOnlyKinds.map((kind) => ({ kind, fields: ["label"] }));
+	const stored = async () => JSON.stringify(await Promise.all([Needs, Library, Agents, Projects, Teams].map((token) => read().snapshot(token as never, ctx))));
+	const listed = async (scope?: unknown) => {
+		asked.length = 0;
+		const from = projectorCalls.length;
+		const before = await stored();
+		const rows = (await humanNeedItems(declared, scope as never, owners as never)) as unknown as Record<string, unknown>[];
+		assert.equal(await stored(), before, "the list stores nothing");
+		return { ids: rows.map(({ id }) => id), asked: [...asked], projected: projectorCalls.slice(from) };
+	};
+	const whole = { ids: [...builtins, kept], asked: [kept], projected: ["teamRule"] };
+	assert.deepEqual(await listed(), whole, "the approval, the question and the card, its owner asked once");
+
+	// Each put whole, of the very conversation the kept card is of, and then given ids that only alias it.
+	const real = ids.current;
+	type Cards = Record<string, Record<string, unknown>>;
+	const rekeyed = (key: string) => (cards: Cards, id: string) => {
+		cards[key] = { ...cards[id]!, id: key };
+		delete cards[id];
+	};
+	const unproved: Record<string, (cards: Cards, id: string) => void> = {
+		"its conversation as text": (cards, id) => { cards[id]!.conversationId = String(real); },
+		"its conversation as a list": (cards, id) => { cards[id]!.conversationId = [real]; },
+		"its conversation as zero": (cards, id) => { cards[id]!.conversationId = 0; },
+		"its conversation below zero": (cards, id) => { cards[id]!.conversationId = -real; },
+		"its conversation as a fraction": (cards, id) => { cards[id]!.conversationId = real + 0.5; },
+		"its conversation past a safe integer": (cards, id) => { cards[id]!.conversationId = 2 ** 53; },
+		"its conversation as null": (cards, id) => { cards[id]!.conversationId = null; },
+		"no conversation": (cards, id) => { delete cards[id]!.conversationId; },
+		"its id as a number": (cards, id) => { cards[id]!.id = Number(id.slice(1)); },
+		"under a key that is not a card id": rekeyed("card-1383"),
+		"under a card id with a leading zero": rekeyed("n01383"),
+	};
+	const moved: string[] = [];
+	for (const [index, [name, move]] of Object.entries(unproved).entries()) {
+		const id = await put(personOnlyKinds[index % personOnlyKinds.length]!, 61 + index);
+		await commit(async (tx) => move((await needsIn(tx)).registeredItems as unknown as Cards, id));
+		moved.push(name);
+	}
+	await until("the moved cards read back", () => registeredNeedItems().length === 1 + moved.length);
+	for (const scope of [undefined, projectId]) {
+		assert.deepEqual(await listed(scope), whole, `scope ${String(scope)}: none of ${moved.join(", ")}`);
+	}
+	const setPreview = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview = { on, at: Date.now() }; });
+	await setPreview(false);
+	assert.deepEqual(await listed(), { ...whole, projected: [] }, "status-only, an unproved card is still never asked of");
+	await setPreview(true);
+	const legacy = await teamsNeedItems();
+	assert.deepEqual(legacy.items.map(({ id }) => id), builtins, "teamsNeedItems frames the built-ins as before");
+	assert.equal(legacy.registered.length, 1 + moved.length, "and every registered card, as before");
+	assert.deepEqual(needItems().map(({ id }) => id), builtins, "needItems is as before");
+	step("a person-only card whose key or conversation does not name it alone is never looked up, framed, projected or asked of");
+
+	// Records that are not objects: any could be an approval that still waits, or a card of any id.
+	const repair = structuredClone((await read().snapshot(Needs, ctx)) as NeedsDoc);
+	const damaged: [string, (doc: NeedsDoc) => void][] = [
+		["a waiting record as null", (doc) => { doc.items.n9999 = null as never; }],
+		["a waiting record as text", (doc) => { doc.items.n9999 = "damaged" as never; }],
+		["a waiting record as a list", (doc) => { doc.items.n9999 = [real] as never; }],
+		["a card as null", (doc) => { doc.registeredItems!.n9999 = null as never; }],
+		["a card as a number", (doc) => { doc.registeredItems!.n9999 = real as never; }],
+		["a card as a list", (doc) => { doc.registeredItems!.n9999 = [real] as never; }],
+		["the kept card as null", (doc) => { doc.registeredItems![kept] = null as never; }],
+		["built-ins as null", (doc) => { doc.items = null as never; }],
+		["cards as a number", (doc) => { doc.registeredItems = real as never; }],
+	];
+	for (const [name, damage] of damaged) {
+		await commit(async (tx) => damage(await needsIn(tx)));
+		const before = await stored();
+		for (const scope of [undefined, projectId]) {
+			asked.length = 0;
+			const from = projectorCalls.length;
+			await assert.rejects(humanNeedItems(declared, scope, owners as never), { name: "Error", message: "The cards waiting for you cannot be read." }, `${name}: its words, not a TypeError or an empty list`);
+			assert.deepEqual([asked, projectorCalls.slice(from)], [[], []], `${name}: no owner or projector asked`);
+		}
+		assert.equal(await stored(), before, `${name}: nothing stored by the list`);
+		await commit(async (tx) => { Object.assign(await needsIn(tx), structuredClone(repair)); });
+		assert.deepEqual(await listed(), whole, `${name}: repaired`);
+	}
+	await until("the repaired store read back", () => registeredNeedItems().length === 1 + moved.length);
+	step("a waiting record that is not an object fails the person's list with its words, before any owner or projector is asked");
+
+	assert.ok(waiting.answer("1383-g", "deny"));
 	assert.equal(await approval, "deny");
 }));
 

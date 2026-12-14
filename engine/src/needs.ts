@@ -1762,15 +1762,23 @@ const UNFRAMED = "What waits for you cannot be shown: its conversations or agent
  * person's list, whose owners read their cards' revisions there). Otherwise `current`, as `teamsNeedItems` reads it.
  * A committed read makes nothing (P5g-1f): `tx.doc` would make a document missing from the commit, and the commit would
  * store it. With something waiting and `pi2.library` or `pi2.agents` missing, nothing it frames can be proved, so it
- * fails before `then` is called, rather than frame from nothing or list nothing.
+ * fails before `then` is called, rather than frame from nothing or list nothing. A committed read also fails, with the
+ * list's own words and before anything is looked up or framed, where a waiting store or any record in it is not an
+ * object (P5g-1g): such a record could be an approval that still waits, or a card of any id. A person-only card whose ids are not proved
+ * (`provedCardIds`) is not looked up for framing; the legacy read is as it was.
  */
 async function framedRead<T>(then: (read: FramedRead) => T | Promise<T>, committed = false): Promise<T | undefined> {
 	if (running === undefined) return;
 	return running.harness().commit(async (tx) => {
 		// Either is one object the whole projection uses: `reload` replaces `current` whole and never changes it.
 		const doc = committed ? await committedNeedsIn(tx) : current;
+		const buckets = [doc.items, doc.registeredItems === undefined ? {} : doc.registeredItems];
+		if (committed && !buckets.every((records) => isObject(records) && Object.values(records).every(isObject))) throw new Error(UNREADABLE_CARDS);
 		const inbox = wired?.inbox.list() ?? [];
-		const ids = new Set([...inbox, ...allStored(doc)].map((need) => need.conversationId));
+		const waiting = committed
+			? buckets.flatMap((records) => Object.entries(records).filter(([key, need]) => provedCardIds(key, need)).map(([, need]) => need))
+			: allStored(doc);
+		const ids = new Set([...inbox, ...waiting].map((need) => need.conversationId));
 		const framing = new Map<number, WireBase["askedIn"]>();
 		// Nothing waits, so there is nothing to frame and no record to read.
 		if (ids.size === 0) return then({ tx, doc, items: [], framing, records: { conversations: {}, agents: {} } });
@@ -1975,8 +1983,20 @@ function admittedCard(row: { kind: string }, fields: readonly string[], revision
 
 const UNREADABLE_CARDS = "The cards waiting for you cannot be read.";
 
-/** Whether a card names a project, and its conversation is recorded as of that same project. */
+/**
+ * Whether a record of the nine person-only kinds has ids that name it alone (P5g-1g): stored under its own card id, of
+ * a conversation by a positive safe integer, so that no text or list (`"5"`, `[5]`) reads as conversation 5. The person's
+ * list asks this before anything looks the record up, frames, projects or reads its revision; any other record is as
+ * it was.
+ */
+function provedCardIds(key: string, need: Readonly<AnyStoredNeed>): boolean {
+	if (!PERSON_ONLY_KINDS.has(need.kind)) return true;
+	return isCardId(key) && need.id === key && Number.isSafeInteger(need.conversationId) && need.conversationId > 0;
+}
+
+/** Whether a card names a project, and its conversation, by a positive safe integer, is recorded as of that same project. */
 function ofOwnProject(need: Readonly<RegisteredStoredNeed>, conversations: Record<string, Meta>): boolean {
+	if (!Number.isSafeInteger(need.conversationId) || need.conversationId <= 0) return false;
 	const key = String(need.conversationId);
 	const meta: unknown = Object.hasOwn(conversations, key) ? conversations[key] : undefined;
 	return isId(need.projectId) && isObject(meta) && meta.projectId === need.projectId;
@@ -1998,9 +2018,10 @@ function projectedSafely(card: FramedCard): RegisteredNeedItem | undefined {
  * is projected only once it is to be shown typed, so an undeclared kind's projector, and a person-only card's while it
  * is status-only, is never called; an owner's revision reader is called only for an eligible card of its kind. A
  * person-only card is of its own project alone: one that names none, or whose conversation is missing, of no project or
- * of another, borrows no project from its frame and is not shown. A store whose waiting cards cannot be read fails the
- * list, as a Needs that cannot be read does, before any owner or projector is asked: an empty list would hide the
- * built-in approvals that still wait, and say nothing waits.
+ * of another, borrows no project from its frame and is not shown, nor is one whose ids are not proved
+ * (`provedCardIds`), which is not even framed. A store whose waiting cards cannot be read fails the list, as a Needs
+ * that cannot be read does, before any owner or projector is asked: an empty list would hide the built-in approvals
+ * that still wait, and say nothing waits.
  */
 async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: unknown, projectId?: unknown): Promise<HumanNeedItem[]> {
 	if (projectId !== undefined && typeof projectId !== "string") return [];
@@ -2010,7 +2031,9 @@ async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: un
 	const admitted = admittedKinds(admissions);
 	const readers = revisionReaders(revisions);
 	const stored = doc.registeredItems ?? {};
-	const cards = framedCards(read.framing, doc, read.records);
+	// Every record counted in `names` above, so a record left out here still makes the ids it shares ambiguous.
+	const proved = Object.fromEntries(Object.entries(stored).filter(([key, need]) => provedCardIds(key, need)));
+	const cards = framedCards(read.framing, { ...doc, registeredItems: proved }, read.records);
 	const shownIds = new Map<string, number>();
 	for (const { id } of [...items, ...cards.map(({ frame }) => frame)]) shownIds.set(id, (shownIds.get(id) ?? 0) + 1);
 	const eligible = (row: { id: string; projectId: string | null }) =>
