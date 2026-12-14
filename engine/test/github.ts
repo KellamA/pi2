@@ -3285,14 +3285,16 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							return doc;
 						};
 						if (one.drift) await drift();
+						let skip = one.after?.skip ?? 0;
 						if (one.after !== undefined) globalThis.afterGh = async (argv) => {
-							if (argv?.[1] !== one.after.on) return;
+							if (argv?.[1] !== one.after.on || skip-- > 0) return;
 							globalThis.afterGh = undefined;
 							if (one.after.drift) await drift();
-							// Someone else reopens #7 on GitHub just after this command answered: straight into the stand-in's state.
-							else if (one.after.reopened) {
+							// Model an outside change just after the command answered, in the stand-in only.
+							else if (one.after.reopened || one.after.set) {
 								const stateFile = ${JSON.stringify(state)}, saved = JSON.parse(readFileSync(stateFile, "utf8"));
-								Object.assign(saved.repos[site.repository.owner + "/" + site.repository.name].issues.find(issue => issue.number === 7), { state: "OPEN", stateReason: "REOPENED", closedAt: null });
+								Object.assign(saved.repos[site.repository.owner + "/" + site.repository.name].issues.find(issue => issue.number === 7),
+									one.after.set ?? { state: "OPEN", stateReason: "REOPENED", closedAt: null });
 								writeFileSync(stateFile + ".theirs", JSON.stringify(saved));
 								renameSync(stateFile + ".theirs", stateFile);
 							}
@@ -5934,8 +5936,70 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(out, [{ refused: "GitHub reopened #7, but pi² could not record it. Check the issue before trying again.", seen: [...checks(7), applied("dropped")], staged: 0, receipt: null },
 				reopenedB([...checks(3), applied("dropped")])]);
 			assert.deepEqual([sent(from), looks(from), (await bEntry())!.intents[intentId("reopen-staging", "reopen")]?.args.was],
-				[[labelled(["backlog"]), reopened()], [], { state: "dropped", closedAt: Date.parse("2026-01-02T00:00:00Z") }], "nothing sent again, and dropped is the record's word, not the open issue's");
+				[[labelled(["backlog"]), reopened()], [], { state: "dropped", closedAt: Date.parse("2026-01-02T00:00:00Z"), reason: "NOT_PLANNED" }], "nothing sent again, and dropped is the record's word, not the open issue's");
 			step("a staging that fails after GitHub took both steps says so in fixed words; run again, the call stages the state its record kept, once, and sends nothing");
+
+			const taken = { state: "OPEN", stateReason: "REOPENED", closedAt: null, labels: [{ name: "bug" }, { name: "in progress" }] };
+			const later = { state: "CLOSED", stateReason: "COMPLETED", closedAt: "2026-01-03T00:00:00Z", labels: [{ name: "bug" }, { name: "backlog" }] };
+			const changed = [];
+			const stopped = (one: Ran, since: number) => ({ refused: typeof one.refused === "string", writes: sent(since).map(([args]) => args[1]),
+				staged: one.staged, triedStaging: one.seen.some((entry) => entry.startsWith("applied:")), receipt: one.receipt, state: stateOf(), labels: labelsOf() });
+			for (const [seed, on, set] of [["taken-before-labels", "view", taken], ["taken-after-label-lookup", "list", taken],
+				["reclosed-before-state", "edit", later], ["different-reason-before-state", "edit", { ...later, stateReason: "DUPLICATE", closedAt: "2026-01-02T00:00:00Z" }]] as const) {
+				reset(set.stateReason === "DUPLICATE" ? "NOT_PLANNED" : "COMPLETED");
+				from = calls().length;
+				const [attempt] = await reopens([{ task: await newTask(), seed, after: { on, set } }]);
+				changed.push(stopped(attempt!, from));
+			}
+			for (const [seed, initial, set] of [["reclosed-after-labels", { after: { on: "edit" } }, later],
+				["reclosed-after-staging-failed", { failApplied: true }, later], ["taken-after-staging-failed", { failApplied: true }, taken]] as const) {
+				reset();
+				const request = { task: await newTask(), seed };
+				const [attempt] = await reopens([{ ...request, ...initial }]);
+				assert.equal(attempt!.receipt, null);
+				changeStandIn((whole) => Object.assign(issueOf(whole, bName), set));
+				from = calls().length;
+				const [retried] = await reopens([request]);
+				changed.push(stopped(retried!, from));
+			}
+			// Even a positive look for a pending reopen is not the final read. No labels step was needed here.
+			reset("COMPLETED", ["bug", "backlog"]);
+			const pending = { task: await newTask(), seed: "reclosed-during-reopen-look" };
+			const [lostState] = await reopens([{ ...pending, after: { on: "reopen" } }]);
+			assert.equal(lostState!.receipt, null);
+			from = calls().length;
+			const [seenAgain] = await reopens([{ ...pending, after: { on: "view", skip: 1, set: later } }]);
+			changed.push(stopped(seenAgain!, from));
+			assert.deepEqual(looks(from), ["title,body,state,stateReason,labels"]);
+
+			const noSuccess = { refused: true, staged: 0, triedStaging: false, receipt: null };
+			assert.deepEqual(changed, [
+				{ ...noSuccess, writes: [], state: ["OPEN", "REOPENED"], labels: ["bug", "in progress"] },
+				{ ...noSuccess, writes: [], state: ["OPEN", "REOPENED"], labels: ["bug", "in progress"] },
+				{ ...noSuccess, writes: ["edit"], state: ["CLOSED", "COMPLETED"], labels: ["bug", "backlog"] },
+				{ ...noSuccess, writes: ["edit"], state: ["CLOSED", "DUPLICATE"], labels: ["bug", "backlog"] },
+				{ ...noSuccess, writes: [], state: ["CLOSED", "COMPLETED"], labels: ["bug", "backlog"] },
+				{ ...noSuccess, writes: [], state: ["CLOSED", "COMPLETED"], labels: ["bug", "backlog"] },
+				{ ...noSuccess, writes: [], state: ["OPEN", "REOPENED"], labels: ["bug", "in progress"] },
+				{ ...noSuccess, writes: [], state: ["CLOSED", "COMPLETED"], labels: ["bug", "backlog"] },
+			]);
+			step("a different reopen and take is not relabelled; a later closure is not reopened; a reclosed or taken issue is never staged by a replay");
+
+			for (const different of [false, true]) {
+				reset();
+				changeStandIn((whole) => { whole.repos[bName].labels = everyLabel.filter(({ name }) => name !== "backlog"); });
+				const request = { task: await newTask(), seed: `reopen-label-make-${different}` };
+				from = calls().length;
+				const [interruptedMake] = await reopens([{ ...request, after: { on: "create" } }]);
+				assert.equal(interruptedMake!.receipt, null);
+				assert.deepEqual(sent(from).map(([args]) => args.slice(0, 2)), [["label", "create"]]);
+				if (different) changeStandIn((whole) => Object.assign(issueOf(whole, bName), { closedAt: later.closedAt }));
+				from = calls().length;
+				const [retried] = await reopens([request]);
+				if (different) assert.deepEqual(stopped(retried!, from), { ...noSuccess, writes: [], state: ["CLOSED", "COMPLETED"], labels: ["bug", "agent", "tier 3"] });
+				else assert.deepEqual([retried!.staged, retried!.receipt, sent(from)], [1, receipt(), [labelled(["backlog"]), reopened()]]);
+			}
+			step("a repository-label claim pins the closure too: interrupted creation can resume on that closure only");
 
 			from = calls().length;
 			reset();
