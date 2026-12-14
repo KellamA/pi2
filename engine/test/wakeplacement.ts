@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { ConversationIdle } from "@earendil-works/pi-durable";
+import { ConversationIdle, ReadAfterWrite, type TaskId } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { AgentDoc, ConversationBusy, defineTask, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import { changes } from "../src/changes.ts";
@@ -771,6 +771,70 @@ await fixture(async (store) => {
 	assert.ok(!(await inbox()).includes(queued), "the same queued wake can be given after switching back");
 	await conv.abort(context);
 }, "queued wake next model", { ...applyModel, checkQueuedInput: queuedWakeGate });
+
+{
+	const calls: ConversationId[] = [];
+	let probe: "direct" | "conversation" | "task" | "placement" = "direct";
+	let taskId: TaskId;
+	const hookKind = "test.placement-hook", inputKind = "test.placement-input";
+	await fixture(async ({ commit, read }) => {
+		const { root, current } = await commit(projectIn);
+		taskId = await commit((tx) => tx.createTask(teamTask, null, { ownership: { kind: "conversation" }, conversationId: chat(root) }));
+		const conv = (await read().conversation(chat(current), context))!;
+		const input = (text: string) => ({ type: "input" as const, content: text, requestId: text, entry: { kind: inputKind, data: text } });
+		const inbox = async () => (await read().snapshot(InboxDoc, conv.id, context))!.items.map(({ id, mode }) => ({ id, mode }));
+		const entries = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items
+			.filter(({ kind }) => kind === hookKind || kind === inputKind).map(({ data }) => data);
+		await conv.submit(input("direct"), context);
+		await conv.waitForIdle(context); // No model is configured; nothing makes a request.
+		assert.deepEqual(calls.splice(0), [conv.id]);
+		const direct = ["hook 1", "direct"];
+		assert.deepEqual(await entries(), direct);
+
+		// Hold placement without running a task, then let an idle submit drain the inbox in its own commit.
+		const queued = await commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, conv.id);
+			live.compactions = [{ taskId: "test-placement-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+			const id = await conv.submit(tx, { ...input("queued"), whenBusy: "steer" });
+			delete live.compactions;
+			return id;
+		});
+		const pending = [{ id: queued, mode: "steer" }];
+		assert.deepEqual(await inbox(), pending);
+		assert.deepEqual(calls, [], "enqueue is not placement");
+		const later = () => conv.submit(input("later"), context);
+		for (const method of ["conversation", "task"] as const) {
+			probe = method;
+			await assert.rejects(later, (error) => error instanceof ReadAfterWrite &&
+				error.message === `Tx.${method}() cannot read tables after the first table write`);
+			assert.deepEqual(calls.splice(0), [conv.id, conv.id], "the guard aborts the second placement callback");
+			assert.deepEqual(await entries(), direct, "even the earlier queued input's append rolled back");
+			assert.deepEqual(await inbox(), pending);
+			await commit(async (tx) => {
+				assert.equal((await tx.submission(queued))?.status, "queued");
+				assert.equal(await tx.submissionByRequest(conv.id, "later"), undefined);
+			});
+		}
+		probe = "placement";
+		await later();
+		await conv.waitForIdle(context);
+		assert.deepEqual(calls, [conv.id, conv.id]);
+		assert.deepEqual(await entries(), [...direct, "hook 1", "queued", "hook 2", "later"]);
+		assert.deepEqual(await inbox(), []);
+	}, "placement hook table read order", { placeInput: async (tx, id) => {
+		calls.push(id);
+		if (probe === "conversation" || probe === "task") {
+			// The first hook does not write: only Harness placement can have staged table edits here.
+			if (calls.length === 2) await (probe === "conversation" ? tx.conversation(id) : tx.task(taskId));
+			return;
+		}
+		if (probe === "direct") {
+			assert.equal((await tx.conversation(id))?.id, id);
+			assert.equal((await tx.task(taskId))?.id, taskId);
+		}
+		await tx.appendEntry(id, { kind: hookKind, data: `hook ${calls.length}` });
+	} });
+}
 
 await fixture(async (store) => {
 	const f = await placement(store, false);
