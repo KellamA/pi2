@@ -399,13 +399,17 @@ const env = {
 	PI2_APP_BUNDLE: standInApp(),
 	PI2_GH: shim,
 };
-/** The gate on the side chat's availability check: hold the next check, see it held, let it go, or fail a provider's. */
+/** The gate on the side chat's availability check: hold a named check, see it held, let it go, or fail a provider's. */
 const offeredGate = env.PI2_SIDE_CHAT_OFFERED_GATE;
-const holdNextCheck = () => {
+const holdCheck = (check: string) => {
 	rmSync(`${offeredGate}.started`, { force: true });
-	writeFileSync(offeredGate, "hold\n");
+	writeFileSync(offeredGate, `hold ${check}\n`);
 };
-const checkHeld = () => until("a check held at the gate", () => existsSync(`${offeredGate}.started`));
+const checkHeld = async (check: string) => {
+	const started = `${offeredGate}.started`;
+	const held = await until(`${check} held at the gate`, () => existsSync(started) && (readFileSync(started, "utf8").trim() || undefined));
+	assert.equal(held, check, "the intended check claimed the gate");
+};
 const letCheckGo = () => writeFileSync(offeredGate, "go\n");
 const failChecksOf = (provider: string) => writeFileSync(offeredGate, `fail ${provider}\n`);
 const openGate = () => rmSync(offeredGate, { force: true });
@@ -1409,9 +1413,10 @@ try {
 	// providers answered, with the provider signed in, it is let go once a check begun after it has said it is signed out.
 	await c.call("providers.setKey", { id: "groq", key: GROQ_KEY });
 	await c.until("signed in again", () => c.state(ns)?.sideChatModel?.from === "project");
-	holdNextCheck();
+	const reopening = `open ${N}`;
+	holdCheck(reopening);
 	const reopened = c.call("sideChat.open", { projectId: N });
-	await checkHeld();
+	await checkHeld(reopening);
 	await c.call("providers.logout", { id: "groq" });
 	await c.until("the sign-out kept", () => c.state(ns)?.sideChatModel?.from === "last");
 	letCheckGo();
@@ -1527,9 +1532,10 @@ try {
 	const both = (await c.call("projects.create", { folder: null, name: "Both" })).id as string;
 	const bs = (await c.call("sideChat.open", { projectId: both })).id as number;
 	await c.open(bs);
-	holdNextCheck();
+	const bothChoice = `configure ${bs} model`;
+	holdCheck(bothChoice);
 	const modelSaved = c.call("conversation.configure", { id: bs, model: demoText });
-	await checkHeld();
+	await checkHeld(bothChoice);
 	await c.call("conversation.configure", { id: bs, thinkingLevel: "medium" });
 	assert.deepEqual(chosenFor(both), { thinkingLevel: "medium" }, "the level stored while the model waits");
 	letCheckGo();
@@ -1541,7 +1547,6 @@ try {
 
 	// ---- One count for what is offered: a check across a change of provider is dropped whole (#1347)
 
-	const dropped = () => [...readFileSync(engineLog, "utf8").matchAll(/is dropped and asked again/g)].length;
 	// An endpoint picked, then taken away: the cache no longer has it.
 	const briefProject = (await c.call("projects.create", { folder: null, name: "Brief" })).id as string;
 	const briefChat = (await c.call("sideChat.open", { projectId: briefProject })).id as number;
@@ -1552,14 +1557,14 @@ try {
 	await c.call("conversation.configure", { id: briefChat, model: { provider: briefProvider, modelId: "brief" } });
 	await c.call("endpoints.remove", { id: briefProvider });
 	await c.until("passed by once taken away", () => c.state(briefChat)?.sideChatModel?.from !== "project" && c.state(briefChat)?.sideChatModel?.gone?.provider === briefProvider);
-	// Added again with the next check held: it answers with the endpoint, which is taken away before it is let go.
-	holdNextCheck();
+	// Hold the background update with the endpoint in its answer, not a late check from its removal.
+	const briefUpdate = `providersChanged offering ${briefProvider}`;
+	holdCheck(briefUpdate);
 	assert.equal((await saveBrief()).id, briefProvider, "the same endpoint again");
-	await checkHeld();
-	const droppedBefore = dropped();
+	await checkHeld(briefUpdate);
 	await c.call("endpoints.remove", { id: briefProvider });
 	letCheckGo();
-	await c.until("the held check ended", () => dropped() > droppedBefore || c.state(briefChat)?.sideChatModel?.from === "project");
+	await c.until("the held background update was dropped", () => readFileSync(engineLog, "utf8").includes(`is dropped and asked again (held: ${briefUpdate})`));
 	openGate();
 	const briefSent = c.stateEvents.get(briefChat) ?? 0;
 	await c.call("agents.save", { agent: { id: worker, name: "Worker", description: "Does the work, once more" } });
@@ -1567,13 +1572,14 @@ try {
 	assert.notEqual(c.state(briefChat)!.sideChatModel.from, "project", "the held check's answer, begun before the endpoint was taken away, is dropped");
 	step("a check held while an endpoint the cache does not have is added and taken away: its models do not come back");
 
-	// A choice held at its check while any provider changes: refused, as not checked just now.
-	holdNextCheck();
+	// The dropped update starts another check in the background. Hold the choice itself, not that recheck.
+	const briefChoice = `configure ${briefChat} model`;
+	holdCheck(briefChoice);
 	const heldSave = c.call("conversation.configure", { id: briefChat, model: demo1 }).then(
 		() => "stored",
 		(error: Error) => error.message,
 	);
-	await checkHeld();
+	await checkHeld(briefChoice);
 	await saveBrief();
 	letCheckGo();
 	assert.equal(await heldSave, "pi² could not check what demo offers just now. Try again in a moment.");
@@ -1589,12 +1595,13 @@ try {
 	await c.open(rs);
 	const lastBefore = lastPicked();
 	// Past its first check that the side chat is open, the choice is held at the availability check; the archive commits.
-	holdNextCheck();
+	const archiveChoice = `configure ${rs} model`;
+	holdCheck(archiveChoice);
 	const chose = c.call("conversation.configure", { id: rs, model: demo1 }).then(
 		() => "stored",
 		(error: Error) => error.message,
 	);
-	await checkHeld();
+	await checkHeld(archiveChoice);
 	await c.call("conversation.archive", { id: rs });
 	letCheckGo();
 	assert.equal(await chose, "This side chat is put away: choose the model in its project's open side chat.", "the commit that would store it refuses");

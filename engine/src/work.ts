@@ -1563,7 +1563,7 @@ export const work: Feature = (host, engine) => {
 			const entry = await tx.appendEntry(UserEntry, child, { model: [{ role: "user", content: task, timestamp: now }] });
 			const submission = await tx.createSubmission({ conversationId: child, type: "input", status: "placed", entry: entry.id });
 			const taskId = await tx.createTask(GenerationTask, {}, { ownership: { kind: "conversation" }, conversationId: child });
-			(await tx.doc(LiveDoc, child)).run = { taskId, inputs: [submission.id], first: entry.id, turns: 0 };
+			(await tx.doc(LiveDoc, child)).run = { taskId, inputs: [submission.id], first: entry.id, turns: 0, startedAt: Date.now() };
 			library[String(id)] = { title: named, parent, projectId: current.id, createdAt: now, updatedAt: now, access: target.access, agentId: target.id, subChatTask: submission.id as number, ...(saved.allowEverything ? { allowEverything: true as const } : {}) };
 			await stageReportRun(tx, current.id, { submissionId: submission.id as number, conversationId: id, agentId: target.id, title: named, work: start.work! });
 			(await tx.doc(Wakes)).watching[watchKey(id)] = { key: watchKey(id), conversationId: parent, kind: "subchat", ref: String(id), label: `sub-chat ${id} “${named}”`, startedAt: now, submissionId: submission.id as number, agent: target.name };

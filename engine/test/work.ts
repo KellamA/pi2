@@ -6,13 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, Harness, LiveDoc } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { DEFAULT_ORCHESTRATOR, type Project, PROJECT_ARCHIVED, Projects, type Who } from "../src/projects.ts";
 import { TEAM_SWITCHES, Teams, type Team } from "../src/teams.ts";
 import { TeamWork } from "../src/teamwork.ts";
 import { makeScratch } from "../src/scratch.ts";
-import { Agents } from "../src/state.ts";
+import { Agents, Library } from "../src/state.ts";
 import { checkWorkTransition, recordWork, Work, type WorkAction, type WorkItem } from "../src/work.ts";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -483,7 +483,24 @@ try {
 	assert.equal(told.length, 1, "the person's assignment told to the orchestrator, and not its own");
 	const beforeRestart = await list();
 	assert.deepEqual(socket.events.work.projects[projectId], beforeRestart);
+	// Retry the worktree failure from above. The demo worker waits on a question so the run is still live on disk.
+	const retryFrom = Date.now();
+	const retried = await socket.tool(repoParent, "assign", { id: fifth, agent: "Hand", worktree: "retry-fifth", task: "/ask Ready to carry on?" });
+	assert.equal(retried.isError, false, retried.text);
+	const retryChild: number = retried.details.conversationId;
+	await socket.until("the assigned worker is waiting", () => socket.events.inbox?.items?.some((item: any) => item.kind === "question" && item.conversationId === retryChild));
+	const retryUntil = Date.now();
 	await offline(async (harness) => {
+		const children = (await harness.snapshot(Library, context))!.conversations;
+		const failedChildren = Object.entries(children).filter(([id, meta]) => Number(id) !== retryChild && meta.parent === repoParent && meta.title === left.title);
+		assert.equal(failedChildren.length, 1, "only one child was prepared for the refused attempt");
+		const [failed, failedMeta] = failedChildren[0]!;
+		assert.equal(failedMeta.deleted, true);
+		assert.equal((await harness.snapshot(LiveDoc, Number(failed) as ConversationId, context))?.run, undefined);
+		const run = (await harness.snapshot(LiveDoc, retryChild as ConversationId, context))?.run;
+		const startedAt = run?.startedAt;
+		assert.ok(startedAt !== undefined && Number.isSafeInteger(startedAt) && startedAt >= retryFrom && startedAt <= retryUntil, "the retry stores its own start time");
+		assert.deepEqual(run?.inputs, [children[retryChild]!.subChatTask]);
 		const stored = await harness.snapshot(Projects, context);
 		const news = stored?.news[projectId] ?? [];
 		assert.equal(news.filter((item) => item.kind === "work" && /\(assign\)/.test(item.text)).length, 0, "and the news told is cleared");

@@ -8,7 +8,7 @@ import { basename, delimiter, join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { AgentDoc, createRegistry, defineTask, Harness, type ConversationId, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, createRegistry, defineTask, Harness, LiveDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { giveWorktree, type Host } from "../src/extensions.ts";
 import { claim, deviceSeesNeedIn, GONE, Needs, needs, type NeedDeviceProof, type NeedsDoc, withdrawNeed } from "../src/needs.ts";
@@ -1748,19 +1748,30 @@ test("Held start resumes the same list and cannot create/claim after a binding c
 	} finally { wireProjectSpend(async () => 0); }
 }));
 
-test("a worktree failure or aborted launch leaves no claim, input, report or watch", () => withAssignment(async ({ prepare, commit, children, read, parent }) => {
+test("a worktree failure or aborted launch leaves no run, claim, input, report or watch; a retry stamps its own start", (t) => withAssignment(async ({ prepare, commit, children, read, launch, parent }) => {
+	let now = Date.now();
+	t.mock.method(Date, "now", () => now);
+	const runOf = async (id: number) => (await read().snapshot(LiveDoc, chatId(id), context))?.run;
 	const dropped: number[] = [];
 	const drop = async (id: number) => { dropped.push(id); };
 	await assert.rejects(prepare(person, { worktree: "branch" }, { worktree: { give: async () => "branch exists", drop } }), /nothing was handed over: branch exists/);
 	assert.deepEqual(dropped, await children());
 	assert.equal(dropped.length, 1);
-	const operation = await prepare(person, { worktree: "another-branch" }, { worktree: { give: async () => undefined, drop } });
+	const worktree = { give: async () => undefined, drop };
+	const operation = await prepare(person, { worktree: "another-branch" }, { worktree });
+	const aborted = (await children()).at(-1)!;
+	assert.equal(await runOf(aborted), undefined, "creating the child starts nothing");
+	now += 1_000;
 	await assert.rejects(commit(async (tx) => {
 		const result = await operation.launchIn(tx);
 		assert.ok("item" in result);
-		await assertStagedAssignment(tx, result.item.takenBy!.conversationId, parent);
+		const id = result.item.takenBy!.conversationId;
+		assert.equal(id, aborted);
+		await assertStagedAssignment(tx, id, parent);
+		assert.equal((await tx.doc(LiveDoc, chatId(id))).run?.startedAt, now);
 		throw new Error("abort the commit");
 	}), /abort the commit/);
+	assert.equal(await runOf(aborted), undefined, "rollback discards the staged run and stamp");
 	assert.equal(await read().snapshot(Reports, context), undefined);
 	assert.equal(await read().snapshot(Wakes, context), undefined);
 	await operation.settle(false);
@@ -1768,9 +1779,23 @@ test("a worktree failure or aborted launch leaves no claim, input, report or wat
 	assert.equal(dropped.length, 2);
 	for (const id of dropped) {
 		assert.equal((await read().snapshot(Library, context))!.conversations[id]?.deleted, true);
-		assert.deepEqual((await commit((tx) => tx.scanEntries({ conversationId: id as unknown as ConversationId }, 10))).items, []);
+		assert.equal(await runOf(id), undefined);
+		assert.deepEqual((await commit((tx) => tx.scanEntries({ conversationId: chatId(id) }, 10))).items, []);
 	}
 	assert.equal((await localWork.show(read(), context, api, 1)).takenBy, null);
+	const retry = await prepare(person, { worktree: "another-branch" }, { worktree });
+	const retried = (await children()).at(-1)!;
+	assert.notEqual(retried, aborted);
+	assert.equal(await runOf(retried), undefined);
+	now += 1_000;
+	const result = await launch(retry);
+	assert.ok("item" in result);
+	assert.equal(result.item.takenBy!.conversationId, retried);
+	const run = await runOf(retried);
+	assert.equal(run?.startedAt, now, "only the successful launch time is stored");
+	now += 1_000;
+	await assert.rejects(commit((tx) => retry.launchIn(tx)), { message: denied });
+	assert.deepEqual(await runOf(retried), run, "reusing the committed launch does not re-stamp it");
 }));
 
 for (const caseOf of ["a successful launch", "settlement without launch", "a launch that threw and rolled back"] as const) test(`launchIn refuses reuse after ${caseOf} before writing`, () => withAssignment(async ({ prepare, commit, children, read }) => {

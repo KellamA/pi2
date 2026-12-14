@@ -431,12 +431,14 @@ async function committedFacts(read: DocumentReader, context: Context): Promise<F
 	};
 }
 
-async function factsIn(tx: Tx, conversationId?: number): Promise<Facts> {
+async function factsIn(tx: Tx, conversationId?: number, { createWakeups = true } = {}): Promise<Facts> {
 	const doc = await tx.doc(Teams) as TeamsDoc;
 	const projects = (await tx.doc(Projects)).projects as Record<string, Project>;
 	// Do not open the wake-up document just for an own or flat conversation with no possible watcher standing.
 	if (conversationId !== undefined && conversationPosition({ doc, projects }, conversationId) === undefined) return { ...emptyFacts, doc, projects };
-	return { doc, projects, agents: (await tx.doc(Agents)).agents as Record<string, AgentProfile>, wakes: Object.values((await tx.doc(Wakeups)).items) as WakeUp[] };
+	const agents = (await tx.doc(Agents)).agents as Record<string, AgentProfile>;
+	const wakes = (createWakeups || await tx.hasDoc(Wakeups)) ? Object.values((await tx.doc(Wakeups)).items) as WakeUp[] : [];
+	return { doc, projects, agents, wakes };
 }
 
 export type Proposal = {
@@ -602,9 +604,10 @@ export const watchers: Feature = (host, engine) => {
 		return agent === undefined ? CHECK_FAILED : topSourceRefusal(agent, (await tx.doc(Teams) as TeamsDoc).ownData, serverName);
 	};
 	wireWatcher(async (teamId, tx) => {
-		// The teams store is live before any team can have standing. Do not make a document for a flat project.
-		if (tx !== undefined && !(await storedProjectTeamsIn(tx, teamId)).preview) return false;
-		const facts = tx === undefined ? await committedFacts(engine.harness(), engine.context()) : await factsIn(tx);
+		if (tx !== undefined && (!await tx.hasDoc(Teams) || !await tx.hasDoc(Projects) || !await tx.hasDoc(Agents) ||
+			!(await storedProjectTeamsIn(tx, teamId)).preview)) return false;
+		// A lookup must not create Wakeups; a miss removes only the wake source from the standing check.
+		const facts = tx === undefined ? await committedFacts(engine.harness(), engine.context()) : await factsIn(tx, undefined, { createWakeups: false });
 		for (const site of positions(facts)) {
 			const { project, team } = site;
 			if ((team?.id ?? project.id) === teamId) return whyOf(leadIn(facts, site), team, project.id, facts.doc, facts.wakes).length > 0;

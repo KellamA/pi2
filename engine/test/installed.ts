@@ -5,10 +5,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { installHash, installedState, STALE_MESSAGE } from "../scripts/installed.ts";
+import { COMPACTION_PATCHES } from "../scripts/patch-compaction.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -83,14 +84,30 @@ step("a file in scripts that is not a patch-*.ts does not change the hash");
 
 // A tree that carries the stamp is refused by the script itself, since a second pass would apply some patches twice
 // (#584). The folder it refuses is left as it was, stamp and all.
-const stamped = mkdtempSync(join(tmpdir(), "pi2-stamped-test-"));
-mkdirSync(join(stamped, "node_modules"), { recursive: true });
+const patchScript = join(import.meta.dirname, "..", "scripts", "patch-dependencies.ts");
+const stamped = engineFolder("stamped", []);
 const stampFile = join(stamped, "node_modules", ".pi2-installed.json");
 const stampText = `${JSON.stringify({ hash: "a stamp from an install that is not here" })}\n`;
 writeFileSync(stampFile, stampText);
-const refusal = spawnSync(process.execPath, [join(import.meta.dirname, "..", "scripts", "patch-dependencies.ts"), stamped], { encoding: "utf8" });
+const refusal = spawnSync(process.execPath, [patchScript, stamped], { encoding: "utf8" });
 assert.equal(refusal.status, 1, "it exits 1 rather than patching the tree again");
 assert.equal(refusal.stderr.includes("already patched"), true, "it says why, and what to run instead");
 assert.equal(readFileSync(stampFile, "utf8"), stampText, "the stamp file is left as it was");
-rmSync(stamped, { recursive: true, force: true });
 step("a tree already patched is refused, and left as it was");
+
+// A fresh target's version must match, even if a patch could apply and this checkout's own dependency matches.
+const fresh = engineFolder("incompatible", []);
+const manifest = join(fresh, "node_modules", "@earendil-works", "pi-durable", "package.json");
+const manifestText = `${JSON.stringify({ version: "1.5.3" })}\n`;
+const firstPatch = COMPACTION_PATCHES[0];
+const patchTarget = join(fresh, firstPatch.file);
+mkdirSync(dirname(patchTarget), { recursive: true });
+writeFileSync(manifest, manifestText);
+writeFileSync(patchTarget, firstPatch.find);
+const incompatible = spawnSync(process.execPath, [patchScript, fresh], { encoding: "utf8" });
+assert.equal(incompatible.status, 1);
+assert.match(incompatible.stderr, /pi-durable 1\.5\.3 \(expected 1\.5\.2\)/);
+assert.equal(readFileSync(manifest, "utf8"), manifestText);
+assert.equal(readFileSync(patchTarget, "utf8"), firstPatch.find, "no patch may run before the version check");
+assert.equal(existsSync(join(fresh, "node_modules", ".pi2-installed.json")), false);
+step("a fresh target with an incompatible pi-durable version is refused before patching");
