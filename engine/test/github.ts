@@ -5869,6 +5869,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			reset();
 			const lost = await newTask(), unsure = { task: lost, seed: "reopen-lost" };
 			const interrupted = await reopens([{ ...unsure, after: { on: "reopen" } }]);
+			assert.equal((await bEntry())!.intents[intentId(unsure.seed, "reopen")]?.state, "pending", "a lost answer after dispatch leaves the reopen in doubt");
 			const afterInterrupted = started();
 			const otherLead = await reopens([{ ...unsure, by: "worker" }]);
 			assert.deepEqual(otherLead.map(({ refused, staged, receipt }) => [refused, staged, receipt]), [[PERMISSION_CHANGED, 0, null]],
@@ -5883,6 +5884,23 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(out.slice(4), [reopenedB([...checks(3), applied("done")]), { ...reopenedB(checks(2)), staged: 0 }], "checked from the state its record kept, though #7 reads open now");
 			assert.deepEqual([sent(from), looks(from), stateOf()], [[labelled(["backlog"]), reopened()], ["title,body,state,stateReason,labels"], ["OPEN", "REOPENED"]]);
 			step("a reopen whose answer was lost says GitHub took its labels; with its role narrowed, on another item or list it stops before any read; as asked it proves the same call's reopen by its record, though the issue is open, and stages once");
+
+			from = calls().length;
+			reset("COMPLETED", ["bug", "backlog"]);
+			const notSent = { task: await newTask(), seed: "reopen-refused-at-dispatch" };
+			const denied = (seen: string[]) => ({ refused: PERMISSION_CHANGED, seen, staged: 0, receipt: null });
+			assert.deepEqual(await reopens([{ ...notSent, deny: 4 }]), [denied(checks(4))]);
+			assert.deepEqual([sent(from), stateOf()], [[], ["CLOSED", "COMPLETED"]]);
+			const refusedIntent = async () => (await bEntry())!.intents[intentId(notSent.seed, "reopen")];
+			const refused = await refusedIntent();
+			assert.deepEqual([refused?.state, refused?.dispatchRefused], ["failed", true]);
+			changeStandIn((whole) => Object.assign(issueOf(whole, bName), { state: "OPEN", stateReason: "REOPENED", closedAt: null }));
+			// The same call has its authority again, but another actor's compatible reopen is not its own write.
+			const afterRefusal = started();
+			assert.deepEqual(await reopens([notSent]), [denied(checks(1))], "a reopen refused before dispatch cannot be staged on replay");
+			assert.equal(started(), afterRefusal, "no GitHub command, not even a look");
+			assert.deepEqual([await refusedIntent(), stateOf(), labelsOf()], [refused, ["OPEN", "REOPENED"], ["bug", "backlog"]]);
+			step("a reopen refused at its last guard stays refused, even with authority restored and a matching outside reopen");
 
 			from = calls().length;
 			reset();

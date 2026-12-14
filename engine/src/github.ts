@@ -85,7 +85,7 @@ type CheckedOrigin = { projectId: string; list: string; owner: string };
  * a recovery, a marker, a default or a settlement; `recordedGithubAuthor` alone reads it.
  */
 type CreatedEvidence = { repository: Repository; kind: "issue" | "pull"; number: number; author: "person" | "agent" };
-export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown; settled?: number; receipted?: true; origin?: CheckedOrigin; observationOnly?: true; created?: CreatedEvidence };
+export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown; settled?: number; receipted?: true; origin?: CheckedOrigin; observationOnly?: true; dispatchRefused?: true; created?: CreatedEvidence };
 type GithubEntry = {
 	repository: Repository;
 	intents: Record<string, Intent>;
@@ -1992,7 +1992,8 @@ async function checkedResume(site: GithubListSite, id: number | null, by: Who, a
 //   - the reopen, with or without the labels: the issue must freshly read reopened with backlog as its only status
 //     label. Its earlier state (`closedAs`) comes from the reopen intent's `was`, which must match the call's pin.
 //     A cached result or a look at a pending reopen alone cannot stage success. A reopen claimed without labels found
-//     them as asked then: it never admits a labels step after the state.
+//     them as asked then: it never admits a labels step after the state. A reopen the last guard refused never went
+//     to GitHub: its closure pin grants no basis to look for an effect, even if the issue reads exactly as asked.
 //   - a record gone, one of another number or with no `was`, a labels record not this item's change to open, or a step
 //     of another action (a close, a comment, a wait's labels; `foreignClaims`): stops unconfirmed before any read, with
 //     nothing sent. A claimed step is only observed, never sent again, even when the issue reads as asked.
@@ -2091,7 +2092,7 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
 	const vetReopened = (issue: GhIssue) => {
 		if (issue.state.toUpperCase() !== "OPEN" || issue.stateReason !== "REOPENED" || issue.closedAt !== null || !reopenStatus(issue)) throw doubt();
 	};
-	// How a step's write went, observed or sent now: GitHub's own refusal of a send made now holds nothing; anything else may.
+	// A reopen refused before dispatch holds nothing; neither does a send GitHub itself refused now.
 	let observedReopen = false;
 	const told = (which: keyof typeof held): StepHooks["after"] => async (outcome) => {
 		if (!("error" in outcome)) {
@@ -2099,7 +2100,8 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
 			if (which === "reopen") observedReopen = outcome.observed;
 			return outcome.result;
 		}
-		if (outcome.observed || !(outcome.error instanceof GhError && outcome.error.kind === "refused")) held[which] = "may";
+		if (which === "reopen" && outcome.error instanceof GithubDispatchRefusal) held.reopen = "none";
+		else if (outcome.observed || !(outcome.error instanceof GhError && outcome.error.kind === "refused")) held[which] = "may";
 		throw outcome.error;
 	};
 	try {
@@ -2117,6 +2119,10 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
 			const claims = await commit(async (tx) => copy(await tx.doc(GithubCall, call.api.taskId)));
 			pinned = claims.reopenClosure;
 			if ((pinned == null && Object.keys(claims.steps).length > 0) || (reopened.claimed && !sameClosure(was, pinned))) throw doubt();
+		}
+		if (reopened.intent?.dispatchRefused === true) {
+			held.reopen = "none";
+			throw new GithubDispatchRefusal();
 		}
 		const issue = await checkedIssue(site, id);
 		if (was !== undefined) vetReopened(issue);
@@ -3113,17 +3119,18 @@ function recordedAuthorsOf(doc: GithubDoc, site: EvidenceSite): (kind: "issue" |
 }
 
 /**
- * Mark intent `id` of the project; done keeps what it made, and a pull request's opener (3.11). `direct` says the
- * result is the write's own successful answer, not a look's or a settlement's: only then is it kept as evidence.
+ * Mark intent `id` of the project; done keeps what it made, and a pull request's opener (3.11). A `direct` answer,
+ * not a look or a settlement, may be kept as evidence. `dispatch-refused` comes only from the last local guard.
  */
-async function mark(site: JournalSite, id: string, state: IntentState, result?: unknown, still?: (tx: Tx) => Promise<void>, direct?: true): Promise<void> {
+async function mark(site: JournalSite, id: string, state: IntentState, result?: unknown, still?: (tx: Tx) => Promise<void>, outcome?: "direct" | "dispatch-refused"): Promise<void> {
 	await commit(async (tx) => {
 		if (still !== undefined) await still(tx);
 		const entry = isChecked(site) ? entryOf(await githubIn(tx), site) : await entryIn(tx, site);
 		const intent = intentOf(entry, site, id);
 		if (entry === undefined || intent === undefined) return;
-		const created = direct === true && state === "done" ? directEvidence(site, intent, result) : undefined;
+		const created = outcome === "direct" && state === "done" ? directEvidence(site, intent, result) : undefined;
 		intent.state = state;
+		if (outcome === "dispatch-refused") intent.dispatchRefused = true;
 		if (result !== undefined) intent.result = copy(result);
 		if (created !== undefined) intent.created = created;
 		if (state === "done" && intent.action === "pr.create" && typeof intent.args.openedBy === "number") {
@@ -3191,27 +3198,29 @@ async function replayChecked(site: GithubListSite, intent: Intent): Promise<unkn
 	return found.result;
 }
 
-/** Make the intent's write, and mark it by how it went. */
-const permissionRefused = (intent?: Intent) => (intent?.result as { error?: string } | undefined)?.error === PERMISSION_CHANGED;
-
-async function refuseDispatch(site: GithubListSite, id: string): Promise<never> {
-	// This dispatch was refused locally; it says nothing about a previous attempt's effect on GitHub.
-	await mark(site, id, "unknown", { error: PERMISSION_CHANGED });
-	throw new Error(PERMISSION_CHANGED);
+class GithubDispatchRefusal extends Error {
+	constructor() { super(PERMISSION_CHANGED); }
 }
 
+async function refuseDispatch(site: GithubListSite, intent: Intent): Promise<never> {
+	// The only dispatch of this checked intent was refused locally. For a reopen this is a terminal failure, not doubt.
+	await mark(site, intent.id, intent.action === "issue.reopen" ? "failed" : "unknown", { error: PERMISSION_CHANGED }, undefined, "dispatch-refused");
+	throw new GithubDispatchRefusal();
+}
+
+/** Make the intent's write, and mark it by how it went. */
 async function run(site: JournalSite, intent: Intent, check?: WriteCheck): Promise<unknown> {
 	if (isChecked(site)) {
 		if (check === undefined) throw new GithubListRefusal(site.target.list);
 		try { await commit((tx) => checkedIntentIn(tx, site, intent.id, check)); }
-		catch { return refuseDispatch(site, intent.id); }
+		catch { return refuseDispatch(site, intent); }
 	}
 	// The guard/binding transaction is the last await before dispatch.
 	let wrote = false;
 	try {
 		const result = await perform(site, intent.action, intent.args);
 		wrote = true;
-		await mark(site, intent.id, "done", result, undefined, isChecked(site) ? true : undefined);
+		await mark(site, intent.id, "done", result, undefined, isChecked(site) ? "direct" : undefined);
 		return result;
 	} catch (error) {
 		const checked = isChecked(site);
@@ -3278,6 +3287,8 @@ async function writeChecked(site: GithubListSite, id: string, kind: WriteKind, a
 			});
 			if ("released" in prepared) return prepared; // Wait outside the lock: the admission must take it to dispatch.
 			const { intent } = prepared;
+			// Under the intent lock: a concurrent replay may have first read this claim before the guard refused it.
+			if (intent.action === "issue.reopen" && intent.dispatchRefused === true) throw new GithubDispatchRefusal();
 			return { result: intent.state === "done" ? intent.result : await replayChecked(site, intent) };
 		});
 		if ("result" in answer) return answer.result;
@@ -3485,7 +3496,7 @@ type ReconcileMode = "active" | "observation";
 
 /** Look for pending writes; a checked reconciliation can also recover evidence for an unknown intent. */
 async function reconcileAll(site: JournalSite, mode: ReconcileMode = "active"): Promise<void> {
-	const unresolved = (intent?: Intent) => intent?.state === "pending" || (isChecked(site) && intent?.state === "unknown" && !permissionRefused(intent));
+	const unresolved = (intent?: Intent) => intent?.state === "pending" || (isChecked(site) && intent?.state === "unknown" && intent.dispatchRefused !== true);
 	for (const intent of Object.values(intentsOf(site))) {
 		const key = intentLock(site, intent.id);
 		if (!unresolved(intent) || locks.has(key) || admissions.has(key)) continue;
