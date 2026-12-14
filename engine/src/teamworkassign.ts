@@ -199,7 +199,7 @@ export async function prepareTeamAssignment(site: TeamWorkSite, by: Who, item: W
 			const entry = await tx.appendEntry(UserEntry, cid(id), { model: [{ role: "user", content: start.task, timestamp: now }] });
 			const submission = await tx.createSubmission({ conversationId: cid(id), type: "input", status: "placed", entry: entry.id });
 			const taskId = await tx.createTask(GenerationTask, {}, { ownership: { kind: "conversation" }, conversationId: cid(id) });
-			(await tx.doc(LiveDoc, cid(id))).run = { taskId, inputs: [submission.id], first: entry.id, turns: 0 };
+			(await tx.doc(LiveDoc, cid(id))).run = { taskId, inputs: [submission.id], first: entry.id, turns: 0, startedAt: Date.now() };
 			const submissionId = Number(submission.id);
 			library[String(id)]!.subChatTask = submissionId;
 			const report = { submissionId, conversationId: id, agentId, title, work: itemId };
