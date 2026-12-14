@@ -3,9 +3,9 @@
 // it is given (engine/src/orchestrator.ts, docs/projects.md 6.4), in the commit that places it, so the host is given a
 // hook there: `placeInput(tx, conversationId, now, placement)`, a setting like `compaction.checkpoint`, carried from
 // the settings to every boundary. It may append entries; ordinary Tx table reads still cannot follow a table write.
-// Only this hook gets scoped point reads of published conversation existence and limited task facts (#1384), never a
-// record. Overlapping same-transaction staging gives no proof. Proofs must still hold at admission. Without the
-// setting there is no placement lookup.
+// Only this hook gets scoped point reads of conversation existence, limited task facts and current-run identity
+// (#1384), never a record. Run identity follows the same transaction's LiveDoc draft. Proofs must still hold at
+// admission. Without the setting there is no placement lookup.
 //
 // A run-bound steer (#1621, `boundToRun: true` on an input draft that steers when busy and is refused when idle) is for
 // the run that accepted it and for no other: that run may take it at a boundary within it, and when the run ends
@@ -23,7 +23,31 @@ export const INPUT_PATCHES = [
 		`const TABLE_JSON_COPY_OPTIONS = { omitUndefinedProperties: true };`,
 		`const TABLE_JSON_COPY_OPTIONS = { omitUndefinedProperties: true };
 // Internal to Harness placement, not on Tx. Installed by the class for access to its private state.
-export let withInputPlacement;`,
+export let withInputPlacement;
+const NO_LIVE_DOCUMENT = { facts: null };
+const NO_LIVE_RUN = Object.freeze({ kind: "noRun" });
+function placementRunProof(id, definition, record, version, value) {
+    // LiveDoc v1–3 differ only in fields outside this projection. Do not migrate or expose the payload.
+    if (record === undefined || addressId(record) !== id || record.retiredAt !== undefined ||
+        record.history !== definition.history || record.fork !== definition.fork ||
+        !Number.isSafeInteger(version) || version < 1 || version > definition.version ||
+        value === null || typeof value !== "object" || Array.isArray(value))
+        return undefined;
+    const run = value.run;
+    if (run === undefined)
+        return { documentId: record.id, facts: NO_LIVE_RUN };
+    if (!Number.isSafeInteger(run?.taskId) || run.taskId <= 0 || !Array.isArray(run.inputs))
+        return undefined;
+    const firstSubmissionId = run.inputs.length === 0 ? null : run.inputs[0];
+    if (run.inputs.length !== 0 && (!Number.isSafeInteger(firstSubmissionId) || firstSubmissionId <= 0))
+        return undefined;
+    return { documentId: record.id, facts: Object.freeze({ kind: "run", taskId: run.taskId, firstSubmissionId }) };
+}
+function samePlacementRunProof(before, after) {
+    return after !== undefined && before.documentId === after.documentId &&
+        before.facts?.kind === after.facts?.kind && before.facts?.taskId === after.facts?.taskId &&
+        before.facts?.firstSubmissionId === after.facts?.firstSubmissionId;
+}`,
 	),
 	transaction(
 		"track placement proofs without changing ordinary table reads (#1384)",
@@ -33,8 +57,10 @@ export let withInputPlacement;`,
     #creatingTasks = 0;
     #placementTaskProofs;
     #placementTaskConflict;
+    #placementRunProofs;
+    #placementRunConflict;
     static {
-        withInputPlacement = async (tx, conversationId, now, placeInput) => {
+        withInputPlacement = async (tx, conversationId, now, placeInput, liveDoc) => {
             let open = true;
             const assertOpen = () => {
                 if (!open)
@@ -66,6 +92,11 @@ export let withInputPlacement;`,
                     if (!Number.isSafeInteger(id) || id <= 0)
                         throw new TypeError("taskFacts() requires a positive safe-integer task ID");
                     return tx.#placementTaskFacts(id, assertOpen);
+                }),
+                liveRunFacts: (id) => lookup(() => {
+                    if (!Number.isSafeInteger(id) || id <= 0)
+                        throw new TypeError("liveRunFacts() requires a positive safe-integer conversation ID");
+                    return tx.#placementLiveRunFacts(liveDoc.definition, id, assertOpen);
                 }),
             });
             try {
@@ -119,6 +150,91 @@ export let withInputPlacement;`,
         });
         (this.#placementTaskProofs ??= new Map()).set(id, facts);
         return facts;
+    }
+    async #placementLiveRunFacts(definition, conversationId, assertOpen) {
+        const { id, address } = resolveAddress(definition, [conversationId]);
+        let proof;
+        for (;;) {
+            const latest = this.#latestDocumentByAddress.get(id);
+            if (latest !== undefined) {
+                const retired = latest.retireOnCommit;
+                let value;
+                try {
+                    value = await (latest.draftPromise ?? latest.retirementPromise);
+                }
+                catch (error) {
+                    assertOpen();
+                    if (this.#latestDocumentByAddress.get(id) !== latest || latest.retireOnCommit !== retired)
+                        continue;
+                    throw error;
+                }
+                assertOpen();
+                if (this.#latestDocumentByAddress.get(id) !== latest || latest.retireOnCommit !== retired)
+                    continue;
+                const target = latest.target;
+                proof = retired ? NO_LIVE_DOCUMENT : target?.kind === "loaded"
+                    ? placementRunProof(id, definition, target.document.record, latest.definition.version, value)
+                    : placementRunProof(id, definition, target?.record, latest.definition?.version, value);
+                break;
+            }
+            // The Session can have a stale cache until an earlier write to this address is published.
+            const gate = this.#host.touch(documentKey(id));
+            if (gate !== undefined) {
+                await gate;
+                assertOpen();
+                if (this.#latestDocumentByAddress.has(id))
+                    continue;
+            }
+            const cached = this.#host.cached(id);
+            if (cached !== undefined) {
+                proof = placementRunProof(id, definition, cached.record, cached.valueVersion, cached.tracker.value);
+                break;
+            }
+            const record = await this.#host.storage.findDocument(address, "current", this.#context);
+            assertOpen();
+            if (this.#latestDocumentByAddress.has(id))
+                continue;
+            if (record === undefined) {
+                proof = NO_LIVE_DOCUMENT;
+                break;
+            }
+            const stored = await this.#host.storage.document(record.id, "current", this.#context);
+            assertOpen();
+            if (this.#latestDocumentByAddress.has(id))
+                continue;
+            if (stored?.record.id === record.id)
+                proof = placementRunProof(id, definition, stored.record, stored.version, stored.value);
+            break;
+        }
+        if (proof !== undefined) {
+            const proofs = (this.#placementRunProofs ??= new Map());
+            const earlier = proofs.get(id);
+            if (earlier === undefined)
+                proofs.set(id, { proof, definition, conversationId });
+            else if (!samePlacementRunProof(earlier.proof, proof))
+                this.#placementRunConflict ??= conversationId;
+        }
+        return proof?.facts;
+    }
+    #checkPlacementLiveRunProofs(plans) {
+        if (this.#placementRunProofs === undefined)
+            return;
+        const contradicted = (id) => new Error("Conversation " + id + " live run facts at input placement were contradicted in the same commit");
+        if (this.#placementRunConflict !== undefined)
+            throw contradicted(this.#placementRunConflict);
+        // Prepared values include direct draft mutations. Only the last effective plan at each address survives.
+        const final = new Map();
+        for (const plan of plans) {
+            if (this.#placementRunProofs.has(plan.addressId))
+                final.set(plan.addressId, plan);
+        }
+        for (const [id, plan] of final) {
+            const { proof, definition, conversationId } = this.#placementRunProofs.get(id);
+            const after = plan.retire ? NO_LIVE_DOCUMENT :
+                placementRunProof(id, definition, plan.record, plan.change?.version, plan.change?.prepared.value);
+            if (!samePlacementRunProof(proof, after))
+                throw contradicted(conversationId);
+        }
     }
     async #trackTaskCreation(stage) {
         this.#creatingTasks++;
@@ -185,6 +301,18 @@ export let withInputPlacement;`,
 		`            record: copyJson(this.#stampTimes(value, candidate), TABLE_JSON_COPY_OPTIONS),
         };
         this.#checkPlacementTaskWrite(task.write.record);`,
+	),
+	transaction(
+		"follow an already staged retirement without doing another load (#1384)",
+		`            return this.#track(this.#findRetirement(entry));`,
+		`            entry.retirementPromise = this.#track(this.#findRetirement(entry));
+            return entry.retirementPromise;`,
+	),
+	transaction(
+		"compare LiveDoc proofs with the final prepared document plans before admission (#1384)",
+		`        this.#rejectForkSourceWrites(plans);`,
+		`        this.#checkPlacementLiveRunProofs(plans);
+        this.#rejectForkSourceWrites(plans);`,
 	),
 	transaction(
 		"refuse admission when later staging contradicts a placement proof (#1384)",
@@ -272,7 +400,7 @@ import { withInputPlacement } from "../session/transaction.js";`,
     const message = { role: "user", content, timestamp: now };`,
 		`export async function appendInput(tx, conversationId, content, entry, now, placeInput) {
     // Patched by pi2 (engine/scripts/patch-inputs.ts): what the host puts in front of this input, in this commit.
-    await (placeInput == null ? undefined : withInputPlacement(tx, conversationId, now, placeInput));
+    await (placeInput == null ? undefined : withInputPlacement(tx, conversationId, now, placeInput, (await import("./live.js")).LiveDoc));
     const message = { role: "user", content, timestamp: now };`,
 	),
 	patch(
@@ -444,7 +572,9 @@ export async function settleEndedBoundInputs(tx, conversationId) {
      * appended, so the host may append entries in front of it. Ordinary Tx table-read guards still apply.
      * Only during this invocation, conversationExists proves published presence (true) or absence (false).
      * Only during this invocation, taskFacts proves the four published task fields below or absence (null).
-     * Overlapping same-transaction staging gives undefined (unknown), not an absence proof, for either lookup.
+     * Overlapping same-transaction staging gives undefined (unknown), not an absence proof, for those two lookups.
+     * liveRunFacts instead follows the current LiveDoc, including this commit's draft or retirement: null for no
+     * document, noRun for a document with no run, undefined if unknown, or the run's identity (not a status read).
      * Later staging which contradicts a proof rejects the commit before admission.
      */
     readonly placeInput?: (tx: Tx, conversationId: ConversationId, now: number, placement: {
@@ -455,6 +585,10 @@ export async function settleEndedBoundInputs(tx, conversationId) {
             status: TaskState<JsonValue, JsonValue>["status"];
             abortRequested: boolean;
         }> | null | undefined>;
+        /** A retained run with no submissions (after its answer) still has a task identity. */
+        readonly liveRunFacts: (id: ConversationId) => Promise<Readonly<
+            { kind: "noRun" } | { kind: "run"; taskId: TaskId; firstSubmissionId: SubmissionId | null }
+        > | null | undefined>;
     }) => Promise<void>;
     /** Read-only check in the boundary commit. False leaves the input queued. */
     readonly checkQueuedInput?: (tx: Tx, conversationId: ConversationId, origin: InputSubmissionDraft["inputOrigin"]) => Promise<boolean>;
