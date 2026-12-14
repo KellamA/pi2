@@ -1100,6 +1100,100 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 		placements++;
 	} });
 
+	if (process.argv[2] === undefined || process.argv[2] === "placement task facts wait for publication") {
+		const home = mkdtempSync(join(tmpdir(), "pi2-placement-task-publication-"));
+		let harness: Harness | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
+			const stored = deferred<void>(), release = deferred<void>(), unrelated = deferred<void>();
+			const hookKind = "test.placement-published-task-facts";
+			const rollback = new Error("roll back placement after its proof");
+			let failPlacement = true, published = false, matchingSettled = false;
+			let placeInput: NonNullable<HarnessSettings["placeInput"]>;
+			const h = harness = await Harness.open(storage, {
+				registry: createRegistry(), models: createModels(), settings: { placeInput: (...args) => placeInput(...args) },
+			}, context);
+			const ownership = { kind: "ownerless" } as const;
+			const conv = await h.createConversation({ ownership }, context);
+			const { id: owning } = await h.createConversation({ ownership }, context);
+			const create = (tx: Tx) => tx.createTask(teamTask, null, { ownership: { kind: "conversation" }, conversationId: owning });
+			const [matchingId, other] = await h.commit(async (tx) => [await create(tx), await create(tx)], context);
+			const before = (await storage.task(matchingId, context))!;
+			assert.equal(before.state.status, "pending");
+			assert.equal(before.abortRequested, false);
+			const expected = { id: matchingId, conversationId: owning, status: "terminal", abortRequested: true };
+			placeInput = async (tx, id, _now, { taskFacts, conversationExists }) => {
+				const matching = taskFacts(matchingId).finally(() => { matchingSettled = true; });
+				const [facts] = await Promise.all([matching, (async () => {
+					assert.deepEqual(await taskFacts(other), { id: other, conversationId: owning, status: "pending", abortRequested: false });
+					assert.equal(await conversationExists(owning), true);
+					unrelated.resolve(); // Inside placement, before the submission can proceed to admission.
+				})()]);
+				assert.ok(published, "the matching proof cannot precede publication");
+				assert.deepEqual(facts, expected, "no stale task status or abort flag");
+				assert.deepEqual(Reflect.ownKeys(facts!), ["id", "conversationId", "status", "abortRequested"]);
+				assert.ok(Object.isFrozen(facts));
+				await tx.appendEntry(id, { kind: hookKind, data: facts! });
+				if (failPlacement) throw rollback;
+			};
+			const observation = h.observeCommits({ advance: ({ changes }) => {
+				if (changes.some((change) => change.type === "task" && change.value.id === matchingId && change.value.state.status === "terminal")) published = true;
+			}, end() {} });
+			const persist = storage.commit.bind(storage);
+			mock.method(storage, "commit", async (...args: Parameters<typeof persist>) => {
+				const result = await persist(...args);
+				if (args[0].some((batch) => batch.some((write) => write.type === "task" && write.value.id === matchingId))) {
+					// COMMIT returned; only publication by the Session writer is held, not SQLite itself.
+					stored.resolve();
+					await release.promise;
+				}
+				return result;
+			});
+			// Stage an abort outcome without scheduling the fixture's task or running an abort handler.
+			const earlier = h.commit(async (tx) => {
+				(tx as Tx & Pick<Transaction, "setTask">).setTask({
+					...before, abortRequested: true, memos: undefined, state: { status: "terminal", outcome: { status: "aborted" } },
+				});
+			}, context);
+			const clock = new AbortController();
+			const deadline = wait(10 * 60_000, undefined, { signal: clock.signal }).then(() => assert.fail("did not reach the task publication checkpoint"));
+			let rejected: Promise<void> | undefined;
+			const input = { type: "input", content: "probe task publication", requestId: "probe-task-publication" } as const;
+			const markers = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items.filter(({ kind }) => kind === hookKind);
+			try {
+				await Promise.race([stored.promise, deadline, earlier.then(() => assert.fail("task update did not stop before publication"))]);
+				const updated = (await storage.task(matchingId, context))!;
+				assert.equal(updated.state.status, "terminal", "SQLite already holds the new status");
+				assert.equal(updated.abortRequested, true);
+				const placing = rejected = assert.rejects(conv.submit(input, context), (error) => error === rollback);
+				await Promise.race([unrelated.promise, deadline, placing.then(() => assert.fail("placement exited before the unrelated lookups"))]);
+				await turn(); // Drain any unblocked Node SQLite read, not a timed wait for publication.
+				assert.equal(published, false);
+				assert.equal(matchingSettled, false, "only the exact task proof waits in placement, not in admission");
+				release.resolve();
+				await Promise.race([Promise.all([earlier, placing]), deadline]);
+				assert.deepEqual(await storage.task(matchingId, context), updated, "rolling back placement leaves the earlier commit intact");
+				assert.equal(await h.commit((tx) => tx.submissionByRequest(conv.id, input.requestId), context), undefined);
+				assert.deepEqual(await markers(), []);
+
+				failPlacement = false;
+				await conv.submit(input, context);
+				await conv.waitForIdle(context);
+				assert.deepEqual((await markers()).map(({ data }) => data), [expected]);
+			} finally {
+				clock.abort();
+				release.resolve();
+				await Promise.allSettled([earlier, rejected]);
+				observation.detach();
+			}
+			console.log("ok  placement task facts wait for publication");
+		} finally {
+			mock.restoreAll();
+			try { await harness?.close(context); }
+			finally { rmSync(home, { recursive: true, force: true }); }
+		}
+	}
+
 	if (process.argv[2] === undefined || process.argv[2] === "placement task facts overlap and rollback") {
 		const home = mkdtempSync(join(tmpdir(), "pi2-placement-task-facts-"));
 		let harness: Harness | undefined;
