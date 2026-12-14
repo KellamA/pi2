@@ -3,9 +3,9 @@
 // it is given (engine/src/orchestrator.ts, docs/projects.md 6.4), in the commit that places it, so the host is given a
 // hook there: `placeInput(tx, conversationId, now, placement)`, a setting like `compaction.checkpoint`, carried from
 // the settings to every boundary. It may append entries; ordinary Tx table reads still cannot follow a table write.
-// Only this hook gets scoped point reads of conversation existence, limited task facts and current-run identity
-// (#1384), never a record. Run identity follows the same transaction's LiveDoc draft. Proofs must still hold at
-// admission. Without the setting there is no placement lookup.
+// Only this hook gets scoped point reads of conversation existence and limited task and current-run facts (#1384),
+// never a record. Run facts follow the same transaction's LiveDoc draft. Proofs must still hold at admission.
+// Without the setting there is no placement lookup.
 //
 // A run-bound steer (#1621, `boundToRun: true` on an input draft that steers when busy and is refused when idle) is for
 // the run that accepted it and for no other: that run may take it at a boundary within it, and when the run ends
@@ -13,17 +13,28 @@
 // the inbox, whatever `afterFailedRun` says, so it never starts a run or waits for the next one (a continue's too).
 // The run is named by its first input (`LiveRun.inputs[0]`), which a continue's run does not share. pi² opts in only
 // for a worker's answer given to the run that asked it (engine/src/wakes.ts, `steer`); every other input is as before.
-const durable = "node_modules/@earendil-works/pi-durable/dist/";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const durablePackage = "node_modules/@earendil-works/pi-durable";
+const durable = durablePackage + "/dist/";
 const patch = (file: string, why: string, find: string, replace: string) => ({ file: durable + "harness/" + file, why, find, replace });
 const transaction = (why: string, find: string, replace: string) => ({ file: durable + "session/transaction.js", why, find, replace });
+
+// Review the start and continuation paths on any version change, even if the exact replacement anchors still match.
+export function checkInputPatchVersion(engine: string): void {
+	const { version } = JSON.parse(readFileSync(join(engine, durablePackage, "package.json"), "utf8"));
+	if (version !== "1.5.2") throw new Error("patch-dependencies: review the Harness run start stamp for pi-durable " + version + " (expected 1.5.2)");
+}
 
 export const INPUT_PATCHES = [
 	transaction(
 		"keep the placement capability private to one invocation (#1384)",
 		`const TABLE_JSON_COPY_OPTIONS = { omitUndefinedProperties: true };`,
 		`const TABLE_JSON_COPY_OPTIONS = { omitUndefinedProperties: true };
-// Internal to Harness placement, not on Tx. Installed by the class for access to its private state.
+// Internal to the Harness, not on Tx. Installed by the class for access to its private state.
 export let withInputPlacement;
+export let runStartTime;
 const NO_LIVE_DOCUMENT = { facts: null };
 const NO_LIVE_RUN = Object.freeze({ kind: "noRun" });
 function placementRunProof(id, definition, record, version, value) {
@@ -41,12 +52,18 @@ function placementRunProof(id, definition, record, version, value) {
     const firstSubmissionId = run.inputs.length === 0 ? null : run.inputs[0];
     if (run.inputs.length !== 0 && (!Number.isSafeInteger(firstSubmissionId) || firstSubmissionId <= 0))
         return undefined;
-    return { documentId: record.id, facts: Object.freeze({ kind: "run", taskId: run.taskId, firstSubmissionId }) };
+    const { startedAt } = run;
+    // Compare the well-formed stored stamp even when this invocation cannot use it as timing evidence.
+    return {
+        documentId: record.id,
+        facts: Object.freeze({ kind: "run", taskId: run.taskId, firstSubmissionId }),
+        startedAt: Number.isSafeInteger(startedAt) && startedAt >= 0 ? startedAt : undefined,
+    };
 }
 function samePlacementRunProof(before, after) {
     return after !== undefined && before.documentId === after.documentId &&
         before.facts?.kind === after.facts?.kind && before.facts?.taskId === after.facts?.taskId &&
-        before.facts?.firstSubmissionId === after.facts?.firstSubmissionId;
+        before.facts?.firstSubmissionId === after.facts?.firstSubmissionId && before.startedAt === after.startedAt;
 }`,
 	),
 	transaction(
@@ -60,6 +77,10 @@ function samePlacementRunProof(before, after) {
     #placementRunProofs;
     #placementRunConflict;
     static {
+        runStartTime = (tx) => {
+            tx.#assertOpen();
+            return tx.#host.now();
+        };
         withInputPlacement = async (tx, conversationId, now, placeInput, liveDoc, generationKind) => {
             let open = true;
             const assertOpen = () => {
@@ -96,7 +117,7 @@ function samePlacementRunProof(before, after) {
                 liveRunFacts: (id) => lookup(() => {
                     if (!Number.isSafeInteger(id) || id <= 0)
                         throw new TypeError("liveRunFacts() requires a positive safe-integer conversation ID");
-                    return tx.#placementLiveRunFacts(liveDoc.definition, id, assertOpen);
+                    return tx.#placementLiveRunFacts(liveDoc.definition, id, now, assertOpen);
                 }),
             });
             try {
@@ -152,7 +173,7 @@ function samePlacementRunProof(before, after) {
         (this.#placementTaskProofs ??= new Map()).set(id, { facts, generationKind });
         return facts;
     }
-    async #placementLiveRunFacts(definition, conversationId, assertOpen) {
+    async #placementLiveRunFacts(definition, conversationId, now, assertOpen) {
         const { id, address } = resolveAddress(definition, [conversationId]);
         let proof;
         for (;;) {
@@ -215,7 +236,8 @@ function samePlacementRunProof(before, after) {
             else if (!samePlacementRunProof(earlier.proof, proof))
                 this.#placementRunConflict ??= conversationId;
         }
-        return proof?.facts;
+        return proof?.startedAt !== undefined && Number.isFinite(now) && proof.startedAt <= now
+            ? Object.freeze({ ...proof.facts, startedAt: proof.startedAt }) : proof?.facts;
     }
     #checkPlacementLiveRunProofs(plans) {
         if (this.#placementRunProofs === undefined)
@@ -492,6 +514,62 @@ export async function settleEndedBoundInputs(tx, conversationId) {
 /** Remove a withdrawn submission's item; the caller settles the submission. */`,
 	),
 	patch(
+		"live.d.ts",
+		"type the optional Harness run start stamp (#1384)",
+		`export type LiveRun = {
+    /** The task that settles the run's inputs: its generation, handed from one to the next. */`,
+		`export type LiveRun = {
+    /** Patched by pi2: the Harness clock at startRun, in Unix milliseconds; absent if not recorded (#1384). */
+    startedAt?: number;
+    /** The task that settles the run's inputs: its generation, handed from one to the next. */`,
+	),
+	patch(
+		"generation.js",
+		"use the transaction's Harness clock for the run start stamp (#1384)",
+		`import { defineTask } from "../tasks.js";`,
+		`import { defineTask } from "../tasks.js";
+import { runStartTime } from "../session/transaction.js";`,
+	),
+	patch(
+		"generation.js",
+		"stamp new runs at startRun, not at enqueue or on handOver (#1384)",
+		`export async function startRun(tx, conversationId, live, run, options) {
+    const { inputs, first } = run;
+    const taskId = await createGeneration(tx, conversationId, { submissionIds: inputs });
+    live.run = { taskId, inputs, turns: 0, ...(first === undefined ? {} : { first }) };
+    if (options?.keepFailure !== true)
+        delete live.runFailure;
+}
+/** A generation owned by its conversation. */
+function createGeneration(tx, conversationId, telemetry = {}) {
+    return tx.createTask(GenerationTask, {}, { ownership: { kind: "conversation" }, conversationId, ...telemetry });
+}
+/** Hand run control from \`from\` to \`to\`; the run's inputs move with it. */
+export function handOver(live, from, to) {
+    if (live.run?.taskId === from)
+        live.run.taskId = to;
+}`,
+		`export async function startRun(tx, conversationId, live, run, options) {
+    const { inputs, first } = run;
+    const taskId = await createGeneration(tx, conversationId, { submissionIds: inputs });
+    // Patched by pi2 (#1384): use the Harness clock here, after placement, not the input's or task's time.
+    const startedAt = runStartTime(tx);
+    live.run = { taskId, inputs, turns: 0, ...(first === undefined ? {} : { first }),
+        ...(Number.isSafeInteger(startedAt) && startedAt >= 0 ? { startedAt } : {}) };
+    if (options?.keepFailure !== true)
+        delete live.runFailure;
+}
+/** A generation owned by its conversation. */
+function createGeneration(tx, conversationId, telemetry = {}) {
+    return tx.createTask(GenerationTask, {}, { ownership: { kind: "conversation" }, conversationId, ...telemetry });
+}
+/** Hand run control from \`from\` to \`to\`; the run's inputs move with it. */
+export function handOver(live, from, to) {
+    if (live.run?.taskId === from)
+        live.run.taskId = to;
+}`,
+	),
+	patch(
 		"generation.js",
 		"import the settling of run-bound steers",
 		`import { applyBoundary, hasQueuedReset, prepareBoundary, withdrawQueuedInputs } from "./inbox.js";`,
@@ -581,7 +659,8 @@ export async function settleEndedBoundInputs(tx, conversationId) {
      * Overlapping same-transaction staging gives undefined (unknown), not an absence proof, for those two lookups.
      * liveRunFacts instead follows the current LiveDoc, including this commit's draft or retirement: null for no
      * document, noRun for a document with no run, undefined if unknown, or the run's identity (not a status read).
-     * Later staging which contradicts a proof rejects the commit before admission.
+     * Only a valid stored run start stamp at or before placement's now is returned; no start time is inferred.
+     * Later staging which contradicts a proof, including its stored stamp, rejects the commit before admission.
      */
     readonly placeInput?: (tx: Tx, conversationId: ConversationId, now: number, placement: {
         readonly conversationExists: (id: ConversationId) => Promise<boolean | undefined>;
@@ -595,7 +674,7 @@ export async function settleEndedBoundInputs(tx, conversationId) {
         }> | null | undefined>;
         /** A retained run with no submissions (after its answer) still has a task identity. */
         readonly liveRunFacts: (id: ConversationId) => Promise<Readonly<
-            { kind: "noRun" } | { kind: "run"; taskId: TaskId; firstSubmissionId: SubmissionId | null }
+            { kind: "noRun" } | { kind: "run"; taskId: TaskId; firstSubmissionId: SubmissionId | null; startedAt?: number }
         > | null | undefined>;
     }) => Promise<void>;
     /** Read-only check in the boundary commit. False leaves the input queued. */
