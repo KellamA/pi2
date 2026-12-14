@@ -3032,10 +3032,14 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const { projects } = await import(${JSON.stringify(import.meta.resolve("../src/projects.ts"))});
 			const harness = await Harness.open(await openNodeSqliteStorage(db), { registry: createRegistry(), models: createModels() }, context);
 			const Claim = defineDoc({kind: "test.githubClaim", version: 1, scope: "task", initial: () => ({ steps: {} }), checkpointWhen: () => true});
-			let probed;
+			let probed, rollBackNextCommit = false;
 			const testHarness = new Proxy(harness, { get(target, key) {
-				if (key === "commit") return async (...args) => {
-					const result = await target.commit(...args);
+				if (key === "commit") return async (edit, ...rest) => {
+					if (rollBackNextCommit) {
+						rollBackNextCommit = false;
+						return target.commit(async tx => { await edit(tx); throw new Error("test: interrupted before refusal persistence"); }, ...rest);
+					}
+					const result = await target.commit(edit, ...rest);
 					if (probed) { const signal = probed; probed = undefined; signal(); }
 					return result;
 				};
@@ -3260,7 +3264,15 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						const stated = one.op === "wait" || one.op === "block" || one.op === "resume" || one.op === "reopen";
 						let checks = 0;
 						const writing = { ...(call === undefined ? {} : { call }),
-							checkIn: async () => { const at = ++checks; seen.push("check"); if (one.deny === at) throw new Error("not public: not this list's lead"); return one.role ?? { lead: false }; },
+							checkIn: async () => {
+								const at = ++checks;
+								seen.push("check");
+								if (one.deny === at) {
+									rollBackNextCommit = one.interruptRefusal === true;
+									throw new Error("not public: not this list's lead");
+								}
+								return one.role ?? { lead: false };
+							},
 							appliedIn: async (tx, at, result) => {
 								seen.push("applied:" + at.target.list + ":" + result.item.id + ":" + (one.op === "edit" ? result.before.title + ">" + result.item.title : one.op === "classify" ? result.before.tier + ">" + result.item.tier
 									: stated ? result.before.state + ">" + result.item.state + ":" + result.item.notes.length + ":" + result.item.takenBy?.agentId : result.item.notes.length));
@@ -5869,7 +5881,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			reset();
 			const lost = await newTask(), unsure = { task: lost, seed: "reopen-lost" };
 			const interrupted = await reopens([{ ...unsure, after: { on: "reopen" } }]);
-			assert.equal((await bEntry())!.intents[intentId(unsure.seed, "reopen")]?.state, "pending", "a lost answer after dispatch leaves the reopen in doubt");
+			const lostReopen = (await bEntry())!.intents[intentId(unsure.seed, "reopen")];
+			assert.equal(lostReopen?.state, "pending", "a lost answer after dispatch leaves the reopen in doubt");
+			assert.equal(lostReopen?.dispatchEligible, true, "the final guard already committed eligibility");
 			const afterInterrupted = started();
 			const otherLead = await reopens([{ ...unsure, by: "worker" }]);
 			assert.deepEqual(otherLead.map(({ refused, staged, receipt }) => [refused, staged, receipt]), [[PERMISSION_CHANGED, 0, null]],
@@ -5901,6 +5915,53 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.equal(started(), afterRefusal, "no GitHub command, not even a look");
 			assert.deepEqual([await refusedIntent(), stateOf(), labelsOf()], [refused, ["OPEN", "REOPENED"], ["bug", "backlog"]]);
 			step("a reopen refused at its last guard stays refused, even with authority restored and a matching outside reopen");
+
+			const blocked: unknown[] = [];
+			for (const [name, interruptRefusal] of [["labels:reopen", false], ["label:backlog", false], ["reopen", true], ["labels:reopen", true], ["label:backlog", true]] as const) {
+				const makesLabel = name === "label:backlog", reopensIssue = name === "reopen";
+				reset("COMPLETED", reopensIssue ? ["bug", "backlog"] : ["bug"]);
+				if (makesLabel) changeStandIn((whole) => { whole.repos[bName].labels = everyLabel.filter(({ name }) => name !== "backlog"); });
+				const request = { task: await newTask(), seed: `reopen-${name}-${interruptRefusal}` };
+				const id = intentId(request.seed, name);
+				from = calls().length;
+				const [attempt] = await reopens([{ ...request, deny: 4, interruptRefusal }]);
+				assert.deepEqual([attempt!.seen, attempt!.staged, attempt!.receipt, sent(from)], [checks(4), 0, null, []]);
+				const prior = (await bEntry())!.intents[id]!;
+				assert.deepEqual([prior.state, prior.dispatchRefused, prior.dispatchEligible], interruptRefusal ? ["pending", undefined, false] : ["unknown", true, false]);
+				// The older local refusals are terminal too, even without the new field.
+				if (!interruptRefusal) await seedLedger((entry) => { delete entry.intents[id]!.dispatchEligible; });
+
+				// A different actor effects the exact change (including issue labels, so a label make could be skipped).
+				changeStandIn((whole) => {
+					whole.repos[bName].labels = everyLabel;
+					const issue = issueOf(whole, bName);
+					issue.labels = [{ name: "bug" }, { name: "backlog" }];
+					if (reopensIssue) Object.assign(issue, { state: "OPEN", stateReason: "REOPENED", closedAt: null });
+				});
+				if (interruptRefusal) {
+					// Isolate this intent from other fixtures' pending work so even an attempted observation is visible.
+					const saved = (await bEntry())!.intents;
+					await seedLedger((entry) => { entry.intents = { [id]: prior }; });
+					const beforeLook = started();
+					try {
+						for (const mode of ["active", "observation"] as const) await reconcileGithubList(liveB, mode);
+						await setTeam((row) => { row.list = "own"; });
+						await reconcileDetachedGithubList(top, bList, async () => true);
+						assert.deepEqual([started(), (await bEntry())!.intents[id]], [beforeLook, prior], `${name}: no credit from live or detached reconciliation`);
+					} finally {
+						await restore();
+						await seedLedger((entry) => { entry.intents = saved; });
+					}
+				}
+				from = calls().length;
+				const [again] = await reopens([request]);
+				assert.equal(again!.seen.some((entry) => entry.startsWith("applied:")), false, "no attempt to stage");
+				blocked.push({ name, interruptRefusal, refused: !!again!.refused, staged: again!.staged, receipt: again!.receipt,
+					writes: sent(from), observations: looks(from), intent: (await bEntry())!.intents[id]?.state });
+			}
+			assert.deepEqual(blocked, [["labels:reopen", false], ["label:backlog", false], ["reopen", true], ["labels:reopen", true], ["label:backlog", true]]
+				.map(([name, interruptRefusal]) => ({ name, interruptRefusal, refused: true, staged: 0, receipt: null, writes: [], observations: [], intent: interruptRefusal ? "pending" : "unknown" })));
+			step("local refusals of either reopen prerequisite and guard rollbacks cannot earn credit, send, stage or receipt after an outside match");
 
 			from = calls().length;
 			reset();
