@@ -85,10 +85,12 @@ type CheckedOrigin = { projectId: string; list: string; owner: string };
  * a recovery, a marker, a default or a settlement; `recordedGithubAuthor` alone reads it.
  */
 type CreatedEvidence = { repository: Repository; kind: "issue" | "pull"; number: number; author: "person" | "agent" };
-// For a new checked reopen and its prerequisites, admission records false and only the final guard records true.
-// Absence is the old protocol, including observation-only intents (which were never admitted to send).
+// For a new checked closing or reopen (including prerequisites), admission records false; only the final guard
+// records true. Absence is the old protocol, including observation-only intents (which were never admitted to send).
 export type Intent = { id: string; action: WriteKind; args: Record<string, unknown>; at: number; state: IntentState; result?: unknown; settled?: number; receipted?: true; origin?: CheckedOrigin; observationOnly?: true; dispatchEligible?: boolean; dispatchRefused?: true; created?: CreatedEvidence };
-const lacksDispatch = (intent: Intent) => intent.dispatchEligible === false || (intent.action === "issue.reopen" && intent.dispatchRefused === true);
+const closingDispatchUnavailable = (intent: Intent) => intent.dispatchRefused === true || (intent.dispatchEligible !== undefined && intent.dispatchEligible !== true);
+const lacksDispatch = (intent: Intent) => intent.dispatchEligible === false || (intent.action === "issue.reopen" && intent.dispatchRefused === true)
+	|| (closingDispatchUnavailable(intent) && isClosingIntent(intent));
 type GithubEntry = {
 	repository: Repository;
 	intents: Record<string, Intent>;
@@ -576,7 +578,7 @@ function provedBy(comments: readonly GhComment[], intents: Record<string, Intent
 		if (weighed.has(id)) continue;
 		weighed.add(id);
 		const intent = Object.hasOwn(intents, id) ? intents[id] : undefined;
-		if (intent === undefined || intent.action !== action || intent.args.number !== number) continue;
+		if (intent === undefined || intent.action !== action || intent.args.number !== number || lacksDispatch(intent)) continue;
 		const recorded = (intent.result as { url?: unknown } | null | undefined)?.url;
 		if (typeof recorded === "string" && recorded !== "") add(byAddress, commentId(recorded), id);
 		else if (typeof intent.args.body === "string") add(byText, normalText(intent.args.body), id);
@@ -1431,6 +1433,11 @@ async function checkedReceipt(site: GithubListSite, call: Call, id: number, stat
 	await commit(async (tx) => {
 		if (kept !== undefined && state !== undefined) checkedOwnerRow(await checkedRoleIn(tx, site, state.writing), state.access.by, state.access.action);
 		await checkedInvocationIn(tx, site, call, state?.access, kept === undefined);
+		// A receipt survives normal journal pruning, but cannot override a retained negative dispatch record.
+		if (kept !== undefined && (state?.access.action === "finish" || state?.access.action === "close")) {
+			const entry = entryOf(await githubIn(tx), site);
+			if (closingDispatchDenied(entry?.intents ?? {}, closingOwnOf(site, call))) throw new GithubDispatchRefusal();
+		}
 	});
 	if (kept === undefined) return undefined;
 	if (kept.refused !== undefined) throw new Error(kept.refused);
@@ -2018,10 +2025,8 @@ const REOPEN_WANT: LabelWant = Object.freeze({ state: "open", tier: "unchanged",
 const reopenSteps = () => [[`${LABEL_STEP}backlog`, "label.create"], [`${LABELS_STEP}${REOPEN_LABELS}`, "issue.labels"], [REOPEN_STEP, "issue.reopen"]] as const;
 
 /** A claimed prerequisite can't become a no-op just because someone else made its effect. No read of GitHub here. */
-async function requireReopenDispatchIn(tx: Tx, site: GithubListSite, call: Call, steps: readonly (readonly [string, WriteKind])[]): Promise<void> {
-	const claims = await tx.doc(GithubCall, call.api.taskId);
+async function requireStepDispatchIn(tx: Tx, site: GithubListSite, keys: ReturnType<typeof keysOf>, claims: GithubCallClaims, steps: readonly (readonly [string, WriteKind, ...unknown[]])[]): Promise<void> {
 	const entry = entryOf(await githubIn(tx), site);
-	const keys = keysOf(site, call.api.callId);
 	for (const [name, kind] of steps) {
 		const intent = intentOf(entry, site, keys.step(name));
 		if (intent === undefined && !Object.hasOwn(claims.steps, name)) continue;
@@ -2029,6 +2034,11 @@ async function requireReopenDispatchIn(tx: Tx, site: GithubListSite, call: Call,
 		if (intent.dispatchRefused === true || lacksDispatch(intent)) throw new GithubDispatchRefusal();
 	}
 }
+
+async function requireReopenDispatchIn(tx: Tx, site: GithubListSite, call: Call, steps: readonly (readonly [string, WriteKind])[]): Promise<void> {
+	await requireStepDispatchIn(tx, site, keysOf(site, call.api.callId), await tx.doc(GithubCall, call.api.taskId), steps);
+}
+
 /** Pin the GitHub reason as well as the date: two reasons can both project to dropped. */
 type ClosedWas = { state: "done" | "dropped"; closedAt: number; reason: "COMPLETED" | "NOT_PLANNED" | "DUPLICATE" | null };
 
@@ -2093,7 +2103,7 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
 	const step = checkedRun(call, async (tx) => {
 		if (before === undefined) throw new GithubListRefusal(site.target.list);
 		await checkedTransitionIn(tx, site, writing, before, "reopen", by, agentName);
-	}, access.invocation, () => pinned);
+	}, access.invocation, { reopenClosure: () => pinned });
 	const steps = reopenSteps(), labelsStep = `${LABELS_STEP}${REOPEN_LABELS}`;
 	const foreign = await foreignClaims(call, (name) => steps.some(([own]) => name === own));
 	const labelled = await step.claimed(site, labelsStep, "issue.labels");
@@ -2955,14 +2965,21 @@ async function perform(site: JournalSite, kind: WriteKind, args: Record<string, 
 }
 
 /** The checked replay's binding check, or the sender's last guard: only the latter can commit dispatch eligibility. */
-async function checkedIntentIn(tx: Tx, site: GithubListSite, id: string, check?: WriteCheck): Promise<void> {
+async function checkedIntentIn(tx: Tx, site: GithubListSite, id: string, sender?: { check: WriteCheck; fenced: boolean }): Promise<void> {
 	const entry = entryOf(await githubIn(tx), site);
 	const intent = intentOf(entry, site, id);
 	if (entry === undefined || intent === undefined) throw new GithubListRefusal(site.target.list);
-	if (check === undefined ? lacksDispatch(intent) : (intent.state !== "pending" || intent.observationOnly || intent.dispatchEligible === true)) throw new GithubListRefusal(site.target.list);
-	await check?.(tx, entry);
+	if (sender === undefined) {
+		if (lacksDispatch(intent)) throw new GithubListRefusal(site.target.list);
+	} else {
+		if (intent.state !== "pending" || intent.observationOnly || intent.dispatchEligible !== (sender.fenced ? false : undefined)) throw new GithubListRefusal(site.target.list);
+		await sender.check(tx, entry);
+	}
 	checkedFolder((await checkListBindingIn(tx, site)).cwd);
-	if (check !== undefined && intent.dispatchEligible === false) intent.dispatchEligible = true;
+	if (sender?.fenced) {
+		if (intent.dispatchEligible !== false || intent.dispatchRefused === true) throw new GithubListRefusal(site.target.list);
+		intent.dispatchEligible = true;
+	}
 }
 
 /** Look on GitHub for what intent `intent` would have made: what it found, or undefined. Throws when GitHub cannot be asked. */
@@ -3167,6 +3184,7 @@ async function mark(site: JournalSite, id: string, state: IntentState, result?: 
 		const entry = isChecked(site) ? entryOf(await githubIn(tx), site) : await entryIn(tx, site);
 		const intent = intentOf(entry, site, id);
 		if (entry === undefined || intent === undefined) return;
+		if (state === "done" && isChecked(site) && lacksDispatch(intent)) throw new GithubDispatchRefusal();
 		const created = outcome === "direct" && state === "done" ? directEvidence(site, intent, result) : undefined;
 		intent.state = state;
 		if (outcome === "dispatch-refused") intent.dispatchRefused = true;
@@ -3251,7 +3269,7 @@ async function refuseDispatch(site: GithubListSite, intent: Intent): Promise<nev
 async function run(site: JournalSite, intent: Intent, check?: WriteCheck): Promise<unknown> {
 	if (isChecked(site)) {
 		if (check === undefined) throw new GithubListRefusal(site.target.list);
-		try { await commit((tx) => checkedIntentIn(tx, site, intent.id, check)); }
+		try { await commit((tx) => checkedIntentIn(tx, site, intent.id, { check, fenced: intent.dispatchEligible === false })); }
 		catch { return refuseDispatch(site, intent); }
 	}
 	// The guard/binding transaction is the last await before dispatch.
@@ -3344,7 +3362,7 @@ async function writeChecked(site: GithubListSite, id: string, kind: WriteKind, a
 type AdmissionClaim = (tx: Tx) => Promise<boolean>;
 
 /** Own the admission commit so rollback and deliberate abandonment both release the in-memory fence. */
-async function admitGithubWriteIn(site: GithubListSite, id: string, kind: WriteKind, args: Record<string, unknown>, check: WriteCheck, claim: AdmissionClaim, reopenPrerequisite = false) {
+async function admitGithubWriteIn(site: GithubListSite, id: string, kind: WriteKind, args: Record<string, unknown>, check: WriteCheck, claim: AdmissionClaim, fenceDispatch = false) {
 	const key = intentLock(site, id);
 	const replay = { admitted: false, dispatch: () => writeChecked(site, id, kind, args, check), abandon() {} };
 	if (admissions.has(key)) return replay;
@@ -3365,7 +3383,7 @@ async function admitGithubWriteIn(site: GithubListSite, id: string, kind: WriteK
 			checkedFolder((await checkListBindingIn(tx, site)).cwd);
 			if (!first) return undefined;
 			const intent: Intent = { id, action: kind, args: copy(args), at: Date.now(), state: "pending", origin: originOf(site),
-				...(kind === "issue.reopen" || reopenPrerequisite ? { dispatchEligible: false } : {}) };
+				...(kind === "issue.reopen" || fenceDispatch ? { dispatchEligible: false } : {}) };
 			entry.intents[id] = intent;
 			return intent;
 		});
@@ -3441,7 +3459,9 @@ type CheckedStep = StepCall & Readonly<{ claimed: (site: GithubListSite, name: s
  * earlier invocation's steps, and an admission that failed or rolled back, never stand in for that check. Any error
  * ends the invocation: what follows is refused with the same error, and nothing is tried again.
  */
-function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>, stateInvocation?: string, reopenClosure?: () => ClosedWas | undefined): CheckedStep {
+function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>, stateInvocation?: string, dispatch: { closing?: true; reopenClosure?: () => ClosedWas | undefined } = {}): CheckedStep {
+	const { closing, reopenClosure } = dispatch;
+	const dispatchSteps = closing ? CLOSING_STEPS : reopenClosure === undefined ? [] : reopenSteps();
 	const seed = call?.api.callId ?? randomUUID(), invocation = call === undefined ? undefined : stateInvocation;
 	const held: GithubCallClaims = { call: seed, site: "", steps: {} };
 	let authorized = false, stopped: { error: unknown } | undefined, queue: Promise<unknown> = Promise.resolve();
@@ -3467,12 +3487,10 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 			const { claims } = await pinnedIn(tx, site, name, kind);
 			checkStateInvocation(claims, invocation, !authorized);
 			checkClosure(claims, !authorized);
-			if (call !== undefined && reopenClosure !== undefined) {
-				// A concurrent invocation may have claimed a step after preflight. Check earlier steps again in the
-				// admission and the final guard, even if the plan no longer needs their GitHub effects.
-				const steps = reopenSteps(), at = steps.findIndex(([step]) => step === name);
-				if (at > 0) await requireReopenDispatchIn(tx, site, call, steps.slice(0, at));
-			}
+			// A concurrent invocation may have claimed a step after preflight. Check earlier steps again in the
+			// admission and the final guard, even if the plan no longer needs their GitHub effects.
+			const at = dispatchSteps.findIndex(([step]) => step === name);
+			if (at > 0 && (closing || call !== undefined)) await requireStepDispatchIn(tx, site, keys, claims, dispatchSteps.slice(0, at));
 		};
 		// Observe only the operation the call recorded: arguments made again now are no evidence of what was admitted,
 		// so a step whose own intent is gone, or is not this call's write with these very arguments, stops unconfirmed,
@@ -3509,7 +3527,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 			}
 			return true;
 		};
-		const ticket = await admitGithubWriteIn(site, id, kind, args, check, claim, reopenClosure !== undefined);
+		const ticket = await admitGithubWriteIn(site, id, kind, args, check, claim, dispatchSteps.length !== 0);
 		try {
 			// A replay is never dispatched from here: one not admitted now is observed as a claimed step is.
 			if (!ticket.admitted) return await settle(true, observe);
@@ -3873,9 +3891,9 @@ async function checkedIssueState(step: CheckedStep, site: GithubListSite, number
 // What each proves, as `closingEvidence` reads it:
 // - Nothing claimed: the issue as every read reads it ("fresh").
 // - A record is this call's only when it is its step's intent, on this list (its origin) and this call, of this issue,
-//   done or pending and no observation, asking exactly what is asked now: the action, the role, the words, the caller.
-//   A claim without its record, a record asking otherwise, or a later step claimed with no comment claimed before it,
-//   is "unproven" (record).
+//   done or pending, not observation-only and eligible to have been sent, asking exactly what is asked now: the action,
+//   the role, the words, the caller. An ineligible record, a claim without its record, one asking otherwise, or a
+//   later step claimed with no comment claimed before it is "unproven" (record).
 // - The comment is left out only when the shared parse proves it this record's, with exactly the text recorded, and no
 //   claim of any holder, release, resume, pause or close follows it (a pi² comment, a copy of one, or a summary's words).
 //   Edited, its marker changed, copied, missing or ambiguous, or followed by such a claim, it is "unproven" (comment, or
@@ -3933,7 +3951,7 @@ function closingEvidence(issue: GhIssue, intents: Record<string, Intent>, own: C
 	const record = (name: string, kind: WriteKind) => {
 		const intent = Object.hasOwn(intents, idOf(name)) ? intents[idOf(name)] : undefined;
 		return intent !== undefined && intent.id === idOf(name) && intent.action === kind && intent.observationOnly !== true && sameOrigin(intent.origin, own.origin)
-			&& (intent.state === "done" || intent.state === "pending") && intent.args.call === own.call && intent.args.number === issue.number ? intent : undefined;
+			&& !closingDispatchUnavailable(intent) && (intent.state === "done" || intent.state === "pending") && intent.args.call === own.call && intent.args.number === issue.number ? intent : undefined;
 	};
 	const said = `**${asked.as === "done" ? "Done" : "Dropped"}.**${asked.text?.trim() ? ` ${asked.text}` : ""}`;
 	const done = record(CLOSING_STEP, "issue.comment"), body = done?.args.body, writer = whoOf(done?.args.by);
@@ -3986,7 +4004,25 @@ function closingEvidence(issue: GhIssue, intents: Record<string, Intent>, own: C
 //   no reason, or one it does not know, as done and so as held at close; here the merge-closed exception
 //   (`heldAtClose`) is granted only on a positive COMPLETED, never on a reason missing, unknown, malformed or DUPLICATE.
 
-const CLOSING_KINDS: Readonly<Record<string, WriteKind>> = Object.freeze({ [CLOSING_STEP]: "issue.comment", [`${LABELS_STEP}${CLOSING_LABELS}`]: "issue.labels", [CLOSE_STEP]: "issue.close" });
+const CLOSING_STEPS = [[CLOSING_STEP, "issue.comment", "comment"], [`${LABELS_STEP}${CLOSING_LABELS}`, "issue.labels", "labels"], [CLOSE_STEP, "issue.close", "close"]] as const;
+const CLOSING_KINDS: Readonly<Record<string, WriteKind>> = Object.freeze(Object.fromEntries(CLOSING_STEPS));
+
+/** Recognize pre-fence local refusals without changing the flat path or other checked steps. */
+function isClosingIntent(intent: Intent): boolean {
+	const { call, action, was } = intent.args;
+	if (intent.origin === undefined || typeof call !== "string") return false;
+	if (intent.action === "issue.comment" && action !== "finish" && action !== "close") return false;
+	if (intent.action === "issue.close" && was === undefined) return false;
+	return CLOSING_STEPS.some(([name, kind]) => intent.action === kind && intent.id === stepKeyOf(call, name));
+}
+
+function closingDispatchDenied(intents: Record<string, Intent>, own: ClosingOwn): boolean {
+	return CLOSING_STEPS.some(([name]) => {
+		const id = own.step(name), intent = Object.hasOwn(intents, id) ? intents[id] : undefined;
+		return intent !== undefined && sameOrigin(intent.origin, own.origin) && closingDispatchUnavailable(intent);
+	});
+}
+
 /** What a checked closing decided from: its evidence's kind, the item before its effects, and the steps it had claimed. */
 type ClosingDecision = Readonly<{ kind: "fresh" | "own"; before: WorkItem; claims: ClosingClaims }>;
 
@@ -4036,13 +4072,17 @@ async function checkedClosingRead(site: GithubListSite, id: number | null, by: W
 	const call = writing.call;
 	const lead = await commit((tx) => checkedRoleIn(tx, site, writing));
 	checkedOwnerRow(lead, by, action);
-	await commit((tx) => closingClaimsIn(tx, site, call, id));
+	const own = call === undefined ? undefined : closingOwnOf(site, call);
+	const doubt = new UnknownWrite(unknownWords(`${action === "finish" ? "finishing" : "closing"} #${id}`));
+	await commit(async (tx) => {
+		await closingClaimsIn(tx, site, call, id);
+		if (own !== undefined && closingDispatchDenied(entryOf(await githubIn(tx), site)?.intents ?? {}, own)) throw doubt;
+	});
 	const issue = await checkedIssue(site, id);
 	return commit(async (tx) => {
 		const claims = await closingClaimsIn(tx, site, call, id);
 		// Whose each comment is, and which records are this call's, is this commit's own ledger's word, never the mirror's.
 		const intents = (await ledgerIn(tx, site)).intents;
-		const own = call === undefined ? undefined : closingOwnOf(site, call), doubt = new UnknownWrite(unknownWords(`${action === "finish" ? "finishing" : "closing"} #${id}`));
 		// Before the evidence, whose fresh read would take such an issue as done: claimed by this call (as `closingEvidence`
 		// counts a claim), what GitHub took of it is in doubt; claimed by none, the issue decides nothing.
 		if (closedUnproven(issue)) {
@@ -4087,7 +4127,7 @@ async function checkedClosingComment(site: GithubListSite, id: number | null, by
 	const step = checkedRun(call, async (tx) => {
 		if (before === undefined) throw new GithubListRefusal(site.target.list);
 		await checkedTransitionIn(tx, site, writing, before, wanted.action, who, agentName);
-	}, invocation);
+	}, invocation, { closing: true });
 	let touched = false, posted = false;
 	try {
 		const decision = await checkedClosingRead(site, id, who, wanted, writing);
@@ -4317,9 +4357,17 @@ async function checkedClosingDone(site: GithubListSite, id: number | null, by: W
 		const item = workTransition(decided, number, wanted.action, who, { as: wanted.as, ...(summary === undefined ? {} : { text: summary }) }, Date.now());
 		// Closed before this call, by a merge or by hand: when is GitHub's, as nothing of this call closed it.
 		if (!open) item.closedAt = decided.closedAt;
+		const doubt = () => new UnknownWrite(unknownWords(`${wanted.action === "finish" ? "finishing" : "closing"} #${number}`));
+		const own = await closingOwnFor(closed.step, site, call, doubt);
 		await commit(async (tx) => {
-			await closingClaimsIn(tx, site, call, number);
+			const claims = await closingClaimsIn(tx, site, call, number);
 			await checkedTransitionIn(tx, site, writing, decided, wanted.action, who, agentName);
+			const entry = entryOf(await githubIn(tx), site);
+			if (CLOSING_STEPS.some(([name, kind, flag]) => {
+				const intent = intentOf(entry, site, own.step(name));
+				if (intent === undefined) return closed.claims[flag] || claims[flag];
+				return closingDispatchUnavailable(intent) || intent.observationOnly || intent.action !== kind || intent.args.call !== own.call || intent.args.number !== number;
+			})) throw doubt();
 			await checkedAppliedIn(tx, site, writing, { before: decided, item }, { item }, access);
 		}, call);
 		await readCheckedSoon(site);

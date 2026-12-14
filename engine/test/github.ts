@@ -544,6 +544,20 @@ try {
 		assert.deepEqual(shown(evidence(reasoned(issue([taken, done], "done"), "completed"), ledger, claimed(true, true))), ["own", "in_progress", forgeHolds, null, null], "its own reason, in any case, as look proves it");
 		step("a holder's finish run again: its own exact Done left out, its labels and close undone from its own records, the holder from the comments");
 
+		for (const name of ["done", "labels:closed", "close"]) {
+			const id = own.step(name), one = ledger[id]!;
+			for (const state of ["pending", "done"] as const) {
+				for (const [eligible, refused, expected] of [[false, undefined, "record"], ["true", undefined, "record"], [1, undefined, "record"],
+					[true, true, "record"], [undefined, true, "record"], [true, undefined, "own"], [undefined, undefined, "own"]] as const) {
+					const intents = { ...ledger, [id]: { ...one, state, dispatchEligible: eligible as Intent["dispatchEligible"], dispatchRefused: refused } };
+					const found = evidence(issue([taken, done], "done"), intents, claimed(true, true));
+					assert.equal(found.kind === "unproven" ? found.why : found.kind, expected, `${name} ${state}: ${JSON.stringify([eligible, refused])}`);
+				}
+			}
+		}
+		assert.deepEqual(issueItem(posted, { ...ledger, [own.step("done")]: { ...ledger[own.step("done")]!, dispatchEligible: false } }).takenBy, forgeHolds,
+			"even a done record with the exact comment URL does not give the outside comment credit for ending the hold");
+
 		// Closed by a merge's "Fixes #N" before the call, or after its comment: GitHub's word, and the merge-closed exception kept.
 		ledger = {};
 		const merged = issue([take(ledger), closing(ledger)], "done");
@@ -3402,6 +3416,12 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 								}
 								else throw new Error("not public: the answer was lost");
 							};
+							if (one.op === "replay") {
+								const name = one.step ?? "done";
+								const kind = name === "done" ? "issue.comment" : name === "close" ? "issue.close" : "issue.labels";
+								out.push({ result: await checkedWrites.write(at, keys.step(name), kind, {}) });
+								continue;
+							}
 							if (one.op === "done") {
 								if (one.forgetBinding || one.forgetInvocation) await harness.commit(async tx => {
 									const claims = await tx.doc(GithubCall, call.api.taskId);
@@ -6287,7 +6307,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const lostRun = { task: lostCall, seed: "closing-lost", op: "comment" };
 			out = await decide([{ ...lostRun, after: { on: "comment" } }]);
 			assert.deepEqual(out.map(shown), [{ refused: mayHave, checks: 4 }], "in fixed words, with nothing of what failed");
-			assert.deepEqual([commentsNow().length, (await intentNow("closing-lost"))?.state], [2, "pending"], "GitHub took it, its answer lost");
+			const lostComment = await intentNow("closing-lost");
+			assert.deepEqual([commentsNow().length, lostComment?.state, lostComment?.dispatchEligible, lostComment?.dispatchRefused], [2, "pending", true, undefined], "GitHub took it, its answer lost");
 			out = await decide([lostRun]);
 			assert.deepEqual(out.map(shown), [decided("own", "in_progress", "worker-b", null, commented)]);
 			assert.deepEqual([sent(from), commentsNow().length, (await intentNow("closing-lost"))?.state], [["comment"], 2, "done"], "found by its own words after the restart, never sent again");
@@ -6432,7 +6453,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			from = calls().length;
 			const lost = await labelsRun("closing-labels-lost"), gone = await labelsRun("closing-labels-gone");
 			out = await decide([{ ...lost, after: { on: "edit" } }]);
-			assert.deepEqual([out.map(shown), labelsNow(), (await intentNow("closing-labels-lost", "labels:closed"))?.state], [[{ refused: partly("may"), checks: 6 }], ["bug", "agent"], "pending"], "GitHub took the labels, their answer lost");
+			const lostLabels = await intentNow("closing-labels-lost", "labels:closed");
+			assert.deepEqual([out.map(shown), labelsNow(), lostLabels?.state, lostLabels?.dispatchEligible, lostLabels?.dispatchRefused],
+				[[{ refused: partly("may"), checks: 6 }], ["bug", "agent"], "pending", true, undefined], "GitHub took the labels, their answer lost");
 			out = await decide([lost]);
 			assert.deepEqual(out.map(shown), [{ ...decided("own", "in_progress", "worker-b", null, unlabelled), labels: "changed" }]);
 			assert.deepEqual([sent(from), (await intentNow("closing-labels-lost", "labels:closed"))?.state], [["comment", "edit"], "done"], "found when its call ran again, never sent again");
@@ -6540,7 +6563,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			from = calls().length;
 			const lostClose = await stateRun("closing-state-lost"), goneClose = await stateRun("closing-state-gone");
 			out = await decide([{ ...lostClose, after: { on: "close" } }]);
-			assert.deepEqual([out.map(shown), stateNow(), (await intentNow("closing-state-lost", "close"))?.state], [[{ refused: shut("may"), checks: 9 }], ["CLOSED", "COMPLETED"], "pending"], "GitHub closed it, its answer lost");
+			const lostState = await intentNow("closing-state-lost", "close");
+			assert.deepEqual([out.map(shown), stateNow(), lostState?.state, lostState?.dispatchEligible, lostState?.dispatchRefused],
+				[[{ refused: shut("may"), checks: 9 }], ["CLOSED", "COMPLETED"], "pending", true, undefined], "GitHub closed it, its answer lost");
 			out = await decide([lostClose]);
 			assert.deepEqual(out.map(shown), [{ ...decided("own", "in_progress", "worker-b", null, all), labels: "changed", closed: "changed" }]);
 			assert.deepEqual([sent(from), (await intentNow("closing-state-lost", "close"))?.state], [["comment", "edit", "close"], "done"], "found when its call ran again, never sent again");
@@ -6644,6 +6669,13 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				assert.deepEqual([moved.target.list, moved.target.owner, moved.cwd], [bList, liveB.target.owner, childFolder]);
 				assert.deepEqual((await finishes([closeReplay, whole])).map(({ refused, checks, staged }) => [refused, checks, staged]), Array(2).fill([`Unknown list: ${bList}`, 2, 0]));
 			} finally { await setTeam((row) => { row.folder = ownerFolder; }); }
+			const receiptStep = (await intentNow(closeReplay.seed, "close"))!;
+			try {
+				await seedLedger((entry) => { entry.intents[receiptStep.id]!.dispatchEligible = false; });
+				assert.deepEqual((await finishes([closeReplay])).map(({ refused, staged }) => [refused, staged]), [[PERMISSION_CHANGED, 0]], "a receipt cannot override an ineligible step");
+				await seedLedger((entry) => { delete entry.intents[receiptStep.id]; });
+				assert.deepEqual((await finishes([closeReplay])).map(({ state, staged }) => [state, staged]), [["dropped", 0]], "a receipt survives a normally pruned step");
+			} finally { await seedLedger((entry) => { entry.intents[receiptStep.id] = receiptStep; }); }
 			done = await finishes([closeReplay, whole, { ...closeReplay, forgetBinding: true }, { ...whole, forgetInvocation: true }]);
 			assert.deepEqual(done.map(timeless), [item("dropped", null, { checks: 2, staged: 0, stagedAs: null, receipt: kept("dropped", null) }),
 				item("done", "Shipped.", { checks: 2, staged: 0, stagedAs: null, receipt: kept("done", "Shipped.", 41) }),
@@ -6722,6 +6754,20 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual([sent(from), (await intentNow("closing-done-mutated", "close"))!.args], [["comment", "edit", "close"], closeArgs("completed", "in_progress", "closing-done-mutated")]);
 			step("what was asked and who asks are copied once: changed in the caller's own objects meanwhile, the holder's finish is still what is staged and answered");
 
+			const noClosingRecovery = async (prior: Intent) => {
+				const saved = (await bEntry())!.intents, before = started();
+				await seedLedger((entry) => { entry.intents = { [prior.id]: prior }; });
+				try {
+					for (const mode of ["active", "observation"] as const) await reconcileGithubList(liveB, mode);
+					await setTeam((row) => { row.list = "own"; });
+					await reconcileDetachedGithubList(top, bList, async () => true);
+					assert.deepEqual([started(), (await bEntry())!.intents[prior.id]], [before, prior], `${prior.action}: no credit from active, observation or retained recovery`);
+				} finally {
+					await setTeam((row) => { row.list = bRepo; });
+					await seedLedger((entry) => { entry.intents = saved; });
+				}
+			};
+
 			// Unlike a merge-closed finish, these calls decided on an open issue and claimed a step that never got past its send guard.
 			const interruptedClosings = [
 				{ seed: "finish-state-guard", request: {}, outsideClose: "COMPLETED", reason: "completed" },
@@ -6741,6 +6787,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					atState ? ["bug", "agent"] : ["bug", "agent", "in progress"]], `${seed}: no close sent, and the denied step made no change`);
 				const admitted = await steps(), denied = admitted[atState ? 2 : 1]!;
 				assert.deepEqual(admitted.map((intent) => intent?.state ?? null), ["done", atState ? "done" : "pending", atState ? "pending" : null], seed);
+				assert.deepEqual(admitted.map((intent) => intent?.dispatchEligible), [true, atState, atState ? false : undefined], seed);
 				assert.deepEqual([denied.dispatchRefused, denied.result, denied.settled], [undefined, undefined, undefined], `${seed}: refusal persistence rolled back`);
 				assert.deepEqual([denied.action, denied.args], atState ? ["issue.close", closeArgs(reason, "in_progress", seed)]
 					: ["issue.labels", { number: 7, want: { state: "done", tier: "unchanged", extra: [] }, add: [], remove: ["in progress"], summary: "labelling #7", call: callOf(seed) }], seed);
@@ -6751,8 +6798,11 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					if (atState) Object.assign(issue, { state: "CLOSED", stateReason: outsideClose, closedAt: stamp });
 					else issue.labels = issue.labels.filter(({ name }: { name: string }) => name !== "in progress");
 				});
+				await noClosingRecovery(denied);
 				from = calls().length;
 				const [retried] = await finishes([run]);
+				assert.deepEqual(await decide([{ ...run, op: "replay", step: atState ? "close" : "labels:closed" }]), [{ refused: PERMISSION_CHANGED, checks: 0 }]);
+				assert.deepEqual(ran(from), [], `${seed}: no look or send on replay`);
 				retriedClosings.push({ seed, refused: retried!.refused !== undefined, staged: retried!.staged, stagedAs: retried!.stagedAs,
 					receipts: Number(retried!.receipt !== null), receipt: retried!.receipt, writes: sent(from), state: stateNow(),
 					ledger: (await steps()).map((intent) => intent?.state ?? null) });
@@ -6762,6 +6812,35 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				ledger: outsideClose === null ? ["done", "pending", null] : ["done", "done", "pending"] })),
 				"a step denied by its final guard cannot be confirmed by an outside match or let the call close, stage, or receipt");
 			step("an interrupted closing guard refusal cannot advance on matching outside state or labels");
+
+			for (const interruptRefusal of [true, false]) {
+				reset();
+				const run = await doneRun(`finish-comment-guard-${interruptRefusal}`);
+				from = calls().length;
+				assert.deepEqual(await finishes([{ ...run, deny: 5, interruptRefusal }]), [{ refused: mayHave, checks: 5, staged: 0, stagedAs: null, receipt: null }]);
+				const prior = (await intentNow(run.seed))!;
+				assert.deepEqual([sent(from), prior.state, prior.dispatchEligible, prior.dispatchRefused],
+					[[], interruptRefusal ? "pending" : "unknown", false, interruptRefusal ? undefined : true]);
+				const url = `https://github.com/${bName}/issues/7#issuecomment-7299`;
+				changeStandIn((whole) => { issueOf(whole).comments.push({ body: prior.args.body, url, createdAt: stamp }); });
+				// Even a purported done result cannot override false. An old refusal is also terminal with the field absent.
+				const variant: Intent = interruptRefusal ? { ...prior, state: "done", result: { url } } : { ...prior, state: "pending" };
+				if (!interruptRefusal) {
+					delete variant.dispatchEligible;
+					delete variant.result;
+				}
+				await noClosingRecovery(prior);
+				await noClosingRecovery(variant);
+				for (const record of [prior, variant]) {
+					await seedLedger((entry) => { entry.intents[record.id] = record; });
+					from = calls().length;
+					assert.deepEqual(await finishes([run]), [{ refused: unconfirmed("finishing"), checks: 2, staged: 0, stagedAs: null, receipt: null }]);
+					assert.deepEqual(await decide([{ ...run, op: "replay" }]), [{ refused: PERMISSION_CHANGED, checks: 0 }]);
+					assert.deepEqual([ran(from), await intentNow(run.seed), await intentNow(run.seed, "labels:closed"), await intentNow(run.seed, "close")],
+						[[], record, undefined, undefined], "a matching outside comment cannot earn credit or unlock the remaining steps");
+				}
+			}
+			step("a closing comment denied at its last guard stays ineligible with a matching outside comment, even with a done result or an older local refusal");
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
 			await commit(async (tx) => {
