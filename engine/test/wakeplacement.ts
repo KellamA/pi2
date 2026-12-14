@@ -1051,6 +1051,142 @@ if (process.argv[2] === undefined || process.argv[2] === "placement live run ide
 	}
 }
 
+for (const change of ["cold creation", "warmed replacement", "warmed clear"] as const) {
+	const name = `placement live run facts wait for publication (${change})`;
+	if (process.argv[2] !== undefined && process.argv[2] !== name) continue;
+	const home = mkdtempSync(join(tmpdir(), "pi2-placement-run-publication-"));
+	let harness: Harness | undefined;
+	try {
+		const path = join(home, "session.sqlite");
+		const cold = change === "cold creation";
+		const ownership = { kind: "ownerless" } as const;
+		let placeInput: NonNullable<HarnessSettings["placeInput"]>;
+		const options = { registry: createRegistry(), models: createModels(), settings: {
+			documentRetentionMs: Infinity, placeInput: (...args: Parameters<typeof placeInput>) => placeInput(...args),
+		} };
+		const setup = harness = await Harness.open(await openNodeSqliteStorage(path), options, context);
+		const { id: receiving } = await setup.createConversation({ ownership }, context);
+		const { id: target } = await setup.createConversation({ ownership }, context);
+		const { id: empty } = await setup.createConversation({ ownership }, context);
+		const { id: missing } = await setup.createConversation({ ownership }, context);
+		const [before, next] = await setup.commit(async (tx) => {
+			const run = async () => ({
+				taskId: await tx.createTask(teamTask, null, { ownership: { kind: "conversation" }, conversationId: target }),
+				inputs: [(await tx.createSubmission({ conversationId: target, type: "input", status: "queued" })).id], turns: 0,
+			});
+			const old = await run(), replacement = await run();
+			await tx.retireDoc(LiveDoc, missing);
+			if (cold) await tx.retireDoc(LiveDoc, target);
+			else (await tx.doc(LiveDoc, target)).run = old;
+			return [old, replacement];
+		}, context);
+		await setup.close(context);
+		const storage = await openNodeSqliteStorage(path);
+		const h = harness = await Harness.open(storage, options, context);
+		const conv = (await h.conversation(receiving, context))!;
+		const liveRecord = (conversationId: ConversationId) => storage.findDocument({
+			kind: LiveDoc.definition.kind, scope: { kind: "conversation", conversationId },
+		}, "current", context);
+		const original = await liveRecord(target);
+		if (cold) assert.equal(original, undefined, "the reopened target has no LiveDoc");
+		else assert.deepEqual((await h.snapshot(LiveDoc, target, context))?.run, before, "warm the Session with the old run");
+
+		const adoptedRun = change === "warmed clear" ? undefined : next;
+		const expected = adoptedRun === undefined ? { kind: "noRun" }
+			: { kind: "run", taskId: adoptedRun.taskId, firstSubmissionId: adoptedRun.inputs[0] };
+		const stored = deferred<void>(), release = deferred<void>(), unrelated = deferred<void>();
+		const rollback = new Error("roll back placement after live run proof");
+		const hookKind = "test.placement-published-live-run";
+		let published = false, matchingSettled = false, failPlacement = true;
+		placeInput = async (tx, id, _now, { liveRunFacts }) => {
+			const mint = mock.method(storage, "mintId");
+			let facts;
+			try {
+				const matching = liveRunFacts(target).finally(() => { matchingSettled = true; });
+				[facts] = await Promise.all([matching, (async () => {
+					assert.deepEqual(await liveRunFacts(empty), { kind: "noRun" });
+					assert.equal(await liveRunFacts(missing), null, "an unrelated retired LiveDoc stays absent");
+					unrelated.resolve(); // Inside placement; this input has not reached the writer yet.
+				})()]);
+				assert.equal(mint.mock.callCount(), 0, "neither the matching nor the unrelated reads mint a document");
+			} finally { mint.mock.restore(); }
+			assert.ok(published, "the matching lookup must see Session adoption, not just SQLite's commit");
+			assert.deepEqual<unknown>(facts, expected, "the proof is the exact adopted run identity or its clear");
+			assert.ok(facts);
+			await tx.appendEntry(id, { kind: hookKind, data: facts });
+			await assert.rejects(tx.conversation(target), ReadAfterWrite);
+			await assert.rejects(tx.task(next.taskId), ReadAfterWrite);
+			if (failPlacement) throw rollback;
+		};
+		const isTarget = ({ kind, scope }: Pick<NonNullable<typeof original>, "kind" | "scope">) => kind === LiveDoc.definition.kind &&
+			scope.kind === "conversation" && scope.conversationId === target;
+		const observation = h.observeCommits({ advance: ({ changes }) => {
+			if (changes.some((entry) => entry.type === "document" && entry.kind === "change" && isTarget(entry.record))) published = true;
+		}, end() {} });
+		const persist = storage.commit.bind(storage);
+		mock.method(storage, "commit", async (...args: Parameters<typeof persist>) => {
+			const result = await persist(...args);
+			if (args[0].some((batch) => batch.some((write) =>
+				(write.type === "document.create" && isTarget(write.record)) ||
+				(write.type === "document.change" && write.id === original?.id)))) {
+				// SQLite has committed; only the Session writer's adoption of this address is held.
+				stored.resolve();
+				await release.promise;
+			}
+			return result;
+		});
+		const earlier = h.commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, target);
+			if (adoptedRun === undefined) delete live.run;
+			else live.run = adoptedRun;
+		}, context);
+		const clock = new AbortController();
+		const deadline = wait(10 * 60_000, undefined, { signal: clock.signal }).then(() => assert.fail(`did not reach the ${change} publication checkpoint`));
+		let placing: Promise<void> | undefined;
+		const input = { type: "input", content: name, requestId: "probe-live-run-publication" } as const;
+		const entries = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items;
+		try {
+			await Promise.race([stored.promise, deadline, earlier.then(() => assert.fail("LiveDoc update did not stop before adoption"))]);
+			const record = await liveRecord(target);
+			assert.ok(record, "the LiveDoc already exists in SQLite");
+			const durable = await storage.document(record.id, "current", context);
+			assert.ok(durable);
+			assert.deepEqual(durable.value.run, adoptedRun, "SQLite already has the replacement identity or clear");
+			if (!cold) assert.deepEqual(await Promise.race([h.snapshot(LiveDoc, target, context), deadline]).then((live) => live?.run),
+				before, "the Session still has the old cached run while SQLite has the new value");
+
+			const rejected = placing = assert.rejects(conv.submit(input, context), (error) => error === rollback);
+			await Promise.race([unrelated.promise, deadline, rejected.then(() => assert.fail("placement ended before the unrelated reads"))]);
+			await turn(); // Drain continuations of any unblocked SQLite or cached read, not a timed wait for publication.
+			assert.equal(published, false);
+			assert.equal(matchingSettled, false, "only the lookup of the matching LiveDoc waits for adoption");
+			release.resolve();
+			await Promise.race([Promise.all([earlier, rejected]), deadline]);
+			assert.deepEqual(await storage.document(record.id, "current", context), durable, "placement rollback leaves the adopted write intact");
+			assert.equal(await h.commit((tx) => tx.submissionByRequest(receiving, input.requestId), context), undefined);
+			assert.deepEqual(await entries(), [], "neither the hook entry nor the input survived rollback");
+
+			failPlacement = false;
+			const retried = await conv.submit(input, context);
+			await conv.waitForIdle(context);
+			assert.equal((await h.commit((tx) => tx.submissionByRequest(receiving, input.requestId), context))?.id, retried.id);
+			assert.deepEqual((await entries()).filter(({ kind }) => kind === hookKind).map(({ data }) => data), [expected]);
+			assert.equal((await liveRecord(target))?.id, record.id, "placement did not replace the adopted LiveDoc");
+			assert.equal(await liveRecord(missing), undefined, "neither attempt created the unrelated missing LiveDoc");
+		} finally {
+			clock.abort();
+			release.resolve();
+			await Promise.allSettled([earlier, placing]);
+			observation.detach();
+		}
+		console.log(`ok  ${name}`);
+	} finally {
+		mock.restoreAll();
+		try { await harness?.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
+	}
+}
+
 {
 	type Exists = Parameters<NonNullable<HarnessSettings["placeInput"]>>[3]["conversationExists"];
 	const expired = /Input placement has settled/;
