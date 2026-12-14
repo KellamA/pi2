@@ -1271,10 +1271,26 @@ export async function retireSettledGithubLists(now = Date.now()): Promise<string
 	return retired;
 }
 
-/** No caller on the shipped paths opts in to a checked list yet. */
+/**
+ * No caller on the shipped paths opts in to a checked list yet. On a project's own list, a read that reads GitHub (cold,
+ * or forced) and succeeds then looks, in the background, for that list's writes still in doubt, as a flat listing does.
+ * Coalesced callers (#1377): an explicit starter keeps its own recovery. If a work-list wake-up started the read,
+ * only the first explicit joiner whose own binding still holds after the successful read starts recovery, with that
+ * joiner's proof. A forced caller reads again after the shared read, with its own recovery. A warm or failed read
+ * looks for none, nor does any read of a team's list.
+ */
 export async function readGithubList(site: GithubListSite, force = false): Promise<void> {
+	return readCheckedList(site, force, true);
+}
+
+/**
+ * `recover` false is a work-list wake-up's observation (15.8, #1389): it shares the one coalesced read and its
+ * publication as any other, but starts no recovery of writes in doubt, which would spend queries and settle records no
+ * one asked about from a timer. An explicit read joined to it, or that it joins, keeps the recovery that read is owed.
+ */
+async function readCheckedList(site: GithubListSite, force: boolean, recover: boolean): Promise<void> {
 	const [current, key] = await inListBinding(site, (current, key) => [current, key] as const);
-	return readRepositoryListing(current.target.project, force, { site: current, key, apply: (update) => inListBinding(site, update), repeat: () => readGithubList(site, true) });
+	return readRepositoryListing(current.target.project, force, { site: current, key, recover, apply: (update) => inListBinding(site, update), repeat: () => readCheckedList(site, true, recover) });
 }
 
 /**
@@ -1411,8 +1427,11 @@ async function afterConfirmed<T>(writing: GithubListWriting, unrecorded: string,
  * or resume run again: the shared parse of the whole issue under `intents`, the deciding commit's own ledger, with the
  * one row that parse proves this call's step posted left out, as `beforeFinish` leaves out its Done. It goes only when
  * its intent is this call's comment of `role` on this issue by `by`, and the comment still holds exactly the text the
- * intent posted: one changed since, even at its own address, is read as every read reads it. A comment is never left
- * out for the marker it carries first. Rows go after the parse, never comments before it, so nothing left out can make
+ * intent posted: one changed since, even at its own address, is read as every read reads it. With no address recorded
+ * (an older record, or an answer lost), the parse proved it by its text as P1 compares texts (`normalText`), so a
+ * comment GitHub holds with other line ends or space around it is that text too, and goes (N3a of #1639's review): kept,
+ * it would be counted beside the note as posted. A comment is never left out for the marker it carries first. Rows go
+ * after the parse, never comments before it, so nothing left out can make
  * another comment proved: a comment quoting this call's marker ahead of its own (a real take among them), a copy, and
  * copies too alike to tell apart keep exactly what every read gives them, which grants an unproved copy no holder. The
  * person's own action, with no call, has posted nothing of its own before its one invocation reads the issue.
@@ -1420,7 +1439,10 @@ async function afterConfirmed<T>(writing: GithubListWriting, unrecorded: string,
 function withoutOwnComment(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): WorkItem {
 	const own = ownCommentIntent(site, issue, intents, call, step, role, by), comments = issue.comments ?? [];
 	if (own === undefined) return issueItem(issue, intents);
-	return itemOf(issue, intents, (row, at) => row.intent === own && comments[at]?.body === own.args.body);
+	const recorded = (own.result as { url?: unknown } | null | undefined)?.url, posted = own.args.body as string;
+	const addressed = typeof recorded === "string" && recorded !== "";
+	const asPosted = (body: string | undefined) => body === posted || (!addressed && typeof body === "string" && normalText(body) === normalText(posted));
+	return itemOf(issue, intents, (row, at) => row.intent === own && asPosted(comments[at]?.body));
 }
 
 /** This call's own intent of `step` in `intents`, if it is its comment of `role` on this issue by `by` (withoutOwnComment). */
@@ -1447,8 +1469,15 @@ function ownCommentIntent(site: JournalSite, issue: GhIssue, intents: Record<str
  * whoever's every read makes it, the person's as a rule, and is never left out: `before` and `item` are both the parse
  * whole, which the transition is checked against, so it is staged once as GitHub has it and not beside the words
  * posted as a second note. The one thing inferred is that the comment is there, and only from the one comment of
- * the issue at the issue-comment id its intent recorded: an address that names no issue comment, none recorded, two
- * comments at that id, or none, prove nothing, and the call is read as withoutOwnComment reads it.
+ * the issue at the issue-comment id its intent recorded: an address that names no issue comment, none recorded, or two
+ * comments at that id prove nothing, and the call is read as withoutOwnComment reads it.
+ *
+ * None at that id, for a write GitHub confirmed (`done`) at an address of this issue's comments (N3b of #1639's review):
+ * the comment may be deleted, or only missing from this read, which proves neither. `before` and `item` are again the
+ * parse whole, so nothing is stood in for it: not the words posted, which would be staged and kept as a note the issue
+ * does not hold. Nothing else is inferred from its absence: the holder and the transition's check are the parse's, as
+ * for any read, and the intent keeps its words and address, so the comment, read again, is proved this call's as before.
+ * A write not confirmed, or an address of another issue or none, is read as withoutOwnComment reads it.
  */
 function ownCommentEdited(site: JournalSite, issue: GhIssue, intents: Record<string, Intent>, call: Call | undefined, step: string, role: string, by: Who): { before: WorkItem; item: WorkItem } | undefined {
 	const own = ownCommentIntent(site, issue, intents, call, step, role, by);
@@ -1462,7 +1491,9 @@ function ownCommentEdited(site: JournalSite, issue: GhIssue, intents: Record<str
 		return { before: itemOf(issue, intents, (_row, index) => index === at), item: issueItem(issue, intents) };
 	}
 	const id = issueCommentId(recorded, issue.number);
-	if (id === undefined || comments.filter((one) => typeof one.url === "string" && issueCommentId(one.url, issue.number) === id).length !== 1) return undefined;
+	if (id === undefined) return undefined;
+	const atId = comments.filter((one) => typeof one.url === "string" && issueCommentId(one.url, issue.number) === id).length;
+	if (atId > 1 || (atId === 0 && own.state !== "done")) return undefined;
 	const whole = issueItem(issue, intents);
 	return { before: whole, item: copy(whole) };
 }
@@ -1488,7 +1519,8 @@ function issueCommentId(url: string, number: number): string | undefined {
  * GitHub took it, since nothing runs it again for them. The item is the issue read without this
  * call's own comment (`withoutOwnComment`, under the deciding commit's ledger), with the note as posted, so a call run
  * again neither counts it twice nor posts new words as old; or, when its own note was edited on GitHub since and is
- * still proved at its recorded address, that one note as GitHub has it (`ownCommentEdited`).
+ * still proved at its recorded address, that one note as GitHub has it, and when GitHub confirmed it at an address of
+ * this issue that the read no longer holds, the issue as read, with no note stood in for it (`ownCommentEdited`).
  */
 async function checkedNote(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
 	const text = args.text;
@@ -1621,8 +1653,10 @@ function tierBeforeChange(intent: Intent | undefined, id: number, tier: WorkItem
  * a second tier label can hide. A claimed change is observed by its record, never sent again, even when the issue
  * already reads as asked. What the item read as before is the record's (`tierBeforeChange`), so a call run again
  * stages the change it made rather than none; a real no-op stages no change, writes nothing and reads nothing again.
- * The item staged and answered is the issue as this call read it with the tier asked for: the task's evidence. The
- * list read again afterwards is the display's, and never stands in for it.
+ * The item staged and answered is the issue as this call read it with the tier asked for: the task's evidence. Who
+ * holds it, who filed it and who wrote each note are the deciding commit's own ledger's word (`ledgerIn`), as a note's
+ * are, never the mirror's, so the receipt and the staging agree with what is committed. The list read again afterwards
+ * is the display's, and never stands in for it.
  */
 async function checkedClassify(site: GithubListSite, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubListWriting): Promise<WorkItem> {
 	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
@@ -1635,9 +1669,9 @@ async function checkedClassify(site: GithubListSite, id: number | null, by: Who,
 		if (kept !== undefined) return kept;
 	}
 	const issue = await checkedIssue(site, id);
-	await readMirror();
 	const now = await commit(async (tx) => {
-		const item = issueItem(issue, ledgerOf(site).intents);
+		// Who holds it, filed it and wrote each note is this commit's own ledger's word, never the mirror's, which may be older or another's.
+		const item = issueItem(issue, (await ledgerIn(tx, site)).intents);
 		await checkedTransitionIn(tx, site, writing, item, "classify", by, agentName);
 		return item;
 	});
@@ -1675,7 +1709,8 @@ async function checkedClassify(site: GithubListSite, id: number | null, by: Who,
 //   the transition is checked against the state the record took off (`stateBeforeChange`), never the state now, and
 //   the change is staged as the one it made. The call's own comment is left out of the issue as read, so its reason is
 //   counted once; edited on GitHub since, and still proved at its recorded address, the reason staged is that one as
-//   GitHub has it (`ownCommentEdited`), as a note's is. A record gone, or one of another state, stops unconfirmed
+//   GitHub has it (`ownCommentEdited`), as a note's is; confirmed at an address of the issue the read no longer holds,
+//   no reason is stood in for it. A record gone, or one of another state, stops unconfirmed
 //   before any check or write.
 // - Authority on every new invocation. The owner's role first, before any read; the transition under it in its own
 //   commit; each new step admitted and sent under it again (the labels with `reprove`); the staging under it once more.
@@ -1753,6 +1788,8 @@ async function checkedPause(site: GithubListSite, id: number | null, action: "wa
 		if (labelled.claimed && (was === undefined || (!noted.claimed && said !== undefined))) await otherwise(labelsStep, "issue.labels");
 		const issue = await checkedIssue(site, id);
 		const own = call === undefined ? undefined : keysOf(site, call.api.callId).step(PAUSE_STEP);
+		// Not for the decision, which reads its own commit's ledger. Kept since a claimed reason still pending is looked for
+		// next (`replayChecked`), and `look` weighs a comment against the mirror's ledger (`intentsOf`): this is its read.
 		await readMirror();
 		const decided = await commit(async (tx) => {
 			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
@@ -1875,6 +1912,7 @@ async function checkedResume(site: GithubListSite, id: number | null, by: Who, a
 		const was = labelled.claimed ? stateBeforeChange(labelled.intent, id, "in_progress") : undefined;
 		if (labelled.claimed && (was === undefined || !noted.claimed)) await otherwise(labelsStep, "issue.labels");
 		const issue = await checkedIssue(site, id);
+		// Not for the decision, as a wait's is not: the mirror's ledger is what `look` weighs a claimed line still pending against.
 		await readMirror();
 		before = await commit(async (tx) => {
 			// Who holds it is this commit's own ledger's word, never the mirror's, which may be older or another's.
@@ -2182,8 +2220,10 @@ const OPEN_FAILED: GithubOpenRead = Object.freeze({ state: "failed" });
 
 /**
  * What is open on a checked list, for a work-list wake-up (15.8, #1389), no caller yet. It reads as `work list` does,
- * at most once a minute and joined to a read under way, and never reads again to fill a gap: within the minute it
- * answers from the last checked read of this exact binding only if that read is still the newest on its listing. A
+ * at most once a minute and joined to a read under way, but looks for no write in doubt, even after a cold read of a
+ * project's own list: an explicit read joined to its read looks for them instead (`readCheckedList`). It never reads
+ * again to fill a gap: within the minute it answers from the last checked read of this exact binding only if that read
+ * is still the newest on its listing. A
  * flat read or a single row since, a read that could not tell every number, or none at all is `partial`; a failed
  * read is `failed` until a later one succeeds. A binding lost or changed is refused, as `readGithubList` refuses it.
  */
@@ -2199,7 +2239,8 @@ export function readGithubOpen(site: GithubListSite): Promise<GithubOpenRead> {
 async function afterOpenRead<T>(site: GithubListSite, judge: (tx: Tx, current: GithubListSite, open: GithubOpenRead) => T | Promise<T>): Promise<T> {
 	let failed = false;
 	try {
-		await readGithubList(site);
+		// An observation: no recovery of writes in doubt from here, whether this read starts or joins (`readCheckedList`).
+		await readCheckedList(site, false, false);
 	} catch (error) {
 		if (error instanceof GithubListRefusal) throw error;
 		failed = true;
@@ -2245,8 +2286,8 @@ export async function githubWorkSiteDigestIn(tx: Tx, site: GithubListSite): Prom
 
 /**
  * What is open on a checked list, as a work-list wake-up's snapshot: from `readGithubOpen`'s one coalesced read (at most
- * once a minute, never again to fill a gap), judged in one commit with the binding checked again there and pi²'s own
- * committed record of who opened each item, indexed once. `failed` for a read that failed or a binding lost, changed
+ * once a minute, never again to fill a gap, and with no recovery of writes in doubt from a timer), judged in one commit
+ * with the binding checked again there and pi²'s own committed record of who opened each item, indexed once. `failed` for a read that failed or a binding lost, changed
  * or never checked; `partial` for an observation not whole or no longer the newest, or, with `labels`, any item whose
  * labels could not all be told. Without `labels` no row has any. Never a title, a name, a login, an error or a path.
  */
@@ -2368,7 +2409,10 @@ export function readListing(project: Project, force = false): Promise<void> {
 	return readRepositoryListing(project, force);
 }
 
-type CheckedRead = { site: GithubListSite; key: string; apply: <T>(update: () => T) => Promise<T>; repeat: () => Promise<void> };
+type CheckedRead = { site: GithubListSite; key: string; recover: boolean; apply: <T>(update: (current: GithubListSite) => T) => Promise<T>; repeat: () => Promise<void> };
+
+// Only a timer-started project-list read leaves recovery for a joiner to claim. An explicit starter keeps its own.
+const joinedRecoveries = new WeakMap<Promise<void>, { claimed: boolean }>();
 
 function readRepositoryListing(project: Project, force: boolean, checked?: CheckedRead): Promise<void> {
 	const repository = checked?.site.repository ?? project.repository;
@@ -2386,7 +2430,20 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 	const already = reads.get(key);
 	if (already !== undefined) {
 		const repeat = checked?.repeat ?? (() => readListing(project, true));
-		return force ? already.then(repeat, repeat) : checked === undefined ? already : already.finally(() => checked.apply(() => {}));
+		if (force) return already.then(repeat, repeat);
+		if (checked === undefined) return already;
+		const recovery = joinedRecoveries.get(already);
+		return already.then(async () => {
+			const site = await checked.apply((current) => current);
+			// Sharing publication does not share authority. Claim once, only after this caller's check succeeded.
+			if (checked.recover && recovery !== undefined && !recovery.claimed) {
+				recovery.claimed = true;
+				writeAttempt.exit(() => void reconcileAll(site));
+			}
+		}, async (error: unknown) => {
+			await checked.apply(() => {});
+			throw error;
+		});
 	}
 	const source: ListingSource = {
 		name,
@@ -2466,15 +2523,17 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 			if (checked === undefined && !sameRepository(liveRepository, repository)) return;
 			// Main accepts a case-only rename at this point, then prunes by the exact spelling on save.
 			const pruneOldSpelling = checked === undefined && repoName(liveRepository!) !== name;
-			const published = checked === undefined ? publish() : await checked.apply(publish);
+			const verified = checked === undefined ? undefined : await checked.apply((site) => ({ site, published: publish() }));
+			const published = verified?.published ?? publish();
 			// Committed by now; anything published since has made this read no longer the newest, and it then keeps nothing.
 			if (published && checked !== undefined) keepOpen(clock, ordinal, current, key, read.open);
 			if (published || pruneOldSpelling) {
 				const saving = saveListings();
 				if (saving !== undefined) await saving;
 			}
-			// A listing can reconcile unrelated pending intents; none belongs to the request that triggered the read.
-			if (owner === undefined) writeAttempt.exit(() => void reconcileAll(checked?.site ?? project));
+			// Recovery is separate from the listing request. A timer or team list never starts it here.
+			if (verified === undefined) writeAttempt.exit(() => void reconcileAll(project));
+			else if (checked?.recover && owner === undefined) writeAttempt.exit(() => void reconcileAll(verified.site));
 		} catch (error) {
 			if (checked !== undefined) {
 				// A failed or stale read leaves no earlier read's observation standing for this binding.
@@ -2491,6 +2550,7 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 		reads.delete(key);
 		announce();
 	});
+	if (checked !== undefined && !checked.recover && owner === undefined) joinedRecoveries.set(run, { claimed: false });
 	reads.set(key, run);
 	if (checked === undefined) announce();
 	return run;
