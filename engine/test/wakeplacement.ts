@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
 import { setImmediate as turn, setTimeout as wait } from "node:timers/promises";
-import { ConversationIdle, ReadAfterWrite, type TaskId } from "@earendil-works/pi-durable";
+import { ConversationIdle, ReadAfterWrite, ROOT_CONVERSATION_ID, type TaskId } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { createModels } from "@earendil-works/pi-ai";
@@ -987,6 +987,80 @@ function deferred<T>() {
 			try { await harness?.close(context); }
 			finally { rmSync(home, { recursive: true, force: true }); }
 		}
+	}
+}
+
+for (const kind of ["reserved root", "fork"] as const) {
+	const name = `placement conversation existence overlaps ${kind} creation`;
+	if (process.argv[2] !== undefined && process.argv[2] !== name) continue;
+	const home = mkdtempSync(join(tmpdir(), "pi2-placement-root-fork-"));
+	let harness: Harness | undefined;
+	try {
+		const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
+		let placeInput: NonNullable<HarnessSettings["placeInput"]>;
+		const h = harness = await Harness.open(storage, {
+			registry: createRegistry(), models: createModels(), settings: { placeInput: (...args) => placeInput(...args) },
+		}, context);
+		const ownership = { kind: "ownerless" } as const;
+		const conv = await h.createConversation({ ownership }, context);
+		const at = kind === "fork" ? (await h.commit((tx) => tx.appendEntry(conv.id, { kind: "test.fork-point", data: "parent history" }), context)).id : undefined;
+		// Harness.root opens its own commit. Its typed Transaction bootstrap method is the same path inside this commit.
+		const create = (tx: Tx) => at === undefined
+			? (tx as Tx & Pick<Transaction, "createRootConversation">).createRootConversation()
+			: tx.forkConversation(conv.id, at, { ownership });
+		// Locked Node SQLite allocates consecutive ids. Probe the next mint without substituting an id or writing a row.
+		const nextTarget = async () => at === undefined ? ROOT_CONVERSATION_ID : chat(Number(await storage.mintId()) + 1);
+		const absent = chat(Number.MAX_SAFE_INTEGER);
+		const input = (requestId: string) => ({ type: "input" as const, content: requestId, requestId });
+		const entries = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items;
+
+		const before = await entries();
+		const contradicted = input("contradicted miss");
+		let target: ConversationId;
+		const createAtTarget = async (tx: Tx) => assert.equal((await create(tx)).id, target, "the later creation must name the exact miss");
+		placeInput = async (tx, id, _now, { conversationExists }) => {
+			await tx.appendEntry(id, { kind: "test.creation-miss", data: kind });
+			target = await nextTarget();
+			assert.equal(await conversationExists(target), false, "there is a committed miss before creation begins");
+			// A fork mints its id; create before input placement itself mints entries, the submission and the run.
+			if (at !== undefined) await createAtTarget(tx);
+		};
+		await assert.rejects(h.commit(async (tx) => {
+			await conv.submit(tx, contradicted);
+			if (at === undefined) await createAtTarget(tx); // The reserved id is known even after the placement hook expires.
+		}, context), /was found absent at input placement but created in the same commit/);
+		assert.equal(await storage.conversation(target!, context), undefined, "the contradicted creation did not reach SQLite");
+		assert.equal(await h.commit((tx) => tx.submissionByRequest(conv.id, contradicted.requestId), context), undefined);
+		assert.deepEqual(await entries(), before, "neither the hook's entry nor the input survived");
+
+		placeInput = async (tx, id, _now, { conversationExists }) => {
+			target = await nextTarget();
+			const reading = conversationExists(target);
+			const creating = create(tx);
+			const earlyOther = conversationExists(id);
+			try {
+				assert.equal(await conversationExists(target), undefined, "a lookup started during creation has no proof");
+				assert.equal(await earlyOther, at === undefined ? true : undefined, "only the reserved root id is known as soon as creation starts");
+				assert.equal(await reading, undefined, "a point read started before creation must recheck for overlap");
+				assert.equal(await conversationExists(id), true, "the known creation id does not obscure unrelated presence");
+				assert.equal(await conversationExists(absent), false, "the known creation id does not obscure unrelated absence");
+				assert.equal((await creating).id, target, "the overlap must name the exact creation");
+				assert.equal(await conversationExists(target), undefined, "a fully staged creation is not published presence or absence");
+			} finally { await Promise.allSettled([reading, creating, earlyOther]); }
+		};
+		await conv.submit(input("overlapping creation"), context);
+		await conv.waitForIdle(context);
+		assert.deepEqual(await storage.conversation(target!, context), at === undefined
+			? { id: ROOT_CONVERSATION_ID } : { id: target!, parent: { conversationId: conv.id, at } });
+		placeInput = async (_tx, _id, _now, { conversationExists }) => {
+			assert.equal(await conversationExists(target), true, "the next placement can prove published presence");
+		};
+		await conv.submit(input("published creation"), context);
+		await conv.waitForIdle(context);
+		console.log(`ok  ${name}`);
+	} finally {
+		try { await harness?.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
 	}
 }
 
