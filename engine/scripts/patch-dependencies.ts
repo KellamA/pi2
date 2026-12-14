@@ -15,7 +15,7 @@ import { installHash } from "./installed.ts";
 import { COMPACTION_PATCHES } from "./patch-compaction.ts";
 import { DOCUMENT_PATCHES } from "./patch-documents.ts";
 import { EDIT_PATCHES } from "./patch-edit.ts";
-import { INPUT_PATCHES } from "./patch-inputs.ts";
+import { checkInputPatchVersion, INPUT_PATCHES } from "./patch-inputs.ts";
 
 type Patch = { why: string; file: string; find: string; replace: string };
 
@@ -379,6 +379,7 @@ if (existsSync(join(engine, "node_modules", ".pi2-installed.json"))) {
 	console.error("patch-dependencies: this tree is already patched. Run `npm --prefix engine ci` to install and patch afresh.");
 	process.exit(1);
 }
+checkInputPatchVersion(engine);
 let failed = false;
 for (const patch of PATCHES) {
 	const path = join(engine, patch.file);

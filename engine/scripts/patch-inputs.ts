@@ -14,18 +14,18 @@
 // The run is named by its first input (`LiveRun.inputs[0]`), which a continue's run does not share. pi² opts in only
 // for a worker's answer given to the run that asked it (engine/src/wakes.ts, `steer`); every other input is as before.
 import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 
 const durablePackage = "node_modules/@earendil-works/pi-durable";
 const durable = durablePackage + "/dist/";
 const patch = (file: string, why: string, find: string, replace: string) => ({ file: durable + "harness/" + file, why, find, replace });
 const transaction = (why: string, find: string, replace: string) => ({ file: durable + "session/transaction.js", why, find, replace });
 
-// This module is loaded by patch-dependencies.ts. Review the start and continuation paths on any version change,
-// even if the exact replacement anchors still happen to match.
-const engine = resolve(process.argv[2] ?? join(import.meta.dirname, ".."));
-const { version } = JSON.parse(readFileSync(join(engine, durablePackage, "package.json"), "utf8"));
-if (version !== "1.5.2") throw new Error("patch-dependencies: review the Harness run start stamp for pi-durable " + version + " (expected 1.5.2)");
+// Review the start and continuation paths on any version change, even if the exact replacement anchors still match.
+export function checkInputPatchVersion(engine: string): void {
+	const { version } = JSON.parse(readFileSync(join(engine, durablePackage, "package.json"), "utf8"));
+	if (version !== "1.5.2") throw new Error("patch-dependencies: review the Harness run start stamp for pi-durable " + version + " (expected 1.5.2)");
+}
 
 export const INPUT_PATCHES = [
 	transaction(
