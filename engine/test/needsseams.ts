@@ -542,11 +542,17 @@ step("registration rejects built-in kinds and duplicates; a rejected replacement
 // Fixtures stand in for the nine person-only kinds' owners, which are not wired here: each defined once, by the first
 // test to need it, with the test card's projection and an answer of its own kind.
 const personOnlyDefined = new Set<string>();
+/** Each call of a person-only fixture's projection, by kind, so that a test can tell it was never asked. */
+const projectorCalls: string[] = [];
 function definePersonOnlyKind(kind: string): string {
 	const named = `a ${kind} fixture`;
 	if (personOnlyDefined.has(kind)) return named;
 	defineNeedKind(kind as typeof TEST_KIND, { ...definition, named,
-		check: (input): input is typeof answer => input.kind === kind && typeof input.allow === "boolean" && Object.keys(input).length === 2 });
+		check: (input): input is typeof answer => input.kind === kind && typeof input.allow === "boolean" && Object.keys(input).length === 2,
+		item: (given, frame) => {
+			projectorCalls.push(kind);
+			return definition.item(given, frame);
+		} });
 	personOnlyDefined.add(kind);
 	return named;
 }
@@ -599,15 +605,25 @@ step("a registered card appears only in its human projection; the six-kind list 
 		[...declared, { kind: TEST_KIND, fields: ["label"] }],
 		[{ kind: TEST_KIND, fields: [] }], [{ kind: TEST_KIND, fields: "label" }], [{ kind: TEST_KIND }],
 		[{ kind: TEST_KIND, fields: ["label", "label"] }], [{ kind: TEST_KIND, fields: [""] }], [{ kind: TEST_KIND, fields: [7] }],
+		[{ kind: TEST_KIND, fields: [" "] }], [{ kind: TEST_KIND, fields: ["label", "\t\n"] }], [{ kind: TEST_KIND, fields: ["label", "\u00a0"] }],
 		[{ kind: TEST_KIND, fields: ["label"], item: () => ({}) }],
-		...["askedIn", "agentId", "title", "id", "kind", "data", "callId", "origins", "card", "asked", "forPerson", "submissionId", "conversation"]
+		[{ kind: TEST_KIND, fields: ["label"], revisionIn: () => 1 }],
+		...["askedIn", "agentId", "title", "id", "kind", "data", "callId", "origins", "card", "asked", "forPerson", "submissionId", "conversation", "revision", "partHidden"]
 			.map((field) => [{ kind: TEST_KIND, fields: ["label", field] }]),
 	]) {
 		assert.equal(await shown(admissions), legacyJSON, `excluded: ${JSON.stringify(admissions)}`);
 	}
 	const unreadable = [{ get kind(): string { throw new Error("DECLARATION WORDS"); }, fields: ["label"] }];
 	assert.equal(await shown(unreadable), legacyJSON, "a declaration that cannot be read admits nothing and says nothing");
-	step("an unregistered, repeated, inexact or reserved declaration admits nothing of its kind");
+	step("an unregistered, repeated, inexact, blank or reserved declaration admits nothing of its kind");
+
+	// #1383, P5g-1b: a revision reader is for the nine person-only kinds alone; any other kind is as it was, and is not asked.
+	let asked = 0;
+	const reader = { kind: TEST_KIND, revisionIn: () => { asked += 1; return 3; } };
+	assert.equal(JSON.stringify(await humanNeedItems(declared, undefined, [reader])), withCard, "no revision on a kind outside the nine");
+	assert.equal(JSON.stringify(await humanNeedItems([], undefined, [reader])), legacyJSON, "a revision reader admits nothing");
+	assert.equal(asked, 0);
+	step("a revision reader changes nothing of a kind outside the person-only nine");
 
 	const inP1 = JSON.stringify([...legacyItems, admittedCard].filter((row) => row.projectId === "p1").sort(byAge));
 	assert.equal(await shown(declared, "p1"), inP1);
@@ -3051,19 +3067,183 @@ await test("one list for the person, in SQLite: the same read's framing, by decl
 	assert.deepEqual(items.find(({ id }) => id === asked)?.askedIn, framed);
 	assert.equal(JSON.stringify(await humanNeedItems([])), JSON.stringify(items), "nothing declared: the framed built-ins, exactly");
 	const declared = [{ kind: "teamRule", fields: ["label"] }];
-	const shown = await humanNeedItems(declared);
+	// A person-only kind also needs its owner's reading of the card's revision (P5g-1b): declared fields alone show nothing.
+	assert.equal(JSON.stringify(await humanNeedItems(declared)), JSON.stringify(items), "no owner's revision, no person-only card");
+	const revisions = [{ kind: "teamRule", revisionIn: () => 4 }];
+	const shown = await humanNeedItems(declared, undefined, revisions);
 	const rule = shown.find(({ id }) => id === below.id) as Record<string, unknown> | undefined;
 	const bucket = registered.find(({ id }) => id === below.id) as Record<string, unknown> | undefined;
 	assert.deepEqual(rule?.askedIn, framed, "the engine's framing, not the projector's");
-	assert.deepEqual(rule, { ...Object.fromEntries(Object.entries(bucket!).filter(([key]) => key !== "label" && key !== "kind")), kind: "teamRule", label: "Card" });
+	assert.deepEqual(rule, { ...Object.fromEntries(Object.entries(bucket!).filter(([key]) => key !== "label" && key !== "kind")), kind: "teamRule", revision: 4, label: "Card" });
 	assert.equal(shown.some(({ id }) => id === atTop.id), false, "an undeclared kind is left out");
 	assert.deepEqual(shown.map(({ id }) => id), [...items.map(({ id }) => id), below.id], "in order, oldest first");
-	assert.equal(JSON.stringify(await humanNeedItems(declared, projectId)), JSON.stringify(shown));
-	assert.deepEqual(await humanNeedItems(declared, "p-elsewhere"), []);
+	assert.equal(JSON.stringify(await humanNeedItems(declared, projectId, revisions)), JSON.stringify(shown));
+	assert.deepEqual(await humanNeedItems(declared, "p-elsewhere", revisions), []);
 	const wire = JSON.stringify([shown, sent]);
 	assert.doesNotMatch(wire, /INTERNAL WORDS|payload-|Payload|origins|"card"|"by"|"person"/);
 	assert.ok(!JSON.stringify(sent).includes(below.id), "the event still sends no registered card");
 	step("with Teams on, the person's list keeps the same read's framing, by declaration only, with no origin or data");
+}));
+
+// #1383, P5g-1b: a person-only card reaches the person's list only with its owner's exact current revision, read in the
+// same commit; typed only with the preview on in that commit and its fields declared, else the status-only frame (the
+// engine's frame, its kind and that revision), and then its projector is never called.
+await test("person-only cards for the person, in SQLite: the owner's revision, status-only while off or undeclared", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	await commit((tx) => putTeam(tx, teamFixture(ids)));
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const sent: unknown[] = [];
+	const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents,
+		broadcast(...given: unknown[]) { sent.push(given); }, log() {} } as unknown as Engine;
+	await projects(host, engine).start!();
+	await needs(host, engine).start!();
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	// The card's own data says revision 99: nothing may take a revision from it.
+	const put = (kind: string, conversationId: number, origin?: TeamCardOrigin) => commit(async (tx) => JSON.parse(JSON.stringify(
+		await putTeamNeed(tx, { kind, projectId, conversationId, callId: null, createdAt: 60, data: { label: "Card", internal: "INTERNAL WORDS", revision: 99 } } as never, origin))) as { id: string });
+	const rule = await put("teamRule", ids.current, fromLead);
+	const removal = await put("teamRemoval", ids.root);
+	const asked = await commit(async (tx) => (await putNeed(tx, { kind: "question", projectId, conversationId: ids.current, callId: null, createdAt: 50, question: "Asked below?" })).id);
+	await until("cards read back", () => registeredNeedItems().length === 2 && needItems().some(({ id }) => id === asked));
+
+	const before = await teamsNeedItems();
+	const builtins = JSON.stringify(before.items);
+	const bucket = JSON.stringify(before.registered);
+	assert.deepEqual(before.registered.map(({ id }) => id), [rule.id, removal.id]);
+	assert.ok(before.registered.every((row) => !Object.hasOwn(row, "revision")), "the registered bucket gains no revision");
+
+	const FRAME = ["id", "projectId", "conversationId", "rootConversationId", "title", "rootTitle", "agentId", "agentName", "blocking", "createdAt"];
+	const revisionOf = new Map([[rule.id, 4], [removal.id, 7]]);
+	const asks: { kind: string; card: Record<string, unknown>; tx: Tx; previewOn: unknown }[] = [];
+	const owner = (kind: string) => ({ kind, revisionIn: async (tx: Tx, given: unknown) => {
+		const card = given as { id: string; data: { label: string } };
+		asks.push({ kind, card: structuredClone(card) as never, tx, previewOn: (await tx.doc(Teams)).preview?.on });
+		card.data.label = "MUTATED";
+		return revisionOf.get(card.id);
+	} });
+	const owners = [owner("teamRule"), owner("teamRemoval")];
+	const declared = [{ kind: "teamRule", fields: ["label"] }];
+	const both = [...declared, { kind: "teamRemoval", fields: ["label"] }];
+	const listed = async (admissions: unknown, revisions: unknown, scope?: unknown) => {
+		const from = projectorCalls.length;
+		const rows = (await humanNeedItems(admissions as never, scope as never, revisions as never)) as unknown as Record<string, unknown>[];
+		return { rows, projected: projectorCalls.slice(from), byId: (id: string) => rows.find((row) => row.id === id) };
+	};
+	const builtinsOf = (rows: Record<string, unknown>[]) => JSON.stringify(rows.filter((row) => row.id !== rule.id && row.id !== removal.id));
+
+	{
+		const { rows, projected, byId } = await listed(declared, owners);
+		assert.deepEqual(projected, ["teamRule"], "only the declared kind's projector is called");
+		const typed = byId(rule.id)!, status = byId(removal.id)!;
+		assert.deepEqual(Object.keys(typed), [...FRAME, "askedIn", "kind", "revision", "label"]);
+		assert.equal(typed.revision, 4);
+		assert.equal(typed.label, "Card", "what the owner was given was a copy");
+		assert.deepEqual(Object.keys(status), [...FRAME, "kind", "revision"]);
+		assert.deepEqual(status, { id: removal.id, projectId, conversationId: ids.root, rootConversationId: ids.root, title: orchestratorAgent, rootTitle: orchestratorAgent,
+			agentId: orchestratorAgent, agentName: orchestratorAgent, blocking: false, createdAt: 60, kind: "teamRemoval", revision: 7 }, "the engine's frame, not a projector's");
+		assert.equal(builtinsOf(rows), builtins, "the built-ins exactly as framed");
+		assert.deepEqual(asks.map(({ kind }) => kind), ["teamRule", "teamRemoval"]);
+		assert.equal(asks[0]!.tx, asks[1]!.tx, "both owners read in one commit");
+		for (const { card } of asks) {
+			assert.deepEqual(card.data, { label: "Card", internal: "INTERNAL WORDS", revision: 99 }, "the owner is given the card as stored");
+			assert.equal(card.kind, card.id === rule.id ? "teamRule" : "teamRemoval");
+		}
+		assert.equal(JSON.stringify((await teamsNeedItems()).registered), bucket, "nothing stored was changed by an owner");
+	}
+	step("typed with its fields declared and the preview on, status-only before its owner's fields: each with its owner's revision");
+
+	asks.length = 0;
+	for (const admissions of [[], declared, both]) {
+		for (const revisions of [[], undefined]) {
+			const { rows, projected } = await listed(admissions, revisions);
+			assert.equal(JSON.stringify(rows), builtins, `no owner's revision: ${JSON.stringify(admissions)}`);
+			assert.deepEqual(projected, [], "and no projector asked");
+		}
+	}
+	step("registration, a projection or declared fields alone show no person-only card");
+
+	const evidence: unknown[] = [-1, 1.5, "4", Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, null, undefined, { revision: 4 }, [4], true, 4n];
+	for (const value of evidence) {
+		const { rows, projected } = await listed(both, [{ kind: "teamRule", revisionIn: () => value }, { kind: "teamRemoval", revisionIn: async () => value }]);
+		assert.equal(JSON.stringify(rows), builtins, `revision ${String(value)}`);
+		assert.deepEqual(projected, []);
+	}
+	const thrown = await listed(both, [{ kind: "teamRule", revisionIn: () => { throw new Error("OWNER WORDS"); } },
+		{ kind: "teamRemoval", revisionIn: () => Promise.reject(new Error("OWNER WORDS")) }]);
+	assert.equal(JSON.stringify(thrown.rows), builtins, "an owner that throws shows nothing and says nothing");
+	assert.deepEqual(thrown.projected, []);
+	const zero = await listed([], [{ kind: "teamRemoval", revisionIn: () => 0 }]);
+	assert.equal(zero.byId(removal.id)?.revision, 0, "revision 0 is a revision");
+	step("a revision that is not a nonnegative safe integer, or an owner that throws, shows no card");
+
+	let called = 0;
+	const counted = () => { called += 1; return 4; };
+	for (const [index, revisions] of [
+		null, "teamRule", { kind: "teamRule", revisionIn: counted },
+		[{ kind: "teamRule", revisionIn: counted }, { kind: "teamRule", revisionIn: counted }],
+		[{ kind: "teamRule", revisionIn: counted, fields: ["label"] }], [{ kind: "teamRule" }], [{ kind: "teamRule", revisionIn: 4 }],
+		[{ revisionIn: counted }], [{ kind: "", revisionIn: counted }], [{ kind: " ", revisionIn: counted }], [{ kind: " teamRule", revisionIn: counted }],
+		[{ kind: TEST_KIND, revisionIn: counted }], [{ kind: "question", revisionIn: counted }], [{ kind: "neverRegistered", revisionIn: counted }],
+		[{ get kind(): string { throw new Error("DECLARATION WORDS"); }, revisionIn: counted }, { kind: "teamRemoval", revisionIn: counted }],
+	].entries()) {
+		const { rows, projected } = await listed(both, revisions);
+		assert.equal(JSON.stringify(rows), builtins, `no reader from declaration ${index}`);
+		assert.deepEqual(projected, []);
+	}
+	assert.equal(called, 0, "a reader not declared exactly is never called");
+	for (const fields of [[" "], ["\t"], ["label", " "], ["revision"], ["label", "revision"], ["partHidden"], []]) {
+		const { projected, byId } = await listed([{ kind: "teamRule", fields }], owners);
+		assert.deepEqual(Object.keys(byId(rule.id)!), [...FRAME, "askedIn", "kind", "revision"], `status-only by ${JSON.stringify(fields)}`);
+		assert.deepEqual(projected, []);
+	}
+	step("a revision declaration not exactly an owner's, of one of the nine, declares nothing; blank or reserved fields keep a card status-only");
+
+	// The preview as committed, read in the list's own commit: written here straight to the store, with no event or reload.
+	const setPreview = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview = { on, at: Date.now() }; });
+	await setPreview(false);
+	asks.length = 0;
+	{
+		const { rows, projected, byId } = await listed(both, owners);
+		assert.deepEqual(projected, [], "no projector while the preview is off");
+		assert.deepEqual(asks.map(({ previewOn }) => previewOn), [false, false], "the owners read the same commit");
+		const status = byId(rule.id)!;
+		const question = byId(asked)!;
+		assert.deepEqual(Object.keys(status).filter((key) => key !== "askedIn"), [...FRAME, "kind", "revision"]);
+		for (const key of ["projectId", "conversationId", "rootConversationId", "title", "rootTitle", "agentId", "agentName", "askedIn"]) {
+			assert.deepEqual(status[key], question[key], `${key} as the built-in from the same conversation, in the same read`);
+		}
+		assert.deepEqual([status.kind, status.revision, byId(removal.id)?.revision], ["teamRule", 4, 7]);
+		assert.equal(byId(removal.id)?.label, undefined);
+		assert.equal(rows.length, before.items.length + 2);
+	}
+	await setPreview(true);
+	revisionOf.set(rule.id, 5);
+	{
+		const { projected, byId } = await listed(both, owners);
+		assert.deepEqual(projected, ["teamRule", "teamRemoval"], "typed again once the preview is on again");
+		assert.deepEqual([byId(rule.id)?.revision, byId(rule.id)?.label, byId(removal.id)?.revision, byId(removal.id)?.label], [5, "Card", 7, "Card"], "the revision is the owner's now");
+	}
+	step("with the preview off in the same commit, the status-only frame alone, and no projector asked");
+
+	asks.length = 0;
+	for (const scope of ["p-elsewhere", 7, null]) {
+		const { rows, projected } = await listed(both, owners, scope);
+		assert.deepEqual([rows, projected], [[], []], `scope ${JSON.stringify(scope)}`);
+	}
+	assert.deepEqual(asks, [], "no owner is asked of a card out of scope");
+	const all = await listed(both, owners, projectId);
+	assert.equal(all.rows.length, before.items.length + 2);
+	const wire = JSON.stringify([all.rows, sent]);
+	assert.doesNotMatch(wire, /INTERNAL WORDS|MUTATED|"revision":99|payload-|Payload|origins|"card"|"by"|"person"/);
+	assert.ok(!JSON.stringify(sent).includes(rule.id) && !JSON.stringify(sent).includes(removal.id), "the event still sends no registered card");
+	const after = await teamsNeedItems();
+	assert.deepEqual([JSON.stringify(after.items), JSON.stringify(after.registered)], [builtins, bucket], "teamsNeedItems is as before");
+	step("out of scope, no owner is asked; nothing of a card's data, origin or stored revision reaches the list");
 }));
 
 // An excluded waiting proposal must not become visible by passing its origin to a new plan item.
