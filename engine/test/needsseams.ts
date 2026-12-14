@@ -2946,6 +2946,49 @@ await test("a person-only card's private origin, in SQLite: given by its owner a
 	step("no projection, event or log carries an origin");
 }));
 
+// An excluded waiting proposal must not become visible by passing its origin to a new plan item.
+await test("plan origin inheritance uses the same waiting evidence as private reads, in SQLite", async (t) => {
+	const builtin = (id: string, conversationId: number) => ({ kind: "question" as const, id, projectId, conversationId, callId: null, createdAt: 1, question: "Q?" });
+	const damage: Record<string, (doc: NeedsDoc, id: string, conversationId: number) => void> = {
+		"registered alias claiming the requested primary id": (doc, id) => {
+			doc.registeredItems![`${id}-alias`] = JSON.parse(JSON.stringify(doc.registeredItems![id]));
+		},
+		"built-in key collision": (doc, id, conversationId) => { doc.items[id] = builtin(id, conversationId); },
+		"built-in alias claiming the requested primary id": (doc, id, conversationId) => { doc.items.n999 = builtin(id, conversationId); },
+		"conflicting provenance beside the card origin": (doc, id) => { Object.assign(doc.origins![id]!, { asked: "needs_you" }); },
+		"extra field inside the card origin": (doc, id) => { Object.assign(doc.origins![id]!.card!, { proposal: "n999" }); },
+		"invalid stored proposal time": (doc, id) => { doc.registeredItems![id]!.createdAt = "soon" as never; },
+	};
+	for (const [name, corrupt] of Object.entries(damage)) await t.test(name, () => withWakeStore(async ({ commit, preview, restart }) => {
+		const ids = await commit(projectIn);
+		await commit((tx) => putTeam(tx, teamFixture(ids)));
+		await preview();
+		for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+		const origin: CardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+		const put = (kind: string, createdAt: number, from: TeamCardOrigin) => commit(async (tx) => {
+			const { id } = await putTeamNeed(tx, { kind, projectId, conversationId: ids.root, callId: null, createdAt, data: { label: "Card" } } as never, from);
+			return { id, kind };
+		});
+		const good = await put("teamSettings", 20, origin);
+		const goodItem = await put("teamPlanItem", 30, { proposal: good.id });
+		const source = await put("teamLead", 10, origin);
+		await commit(async (tx) => corrupt(await needsIn(tx), source.id, ids.root));
+		const plan = await put("teamPlanItem", 15, { proposal: source.id });
+		await restart();
+		const found = await commit(async (tx) => ({
+			stored: JSON.parse(JSON.stringify((await needsIn(tx)).origins ?? {})) as NeedsDoc["origins"],
+			sourceReadable: (await personOnlyCardFactsIn(tx, projectId, source.id)) !== undefined,
+			rows: await personOnlyCardsIn(tx, ids.root),
+			cut: await personOnlyCardsIn(tx, ids.root, 1),
+			counts: [...(await personOnlyCardCountsIn(tx, ids.root))],
+		}));
+		assert.deepEqual({ ...found, stored: [found.stored?.[goodItem.id], found.stored?.[plan.id]] }, {
+			stored: [{ card: origin }, undefined], sourceReadable: false,
+			rows: { rows: [good, goodItem], more: 0 }, cut: { rows: [good], more: 1 }, counts: [[team, 2]],
+		});
+	}));
+});
+
 // The reader's side of 15.4's filter (#1383, part C1), from what is committed: built in a commit, whose transaction is the
 // read token, and given with synthetic cards of that same commit to needstree.ts's filter. No model read calls either yet,
 // and no card's facts are built here.
@@ -3615,7 +3658,7 @@ await test("person-only card counts, in SQLite: per team directly under the read
 }));
 
 // C6: the state builder will need the exact recipient's eligible cards, whole, to order them with ordinary needs.
-await test("private state card ordering in SQLite: a proved lead below the top, uncut and without a frame", () => withWakeStore(async ({ commit, read, preview, restart }) => {
+await test("private state card ordering in SQLite: a proved lead below the top, uncut and without a frame", (t) => withWakeStore(async ({ commit, read, preview, restart }) => {
 	const ctx = BACKGROUND_CONTEXT;
 	const state = (conversationId: number) => commit((tx) => personOnlyStateCardsIn(tx, conversationId));
 	assert.equal(await state(1), undefined, "missing reader on a fresh store");
@@ -3706,6 +3749,26 @@ await test("private state card ordering in SQLite: a proved lead below the top, 
 		assert.deepEqual(await commit((tx) => personOnlyCardCountsIn(tx, web)), new Map([[otherTeam, 34]]));
 	};
 	await publicReads();
+
+	for (const [name, id] of [["top", root], ["below the top", web]] as const) {
+		await t.test(`no private reads for a current conversation also kept as earlier (${name})`, async () => {
+			let found;
+			await assert.rejects(commit(async (tx) => {
+				const holder = id === root ? (await tx.doc(Projects)).projects[projectId]! : (await tx.doc(Teams)).projects[projectId]!.teams[team]!;
+				holder.earlier.push(id);
+				found = {
+					reader: (await personOnlyReaderIn(tx, id)) !== undefined,
+					list: await personOnlyCardsIn(tx, id, 1),
+					counts: [...(await personOnlyCardCountsIn(tx, id))],
+					state: await personOnlyStateCardsIn(tx, id),
+					empty: await personOnlyStateCardsIn(tx, api),
+				};
+				throw new Error("rolled back");
+			}), { message: "rolled back" });
+			assert.deepEqual(found, { reader: false, list: { rows: [], more: 0 }, counts: [], state: undefined, empty: [] },
+				"contradictory lineage is unproved, not known empty");
+		});
+	}
 
 	const before = await read().snapshot(Needs, ctx);
 	await assert.rejects(commit(async (tx) => {

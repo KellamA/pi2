@@ -384,11 +384,8 @@ function copiedCardOrigin(origin: Record<string, unknown>): CardOrigin | undefin
  */
 async function cardOriginIn(tx: Tx, doc: NeedsDoc, projectId: string, origin: TeamCardOrigin): Promise<CardOrigin | undefined> {
 	if ("proposal" in origin) {
-		const source = Object.hasOwn(doc.registeredItems ?? {}, origin.proposal) ? doc.registeredItems![origin.proposal] : undefined;
-		if (source === undefined || source.id !== origin.proposal || !PROPOSAL_KINDS.has(source.kind) || source.projectId !== projectId ||
-			!Object.hasOwn(doc.origins ?? {}, source.id)) return;
-		const inherited = doc.origins![source.id]!.card;
-		return inherited === undefined || inherited.projectId !== projectId ? undefined : copiedCardOrigin(detached(inherited));
+		const source = waitingCard(doc, projectId, origin.proposal, cardRecordNames(doc));
+		return source !== undefined && PROPOSAL_KINDS.has(source.kind) ? source.origin : undefined;
 	}
 	if (origin.team !== projectId) {
 		const team = await storedTeamIn(tx, origin.team);
@@ -916,12 +913,13 @@ async function readerIn(tx: Tx, conversationId: number): Promise<PersonOnlyCardR
 	const agent = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
 	if (agent === undefined || agent.id !== agentId || agent.projectId !== projectId || agent.removedAt !== undefined) return;
 
-	// Whose it is, by every record of the project that names it, removed teams among them: one, and as its current one.
+	// Whose it is, by every record of the project that names it, removed teams among them: one, as current and not earlier.
 	const records: (typeof project | Team)[] = [project, ...Object.values(entry.teams)];
 	if (records.some((one) => conversationIds(one.earlier) === undefined)) return;
 	const holders = records.filter((one) => one.conversation === conversationId || one.earlier.includes(conversationId));
-	if (holders.length !== 1 || holders[0]!.conversation !== conversationId) return;
-	const team = holders[0] === project ? undefined : holders[0] as Team;
+	const [holder] = holders;
+	if (holders.length !== 1 || holder?.conversation !== conversationId || holder.earlier.includes(conversationId)) return;
+	const team = holder === project ? undefined : holder as Team;
 	const pins = entry.conversationTeams ?? {};
 	const pin = Object.hasOwn(pins, key) ? pins[key] : undefined;
 	if (team === undefined) {
@@ -960,27 +958,48 @@ async function readerIn(tx: Tx, conversationId: number): Promise<PersonOnlyCardR
  * model read calls it yet.
  */
 export async function personOnlyCardFactsIn(tx: Tx, projectId: string, id: string): Promise<PersonOnlyCardFacts | undefined> {
+	if (!isId(projectId) || !isCardId(id)) return;
 	try {
-		return await cardFactsIn(tx, projectId, id);
+		const doc = await needsIn(tx);
+		const card = waitingCard(doc, projectId, id, cardRecordNames(doc));
+		if (card !== undefined) return await cardFactsIn(tx, projectId, id, card);
 	} catch {
 		return undefined;
 	}
 }
 
-async function cardFactsIn(tx: Tx, projectId: string, id: string): Promise<PersonOnlyCardFacts | undefined> {
-	if (!isId(projectId) || typeof id !== "string" || !/^n[1-9][0-9]*$/.test(id)) return;
-	const doc = await needsIn(tx);
-	const items = isObject(doc.registeredItems) ? doc.registeredItems : {};
-	const need: unknown = Object.hasOwn(items, id) ? items[id] : undefined;
-	// One record under its own id: the same id among the built-in cards contradicts it.
+const isCardId = (id: unknown): id is string => typeof id === "string" && /^n[1-9][0-9]*$/.test(id);
+
+/** Who answers to each name, by key or stored id, across both waiting stores. Nothing if the store is unreadable. */
+function cardRecordNames(doc: NeedsDoc): Map<string, number> | undefined {
+	if (!isObject(doc.items) || (doc.registeredItems !== undefined && !isObject(doc.registeredItems)) ||
+		(doc.origins !== undefined && !isObject(doc.origins))) return;
+	const names = new Map<string, number>();
+	for (const records of [doc.items, doc.registeredItems ?? {}]) {
+		for (const [key, record] of Object.entries(records)) {
+			const id = isObject(record) && typeof record.id === "string" ? record.id : key;
+			for (const name of new Set([key, id])) names.set(name, (names.get(name) ?? 0) + 1);
+		}
+	}
+	return names;
+}
+
+type WaitingCard = { kind: string; createdAt: number; origin: CardOrigin };
+
+/** Both reads and inheritance require one waiting record under its own id and the exact origin its owner put. */
+function waitingCard(doc: NeedsDoc, projectId: string, id: string, names: ReadonlyMap<string, number> | undefined): WaitingCard | undefined {
+	if (!isCardId(id) || names?.get(id) !== 1 || !Object.hasOwn(doc.registeredItems ?? {}, id)) return;
+	const need: unknown = doc.registeredItems![id];
 	if (!isObject(need) || need.id !== id || need.projectId !== projectId || typeof need.kind !== "string" || !PERSON_ONLY_KINDS.has(need.kind) ||
-		!isObject(doc.items) || Object.hasOwn(doc.items, id)) return;
-	// Only the origin its owner gave, alone in its entry: anything else beside it was not put by `putTeamNeed`.
-	const origins = isObject(doc.origins) ? doc.origins : {};
-	const stored: unknown = Object.hasOwn(origins, id) ? origins[id] : undefined;
+		typeof need.createdAt !== "number" || !Number.isFinite(need.createdAt)) return;
+	const stored: unknown = Object.hasOwn(doc.origins ?? {}, id) ? doc.origins![id] : undefined;
 	if (!hasExactly(stored, ["card"]) || !hasExactly(stored.card, ["projectId", "team", "by"])) return;
 	const origin = copiedCardOrigin(stored.card);
 	if (origin === undefined || origin.projectId !== projectId) return;
+	return { kind: need.kind, createdAt: need.createdAt, origin };
+}
+
+async function cardFactsIn(tx: Tx, projectId: string, id: string, { kind, origin }: WaitingCard): Promise<PersonOnlyCardFacts | undefined> {
 	const { projects } = await tx.doc(Projects);
 	const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
 	if (project?.id !== projectId || project.deletedAt !== undefined) return;
@@ -989,7 +1008,7 @@ async function cardFactsIn(tx: Tx, projectId: string, id: string): Promise<Perso
 	if (path === undefined) return;
 	const proposer = "person" in origin.by ? undefined : await cardProposerIn(tx, projectId, origin.by);
 	if ("agentId" in origin.by && proposer === undefined) return;
-	return { read: tx, id, kind: need.kind, projectId, pending: true, origin, target: { projectId, path }, proposer };
+	return { read: tx, id, kind, projectId, pending: true, origin, target: { projectId, path }, proposer };
 }
 
 /** The live teams from directly under the top down to `teamId`, or `[]` for the top itself; nothing if any is not. */
@@ -1136,28 +1155,19 @@ async function shownCardsIn(tx: Tx, reader: PersonOnlyCardReader): Promise<Shown
 	// Only a store that has Needs, as committed or put earlier in this commit, is read: `tx.doc` would make it.
 	if (!(await tx.hasDoc(Needs))) return [];
 	const doc = await needsIn(tx);
-	if (!isObject(doc.items) || (doc.registeredItems !== undefined && !isObject(doc.registeredItems)) ||
-		(doc.origins !== undefined && !isObject(doc.origins))) return;
-	const registered: Record<string, unknown> = doc.registeredItems ?? {};
+	const names = cardRecordNames(doc);
+	if (names === undefined) return;
 
-	// Who answers to each name: a record by the key it is kept under and by the id it holds, which need not agree.
-	const named = new Map<string, number>();
-	for (const records of [doc.items as Record<string, unknown>, registered]) {
-		for (const [key, record] of Object.entries(records)) {
-			const own = isObject(record) && typeof record.id === "string" ? record.id : key;
-			for (const name of new Set([key, own])) named.set(name, (named.get(name) ?? 0) + 1);
-		}
-	}
 	// Each card's time from its record in this commit, and its target from the facts built in this commit alone.
 	const kept = new Map<string, { createdAt: number; target: string }>();
 	const cards: PersonOnlyCardFacts[] = [];
-	for (const [key, record] of Object.entries(registered)) {
-		if (!isObject(record) || record.projectId !== reader.projectId || typeof record.kind !== "string" || !PERSON_ONLY_KINDS.has(record.kind)) continue;
-		if (record.id !== key || named.get(key) !== 1 || typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)) continue;
-		const facts = await personOnlyCardFactsIn(tx, reader.projectId, key);
+	for (const id of Object.keys(doc.registeredItems ?? {})) {
+		const card = waitingCard(doc, reader.projectId, id, names);
+		if (card === undefined) continue;
+		const facts = await cardFactsIn(tx, reader.projectId, id, card).catch(() => undefined);
 		const target = facts?.target?.path.at(-1);
-		if (facts === undefined || facts.id !== key || !isId(target)) continue;
-		kept.set(key, { createdAt: record.createdAt, target });
+		if (facts === undefined || !isId(target)) continue;
+		kept.set(id, { createdAt: card.createdAt, target });
 		cards.push(facts);
 	}
 	// The filter proves the target is a team directly under the reader's; a row it gives that was not kept here is not shown.
