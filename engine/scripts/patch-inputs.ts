@@ -3,9 +3,9 @@
 // it is given (engine/src/orchestrator.ts, docs/projects.md 6.4), in the commit that places it, so the host is given a
 // hook there: `placeInput(tx, conversationId, now, placement)`, a setting like `compaction.checkpoint`, carried from
 // the settings to every boundary. It may append entries; ordinary Tx table reads still cannot follow a table write.
-// Only this hook gets a scoped existence check of a published conversation (#1384), never its record. Same-transaction
-// creation that could be for that id gives no proof. A proved miss must still be true at admission. Without the setting
-// there is no placement lookup.
+// Only this hook gets scoped point reads of published conversation existence and limited task facts (#1384), never a
+// record. Overlapping same-transaction staging gives no proof. Proofs must still hold at admission. Without the
+// setting there is no placement lookup.
 //
 // A run-bound steer (#1621, `boundToRun: true` on an input draft that steers when busy and is refused when idle) is for
 // the run that accepted it and for no other: that run may take it at a boundary within it, and when the run ends
@@ -26,10 +26,13 @@ export const INPUT_PATCHES = [
 export let withInputPlacement;`,
 	),
 	transaction(
-		"track placement existence without changing ordinary table reads (#1384)",
+		"track placement proofs without changing ordinary table reads (#1384)",
 		`    constructor(host, context, scope = {}) {`,
 		`    #creatingConversations;
     #placementMisses;
+    #creatingTasks = 0;
+    #placementTaskProofs;
+    #placementTaskConflict;
     static {
         withInputPlacement = async (tx, conversationId, now, placeInput) => {
             let open = true;
@@ -40,27 +43,35 @@ export let withInputPlacement;`,
             };
             assertOpen();
             const pending = new Set();
+            const lookup = (read) => {
+                try {
+                    assertOpen();
+                    const operation = tx.#track(read());
+                    pending.add(operation);
+                    const settled = () => pending.delete(operation);
+                    operation.then(settled, settled);
+                    return operation;
+                }
+                catch (error) {
+                    return Promise.reject(error);
+                }
+            };
             const placement = Object.freeze({
-                conversationExists(id) {
-                    try {
-                        assertOpen();
-                        if (!Number.isSafeInteger(id) || id <= 0)
-                            throw new TypeError("conversationExists() requires a positive safe-integer conversation ID");
-                        const operation = tx.#track(tx.#placementConversationExists(id, assertOpen));
-                        pending.add(operation);
-                        const settled = () => pending.delete(operation);
-                        operation.then(settled, settled);
-                        return operation;
-                    }
-                    catch (error) {
-                        return Promise.reject(error);
-                    }
-                },
+                conversationExists: (id) => lookup(() => {
+                    if (!Number.isSafeInteger(id) || id <= 0)
+                        throw new TypeError("conversationExists() requires a positive safe-integer conversation ID");
+                    return tx.#placementConversationExists(id, assertOpen);
+                }),
+                taskFacts: (id) => lookup(() => {
+                    if (!Number.isSafeInteger(id) || id <= 0)
+                        throw new TypeError("taskFacts() requires a positive safe-integer task ID");
+                    return tx.#placementTaskFacts(id, assertOpen);
+                }),
             });
             try {
                 await placeInput(tx, conversationId, now, placement);
                 if (pending.size !== 0)
-                    throw new Error("Input placement settled before its pending existence lookups");
+                    throw new Error("Input placement settled before its pending lookups");
             }
             finally {
                 open = false;
@@ -88,6 +99,46 @@ export let withInputPlacement;`,
             (this.#placementMisses ??= new Set()).add(id);
         return found;
     }
+    #overlapsTaskWrite(id) {
+        // A creation has no known id until mint returns; from then through staging there is no await.
+        return this.#creatingTasks !== 0 || this.#tasksById.get(id)?.write !== undefined;
+    }
+    async #placementTaskFacts(id, assertOpen) {
+        if (this.#overlapsTaskWrite(id))
+            return undefined;
+        // Only taskKey(id), publication-gated. Never consult the scheduler or the transaction's candidate.
+        const record = await this.#committedTask(id);
+        assertOpen();
+        if (this.#overlapsTaskWrite(id))
+            return undefined;
+        const facts = record === undefined ? null : Object.freeze({
+            id: record.id,
+            conversationId: record.conversationId,
+            status: record.state.status,
+            abortRequested: record.abortRequested,
+        });
+        (this.#placementTaskProofs ??= new Map()).set(id, facts);
+        return facts;
+    }
+    async #trackTaskCreation(stage) {
+        this.#creatingTasks++;
+        try {
+            return await stage();
+        }
+        finally {
+            this.#creatingTasks--;
+        }
+    }
+    #checkPlacementTaskWrite(record) {
+        const proof = this.#placementTaskProofs?.get(record.id);
+        if (proof === undefined)
+            return;
+        if (proof === null || proof.conversationId !== record.conversationId ||
+            proof.status !== record.state.status || proof.abortRequested !== record.abortRequested) {
+            // Remember even a contrary write superseded by a later one. Only settlement rejects the commit.
+            this.#placementTaskConflict ??= record.id;
+        }
+    }
     constructor(host, context, scope = {}) {`,
 	),
 	transaction(
@@ -111,12 +162,39 @@ export let withInputPlacement;`,
         this.#assertOpen();`,
 	),
 	transaction(
-		"refuse admission when a later same-id creation contradicts a placement miss (#1384)",
+		"notice task creation from the start of staging until its id is known (#1384)",
+		`    createTask(task, input, options) {
+        return this.#write(async () => {`,
+		`    createTask(task, input, options) {
+        return this.#write(() => this.#trackTaskCreation(async () => {`,
+	),
+	transaction(
+		"remember a creation that contradicts a task proof (#1384)",
+		`            this.#tasksById.set(id, { write: { kind: "create", record } });
+            return id;
+        });`,
+		`            this.#tasksById.set(id, { write: { kind: "create", record } });
+            this.#checkPlacementTaskWrite(record);
+            return id;
+        }));`,
+	),
+	transaction(
+		"remember a task replacement, including a scheduler abort, that contradicts a task proof (#1384)",
+		`            record: copyJson(this.#stampTimes(value, candidate), TABLE_JSON_COPY_OPTIONS),
+        };`,
+		`            record: copyJson(this.#stampTimes(value, candidate), TABLE_JSON_COPY_OPTIONS),
+        };
+        this.#checkPlacementTaskWrite(task.write.record);`,
+	),
+	transaction(
+		"refuse admission when later staging contradicts a placement proof (#1384)",
 		`    async #assemble() {
         const storage = this.#host.storage;`,
 		`    async #assemble() {
-        // The callback has settled and no operation can still stage writes. Conversations are add-only, so only a
-        // miss can be contradicted here. Abort the whole commit, including writes made on the strength of the proof.
+        // Abort the whole commit, including writes made on the strength of a contradicted proof.
+        if (this.#placementTaskConflict !== undefined)
+            throw new Error("Task " + this.#placementTaskConflict + " facts at input placement were contradicted in the same commit");
+        // Conversations are add-only, so only a miss can be contradicted.
         for (const id of this.#placementMisses ?? EMPTY_OPERATIONS) {
             if (this.#createdConversationIds.has(id))
                 throw new Error("Conversation " + id + " was found absent at input placement but created in the same commit");
@@ -365,10 +443,18 @@ export async function settleEndedBoundInputs(tx, conversationId) {
      * Patched by pi2 (engine/scripts/patch-inputs.ts): called in the commit that places an input, before its entry is
      * appended, so the host may append entries in front of it. Ordinary Tx table-read guards still apply.
      * Only during this invocation, conversationExists proves published presence (true) or absence (false).
-     * Same-transaction creation which may overlap the id gives undefined (unknown), not an absence proof.
+     * Only during this invocation, taskFacts proves the four published task fields below or absence (null).
+     * Overlapping same-transaction staging gives undefined (unknown), not an absence proof, for either lookup.
+     * Later staging which contradicts a proof rejects the commit before admission.
      */
     readonly placeInput?: (tx: Tx, conversationId: ConversationId, now: number, placement: {
         readonly conversationExists: (id: ConversationId) => Promise<boolean | undefined>;
+        readonly taskFacts: (id: TaskId) => Promise<Readonly<{
+            id: TaskId;
+            conversationId: ConversationId;
+            status: TaskState<JsonValue, JsonValue>["status"];
+            abortRequested: boolean;
+        }> | null | undefined>;
     }) => Promise<void>;
     /** Read-only check in the boundary commit. False leaves the input queued. */
     readonly checkQueuedInput?: (tx: Tx, conversationId: ConversationId, origin: InputSubmissionDraft["inputOrigin"]) => Promise<boolean>;
