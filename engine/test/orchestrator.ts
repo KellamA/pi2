@@ -20,7 +20,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, type TeamOrdinaryNeedEvidence, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { Needs, needsIn, personOnlyStateCardsIn, withdrawNeed } from "../src/needs.ts";
+import type { CardOrigin } from "../src/needstree.ts";
+import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
@@ -514,6 +516,111 @@ wireWatcher(async (id, tx) => {
 	assert.ok(tx);
 	return readWatcherEvidence ? (await tx.doc(WatcherEvidence)).watcher : watcher === id;
 });
+
+await withWakeStore(async ({ commit, preview, restart }) => {
+	const ids = await commit(projectIn);
+	const { root, current, earlier, other } = ids;
+	await commit(async (tx) => {
+		await teamIn(tx, ids);
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+	});
+	await preview();
+
+	const at = 1_789_000_123_456;
+	// Ordinary scope and order evidence are supplied by the fixture, not read from Inbox or Needs here.
+	const approval = { id: "42", kind: "approval", conversation: current } as const;
+	const boundary = { id: "n901", kind: "decision", conversation: other } as const;
+	const late = { id: "n902", kind: "question", conversation: current } as const;
+	const ordinary: readonly TeamOrdinaryNeedEvidence[] = [
+		{ ...late, createdAt: at + 65 }, { ...boundary, createdAt: at + 59 }, { ...approval, createdAt: at },
+	];
+	const checkIn = async (tx: Tx, want: readonly TeamNeedRow[], more: number) => {
+		const cards = await personOnlyStateCardsIn(tx, current);
+		assert.deepEqual(projectTeamNeeds(ordinary, cards, "lead"), want, "only closed rows, in joint order before the cut");
+		const shown = want.slice(0, 30).map(({ id, kind, conversation }) =>
+			conversation === undefined ? `${id} (${kind})` : `${id} (${kind}), conversation ${conversation}`);
+		assert.equal(formatTeamNeeds(ordinary, cards, "lead"), `Under Needs you: ${shown.join("; ")}${more ? `; and ${more} more` : ""}.`);
+	};
+	await commit(async (tx) => {
+		const absent = await personOnlyStateCardsIn(tx, current);
+		assert.deepEqual(absent, [], "a proved lead with no Needs document has no cards");
+		assert.equal(formatTeamNeeds([], absent, "lead"), "Under Needs you: none.");
+		await checkIn(tx, [approval, boundary, late], 0);
+		assert.equal(await tx.hasDoc(Needs), false, "reading the absent store did not create it");
+		const unknown = await personOnlyStateCardsIn(tx, earlier);
+		assert.equal(unknown, undefined, "the earlier lead is not a proved recipient");
+		assert.equal(formatTeamNeeds([], unknown, "lead"), undefined, "unknown is not none");
+	});
+
+	// Seed retained cards and their private origins without registering or activating a card owner. The display
+	// conversation and payload deliberately disagree with the origin; neither is evidence or part of the result.
+	const childOrigin: CardOrigin = { projectId, team: otherTeam, by: { person: true } };
+	const seed = async (tx: Tx, kind: string, createdAt: number, origin?: CardOrigin) => {
+		const doc = await needsIn(tx);
+		const id = `n${doc.next++}`;
+		const record = { id, kind, projectId, conversationId: root, callId: null, createdAt, data: { text: "Private card words", team } } as never;
+		if (doc.registeredItems === undefined) doc.registeredItems = { [id]: record };
+		else doc.registeredItems[id] = record;
+		if (origin !== undefined) {
+			if (doc.origins === undefined) doc.origins = { [id]: { card: origin } };
+			else doc.origins[id] = { card: origin };
+		}
+		return { id, kind };
+	};
+	const { bulk, first } = await commit(async (tx) => {
+		const bulk = [];
+		for (let i = 0; i < 30; i++) bulk.push(await seed(tx, "teamSettings", at + 4 + 2 * i, childOrigin));
+		const first = await seed(tx, "teamLead", at, childOrigin);
+		return { bulk, first };
+	});
+	// The approval ties with the late-inserted card. The next ordinary decision is just outside the combined cap.
+	const want = [approval, first, ...bulk.slice(0, 28), boundary, ...bulk.slice(28), late];
+	await commit((tx) => checkIn(tx, want, 4));
+	await commit(async (tx) => {
+		for (let i = 0; i < 30; i++) await seed(tx, "teamRule", at - 100 + i, { ...childOrigin, team });
+		await seed(tx, "teamLead", at - 3, { ...childOrigin, by: { agentId: lead, conversationId: current } });
+		await seed(tx, "teamSettings", at - 2);
+		await checkIn(tx, want, 4);
+	});
+	await commit((tx) => checkIn(tx, want, 4));
+
+	const receiver = { watcherConversation: current };
+	const watcherText = `Under Needs you: 42 (approval), conversation ${current}; n902 (question), conversation ${current}.`;
+	await commit(async (tx) => {
+		const cards = await personOnlyStateCardsIn(tx, current);
+		assert.equal(formatTeamNeeds(ordinary, cards, receiver), watcherText, "no card or other conversation affects watcher order or count");
+		try {
+			watcher = team;
+			const unknown = await personOnlyStateCardsIn(tx, current);
+			assert.equal(unknown, undefined, "the real card read cannot prove a watcher");
+			assert.equal(formatTeamNeeds(ordinary, unknown, receiver), watcherText, "the watcher's own ordinary rows need no card proof");
+		} finally { watcher = undefined; }
+	});
+
+	const withoutFirst = [approval, ...want.slice(2)];
+	const withdrawIn = async (tx: Tx) => {
+		assert.equal((await withdrawNeed(tx, first.id))?.id, first.id);
+		await checkIn(tx, withoutFirst, 3); // The ordinary decision now makes the cut in the same transaction.
+	};
+	await assert.rejects(commit(async (tx) => {
+		await withdrawIn(tx);
+		throw new Error("roll back withdrawal");
+	}), { message: "roll back withdrawal" });
+	await commit((tx) => checkIn(tx, want, 4));
+	await assert.rejects(commit(async (tx) => {
+		(await needsIn(tx)).registeredItems = "damaged" as never;
+		const unknown = await personOnlyStateCardsIn(tx, current);
+		assert.equal(unknown, undefined, "the store is unreadable even for the proved lead");
+		assert.equal(projectTeamNeeds(ordinary, unknown, "lead"), undefined);
+		assert.equal(formatTeamNeeds(ordinary, unknown, "lead"), undefined, "no ordinary-only result from incomplete evidence");
+		assert.equal(formatTeamNeeds([], unknown, "lead"), undefined, "no false empty part either");
+		throw new Error("roll back damage");
+	}), { message: "roll back damage" });
+	await commit(withdrawIn);
+	await restart();
+	await commit((tx) => checkIn(tx, withoutFirst, 3));
+});
+step("SQLite card evidence joins ordinary Needs you before one cap, hiding private rows and following committed withdrawals");
 
 {
 	const cid = (id: number) => id as unknown as ConversationId;
