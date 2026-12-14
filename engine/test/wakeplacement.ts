@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
 import { setImmediate as turn, setTimeout as wait } from "node:timers/promises";
-import { ConversationIdle, ReadAfterWrite, type TaskId } from "@earendil-works/pi-durable";
+import { ConversationIdle, ReadAfterWrite, ROOT_CONVERSATION_ID, type TaskId } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { createModels } from "@earendil-works/pi-ai";
@@ -849,6 +849,344 @@ function deferred<T>() {
 	return { promise, resolve };
 }
 
+if (process.argv[2] === undefined || process.argv[2] === "placement live run identity") {
+	const home = mkdtempSync(join(tmpdir(), "pi2-placement-live-run-"));
+	let harness: Harness | undefined;
+	try {
+		const path = join(home, "session.sqlite");
+		type Place = NonNullable<HarnessSettings["placeInput"]>;
+		type Facts = Parameters<Place>[3]["liveRunFacts"];
+		let place: Place = async () => {};
+		const options = { registry: createRegistry(), models: createModels(), settings: { placeInput: (...args: Parameters<Place>) => place(...args) } };
+		const setup = harness = await Harness.open(await openNodeSqliteStorage(path), options, context);
+		const make = () => setup.createConversation({ ownership: { kind: "ownerless" } }, context);
+		const { id: receiving } = await make(), { id: target } = await make(), { id: empty } = await make(), { id: missing } = await make();
+		const [taskId, otherTask, first, second] = await setup.commit(async (tx) => {
+			const task = () => tx.createTask(teamTask, null, { ownership: { kind: "conversation" }, conversationId: target });
+			const submission = () => tx.createSubmission({ conversationId: target, type: "input", status: "queued" });
+			const ids = [await task(), await task(), (await submission()).id, (await submission()).id] as const;
+			const live = await tx.doc(LiveDoc, target);
+			live.run = { taskId: ids[0], inputs: [ids[2], ids[3]], turns: 3 };
+			live.generation = { attempt: 2, retry: { at: 123, error: "private retry text" } };
+			await tx.retireDoc(LiveDoc, missing);
+			return ids;
+		}, context);
+		await setup.close(context);
+		const storage = await openNodeSqliteStorage(path);
+		const h = harness = await Harness.open(storage, options, context);
+		const conv = (await h.conversation(receiving, context))!;
+		const address = (conversationId: ConversationId) => ({ kind: LiveDoc.definition.kind, scope: { kind: "conversation" as const, conversationId } });
+		const record = (id: ConversationId) => storage.findDocument(address(id), "current", context);
+		const targetRecord = (await record(target))!;
+		const input = (requestId: string) => ({ type: "input" as const, content: requestId, requestId });
+		const submit = async (label: string) => { await conv.submit(input(label), context); await conv.waitForIdle(context); };
+		const queue = (label: string) => h.commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, receiving);
+			live.compactions = [{ taskId: taskId as never, trigger: "manual", blocking: true, attempt: 1 }];
+			const id = await conv.submit(tx, { ...input(label), whenBusy: "steer" });
+			delete live.compactions;
+			return id;
+		}, context);
+		const expired = /Input placement has settled/;
+		const expected = { kind: "run", taskId, firstSubmissionId: first };
+		const noRun = { kind: "noRun" };
+		const absent = chat(Number.MAX_SAFE_INTEGER);
+		let placements = 0, escaped: Facts | undefined;
+		place = async (tx, id, _now, { liveRunFacts }) => {
+			assert.ok(!("liveRunFacts" in tx));
+			if (escaped !== undefined) await assert.rejects(escaped(target), expired);
+			await tx.appendEntry(id, { kind: "test.run-read", data: ++placements });
+			await assert.rejects(tx.conversation(target), ReadAfterWrite);
+			const mint = mock.method(storage, "mintId");
+			try {
+				const facts = await liveRunFacts(target);
+				assert.deepEqual(facts, expected);
+				assert.deepEqual(Reflect.ownKeys(facts!), ["kind", "taskId", "firstSubmissionId"]);
+				assert.ok(Object.isFrozen(facts));
+				assert.notEqual(await liveRunFacts(target), facts);
+				assert.deepEqual(await liveRunFacts(empty), noRun);
+				assert.equal(await liveRunFacts(missing), null, "existing conversation with a retired LiveDoc");
+				assert.equal(await liveRunFacts(absent), null, "no conversation or LiveDoc");
+				for (const invalid of [0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, String(id), null]) {
+					await assert.rejects(liveRunFacts(invalid as ConversationId), TypeError);
+				}
+				assert.equal(mint.mock.callCount(), 0, "reads do not allocate any identities");
+			} finally { mint.mock.restore(); }
+			escaped = liveRunFacts;
+		};
+		await submit("direct live identity");
+		assert.equal(placements, 1);
+		await assert.rejects(escaped!(target), expired);
+		await queue("queued live identity");
+		assert.equal(placements, 1, "enqueue does not get placement evidence");
+		await submit("drain live identity");
+		assert.equal(placements, 3);
+		assert.equal(await record(missing), undefined);
+		assert.equal(await record(absent), undefined);
+
+		const marker = "test.run-contradiction";
+		const markers = async () => (await conv.entries({ order: "ascending" }, 100, undefined, context)).items.filter(({ kind }) => kind === marker);
+		const contradiction = /live run facts at input placement were contradicted in the same commit/;
+		for (const change of ["create", "clear", "task", "first", "retire", "replace", "reobserve"] as const) {
+			const queried = change === "create" ? missing : target;
+			const draft = input(`contradicted live run ${change}`);
+			const queued = change === "task" ? await queue("queued before contradiction") : undefined;
+			let count = 0;
+			place = async (tx, id, _now, { liveRunFacts }) => {
+				assert.deepEqual(await liveRunFacts(queried), change === "create" ? null : expected);
+				await tx.appendEntry(id, { kind: marker, data: change });
+				if (queued !== undefined && ++count === 1) return;
+				if (change === "retire" || change === "replace") await tx.retireDoc(LiveDoc, queried);
+				if (change === "replace") (await tx.doc(LiveDoc, queried)).run = { taskId, inputs: [first], turns: 0 };
+				if (change === "create") await tx.doc(LiveDoc, queried);
+				if (change === "clear" || change === "reobserve") {
+					const live = await tx.doc(LiveDoc, queried);
+					delete live.run;
+					if (change === "reobserve") {
+						assert.deepEqual(await liveRunFacts(queried), noRun);
+						live.run = { taskId, inputs: [first], turns: 0 };
+					}
+				}
+				if (change === "task") (await tx.doc(LiveDoc, queried)).run!.taskId = otherTask;
+			};
+			const placing = change === "first" ? h.commit(async (tx) => {
+				await conv.submit(tx, draft);
+				(await tx.doc(LiveDoc, queried)).run!.inputs[0] = second; // After placement has closed.
+			}, context) : conv.submit(draft, context);
+			await assert.rejects(placing, contradiction);
+			assert.equal(await h.commit((tx) => tx.submissionByRequest(receiving, draft.requestId), context), undefined);
+			assert.deepEqual(await markers(), []);
+			assert.deepEqual(await record(target), targetRecord);
+			assert.equal(await record(missing), undefined);
+			if (queued !== undefined) {
+				assert.equal(count, 2, "a later placement contradicts the first placement in the same commit");
+				assert.deepEqual((await h.snapshot(InboxDoc, receiving, context))!.items.map(({ id }) => id), [queued]);
+			}
+			place = async (tx, _id, _now, { liveRunFacts }) => {
+				assert.deepEqual(await liveRunFacts(queried), change === "create" ? null : expected);
+				(await tx.doc(LiveDoc, target)).run!.turns++; // Outside the proof, so not a contradiction.
+			};
+			await conv.submit(draft, context);
+			await conv.waitForIdle(context);
+		}
+
+		// Hold the exact stored-incarnation read while this transaction stages a clear. Reopen for a cold lookup.
+		await h.close(context);
+		const cold = await openNodeSqliteStorage(path);
+		const restarted = harness = await Harness.open(cold, options, context);
+		const receivingAgain = (await restarted.conversation(receiving, context))!;
+		const entered = deferred<void>(), release = deferred<void>();
+		const document = cold.document.bind(cold);
+		let held = false;
+		const holdDocument = mock.method(cold, "document", async (...args: Parameters<typeof document>) => {
+			if (args[0] === targetRecord.id && !held) { held = true; entered.resolve(); await release.promise; }
+			return document(...args);
+		});
+		place = async (tx, _id, _now, { liveRunFacts }) => {
+			const reading = liveRunFacts(target);
+			try {
+				await Promise.race([entered.promise, reading.then(() => assert.fail("did not read the exact stored incarnation"))]);
+				delete (await tx.doc(LiveDoc, target)).run;
+			} finally { release.resolve(); }
+			assert.deepEqual(await reading, noRun, "the clear staged during the read supersedes the stored run");
+		};
+		try { await receivingAgain.submit(input("clear during cold read"), context); await receivingAgain.waitForIdle(context); }
+		finally { release.resolve(); holdDocument.mock.restore(); }
+
+		place = async (tx, _id, _now, { liveRunFacts }) => {
+			const minting = deferred<void>(), allowMint = deferred<void>();
+			const mint = cold.mintId.bind(cold);
+			const holdMint = mock.method(cold, "mintId", async () => { minting.resolve(); await allowMint.promise; return mint(); }, { times: 1 });
+			const acquiring = tx.doc(LiveDoc, missing);
+			try {
+				await minting.promise;
+				const reading = liveRunFacts(missing);
+				const retiring = tx.retireDoc(LiveDoc, missing);
+				const replacement = await tx.doc(LiveDoc, missing);
+				replacement.run = { taskId: otherTask, inputs: [], turns: 0, afterRun: {} };
+				allowMint.resolve();
+				await retiring;
+				assert.deepEqual(await reading, { kind: "run", taskId: otherTask, firstSubmissionId: null }, "follow the replacement, not the pending retired draft");
+				await tx.retireDoc(LiveDoc, target);
+				assert.equal(await liveRunFacts(target), null, "a staged retirement is not a no-run document");
+				(await tx.doc(LiveDoc, empty)).run = { taskId: 0 as TaskId, inputs: [first], turns: 0 };
+				assert.equal(await liveRunFacts(empty), undefined, "an unprovable identity is not evidence of absence");
+				delete (await tx.doc(LiveDoc, empty)).run;
+			} finally { allowMint.resolve(); holdMint.mock.restore(); await acquiring; }
+		};
+		await receivingAgain.submit(input("replace pending acquisition"), context);
+		await receivingAgain.waitForIdle(context);
+
+		const lookupEntered = deferred<void>(), allowRead = deferred<void>();
+		const find = cold.findDocument.bind(cold);
+		const holdFind = mock.method(cold, "findDocument", async (...args: Parameters<typeof find>) => {
+			if (args[0].scope.kind === "conversation" && args[0].scope.conversationId === absent) {
+				lookupEntered.resolve(); await allowRead.promise;
+			}
+			return find(...args);
+		});
+		const leaving = deferred<void>();
+		let pending: ReturnType<Facts> | undefined;
+		place = async (_tx, _id, _now, { liveRunFacts }) => {
+			pending = liveRunFacts(absent);
+			await Promise.race([lookupEntered.promise, pending.then(() => assert.fail("did not reach the held lookup"))]);
+			escaped = liveRunFacts;
+			leaving.resolve();
+		};
+		let settled = false;
+		const rejected = assert.rejects(receivingAgain.submit(input("unfinished live lookup"), context), /settled before its pending lookups/)
+			.finally(() => { settled = true; });
+		try {
+			await Promise.race([leaving.promise, rejected.then(() => assert.fail("placement did not reach the held read"))]);
+			await turn();
+			await assert.rejects(escaped!(target), expired);
+			assert.equal(settled, false, "transaction settlement drains the outstanding lookup");
+		} finally { allowRead.resolve(); await rejected; holdFind.mock.restore(); }
+		await assert.rejects(pending!, expired);
+		console.log("ok  placement live run identity");
+	} finally {
+		mock.restoreAll();
+		try { await harness?.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
+	}
+}
+
+for (const change of ["cold creation", "warmed replacement", "warmed clear"] as const) {
+	const name = `placement live run facts wait for publication (${change})`;
+	if (process.argv[2] !== undefined && process.argv[2] !== name) continue;
+	const home = mkdtempSync(join(tmpdir(), "pi2-placement-run-publication-"));
+	let harness: Harness | undefined;
+	try {
+		const path = join(home, "session.sqlite");
+		const cold = change === "cold creation";
+		const ownership = { kind: "ownerless" } as const;
+		let placeInput: NonNullable<HarnessSettings["placeInput"]>;
+		const options = { registry: createRegistry(), models: createModels(), settings: {
+			documentRetentionMs: Infinity, placeInput: (...args: Parameters<typeof placeInput>) => placeInput(...args),
+		} };
+		const setup = harness = await Harness.open(await openNodeSqliteStorage(path), options, context);
+		const { id: receiving } = await setup.createConversation({ ownership }, context);
+		const { id: target } = await setup.createConversation({ ownership }, context);
+		const { id: empty } = await setup.createConversation({ ownership }, context);
+		const { id: missing } = await setup.createConversation({ ownership }, context);
+		const [before, next] = await setup.commit(async (tx) => {
+			const run = async () => ({
+				taskId: await tx.createTask(teamTask, null, { ownership: { kind: "conversation" }, conversationId: target }),
+				inputs: [(await tx.createSubmission({ conversationId: target, type: "input", status: "queued" })).id], turns: 0,
+			});
+			const old = await run(), replacement = await run();
+			await tx.retireDoc(LiveDoc, missing);
+			if (cold) await tx.retireDoc(LiveDoc, target);
+			else (await tx.doc(LiveDoc, target)).run = old;
+			return [old, replacement];
+		}, context);
+		await setup.close(context);
+		const storage = await openNodeSqliteStorage(path);
+		const h = harness = await Harness.open(storage, options, context);
+		const conv = (await h.conversation(receiving, context))!;
+		const liveRecord = (conversationId: ConversationId) => storage.findDocument({
+			kind: LiveDoc.definition.kind, scope: { kind: "conversation", conversationId },
+		}, "current", context);
+		const original = await liveRecord(target);
+		if (cold) assert.equal(original, undefined, "the reopened target has no LiveDoc");
+		else assert.deepEqual((await h.snapshot(LiveDoc, target, context))?.run, before, "warm the Session with the old run");
+
+		const adoptedRun = change === "warmed clear" ? undefined : next;
+		const expected = adoptedRun === undefined ? { kind: "noRun" }
+			: { kind: "run", taskId: adoptedRun.taskId, firstSubmissionId: adoptedRun.inputs[0] };
+		const stored = deferred<void>(), release = deferred<void>(), unrelated = deferred<void>();
+		const rollback = new Error("roll back placement after live run proof");
+		const hookKind = "test.placement-published-live-run";
+		let published = false, matchingSettled = false, failPlacement = true;
+		placeInput = async (tx, id, _now, { liveRunFacts }) => {
+			const mint = mock.method(storage, "mintId");
+			let facts;
+			try {
+				const matching = liveRunFacts(target).finally(() => { matchingSettled = true; });
+				[facts] = await Promise.all([matching, (async () => {
+					assert.deepEqual(await liveRunFacts(empty), { kind: "noRun" });
+					assert.equal(await liveRunFacts(missing), null, "an unrelated retired LiveDoc stays absent");
+					unrelated.resolve(); // Inside placement; this input has not reached the writer yet.
+				})()]);
+				assert.equal(mint.mock.callCount(), 0, "neither the matching nor the unrelated reads mint a document");
+			} finally { mint.mock.restore(); }
+			assert.ok(published, "the matching lookup must see Session adoption, not just SQLite's commit");
+			assert.deepEqual<unknown>(facts, expected, "the proof is the exact adopted run identity or its clear");
+			assert.ok(facts);
+			await tx.appendEntry(id, { kind: hookKind, data: facts });
+			await assert.rejects(tx.conversation(target), ReadAfterWrite);
+			await assert.rejects(tx.task(next.taskId), ReadAfterWrite);
+			if (failPlacement) throw rollback;
+		};
+		const isTarget = ({ kind, scope }: Pick<NonNullable<typeof original>, "kind" | "scope">) => kind === LiveDoc.definition.kind &&
+			scope.kind === "conversation" && scope.conversationId === target;
+		const observation = h.observeCommits({ advance: ({ changes }) => {
+			if (changes.some((entry) => entry.type === "document" && entry.kind === "change" && isTarget(entry.record))) published = true;
+		}, end() {} });
+		const persist = storage.commit.bind(storage);
+		mock.method(storage, "commit", async (...args: Parameters<typeof persist>) => {
+			const result = await persist(...args);
+			if (args[0].some((batch) => batch.some((write) =>
+				(write.type === "document.create" && isTarget(write.record)) ||
+				(write.type === "document.change" && write.id === original?.id)))) {
+				// SQLite has committed; only the Session writer's adoption of this address is held.
+				stored.resolve();
+				await release.promise;
+			}
+			return result;
+		});
+		const earlier = h.commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, target);
+			if (adoptedRun === undefined) delete live.run;
+			else live.run = adoptedRun;
+		}, context);
+		const clock = new AbortController();
+		const deadline = wait(10 * 60_000, undefined, { signal: clock.signal }).then(() => assert.fail(`did not reach the ${change} publication checkpoint`));
+		let placing: Promise<void> | undefined;
+		const input = { type: "input", content: name, requestId: "probe-live-run-publication" } as const;
+		const entries = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items;
+		try {
+			await Promise.race([stored.promise, deadline, earlier.then(() => assert.fail("LiveDoc update did not stop before adoption"))]);
+			const record = await liveRecord(target);
+			assert.ok(record, "the LiveDoc already exists in SQLite");
+			const durable = await storage.document(record.id, "current", context);
+			assert.ok(durable);
+			assert.deepEqual(durable.value.run, adoptedRun, "SQLite already has the replacement identity or clear");
+			if (!cold) assert.deepEqual(await Promise.race([h.snapshot(LiveDoc, target, context), deadline]).then((live) => live?.run),
+				before, "the Session still has the old cached run while SQLite has the new value");
+
+			const rejected = placing = assert.rejects(conv.submit(input, context), (error) => error === rollback);
+			await Promise.race([unrelated.promise, deadline, rejected.then(() => assert.fail("placement ended before the unrelated reads"))]);
+			await turn(); // Drain continuations of any unblocked SQLite or cached read, not a timed wait for publication.
+			assert.equal(published, false);
+			assert.equal(matchingSettled, false, "only the lookup of the matching LiveDoc waits for adoption");
+			release.resolve();
+			await Promise.race([Promise.all([earlier, rejected]), deadline]);
+			assert.deepEqual(await storage.document(record.id, "current", context), durable, "placement rollback leaves the adopted write intact");
+			assert.equal(await h.commit((tx) => tx.submissionByRequest(receiving, input.requestId), context), undefined);
+			assert.deepEqual(await entries(), [], "neither the hook entry nor the input survived rollback");
+
+			failPlacement = false;
+			const retried = await conv.submit(input, context);
+			await conv.waitForIdle(context);
+			assert.equal((await h.commit((tx) => tx.submissionByRequest(receiving, input.requestId), context))?.id, retried.id);
+			assert.deepEqual((await entries()).filter(({ kind }) => kind === hookKind).map(({ data }) => data), [expected]);
+			assert.equal((await liveRecord(target))?.id, record.id, "placement did not replace the adopted LiveDoc");
+			assert.equal(await liveRecord(missing), undefined, "neither attempt created the unrelated missing LiveDoc");
+		} finally {
+			clock.abort();
+			release.resolve();
+			await Promise.allSettled([earlier, placing]);
+			observation.detach();
+		}
+		console.log(`ok  ${name}`);
+	} finally {
+		mock.restoreAll();
+		try { await harness?.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
+	}
+}
+
 {
 	type Exists = Parameters<NonNullable<HarnessSettings["placeInput"]>>[3]["conversationExists"];
 	const expired = /Input placement has settled/;
@@ -880,7 +1218,7 @@ function deferred<T>() {
 		await assert.rejects(escaped!(absent), expired);
 	}, "placement conversation existence and invocation lifetime", { placeInput: async (tx, id, _now, placement) => {
 		const { conversationExists } = placement;
-		assert.deepEqual(Reflect.ownKeys(placement), ["conversationExists", "taskFacts"]);
+		assert.deepEqual(Reflect.ownKeys(placement), ["conversationExists", "taskFacts", "liveRunFacts"]);
 		assert.ok(!("conversationExists" in tx));
 		if (escaped !== undefined) await assert.rejects(escaped(id), expired, "the previous callback has closed even in this transaction");
 		calls.push([await conversationExists(other), await conversationExists(absent)]);
@@ -987,6 +1325,80 @@ function deferred<T>() {
 			try { await harness?.close(context); }
 			finally { rmSync(home, { recursive: true, force: true }); }
 		}
+	}
+}
+
+for (const kind of ["reserved root", "fork"] as const) {
+	const name = `placement conversation existence overlaps ${kind} creation`;
+	if (process.argv[2] !== undefined && process.argv[2] !== name) continue;
+	const home = mkdtempSync(join(tmpdir(), "pi2-placement-root-fork-"));
+	let harness: Harness | undefined;
+	try {
+		const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
+		let placeInput: NonNullable<HarnessSettings["placeInput"]>;
+		const h = harness = await Harness.open(storage, {
+			registry: createRegistry(), models: createModels(), settings: { placeInput: (...args) => placeInput(...args) },
+		}, context);
+		const ownership = { kind: "ownerless" } as const;
+		const conv = await h.createConversation({ ownership }, context);
+		const at = kind === "fork" ? (await h.commit((tx) => tx.appendEntry(conv.id, { kind: "test.fork-point", data: "parent history" }), context)).id : undefined;
+		// Harness.root opens its own commit. Its typed Transaction bootstrap method is the same path inside this commit.
+		const create = (tx: Tx) => at === undefined
+			? (tx as Tx & Pick<Transaction, "createRootConversation">).createRootConversation()
+			: tx.forkConversation(conv.id, at, { ownership });
+		// Locked Node SQLite allocates consecutive ids. Probe the next mint without substituting an id or writing a row.
+		const nextTarget = async () => at === undefined ? ROOT_CONVERSATION_ID : chat(Number(await storage.mintId()) + 1);
+		const absent = chat(Number.MAX_SAFE_INTEGER);
+		const input = (requestId: string) => ({ type: "input" as const, content: requestId, requestId });
+		const entries = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items;
+
+		const before = await entries();
+		const contradicted = input("contradicted miss");
+		let target: ConversationId;
+		const createAtTarget = async (tx: Tx) => assert.equal((await create(tx)).id, target, "the later creation must name the exact miss");
+		placeInput = async (tx, id, _now, { conversationExists }) => {
+			await tx.appendEntry(id, { kind: "test.creation-miss", data: kind });
+			target = await nextTarget();
+			assert.equal(await conversationExists(target), false, "there is a committed miss before creation begins");
+			// A fork mints its id; create before input placement itself mints entries, the submission and the run.
+			if (at !== undefined) await createAtTarget(tx);
+		};
+		await assert.rejects(h.commit(async (tx) => {
+			await conv.submit(tx, contradicted);
+			if (at === undefined) await createAtTarget(tx); // The reserved id is known even after the placement hook expires.
+		}, context), /was found absent at input placement but created in the same commit/);
+		assert.equal(await storage.conversation(target!, context), undefined, "the contradicted creation did not reach SQLite");
+		assert.equal(await h.commit((tx) => tx.submissionByRequest(conv.id, contradicted.requestId), context), undefined);
+		assert.deepEqual(await entries(), before, "neither the hook's entry nor the input survived");
+
+		placeInput = async (tx, id, _now, { conversationExists }) => {
+			target = await nextTarget();
+			const reading = conversationExists(target);
+			const creating = create(tx);
+			const earlyOther = conversationExists(id);
+			try {
+				assert.equal(await conversationExists(target), undefined, "a lookup started during creation has no proof");
+				assert.equal(await earlyOther, at === undefined ? true : undefined, "only the reserved root id is known as soon as creation starts");
+				assert.equal(await reading, undefined, "a point read started before creation must recheck for overlap");
+				assert.equal(await conversationExists(id), true, "the known creation id does not obscure unrelated presence");
+				assert.equal(await conversationExists(absent), false, "the known creation id does not obscure unrelated absence");
+				assert.equal((await creating).id, target, "the overlap must name the exact creation");
+				assert.equal(await conversationExists(target), undefined, "a fully staged creation is not published presence or absence");
+			} finally { await Promise.allSettled([reading, creating, earlyOther]); }
+		};
+		await conv.submit(input("overlapping creation"), context);
+		await conv.waitForIdle(context);
+		assert.deepEqual(await storage.conversation(target!, context), at === undefined
+			? { id: ROOT_CONVERSATION_ID } : { id: target!, parent: { conversationId: conv.id, at } });
+		placeInput = async (_tx, _id, _now, { conversationExists }) => {
+			assert.equal(await conversationExists(target), true, "the next placement can prove published presence");
+		};
+		await conv.submit(input("published creation"), context);
+		await conv.waitForIdle(context);
+		console.log(`ok  ${name}`);
+	} finally {
+		try { await harness?.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
 	}
 }
 
