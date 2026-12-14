@@ -62,6 +62,11 @@ function authorOf(actor: WorkAttribution | undefined): WorkEvent["author"] {
 	return actor?.outside === true ? "outside" : "unknown";
 }
 
+// The binding scopes the keys. Frame the row kind, number and opaque label id separately.
+function workLabelKey(kind: WorkItemKind, number: number, id: string): string {
+	return JSON.stringify([kind, number, id]);
+}
+
 function compareWorkRows(spec: WorkWakeSpec, rows: readonly WorkObservation[], prior: { labels: readonly string[] } | undefined,
 	markOpened: (kind: WorkItemKind, number: number) => boolean) {
 	const previousLabels = new Set(prior?.labels);
@@ -73,8 +78,7 @@ function compareWorkRows(spec: WorkWakeSpec, rows: readonly WorkObservation[], p
 		if (markOpened(kind, number) && prior && selected.has(openedKind))
 			events.push({ kind: openedKind, list: spec.list, number, author: authorOf(opener) });
 		for (const { id, actor } of rowLabels ?? []) {
-			// The binding scopes the keys. Frame the row kind, number and opaque label id separately.
-			const labelKey = JSON.stringify([kind, number, id]);
+			const labelKey = workLabelKey(kind, number, id);
 			if (prior && !previousLabels.has(labelKey) && !labels.has(labelKey) && selected.has("labelAdded"))
 				events.push({ kind: "labelAdded", list: spec.list, number, author: authorOf(actor) });
 			labels.add(labelKey);
@@ -130,13 +134,23 @@ function readIndexedWorkSeen(input: unknown): IndexedWorkSeen | undefined {
 	if (!isDataPair(opened) || !isDataArray(labelKeys)) return undefined;
 	const issue = readRanges(ownValue(opened, "issue")), pull = readRanges(ownValue(opened, "pull"));
 	if (!issue || !pull) return undefined;
-	const labels: string[] = [];
+	const history = { issue, pull };
+	const labels = new Set<string>();
 	for (let index = 0; index < labelKeys.length; index++) {
 		const key = ownValue(labelKeys, index);
-		if (typeof key !== "string") return undefined;
-		labels.push(key);
+		if (typeof key !== "string" || labels.has(key)) return undefined;
+		let decoded: unknown;
+		try { decoded = JSON.parse(key); } catch { return undefined; }
+		if (!Array.isArray(decoded) || decoded.length !== 3) return undefined;
+		const [kind, number, id]: unknown[] = decoded;
+		if ((kind !== "issue" && kind !== "pull") || !isWorkNumber(number) || typeof id !== "string") return undefined;
+		// A noncanonical spelling would compare as absent. Refuse it rather than changing the evidence.
+		if (key !== workLabelKey(kind, number, id)) return undefined;
+		// The writer records every labelled row in opened history in the same update.
+		if (!containsNumber(history[kind], number)) return undefined;
+		labels.add(key);
 	}
-	return { opened: { issue, pull }, labels };
+	return { opened: history, labels: [...labels] };
 }
 
 function containsNumber(ranges: readonly WorkNumberRange[], number: number): boolean {

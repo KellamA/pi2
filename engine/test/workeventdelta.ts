@@ -230,6 +230,32 @@ test("indexed diff keeps the legacy label comparison, attribution and ordering",
 	}
 });
 
+test("indexed label history preserves opaque ids exactly", () => {
+	const id = '  node:["L"],\\雪  ';
+	const first = readIndexed([{ ...issue(1), labels: [{ id }] }, { ...pull(1), labels: [{ id }] }]);
+	assert.deepEqual(first.seen.labels, [JSON.stringify(["issue", 1, id]), JSON.stringify(["pull", 1, id])]);
+	const stored: IndexedWorkSeen = JSON.parse(JSON.stringify(first.seen));
+	assert.deepEqual(readIndexed([{ ...issue(1), labels: [{ id }] }, { ...pull(1), labels: [{ id }] }], stored), first);
+	const changed = readIndexed([{ ...issue(1), labels: [{ id: id.trim() }] }], stored);
+	assert.deepEqual(changed.events, [event("labelAdded", 1)], "spaces inside the id are part of its identity");
+});
+
+test("indexed diff refuses malformed label keys instead of consuming the observation", () => {
+	const snapshot: WorkSnapshot = { state: "complete", rows: [{ ...issue(1), labels: [{ id: "L" }] }] };
+	const key = '["issue",1,"L"]';
+	const opened: IndexedWorkSeen["opened"] = { issue: [[1, 1]], pull: [] };
+	for (const bad of [
+		"not JSON", "null", '{"kind":"issue","number":1,"id":"L"}',
+		'["issue",1]', '["issue",1,"L",null]', '["comment",1,"L"]', '["issue","1","L"]',
+		'["issue",0,"L"]', '["issue",-1,"L"]', '["issue",1.5,"L"]', '["issue",9007199254740992,"L"]',
+		'["issue",1,5]', '["issue",1,null]', '["issue",1,{}]',
+		`${key} `, '["issue", 1,"L"]', '["issue",1e0,"L"]', '["issue",1,"\\u004c"]',
+		'["pull",1,"L"]', '["issue",2,"L"]',
+	]) assert.equal(diffWorkSnapshotIndexed(spec, snapshot, { opened, labels: [key, bad] }), undefined, bad);
+	assert.equal(diffWorkSnapshotIndexed(spec, snapshot, { opened, labels: [key, key] }), undefined, "duplicate key");
+	assert.deepEqual(readIndexed(snapshot.rows, { opened, labels: [key] }).events, []);
+});
+
 test("indexed diff refuses invalid observations and leaves partial or failed evidence alone", () => {
 	const prior = readIndexed([issue(2)]).seen;
 	for (const state of ["partial", "failed"] as const) {

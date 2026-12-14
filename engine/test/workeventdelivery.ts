@@ -15,7 +15,7 @@ import { Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
 import { arrivedIn, arriveIn, WAKE_ENTRY, wakeMarker, wakes, Wakes } from "../src/wakes.ts";
 import { createWakeRunner, finishRunIn, type RunTicket } from "../src/wakeupruns.ts";
-import { saveWakeup } from "../src/wakeuprequests.ts";
+import { saveWakeup, turnOffWakeup } from "../src/wakeuprequests.ts";
 import { defineWakeKind, disallowWakeups, saveWakeupIn, shownOf, wakeKind, Wakeups, type WakeDraft, type WakeUp } from "../src/wakeups.ts";
 import type { WorkSnapshot } from "../src/workeventdelta.ts";
 import { registerWorkWakeKind, type WorkWakeSource } from "../src/workevents.ts";
@@ -224,7 +224,7 @@ const workMarker = (wake: WakeUp) => ({ kind: "wakeup", ref: wake.id, label: "wo
 const issue = (number: number) => ({ kind: "issue" as const, number, title: "PRIVATE_ISSUE", body: "PRIVATE_BODY" });
 const openedLine = (number: number) => `Item opened: ${list} #${number} (from unknown).`;
 
-test("50 committed work arrivals turn the wake-up off and still drain in order after restart", () => fixture(async (f) => {
+async function fillWorkCeiling(f: Awaited<ReturnType<typeof setup>>) {
 	const wake = await f.save();
 	await f.dispatch(await f.reserve(wake)); // Establish the quiet baseline; leave placement offline while the queue fills.
 	const numbers = Array.from({ length: 50 }, (_, i) => 50 - i);
@@ -246,10 +246,13 @@ test("50 committed work arrivals turn the wake-up off and still drain in order a
 	assert.equal(stopped.nextRunAt, null);
 	assert.equal(stopped.offBecause, "50 work-list wakes are waiting: this wake-up was turned off until they are given.");
 	assert.deepEqual(stopped.allowed, wake.allowed, "the ceiling does not revoke the waiting arrivals' approval");
-	const reads = f.launches;
 	assert.deepEqual(await f.runner.reserve(wake), { ok: false, why: "off" }, "no 51st arrival can run");
 	assert.deepEqual(await f.wakeEntries(), []);
+	return { wake, numbers, keys, queued, stopped, reads: f.launches };
+}
 
+test("50 committed work arrivals turn the wake-up off and still drain in order after restart", () => fixture(async (f) => {
+	const { wake, numbers, keys, queued, reads } = await fillWorkCeiling(f);
 	await f.reopen();
 	assert.deepEqual(await f.queue(), queued);
 	await f.boot();
@@ -263,6 +266,34 @@ test("50 committed work arrivals turn the wake-up off and still drain in order a
 	assert.deepEqual(await f.queue(), []);
 	assert.equal(f.launches, reads, "reopened placement does not poll the list");
 	assert.doesNotMatch(JSON.stringify([queued, f.published, f.logs, placed]), /PRIVATE_/);
+	await (await f.read().conversation(chat(f.id), context))!.abort(context);
+}));
+
+test("wakeups.turnOff revokes an already-off work wake at the 50-batch ceiling", () => fixture(async (f) => {
+	const { wake, stopped, reads } = await fillWorkCeiling(f);
+	const history = await f.read().snapshot(CheckSeen, context);
+	const other = { key: "background:unrelated", kind: "background", ref: "unrelated", label: "background command", ended: "exited", text: "Unrelated result.", at } as const;
+	await f.commit((tx) => arriveIn(tx, f.id, other));
+	assert.deepEqual(await turnOffWakeup({ changeAndCancel: f.runner.changeAndCancel, putCardIn: () => assert.fail("turning off needs no card") },
+		{ provePerson: () => true }, { id: wake.id }), {});
+	const off = await f.row(wake);
+	assert.equal(off.on, false);
+	assert.equal(off.allowed, null);
+	assert.equal(off.nextRunAt, null);
+	assert.equal(off.revision, stopped.revision + 1);
+	assert.equal(off.generation, stopped.generation + 1);
+	assert.deepEqual(await f.queue(), [other], "explicit turn-off drops all 50 work batches, not unrelated arrivals");
+
+	await f.reopen();
+	assert.deepEqual(await f.row(wake), off);
+	assert.deepEqual(await f.queue(), [other]);
+	await f.boot();
+	const placed = (await until(() => f.entry(other.key), Boolean, "placement still gives the unrelated arrival"))!;
+	assert.deepEqual(await f.wakeEntries(), [placed]);
+	assert.equal(placed.model?.[0]?.content, head + other.text);
+	assert.deepEqual(await f.queue(), []);
+	assert.deepEqual(await f.read().snapshot(CheckSeen, context), history);
+	assert.equal(f.launches, reads);
 	await (await f.read().conversation(chat(f.id), context))!.abort(context);
 }));
 
@@ -447,6 +478,28 @@ test("Start fresh moves only the held committed work arrival, without resetting 
 	assert.equal((await f.read().snapshot(Teams, context))?.projects[projectId]?.teams[team]?.outsideTextIn, undefined);
 	assert.doesNotMatch(JSON.stringify([f.published, f.logs, oldEntry, placed]), /PRIVATE_|workEvents/);
 	await (await f.read().conversation(chat(fresh), context))!.abort(context);
+}));
+
+test("a noncanonical label key in SQLite cannot enqueue a false label addition or replace history", () => fixture(async (f) => {
+	const wake = await f.save();
+	f.setObservation({ state: "complete", rows: [{ ...issue(1), labels: [{ id: "L" }] }] });
+	await f.dispatch(await f.reserve(wake));
+	assert.deepEqual(await f.seen(wake), { opened: { issue: [[1, 1]], pull: [] }, labels: ['["issue",1,"L"]'] });
+	assert.deepEqual(await f.queue(), [], "first complete poll is quiet");
+	await f.commit(async (tx) => {
+		const row = (await tx.doc(CheckSeen)).items[wake.id]!;
+		assert.equal(row.revision, wake.revision);
+		assert.equal(row.workBinding, wake.allowed!.binding);
+		row.workSeen!.labels[0] = '["issue",1,"L"] ';
+	});
+	await f.reopen();
+	const damaged = await f.read().snapshot(CheckSeen, context);
+	assert.deepEqual(damaged?.items[wake.id]?.workSeen?.labels, ['["issue",1,"L"] ']);
+	await f.dispatch(await f.reserve(wake));
+	assert.deepEqual({ history: await f.read().snapshot(CheckSeen, context), queue: await f.queue(), run: (await f.row(wake)).lastRun }, {
+		history: damaged, queue: [], run: { at, outcome: "failed", why: "The work list could not be read." },
+	});
+	assert.deepEqual(await f.wakeEntries(), []);
 }));
 
 test("unusable SQLite history cannot advance or enqueue a work wake", () => fixture(async (f) => {
