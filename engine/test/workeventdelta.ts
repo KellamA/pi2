@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-	diffWorkSnapshot, parseWorkWakeSpec, workEventLine,
-	type WorkEvent, type WorkEventKind, type WorkSeen, type WorkSnapshot, type WorkWakeSpec,
+	diffWorkSnapshot, diffWorkSnapshotIndexed, parseWorkWakeSpec, workEventLine,
+	type IndexedWorkSeen, type WorkEvent, type WorkEventKind, type WorkSeen, type WorkSnapshot, type WorkWakeSpec,
 } from "../src/workeventdelta.ts";
 
 const list = "gh:owner/repo";
@@ -15,6 +15,12 @@ const event = (kind: WorkEventKind, number: number, author: WorkEvent["author"] 
 function read(rows: readonly Row[], prior?: WorkSeen, wakeSpec = spec) {
 	const result = diffWorkSnapshot(wakeSpec, { state: "complete", rows }, prior);
 	assert.ok(result, "a complete read always supplies a baseline");
+	return result;
+}
+
+function readIndexed(rows: readonly Row[], prior?: IndexedWorkSeen, wakeSpec = spec) {
+	const result = diffWorkSnapshotIndexed(wakeSpec, { state: "complete", rows }, prior);
+	assert.ok(result, "a complete valid read supplies a baseline");
 	return result;
 }
 
@@ -148,4 +154,147 @@ test("exact fixed line, no source text", () => {
 	]);
 	assert.equal(workEventLine({ kind: "itemOpened", list: "local-list", number: 2, author: "agent" }),
 		"Item opened: local-list #2 (from agent).");
+});
+
+test("indexed dense history keeps earlier keys past the live snapshot bound", () => {
+	const first = readIndexed(Array.from({ length: 10_000 }, (_, i) => issue(i + 1)));
+	assert.deepEqual(first, { seen: { opened: { issue: [[1, 10_000]], pull: [] }, labels: [] }, events: [] });
+	const later = readIndexed([issue(1), issue(10_001)], first.seen);
+	assert.deepEqual(later.events, [event("itemOpened", 10_001)]);
+	assert.deepEqual(later.seen.opened, { issue: [[1, 10_001]], pull: [] });
+	assert.deepEqual(first.seen.opened.issue, [[1, 10_000]], "a diff leaves its input unchanged");
+
+	// A second full live window fits in the same one-range history, and new items still wake.
+	const next = readIndexed(Array.from({ length: 10_000 }, (_, i) => issue(i + 10_001)), later.seen);
+	assert.equal(next.events.length, 9_999);
+	assert.deepEqual(next.events[0], event("itemOpened", 10_002));
+	assert.deepEqual(next.events.at(-1), event("itemOpened", 20_000));
+	assert.deepEqual(next.seen.opened, { issue: [[1, 20_000]], pull: [] });
+
+	const restored: IndexedWorkSeen = JSON.parse(JSON.stringify(next.seen));
+	const closed = readIndexed([], restored);
+	const reopened = readIndexed([issue(2), issue(2), pull(2)], closed.seen);
+	assert.deepEqual(reopened.events, [event("pullOpened", 2)], "issue #2 stays seen, but says nothing about pull #2");
+	assert.deepEqual(reopened.seen.opened, { issue: [[1, 20_000]], pull: [[2, 2]] });
+	assert.deepEqual(readIndexed([pull(2), issue(2)], readIndexed([], reopened.seen).seen).events, []);
+});
+
+test("indexed history keeps holes and coalesces only overlapping or adjacent evidence", () => {
+	const first = readIndexed([issue(10), issue(2), issue(3), issue(5), issue(9), pull(4), pull(5)]);
+	assert.deepEqual(first.seen.opened, { issue: [[2, 3], [5, 5], [9, 10]], pull: [[4, 5]] });
+	const rows = [issue(8), issue(10), issue(4), issue(4), issue(1), issue(3), pull(3), pull(6)];
+	const next = readIndexed(rows, first.seen);
+	assert.deepEqual(next.events, [event("itemOpened", 8), event("itemOpened", 4), event("itemOpened", 1),
+		event("pullOpened", 3), event("pullOpened", 6)], "lower holes are first seen in observation order");
+	assert.deepEqual(next.seen.opened, { issue: [[1, 5], [8, 10]], pull: [[3, 6]] });
+	assert.deepEqual(readIndexed([issue(7), issue(6)], next.seen).seen.opened, { issue: [[1, 10]], pull: [[3, 6]] });
+});
+
+test("exact sparse history may use one range per key, even beyond 10000", () => {
+	const first = readIndexed(Array.from({ length: 10_000 }, (_, i) => issue(2 * i + 2)));
+	const next = readIndexed([issue(20_002), issue(20_004)], first.seen);
+	assert.equal(next.seen.opened.issue.length, 10_002);
+	assert.deepEqual(next.seen.opened.issue[0], [2, 2]);
+	assert.deepEqual(next.seen.opened.issue.at(-1), [20_004, 20_004]);
+	assert.deepEqual(readIndexed([issue(2), issue(3), issue(10_001), issue(20_004)], next.seen).events,
+		[event("itemOpened", 3), event("itemOpened", 10_001)]);
+});
+
+test("indexed history handles the maximum safe integer without expanding a range", () => {
+	const max = Number.MAX_SAFE_INTEGER;
+	const prior: IndexedWorkSeen = { opened: { issue: [[1, max - 2], [max, max]], pull: [[max, max]] }, labels: [] };
+	const next = readIndexed([issue(max), issue(1), issue(max - 1), pull(max - 1), issue(max - 2)], prior);
+	assert.deepEqual(next.events, [event("itemOpened", max - 1), event("pullOpened", max - 1)]);
+	assert.deepEqual(next.seen.opened, { issue: [[1, max]], pull: [[max - 1, max]] });
+	assert.deepEqual(readIndexed([issue(max), pull(max)], next.seen).events, []);
+});
+
+test("indexed diff keeps the legacy label comparison, attribution and ordering", () => {
+	let legacy: WorkSeen | undefined, indexed: IndexedWorkSeen | undefined;
+	const old = { id: 'node:"L1"', name: "before" };
+	const renamed = { ...old, name: "after", actor: { recorded: "agent" } as const };
+	const onlyLabels: WorkWakeSpec = { list, events: ["labelAdded"] };
+	const steps: { rows: Row[]; wakeSpec?: WorkWakeSpec }[] = [
+		{ rows: [{ ...issue(7), labels: [old] }, pull(7)] },
+		{ rows: [{ ...issue(7), labels: [renamed] }, pull(7)] },
+		{ rows: [issue(7), pull(7), issue(8)], wakeSpec: onlyLabels },
+		{ rows: [issue(8), { ...issue(7), labels: [renamed, renamed] }, { ...pull(7), labels: [renamed] },
+			{ ...pull(8), opener: { outside: true }, labels: [renamed] }] },
+	];
+	for (const { rows, wakeSpec } of steps) {
+		const expected = read(rows, legacy, wakeSpec), actual = readIndexed(rows, indexed, wakeSpec);
+		assert.deepEqual(actual.events, expected.events);
+		assert.deepEqual(actual.seen.labels, expected.seen.labels);
+		legacy = expected.seen;
+		indexed = actual.seen;
+	}
+});
+
+test("indexed label history preserves opaque ids exactly", () => {
+	const id = '  node:["L"],\\雪  ';
+	const first = readIndexed([{ ...issue(1), labels: [{ id }] }, { ...pull(1), labels: [{ id }] }]);
+	assert.deepEqual(first.seen.labels, [JSON.stringify(["issue", 1, id]), JSON.stringify(["pull", 1, id])]);
+	const stored: IndexedWorkSeen = JSON.parse(JSON.stringify(first.seen));
+	assert.deepEqual(readIndexed([{ ...issue(1), labels: [{ id }] }, { ...pull(1), labels: [{ id }] }], stored), first);
+	const changed = readIndexed([{ ...issue(1), labels: [{ id: id.trim() }] }], stored);
+	assert.deepEqual(changed.events, [event("labelAdded", 1)], "spaces inside the id are part of its identity");
+});
+
+test("indexed diff refuses malformed label keys instead of consuming the observation", () => {
+	const snapshot: WorkSnapshot = { state: "complete", rows: [{ ...issue(1), labels: [{ id: "L" }] }] };
+	const key = '["issue",1,"L"]';
+	const opened: IndexedWorkSeen["opened"] = { issue: [[1, 1]], pull: [] };
+	for (const bad of [
+		"not JSON", "null", '{"kind":"issue","number":1,"id":"L"}',
+		'["issue",1]', '["issue",1,"L",null]', '["comment",1,"L"]', '["issue","1","L"]',
+		'["issue",0,"L"]', '["issue",-1,"L"]', '["issue",1.5,"L"]', '["issue",9007199254740992,"L"]',
+		'["issue",1,5]', '["issue",1,null]', '["issue",1,{}]',
+		`${key} `, '["issue", 1,"L"]', '["issue",1e0,"L"]', '["issue",1,"\\u004c"]',
+		'["pull",1,"L"]', '["issue",2,"L"]',
+	]) assert.equal(diffWorkSnapshotIndexed(spec, snapshot, { opened, labels: [key, bad] }), undefined, bad);
+	assert.equal(diffWorkSnapshotIndexed(spec, snapshot, { opened, labels: [key, key] }), undefined, "duplicate key");
+	assert.deepEqual(readIndexed(snapshot.rows, { opened, labels: [key] }).events, []);
+});
+
+test("indexed diff refuses invalid observations and leaves partial or failed evidence alone", () => {
+	const prior = readIndexed([issue(2)]).seen;
+	for (const state of ["partial", "failed"] as const) {
+		const snapshot = { state, rows: [issue(3)] };
+		assert.equal(diffWorkSnapshotIndexed(spec, snapshot), undefined);
+		assert.equal(diffWorkSnapshotIndexed(spec, snapshot, prior), undefined);
+	}
+	for (const bad of [0, -1, 2.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "2", null]) {
+		assert.equal(diffWorkSnapshotIndexed(spec, { state: "complete", rows: [issue(3), issue(bad as number)] }, prior), undefined);
+	}
+	for (const bad of [null, { kind: "comment", number: 2 }, { kind: "pull" }]) {
+		assert.equal(diffWorkSnapshotIndexed(spec, { state: "complete", rows: [bad as Row] }, prior), undefined);
+	}
+	assert.deepEqual(readIndexed([issue(2), issue(3)], prior).events, [event("itemOpened", 3)]);
+});
+
+test("indexed diff rejects damaged history instead of silently rebaselining or filling holes", () => {
+	const snapshot: WorkSnapshot = { state: "complete", rows: [issue(3)] };
+	const validOpened = { issue: [[2, 2]], pull: [] };
+	for (const bad of [
+		null, {}, { opened: validOpened }, { labels: [], opened: ['["issue",2]'] },
+		{ labels: [], opened: { issue: [[2, 2]] } }, { labels: [], opened: { issue: [], comment: [] } },
+		{ labels: [], opened: { ...validOpened, comment: [] } },
+		{ labels: [], opened: { ...validOpened, pull: [[4, 5], [3, 3]] } },
+		{ labels: [null], opened: validOpened },
+		{ labels: [], get opened() { return assert.fail("ran history getter"); } },
+		new Proxy({ labels: [], opened: validOpened }, { ownKeys: () => assert.fail("inspected history proxy") }),
+	]) assert.equal(diffWorkSnapshotIndexed(spec, snapshot, bad as IndexedWorkSeen), undefined);
+
+	for (const issueRanges of [
+		null, {}, Array(2 ** 32 - 1), [[2]], [[2, 2, 2]], [[8, 7]], [[0, 2]], [[-1, 2]], [[1, 2.5]], [["1", 2]],
+		[[1, Infinity]], [[NaN, 4]], [[1, Number.MAX_SAFE_INTEGER + 1]], [[8, 9], [2, 3]],
+		[[2, 4], [2, 4]], [[2, 4], [4, 5]], [[2, 4], [5, 7]],
+		Object.assign([[2, 2]], { extra: true }), [[, 2]],
+		[Object.defineProperty([2, 2], 1, { get: () => assert.fail("ran endpoint getter") })],
+	]) {
+		const damaged: unknown = { labels: [], opened: { issue: issueRanges, pull: [] } };
+		assert.equal(diffWorkSnapshotIndexed(spec, snapshot, damaged as IndexedWorkSeen), undefined);
+	}
+	assert.deepEqual(readIndexed([issue(3)]).events, [], "only absence means first baseline");
+	assert.deepEqual(readIndexed([issue(3)], readIndexed([]).seen).events, [event("itemOpened", 3)]);
 });

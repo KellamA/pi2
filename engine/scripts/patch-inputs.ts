@@ -1,9 +1,11 @@
 // pi durable places every input through `appendInput`: the input that starts a run of an idle conversation, and a queued
 // message or a steer at a boundary. A project's orchestrator is told what changed in the project in front of each input
 // it is given (engine/src/orchestrator.ts, docs/projects.md 6.4), in the commit that places it, so the host is given a
-// hook there: `placeInput(tx, conversationId, now)`, a setting like `compaction.checkpoint`, carried from the settings
-// to every boundary. It may append entries; it must not read tables (`tx.entry`, `tx.scanEntries`…), which a commit
-// that has written cannot do. Without the setting nothing changes.
+// hook there: `placeInput(tx, conversationId, now, placement)`, a setting like `compaction.checkpoint`, carried from
+// the settings to every boundary. It may append entries; ordinary Tx table reads still cannot follow a table write.
+// Only this hook gets scoped point reads of published conversation existence and limited task facts (#1384), never a
+// record. Overlapping same-transaction staging gives no proof. Proofs must still hold at admission. Without the
+// setting there is no placement lookup.
 //
 // A run-bound steer (#1621, `boundToRun: true` on an input draft that steers when busy and is refused when idle) is for
 // the run that accepted it and for no other: that run may take it at a boundary within it, and when the run ends
@@ -11,10 +13,201 @@
 // the inbox, whatever `afterFailedRun` says, so it never starts a run or waits for the next one (a continue's too).
 // The run is named by its first input (`LiveRun.inputs[0]`), which a continue's run does not share. pi² opts in only
 // for a worker's answer given to the run that asked it (engine/src/wakes.ts, `steer`); every other input is as before.
-const dir = "node_modules/@earendil-works/pi-durable/dist/harness/";
-const patch = (file: string, why: string, find: string, replace: string) => ({ file: dir + file, why, find, replace });
+const durable = "node_modules/@earendil-works/pi-durable/dist/";
+const patch = (file: string, why: string, find: string, replace: string) => ({ file: durable + "harness/" + file, why, find, replace });
+const transaction = (why: string, find: string, replace: string) => ({ file: durable + "session/transaction.js", why, find, replace });
 
 export const INPUT_PATCHES = [
+	transaction(
+		"keep the placement capability private to one invocation (#1384)",
+		`const TABLE_JSON_COPY_OPTIONS = { omitUndefinedProperties: true };`,
+		`const TABLE_JSON_COPY_OPTIONS = { omitUndefinedProperties: true };
+// Internal to Harness placement, not on Tx. Installed by the class for access to its private state.
+export let withInputPlacement;`,
+	),
+	transaction(
+		"track placement proofs without changing ordinary table reads (#1384)",
+		`    constructor(host, context, scope = {}) {`,
+		`    #creatingConversations;
+    #placementMisses;
+    #creatingTasks = 0;
+    #placementTaskProofs;
+    #placementTaskConflict;
+    static {
+        withInputPlacement = async (tx, conversationId, now, placeInput) => {
+            let open = true;
+            const assertOpen = () => {
+                if (!open)
+                    throw new Error("Input placement has settled");
+                tx.#assertOpen();
+            };
+            assertOpen();
+            const pending = new Set();
+            const lookup = (read) => {
+                try {
+                    assertOpen();
+                    const operation = tx.#track(read());
+                    pending.add(operation);
+                    const settled = () => pending.delete(operation);
+                    operation.then(settled, settled);
+                    return operation;
+                }
+                catch (error) {
+                    return Promise.reject(error);
+                }
+            };
+            const placement = Object.freeze({
+                conversationExists: (id) => lookup(() => {
+                    if (!Number.isSafeInteger(id) || id <= 0)
+                        throw new TypeError("conversationExists() requires a positive safe-integer conversation ID");
+                    return tx.#placementConversationExists(id, assertOpen);
+                }),
+                taskFacts: (id) => lookup(() => {
+                    if (!Number.isSafeInteger(id) || id <= 0)
+                        throw new TypeError("taskFacts() requires a positive safe-integer task ID");
+                    return tx.#placementTaskFacts(id, assertOpen);
+                }),
+            });
+            try {
+                await placeInput(tx, conversationId, now, placement);
+                if (pending.size !== 0)
+                    throw new Error("Input placement settled before its pending lookups");
+            }
+            finally {
+                open = false;
+            }
+        };
+    }
+    #overlapsConversationCreation(id) {
+        if (this.#createdConversationIds.has(id))
+            return true;
+        for (const creation of this.#creatingConversations ?? EMPTY_OPERATIONS) {
+            if (creation.id === undefined || creation.id === id)
+                return true; // Until minting returns, we cannot prove the pending creation is for a different id.
+        }
+        return false;
+    }
+    async #placementConversationExists(id, assertOpen) {
+        if (this.#overlapsConversationCreation(id))
+            return undefined;
+        // GatedStorage touches only conversationKey(id), and waits for any earlier admitted writer to publish.
+        const found = (await this.#host.storage.conversation(id, this.#context)) !== undefined;
+        assertOpen();
+        if (this.#overlapsConversationCreation(id))
+            return undefined;
+        if (!found)
+            (this.#placementMisses ??= new Set()).add(id);
+        return found;
+    }
+    #overlapsTaskWrite(id) {
+        // A creation has no known id until mint returns; from then through staging there is no await.
+        return this.#creatingTasks !== 0 || this.#tasksById.get(id)?.write !== undefined;
+    }
+    async #placementTaskFacts(id, assertOpen) {
+        if (this.#overlapsTaskWrite(id))
+            return undefined;
+        // Only taskKey(id), publication-gated. Never consult the scheduler or the transaction's candidate.
+        const record = await this.#committedTask(id);
+        assertOpen();
+        if (this.#overlapsTaskWrite(id))
+            return undefined;
+        const facts = record === undefined ? null : Object.freeze({
+            id: record.id,
+            conversationId: record.conversationId,
+            status: record.state.status,
+            abortRequested: record.abortRequested,
+        });
+        (this.#placementTaskProofs ??= new Map()).set(id, facts);
+        return facts;
+    }
+    async #trackTaskCreation(stage) {
+        this.#creatingTasks++;
+        try {
+            return await stage();
+        }
+        finally {
+            this.#creatingTasks--;
+        }
+    }
+    #checkPlacementTaskWrite(record) {
+        const proof = this.#placementTaskProofs?.get(record.id);
+        if (proof === undefined)
+            return;
+        if (proof === null || proof.conversationId !== record.conversationId ||
+            proof.status !== record.state.status || proof.abortRequested !== record.abortRequested) {
+            // Remember even a contrary write superseded by a later one. Only settlement rejects the commit.
+            this.#placementTaskConflict ??= record.id;
+        }
+    }
+    constructor(host, context, scope = {}) {`,
+	),
+	transaction(
+		"notice same-transaction creation from mint through staging, including root and fork (#1384)",
+		`        const ownerTaskId = ownership.kind === "task" ? ownership.taskId : undefined;
+        const id = reservedId ?? (await this.#host.storage.mintId());
+        this.#assertOpen();`,
+		`        const ownerTaskId = ownership.kind === "task" ? ownership.taskId : undefined;
+        const creating = (this.#creatingConversations ??= new Set());
+        const creation = { id: reservedId };
+        creating.add(creation);
+        try {
+            creation.id ??= await this.#host.storage.mintId();
+            return await this.#stageMintedConversation(parent, ownerTaskId, creation.id);
+        }
+        finally {
+            creating.delete(creation);
+        }
+    }
+    async #stageMintedConversation(parent, ownerTaskId, id) {
+        this.#assertOpen();`,
+	),
+	transaction(
+		"notice task creation from the start of staging until its id is known (#1384)",
+		`    createTask(task, input, options) {
+        return this.#write(async () => {`,
+		`    createTask(task, input, options) {
+        return this.#write(() => this.#trackTaskCreation(async () => {`,
+	),
+	transaction(
+		"remember a creation that contradicts a task proof (#1384)",
+		`            this.#tasksById.set(id, { write: { kind: "create", record } });
+            return id;
+        });`,
+		`            this.#tasksById.set(id, { write: { kind: "create", record } });
+            this.#checkPlacementTaskWrite(record);
+            return id;
+        }));`,
+	),
+	transaction(
+		"remember a task replacement, including a scheduler abort, that contradicts a task proof (#1384)",
+		`            record: copyJson(this.#stampTimes(value, candidate), TABLE_JSON_COPY_OPTIONS),
+        };`,
+		`            record: copyJson(this.#stampTimes(value, candidate), TABLE_JSON_COPY_OPTIONS),
+        };
+        this.#checkPlacementTaskWrite(task.write.record);`,
+	),
+	transaction(
+		"refuse admission when later staging contradicts a placement proof (#1384)",
+		`    async #assemble() {
+        const storage = this.#host.storage;`,
+		`    async #assemble() {
+        // Abort the whole commit, including writes made on the strength of a contradicted proof.
+        if (this.#placementTaskConflict !== undefined)
+            throw new Error("Task " + this.#placementTaskConflict + " facts at input placement were contradicted in the same commit");
+        // Conversations are add-only, so only a miss can be contradicted.
+        for (const id of this.#placementMisses ?? EMPTY_OPERATIONS) {
+            if (this.#createdConversationIds.has(id))
+                throw new Error("Conversation " + id + " was found absent at input placement but created in the same commit");
+        }
+        const storage = this.#host.storage;`,
+	),
+	patch(
+		"inbox.js",
+		"import the internal placement adapter (#1384)",
+		`import { UserEntry } from "../entries.js";`,
+		`import { UserEntry } from "../entries.js";
+import { withInputPlacement } from "../session/transaction.js";`,
+	),
 	patch(
 		"agent.js",
 		"keep the host's input hook in the resolved settings",
@@ -79,7 +272,7 @@ export const INPUT_PATCHES = [
     const message = { role: "user", content, timestamp: now };`,
 		`export async function appendInput(tx, conversationId, content, entry, now, placeInput) {
     // Patched by pi2 (engine/scripts/patch-inputs.ts): what the host puts in front of this input, in this commit.
-    await placeInput?.(tx, conversationId, now);
+    await (placeInput == null ? undefined : withInputPlacement(tx, conversationId, now, placeInput));
     const message = { role: "user", content, timestamp: now };`,
 	),
 	patch(
@@ -248,9 +441,21 @@ export async function settleEndedBoundInputs(tx, conversationId) {
 		`    readonly restartLimit?: number;
     /**
      * Patched by pi2 (engine/scripts/patch-inputs.ts): called in the commit that places an input, before its entry is
-     * appended, so the host may append entries in front of it. It must not read tables.
+     * appended, so the host may append entries in front of it. Ordinary Tx table-read guards still apply.
+     * Only during this invocation, conversationExists proves published presence (true) or absence (false).
+     * Only during this invocation, taskFacts proves the four published task fields below or absence (null).
+     * Overlapping same-transaction staging gives undefined (unknown), not an absence proof, for either lookup.
+     * Later staging which contradicts a proof rejects the commit before admission.
      */
-    readonly placeInput?: (tx: Tx, conversationId: ConversationId, now: number) => Promise<void>;
+    readonly placeInput?: (tx: Tx, conversationId: ConversationId, now: number, placement: {
+        readonly conversationExists: (id: ConversationId) => Promise<boolean | undefined>;
+        readonly taskFacts: (id: TaskId) => Promise<Readonly<{
+            id: TaskId;
+            conversationId: ConversationId;
+            status: TaskState<JsonValue, JsonValue>["status"];
+            abortRequested: boolean;
+        }> | null | undefined>;
+    }) => Promise<void>;
     /** Read-only check in the boundary commit. False leaves the input queued. */
     readonly checkQueuedInput?: (tx: Tx, conversationId: ConversationId, origin: InputSubmissionDraft["inputOrigin"]) => Promise<boolean>;
 };
