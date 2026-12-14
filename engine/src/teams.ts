@@ -192,7 +192,7 @@ async function viewOf(tx: Tx | undefined, also: { agents?: true; conversations?:
 	};
 }
 
-/** `pi2.teams` in commit `tx`, to change: the one way to it, which marks it as stored. */
+/** `pi2.teams` in commit `tx`, to change, creating it if needed and marking it as stored. */
 async function writable(tx: Tx): Promise<TeamsDoc> {
 	stored = true;
 	return (await tx.doc(Teams)) as TeamsDoc;
@@ -648,18 +648,21 @@ export async function putMember(tx: Tx, projectId: string, agentId: string, team
 	await runChecks(tx, owner.id);
 }
 
-/** Find the exact stored recipient; a top team has no team record. This lookup grants no standing. */
-async function newsProjectIn(tx: Tx, teamId: string): Promise<{ projectId: string; project: ProjectTeams } | undefined> {
-	// News can run before the feature starts, so use this transaction's presence check rather than `stored`.
+/** News can run before the feature starts: check the transaction, not `stored`, and never create the document. */
+async function newsDraftIn(tx: Tx): Promise<TeamsDoc | undefined> {
 	if (!await tx.hasDoc(Teams)) return undefined;
-	const doc = await tx.doc(Teams);
-	for (const [projectId, entry] of Object.entries(recordOf(doc.projects) ?? {})) {
+	return (await tx.doc(Teams)) as TeamsDoc;
+}
+
+/** Find the exact stored recipient; a top team has no team record. This lookup grants no standing. */
+function newsProjectOf(doc: TeamsDoc | undefined, teamId: string): ProjectTeams | undefined {
+	for (const [projectId, entry] of Object.entries(recordOf(doc?.projects) ?? {})) {
 		if (projectId === teamId) continue;
 		const project = recordOf(entry);
 		const teams = recordOf(project?.teams);
 		const team = teams !== undefined && Object.hasOwn(teams, teamId) ? recordOf(teams[teamId]) : undefined;
 		if (team?.id === teamId && team.projectId === projectId && recordOf(project?.news) !== undefined) {
-			return { projectId, project: entry as ProjectTeams };
+			return entry as ProjectTeams;
 		}
 	}
 	return undefined;
@@ -694,17 +697,18 @@ const copyNews = <T extends News | News[]>(news: T): T => JSON.parse(JSON.string
  */
 export async function addTeamNews(tx: Tx, teamId: string, news: NewsInput): Promise<News> {
 	if (Object.hasOwn((await tx.doc(Projects)).projects, teamId)) return addNews(tx, teamId, news);
-	const found = await newsProjectIn(tx, teamId);
-	if (found === undefined) throw new Error(unknownTeam(teamId));
-	const previous = found.project.news[teamId] ?? [];
+	const doc = await newsDraftIn(tx);
+	// Check and update the live queue without yielding: another operation in this transaction can replace it.
+	const project = newsProjectOf(doc, teamId);
+	if (doc === undefined || project === undefined) throw new Error(unknownTeam(teamId));
+	const previous = project.news[teamId] ?? [];
 	const inputSource = news.source;
 	if (inputSource !== undefined) {
 		const queued = previous.find((row) => row.source?.eventKey === inputSource.eventKey);
 		if (queued !== undefined) return copyNews(queued);
 	}
 	const source = inputSource === undefined ? undefined : newsSource(inputSource);
-	const doc = await writable(tx);
-	const project = doc.projects[found.projectId]!;
+	stored = true;
 	const next = doc.nextNews ?? 1;
 	const item: News = {
 		id: `t${next}`, at: news.at ?? Date.now(), kind: news.kind, text: source === undefined ? news.text : "", ref: news.ref,
@@ -728,20 +732,21 @@ export async function addTeamNews(tx: Tx, teamId: string, news: NewsInput): Prom
 
 /** Detached queue in insertion order, even for retained teams. This is storage only, not an eligibility or preview check. */
 export async function teamNewsIn(tx: Tx, teamId: string): Promise<{ news: News[]; overflow: number }> {
-	const project = (await newsProjectIn(tx, teamId))?.project;
+	const project = newsProjectOf(await newsDraftIn(tx), teamId);
 	return { news: copyNews(project?.news[teamId] ?? []), overflow: project?.newsOverflow?.[teamId] ?? 0 };
 }
 
 /** Take only ids represented in this commit's entry. The caller checks delivery eligibility. This never takes overflow. */
 export async function takeTeamNewsIn(tx: Tx, teamId: string, ids: readonly string[]): Promise<void> {
 	if (ids.length === 0) return;
-	const found = await newsProjectIn(tx, teamId);
-	const queued = found?.project.news[teamId];
-	if (found === undefined || queued === undefined) return;
+	const project = newsProjectOf(await newsDraftIn(tx), teamId);
+	if (project === undefined) return;
+	const queued = project.news[teamId];
+	if (queued === undefined) return;
 	const taking = new Set(ids);
 	const kept = queued.filter((row) => !taking.has(row.id));
 	if (kept.length === queued.length) return;
-	const project = (await writable(tx)).projects[found.projectId]!;
+	stored = true;
 	if (kept.length === 0) delete project.news[teamId];
 	else project.news[teamId] = copyNews(kept);
 }
@@ -753,9 +758,9 @@ export async function takeTeamNewsIn(tx: Tx, teamId: string, ids: readonly strin
  */
 export async function acknowledgeTeamNewsOverflowIn(tx: Tx, teamId: string, printedCount?: number): Promise<void> {
 	if (printedCount === undefined || !Number.isSafeInteger(printedCount) || printedCount <= 0) return;
-	const found = await newsProjectIn(tx, teamId);
-	// The existing draft suffices; compare and delete without yielding or initializing storage.
-	const overflow = recordOf(found?.project.newsOverflow);
+	const project = newsProjectOf(await newsDraftIn(tx), teamId);
+	// Recheck and delete on the live draft without yielding: another operation can add overflow in this commit.
+	const overflow = recordOf(project?.newsOverflow);
 	if (overflow !== undefined && Object.hasOwn(overflow, teamId) && overflow[teamId] === printedCount) delete overflow[teamId];
 }
 

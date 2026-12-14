@@ -413,6 +413,33 @@ step("a part or a row's field is wired once: a second registration throws, so th
 		}
 	}
 
+	async function overlapQueueAdds(present: boolean) {
+		const db = await open(`queue-${present}.sqlite`);
+		try {
+			const ids = await db.commit(projectIn, context);
+			const post = (key: string, at: number) => ({ ...input, at, source: {
+				kind: "watcherReport" as const, eventKey: key, projectId: newsProject, teamId: otherNewsTeam, messageId: key,
+			} });
+			const { seed, first, second, duplicate } = await db.commit(async (tx) => {
+				await teamIn(tx, ids);
+				const seed = present ? [await addTeamNews(tx, newsTeam, input)] : [];
+				assert.equal(Object.hasOwn((await tx.doc(Teams)).projects[newsProject]!.news, newsTeam), present);
+				const [first, second, duplicate] = await Promise.all([
+					addTeamNews(tx, newsTeam, post("distinct", 2)),
+					addTeamNews(tx, newsTeam, post("repeated", 3)),
+					addTeamNews(tx, newsTeam, post("repeated", 4)),
+				]);
+				return { seed, first, second, duplicate };
+			}, context);
+			const saved = await db.snapshot(Teams, context);
+			assert.deepEqual({ queue: saved?.projects[newsProject]?.news[newsTeam], duplicate, next: saved?.nextNews },
+				{ queue: [...seed, first, second], duplicate: second, next: seed.length + 3 },
+				`overlapping distinct keys both survive and a duplicate allocates no id (queue ${present ? "present" : "absent"})`);
+		} finally {
+			await db.close(context);
+		}
+	}
+
 	let db: Harness | undefined;
 	try {
 		db = await open("seeded.sqlite");
@@ -456,6 +483,8 @@ step("a part or a row's field is wired once: a second registration throws, so th
 		step("team news works before feature start across rollback, commits and reopen; misses do not create or block a first write, even across stores");
 		await overlapFirstWrite();
 		step("overlapping news reads wait for the first Teams write and see it; later news writes in the same commit survive");
+		for (const present of [false, true]) await overlapQueueAdds(present);
+		step("overlapping adds in one SQLite transaction retain distinct keys and deduplicate a repeated key in absent and present queues");
 	} finally {
 		try { await db?.close(context); }
 		finally { rmSync(home, { recursive: true, force: true }); }
@@ -1030,7 +1059,8 @@ await withWakeStore(async ({ commit, read, restart }) => {
 		const legacy = { kind: "work" as const, text: "Legacy line.", ref: "1", at: 6 };
 		const evicted = await addTeamNews(tx, newsTeam, legacy);
 		assert.deepEqual(evicted, { id: "t3", ...legacy });
-		for (let n = 0; n < 203; n++) await addTeamNews(tx, newsTeam, { ...legacy, ref: String(n), at: 100 - n });
+		for (let n = 0; n < 201; n++) await addTeamNews(tx, newsTeam, { ...legacy, ref: String(n), at: 100 - n });
+		await Promise.all([201, 202].map((n) => addTeamNews(tx, newsTeam, { ...legacy, ref: String(n), at: 100 - n })));
 		for (let n = 0; n < 200; n++) await addTeamNews(tx, newsTeam, { ...message, ref: String(n) });
 		return { first, other, evicted };
 	});
@@ -1048,8 +1078,10 @@ await withWakeStore(async ({ commit, read, restart }) => {
 
 	const before = (await snapshot())!;
 	await assert.rejects(commit(async (tx) => {
-		await takeTeamNewsIn(tx, newsTeam, [first.id]);
-		await addTeamNews(tx, newsTeam, { kind: "work", text: "Rolled back", ref: "9" });
+		await Promise.all([
+			takeTeamNewsIn(tx, newsTeam, [first.id]),
+			addTeamNews(tx, newsTeam, { kind: "work", text: "Rolled back", ref: "9" }),
+		]);
 		throw new Error("roll back take and overflow");
 	}), { message: "roll back take and overflow" });
 	await restart();
@@ -1073,9 +1105,11 @@ await withWakeStore(async ({ commit, read, restart }) => {
 
 	const included = saved.news[1]!;
 	const late = await commit(async (tx) => {
-		const late = await addTeamNews(tx, newsTeam, message);
+		const [late] = await Promise.all([
+			addTeamNews(tx, newsTeam, message),
+			takeTeamNewsIn(tx, newsTeam, [included.id, first.id, first.id, other.id, evicted.id, topRows[0]!.id]),
+		]);
 		assert.equal(late.id, `t${before.nextNews}`, "the rollback and duplicate did not advance the sequence");
-		await takeTeamNewsIn(tx, newsTeam, [included.id, first.id, first.id, other.id, evicted.id, topRows[0]!.id]);
 		return late;
 	});
 	await restart();
@@ -1129,13 +1163,34 @@ await withWakeStore(async ({ commit, read, restart }) => {
 		(await tx.doc(Teams)).projects[newsProject]!.newsOverflow![newsTeam] = printed;
 	});
 
-	const changed = await commit(async (tx) => {
-		// The earlier take freed one ordinary slot; fill it, then force an eviction.
+	const overlapOverflow = async (tx: Tx) => {
+		// The earlier take freed one ordinary slot; fill it without creating overflow.
 		await addTeamNews(tx, newsTeam, { kind: "work", text: "Fill the free slot.", ref: "10" });
-		await addTeamNews(tx, newsTeam, { kind: "work", text: "One more eviction.", ref: "11" });
-		return teamNewsIn(tx, newsTeam);
-	});
-	assert.equal(changed.overflow, printed + 1);
+		const { news, overflow } = await teamNewsIn(tx, newsTeam);
+		assert.equal(overflow, printed);
+		const adding = addTeamNews(tx, newsTeam, { kind: "work", text: "One more eviction.", ref: "11" });
+		// Let the producer enter the Teams lookup first via the already acquired Projects draft,
+		// then acknowledge while the producer is still pending in the very same transaction.
+		await tx.doc(Projects);
+		const [added] = await Promise.all([adding, acknowledgeTeamNewsOverflowIn(tx, newsTeam, overflow)]);
+		const pending = await teamNewsIn(tx, newsTeam);
+		assert.deepEqual(pending, { news: [...news.slice(1), added], overflow: printed + 1 }, "the stale acknowledgement leaves the new arrival and all overflow pending");
+		return pending;
+	};
+	await assert.rejects(commit(async (tx) => {
+		await overlapOverflow(tx);
+		throw new Error("roll back overlapping overflow");
+	}), { message: "roll back overlapping overflow" });
+	await restart();
+	assert.deepEqual(await snapshot(), beforeAck, "rolling back the overlap restores the exact queue and counts");
+
+	const changed = await commit(overlapOverflow);
+	await restart();
+	const afterOverlap = structuredClone(beforeAck);
+	const afterProject = afterOverlap.projects[newsProject]!;
+	afterProject.news[newsTeam] = changed.news;
+	afterProject.newsOverflow![newsTeam] = changed.overflow;
+	assert.deepEqual(await snapshot(), { ...afterOverlap, nextNews: beforeAck.nextNews! + 2 }, "reopening preserves unprinted overflow and unrelated drafts");
 	await noOverflowWrites((tx) => acknowledgeTeamNewsOverflowIn(tx, newsTeam, printed));
 	assert.deepEqual(await commit((tx) => teamNewsIn(tx, newsTeam)), changed, "an old count cannot clear a newer one");
 
@@ -1153,7 +1208,7 @@ await withWakeStore(async ({ commit, read, restart }) => {
 	await replayAck();
 	assert.deepEqual(await snapshot(), cleared, "the counter stays absent across restart");
 	assert.deepEqual(await read().snapshot(Projects, context), top, "acknowledgement does not write top news");
-	step("team news overflow in SQLite: exact acknowledgement only, with rollback, stale and malformed counts, recipient isolation and replay after restart");
+	step("team news overflow in SQLite: exact acknowledgement only, with same-transaction overflow races, rollback, malformed counts, recipient isolation and replay after restart");
 });
 // The SQLite store has been closed; restore the stand-in feature's committed reads for the tests below.
 await committed();

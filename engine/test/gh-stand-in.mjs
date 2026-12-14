@@ -191,15 +191,19 @@ if (group === "repo" && command === "view") {
 }
 switch (key) {
 	case "label list":
-		printJson(repoIn(peek()).labels.map((label) => pick(label, flags.json)));
+		// As gh does: the first `--limit` labels (30 unless given), so a repository with more answers cut short.
+		printJson(repoIn(peek()).labels.slice(0, Number(flags.limit ?? 30)).map((label) => pick(label, flags.json)));
 		process.exit(0);
 		break;
 	case "label create":
-		withState((state) => {
+		if (withState((state) => {
 			const repo = repoIn(state);
+			// As GitHub does: a name is the same whatever its case, and only --force changes a label that has it.
+			if (flags.force !== true && repo.labels.some((label) => String(label.name).toLowerCase() === String(positional[0]).toLowerCase())) return false;
 			repo.labels = repo.labels.filter((label) => label.name !== positional[0]);
 			repo.labels.push({ name: positional[0], color: flags.color ?? "", description: flags.description ?? "" });
-		});
+			return true;
+		}) === false) fail(`label with name "${positional[0]}" already exists; use \`--force\` to update its color and description`);
 		done();
 		break;
 	case "issue list":

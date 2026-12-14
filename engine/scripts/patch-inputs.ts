@@ -1,9 +1,11 @@
 // pi durable places every input through `appendInput`: the input that starts a run of an idle conversation, and a queued
 // message or a steer at a boundary. A project's orchestrator is told what changed in the project in front of each input
 // it is given (engine/src/orchestrator.ts, docs/projects.md 6.4), in the commit that places it, so the host is given a
-// hook there: `placeInput(tx, conversationId, now)`, a setting like `compaction.checkpoint`, carried from the settings
-// to every boundary. It may append entries; it must not read tables (`tx.entry`, `tx.scanEntries`…), which a commit
-// that has written cannot do. Without the setting nothing changes.
+// hook there: `placeInput(tx, conversationId, now, placement)`, a setting like `compaction.checkpoint`, carried from
+// the settings to every boundary. It may append entries; ordinary Tx table reads still cannot follow a table write.
+// Only this hook gets scoped point reads of conversation existence, limited task facts and current-run identity
+// (#1384), never a record. Run identity follows the same transaction's LiveDoc draft. Proofs must still hold at
+// admission. Without the setting there is no placement lookup.
 //
 // A run-bound steer (#1621, `boundToRun: true` on an input draft that steers when busy and is refused when idle) is for
 // the run that accepted it and for no other: that run may take it at a boundary within it, and when the run ends
@@ -11,10 +13,332 @@
 // the inbox, whatever `afterFailedRun` says, so it never starts a run or waits for the next one (a continue's too).
 // The run is named by its first input (`LiveRun.inputs[0]`), which a continue's run does not share. pi² opts in only
 // for a worker's answer given to the run that asked it (engine/src/wakes.ts, `steer`); every other input is as before.
-const dir = "node_modules/@earendil-works/pi-durable/dist/harness/";
-const patch = (file: string, why: string, find: string, replace: string) => ({ file: dir + file, why, find, replace });
+const durable = "node_modules/@earendil-works/pi-durable/dist/";
+const patch = (file: string, why: string, find: string, replace: string) => ({ file: durable + "harness/" + file, why, find, replace });
+const transaction = (why: string, find: string, replace: string) => ({ file: durable + "session/transaction.js", why, find, replace });
 
 export const INPUT_PATCHES = [
+	transaction(
+		"keep the placement capability private to one invocation (#1384)",
+		`const TABLE_JSON_COPY_OPTIONS = { omitUndefinedProperties: true };`,
+		`const TABLE_JSON_COPY_OPTIONS = { omitUndefinedProperties: true };
+// Internal to Harness placement, not on Tx. Installed by the class for access to its private state.
+export let withInputPlacement;
+const NO_LIVE_DOCUMENT = { facts: null };
+const NO_LIVE_RUN = Object.freeze({ kind: "noRun" });
+function placementRunProof(id, definition, record, version, value) {
+    // LiveDoc v1–3 differ only in fields outside this projection. Do not migrate or expose the payload.
+    if (record === undefined || addressId(record) !== id || record.retiredAt !== undefined ||
+        record.history !== definition.history || record.fork !== definition.fork ||
+        !Number.isSafeInteger(version) || version < 1 || version > definition.version ||
+        value === null || typeof value !== "object" || Array.isArray(value))
+        return undefined;
+    const run = value.run;
+    if (run === undefined)
+        return { documentId: record.id, facts: NO_LIVE_RUN };
+    if (!Number.isSafeInteger(run?.taskId) || run.taskId <= 0 || !Array.isArray(run.inputs))
+        return undefined;
+    const firstSubmissionId = run.inputs.length === 0 ? null : run.inputs[0];
+    if (run.inputs.length !== 0 && (!Number.isSafeInteger(firstSubmissionId) || firstSubmissionId <= 0))
+        return undefined;
+    return { documentId: record.id, facts: Object.freeze({ kind: "run", taskId: run.taskId, firstSubmissionId }) };
+}
+function samePlacementRunProof(before, after) {
+    return after !== undefined && before.documentId === after.documentId &&
+        before.facts?.kind === after.facts?.kind && before.facts?.taskId === after.facts?.taskId &&
+        before.facts?.firstSubmissionId === after.facts?.firstSubmissionId;
+}`,
+	),
+	transaction(
+		"track placement proofs without changing ordinary table reads (#1384)",
+		`    constructor(host, context, scope = {}) {`,
+		`    #creatingConversations;
+    #placementMisses;
+    #creatingTasks = 0;
+    #placementTaskProofs;
+    #placementTaskConflict;
+    #placementRunProofs;
+    #placementRunConflict;
+    static {
+        withInputPlacement = async (tx, conversationId, now, placeInput, liveDoc, generationKind) => {
+            let open = true;
+            const assertOpen = () => {
+                if (!open)
+                    throw new Error("Input placement has settled");
+                tx.#assertOpen();
+            };
+            assertOpen();
+            const pending = new Set();
+            const lookup = (read) => {
+                try {
+                    assertOpen();
+                    const operation = tx.#track(read());
+                    pending.add(operation);
+                    const settled = () => pending.delete(operation);
+                    operation.then(settled, settled);
+                    return operation;
+                }
+                catch (error) {
+                    return Promise.reject(error);
+                }
+            };
+            const placement = Object.freeze({
+                conversationExists: (id) => lookup(() => {
+                    if (!Number.isSafeInteger(id) || id <= 0)
+                        throw new TypeError("conversationExists() requires a positive safe-integer conversation ID");
+                    return tx.#placementConversationExists(id, assertOpen);
+                }),
+                taskFacts: (id) => lookup(() => {
+                    if (!Number.isSafeInteger(id) || id <= 0)
+                        throw new TypeError("taskFacts() requires a positive safe-integer task ID");
+                    return tx.#placementTaskFacts(id, assertOpen, generationKind);
+                }),
+                liveRunFacts: (id) => lookup(() => {
+                    if (!Number.isSafeInteger(id) || id <= 0)
+                        throw new TypeError("liveRunFacts() requires a positive safe-integer conversation ID");
+                    return tx.#placementLiveRunFacts(liveDoc.definition, id, assertOpen);
+                }),
+            });
+            try {
+                await placeInput(tx, conversationId, now, placement);
+                if (pending.size !== 0)
+                    throw new Error("Input placement settled before its pending lookups");
+            }
+            finally {
+                open = false;
+            }
+        };
+    }
+    #overlapsConversationCreation(id) {
+        if (this.#createdConversationIds.has(id))
+            return true;
+        for (const creation of this.#creatingConversations ?? EMPTY_OPERATIONS) {
+            if (creation.id === undefined || creation.id === id)
+                return true; // Until minting returns, we cannot prove the pending creation is for a different id.
+        }
+        return false;
+    }
+    async #placementConversationExists(id, assertOpen) {
+        if (this.#overlapsConversationCreation(id))
+            return undefined;
+        // GatedStorage touches only conversationKey(id), and waits for any earlier admitted writer to publish.
+        const found = (await this.#host.storage.conversation(id, this.#context)) !== undefined;
+        assertOpen();
+        if (this.#overlapsConversationCreation(id))
+            return undefined;
+        if (!found)
+            (this.#placementMisses ??= new Set()).add(id);
+        return found;
+    }
+    #overlapsTaskWrite(id) {
+        // A creation has no known id until mint returns; from then through staging there is no await.
+        return this.#creatingTasks !== 0 || this.#tasksById.get(id)?.write !== undefined;
+    }
+    async #placementTaskFacts(id, assertOpen, generationKind) {
+        if (this.#overlapsTaskWrite(id))
+            return undefined;
+        // Only taskKey(id), publication-gated. Never consult the scheduler or the transaction's candidate.
+        const record = await this.#committedTask(id);
+        assertOpen();
+        if (this.#overlapsTaskWrite(id))
+            return undefined;
+        const facts = record === undefined ? null : Object.freeze({
+            id: record.id,
+            conversationId: record.conversationId,
+            status: record.state.status,
+            abortRequested: record.abortRequested,
+            isGeneration: record.kind === generationKind,
+        });
+        (this.#placementTaskProofs ??= new Map()).set(id, { facts, generationKind });
+        return facts;
+    }
+    async #placementLiveRunFacts(definition, conversationId, assertOpen) {
+        const { id, address } = resolveAddress(definition, [conversationId]);
+        let proof;
+        for (;;) {
+            const latest = this.#latestDocumentByAddress.get(id);
+            if (latest !== undefined) {
+                const retired = latest.retireOnCommit;
+                let value;
+                try {
+                    value = await (latest.draftPromise ?? latest.retirementPromise);
+                }
+                catch (error) {
+                    assertOpen();
+                    if (this.#latestDocumentByAddress.get(id) !== latest || latest.retireOnCommit !== retired)
+                        continue;
+                    throw error;
+                }
+                assertOpen();
+                if (this.#latestDocumentByAddress.get(id) !== latest || latest.retireOnCommit !== retired)
+                    continue;
+                const target = latest.target;
+                proof = retired ? NO_LIVE_DOCUMENT : target?.kind === "loaded"
+                    ? placementRunProof(id, definition, target.document.record, latest.definition.version, value)
+                    : placementRunProof(id, definition, target?.record, latest.definition?.version, value);
+                break;
+            }
+            // The Session can have a stale cache until an earlier write to this address is published.
+            const gate = this.#host.touch(documentKey(id));
+            if (gate !== undefined) {
+                await gate;
+                assertOpen();
+                if (this.#latestDocumentByAddress.has(id))
+                    continue;
+            }
+            const cached = this.#host.cached(id);
+            if (cached !== undefined) {
+                proof = placementRunProof(id, definition, cached.record, cached.valueVersion, cached.tracker.value);
+                break;
+            }
+            const record = await this.#host.storage.findDocument(address, "current", this.#context);
+            assertOpen();
+            if (this.#latestDocumentByAddress.has(id))
+                continue;
+            if (record === undefined) {
+                proof = NO_LIVE_DOCUMENT;
+                break;
+            }
+            const stored = await this.#host.storage.document(record.id, "current", this.#context);
+            assertOpen();
+            if (this.#latestDocumentByAddress.has(id))
+                continue;
+            if (stored?.record.id === record.id)
+                proof = placementRunProof(id, definition, stored.record, stored.version, stored.value);
+            break;
+        }
+        if (proof !== undefined) {
+            const proofs = (this.#placementRunProofs ??= new Map());
+            const earlier = proofs.get(id);
+            if (earlier === undefined)
+                proofs.set(id, { proof, definition, conversationId });
+            else if (!samePlacementRunProof(earlier.proof, proof))
+                this.#placementRunConflict ??= conversationId;
+        }
+        return proof?.facts;
+    }
+    #checkPlacementLiveRunProofs(plans) {
+        if (this.#placementRunProofs === undefined)
+            return;
+        const contradicted = (id) => new Error("Conversation " + id + " live run facts at input placement were contradicted in the same commit");
+        if (this.#placementRunConflict !== undefined)
+            throw contradicted(this.#placementRunConflict);
+        // Prepared values include direct draft mutations. Only the last effective plan at each address survives.
+        const final = new Map();
+        for (const plan of plans) {
+            if (this.#placementRunProofs.has(plan.addressId))
+                final.set(plan.addressId, plan);
+        }
+        for (const [id, plan] of final) {
+            const { proof, definition, conversationId } = this.#placementRunProofs.get(id);
+            const after = plan.retire ? NO_LIVE_DOCUMENT :
+                placementRunProof(id, definition, plan.record, plan.change?.version, plan.change?.prepared.value);
+            if (!samePlacementRunProof(proof, after))
+                throw contradicted(conversationId);
+        }
+    }
+    async #trackTaskCreation(stage) {
+        this.#creatingTasks++;
+        try {
+            return await stage();
+        }
+        finally {
+            this.#creatingTasks--;
+        }
+    }
+    #checkPlacementTaskWrite(record) {
+        const evidence = this.#placementTaskProofs?.get(record.id);
+        if (evidence === undefined)
+            return;
+        const { facts, generationKind } = evidence;
+        if (facts === null || facts.conversationId !== record.conversationId ||
+            facts.status !== record.state.status || facts.abortRequested !== record.abortRequested ||
+            facts.isGeneration !== (record.kind === generationKind)) {
+            // Remember even a contrary write superseded by a later one. Only settlement rejects the commit.
+            this.#placementTaskConflict ??= record.id;
+        }
+    }
+    constructor(host, context, scope = {}) {`,
+	),
+	transaction(
+		"notice same-transaction creation from mint through staging, including root and fork (#1384)",
+		`        const ownerTaskId = ownership.kind === "task" ? ownership.taskId : undefined;
+        const id = reservedId ?? (await this.#host.storage.mintId());
+        this.#assertOpen();`,
+		`        const ownerTaskId = ownership.kind === "task" ? ownership.taskId : undefined;
+        const creating = (this.#creatingConversations ??= new Set());
+        const creation = { id: reservedId };
+        creating.add(creation);
+        try {
+            creation.id ??= await this.#host.storage.mintId();
+            return await this.#stageMintedConversation(parent, ownerTaskId, creation.id);
+        }
+        finally {
+            creating.delete(creation);
+        }
+    }
+    async #stageMintedConversation(parent, ownerTaskId, id) {
+        this.#assertOpen();`,
+	),
+	transaction(
+		"notice task creation from the start of staging until its id is known (#1384)",
+		`    createTask(task, input, options) {
+        return this.#write(async () => {`,
+		`    createTask(task, input, options) {
+        return this.#write(() => this.#trackTaskCreation(async () => {`,
+	),
+	transaction(
+		"remember a creation that contradicts a task proof (#1384)",
+		`            this.#tasksById.set(id, { write: { kind: "create", record } });
+            return id;
+        });`,
+		`            this.#tasksById.set(id, { write: { kind: "create", record } });
+            this.#checkPlacementTaskWrite(record);
+            return id;
+        }));`,
+	),
+	transaction(
+		"remember a task replacement, including a scheduler abort, that contradicts a task proof (#1384)",
+		`            record: copyJson(this.#stampTimes(value, candidate), TABLE_JSON_COPY_OPTIONS),
+        };`,
+		`            record: copyJson(this.#stampTimes(value, candidate), TABLE_JSON_COPY_OPTIONS),
+        };
+        this.#checkPlacementTaskWrite(task.write.record);`,
+	),
+	transaction(
+		"follow an already staged retirement without doing another load (#1384)",
+		`            return this.#track(this.#findRetirement(entry));`,
+		`            entry.retirementPromise = this.#track(this.#findRetirement(entry));
+            return entry.retirementPromise;`,
+	),
+	transaction(
+		"compare LiveDoc proofs with the final prepared document plans before admission (#1384)",
+		`        this.#rejectForkSourceWrites(plans);`,
+		`        this.#checkPlacementLiveRunProofs(plans);
+        this.#rejectForkSourceWrites(plans);`,
+	),
+	transaction(
+		"refuse admission when later staging contradicts a placement proof (#1384)",
+		`    async #assemble() {
+        const storage = this.#host.storage;`,
+		`    async #assemble() {
+        // Abort the whole commit, including writes made on the strength of a contradicted proof.
+        if (this.#placementTaskConflict !== undefined)
+            throw new Error("Task " + this.#placementTaskConflict + " facts at input placement were contradicted in the same commit");
+        // Conversations are add-only, so only a miss can be contradicted.
+        for (const id of this.#placementMisses ?? EMPTY_OPERATIONS) {
+            if (this.#createdConversationIds.has(id))
+                throw new Error("Conversation " + id + " was found absent at input placement but created in the same commit");
+        }
+        const storage = this.#host.storage;`,
+	),
+	patch(
+		"inbox.js",
+		"import the internal placement adapter (#1384)",
+		`import { UserEntry } from "../entries.js";`,
+		`import { UserEntry } from "../entries.js";
+import { withInputPlacement } from "../session/transaction.js";`,
+	),
 	patch(
 		"agent.js",
 		"keep the host's input hook in the resolved settings",
@@ -79,7 +403,10 @@ export const INPUT_PATCHES = [
     const message = { role: "user", content, timestamp: now };`,
 		`export async function appendInput(tx, conversationId, content, entry, now, placeInput) {
     // Patched by pi2 (engine/scripts/patch-inputs.ts): what the host puts in front of this input, in this commit.
-    await placeInput?.(tx, conversationId, now);
+    // Use the built-in definition's kind, not a name supplied by the host or inferred from a phase.
+    await (placeInput == null ? undefined : withInputPlacement(
+        tx, conversationId, now, placeInput, (await import("./live.js")).LiveDoc,
+        (await import("./generation.js")).GenerationTask.definition.name));
     const message = { role: "user", content, timestamp: now };`,
 	),
 	patch(
@@ -248,9 +575,29 @@ export async function settleEndedBoundInputs(tx, conversationId) {
 		`    readonly restartLimit?: number;
     /**
      * Patched by pi2 (engine/scripts/patch-inputs.ts): called in the commit that places an input, before its entry is
-     * appended, so the host may append entries in front of it. It must not read tables.
+     * appended, so the host may append entries in front of it. Ordinary Tx table-read guards still apply.
+     * Only during this invocation, conversationExists proves published presence (true) or absence (false).
+     * Only during this invocation, taskFacts proves the published task facts below or absence (null).
+     * Overlapping same-transaction staging gives undefined (unknown), not an absence proof, for those two lookups.
+     * liveRunFacts instead follows the current LiveDoc, including this commit's draft or retirement: null for no
+     * document, noRun for a document with no run, undefined if unknown, or the run's identity (not a status read).
+     * Later staging which contradicts a proof rejects the commit before admission.
      */
-    readonly placeInput?: (tx: Tx, conversationId: ConversationId, now: number) => Promise<void>;
+    readonly placeInput?: (tx: Tx, conversationId: ConversationId, now: number, placement: {
+        readonly conversationExists: (id: ConversationId) => Promise<boolean | undefined>;
+        readonly taskFacts: (id: TaskId) => Promise<Readonly<{
+            id: TaskId;
+            conversationId: ConversationId;
+            status: TaskState<JsonValue, JsonValue>["status"];
+            abortRequested: boolean;
+            /** The stored kind is the Harness's built-in generation kind. Not proof of run ownership or executability. */
+            isGeneration: boolean;
+        }> | null | undefined>;
+        /** A retained run with no submissions (after its answer) still has a task identity. */
+        readonly liveRunFacts: (id: ConversationId) => Promise<Readonly<
+            { kind: "noRun" } | { kind: "run"; taskId: TaskId; firstSubmissionId: SubmissionId | null }
+        > | null | undefined>;
+    }) => Promise<void>;
     /** Read-only check in the boundary commit. False leaves the input queued. */
     readonly checkQueuedInput?: (tx: Tx, conversationId: ConversationId, origin: InputSubmissionDraft["inputOrigin"]) => Promise<boolean>;
 };

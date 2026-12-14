@@ -11,6 +11,7 @@ import { nextInputModelIn } from "./followmodel.ts";
 import { mayAnswer } from "./mayanswer.ts";
 import { holdLimitConfirmation } from "./projectlimits.ts";
 import { wireScheduleLeadGate } from "./schedules.ts";
+import { maskingStateIdentity } from "./secrets.ts";
 import { deviceSeesIn, PREVIEW_UNREADABLE, PreviewInvalidationError, scheduleLead, storedProjectTeamsIn, type TeamsEvent, wirePreviewWrite, wireTeamsPart, wireTeamsReadFor, wireWakeupTeam, type TeamsViewer } from "./teams.ts";
 import { leadSubmitGate, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
 import { deleteWakeup, runWakeupNow, saveWakeup, turnOffWakeup, type WakeupRequester } from "./wakeuprequests.ts";
@@ -286,12 +287,12 @@ export function wireWakeupDelivery(next: Delivery): void {
 
 /**
  * The exact `projects` objects of the device's teams reads (the committed device view, or a device's `teams.list`
- * answer, which keeps that object when it drops `event`) made since the last change that could make one stale: a
- * commit of the documents what a device is sent of answered history reads, the preview switched, a failed read, the
- * runtime stopped or its commit observation ended. A new set at each such change, so that a read begun before it never
- * proves itself, however late it ends. For the final phone filter; nothing uses it yet.
+ * answer, which keeps that object when it drops `event`). The map is replaced on a relevant document commit, a
+ * preview change, a failed read or the end of the runtime or its commit observation. Each proof also binds the mask
+ * under which the whole words were read, since it can change without a commit and a cut can no longer be masked whole.
  */
-let freshDevice = new WeakSet<object>();
+let freshDevice = new WeakMap<object, symbol>();
+const pinDeviceRead = () => ({ reads: freshDevice, mask: maskingStateIdentity() });
 const PROOF_KINDS = new Set(["pi2.needs", "pi2.library", "pi2.agents", "pi2.teams", "pi2.projects"]);
 
 /**
@@ -299,7 +300,7 @@ const PROOF_KINDS = new Set(["pi2.needs", "pi2.library", "pi2.agents", "pi2.team
  * a read made outside the runtime, or one older than the last change it could miss.
  */
 export function freshDeviceTeams(projects: unknown): boolean {
-	return typeof projects === "object" && projects !== null && freshDevice.has(projects);
+	return typeof projects === "object" && projects !== null && freshDevice.get(projects) === maskingStateIdentity();
 }
 
 const answersIn = (view: Readonly<TeamsEvent>) => Object.values(view.projects).some(({ answered }) => Array.isArray(answered) && answered.length > 0);
@@ -346,10 +347,11 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 	} };
 	const manual = { ...runner, commit, holdLimitConfirmation, nextInputModelIn, overBudget: () => engine.overBudget() };
 	let timer: ReturnType<typeof setTimeout> | undefined, stopped = false, ready = false, previewOff = false, observing = false;
-	const invalidate = () => { freshDevice = new WeakSet(); };
-	// Only a read begun under the current set, while every later commit is observed, proves what it read.
-	const prove = (proof: WeakSet<object>, projects: object) => {
-		if (proof === freshDevice && observing && !stopped) proof.add(projects);
+	const invalidate = () => { freshDevice = new WeakMap(); };
+	// Reads pin both identities before awaiting anything. Neither a later commit nor a mask change can be missed.
+	const prove = (proof: ReturnType<typeof pinDeviceRead>, projects: object) => {
+		if (proof.reads === freshDevice && proof.mask === maskingStateIdentity() && observing && !stopped)
+			proof.reads.set(projects, proof.mask);
 	};
 	let views: WakeViews | undefined, kept: Readonly<WakeupsDoc> | undefined, seen = 0;
 	let serialized: string | undefined, wakesLine: string | undefined, refreshQueued = false;
@@ -391,7 +393,7 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 		if (Number.isFinite(at)) timer = setTimeout(() => void tick(), Math.min(2_000_000_000, Math.max(0, at - clock()))).unref();
 	};
 	async function refresh() {
-		const version = ++seen, proof = freshDevice;
+		const version = ++seen, proof = pinDeviceRead();
 		try {
 			const hasStore = await snapshot() !== undefined;
 			type Read = { preview: boolean; next?: WakeViews; doc?: Readonly<WakeupsDoc>; legacyWakes?: ReturnType<typeof wakesEventOf>; history?: { digest?: string; next?: number } };
@@ -409,6 +411,8 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 				return { preview, next, doc, history };
 			});
 			if (version !== seen || stopped) return;
+			// Do not keep even the cut words of a projection that may have used an older mask. Read the sources again.
+			if (proof.mask !== maskingStateIdentity()) { requestRefresh(); return; }
 			previewOff = !read.preview;
 			views = read.next;
 			kept = read.doc;
@@ -419,17 +423,16 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			historyNext = read.history?.next;
 			// An unchanged timestamp for the next expiry is not wire data.
 			const line = JSON.stringify(views === undefined ? null : { ...views, next: undefined });
+			// Before publishing, so that what the delivery sends at once already holds.
+			if (views !== undefined) prove(proof, views.device.projects);
 			if (line !== serialized) {
 				serialized = line;
-				// Before publishing, so that what the delivery sends at once already holds.
-				if (views !== undefined) prove(proof, views.device.projects);
 				publish(views, read.legacyWakes, force);
 			} else {
-				if (committedViews !== undefined && !freshDevice.has(committedViews.device.projects)) {
-					// The same rows read fresh again: the committed view holds once more. Only the device's delivery is told, and
-					// only when there is answered history whose sending depended on it.
-					prove(proof, committedViews.device.projects);
-					if (freshDevice.has(committedViews.device.projects) && answersIn(committedViews.device)) delivery?.publish(committedViews);
+				if (views !== undefined && committedViews !== undefined && !freshDeviceTeams(committedViews.device.projects) && freshDeviceTeams(views.device.projects)) {
+					// Equal rows read fresh can restore delivery without ever proving the old object again.
+					committedViews = views;
+					if (answersIn(views.device)) delivery?.publish(views);
 				}
 				// Only the Mac's history changed: the shared event, the same for everyone, sent once so the Mac reads again.
 				if (force) announceTeams?.(true);
@@ -506,7 +509,7 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			wireScheduleLeadGate(scheduleLead);
 			wireWakeupAnswers(runsLeadSchedule, unknownWakeWords);
 			wireTeamsReadFor(async (connection) => {
-				const proof = freshDevice;
+				const proof = pinDeviceRead();
 				const viewer = await wakeViewer(connection as Client | undefined);
 				try {
 					const hasStore = await snapshot() !== undefined;
@@ -514,6 +517,8 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 					if (viewer === "device" && view !== undefined) prove(proof, view.projects);
 					return view;
 				} catch (error) {
+					// All recipient reads here build the device view too; a failure leaves no cached history proven.
+					invalidate();
 					if (error instanceof Error && error.message === PREVIEW_UNREADABLE) throw error;
 					throw new Error("Could not read the wake-up views.");
 				}

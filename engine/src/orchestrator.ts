@@ -729,20 +729,39 @@ export async function summaryState(tx: Tx, conversationId: number): Promise<stri
 
 // ---- State rows of a team below the top (15.11)
 
+async function teamStateLeadIn(tx: Tx, conversationId: number) {
+	if (!stateChatId(conversationId) || !await tx.conversation(conversationId as unknown as ConversationId)) return;
+	const standing = await wakeTargetIn(tx, conversationId);
+	// Wake routing follows Start Fresh; a state read never substitutes the new conversation for the one it was asked for.
+	if (standing.kind !== "lead" || standing.target.conversationId !== conversationId) return;
+	const { projectId, team, lead } = standing.target;
+	if (team === projectId) return;
+	const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
+	if (preview && entry !== undefined) return { projectId, team, lead, entry };
+}
+
 async function teamStateReceiverIn(tx: Tx, conversationId: number) {
-	if (!Number.isSafeInteger(conversationId) || conversationId <= 0) return;
 	try {
-		if (!await tx.conversation(conversationId as unknown as ConversationId)) return;
-		const standing = await wakeTargetIn(tx, conversationId);
-		// Wake routing follows Start Fresh; a state read never substitutes the new conversation for the one it was asked for.
-		if (standing.kind !== "lead" || standing.target.conversationId !== conversationId) return;
-		const { projectId, team, lead } = standing.target;
-		if (team === projectId) return;
-		const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
-		if (!preview || entry === undefined) return;
-		return { projectId, team, lead, entry, watcher: await isWatcher(team, tx) };
+		const site = await teamStateLeadIn(tx, conversationId);
+		if (site !== undefined) return { ...site, watcher: await isWatcher(site.team, tx) };
 	} catch {
 		// Unreadable standing gives no state.
+		return undefined;
+	}
+}
+
+async function provedTeamStateReceiverIn(tx: Tx, conversationId: number, classify?: TeamWatcherProofIn) {
+	try {
+		// Wake standing, list resolution and the policy recheck all read these singletons.
+		if (classify === undefined || !stateChatId(conversationId) || !await tx.hasDoc(Library) || !await tx.hasDoc(Projects) ||
+			!await tx.hasDoc(Teams) || !await tx.hasDoc(Agents)) return;
+		const site = await teamStateLeadIn(tx, conversationId);
+		if (site === undefined) return;
+		const meta = (await tx.doc(Library)).conversations[conversationId];
+		if (meta === undefined || meta.chat || meta.version || meta.sideChat !== undefined) return;
+		const proof = await classify(tx, { projectId: site.projectId, teamId: site.team, lead: site.lead, conversationId });
+		if (proof === "watcher" || proof === "non-watcher") return { ...site, watcher: proof === "watcher" };
+	} catch {
 		return undefined;
 	}
 }
@@ -849,20 +868,23 @@ export async function teamReportsIn(tx: Tx, conversationId: number): Promise<Tea
 const stateRecord = (value: unknown): Record<string, unknown> | undefined =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const stateTime = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const stateChatId = (value: unknown): value is number => stateTime(value) && value !== 0;
+
+type TeamStateSite = Readonly<{ projectId: string; teamId: string; lead: string; conversationId: number }>;
+/** Prove the exact lead's classification in the original tx without creating documents. Unknown is not non-watcher. */
+type TeamWatcherProofIn = (tx: Tx, site: TeamStateSite) => Promise<"watcher" | "non-watcher" | undefined>;
+type TeamStateReaders = { watcherProofIn?: TeamWatcherProofIn };
 
 export type TeamUnderRow = { teamId: string; state: "working" | "idle" | "paused" | "waiting" };
-type TeamUnderSite = Readonly<{ projectId: string; teamId: string; lead: string; conversationId: number }>;
-type TeamUnderReaders = {
-	/** Prove the receiver's classification in this transaction without creating documents. Unknown is not non-watcher. */
-	watcherProofIn?: (tx: Tx, site: TeamUnderSite) => Promise<"watcher" | "non-watcher" | undefined>;
-	stateIn?: (tx: Tx, site: TeamUnderSite) => Promise<Exclude<TeamUnderRow["state"], "paused"> | undefined>;
+type TeamUnderReaders = TeamStateReaders & {
+	stateIn?: (tx: Tx, site: TeamStateSite) => Promise<Exclude<TeamUnderRow["state"], "paused"> | undefined>;
 };
 
 /**
  * Dormant status of direct child leads, for the exact current non-watcher below the top (15.11). Both readers get
  * the original `tx`. Watcher proof needs a classification of the exact live receiver from its lead's sources, own-data
  * declarations, wake-ups and outside-text marks in that transaction. `isWatcher` alone is not such proof: its default
- * is false when unwired and the wired classifier can acquire absent documents. With no proof, there is no snapshot.
+ * is false when unwired and it does not bind the exact lead conversation. With no proof, there is no snapshot.
  *
  * After non-watcher proof, a stored pause proves `paused`. Other states need the exact child's working/idle/waiting
  * evidence in `tx` without creating documents. Neither `team list`'s in-memory busy set nor the absence of a run
@@ -945,16 +967,15 @@ export type TeamWorkSnapshot = {
 };
 
 /**
- * Inert status of the exact effective local list (the list above a watcher). Once proven, read only its backing
- * singleton, including staged writes. A missing singleton is empty; a failed or malformed read is unknown.
+ * Inert status of the exact effective local list (the list above a watcher). Once the receiving lead's watcher
+ * status is proven, read only the authorized list's backing singleton, including staged writes. A missing work
+ * singleton is empty; a failed or malformed read is unknown.
  */
-export async function teamWorkIn(tx: Tx, conversationId: number): Promise<TeamWorkSnapshot | undefined> {
-	const site = await teamStateReceiverIn(tx, conversationId);
+export async function teamWorkIn(tx: Tx, conversationId: number, readers: TeamStateReaders = {}): Promise<TeamWorkSnapshot | undefined> {
+	const site = await provedTeamStateReceiverIn(tx, conversationId, readers.watcherProofIn);
 	if (site === undefined) return;
 	const { projectId, team, lead, watcher, entry } = site;
 	try {
-		const meta = (await tx.doc(Library)).conversations[conversationId];
-		if (meta === undefined || meta.chat || meta.version || meta.sideChat !== undefined) return;
 		const list = await listNow(watcher ? entry.teams[team]!.above : team, tx);
 		if (!/^pi2:[pt]-[a-zA-Z0-9_-]+$/u.test(list)) return;
 		const { target, caller } = await checkTeamWorkIn(tx, projectId, { kind: "agent", agentId: lead, conversationId }, "list", list);
@@ -999,19 +1020,19 @@ export async function teamWorkIn(tx: Tx, conversationId: number): Promise<TeamWo
 export type TeamHandoffRow = { id: string; from: string; to: string; state: "open" | "blocked"; refs: WorkRef[] };
 
 type HasWorkRefIn = (tx: Tx, ref: Readonly<WorkRef>) => Promise<boolean>;
+type TeamHandoffReaders = TeamStateReaders & { topWatcherProofIn?: TeamWatcherProofIn };
 const teamStateId = /^t-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 /**
- * Dormant status read for the exact receiving lead. A missing singleton is empty; a failed read is not a miss.
- * `hasRefIn` may check only work already available to read in tx. Neither read gives a hand-off or its text.
+ * Dormant status read for the exact receiving lead and its positively classified peers. A missing hand-off singleton
+ * is empty; unknown watcher status is not. `hasRefIn` may check only work already available to read in tx. Neither
+ * read gives a hand-off or its text.
  */
-export async function teamHandoffsIn(tx: Tx, conversationId: number, hasRefIn?: HasWorkRefIn): Promise<TeamHandoffRow[] | undefined> {
-	const site = await teamStateReceiverIn(tx, conversationId);
+export async function teamHandoffsIn(tx: Tx, conversationId: number, hasRefIn?: HasWorkRefIn, readers: TeamHandoffReaders = {}): Promise<TeamHandoffRow[] | undefined> {
+	const site = await provedTeamStateReceiverIn(tx, conversationId, readers.watcherProofIn);
 	if (site === undefined) return;
 	if (site.watcher) return [];
 	const { projectId, team, lead, entry } = site;
-	const meta = (await tx.doc(Library)).conversations[conversationId];
-	if (meta === undefined || meta.chat || meta.version || meta.sideChat !== undefined) return;
 	const receiver = entry.teams[team];
 	if (!teamStateId.test(team) || receiver?.id !== team || receiver.conversation !== conversationId) return;
 
@@ -1020,15 +1041,26 @@ export async function teamHandoffsIn(tx: Tx, conversationId: number, hasRefIn?: 
 	const handoffs = stateRecord((await tx.doc(Handoffs)).handoffs);
 	if (handoffs === undefined) return;
 
-	const peers = new Map<string, boolean>();
-	const livePeer = async (id: string) => {
-		const cached = peers.get(id);
-		if (cached !== undefined) return cached;
-		const live = (id === projectId || (teamStateId.test(id) && await activeIn(tx, projectId, id))) &&
-			await isWatcher(id, tx).then((watcher) => !watcher, () => false);
-		peers.set(id, live);
-		return live;
+	const peerIn = async (id: string) => {
+		try {
+			const top = id === projectId;
+			const peer = top ? (await tx.doc(Projects)).projects[projectId] : Object.hasOwn(entry.teams, id) ? entry.teams[id] : undefined;
+			if (peer === undefined || (!top && !teamStateId.test(id)) || peer.conversation === null) return false;
+			const chat = peer.conversation;
+			if (!stateChatId(chat)) return;
+			// Pause does not end a hand-off. Don't follow a replacement or infer the binding from a pin.
+			const standing = await wakeTargetIn(tx, chat, true);
+			if (standing.kind !== "lead" || standing.target.projectId !== projectId || standing.target.team !== id ||
+				standing.target.conversationId !== chat || standing.target.lead !== ("lead" in peer ? peer.lead : peer.orchestratorId) ||
+				!await tx.conversation(chat as unknown as ConversationId)) return false;
+			const classify = top ? readers.topWatcherProofIn : readers.watcherProofIn;
+			const proof = await classify?.(tx, { projectId, teamId: id, lead: standing.target.lead, conversationId: chat });
+			if (proof === "watcher" || proof === "non-watcher") return proof === "non-watcher";
+		} catch {
+			return undefined;
+		}
 	};
+	const peers = new Map<string, boolean>();
 	const readable = new Map<string, boolean>();
 	const knownRefs = new Map<string, boolean>();
 	const canShow = async (ref: WorkRef, key: string) => {
@@ -1059,7 +1091,11 @@ export async function teamHandoffsIn(tx: Tx, conversationId: number, hasRefIn?: 
 			typeof handoff.title !== "string" || !Array.isArray(handoff.thread) || !handoff.thread.every((key: unknown) => typeof key === "string")) continue;
 		const peer = to === team && receiver.above === from ? from
 			: from === team && Object.hasOwn(entry.teams, to) && entry.teams[to]?.above === team ? to : undefined;
-		if (peer === undefined || !await livePeer(peer)) continue;
+		if (peer === undefined) continue;
+		const live = peers.get(peer) ?? await peerIn(peer);
+		if (live === undefined) return; // Unknown is not a proved empty or complete status list.
+		peers.set(peer, live);
+		if (!live) continue;
 
 		const shown = new Map<string, WorkRef>();
 		for (const value of refs) {

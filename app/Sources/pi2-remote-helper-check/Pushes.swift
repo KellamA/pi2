@@ -90,14 +90,18 @@ enum Pushes {
 		}
 	}
 
-	static let approval = #"{"v":1,"type":"need","category":"pi2.approval","title":"Forge needs approval","subtitle":"Demo project","body":"bash: npm test","projectId":"project-demo","need":"n12","conversationId":9,"whole":true,"at":1795392000000}"#
+	static let approvalTitle = "Forge needs approval for the fixture workspace"
+	static let approvalLine = "bash: npm test -- sealed-push-envelope-fixture"
+	static let approval = #"{"v":1,"type":"need","category":"pi2.approval","title":"\#(approvalTitle)","subtitle":"Demo project","body":"\#(approvalLine)","projectId":"project-demo","need":"n12","conversationId":9,"whole":true,"at":1795392000000}"#
+	static let goneNeed = "n137625194837520"
+	static let goneBody = #"{"v":1,"type":"gone","needs":["n12","\#(goneNeed)"],"at":1795392000000}"#
 
 	static func alert(_ id: String, device: DeviceID, collapse: String = "need:n12", body: String = approval) -> String {
 		#"{"event":"remote","kind":"push","push":{"id":"\#(id)","device":"\#(device.text)","kind":"alert","collapse":"\#(collapse)","body":\#(body)}}"#
 	}
 
 	static func gone(_ id: String, device: DeviceID) -> String {
-		#"{"event":"remote","kind":"push","push":{"id":"\#(id)","device":"\#(device.text)","kind":"background","body":{"v":1,"type":"gone","needs":["n12","n13"],"at":1795392000000}}}"#
+		#"{"event":"remote","kind":"push","push":{"id":"\#(id)","device":"\#(device.text)","kind":"background","body":\#(goneBody)}}"#
 	}
 
 	static func activity(_ id: String, device: DeviceID, activity: String = "AAECAwQFBgcICQoLDA0ODw", state: String = #"{"working":3,"needs":1,"finished":2,"at":1795392000000}"#) -> String {
@@ -394,17 +398,53 @@ enum Pushes {
 	static func sealing(keys: MacKeys) {
 		Check.section("each push sealed for its device, as the phone opens it (7, 7.1; the reader's list, 1 and 6)")
 		let rig = Rig(keys: keys)
-		rig.take(alert("p1", device: rig.device.id))
-		rig.take(gone("p2", device: rig.device.id))
-		guard rig.relay.pushes.count == 2, case let .sealed(_, kind, sealed, collapse) = rig.relay.pushes[0], case let .sealed(_, goneKind, goneSealed, goneCollapse) = rig.relay.pushes[1] else {
-			return Check.expect(false, "both pushes reach the relay sealed", "\(rig.relay.pushes)")
+		let device = rig.device.id
+		let subject = "need:n12"
+		rig.take(alert("p1", device: device, collapse: subject))
+		rig.take(gone("p2", device: device))
+		let pushes = rig.relay.pushes
+		guard pushes.count == 2, case let .sealed(_, kind, sealed, collapse) = pushes[0], case let .sealed(_, goneKind, goneSealed, goneCollapse) = pushes[1] else {
+			return Check.expect(false, "both pushes reach the relay sealed")
 		}
 		Check.expect(kind == .alert && goneKind == .background, "as an alert and a background push")
-		Check.expect(sealed.count == 1_464 && goneSealed.count == 696 && sealed.first == 0x04, "the alert padded to 1,464 bytes, the least an alert has, and the background push to 696, a sealed item's first byte first, as the relay takes it")
-		Check.expect(collapse?.count == 32 && goneCollapse == nil, "an alert's collapse id is 32 bytes, and a background push has none")
+		Check.expect(sealed.count == 1_464 && goneSealed.count == 696 && sealed.first == 0x04 && goneSealed.first == 0x04,
+		             "the alert padded to 1,464 bytes and the background push to 696, both starting with a sealed item's first byte")
+		let expectedCollapse = try! PushSealing.collapse(subject, pairing: rig.pairing, device: device, recordKey: rig.phone.record, deviceRecordKey: keys.record.publicKey)
+		Check.expect(collapse?.count == 32 && collapse == expectedCollapse && goneCollapse == nil,
+		             "an alert has the 32-byte collapse id the phone works out, and a background push has none")
+
+		// Check the relay envelope by its members and values, without guessing from the contents of random bytes.
+		func matchesEnvelope(_ envelope: JSONValue?, kind: PushSealing.Kind, sealed: Data, collapse: Data?) -> Bool {
+			let fields: Set<String> = collapse == nil ? ["device", "kind", "sealed"] : ["device", "kind", "sealed", "collapse"]
+			guard envelope?.keys == ["push"], let push = envelope?["push"], let keys = push.keys, Set(keys) == fields else { return false }
+			return push["device"] == .string(device.text) && push["kind"] == .string(kind.rawValue)
+				&& push["sealed"]?.stringValue.flatMap(Base64URL.decode) == sealed
+				&& push["collapse"]?.stringValue.flatMap(Base64URL.decode) == collapse
+		}
+		let alertEnvelope = try? JSON.parse(RelayOutgoing.push(pushes[0]).text)
+		let goneEnvelope = try? JSON.parse(RelayOutgoing.push(pushes[1]).text)
+		Check.expect(matchesEnvelope(alertEnvelope, kind: .alert, sealed: sealed, collapse: expectedCollapse), "the relay's alert has only its device, kind, sealed bytes and HMAC collapse id")
+		Check.expect(matchesEnvelope(goneEnvelope, kind: .background, sealed: goneSealed, collapse: nil), "the relay's background push has only its device, kind and sealed bytes")
+		if case let .object(fields)? = alertEnvelope?["push"] {
+			let withBody = JSONValue.object([("push", .object(fields + [("body", try! JSON.parse(approval))]))])
+			Check.expect(!matchesEnvelope(withBody, kind: .alert, sealed: sealed, collapse: expectedCollapse), "the envelope check rejects an otherwise unchanged alert with a plaintext body")
+		} else {
+			Check.expect(false, "an alert envelope to test with a plaintext body added")
+		}
+
+		// Long fixture markers catch obvious plaintext copies without treating short coincidences as evidence.
+		// Search each seal separately: a match cannot straddle two unrelated pushes.
+		func containsMarker(_ bytes: Data, _ marker: String) -> Bool { bytes.range(of: Data(marker.utf8)) != nil }
+		let markers = [approvalTitle, approvalLine, goneNeed]
+		Check.expect(!markers.contains { containsMarker(sealed, $0) }, "no plaintext fixture marker in the alert's sealed bytes")
+		Check.expect(!markers.contains { containsMarker(goneSealed, $0) }, "no plaintext fixture marker in the background push's sealed bytes")
+		Check.expect(containsMarker(Data(approval.utf8), approvalTitle) && containsMarker(Data(approval.utf8), approvalLine)
+		             && containsMarker(Data(goneBody.utf8), goneNeed), "the byte scan detects each marker in its unsealed fixture")
+
 		let opened = rig.open(sealed)
-		Check.expect(opened?.kind == .alert && opened.map { JSON.text($0.body) } == approval, "opened as the phone opens it: an alert, its body byte for byte as the engine wrote it")
-		Check.expect(rig.open(goneSealed)?.kind == .background, "and the background push as one")
+		Check.expect(opened?.kind == .alert && opened.map { JSON.write($0.body) } == Data(approval.utf8), "opened as the phone opens it: an alert, its body byte for byte as the engine wrote it")
+		let goneOpened = rig.open(goneSealed)
+		Check.expect(goneOpened?.kind == .background && goneOpened.map { JSON.write($0.body) } == Data(goneBody.utf8), "and a background push, its body byte for byte as the engine wrote it")
 		Check.expect(rig.answers.isEmpty, "a push sent is not answered")
 		Check.expect(rig.open(sealed, record: P256.KeyAgreement.PrivateKey()) == nil, "it does not open with another device's record key")
 		let other = ListedDevice(json: PhoneKeys().paired(id: DeviceID.random()))!
@@ -412,8 +452,6 @@ enum Pushes {
 		var cut = sealed
 		cut[400] ^= 1
 		Check.expect(rig.open(cut) == nil && rig.open(sealed.prefix(680)) == nil, "nor with a byte changed, nor cut")
-		let text = String(decoding: sealed, as: UTF8.self) + String(decoding: goneSealed, as: UTF8.self)
-		Check.expect(!["Forge", "npm test", "need:n12", "n13"].contains(where: text.contains), "nothing of the body is outside the seal")
 
 		// The body exactly as the engine wrote it: JSON.stringify's text, with what it escapes and what it does not.
 		let tricky = #"{"v":1,"type":"need","category":"pi2.question","title":"Scribe asks \"which\"?","body":"C:\\path\nline two ✓ é 🎉 \u001f","whole":false,"at":1}"#

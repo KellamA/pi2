@@ -798,7 +798,7 @@ async function openSideChat(params: Record<string, unknown>, client?: Client): P
 	const projectId = params.projectId;
 	const project = liveProjectOf({ projects: allProjects() }, projectId);
 	if (project.conversation !== null) await follow(project.conversation);
-	await askOffered();
+	await askOffered(() => `open ${projectId}`);
 	const device = client?.device?.id;
 	const checkDevice = () => {
 		if (device === undefined) return;
@@ -903,7 +903,7 @@ type Check = { answers: ReadonlyMap<string, readonly OfferedModel[] | undefined>
  * asked; else it is dropped whole and one new check begun. A provider whose own check failed keeps what it offered
  * when last asked; the others count as they are now. Answers this check's own answers, for a choice to be made against.
  */
-async function askOffered(): Promise<Check> {
+async function askOffered(gateCheck?: () => OfferedGateCheck): Promise<Check> {
 	const at = providerChanges;
 	const answers = new Map<string, readonly OfferedModel[] | undefined>();
 	if (parts === undefined) return { answers, at };
@@ -914,10 +914,11 @@ async function askOffered(): Promise<Check> {
 		return { answers, at: -1 };
 	}
 	const gate = offeredGate();
-	if (gate !== undefined) asked = await atGate(gate, asked).catch(() => asked);
+	let held: string | undefined;
+	if (gate !== undefined) ({ asked, held } = await atGate(gate, asked, gateCheck?.() ?? "other").catch(() => ({ asked, held: undefined })));
 	for (const { provider, models } of asked) answers.set(provider, models);
 	if (providerChanges !== at) {
-		engine?.log("side chat: a check of the models offered, begun before a provider changed, is dropped and asked again");
+		engine?.log(`side chat: a check of the models offered, begun before a provider changed, is dropped and asked again${held === undefined ? "" : ` (held: ${held})`}`);
 		void askOffered();
 		return { answers, at };
 	}
@@ -1024,13 +1025,16 @@ function offeredGate(): string | undefined {
 	return statSync(file, { throwIfNoEntry: false })?.isFile() === true ? file : undefined;
 }
 
+type OfferedGateCheck = `open ${string}` | `configure ${number} ${"model" | "thinking"}` | "providersChanged";
+type GateAnswers = Awaited<ReturnType<Parts["offered"]>>;
+
 /**
- * The gate, which may do two things only: its first line `fail <provider>` makes that provider's check fail, as a check
- * that threw does, at every check while it is there; and a line `hold` holds one check, the first to come here while
- * `<file>.started` is not there, having written that file, until a line `go` is in the gate's file or the file is gone.
+ * The first `fail <provider>` line makes that provider's check fail at every check while it is there. `hold` takes the first check,
+ * or `hold <check>` takes only the named check; a provider update can also require `offering <provider>` in its answer.
+ * The first match writes its identity to `<file>.started` and waits for `go` or for the gate file to be gone.
  * It holds a check after the providers answered and before their answers are kept, outside any commit.
  */
-async function atGate(file: string, asked: Awaited<ReturnType<Parts["offered"]>>): Promise<Awaited<ReturnType<Parts["offered"]>>> {
+async function atGate(file: string, asked: GateAnswers, check: OfferedGateCheck | "other"): Promise<{ asked: GateAnswers; held?: string }> {
 	// A read that fails, for any reason, is no gate: nothing is thrown out of the check.
 	const lines = () => {
 		try {
@@ -1039,12 +1043,16 @@ async function atGate(file: string, asked: Awaited<ReturnType<Parts["offered"]>>
 			return [];
 		}
 	};
-	const failed = lines().find((line) => line.startsWith("fail "))?.slice(5).trim();
+	const control = lines();
+	const failed = control.find((line) => line.startsWith("fail "))?.slice(5).trim();
 	const answered = asked.map((one) => (one.provider === failed ? { provider: one.provider, models: undefined } : one));
-	if (!lines().includes("hold") || existsSync(`${file}.started`)) return answered;
-	writeFileSync(`${file}.started`, "");
+	const offering = check === "providersChanged" ? answered.find(({ provider, models }) =>
+		models !== undefined && models.length > 0 && control.includes(`hold ${check} offering ${provider}`)) : undefined;
+	const held = offering === undefined ? check : `${check} offering ${offering.provider}`;
+	if ((!control.includes("hold") && !control.includes(`hold ${held}`)) || existsSync(`${file}.started`)) return { asked: answered };
+	writeFileSync(`${file}.started`, `${held}\n`);
 	while (existsSync(file) && !lines().includes("go")) await new Promise((resume) => setTimeout(resume, 20));
-	return answered;
+	return { asked: answered, held };
 }
 
 /**
@@ -1129,7 +1137,7 @@ export async function chooseSideChatModel(id: number, meta: Meta, params: Record
 		if (typeof provider !== "string" || typeof modelId !== "string" || provider.length > NAME_CHARS || modelId.length > NAME_CHARS) throw new Error("model must be { provider, modelId }");
 		wanted = { provider, modelId };
 	}
-	const check = await askOffered();
+	const check = await askOffered(() => `configure ${id} ${wanted === undefined ? "thinking" : "model"}`);
 	const device = client?.device?.id;
 	const found = device !== undefined || wanted === undefined ? undefined : checkedOffered(check, wanted);
 	const picked = found === undefined ? wanted : { provider: found.provider, modelId: found.modelId };
@@ -1324,7 +1332,7 @@ export const sideChat: Feature = (given, running) => {
 		// Every change of a provider is announced through here too: the count moves (again, for those main.ts moved first).
 		providersChanged: () => {
 			sideChatProvidersMoved();
-			void askOffered();
+			void askOffered(() => "providersChanged");
 		},
 		start: async () => {
 			void askOffered();

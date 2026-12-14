@@ -99,6 +99,17 @@ const sources = new Map<string, readonly string[]>();
 let retired: string[] = [];
 /** The search over every source's values; null when one changed since it was built. */
 let built: Search | null = null;
+let maskingState = Symbol();
+
+/** In-memory identity only: it conveys no value, count or fingerprint, and is never written to the wire. */
+export function maskingStateIdentity(): symbol {
+	return maskingState;
+}
+
+function maskingChanged(): void {
+	built = null;
+	maskingState = Symbol();
+}
 
 /**
  * What a piece of the text may stand for: a head (the value's length hidden from it), a foot (the value's length hidden
@@ -142,7 +153,7 @@ export function knowSecrets(source: string, values: Iterable<unknown>): void {
 	retire(before.filter((value) => !taken.has(value)));
 	if (taken.size === 0) sources.delete(source);
 	else sources.set(source, [...taken]);
-	built = null;
+	maskingChanged();
 }
 
 /** `values` are looked for too, beside what `source` already holds: a value given, before the Keychain has it. */
@@ -156,14 +167,14 @@ export function forgetSecrets(source: string): void {
 	if (before === undefined) return;
 	sources.delete(source);
 	retire(before);
-	built = null;
+	maskingChanged();
 }
 
 /** Nothing is looked for, retired values neither: for the tests alone, which share one set across their steps. */
 export function forgetEverySecret(): void {
 	sources.clear();
 	retired = [];
-	built = null;
+	maskingChanged();
 }
 
 function search(): Search | null {
