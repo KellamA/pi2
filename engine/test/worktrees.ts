@@ -9,9 +9,20 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { boundOutput } from "@earendil-works/chord/output";
+import { AgentDoc, type ConversationId, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import type { Host } from "../src/extensions.ts";
+import type { ProviderLimits } from "../src/limits.ts";
+import type { Meta } from "../src/state.ts";
+import { usageWords } from "../src/subchatusage.ts";
+import { listSubChats, subChatsTool } from "../src/subchats.ts";
 import { forgetRun, type NewRun, newRun, newRunMarker, RUN_VARIABLE, stopLeftOver, sweepRuns, useRunFolder } from "../src/processes.ts";
 import { type BranchInfo, containedIn, inspect, linesIn, parseShortstat, parseStatus, statusPaths, suggestBranch, unquotePath, whyKeepWorktree } from "../src/worktrees.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
+
+await openSubChatPages();
+step("sub_chats: bounded open pages keep complete usage and both summaries, with exact lazy traversal and unchanged short lookups");
 
 // This test is about conversations in no project, made with the agents of no project: its engines carry nothing into
 // projects (`PI2_CARRY_NEVER`, carryover.ts), as the last version with the switch never on did (#715). It stays so
@@ -47,6 +58,133 @@ function repo(name: string): string {
 }
 function step(name: string): void {
 	console.log(`ok  ${name}`);
+}
+
+// ---- Listing many workers without starting runs, checking out repositories or calling providers
+
+async function openSubChatPages(): Promise<void> {
+	const scope = 1 as unknown as ConversationId;
+	const meta = (parent: number, title: string, createdAt = 1): Meta => ({ parent, title, createdAt, updatedAt: 4e12, access: "full" });
+	const all: Record<string, Meta> = {
+		2: { ...meta(1, "Finished"), archivedAt: Date.UTC(2026, 0, 2) },
+		3: meta(2, "Put away with its parent"),
+		4: meta(999, "Another conversation's worker"),
+		5: { ...meta(1, "Deleted"), deleted: true },
+		6: { ...meta(1, "Version"), version: true },
+		7: meta(1, "First worker"),
+	};
+	const usage = usageWords({ requests: 212, ms: 38 * 60_000, fresh: 1_400_000, cached: 21_600_000, output: 96_100, largest: 148_200 });
+	const view: ProviderLimits = {
+		id: "anthropic", name: "Anthropic", plan: "Max", note: null, reports: "usage",
+		windows: [{ id: "five_hour", label: "5-hour window", usedPercent: 83, resetsAt: null }],
+		fetchedAt: null, source: null, error: null, errorAt: null, refreshing: false,
+	};
+	const usageReads: number[] = [];
+	const checkoutReads: number[] = [];
+	let delegateNames = ["Scout"];
+	const host = {
+		conversations: () => all,
+		inbox: { list: () => [] },
+		working: () => false,
+		features: [{ planLimits: () => [view] }],
+		agentOf: () => ({ name: "Scout" }),
+		delegatesOf: () => delegateNames.map((name) => ({ name })),
+		agentChange: async () => ({ model: { provider: view.id } }),
+		subChatUsage: async (id: number) => (usageReads.push(id), usage),
+	} as unknown as Host;
+	const api = {
+		conversationId: scope,
+		snapshot: async (doc: unknown, id: number | undefined) => {
+			if (doc !== AgentDoc) return undefined;
+			if (id !== undefined && id !== Number(scope)) checkoutReads.push(id);
+			return { cwd: null, model: { provider: view.id } };
+		},
+	} as unknown as ToolExecutionApi;
+	const tool = subChatsTool(host);
+	const resultText = (result: Awaited<ReturnType<typeof listSubChats>>) => (result.output ?? []).map((item) => item.type === "text" ? item.text : "").join("");
+	const list = async (args: Parameters<typeof listSubChats>[3] = {}) => {
+		const result = await tool.execute({ action: "list", ...args }, api, BACKGROUND_CONTEXT);
+		return { text: resultText(result), details: result.details, error: result.isError };
+	};
+	const window = { maxBytes: 50 * 1024, maxLines: 2000, retain: "head" } as const;
+	const summary = "1 archived; `archived: true` lists them, and `chats` looks one up by its number. Continuing an archived one with delegate and its number restores it.";
+	const limits = "Plan limits, as last read. A run the provider refuses for its limit waits for the reset and carries on by itself.\n" +
+		"- Anthropic subscription (Max), which this conversation and Scout run on: 5-hour window 83% used, reset time not reported. Read at an unknown time.";
+	const firstRow = `- 7: Scout, “First worker”. Idle; last used 0 seconds ago. It works in pi²'s scratch folder. No background commands running.\n  ${usage}`;
+	assert.deepEqual(await list(), {
+		text: `Sub-chats of this conversation:\n${firstRow}\n${summary}\n\n${limits}`,
+		details: { action: "list", count: 1, archived: 1 }, error: undefined,
+	});
+	assert.deepEqual(await list({ chats: [7], cursor: 99 }), { text: firstRow, details: { action: "list", count: 1 }, error: undefined });
+	assert.deepEqual(await list({ archived: true }), {
+		text: "Archived sub-chats of this conversation, newest first: 1 to 1 of 1.\n- 2: Scout, “Finished”. Archived 2026-01-02 00:00Z; last used 0 seconds ago.\nContinuing an archived one with delegate and its number restores it.",
+		details: { action: "list", count: 1, archived: 1 }, error: undefined,
+	});
+	assert.equal((await list({ archived: true, cursor: 2 })).text, "No more archived sub-chats: all 1 were listed.");
+	assert.equal((await list({ archived: true, cursor: 7 })).error, true);
+	for (const cursor of [1, 2, 3, 4, 5, 6, 99]) {
+		const invalid = await list({ cursor });
+		assert.equal(invalid.error, true);
+		assert.match(invalid.text, /Invalid cursor:.*Start again without it\./);
+	}
+
+	const ids = Array.from({ length: 159 }, (_, index) => 200 - index);
+	const order = [7, ...ids];
+	ids.forEach((id, index) => { all[id] = meta(index === 0 ? 7 : 1, `Worker ${id}: ${"調査 🧭 文書化・検証 ".repeat(4).trimEnd()}`, index + 2); });
+	const unpaged = async () => resultText(await listSubChats(host, api, 1, {}, BACKGROUND_CONTEXT));
+	const traverse = async (full: string) => {
+		const rows: number[] = [];
+		let cursor: number | undefined;
+		let pages = 0;
+		do {
+			assert.ok(++pages <= order.length, "pagination always advances");
+			usageReads.length = checkoutReads.length = 0;
+			const page = await list({ cursor });
+			assert.equal(page.error, undefined);
+			assert.equal(boundOutput(page.text, window).droppedBytes, 0, "the harness keeps the entire page");
+			assert.ok(page.text.includes(`${summary}\n\n${limits}`));
+			assert.doesNotMatch(page.text, /\uFFFD/);
+			const pageIds = [...page.text.matchAll(/^- (\d+)(?: \([^\n]*\))?: /gm)].map((match) => Number(match[1]));
+			assert.ok(pageIds.length > 0);
+			assert.deepEqual(page.details, { action: "list", count: pageIds.length, archived: 1 });
+			assert.equal(page.text.split(`\n  ${usage}`).length - 1, pageIds.length, "every row has the full usage line");
+			for (const row of page.text.split(summary)[0]!.split("\n").slice(1, -1)) assert.ok(full.includes(`\n${row}\n`), "the row was not shortened");
+			rows.push(...pageIds);
+			const next = page.text.match(/\n(\d+) more open sub-chats: list again with cursor: (\d+)\.$/);
+			const left = order.length - rows.length;
+			assert.equal(next?.[1], left === 0 ? undefined : String(left));
+			cursor = next === null ? undefined : Number(next[2]);
+			if (cursor !== undefined) assert.equal(cursor, pageIds.at(-1));
+			const boundary = cursor === undefined ? [] : [order[rows.length]!];
+			assert.deepEqual(usageReads, [...pageIds, ...boundary], "at most one usage report beyond the page is read");
+			assert.deepEqual(checkoutReads, usageReads, "checkout reads are equally lazy");
+		} while (cursor !== undefined);
+		assert.ok(pages > 1);
+		assert.deepEqual(rows, order, "each permitted row is reached once in creation order (not number order)");
+	};
+	const full = await unpaged();
+	assert.ok(full.length < window.maxBytes && Buffer.byteLength(full) > window.maxBytes, "only byte counting catches the large multibyte list");
+	assert.ok(!boundOutput(full, window).text.includes("Plan limits"), "the old result lost its footer at the harness window");
+	await traverse(full);
+	const last = await list({ cursor: order.at(-1) });
+	assert.deepEqual(last, { text: `No more open sub-chats.\n${summary}\n\n${limits}`, details: { action: "list", count: 0, archived: 1 }, error: undefined });
+
+	for (const id of ids) all[id]!.title = `Worker ${id}${"\nx".repeat(12)}`;
+	const multiline = await unpaged();
+	assert.ok(Buffer.byteLength(multiline) < window.maxBytes && multiline.split("\n").length > window.maxLines, "this fixture reaches only the line cap");
+	await traverse(multiline);
+
+	// A single overlong row still advances the cursor; its description can shrink, never its usage.
+	all[7]!.title = "🧭".repeat(window.maxBytes);
+	delegateNames = ["調査".repeat(window.maxBytes)];
+	const oversized = await list();
+	assert.equal(boundOutput(oversized.text, window).droppedBytes, 0);
+	assert.doesNotMatch(oversized.text, /\uFFFD/);
+	assert.match(oversized.text, /^Sub-chats of this conversation:\n- 7: Scout, “🧭+/u);
+	assert.ok(oversized.text.includes(`More detail: list with chats: [7].\n  ${usage}\n${summary}`));
+	assert.match(oversized.text, /which this conversation and 1 eligible agent run on: 5-hour window 83% used/);
+	assert.match(oversized.text, /list again with cursor: 7\.$/);
+	assert.match((await list({ cursor: 7 })).text, /^Sub-chats of this conversation:\n- 200 \(a sub-chat of 7\):/);
 }
 
 // ---- Reading git's state, without the engine
