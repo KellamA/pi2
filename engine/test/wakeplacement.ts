@@ -1051,7 +1051,7 @@ if (process.argv[2] === undefined || process.argv[2] === "placement live run ide
 	}
 }
 
-for (const change of ["cold creation", "warmed replacement", "warmed clear"] as const) {
+for (const change of ["cold creation", "warmed replacement", "warmed clear", "warmed retirement", "warmed retirement and recreation"] as const) {
 	const name = `placement live run facts wait for publication (${change})`;
 	if (process.argv[2] !== undefined && process.argv[2] !== name) continue;
 	const home = mkdtempSync(join(tmpdir(), "pi2-placement-run-publication-"));
@@ -1091,8 +1091,10 @@ for (const change of ["cold creation", "warmed replacement", "warmed clear"] as 
 		if (cold) assert.equal(original, undefined, "the reopened target has no LiveDoc");
 		else assert.deepEqual((await h.snapshot(LiveDoc, target, context))?.run, before, "warm the Session with the old run");
 
-		const adoptedRun = change === "warmed clear" ? undefined : next;
-		const expected = adoptedRun === undefined ? { kind: "noRun" }
+		const removed = change === "warmed retirement";
+		const retires = removed || change === "warmed retirement and recreation";
+		const adoptedRun = removed || change === "warmed clear" ? undefined : next;
+		const expected = removed ? null : adoptedRun === undefined ? { kind: "noRun" }
 			: { kind: "run", taskId: adoptedRun.taskId, firstSubmissionId: adoptedRun.inputs[0] };
 		const stored = deferred<void>(), release = deferred<void>(), unrelated = deferred<void>();
 		const rollback = new Error("roll back placement after live run proof");
@@ -1111,8 +1113,8 @@ for (const change of ["cold creation", "warmed replacement", "warmed clear"] as 
 				assert.equal(mint.mock.callCount(), 0, "neither the matching nor the unrelated reads mint a document");
 			} finally { mint.mock.restore(); }
 			assert.ok(published, "the matching lookup must see Session adoption, not just SQLite's commit");
-			assert.deepEqual<unknown>(facts, expected, "the proof is the exact adopted run identity or its clear");
-			assert.ok(facts);
+			assert.deepEqual<unknown>(facts, expected, "the proof reflects the adopted LiveDoc, or its absence");
+			assert.ok(facts !== undefined, "unknown is not proof of absence");
 			await tx.appendEntry(id, { kind: hookKind, data: facts });
 			await assert.rejects(tx.conversation(target), ReadAfterWrite);
 			await assert.rejects(tx.task(next.taskId), ReadAfterWrite);
@@ -1121,14 +1123,14 @@ for (const change of ["cold creation", "warmed replacement", "warmed clear"] as 
 		const isTarget = ({ kind, scope }: Pick<NonNullable<typeof original>, "kind" | "scope">) => kind === LiveDoc.definition.kind &&
 			scope.kind === "conversation" && scope.conversationId === target;
 		const observation = h.observeCommits({ advance: ({ changes }) => {
-			if (changes.some((entry) => entry.type === "document" && entry.kind === "change" && isTarget(entry.record))) published = true;
+			if (changes.some((entry) => entry.type === "document" && isTarget(entry.record) && entry.kind === (removed ? "retire" : "change"))) published = true;
 		}, end() {} });
 		const persist = storage.commit.bind(storage);
 		mock.method(storage, "commit", async (...args: Parameters<typeof persist>) => {
 			const result = await persist(...args);
 			if (args[0].some((batch) => batch.some((write) =>
 				(write.type === "document.create" && isTarget(write.record)) ||
-				(write.type === "document.change" && write.id === original?.id)))) {
+				((write.type === "document.change" || write.type === "document.retire") && write.id === original?.id)))) {
 				// SQLite has committed; only the Session writer's adoption of this address is held.
 				stored.resolve();
 				await release.promise;
@@ -1136,6 +1138,8 @@ for (const change of ["cold creation", "warmed replacement", "warmed clear"] as 
 			return result;
 		});
 		const earlier = h.commit(async (tx) => {
+			if (retires) await tx.retireDoc(LiveDoc, target);
+			if (removed) return;
 			const live = await tx.doc(LiveDoc, target);
 			if (adoptedRun === undefined) delete live.run;
 			else live.run = adoptedRun;
@@ -1148,12 +1152,19 @@ for (const change of ["cold creation", "warmed replacement", "warmed clear"] as 
 		try {
 			await Promise.race([stored.promise, deadline, earlier.then(() => assert.fail("LiveDoc update did not stop before adoption"))]);
 			const record = await liveRecord(target);
-			assert.ok(record, "the LiveDoc already exists in SQLite");
-			const durable = await storage.document(record.id, "current", context);
-			assert.ok(durable);
-			assert.deepEqual(durable.value.run, adoptedRun, "SQLite already has the replacement identity or clear");
+			const durable = record === undefined ? undefined : await storage.document(record.id, "current", context);
+			if (removed) assert.equal(record, undefined, "SQLite already has no LiveDoc at the address");
+			else {
+				assert.ok(durable, "the LiveDoc already exists in SQLite");
+				assert.deepEqual(durable.value.run, adoptedRun, "SQLite already has the replacement identity or clear");
+			}
+			if (retires) {
+				assert.ok(original);
+				assert.equal(await storage.document(original.id, "current", context), undefined, "SQLite already retired the old incarnation");
+				if (!removed) assert.notEqual(record?.id, original.id, "recreation at the same address has a distinct incarnation");
+			}
 			if (!cold) assert.deepEqual(await Promise.race([h.snapshot(LiveDoc, target, context), deadline]).then((live) => live?.run),
-				before, "the Session still has the old cached run while SQLite has the new value");
+				before, "the Session still has the old cached run while SQLite has the committed change");
 
 			const rejected = placing = assert.rejects(conv.submit(input, context), (error) => error === rollback);
 			await Promise.race([unrelated.promise, deadline, rejected.then(() => assert.fail("placement ended before the unrelated reads"))]);
@@ -1162,7 +1173,9 @@ for (const change of ["cold creation", "warmed replacement", "warmed clear"] as 
 			assert.equal(matchingSettled, false, "only the lookup of the matching LiveDoc waits for adoption");
 			release.resolve();
 			await Promise.race([Promise.all([earlier, rejected]), deadline]);
-			assert.deepEqual(await storage.document(record.id, "current", context), durable, "placement rollback leaves the adopted write intact");
+			assert.deepEqual(await h.snapshot(LiveDoc, target, context), durable?.value, "the Session evicted or updated the old cached document");
+			assert.deepEqual(await liveRecord(target), record, "placement rollback leaves the adopted address intact");
+			if (record !== undefined) assert.deepEqual(await storage.document(record.id, "current", context), durable, "placement rollback leaves the adopted value intact");
 			assert.equal(await h.commit((tx) => tx.submissionByRequest(receiving, input.requestId), context), undefined);
 			assert.deepEqual(await entries(), [], "neither the hook entry nor the input survived rollback");
 
@@ -1171,7 +1184,7 @@ for (const change of ["cold creation", "warmed replacement", "warmed clear"] as 
 			await conv.waitForIdle(context);
 			assert.equal((await h.commit((tx) => tx.submissionByRequest(receiving, input.requestId), context))?.id, retried.id);
 			assert.deepEqual((await entries()).filter(({ kind }) => kind === hookKind).map(({ data }) => data), [expected]);
-			assert.equal((await liveRecord(target))?.id, record.id, "placement did not replace the adopted LiveDoc");
+			assert.equal((await liveRecord(target))?.id, record?.id, "retry neither created nor replaced a LiveDoc at the target");
 			assert.equal(await liveRecord(missing), undefined, "neither attempt created the unrelated missing LiveDoc");
 		} finally {
 			clock.abort();
@@ -1185,6 +1198,37 @@ for (const change of ["cold creation", "warmed replacement", "warmed clear"] as 
 		try { await harness?.close(context); }
 		finally { rmSync(home, { recursive: true, force: true }); }
 	}
+}
+
+{
+	const hookKind = "test.placement-receiving-run";
+	let proveOwnRun = true;
+	await fixture(async ({ commit, read }) => {
+		const h = read();
+		const { id } = await h.createConversation({ ownership: { kind: "ownerless" } }, context);
+		const conv = (await h.conversation(id, context))!;
+		const liveBefore = await h.snapshot(LiveDoc, id, context);
+		assert.ok(liveBefore);
+		assert.equal(liveBefore.run, undefined);
+		const input = { type: "input", content: "start an idle conversation", requestId: "probe-receiving-run" } as const;
+		const submission = () => commit((tx) => tx.submissionByRequest(id, input.requestId));
+		const entries = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items;
+
+		await assert.rejects(conv.submit(input, context), /live run facts at input placement were contradicted in the same commit/);
+		assert.equal(await submission(), undefined, "the failed start did not keep a submission");
+		assert.deepEqual(await entries(), [], "neither the hook entry nor the input survived rollback");
+		assert.deepEqual(await h.snapshot(LiveDoc, id, context), liveBefore, "the receiving conversation stayed idle");
+
+		proveOwnRun = false;
+		const retried = await conv.submit(input, context);
+		await conv.waitForIdle(context);
+		assert.equal((await submission())?.id, retried.id);
+		assert.deepEqual((await entries()).slice(0, 2).map(({ kind }) => kind), [hookKind, "pi.user"]);
+	}, "placement cannot prove no run for its own idle receiving conversation", { placeInput: async (tx, id, _now, { liveRunFacts }) => {
+		// An idle direct input starts a run after the hook. Production placement must not depend on this self-read.
+		if (proveOwnRun) assert.deepEqual(await liveRunFacts(id), { kind: "noRun" });
+		await tx.appendEntry(id, { kind: hookKind, data: true });
+	} });
 }
 
 {
