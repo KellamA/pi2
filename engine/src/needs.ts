@@ -33,7 +33,7 @@ import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs }
 import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "./needstree.ts";
 import { addTeamNews, deviceSeesIn, deviceSeesWorkListIn, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsEventIn, teamsOn, type TeamsRow, type TeamsViewer, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
-import { arrivedIn, arriveIn } from "./wakes.ts";
+import { arrivedIn, arriveIn, Wakes } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
 import { repeated } from "./requests.ts";
 import { actingForDevice } from "./reach.ts";
@@ -1135,6 +1135,28 @@ export function expireLeadWords(doc: NeedsDoc, now: number): { changed: boolean;
 	return { changed, ...(next === undefined ? {} : { next }) };
 }
 
+/** Only the original queue can prove a replay still owes a notice. Wakes, not the receipt, owns any later routing. */
+async function queuedLeadAnswerIn(tx: Tx, receipt: LeadReceipt, answerer: number): Promise<number | undefined> {
+	const { asker } = receipt.refs;
+	if (receipt.refs.answerer !== answerer || !Number.isSafeInteger(asker) || asker <= 0) return;
+	const { need } = receipt.row;
+	const list = (await tx.doc(Wakes)).arrived[String(asker)];
+	if (list?.some((item) => item.kind === "answer" && item.key === `answer:${need}` && item.ref === need && item.person !== true)) return asker;
+}
+
+async function noticeLeadAnswer(engine: Engine, asker: number): Promise<void> {
+	if (running !== engine) return;
+	try {
+		await arrivedIn(asker);
+	} catch {
+		// Repeat only the notice: arrivedIn rereads the queue and leaves delivery to Wakes' own commit.
+		engine.log("Could not notify Wakes of a lead answer; trying once more.");
+		if (running !== engine) return;
+		try { await arrivedIn(asker); }
+		catch { engine.log("Could not notify Wakes of a lead answer."); }
+	}
+}
+
 /** The wake intent and replay receipt are committed with the same stored take the person uses. */
 export async function claimAsLead(id: string | undefined, answer: { text?: string; choice?: string }, by: LeadNeedCaller, arriveLeadAnswerIn: ArriveLeadAnswerIn): Promise<string> {
 	if (running === undefined) throw new Error("Needs you is not running");
@@ -1144,7 +1166,13 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 		const doc = await needsIn(tx);
 		const site = await leadAnswerSiteIn(tx, by.conversationId);
 		const receipt = doc.leadReceipts?.[key];
-		if (site?.current === true && receipt !== undefined && receipt.refs.projectId === site.projectId && receipt.row.need === id) return { status: receipt.status };
+		if (site?.current === true && receipt !== undefined && receipt.refs.projectId === site.projectId && receipt.row.need === id) {
+			const notify = await queuedLeadAnswerIn(tx, receipt, by.conversationId).catch(() => {
+				engine.log("Could not check the wake queue for a lead answer.");
+				return undefined;
+			});
+			return { status: receipt.status, notify };
+		}
 		const facts = id === undefined || site === undefined ? undefined : await leadNeedIn(tx, id);
 		const refusal = leadNeedRefusal(id, site, facts);
 		if (refusal !== undefined) throw new Error(refusal);
@@ -1178,12 +1206,13 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 			}, whole: { ...(shownAnswer === said ? {} : { answer: said }), ...(shownAskedBy === askedBy ? {} : { askedBy: wholePrefix(askedBy, MAX_ANSWER) }) } });
 			return undefined;
 		});
-		return { status, conversationId: need.conversationId };
+		return { status, reloadNeeds: true, notify: need.conversationId };
 	}, engine.context());
-	if (result.conversationId !== undefined) {
-		await reload();
-		await arrivedIn(result.conversationId);
-	}
+	// Both are after the take. A failed Needs refresh neither undoes it nor prevents the Wakes notice.
+	await Promise.all([
+		result.reloadNeeds ? reload().catch(() => engine.log("Could not refresh Needs you after a lead answer.")) : undefined,
+		result.notify === undefined ? undefined : noticeLeadAnswer(engine, result.notify),
+	]);
 	return result.status;
 }
 
