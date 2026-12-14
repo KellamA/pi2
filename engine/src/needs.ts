@@ -1902,6 +1902,15 @@ function admittedCard(row: { kind: string }, fields: readonly string[], revision
 	}
 }
 
+const UNREADABLE_CARDS = "The cards waiting for you cannot be read.";
+
+/** Whether a card names a project, and its conversation is recorded as of that same project. */
+function ofOwnProject(need: Readonly<RegisteredStoredNeed>, conversations: Record<string, Meta>): boolean {
+	const key = String(need.conversationId);
+	const meta: unknown = Object.hasOwn(conversations, key) ? conversations[key] : undefined;
+	return isId(need.projectId) && isObject(meta) && meta.projectId === need.projectId;
+}
+
 /** A framed card with its projection, or nothing if its projector throws: a card is never shown in part. */
 function projectedSafely(card: FramedCard): RegisteredNeedItem | undefined {
 	try {
@@ -1916,13 +1925,17 @@ function projectedSafely(card: FramedCard): RegisteredNeedItem | undefined {
  * ambiguous and none of its rows is shown; a registered row must be the card stored under its own id, of its kind.
  * `projectId` keeps one project's, as `needs.list` does after checking it; given as anything but text, nothing. A card
  * is projected only once it is to be shown typed, so an undeclared kind's projector, and a person-only card's while it
- * is status-only, is never called; an owner's revision reader is called only for an eligible card of its kind.
+ * is status-only, is never called; an owner's revision reader is called only for an eligible card of its kind. A
+ * person-only card is of its own project alone: one that names none, or whose conversation is missing, of no project or
+ * of another, borrows no project from its frame and is not shown. A store whose waiting cards cannot be read fails the
+ * list, as a Needs that cannot be read does, before any owner or projector is asked: an empty list would hide the
+ * built-in approvals that still wait, and say nothing waits.
  */
 async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: unknown, projectId?: unknown): Promise<HumanNeedItem[]> {
 	if (projectId !== undefined && typeof projectId !== "string") return [];
 	const { tx, doc, items } = read;
 	const names = cardRecordNames(doc);
-	if (names === undefined) return [];
+	if (names === undefined) throw new Error(UNREADABLE_CARDS);
 	const admitted = admittedKinds(admissions);
 	const readers = revisionReaders(revisions);
 	const stored = doc.registeredItems ?? {};
@@ -1958,6 +1971,7 @@ async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: un
 			const projected = fields === undefined ? undefined : projectedSafely(card);
 			row = projected === undefined ? undefined : admittedCard(projected, fields!);
 		} else {
+			if (!ofOwnProject(need, read.records.conversations)) continue;
 			// No owner's reading, no card: a revision is never inferred, and a frame without one is not the contract's.
 			const reader = readers.get(need.kind);
 			const revision = reader === undefined ? undefined : await exactRevisionIn(tx, reader, need);
@@ -1981,7 +1995,8 @@ async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: un
  * `admissions`, and a person-only card only with its owner's revision reader in `revisions`. Nothing declares a kind yet.
  * Its stored cards are `pi2.needs` as committed in that read's own commit (P5g-1c), never the last reload's copy: an
  * owner's revision is read in the same commit, so it is never put beside a card's words that a commit just changed, nor
- * on a card just withdrawn. A store with no Needs lists none and is left with none; one that cannot be read fails the list.
+ * on a card just withdrawn. A store with no Needs lists none and is left with none; one that cannot be read, or whose
+ * waiting cards cannot be, fails the list (P5g-1d), never an empty one in its place.
  */
 export async function humanNeedItems(admissions: readonly HumanNeedAdmission[], projectId?: string, revisions: readonly HumanNeedRevision[] = []): Promise<HumanNeedItem[]> {
 	return (await framedRead((read) => humanNeedsIn(read, admissions, revisions, projectId), true)) ?? [];

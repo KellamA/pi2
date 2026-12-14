@@ -3343,6 +3343,142 @@ await test("the person's list, in SQLite: Needs as committed in the list's own c
 	step("once the reload is let go, the copy catches up with what the list already showed");
 }));
 
+// #1383, P5g-1d (#1663): a store whose waiting cards cannot be read fails the person's list, as a Needs that cannot be
+// read does, rather than listing nothing and so hiding the built-in approvals that still wait; the legacy routes are as
+// they were. A person-only card off its own project's conversation, or under an id that is not its own alone, is in no
+// row of an unscoped or a project's list, and neither its owner nor its projector is asked of it.
+await test("the person's list, in SQLite: a damaged card store fails it; a misplaced or aliased person-only card is never asked of", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	await commit((tx) => putTeam(tx, teamFixture(ids)));
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	// Another project with a conversation of its own, and a conversation of no project.
+	const elsewhere = "p-elsewhere-1663";
+	const { theirs, loose } = await commit(async (tx) => {
+		const { conversations } = await tx.doc(Library);
+		const make = async (given: Meta) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[id] = given;
+			return id;
+		};
+		const theirs = await make(meta("Theirs", { projectId: elsewhere, agentId: orchestratorAgent }));
+		const loose = await make(meta("Loose", { agentId: orchestratorAgent }));
+		(await tx.doc(Projects)).projects[elsewhere] = project(elsewhere, { orchestratorId: orchestratorAgent, conversation: theirs });
+		return { theirs, loose };
+	});
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const waiting = new Inbox();
+	const host = { inbox: waiting, conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} } as unknown as Engine;
+	await projects(host, engine).start!();
+	const needsPart = needs(host, engine);
+	waiting.onChange = () => needsPart.inboxChanged?.();
+	await needsPart.start!();
+
+	const approval = waiting.ask({ id: "1663", kind: "approval", conversationId: ids.root, callId: "call-1663", tool: "bash", arguments: { command: "make" }, question: null, createdAt: 40 }, api, ctx);
+	const question = await commit(async (tx) => (await putNeed(tx, { kind: "question", projectId, conversationId: ids.current, callId: null, createdAt: 50, question: "Asked below?" })).id);
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	const put = (kind: string, conversationId: number, createdAt: number, origin?: TeamCardOrigin) => commit(async (tx) => (await putTeamNeed(tx,
+		{ kind, projectId, conversationId, callId: null, createdAt, data: { label: "Card", internal: "INTERNAL WORDS" } } as never, origin)).id);
+	const kept = await put("teamRule", ids.current, 60, fromLead);
+	const builtins = ["1663", question];
+	await until("waiting read back", () => registeredNeedItems().length === 1 && JSON.stringify(needItems().map(({ id }) => id)) === JSON.stringify(builtins));
+
+	const asked: string[] = [];
+	const owners = personOnlyKinds.map((kind) => ({ kind, revisionIn: (_tx: Tx, given: { id: string }) => { asked.push(given.id); return 3; } }));
+	const declared = personOnlyKinds.map((kind) => ({ kind, fields: ["label"] }));
+	const listed = async (scope?: unknown) => {
+		asked.length = 0;
+		const from = projectorCalls.length;
+		const rows = (await humanNeedItems(declared, scope as never, owners as never)) as unknown as Record<string, unknown>[];
+		return { ids: rows.map(({ id }) => id), asked: [...asked], projected: projectorCalls.slice(from) };
+	};
+	const whole = { ids: [...builtins, kept], asked: [kept], projected: ["teamRule"] };
+	assert.deepEqual(await listed(), whole, "the approval, the question and the card, each owner asked once");
+	assert.deepEqual(await listed(projectId), whole);
+
+	// What a broken store could hold. With the person-only cards' store unreadable, the list fails, and nothing is asked.
+	const stored = async () => (await read().snapshot(Needs, ctx)) as NeedsDoc;
+	const repair = structuredClone(await stored());
+	const damaged: [string, (doc: NeedsDoc) => void][] = [
+		["cards as text", (doc) => { doc.registeredItems = "damaged" as never; }],
+		["cards as null", (doc) => { doc.registeredItems = null as never; }],
+		["cards as a list", (doc) => { doc.registeredItems = [] as never; }],
+		["origins as text", (doc) => { doc.origins = "damaged" as never; }],
+		["origins as a list", (doc) => { doc.origins = [] as never; }],
+		["built-ins as a number", (doc) => { doc.items = 7 as never; }],
+	];
+	for (const [name, damage] of damaged) {
+		await commit(async (tx) => damage(await needsIn(tx)));
+		for (const scope of [undefined, projectId]) {
+			asked.length = 0;
+			const from = projectorCalls.length;
+			await assert.rejects(humanNeedItems(declared, scope, owners as never), { message: "The cards waiting for you cannot be read." }, `${name}: not an empty list`);
+			assert.deepEqual([asked, projectorCalls.slice(from)], [[], []], `${name}: no owner or projector asked`);
+		}
+		if (name.startsWith("cards")) {
+			// The legacy routes read the built-ins as before, the approval among them.
+			await until(`${name} read back`, () => registeredNeedItems().length === 0);
+			assert.deepEqual(needItems().map(({ id }) => id), builtins, `${name}: needItems`);
+			assert.deepEqual((await teamsNeedItems()).items.map(({ id }) => id), builtins, `${name}: teamsNeedItems`);
+		}
+		await commit(async (tx) => { Object.assign(await needsIn(tx), structuredClone(repair)); });
+		assert.deepEqual(await listed(), whole, `${name}: repaired`);
+	}
+	step("a store whose waiting cards cannot be read fails the person's list, with no owner or projector asked; the legacy routes are as they were");
+
+	// Person-only cards off their own project's conversation, each put whole and then moved.
+	const misplaced: Record<string, (card: Record<string, unknown>) => void> = {
+		"no project": (card) => { delete card.projectId; },
+		"a null project": (card) => { card.projectId = null; },
+		"an empty project": (card) => { card.projectId = ""; },
+		"another project than its conversation's": (card) => { card.projectId = elsewhere; },
+		"a conversation of another project": (card) => { card.conversationId = theirs; },
+		"a conversation of no project": (card) => { card.conversationId = loose; },
+		"a conversation that is missing": (card) => { card.conversationId = 987_654; },
+	};
+	const moved = new Map<string, string>();
+	for (const [index, [name, move]] of Object.entries(misplaced).entries()) {
+		const id = await put(personOnlyKinds[index % 2 === 0 ? 1 : 8]!, ids.root, 61 + index);
+		await commit(async (tx) => move((await needsIn(tx)).registeredItems![id] as unknown as Record<string, unknown>));
+		moved.set(id, name);
+	}
+	for (const scope of [undefined, projectId, elsewhere]) {
+		assert.deepEqual(await listed(scope), scope === elsewhere ? { ids: [], asked: [], projected: [] } : whole, `scope ${String(scope)}: none of ${[...moved.values()].join(", ")}`);
+	}
+	const setPreview = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview = { on, at: Date.now() }; });
+	await setPreview(false);
+	assert.deepEqual(await listed(), { ...whole, projected: [] }, "status-only, the misplaced cards are still never asked of");
+	await setPreview(true);
+	await commit(async (tx) => { for (const id of moved.keys()) delete (await needsIn(tx)).registeredItems![id]; });
+	step("a person-only card of no project, or off its own project's conversation, is in no list, and its owner and projector are never asked");
+
+	// Ids that are not a card's own alone: a copy under another key, a record under a key not its id, a built-in of the same id.
+	const aliased = await put("teamSettings", ids.root, 70);
+	const misfiled = await put("teamPlanItem", ids.root, 71);
+	const shared = await put("workWake", ids.root, 72);
+	await commit(async (tx) => {
+		const doc = await needsIn(tx);
+		const cards = doc.registeredItems!;
+		cards[`${aliased}-alias`] = JSON.parse(JSON.stringify(cards[aliased]!));
+		cards.n987654 = { ...JSON.parse(JSON.stringify(cards[misfiled]!)), id: "n987655" };
+		delete cards[misfiled];
+		doc.items[shared] = { kind: "question", id: shared, projectId, conversationId: ids.root, callId: null, createdAt: 72, question: "Shares an id?" };
+	});
+	for (const scope of [undefined, projectId]) {
+		assert.deepEqual(await listed(scope), whole, `scope ${String(scope)}: no aliased, misfiled or shared id, and none of them asked of`);
+	}
+	await setPreview(false);
+	assert.deepEqual(await listed(), { ...whole, projected: [] });
+	await setPreview(true);
+	step("a person-only card under an id that is not its own alone is in no list, and its owner and projector are never asked");
+
+	assert.ok(waiting.answer("1663", "deny"));
+	assert.equal(await approval, "deny");
+}));
+
 // An excluded waiting proposal must not become visible by passing its origin to a new plan item.
 await test("plan origin inheritance uses the same waiting evidence as private reads, in SQLite", async (t) => {
 	const builtin = (id: string, conversationId: number) => ({ kind: "question" as const, id, projectId, conversationId, callId: null, createdAt: 1, question: "Q?" });
