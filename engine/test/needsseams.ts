@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, personOnlyStateCardsIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -3481,4 +3481,117 @@ await test("person-only card counts, in SQLite: per team directly under the read
 	assert.deepEqual(await commit(countsIn), expected, "the same after a restart");
 	assert.equal(JSON.stringify(await read().snapshot(Needs, ctx)), before, "counting stores nothing");
 	step("after a restart, the same counts from what is stored, and counting stores nothing");
+}));
+
+// C6: the state builder will need the exact recipient's eligible cards, whole, to order them with ordinary needs.
+await test("private state card ordering in SQLite: a proved lead below the top, uncut and without a frame", () => withWakeStore(async ({ commit, read, preview, restart }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const state = (conversationId: number) => commit((tx) => personOnlyStateCardsIn(tx, conversationId));
+	assert.equal(await state(1), undefined, "missing reader on a fresh store");
+	await commit(async (tx) => {
+		assert.equal(await tx.hasDoc(Library), false);
+		assert.equal(await tx.hasDoc(Projects), false);
+		assert.equal(await tx.hasDoc(Agents), false);
+		assert.equal(await tx.hasDoc(Teams), false);
+		assert.equal(await tx.hasDoc(Needs), false);
+	});
+
+	const ids = await commit(projectIn);
+	const { root, earlier, current: web, other: api } = ids;
+	const [sub, earlierSub] = await commit(async (tx) => {
+		await putTeam(tx, teamFixture(ids));
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+		const { conversations } = await tx.doc(Library);
+		const worker = async (parent: number) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[id] = meta("Worker", { projectId, agentId: otherLead, parent });
+			return id;
+		};
+		return [await worker(web), await worker(earlier)];
+	});
+	assert.equal(await state(web), undefined, "preview off");
+	await preview();
+	assert.deepEqual(await state(web), [], "proved reader, but no Needs");
+	assert.equal(await read().snapshot(Needs, ctx), undefined, "Needs stays absent");
+
+	// The frame names the top and the payload names a proposer of its own. Neither is read as evidence.
+	const data = { label: "Card", proposer: { team, agentId: lead, conversationId: web } };
+	const from = (target: string, by: CardOrigin["by"] = { person: true }): CardOrigin => ({ projectId, team: target, by });
+	const putIn = async (tx: Tx, kind: string, createdAt: number | string, origin?: TeamCardOrigin) => {
+		const { id } = await putTeamNeed(tx, { kind, projectId, conversationId: root, callId: null, createdAt, data } as never, origin);
+		return { id, kind, createdAt };
+	};
+	const put = (kind: string, createdAt: number | string, origin?: TeamCardOrigin) => commit((tx) => putIn(tx, kind, createdAt, origin));
+	await assert.rejects(commit(async (tx) => {
+		const row = await putIn(tx, "teamLead", 42, from(otherTeam));
+		assert.deepEqual(await personOnlyStateCardsIn(tx, web), [row]);
+		throw new Error("rolled back");
+	}), { message: "rolled back" });
+	assert.equal(await read().snapshot(Needs, ctx), undefined, "a first put rolled back, including the store itself");
+	assert.deepEqual(await state(web), []);
+
+	const self = await put("teamLead", 1, from(otherTeam, { agentId: lead, conversationId: web }));
+	await put("teamRule", 2, from(otherTeam, { agentId: otherLead, conversationId: sub }));
+	await put("teamRule", 3, from(otherTeam, { agentId: otherLead, conversationId: earlierSub }));
+	await put("teamSettings", 4);
+	await put("teamPlanItem", 5, { proposal: self.id });
+	const rootOnly = await put("teamLead", 6, from(team));
+	await put("teamRemoval", "soon", from(otherTeam));
+	await commit((tx) => putNeed(tx, { projectId, conversationId: web, callId: null, kind: "question", question: "Private words", createdAt: 8 }));
+	const tie9 = await put("teamRemoval", 100, from(otherTeam));
+	const tie10 = await put("teamSettings", 100, from(otherTeam, { agentId: otherLead, conversationId: api }));
+	assert.deepEqual([tie9.id, tie10.id], ["n9", "n10"]);
+	const later = await commit(async (tx) => {
+		const rows = [];
+		for (let i = 0; i < 31; i++) rows.push(await putIn(tx, i % 2 === 0 ? "teamRule" : "teamLead", 200 + i, from(otherTeam)));
+		return rows;
+	});
+	const first = await put("lookOver", 90, from(otherTeam));
+	await commit(async (tx) => {
+		const doc = await needsIn(tx);
+		const cards: NonNullable<NeedsDoc["registeredItems"]> = JSON.parse(JSON.stringify(doc.registeredItems));
+		// Invert the tied ids in storage so a stable time-only sort cannot pass by insertion order.
+		const { [tie9.id]: ninth, ...rest } = cards;
+		doc.registeredItems = { ...rest, [tie9.id]: ninth! };
+		assert.deepEqual(Object.keys(doc.registeredItems).filter((id) => id === tie9.id || id === tie10.id), [tie10.id, tie9.id]);
+		assert.deepEqual((await personOnlyStateCardsIn(tx, web))?.slice(0, 3), [first, tie9, tie10]);
+	});
+	const want = [first, tie9, tie10, ...later];
+	assert.equal(want.length, 34);
+	assert.deepEqual(await state(web), want, "exact id, kind and stored time, with no frame, target, text or pre-cut");
+	assert.deepEqual(await state(api), [], "a proved lead with stored Needs but no eligible cards");
+	for (const one of [root, earlier, sub, earlierSub, 99_999]) assert.equal(await state(one), undefined, `not a recipient: ${one}`);
+	try {
+		watcher = team;
+		assert.equal(await state(web), undefined, "watcher is not a recipient");
+	} finally {
+		watcher = undefined;
+	}
+	const plain = want.map(({ id, kind }) => ({ id, kind }));
+	const publicReads = async () => {
+		assert.deepEqual(await commit((tx) => personOnlyCardsIn(tx, web, 30)), { rows: plain.slice(0, 30), more: 4 });
+		assert.deepEqual(await commit((tx) => personOnlyCardsIn(tx, root)), { rows: [{ id: rootOnly.id, kind: rootOnly.kind }], more: 0 },
+			"the old list still serves the top and shows no timestamp");
+		assert.deepEqual(await commit((tx) => personOnlyCardCountsIn(tx, web)), new Map([[otherTeam, 34]]));
+	};
+	await publicReads();
+
+	const before = await read().snapshot(Needs, ctx);
+	await assert.rejects(commit(async (tx) => {
+		await withdrawNeed(tx, first.id);
+		assert.deepEqual(await personOnlyStateCardsIn(tx, web), want.slice(1), "withdrawal visible inside its own transaction");
+		(await needsIn(tx)).registeredItems = "damaged" as never;
+		assert.equal(await personOnlyStateCardsIn(tx, web), undefined, "unreadable Needs is not known empty");
+		throw new Error("rolled back");
+	}), { message: "rolled back" });
+	await assert.rejects(commit(async (tx) => {
+		(await tx.doc(Teams)).projects[projectId]!.teams[team]!.earlier = "damaged" as never;
+		assert.equal(await personOnlyStateCardsIn(tx, web), undefined, "failed reader proof is not known empty");
+		throw new Error("rolled back");
+	}), { message: "rolled back" });
+	assert.deepEqual(await state(web), want);
+	await restart();
+	assert.deepEqual(await state(web), want, "only the committed evidence survives restart");
+	await publicReads();
+	assert.deepEqual(await read().snapshot(Needs, ctx), before, "reads and rolled-back changes left Needs as it was");
 }));
