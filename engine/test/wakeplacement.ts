@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
 import { setImmediate as turn, setTimeout as wait } from "node:timers/promises";
-import { ConversationIdle, ReadAfterWrite, ROOT_CONVERSATION_ID, type TaskId } from "@earendil-works/pi-durable";
+import { ConversationIdle, ReadAfterWrite, ROOT_CONVERSATION_ID, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { createModels } from "@earendil-works/pi-ai";
-import { AgentDoc, ConversationBusy, createRegistry, defineTask, Harness, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, ConversationBusy, createRegistry, defineTask, GenerationTask, Harness, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Transaction } from "../node_modules/@earendil-works/pi-durable/dist/session/transaction.js";
 import { changes } from "../src/changes.ts";
@@ -1514,14 +1514,34 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 
 {
 	type Facts = Parameters<NonNullable<HarnessSettings["placeInput"]>>[3]["taskFacts"];
-	let target!: TaskId, owner!: ConversationId;
+	let target!: TaskId, impostor!: TaskId, owner!: ConversationId, first!: SubmissionId;
+	const imitation = defineTask({ name: "test.pi.generation", version: GenerationTask.definition.version,
+		initial: () => ({ phase: "prepare" as const, attempt: 1 }),
+		phases: { prepare: async () => assert.fail("the impostor is never scheduled") },
+		abort: async () => assert.fail("the impostor is never aborted") });
 	let escaped: Facts | undefined;
 	let placements = 0;
 	const absent = Number.MAX_SAFE_INTEGER as TaskId;
 	await fixture(async ({ commit, read, restart }) => {
 		const { root, current } = await commit(projectIn);
 		owner = chat(root);
-		target = await commit((tx) => tx.createTask(teamTask, null, { ownership: { kind: "conversation" }, conversationId: owner }));
+		await commit(async (tx) => {
+			const options = { ownership: { kind: "conversation" }, conversationId: owner } as const;
+			target = await tx.createTask(GenerationTask, {}, options);
+			impostor = await tx.createTask(imitation, {}, options);
+			const internal = tx as Tx & Pick<Transaction, "stagedTasks" | "setTask">;
+			const until = Date.now() + 86_400_000;
+			// Keep the fixtures live but shelved while the receiving conversation runs. Both have the real
+			// generation's initial checkpoint; only the exact registered kind is evidence.
+			for (const record of internal.stagedTasks()) {
+				assert.equal(record.state.status, "pending");
+				assert.deepEqual(record.state.checkpoint, GenerationTask.definition.initial({}));
+				internal.setTask({ ...record, state: { ...record.state, status: "sleeping", until } });
+			}
+			first = (await tx.createSubmission({ conversationId: owner, type: "input", status: "queued" })).id;
+			const live = await tx.doc(LiveDoc, owner);
+			live.run = { taskId: target, inputs: [first], turns: 0 };
+		});
 		await restart();
 		const conv = (await read().conversation(chat(current), context))!;
 		await conv.submit({ type: "input", content: "direct task facts" }, context);
@@ -1532,6 +1552,7 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 		await commit(async (tx) => {
 			const live = await tx.doc(LiveDoc, conv.id);
 			live.compactions = [{ taskId: "test-facts-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+			(await tx.doc(LiveDoc, owner)).run!.taskId = impostor;
 			await conv.submit(tx, { type: "input", content: "queued task facts", whenBusy: "steer" });
 			delete live.compactions;
 		});
@@ -1540,14 +1561,17 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 		await conv.waitForIdle(context);
 		assert.equal(placements, 3, "both queued placements looked up facts after table writes");
 		await assert.rejects(escaped!(absent), /Input placement has settled/);
-	}, "placement committed task facts direct and queued", { placeInput: async (tx, _id, _now, { taskFacts }) => {
+	}, "placement committed task facts direct and queued", { placeInput: async (tx, _id, _now, { taskFacts, liveRunFacts }) => {
 		assert.ok(!("taskFacts" in tx));
 		if (escaped !== undefined) await assert.rejects(escaped(target), /Input placement has settled/);
-		const facts = await taskFacts(target);
-		assert.deepEqual(facts, { id: target, conversationId: owner, status: "pending", abortRequested: false });
-		assert.deepEqual(Reflect.ownKeys(facts!), ["id", "conversationId", "status", "abortRequested"]);
+		const isGeneration = placements === 0;
+		const taskId = isGeneration ? target : impostor;
+		assert.deepEqual(await liveRunFacts(owner), { kind: "run", taskId, firstSubmissionId: first });
+		const facts = await taskFacts(taskId);
+		assert.deepEqual(facts, { id: taskId, conversationId: owner, status: "sleeping", abortRequested: false, isGeneration });
+		assert.deepEqual(Reflect.ownKeys(facts!), ["id", "conversationId", "status", "abortRequested", "isGeneration"]);
 		assert.ok(Object.isFrozen(facts));
-		assert.notEqual(await taskFacts(target), facts, "facts are copied, not the cached record");
+		assert.notEqual(await taskFacts(taskId), facts, "facts are copied, not the cached record");
 		assert.equal(await taskFacts(absent), null, "a committed miss is distinct from unknown");
 		for (const invalid of [0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, String(target), null]) {
 			await assert.rejects(taskFacts(invalid as TaskId), TypeError);
@@ -1577,17 +1601,17 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 			const before = (await storage.task(matchingId, context))!;
 			assert.equal(before.state.status, "pending");
 			assert.equal(before.abortRequested, false);
-			const expected = { id: matchingId, conversationId: owning, status: "terminal", abortRequested: true };
+			const expected = { id: matchingId, conversationId: owning, status: "terminal", abortRequested: true, isGeneration: false };
 			placeInput = async (tx, id, _now, { taskFacts, conversationExists }) => {
 				const matching = taskFacts(matchingId).finally(() => { matchingSettled = true; });
 				const [facts] = await Promise.all([matching, (async () => {
-					assert.deepEqual(await taskFacts(other), { id: other, conversationId: owning, status: "pending", abortRequested: false });
+					assert.deepEqual(await taskFacts(other), { id: other, conversationId: owning, status: "pending", abortRequested: false, isGeneration: false });
 					assert.equal(await conversationExists(owning), true);
 					unrelated.resolve(); // Inside placement, before the submission can proceed to admission.
 				})()]);
 				assert.ok(published, "the matching proof cannot precede publication");
 				assert.deepEqual(facts, expected, "no stale task status or abort flag");
-				assert.deepEqual(Reflect.ownKeys(facts!), ["id", "conversationId", "status", "abortRequested"]);
+				assert.deepEqual(Reflect.ownKeys(facts!), ["id", "conversationId", "status", "abortRequested", "isGeneration"]);
 				assert.ok(Object.isFrozen(facts));
 				await tx.appendEntry(id, { kind: hookKind, data: facts! });
 				if (failPlacement) throw rollback;
@@ -1694,9 +1718,10 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 				const proof = taskFacts(known);
 				try {
 					await Promise.race([update.started, proof.then(() => assert.fail("lookup did not use the SQLite point read"))]);
-					replace(tx, { ...before, abortRequested: true });
+					replace(tx, { ...before, kind: GenerationTask.definition.name });
+					replace(tx, before);
 				} finally { update.release(); }
-				assert.equal(await proof, undefined, "a replacement staged during a read gives no proof");
+				assert.equal(await proof, undefined, "a kind replacement during a read gives no proof even if superseded");
 				assert.equal(await taskFacts(known), undefined, "a prior replacement gives no proof either");
 				assert.equal(await taskFacts(absent), null, "a staged write to another task does not obstruct this id");
 			};
@@ -1726,7 +1751,7 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 
 			const late = await reserved();
 			const hookKind = "test.placement-task-proof";
-			for (const contradiction of ["create", "abort", "status", "superseded"] as const) {
+			for (const contradiction of ["create", "abort", "status", "superseded", "kind", "superseded kind"] as const) {
 				const draft = input(`contradicted ${contradiction}`);
 				const queued = contradiction === "abort" ? await h.commit(async (tx) => {
 					const live = await tx.doc(LiveDoc, conv.id);
@@ -1746,10 +1771,18 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 						assert.equal(await taskFacts(late), null);
 						await createWithId(tx, late);
 					} else {
-						if (queued === undefined) assert.equal((await taskFacts(missing))?.abortRequested, false);
-						replace(tx, contradiction === "status" ? { ...committed, state: { status: "sleeping", checkpoint: { phase: "held" }, until: 0 } }
-							: { ...committed, abortRequested: true });
-						if (contradiction === "superseded") replace(tx, committed);
+						if (queued === undefined) {
+							const proof = await taskFacts(missing);
+							assert.equal(proof?.abortRequested, false);
+							assert.equal(proof?.isGeneration, false);
+						}
+						if (contradiction === "kind" || contradiction === "superseded kind") {
+							replace(tx, { ...committed, kind: GenerationTask.definition.name });
+						} else {
+							replace(tx, contradiction === "status" ? { ...committed, state: { status: "sleeping", checkpoint: { phase: "held" }, until: 0 } }
+								: { ...committed, abortRequested: true });
+						}
+						if (contradiction === "superseded" || contradiction === "superseded kind") replace(tx, committed);
 						assert.equal(await taskFacts(missing), undefined, "a later lookup must not license stale facts");
 					}
 					assert.equal(await taskFacts(absent), null, "an unrelated lookup does not reject the commit early");
