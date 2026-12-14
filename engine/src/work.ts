@@ -81,7 +81,7 @@ export const Work = defineDoc<WorkDoc>({ kind: "pi2.work", version: 1, scope: "s
 // as the tool task does; it is committed with the action, not memoized in a second commit after it.
 // `change` is the change an agent's write was recorded as (changes.ts), for the result's `details.change`. `text` is
 // a pull request's action's answer (github.ts), which has no work item.
-type WorkReceipt = { call: string; item: WorkItem | null; refused?: string; note?: string; change?: number; text?: string; list?: string; listName?: string; finishTarget?: { call: string; project: string; list: string } };
+export type WorkReceipt = { call: string; item: WorkItem | null; refused?: string; note?: string; change?: number; text?: string; list?: string; listName?: string; finishTarget?: { call: string; project: string; list: string } };
 const WorkCall = defineDoc<WorkReceipt>({ kind: "pi2.workCall", version: 1, scope: "task", initial: () => ({ call: "", item: null }), checkpointWhen: () => true });
 
 /** Keep what a `work` call did with its task, in the commit `tx` that finishes it (github.ts): a call run again gives it. */
@@ -99,6 +99,16 @@ export async function workReceipt(tx: Tx, call: Call, done: Omit<WorkReceipt, "c
 export async function workReceiptOf(call: Call): Promise<WorkReceipt | undefined> {
 	const receipt = await call.api.snapshot(WorkCall, call.api.taskId, call.context);
 	return receipt?.call === call.api.callId ? receipt : undefined;
+}
+
+/**
+ * What a `work` call kept with its task, as the commit `tx` holds it now, through the task's own document and never a
+ * snapshot: another invocation of the same call may have kept it since this one looked (github.ts, P4d16 of #1377). A
+ * copy, never the draft.
+ */
+export async function workReceiptIn(tx: Tx, call: Call): Promise<WorkReceipt | undefined> {
+	const receipt = await tx.doc(WorkCall, call.api.taskId);
+	return receipt.call === call.api.callId ? retained(receipt) as WorkReceipt : undefined;
 }
 
 /** Replay after checking standing, on this exact list only; nothing is read from the selected list's items again. */

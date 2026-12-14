@@ -10,7 +10,7 @@ import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/cho
 import type { JsonValue } from "@earendil-works/chord/json";
 import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { AgentDoc, ConversationBusy, createRegistry, defineTask, defineTool, GenerationTask, Harness, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx, UserEntry } from "@earendil-works/pi-durable";
+import { AgentDoc, ConversationBusy, createRegistry, defineTask, defineTool, GenerationTask, Harness, hook, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, ToolTask, type Tx, UserEntry } from "@earendil-works/pi-durable";
 import { obj } from "@earendil-works/pi-schema";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Transaction } from "../node_modules/@earendil-works/pi-durable/dist/session/transaction.js";
@@ -851,6 +851,168 @@ function deferred<T>() {
 	return { promise, resolve };
 }
 
+if (process.argv[2] === undefined || process.argv[2] === "placement exact generation tool wait") {
+	const home = mkdtempSync(join(tmpdir(), "pi2-placement-tool-wait-"));
+	const approval = deferred<TaskId>(), allow = deferred<void>(), nested = deferred<TaskId>(), finish = deferred<void>();
+	const clock = new AbortController();
+	const deadline = wait(10 * 60_000, undefined, { signal: clock.signal }).then(() => assert.fail("missing tool wait checkpoint"));
+	deadline.catch(() => {});
+	const reached = <T>(promise: Promise<T>) => Promise.race([promise, deadline]);
+	let harness: Harness | undefined;
+	try {
+		const faux = fauxProvider({ provider: "tool-wait-fixture", models: [{ id: "test" }] });
+		faux.setResponses([fauxAssistantMessage([fauxToolCall("first", {}), fauxToolCall("outer", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("Done")]);
+		const models = createModels(); models.setProvider(faux.provider);
+		const registry = createRegistry();
+		let finishedTool!: TaskId;
+		const extension = { name: "tool-wait-fixture", tools: [
+			defineTool({ name: "first", description: "Finish without a wait.", parameters: obj({}),
+				execute: async (_args, api) => { finishedTool = api.taskId; return { output: [] }; } }),
+			defineTool({ name: "outer", description: "Wait, then call another tool.", parameters: obj({}),
+				execute: async (_args, api, ctx) => { await api.executeTool("inner", {}, ctx); return { output: [] }; } }),
+			defineTool({ name: "inner", description: "A nested wait.", parameters: obj({}), callers: ["tools"],
+				execute: async (_args, api) => { nested.resolve(api.taskId); await finish.promise; return { output: [] }; } }),
+		], hooks: [hook(ToolTask, { beforeTool: async (call, api) => {
+			if (call.name === "outer") { approval.resolve(api.taskId); await allow.promise; }
+		} })] };
+		registry.install(extension);
+		type Place = NonNullable<HarnessSettings["placeInput"]>;
+		type Prove = NonNullable<Parameters<Place>[3]["generationWaitsOnTool"]>;
+		let place: (tx: Tx, id: ConversationId, now: number, proof: { generationWaitsOnTool: Prove }) => Promise<void> = async () => {};
+		const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
+		const h = harness = await Harness.open(storage, { registry, models, settings: {
+			toolExecution: "sequential", placeInput: (tx, id, now, { generationWaitsOnTool }) => {
+				assert.ok(generationWaitsOnTool);
+				return place(tx, id, now, { generationWaitsOnTool });
+			},
+		} }, context);
+		const ownership = { kind: "ownerless" } as const;
+		const owner = await h.createConversation({ ownership, agent: { model: { provider: "tool-wait-fixture", modelId: "test" }, extensions: [extension] } }, context);
+		const receiver = await h.createConversation({ ownership }, context);
+		await owner.submit({ type: "input", content: "Start the tool round" }, context);
+		const tool = await reached(approval.promise);
+		const generation = (await h.snapshot(LiveDoc, owner.id, context))!.run!.taskId;
+		const [toolRecord, genRecord] = await h.commit(async (tx) => [(await tx.task(tool))!, (await tx.task(generation))!], context);
+		const { state } = genRecord;
+		assert.equal(state.status, "waiting");
+		assert.deepEqual(state.on, [tool]);
+		assert.deepEqual((state.checkpoint as { tools: TaskId[] }).tools, [finishedTool, tool]);
+		const draft = (requestId: string) => ({ type: "input" as const, content: requestId, requestId });
+		const submit = (requestId: string) => receiver.submit(draft(requestId), context);
+		const probe = async (label: string) => { await submit(label); await receiver.waitForIdle(context); };
+		const mark = "test.exact-tool-wait";
+		let escaped!: Prove;
+		place = async (tx, id, _now, { generationWaitsOnTool: prove }) => {
+			assert.ok(!("generationWaitsOnTool" in tx));
+			await tx.appendEntry(id, { kind: mark, data: "first proof" });
+			await assert.rejects(tx.task(tool), ReadAfterWrite);
+			assert.equal(await prove(owner.id, generation, tool), true, "a beforeTool approval is already a running direct wait");
+			assert.equal(await prove(owner.id, generation, finishedTool), false, "historical round membership is not a wait");
+			assert.equal(await prove(owner.id, finishedTool, tool), false, "exact owner required in the same conversation");
+			assert.equal(await prove(receiver.id, generation, tool), false, "conversation must match");
+			assert.equal(await prove(owner.id, generation, generation), false, "not the registered tool kind");
+			assert.equal(await prove(owner.id, generation, Number.MAX_SAFE_INTEGER as TaskId), false);
+			await assert.rejects(prove(owner.id, generation, 0 as TaskId), TypeError);
+			escaped = prove;
+		};
+		await probe("running approval");
+		await assert.rejects(escaped(owner.id, generation, tool), /Input placement has settled/);
+
+		const replace = (tx: Tx, record: Parameters<Transaction["setTask"]>[0]) => (tx as Tx & Pick<Transaction, "setTask">).setTask(record);
+		for (const changed of ["owner", "abort", "on", "tools", "live"] as const) {
+			place = async (tx, id, _now, { generationWaitsOnTool: prove }) => {
+				assert.equal(await prove(owner.id, generation, tool), true);
+				if (changed === "owner") {
+					replace(tx, { ...toolRecord, owner: undefined });
+					replace(tx, toolRecord); // A superseding write cannot erase a task contradiction.
+				} else if (changed === "abort") replace(tx, { ...toolRecord, abortRequested: true });
+				else if (changed === "on") replace(tx, { ...genRecord, state: { ...state, on: [finishedTool] } });
+				else if (changed === "tools") replace(tx, { ...genRecord, state: { ...state, checkpoint: { phase: "tools", tools: [finishedTool] } } });
+				else (await tx.doc(LiveDoc, owner.id)).run!.taskId = finishedTool;
+				assert.equal(await prove(owner.id, generation, tool), changed === "live" ? false : undefined);
+				await tx.appendEntry(id, { kind: mark, data: changed });
+			};
+			await assert.rejects(submit(changed), /facts at input placement were contradicted in the same commit/);
+			assert.equal(await h.commit((tx) => tx.submissionByRequest(receiver.id, changed), context), undefined);
+		}
+		assert.deepEqual(await h.commit(async (tx) => [await tx.task(tool), await tx.task(generation)], context), [toolRecord, genRecord]);
+		assert.equal((await h.snapshot(LiveDoc, owner.id, context))!.run!.taskId, generation);
+		// Suspend the gated point read above the Session's published task cache, which already holds this generation.
+		const taskReads = (h as Harness & { readonly storage: Pick<typeof storage, "task"> }).storage;
+		const readTask = taskReads.task.bind(taskReads), entered = deferred<void>(), releaseRead = deferred<void>();
+		const holdRead = mock.method(taskReads, "task", async (id: TaskId, ctx: Context) => {
+			if (id === generation) { entered.resolve(); await releaseRead.promise; }
+			return readTask(id, ctx);
+		});
+		const discard = new Error("discard the overlapping write");
+		place = async (tx, _id, _now, { generationWaitsOnTool: prove }) => {
+			const proof = prove(owner.id, generation, tool);
+			try {
+				await reached(Promise.race([entered.promise, proof.then(() => assert.fail("did not reach generation read"))]));
+				replace(tx, { ...toolRecord, abortRequested: true });
+			} finally { releaseRead.resolve(); }
+			assert.equal(await proof, undefined, "recheck the tool after awaiting the generation");
+			throw discard;
+		};
+		try { await assert.rejects(submit("overlap"), discard); }
+		finally { releaseRead.resolve(); holdRead.mock.restore(); }
+
+		allow.resolve();
+		const inner = await reached(nested.promise);
+		place = async (_tx, _id, _now, { generationWaitsOnTool: prove }) => {
+			assert.equal(await prove(owner.id, generation, tool), true, "execute intent also proves the direct wait");
+			assert.equal(await prove(owner.id, generation, inner), undefined, "even a known nested tool is not a direct wait");
+		};
+		await probe("nested wait");
+
+		const stored = deferred<void>(), publish = deferred<void>(), checking = deferred<void>();
+		let proved = false, published = false;
+		const observation = h.observeCommits({ advance: ({ changes }) => {
+			if (changes.some((c) => c.type === "task" && c.value.id === tool && c.value.state.status === "terminal")) published = true;
+		}, end() {} });
+		const persist = storage.commit.bind(storage);
+		const holdPublish = mock.method(storage, "commit", async (...args: Parameters<typeof persist>) => {
+			const result = await persist(...args);
+			if (args[0].some((batch) => batch.some((w) => w.type === "task" && w.value.id === tool && w.value.state.status === "terminal"))) {
+				stored.resolve(); await publish.promise;
+			}
+			return result;
+		});
+		place = async (_tx, _id, _now, { generationWaitsOnTool: prove }) => {
+			const proof = prove(owner.id, generation, tool);
+			checking.resolve();
+			assert.equal(await proof, false, "the stale running record cannot corroborate a wait");
+			assert.ok(published);
+			proved = true;
+		};
+		let placing: Promise<void> | undefined;
+		try {
+			finish.resolve();
+			await reached(stored.promise);
+			assert.equal((await storage.task(tool, context))?.state.status, "terminal", "stored, not yet published");
+			placing = probe("published tool completion");
+			await reached(Promise.race([checking.promise, placing.then(() => assert.fail("placement did not check the wait"))]));
+			await turn();
+			assert.equal(published, false);
+			assert.equal(proved, false);
+			publish.resolve();
+			await reached(placing);
+			await reached(owner.waitForIdle(context));
+		} finally {
+			publish.resolve();
+			await Promise.allSettled([placing]);
+			holdPublish.mock.restore(); observation.detach();
+		}
+		assert.deepEqual((await receiver.entries({ order: "ascending" }, 20, undefined, context)).items.filter(({ kind }) => kind === mark).map(({ data }) => data), ["first proof"]);
+		console.log("ok  placement exact generation tool wait");
+	} finally {
+		clock.abort(); allow.resolve(); finish.resolve();
+		try { await harness?.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
+	}
+}
+
 if (process.argv[2] === undefined || process.argv[2] === "Harness run start stamp") {
 	const home = mkdtempSync(join(tmpdir(), "pi2-run-start-"));
 	const path = join(home, "session.sqlite");
@@ -1416,7 +1578,7 @@ for (const change of ["cold creation", "warmed replacement", "warmed stamp chang
 		await assert.rejects(escaped!(absent), expired);
 	}, "placement conversation existence and invocation lifetime", { placeInput: async (tx, id, _now, placement) => {
 		const { conversationExists } = placement;
-		assert.deepEqual(Reflect.ownKeys(placement), ["conversationExists", "taskFacts", "liveRunFacts"]);
+		assert.deepEqual(Reflect.ownKeys(placement), ["conversationExists", "taskFacts", "liveRunFacts", "generationWaitsOnTool"]);
 		assert.ok(!("conversationExists" in tx));
 		if (escaped !== undefined) await assert.rejects(escaped(id), expired, "the previous callback has closed even in this transaction");
 		calls.push([await conversationExists(other), await conversationExists(absent)]);
@@ -1669,6 +1831,9 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 {
 	type Facts = Parameters<NonNullable<HarnessSettings["placeInput"]>>[3]["taskFacts"];
 	let target!: TaskId, impostor!: TaskId, owner!: ConversationId, first!: SubmissionId;
+	const until = Date.now() + 86_400_000.5;
+	type SleepProjection = { status: "pending" | "terminal" | "sleeping"; sleepUntil?: number };
+	const otherFacts = new Map<TaskId, SleepProjection>();
 	const imitation = defineTask({ name: "test.pi.generation", version: GenerationTask.definition.version,
 		initial: () => ({ phase: "prepare" as const, attempt: 1 }),
 		phases: { prepare: async () => assert.fail("the impostor is never scheduled") },
@@ -1684,13 +1849,26 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 			target = await tx.createTask(GenerationTask, {}, options);
 			impostor = await tx.createTask(imitation, {}, options);
 			const internal = tx as Tx & Pick<Transaction, "stagedTasks" | "setTask">;
-			const until = Date.now() + 86_400_000;
-			// Keep the fixtures live but shelved while the receiving conversation runs. Both have the real
-			// generation's initial checkpoint; only the exact registered kind is evidence.
+			// Both sleepers have the real generation's initial checkpoint; only the exact registered kind is evidence.
 			for (const record of internal.stagedTasks()) {
 				assert.equal(record.state.status, "pending");
 				assert.deepEqual(record.state.checkpoint, GenerationTask.definition.initial({}));
 				internal.setTask({ ...record, state: { ...record.state, status: "sleeping", until } });
+			}
+			const checkpoint = { phase: "held", until };
+			const stage = async (state: unknown, expected: SleepProjection) => {
+				const id = await tx.createTask(teamTask, null, options);
+				const task = internal.stagedTasks().find((record) => record.id === id)!;
+				// Exercise old or malformed stored shapes, not the scheduler's sleep API.
+				internal.setTask({ ...task, state } as typeof task);
+				otherFacts.set(id, expected);
+			};
+			await stage({ status: "pending", checkpoint, until }, { status: "pending" });
+			await stage({ status: "terminal", outcome: { status: "failed", error: { message: "fixture detail" } } }, { status: "terminal" });
+			await stage({ status: "sleeping", checkpoint, until: 0 }, { status: "sleeping", sleepUntil: 0 });
+			await stage({ status: "sleeping", checkpoint }, { status: "sleeping" });
+			for (const invalid of [-1, String(until), null]) {
+				await stage({ status: "sleeping", checkpoint, until: invalid }, { status: "sleeping" });
 			}
 			first = (await tx.createSubmission({ conversationId: owner, type: "input", status: "queued" })).id;
 			const live = await tx.doc(LiveDoc, owner);
@@ -1722,9 +1900,14 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 		const taskId = isGeneration ? target : impostor;
 		assert.deepEqual(await liveRunFacts(owner), { kind: "run", taskId, firstSubmissionId: first });
 		const facts = await taskFacts(taskId);
-		assert.deepEqual(facts, { id: taskId, conversationId: owner, status: "sleeping", abortRequested: false, isGeneration });
-		assert.deepEqual(Reflect.ownKeys(facts!), ["id", "conversationId", "status", "abortRequested", "isGeneration"]);
+		assert.deepEqual(facts, { id: taskId, conversationId: owner, status: "sleeping", abortRequested: false, isGeneration, sleepUntil: until });
+		assert.deepEqual(Reflect.ownKeys(facts!), ["id", "conversationId", "status", "abortRequested", "isGeneration", "sleepUntil"]);
 		assert.ok(Object.isFrozen(facts));
+		for (const [id, expected] of otherFacts) {
+			const projected = await taskFacts(id);
+			assert.deepEqual(projected, { id, conversationId: owner, abortRequested: false, isGeneration: false, ...expected });
+			if (!("sleepUntil" in expected)) assert.ok(!Object.hasOwn(projected!, "sleepUntil"));
+		}
 		assert.notEqual(await taskFacts(taskId), facts, "facts are copied, not the cached record");
 		assert.equal(await taskFacts(absent), null, "a committed miss is distinct from unknown");
 		for (const invalid of [0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, String(target), null]) {
@@ -1742,7 +1925,7 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 			const stored = deferred<void>(), release = deferred<void>(), unrelated = deferred<void>();
 			const hookKind = "test.placement-published-task-facts";
 			const rollback = new Error("roll back placement after its proof");
-			let failPlacement = true, published = false, matchingSettled = false;
+			let failPlacement = true, published = false, matchingSettled = false, sleepSettled = false;
 			let placeInput: NonNullable<HarnessSettings["placeInput"]>;
 			const h = harness = await Harness.open(storage, {
 				registry: createRegistry(), models: createModels(), settings: { placeInput: (...args) => placeInput(...args) },
@@ -1751,20 +1934,34 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 			const conv = await h.createConversation({ ownership }, context);
 			const { id: owning } = await h.createConversation({ ownership }, context);
 			const create = (tx: Tx) => tx.createTask(teamTask, null, { ownership: { kind: "conversation" }, conversationId: owning });
-			const [matchingId, other] = await h.commit(async (tx) => [await create(tx), await create(tx)], context);
+			const [matchingId, other, sleeper] = await h.commit(async (tx) => {
+				const ids = [await create(tx), await create(tx), await create(tx)] as const;
+				const internal = tx as Tx & Pick<Transaction, "stagedTasks" | "setTask">;
+				const task = internal.stagedTasks().find((record) => record.id === ids[2])!;
+				internal.setTask({ ...task, state: { status: "sleeping", checkpoint: { phase: "held" }, until } });
+				return ids;
+			}, context);
 			const before = (await storage.task(matchingId, context))!;
+			const sleepingBefore = (await storage.task(sleeper, context))!;
+			const { state: sleepingState } = sleepingBefore;
+			assert.equal(sleepingState.status, "sleeping");
+			assert.equal(sleepingState.until, until);
+			const retimed = until + 60_000;
 			assert.equal(before.state.status, "pending");
 			assert.equal(before.abortRequested, false);
 			const expected = { id: matchingId, conversationId: owning, status: "terminal", abortRequested: true, isGeneration: false };
 			placeInput = async (tx, id, _now, { taskFacts, conversationExists }) => {
 				const matching = taskFacts(matchingId).finally(() => { matchingSettled = true; });
-				const [facts] = await Promise.all([matching, (async () => {
+				const sleep = taskFacts(sleeper).finally(() => { sleepSettled = true; });
+				const [facts, sleepFacts] = await Promise.all([matching, sleep, (async () => {
 					assert.deepEqual(await taskFacts(other), { id: other, conversationId: owning, status: "pending", abortRequested: false, isGeneration: false });
 					assert.equal(await conversationExists(owning), true);
 					unrelated.resolve(); // Inside placement, before the submission can proceed to admission.
 				})()]);
 				assert.ok(published, "the matching proof cannot precede publication");
 				assert.deepEqual(facts, expected, "no stale task status or abort flag");
+				assert.deepEqual(sleepFacts, { id: sleeper, conversationId: owning, status: "sleeping", abortRequested: false,
+					isGeneration: false, sleepUntil: retimed }, "no stale deadline even though the status did not change");
 				assert.deepEqual(Reflect.ownKeys(facts!), ["id", "conversationId", "status", "abortRequested", "isGeneration"]);
 				assert.ok(Object.isFrozen(facts));
 				await tx.appendEntry(id, { kind: hookKind, data: facts! });
@@ -1783,11 +1980,11 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 				}
 				return result;
 			});
-			// Stage an abort outcome without scheduling the fixture's task or running an abort handler.
+			// Stage the records without scheduling either fixture or running an abort handler.
 			const earlier = h.commit(async (tx) => {
-				(tx as Tx & Pick<Transaction, "setTask">).setTask({
-					...before, abortRequested: true, memos: undefined, state: { status: "terminal", outcome: { status: "aborted" } },
-				});
+				const internal = tx as Tx & Pick<Transaction, "setTask">;
+				internal.setTask({ ...before, abortRequested: true, memos: undefined, state: { status: "terminal", outcome: { status: "aborted" } } });
+				internal.setTask({ ...sleepingBefore, state: { ...sleepingState, until: retimed } });
 			}, context);
 			const clock = new AbortController();
 			const deadline = wait(10 * 60_000, undefined, { signal: clock.signal }).then(() => assert.fail("did not reach the task publication checkpoint"));
@@ -1799,14 +1996,18 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 				const updated = (await storage.task(matchingId, context))!;
 				assert.equal(updated.state.status, "terminal", "SQLite already holds the new status");
 				assert.equal(updated.abortRequested, true);
+				const sleepingUpdated = (await storage.task(sleeper, context))!;
+				assert.deepEqual(sleepingUpdated.state, { ...sleepingBefore.state, until: retimed }, "SQLite already holds the new deadline");
 				const placing = rejected = assert.rejects(conv.submit(input, context), (error) => error === rollback);
 				await Promise.race([unrelated.promise, deadline, placing.then(() => assert.fail("placement exited before the unrelated lookups"))]);
 				await turn(); // Drain any unblocked Node SQLite read, not a timed wait for publication.
 				assert.equal(published, false);
-				assert.equal(matchingSettled, false, "only the exact task proof waits in placement, not in admission");
+				assert.equal(matchingSettled, false, "only the matching task proofs wait in placement, not in admission");
+				assert.equal(sleepSettled, false, "the sleep deadline cannot be read before publication either");
 				release.resolve();
 				await Promise.race([Promise.all([earlier, placing]), deadline]);
 				assert.deepEqual(await storage.task(matchingId, context), updated, "rolling back placement leaves the earlier commit intact");
+				assert.deepEqual(await storage.task(sleeper, context), sleepingUpdated);
 				assert.equal(await h.commit((tx) => tx.submissionByRequest(conv.id, input.requestId), context), undefined);
 				assert.deepEqual(await markers(), []);
 
@@ -1842,8 +2043,16 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 			const create = (tx: Tx) => tx.createTask(teamTask, null, { ownership: { kind: "conversation" }, conversationId: owning });
 			// Reproduce a scheduler write in this exact transaction, without exporting a new Tx operation.
 			const replace = (tx: Tx, record: Parameters<Transaction["setTask"]>[0]) => (tx as Tx & Pick<Transaction, "setTask">).setTask(record);
-			const known = await setup.commit(create, context);
+			const known = await setup.commit(async (tx) => {
+				const id = await create(tx);
+				const [record] = (tx as Tx & Pick<Transaction, "stagedTasks">).stagedTasks();
+				replace(tx, { ...record!, state: { status: "sleeping", checkpoint: { phase: "held" }, until } });
+				return id;
+			}, context);
 			const before = (await setup.getTask(known as TaskId<JsonValue>, context))!;
+			const { state } = before;
+			assert.equal(state.status, "sleeping");
+			const withDeadline = (until: number) => ({ ...before, state: { ...state, until } });
 			await setup.close(context);
 			const storage = await openNodeSqliteStorage(path);
 			const h = harness = await Harness.open(storage, options, context);
@@ -1872,10 +2081,10 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 				const proof = taskFacts(known);
 				try {
 					await Promise.race([update.started, proof.then(() => assert.fail("lookup did not use the SQLite point read"))]);
-					replace(tx, { ...before, kind: GenerationTask.definition.name });
+					replace(tx, withDeadline(until + 60_000));
 					replace(tx, before);
 				} finally { update.release(); }
-				assert.equal(await proof, undefined, "a kind replacement during a read gives no proof even if superseded");
+				assert.equal(await proof, undefined, "a retime overlapping the read gives no proof even if superseded");
 				assert.equal(await taskFacts(known), undefined, "a prior replacement gives no proof either");
 				assert.equal(await taskFacts(absent), null, "a staged write to another task does not obstruct this id");
 			};
@@ -1905,7 +2114,7 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 
 			const late = await reserved();
 			const hookKind = "test.placement-task-proof";
-			for (const contradiction of ["create", "abort", "status", "superseded", "kind", "superseded kind"] as const) {
+			for (const contradiction of ["create", "abort", "status", "superseded", "kind", "superseded kind", "deadline", "superseded deadline", "invalid deadline"] as const) {
 				const draft = input(`contradicted ${contradiction}`);
 				const queued = contradiction === "abort" ? await h.commit(async (tx) => {
 					const live = await tx.doc(LiveDoc, conv.id);
@@ -1924,6 +2133,11 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 					if (contradiction === "create") {
 						assert.equal(await taskFacts(late), null);
 						await createWithId(tx, late);
+					} else if (contradiction.endsWith("deadline")) {
+						assert.equal((await taskFacts(known))?.sleepUntil, until);
+						replace(tx, withDeadline(contradiction === "invalid deadline" ? -1 : until + 60_000));
+						if (contradiction === "superseded deadline") replace(tx, before);
+						assert.equal(await taskFacts(known), undefined, "staged sleep deadlines are not published facts");
 					} else {
 						if (queued === undefined) {
 							const proof = await taskFacts(missing);
@@ -1947,6 +2161,7 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 				assert.ok(finished, "rejection happens only after placement finishes");
 				assert.equal(await h.getTask(late, context), undefined);
 				assert.deepEqual(await h.getTask(missing, context), committed);
+				assert.deepEqual(await h.getTask(known, context), before);
 				assert.equal(await h.commit((tx) => tx.submissionByRequest(receiving, draft.requestId), context), undefined);
 				assert.ok(!(await conv.entries({ order: "ascending" }, 20, undefined, context)).items.some(({ kind }) => kind === hookKind));
 				if (queued !== undefined) {
@@ -1956,11 +2171,11 @@ if (process.argv[2] === undefined || process.argv[2] === "placement conversation
 				}
 			}
 			placeInput = async (tx, _id, _now, { taskFacts }) => {
-				assert.equal((await taskFacts(missing))?.status, "pending");
-				replace(tx, { ...committed, input: "not a task fact" });
+				assert.equal((await taskFacts(known))?.sleepUntil, until);
+				replace(tx, { ...before, input: "not a task fact" });
 			};
 			await submit("noncontrary replacement");
-			assert.equal((await h.getTask(missing, context))?.input, "not a task fact");
+			assert.equal((await h.getTask(known, context))?.input, "not a task fact");
 
 			const pendingRead = heldRead(late);
 			let pending!: ReturnType<Facts>;
