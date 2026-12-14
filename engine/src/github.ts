@@ -1274,11 +1274,10 @@ export async function retireSettledGithubLists(now = Date.now()): Promise<string
 /**
  * No caller on the shipped paths opts in to a checked list yet. On a project's own list, a read that reads GitHub (cold,
  * or forced) and succeeds then looks, in the background, for that list's writes still in doubt, as a flat listing does.
- * Coalesced callers (#1377): a read joined to another explicit read's shares that read's one recovery; one joined to a
- * read a work-list wake-up's observation started (`readCheckedList`), which looks for none itself, gets the recovery it
- * would have had alone, started once between every such caller, as the read ends or, if it ended first, once the
- * join does; a forced one reads again after it, with its own. A warm or failed read looks for none, nor does any read
- * of a team's list.
+ * Coalesced callers (#1377): an explicit starter keeps its own recovery. If a work-list wake-up started the read,
+ * only the first explicit joiner whose own binding still holds after the successful read starts recovery, with that
+ * joiner's proof. A forced caller reads again after the shared read, with its own recovery. A warm or failed read
+ * looks for none, nor does any read of a team's list.
  */
 export async function readGithubList(site: GithubListSite, force = false): Promise<void> {
 	return readCheckedList(site, force, true);
@@ -2410,15 +2409,10 @@ export function readListing(project: Project, force = false): Promise<void> {
 	return readRepositoryListing(project, force);
 }
 
-type CheckedRead = { site: GithubListSite; key: string; recover: boolean; apply: <T>(update: () => T) => Promise<T>; repeat: () => Promise<void> };
+type CheckedRead = { site: GithubListSite; key: string; recover: boolean; apply: <T>(update: (current: GithubListSite) => T) => Promise<T>; repeat: () => Promise<void> };
 
-/**
- * A checked read under way, and its recovery of writes in doubt (#1377): `wanted` once any caller of the read, its
- * starter or one joined to it, asks for one; `started` once one has been started for it, by the read itself as it ends,
- * or by an asking caller joined after the read had decided (`decided`). So a read gives at most one recovery.
- */
-type CheckedRecovery = { wanted: boolean; decided: boolean; started: boolean };
-const checkedRecoveries = new WeakMap<Promise<void>, CheckedRecovery>();
+// Only a timer-started project-list read leaves recovery for a joiner to claim. An explicit starter keeps its own.
+const joinedRecoveries = new WeakMap<Promise<void>, { claimed: boolean }>();
 
 function readRepositoryListing(project: Project, force: boolean, checked?: CheckedRead): Promise<void> {
 	const repository = checked?.site.repository ?? project.repository;
@@ -2438,16 +2432,18 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 		const repeat = checked?.repeat ?? (() => readListing(project, true));
 		if (force) return already.then(repeat, repeat);
 		if (checked === undefined) return already;
-		const joined = already.finally(() => checked.apply(() => {}));
-		const recovery = checkedRecoveries.get(already);
-		if (!checked.recover || recovery === undefined || recovery.started) return joined;
-		// Joined to an observation's read: the read starts the recovery as it ends, or, past that, this caller does once it.
-		if (!recovery.decided) {
-			recovery.wanted = true;
-			return joined;
-		}
-		recovery.started = true;
-		return joined.then(() => { writeAttempt.exit(() => void reconcileAll(checked.site)); });
+		const recovery = joinedRecoveries.get(already);
+		return already.then(async () => {
+			const site = await checked.apply((current) => current);
+			// Sharing publication does not share authority. Claim once, only after this caller's check succeeded.
+			if (checked.recover && recovery !== undefined && !recovery.claimed) {
+				recovery.claimed = true;
+				writeAttempt.exit(() => void reconcileAll(site));
+			}
+		}, async (error: unknown) => {
+			await checked.apply(() => {});
+			throw error;
+		});
 	}
 	const source: ListingSource = {
 		name,
@@ -2472,8 +2468,6 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 			}
 		}));
 	}
-	// A project's own list alone: a team's list never recovers from a read, nor does a joiner of it.
-	const recovery: CheckedRecovery | undefined = checked === undefined || owner !== undefined ? undefined : { wanted: checked.recover, decided: false, started: false };
 	const run = (async () => {
 		if (checked === undefined && listing === undefined) states.set(key, { state: "loading", error: null });
 		// When the read began is when it was read: what changes while it runs is asked for by the next one.
@@ -2529,20 +2523,17 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 			if (checked === undefined && !sameRepository(liveRepository, repository)) return;
 			// Main accepts a case-only rename at this point, then prunes by the exact spelling on save.
 			const pruneOldSpelling = checked === undefined && repoName(liveRepository!) !== name;
-			const published = checked === undefined ? publish() : await checked.apply(publish);
+			const verified = checked === undefined ? undefined : await checked.apply((site) => ({ site, published: publish() }));
+			const published = verified?.published ?? publish();
 			// Committed by now; anything published since has made this read no longer the newest, and it then keeps nothing.
 			if (published && checked !== undefined) keepOpen(clock, ordinal, current, key, read.open);
 			if (published || pruneOldSpelling) {
 				const saving = saveListings();
 				if (saving !== undefined) await saving;
 			}
-			// A listing can reconcile unrelated pending intents; none belongs to the request that triggered the read. A
-			// work-list wake-up's observation asks for none, unless an explicit read joined it (`checkedRecoveries`).
-			if (owner === undefined && (recovery === undefined || recovery.wanted)) {
-				if (recovery !== undefined) recovery.started = true;
-				writeAttempt.exit(() => void reconcileAll(checked?.site ?? project));
-			}
-			if (recovery !== undefined) recovery.decided = true;
+			// Recovery is separate from the listing request. A timer or team list never starts it here.
+			if (verified === undefined) writeAttempt.exit(() => void reconcileAll(project));
+			else if (checked?.recover && owner === undefined) writeAttempt.exit(() => void reconcileAll(verified.site));
 		} catch (error) {
 			if (checked !== undefined) {
 				// A failed or stale read leaves no earlier read's observation standing for this binding.
@@ -2559,7 +2550,7 @@ function readRepositoryListing(project: Project, force: boolean, checked?: Check
 		reads.delete(key);
 		announce();
 	});
-	if (recovery !== undefined) checkedRecoveries.set(run, recovery);
+	if (checked !== undefined && !checked.recover && owner === undefined) joinedRecoveries.set(run, { claimed: false });
 	reads.set(key, run);
 	if (checked === undefined) announce();
 	return run;
