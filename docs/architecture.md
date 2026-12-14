@@ -304,6 +304,7 @@ A development build measures this when asked: see [Measuring the app's speed](de
 | `src/verifiedfile.ts` | Opens the regular file a path check approved, verifies its device and inode, and returns its open descriptor |
 | `src/wakeadmission.ts` | Transaction-scoped lead standing and project-limit admission for wakes, including the scope of an already-confirmed limit. Used at wake placement in 10(b). |
 | `src/toolchecks.ts` | Unwired tool check spec validation and stable binding to one configured MCP tool and its declared input schema (projects.md 15.8). |
+| `src/workeventcards.ts` | Unwired work-list wake card construction: stores the exact saved draft's fired-only display, attribution and private binding as a Needs you card. It neither attaches nor approves the card. |
 | `src/workeventdelta.ts` | Unwired work-list wake spec, complete-snapshot comparison, and fixed event lines. Only issue/pull number keys and immutable label keys enter the baseline; event tuples carry no source text. See [projects.md 15.8](projects.md#158-waking-a-lead). |
 | `src/workevents.ts` | Unregistered work-list wake kind: pins the list and stages a bounded opened-number baseline and private event tuples at the live ticket gate. It does not deliver a wake. |
 | `src/wakeuprequests.ts` | Unregistered person-only save, turn-off and delete handlers for wake-ups; settings, their cards and revoked finds change together. |
@@ -723,7 +724,7 @@ What reads the log goes by its wording, not by the start of a line: the app's "e
 
 ## Known limits
 
-- pi durable is marked experimental. The engine pins version 1.5.2 exactly, and patches a few of its files as it is installed (`engine/scripts/patch-dependencies.ts`), among them its retry of a failed model request, so that a provider's rate limit is waited for ([limits.md](limits.md#when-a-limit-is-reached)).
+- pi durable is marked experimental. The engine pins version 1.5.2 exactly, and patches a few of its files as it is installed (`engine/scripts/patch-dependencies.ts`), among them its retry of a failed model request, so that a provider's rate limit is waited for ([limits.md](limits.md#when-a-limit-is-reached)), and a commit's `tx.hasDoc()`, which asks whether a session singleton exists without creating it (`engine/scripts/patch-documents.ts`, #1642).
 - Approvals wait inside the running engine and are asked again after a restart. pi durable ends a waiting call after five crashes in a row.
 - Whether a subscription may be used from a third-party app is up to each provider's terms.
 - A background command's output is kept in memory only, its last 128 KB, and is gone when the engine stops. See [background.md](background.md).
