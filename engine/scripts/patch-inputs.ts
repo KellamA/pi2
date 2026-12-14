@@ -35,6 +35,10 @@ export const INPUT_PATCHES = [
 // Internal to the Harness, not on Tx. Installed by the class for access to its private state.
 export let withInputPlacement;
 export let runStartTime;
+function placementSleepUntil(state) {
+    // Match the locked scheduler's clock validation, but not its test for whether a sleep is still active.
+    return state.status === "sleeping" && Number.isFinite(state.until) && state.until >= 0 ? state.until : undefined;
+}
 const NO_LIVE_DOCUMENT = { facts: null };
 const NO_LIVE_RUN = Object.freeze({ kind: "noRun" });
 function placementRunProof(id, definition, record, version, value) {
@@ -58,12 +62,36 @@ function placementRunProof(id, definition, record, version, value) {
         documentId: record.id,
         facts: Object.freeze({ kind: "run", taskId: run.taskId, firstSubmissionId }),
         startedAt: Number.isSafeInteger(startedAt) && startedAt >= 0 ? startedAt : undefined,
+        answered: run.afterRun !== undefined,
     };
 }
 function samePlacementRunProof(before, after) {
     return after !== undefined && before.documentId === after.documentId &&
         before.facts?.kind === after.facts?.kind && before.facts?.taskId === after.facts?.taskId &&
         before.facts?.firstSubmissionId === after.facts?.firstSubmissionId && before.startedAt === after.startedAt;
+}
+function placementDirectTool(record, definition, conversationId, generationId, toolId) {
+    if (record?.id !== toolId || record.kind !== definition.name || record.conversationId !== conversationId ||
+        record.abortRequested !== false || record.state.status !== "running" || record.background !== false)
+        return false;
+    // The scheduler reserves the running invocation with the current version. A nested call might be
+    // awaited by its caller, but that is not the generation's durable wait edge.
+    if (record.version !== definition.version || record.input?.kind !== "model")
+        return undefined;
+    const phase = record.state.checkpoint?.phase;
+    // beforeTool (including approvals) runs in call; ask_user runs after the execute intent is committed.
+    return record.owner === generationId && (phase === "call" || phase === "execute");
+}
+function placementGenerationWait(record, definition, conversationId, generationId, toolId) {
+    if (record?.id !== generationId || record.kind !== definition.name || record.conversationId !== conversationId ||
+        record.owner !== undefined || record.abortRequested !== false || record.background !== false || record.state.status !== "waiting")
+        return false;
+    // The locked generation migration preserves the v1 tools checkpoint. The round's tools can include
+    // finished calls (sequential mode), and a later wait in the same phase can be for compaction instead.
+    const { checkpoint, on, policy } = record.state;
+    return Number.isSafeInteger(record.version) && record.version >= 1 && record.version <= definition.version &&
+        checkpoint?.phase === "tools" && Array.isArray(checkpoint.tools) && checkpoint.tools.includes(toolId) &&
+        policy === "allSettled" && Array.isArray(on) && on.includes(toolId);
 }`,
 	),
 	transaction(
@@ -74,6 +102,7 @@ function samePlacementRunProof(before, after) {
     #creatingTasks = 0;
     #placementTaskProofs;
     #placementTaskConflict;
+    #placementToolWaitProofs;
     #placementRunProofs;
     #placementRunConflict;
     static {
@@ -81,7 +110,7 @@ function samePlacementRunProof(before, after) {
             tx.#assertOpen();
             return tx.#host.now();
         };
-        withInputPlacement = async (tx, conversationId, now, placeInput, liveDoc, generationKind) => {
+        withInputPlacement = async (tx, conversationId, now, placeInput, liveDoc, generation, tool) => {
             let open = true;
             const assertOpen = () => {
                 if (!open)
@@ -112,12 +141,17 @@ function samePlacementRunProof(before, after) {
                 taskFacts: (id) => lookup(() => {
                     if (!Number.isSafeInteger(id) || id <= 0)
                         throw new TypeError("taskFacts() requires a positive safe-integer task ID");
-                    return tx.#placementTaskFacts(id, assertOpen, generationKind);
+                    return tx.#placementTaskFacts(id, assertOpen, generation.name);
                 }),
                 liveRunFacts: (id) => lookup(() => {
                     if (!Number.isSafeInteger(id) || id <= 0)
                         throw new TypeError("liveRunFacts() requires a positive safe-integer conversation ID");
                     return tx.#placementLiveRunFacts(liveDoc.definition, id, now, assertOpen);
+                }),
+                generationWaitsOnTool: (id, generationId, toolId) => lookup(() => {
+                    if (![id, generationId, toolId].every((key) => Number.isSafeInteger(key) && key > 0))
+                        throw new TypeError("generationWaitsOnTool() requires positive safe-integer IDs");
+                    return tx.#placementGenerationWaitsOnTool(liveDoc.definition, id, generation, generationId, tool, toolId, assertOpen);
                 }),
             });
             try {
@@ -163,18 +197,61 @@ function samePlacementRunProof(before, after) {
         assertOpen();
         if (this.#overlapsTaskWrite(id))
             return undefined;
+        const sleepUntil = record === undefined ? undefined : placementSleepUntil(record.state);
         const facts = record === undefined ? null : Object.freeze({
             id: record.id,
             conversationId: record.conversationId,
             status: record.state.status,
             abortRequested: record.abortRequested,
             isGeneration: record.kind === generationKind,
+            ...(sleepUntil === undefined ? {} : { sleepUntil }),
         });
         (this.#placementTaskProofs ??= new Map()).set(id, { facts, generationKind });
         return facts;
     }
-    async #placementLiveRunFacts(definition, conversationId, now, assertOpen) {
-        const { id, address } = resolveAddress(definition, [conversationId]);
+    #rememberPlacementToolWait(id, project, result) {
+        const proofs = (this.#placementToolWaitProofs ??= new Map());
+        if (!proofs.has(id))
+            proofs.set(id, []);
+        proofs.get(id).push((record) => project(record) === result);
+    }
+    async #placementGenerationWaitsOnTool(definition, conversationId, generation, generationId, tool, toolId, assertOpen) {
+        // Both keys must remain clear across all awaits, not just at their respective point reads.
+        const overlaps = () => this.#overlapsTaskWrite(toolId) || this.#overlapsTaskWrite(generationId);
+        if (overlaps())
+            return undefined;
+        const toolProof = (record) => placementDirectTool(record, tool, conversationId, generationId, toolId);
+        const direct = toolProof(await this.#committedTask(toolId));
+        assertOpen();
+        if (overlaps() || direct === undefined)
+            return undefined;
+        if (!direct) {
+            this.#rememberPlacementToolWait(toolId, toolProof, false);
+            return false;
+        }
+        const genProof = (record) => placementGenerationWait(record, generation, conversationId, generationId, toolId);
+        const waiting = genProof(await this.#committedTask(generationId));
+        assertOpen();
+        if (overlaps())
+            return undefined;
+        if (!waiting) {
+            this.#rememberPlacementToolWait(generationId, genProof, false);
+            return false;
+        }
+        const location = resolveAddress(definition, [conversationId]);
+        const run = await this.#readPlacementRunProof(definition, location, assertOpen);
+        assertOpen();
+        if (overlaps() || run === undefined)
+            return undefined;
+        this.#rememberPlacementRunProof(location.id, run, definition, conversationId, true);
+        const matches = run.facts?.taskId === generationId && run.answered === false;
+        if (matches) {
+            this.#rememberPlacementToolWait(toolId, toolProof, true);
+            this.#rememberPlacementToolWait(generationId, genProof, true);
+        }
+        return matches;
+    }
+    async #readPlacementRunProof(definition, { id, address }, assertOpen) {
         let proof;
         for (;;) {
             const latest = this.#latestDocumentByAddress.get(id);
@@ -228,14 +305,24 @@ function samePlacementRunProof(before, after) {
                 proof = placementRunProof(id, definition, stored.record, stored.version, stored.value);
             break;
         }
-        if (proof !== undefined) {
-            const proofs = (this.#placementRunProofs ??= new Map());
-            const earlier = proofs.get(id);
-            if (earlier === undefined)
-                proofs.set(id, { proof, definition, conversationId });
-            else if (!samePlacementRunProof(earlier.proof, proof))
-                this.#placementRunConflict ??= conversationId;
-        }
+        return proof;
+    }
+    #rememberPlacementRunProof(id, proof, definition, conversationId, checkAnswered = false) {
+        const proofs = (this.#placementRunProofs ??= new Map());
+        const earlier = proofs.get(id);
+        if (earlier === undefined)
+            proofs.set(id, { proof, definition, conversationId, checkAnswered });
+        else if (!samePlacementRunProof(earlier.proof, proof) || (earlier.checkAnswered && earlier.proof.answered !== proof.answered))
+            this.#placementRunConflict ??= conversationId;
+        else if (checkAnswered && !earlier.checkAnswered)
+            proofs.set(id, { proof, definition, conversationId, checkAnswered });
+    }
+    async #placementLiveRunFacts(definition, conversationId, now, assertOpen) {
+        const location = resolveAddress(definition, [conversationId]);
+        const proof = await this.#readPlacementRunProof(definition, location, assertOpen);
+        assertOpen();
+        if (proof !== undefined)
+            this.#rememberPlacementRunProof(location.id, proof, definition, conversationId);
         return proof?.startedAt !== undefined && Number.isFinite(now) && proof.startedAt <= now
             ? Object.freeze({ ...proof.facts, startedAt: proof.startedAt }) : proof?.facts;
     }
@@ -252,10 +339,10 @@ function samePlacementRunProof(before, after) {
                 final.set(plan.addressId, plan);
         }
         for (const [id, plan] of final) {
-            const { proof, definition, conversationId } = this.#placementRunProofs.get(id);
+            const { proof, definition, conversationId, checkAnswered } = this.#placementRunProofs.get(id);
             const after = plan.retire ? NO_LIVE_DOCUMENT :
                 placementRunProof(id, definition, plan.record, plan.change?.version, plan.change?.prepared.value);
-            if (!samePlacementRunProof(proof, after))
+            if (!samePlacementRunProof(proof, after) || (checkAnswered && proof.answered !== after.answered))
                 throw contradicted(conversationId);
         }
     }
@@ -269,13 +356,15 @@ function samePlacementRunProof(before, after) {
         }
     }
     #checkPlacementTaskWrite(record) {
+        if (this.#placementToolWaitProofs?.get(record.id)?.some((holds) => !holds(record)))
+            this.#placementTaskConflict ??= record.id;
         const evidence = this.#placementTaskProofs?.get(record.id);
         if (evidence === undefined)
             return;
         const { facts, generationKind } = evidence;
         if (facts === null || facts.conversationId !== record.conversationId ||
             facts.status !== record.state.status || facts.abortRequested !== record.abortRequested ||
-            facts.isGeneration !== (record.kind === generationKind)) {
+            facts.isGeneration !== (record.kind === generationKind) || facts.sleepUntil !== placementSleepUntil(record.state)) {
             // Remember even a contrary write superseded by a later one. Only settlement rejects the commit.
             this.#placementTaskConflict ??= record.id;
         }
@@ -425,10 +514,10 @@ import { withInputPlacement } from "../session/transaction.js";`,
     const message = { role: "user", content, timestamp: now };`,
 		`export async function appendInput(tx, conversationId, content, entry, now, placeInput) {
     // Patched by pi2 (engine/scripts/patch-inputs.ts): what the host puts in front of this input, in this commit.
-    // Use the built-in definition's kind, not a name supplied by the host or inferred from a phase.
+    // Every registry reserves these definitions: neither is supplied by the host or inferred from a phase.
     await (placeInput == null ? undefined : withInputPlacement(
         tx, conversationId, now, placeInput, (await import("./live.js")).LiveDoc,
-        (await import("./generation.js")).GenerationTask.definition.name));
+        (await import("./generation.js")).GenerationTask.definition, (await import("./tool.js")).ToolTask.definition));
     const message = { role: "user", content, timestamp: now };`,
 	),
 	patch(
@@ -671,11 +760,17 @@ export function handOver(live, from, to) {
             abortRequested: boolean;
             /** The stored kind is the Harness's built-in generation kind. Not proof of run ownership or executability. */
             isGeneration: boolean;
+            /** Valid stored Harness-clock deadline for a sleeping task, not evidence of a provider limit or active wait. */
+            sleepUntil?: number;
         }> | null | undefined>;
         /** A retained run with no submissions (after its answer) still has a task identity. */
         readonly liveRunFacts: (id: ConversationId) => Promise<Readonly<
             { kind: "noRun" } | { kind: "run"; taskId: TaskId; firstSubmissionId: SubmissionId | null; startedAt?: number }
         > | null | undefined>;
+        /** Exact unanswered live generation and its durable wait for a running direct tool in that conversation.
+         * False disproves the relation; undefined is unknown (e.g. a nested call or overlapping task staging).
+         * This does not prove the tool is waiting on the person, or identify its current in-memory attempt. */
+        readonly generationWaitsOnTool?: (id: ConversationId, generationId: TaskId, toolId: TaskId) => Promise<boolean | undefined>;
     }) => Promise<void>;
     /** Read-only check in the boundary commit. False leaves the input queued. */
     readonly checkQueuedInput?: (tx: Tx, conversationId: ConversationId, origin: InputSubmissionDraft["inputOrigin"]) => Promise<boolean>;
