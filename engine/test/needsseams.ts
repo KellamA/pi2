@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, personOnlyStateCardsIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, humanNeedItems, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, personOnlyStateCardsIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedItems, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -56,6 +56,7 @@ const harness = {
 					if (!working.has(kind)) working.set(kind, structuredClone(docs.get(kind) ?? token.definition.initial()));
 					return working.get(kind);
 				},
+				hasDoc: async (token: any) => working.has(token.definition.kind) || docs.has(token.definition.kind),
 			} as unknown as Tx;
 			const value = await edit(tx);
 			if (storeFailure !== undefined) {
@@ -542,11 +543,17 @@ step("registration rejects built-in kinds and duplicates; a rejected replacement
 // Fixtures stand in for the nine person-only kinds' owners, which are not wired here: each defined once, by the first
 // test to need it, with the test card's projection and an answer of its own kind.
 const personOnlyDefined = new Set<string>();
+/** Each call of a person-only fixture's projection, by kind, so that a test can tell it was never asked. */
+const projectorCalls: string[] = [];
 function definePersonOnlyKind(kind: string): string {
 	const named = `a ${kind} fixture`;
 	if (personOnlyDefined.has(kind)) return named;
 	defineNeedKind(kind as typeof TEST_KIND, { ...definition, named,
-		check: (input): input is typeof answer => input.kind === kind && typeof input.allow === "boolean" && Object.keys(input).length === 2 });
+		check: (input): input is typeof answer => input.kind === kind && typeof input.allow === "boolean" && Object.keys(input).length === 2,
+		item: (given, frame) => {
+			projectorCalls.push(kind);
+			return definition.item(given, frame);
+		} });
 	personOnlyDefined.add(kind);
 	return named;
 }
@@ -569,6 +576,92 @@ assert.equal((await needsYou({ action: "withdraw", id: card.id })).isError, true
 await assert.rejects(claim(card.id, { kind: "question", text: "Do not echo" }), { message: "This is a test card, not a question" });
 await assert.rejects(claim(card.id, answer), { message: "pi² cannot act on an answer to a test card yet" });
 step("a registered card appears only in its human projection; the six-kind list and event are unchanged");
+
+// #1383, P5g-1a: the one list for the person at cutover, unwired. Built-ins exactly as framed; a registered card only by
+// its kind's own declaration, with the engine's frame and its declared fields alone; what is out is never counted.
+{
+	// The framed read takes conversations and agents from its commit, as a real engine keeps them; the stand-in engine's
+	// are in memory, so its commits are given the same for this block, and what was stored is put back after it.
+	const records = [[Library, { conversations }], [Agents, { agents }]] as const;
+	const storedRecords = records.map(([token]) => [token.definition.kind, docs.has(token.definition.kind), docs.get(token.definition.kind)] as const);
+	for (const [token, value] of records) docs.set(token.definition.kind, { ...structuredClone(token.definition.initial()), ...structuredClone(value) });
+	const byAge = (a: { createdAt: number; id: string }, b: { createdAt: number; id: string }) => a.createdAt - b.createdAt || a.id.localeCompare(b.id, "en", { numeric: true });
+	const declared = [{ kind: TEST_KIND, fields: ["label"] }];
+	const admittedCard = { ...publicCard, agentId: "projected-agent" };
+	const withCard = JSON.stringify([...legacyItems, admittedCard].sort(byAge));
+	const shown = async (admissions: unknown, projectId?: unknown) => JSON.stringify(await humanNeedItems(admissions as never, projectId as never));
+
+	for (const admissions of [[], undefined, null, TEST_KIND, { kind: TEST_KIND, fields: ["label"] }, [null, 7, TEST_KIND]]) {
+		assert.equal(await shown(admissions), legacyJSON, `nothing admitted by ${JSON.stringify(admissions)}`);
+	}
+	assert.equal(await shown(declared), withCard);
+	assert.deepEqual(Object.keys((await humanNeedItems(declared)).find(({ id }) => id === card.id)!),
+		["id", "projectId", "conversationId", "rootConversationId", "title", "rootTitle", "agentId", "agentName", "blocking", "createdAt", "kind", "label"]);
+	assert.equal(await shown([{ kind: TEST_KIND, fields: ["label", "internal"] }]), withCard, "a declared field the kind's projection leaves out is not taken from its data");
+	assert.equal(await shown([{ kind: "question", fields: ["label"] }, ...declared]), withCard, "a built-in's declaration changes nothing");
+	step("one list for the person: built-ins as framed, a registered card only by its declaration, frame and declared fields alone");
+
+	for (const admissions of [
+		[{ kind: "neverRegistered", fields: ["label"] }],
+		[...declared, { kind: TEST_KIND, fields: ["label"] }],
+		[{ kind: TEST_KIND, fields: [] }], [{ kind: TEST_KIND, fields: "label" }], [{ kind: TEST_KIND }],
+		[{ kind: TEST_KIND, fields: ["label", "label"] }], [{ kind: TEST_KIND, fields: [""] }], [{ kind: TEST_KIND, fields: [7] }],
+		[{ kind: TEST_KIND, fields: [" "] }], [{ kind: TEST_KIND, fields: ["label", "\t\n"] }], [{ kind: TEST_KIND, fields: ["label", "\u00a0"] }],
+		[{ kind: TEST_KIND, fields: ["label"], item: () => ({}) }],
+		[{ kind: TEST_KIND, fields: ["label"], revisionIn: () => 1 }],
+		...["askedIn", "agentId", "title", "id", "kind", "data", "callId", "origins", "card", "asked", "forPerson", "submissionId", "conversation", "revision", "partHidden"]
+			.map((field) => [{ kind: TEST_KIND, fields: ["label", field] }]),
+	]) {
+		assert.equal(await shown(admissions), legacyJSON, `excluded: ${JSON.stringify(admissions)}`);
+	}
+	const unreadable = [{ get kind(): string { throw new Error("DECLARATION WORDS"); }, fields: ["label"] }];
+	assert.equal(await shown(unreadable), legacyJSON, "a declaration that cannot be read admits nothing and says nothing");
+	step("an unregistered, repeated, inexact, blank or reserved declaration admits nothing of its kind");
+
+	// #1383, P5g-1b: a revision reader is for the nine person-only kinds alone; any other kind is as it was, and is not asked.
+	let asked = 0;
+	const reader = { kind: TEST_KIND, revisionIn: () => { asked += 1; return 3; } };
+	assert.equal(JSON.stringify(await humanNeedItems(declared, undefined, [reader])), withCard, "no revision on a kind outside the nine");
+	assert.equal(JSON.stringify(await humanNeedItems([], undefined, [reader])), legacyJSON, "a revision reader admits nothing");
+	assert.equal(asked, 0);
+	step("a revision reader changes nothing of a kind outside the person-only nine");
+
+	const inP1 = JSON.stringify([...legacyItems, admittedCard].filter((row) => row.projectId === "p1").sort(byAge));
+	assert.equal(await shown(declared, "p1"), inP1);
+	assert.equal(await shown(declared, "p2"), "[]");
+	for (const projectId of [7, null, { id: "p1" }]) assert.equal(await shown(declared, projectId), "[]", `scope ${JSON.stringify(projectId)}`);
+	const first = await humanNeedItems(declared);
+	for (const row of first) Object.assign(row, { title: "CHANGED", label: "CHANGED" });
+	assert.equal(await shown(declared), withCard, "rows given out are copies");
+	assert.deepEqual(registeredNeedItems(), [admittedCard], "the registered bucket is as before");
+	step("one project's list is filtered from the same read; anything but a project's id gives nothing");
+
+	// Damage only a broken document could hold: an id that names two records, or a record under another key, is shown
+	// in no row, while the six-kind list is as it is today.
+	const damage = async (change: (doc: NeedsDoc) => void, read: () => boolean) => {
+		await harness.commit(async (tx) => change(await needsIn(tx)));
+		await until("damage read back", read);
+	};
+	const stored = () => docs.get("pi2.needs") as NeedsDoc;
+	const record = structuredClone(stored().registeredItems![card.id]!);
+	await damage((doc) => { doc.registeredItems!.n9001 = structuredClone(record); }, () => registeredNeedItems().length === 2);
+	assert.equal(await shown(declared), legacyJSON, "an alias under another key");
+	await damage((doc) => { delete doc.registeredItems!.n9001; doc.registeredItems!.n9002 = { ...structuredClone(record), id: "n9003" }; },
+		() => registeredNeedItems().some(({ id }) => id === "n9003"));
+	assert.equal(await shown(declared), withCard, "a record under a key that is not its id");
+	const collides = { kind: "question" as const, id: card.id, projectId: "p1", conversationId: 1, callId: null, createdAt: 41, question: "Collides?" };
+	await damage((doc) => { delete doc.registeredItems!.n9002; doc.items[card.id] = collides; }, () => needItems().some(({ id }) => id === card.id));
+	assert.equal(needItems().length, legacyItems.length + 1, "today's list is unchanged by the composition");
+	assert.equal(await shown(declared), legacyJSON, "a built-in and a registered card under one id");
+	await damage((doc) => { delete doc.items[card.id]; }, () => !needItems().some(({ id }) => id === card.id));
+	assert.equal(await shown(declared), withCard);
+	assertLegacy();
+	step("an ambiguous or misfiled id is in no row of the person's list");
+	for (const [kind, had, value] of storedRecords) {
+		if (had) docs.set(kind, value);
+		else docs.delete(kind);
+	}
+}
 
 let keepRegistered = true;
 let registeredAnswers = 0;
@@ -2944,6 +3037,310 @@ await test("a person-only card's private origin, in SQLite: given by its owner a
 	const wire = JSON.stringify([registeredNeedItems(), needItems(), sent, logged]);
 	assert.doesNotMatch(wire, new RegExp(`${lead}|${longLead}|${team}|origins|"card"|"by"|"person"`));
 	step("no projection, event or log carries an origin");
+}));
+
+// #1383, P5g-1a: with Teams on, the person's one list keeps the engine's framing from the same read, never a projector's,
+// and nothing of a card's origin, its data or an undeclared kind.
+await test("one list for the person, in SQLite: the same read's framing, by declaration only", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	await commit((tx) => putTeam(tx, teamFixture(ids)));
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const sent: unknown[] = [];
+	const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents,
+		broadcast(...given: unknown[]) { sent.push(given); }, log() {} } as unknown as Engine;
+	await projects(host, engine).start!();
+	await needs(host, engine).start!();
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	const put = (kind: string, conversationId: number, origin?: TeamCardOrigin) => commit(async (tx) => JSON.parse(JSON.stringify(
+		await putTeamNeed(tx, { kind, projectId, conversationId, callId: null, createdAt: 60, data: { label: "Card", internal: "INTERNAL WORDS" } } as never, origin))) as { id: string });
+	const below = await put("teamRule", ids.current, fromLead);
+	const atTop = await put("teamRemoval", ids.root);
+	const asked = await commit(async (tx) => (await putNeed(tx, { kind: "question", projectId, conversationId: ids.current, callId: null, createdAt: 50, question: "Asked below?" })).id);
+	await until("cards read back", () => registeredNeedItems().length === 2 && needItems().some(({ id }) => id === asked));
+
+	const { items, registered } = await teamsNeedItems();
+	const framed = { team, line: team, watcher: false };
+	assert.deepEqual(items.find(({ id }) => id === asked)?.askedIn, framed);
+	assert.equal(JSON.stringify(await humanNeedItems([])), JSON.stringify(items), "nothing declared: the framed built-ins, exactly");
+	const declared = [{ kind: "teamRule", fields: ["label"] }];
+	// A person-only kind also needs its owner's reading of the card's revision (P5g-1b): declared fields alone show nothing.
+	assert.equal(JSON.stringify(await humanNeedItems(declared)), JSON.stringify(items), "no owner's revision, no person-only card");
+	const revisions = [{ kind: "teamRule", revisionIn: () => 4 }];
+	const shown = await humanNeedItems(declared, undefined, revisions);
+	const rule = shown.find(({ id }) => id === below.id) as Record<string, unknown> | undefined;
+	const bucket = registered.find(({ id }) => id === below.id) as Record<string, unknown> | undefined;
+	assert.deepEqual(rule?.askedIn, framed, "the engine's framing, not the projector's");
+	assert.deepEqual(rule, { ...Object.fromEntries(Object.entries(bucket!).filter(([key]) => key !== "label" && key !== "kind")), kind: "teamRule", revision: 4, label: "Card" });
+	assert.equal(shown.some(({ id }) => id === atTop.id), false, "an undeclared kind is left out");
+	assert.deepEqual(shown.map(({ id }) => id), [...items.map(({ id }) => id), below.id], "in order, oldest first");
+	assert.equal(JSON.stringify(await humanNeedItems(declared, projectId, revisions)), JSON.stringify(shown));
+	assert.deepEqual(await humanNeedItems(declared, "p-elsewhere", revisions), []);
+	const wire = JSON.stringify([shown, sent]);
+	assert.doesNotMatch(wire, /INTERNAL WORDS|payload-|Payload|origins|"card"|"by"|"person"/);
+	assert.ok(!JSON.stringify(sent).includes(below.id), "the event still sends no registered card");
+	step("with Teams on, the person's list keeps the same read's framing, by declaration only, with no origin or data");
+}));
+
+// #1383, P5g-1b: a person-only card reaches the person's list only with its owner's exact current revision, read in the
+// same commit; typed only with the preview on in that commit and its fields declared, else the status-only frame (the
+// engine's frame, its kind and that revision), and then its projector is never called.
+await test("person-only cards for the person, in SQLite: the owner's revision, status-only while off or undeclared", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	await commit((tx) => putTeam(tx, teamFixture(ids)));
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const sent: unknown[] = [];
+	const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents,
+		broadcast(...given: unknown[]) { sent.push(given); }, log() {} } as unknown as Engine;
+	await projects(host, engine).start!();
+	await needs(host, engine).start!();
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	// The card's own data says revision 99: nothing may take a revision from it.
+	const put = (kind: string, conversationId: number, origin?: TeamCardOrigin) => commit(async (tx) => JSON.parse(JSON.stringify(
+		await putTeamNeed(tx, { kind, projectId, conversationId, callId: null, createdAt: 60, data: { label: "Card", internal: "INTERNAL WORDS", revision: 99 } } as never, origin))) as { id: string });
+	const rule = await put("teamRule", ids.current, fromLead);
+	const removal = await put("teamRemoval", ids.root);
+	const asked = await commit(async (tx) => (await putNeed(tx, { kind: "question", projectId, conversationId: ids.current, callId: null, createdAt: 50, question: "Asked below?" })).id);
+	await until("cards read back", () => registeredNeedItems().length === 2 && needItems().some(({ id }) => id === asked));
+
+	const before = await teamsNeedItems();
+	const builtins = JSON.stringify(before.items);
+	const bucket = JSON.stringify(before.registered);
+	assert.deepEqual(before.registered.map(({ id }) => id), [rule.id, removal.id]);
+	assert.ok(before.registered.every((row) => !Object.hasOwn(row, "revision")), "the registered bucket gains no revision");
+
+	const FRAME = ["id", "projectId", "conversationId", "rootConversationId", "title", "rootTitle", "agentId", "agentName", "blocking", "createdAt"];
+	const revisionOf = new Map([[rule.id, 4], [removal.id, 7]]);
+	const asks: { kind: string; card: Record<string, unknown>; tx: Tx; previewOn: unknown }[] = [];
+	const owner = (kind: string) => ({ kind, revisionIn: async (tx: Tx, given: unknown) => {
+		const card = given as { id: string; data: { label: string } };
+		asks.push({ kind, card: structuredClone(card) as never, tx, previewOn: (await tx.doc(Teams)).preview?.on });
+		card.data.label = "MUTATED";
+		return revisionOf.get(card.id);
+	} });
+	const owners = [owner("teamRule"), owner("teamRemoval")];
+	const declared = [{ kind: "teamRule", fields: ["label"] }];
+	const both = [...declared, { kind: "teamRemoval", fields: ["label"] }];
+	const listed = async (admissions: unknown, revisions: unknown, scope?: unknown) => {
+		const from = projectorCalls.length;
+		const rows = (await humanNeedItems(admissions as never, scope as never, revisions as never)) as unknown as Record<string, unknown>[];
+		return { rows, projected: projectorCalls.slice(from), byId: (id: string) => rows.find((row) => row.id === id) };
+	};
+	const builtinsOf = (rows: Record<string, unknown>[]) => JSON.stringify(rows.filter((row) => row.id !== rule.id && row.id !== removal.id));
+
+	{
+		const { rows, projected, byId } = await listed(declared, owners);
+		assert.deepEqual(projected, ["teamRule"], "only the declared kind's projector is called");
+		const typed = byId(rule.id)!, status = byId(removal.id)!;
+		assert.deepEqual(Object.keys(typed), [...FRAME, "askedIn", "kind", "revision", "label"]);
+		assert.equal(typed.revision, 4);
+		assert.equal(typed.label, "Card", "what the owner was given was a copy");
+		assert.deepEqual(Object.keys(status), [...FRAME, "kind", "revision"]);
+		assert.deepEqual(status, { id: removal.id, projectId, conversationId: ids.root, rootConversationId: ids.root, title: orchestratorAgent, rootTitle: orchestratorAgent,
+			agentId: orchestratorAgent, agentName: orchestratorAgent, blocking: false, createdAt: 60, kind: "teamRemoval", revision: 7 }, "the engine's frame, not a projector's");
+		assert.equal(builtinsOf(rows), builtins, "the built-ins exactly as framed");
+		assert.deepEqual(asks.map(({ kind }) => kind), ["teamRule", "teamRemoval"]);
+		assert.equal(asks[0]!.tx, asks[1]!.tx, "both owners read in one commit");
+		for (const { card } of asks) {
+			assert.deepEqual(card.data, { label: "Card", internal: "INTERNAL WORDS", revision: 99 }, "the owner is given the card as stored");
+			assert.equal(card.kind, card.id === rule.id ? "teamRule" : "teamRemoval");
+		}
+		assert.equal(JSON.stringify((await teamsNeedItems()).registered), bucket, "nothing stored was changed by an owner");
+	}
+	step("typed with its fields declared and the preview on, status-only before its owner's fields: each with its owner's revision");
+
+	asks.length = 0;
+	for (const admissions of [[], declared, both]) {
+		for (const revisions of [[], undefined]) {
+			const { rows, projected } = await listed(admissions, revisions);
+			assert.equal(JSON.stringify(rows), builtins, `no owner's revision: ${JSON.stringify(admissions)}`);
+			assert.deepEqual(projected, [], "and no projector asked");
+		}
+	}
+	step("registration, a projection or declared fields alone show no person-only card");
+
+	const evidence: unknown[] = [-1, 1.5, "4", Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, null, undefined, { revision: 4 }, [4], true, 4n];
+	for (const value of evidence) {
+		const { rows, projected } = await listed(both, [{ kind: "teamRule", revisionIn: () => value }, { kind: "teamRemoval", revisionIn: async () => value }]);
+		assert.equal(JSON.stringify(rows), builtins, `revision ${String(value)}`);
+		assert.deepEqual(projected, []);
+	}
+	const thrown = await listed(both, [{ kind: "teamRule", revisionIn: () => { throw new Error("OWNER WORDS"); } },
+		{ kind: "teamRemoval", revisionIn: () => Promise.reject(new Error("OWNER WORDS")) }]);
+	assert.equal(JSON.stringify(thrown.rows), builtins, "an owner that throws shows nothing and says nothing");
+	assert.deepEqual(thrown.projected, []);
+	const zero = await listed([], [{ kind: "teamRemoval", revisionIn: () => 0 }]);
+	assert.equal(zero.byId(removal.id)?.revision, 0, "revision 0 is a revision");
+	step("a revision that is not a nonnegative safe integer, or an owner that throws, shows no card");
+
+	let called = 0;
+	const counted = () => { called += 1; return 4; };
+	for (const [index, revisions] of [
+		null, "teamRule", { kind: "teamRule", revisionIn: counted },
+		[{ kind: "teamRule", revisionIn: counted }, { kind: "teamRule", revisionIn: counted }],
+		[{ kind: "teamRule", revisionIn: counted, fields: ["label"] }], [{ kind: "teamRule" }], [{ kind: "teamRule", revisionIn: 4 }],
+		[{ revisionIn: counted }], [{ kind: "", revisionIn: counted }], [{ kind: " ", revisionIn: counted }], [{ kind: " teamRule", revisionIn: counted }],
+		[{ kind: TEST_KIND, revisionIn: counted }], [{ kind: "question", revisionIn: counted }], [{ kind: "neverRegistered", revisionIn: counted }],
+		[{ get kind(): string { throw new Error("DECLARATION WORDS"); }, revisionIn: counted }, { kind: "teamRemoval", revisionIn: counted }],
+	].entries()) {
+		const { rows, projected } = await listed(both, revisions);
+		assert.equal(JSON.stringify(rows), builtins, `no reader from declaration ${index}`);
+		assert.deepEqual(projected, []);
+	}
+	assert.equal(called, 0, "a reader not declared exactly is never called");
+	for (const fields of [[" "], ["\t"], ["label", " "], ["revision"], ["label", "revision"], ["partHidden"], []]) {
+		const { projected, byId } = await listed([{ kind: "teamRule", fields }], owners);
+		assert.deepEqual(Object.keys(byId(rule.id)!), [...FRAME, "askedIn", "kind", "revision"], `status-only by ${JSON.stringify(fields)}`);
+		assert.deepEqual(projected, []);
+	}
+	step("a revision declaration not exactly an owner's, of one of the nine, declares nothing; blank or reserved fields keep a card status-only");
+
+	// The preview as committed, read in the list's own commit: written here straight to the store, with no event or reload.
+	const setPreview = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview = { on, at: Date.now() }; });
+	await setPreview(false);
+	asks.length = 0;
+	{
+		const { rows, projected, byId } = await listed(both, owners);
+		assert.deepEqual(projected, [], "no projector while the preview is off");
+		assert.deepEqual(asks.map(({ previewOn }) => previewOn), [false, false], "the owners read the same commit");
+		const status = byId(rule.id)!;
+		const question = byId(asked)!;
+		assert.deepEqual(Object.keys(status).filter((key) => key !== "askedIn"), [...FRAME, "kind", "revision"]);
+		for (const key of ["projectId", "conversationId", "rootConversationId", "title", "rootTitle", "agentId", "agentName", "askedIn"]) {
+			assert.deepEqual(status[key], question[key], `${key} as the built-in from the same conversation, in the same read`);
+		}
+		assert.deepEqual([status.kind, status.revision, byId(removal.id)?.revision], ["teamRule", 4, 7]);
+		assert.equal(byId(removal.id)?.label, undefined);
+		assert.equal(rows.length, before.items.length + 2);
+	}
+	await setPreview(true);
+	revisionOf.set(rule.id, 5);
+	{
+		const { projected, byId } = await listed(both, owners);
+		assert.deepEqual(projected, ["teamRule", "teamRemoval"], "typed again once the preview is on again");
+		assert.deepEqual([byId(rule.id)?.revision, byId(rule.id)?.label, byId(removal.id)?.revision, byId(removal.id)?.label], [5, "Card", 7, "Card"], "the revision is the owner's now");
+	}
+	step("with the preview off in the same commit, the status-only frame alone, and no projector asked");
+
+	asks.length = 0;
+	for (const scope of ["p-elsewhere", 7, null]) {
+		const { rows, projected } = await listed(both, owners, scope);
+		assert.deepEqual([rows, projected], [[], []], `scope ${JSON.stringify(scope)}`);
+	}
+	assert.deepEqual(asks, [], "no owner is asked of a card out of scope");
+	const all = await listed(both, owners, projectId);
+	assert.equal(all.rows.length, before.items.length + 2);
+	const wire = JSON.stringify([all.rows, sent]);
+	assert.doesNotMatch(wire, /INTERNAL WORDS|MUTATED|"revision":99|payload-|Payload|origins|"card"|"by"|"person"/);
+	assert.ok(!JSON.stringify(sent).includes(rule.id) && !JSON.stringify(sent).includes(removal.id), "the event still sends no registered card");
+	const after = await teamsNeedItems();
+	assert.deepEqual([JSON.stringify(after.items), JSON.stringify(after.registered)], [builtins, bucket], "teamsNeedItems is as before");
+	step("out of scope, no owner is asked; nothing of a card's data, origin or stored revision reaches the list");
+}));
+
+// #1383, P5g-1c: the person's list reads `pi2.needs` as committed in its own commit, with its framing and the owners'
+// readings, never the copy the last reload took. With that reload held off, a card changed, withdrawn or put just before
+// is listed as stored, so an owner's revision read now is never put beside words that are no longer the card's; where
+// the store has no Needs, none is made and nothing a copy holds is listed; a store that cannot be read lists nothing.
+await test("the person's list, in SQLite: Needs as committed in the list's own commit, never the last reload's copy", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	await commit((tx) => putTeam(tx, teamFixture(ids)));
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const engineOf = (harness: () => unknown) => ({ harness, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} }) as unknown as Engine;
+	// Needs reads the store through this: its reload can be held off, or given a copy of Needs the store does not hold.
+	let held: ReturnType<typeof gate> | undefined;
+	let copy: NeedsDoc | undefined;
+	const throughNeeds = {
+		commit: (edit: unknown, given: unknown) => read().commit(edit as never, given as never),
+		observeCommits: (observer: unknown) => read().observeCommits(observer as never),
+		snapshot: async (token: unknown, given: unknown) => {
+			if (token === Needs && copy !== undefined) return structuredClone(copy);
+			if (token === Needs) await held?.promise;
+			return read().snapshot(token as never, given as never);
+		},
+	};
+	const hasNeeds = () => commit((tx) => tx.hasDoc(Needs));
+	const asked: string[] = [];
+	// An owner reads in the list's own commit: the card's version as committed there, or else 1, the version its proved target gives.
+	const owners = ["teamRule", "teamRemoval"].map((kind) => ({ kind, revisionIn: async (tx: Tx, given: { id: string }) => {
+		asked.push(given.id);
+		const stored = (await tx.hasDoc(Needs)) ? (await needsIn(tx)).registeredItems?.[given.id] : undefined;
+		return (stored?.data as { version?: number } | undefined)?.version ?? 1;
+	} }));
+	const both = [{ kind: "teamRule", fields: ["label"] }, { kind: "teamRemoval", fields: ["label"] }];
+	const listed = async () => (await humanNeedItems(both, undefined, owners as never)) as unknown as Record<string, unknown>[];
+	const labels = (rows: readonly object[]) => rows.map((row) => [(row as { id: string }).id, (row as { label?: unknown }).label]);
+
+	assert.equal(await hasNeeds(), false, "a store where Needs was never put");
+	copy = { items: {}, next: 42, registeredItems: { n41: { id: "n41", kind: "teamRule", projectId, conversationId: ids.current, callId: null, createdAt: 60,
+		data: { label: "Stale words", version: 1 } } } } as unknown as NeedsDoc;
+	await projects(host, engineOf(read)).start!();
+	await needs(host, engineOf(() => throughNeeds)).start!();
+	assert.deepEqual(labels(registeredNeedItems()), [["n41", "Stale words"]], "the copy Needs last read holds a card the store does not");
+	assert.deepEqual(await listed(), [], "nothing of the copy where the store has no Needs");
+	assert.deepEqual(await humanNeedItems([], projectId), []);
+	assert.deepEqual(asked, [], "and no owner is asked");
+	assert.equal(await hasNeeds(), false, "the list makes no Needs");
+	assert.equal(await read().snapshot(Needs, ctx), undefined);
+	copy = undefined;
+	step("where the store has no Needs, the list makes none and shows nothing of a copy last read");
+
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	const put = (kind: string, conversationId: number, label: string, createdAt: number, origin?: TeamCardOrigin) => commit(async (tx) => JSON.parse(JSON.stringify(
+		await putTeamNeed(tx, { kind, projectId, conversationId, callId: null, createdAt, data: { label, version: 1 } } as never, origin))) as { id: string });
+	const changed = await put("teamRule", ids.current, "Old words", 60, fromLead);
+	const withdrawn = await put("teamRemoval", ids.root, "Withdrawn words", 61);
+	await until("cards read back", () => JSON.stringify(labels(registeredNeedItems())) === JSON.stringify([[changed.id, "Old words"], [withdrawn.id, "Withdrawn words"]]));
+	assert.deepEqual(labels(await listed()), labels(registeredNeedItems()), "read back, the list and the copy agree");
+
+	held = gate();
+	await commit(async (tx) => { Object.assign((await needsIn(tx)).registeredItems![changed.id]!, { createdAt: 62, data: { label: "New words", version: 2 } }); });
+	assert.equal(await commit(async (tx) => (await withdrawNeed(tx, withdrawn.id))?.id), withdrawn.id);
+	const added = await put("teamRule", ids.current, "Added words", 63, fromLead);
+	const stale = [[changed.id, "Old words"], [withdrawn.id, "Withdrawn words"]];
+	assert.deepEqual(labels(registeredNeedItems()), stale, "with the reload held off, the copy is as last read");
+	asked.length = 0;
+	const rows = await listed();
+	assert.deepEqual(rows.map(({ id, label, revision, createdAt }) => [id, label, revision, createdAt]), [[changed.id, "New words", 2, 62], [added.id, "Added words", 1, 63]],
+		"as committed: the owner's revision beside the card's own words now");
+	assert.deepEqual(asked, [changed.id, added.id], "no owner is asked of a withdrawn card");
+	assert.doesNotMatch(JSON.stringify(rows), /Old words|Withdrawn words|Stale words/);
+	const setPreview = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview = { on, at: Date.now() }; });
+	await setPreview(false);
+	assert.deepEqual((await listed()).map((row) => [row.id, row.revision, row.createdAt, Object.hasOwn(row, "label")]), [[changed.id, 2, 62, false], [added.id, 1, 63, false]],
+		"the status-only frame is of the card as committed too");
+	await setPreview(true);
+	assert.deepEqual(labels((await teamsNeedItems()).registered), stale, "teamsNeedItems is as before: the copy last read");
+	step("a card changed, withdrawn or put while the reload is held off is listed as committed, with its owner's revision of it");
+
+	const repair = (await read().snapshot(Needs, ctx))!.items;
+	await commit(async (tx) => { (await needsIn(tx)).items = null as never; });
+	asked.length = 0;
+	await assert.rejects(listed(), TypeError, "a Needs that cannot be read lists nothing, never the copy");
+	assert.deepEqual(asked, []);
+	await commit(async (tx) => { (await needsIn(tx)).items = repair as never; });
+	assert.deepEqual(labels(registeredNeedItems()), stale, "the copy was still there to fall back on");
+	step("a Needs that cannot be read fails the list, with no owner asked, rather than falling back to the copy");
+
+	held.resolve();
+	held = undefined;
+	await until("the copy read again", () => JSON.stringify(labels(registeredNeedItems())) === JSON.stringify([[changed.id, "New words"], [added.id, "Added words"]]));
+	assert.equal(JSON.stringify(await listed()), JSON.stringify(rows), "once read again, the same list");
+	step("once the reload is let go, the copy catches up with what the list already showed");
 }));
 
 // An excluded waiting proposal must not become visible by passing its origin to a new plan item.

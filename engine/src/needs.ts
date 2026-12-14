@@ -1709,44 +1709,282 @@ export function registeredNeedItems(): RegisteredNeedItem[] {
 	return projectRegisteredNeedItems();
 }
 
-function projectRegisteredNeedItems(framing?: AskedInBy, doc = current, records?: FrameRecords): RegisteredNeedItem[] {
+/** A stored card of a registered kind (a copy), with the engine's frame of it: no projector has been asked anything. */
+type FramedCard = { need: RegisteredStoredNeed; frame: WireBase; definition: RegisteredDefinition };
+
+function framedCards(framing?: AskedInBy, doc = current, records?: FrameRecords): FramedCard[] {
 	if (running === undefined) return [];
 	const base = needFrame(records?.conversations ?? running.library().conversations, records?.agents ?? running.agents(), framing);
-	const items: RegisteredNeedItem[] = [];
+	const cards: FramedCard[] = [];
 	for (const need of Object.values(structuredClone(doc.registeredItems ?? {}))) {
-		const registered = registeredKinds.get(need.kind);
-		if (registered === undefined) continue;
-		const { id, projectId, conversationId, createdAt, kind, data } = need;
-		const frame = base(id, conversationId, projectId, false, createdAt);
-		// Only the engine supplies framing, including absent optional fields. The projector may attribute the agent.
-		const { agentId, agentName, askedIn: _askedIn, conversation: _conversation, ...payload } = {
-			...registered.item(data as never, structuredClone(frame)),
-		} as Partial<WireBase> & { conversation?: unknown };
-		items.push({
-			...payload,
-			...frame,
-			agentId: typeof agentId === "string" ? agentId : frame.agentId,
-			agentName: typeof agentName === "string" ? agentName : frame.agentName,
-			kind,
-		} as RegisteredNeedItem);
+		const definition = registeredKinds.get(need.kind);
+		if (definition === undefined) continue;
+		cards.push({ need, definition, frame: base(need.id, need.conversationId, need.projectId, false, need.createdAt) });
 	}
-	return items.sort(oldestFirst);
+	return cards;
+}
+
+/** A framed card with its kind's projection: the one place a projector is called. */
+function projectedCard({ need, frame, definition }: FramedCard): RegisteredNeedItem {
+	// Only the engine supplies framing, including absent optional fields. The projector may attribute the agent.
+	const { agentId, agentName, askedIn: _askedIn, conversation: _conversation, ...payload } = {
+		...definition.item(need.data as never, structuredClone(frame)),
+	} as Partial<WireBase> & { conversation?: unknown };
+	return {
+		...payload,
+		...frame,
+		agentId: typeof agentId === "string" ? agentId : frame.agentId,
+		agentName: typeof agentName === "string" ? agentName : frame.agentName,
+		kind: need.kind,
+	} as RegisteredNeedItem;
+}
+
+function projectRegisteredNeedItems(framing?: AskedInBy, doc = current, records?: FrameRecords): RegisteredNeedItem[] {
+	return framedCards(framing, doc, records).map(projectedCard).sort(oldestFirst);
+}
+
+/** One commit's read: the one `pi2.needs` everything is projected from, the built-ins framed, and what frames the rest. */
+type FramedRead = { tx: Tx; doc: NeedsDoc; items: NeedItem[]; framing: AskedInBy; records: FrameRecords };
+
+/**
+ * `pi2.needs` as committed in `tx`, as a plain copy (a draft is a proxy, which `structuredClone` cannot copy), or an
+ * empty one where `tx.hasDoc` finds none: `tx.doc` would make it. A read that fails fails the commit; it never falls
+ * back to `current`, the copy the last reload took, which a commit not yet read back has left behind.
+ */
+async function committedNeedsIn(tx: Tx): Promise<NeedsDoc> {
+	return (await tx.hasDoc(Needs)) ? detached(await needsIn(tx)) : emptyNeeds();
+}
+
+/**
+ * `committed`: project `pi2.needs` as committed in the same commit as the framing and anything `then` reads (the
+ * person's list, whose owners read their cards' revisions there). Otherwise `current`, as `teamsNeedItems` reads it.
+ */
+async function framedRead<T>(then: (read: FramedRead) => T | Promise<T>, committed = false): Promise<T | undefined> {
+	if (running === undefined) return;
+	return running.harness().commit(async (tx) => {
+		// Either is one object the whole projection uses: `reload` replaces `current` whole and never changes it.
+		const doc = committed ? await committedNeedsIn(tx) : current;
+		const inbox = wired?.inbox.list() ?? [];
+		const ids = new Set([...inbox, ...allStored(doc)].map((need) => need.conversationId));
+		const framing = new Map<number, WireBase["askedIn"]>();
+		// Nothing waits, so there is nothing to frame and no record to read.
+		if (ids.size === 0) return then({ tx, doc, items: [], framing, records: { conversations: {}, agents: {} } });
+		const records = { conversations: (await tx.doc(Library)).conversations, agents: (await tx.doc(Agents)).agents };
+		// Resolve current, last-confirmed framing at dispatch (15.11); permission to answer is rechecked separately at claim.
+		for (const id of ids) framing.set(id, await askedInFor(id, tx));
+		return then({ tx, doc, items: projectNeedItems(framing, doc, inbox, records), framing, records });
+	}, running.context());
 }
 
 /** For cutover only: frame both buckets without routing either to a client. They stay separate. */
 export async function teamsNeedItems(): Promise<{ items: NeedItem[]; registered: RegisteredNeedItem[] }> {
-	if (running === undefined) return { items: [], registered: [] };
-	return running.harness().commit(async (tx) => {
-		const doc = current;
-		const inbox = wired?.inbox.list() ?? [];
-		const ids = new Set([...inbox, ...allStored(doc)].map((need) => need.conversationId));
-		if (ids.size === 0) return { items: [], registered: [] };
-		const records = { conversations: (await tx.doc(Library)).conversations, agents: (await tx.doc(Agents)).agents };
-		// Resolve current, last-confirmed framing at dispatch (15.11); permission to answer is rechecked separately at claim.
-		const framing = new Map<number, WireBase["askedIn"]>();
-		for (const id of ids) framing.set(id, await askedInFor(id, tx));
-		return { items: projectNeedItems(framing, doc, inbox, records), registered: projectRegisteredNeedItems(framing, doc, records) };
-	}, running.context());
+	const read = await framedRead(({ doc, items, framing, records }) => ({ items, registered: projectRegisteredNeedItems(framing, doc, records) }));
+	return read ?? { items: [], registered: [] };
+}
+
+// ---- One list for the person, by each kind's declaration (#1383, P5g-1a and P5g-1b)
+//
+// Unwired: the `needs` event, its greeting and `needs.list` still send `needItems()`, and nothing declares a kind. This
+// is the one projection the three are to send at cutover (15.4, Projection): the built-in items as framed above,
+// unchanged, and a registered card only of a kind its reviewed contract declares here, by name and with the exact
+// payload fields it shows. Being registered (`defineNeedKind`) admits nothing. What is left out, out of scope or
+// ambiguous is dropped before anything is sorted or counted, so a count or cap a caller takes is of what is shown.
+//
+// A card of the nine person-only kinds (needstree.ts) also needs its current revision, which only its owning piece can
+// read: its owner declares a reader here, called in the same commit as the rest, and a card it does not answer for with
+// an exact revision is not shown at all, since nothing else may stand in for it. Its typed payload is shown only with
+// the teams preview on in that same commit and its fields declared; otherwise it is the status-only frame (the engine's
+// frame, its kind and that revision), and its projector is never called (15.4, Projection; 15.12, Preview off).
+
+/** A registered kind's admission to the person's own Needs you, as its reviewed contract declares it: the payload fields shown beside the engine's frame. */
+export type HumanNeedAdmission = { kind: string; fields: readonly string[] };
+/**
+ * A person-only kind's owner's reading of a waiting card's exact current revision (a nonnegative safe integer), in the
+ * commit `tx` the list is read in, given a copy of the card as stored; anything else, or a throw, and the card is not
+ * shown. Nothing else is asked of it: it shows no field.
+ */
+export type HumanNeedRevision = { kind: string; revisionIn: (tx: Tx, card: Readonly<RegisteredStoredNeed>) => number | undefined | Promise<number | undefined> };
+/** A person-only card with its typed payload withheld: the engine's frame, its kind and its current revision. */
+export type StatusOnlyNeedItem = WireBase & { kind: string; revision: number };
+export type HumanNeedItem = NeedItem | RegisteredNeedItem | StatusOnlyNeedItem;
+
+/** The engine's frame of every card, in the order it is sent. A kind never admits one: the engine alone frames. */
+const FRAME_KEYS: readonly string[] = ["id", "projectId", "conversationId", "rootConversationId", "title", "rootTitle", "agentId", "agentName", "blocking", "createdAt", "askedIn"];
+/**
+ * What the engine keeps beside a card, takes off its projection, or alone gives (a person-only card's revision, from its
+ * owner; a device's partial mark), never a projector's: a declaration naming one admits nothing.
+ */
+const UNSHOWN_KEYS: ReadonlySet<string> = new Set(["kind", "callId", "data", "origins", "origin", "card", "asked", "forPerson", "submissionId", "news", "confirmed", "conversation", "revision", "partHidden"]);
+const blank = (text: string): boolean => text.trim() === "";
+
+/**
+ * The kinds admitted, each with its fields. A declaration not exactly `{ kind, fields }`, with no fields, a repeated,
+ * empty or reserved field, or a kind declared twice or not registered, admits nothing of that kind; built-ins are never
+ * registered, so they are never changed by a declaration.
+ */
+function admittedKinds(admissions: unknown): ReadonlyMap<string, readonly string[]> {
+	const admitted = new Map<string, readonly string[]>();
+	try {
+		if (!Array.isArray(admissions)) return admitted;
+		const declared = new Map<string, readonly string[] | undefined>();
+		for (const admission of admissions) {
+			const kind: unknown = isObject(admission) ? admission.kind : undefined;
+			if (typeof kind !== "string") continue;
+			const fields = hasExactly(admission, ["kind", "fields"]) ? admittedFields(admission.fields) : undefined;
+			declared.set(kind, declared.has(kind) ? undefined : fields);
+		}
+		for (const [kind, fields] of declared) if (fields !== undefined && !blank(kind) && registeredKinds.has(kind as NeedKind)) admitted.set(kind, fields);
+		return admitted;
+	} catch {
+		return new Map();
+	}
+}
+
+function admittedFields(value: unknown): readonly string[] | undefined {
+	if (!Array.isArray(value) || value.length === 0 || !value.every((field) => typeof field === "string" && !blank(field))) return;
+	const fields = [...value] as string[];
+	if (new Set(fields).size !== fields.length || fields.some((field) => UNSHOWN_KEYS.has(field) || FRAME_KEYS.includes(field))) return;
+	return fields;
+}
+
+type RevisionIn = HumanNeedRevision["revisionIn"];
+
+/**
+ * The owners' revision readers, by kind: only of the nine person-only kinds, each registered and declared exactly
+ * `{ kind, revisionIn }` once, with a function. Anything else declares no reader, and so shows no card of its kind.
+ */
+function revisionReaders(revisions: unknown): ReadonlyMap<string, RevisionIn> {
+	const readers = new Map<string, RevisionIn>();
+	try {
+		if (!Array.isArray(revisions)) return readers;
+		const declared = new Map<string, RevisionIn | undefined>();
+		for (const revision of revisions) {
+			const kind: unknown = isObject(revision) ? revision.kind : undefined;
+			if (typeof kind !== "string") continue;
+			const reader: unknown = hasExactly(revision, ["kind", "revisionIn"]) ? revision.revisionIn : undefined;
+			declared.set(kind, declared.has(kind) || typeof reader !== "function" ? undefined : reader as RevisionIn);
+		}
+		for (const [kind, reader] of declared) {
+			if (reader !== undefined && !blank(kind) && PERSON_ONLY_KINDS.has(kind) && registeredKinds.has(kind as NeedKind)) readers.set(kind, reader);
+		}
+		return readers;
+	} catch {
+		return new Map();
+	}
+}
+
+/** The owner's exact revision of a card, read in `tx`, or nothing: never a value guessed, coerced or read from the card. */
+async function exactRevisionIn(tx: Tx, revisionIn: RevisionIn, need: RegisteredStoredNeed): Promise<number | undefined> {
+	try {
+		const revision: unknown = await revisionIn(tx, structuredClone(need));
+		return Number.isSafeInteger(revision) && (revision as number) >= 0 ? (revision as number) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * An admitted card as sent: the engine's frame, its kind, the revision its owner read (a person-only card's alone), then
+ * only its declared fields it has, copied. With no fields, the status-only frame.
+ */
+function admittedCard(row: { kind: string }, fields: readonly string[], revision?: number): HumanNeedItem | undefined {
+	try {
+		const source = row as unknown as Record<string, unknown>;
+		const card: Record<string, unknown> = {};
+		for (const key of FRAME_KEYS) if (Object.hasOwn(source, key) && source[key] !== undefined) card[key] = structuredClone(source[key]);
+		card.kind = row.kind;
+		if (revision !== undefined) card.revision = revision;
+		for (const field of fields) if (Object.hasOwn(source, field) && source[field] !== undefined) card[field] = structuredClone(source[field]);
+		return card as HumanNeedItem;
+	} catch {
+		// A value that cannot be copied (a function a projector gave) is not shown in part: the card is left out.
+		return undefined;
+	}
+}
+
+/** A framed card with its projection, or nothing if its projector throws: a card is never shown in part. */
+function projectedSafely(card: FramedCard): RegisteredNeedItem | undefined {
+	try {
+		return projectedCard(card);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The person's list from one framed read. An id shown twice in the read, or naming more than one stored record, is
+ * ambiguous and none of its rows is shown; a registered row must be the card stored under its own id, of its kind.
+ * `projectId` keeps one project's, as `needs.list` does after checking it; given as anything but text, nothing. A card
+ * is projected only once it is to be shown typed, so an undeclared kind's projector, and a person-only card's while it
+ * is status-only, is never called; an owner's revision reader is called only for an eligible card of its kind.
+ */
+async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: unknown, projectId?: unknown): Promise<HumanNeedItem[]> {
+	if (projectId !== undefined && typeof projectId !== "string") return [];
+	const { tx, doc, items } = read;
+	const names = cardRecordNames(doc);
+	if (names === undefined) return [];
+	const admitted = admittedKinds(admissions);
+	const readers = revisionReaders(revisions);
+	const stored = doc.registeredItems ?? {};
+	const cards = framedCards(read.framing, doc, read.records);
+	const shownIds = new Map<string, number>();
+	for (const { id } of [...items, ...cards.map(({ frame }) => frame)]) shownIds.set(id, (shownIds.get(id) ?? 0) + 1);
+	const eligible = (row: { id: string; projectId: string | null }) =>
+		shownIds.get(row.id) === 1 && (names.get(row.id) ?? 0) <= 1 && (projectId === undefined || row.projectId === projectId);
+	// The preview as stored in this same commit, by the card's own project; a tree that cannot be read is taken as off.
+	const previews = new Map<string, boolean>();
+	const previewIn = async (cardProject: unknown): Promise<boolean> => {
+		if (typeof cardProject !== "string") return false;
+		if (!previews.has(cardProject)) {
+			let on = false;
+			try {
+				on = (await storedProjectTeamsIn(tx, cardProject)).preview === true;
+			} catch {
+				on = false;
+			}
+			previews.set(cardProject, on);
+		}
+		return previews.get(cardProject)!;
+	};
+	const shown: HumanNeedItem[] = items.filter(eligible).map((item) => structuredClone(item));
+	for (const card of cards) {
+		const { need, frame } = card;
+		if (!eligible(frame)) continue;
+		const record: unknown = Object.hasOwn(stored, frame.id) ? stored[frame.id] : undefined;
+		if (!isObject(record) || record.id !== frame.id || record.kind !== need.kind) continue;
+		const fields = admitted.get(need.kind);
+		let row: HumanNeedItem | undefined;
+		if (!PERSON_ONLY_KINDS.has(need.kind)) {
+			const projected = fields === undefined ? undefined : projectedSafely(card);
+			row = projected === undefined ? undefined : admittedCard(projected, fields!);
+		} else {
+			// No owner's reading, no card: a revision is never inferred, and a frame without one is not the contract's.
+			const reader = readers.get(need.kind);
+			const revision = reader === undefined ? undefined : await exactRevisionIn(tx, reader, need);
+			if (revision === undefined) continue;
+			if (fields !== undefined && (await previewIn(need.projectId))) {
+				const projected = projectedSafely(card);
+				row = projected === undefined ? undefined : admittedCard(projected, fields, revision);
+			} else {
+				row = admittedCard({ ...frame, kind: need.kind }, [], revision);
+			}
+		}
+		if (row !== undefined) shown.push(row);
+	}
+	// A stable sort by the built-ins' own order: with nothing admitted, they stay exactly as framed.
+	return shown.sort(oldestFirst);
+}
+
+/**
+ * Unwired: for the `needs` event, its greeting and `needs.list` at cutover, the one list for the person, from one framed
+ * read. Built-in items are as `teamsNeedItems` frames them; a registered card is shown only by its kind's declaration in
+ * `admissions`, and a person-only card only with its owner's revision reader in `revisions`. Nothing declares a kind yet.
+ * Its stored cards are `pi2.needs` as committed in that read's own commit (P5g-1c), never the last reload's copy: an
+ * owner's revision is read in the same commit, so it is never put beside a card's words that a commit just changed, nor
+ * on a card just withdrawn. A store with no Needs lists none and is left with none; one that cannot be read fails the list.
+ */
+export async function humanNeedItems(admissions: readonly HumanNeedAdmission[], projectId?: string, revisions: readonly HumanNeedRevision[] = []): Promise<HumanNeedItem[]> {
+	return (await framedRead((read) => humanNeedsIn(read, admissions, revisions, projectId), true)) ?? [];
 }
 
 const needsEvent = () => ({ event: "needs" as const, items: needItems() });
