@@ -1369,7 +1369,30 @@ function stagedChange(staged: unknown): number | undefined {
 	return change;
 }
 
-type CheckedStateAccess = { action: "finish" | "close" | "reopen"; by: Who };
+type CheckedStateAccess = { action: "finish" | "close" | "reopen"; by: Who; invocation: string };
+
+/** The actor is a canonical Who, not a display name. Keep the exact requested words without retaining a second copy. */
+function checkedStateKey(id: number, action: CheckedStateAccess["action"], by: Who, text?: string, outcome?: ClosingAsked["as"]): string {
+	return createHash("sha256").update(JSON.stringify(["pi2.github.stateInvocation", 1, id, action, by, outcome ?? null, text ?? null])).digest("hex");
+}
+
+class CheckedInvocationRefusal extends Error {
+	constructor() { super(PERMISSION_CHANGED); }
+}
+
+function checkStateInvocation(claims: GithubCallClaims, invocation: string | undefined, first = false): void {
+	if (claims.stateInvocation === invocation) return;
+	if (first && claims.stateInvocation === undefined && Object.keys(claims.steps).length === 0) return;
+	throw new CheckedInvocationRefusal();
+}
+
+async function checkedInvocationIn(tx: Tx, site: GithubListSite, call: Call, access: CheckedStateAccess | undefined, unanswered = false): Promise<void> {
+	const claims = await tx.doc(GithubCall, call.api.taskId);
+	// With no receipt or pin yet, the step runner distinguishes a first admission from old, unbound steps.
+	if (unanswered && claims.stateInvocation === undefined) return;
+	if (access !== undefined && (claims.call !== call.api.callId || claims.site !== callSiteOf(site))) throw new GithubListRefusal(site.target.list);
+	checkStateInvocation(claims, access?.invocation);
+}
 
 /**
  * The owner's staging of a checked result, after the owner's check again, and with a task's call its receipt, in this
@@ -1378,8 +1401,9 @@ type CheckedStateAccess = { action: "finish" | "close" | "reopen"; by: Who };
 async function checkedAppliedIn(tx: Tx, site: GithubListSite, writing: GithubListWriting | undefined, result: { before: WorkItem | null; item: WorkItem }, receipt: Parameters<typeof workReceipt>[2], access?: CheckedStateAccess): Promise<void> {
 	const lead = await checkedRoleIn(tx, site, writing);
 	if (access !== undefined) checkedOwnerRow(lead, access.by, access.action);
-	const change = stagedChange(await writing!.appliedIn?.(tx, site, copy(result)));
 	const call = writing!.call;
+	if (call !== undefined) await checkedInvocationIn(tx, site, call, access);
+	const change = stagedChange(await writing!.appliedIn?.(tx, site, copy(result)));
 	if (call === undefined) return;
 	const { listName } = await workListLabelIn(tx, site.target);
 	await checkedWorkReceiptIn(tx, site, call, { ...receipt, ...(change === undefined ? {} : { change }), ...(listName === undefined ? {} : { listName }) });
@@ -1394,19 +1418,17 @@ const NOTE_MAY_HAVE_POSTED = "GitHub may have taken the note already: check the 
 /**
  * A task's call that answered already: its own receipt of this exact list and item, after the owner's check, and
  * nothing else. A receipt of another list, one kept without a list, or of another item is refused. A closing or reopen
- * always claimed a step: the task's pin proves the exact binding, which the list and item alone cannot. Recheck
- * authority in the same commit as that proof, after the receipt snapshot (which runs outside the commit).
+ * always claimed a step: the task's pin proves the exact binding and invocation. Recheck authority in the same
+ * commit as that proof, after the receipt snapshot. With no receipt, a pin still fences interrupted state actions.
  */
 async function checkedReceipt(site: GithubListSite, call: Call, id: number, state?: { writing: GithubListWriting; access: CheckedStateAccess }): Promise<WorkItem | undefined> {
 	const kept = await workReceiptOf(call);
-	if (kept === undefined) return undefined;
-	if (kept.list !== site.target.list) throw new Error(PERMISSION_CHANGED);
-	if (state !== undefined) await commit(async (tx) => {
-		const { writing, access: { by, action } } = state;
-		checkedOwnerRow(await checkedRoleIn(tx, site, writing), by, action);
-		const claims = await tx.doc(GithubCall, call.api.taskId);
-		if (claims.call !== call.api.callId || claims.site !== callSiteOf(site)) throw new GithubListRefusal(site.target.list);
+	if (kept !== undefined && kept.list !== site.target.list) throw new Error(PERMISSION_CHANGED);
+	await commit(async (tx) => {
+		if (kept !== undefined && state !== undefined) checkedOwnerRow(await checkedRoleIn(tx, site, state.writing), state.access.by, state.access.action);
+		await checkedInvocationIn(tx, site, call, state?.access, kept === undefined);
 	});
+	if (kept === undefined) return undefined;
 	if (kept.refused !== undefined) throw new Error(kept.refused);
 	const item = kept.item;
 	if (item == null || item.id !== id) throw new Error(PERMISSION_CHANGED);
@@ -2025,13 +2047,13 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
 	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
 	// What is given, as the flat action checks it, on a stand-in item before any check or read.
 	workTransition({ id, title: "-", text: "", state: "done", tier: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: 0, updatedAt: 0, closedAt: 0 }, id, "reopen", by, args, 0);
-	const call = writing.call, access: CheckedStateAccess = { action: "reopen", by };
+	const call = writing.call, access: CheckedStateAccess = { action: "reopen", by, invocation: checkedStateKey(id, "reopen", by, args.text as string | undefined) };
 	const lead = await commit((tx) => checkedRoleIn(tx, site, writing));
 	let before: WorkItem | undefined;
 	const step = checkedRun(call, async (tx) => {
 		if (before === undefined) throw new GithubListRefusal(site.target.list);
 		await checkedTransitionIn(tx, site, writing, before, "reopen", by, agentName);
-	});
+	}, access.invocation);
 	const labelsStep = `${LABELS_STEP}${REOPEN_LABELS}`;
 	const foreign = await foreignClaims(call, (name) => name === REOPEN_STEP || name === labelsStep || name.startsWith(LABEL_STEP));
 	const labelled = await step.claimed(site, labelsStep, "issue.labels");
@@ -2092,6 +2114,8 @@ async function checkedReopen(site: GithubListSite, id: number | null, by: Who, a
  * nothing taken, is passed on as it is.
  */
 function reopenedPartly(error: unknown, list: string, id: number, held: Readonly<{ labels: Held; reopen: Held }>): unknown {
+	// A different invocation might even name a different issue; don't claim its effects may have landed.
+	if (error instanceof CheckedInvocationRefusal) return error;
 	const took = held.labels === "took" || held.reopen === "took";
 	if (!took && (error instanceof UnknownWrite || (held.labels === "none" && held.reopen === "none"))) return error;
 	const words = held.reopen === "took" ? `GitHub reopened #${id}, but pi² could not record it.`
@@ -2163,10 +2187,13 @@ function githubListBackend(writing?: GithubListWriting): WorkBackend {
 			if (typeof writing?.checkIn !== "function") throw new Error(CHECKED_READ_ONLY);
 			if (action === "wait" || action === "block") return checkedPause(await siteOf(target), id, action, by, args, writing);
 			if (action === "resume") return checkedResume(await siteOf(target), id, by, args, writing);
-			if (action === "reopen") return checkedReopen(await siteOf(target), id, by, args, writing);
-			if (action === "finish" || action === "close") {
-				const asked = { action, as: action === "finish" ? "done" : args.as, text: args.text };
-				return checkedClosingDone(await siteOf(target), id, by, asked, writing);
+			if (action === "reopen" || action === "finish" || action === "close") {
+				// Capture the actor and arguments before the first await, and use them for both the pin and the action.
+				const who = whoOf(by), text = args.text;
+				if (who === undefined) throw new CheckedInvocationRefusal();
+				if (action === "reopen") return checkedReopen(await siteOf(target), id, who, { text }, writing);
+				const asked = { action, as: action === "finish" ? "done" : args.as, text };
+				return checkedClosingDone(await siteOf(target), id, who, asked, writing);
 			}
 			if (action !== "note" && action !== "edit" && action !== "classify") throw new Error(CHECKED_READ_ONLY);
 			return (action === "note" ? checkedNote : action === "edit" ? checkedEdit : checkedClassify)(await siteOf(target), id, by, args, writing);
@@ -3276,8 +3303,10 @@ async function checkedWorkReceiptIn(tx: Tx, site: GithubListSite, call: Call, re
  * bound otherwise, is refused with nothing done. `steps` names each stable logical step the call admitted, as its
  * caller names it, never by a list or by arguments that can change, with the write it was admitted as. A step is
  * claimed in the commit that makes its first intent, so a commit that fails or is rolled back claims nothing.
+ * `stateInvocation` pins a checked backend finish, close or reopen in that same first admission, even when the first
+ * step is only making a repository label. Its later steps and result require this pin, not just the site.
  */
-type GithubCallClaims = { call: string; site: string; steps: Record<string, WriteKind> };
+type GithubCallClaims = { call: string; site: string; steps: Record<string, WriteKind>; stateInvocation?: string };
 const GithubCall = defineDoc<GithubCallClaims>({ kind: "pi2.githubCall", version: 1, scope: "task", initial: () => ({ call: "", site: "", steps: {} }), checkpointWhen: () => true });
 const callSiteOf = (site: GithubListSite) => createHash("sha256").update(JSON.stringify(["pi2.github.callSite", 1, bindingOf(site).key])).digest("hex");
 const STEP_NAME = /^[a-z][a-z0-9_.:-]{0,63}$/;
@@ -3313,8 +3342,8 @@ type CheckedStep = StepCall & Readonly<{ claimed: (site: GithubListSite, name: s
  * earlier invocation's steps, and an admission that failed or rolled back, never stand in for that check. Any error
  * ends the invocation: what follows is refused with the same error, and nothing is tried again.
  */
-function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>): CheckedStep {
-	const seed = call?.api.callId ?? randomUUID();
+function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>, stateInvocation?: string): CheckedStep {
+	const seed = call?.api.callId ?? randomUUID(), invocation = call === undefined ? undefined : stateInvocation;
 	const held: GithubCallClaims = { call: seed, site: "", steps: {} };
 	let authorized = false, stopped: { error: unknown } | undefined, queue: Promise<unknown> = Promise.resolve();
 	const pinnedIn = async (tx: Tx, site: GithubListSite, name: string, kind: WriteKind) => {
@@ -3328,16 +3357,20 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 		if (typeof name !== "string" || !STEP_NAME.test(name)) throw new GithubListRefusal(site?.target?.list);
 		const keys = keysOf(site, seed), id = keys.step(name);
 		const args: Record<string, unknown> = { ...make(id), call: keys.call };
-		const live: WriteCheck = async (tx) => { await pinnedIn(tx, site, name, kind); };
+		const live: WriteCheck = async (tx) => {
+			const { claims } = await pinnedIn(tx, site, name, kind);
+			checkStateInvocation(claims, invocation, !authorized);
+		};
 		// Observe only the operation the call recorded: arguments made again now are no evidence of what was admitted,
 		// so a step whose own intent is gone, or is not this call's write with these very arguments, stops unconfirmed,
 		// with no look: what it would answer is the recorded write's, never the new arguments'.
 		const observe = async () => {
 			await commit(async (tx) => {
-				await pinnedIn(tx, site, name, kind);
+				const { claims } = await pinnedIn(tx, site, name, kind);
 				const was = intentOf(entryOf(await githubIn(tx), site), site, id);
 				if (was === undefined || was.observationOnly === true || was.action !== kind || was.args.call !== keys.call
 					|| JSON.stringify(was.args) !== JSON.stringify(args)) throw new UnknownWrite(unknownWords(String(was?.args.summary ?? kind)));
+				checkStateInvocation(claims, invocation);
 			});
 			return writeChecked(site, id, kind, args); // With no check, a record gone meanwhile is refused, never made.
 		};
@@ -3357,6 +3390,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 				claims.call = seed;
 				claims.site = at;
 				claims.steps[name] = kind;
+				if (invocation !== undefined) claims.stateInvocation = invocation;
 			}
 			return true;
 		};
@@ -3919,7 +3953,7 @@ async function checkedClosingRead(site: GithubListSite, id: number | null, by: W
 type ClosingCommented = Readonly<{ kind: "fresh" | "own"; before: WorkItem; claims: ClosingClaims; step: CheckedStep }>;
 
 /** The closing comment of a checked finish or close (P4d5), as the model above says, and nothing after it. */
-async function checkedClosingComment(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<ClosingCommented> {
+async function checkedClosingComment(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting, invocation?: string): Promise<ClosingCommented> {
 	// What was asked and who asks, copied once before any check: the decision and the words are made from this alone.
 	const given = (typeof asked === "object" && asked !== null ? asked : {}) as Record<string, unknown>;
 	const wanted = Object.freeze({ action: given.action, as: given.as, text: given.text }) as ClosingAsked, who = copy(by);
@@ -3928,7 +3962,7 @@ async function checkedClosingComment(site: GithubListSite, id: number | null, by
 	const step = checkedRun(call, async (tx) => {
 		if (before === undefined) throw new GithubListRefusal(site.target.list);
 		await checkedTransitionIn(tx, site, writing, before, wanted.action, who, agentName);
-	});
+	}, invocation);
 	let touched = false, posted = false;
 	try {
 		const decision = await checkedClosingRead(site, id, who, wanted, writing);
@@ -3985,11 +4019,11 @@ async function closingOwnFor(step: CheckedStep, site: GithubListSite, call: Call
 }
 
 /** The status labels of a checked finish or close taken off (P4d6), after its comment, as the model above says, and nothing after them. */
-async function checkedClosingLabels(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<ClosingUnlabelled> {
+async function checkedClosingLabels(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting, invocation?: string): Promise<ClosingUnlabelled> {
 	const given = (typeof asked === "object" && asked !== null ? asked : {}) as Record<string, unknown>;
 	const wanted = Object.freeze({ action: given.action, as: given.as, text: given.text }) as ClosingAsked, who = copy(by);
 	const call = writing.call;
-	const commented = await checkedClosingComment(site, id, who, wanted, writing);
+	const commented = await checkedClosingComment(site, id, who, wanted, writing, invocation);
 	const decided = copy(commented.before), number = decided.id;
 	let labels: Held = commented.claims.labels ? "may" : "none";
 	const answer = (outcome: "changed" | "unchanged") => Object.freeze({ kind: commented.kind, before: copy(decided), claims: Object.freeze({ ...commented.claims, labels: commented.claims.labels || outcome === "changed" }), labels: outcome, step: commented.step });
@@ -4069,12 +4103,12 @@ function closedPartly(error: unknown, list: string, id: number, labels: Held, cl
 type ClosingClosed = Readonly<{ kind: "fresh" | "own"; before: WorkItem; claims: ClosingClaims; labels: "changed" | "unchanged"; state: "changed" | "unchanged"; step: CheckedStep }>;
 
 /** The state of a checked finish or close (P4d7), after its comment and labels, as the model above says, and nothing after it. */
-async function checkedClosingState(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting): Promise<ClosingClosed> {
+async function checkedClosingState(site: GithubListSite, id: number | null, by: Who, asked: ClosingAsked, writing: GithubListWriting, invocation?: string): Promise<ClosingClosed> {
 	// What was asked and who asks, copied once before any check, and the same copies all the way through.
 	const given = (typeof asked === "object" && asked !== null ? asked : {}) as Record<string, unknown>;
 	const wanted = Object.freeze({ action: given.action, as: given.as, text: given.text }) as ClosingAsked, who = Object.freeze(copy(by));
 	const call = writing.call;
-	const unlabelled = await checkedClosingLabels(site, id, who, wanted, writing);
+	const unlabelled = await checkedClosingLabels(site, id, who, wanted, writing, invocation);
 	const decided = Object.freeze(copy(unlabelled.before)), number = decided.id, labels: Held = unlabelled.labels === "changed" ? "took" : "none";
 	let close: Held = unlabelled.claims.close ? "may" : "none";
 	const answer = (outcome: "changed" | "unchanged") => Object.freeze({ kind: unlabelled.kind, before: copy(decided), claims: Object.freeze({ ...unlabelled.claims, close: unlabelled.claims.close || outcome === "changed" }),
@@ -4119,7 +4153,7 @@ async function checkedClosingState(site: GithubListSite, id: number | null, by: 
 // - What was asked and who asks are read once and frozen before any check (`closingAskedOf`), and passed on unchanged;
 //   the item decided is frozen as P4d7 answers it, and the item staged is made from it alone.
 // - A task's call that answered already is given its own receipt of this exact list and item (`checkedReceipt`), after
-//   the action's current access and exact stored binding are checked, and nothing is read from or sent to GitHub.
+//   the action's current access, exact stored binding and original invocation are checked, with no command to GitHub.
 //   Otherwise P4d7 decides and posts or observes every step; its refusals say what GitHub may hold, never twice.
 // - Success only from what the steps prove. Decided open, closed by this call's own close ("changed"). Decided closed,
 //   a finish of an issue closed as completed before it, the merge-closed exception (#604): no close is sent
@@ -4139,7 +4173,7 @@ async function checkedClosingDone(site: GithubListSite, id: number | null, by: W
 	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw unknownItem(Number(id));
 	// What was asked and who asks, copied once before any check, and the same copies all the way through.
 	const wanted = closingAskedOf(asked), who: Who = Object.freeze(copy(by));
-	const call = writing.call, access: CheckedStateAccess = { action: wanted.action, by: who };
+	const call = writing.call, access: CheckedStateAccess = { action: wanted.action, by: who, invocation: checkedStateKey(id, wanted.action, who, wanted.text, wanted.as) };
 	const lead = await commit((tx) => checkedRoleIn(tx, site, writing));
 	checkedClosingActor(wanted.action, who);
 	checkedOwnerRow(lead, who, wanted.action);
@@ -4147,7 +4181,7 @@ async function checkedClosingDone(site: GithubListSite, id: number | null, by: W
 		const kept = await checkedReceipt(site, call, id, { writing, access });
 		if (kept !== undefined) return kept;
 	}
-	const closed = await checkedClosingState(site, id, who, wanted, writing);
+	const closed = await checkedClosingState(site, id, who, wanted, writing, access.invocation);
 	const decided: WorkItem = Object.freeze(copy(closed.before)), number = decided.id, open = OPEN_STATES.has(decided.state);
 	const labels: Held = closed.labels === "changed" ? "took" : "none", close = closed.state === "changed" ? "took" : open ? "none" : "already";
 	try {

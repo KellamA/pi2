@@ -3386,7 +3386,11 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 								else throw new Error("not public: the answer was lost");
 							};
 							if (one.op === "done") {
-								if (one.forgetBinding) await harness.commit(async tx => { (await tx.doc(GithubCall, call.api.taskId)).site = ""; }, context);
+								if (one.forgetBinding || one.forgetInvocation) await harness.commit(async tx => {
+									const claims = await tx.doc(GithubCall, call.api.taskId);
+									if (one.forgetBinding) claims.site = "";
+									if (one.forgetInvocation) delete claims.stateInvocation;
+								}, context);
 								let item;
 								try {
 									const { action, ...args } = asked;
@@ -5862,11 +5866,17 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			from = calls().length;
 			reset();
 			const lost = await newTask(), unsure = { task: lost, seed: "reopen-lost" };
-			out = await reopens([{ ...unsure, after: { on: "reopen" } }, { ...unsure, role: { lead: false } }, { ...unsure, number: 8 }, { ...unsure, ...aTarget }, unsure, unsure]);
+			const interrupted = await reopens([{ ...unsure, after: { on: "reopen" } }]);
+			const afterInterrupted = started();
+			const otherLead = await reopens([{ ...unsure, by: "worker" }]);
+			assert.deepEqual(otherLead.map(({ refused, staged, receipt }) => [refused, staged, receipt]), [[PERMISSION_CHANGED, 0, null]],
+				"another authorized lead cannot stage a reopen whose answer was lost");
+			assert.equal(started(), afterInterrupted, "a different lead does not look for the interrupted reopen");
+			out = [...interrupted, ...await reopens([{ ...unsure, role: { lead: false } }, { ...unsure, number: 8 }, { ...unsure, ...aTarget }, unsure, unsure])];
 			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen, staged]), [
 				["GitHub took the labels on #7, and may have reopened it already. Check the issue before trying again.", checks(6), 0],
 				["GitHub may have taken the labels on #7 and reopened it already. Check the issue before trying again.", checks(1), 0],
-				[unconfirmed("reopening"), checks(1), 0], [`Unknown list: ${aList}`, checks(1), 0],
+				[PERMISSION_CHANGED, checks(1), 0], [`Unknown list: ${aList}`, checks(1), 0],
 				[undefined, [...checks(3), applied("done")], 1], [undefined, checks(2), 0]]);
 			assert.deepEqual(out.slice(4), [reopenedB([...checks(3), applied("done")]), { ...reopenedB(checks(2)), staged: 0 }], "checked from the state its record kept, though #7 reads open now");
 			assert.deepEqual([sent(from), looks(from), stateOf()], [[labelled(["backlog"]), reopened()], ["title,body,state,stateReason,labels"], ["OPEN", "REOPENED"]]);
@@ -5885,7 +5895,13 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			from = calls().length;
 			reset();
 			const cut = await newTask(), labels = { task: cut, seed: "reopen-labels-lost" };
-			out = await reopens([{ ...labels, after: { on: "edit" } }, labels]);
+			const interruptedLabels = await reopens([{ ...labels, after: { on: "edit" } }]);
+			const afterLabels = started();
+			const changedLabels = await reopens([{ ...labels, by: "worker" }, { ...labels, args: { text: "Other words." } }]);
+			assert.deepEqual(changedLabels.map(({ refused, staged, receipt }) => [refused, staged, receipt]), Array(2).fill([PERMISSION_CHANGED, 0, null]),
+				"the original invocation is bound even before the reopen step was admitted");
+			assert.equal(started(), afterLabels, "changed invocations do not send or observe any more steps");
+			out = [...interruptedLabels, ...await reopens([labels])];
 			assert.deepEqual(out, [{ refused: "GitHub may have taken the labels on #7 already. Check the issue before trying again.", seen: checks(4), staged: 0, receipt: null }, reopenedB([...checks(5), applied("done")])]);
 			assert.deepEqual([sent(from), looks(from), stateOf()], [[labelled(["backlog"]), reopened()], ["title,body,state,stateReason,labels"], ["OPEN", "REOPENED"]]);
 			from = calls().length;
@@ -5939,9 +5955,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			reset();
 			out = [...out, ...await reopens([{ task: then, seed: "reopen-then-resume", after: { on: "edit" } }, { task: then, seed: "reopen-then-resume", op: "resume" }])];
 			assert.deepEqual(out.map(({ refused, seen, staged }) => [refused, seen.length, staged]), [["not public: staging failed", 6, 0], [unconfirmed("commenting on"), 1, 0],
-				["GitHub may have taken the labels on #7 already. Check the issue before trying again.", 4, 0], [unconfirmed("labelling"), 1, 0]]);
+				["GitHub may have taken the labels on #7 already. Check the issue before trying again.", 4, 0], [PERMISSION_CHANGED, 1, 0]]);
 			assert.deepEqual([sent(from).map(([args]) => args[1]), looks(from), stateOf()], [["comment", "edit"], [], ["CLOSED", "COMPLETED"]]);
-			step("a call that claimed a note's comment, run again as a reopen, or a reopen's labels, run again as a resume, stops unconfirmed before any read or write");
+			step("a call that claimed a note's comment, run again as a reopen, or a reopen's labels, run again as a resume, is refused before any read or write");
 
 			assert.equal(calls().slice(first).filter(({ args }) => args[1] === "comment").length, 1, "no comment but the note's: a reopen posts none");
 			assert.ok(calls().slice(first).filter(({ args }) => args[1] === "edit").every(({ args }) => args.slice(5).every((arg) => ["--add-label", "--remove-label", "backlog", "in progress"].includes(arg))), "only status labels added or taken off");
@@ -6461,6 +6477,17 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(done.map(timeless), [item("dropped", null, { checks: 12, staged: 1, stagedAs: stagedAs(held, "dropped", null), receipt: kept("dropped", null) })]);
 			assert.deepEqual(sent(from), ["comment", "edit", "close"]);
 			const receiptOnly = started();
+			const changed = await finishes([
+				{ ...closeReplay, asked: { ...dropping, as: "done" } },
+				{ ...closeReplay, asked: { action: "reopen" } },
+				{ ...closeReplay, asked: { action: "note", text: "Not needed." } },
+				{ ...closeReplay, by: { ...other, conversationId: other.conversationId + 1 } },
+				{ ...whole, by: { ...worker, agentId: other.agentId } },
+				{ ...whole, asked: { ...finish, text: "Other words." } },
+			]);
+			assert.deepEqual(changed.map(({ refused, staged }) => [refused, staged]), Array(6).fill([PERMISSION_CHANGED, 0]),
+				"a receipt cannot answer a different action, outcome, actor or words on the same call and item");
+			assert.equal(started(), receiptOnly, "changed invocations never reach GitHub");
 			done = await finishes([{ ...closeReplay, narrow: 1 }, { ...closeReplay, deny: 1 }, { ...closeReplay, rebind: 1 }, { ...closeReplay, narrow: 2 },
 				{ ...closeReplay, number: 8 }, { ...whole, deny: 1 }]);
 			assert.deepEqual(done.map(({ refused, checks, staged }) => [refused, checks, staged]), [[leadOnly, 1, 0], ["not public: not this list's lead", 1, 0],
@@ -6471,10 +6498,11 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				assert.deepEqual([moved.target.list, moved.target.owner, moved.cwd], [bList, liveB.target.owner, childFolder]);
 				assert.deepEqual((await finishes([closeReplay, whole])).map(({ refused, checks, staged }) => [refused, checks, staged]), Array(2).fill([`Unknown list: ${bList}`, 2, 0]));
 			} finally { await setTeam((row) => { row.folder = ownerFolder; }); }
-			done = await finishes([closeReplay, whole, { ...closeReplay, forgetBinding: true }]);
+			done = await finishes([closeReplay, whole, { ...closeReplay, forgetBinding: true }, { ...whole, forgetInvocation: true }]);
 			assert.deepEqual(done.map(timeless), [item("dropped", null, { checks: 2, staged: 0, stagedAs: null, receipt: kept("dropped", null) }),
 				item("done", "Shipped.", { checks: 2, staged: 0, stagedAs: null, receipt: kept("done", "Shipped.", 41) }),
-				{ refused: `Unknown list: ${bList}`, checks: 2, staged: 0, stagedAs: null, receipt: kept("dropped", null) }]);
+				{ refused: `Unknown list: ${bList}`, checks: 2, staged: 0, stagedAs: null, receipt: kept("dropped", null) },
+				{ refused: PERMISSION_CHANGED, checks: 2, staged: 0, stagedAs: null, receipt: kept("done", "Shipped.", 41) }]);
 			assert.equal(started(), receiptOnly, "a narrowed role, denied authority, changed or missing binding, and valid replay all stay off GitHub");
 			step("the private backend refuses inaccessible, changed or unproved receipts without sending or staging; restoring the same binding replays the original receipt");
 
