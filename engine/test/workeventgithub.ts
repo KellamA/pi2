@@ -20,7 +20,7 @@ import { wireUsage } from "../src/usage.ts";
 import { createWakeRunner, finishRunIn, type RunRequest } from "../src/wakeupruns.ts";
 import { saveWakeupIn, wakeKind, Wakeups } from "../src/wakeups.ts";
 import { wakes, Wakes } from "../src/wakes.ts";
-import type { WorkWakeSpec } from "../src/workeventdelta.ts";
+import type { IndexedWorkSeen, WorkSeen, WorkWakeSpec } from "../src/workeventdelta.ts";
 import { githubWorkWakeSource as source } from "../src/workeventgithub.ts";
 import { registerWorkWakeKind } from "../src/workevents.ts";
 import { lead, projectId, projectIn, scope, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
@@ -37,6 +37,11 @@ function deferred() {
 	return { promise, resolve };
 }
 const shellWord = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+function hasIssue(seen: IndexedWorkSeen | WorkSeen | undefined, number: number) {
+	assert.ok(seen && !Array.isArray(seen.opened), "expected indexed work history");
+	return seen.opened.issue.some(([first, last]) => first <= number && number <= last);
+}
 
 test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ commit, read, preview, restart }) => {
 	assert.equal(wakeKind("work"), undefined, "importing does not register the kind");
@@ -193,7 +198,7 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			batch(count);
 			assert.equal(await last(), "nothing");
 			assert.deepEqual(await queue(), []);
-			assert.deepEqual((await seen())?.workSeen, { opened: ['["issue",7]'], labels: ['["issue",7,"LA_original"]'] });
+			assert.deepEqual((await seen())?.workSeen, { opened: { issue: [[7, 7]], pull: [] }, labels: ['["issue",7,"LA_original"]'] });
 			assert.deepEqual(await source.read(bound, signal()), { state: "complete", rows: [{ kind: "issue", number: 7, opener: { recorded: "agent" }, labels: [{ id: "LA_original" }] }] });
 			assert.equal(calls().length, count + 4, "a warm read does not poll");
 		});
@@ -500,7 +505,7 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			keep();
 			await run(wakeup);
 			const before = await history();
-			assert.ok(before?.workSeen?.opened.includes('["issue",20]'), "the closed issue is retained in the baseline");
+			assert.ok(hasIssue(before?.workSeen, 20), "the closed issue is retained in the baseline");
 			assert.deepEqual(await events(), []);
 
 			advance();
@@ -565,10 +570,8 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			assert.deepEqual(await events(), afterReturn, "do not wake for items already open at reapproval");
 			const baseline = await history();
 			assert.equal(baseline?.revision, reapproved.revision);
-			const opened = baseline?.workSeen?.opened;
-			assert.ok(opened);
-			assert.ok(opened.includes('["issue",22]'));
-			assert.ok(!opened.includes('["issue",20]'), "do not carry closed history from the old binding");
+			assert.ok(hasIssue(baseline?.workSeen, 22));
+			assert.ok(!hasIssue(baseline?.workSeen, 20), "do not carry closed history from the old binding");
 
 			advance();
 			issues.push(item(bName, 23));
@@ -603,7 +606,7 @@ test("unwired GitHub work wake source", async (t) => withWakeStore(async ({ comm
 			await run(wakeup);
 			const before = await history();
 			assert.ok(before?.workSeen);
-			assert.ok(before.workSeen.opened.includes('["issue",30]'), "history retains a closed issue");
+			assert.ok(hasIssue(before.workSeen, 30), "history retains a closed issue");
 			assert.ok(before.workSeen.labels.includes('["issue",7,"LA_original"]'), "history includes the last complete label snapshot");
 			assert.deepEqual(await arrivals(ids.current), []);
 

@@ -827,14 +827,51 @@ export function teamItemText({ message, handoff, sender }: GivenTeamItem): strin
 	}
 }
 
+// Kept apart from the import block above, which other pieces change.
+import { listLeadNeedsIn, type LeadNeedListRow } from "./needs.ts";
+
 export type TeamListReaders = {
 	leadState: (tx: Tx, team: string) => Promise<"working" | "idle">;
 	needsPerson: (tx: Tx, team: string) => Promise<number>;
 	listName: (tx: Tx, list: string) => Promise<string>;
 	watcherCounts: (tx: Tx, team: string) => Promise<{ proposals: number; questions: number }>;
-	/** Piece 13 supplies the effective-switch and scope checks, and returns only eligible lines. */
-	answerQuestions?: (tx: Tx, caller: Readonly<TeamCaller>) => Promise<readonly string[]>;
+	/**
+	 * Piece 13 (15.10): the questions and decisions the list's own conversation may answer for the person, and only those,
+	 * read in the list's commit. `conversationId` is the tool call's site, never one worked out from the caller's team.
+	 */
+	answerQuestions?: (tx: Tx, site: Readonly<{ conversationId: number }>) => Promise<readonly Readonly<LeadNeedListRow>[]>;
+	/**
+	 * #1383 (15.4, Agent tools and state): how many person-only cards the list's own conversation may count, by the team
+	 * their proved facts target, as `personOnlyCardCountsIn` (needs.ts) gives them. Read once per fresh list, in its commit,
+	 * after the caller's standing and its receipt, for the tool call's site; never on a replay. Only a team directly under
+	 * the caller, and not a watcher, adds its count to its line's total, once: never a team beside, deeper or the caller's own.
+	 * Unwired: `listReaders` does not pass it yet.
+	 */
+	personOnlyCounts?: (tx: Tx, site: Readonly<{ conversationId: number }>) => Promise<ReadonlyMap<string, number>>;
 };
+
+/**
+ * The reader piece 13 passes to `runTeamList` once answering is registered; not yet in `listReaders`. `listLeadNeedsIn`
+ * makes every check of 15.10 itself (the caller's standing and effective switch, provenance, scope, watcher, `forPerson`,
+ * a run still going), so nothing here checks again or counts what it leaves out.
+ */
+export const answerQuestionsIn: NonNullable<TeamListReaders["answerQuestions"]> = (tx, { conversationId }) => listLeadNeedsIn(tx, { conversationId });
+
+/** The asker's words stay inside pi²'s quotes, as a title does, line breaks and all. */
+const askerWords = (text: string) => `“${text.replaceAll("”", "’")}”`;
+
+/**
+ * 15.5's line for one item the caller may answer: "n12, a decision Forge put in sub-chat 14, in its words: “Merge now or
+ * after the release?” Choices: c1 “Now”, c2 “After the release”." Choices are named by id, since labels can repeat.
+ */
+export function answerQuestionLine(row: Readonly<LeadNeedListRow>): string {
+	const who = row.source === "subchat" ? `${row.askedBy} put in sub-chat ${row.conversationId}` : `the lead of ${row.askedBy} put in conversation ${row.conversationId}`;
+	const head = `${row.id}, a ${row.kind} ${who}, in its words: ${askerWords(row.question)}`;
+	if (row.kind === "question") return `${head} Answer in words.`;
+	const choices = row.choices.map(({ id, label }) => `${id} ${askerWords(label)}`).join(", ");
+	return `${head} Choices: ${choices}${row.words ? "; or answer in words" : ""}.`;
+}
+
 export type TeamListSite = Pick<TeamWriteSite, "conversationId" | "callId" | "context" | "task" | "changed"> & { api: Pick<Harness, "commit"> };
 const TeamListReceipts = defineDoc<{ results: Record<string, Pick<TeamCallReceipt, "from" | "text">> }>({
 	kind: "pi2.teamListCall", scope: "task", version: 1, initial: () => ({ results: {} }), checkpointWhen: () => true,
@@ -875,9 +912,15 @@ export async function runTeamList(site: TeamListSite, _args: unknown, readers: T
 		const { results } = await tx.doc(TeamListReceipts, task);
 		const key = teamCallKey(callId), prior = results[key];
 		if (prior !== undefined) return { text: ownedReceipt(prior, from).text, changed: false };
+		const cards = await readers.personOnlyCounts?.(tx, { conversationId });
 		const { projectId, team } = caller;
 		const tree = await teamTreeIn(tx, projectId, team), { name, children, levels, below } = tree;
 		const above = tree.rows.get(team)?.above, direct = new Set(children.get(team)?.map(({ id }) => id));
+		// Only a team directly under the caller is a proved target; anything else the counts hold adds nothing.
+		const cardsFor = (id: string) => {
+			const n = direct.has(id) ? cards?.get(id) : undefined;
+			return n !== undefined && Number.isSafeInteger(n) && n > 0 ? n : 0;
+		};
 		const doc = await tx.doc(Handoffs);
 		const sent: Handoff[] = [], live = new Map<string, Handoff>(), closedIds = new Set<string>(), open = new Map<string, number>();
 		for (const row of Object.values(doc.handoffs)) {
@@ -923,7 +966,7 @@ export async function runTeamList(site: TeamListSite, _args: unknown, readers: T
 				const { proposals, questions } = await readers.watcherCounts(tx, id);
 				return `${head}a watcher, ${under}): ${state}; ${count(proposals, "proposal")} waiting; ${count(questions, "question")} for the person.`;
 			}
-			return `${head}${under}; level ${levels.get(id)}): ${state}; ${needCount(await readers.needsPerson(tx, id))}; list ${await readers.listName(tx, await listNow(id, tx))}; ${count(open.get(id) ?? 0, "open hand-off")}.`;
+			return `${head}${under}; level ${levels.get(id)}): ${state}; ${needCount(await readers.needsPerson(tx, id) + cardsFor(id))}; list ${await readers.listName(tx, await listNow(id, tx))}; ${count(open.get(id) ?? 0, "open hand-off")}.`;
 		});
 		await section((above === undefined ? [] : children.get(above) ?? []).filter(({ id }) => id !== team), async ({ id }) =>
 			`Beside you: ${name(id)} (${await readers.leadState(tx, id)}, ${needCount(await readers.needsPerson(tx, id))}).`);
@@ -939,7 +982,7 @@ export async function runTeamList(site: TeamListSite, _args: unknown, readers: T
 		if (informs > LIST_LIMIT) lines.push(`and ${informs - LIST_LIMIT} more`);
 		lines.push(...given.filter(({ message }) => message.kind === "report").map(teamItemText));
 		if (reports > LIST_LIMIT) lines.push(`and ${reports - LIST_LIMIT} more`);
-		await section(await readers.answerQuestions?.(tx, caller) ?? [], (line) => line);
+		await section(await readers.answerQuestions?.(tx, { conversationId }) ?? [], answerQuestionLine);
 		const text = lines.join("\n") || "Nothing to list: no teams under or beside you, no hand-offs, messages or reports.";
 		results[key] = { from, text };
 		return { text, changed: given.some(({ message }) => linkedIds.has(message.id)) || letGo.some((id) => linkedIds.has(id)) };
