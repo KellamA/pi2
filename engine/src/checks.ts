@@ -15,6 +15,7 @@ import type { WakeTarget } from "./wakeadmission.ts";
 import type { BoundWake, FindResult, RunTicket } from "./wakeupruns.ts";
 import { allowWakeup, defineWakeKind, saveWakeupIn, shownOf, wakeSiteIn, Wakeups, type WakeCard, type WakeDraft, type WakeKind, WakeKindRefusal, type WakeUp } from "./wakeups.ts";
 import { markOutsideText } from "./watchers.ts";
+import type { WorkSeen } from "./workeventdelta.ts";
 
 export type CommandSpec = { command: string; variables: string[]; when: "nonempty" | "changed" };
 export type DeviceCommandSpec = { when: CommandSpec["when"]; variableCount: number };
@@ -99,11 +100,15 @@ export function commandForDevice(spec: CommandSpec): DeviceCommandSpec {
 	return { when: spec.when, variableCount: spec.variables.length };
 }
 
+// Durable's JSON document type uses mutable arrays; the indexed diff exposes a read-only view.
+export type StoredIndexedWorkSeen = { opened: Record<"issue" | "pull", [number, number][]>; labels: string[] };
+
 export const CheckSeen = defineDoc<{ items: Record<string, {
 	revision: number;
 	commandDigest?: string;
 	toolSeen?: Record<string, number>;
-	workSeen?: { opened: string[]; labels: string[] };
+	workSeen?: StoredIndexedWorkSeen | WorkSeen;
+	workBinding?: string;
 	initialized: boolean;
 }> }>({ kind: "pi2.checkSeen", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true });
 

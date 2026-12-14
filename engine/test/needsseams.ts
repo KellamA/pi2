@@ -12,14 +12,14 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { answerText, type ArriveLeadAnswerIn, checkAnswer, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, personOnlyStateCardsIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
 import { type CardOrigin, leadNeedRefusal, type PersonOnlyCardFacts, personOnlyCardFor, personOnlyCardsFor } from "../src/needstree.ts";
 import { putMember, putTeam, teams, Teams, type TeamsDoc, type TeamsEvent, teamsEventIn, type TeamsRow, type TeamsViewer, wireRetainedLookOver, wireTeamsPartIn, wireWatcher } from "../src/teams.ts";
 import { maskForDevice, type TeamActionHandler, type TeamCaller, type TeamWriteSite } from "../src/teamtool.ts";
-import { Wakes } from "../src/wakes.ts";
+import { arriveIn, Wakes, wakes as wakesFeature } from "../src/wakes.ts";
 import { until } from "./patience.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, top as orchestratorAgent, withWakeStore } from "./wakefixtures.ts";
 
@@ -2660,6 +2660,137 @@ await test("a worker's flat needs_you keeps its exact asking run privately, in S
 	assert.equal((await stored()).origins, undefined);
 }));
 
+await test("post-commit lead answer notices", async (t) => {
+	for (const scenario of ["Needs reload fails", "first Wakes notice fails", "same-process replay", "replay after reopening"] as const) {
+		await t.test(scenario, async () => withWakeStore(async ({ commit, read, restart, preview }) => {
+			const ctx = BACKGROUND_CONTEXT;
+			const ids = await commit(projectIn);
+			const { current: answerer, other: asker, earlier } = ids;
+			await commit(async (tx) => {
+				const answering = teamFixture(ids);
+				await putTeam(tx, { ...answering, withoutAsking: { ...answering.withoutAsking, answerQuestions: true } });
+				await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+			});
+			await preview();
+			const logs: unknown[][] = [], events: unknown[] = [];
+			let needsReadToFail = 0, reloadFailures = 0, noticeFailures = 0, wakeReads = 0;
+			const privateError = "synthetic private diagnostic";
+			let ready!: () => void;
+			const boot = async () => {
+				const harness = read(), snapshot = harness.snapshot.bind(harness);
+				const library = (await snapshot(Library, ctx))!;
+				const agents = (await snapshot(Agents, ctx))!.agents;
+				const host = { ready: new Promise<void>((resolve) => { ready = resolve; }), inbox: new Inbox(),
+					conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+				const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents,
+					busy: () => false, overBudget: () => undefined,
+					broadcast: (event: unknown) => events.push(event), log: (...words: unknown[]) => logs.push(words) } as unknown as Engine;
+				await projects(host, engine).start!();
+				await needs(host, engine).start!();
+				await wakesFeature(host, engine).start!();
+				harness.snapshot = ((...args: Parameters<typeof snapshot>) => {
+					const [token] = args;
+					if (Object.is(token, Needs) && needsReadToFail > 0 && --needsReadToFail === 0) {
+						reloadFailures++;
+						return Promise.reject(new Error(privateError));
+					}
+					if (Object.is(token, Wakes)) {
+						wakeReads++;
+						if (noticeFailures > 0) {
+							noticeFailures--;
+							return Promise.reject(new Error(privateError));
+						}
+					}
+					return snapshot(...args);
+				}) as typeof snapshot;
+			};
+			await boot();
+			const asked = await teamsNeedsYouTool().execute({ action: "ask", question: "Merge now?" } as never,
+				{ conversationId: asker, taskId: 71, callId: "ask" } as never, ctx);
+			assert.equal(asked.isError, undefined);
+			const { need } = asked.details as { need: string };
+			const key = `answer:${need}`;
+			const callId = "answer";
+			const answer = (text = "Later", call = callId, task = 100) => teamAnswerAction(undefined as never, { action: "answer", need, text },
+				{ conversationId: answerer, task: task as TaskId, callId: call } as TeamWriteSite);
+			const stored = () => commit(async (tx) => {
+				const { items, leadReceipts } = await needsIn(tx);
+				const { arrived, seen, woken } = await tx.doc(Wakes);
+				const value = { card: items[need], receipts: Object.values(leadReceipts ?? {}), arrived, seen, woken };
+				return JSON.parse(JSON.stringify(value)) as typeof value;
+			});
+			const notices = () => events.filter((event) => (event as { event?: string }).event === "wakes");
+			const expectNotice = () => assert.ok(notices().some((event) => (event as { items: { key: string }[] }).items.some((item) => item.key === key)),
+				"the committed answer reached the Wakes notice");
+			const persistent = scenario === "same-process replay" || scenario === "replay after reopening";
+			// The observer reads first. Fail the explicit post-commit Needs read, not the observer's read.
+			needsReadToFail = scenario === "Needs reload fails" ? 2 : 0;
+			noticeFailures = persistent ? 10 : scenario === "first Wakes notice fails" ? 1 : 0;
+			const initial = await answer().then((result) => ({ result }), (error: Error) => ({ error }));
+			const kept = await stored();
+			assert.equal(kept.card, undefined);
+			assert.equal(kept.receipts.length, 1);
+			const status = { text: kept.receipts[0]!.status };
+			assert.deepEqual(kept.arrived[asker]?.map((item) => item.key), [key]);
+			assert.equal(reloadFailures, scenario === "Needs reload fails" ? 1 : 0);
+			if (persistent) {
+				assert.equal(notices().length, 0, "nothing was notified during the outage");
+				const failedReads = wakeReads;
+				noticeFailures = 0;
+				// A receipt does not authorize finding the answer under another conversation's queue.
+				await commit(async (tx) => {
+					const { arrived } = await tx.doc(Wakes);
+					arrived[earlier] = kept.arrived[asker]!;
+					delete arrived[asker];
+				});
+				const moved = await stored();
+				assert.deepEqual(await answer("Different"), status);
+				assert.equal(wakeReads, failedReads, "no notice for an answer moved off the recorded queue");
+				assert.deepEqual(await stored(), moved);
+				await commit(async (tx) => {
+					const { arrived } = await tx.doc(Wakes);
+					arrived[asker] = kept.arrived[asker]!;
+					delete arrived[earlier];
+				});
+				if (scenario === "replay after reopening") {
+					await restart();
+					await boot();
+				}
+				await assert.rejects(answer("Different", "other-call"), { message: GONE });
+				await assert.rejects(answer("Different", callId, 101), { message: GONE });
+				assert.equal(notices().length, 0, "another call or task cannot recover this receipt");
+				// In the running process startup has seen no pending wake; only a new notice can trigger placement.
+				if (scenario === "same-process replay") ready();
+				assert.deepEqual(await answer("Different"), status);
+				expectNotice();
+				assert.equal(failedReads, 2, "only one retry while notification is failing");
+			} else {
+				expectNotice();
+				assert.equal(wakeReads, scenario === "first Wakes notice fails" ? 2 : 1);
+			}
+			assert.deepEqual(initial, { result: status }, "post-commit failures do not reject success");
+			if (scenario !== "same-process replay") {
+				assert.deepEqual(await stored(), kept, "notice and replay do not change the receipt or queue");
+				ready();
+			}
+			await until("the answer's committed wake placement", () => logs.some(([line, id]) => line === "woke conversation" && id === asker), {
+				over: () => logs.some(([line]) => line === "Could not deliver a wake." || line === "could not wake conversation") ? "wake placement failed" : undefined,
+			});
+			assert.doesNotMatch(JSON.stringify(logs), /synthetic private diagnostic/);
+			const placed = await stored();
+			assert.equal(placed.arrived[asker], undefined);
+			assert.equal(placed.woken[asker]?.length, 1);
+			assert.deepEqual(placed.seen, kept.seen);
+			assert.deepEqual(placed.receipts, kept.receipts);
+			await commit((tx) => arriveIn(tx, asker, { key: "answer:other", kind: "answer", ref: "other", label: "Other", ended: "arrived", text: "Other" }));
+			const unrelated = await stored(), beforeReplay = wakeReads;
+			assert.deepEqual(await answer("Different"), status);
+			assert.equal(wakeReads, beforeReplay, "no notice for a consumed answer, even with other work waiting");
+			assert.deepEqual(await stored(), unrelated);
+		}));
+	}
+});
+
 // The origin of a card of the nine person-only kinds (15.4) is the engine's own, given only by the card's owner through
 // `putTeamNeed`, never read from the card's payload or frame. It is kept privately with a new card, exactly as given or
 // as the waiting proposal a plan's item comes from has it, and goes with the card. Nothing sent or shown changes.
@@ -2814,6 +2945,49 @@ await test("a person-only card's private origin, in SQLite: given by its owner a
 	assert.doesNotMatch(wire, new RegExp(`${lead}|${longLead}|${team}|origins|"card"|"by"|"person"`));
 	step("no projection, event or log carries an origin");
 }));
+
+// An excluded waiting proposal must not become visible by passing its origin to a new plan item.
+await test("plan origin inheritance uses the same waiting evidence as private reads, in SQLite", async (t) => {
+	const builtin = (id: string, conversationId: number) => ({ kind: "question" as const, id, projectId, conversationId, callId: null, createdAt: 1, question: "Q?" });
+	const damage: Record<string, (doc: NeedsDoc, id: string, conversationId: number) => void> = {
+		"registered alias claiming the requested primary id": (doc, id) => {
+			doc.registeredItems![`${id}-alias`] = JSON.parse(JSON.stringify(doc.registeredItems![id]));
+		},
+		"built-in key collision": (doc, id, conversationId) => { doc.items[id] = builtin(id, conversationId); },
+		"built-in alias claiming the requested primary id": (doc, id, conversationId) => { doc.items.n999 = builtin(id, conversationId); },
+		"conflicting provenance beside the card origin": (doc, id) => { Object.assign(doc.origins![id]!, { asked: "needs_you" }); },
+		"extra field inside the card origin": (doc, id) => { Object.assign(doc.origins![id]!.card!, { proposal: "n999" }); },
+		"invalid stored proposal time": (doc, id) => { doc.registeredItems![id]!.createdAt = "soon" as never; },
+	};
+	for (const [name, corrupt] of Object.entries(damage)) await t.test(name, () => withWakeStore(async ({ commit, preview, restart }) => {
+		const ids = await commit(projectIn);
+		await commit((tx) => putTeam(tx, teamFixture(ids)));
+		await preview();
+		for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+		const origin: CardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+		const put = (kind: string, createdAt: number, from: TeamCardOrigin) => commit(async (tx) => {
+			const { id } = await putTeamNeed(tx, { kind, projectId, conversationId: ids.root, callId: null, createdAt, data: { label: "Card" } } as never, from);
+			return { id, kind };
+		});
+		const good = await put("teamSettings", 20, origin);
+		const goodItem = await put("teamPlanItem", 30, { proposal: good.id });
+		const source = await put("teamLead", 10, origin);
+		await commit(async (tx) => corrupt(await needsIn(tx), source.id, ids.root));
+		const plan = await put("teamPlanItem", 15, { proposal: source.id });
+		await restart();
+		const found = await commit(async (tx) => ({
+			stored: JSON.parse(JSON.stringify((await needsIn(tx)).origins ?? {})) as NeedsDoc["origins"],
+			sourceReadable: (await personOnlyCardFactsIn(tx, projectId, source.id)) !== undefined,
+			rows: await personOnlyCardsIn(tx, ids.root),
+			cut: await personOnlyCardsIn(tx, ids.root, 1),
+			counts: [...(await personOnlyCardCountsIn(tx, ids.root))],
+		}));
+		assert.deepEqual({ ...found, stored: [found.stored?.[goodItem.id], found.stored?.[plan.id]] }, {
+			stored: [{ card: origin }, undefined], sourceReadable: false,
+			rows: { rows: [good, goodItem], more: 0 }, cut: { rows: [good], more: 1 }, counts: [[team, 2]],
+		});
+	}));
+});
 
 // The reader's side of 15.4's filter (#1383, part C1), from what is committed: built in a commit, whose transaction is the
 // read token, and given with synthetic cards of that same commit to needstree.ts's filter. No model read calls either yet,
@@ -3481,4 +3655,137 @@ await test("person-only card counts, in SQLite: per team directly under the read
 	assert.deepEqual(await commit(countsIn), expected, "the same after a restart");
 	assert.equal(JSON.stringify(await read().snapshot(Needs, ctx)), before, "counting stores nothing");
 	step("after a restart, the same counts from what is stored, and counting stores nothing");
+}));
+
+// C6: the state builder will need the exact recipient's eligible cards, whole, to order them with ordinary needs.
+await test("private state card ordering in SQLite: a proved lead below the top, uncut and without a frame", (t) => withWakeStore(async ({ commit, read, preview, restart }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const state = (conversationId: number) => commit((tx) => personOnlyStateCardsIn(tx, conversationId));
+	assert.equal(await state(1), undefined, "missing reader on a fresh store");
+	await commit(async (tx) => {
+		assert.equal(await tx.hasDoc(Library), false);
+		assert.equal(await tx.hasDoc(Projects), false);
+		assert.equal(await tx.hasDoc(Agents), false);
+		assert.equal(await tx.hasDoc(Teams), false);
+		assert.equal(await tx.hasDoc(Needs), false);
+	});
+
+	const ids = await commit(projectIn);
+	const { root, earlier, current: web, other: api } = ids;
+	const [sub, earlierSub] = await commit(async (tx) => {
+		await putTeam(tx, teamFixture(ids));
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+		const { conversations } = await tx.doc(Library);
+		const worker = async (parent: number) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[id] = meta("Worker", { projectId, agentId: otherLead, parent });
+			return id;
+		};
+		return [await worker(web), await worker(earlier)];
+	});
+	assert.equal(await state(web), undefined, "preview off");
+	await preview();
+	assert.deepEqual(await state(web), [], "proved reader, but no Needs");
+	assert.equal(await read().snapshot(Needs, ctx), undefined, "Needs stays absent");
+
+	// The frame names the top and the payload names a proposer of its own. Neither is read as evidence.
+	const data = { label: "Card", proposer: { team, agentId: lead, conversationId: web } };
+	const from = (target: string, by: CardOrigin["by"] = { person: true }): CardOrigin => ({ projectId, team: target, by });
+	const putIn = async (tx: Tx, kind: string, createdAt: number | string, origin?: TeamCardOrigin) => {
+		const { id } = await putTeamNeed(tx, { kind, projectId, conversationId: root, callId: null, createdAt, data } as never, origin);
+		return { id, kind, createdAt };
+	};
+	const put = (kind: string, createdAt: number | string, origin?: TeamCardOrigin) => commit((tx) => putIn(tx, kind, createdAt, origin));
+	await assert.rejects(commit(async (tx) => {
+		const row = await putIn(tx, "teamLead", 42, from(otherTeam));
+		assert.deepEqual(await personOnlyStateCardsIn(tx, web), [row]);
+		throw new Error("rolled back");
+	}), { message: "rolled back" });
+	assert.equal(await read().snapshot(Needs, ctx), undefined, "a first put rolled back, including the store itself");
+	assert.deepEqual(await state(web), []);
+
+	const self = await put("teamLead", 1, from(otherTeam, { agentId: lead, conversationId: web }));
+	await put("teamRule", 2, from(otherTeam, { agentId: otherLead, conversationId: sub }));
+	await put("teamRule", 3, from(otherTeam, { agentId: otherLead, conversationId: earlierSub }));
+	await put("teamSettings", 4);
+	await put("teamPlanItem", 5, { proposal: self.id });
+	const rootOnly = await put("teamLead", 6, from(team));
+	await put("teamRemoval", "soon", from(otherTeam));
+	await commit((tx) => putNeed(tx, { projectId, conversationId: web, callId: null, kind: "question", question: "Private words", createdAt: 8 }));
+	const tie9 = await put("teamRemoval", 100, from(otherTeam));
+	const tie10 = await put("teamSettings", 100, from(otherTeam, { agentId: otherLead, conversationId: api }));
+	assert.deepEqual([tie9.id, tie10.id], ["n9", "n10"]);
+	const later = await commit(async (tx) => {
+		const rows = [];
+		for (let i = 0; i < 31; i++) rows.push(await putIn(tx, i % 2 === 0 ? "teamRule" : "teamLead", 200 + i, from(otherTeam)));
+		return rows;
+	});
+	const first = await put("lookOver", 90, from(otherTeam));
+	await commit(async (tx) => {
+		const doc = await needsIn(tx);
+		const cards: NonNullable<NeedsDoc["registeredItems"]> = JSON.parse(JSON.stringify(doc.registeredItems));
+		// Invert the tied ids in storage so a stable time-only sort cannot pass by insertion order.
+		const { [tie9.id]: ninth, ...rest } = cards;
+		doc.registeredItems = { ...rest, [tie9.id]: ninth! };
+		assert.deepEqual(Object.keys(doc.registeredItems).filter((id) => id === tie9.id || id === tie10.id), [tie10.id, tie9.id]);
+		assert.deepEqual((await personOnlyStateCardsIn(tx, web))?.slice(0, 3), [first, tie9, tie10]);
+	});
+	const want = [first, tie9, tie10, ...later];
+	assert.equal(want.length, 34);
+	assert.deepEqual(await state(web), want, "exact id, kind and stored time, with no frame, target, text or pre-cut");
+	assert.deepEqual(await state(api), [], "a proved lead with stored Needs but no eligible cards");
+	for (const one of [root, earlier, sub, earlierSub, 99_999]) assert.equal(await state(one), undefined, `not a recipient: ${one}`);
+	try {
+		watcher = team;
+		assert.equal(await state(web), undefined, "watcher is not a recipient");
+	} finally {
+		watcher = undefined;
+	}
+	const plain = want.map(({ id, kind }) => ({ id, kind }));
+	const publicReads = async () => {
+		assert.deepEqual(await commit((tx) => personOnlyCardsIn(tx, web, 30)), { rows: plain.slice(0, 30), more: 4 });
+		assert.deepEqual(await commit((tx) => personOnlyCardsIn(tx, root)), { rows: [{ id: rootOnly.id, kind: rootOnly.kind }], more: 0 },
+			"the old list still serves the top and shows no timestamp");
+		assert.deepEqual(await commit((tx) => personOnlyCardCountsIn(tx, web)), new Map([[otherTeam, 34]]));
+	};
+	await publicReads();
+
+	for (const [name, id] of [["top", root], ["below the top", web]] as const) {
+		await t.test(`no private reads for a current conversation also kept as earlier (${name})`, async () => {
+			let found;
+			await assert.rejects(commit(async (tx) => {
+				const holder = id === root ? (await tx.doc(Projects)).projects[projectId]! : (await tx.doc(Teams)).projects[projectId]!.teams[team]!;
+				holder.earlier.push(id);
+				found = {
+					reader: (await personOnlyReaderIn(tx, id)) !== undefined,
+					list: await personOnlyCardsIn(tx, id, 1),
+					counts: [...(await personOnlyCardCountsIn(tx, id))],
+					state: await personOnlyStateCardsIn(tx, id),
+					empty: await personOnlyStateCardsIn(tx, api),
+				};
+				throw new Error("rolled back");
+			}), { message: "rolled back" });
+			assert.deepEqual(found, { reader: false, list: { rows: [], more: 0 }, counts: [], state: undefined, empty: [] },
+				"contradictory lineage is unproved, not known empty");
+		});
+	}
+
+	const before = await read().snapshot(Needs, ctx);
+	await assert.rejects(commit(async (tx) => {
+		await withdrawNeed(tx, first.id);
+		assert.deepEqual(await personOnlyStateCardsIn(tx, web), want.slice(1), "withdrawal visible inside its own transaction");
+		(await needsIn(tx)).registeredItems = "damaged" as never;
+		assert.equal(await personOnlyStateCardsIn(tx, web), undefined, "unreadable Needs is not known empty");
+		throw new Error("rolled back");
+	}), { message: "rolled back" });
+	await assert.rejects(commit(async (tx) => {
+		(await tx.doc(Teams)).projects[projectId]!.teams[team]!.earlier = "damaged" as never;
+		assert.equal(await personOnlyStateCardsIn(tx, web), undefined, "failed reader proof is not known empty");
+		throw new Error("rolled back");
+	}), { message: "rolled back" });
+	assert.deepEqual(await state(web), want);
+	await restart();
+	assert.deepEqual(await state(web), want, "only the committed evidence survives restart");
+	await publicReads();
+	assert.deepEqual(await read().snapshot(Needs, ctx), before, "reads and rolled-back changes left Needs as it was");
 }));
