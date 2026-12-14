@@ -3348,7 +3348,10 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						const writing = { ...(call === undefined ? {} : { call }), checkIn: async (tx) => {
 							const at = ++checks;
 							if (one.rebind === at) (await tx.doc(Teams)).projects[projectId].teams[site.target.owner].list = "own";
-							if (one.deny === at) throw new Error("not public: not this list's lead");
+							if (one.deny === at) {
+								rollBackNextCommit = one.interruptRefusal === true;
+								throw new Error("not public: not this list's lead");
+							}
 							return one.narrow !== undefined && at >= one.narrow ? { lead: false } : one.role ?? { lead: false };
 						}, ...(one.op !== "done" ? {} : { appliedIn: async (tx, at, result) => {
 							const doc = await tx.doc(Claim, taskId);
@@ -6693,8 +6696,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			done = await finishes([{ ...mergedDone, failApplied: true }, mergedDone, mergedDone]);
 			assert.deepEqual(done, [{ refused: "GitHub took the closing comment on #7, but pi² could not record it. Check the issue before trying again.", checks: 8, staged: 0, stagedAs: stagedAs(mergedHeld), receipt: null },
 				item("done", "Shipped.", { closedAt: closedThen, checks: 6, staged: 1, stagedAs: stagedAs(mergedHeld), receipt: kept() }), item("done", "Shipped.", { closedAt: closedThen, checks: 2, staged: 0, stagedAs: null, receipt: kept() })]);
-			assert.deepEqual([sent(from), stateNow(), commentsNow().map((one) => one.body)], [["comment"], ["CLOSED", "COMPLETED"], [took.body, `${line}**Done.** Shipped.\n\n<!-- pi2:${intentId("closing-done-merged", "done")} -->`]],
-				"the summary posted once and never closed again; its words once, as the result, never as a note too");
+			assert.deepEqual([sent(from), stateNow(), await intentNow(mergedDone.seed, "close"), commentsNow().map((one) => one.body)],
+				[["comment"], ["CLOSED", "COMPLETED"], undefined, [took.body, `${line}**Done.** Shipped.\n\n<!-- pi2:${intentId("closing-done-merged", "done")} -->`]],
+				"the summary posted once; no close ever admitted or sent; its words once, as the result, never as a note too");
 			step("a merge-closed #7's holder finishes it with its summary, staged once as its result, with GitHub's own time of the close; its staging refused, the call run again sends nothing and stages once");
 
 			// Closed by someone else after its labels, before its state: the exact reason is no proof that pi² closed it.
@@ -6717,6 +6721,47 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(done.map(timeless), [item("done", "Shipped.", { checks: 12, staged: 1, stagedAs: stagedAs(held), receipt: kept() })]);
 			assert.deepEqual([sent(from), (await intentNow("closing-done-mutated", "close"))!.args], [["comment", "edit", "close"], closeArgs("completed", "in_progress", "closing-done-mutated")]);
 			step("what was asked and who asks are copied once: changed in the caller's own objects meanwhile, the holder's finish is still what is staged and answered");
+
+			// Unlike a merge-closed finish, these calls decided on an open issue and claimed a step that never got past its send guard.
+			const interruptedClosings = [
+				{ seed: "finish-state-guard", request: {}, outsideClose: "COMPLETED", reason: "completed" },
+				{ seed: "close-state-guard", request: { ...lead, asked: dropping }, outsideClose: "NOT_PLANNED", reason: "not planned" },
+				{ seed: "finish-labels-guard", request: {}, outsideClose: null, reason: "completed" },
+			] as const;
+			const retriedClosings = [];
+			for (const { seed, request, outsideClose, reason } of interruptedClosings) {
+				reset();
+				const run = await doneRun(seed, request), atState = outsideClose !== null;
+				const deny = atState ? 10 : 7; // The final state and labels dispatch guards, after their respective admissions.
+				const steps = () => Promise.all(["done", "labels:closed", "close"].map((name) => intentNow(seed, name)));
+				from = calls().length;
+				assert.deepEqual(await finishes([{ ...run, deny, interruptRefusal: true }]), [{ refused: atState ? shut("may") : partly("may"), checks: deny,
+					staged: 0, stagedAs: null, receipt: null }], seed);
+				assert.deepEqual([sent(from), stateNow(), labelsNow()], [atState ? ["comment", "edit"] : ["comment"], ["OPEN", null],
+					atState ? ["bug", "agent"] : ["bug", "agent", "in progress"]], `${seed}: no close sent, and the denied step made no change`);
+				const admitted = await steps(), denied = admitted[atState ? 2 : 1]!;
+				assert.deepEqual(admitted.map((intent) => intent?.state ?? null), ["done", atState ? "done" : "pending", atState ? "pending" : null], seed);
+				assert.deepEqual([denied.dispatchRefused, denied.result, denied.settled], [undefined, undefined, undefined], `${seed}: refusal persistence rolled back`);
+				assert.deepEqual([denied.action, denied.args], atState ? ["issue.close", closeArgs(reason, "in_progress", seed)]
+					: ["issue.labels", { number: 7, want: { state: "done", tier: "unchanged", extra: [] }, add: [], remove: ["in progress"], summary: "labelling #7", call: callOf(seed) }], seed);
+
+				// Another actor does exactly what the refused step would have done, without any pi² command.
+				changeStandIn((whole) => {
+					const issue = issueOf(whole);
+					if (atState) Object.assign(issue, { state: "CLOSED", stateReason: outsideClose, closedAt: stamp });
+					else issue.labels = issue.labels.filter(({ name }: { name: string }) => name !== "in progress");
+				});
+				from = calls().length;
+				const [retried] = await finishes([run]);
+				retriedClosings.push({ seed, refused: retried!.refused !== undefined, staged: retried!.staged, stagedAs: retried!.stagedAs,
+					receipts: Number(retried!.receipt !== null), receipt: retried!.receipt, writes: sent(from), state: stateNow(),
+					ledger: (await steps()).map((intent) => intent?.state ?? null) });
+			}
+			assert.deepEqual(retriedClosings, interruptedClosings.map(({ seed, outsideClose }) => ({ seed, refused: true, staged: 0, stagedAs: null,
+				receipts: 0, receipt: null, writes: [], state: outsideClose === null ? ["OPEN", null] : ["CLOSED", outsideClose],
+				ledger: outsideClose === null ? ["done", "pending", null] : ["done", "done", "pending"] })),
+				"a step denied by its final guard cannot be confirmed by an outside match or let the call close, stage, or receipt");
+			step("an interrupted closing guard refusal cannot advance on matching outside state or labels");
 			changeStandIn((whole) => { whole.repos[bName] = JSON.parse(bSaved); whole.repos[aName] = JSON.parse(aSaved); });
 			await seedLedger((entry) => { for (const id of Object.keys(entry.intents)) if (!ledger.has(id)) delete entry.intents[id]; });
 			await commit(async (tx) => {
