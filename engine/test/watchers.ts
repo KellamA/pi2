@@ -221,6 +221,13 @@ function fixture() {
 			const draft = new Map([...docs].map(([token, value]) => [token, structuredClone(value)]));
 			const appended = [...entries];
 			const result = await edit({
+				hasDoc: async (token: SessionDocToken<JsonObject>) => {
+					const definition = token.definition;
+					if (definition.scope !== "session" || ("family" in definition && definition.family === true)) {
+						throw new TypeError(`Tx.hasDoc() takes a session singleton, not ${definition.kind}`);
+					}
+					return draft.has(keyOf(token));
+				},
 				doc: async (token: unknown, id?: ConversationId) => {
 					if (kindOf(token) === "pi2.outsideCalls" && flags.outsideWrite !== undefined) await flags.outsideWrite();
 					const key = keyOf(token, id);
