@@ -5352,6 +5352,10 @@ FEATURES[FEATURES.indexOf(teams)] = (host, engine) => {
     // Equal rows, not that object; the same rows in a projects object of its own; or that object, made stale.
     if (mode === "copy") return structuredClone(read);
     if (mode === "wrapped") return { preview: read.preview, projects: { ...read.projects } };
+    if (mode.startsWith("mask:")) {
+      knowSecrets("answered-mask-fixture", [mode.slice(5)]);
+      return read;
+    }
     const touch = (on) => engine.harness().commit(async (tx) => { const doc = await tx.doc(Teams); if (on) doc.fixtureTouch = true; else delete doc.fixtureTouch; }, engine.context());
     await touch(true);
     await touch(false);
@@ -6013,9 +6017,29 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			assert.deepEqual(withoutAt(await phoneAnswered()), [asiaRow, realRow("n502", "And the docs?", "Later."), phoneRows[0]], "teams.list, the same");
 			assert.ok(!JSON.stringify(phoneLines().slice(asiaAt)).includes("ASIA"), "no part of the raw suffix reaches the phone");
 			assert.deepEqual((await macAnswered()).map((row: any) => row.confirmedName), [asiaName, "Web", "Web"], "the Mac's list: the stored name");
+
+			// With no intervening commit, learn an artificial value after the real device read, but before the reply.
+			// A second mask on the cut cannot recognize the few characters that fit; only a fresh whole-source read can.
+			const sample = "TangerineFixture", long = `${"w".repeat(1_993)} ${sample} tail`;
+			const maskReceipt = receiptOf("n504", "One more?", long);
+			const masked = cutAnswer(long.replace(sample, SECRET_HIDDEN)), cut = cutAnswer(long);
+			const withMaskRow = [realRow("n504", "One more?", masked), asiaRow, realRow("n502", "And the docs?", "Later."), phoneRows[0]];
+			const checkMask = (line: any, answer: string) => answeredOf(line.projects)?.some((one: any) => one.need === "n504" && one.answer === answer);
+			await wireFixture({ leadReceipts: maskReceipt });
+			await untilPhone("the fixture before the mask changes", (line) => checkMask(line, cut));
+			writeFileSync(answeredMode, `mask:${sample}`);
+			assert.equal(await phoneAnswered(), undefined, "a mask change after projection leaves no answered proof for the reply");
+			await wireFixture({ sessions: [phone.session], teams: { event: "teams", preview: true, projects: {} } });
+			await untilPhone("the cached event after the mask changes", (line) => answeredOf(line.projects) === undefined);
+			assert.deepEqual(withoutAt(await phoneAnswered()), withMaskRow, "a fresh reply masks the whole answer and keeps clean rows");
+			await wireFixture({ sessions: [phone.session], touch: true });
+			const maskEvent = await untilPhone("the fresh event after the mask changes", (line) => checkMask(line, masked));
+			assert.deepEqual(withoutAt(answeredOf(maskEvent.projects)), withMaskRow);
+			step("teams from a phone: new mask rules between read and send drop stale answered history from the reply and event; fresh reads mask whole before the cut");
+
 			// Unwired and taken away, as before this part.
 			rmSync(answeredReal);
-			await wireFixture({ leadReceipts: Object.fromEntries([...Object.keys(first), ...Object.keys(second1383), ...Object.keys(third1383)].map((one) => [one, null])) });
+			await wireFixture({ leadReceipts: Object.fromEntries([first, second1383, third1383, maskReceipt].flatMap(Object.keys).map((one) => [one, null])) });
 			await untilPhone("the phone's teams event without the real history", (line) => answeredOf(line.projects) === undefined);
 			assert.equal(Object.hasOwn((await itsMac.call("teams.list")).projects[shop], "answered"), false);
 			step("teams from a phone: the real answered part and the Mac's history reader over stored receipts: the phone's greeting, list and first live change with no wake-up, masked before the cut with nothing private; the Mac's own list unmasked; a script's list none; gone with the asker put away, a hidden team or the preview off and back after; a stale view sent once more when read equal, and nothing replayed; the shared event sent again, with no history, when only the Mac's changed");

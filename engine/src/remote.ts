@@ -1258,8 +1258,9 @@ function storedTeamsForDevice(given: unknown, answeredToo = false) {
 	const shown = teamsForDevice(given);
 	const source = recordOf(recordOf(given)?.projects);
 	// Answered history only from that very `projects` object of a fresh device read (wakeups.ts): never a copy, a
-	// wrapper, the Mac's or a script's read, a shared event's content, or a read a later commit could have made stale.
-	// Decided in this synchronous step, which the line's write follows with nothing awaited between.
+	// wrapper, the Mac's or a script's read, a shared event's content, or a read made stale by a commit or mask change.
+	// Check before copying or serializing the rows, with nothing awaited through the line's write. The transport's
+	// generic mask cannot repair a cut made under older rules.
 	const fresh = answeredToo && freshDeviceTeams(source);
 	const now = Date.now();
 	for (const [projectId, row] of Object.entries(shown.projects)) {

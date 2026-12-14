@@ -14,6 +14,8 @@ import { Projects } from "../src/projects.ts";
 import { Agents } from "../src/state.ts";
 import { runScheduleNow, scheduleRequests, setSchedules, wireSchedules } from "../src/scheduleruns.ts";
 import { Schedules, ScheduleWakeRuns, wireScheduleLeadGate, type Schedule } from "../src/schedules.ts";
+import { forgetEverySecret, knowSecrets, SECRET_HIDDEN } from "../src/secrets.ts";
+import { maskForDevice } from "../src/teamtool.ts";
 import { folderNow, putTeam, scheduleLead, Teams, teams, wireTeamsPartIn } from "../src/teams.ts";
 import { createWakeRunner, finishRunIn, type FindResult, type RunTicket } from "../src/wakeupruns.ts";
 import { wireUsage } from "../src/usage.ts";
@@ -632,7 +634,9 @@ await withWakeStore(async ({ commit, read, preview }) => {
 
 		// The proof of a fresh device read (P5f3d3), with a test-only answered part in place of the one cutover wires.
 		const answered: Record<string, unknown>[] = [];
-		const unwirePart = wireTeamsPartIn("answered", (_tx, viewer) => viewer === "socket" ? undefined : answered.map((row) => ({ ...row })));
+		let deviceAnswerRead: (() => Promise<unknown>) | undefined;
+		const unwirePart = wireTeamsPartIn("answered", (_tx, viewer) => viewer === "socket" ? undefined
+			: viewer === "device" && deviceAnswerRead !== undefined ? deviceAnswerRead() : answered.map((row) => ({ ...row })));
 		// A commit of a document the proof follows that changes no row.
 		let touches = 0;
 		const touch = () => commit(async (tx) => { (await tx.doc(Agents)).agents[otherLead]!.description = `touched ${++touches}`; });
@@ -679,15 +683,18 @@ await withWakeStore(async ({ commit, read, preview }) => {
 			await touch();
 			assert.equal(proven((await reading).projects), false, "a device read begun before a commit never proves itself");
 			const count = delivered.length, told = broadcasts.length;
-			await settle(() => proven(empty.device.projects), "the same rows read fresh again prove the committed view once more");
+			const currentProjects = () => runtime.views()?.device.projects;
+			await settle(() => proven(currentProjects()), "the same rows read fresh again have proof");
+			assert.equal(proven(empty.device.projects), false, "the earlier object stays stale");
 			for (const kind of ["pi2.needs", "pi2.library", "pi2.agents", "pi2.teams", "pi2.projects"]) for (const type of ["document", "document.copy"] as const) {
+				const before = currentProjects();
 				advance(kind, type);
-				assert.equal(proven(empty.device.projects), false, `${type} of ${kind} makes it stale at once`);
-				await settle(() => proven(empty.device.projects), `${type} of ${kind}: recovered on equal rows`);
+				assert.equal(proven(before), false, `${type} of ${kind} makes it stale at once`);
+				await settle(() => proven(currentProjects()), `${type} of ${kind}: recovered on equal rows`);
 			}
 			for (const [kind, type] of [["pi2.wakeups", "document"], ["pi2.wakes", "document.copy"], ["pi2.wake", "entry"], ["pi2.other", "document"]] as const) {
 				advance(kind, type);
-				assert.ok(proven(empty.device.projects), `${type} of ${kind} leaves it fresh`);
+				assert.ok(proven(currentProjects()), `${type} of ${kind} leaves it fresh`);
 			}
 			await waitFor(100);
 			assert.equal(delivered.length, count, "with no answered history, recovery publishes nothing");
@@ -707,28 +714,86 @@ await withWakeStore(async ({ commit, read, preview }) => {
 			assert.equal(attached[0], withAnswers, "a delivery attached while the view is stale is given it");
 			assert.equal(proven(withAnswers.device.projects), false, "still stale as it is attached");
 			await settle(() => attached.length === 2, "equal rows read fresh again are given to the device's delivery");
-			assert.equal(attached[1], withAnswers, "the same committed view");
-			assert.ok(proven(withAnswers.device.projects));
+			const recovered = attached[1]!;
+			assert.deepEqual(recovered, withAnswers, "the same rows in a new committed view");
+			assert.ok(proven(recovered.device.projects));
+			assert.equal(proven(withAnswers.device.projects), false);
 			await waitFor(100);
 			assert.equal(attached.length, 2, "once");
 			assert.equal(delivered.length, count2, "only the delivery attached now");
 			assert.equal(broadcasts.length, told2, "and no shared event is forced");
 			const after: (WakeViews | undefined)[] = [];
 			attach(after);
-			assert.equal(after[0], withAnswers);
+			assert.equal(after[0], recovered);
 			assert.ok(proven(after[0]!.device.projects), "a delivery attached after recovery is given the proven view");
 
 			fail = true;
+			await assert.rejects(list(device), /Could not read the wake-up views/);
+			assert.equal(proven(recovered.device.projects), false, "a failed recipient read alone invalidates the cached proof");
+			fail = false;
 			await runtime.refresh();
-			assert.equal(proven(withAnswers.device.projects), false, "a failed refresh leaves nothing proven");
+			const afterFailedList = after.at(-1)!;
+			assert.notEqual(afterFailedList, recovered);
+			assert.ok(proven(afterFailedList.device.projects));
+			fail = true;
+			await runtime.refresh();
+			assert.equal(proven(afterFailedList.device.projects), false, "a failed refresh leaves nothing proven");
 			await assert.rejects(list(device), /Could not read the wake-up views/);
 			fail = false;
 			await runtime.refresh();
 			const again = after.at(-1)!;
-			assert.notEqual(again, withAnswers);
+			assert.notEqual(again, afterFailedList);
 			assert.ok(proven(again.device.projects), "the next good read is");
-			assert.equal(proven(withAnswers.device.projects), false, "never the view from before the failure");
+			assert.equal(proven(afterFailedList.device.projects), false, "never the view from before the failure");
+
+			// A changing mask can affect a cut without matching anything in the cut itself. No document needs to change.
+			const sample = "TangerineFixture", whole = `${"w".repeat(1_993)} ${sample} tail`;
+			const cutAnswer = (text: string) => `${text.slice(0, 1_999)}…`;
+			const beforeMask = cutAnswer(whole), afterMask = cutAnswer(whole.replace(sample, SECRET_HIDDEN));
+			const readAnswer = (projects: Listed["projects"]) => (projects[projectId]?.answered as { answer: string }[] | undefined)?.[0]?.answer;
+			let afterProjection: (() => void) | undefined;
+			deviceAnswerRead = async () => {
+				const answer = cutAnswer(maskForDevice(whole));
+				afterProjection?.();
+				return [{ ...answered[0], answer }];
+			};
+			await runtime.refresh();
+			const beforeEvent = after.at(-1)!.device.projects, beforeList = (await list(device)).projects;
+			assert.equal(readAnswer(beforeEvent), beforeMask);
+			assert.equal(readAnswer(beforeList), beforeMask);
+			assert.ok(proven(beforeEvent) && proven(beforeList));
+			const learn = () => knowSecrets("wakeups-mask-fixture", [sample]);
+			learn();
+			assert.equal(maskForDevice(beforeMask), beforeMask, "the cut alone cannot be repaired by the new mask");
+			const cachedProofs = [proven(beforeEvent), proven(beforeList)];
+			const newList = (await list(device)).projects;
+			assert.ok(proven(newList));
+			assert.equal(readAnswer(newList), afterMask, "a fresh list keeps the masked row");
+			await runtime.refresh();
+			const newEvent = after.at(-1)!.device.projects;
+			assert.ok(proven(newEvent));
+			assert.equal(readAnswer(newEvent), afterMask, "a fresh event keeps the masked row");
+
+			forgetEverySecret();
+			afterProjection = () => { afterProjection = undefined; learn(); };
+			const racingList = (await list(device)).projects;
+			const racingProof = proven(racingList);
+			forgetEverySecret();
+			afterProjection = () => { afterProjection = undefined; learn(); };
+			const publishedAt = after.length;
+			await runtime.refresh();
+			const stalePublications = after.slice(publishedAt).some((view) => view !== undefined && readAnswer(view.device.projects) === beforeMask);
+			assert.deepEqual({ cachedProofs, racingProof, stalePublications }, { cachedProofs: [false, false], racingProof: false, stalePublications: false },
+				"a mask change invalidates cached and in-flight proofs without publishing the stale refresh");
+			assert.equal(proven(newEvent), false, "even returning to the same rules never revives an old proof");
+			await settle(() => proven(after.at(-1)?.device.projects), "an equal refresh under the new identity recovers delivery");
+			const recoveredMask = after.at(-1)!.device.projects;
+			assert.notEqual(recoveredMask, newEvent);
+			assert.deepEqual(recoveredMask, newEvent);
+			learn();
+			assert.ok(proven(recoveredMask), "learning the same source again does not invalidate an unchanged mask");
 		} finally {
+			forgetEverySecret();
 			unwirePart();
 			wireWakeupDelivery(original);
 		}
