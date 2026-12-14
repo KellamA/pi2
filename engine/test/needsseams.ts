@@ -56,6 +56,7 @@ const harness = {
 					if (!working.has(kind)) working.set(kind, structuredClone(docs.get(kind) ?? token.definition.initial()));
 					return working.get(kind);
 				},
+				hasDoc: async (token: any) => working.has(token.definition.kind) || docs.has(token.definition.kind),
 			} as unknown as Tx;
 			const value = await edit(tx);
 			if (storeFailure !== undefined) {
@@ -3244,6 +3245,102 @@ await test("person-only cards for the person, in SQLite: the owner's revision, s
 	const after = await teamsNeedItems();
 	assert.deepEqual([JSON.stringify(after.items), JSON.stringify(after.registered)], [builtins, bucket], "teamsNeedItems is as before");
 	step("out of scope, no owner is asked; nothing of a card's data, origin or stored revision reaches the list");
+}));
+
+// #1383, P5g-1c: the person's list reads `pi2.needs` as committed in its own commit, with its framing and the owners'
+// readings, never the copy the last reload took. With that reload held off, a card changed, withdrawn or put just before
+// is listed as stored, so an owner's revision read now is never put beside words that are no longer the card's; where
+// the store has no Needs, none is made and nothing a copy holds is listed; a store that cannot be read lists nothing.
+await test("the person's list, in SQLite: Needs as committed in the list's own commit, never the last reload's copy", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	await commit((tx) => putTeam(tx, teamFixture(ids)));
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const engineOf = (harness: () => unknown) => ({ harness, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} }) as unknown as Engine;
+	// Needs reads the store through this: its reload can be held off, or given a copy of Needs the store does not hold.
+	let held: ReturnType<typeof gate> | undefined;
+	let copy: NeedsDoc | undefined;
+	const throughNeeds = {
+		commit: (edit: unknown, given: unknown) => read().commit(edit as never, given as never),
+		observeCommits: (observer: unknown) => read().observeCommits(observer as never),
+		snapshot: async (token: unknown, given: unknown) => {
+			if (token === Needs && copy !== undefined) return structuredClone(copy);
+			if (token === Needs) await held?.promise;
+			return read().snapshot(token as never, given as never);
+		},
+	};
+	const hasNeeds = () => commit((tx) => tx.hasDoc(Needs));
+	const asked: string[] = [];
+	// An owner reads in the list's own commit: the card's version as committed there, or else 1, the version its proved target gives.
+	const owners = ["teamRule", "teamRemoval"].map((kind) => ({ kind, revisionIn: async (tx: Tx, given: { id: string }) => {
+		asked.push(given.id);
+		const stored = (await tx.hasDoc(Needs)) ? (await needsIn(tx)).registeredItems?.[given.id] : undefined;
+		return (stored?.data as { version?: number } | undefined)?.version ?? 1;
+	} }));
+	const both = [{ kind: "teamRule", fields: ["label"] }, { kind: "teamRemoval", fields: ["label"] }];
+	const listed = async () => (await humanNeedItems(both, undefined, owners as never)) as unknown as Record<string, unknown>[];
+	const labels = (rows: readonly object[]) => rows.map((row) => [(row as { id: string }).id, (row as { label?: unknown }).label]);
+
+	assert.equal(await hasNeeds(), false, "a store where Needs was never put");
+	copy = { items: {}, next: 42, registeredItems: { n41: { id: "n41", kind: "teamRule", projectId, conversationId: ids.current, callId: null, createdAt: 60,
+		data: { label: "Stale words", version: 1 } } } } as unknown as NeedsDoc;
+	await projects(host, engineOf(read)).start!();
+	await needs(host, engineOf(() => throughNeeds)).start!();
+	assert.deepEqual(labels(registeredNeedItems()), [["n41", "Stale words"]], "the copy Needs last read holds a card the store does not");
+	assert.deepEqual(await listed(), [], "nothing of the copy where the store has no Needs");
+	assert.deepEqual(await humanNeedItems([], projectId), []);
+	assert.deepEqual(asked, [], "and no owner is asked");
+	assert.equal(await hasNeeds(), false, "the list makes no Needs");
+	assert.equal(await read().snapshot(Needs, ctx), undefined);
+	copy = undefined;
+	step("where the store has no Needs, the list makes none and shows nothing of a copy last read");
+
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	const put = (kind: string, conversationId: number, label: string, createdAt: number, origin?: TeamCardOrigin) => commit(async (tx) => JSON.parse(JSON.stringify(
+		await putTeamNeed(tx, { kind, projectId, conversationId, callId: null, createdAt, data: { label, version: 1 } } as never, origin))) as { id: string });
+	const changed = await put("teamRule", ids.current, "Old words", 60, fromLead);
+	const withdrawn = await put("teamRemoval", ids.root, "Withdrawn words", 61);
+	await until("cards read back", () => JSON.stringify(labels(registeredNeedItems())) === JSON.stringify([[changed.id, "Old words"], [withdrawn.id, "Withdrawn words"]]));
+	assert.deepEqual(labels(await listed()), labels(registeredNeedItems()), "read back, the list and the copy agree");
+
+	held = gate();
+	await commit(async (tx) => { Object.assign((await needsIn(tx)).registeredItems![changed.id]!, { createdAt: 62, data: { label: "New words", version: 2 } }); });
+	assert.equal(await commit(async (tx) => (await withdrawNeed(tx, withdrawn.id))?.id), withdrawn.id);
+	const added = await put("teamRule", ids.current, "Added words", 63, fromLead);
+	const stale = [[changed.id, "Old words"], [withdrawn.id, "Withdrawn words"]];
+	assert.deepEqual(labels(registeredNeedItems()), stale, "with the reload held off, the copy is as last read");
+	asked.length = 0;
+	const rows = await listed();
+	assert.deepEqual(rows.map(({ id, label, revision, createdAt }) => [id, label, revision, createdAt]), [[changed.id, "New words", 2, 62], [added.id, "Added words", 1, 63]],
+		"as committed: the owner's revision beside the card's own words now");
+	assert.deepEqual(asked, [changed.id, added.id], "no owner is asked of a withdrawn card");
+	assert.doesNotMatch(JSON.stringify(rows), /Old words|Withdrawn words|Stale words/);
+	const setPreview = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview = { on, at: Date.now() }; });
+	await setPreview(false);
+	assert.deepEqual((await listed()).map((row) => [row.id, row.revision, row.createdAt, Object.hasOwn(row, "label")]), [[changed.id, 2, 62, false], [added.id, 1, 63, false]],
+		"the status-only frame is of the card as committed too");
+	await setPreview(true);
+	assert.deepEqual(labels((await teamsNeedItems()).registered), stale, "teamsNeedItems is as before: the copy last read");
+	step("a card changed, withdrawn or put while the reload is held off is listed as committed, with its owner's revision of it");
+
+	const repair = (await read().snapshot(Needs, ctx))!.items;
+	await commit(async (tx) => { (await needsIn(tx)).items = null as never; });
+	asked.length = 0;
+	await assert.rejects(listed(), TypeError, "a Needs that cannot be read lists nothing, never the copy");
+	assert.deepEqual(asked, []);
+	await commit(async (tx) => { (await needsIn(tx)).items = repair as never; });
+	assert.deepEqual(labels(registeredNeedItems()), stale, "the copy was still there to fall back on");
+	step("a Needs that cannot be read fails the list, with no owner asked, rather than falling back to the copy");
+
+	held.resolve();
+	held = undefined;
+	await until("the copy read again", () => JSON.stringify(labels(registeredNeedItems())) === JSON.stringify([[changed.id, "New words"], [added.id, "Added words"]]));
+	assert.equal(JSON.stringify(await listed()), JSON.stringify(rows), "once read again, the same list");
+	step("once the reload is let go, the copy catches up with what the list already showed");
 }));
 
 // An excluded waiting proposal must not become visible by passing its origin to a new plan item.

@@ -1746,11 +1746,24 @@ function projectRegisteredNeedItems(framing?: AskedInBy, doc = current, records?
 /** One commit's read: the one `pi2.needs` everything is projected from, the built-ins framed, and what frames the rest. */
 type FramedRead = { tx: Tx; doc: NeedsDoc; items: NeedItem[]; framing: AskedInBy; records: FrameRecords };
 
-async function framedRead<T>(then: (read: FramedRead) => T | Promise<T>): Promise<T | undefined> {
+/**
+ * `pi2.needs` as committed in `tx`, as a plain copy (a draft is a proxy, which `structuredClone` cannot copy), or an
+ * empty one where `tx.hasDoc` finds none: `tx.doc` would make it. A read that fails fails the commit; it never falls
+ * back to `current`, the copy the last reload took, which a commit not yet read back has left behind.
+ */
+async function committedNeedsIn(tx: Tx): Promise<NeedsDoc> {
+	return (await tx.hasDoc(Needs)) ? detached(await needsIn(tx)) : emptyNeeds();
+}
+
+/**
+ * `committed`: project `pi2.needs` as committed in the same commit as the framing and anything `then` reads (the
+ * person's list, whose owners read their cards' revisions there). Otherwise `current`, as `teamsNeedItems` reads it.
+ */
+async function framedRead<T>(then: (read: FramedRead) => T | Promise<T>, committed = false): Promise<T | undefined> {
 	if (running === undefined) return;
 	return running.harness().commit(async (tx) => {
-		// `reload` replaces `current` whole and never changes it, so this one object is the read the whole projection uses.
-		const doc = current;
+		// Either is one object the whole projection uses: `reload` replaces `current` whole and never changes it.
+		const doc = committed ? await committedNeedsIn(tx) : current;
 		const inbox = wired?.inbox.list() ?? [];
 		const ids = new Set([...inbox, ...allStored(doc)].map((need) => need.conversationId));
 		const framing = new Map<number, WireBase["askedIn"]>();
@@ -1966,9 +1979,12 @@ async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: un
  * Unwired: for the `needs` event, its greeting and `needs.list` at cutover, the one list for the person, from one framed
  * read. Built-in items are as `teamsNeedItems` frames them; a registered card is shown only by its kind's declaration in
  * `admissions`, and a person-only card only with its owner's revision reader in `revisions`. Nothing declares a kind yet.
+ * Its stored cards are `pi2.needs` as committed in that read's own commit (P5g-1c), never the last reload's copy: an
+ * owner's revision is read in the same commit, so it is never put beside a card's words that a commit just changed, nor
+ * on a card just withdrawn. A store with no Needs lists none and is left with none; one that cannot be read fails the list.
  */
 export async function humanNeedItems(admissions: readonly HumanNeedAdmission[], projectId?: string, revisions: readonly HumanNeedRevision[] = []): Promise<HumanNeedItem[]> {
-	return (await framedRead((read) => humanNeedsIn(read, admissions, revisions, projectId))) ?? [];
+	return (await framedRead((read) => humanNeedsIn(read, admissions, revisions, projectId), true)) ?? [];
 }
 
 const needsEvent = () => ({ event: "needs" as const, items: needItems() });
