@@ -15,6 +15,7 @@
 import { realpathSync } from "node:fs";
 import { basename, sep } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
+import { boundOutput } from "@earendil-works/chord/output";
 import { AgentDoc, type ConversationId, defineTool, type ToolExecutionApi, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { isArchived, isDeleted } from "./archive.ts";
@@ -27,6 +28,7 @@ import { nextSubChats, watchedSubChats } from "./wakes.ts";
 import { unlessMessaged } from "./heed.ts";
 import { earlierOf } from "./orchestrator.ts";
 import { latestReport, orchestratorOf } from "./reports.ts";
+import { countLines } from "./output.ts";
 import { allWorktrees, type BranchInfo, changesOn, containedIn, inspect, removeWorktree, squashTarget, whyKeepWorktree, type Worktree, worktreeOf } from "./worktrees.ts";
 
 /** A line in the calling conversation's transcript: which sub-chats were archived, or restored to be continued. */
@@ -211,21 +213,53 @@ async function leftWorktreeWords(own: Worktree, info: BranchInfo | undefined): P
  * which subscription this conversation and each agent it can hand work to runs on; and the providers whose limit a
  * refusal said is used up until a time it named (#556). Nothing when no feature knows.
  */
-async function limitsOf(host: Host, api: ToolExecutionApi, context: Context): Promise<string[]> {
+async function limitsOf(host: Host, api: ToolExecutionApi, context: Context, room?: Window): Promise<string[]> {
 	const views = host.features.find((feature) => feature.planLimits !== undefined)?.planLimits?.();
 	if (views === undefined) return [];
 	const users = new Map<string, string[]>();
 	const add = (provider: string | undefined, who: string) => {
 		if (provider === undefined) return;
-		users.set(provider, [...(users.get(provider) ?? []), who]);
+		const names = users.get(provider);
+		if (names === undefined) users.set(provider, [who]);
+		else names.push(who);
 	};
-	add((await api.snapshot(AgentDoc, api.conversationId, context))?.model?.provider, "this conversation");
+	const callerProvider = (await api.snapshot(AgentDoc, api.conversationId, context))?.model?.provider;
+	add(callerProvider, "this conversation");
 	for (const agent of await host.delegatesOf(api.conversationId)) {
 		// What a new sub-chat with that agent would run on: its own model, or the default one.
 		add((await host.agentChange(agent, { subChat: true }).catch(() => undefined))?.model?.provider, agent.name);
 	}
 	const remembered = host.features.find((feature) => feature.rememberedLimits !== undefined)?.rememberedLimits?.() ?? [];
-	return ["", ...limitsReport(views, users, Date.now(), remembered)];
+	const now = Date.now();
+	const report = ["", ...limitsReport(views, users, now, remembered)];
+	if (room === undefined || fits(report.join("\n"), room)) return report;
+
+	// A long list of delegate names should not crowd out the window figures.
+	for (const [provider, names] of users) {
+		const caller = provider === callerProvider;
+		const delegates = names.length - Number(caller);
+		if (delegates > 0) users.set(provider, [...(caller ? ["this conversation"] : []), plural(delegates, "eligible agent")]);
+	}
+	const compact = ["", ...limitsReport(views, users, now, remembered)].join("\n");
+	if (fits(compact, room)) return [compact];
+	const note = "More plan limit details do not fit here. See Usage for subscription windows.";
+	return [shorten(compact, `\n${note}`, room)];
+}
+
+// pi durable's default head window for a tool result. Count the rendered text, including its separators.
+const OPEN_WINDOW = { maxBytes: 50 * 1024, maxLines: 2000 };
+type Window = typeof OPEN_WINDOW;
+const linesWithSeparator = (value: string) => countLines(value + "\n");
+const fits = (value: string, room: Window) => Buffer.byteLength(value) <= room.maxBytes && linesWithSeparator(value) <= room.maxLines;
+
+/** Leave the suffix intact even when free-form text before it cannot fit on a page of its own. */
+function shorten(value: string, suffix: string, room: Window): string {
+	const kept = boundOutput(value, {
+		retain: "head",
+		maxBytes: room.maxBytes - Buffer.byteLength(suffix),
+		maxLines: room.maxLines - countLines(suffix) + 1,
+	});
+	return kept.text.trimEnd() + suffix;
 }
 
 /** How many archived sub-chats `list` with `archived: true` gives at a time (#636). */
@@ -317,7 +351,7 @@ async function stopSubChats(host: Host, api: ToolExecutionApi, caller: number, m
 export const SUB_CHATS_DESCRIPTION =
 	"See the sub-chats this conversation opened with delegate, stop one whose run was overtaken, and archive the ones whose work is finished. Actions:\n" +
 	"- list: each sub-chat that is not archived: its number, agent and title; whether it is working, waiting for a provider's limit (and until when), waiting on the person or idle; the folder and branch it works in (for a worktree of its own, whether anything is uncommitted and whether its branch is merged); and the commands it left running in the background. Archived ones are only counted: `archived: true` lists them, newest first, a page at a time (pass back `cursor` to continue; `usage: true` adds what each used; `with_worktree: true` lists only those that still have a worktree of their own), and `chats` looks up those numbered, archived or not. An archived one that still has a worktree of its own says so: its folder, its branch, and whether removing it would lose anything, and if so what. " +
-	"Then how much of each signed-in subscription's allowance is used and when each window resets, and which subscription you and each of your agents run on: list before starting more sub-chats when a window may be nearly used up.\n" +
+	"If the open list takes more than one page, pass back its `cursor` to continue. Each page ends with the archive count (if any) and how much of each signed-in subscription's allowance is used and when each window resets, and which subscription you and each of your agents run on: list before starting more sub-chats when a window may be nearly used up.\n" +
 	"- archive: put away the sub-chats numbered in `chats`. Use it once you have what you needed from a sub-chat and will not continue it, or when the person asks you to tidy up. " +
 	"An archived sub-chat leaves the sidebar for the Archive, where the person can read and restore it; nothing is deleted. Commands it left running in the background are stopped, and the answer says which. " +
 	"A worktree of its own is left as it is, unless you pass `remove_worktree: true` and removing it loses nothing: nothing uncommitted, and every commit of its HEAD (on a branch or detached) on what it was made from or on the repository's default branch as last fetched (fetch first if it was merged elsewhere). Its branch is kept, unless you also pass `delete_branch: true`, which deletes the local branch too when every commit on it is on one of those and no other worktree has it checked out, as `git branch -d` would; never a remote branch. " +
@@ -333,9 +367,9 @@ type ListArgs = { chats?: number[]; archived?: boolean; usage?: boolean; cursor?
 /**
  * `sub_chats` `list` for conversation `caller`, as its agent is answered it: for the tool, and for a side chat's
  * `project_read` `sub_chats` (sidechat.ts, docs/projects.md 6.7), which reads the orchestrator's through its own `api`.
- * It changes nothing.
+ * It changes nothing. Only `sub_chats` pages the open list: the side chat's reader does not take a cursor for it.
  */
-export async function listSubChats(host: Host, api: ToolExecutionApi, caller: number, args: ListArgs, context: Context): Promise<ToolExecutionResult> {
+export async function listSubChats(host: Host, api: ToolExecutionApi, caller: number, args: ListArgs, context: Context, pageOpen = false): Promise<ToolExecutionResult> {
 	const all = host.conversations();
 	// An orchestrator's are those of its earlier conversations too, still working or not archived (docs/projects.md, 5.8).
 	const earlier = earlierOf(caller);
@@ -357,17 +391,16 @@ export async function listSubChats(host: Host, api: ToolExecutionApi, caller: nu
 	const listed = mine.filter((id) => !archived.includes(id) && !goneWith(id));
 	const under = (meta: Meta) => (meta.parent === caller ? "" : earlier.includes(meta.parent!) ? ` (from your earlier conversation ${meta.parent})` : ` (a sub-chat of ${meta.parent})`);
 	/** A sub-chat that is not archived: how it stands, where it works, what it left running, and what it used. */
-	const current = async (id: number): Promise<string[]> => {
+	const current = async (id: number): Promise<[description: string, ...usage: string[]]> => {
 		const meta = all[String(id)]!;
 		const busy = subChatActivity(host, [id, ...subChatsOf(all, id)]);
 		const state = busy === undefined ? "idle" : watchedSubChats(caller).includes(id) ? `${busy}, and its answer will come to you as a message` : busy;
 		const where = whereWords(await whereOf(api, id, parentWorktree, context));
 		const commands = runningCommandsOf(id);
 		const running = commands.length === 0 ? "no background commands running" : `background commands running: ${commands.map((command) => `${command.id} \`${command.command}\``).join(", ")}`;
-		const lines = [`- ${id}${under(meta)}: ${agentOf(id)}, “${meta.title}”. ${state[0]!.toUpperCase()}${state.slice(1)}; last used ${elapsed(Date.now() - meta.updatedAt)} ago. It ${where}. ${running[0]!.toUpperCase()}${running.slice(1)}.${reported(id)}`];
+		const description = `- ${id}${under(meta)}: ${agentOf(id)}, “${meta.title}”. ${state[0]!.toUpperCase()}${state.slice(1)}; last used ${elapsed(Date.now() - meta.updatedAt)} ago. It ${where}. ${running[0]!.toUpperCase()}${running.slice(1)}.${reported(id)}`;
 		const usage = await host.subChatUsage(id, context);
-		if (usage !== "") lines.push(`  ${usage}`);
-		return lines;
+		return usage === "" ? [description] : [description, `  ${usage}`];
 	};
 	/**
 	 * An archived sub-chat, or one put away with the sub-chat it belongs to: a line, without where it worked, and what it
@@ -427,14 +460,56 @@ export async function listSubChats(host: Host, api: ToolExecutionApi, caller: nu
 		return { output: text(lines.join("\n")), details: { action, count: page.length, archived: total } };
 	}
 
-	const limits = await limitsOf(host, api, context);
-	if (mine.length === 0) return { output: text(["This conversation has no sub-chats. delegate opens one.", ...limits].join("\n")), details: { action, count: 0 } };
-	const lines: string[] = [];
-	for (const id of listed) lines.push(...(await current(id)));
-	const head = listed.length === 0 ? "Every sub-chat of this conversation is archived." : "Sub-chats of this conversation:";
+	const cursor = pageOpen ? args.cursor : undefined;
+	const after = cursor === undefined ? -1 : listed.indexOf(cursor);
+	if (cursor !== undefined && after < 0) return { output: text("Invalid cursor: it names no open sub-chat of this conversation now. Start again without it."), isError: true };
+	const head = mine.length === 0 ? "This conversation has no sub-chats. delegate opens one."
+		: listed.length === 0 ? "Every sub-chat of this conversation is archived."
+		: after === listed.length - 1 ? "No more open sub-chats."
+		: "Sub-chats of this conversation:";
 	const stillThere = withWorktree.length === 0 ? "" : ` ${withWorktree.length === 1 ? "One of them still has a worktree of its own" : `${withWorktree.length} of them still have a worktree of their own`}: \`archived: true, with_worktree: true\` lists ${withWorktree.length === 1 ? "it" : "them"}.`;
 	const tail = archived.length === 0 ? [] : [`${archived.length} archived; \`archived: true\` lists them, and \`chats\` looks one up by its number.${stillThere} ${restores}`];
-	return { output: text([head, ...lines, ...tail, ...limits].join("\n")), details: { action, count: listed.length, archived: archived.length } };
+	const fixed = [head, ...tail].join("\n");
+	// Leave room for at least one worker (including its usage) and a continuation, even with a very long limits report.
+	const reserve = after + 1 < listed.length;
+	const limits = await limitsOf(host, api, context, pageOpen ? {
+		maxBytes: OPEN_WINDOW.maxBytes - Buffer.byteLength(fixed) - 1 - (reserve ? 512 : 0),
+		maxLines: OPEN_WINDOW.maxLines - linesWithSeparator(fixed) - (reserve ? 8 : 0),
+	} : undefined);
+	if (mine.length === 0) return { output: text([head, ...limits].join("\n")), details: { action, count: 0 } };
+
+	const footer = [...tail, ...limits];
+	const rows: string[] = [];
+	if (!pageOpen) {
+		for (const id of listed) rows.push(...(await current(id)));
+		return { output: text([head, ...rows, ...footer].join("\n")), details: { action, count: listed.length, archived: archived.length } };
+	}
+	const base = [head, ...footer].join("\n");
+	let bytes = OPEN_WINDOW.maxBytes - Buffer.byteLength(base);
+	// Include a final empty line in the accounting: it becomes a real line if followed by a continuation.
+	let lines = OPEN_WINDOW.maxLines - linesWithSeparator(base);
+	let next = "";
+	for (let index = after + 1; index < listed.length; index++) {
+		const id = listed[index]!;
+		const [description, ...usage] = await current(id);
+		const left = listed.length - index - 1;
+		const more = left === 0 ? "" : `${left} more open sub-chats: list again with cursor: ${id}.`;
+		const room = {
+			maxBytes: bytes - 1 - (more === "" ? 0 : Buffer.byteLength(more) + 1),
+			maxLines: lines - (more === "" ? 0 : 1),
+		};
+		let row = [description, ...usage].join("\n");
+		if (!fits(row, room)) {
+			if (rows.length > 0) break;
+			// Defer a row to the next page before shortening it. If it cannot fit there either, keep its number and all usage.
+			row = shorten(description, ["", `  … More detail: list with chats: [${id}].`, ...usage].join("\n"), room);
+		}
+		rows.push(row);
+		next = more;
+		bytes -= 1 + Buffer.byteLength(row);
+		lines -= linesWithSeparator(row);
+	}
+	return { output: text([head, ...rows, ...footer, ...(next === "" ? [] : [next])].join("\n")), details: { action, count: rows.length, archived: archived.length } };
 }
 
 /** The `sub_chats` tool. Offered with `delegate`, to conversations that can hand work on. */
@@ -447,7 +522,7 @@ export function subChatsTool(host: Host) {
 			chats: opt(arr(int(), { description: "For list: look up these sub-chats, archived or not. For archive: the numbers of the sub-chats to archive. For stop: the sub-chats whose runs to stop. For wait: the sub-chats to wait for, by default all" })),
 			archived: opt(bool({ description: "For list: list the archived sub-chats instead, newest first, a page at a time" })),
 			usage: opt(bool({ description: "For list with archived or chats: add what each archived one used" })),
-			cursor: opt(int({ description: "For list with archived: the cursor the previous page ended with, to continue" })),
+			cursor: opt(int({ description: "For list: the cursor the previous page ended with, to continue in the same open or archived list" })),
 			with_worktree: opt(bool({ description: "For list with archived: only the archived sub-chats that still have a worktree of their own" })),
 			remove_worktree: opt(bool({ description: "For archive: also remove each one's worktree of its own, if nothing would be lost (nothing uncommitted, and every commit on what it was made from or on the default branch). Its branch is kept unless delete_branch is true." })),
 			delete_branch: opt(bool({ description: "For archive: remove each one's worktree as remove_worktree does, and delete its local branch too when every commit on it is merged there and no other worktree has it checked out. Never a remote branch." })),
@@ -457,12 +532,12 @@ export function subChatsTool(host: Host) {
 		replay: "safe",
 		execute: async (args, api, context): Promise<ToolExecutionResult> => {
 			const caller = api.conversationId as unknown as number;
+			const action = args.action.trim().toLowerCase();
+			if (action === "list") return await listSubChats(host, api, caller, args, context, true);
 			const all = host.conversations();
 			// An orchestrator's are those of its earlier conversations too, still working or not archived (docs/projects.md, 5.8).
 			const earlier = earlierOf(caller);
 			const fromEarlier = earlier.flatMap((root) => subChatsOf(all, root).filter((id) => !isArchived(all[String(id)]) && !isArchived(all[String(all[String(id)]?.parent)])));
-			const action = args.action.trim().toLowerCase();
-			if (action === "list") return await listSubChats(host, api, caller, args, context);
 
 			const mine = [...subChatsOf(all, caller), ...fromEarlier];
 			const parentWorktree = await worktreeOf(api, caller, context);

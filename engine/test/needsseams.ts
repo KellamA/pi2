@@ -19,7 +19,7 @@ import { Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.
 import { type CardOrigin, leadNeedRefusal, type PersonOnlyCardFacts, personOnlyCardFor, personOnlyCardsFor } from "../src/needstree.ts";
 import { putMember, putTeam, teams, Teams, type TeamsDoc, type TeamsEvent, teamsEventIn, type TeamsRow, type TeamsViewer, wireRetainedLookOver, wireTeamsPartIn, wireWatcher } from "../src/teams.ts";
 import { maskForDevice, type TeamActionHandler, type TeamCaller, type TeamWriteSite } from "../src/teamtool.ts";
-import { Wakes } from "../src/wakes.ts";
+import { arriveIn, Wakes, wakes as wakesFeature } from "../src/wakes.ts";
 import { until } from "./patience.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamFixture, top as orchestratorAgent, withWakeStore } from "./wakefixtures.ts";
 
@@ -2659,6 +2659,137 @@ await test("a worker's flat needs_you keeps its exact asking run privately, in S
 	await commit((tx) => withdrawNeed(tx, again));
 	assert.equal((await stored()).origins, undefined);
 }));
+
+await test("post-commit lead answer notices", async (t) => {
+	for (const scenario of ["Needs reload fails", "first Wakes notice fails", "same-process replay", "replay after reopening"] as const) {
+		await t.test(scenario, async () => withWakeStore(async ({ commit, read, restart, preview }) => {
+			const ctx = BACKGROUND_CONTEXT;
+			const ids = await commit(projectIn);
+			const { current: answerer, other: asker, earlier } = ids;
+			await commit(async (tx) => {
+				const answering = teamFixture(ids);
+				await putTeam(tx, { ...answering, withoutAsking: { ...answering.withoutAsking, answerQuestions: true } });
+				await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+			});
+			await preview();
+			const logs: unknown[][] = [], events: unknown[] = [];
+			let needsReadToFail = 0, reloadFailures = 0, noticeFailures = 0, wakeReads = 0;
+			const privateError = "synthetic private diagnostic";
+			let ready!: () => void;
+			const boot = async () => {
+				const harness = read(), snapshot = harness.snapshot.bind(harness);
+				const library = (await snapshot(Library, ctx))!;
+				const agents = (await snapshot(Agents, ctx))!.agents;
+				const host = { ready: new Promise<void>((resolve) => { ready = resolve; }), inbox: new Inbox(),
+					conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+				const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents,
+					busy: () => false, overBudget: () => undefined,
+					broadcast: (event: unknown) => events.push(event), log: (...words: unknown[]) => logs.push(words) } as unknown as Engine;
+				await projects(host, engine).start!();
+				await needs(host, engine).start!();
+				await wakesFeature(host, engine).start!();
+				harness.snapshot = ((...args: Parameters<typeof snapshot>) => {
+					const [token] = args;
+					if (Object.is(token, Needs) && needsReadToFail > 0 && --needsReadToFail === 0) {
+						reloadFailures++;
+						return Promise.reject(new Error(privateError));
+					}
+					if (Object.is(token, Wakes)) {
+						wakeReads++;
+						if (noticeFailures > 0) {
+							noticeFailures--;
+							return Promise.reject(new Error(privateError));
+						}
+					}
+					return snapshot(...args);
+				}) as typeof snapshot;
+			};
+			await boot();
+			const asked = await teamsNeedsYouTool().execute({ action: "ask", question: "Merge now?" } as never,
+				{ conversationId: asker, taskId: 71, callId: "ask" } as never, ctx);
+			assert.equal(asked.isError, undefined);
+			const { need } = asked.details as { need: string };
+			const key = `answer:${need}`;
+			const callId = "answer";
+			const answer = (text = "Later", call = callId, task = 100) => teamAnswerAction(undefined as never, { action: "answer", need, text },
+				{ conversationId: answerer, task: task as TaskId, callId: call } as TeamWriteSite);
+			const stored = () => commit(async (tx) => {
+				const { items, leadReceipts } = await needsIn(tx);
+				const { arrived, seen, woken } = await tx.doc(Wakes);
+				const value = { card: items[need], receipts: Object.values(leadReceipts ?? {}), arrived, seen, woken };
+				return JSON.parse(JSON.stringify(value)) as typeof value;
+			});
+			const notices = () => events.filter((event) => (event as { event?: string }).event === "wakes");
+			const expectNotice = () => assert.ok(notices().some((event) => (event as { items: { key: string }[] }).items.some((item) => item.key === key)),
+				"the committed answer reached the Wakes notice");
+			const persistent = scenario === "same-process replay" || scenario === "replay after reopening";
+			// The observer reads first. Fail the explicit post-commit Needs read, not the observer's read.
+			needsReadToFail = scenario === "Needs reload fails" ? 2 : 0;
+			noticeFailures = persistent ? 10 : scenario === "first Wakes notice fails" ? 1 : 0;
+			const initial = await answer().then((result) => ({ result }), (error: Error) => ({ error }));
+			const kept = await stored();
+			assert.equal(kept.card, undefined);
+			assert.equal(kept.receipts.length, 1);
+			const status = { text: kept.receipts[0]!.status };
+			assert.deepEqual(kept.arrived[asker]?.map((item) => item.key), [key]);
+			assert.equal(reloadFailures, scenario === "Needs reload fails" ? 1 : 0);
+			if (persistent) {
+				assert.equal(notices().length, 0, "nothing was notified during the outage");
+				const failedReads = wakeReads;
+				noticeFailures = 0;
+				// A receipt does not authorize finding the answer under another conversation's queue.
+				await commit(async (tx) => {
+					const { arrived } = await tx.doc(Wakes);
+					arrived[earlier] = kept.arrived[asker]!;
+					delete arrived[asker];
+				});
+				const moved = await stored();
+				assert.deepEqual(await answer("Different"), status);
+				assert.equal(wakeReads, failedReads, "no notice for an answer moved off the recorded queue");
+				assert.deepEqual(await stored(), moved);
+				await commit(async (tx) => {
+					const { arrived } = await tx.doc(Wakes);
+					arrived[asker] = kept.arrived[asker]!;
+					delete arrived[earlier];
+				});
+				if (scenario === "replay after reopening") {
+					await restart();
+					await boot();
+				}
+				await assert.rejects(answer("Different", "other-call"), { message: GONE });
+				await assert.rejects(answer("Different", callId, 101), { message: GONE });
+				assert.equal(notices().length, 0, "another call or task cannot recover this receipt");
+				// In the running process startup has seen no pending wake; only a new notice can trigger placement.
+				if (scenario === "same-process replay") ready();
+				assert.deepEqual(await answer("Different"), status);
+				expectNotice();
+				assert.equal(failedReads, 2, "only one retry while notification is failing");
+			} else {
+				expectNotice();
+				assert.equal(wakeReads, scenario === "first Wakes notice fails" ? 2 : 1);
+			}
+			assert.deepEqual(initial, { result: status }, "post-commit failures do not reject success");
+			if (scenario !== "same-process replay") {
+				assert.deepEqual(await stored(), kept, "notice and replay do not change the receipt or queue");
+				ready();
+			}
+			await until("the answer's committed wake placement", () => logs.some(([line, id]) => line === "woke conversation" && id === asker), {
+				over: () => logs.some(([line]) => line === "Could not deliver a wake." || line === "could not wake conversation") ? "wake placement failed" : undefined,
+			});
+			assert.doesNotMatch(JSON.stringify(logs), /synthetic private diagnostic/);
+			const placed = await stored();
+			assert.equal(placed.arrived[asker], undefined);
+			assert.equal(placed.woken[asker]?.length, 1);
+			assert.deepEqual(placed.seen, kept.seen);
+			assert.deepEqual(placed.receipts, kept.receipts);
+			await commit((tx) => arriveIn(tx, asker, { key: "answer:other", kind: "answer", ref: "other", label: "Other", ended: "arrived", text: "Other" }));
+			const unrelated = await stored(), beforeReplay = wakeReads;
+			assert.deepEqual(await answer("Different"), status);
+			assert.equal(wakeReads, beforeReplay, "no notice for a consumed answer, even with other work waiting");
+			assert.deepEqual(await stored(), unrelated);
+		}));
+	}
+});
 
 // The origin of a card of the nine person-only kinds (15.4) is the engine's own, given only by the card's owner through
 // `putTeamNeed`, never read from the card's payload or frame. It is kept privately with a new card, exactly as given or

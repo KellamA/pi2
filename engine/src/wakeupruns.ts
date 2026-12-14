@@ -166,8 +166,9 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 		const standing = await wakeTargetIn(tx, conversation);
 		if (standing.kind !== "lead") return;
 		const { target } = standing;
-		// A result carrying text cannot follow a changed destination. A fired notice retains its existing routing.
-		if (tell !== "found" || (slot.foundFor?.conversationId === target.conversationId && slot.foundFor.lead === target.lead)) return target;
+		// An uncommitted work poll, like a text find, cannot follow a changed destination.
+		if (!work && tell !== "found") return target;
+		if (slot.foundFor?.conversationId === target.conversationId && slot.foundFor.lead === target.lead) return target;
 	};
 	const changed = result !== undefined && "changed" in result;
 	let target: WakeTarget | undefined, bound: BoundWake | undefined, waiting = 0, name!: string;
@@ -530,7 +531,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 					if (ready.kind.firedOnly && ready.wake.tell !== "fired") return refuse("changed");
 					const slot = ready.slots![ticket.id]!;
 					slot.phase = "claimed";
-					if (ready.wake.tell === "found") slot.foundFor = ready.target;
+					if (ready.wake.tell === "found" || ready.wake.kind === "work") slot.foundFor = ready.target;
 					const due = run.req.due, started = clock();
 					const backoff = backedOff.get(ticket.id);
 					const pausedForRetry = backoff !== undefined && backoff.due === due && backoff.revision === ticket.revision;

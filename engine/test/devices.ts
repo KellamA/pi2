@@ -5352,6 +5352,10 @@ FEATURES[FEATURES.indexOf(teams)] = (host, engine) => {
     // Equal rows, not that object; the same rows in a projects object of its own; or that object, made stale.
     if (mode === "copy") return structuredClone(read);
     if (mode === "wrapped") return { preview: read.preview, projects: { ...read.projects } };
+    if (mode.startsWith("mask:")) {
+      knowSecrets("answered-mask-fixture", [mode.slice(5)]);
+      return read;
+    }
     const touch = (on) => engine.harness().commit(async (tx) => { const doc = await tx.doc(Teams); if (on) doc.fixtureTouch = true; else delete doc.fixtureTouch; }, engine.context());
     await touch(true);
     await touch(false);
@@ -5814,7 +5818,7 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 		const answeredRow = (need: string, extra: Record<string, unknown> = {}) => ({ need, kind: "question", question: "Merge now or after the release?",
 			askedBy: "Forge", lead: scout, answer: "After the release.", ago: 60_000, ...extra });
 		const fixtureRows = [
-			answeredRow("n901", { team: web, confirmedName: "Web", answer: `After ${key}`, refs: { projectId: shop, asker: hiddenChat, answerer: scoutChat },
+			answeredRow("n901", { team: web, confirmedName: "Web", answer: `After ${KEY_HIDDEN}`, refs: { projectId: shop, asker: hiddenChat, answerer: scoutChat },
 				whole: { answer: "private whole words" }, status: "private status", secretly: "private field" }),
 			answeredRow("n902", { kind: "decision", lead: "orchestrator-of-shop", ago: 7 * DAY_MS - 60_000 }),
 			answeredRow("n903", { ago: 7 * DAY_MS + 60_000 }), answeredRow("n904", { ago: -60_000 }), answeredRow("n905", { ago: 0.5 }),
@@ -5841,7 +5845,7 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 		writeFileSync(answeredFixture, JSON.stringify({ [shop]: fixtureRows }));
 		const withWake = (await phone.ask("teams.list")).result;
 		assert.deepEqual(withoutAt(answeredOf(withWake.projects)), shownRows, "teams.list: only the rows that hold, made again, 100 at most");
-		assert.ok(!/private|secretly|refs|whole|sk-ant/.test(JSON.stringify(answeredOf(withWake.projects))), "nothing private, the key masked");
+		assert.ok(!/private|secretly|refs|whole|sk-ant/.test(JSON.stringify(answeredOf(withWake.projects))), "only the projected words, nothing private");
 		assert.deepEqual(withWake.projects[shop].wakeups.map((one: any) => one.id), [wake.id], "beside the project's wake-ups");
 		writeFileSync(answeredMode, "stale");
 		const staleRead = (await phone.ask("teams.list")).result;
@@ -6013,9 +6017,29 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			assert.deepEqual(withoutAt(await phoneAnswered()), [asiaRow, realRow("n502", "And the docs?", "Later."), phoneRows[0]], "teams.list, the same");
 			assert.ok(!JSON.stringify(phoneLines().slice(asiaAt)).includes("ASIA"), "no part of the raw suffix reaches the phone");
 			assert.deepEqual((await macAnswered()).map((row: any) => row.confirmedName), [asiaName, "Web", "Web"], "the Mac's list: the stored name");
+
+			// With no intervening commit, learn an artificial value after the real device read, but before the reply.
+			// A second mask on the cut cannot recognize the few characters that fit; only a fresh whole-source read can.
+			const sample = "TangerineFixture", long = `${"w".repeat(1_993)} ${sample} tail`;
+			const maskReceipt = receiptOf("n504", "One more?", long);
+			const masked = cutAnswer(long.replace(sample, SECRET_HIDDEN)), cut = cutAnswer(long);
+			const withMaskRow = [realRow("n504", "One more?", masked), asiaRow, realRow("n502", "And the docs?", "Later."), phoneRows[0]];
+			const checkMask = (line: any, answer: string) => answeredOf(line.projects)?.some((one: any) => one.need === "n504" && one.answer === answer);
+			await wireFixture({ leadReceipts: maskReceipt });
+			await untilPhone("the fixture before the mask changes", (line) => checkMask(line, cut));
+			writeFileSync(answeredMode, `mask:${sample}`);
+			assert.equal(await phoneAnswered(), undefined, "a mask change after projection leaves no answered proof for the reply");
+			await wireFixture({ sessions: [phone.session], teams: { event: "teams", preview: true, projects: {} } });
+			await untilPhone("the cached event after the mask changes", (line) => answeredOf(line.projects) === undefined);
+			assert.deepEqual(withoutAt(await phoneAnswered()), withMaskRow, "a fresh reply masks the whole answer and keeps clean rows");
+			await wireFixture({ sessions: [phone.session], touch: true });
+			const maskEvent = await untilPhone("the fresh event after the mask changes", (line) => checkMask(line, masked));
+			assert.deepEqual(withoutAt(answeredOf(maskEvent.projects)), withMaskRow);
+			step("teams from a phone: new mask rules between read and send drop stale answered history from the reply and event; fresh reads mask whole before the cut");
+
 			// Unwired and taken away, as before this part.
 			rmSync(answeredReal);
-			await wireFixture({ leadReceipts: Object.fromEntries([...Object.keys(first), ...Object.keys(second1383), ...Object.keys(third1383)].map((one) => [one, null])) });
+			await wireFixture({ leadReceipts: Object.fromEntries([first, second1383, third1383, maskReceipt].flatMap(Object.keys).map((one) => [one, null])) });
 			await untilPhone("the phone's teams event without the real history", (line) => answeredOf(line.projects) === undefined);
 			assert.equal(Object.hasOwn((await itsMac.call("teams.list")).projects[shop], "answered"), false);
 			step("teams from a phone: the real answered part and the Mac's history reader over stored receipts: the phone's greeting, list and first live change with no wake-up, masked before the cut with nothing private; the Mac's own list unmasked; a script's list none; gone with the asker put away, a hidden team or the preview off and back after; a stale view sent once more when read equal, and nothing replayed; the shared event sent again, with no history, when only the Mac's changed");
@@ -6038,6 +6062,23 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			const longRead = answeredOf((await phone.ask("teams.list")).result.projects);
 			assert.deepEqual(withoutAt(longRead), longRows, "a long lead's rows kept whole, the others refused as ever");
 			assert.ok(!/private|secretly|refs|whole/.test(JSON.stringify(longRead)), "nothing private");
+
+			// A fresh test part can still supply a row that the transport would rewrite. Neither a rewritten lead id nor
+			// a rewritten answer is history: a later intact row for the same need must not lose its place to either.
+			const intact = [answeredRow("n610", { team: web, confirmedName: "Web" }), answeredRow("n611", { lead: longLead }),
+				answeredRow("n612", { answer: "Keep the release notes." }),
+				...Array.from({ length: 98 }, (_, i) => answeredRow(`n${1200 + i}`, { ago: 120_000 + i }))];
+			writeFileSync(answeredFixture, JSON.stringify({ [shop]: [intact[0],
+				answeredRow("n611", { lead: `fixture-${key}` }), answeredRow("n612", { answer: `After ${key}` }),
+				...intact.slice(1, 99), answeredRow("n613", { answer: `Before ${key}`, ago: 120_096 }), ...intact.slice(99),
+			] }));
+			await wireFixture({ sessions: [phone.session], touch: true });
+			const integrityEvent = await untilPhone("the fresh teams event with the row integrity fixture", (line) => answeredOf(line.projects)?.[0]?.need === "n610");
+			const integrityList = await phoneAnswered();
+			const expected = intact.slice(0, 100).map(({ ago: _ago, ...row }) => row);
+			assert.deepEqual({ event: withoutAt(answeredOf(integrityEvent.projects)), list: withoutAt(integrityList) },
+				{ event: expected, list: expected }, "omit any row the transport would change, before deduplication and the 100-row bound");
+			step("teams from a phone: the event and list omit rows the transport would rewrite, keeping intact duplicates and neighbors within the bound (#1383 P5f3d12)");
 			rmSync(answeredFixture);
 			writeFileSync(answeredMode, "stale");
 			await phone.ask("teams.list");

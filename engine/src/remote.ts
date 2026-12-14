@@ -1258,8 +1258,9 @@ function storedTeamsForDevice(given: unknown, answeredToo = false) {
 	const shown = teamsForDevice(given);
 	const source = recordOf(recordOf(given)?.projects);
 	// Answered history only from that very `projects` object of a fresh device read (wakeups.ts): never a copy, a
-	// wrapper, the Mac's or a script's read, a shared event's content, or a read a later commit could have made stale.
-	// Decided in this synchronous step, which the line's write follows with nothing awaited between.
+	// wrapper, the Mac's or a script's read, a shared event's content, or a read made stale by a commit or mask change.
+	// Check before copying or serializing the rows, with nothing awaited through the line's write. The transport's
+	// generic mask cannot repair a cut made under older rules.
 	const fresh = answeredToo && freshDeviceTeams(source);
 	const now = Date.now();
 	for (const [projectId, row] of Object.entries(shown.projects)) {
@@ -1293,20 +1294,19 @@ const wholeId = (value: unknown): value is string => value !== "" && boundedText
  * The rows of a fresh device read's `answered` for project `projectId`, made again field by field from the fields
  * `AnsweredRow` names alone, each checked again: a need's id, its kind, the bounded words the device's read made, a lead's id,
  * a time in the last 7 days and not ahead of now, and the answering team: none for the top team (its project the
- * device sees), or a team of this very projected row that the device sees now, in this project. A row that fails any
- * of it is left out, never cut or mended; a need's id counts once.
+ * device sees), or a team of this very projected row that the device sees now, in this project. A row that fails a check
+ * or would be changed by the transport's mask is left out, never cut or mended; only intact rows count.
  */
 function answeredForDevice(projectId: string, projected: TeamsEvent["projects"][string], given: unknown, now: number): AnsweredRow[] {
 	if (!Array.isArray(given)) return [];
 	const rows: AnsweredRow[] = [];
 	const needs = new Set<string>();
 	for (const one of given) {
-		if (rows.length === ANSWERED_MOST) break;
 		try {
 			const row = recordOf(one);
 			if (row === undefined) continue;
 			const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = row;
-			if (typeof need !== "string" || !NEED_ID.test(need) || needs.has(need) || (kind !== "question" && kind !== "decision")) continue;
+			if (typeof need !== "string" || !NEED_ID.test(need) || (kind !== "question" && kind !== "decision")) continue;
 			if (!boundedText(question, 2_000) || !boundedText(askedBy, 100) || !boundedText(answer, 2_000) || !wholeId(lead)) continue;
 			if (typeof at !== "number" || !Number.isSafeInteger(at) || at < now - ANSWERED_WEEK_MS || at > now) continue;
 			let answering: { team?: string; confirmedName?: string } = {};
@@ -1317,8 +1317,14 @@ function answeredForDevice(projectId: string, projected: TeamsEvent["projects"][
 				if (!projected.teams.some(({ id, conversation }) => id === team && !hideSideChatId(conversation)) || !deviceSees({ team, projectId })) continue;
 				answering = { team, ...(confirmedName === undefined ? {} : { confirmedName }) };
 			}
+			const rebuilt: AnsweredRow = { need, kind, question, askedBy, lead, ...answering, answer, at };
+			// Use the transport's own mask on the entire flat row, including keys and opaque ids, but never send a changed row.
+			const masking = { hidden: false };
+			maskValue(rebuilt, masking);
+			if (masking.hidden || needs.has(need)) continue;
 			needs.add(need);
-			rows.push({ need, kind, question, askedBy, lead, ...answering, answer, at });
+			rows.push(rebuilt);
+			if (rows.length === ANSWERED_MOST) break;
 		} catch {
 			// Unresolved is unseen: the row is left out.
 		}
