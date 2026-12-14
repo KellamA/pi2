@@ -13,17 +13,28 @@
 // the inbox, whatever `afterFailedRun` says, so it never starts a run or waits for the next one (a continue's too).
 // The run is named by its first input (`LiveRun.inputs[0]`), which a continue's run does not share. pi² opts in only
 // for a worker's answer given to the run that asked it (engine/src/wakes.ts, `steer`); every other input is as before.
-const durable = "node_modules/@earendil-works/pi-durable/dist/";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const durablePackage = "node_modules/@earendil-works/pi-durable";
+const durable = durablePackage + "/dist/";
 const patch = (file: string, why: string, find: string, replace: string) => ({ file: durable + "harness/" + file, why, find, replace });
 const transaction = (why: string, find: string, replace: string) => ({ file: durable + "session/transaction.js", why, find, replace });
+
+// This module is loaded by patch-dependencies.ts. Review the start and continuation paths on any version change,
+// even if the exact replacement anchors still happen to match.
+const engine = resolve(process.argv[2] ?? join(import.meta.dirname, ".."));
+const { version } = JSON.parse(readFileSync(join(engine, durablePackage, "package.json"), "utf8"));
+if (version !== "1.5.2") throw new Error("patch-dependencies: review the Harness run start stamp for pi-durable " + version + " (expected 1.5.2)");
 
 export const INPUT_PATCHES = [
 	transaction(
 		"keep the placement capability private to one invocation (#1384)",
 		`const TABLE_JSON_COPY_OPTIONS = { omitUndefinedProperties: true };`,
 		`const TABLE_JSON_COPY_OPTIONS = { omitUndefinedProperties: true };
-// Internal to Harness placement, not on Tx. Installed by the class for access to its private state.
+// Internal to the Harness, not on Tx. Installed by the class for access to its private state.
 export let withInputPlacement;
+export let runStartTime;
 const NO_LIVE_DOCUMENT = { facts: null };
 const NO_LIVE_RUN = Object.freeze({ kind: "noRun" });
 function placementRunProof(id, definition, record, version, value) {
@@ -60,6 +71,10 @@ function samePlacementRunProof(before, after) {
     #placementRunProofs;
     #placementRunConflict;
     static {
+        runStartTime = (tx) => {
+            tx.#assertOpen();
+            return tx.#host.now();
+        };
         withInputPlacement = async (tx, conversationId, now, placeInput, liveDoc, generationKind) => {
             let open = true;
             const assertOpen = () => {
@@ -490,6 +505,62 @@ export async function settleEndedBoundInputs(tx, conversationId) {
     await settleBoundInputs(tx, conversationId, boundRunOf(await tx.doc(LiveDoc, conversationId)));
 }
 /** Remove a withdrawn submission's item; the caller settles the submission. */`,
+	),
+	patch(
+		"live.d.ts",
+		"type the optional Harness run start stamp (#1384)",
+		`export type LiveRun = {
+    /** The task that settles the run's inputs: its generation, handed from one to the next. */`,
+		`export type LiveRun = {
+    /** Patched by pi2: the Harness clock at startRun, in Unix milliseconds; absent if not recorded (#1384). */
+    startedAt?: number;
+    /** The task that settles the run's inputs: its generation, handed from one to the next. */`,
+	),
+	patch(
+		"generation.js",
+		"use the transaction's Harness clock for the run start stamp (#1384)",
+		`import { defineTask } from "../tasks.js";`,
+		`import { defineTask } from "../tasks.js";
+import { runStartTime } from "../session/transaction.js";`,
+	),
+	patch(
+		"generation.js",
+		"stamp new runs at startRun, not at enqueue or on handOver (#1384)",
+		`export async function startRun(tx, conversationId, live, run, options) {
+    const { inputs, first } = run;
+    const taskId = await createGeneration(tx, conversationId, { submissionIds: inputs });
+    live.run = { taskId, inputs, turns: 0, ...(first === undefined ? {} : { first }) };
+    if (options?.keepFailure !== true)
+        delete live.runFailure;
+}
+/** A generation owned by its conversation. */
+function createGeneration(tx, conversationId, telemetry = {}) {
+    return tx.createTask(GenerationTask, {}, { ownership: { kind: "conversation" }, conversationId, ...telemetry });
+}
+/** Hand run control from \`from\` to \`to\`; the run's inputs move with it. */
+export function handOver(live, from, to) {
+    if (live.run?.taskId === from)
+        live.run.taskId = to;
+}`,
+		`export async function startRun(tx, conversationId, live, run, options) {
+    const { inputs, first } = run;
+    const taskId = await createGeneration(tx, conversationId, { submissionIds: inputs });
+    // Patched by pi2 (#1384): use the Harness clock here, after placement, not the input's or task's time.
+    const startedAt = runStartTime(tx);
+    live.run = { taskId, inputs, turns: 0, ...(first === undefined ? {} : { first }),
+        ...(Number.isSafeInteger(startedAt) && startedAt >= 0 ? { startedAt } : {}) };
+    if (options?.keepFailure !== true)
+        delete live.runFailure;
+}
+/** A generation owned by its conversation. */
+function createGeneration(tx, conversationId, telemetry = {}) {
+    return tx.createTask(GenerationTask, {}, { ownership: { kind: "conversation" }, conversationId, ...telemetry });
+}
+/** Hand run control from \`from\` to \`to\`; the run's inputs move with it. */
+export function handOver(live, from, to) {
+    if (live.run?.taskId === from)
+        live.run.taskId = to;
+}`,
 	),
 	patch(
 		"generation.js",

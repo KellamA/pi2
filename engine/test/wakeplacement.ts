@@ -9,7 +9,9 @@ import { ConversationIdle, ReadAfterWrite, ROOT_CONVERSATION_ID, type Submission
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { createModels } from "@earendil-works/pi-ai";
-import { AgentDoc, ConversationBusy, createRegistry, defineTask, GenerationTask, Harness, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { AgentDoc, ConversationBusy, createRegistry, defineTask, defineTool, GenerationTask, Harness, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx, UserEntry } from "@earendil-works/pi-durable";
+import { obj } from "@earendil-works/pi-schema";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Transaction } from "../node_modules/@earendil-works/pi-durable/dist/session/transaction.js";
 import { changes } from "../src/changes.ts";
@@ -849,6 +851,107 @@ function deferred<T>() {
 	return { promise, resolve };
 }
 
+if (process.argv[2] === undefined || process.argv[2] === "Harness run start stamp") {
+	const home = mkdtempSync(join(tmpdir(), "pi2-run-start-"));
+	const path = join(home, "session.sqlite");
+	const faux = fauxProvider({ provider: "run-start-fixture", models: [{ id: "test" }] });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const registry = createRegistry();
+	const extension = { name: "run-start-fixture", tools: [defineTool({
+		name: "hand_off", description: "Continue the run in a new context.", parameters: obj({}), replay: "safe",
+		execute: async () => ({ output: [], control: { handoff: "Continue here." } }),
+	})] };
+	registry.install(extension);
+	const replies = Array.from({ length: 3 }, () => deferred<ReturnType<typeof fauxAssistantMessage>>());
+	faux.setResponses(replies.map(({ promise }) => () => promise));
+	const start = 1_800_000_000_000;
+	let clock = start, placeDelay = 1;
+	const options = { models, registry, now: () => clock, settings: { async placeInput() { clock += placeDelay; } } };
+	const open = async () => Harness.open(await openNodeSqliteStorage(path), options, context);
+	const ownership = { kind: "ownerless" } as const;
+	const model = { provider: "run-start-fixture", modelId: "test" };
+	let h: Harness | undefined;
+	try {
+		const harness = h = await open();
+		const conv = await harness.createConversation({ ownership, agent: { model, extensions: [extension] } }, context);
+		const run = () => harness.snapshot(LiveDoc, conv.id, context).then((live) => live?.run);
+		const draft = { type: "input", content: "Start the run", requestId: "start-stamp" } as const;
+		const rollback = new Error("roll back after startRun staged the stamp");
+		let discarded: TaskId | undefined;
+		await assert.rejects(harness.commit(async (tx) => {
+			const id = await conv.submit(tx, draft);
+			const staged = (await tx.doc(LiveDoc, conv.id)).run!;
+			assert.equal(staged.startedAt, start + 1, "stamp the run in the placing commit, after the placement hook");
+			assert.deepEqual([...staged.inputs], [id]);
+			discarded = staged.taskId;
+			throw rollback;
+		}, context), rollback);
+		assert.equal(await run(), undefined, "the rejected commit left no run or stamp");
+		assert.deepEqual(await harness.commit(async (tx) => [await tx.submissionByRequest(conv.id, draft.requestId), await tx.task(discarded!)], context), [undefined, undefined]);
+
+		const asked = (n: number) => eventually(async () => faux.state.callCount, (count) => count >= n, `the stand-in was not asked for response ${n}`);
+		clock = start + 100;
+		const first = await conv.submit(draft, context);
+		await asked(1);
+		const original = (await run())!;
+		assert.equal(original.startedAt, start + 101, "the retried direct start records the new clock, not the rolled-back stamp");
+		assert.deepEqual(original.inputs, [first.id]);
+
+		const enqueueAt = clock = start + 200;
+		const follow = await conv.submit({ type: "input", content: "Next run", whenBusy: "followUp" }, context);
+		const steer = await conv.submit({ type: "input", content: "Same run", whenBusy: "steer" }, context);
+		for (const item of [follow, steer]) assert.equal((await item.status(context)).status, "queued");
+		assert.deepEqual(await run(), original, "enqueue changes neither the run nor its start stamp");
+
+		clock = start + 300;
+		replies[0]!.resolve(fauxAssistantMessage([fauxToolCall("hand_off", {})], { stopReason: "toolUse" }));
+		await asked(2);
+		const continued = (await run())!;
+		assert.notEqual(continued.taskId, original.taskId, "a successor generation took the run");
+		assert.deepEqual(continued.inputs, [first.id, steer.id], "the post-tools boundary placed the steer in the same run");
+		assert.equal(continued.startedAt, original.startedAt);
+		assert.equal((await follow.status(context)).status, "queued");
+
+		clock = start + 400;
+		placeDelay = 10;
+		replies[1]!.resolve(fauxAssistantMessage("Finished the first run"));
+		await asked(3);
+		const next = (await run())!;
+		assert.equal((await first.status(context)).status, "done");
+		assert.deepEqual(next.inputs, [follow.id]);
+		assert.notEqual(next.taskId, continued.taskId);
+		assert.equal(next.startedAt, start + 410, "the delayed follow-up starts a new run at its own boundary, after placement");
+		assert.notEqual(next.startedAt, enqueueAt);
+		const closing = harness.close(context);
+		replies[2]!.resolve(fauxAssistantMessage("Cut off by restart"));
+		await closing;
+		clock = start + 500;
+		h = await open();
+		assert.deepEqual((await h.snapshot(LiveDoc, conv.id, context))?.run, next, "reopen keeps the admitted run's original stamp");
+
+		// Mirror the direct LiveRun writers: even a real generation and a placed entry do not prove a Harness start.
+		const legacy = await h.createConversation({ ownership }, context);
+		const oldRun = await h.commit(async (tx) => {
+			const entry = await tx.appendEntry(UserEntry, legacy.id, { model: [{ role: "user", content: "Old run", timestamp: start }] });
+			const submission = await tx.createSubmission({ conversationId: legacy.id, type: "input", status: "placed", entry: entry.id });
+			const taskId = await tx.createTask(GenerationTask, {}, { ownership: { kind: "conversation" }, conversationId: legacy.id });
+			const value = { taskId, inputs: [submission.id], turns: 0, first: entry.id };
+			(await tx.doc(LiveDoc, legacy.id)).run = value;
+			return value;
+		}, context);
+		await h.close(context);
+		h = await open();
+		assert.deepEqual((await h.snapshot(LiveDoc, legacy.id, context))?.run, oldRun, "reopening an unstamped run neither migrates it nor infers a stamp");
+		console.log("ok  Harness run start stamp");
+	} finally {
+		const closing = h?.close(context);
+		for (const reply of replies) reply.resolve(fauxAssistantMessage("Fixture done"));
+		try { await closing; }
+		finally { rmSync(home, { recursive: true, force: true }); }
+	}
+}
+
 if (process.argv[2] === undefined || process.argv[2] === "placement live run identity") {
 	const home = mkdtempSync(join(tmpdir(), "pi2-placement-live-run-"));
 	let harness: Harness | undefined;
@@ -866,7 +969,7 @@ if (process.argv[2] === undefined || process.argv[2] === "placement live run ide
 			const submission = () => tx.createSubmission({ conversationId: target, type: "input", status: "queued" });
 			const ids = [await task(), await task(), (await submission()).id, (await submission()).id] as const;
 			const live = await tx.doc(LiveDoc, target);
-			live.run = { taskId: ids[0], inputs: [ids[2], ids[3]], turns: 3 };
+			live.run = { taskId: ids[0], inputs: [ids[2], ids[3]], turns: 3, startedAt: 123 };
 			live.generation = { attempt: 2, retry: { at: 123, error: "private retry text" } };
 			await tx.retireDoc(LiveDoc, missing);
 			return ids;
