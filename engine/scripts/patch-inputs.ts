@@ -60,7 +60,7 @@ function samePlacementRunProof(before, after) {
     #placementRunProofs;
     #placementRunConflict;
     static {
-        withInputPlacement = async (tx, conversationId, now, placeInput, liveDoc) => {
+        withInputPlacement = async (tx, conversationId, now, placeInput, liveDoc, generationKind) => {
             let open = true;
             const assertOpen = () => {
                 if (!open)
@@ -91,7 +91,7 @@ function samePlacementRunProof(before, after) {
                 taskFacts: (id) => lookup(() => {
                     if (!Number.isSafeInteger(id) || id <= 0)
                         throw new TypeError("taskFacts() requires a positive safe-integer task ID");
-                    return tx.#placementTaskFacts(id, assertOpen);
+                    return tx.#placementTaskFacts(id, assertOpen, generationKind);
                 }),
                 liveRunFacts: (id) => lookup(() => {
                     if (!Number.isSafeInteger(id) || id <= 0)
@@ -134,7 +134,7 @@ function samePlacementRunProof(before, after) {
         // A creation has no known id until mint returns; from then through staging there is no await.
         return this.#creatingTasks !== 0 || this.#tasksById.get(id)?.write !== undefined;
     }
-    async #placementTaskFacts(id, assertOpen) {
+    async #placementTaskFacts(id, assertOpen, generationKind) {
         if (this.#overlapsTaskWrite(id))
             return undefined;
         // Only taskKey(id), publication-gated. Never consult the scheduler or the transaction's candidate.
@@ -147,8 +147,9 @@ function samePlacementRunProof(before, after) {
             conversationId: record.conversationId,
             status: record.state.status,
             abortRequested: record.abortRequested,
+            isGeneration: record.kind === generationKind,
         });
-        (this.#placementTaskProofs ??= new Map()).set(id, facts);
+        (this.#placementTaskProofs ??= new Map()).set(id, { facts, generationKind });
         return facts;
     }
     async #placementLiveRunFacts(definition, conversationId, assertOpen) {
@@ -246,11 +247,13 @@ function samePlacementRunProof(before, after) {
         }
     }
     #checkPlacementTaskWrite(record) {
-        const proof = this.#placementTaskProofs?.get(record.id);
-        if (proof === undefined)
+        const evidence = this.#placementTaskProofs?.get(record.id);
+        if (evidence === undefined)
             return;
-        if (proof === null || proof.conversationId !== record.conversationId ||
-            proof.status !== record.state.status || proof.abortRequested !== record.abortRequested) {
+        const { facts, generationKind } = evidence;
+        if (facts === null || facts.conversationId !== record.conversationId ||
+            facts.status !== record.state.status || facts.abortRequested !== record.abortRequested ||
+            facts.isGeneration !== (record.kind === generationKind)) {
             // Remember even a contrary write superseded by a later one. Only settlement rejects the commit.
             this.#placementTaskConflict ??= record.id;
         }
@@ -400,7 +403,10 @@ import { withInputPlacement } from "../session/transaction.js";`,
     const message = { role: "user", content, timestamp: now };`,
 		`export async function appendInput(tx, conversationId, content, entry, now, placeInput) {
     // Patched by pi2 (engine/scripts/patch-inputs.ts): what the host puts in front of this input, in this commit.
-    await (placeInput == null ? undefined : withInputPlacement(tx, conversationId, now, placeInput, (await import("./live.js")).LiveDoc));
+    // Use the built-in definition's kind, not a name supplied by the host or inferred from a phase.
+    await (placeInput == null ? undefined : withInputPlacement(
+        tx, conversationId, now, placeInput, (await import("./live.js")).LiveDoc,
+        (await import("./generation.js")).GenerationTask.definition.name));
     const message = { role: "user", content, timestamp: now };`,
 	),
 	patch(
@@ -571,7 +577,7 @@ export async function settleEndedBoundInputs(tx, conversationId) {
      * Patched by pi2 (engine/scripts/patch-inputs.ts): called in the commit that places an input, before its entry is
      * appended, so the host may append entries in front of it. Ordinary Tx table-read guards still apply.
      * Only during this invocation, conversationExists proves published presence (true) or absence (false).
-     * Only during this invocation, taskFacts proves the four published task fields below or absence (null).
+     * Only during this invocation, taskFacts proves the published task facts below or absence (null).
      * Overlapping same-transaction staging gives undefined (unknown), not an absence proof, for those two lookups.
      * liveRunFacts instead follows the current LiveDoc, including this commit's draft or retirement: null for no
      * document, noRun for a document with no run, undefined if unknown, or the run's identity (not a status read).
@@ -584,6 +590,8 @@ export async function settleEndedBoundInputs(tx, conversationId) {
             conversationId: ConversationId;
             status: TaskState<JsonValue, JsonValue>["status"];
             abortRequested: boolean;
+            /** The stored kind is the Harness's built-in generation kind. Not proof of run ownership or executability. */
+            isGeneration: boolean;
         }> | null | undefined>;
         /** A retained run with no submissions (after its answer) still has a task identity. */
         readonly liveRunFacts: (id: ConversationId) => Promise<Readonly<
