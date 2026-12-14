@@ -20,7 +20,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { CATCH_UP_ROOM, catchUp, formatLegacyTeamNews, NEWS_KEPT, packTeamCatchUp, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamReportsIn, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { Needs, needsIn, personOnlyStateCardsIn, withdrawNeed } from "../src/needs.ts";
+import type { CardOrigin } from "../src/needstree.ts";
+import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
@@ -98,6 +100,240 @@ function step(name: string): void {
 	const crowd = { ...none, working: Array.from({ length: 33 }, (_, n) => ({ chat: n + 1, agent: "W", title: "T", since: at, limitUntil: null })) };
 	assert.match(stateText(crowd), /; and 3 more; sub_chats lists them\.\n/);
 	step("the state block says none for each empty part, and lists whole up to 30 entries");
+}
+
+// ---- Inert state formatting below the top, from already proved rows (15.11)
+
+{
+	const at = (hour: number, minute: number) => new Date(2026, 10, 19, hour, minute).getTime();
+	const prose = "DO NOT SHOW: title, display name, report, question or proposal text";
+	const working = Object.freeze([
+		Object.freeze({ conversation: 14, agent: "a1", since: at(13, 40), limitUntil: null, title: prose, name: prose }),
+		Object.freeze({ conversation: 7, agent: "a-Mixed_2", since: at(13, 50), limitUntil: at(15, 30), error: prose }),
+	]);
+	const reports = Object.freeze([
+		Object.freeze({ conversation: 15, at: at(14, 10), outcome: "failed", text: prose }),
+		Object.freeze({ conversation: 15, at: at(14, 20), outcome: "answered", title: prose }),
+		Object.freeze({ conversation: 5, at: at(14, 25), outcome: "stopped", agent: prose }),
+	] as const satisfies readonly (TeamReportRow & Record<string, unknown>)[]);
+	const under = Object.freeze([
+		Object.freeze({ teamId: "t-123", state: "idle", needs: 1, proposals: 3, name: prose }),
+		Object.freeze({ teamId: "t-001", state: "paused", needs: 0, proposals: 0, text: prose }),
+		Object.freeze({ teamId: "t-012", state: "working", needs: 2, proposals: 1 }),
+		Object.freeze({ teamId: "t-004", state: "waiting", needs: 1, proposals: 0 }),
+	] as const satisfies readonly (CountedTeamUnderRow & Record<string, unknown>)[]);
+
+	assert.equal(formatTeamWorking([]), "Working now: none.");
+	assert.equal(formatTeamReports([]), "Reports not read: none.");
+	assert.equal(formatTeamUnder([]), "Under: none.");
+	assert.equal(formatTeamWorking(working), "Working now: conversation 14 (agent a1), since 13:40; conversation 7 (agent a-Mixed_2), held by a provider limit until 15:30.");
+	assert.equal(formatTeamReports(reports), "Reports not read: sub-chat 15 failed at 14:10; sub-chat 15 answered at 14:20; sub-chat 5 was stopped at 14:25.");
+	assert.equal(formatTeamUnder(under), [
+		"Team t-123: idle; 1 needs the person; 3 proposals waiting.",
+		"Team t-001: paused; 0 need the person; 0 proposals waiting.",
+		"Team t-012: working; 2 need the person; 1 proposal waiting.",
+		"Team t-004: waiting; 1 needs the person; 0 proposals waiting.",
+	].join("\n"));
+
+	const { teamId, state, needs, proposals } = under[0];
+	const incomplete = [
+		{ teamId, state, needs }, { teamId, state, proposals },
+		{ teamId, state: "unknown", needs, proposals },
+		...[null, "0", -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].flatMap((invalid) => [
+			{ teamId, state, needs: invalid, proposals }, { teamId, state, needs, proposals: invalid },
+		]),
+	] as unknown as CountedTeamUnderRow[];
+	assert.equal(formatTeamUnder(incomplete), undefined, "unknown evidence is not an empty part or a row with invented counts");
+	assert.equal(formatTeamUnder([...incomplete, ...under]), formatTeamUnder(under));
+	const noOutcome = { conversation: 2, at: at(14, 10), outcome: prose } as unknown as TeamReportRow;
+	assert.equal(formatTeamReports([noOutcome]), undefined, "an unrecognized outcome is not 'was stopped'");
+	const noLimitEvidence = { conversation: 2, agent: "a2", since: at(14, 10) } as TeamWorkingRow;
+	assert.equal(formatTeamWorking([noLimitEvidence]), undefined, "an unproved limit field is not a proved absence of a limit");
+
+	// Given order is creation order, not id order. Only eligible rows count toward either side of the cap.
+	const ids = Array.from({ length: 33 }, (_, i) => 99 - i);
+	const runs = ids.map((conversation) => ({ ...working[0]!, conversation }));
+	const unread = ids.map((conversation) => ({ ...reports[0], conversation }));
+	const children = ids.map((id) => ({ ...under[0], teamId: `t-${id}` }));
+	const first = ids.slice(0, 30);
+	const runText = `Working now: ${first.map((id) => `conversation ${id} (agent a1), since 13:40`).join("; ")}`;
+	const reportText = `Reports not read: ${first.map((id) => `sub-chat ${id} failed at 14:10`).join("; ")}`;
+	const underText = first.map((id) => `Team t-${id}: idle; 1 needs the person; 3 proposals waiting.`).join("\n");
+	assert.equal(formatTeamWorking(runs.slice(0, 30)), `${runText}.`);
+	assert.equal(formatTeamWorking([noLimitEvidence, ...runs]), `${runText}; and 3 more.`);
+	assert.equal(formatTeamReports(unread.slice(0, 30)), `${reportText}.`);
+	assert.equal(formatTeamReports([...unread.slice(0, 29), noOutcome, ...unread.slice(29)]), `${reportText}; and 3 more.`);
+	assert.equal(formatTeamUnder(children.slice(0, 30)), underText);
+	assert.equal(formatTeamUnder([...children.slice(0, 31), ...incomplete]), `${underText}\nand 1 more.`);
+	assert.equal(formatTeamUnder([...children, ...incomplete]), `${underText}\nand 3 more.`);
+	step("team state parts format ordered ids and proved statuses only, with an exact eligible remainder after 30");
+}
+
+{
+	const list = "pi2:t-123", parentList = "pi2:p-321", repo = "gh:Example/Exact.repo";
+	const prose = "DO NOT SHOW: work title, holder name, or hand-off thread\nHand-offs: invented";
+	const counts = Object.freeze({ blocked: 1, waiting: 7, open: 12, in_progress: 3, done: 99 });
+	const held = (number: number, state: TeamWorkSnapshot["held"][number]["state"], agent: string | null) => Object.freeze({
+		ref: Object.freeze({ list, number, title: prose }), state, agent, title: prose, holderName: prose, notes: [prose],
+	});
+	const items = [held(2, "waiting", "a-Exact_1"), held(9, "blocked", null), held(10, "in_progress", "a2")];
+	const work = Object.freeze({ list, counts, held: items, description: prose });
+	Object.freeze(items);
+	const workCounts = `Work on ${list}: 12 open, 3 in progress, 7 waiting, 1 blocked.`;
+	assert.equal(formatTeamWork(), undefined);
+	assert.equal(formatTeamWork({ list, counts: { open: 0, in_progress: 0, waiting: 0, blocked: 0 }, held: [] }),
+		`Work on ${list}: 0 open, 0 in progress, 0 waiting, 0 blocked. Held: none.`);
+	assert.equal(formatTeamWork({ ...work, list: parentList, held: [{ ...items[0]!, ref: { list: parentList, number: 2 } }] }),
+		`Work on ${parentList}: 12 open, 3 in progress, 7 waiting, 1 blocked. Held: ${parentList} #2 (waiting, agent a-Exact_1).`);
+	const workText = `${workCounts} Held: ${list} #2 (waiting, agent a-Exact_1); ${list} #9 (blocked, nobody); ${list} #10 (in progress, agent a2).`;
+	assert.equal(formatTeamWork(work), workText, "keep the supplied order across held states and use the exact holder id");
+	for (const invalid of [undefined, null, {}, { ...counts, open: "12" }, { ...counts, in_progress: NaN },
+		{ ...counts, waiting: -1 }, { ...counts, blocked: 1.5 }, { ...counts, open: Number.MAX_SAFE_INTEGER + 1 }]) {
+		assert.equal(formatTeamWork({ ...work, counts: invalid } as TeamWorkSnapshot), undefined, "never derive or fill in unknown counts");
+	}
+	for (const invalid of [undefined, "API", `${list}\n`, ` ${list}`, "pi2:API", "gh:example/..", prose]) {
+		assert.equal(formatTeamWork({ ...work, list: invalid } as TeamWorkSnapshot), undefined, "never use an alias or prose as a list id");
+	}
+	assert.equal(formatTeamWork({ list, counts } as unknown as TeamWorkSnapshot), workCounts, "missing held evidence is not a proved empty list");
+	const badHeld = [null, {}, { ...items[0], agent: undefined }, { ...items[0], agent: prose }, { ...items[0], state: "open" },
+		{ ...items[0], ref: { list: parentList, number: 2 } }, { ...items[0], ref: { list, number: 0 } },
+		{ ...items[0], ref: { list, number: "2" } }, { ...items[0], ref: undefined }] as TeamWorkSnapshot["held"];
+	assert.equal(formatTeamWork({ ...work, held: badHeld }), workCounts, "unformattable rows neither become held details nor change the counts");
+	assert.equal(formatTeamWork({ ...work, held: [...badHeld, ...items] }), workText);
+
+	const handoff = (id: string, from = "t-123", to = "t-456", state: TeamHandoffRow["state"] = "open", refs: WorkRef[] = []) => {
+		Object.freeze(refs);
+		return Object.freeze({ id, from, to, state, refs, title: prose, text: prose, thread: [prose] });
+	};
+	const ref = (list: string, number: number) => Object.freeze({ list, number, title: prose, text: prose });
+	const refs = [ref(repo, 2), ref(repo, 10), ref(list, 1)];
+	const outgoing = handoff("h9", "t-123", "t-456", "blocked", refs);
+	const incoming = handoff("h2", "p-321", "t-123");
+	const outText = `h9 from team t-123 to team t-456: blocked (refs: ${repo} #2, ${repo} #10, ${list} #1)`;
+	const inText = "h2 from team p-321 to team t-123: open";
+	assert.equal(formatTeamHandoffs(), undefined);
+	assert.equal(formatTeamHandoffs([]), "Hand-offs: none.");
+	assert.equal(formatTeamHandoffs(Object.freeze([outgoing, incoming])), `Hand-offs: ${outText}; ${inText}.`);
+	const invalidRows = [null, {}, { ...outgoing, id: "h0" }, { ...outgoing, from: prose }, { ...outgoing, to: undefined },
+		{ ...outgoing, to: outgoing.from }, { ...outgoing, state: "done" }, { ...outgoing, id: "h9\n" }] as TeamHandoffRow[];
+	assert.equal(formatTeamHandoffs(invalidRows), undefined, "bad evidence does not say none");
+	const badRefs = [null, {}, ref("Exact.repo", 1), ref(prose, 2), ref(`${list}\n`, 3), ref(repo, 0), ref(repo, 1.5),
+		ref(list, Number.MAX_SAFE_INTEGER + 1)] as WorkRef[];
+	assert.equal(formatTeamHandoffs([...invalidRows, handoff("h9", outgoing.from, outgoing.to, outgoing.state, [...badRefs, ...refs]), incoming]),
+		`Hand-offs: ${outText}; ${inText}.`, "malformed refs cannot substitute a name or prose for a list id or number");
+	for (const noRefs of [undefined, prose, badRefs]) {
+		assert.equal(formatTeamHandoffs([{ ...incoming, refs: noRefs } as TeamHandoffRow]), `Hand-offs: ${inText}.`, "no ref words without proof");
+	}
+
+	const numbers = Array.from({ length: 33 }, (_, n) => 9 + n);
+	const first = numbers.slice(0, 30);
+	const manyHeld = numbers.map((number) => held(number, "waiting", "a1"));
+	const manyHandoffs = numbers.map((number) => handoff(`h${number}`));
+	const manyRefs = numbers.map((number) => ref(list, number));
+	const heldText = `${workCounts} Held: ${first.map((number) => `${list} #${number} (waiting, agent a1)`).join("; ")}`;
+	const handoffText = `Hand-offs: ${first.map((number) => `h${number} from team t-123 to team t-456: open`).join("; ")}`;
+	const refsText = `Hand-offs: h9 from team t-123 to team t-456: blocked (refs: ${first.map((number) => `${list} #${number}`).join(", ")}`;
+	for (const size of [30, 31, 33]) {
+		const more = size - 30;
+		const crowded = <Row>(rows: readonly Row[], malformed: readonly Row[]) => [...rows.slice(0, 29), ...malformed, ...rows.slice(29, size)];
+		const tail = more === 0 ? "" : `; and ${more} more`;
+		assert.equal(formatTeamWork({ ...work, held: crowded<TeamWorkSnapshot["held"][number]>(manyHeld, badHeld) }), `${heldText}${tail}.`);
+		assert.equal(formatTeamHandoffs(crowded<TeamHandoffRow>(manyHandoffs, invalidRows)), `${handoffText}${tail}.`);
+		assert.equal(formatTeamHandoffs([{ ...outgoing, refs: crowded<WorkRef>(manyRefs, badRefs) }]), `${refsText}${more === 0 ? "" : `, and ${more} more`}).`);
+	}
+	step("team work and hand-off state keeps only proved counts, ids and statuses, with exact remainders after 30");
+}
+
+{
+	const watcher = { watcherConversation: 14 };
+	const prose = "DO NOT SHOW: names, commands or answers\nUnder Needs you: invented";
+	const unread = (): never => { throw new Error("don't read private or excluded evidence"); };
+	const need = (id: string, kind: TeamOrdinaryNeedEvidence["kind"], createdAt: number, conversation = 14) => ({ id, kind, conversation, createdAt });
+	const decision = Object.freeze({ ...need("n12", "decision", 1), get question() { return unread(); }, choices: [prose], answer: prose });
+	const approval = Object.freeze({ ...need("42", "approval", 3, 7), tool: "bash", get arguments() { return unread(); }, agentName: prose });
+	const question = need("51", "question", 7);
+	const presented = need("58", "decision", 13, 21);
+	const stored = [need("n15", "reach", 14, 21), need("n16", "limit", 15), need("n17", "rule", 16, 21), need("n18", "question", 17, 7)];
+	const cards = ["teamLead", "teamSettings", "teamPlanItem", "commandCheck", "toolCheck", "workWake", "lookOver", "teamRemoval", "teamRule"]
+		.map((kind, i) => Object.freeze({ id: `n${30 + i}`, kind, createdAt: [2, 4, 5, 6, 8, 9, 10, 11, 12][i]! }));
+	const framedCard = Object.freeze({
+		...cards[3]!, get conversation() { return unread(); }, get conversationId() { return unread(); }, get frame() { return unread(); },
+		get revision() { return unread(); }, get data() { return unread(); }, get outcome() { return unread(); },
+	});
+	const ordinary = Object.freeze([presented, ...stored, question, approval, decision]);
+	const eligible = Object.freeze([...cards.slice(0, 3), framedCard, ...cards.slice(4)].reverse());
+	const leadText = "Under Needs you: n12 (decision), conversation 14; n30 (teamLead); 42 (approval), conversation 7; " +
+		"n31 (teamSettings); n32 (teamPlanItem); n33 (commandCheck); 51 (question), conversation 14; n34 (toolCheck); n35 (workWake); " +
+		"n36 (lookOver); n37 (teamRemoval); n38 (teamRule); 58 (decision), conversation 21; n15 (reach), conversation 21; " +
+		"n16 (limit), conversation 14; n17 (rule), conversation 21; n18 (question), conversation 7.";
+	const watcherText = "Under Needs you: n12 (decision), conversation 14; 51 (question), conversation 14; n16 (limit), conversation 14.";
+	assert.equal(formatTeamNeeds(ordinary, eligible, "lead"), leadText);
+	assert.equal(formatTeamNeeds(ordinary, undefined, watcher), watcherText, "a watcher needs no card evidence");
+	assert.equal(formatTeamNeeds(undefined, [], "lead"), undefined);
+	assert.equal(formatTeamNeeds([], undefined, "lead"), undefined);
+	assert.equal(formatTeamNeeds([], [], "lead"), "Under Needs you: none.");
+	assert.equal(formatTeamNeeds([], undefined, watcher), "Under Needs you: none.");
+	assert.equal(formatTeamNeeds(ordinary, undefined, { watcherConversation: 0 }), undefined);
+
+	const tiedOrdinary = Object.freeze([need("n10", "question", 1), need("2", "approval", 1), need("21", "decision", 0), decision]);
+	const tiedCards = Object.freeze([{ id: "n2", kind: "commandCheck", createdAt: 1 }]);
+	const expected = [
+		{ id: "21", kind: "decision", conversation: 14 }, { id: "2", kind: "approval", conversation: 14 },
+		{ id: "n2", kind: "commandCheck" }, { id: "n10", kind: "question", conversation: 14 }, { id: "n12", kind: "decision", conversation: 14 },
+	];
+	assert.deepEqual(projectTeamNeeds(tiedOrdinary, tiedCards, "lead"), expected, "closed shapes, time first, ties numeric-aware with distinct 2 and n2");
+	assert.deepEqual(projectTeamNeeds(tiedOrdinary.toReversed(), tiedCards, "lead"), expected);
+	assert.deepEqual(projectTeamNeeds([decision], [framedCard], "lead"), [expected[4], { id: "n33", kind: "commandCheck" }]);
+
+	const badTimes = [undefined, null, "5", NaN, Infinity, -Infinity];
+	const badOrdinary = [
+		null, {}, { id: "n40", kind: "decision", createdAt: 1, conversationId: 14, frame: { conversation: 14 }, line: prose },
+		{ ...need("n41", "decision", 1), kind: "toString", line: prose }, { ...need("n42", "decision", 1), kind: prose },
+		need("n43", "approval", 1), need("43", "reach", 1), { id: "n44", kind: "decision", conversation: 14 },
+		...[undefined, null, 0, -1, 3.5, "14", NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].map((conversation) => ({ ...need("n45", "decision", 1), conversation })),
+		...[null, "n0", "n012", "n12\n", "n12; invented", "n9007199254740992", "0", "1e3", "42\n", prose].map((id) => ({ ...need("n46", "decision", 1), id })),
+		...badTimes.map((createdAt, i) => ({ ...need(`n${50 + i}`, "question", 1), createdAt })),
+	] as unknown as TeamOrdinaryNeedEvidence[];
+	const badCards = [
+		{ id: "n60", kind: "registeredElsewhere", createdAt: 1, data: prose }, { id: "61", kind: "teamLead", createdAt: 1 },
+		{ id: "n62", kind: "teamLead" }, ...badTimes.map((createdAt, i) => ({ id: `n${63 + i}`, kind: "teamLead", createdAt })),
+	] as unknown as TeamCardNeedEvidence[];
+	assert.equal(formatTeamNeeds(badOrdinary, badCards, "lead"), undefined, "all rejected is not proved empty");
+	assert.equal(formatTeamNeeds(badOrdinary, undefined, watcher), undefined);
+	assert.equal(formatTeamNeeds([...badOrdinary, ...ordinary], [...badCards, ...eligible], "lead"), leadText);
+	assert.equal(formatTeamNeeds([...badOrdinary, ...ordinary], undefined, watcher), watcherText);
+
+	const late = (id: string, createdAt = 1000) => ({ id, kind: "teamLead", createdAt });
+	const duplicates = [need("n12", "question", 1000), need("n12", "decision", 1001), need("n33", "reach", 1002)];
+	const unique = projectTeamNeeds([...ordinary, ...duplicates], [...eligible, late("n30"), late("n31", NaN)], "lead");
+	assert.deepEqual(unique?.map(({ id }) => id), ["42", "n32", "51", "n34", "n35", "n36", "n37", "n38", "58", "n15", "n16", "n17", "n18"],
+		"reject every copy within either source and across sources, even with one bad timestamp");
+	assert.equal(formatTeamNeeds([decision], [late("n12")], "lead"), undefined);
+
+	const hiddenOrdinary = Object.freeze({ kind: "question", conversation: 7, get id() { return unread(); }, get createdAt() { return unread(); } } as const);
+	const hiddenCard = Object.freeze({ kind: "teamLead", get id() { return unread(); }, get createdAt() { return unread(); } });
+	const elsewhere = need("n12", "question", 0, 7);
+	const mixedWatcher = [...ordinary, elsewhere, hiddenOrdinary, framedCard as unknown as TeamOrdinaryNeedEvidence];
+	assert.equal(formatTeamNeeds(mixedWatcher, [hiddenCard, late("n12")], watcher), watcherText, "exclude private rows before reading their IDs/order or looking for duplicates");
+	assert.equal(formatTeamNeeds([elsewhere, hiddenOrdinary], [hiddenCard], watcher), "Under Needs you: none.");
+	assert.equal(formatTeamNeeds([decision, ...duplicates], undefined, watcher), "Under Needs you: n33 (reach), conversation 14.");
+
+	const many = Array.from({ length: 33 }, (_, i) => need(`n${100 - i}`, "question", 2 * i + 1));
+	const manyCards = Array.from({ length: 33 }, (_, i) => late(`n${200 - i}`, 2 * i));
+	const part = (lines: string[]) => `Under Needs you: ${lines.slice(0, 30).join("; ")}${lines.length > 30 ? `; and ${lines.length - 30} more` : ""}.`;
+	const ordinaryLine = ({ id }: TeamOrdinaryNeedEvidence) => `${id} (question), conversation 14`;
+	for (const [needsCount, cardsCount] of [[14, 15], [15, 15], [15, 16], [33, 33]] as const) {
+		const needs = many.slice(0, needsCount);
+		const visibleCards = manyCards.slice(0, cardsCount);
+		const lines = visibleCards.flatMap(({ id }, i) => i < needsCount ? [`${id} (teamLead)`, ordinaryLine(needs[i]!)] : [`${id} (teamLead)`]);
+		const crowded = [...needs.toReversed(), ...badOrdinary];
+		assert.equal(formatTeamNeeds(crowded, visibleCards.toReversed(), "lead"), part(lines));
+		assert.equal(formatTeamNeeds([...crowded, approval], visibleCards, watcher), part(needs.map(ordinaryLine)), "a watcher has its own cap and remainder");
+	}
+	assert.equal(formatTeamNeeds([...many, need("n100", "question", 1000)], manyCards, "lead"),
+		part(manyCards.flatMap(({ id }, i) => i === 0 ? [`${id} (teamLead)`] : [`${id} (teamLead)`, ordinaryLine(many[i]!)])),
+		"a duplicate beyond the joint cut still disqualifies the early row and neither copy counts");
+	step("team Needs you state jointly orders uncut proved rows, projects closed shapes, and caps only unambiguous visible needs");
 }
 
 // ---- Inert catch-up packing below the top, from already rendered rows (15.11)
@@ -308,6 +544,111 @@ wireWatcher(async (id, tx) => {
 	assert.ok(tx);
 	return readWatcherEvidence ? (await tx.doc(WatcherEvidence)).watcher : watcher === id;
 });
+
+await withWakeStore(async ({ commit, preview, restart }) => {
+	const ids = await commit(projectIn);
+	const { root, current, earlier, other } = ids;
+	await commit(async (tx) => {
+		await teamIn(tx, ids);
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+	});
+	await preview();
+
+	const at = 1_789_000_123_456;
+	// Ordinary scope and order evidence are supplied by the fixture, not read from Inbox or Needs here.
+	const approval = { id: "42", kind: "approval", conversation: current } as const;
+	const boundary = { id: "n901", kind: "decision", conversation: other } as const;
+	const late = { id: "n902", kind: "question", conversation: current } as const;
+	const ordinary: readonly TeamOrdinaryNeedEvidence[] = [
+		{ ...late, createdAt: at + 65 }, { ...boundary, createdAt: at + 59 }, { ...approval, createdAt: at },
+	];
+	const checkIn = async (tx: Tx, want: readonly TeamNeedRow[], more: number) => {
+		const cards = await personOnlyStateCardsIn(tx, current);
+		assert.deepEqual(projectTeamNeeds(ordinary, cards, "lead"), want, "only closed rows, in joint order before the cut");
+		const shown = want.slice(0, 30).map(({ id, kind, conversation }) =>
+			conversation === undefined ? `${id} (${kind})` : `${id} (${kind}), conversation ${conversation}`);
+		assert.equal(formatTeamNeeds(ordinary, cards, "lead"), `Under Needs you: ${shown.join("; ")}${more ? `; and ${more} more` : ""}.`);
+	};
+	await commit(async (tx) => {
+		const absent = await personOnlyStateCardsIn(tx, current);
+		assert.deepEqual(absent, [], "a proved lead with no Needs document has no cards");
+		assert.equal(formatTeamNeeds([], absent, "lead"), "Under Needs you: none.");
+		await checkIn(tx, [approval, boundary, late], 0);
+		assert.equal(await tx.hasDoc(Needs), false, "reading the absent store did not create it");
+		const unknown = await personOnlyStateCardsIn(tx, earlier);
+		assert.equal(unknown, undefined, "the earlier lead is not a proved recipient");
+		assert.equal(formatTeamNeeds([], unknown, "lead"), undefined, "unknown is not none");
+	});
+
+	// Seed retained cards and their private origins without registering or activating a card owner. The display
+	// conversation and payload deliberately disagree with the origin; neither is evidence or part of the result.
+	const childOrigin: CardOrigin = { projectId, team: otherTeam, by: { person: true } };
+	const seed = async (tx: Tx, kind: string, createdAt: number, origin?: CardOrigin) => {
+		const doc = await needsIn(tx);
+		const id = `n${doc.next++}`;
+		const record = { id, kind, projectId, conversationId: root, callId: null, createdAt, data: { text: "Private card words", team } } as never;
+		if (doc.registeredItems === undefined) doc.registeredItems = { [id]: record };
+		else doc.registeredItems[id] = record;
+		if (origin !== undefined) {
+			if (doc.origins === undefined) doc.origins = { [id]: { card: origin } };
+			else doc.origins[id] = { card: origin };
+		}
+		return { id, kind };
+	};
+	const { bulk, first } = await commit(async (tx) => {
+		const bulk = [];
+		for (let i = 0; i < 30; i++) bulk.push(await seed(tx, "teamSettings", at + 4 + 2 * i, childOrigin));
+		const first = await seed(tx, "teamLead", at, childOrigin);
+		return { bulk, first };
+	});
+	// The approval ties with the late-inserted card. The next ordinary decision is just outside the combined cap.
+	const want = [approval, first, ...bulk.slice(0, 28), boundary, ...bulk.slice(28), late];
+	await commit((tx) => checkIn(tx, want, 4));
+	await commit(async (tx) => {
+		for (let i = 0; i < 30; i++) await seed(tx, "teamRule", at - 100 + i, { ...childOrigin, team });
+		await seed(tx, "teamLead", at - 3, { ...childOrigin, by: { agentId: lead, conversationId: current } });
+		await seed(tx, "teamSettings", at - 2);
+		await checkIn(tx, want, 4);
+	});
+	await commit((tx) => checkIn(tx, want, 4));
+
+	const receiver = { watcherConversation: current };
+	const watcherText = `Under Needs you: 42 (approval), conversation ${current}; n902 (question), conversation ${current}.`;
+	await commit(async (tx) => {
+		const cards = await personOnlyStateCardsIn(tx, current);
+		assert.equal(formatTeamNeeds(ordinary, cards, receiver), watcherText, "no card or other conversation affects watcher order or count");
+		try {
+			watcher = team;
+			const unknown = await personOnlyStateCardsIn(tx, current);
+			assert.equal(unknown, undefined, "the real card read cannot prove a watcher");
+			assert.equal(formatTeamNeeds(ordinary, unknown, receiver), watcherText, "the watcher's own ordinary rows need no card proof");
+		} finally { watcher = undefined; }
+	});
+
+	const withoutFirst = [approval, ...want.slice(2)];
+	const withdrawIn = async (tx: Tx) => {
+		assert.equal((await withdrawNeed(tx, first.id))?.id, first.id);
+		await checkIn(tx, withoutFirst, 3); // The ordinary decision now makes the cut in the same transaction.
+	};
+	await assert.rejects(commit(async (tx) => {
+		await withdrawIn(tx);
+		throw new Error("roll back withdrawal");
+	}), { message: "roll back withdrawal" });
+	await commit((tx) => checkIn(tx, want, 4));
+	await assert.rejects(commit(async (tx) => {
+		(await needsIn(tx)).registeredItems = "damaged" as never;
+		const unknown = await personOnlyStateCardsIn(tx, current);
+		assert.equal(unknown, undefined, "the store is unreadable even for the proved lead");
+		assert.equal(projectTeamNeeds(ordinary, unknown, "lead"), undefined);
+		assert.equal(formatTeamNeeds(ordinary, unknown, "lead"), undefined, "no ordinary-only result from incomplete evidence");
+		assert.equal(formatTeamNeeds([], unknown, "lead"), undefined, "no false empty part either");
+		throw new Error("roll back damage");
+	}), { message: "roll back damage" });
+	await commit(withdrawIn);
+	await restart();
+	await commit((tx) => checkIn(tx, withoutFirst, 3));
+});
+step("SQLite card evidence joins ordinary Needs you before one cap, hiding private rows and following committed withdrawals");
 
 {
 	const cid = (id: number) => id as unknown as ConversationId;

@@ -37,7 +37,8 @@ import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unknownTeamWords } from "./devices.ts";
 import { limitOf } from "./limitwait.ts";
-import { needItems } from "./needs.ts";
+import { type NeedItem, needItems } from "./needs.ts";
+import { PERSON_ONLY_KINDS, type PersonOnlyCardRow } from "./needstree.ts";
 import {
 	allProjects,
 	inProject,
@@ -374,6 +375,188 @@ export function stateText(snapshot: StateSnapshot): string {
 		`Work: ${work}`,
 		...snapshot.messages,
 	].join("\n");
+}
+
+// ---- State words below the top (15.11)
+
+export type TeamOrdinaryNeedRow = Pick<NeedItem, "id" | "kind"> & { conversation: number };
+export type TeamNeedRow = TeamOrdinaryNeedRow | (PersonOnlyCardRow & { conversation?: never });
+export type TeamOrdinaryNeedEvidence = TeamOrdinaryNeedRow & { createdAt: number };
+export type TeamCardNeedEvidence = PersonOnlyCardRow & { createdAt: number };
+type TeamNeedReceiver = "lead" | Readonly<{ watcherConversation: number }>;
+
+/** A direct child status with both counts already proved for this receiver; a status read alone is not enough. */
+export type CountedTeamUnderRow = TeamUnderRow & { needs: number; proposals: number };
+
+const teamStateToken = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]+$/u.test(id);
+const teamStateClockTime = (at: unknown): at is number => stateTime(at) && Number.isFinite(new Date(at).getTime());
+
+/** Callers prove the scope and supply the whole list in order. Missing fields never become text or count toward the cap. */
+function teamStateLines<Row>(rows: readonly Readonly<Row>[], line: (row: Readonly<Row>) => string | undefined): string[] {
+	const shown: string[] = [];
+	let more = 0;
+	for (const row of rows) {
+		const text = line(row);
+		if (text === undefined) continue;
+		if (shown.length < LISTED) shown.push(text);
+		else more++;
+	}
+	if (more > 0) shown.push(`and ${more} more`);
+	return shown;
+}
+
+function teamStatePart<Row>(
+	rows: readonly Readonly<Row>[], label: string, line: (row: Readonly<Row>) => string | undefined, layout: "inline" | "lines" = "inline",
+): string | undefined {
+	if (rows.length === 0) return `${label}: none.`;
+	const shown = teamStateLines(rows, line);
+	// Do not turn wholly incomplete evidence into a claim that the part is empty.
+	if (shown.length === 0) return;
+	return layout === "inline" ? `${label}: ${shown.join("; ")}.` : `${shown.join(".\n")}.`;
+}
+
+export function formatTeamWorking(rows: readonly Readonly<TeamWorkingRow>[]): string | undefined {
+	return teamStatePart(rows, "Working now", ({ conversation, agent, since, limitUntil }) => {
+		if (!stateTime(conversation) || conversation === 0 || !teamStateToken(agent) || !teamStateClockTime(since) ||
+			(limitUntil !== null && !teamStateClockTime(limitUntil))) return;
+		const status = limitUntil === null ? `since ${clock(since)}` : `held by a provider limit until ${clock(limitUntil)}`;
+		return `conversation ${conversation} (agent ${agent}), ${status}`;
+	});
+}
+
+const ordinaryTeamNeedKinds = new Set<string>(["approval", "question", "decision", "reach", "rule", "limit"] satisfies NeedItem["kind"][]);
+const isOrdinaryTeamNeedKind = (kind: unknown): kind is NeedItem["kind"] => typeof kind === "string" && ordinaryTeamNeedKinds.has(kind);
+
+/** The caller proves scope, card eligibility and creation times, and supplies both lists uncut. A watcher needs no card list.
+ * Missing or wholly rejected evidence is not a proved empty part. Neither order evidence nor a card frame goes into a row. */
+export function projectTeamNeeds(
+	ordinary: readonly Readonly<TeamOrdinaryNeedEvidence>[] | undefined,
+	cards: readonly Readonly<TeamCardNeedEvidence>[] | undefined,
+	receiver: TeamNeedReceiver,
+): TeamNeedRow[] | undefined {
+	if (!Array.isArray(ordinary)) return;
+	const watcher = receiver !== "lead";
+	const own = watcher ? stateRecord(receiver)?.watcherConversation : undefined;
+	if (watcher && (!stateTime(own) || own === 0)) return;
+
+	const byId = new Map<string, { createdAt: number; row: TeamNeedRow } | undefined>();
+	let sawRow = false;
+	const collect = (values: readonly unknown[], card: boolean) => {
+		for (const value of values) {
+			const row = stateRecord(value);
+			const kind = row?.kind;
+			const ordinaryKind = isOrdinaryTeamNeedKind(kind);
+			const conversation = !card && ordinaryKind ? row?.conversation : undefined;
+			// Hidden rows cannot contribute even a duplicate ID or a remainder to the watcher's part.
+			if (watcher && (!ordinaryKind || conversation !== own)) continue;
+			sawRow = true;
+			const id = row?.id;
+			if (typeof id !== "string" || !/^n?[1-9][0-9]{0,15}$/u.test(id)) continue;
+			const stored = id.startsWith("n");
+			if (!Number.isSafeInteger(Number(stored ? id.slice(1) : id))) continue;
+			// Reserve the exact ID even if this row cannot be projected. A second match rules out every copy.
+			const duplicate = byId.has(id);
+			byId.set(id, undefined);
+			if (duplicate) continue;
+			let projected: TeamNeedRow;
+			if (card) {
+				if (!stored || typeof kind !== "string" || !PERSON_ONLY_KINDS.has(kind)) continue;
+				projected = { id, kind };
+			} else {
+				if (!ordinaryKind || !stateTime(conversation) || conversation === 0) continue;
+				// Inbox tasks, including blocking present decisions, have numeric IDs rather than stored n-numbers.
+				if (kind === "approval" ? stored : !stored && kind !== "question" && kind !== "decision") continue;
+				projected = { id, kind, conversation };
+			}
+			const createdAt = row?.createdAt;
+			if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) continue;
+			byId.set(id, { createdAt, row: projected });
+		}
+	};
+	if (!watcher) {
+		if (!Array.isArray(cards)) return;
+		collect(cards, true);
+	}
+	collect(ordinary, false);
+	const ordered = [...byId.values()].filter((entry) => entry !== undefined);
+	if (ordered.length === 0 && sawRow) return;
+	// Match needs.ts's oldestFirst before any shared cap is applied.
+	return ordered.sort((a, b) => a.createdAt - b.createdAt || a.row.id.localeCompare(b.row.id, "en", { numeric: true })).map(({ row }) => row);
+}
+
+export function formatTeamNeeds(
+	ordinary: readonly Readonly<TeamOrdinaryNeedEvidence>[] | undefined,
+	cards: readonly Readonly<TeamCardNeedEvidence>[] | undefined,
+	receiver: TeamNeedReceiver,
+): string | undefined {
+	const rows = projectTeamNeeds(ordinary, cards, receiver);
+	if (rows === undefined) return;
+	return teamStatePart<TeamNeedRow>(rows, "Under Needs you", ({ id, kind, conversation }) =>
+		conversation === undefined ? `${id} (${kind})` : `${id} (${kind}), conversation ${conversation}`);
+}
+
+export function formatTeamReports(rows: readonly Readonly<TeamReportRow>[]): string | undefined {
+	return teamStatePart(rows, "Reports not read", ({ conversation, at, outcome }) => {
+		if (!stateTime(conversation) || conversation === 0 || !teamStateClockTime(at) ||
+			(outcome !== "answered" && outcome !== "failed" && outcome !== "stopped")) return;
+		return `sub-chat ${conversation} ${outcomeWords(outcome)} at ${clock(at)}`;
+	});
+}
+
+export function formatTeamUnder(rows: readonly Readonly<CountedTeamUnderRow>[]): string | undefined {
+	return teamStatePart(rows, "Under", ({ teamId, state, needs, proposals }) => {
+		if (!teamStateToken(teamId) || (state !== "working" && state !== "idle" && state !== "paused" && state !== "waiting") ||
+			!stateTime(needs) || !stateTime(proposals)) return;
+		return `Team ${teamId}: ${state}; ${needs} ${needs === 1 ? "needs" : "need"} the person; ${proposals} ${proposals === 1 ? "proposal" : "proposals"} waiting`;
+	}, "lines");
+}
+
+const teamStatePlaceId = (id: unknown): id is string => typeof id === "string" && /^[pt]-[A-Za-z0-9_-]+$/u.test(id);
+const teamStateListId = (id: unknown): id is string => typeof id === "string" && (
+	/^pi2:[pt]-[A-Za-z0-9_-]+$/u.test(id) ||
+	/^gh:(?=[A-Za-z0-9-]{1,39}\/)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/u.test(id)
+);
+
+function teamStateRef(value: unknown, list?: string): string | undefined {
+	const ref = stateRecord(value);
+	if (!teamStateListId(ref?.list) || (list !== undefined && ref.list !== list) || !stateTime(ref.number) || ref.number === 0) return;
+	return `${ref.list} #${ref.number}`;
+}
+
+/** Proved counts belong to the exact effective list, not to the (possibly incomplete) rows we can print. */
+export function formatTeamWork(snapshot?: Readonly<TeamWorkSnapshot>): string | undefined {
+	if (!teamStateListId(snapshot?.list)) return;
+	const { list, held } = snapshot;
+	const counts = stateRecord(snapshot.counts);
+	if (counts === undefined) return;
+	const { open, in_progress: inProgress, waiting, blocked } = counts;
+	if (!stateTime(open) || !stateTime(inProgress) || !stateTime(waiting) || !stateTime(blocked)) return;
+	const heading = `Work on ${list}: ${open} open, ${inProgress} in progress, ${waiting} waiting, ${blocked} blocked.`;
+	const details = Array.isArray(held) ? teamStatePart(held, "Held", (value) => {
+		const item = stateRecord(value);
+		if (item === undefined) return;
+		const { state, agent } = item;
+		if ((state !== "in_progress" && state !== "waiting" && state !== "blocked") || (agent !== null && !teamStateToken(agent))) return;
+		const ref = teamStateRef(item.ref, list);
+		if (ref === undefined) return;
+		return `${ref} (${state === "in_progress" ? "in progress" : state}, ${agent === null ? "nobody" : `agent ${agent}`})`;
+	}) : undefined;
+	return details === undefined ? heading : `${heading} ${details}`;
+}
+
+/** Only status and already proved refs, never the title or words of the thread. */
+export function formatTeamHandoffs(rows?: readonly Readonly<TeamHandoffRow>[]): string | undefined {
+	if (!Array.isArray(rows)) return;
+	return teamStatePart(rows, "Hand-offs", (value) => {
+		const row = stateRecord(value);
+		if (row === undefined) return;
+		const { id, from, to, state, refs } = row;
+		if (typeof id !== "string" || !/^h[1-9][0-9]{0,14}$/u.test(id) || !teamStatePlaceId(from) || !teamStatePlaceId(to) ||
+			from === to || (state !== "open" && state !== "blocked")) return;
+		const shown = Array.isArray(refs) ? teamStateLines(refs, (ref) => teamStateRef(ref)) : [];
+		const suffix = shown.length === 0 ? "" : ` (refs: ${shown.join(", ")})`;
+		return `${id} from team ${from} to team ${to}: ${state}${suffix}`;
+	});
 }
 
 // ---- The state, from the documents
