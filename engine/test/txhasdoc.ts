@@ -3,7 +3,9 @@
 // anything, and without reading the task: presence, not the task's liveness. A real SQLite session in a temporary
 // folder, its storage wrapped only to count the ids it mints, the commits it stores, the documents it looks for and the
 // tasks it reads, and to hold a commit in flight so that a later commit's lookup meets an earlier one admitted to the
-// group and not yet published. No harness, engine, model or socket; the tasks are records no scheduler runs.
+// group and not yet published. No harness, engine, model or socket; the tasks are records no scheduler runs. Then
+// `tx.existingDoc()` (#1377), which takes the same arguments and answers with the draft `doc()` gives, only for one that
+// exists, without creating, retiring or migrating anything.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,8 +21,8 @@ function step(name: string): void {
 }
 
 type Same<A, B> = (<X>() => X extends A ? 1 : 2) extends (<X>() => X extends B ? 1 : 2) ? true : false;
-const declared: [Same<Transaction["hasDoc"], Tx["hasDoc"]>, Same<ReturnType<Tx["hasDoc"]>, Promise<boolean>>] = [true, true];
-assert.deepEqual(declared, [true, true]);
+const declared: [Same<Transaction["hasDoc"], Tx["hasDoc"]>, Same<ReturnType<Tx["hasDoc"]>, Promise<boolean>>, Same<Transaction["existingDoc"], Tx["existingDoc"]>] = [true, true, true];
+assert.deepEqual(declared, [true, true, true]);
 
 const home = mkdtempSync(join(tmpdir(), "pi2-txhasdoc-"));
 const counts = { minted: 0, stored: 0, found: 0, tasks: 0 };
@@ -441,6 +443,229 @@ try {
 	assert.equal(await taskValue(ofA, taskA), 11);
 	assert.equal(await taskValue(taskMissing, taskA), undefined);
 	step("a task singleton's lookup is tracked: refused once settled, and one left behind fails its commit");
+
+	// ==== tx.existingDoc() (#1377): the draft doc() gives, only for a singleton that exists
+
+	const untouched = (from: typeof before, what: string) =>
+		assert.deepEqual([counts.minted, counts.stored, counts.tasks], [from.minted, from.stored, from.tasks], `${what}: no id minted, commit stored or task read`);
+	const existingMissing = singleton();
+	before = counted();
+	assert.deepEqual(await commit(async (tx) => [await tx.existingDoc(existingMissing), await tx.existingDoc(existingMissing), await tx.existingDoc(taskMissing, taskA)]), [undefined, undefined, undefined]);
+	untouched(before, "misses");
+	assert.equal(await valueOf(existingMissing), undefined, "nothing was created");
+
+	for (const temperature of ["warm", "cold"] as const) {
+		const token = await stored(20);
+		if (temperature === "cold") await reopen();
+		before = counted();
+		assert.deepEqual(await commit(async (tx) => {
+			const draft = await tx.existingDoc(token);
+			return [draft?.value, draft === await tx.doc(token), draft === await tx.existingDoc(token), await tx.hasDoc(token)];
+		}), [20, true, true, true], `the stored value, as the same draft doc() gives (${temperature})`);
+		untouched(before, `a read alone (${temperature})`);
+		if (temperature === "cold") assert.equal(counts.found, before.found + 1, "one lookup in Storage");
+		await commit(async (tx) => { (await tx.existingDoc(token))!.value = 21; });
+		assert.equal(counts.stored, before.stored + 1, `a change through it is stored (${temperature})`);
+		assert.equal(counts.minted, before.minted);
+		assert.equal(await valueOf(token), 21);
+	}
+	assert.deepEqual(await commit(async (tx) => [(await tx.existingDoc(ofA, taskA))?.value, await tx.existingDoc(ofA, taskB)]), [11, undefined], "a task singleton of exactly its task");
+	step("existingDoc: undefined for a miss, the live draft for a stored singleton, warm or cold, writing nothing for a read");
+
+	// ---- Another stored version is refused before it is migrated
+
+	let migrations = 0;
+	const versioned = (version: number) => defineDoc<{ value: number }>({ kind: "test.existingVersioned", scope: "session", version, initial: () => ({ value: 0 }),
+		migrate: (value) => (migrations++, { value: (value.value as number) * 10 }), checkpointWhen: () => true });
+	const [v1, v2] = [versioned(1), versioned(2)];
+	await commit(async (tx) => { (await tx.doc(v1)).value = 3; });
+	const olderStored = /is at version 1, not 2: Tx\.existingDoc\(\) does not migrate it/;
+	for (const temperature of ["cold", "warm"] as const) {
+		await reopen();
+		if (temperature === "warm") assert.equal(await session.snapshot(v2, context).then((value) => value?.value), 30, "a snapshot caches the migrated value");
+		const migrated = migrations;
+		before = counted();
+		assert.equal(await commit(async (tx) => {
+			await assert.rejects(tx.existingDoc(v2), olderStored);
+			return tx.hasDoc(v2);
+		}), true, `the commit goes on after the refusal it caught (${temperature})`);
+		untouched(before, `refused (${temperature})`);
+		assert.equal(migrations, migrated, `nothing migrated (${temperature})`);
+		assert.equal((await session.snapshot(v1, context))?.value, 3, `still stored at version 1 (${temperature})`);
+	}
+	assert.equal((await commit(async (tx) => (await tx.existingDoc(v1))?.value)), 3, "its own version opens");
+	await commit(async (tx) => { await tx.doc(v2); }); // doc() migrates, and stores the migration
+	await reopen();
+	before = counted();
+	await commit(async (tx) => {
+		await assert.rejects(tx.existingDoc(v1), /is at version 2, not 1: Tx\.existingDoc\(\) does not migrate it/);
+		assert.equal((await tx.existingDoc(v2))?.value, 30);
+	});
+	untouched(before, "a newer stored version");
+	step("existingDoc refuses a singleton stored at another version, warm or cold, before migrating or writing it");
+
+	// ---- What the transaction stages wins, and an acquisition's failure is its own
+
+	const staged = singleton();
+	before = counted();
+	assert.deepEqual(await commit(async (tx) => {
+		const lookups = [tx.existingDoc(staged), tx.existingDoc(staged)];
+		const draft = tx.doc(staged);
+		const found = await Promise.all(lookups);
+		const opened = await draft;
+		opened.value = 22;
+		return [found[0] === opened, found[1] === opened, await tx.existingDoc(staged) === opened];
+	}), [true, true, true], "lookups under way when a write was staged follow it to its draft");
+	assert.equal(counts.minted, before.minted + 1, "the write's id only");
+	assert.equal(await valueOf(staged), 22);
+
+	const concurrent = await stored(23);
+	await reopen();
+	before = counted();
+	assert.deepEqual(await commit(async (tx) => {
+		const [first, second] = await Promise.all([tx.existingDoc(concurrent), tx.existingDoc(concurrent)]);
+		return [first?.value, first === second, first === await tx.doc(concurrent)];
+	}), [23, true, true], "two lookups at once open one draft");
+	untouched(before, "opened twice and left unchanged");
+	await reopen();
+	assert.deepEqual(await commit(async (tx) => {
+		const lookup = tx.existingDoc(concurrent);
+		const draft = await tx.doc(concurrent);
+		draft.value = 33;
+		return [await lookup === draft, await tx.existingDoc(concurrent) === draft];
+	}), [true, true], "a doc() staged while it read Storage is followed, not loaded again");
+	assert.equal(await valueOf(concurrent), 33, "the Session's cache has the change");
+	await reopen();
+	assert.equal(await valueOf(concurrent), 33, "and so has Storage");
+
+	const retiredExisting = await stored(24);
+	await reopen();
+	before = counted();
+	assert.deepEqual(await commit(async (tx) => {
+		const under = tx.existingDoc(retiredExisting);
+		await tx.retireDoc(retiredExisting);
+		const seen: unknown[] = [await under, await tx.existingDoc(retiredExisting)];
+		const replacement = await tx.doc(retiredExisting);
+		seen.push(await tx.existingDoc(retiredExisting) === replacement, replacement.value);
+		await tx.retireDoc(retiredExisting);
+		seen.push(await tx.existingDoc(retiredExisting));
+		return seen;
+	}), [undefined, undefined, true, 0, undefined], "a read under way follows a retirement; a replacement is its draft; retired again, undefined");
+	assert.equal(await valueOf(retiredExisting), undefined);
+
+	const openedThenRetired = await stored(25);
+	assert.deepEqual(await commit(async (tx) => {
+		const draft = await tx.existingDoc(openedThenRetired);
+		await tx.retireDoc(openedThenRetired);
+		return [draft?.value, await tx.existingDoc(openedThenRetired), await tx.hasDoc(openedThenRetired)];
+	}), [25, undefined, false], "what it opened, retired here, is gone");
+	assert.equal(await valueOf(openedThenRetired), undefined);
+
+	const neverOwned = taskSingleton();
+	before = counted();
+	await commit(async (tx) => {
+		const draft = tx.doc(neverOwned, unknownTask);
+		const lookup = tx.existingDoc(neverOwned, unknownTask);
+		const failure = new RegExp(`^Error: Task ${unknownTask} does not exist$`);
+		await assert.rejects(draft, failure);
+		await assert.rejects(lookup, failure, "the failed acquisition's error, passed on");
+		await assert.rejects(tx.existingDoc(neverOwned, unknownTask), failure, "and again once it has failed");
+	});
+	assert.equal(counts.minted, before.minted, "nothing minted");
+	assert.equal(counts.stored, before.stored, "nothing stored");
+
+	const rolledBackExisting = await stored(26);
+	before = counted();
+	await assert.rejects(commit(async (tx) => { (await tx.existingDoc(rolledBackExisting))!.value = 27; throw new Error("rolled back"); }), /rolled back/);
+	assert.equal(counts.stored, before.stored, "nothing reached Storage");
+	assert.equal(await valueOf(rolledBackExisting), 26);
+	step("existingDoc follows writes, retirements and replacements staged here, shares one draft, and passes on a failed acquisition");
+
+	// ---- Refusals, terminal owners and tracking
+
+	before = counted();
+	await commit(async (tx) => {
+		// @ts-expect-error a conversation document is not a session or task singleton
+		await assert.rejects(tx.existingDoc(inConversation, 1 as never), { name: "TypeError", message: /Tx\.existingDoc\(\) takes a session or task singleton, not test\.conversationDoc/ });
+		// @ts-expect-error nor a family member
+		await assert.rejects(tx.existingDoc(family), { name: "TypeError", message: /not test\.family/ });
+		// @ts-expect-error a session singleton takes no key
+		await assert.rejects(tx.existingDoc(kept, 1 as TaskId), { name: "TypeError", message: /takes test\.hasDoc\d+ alone/ });
+		for (const id of [undefined, 0, 1.5, Number.MAX_SAFE_INTEGER + 1, "1"] as unknown as TaskId[]) {
+			await assert.rejects(id === undefined ? tx.existingDoc(inTask as never) : tx.existingDoc(taskMissing, id), { name: "TypeError", message: /one positive safe-integer task ID/ });
+		}
+		// @ts-expect-error nor anything else
+		await assert.rejects(tx.existingDoc({}), TypeError);
+	});
+	assert.deepEqual(counted(), before, "refused before any read");
+
+	const taskF = await newTask();
+	const ofF = await storedFor(taskF, 28);
+	const finishF = await finish(taskF);
+	before = counted();
+	await commit(async (tx) => {
+		finishF(tx);
+		await assert.rejects(tx.existingDoc(ofF, taskF), new RegExp(`^Error: Task ${taskF} is terminal$`), "refused as doc() refuses");
+	});
+	assert.equal(counts.minted, before.minted);
+	assert.equal(await commit((tx) => tx.existingDoc(ofF, taskF)), undefined, "terminal in Storage: a miss");
+	const taskG = await newTask();
+	const ofG = await storedFor(taskG, 29);
+	const finishG = await finish(taskG);
+	await reopen();
+	{
+		let release!: () => void;
+		finding = new Promise((resolve) => { release = resolve; });
+		await commit(async (tx) => {
+			const lookup = tx.existingDoc(ofG, taskG);
+			lookup.catch(() => {});
+			await turns();
+			finishG(tx);
+			release();
+			await assert.rejects(lookup, new RegExp(`^Error: Task ${taskG} is terminal$`), "the terminal write overlapped the read");
+		});
+		finding = undefined;
+	}
+	assert.equal(await commit((tx) => tx.existingDoc(ofG, taskG)), undefined);
+
+	const taskH = await newTask();
+	for (const [what, token, write, expected] of [
+		["created", singleton(), async (tx: Tx, token: ReturnType<typeof singleton>) => { (await tx.doc(token)).value = 30; }, 30],
+		["retired", await stored(31), (tx: Tx, token: ReturnType<typeof singleton>) => tx.retireDoc(token), undefined],
+		["retired with its finished task", await storedFor(taskH, 32), undefined, undefined],
+	] as const) {
+		const finishing = write === undefined ? await finish(taskH) : undefined;
+		const open = (tx: Tx) => write === undefined ? tx.existingDoc(token, taskH) : tx.existingDoc(token as ReturnType<typeof singleton>);
+		let release!: () => void;
+		held = new Promise((resolve) => { release = resolve; });
+		const earlier = commit(async (tx) => { if (finishing !== undefined) finishing(tx); else await write!(tx, token as ReturnType<typeof singleton>); });
+		let answered = false;
+		const later = commit(async (tx) => { const draft = await open(tx); answered = true; return draft?.value; });
+		await turns();
+		assert.equal(answered, false, `the lookup waits for the earlier commit's publication (${what})`);
+		release();
+		held = undefined;
+		await earlier;
+		assert.equal(await later, expected, `then sees it ${what}`);
+	}
+
+	let escapedExisting: Tx | undefined;
+	await commit(async (tx) => { escapedExisting = tx; });
+	await assert.rejects(escapedExisting!.existingDoc(kept), /Transaction has settled/);
+	{
+		let release!: () => void;
+		finding = new Promise((resolve) => { release = resolve; });
+		let pending: Promise<unknown> | undefined;
+		const failed = commit(async (tx) => { pending = tx.existingDoc(existingMissing); pending.catch(() => {}); });
+		failed.catch(() => {});
+		await turns();
+		release();
+		finding = undefined;
+		await assert.rejects(failed, /settled before its pending Tx operations/);
+		await assert.rejects(pending!, /Transaction has settled/);
+	}
+	assert.equal(await valueOf(existingMissing), undefined);
+	step("existingDoc refuses hasDoc's malformed inputs and a terminal owner, waits for an earlier commit of the group, and is tracked");
 } finally {
 	try { await session.close(context); }
 	finally { rmSync(home, { recursive: true, force: true }); }

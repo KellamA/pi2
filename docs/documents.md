@@ -45,7 +45,7 @@ The Markdown is converted to clean, styled HTML by a small converter in the engi
 - fenced code blocks (and indented lists inside lists, quotes in lists, and so on, to a depth of 12)
 - bullet and numbered lists, nested; a numbered list keeps its first number
 - task lists (`- [ ]`, `- [x]`), shown as ☐ and ☑ in front of the item
-- tables, with column alignment and `\|` for a pipe in a cell
+- tables, with column alignment and `\|` for a pipe in a cell; a short row is filled out with empty cells to the header's width, unless the empty cells would be more than twice the cells the table was given (a wide header over many near-empty rows), in which case its rows are kept as written
 - block quotes, horizontal rules
 - links to `http`, `https` and `mailto` addresses, and bare addresses
 
