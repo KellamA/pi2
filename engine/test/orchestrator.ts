@@ -2203,6 +2203,181 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 	step("the dormant under read shows only proved direct lead states without words, writes, counts or watcher reads");
 }
 
+{
+	const context = BACKGROUND_CONTEXT;
+	const cid = (id: number) => id as unknown as ConversationId;
+	const idFor = (n: number) => `t-00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+	const waiting = idFor(3), retired = idFor(4);
+	const pause = { by: "person", at: 10 } as const;
+	const input = (text: string) => ({ type: "input" as const, content: text, requestId: text });
+	const statusKind = "test.under-status";
+	let place: HarnessSettings["placeInput"];
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		const leads = await commit(projectIn);
+		const { current, root, earlier, other } = leads;
+		const addChild = async (tx: Tx, id: string, createdAt: number, above = team) => {
+			const agent = `lead-${id}`;
+			const { agents } = await tx.doc(Agents);
+			const { conversations } = await tx.doc(Library);
+			const chat = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			agents[agent] = { ...agents[lead]!, id: agent };
+			conversations[chat] = { ...conversations[current]!, agentId: agent };
+			await putTeam(tx, teamFixture(leads, { id, above, lead: agent, conversation: chat, earlier: [], createdAt }));
+			return chat;
+		};
+		const waitingChat = await commit(async (tx) => {
+			await teamIn(tx, leads);
+			const chat = await addChild(tx, waiting, 20);
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team, createdAt: 20, paused: pause });
+			await addChild(tx, idFor(5), 1, otherTeam);
+			await addChild(tx, idFor(6), 1, projectId);
+			return chat;
+		});
+		await preview();
+		const row = (teamId: string, state: TeamUnderRow["state"]): TeamUnderRow => ({ teamId, state });
+		const expected = [row(otherTeam, "paused"), row(waiting, "waiting")];
+		const conv = (await read().conversation(cid(current), context))!;
+		const entries = () => conv.entries({ order: "ascending" }, 20, undefined, context).then(({ items }) => items);
+		const inbox = () => read().snapshot(InboxDoc, conv.id, context);
+		const saved = () => Promise.all([read().snapshot(Library, context), read().snapshot(Projects, context),
+			read().snapshot(Agents, context), read().snapshot(Teams, context), read().snapshot(Wakeups, context)]);
+		const beforeStores = await saved();
+		const queued = await commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, conv.id);
+			live.compactions = [{ taskId: "test-under-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+			const id = await conv.submit(tx, { ...input("queued under status"), whenBusy: "steer" });
+			delete live.compactions;
+			return id;
+		});
+		const before = await entries(), pending = await inbox();
+		assert.deepEqual(pending?.items.map(({ id }) => id), [queued]);
+		const rollback = new Error("discard the queued under status placement");
+		let placements = 0, discard = true;
+		place = async (tx, id, _now, placement) => {
+			assert.equal(id, conv.id);
+			if (++placements === 1) return; // Dequeuing the prior input stages table writes before the next placement.
+			assert.equal(placements, 2);
+			await assert.rejects(tx.conversation(id), ReadAfterWrite);
+			await assert.rejects(tx.conversation(cid(other)), ReadAfterWrite);
+			const proved: number[] = [], probed: number[] = [], consulted: number[] = [];
+			const readers: NonNullable<Parameters<typeof teamUnderIn>[2]> = {
+				watcherProofIn: (from, site) => {
+					assert.equal(from, tx);
+					assert.deepEqual(site, { projectId, teamId: team, lead, conversationId: current });
+					proved.push(site.conversationId);
+					return teamWatcherProofIn(from, site);
+				},
+				stateIn: async (from, site) => {
+					assert.equal(from, tx);
+					consulted.push(site.conversationId);
+					assert.deepEqual(site, { projectId, teamId: waiting, lead: `lead-${waiting}`, conversationId: waitingChat });
+					return "waiting";
+				},
+			};
+			const evidence = { conversationExists: (chat: ConversationId) => {
+				probed.push(Number(chat));
+				return placement.conversationExists(chat);
+			} };
+			const status = (receiver = current) => teamUnderIn(tx, receiver, readers, evidence);
+			const rows = await status();
+			assert.deepEqual(rows, expected, "same-time children sort by team id, not fixture insertion order");
+			assert.deepEqual(proved, [current], "only the receiver needs watcher classification");
+			assert.deepEqual(probed.sort((a, b) => a - b), [current, other, waitingChat]);
+			assert.deepEqual(consulted, [waitingChat], "no state probe for a paused child, sibling or grandchild");
+			await tx.appendEntry(id, { kind: statusKind, data: rows });
+			if (!discard) return;
+
+			assert.deepEqual(await teamUnderIn(tx, current, readers), expected, "ordinary callers still have their document-scoped path");
+			assert.equal(await teamUnderIn(tx, current, {}, placement), undefined, "existence alone does not classify the receiver");
+			assert.equal(await status(root), undefined);
+			assert.equal(await status(earlier), undefined);
+			const { agents } = await tx.doc(Agents);
+			agents[otherLead]!.mcpServers = ["outside-child"];
+			assert.deepEqual(await status(), expected, "a child's watcher standing does not prevent wordless status");
+			agents[lead]!.mcpServers = ["outside-receiver"];
+			probed.length = consulted.length = 0;
+			assert.deepEqual(await status(), [], "a proved watcher sees no children");
+			assert.deepEqual(probed, [current]);
+			assert.equal(consulted.length, 0);
+			agents[lead]!.mcpServers = "damaged" as never;
+			assert.equal(await status(), undefined, "unknown watcher classification is not a proved empty part");
+			delete agents[lead]!.mcpServers;
+			const { projects } = await tx.doc(Teams);
+			const tree = projects[projectId]!;
+			const child = tree.teams[otherTeam]!, receiver = tree.teams[team]!;
+			receiver.paused = pause;
+			assert.equal(await status(), undefined, "placement cannot show anything to a paused receiver");
+			delete receiver.paused;
+			assert.deepEqual(await teamUnderIn(tx, current, { watcherProofIn: teamWatcherProofIn }, placement), expected.slice(0, 1));
+			assert.deepEqual(await teamUnderIn(tx, current, { watcherProofIn: teamWatcherProofIn, stateIn: async () => "paused" as never }, placement),
+				expected.slice(0, 1), "only the proved stored pause gives paused");
+
+			const remaining = expected.slice(1);
+			const { conversations } = await tx.doc(Library);
+			const meta = conversations[other]!;
+			meta.archivedAt = 3;
+			assert.deepEqual(await status(), remaining, "archived identity cannot contribute even a stored pause");
+			delete meta.archivedAt;
+			child.above = projectId;
+			assert.deepEqual(await status(), remaining, "staged move takes the child out of scope");
+			child.above = team;
+			tree.teams[retired] = teamFixture(leads, { id: retired, lead: "retired-lead", conversation: null, earlier: [other], removedAt: 2 });
+			assert.deepEqual(await status(), remaining, "retained earlier lineage contradicts a current claim");
+			delete tree.teams[retired];
+			tree.conversationTeams = { [other]: waiting };
+			assert.deepEqual(await status(), remaining, "a conflicting local pin hides the child");
+			tree.conversationTeams[other] = otherTeam;
+			projects["p-retained"] = { teams: {}, members: {}, news: {}, conversationTeams: { [other]: otherTeam } };
+			assert.deepEqual(await status(), remaining, "a matching pin cannot conceal a conflicting foreign claim");
+			delete projects["p-retained"];
+			Object.assign(tree, { frozenConversations: { [other]: true } });
+			assert.deepEqual(await status(), remaining, "a frozen child is hidden even with a valid pin");
+			Object.assign(tree, { frozenConversations: {} });
+
+			const missing = 9_999_999;
+			conversations[missing] = { ...meta };
+			child.conversation = missing;
+			assert.equal(await placement.conversationExists(cid(missing)), false);
+			assert.deepEqual(await status(), remaining, "a proved table miss is not unknown");
+			const staged = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[staged] = { ...meta };
+			child.conversation = staged;
+			assert.equal(await placement.conversationExists(cid(staged)), undefined);
+			assert.equal(await status(), undefined, "an overlapping creation makes the otherwise eligible paused row unknown");
+			delete child.paused;
+			consulted.length = 0;
+			assert.equal(await status(), undefined, "an overlapping child without a pause is also unknown");
+			assert.ok(!consulted.includes(staged), "injected state cannot stand in for existence proof");
+			child.paused = pause;
+			tree.conversationTeams[staged] = waiting;
+			probed.length = 0;
+			assert.deepEqual(await status(), remaining, "filter a known hidden child before asking for table evidence");
+			assert.ok(!probed.includes(staged));
+			child.removedAt = 3;
+			delete tree.conversationTeams[staged];
+			tree.teams[waiting]!.removedAt = 3;
+			assert.deepEqual(await status(), [], "with only ineligible children, the part is proved empty");
+			throw rollback;
+		};
+		const retry = () => conv.submit(input("drain under status"), context);
+		await assert.rejects(retry(), rollback);
+		assert.equal(placements, 2);
+		assert.deepEqual(await entries(), before);
+		assert.deepEqual(await inbox(), pending, "the earlier input can be dequeued again");
+		assert.deepEqual(await saved(), beforeStores);
+		discard = false;
+		placements = 0;
+		await retry();
+		await conv.waitForIdle(context);
+		assert.equal(placements, 2);
+		assert.deepEqual((await entries()).filter(({ kind }) => kind === statusKind).map(({ data }) => data), [expected]);
+		assert.deepEqual((await inbox())?.items, []);
+		await restart();
+		assert.deepEqual(await saved(), beforeStores, "no stored evidence changes or new policy documents after retry and reopen");
+	}, { placeInput: async (...args) => place?.(...args) });
+	step("the dormant under read proves exact direct children after queued SQLite writes, with rollback and retry");
+}
+
 // ---- Live Inbox evidence, apart from placement and the durable store
 
 const defer = <T>() => {

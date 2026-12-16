@@ -1269,17 +1269,42 @@ type TeamUnderReaders = TeamStateReaders & {
 	stateIn?: (tx: Tx, site: TeamStateSite) => Promise<Exclude<TeamUnderRow["state"], "paused"> | undefined>;
 };
 
+/** The receiver proof has checked the shapes of these maps, not their claims about any child. A first live
+ * match is not sufficient when retained lineage, a foreign pin or another lead binding contradicts it. */
+async function teamUnderPlacementScopeIn(tx: Tx, projectId: string) {
+	const { projects } = await tx.doc(Projects);
+	const doc = await tx.doc(Teams);
+	return (teamId: string, lead: string, chat: number) => {
+		const claims = (row: Project | Team) => row.conversation === chat || row.earlier.includes(chat);
+		for (const [owner, row] of Object.entries(projects)) {
+			if (claims(row) || (row.orchestratorId === lead && (owner === projectId || row.deletedAt === undefined))) return false;
+		}
+		for (const [owner, tree] of Object.entries(doc.projects)) {
+			const pins = tree.conversationTeams;
+			const frozen = (tree as { frozenConversations?: Record<string, true> }).frozenConversations;
+			if ((pins !== undefined && Object.hasOwn(pins, chat) && (owner !== projectId || pins[chat] !== teamId)) ||
+				(frozen !== undefined && Object.hasOwn(frozen, chat))) return false;
+			for (const [id, row] of Object.entries(tree.teams)) {
+				if (owner === projectId && id === teamId) continue;
+				if (claims(row) || row.outsideTextIn?.includes(chat) || (row.lead === lead && row.removedAt === undefined)) return false;
+			}
+		}
+		return true;
+	};
+}
+
 /**
  * Dormant status of direct child leads, for the exact current non-watcher below the top (15.11). Both readers get
- * the original `tx`. Watcher proof needs a classification of the exact live receiver from its lead's sources, own-data
- * declarations, wake-ups and outside-text marks in that transaction. `isWatcher` alone is not such proof: its default
- * is false when unwired and it does not bind the exact lead conversation. With no proof, there is no snapshot.
+ * the original `tx`. At placement, use the exact watcher proof for the receiver and the invocation's existence
+ * evidence for the receiver and children. An overlapping write to an otherwise eligible child is not a miss.
  *
- * After non-watcher proof, a stored pause proves `paused`. Other states need the exact child's working/idle/waiting
- * evidence in `tx` without creating documents. Neither `team list`'s in-memory busy set nor the absence of a run
- * proves idle. A child without proved status is omitted. Neither reader is wired here.
+ * A proved child's stored pause gives `paused`. Other states need the child's working/idle/waiting evidence in `tx`
+ * without creating documents. Neither `team list`'s in-memory busy set nor the absence of a run proves idle.
+ * A child without proved status is omitted. Neither reader is wired here.
  */
-export async function teamUnderIn(tx: Tx, conversationId: number, readers: TeamUnderReaders = {}): Promise<TeamUnderRow[] | undefined> {
+export async function teamUnderIn(
+	tx: Tx, conversationId: number, readers: TeamUnderReaders = {}, placement?: TeamPlacementExistence,
+): Promise<TeamUnderRow[] | undefined> {
 	try {
 		if (!stateTime(conversationId) || conversationId === 0 || !await tx.hasDoc(Library) || !await tx.hasDoc(Projects) ||
 			!await tx.hasDoc(Teams) || !await tx.hasDoc(Agents)) return;
@@ -1307,36 +1332,58 @@ export async function teamUnderIn(tx: Tx, conversationId: number, readers: TeamU
 				runsAs(meta, agents, (key) => key !== undefined && projects[key]?.deletedAt !== undefined) !== row.lead) return false;
 			return true;
 		};
-		const standing = await teamOfConversation(conversationId, tx);
-		const team = standing?.team;
-		if (standing?.current !== true || team === undefined || !teamStateId.test(team) || !await activeIn(tx, projectId, team)) return;
-		const receiver = entry.teams[team]!;
-		if (!currentLead(team, receiver, conversationId)) return;
-		if ((await pathOf(team, tx)).slice(1).some((id) => entry.teams[id]!.paused !== undefined)) return;
-		const proof = await readers.watcherProofIn?.(tx, { projectId, teamId: team, lead: receiver.lead, conversationId });
-		if (proof === "watcher") return [];
-		if (proof !== "non-watcher") return;
-
+		let team: string;
+		if (placement === undefined) {
+			const standing = await teamOfConversation(conversationId, tx);
+			if (standing?.current !== true || !teamStateId.test(standing.team) || !await activeIn(tx, projectId, standing.team)) return;
+			team = standing.team;
+			const receiver = entry.teams[team]!;
+			if (!currentLead(team, receiver, conversationId)) return;
+			if ((await pathOf(team, tx)).slice(1).some((id) => entry.teams[id]!.paused !== undefined)) return;
+			const proof = await readers.watcherProofIn?.(tx, { projectId, teamId: team, lead: receiver.lead, conversationId });
+			if (proof === "watcher") return [];
+			if (proof !== "non-watcher") return;
+		} else {
+			const site = await teamStatePlacementReceiverIn(tx, conversationId, { conversationExists: placement.conversationExists, watcherProofIn: readers.watcherProofIn });
+			if (site?.projectId !== projectId) return;
+			if (site.watcher) return [];
+			team = site.team;
+		}
+		const unambiguous = placement === undefined ? undefined : await teamUnderPlacementScopeIn(tx, projectId);
 		const rows: { row: TeamUnderRow; createdAt: number }[] = [];
 		for (const [teamId, child] of Object.entries(entry.teams)) {
 			const { conversation: chat, createdAt } = child;
 			if (child.above !== team || child.projectId !== projectId || child.removedAt !== undefined ||
-				!teamStateId.test(teamId) || !stateTime(createdAt) || !stateTime(chat) || chat === 0) continue;
+				!teamStateId.test(teamId) || !stateTime(createdAt) || !stateChatId(chat)) continue;
+			let paused = false;
+			if (child.paused !== undefined) {
+				const pause = stateRecord(child.paused);
+				if (pause === undefined || !stateTime(pause.at) ||
+					(pause.by !== "person" && pause.by !== "team" && pause.by !== "all" && pause.by !== "preview")) continue;
+				paused = true;
+			}
+			if (placement !== undefined) {
+				const meta = Object.hasOwn(conversations, chat) ? conversations[chat] : undefined;
+				if (meta === undefined || meta.archivedAt !== undefined || (meta.deleted !== undefined && meta.deleted !== false) ||
+					(meta.archived !== undefined && meta.archived !== false) || meta.chat !== undefined || meta.version !== undefined ||
+					(meta.projectAgentId !== undefined && meta.projectAgentId !== child.lead) ||
+					!Object.hasOwn(entry.members, child.lead) || !currentLead(teamId, child, chat) || !unambiguous!(teamId, child.lead, chat)) continue;
+				// Reserve-style standing accepts a paused child but must not follow an earlier conversation to its replacement.
+				const standing = await wakeTargetIn(tx, chat, true);
+				if (standing.kind !== "lead" || standing.target.projectId !== projectId || standing.target.team !== teamId ||
+					standing.target.conversationId !== chat || standing.target.lead !== child.lead) continue;
+				const exists = await placement.conversationExists(chat as unknown as ConversationId);
+				if (exists === undefined) return;
+				if (exists !== true) continue;
+			}
 			try {
-				if (!currentLead(teamId, child, chat) || !await activeIn(tx, projectId, teamId)) continue;
-				const binding = await teamOfConversation(chat, tx);
-				if (binding?.team !== teamId || !binding.current) continue;
-				let state: TeamUnderRow["state"];
-				if (child.paused !== undefined) {
-					const pause = stateRecord(child.paused);
-					if (pause === undefined || !stateTime(pause.at) ||
-						(pause.by !== "person" && pause.by !== "team" && pause.by !== "all" && pause.by !== "preview")) continue;
-					state = "paused";
-				} else {
-					const read = await readers.stateIn?.(tx, { projectId, teamId, lead: child.lead, conversationId: chat });
-					if (read !== "working" && read !== "idle" && read !== "waiting") continue;
-					state = read;
+				if (placement === undefined) {
+					if (!currentLead(teamId, child, chat) || !await activeIn(tx, projectId, teamId)) continue;
+					const binding = await teamOfConversation(chat, tx);
+					if (binding?.team !== teamId || !binding.current) continue;
 				}
+				const state = paused ? "paused" : await readers.stateIn?.(tx, { projectId, teamId, lead: child.lead, conversationId: chat });
+				if (state !== "working" && state !== "idle" && state !== "waiting" && !(paused && state === "paused")) continue;
 				rows.push({ row: { teamId, state }, createdAt });
 			} catch {
 				// A failed child read says nothing about its state, or the state of another child.
