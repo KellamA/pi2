@@ -33,8 +33,20 @@ enum TeamsShown {
     }
 }
 
+/// The three lines and badge both kinds of row draw. The top team is not a `TeamRow`.
+protocol TeamsRowPresentation {
+    var name: String { get }
+    var color: String? { get }
+    var indent: Int { get }
+    var marks: [String] { get }
+    var activity: String { get }
+    var spend: String { get }
+    var badge: Int? { get }
+    var spoken: String { get }
+}
+
 /// One lead's row of the Teams screen (35.3), in the wire's tree order.
-struct TeamsScreenRow: Identifiable, Equatable {
+struct TeamsScreenRow: Identifiable, Equatable, TeamsRowPresentation {
     let overview: TeamOverview
     /// The lead agent's colour, for its mark.
     let color: String?
@@ -59,6 +71,58 @@ struct TeamsScreenRow: Identifiable, Equatable {
     static func rows(_ project: TeamsRow, engine: EngineSession<MessageField>) -> [TeamsScreenRow] {
         TeamOverview.rows(project, agentName: { engine.agent($0)?.name }, activity: engine.activity, needs: engine.needs)
             .map { TeamsScreenRow(overview: $0, color: engine.agent($0.team.lead)?.color) }
+    }
+}
+
+/// The top row reads its identity from `projects`, not from a synthetic team or the first lead in the tree.
+struct TeamsOrchestratorRow: Equatable, TeamsRowPresentation {
+    let conversation: Int?
+    let color: String?
+    let working: Int
+    let needs: Int
+    private let paused: Bool
+    private let held: String?
+
+    var name: String { TeamWords.orchestrator }
+    var indent: Int { 0 }
+    var marks: [String] { paused ? ["paused"] : [] }
+    var state: String { TeamWords.state(pausedBy: paused ? "person" : nil, working: working > 0, needs: needs > 0, held: held) }
+    var activity: String { working == 0 ? state : paused ? "\(state) · \(working) working" : "\(working) working" }
+    var spend: String { TeamWords.noSpend }
+    var badge: Int? { needs > 0 ? needs : nil }
+    var spoken: String { "\(name), \(state), \(needs) need you, \(working) working" }
+    var route: Route? { conversation.map(Route.conversation) }
+
+    init(project: ProjectRow, tree: TeamsRow, color: String?, activity: [ActivityRun], needs: [NeedItem], holds: [WakeHold]) {
+        conversation = project.conversation
+        self.color = color
+        paused = tree.topPaused == true
+        guard let current = project.conversation else {
+            working = 0
+            self.needs = 0
+            held = nil
+            return
+        }
+        // The current conversation is evidence even before pins or card frames are sent. Other unpinned runs and
+        // unframed needs remain project-level readings: sharing a root or runs-as agent does not identify the top team.
+        working = activity.contains {
+            $0.conversationId == current && $0.status == "working" && $0.chat != true && $0.teamId == nil &&
+                ($0.projectId == nil || $0.projectId == project.id)
+        } ? 1 : 0
+        self.needs = Set(needs.lazy.filter {
+            $0.conversationId == current && $0.askedIn == nil && ($0.projectId == nil || $0.projectId == project.id)
+        }.map(\.id)).count
+        held = holds.lazy.filter { $0.conversationId == current }.compactMap { hold in
+            TeamWords.hold(hold) { Date(timeIntervalSince1970: $0 / 1000).formatted(.dateTime.hour().minute()) }
+        }.first
+    }
+
+    /// The caller already holds the visible tree. A missing project event supplies no Orchestrator to show or open.
+    @MainActor
+    static func read(_ projectID: String, tree: TeamsRow, engine: EngineSession<MessageField>) -> Self? {
+        guard let project = engine.hubProject(projectID) else { return nil }
+        return Self(project: project, tree: tree, color: engine.agent(project.orchestratorId)?.color,
+                    activity: engine.activity, needs: engine.needs, holds: engine.wakeHolds)
     }
 }
 

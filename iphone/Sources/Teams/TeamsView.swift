@@ -3,10 +3,9 @@ import EngineKit
 import PiModels
 import SwiftUI
 
-/// The Teams screen (35.3–5, docs/iphone-app.md, "Teams"): a row per lead in the wire's tree order, one step in per
-/// level, each opening its lead's current conversation. Drawn only while the preview is on and the project has a live
-/// team; otherwise it draws nothing and goes back, as the Mac's board leaves its Teams tab. Not yet: the Orchestrator's
-/// row or New Lead, whose place holds the scaffold's line.
+/// The Teams screen (35.3–5, docs/iphone-app.md, "Teams"): the Orchestrator, then the leads in the wire's tree order,
+/// one step in per level. Rows with a current conversation open it. The interim gate still requires the preview and
+/// a live team; otherwise the screen draws nothing and goes back. New Lead's place still holds the scaffold's line.
 struct TeamsView: View {
     let projectID: String
 
@@ -22,6 +21,7 @@ struct TeamsView: View {
         Group {
             if let project {
                 TeamsList(
+                    orchestrator: TeamsOrchestratorRow.read(projectID, tree: project, engine: session.engine),
                     rows: TeamsScreenRow.rows(project, engine: session.engine), projectID: projectID,
                     handoffs: TeamsHandOffs.Reading(project, projectID: projectID, agentName: { session.engine.agent($0)?.name })
                 )
@@ -38,6 +38,7 @@ struct TeamsView: View {
 }
 
 private struct TeamsList: View {
+    let orchestrator: TeamsOrchestratorRow?
     let rows: [TeamsScreenRow]
     let projectID: String
     let handoffs: TeamsHandOffs.Reading?
@@ -45,6 +46,13 @@ private struct TeamsList: View {
     var body: some View {
         List {
             Section {
+                if let orchestrator {
+                    if let route = orchestrator.route {
+                        NavigationLink(value: route) { TeamsRowLabel(row: orchestrator) }
+                    } else {
+                        TeamsRowLabel(row: orchestrator)
+                    }
+                }
                 ForEach(rows) { row in
                     TeamsLeadRow(row: row, projectID: projectID)
                 }
@@ -106,12 +114,12 @@ private struct TeamsLeadRow: View {
     }
 }
 
-/// A lead's row: its mark and name with its marks, then its state, then today's spending ("—" until `spend` is sent),
+/// A row's mark and name with its marks, then its state, then today's spending (currently "—"),
 /// and the needs-you count in a badge at the end.
-struct TeamsRowLabel: View {
-    let row: TeamsScreenRow
+struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
+    let row: Row
     /// One step in, the same at every text size: at the largest, the words need the width more.
-    private static let step: CGFloat = 16
+    private static var step: CGFloat { 16 }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {

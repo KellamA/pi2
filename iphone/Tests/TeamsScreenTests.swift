@@ -37,7 +37,8 @@ struct TeamsScreenTests {
     }
 
     /// A `teams` event: project p1 with `teams` (each changed by `change`, by its index), and p2 with only a removed one.
-    static func event(preview: Bool = true, teams: [Int] = [0, 1, 2, 3], change: (Int, inout [String: Any]) -> Void = { _, _ in }) -> String {
+    static func event(preview: Bool = true, teams: [Int] = [0, 1, 2, 3], topPaused: Bool? = nil,
+                      change: (Int, inout [String: Any]) -> Void = { _, _ in }) -> String {
         guard preview else { return #"{"event":"teams","preview":false,"projects":{}}"# }
         let rows: [[String: Any]] = teams.map { index in
             var row = object(Self.teams[index])
@@ -48,10 +49,12 @@ struct TeamsScreenTests {
         removed["projectId"] = "p2"
         removed["removedAt"] = 50
         let members = Dictionary(uniqueKeysWithValues: rows.map { ($0["lead"] as? String ?? "", $0["id"] as? String ?? "") })
+        var project: [String: Any] = ["depth": 3, "answerQuestions": false, "teams": rows, "members": members]
+        project["topPaused"] = topPaused
         return line([
             "event": "teams", "preview": true,
             "projects": [
-                "p1": ["depth": 3, "answerQuestions": false, "teams": rows, "members": members],
+                "p1": project,
                 "p2": ["depth": 3, "answerQuestions": false, "teams": [removed], "members": [String: String](), "removed": [removed]],
             ],
         ])
@@ -121,6 +124,100 @@ struct TeamsScreenTests {
 
         // Drawn, in the hub's navigation stack.
         #expect(try await Self.draws(NavigationStack { TeamsView(projectID: "p1") }, session: session))
+    }
+
+    @Test func theOrchestratorUsesItsOwnCurrentConversationAndRole() async throws {
+        var agents = Self.object(Self.agents)
+        var profiles = try #require(agents["agents"] as? [[String: Any]])
+        profiles.append(profiles[0].merging(["id": "orchestrator-1", "name": "Another name", "color": "teal"]) { _, new in new })
+        agents["agents"] = profiles
+        let work = Self.nowRun(9)
+        let activity = Self.nowActivity([work, work, Self.nowRun(21, team: Self.ids[0])])
+        let need = Self.orchestratorNeed("n1", conversation: 9)
+        let needs = Self.line(["event": "needs", "items": [
+            need, need, Self.orchestratorNeed("n2", conversation: 9),
+            Self.orchestratorNeed("lead", conversation: 21), Self.orchestratorNeed("child", conversation: 51),
+            Self.orchestratorNeed("other project", conversation: 9, projectID: "p2"),
+            Self.orchestratorNeed("team card", conversation: 9, askedIn: Self.ids[0]),
+        ]])
+        let (session, wire) = try await Self.session(Self.line(agents), Self.projectEvent(9), activity, needs, Self.event())
+        let row = try #require(Self.orchestratorRow(session))
+        #expect(row.name == "Orchestrator" && row.color == "teal" && row.indent == 0)
+        #expect(row.route == .conversation(9))
+        #expect(row.marks.isEmpty && row.state == "working" && row.activity == "1 working")
+        #expect(row.working == 1 && row.needs == 2 && row.badge == 2)
+        #expect(row.spend == "—" && row.spoken == "Orchestrator, working, 2 need you, 1 working")
+
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(Self.orchestratorRow(session) == row)
+        let before = wire.requests.count
+        #expect(try await Self.draws(NavigationStack { TeamsView(projectID: "p1") }, session: session))
+        #expect(wire.requests.count == before)
+
+        wire.play(Self.projectEvent(30))
+        let replacement = try #require(Self.orchestratorRow(session))
+        #expect(replacement.route == .conversation(30))
+        #expect(replacement.state == "idle" && replacement.badge == nil && replacement.working == 0)
+    }
+
+    @Test func theOrchestratorsStateUsesCommittedPauseThenOwnWorkNeedsAndHold() async throws {
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.event { index, row in
+            if index == 0 { row["paused"] = ["at": 51, "by": "all"] }
+        })
+        let otherRuns = [
+            Self.nowRun(21, team: Self.ids[0]), Self.nowRun(50), Self.nowRun(9, status: "waiting"),
+            Self.nowRun(9, team: Self.ids[0]), Self.nowRun(9, team: "t-unseen"),
+            Self.nowRun(9, project: "p2"), Self.nowRun(9, chat: true),
+        ]
+        wire.play(Self.nowActivity(otherRuns))
+        wire.play(#"{"event":"wakes","items":[],"held":[{"conversationId":21,"why":"budget"},{"conversationId":9,"why":"paused"},{"conversationId":9,"why":"stopped"}]}"#)
+        #expect(Self.orchestratorRow(session)?.state == "held: you stopped it")
+        #expect(Self.orchestratorRow(session)?.marks == [], "a child pause and a wake hold are not the top's pause")
+        #expect(Self.orchestratorRow(session)?.working == 0)
+
+        wire.play(Self.line(["event": "needs", "items": [Self.orchestratorNeed("ask", conversation: 9)]]))
+        #expect(Self.orchestratorRow(session)?.state == "needs you")
+        wire.play(Self.nowActivity([Self.nowRun(9)]))
+        #expect(Self.orchestratorRow(session)?.state == "working")
+        wire.play(Self.event(topPaused: true))
+        #expect(Self.orchestratorRow(session)?.marks == ["paused"])
+        #expect(Self.orchestratorRow(session)?.activity == "paused · 1 working")
+        #expect(Self.orchestratorRow(session)?.badge == 1)
+        wire.play(Self.event(topPaused: false))
+        #expect(Self.orchestratorRow(session)?.state == "working" && Self.orchestratorRow(session)?.marks == [])
+    }
+
+    @Test func missingProjectEvidenceAndInterimGatesDoNotMakeATopRowOrRoute() async throws {
+        let (session, wire) = try await Self.session(Self.event())
+        #expect(Self.orchestratorRow(session) == nil, "a teams tree alone does not give the top's identity")
+        wire.play(Self.projectEvent(nil))
+        let row = try #require(Self.orchestratorRow(session))
+        #expect(row.route == nil && row.state == "idle" && row.badge == nil)
+        #expect(Self.orchestratorRow(session, development: false) == nil)
+        wire.play(Self.event(teams: []))
+        #expect(Self.orchestratorRow(session) == nil && !TeamsMoreRow.shows("p1", in: session))
+        wire.play(Self.event(preview: false))
+        #expect(Self.orchestratorRow(session) == nil)
+    }
+
+    private static func orchestratorRow(_ session: AppSession, development: Bool = TeamsShown.development) -> TeamsOrchestratorRow? {
+        TeamsShown.project("p1", in: session, development: development).flatMap {
+            TeamsOrchestratorRow.read("p1", tree: $0, engine: session.engine)
+        }
+    }
+
+    private static func projectEvent(_ conversation: Int?) -> String {
+        var project = HubRecordingTransport.projectJSON(conversation: conversation)
+        project["id"] = "p1"
+        return line(["event": "projects", "projects": [project]])
+    }
+
+    private static func orchestratorNeed(_ id: String, conversation: Int, projectID: String = "p1",
+                                         askedIn: String? = nil) -> [String: Any] {
+        var need: [String: Any] = ["id": id, "kind": "question", "projectId": projectID, "conversationId": conversation,
+                                   "rootConversationId": 9, "title": "", "rootTitle": "", "createdAt": 1, "blocking": false]
+        if let askedIn { need["askedIn"] = ["team": askedIn, "line": "Web", "watcher": false] }
+        return need
     }
 
     @Test func nothingOfTeamsWithThePreviewOffNoLiveTeamOrAReleaseBuild() async throws {
