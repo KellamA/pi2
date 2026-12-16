@@ -1,0 +1,56 @@
+{
+  "rows": [
+    {
+      "id": "h10", "projectId": "p1", "from": "p1", "to": "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b",
+      "title": "Check the manifest", "titleBy": "agent", "state": "open",
+      "createdAt": 1765000000000, "updatedAt": 1765000320000, "closedAt": null,
+      "refs": [{"list": "pi2:p1", "number": 22}],
+      "thread": ["m1", "m4", "m5"], "earlierMessages": 0,
+      "messages": [{"id": "m1", "kind": "message", "text": "Check it before noon.", "textBy": "agent", "at": 1765000000000, "given": null}]
+    },
+    {
+      "id": "h11", "projectId": "p1", "from": "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b", "to": "t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4",
+      "title": "Review the screen", "titleBy": "agent", "state": "blocked",
+      "createdAt": 1765000100000, "updatedAt": 1765000310000, "closedAt": null,
+      "refs": [
+        {"list": "gh:example/screens", "number": 7}, {"list": "pi2:p1", "number": 8},
+        {"list": "pi2:p1", "number": 9}, {"list": "pi2:p1", "number": 10}
+      ],
+      "thread": ["m2", "m6", "m7", "m8"], "earlierMessages": 1,
+      "messages": [
+        {"id": "m6", "kind": "report", "text": "First pass ready.", "textBy": "agent", "outcome": "progress", "at": 1765000290000, "given": null},
+        {"id": "m7", "kind": "report", "text": "Waiting for a mockup.", "textBy": "agent", "outcome": "blocked", "at": 1765000300000, "given": null},
+        {"id": "m8", "kind": "ask", "text": "What do you need?", "textBy": "agent", "at": 1765000310000, "given": null}
+      ],
+      "evidence": [
+        {"ref": {"list": "gh:example/screens", "number": 7}, "state": "done", "at": 1765000250000, "pulls": [
+          {"list": "gh:example/screens", "number": 11, "merged": true, "checks": "passed"},
+          {"list": "gh:example/screens", "number": 12, "merged": false, "checks": "failed"},
+          {"list": "gh:example/screens", "number": 13, "merged": null, "checks": "pending"},
+          {"list": "gh:example/screens", "number": 14, "merged": null, "checks": "unknown"}
+        ]},
+        {"ref": {"list": "pi2:p1", "number": 8}, "state": "open", "at": null, "pulls": []},
+        {"ref": {"list": "pi2:p1", "number": 9}, "state": "in_progress", "at": 1764800000000, "pulls": []},
+        {"ref": {"list": "pi2:p1", "number": 10}, "state": "unknown", "at": null, "pulls": []}
+      ]
+    },
+    {
+      "id": "h12", "projectId": "p1", "from": "p1", "to": "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b",
+      "title": "Check the preview", "titleBy": "agent", "state": "open",
+      "createdAt": 1765000190000, "updatedAt": 1765000200000, "closedAt": null,
+      "refs": [], "thread": ["m3", "m9", "m10", "m11"], "earlierMessages": 2,
+      "messages": [{"id": "m11", "kind": "ask", "text": "How does it look?", "textBy": "agent", "at": 1765000200000, "given": null}]
+    },
+    {
+      "id": "h9", "projectId": "p1", "from": "p1", "to": "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b",
+      "title": "Already closed", "titleBy": "agent", "state": "done",
+      "createdAt": 1764999900000, "updatedAt": 1765000270000, "closedAt": 1765000270000,
+      "refs": [], "thread": ["m0", "m12"], "earlierMessages": 0,
+      "messages": [
+        {"id": "m0", "kind": "message", "text": "Close the old check.", "textBy": "agent", "at": 1764999900000, "given": null},
+        {"id": "m12", "kind": "report", "text": "Closed.", "textBy": "agent", "outcome": "done", "at": 1765000270000, "given": null}
+      ]
+    }
+  ],
+  "omitted": 3
+}
