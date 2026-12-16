@@ -79,6 +79,12 @@ assert.ok(sparseGrid.endsWith(`${" sparse\n".repeat(300)} Last | Record</pre>\n`
 const mixedGrid = md(`${sparseTable}\n${"| X ".repeat(512)}|`, true);
 assert.ok(mixedGrid.endsWith(` Last | Record\n X      | X      | ${"X   | ".repeat(509)}X</pre>\n`), "a dense row still aligns after sparse rows");
 const paddingTable = `| A | B | C | D |\n|---|---|---|---|\n${`| ${"x".repeat(60)} `.repeat(4)}|\n${"| a | b | c |\n".repeat(100)}`;
+const sparseHtmlTable = `${"| Key ".repeat(512)}|\n${"| --- ".repeat(512)}|\n${"| sparse |\n".repeat(300)}| Last \\| <b> | Record |`;
+const sparseHtml = md(sparseHtmlTable);
+assert.ok(sparseHtml.length < 2 * sparseHtmlTable.length, `tables do not fill every sparse row out to a wide header: ${sparseHtml.length} characters`);
+assert.equal((sparseHtml.match(/<td>/g) ?? []).length, 302, "a sparse table keeps the cells it was given and adds none");
+assert.ok(sparseHtml.endsWith(`${"<tr><td>sparse</td></tr>".repeat(300)}<tr><td>Last | &lt;b&gt;</td><td>Record</td></tr></tbody></table>\n`), "sparse rows, escaped values and the last cell survive");
+assert.ok(md("| A | B | C | D |\n|---|---|---|---|\n| 1 |\n| 2 | 3 | 4 | 5 | 6 |").includes("<tbody><tr><td>1</td><td></td><td></td><td></td></tr><tr><td>2</td><td>3</td><td>4</td><td>5</td></tr></tbody>"), "an ordinary short row is filled out, and an extra cell left out");
 assert.ok(md(paddingTable, true).endsWith(`${" a | b | c\n".repeat(99)} a | b | c</pre>\n`), "nearly full rows stay compact if aligning them would exceed the table's allowance");
 
 // Links
@@ -294,6 +300,23 @@ function written(result: { text: string; isError?: boolean }): string {
 	assert.ok(plain.includes(`${token} | 12`), "docx: a long unbroken value stays intact, including Unicode");
 	assert.match(plain, / Item {6}\| Count\n-+\+-+\n/, "docx: the grid header still aligns with the short row");
 	assert.match(plain, / Short row \| {5}7/, "docx: the following short row is still aligned");
+}
+
+{
+	// An ordinary table keeps a cell for every column in a short row; a sparse one keeps its rows as written, whole.
+	written(await writeDocument(root, { path: "short-row.rtf", markdown: "| Item | Count | Note |\n|---|---|---|\n| Apples | 3 |\n| Pears | 12 | ripe |" }));
+	assert.equal((back("short-row.rtf").match(/<td /g) ?? []).length, 9, "rtf: a short row is filled out to the header");
+	const markdown = `${"| Key ".repeat(64)}|\n${"| --- ".repeat(64)}|\n${"| sparse |\n".repeat(100)}| Last \\| <b> | Record |`;
+	written(await writeDocument(root, { path: "sparse.html", markdown }));
+	const html = readFileSync(join(root, "sparse.html"), "utf8");
+	assert.ok(html.length < 2 * markdown.length + documentHtml("").length, `html: a sparse table stays near the size of its Markdown, not ${html.length} characters`);
+	assert.ok(html.endsWith("<tr><td>sparse</td></tr><tr><td>Last | &lt;b&gt;</td><td>Record</td></tr></tbody></table>\n</body></html>\n"), "html: the last cell survives, escaped");
+	for (const extension of ["rtf", "odt"]) {
+		written(await writeDocument(root, { path: `sparse.${extension}`, markdown }));
+		const plain = textutil("-convert", "txt", "-stdout", join(root, `sparse.${extension}`));
+		assert.equal(plain.match(/sparse/g)?.length, 100, `${extension}: every sparse row survives`);
+		assert.match(plain, /Last \| <b>\s+Record/, `${extension}: the last row and its last cell survive`);
+	}
 }
 
 {
