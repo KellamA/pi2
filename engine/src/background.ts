@@ -510,6 +510,14 @@ export async function adopt(given: {
 	return { id, recorded: followed.recorded, answer: followed.answer };
 }
 
+/** Output of `command` has come: it is kept (its end, once there is too much), and the reads waiting for it are woken. Exported for the test of a read's wait. */
+export function received(command: Command, chunk: string): void {
+	command.output += chunk;
+	command.total += chunk.length;
+	if (command.output.length > 2 * KEEP_CHARS) command.output = command.output.slice(-KEEP_CHARS);
+	wake(command);
+}
+
 /**
  * Follow a background command's process from its start, or from its move to the background, to its end: what ends it,
  * its record for the next engine, and what is said of its end. `keep` takes its output as it comes; `answer` is told
@@ -519,12 +527,7 @@ function follow(host: Engine, command: Command, child: ChildProcess, marker: str
 	const { id, conversationId } = command;
 	let finish: () => void = () => {};
 	command.settled = new Promise<void>((resolve) => (finish = resolve));
-	const keep = (chunk: string) => {
-		command.output += chunk;
-		command.total += chunk.length;
-		if (command.output.length > 2 * KEEP_CHARS) command.output = command.output.slice(-KEEP_CHARS);
-		wake(command);
-	};
+	const keep = (chunk: string) => received(command, chunk);
 	const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
 	const timer =
 		timeout === undefined ? undefined : setTimeout(() => void stop(command, `was stopped after ${elapsed(timeout * 1000)}, the \`timeout\` its call gave`), timeout * 1000);
@@ -667,6 +670,48 @@ function unread(command: Command): { text: string; dropped: number; waiting: num
 	const part = fit(command.output.slice(from - first));
 	command.read = from + part.length;
 	return { text: part, dropped, waiting: command.total - command.read };
+}
+
+/** Whether the agent has read all the output of `command` that is kept. */
+const nothingNew = (command: Command) => command.total - Math.max(command.read, command.total - command.output.length) === 0;
+
+/**
+ * A read's wait, for a `command` that was running with nothing unread (or any, with `untilEnd`) when the read came to
+ * it: until it prints, ends, `seconds` are up, the run is stopped (which rejects), or the person sends a message
+ * (heed.ts), which this answers true for. With `untilEnd`, output does not end it, so a command that prints line after
+ * line costs one read, not one a line (#1690): its end does, which wakes every waiter (`end` in follow) once `ended` is
+ * set and its output is in. Exported for its test, which holds the look for a message open.
+ */
+export async function waitToRead(command: Command, untilEnd: boolean, seconds: number, api: Parameters<typeof unlessMessaged>[0], context: Context): Promise<boolean> {
+	let waiter: (() => void) | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const outcome = await unlessMessaged(
+			api,
+			(waiting) =>
+				awaitWithContext(
+					new Promise<void>((resolve) => {
+						// The look for a message from the person comes first and takes a moment, and output or the end that came
+						// meanwhile woke nobody: looked at again here, as the waiter is added, it ends the wait at once rather than
+						// leaving it to run out (#1692). With `untilEnd`, only the end does.
+						if (!isRunning(command) || (!untilEnd && !nothingNew(command))) return resolve();
+						waiter = untilEnd
+							? () => {
+									if (!isRunning(command)) resolve();
+								}
+							: resolve;
+						command.waiters.add(waiter);
+						timer = setTimeout(resolve, seconds * 1000);
+					}),
+					waiting,
+				),
+			context,
+		);
+		return "messaged" in outcome;
+	} finally {
+		clearTimeout(timer);
+		if (waiter !== undefined) command.waiters.delete(waiter);
+	}
 }
 
 /** How a command stands, in a few words: "running for 3 minutes", "exited with code 1 after 4 seconds". */
@@ -830,41 +875,8 @@ export const background: Feature = (_host, running) => {
 				const which = all ? "All it has printed" : `Its last ${args.tail === 1 ? "line" : `${args.tail} lines`}`;
 				return { output: text(command.output === "" ? `${head()} It has printed nothing${command.child === undefined ? " that was kept" : ""}.` : `${head()} ${which}:\n${last}`), details: details() };
 			}
-			const nothingNew = () => command.total - Math.max(command.read, command.total - command.output.length) === 0;
-			let messaged = false;
-			const waited = isRunning(command) && waitSeconds > 0 && (untilEnd || nothingNew());
-			if (waited) {
-				// Until it prints, ends, the time is up, the run is stopped, or the person sends a message (heed.ts). With
-				// `untilEnd`, output does not end it, so a command that prints line after line costs one read, not one a line
-				// (#1690): its end does, which wakes every waiter (`end` in follow) once `ended` is set and its output is in.
-				let waiter: (() => void) | undefined;
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				try {
-					const outcome = await unlessMessaged(
-						api,
-						(waiting) =>
-							awaitWithContext(
-								new Promise<void>((resolve) => {
-									if (untilEnd) {
-										// It may have ended while the wait looked for a message from the person.
-										if (!isRunning(command)) return resolve();
-										waiter = () => {
-											if (!isRunning(command)) resolve();
-										};
-									} else waiter = resolve;
-									command.waiters.add(waiter);
-									timer = setTimeout(resolve, waitSeconds * 1000);
-								}),
-								waiting,
-							),
-						context,
-					);
-					messaged = "messaged" in outcome;
-				} finally {
-					clearTimeout(timer);
-					if (waiter !== undefined) command.waiters.delete(waiter);
-				}
-			}
+			const waited = isRunning(command) && waitSeconds > 0 && (untilEnd || nothingNew(command));
+			const messaged = waited && (await waitToRead(command, untilEnd, waitSeconds, api, context));
 			const part = unread(command);
 			const lines = [head()];
 			const again = `read it again with wait${untilEnd ? " and untilEnd" : ""} to carry on waiting`;
