@@ -72,6 +72,14 @@ assert.equal(md("| a |\n|---|\n| **b** |"), md("| a |\n|---|\n| **b** |"));
 assert.ok(md("| a |\n|---|\n| **b** |").includes("<td><strong>b</strong></td>"), "cells hold inline Markdown");
 const grid = md("| Name | Qty |\n|:--|--:|\n| Apple | 3 |\n| Pear & co | 12 |", true);
 assert.equal(grid, "<pre> Name      | Qty\n-----------+-----\n Apple     |   3\n Pear &amp; co |  12</pre>\n".replace(" Pear &amp; co |", " Pear &amp; co |"), grid);
+const sparseTable = `${"| Key ".repeat(512)}|\n${"| --- ".repeat(512)}|\n${"| sparse |\n".repeat(300)}| Last | Record |`;
+const sparseGrid = md(sparseTable, true);
+assert.ok(sparseGrid.length < 2 * sparseTable.length, "Word grids do not pad every sparse row out to a wide header");
+assert.ok(sparseGrid.endsWith(`${" sparse\n".repeat(300)} Last | Record</pre>\n`), "sparse rows and their last values survive");
+const mixedGrid = md(`${sparseTable}\n${"| X ".repeat(512)}|`, true);
+assert.ok(mixedGrid.endsWith(` Last | Record\n X      | X      | ${"X   | ".repeat(509)}X</pre>\n`), "a dense row still aligns after sparse rows");
+const paddingTable = `| A | B | C | D |\n|---|---|---|---|\n${`| ${"x".repeat(60)} `.repeat(4)}|\n${"| a | b | c |\n".repeat(100)}`;
+assert.ok(md(paddingTable, true).endsWith(`${" a | b | c\n".repeat(99)} a | b | c</pre>\n`), "nearly full rows stay compact if aligning them would exceed the table's allowance");
 
 // Links
 assert.equal(renderInline('[site](https://example.com "A title")'), '<a href="https://example.com" title="A title">site</a>');
@@ -273,6 +281,30 @@ assert.match(execFileSync("/usr/bin/unzip", ["-p", join(root, "report.odt"), "me
 function written(result: { text: string; isError?: boolean }): string {
 	assert.equal(result.isError, undefined, result.text);
 	return result.text;
+}
+
+{
+	const sentence = "The delivery stayed on schedule despite several changes to the original plan. Final handoff confirmed.";
+	const token = `${"x".repeat(59)}🙂${"日本語".repeat(30)}&TOKEN-END`;
+	const markdown = `| Item | Count |\n|:---|---:|\n| ${sentence} | 3 |\n| ${token} | 12 |\n| Short row | 7 |`;
+	written(await writeDocument(root, { path: "table-overflow.docx", markdown }));
+	const plain = textutil("-convert", "txt", "-stdout", join(root, "table-overflow.docx"));
+	assert.match(plain, /Final handoff confirmed\./, "docx: the tail of a long table cell survives in the file");
+	assert.ok(plain.includes(`${sentence} | 3`), "docx: the entire sentence and the next cell stay together");
+	assert.ok(plain.includes(`${token} | 12`), "docx: a long unbroken value stays intact, including Unicode");
+	assert.match(plain, / Item {6}\| Count\n-+\+-+\n/, "docx: the grid header still aligns with the short row");
+	assert.match(plain, / Short row \| {5}7/, "docx: the following short row is still aligned");
+}
+
+{
+	const description = "Firm fruit with a bright red skin and tart flesh";
+	assert.equal(description.length, 48);
+	const markdown = `| Name | Description | Qty |\n|:---|:---:|---:|\n| Plum | ${description} | 2 |\n| Pear | Sweet | 12 |\n| Fig | — | 1 |\n| Kiwi | Green |`;
+	written(await writeDocument(root, { path: "table-alignment.docx", markdown }));
+	const lines = textutil("-convert", "txt", "-stdout", join(root, "table-alignment.docx")).split("\n");
+	assert.ok(lines.includes(` Pear | ${" ".repeat(21)}Sweet${" ".repeat(22)} |  12`), "docx: center and right alignment beside a wide value");
+	assert.ok(lines.includes(` Fig  | ${" ".repeat(23)}—${" ".repeat(24)} |   1`), "docx: a row with short cells still aligns");
+	assert.ok(lines.includes(` Kiwi | ${" ".repeat(21)}Green${" ".repeat(22)} |`), "docx: a missing final cell still leaves its column in the grid");
 }
 
 // Capital letters in the ending, nested folders that do not exist yet, a name with spaces and non-ASCII text.
