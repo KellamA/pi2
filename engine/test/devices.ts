@@ -76,7 +76,7 @@ import { forTheHelper } from "../src/answers.ts";
 import { deviceConversationParams } from "../src/answers.ts";
 import { activeDevices, devicesEvent, type DevicesState, helperReported, PAIRING_AT_ANOTHER_RELAY, PAIRING_AT_ANOTHER_RELAY_OFF, PAIRING_AT_NO_RELAY, pushClockChanged, RELAY_WORD_MISSING } from "../src/devices.ts";
 import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/devices.ts";
-import { deviceLine, deviceRequestRefusal, helperRequests, LOGGED_PER_MINUTE, stopRemote, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
+import { deviceLine, deviceRequestRefusal, failedStoreLine, helperRequests, LOGGED_PER_MINUTE, MAX_FAILED_STORE_CAUSE, stopRemote, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
 import { isStorageFailure, markStorageCommits } from "../src/storagecommit.ts";
 import { DeviceNonces, ofRecord, owedAtRelay } from "../src/devices.ts";
 import { helperWant, INVISIBLE_NON_JOINERS, joiningType, KIND_KEPT, OWED_LONGEST_WAIT_MS, OWED_TRY_MS, owedTry, readsOtherwise } from "../src/devices.ts";
@@ -4462,8 +4462,10 @@ async function storageReadWords(fixture: StoreReadFixture, failures: string[]): 
 			assert.doesNotMatch(exposed, /sqlite/i);
 			const kept = readFileSync(engineLog, "utf8");
 			assert.ok(kept.includes(`storage: a read failed: Error: ${broken.diagnostic}`), "engine.log keeps the failed read's own words");
+			// Both stores' failures were said at the first request that met each, in the case before: these are only counted,
+			// so that a phone polling a failed store is not a line of engine.log each (failedStoreLines).
 			for (const [method, words] of [["files.preview", failedRead.diagnostic], ["devices.self", commitWords]]) {
-				assert.ok(kept.includes(`remote: a device's request met the Mac's failed store: ${method} ${words}`), `engine.log says ${method} met the failed store`);
+				assert.ok(!kept.includes(`remote: a device's request met the Mac's failed store: ${method} ${words}`), `engine.log does not say again that ${method} met a failure it said`);
 			}
 			// By deviceRequestRefusal itself: a logged reading is no change; the changes logged beside it are, and GitHub's keep precedence.
 			for (const error of [await caught(failedRead.read()), await caught(failedCommit.read())]) {
@@ -4586,6 +4588,74 @@ async function storageReadSentence(fixture: StoreReadFixture, failures: string[]
 		serve(async () => assert.fail("no phone request reaches the read fixture's stores now"));
 		for (const harness of harnesses) await harness.close(context).catch(() => {});
 	}
+	await failedStoreLines(fixture, failures);
+}
+
+// #1254: a phone that polls the Mac's failed store is not a line of engine.log each, which is never rotated. The first
+// request to meet a store's failure is said with its cause, on one short line; those after it are only counted, and the
+// count said a minute after, then twice as long each time, up to an hour, by failedStoreLine on a clock of the test's
+// own; and on a real failed SQLite store, a phone's polled readings add that one line, each still told the read sentence.
+async function failedStoreLines(fixture: StoreReadFixture, failures: string[]): Promise<void> {
+	const { folder, engineLog, log, serve, ask } = fixture;
+	const first = "remote: a device's request met the Mac's failed store: search";
+	const counted = /^remote: devices' requests met the Mac's failed store (\d+) more times since the last line said of it; the first, at (\S+), says why it failed$/;
+	await checkDeviceCase(failures, "failedStoreLine says the first request to meet a failed store with its cause in one short line, then only counts, a minute after it, then twice as long each time up to an hour, apart for each failure", async () => {
+		const start = Date.parse("2026-01-01T00:00:00.000Z");
+		const cause = new Error(`no such table: main.${"x".repeat(1000)}\nat a second line\u2028and a third`);
+		const said = failedStoreLine(first, new SessionFailed(cause), start);
+		assert.ok(said !== null && said.startsWith(`${first} no such table: main.xxx`), `the first, with its cause: ${said}`);
+		assert.doesNotMatch(said, /[\n\r\u2028\u2029]|at a second line/, "on one line, and never the stack");
+		assert.equal(said.length, first.length + 1 + MAX_FAILED_STORE_CAUSE + 1, "its cause shortened");
+		assert.ok(said.endsWith("\u2026"));
+		// A phone polling every five seconds for three hours: each request meets a SessionFailed of its own, with the one cause.
+		const lines: [number, string][] = [];
+		for (let at = start + 5_000; at <= start + 3 * 3_600_000; at += 5_000) {
+			const line = failedStoreLine(first, new SessionFailed(cause), at);
+			if (line !== null) lines.push([(at - start) / 1_000, line]);
+		}
+		assert.deepEqual(lines.map(([seconds]) => seconds), [60, 180, 420, 900, 1_860, 3_780, 7_380], "a minute after the first, then twice as long each time, up to an hour");
+		const counts = lines.map(([, line]) => counted.exec(line));
+		assert.ok(counts.every((match) => match !== null && match[2] === "2026-01-01T00:00:00.000Z"), `each a count, naming when the first was said: ${JSON.stringify(lines)}`);
+		assert.deepEqual(counts.map((match) => Number(match![1])), [12, 24, 48, 96, 192, 384, 720], "every request counted, once");
+		assert.equal(lines.filter(([seconds]) => seconds <= 3_600).length + 1, 6, "six lines the first hour");
+		// Another store's failure, meanwhile, is said as its own first.
+		const other = new Error("another store's failure");
+		assert.equal(failedStoreLine(first, new SessionFailed(other), start + 10_000), `${first} another store's failure`);
+		assert.equal(failedStoreLine(first, new SessionFailed(other), start + 15_000), null);
+		// A cause that is no error, or that throws as it is read, in words that are the line's own.
+		const words = "a cause\r\nthat is a string";
+		assert.equal(failedStoreLine(first, new SessionFailed(words), start), `${first} a cause that is a string`, "a string cause, on one line");
+		assert.equal(failedStoreLine(first, new SessionFailed(words), start + 1_000), null, "counted with every cause that is no object");
+		const hostile = new Error("unseen");
+		Object.defineProperty(hostile, "message", { get() { throw new Error("a getter that throws"); } });
+		assert.equal(failedStoreLine(first, new SessionFailed(hostile), start), `${first} a fault that could not be put in words`);
+		assert.equal(failedStoreLine(first, new SessionFailed(new Error("")), start), `${first} an error with no words`);
+	});
+	await checkDeviceCase(failures, "a phone polling a reading on a real failed SQLite store is told the read sentence each time, and engine.log says the first that met it, on one line with SQLite's words, and none after it within the minute", async () => {
+		const file = join(folder, "polled.sqlite");
+		const harness = await Harness.open(markStorageCommits(await openNodeSqliteStorage(file), log), { registry: createRegistry(), models: createModels() }, context);
+		try {
+			const gone = `${file} gone`;
+			const before = readFileSync(engineLog, "utf8");
+			serve(async () => {
+				using db = new DatabaseSync(file, { enableForeignKeyConstraints: false });
+				const table = `"${gone.replaceAll("\"", "\"\"")}"`;
+				db.exec(`ALTER TABLE documents RENAME TO ${table}; CREATE VIEW documents AS SELECT * FROM ${table}; DROP TABLE ${table}`);
+				return harness.snapshot(Devices, context);
+			});
+			const replies = [await ask("search", { query: "a polled query" })];
+			serve(() => harness.snapshot(Devices, context));
+			for (let poll = 0; poll < 20; poll++) replies.push(await ask("search", { query: "a polled query" }));
+			assert.deepEqual(replies.map((reply) => reply.error), Array(21).fill(STORAGE_READ_FAILED), "each poll is told the read sentence");
+			const added = readFileSync(engineLog, "utf8").slice(before.length).split("\n");
+			const met = added.filter((line) => line.includes("the Mac's failed store"));
+			assert.deepEqual(met, [`${first} no such table: main.${gone}`], "one line for twenty-one polls, with SQLite's words");
+			assert.deepEqual(added.filter((line) => line.startsWith("storage: ")), [`storage: a read failed: Error: no such table: main.${gone}`], "the store's own line, once");
+		} finally {
+			serve(async () => assert.fail("no phone request reaches the read fixture's stores now"));
+			await harness.close(context).catch(() => {});
+		}
+	});
 }
 
 // #1496: the request's SQLite commit fails, not the nonce or log commit. Durable latches a failed store, so the

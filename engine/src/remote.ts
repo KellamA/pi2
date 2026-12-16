@@ -1868,6 +1868,71 @@ function githubRequestRefusal(method: string, error: unknown, writeStarted: bool
 	return { error: kind === "refused" && change ? GITHUB_TROUBLE.changeRefused : kind === "refused" && list ? GITHUB_TROUBLE.listRefused : GITHUB_TROUBLE[kind] };
 }
 
+/** When the first count of devices' requests that met one failed store is said, after its first line (#1254). */
+const FAILED_STORE_FIRST_MS = 60_000;
+
+/** The longest wait between two counts of one failed store: past the first hour, at most a line an hour. */
+const FAILED_STORE_MOST_MS = 3_600_000;
+
+/** The most characters of a failed store's cause its first line says: the store's own line has it whole. */
+export const MAX_FAILED_STORE_CAUSE = 300;
+
+/** Of one failed store: when its first line was said, when its last, the wait before the next, and the requests since. */
+type FailedStoreSaid = { first: number; at: number; every: number; more: number };
+
+/**
+ * What engine.log has said of each failed store, by the cause pi-durable keeps for the failed Session: every
+ * SessionFailed of one Session holds the same error as its cause. A WeakMap, so that nothing of a device, a method or a
+ * request is kept, and an entry goes with the Session's failure. A cause that is no object, which a store's own failure
+ * never is (`markStorageCommits` makes it an error), is counted in one entry.
+ */
+const failedStoresSaid = new WeakMap<object, FailedStoreSaid>();
+let causelessStoreSaid: FailedStoreSaid | undefined;
+
+/**
+ * A failed store's cause in one short line: an error's message, never its stack, with control characters and line and
+ * paragraph separators made one space, and at most `MAX_FAILED_STORE_CAUSE` characters. Never a throw of its own.
+ */
+function causeInOneLine(cause: unknown): string {
+	let words: string;
+	try {
+		words = cause instanceof Error ? (typeof cause.message === "string" && cause.message !== "" ? cause.message : ERROR_WITH_NO_WORDS) : faultWords(cause);
+	} catch {
+		words = UNSPEAKABLE_FAULT;
+	}
+	const line = words.slice(0, MAX_FAULT_DETAIL).replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim();
+	if (line.length <= MAX_FAILED_STORE_CAUSE) return line;
+	// Not half a character at the cut.
+	return `${line.slice(0, MAX_FAILED_STORE_CAUSE).replace(/[\uD800-\uDBFF]$/, "")}…`;
+}
+
+/**
+ * What engine.log should say of a device's request that met the Mac's failed store, or null while nothing more is to be
+ * said (#1254). A failed Session stays failed until the engine opens it again, and a phone that polls meets it at every
+ * request: a line each would grow engine.log, which is never rotated, without end. So the first request to meet a
+ * store's failure is said, as `first` and the failure's cause in one short line (`causeInOneLine`; the store's own line,
+ * said as it failed, has it whole); those after it are only counted, and the count said once a minute has passed, then
+ * after twice as long each time, up to an hour: six lines the first hour the store stays failed, then one an hour.
+ */
+export function failedStoreLine(first: string, error: SessionFailed, now = Date.now()): string | null {
+	const cause: unknown = error.cause;
+	const keyed = (typeof cause === "object" && cause !== null) || typeof cause === "function";
+	const known = keyed ? failedStoresSaid.get(cause as object) : causelessStoreSaid;
+	if (known === undefined) {
+		const entry: FailedStoreSaid = { first: now, at: now, every: FAILED_STORE_FIRST_MS, more: 0 };
+		if (keyed) failedStoresSaid.set(cause as object, entry);
+		else causelessStoreSaid = entry;
+		return `${first} ${causeInOneLine(cause)}`;
+	}
+	known.more += 1;
+	if (now - known.at < known.every) return null;
+	const more = known.more;
+	known.at = now;
+	known.more = 0;
+	known.every = Math.min(known.every * 2, FAILED_STORE_MOST_MS);
+	return `remote: devices' requests met the Mac's failed store ${more} more times since the last line said of it; the first, at ${new Date(known.first).toISOString()}, says why it failed`;
+}
+
 /**
  * The one refusal used for a device handler's reply, mailbox receipt and log. `logged`: the request is one the devices'
  * log records, or one that widens; of those, all but `LOGGED_READINGS` are changes, and the readings fail as 4.2's
@@ -1881,9 +1946,13 @@ export function deviceRequestRefusal(method: string, error: unknown, writeStarte
 	if (change && isStorageCommitFailure(error)) return { error: STORAGE_COMMIT_FAILED };
 	// A change whose read failed, or that met the Session failed since, was not saved either (#1254); a reading that met
 	// the store failing, at a read, at a commit or since, is told so in words of its own, never SQLite's, which can name
-	// the Mac's path, or pi-durable's. The store logged its own failure; which request met it is said here.
+	// the Mac's path, or pi-durable's. The store logged its own failure; which request met it first is said here, and how
+	// many met it after, at most a line an hour once the first hour is over (`failedStoreLine`).
 	if (isStorageFailure(error)) {
-		if (error instanceof SessionFailed) log("remote: a device's request met the Mac's failed store:", method, error.cause instanceof Error ? error.cause.message : error.cause);
+		if (error instanceof SessionFailed) {
+			const said = failedStoreLine(`remote: a device's request met the Mac's failed store: ${method}`, error);
+			if (said !== null) log(said);
+		}
 		return { error: change ? STORAGE_COMMIT_FAILED : STORAGE_READ_FAILED };
 	}
 	return method === "github.show" ? githubShowRefusal(error) : refusal(error);
