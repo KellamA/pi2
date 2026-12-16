@@ -53,6 +53,8 @@ func checkTeams28() async {
     expect(noProfiles.map(\.name) == ["Web platform", "t-d91b5e", "t-fd8f39"],
            "without a lead profile, keep the confirmed name or use t- and the first six characters of the team id")
     expect(tree.map(\.isWatcher) == [true, false, false] && tree.map(\.isPaused) == [false, true, false], "watcher and paused marks")
+    expect(tree.map(\.working) == [1, 0, 0] && tree.map(\.needs) == [2, 0, 0],
+           "the watcher still shows one working and two need you in the updated tree")
     expect(tree.map(\.agentCount) == [1, 2, 1], "direct agents by membership, including the lead")
 
     // Without visible teams the lead rows and their selection exclusions both go away, leaving the ordinary rows.
