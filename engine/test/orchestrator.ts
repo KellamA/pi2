@@ -24,7 +24,7 @@ import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { claim, GONE, needs, Needs, needsIn, personOnlyStateCardsIn, type StoredNeed, withdrawNeed } from "../src/needs.ts";
 import type { CardOrigin } from "../src/needstree.ts";
-import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamOrdinaryNeedsIn, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamLiveInboxNeedsIn, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamOrdinaryNeedsIn, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, ALLOWED_BY_EVERYTHING, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -33,6 +33,8 @@ import { type Handoff, Handoffs, recordTeamCallIn, TeamCallReceipts } from "../s
 import { teamArrival } from "../src/teamwake.ts";
 import { TeamWork, resolveLocalWorkItemIn } from "../src/teamwork.ts";
 import { wakeTargetIn } from "../src/wakeadmission.ts";
+import { teamWatcherProofIn } from "../src/watchers.ts";
+import { Wakeups } from "../src/wakeups.ts";
 import { Wakes } from "../src/wakes.ts";
 import { Work, type WorkItem } from "../src/work.ts";
 import { EngineClient, exited, leaveOut, running, standInApp, stop, testKeychain } from "./patience.ts";
@@ -1572,12 +1574,13 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 
 // ---- Live Inbox evidence, apart from placement and the durable store
 
+const defer = <T>() => {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((done) => { resolve = done; });
+	return { promise, resolve };
+};
+
 {
-	const defer = <T>() => {
-		let resolve!: (value: T) => void;
-		const promise = new Promise<T>((done) => { resolve = done; });
-		return { promise, resolve };
-	};
 	const allow = defer<boolean>();
 	const inbox = new Inbox(() => allow.promise);
 	// Give claim a real Inbox, without starting Needs, registering tools or providing any store.
@@ -1684,6 +1687,115 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 	assert.deepEqual(inbox.waitingMetadata(), []);
 }
 step("live Inbox metadata contains no words and rechecks the exact wait across claim, cancellation, replacement, replay and auto-allow");
+
+await withWakeStore(async ({ commit, preview, read }) => {
+	const inbox = new Inbox();
+	needs({ inbox } as Host, {} as Engine); // Only supply the real Inbox to claim; do not start Needs.
+	const inTx = (tx: Tx, receiver: number) => teamLiveInboxNeedsIn(tx, receiver, inbox, teamWatcherProofIn);
+	const rows = (receiver: number) => commit((tx) => inTx(tx, receiver));
+	assert.equal(await rows(1), undefined, "an empty Inbox without proved scope is unknown");
+	for (const token of [Library, Projects, Teams, Agents, Wakeups, Needs]) {
+		assert.equal(await read().snapshot(token, BACKGROUND_CONTEXT), undefined, "a cold read must not create evidence");
+	}
+
+	const leads = await commit(projectIn);
+	const { root, current, earlier, other } = leads;
+	await preview();
+	const { ownWorker, childWorker } = await commit(async (tx) => {
+		await teamIn(tx, leads);
+		await putTeam(tx, { ...otherTeamFixture(leads), above: team });
+		const { agents } = await tx.doc(Agents), { conversations } = await tx.doc(Library);
+		const make = async (agentId: string, teamId: string, parent: number) => {
+			agents[agentId] = { ...agents[lead]!, id: agentId };
+			await putMember(tx, projectId, agentId, teamId);
+			const chat = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[chat] = { ...conversations[parent]!, agentId, parent };
+			await pinTeamIn(tx, projectId, chat, { teamId });
+			return chat;
+		};
+		return { ownWorker: await make("test-inbox-worker", team, current), childWorker: await make("test-inbox-child-worker", otherTeam, other) };
+	});
+	assert.equal(await commit((tx) => teamLiveInboxNeedsIn(tx, current, inbox)), undefined, "missing classifier is not empty");
+	assert.deepEqual(await rows(current), [], "proved scope and no waits");
+	assert.equal(await read().snapshot(Wakeups, BACKGROUND_CONTEXT), undefined, "the watcher proof does not create wake-ups");
+
+	const secret = "Private wait payload";
+	const item = (id: string, conversationId: number, createdAt: number, fields: Partial<InboxItem> = {}): InboxItem => ({
+		id, conversationId, createdAt, kind: "question", callId: `call-${id}`, tool: "ask_user", arguments: { text: secret }, question: secret, ...fields,
+	});
+	const own = item("1", current, 20);
+	const worker = item("10", ownWorker, 5, { kind: "approval", projectSwitch: "merge", tool: "bash", arguments: { command: secret } });
+	const child = item("2", other, 5, { tool: "present", choices: [{ id: "c1", label: secret }] });
+	const hidden = item("3", childWorker, 0);
+	const replacement = item("11", ownWorker, 6);
+	const cancelled = item("12", ownWorker, 7);
+	// Not decimal task ids: never rows, whatever conversation they wait in.
+	const odd = ["01", "1e3", "0x10", "-4", "1.0", " 5", "wait-6", "9007199254740993", "0"].map((id) => item(id, current, 1));
+	const api = { memo: async () => assert.fail("an Inbox wait does not memoize auto-allow") };
+	const pending: Promise<string>[] = [];
+	const ask = (value: InboxItem) => pending.push(inbox.ask(value, api, BACKGROUND_CONTEXT));
+	const row = ({ id, conversationId, createdAt, kind, choices }: InboxItem): TeamOrdinaryNeedEvidence => ({
+		id, kind: kind === "question" && choices !== undefined ? "decision" : kind, conversation: conversationId, createdAt,
+	});
+	const writes: string[] = [];
+	const observed = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map(({ type }) => type)), end: () => {} });
+	const stop = withCancel(BACKGROUND_CONTEXT);
+	const rejection = assert.rejects(inbox.ask(cancelled, api, stop.context), { name: "AbortError" });
+	try {
+		for (const value of [own, worker, replacement, hidden, child, item("4", root, 0), item("5", earlier, 0), ...odd]) ask(value);
+		assert.deepEqual(await rows(current), [row(child), row(worker), row(replacement), row(cancelled), row(own)],
+			"only own team and the exact child lead; decimal ids and metadata only, ordered by time then id");
+		assert.deepEqual(await rows(other), [row(hidden), row(child)], "the child's worker is visible only in its own team's scope");
+		for (const receiver of [root, earlier, ownWorker, childWorker]) assert.equal(await rows(receiver), undefined);
+		for (const { id } of odd) inbox.answer(id, "done");
+
+		const reached = defer<void>(), release = defer<void>();
+		let checkedWorker = false;
+		const reading = commit((tx) => inTx(new Proxy(tx, {
+			get(target, key) {
+				if (key === "conversation") return async (id: ConversationId) => {
+					if (Number(id) === ownWorker) checkedWorker = true;
+					if (Number(id) === other) {
+						reached.resolve();
+						await release.promise;
+					}
+					return target.conversation(id);
+				};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}), current));
+		try {
+			await Promise.race([reached.promise, reading.then(() => assert.fail("the child's scope read was not reached"))]);
+			assert.equal(checkedWorker, true, "the later scope read follows the worker's eligibility check");
+			await claim(worker.id, { kind: "approval", decision: "deny" });
+			await claim(replacement.id, { kind: "question", text: "old answer" });
+			ask(replacement); // Exactly the same item and id, but a new wait.
+		} finally {
+			stop.cancel();
+			release.resolve();
+			await Promise.all([rejection, reading]);
+		}
+		assert.deepEqual(await reading, [row(child), row(own)], "claim, cancellation and replacement invalidate samples already in scope");
+		assert.deepEqual(await rows(current), [row(child), row(replacement), row(own)], "only a new read can see the replacement");
+		assert.deepEqual(writes, [], "live reads do not write or advance the transcript");
+
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.mcpServers = ["test-outside-source"]; });
+		assert.deepEqual(await rows(current), [row(own)], "the real classifier restricts a watcher to its exact conversation");
+		inbox.answer(own.id, "done");
+		assert.deepEqual(await rows(current), [], "proved empty for a watcher while other conversations wait");
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.mcpServers = "damaged" as never; });
+		assert.equal(await rows(current), undefined, "unreadable watcher evidence is not an empty result");
+		assert.equal(await read().snapshot(Needs, BACKGROUND_CONTEXT), undefined);
+		assert.equal(await read().snapshot(Wakeups, BACKGROUND_CONTEXT), undefined);
+	} finally {
+		observed.detach();
+		stop.cancel();
+		for (const { id } of inbox.waitingMetadata()) inbox.answer(id, "done");
+		await Promise.all([rejection, ...pending]);
+	}
+});
+step("live Inbox rows use committed SQLite scope and watcher evidence, then recheck wait identity after the last scope read");
 
 // ---- A real engine
 
