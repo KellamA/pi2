@@ -344,24 +344,40 @@ const MAX_COLUMN = 60;
 
 function renderTextGrid(header: string[], align: Align[], rows: string[][], inline: (cell: string) => string): string {
 	const widths = header.map(() => 3);
-	const grid = [header, ...rows].map((row) => row.map((cell, c) => {
-		const value = plainText(inline(cell));
-		let width = 0;
-		// Count code points only as far as we can align; never slice a cell to fit.
-		for (const _ of value) if (++width > MAX_COLUMN) break;
-		if (width <= MAX_COLUMN) widths[c] = Math.max(widths[c]!, width);
-		return { value, width };
-	}));
+	const grid = [header, ...rows].map((row) => {
+		let compactLength = -2; // Leading space, and separators only between cells.
+		let overflow = false;
+		const cells = row.map((cell, c) => {
+			const value = plainText(inline(cell));
+			compactLength += value.length + 3;
+			let width = 0;
+			// Count code points only as far as we can align; never slice a cell to fit.
+			for (const _ of value) if (++width > MAX_COLUMN) break;
+			if (width <= MAX_COLUMN) widths[c] = Math.max(widths[c]!, width);
+			else overflow = true;
+			return { value, width };
+		});
+		return { cells, compactLength, overflow, nearlyFull: cells.length >= header.length - 1 };
+	});
 	const gridWidth = widths.reduce((sum, width) => sum + width + 3, -2);
+	// Let rows with at most one missing cell share an alignment allowance. A wider neighbour can
+	// then cover the padding of short rows. Decide before rendering so row order cannot use it up,
+	// and keep very sparse rows and overlong cells out of the allowance.
+	let alignedTotal = 0;
+	let compactTotal = 0;
+	for (const row of grid) {
+		if (row.overflow || !row.nearlyFull) continue;
+		alignedTotal += gridWidth;
+		compactTotal += row.compactLength;
+	}
+	const alignShortRows = alignedTotal <= 8 * compactTotal;
 	const line = (row: (typeof grid)[number]) => {
-		const compactLength = row.reduce((sum, cell) => sum + cell.value.length + 3, -2);
-		// Keep overflow rows as intact, pipe-separated text. Also bound the padding of sparse rows before
-		// walking all the columns: a wide header and many short rows must not multiply the document's size.
-		if (gridWidth > 4 * compactLength || row.some((cell) => cell.width > MAX_COLUMN)) {
-			return ` ${row.map((cell) => cell.value).join(" | ")}`;
+		// Check the bound before walking all the columns; missing cells don't take space in the grid above.
+		if (row.overflow || (!(alignShortRows && row.nearlyFull) && gridWidth > 4 * row.compactLength)) {
+			return ` ${row.cells.map((cell) => cell.value).join(" | ")}`;
 		}
 		return ` ${widths.map((width, c) => {
-			const cell = row[c];
+			const cell = row.cells[c];
 			const value = cell?.value ?? "";
 			const gap = width - (cell?.width ?? 0);
 			if (align[c] === "right") return " ".repeat(gap) + value;
