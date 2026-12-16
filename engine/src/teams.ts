@@ -26,7 +26,8 @@
 //
 // A data folder where nothing of teams was done has no `pi2.teams` document, and a read never makes one: a session
 // document acquired in a commit is stored by that commit even unchanged (pi durable). News checks `tx.hasDoc` first;
-// other reads in `tx` use `stored`, which every write through `writable` marks.
+// the other reads in `tx` (`viewOf`, `storedIn`) take `stored`, which every write through `writable` marks, or else ask
+// `tx.hasDoc`, so that a commit made before the feature starts still sees a document stored by an earlier engine (#1693).
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { CommitObservation, DocumentReader, Tx } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
@@ -177,6 +178,18 @@ let stored = false;
 let wired: { host: Host; engine: Engine; stop(): void } | undefined;
 
 /**
+ * Whether `pi2.teams` is there in commit `tx`, as stored or as staged in it, for a read made before this engine found or
+ * wrote it (`stored`, which its callers check first, so that a read after adds no wait): `tx.hasDoc`, which makes
+ * nothing. At a restart other features commit before this one starts (a summary's end placing queued input, say), and a
+ * paused lead's input must not then look like a flat project's (#1693). What is found is not kept in `stored`: the commit
+ * may yet fail. A failed read throws, never reading as none. A test's stand-in commit with no `hasDoc` keeps to `stored`
+ * alone, as every read did before.
+ */
+async function foundIn(tx: Tx): Promise<boolean> {
+	return typeof tx.hasDoc === "function" && await tx.hasDoc(Teams);
+}
+
+/**
  * The documents as committed, or in commit `tx`: `pi2.teams` and `pi2.projects` always, the agents and the conversations
  * only when asked for, so that a read in a commit reads no more of the store than it needs.
  */
@@ -185,7 +198,7 @@ async function viewOf(tx: Tx | undefined, also: { agents?: true; conversations?:
 		return { teams: current, projects: allProjects(), agents: also.agents ? (wired?.engine.agents() ?? {}) : {}, conversations: also.conversations ? (wired?.host.conversations() ?? {}) : {} };
 	}
 	return {
-		teams: stored ? ((await tx.doc(Teams)) as TeamsDoc) : emptyTeams(),
+		teams: (stored || await foundIn(tx)) ? ((await tx.doc(Teams)) as TeamsDoc) : emptyTeams(),
 		projects: ((await tx.doc(Projects)) as ProjectsDoc).projects,
 		agents: also.agents ? ((await tx.doc(Agents)).agents as Record<string, AgentProfile>) : {},
 		conversations: also.conversations ? ((await tx.doc(Library)).conversations as Record<string, Meta>) : {},
@@ -1683,9 +1696,9 @@ export async function retainedTeamConversationIn(tx: Tx, id: number): Promise<Re
 	return { ...retainedOf(await storedIn(tx), id), lookOver: await lookOverOf(id, { tx }) };
 }
 
-/** The teams document in commit `tx` as plain data, without making it: undefined where it was never stored. */
+/** The teams document in commit `tx` as plain data, without making it: undefined where it is not there (`foundIn`). */
 async function storedIn(tx: Tx): Promise<TeamsDoc | undefined> {
-	return stored ? (JSON.parse(JSON.stringify(await tx.doc(Teams))) as TeamsDoc) : undefined;
+	return (stored || await foundIn(tx)) ? (JSON.parse(JSON.stringify(await tx.doc(Teams))) as TeamsDoc) : undefined;
 }
 
 /**

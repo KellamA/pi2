@@ -1,9 +1,9 @@
 // Real wake placement commits in an isolated SQLite harness: no sockets, providers or Keychain.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { setImmediate as turn, setTimeout as wait } from "node:timers/promises";
@@ -138,15 +138,21 @@ async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 	return { ...feature, ...ids, host, engine, boot, doc, queue, held, entry, given, background, answer, logs, events, moveClock: () => { now = tomorrow; }, tick: () => { now++; }, setClock: (at: number) => { now = at; }, busy: (value: boolean) => { busy = value; }, budget: (value: number | undefined) => { budget = value; }, refresh: async () => { people = await loadPeople(); } };
 }
 
-// ---- A paused lead's queued input at a cold restart (#1384). First, before anything in this process writes or reads a
-// team: teams.ts keeps whether `pi2.teams` exists in a flag of the module, set as its feature starts or a team is written,
-// and an engine starts other features (background, wakes) before it. A separate process writes the store, so nothing
-// here has set it; this process then reopens the store as a starting engine does.
+// ---- A paused lead's queued input at a cold restart (#1384, #1693). First, before anything in this process writes or
+// reads a team: teams.ts keeps whether `pi2.teams` exists in a flag of the module, set as its feature starts or a team is
+// written, and an engine starts other features (background, wakes) before it. A separate process writes each store, so
+// nothing here has set it; this process then reopens the store as a starting engine does: cold, then a store that never
+// had a team (still cold, so a cold read that had set the flag would make the document there), then warm.
 const COLD = "a paused lead's queued input at a cold restart", COLD_SEED = "--cold-restart-seed";
+/** Each seeded store's folder, made in the system's temporary folder; the seeding child writes into no other. */
+const SEED_PREFIX = { teamed: "pi2-wake-cold-teamed-", absent: "pi2-wake-cold-absent-" } as const;
+type SeedKind = keyof typeof SEED_PREFIX;
 const flatProject = "p-wake-flat", flatTop = "test-flat-top", flatAgent = "test-flat";
-type ColdIds = Awaited<ReturnType<typeof projectIn>> & { flat: number; queued: Record<"lead" | "flat", number>; summaries: Record<"lead" | "flat", string> };
+type FlatIds = { flatRoot: number; flat: number };
+type ColdIds = Awaited<ReturnType<typeof projectIn>> & FlatIds & { queued: Record<"lead" | "flat", number>; summaries: Record<"lead" | "flat", string> };
+type AbsentIds = FlatIds & { queued: { flat: number }; summaries: { flat: string } };
 
-async function flatProjectIn(tx: Tx): Promise<number> {
+async function flatProjectIn(tx: Tx): Promise<FlatIds> {
 	const { conversations } = await tx.doc(Library);
 	const { agents } = await tx.doc(Agents);
 	const make = async (id: string) => {
@@ -157,46 +163,73 @@ async function flatProjectIn(tx: Tx): Promise<number> {
 	};
 	const root = await make(flatTop), worker = await make(flatAgent);
 	(await tx.doc(Projects)).projects[flatProject] = { id: flatProject, name: "Flat project", folder: null, repository: null, orchestratorId: flatTop, conversation: root, earlier: [], settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1 };
-	return worker;
+	return { flatRoot: root, flat: worker };
 }
 
-/** The child process: a teamed project whose lead is paused, a flat one, each with an automatic input queued and a summary left. */
-async function seedColdRestart(home: string): Promise<void> {
-	process.env.PI2_HOME = home;
+/**
+ * The seeding child's own arguments, or a refusal before anything is opened: exactly a kind and a folder that is a real,
+ * empty directory directly in the system's temporary folder, named as `coldRestart` names it for that kind. So no command
+ * line can point it at a data folder in use.
+ */
+function seedArguments(args: readonly string[]): { kind: SeedKind; home: string } {
+	const [kind, given, ...rest] = args;
+	if ((kind !== "teamed" && kind !== "absent") || given === undefined || rest.length > 0) throw new Error(`${COLD_SEED} takes teamed or absent, and a folder`);
+	const home = realpathSync(given);
+	if (!lstatSync(given).isDirectory() || dirname(home) !== realpathSync(tmpdir()) || !basename(home).startsWith(SEED_PREFIX[kind]) || readdirSync(home).length > 0) {
+		throw new Error(`${COLD_SEED} writes only into an empty folder made for it in the temporary folder`);
+	}
+	return { kind, home };
+}
+
+/**
+ * The child process: a flat project and, for "teamed", a teamed one whose lead is paused, the preview on; each with an
+ * automatic input queued and a summary left. For "absent", nothing of teams is read or written: no `pi2.teams`.
+ */
+async function seedColdRestart(kind: SeedKind, home: string): Promise<void> {
 	const open = async () => Harness.open(await openNodeSqliteStorage(join(home, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
-	let harness = await open();
-	const commit = <T>(fn: (tx: Tx) => Promise<T>) => harness.commit(fn, context);
-	const feature = teams({} as Host, { home, harness: () => harness, context: () => context, broadcast() {}, log() {} } as unknown as Engine);
-	await feature.start!();
-	const ids = await commit(projectIn);
-	await commit((tx) => teamIn(tx, ids, { paused: { at: 1, by: "person" } }));
-	await feature.handlers!["teams.setPreview"]!({ on: true }, undefined as never);
-	const flat = await commit(flatProjectIn);
-	// Queued while each was busy, as an input that arrived during its summary is; left in its inbox with nothing running.
-	const queue = async (id: number) => {
-		const conv = (await harness.conversation(chat(id), context))!;
-		return Number(await commit(async (tx) => {
-			const live = await tx.doc(LiveDoc, conv.id);
-			live.compactions = [{ taskId: "test-cold-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
-			const queued = await conv.submit(tx, { type: "input", content: `queued for ${id}`, inputOrigin: { person: false } });
-			delete live.compactions;
-			return queued;
+	let harness: Harness | undefined = await open();
+	try {
+		const commit = <T>(fn: (tx: Tx) => Promise<T>) => harness!.commit(fn, context);
+		let ids: Awaited<ReturnType<typeof projectIn>> | undefined;
+		if (kind === "teamed") {
+			const feature = teams({} as Host, { home, harness: () => harness!, context: () => context, broadcast() {}, log() {} } as unknown as Engine);
+			await feature.start!();
+			ids = await commit(projectIn);
+			const made = ids;
+			await commit((tx) => teamIn(tx, made, { paused: { at: 1, by: "person" } }));
+			await feature.handlers!["teams.setPreview"]!({ on: true }, undefined as never);
+		}
+		const flat = await commit(flatProjectIn);
+		// Queued while each was busy, as an input that arrived during its summary is; left in its inbox with nothing running.
+		const queue = async (id: number) => {
+			const conv = (await harness!.conversation(chat(id), context))!;
+			return Number(await commit(async (tx) => {
+				const live = await tx.doc(LiveDoc, conv.id);
+				live.compactions = [{ taskId: "test-cold-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+				const queued = await conv.submit(tx, { type: "input", content: `queued for ${id}`, inputOrigin: { person: false } });
+				delete live.compactions;
+				return queued;
+			}));
+		};
+		const queued = { ...(ids === undefined ? {} : { lead: await queue(ids.current) }), flat: await queue(flat.flat) };
+		const closing = harness;
+		harness = undefined;
+		await closing.close(context);
+		// A Harness that never schedules records the summary each was making when the last engine stopped.
+		harness = await open();
+		const summaries = await commit(async (tx) => ({
+			...(ids === undefined ? {} : { lead: String(await createCompaction(tx, chat(ids.current), { reason: "manual" })) }),
+			flat: String(await createCompaction(tx, chat(flat.flat), { reason: "manual" })),
 		}));
-	};
-	const queued = { lead: await queue(ids.current), flat: await queue(flat) };
-	await harness.close(context);
-	// A Harness that never schedules records the summary each was making when the last engine stopped.
-	harness = await open();
-	const summaries = await commit(async (tx) => ({
-		lead: String(await createCompaction(tx, chat(ids.current), { reason: "manual" })),
-		flat: String(await createCompaction(tx, chat(flat), { reason: "manual" })),
-	}));
-	await harness.close(context);
-	writeFileSync(join(home, "ids.json"), JSON.stringify({ ...ids, flat, queued, summaries } satisfies ColdIds));
+		writeFileSync(join(home, "ids.json"), JSON.stringify({ ...ids, ...flat, queued, summaries }));
+	} finally {
+		await harness?.close(context);
+	}
 }
 
 if (process.argv[2] === COLD_SEED) {
-	await seedColdRestart(process.argv[3]!);
+	const { kind, home } = seedArguments(process.argv.slice(3));
+	await seedColdRestart(kind, home);
 	process.exit(0);
 }
 
@@ -228,8 +261,13 @@ async function readIn<T>(harness: Harness, read: (tx: Tx) => Promise<T>): Promis
 	return value as T;
 }
 
-/** One reopening of a seeded store, cold (nothing of teams read in this process yet) or after the teams feature started. */
-async function reopenSeeded(home: string, ids: ColdIds, warm: boolean) {
+const kindOf = (standing: Awaited<ReturnType<typeof wakeTargetIn>>) => standing.kind === "hold" ? `hold:${standing.why}` : standing.kind;
+
+/**
+ * A seeded store reopened with main.ts's gate selection over the wake-up feature's real parts, and what it reads: each
+ * conversation's inbox and summaries, and, once the Harness has scheduled, what became of a queued input.
+ */
+async function reopened<T>(home: string, warm: boolean, run: (h: Harness, lead: FeatureParts, reads: ReturnType<typeof storeReads>) => Promise<T>): Promise<T> {
 	process.env.PI2_HOME = home;
 	let harness: Harness | undefined;
 	const engine = { home, harness: () => harness!, context: () => context, broadcast() {}, log() {} } as unknown as Engine;
@@ -239,56 +277,113 @@ async function reopenSeeded(home: string, ids: ColdIds, warm: boolean) {
 		settings: { checkQueuedInput: queuedInputCheck(lead, consulted) } }, context);
 	try {
 		if (warm) await teams({} as Host, engine).start!();
-		const h = harness;
-		const stored = (await h.snapshot(Teams, context))!;
-		const inbox = async (id: number) => (await h.snapshot(InboxDoc, chat(id), context))?.items.length ?? 0;
-		const summarizing = async (id: number) => (await h.snapshot(LiveDoc, chat(id), context))?.compactions?.length ?? 0;
-		const before = { preview: stored.preview?.on, paused: stored.projects[projectId]?.teams[team]?.paused !== undefined,
-			inbox: [await inbox(ids.current), await inbox(ids.flat)], summarizing: [await summarizing(ids.current), await summarizing(ids.flat)] };
-		const direct = await readIn(h, async (tx) => {
-			const kept = await storedProjectTeamsIn(tx, projectId);
-			const kind = (standing: Awaited<ReturnType<typeof wakeTargetIn>>) => standing.kind === "hold" ? `hold:${standing.why}` : standing.kind;
-			return { inStore: await tx.hasDoc(Teams), preview: kept.preview, entry: kept.entry !== undefined,
-				applies: await lead.submitGateAppliesIn!(tx, ids.current), reserving: kind(await wakeTargetIn(tx, ids.current, true)), placing: kind(await wakeTargetIn(tx, ids.current)),
-				queuedGate: await lead.submitGate!(tx, ids.current, { person: false }, "submit", "queued") ?? "passes", flatApplies: await lead.submitGateAppliesIn!(tx, ids.flat) };
-		});
-		// The start's write: background.ts's note of a command the last engine left, in another conversation. It is display-only,
-		// so it places nothing where it lands, but like any submit it lets the Harness schedule what the last engine left.
-		const noted = await (await h.conversation(chat(ids.other), context))!.submit({ type: "write", entry: { kind: BACKGROUND_ENTRY,
-			data: { id: "bg-1", command: "sleep 600", how: "ended when pi²’s engine stopped", seconds: 1 } } }, context);
-		for (let i = 0; await summarizing(ids.current) + await summarizing(ids.flat) > 0; i++) {
-			assert.ok(i < 60_000, "the summaries the last engine left end once the Harness schedules");
-			await wait(5);
-		}
-		for (const id of [ids.current, ids.flat]) await (await h.conversation(chat(id), context))!.waitForIdle(context);
-		const after = async (id: number, queued: number) => {
-			const status = await readIn(h, async (tx) => (await tx.submission(queued as never))?.status);
-			const entries = (await (await h.conversation(chat(id), context))!.entries({ order: "ascending" }, 50, undefined, context)).items;
-			return { consulted: consulted.filter((one) => one.conversation === id).map(({ gates, allowed }) => ({ gates, allowed })),
-				given: status !== "queued", inbox: await inbox(id), ran: entries.some((one) => one.kind === UserEntry.kind), status };
-		};
-		const otherEntries = (await (await h.conversation(chat(ids.other), context))!.entries({ order: "ascending" }, 50, undefined, context)).items;
-		return { before, direct, noted: { status: (await noted.status(context)).status, kinds: otherEntries.map((one) => one.kind), consulted: consulted.filter((one) => one.conversation === ids.other).length },
-			lead: await after(ids.current, ids.queued.lead), flat: await after(ids.flat, ids.queued.flat) };
+		return await run(harness, lead, storeReads(harness, consulted));
 	} finally {
 		await harness.close(context);
 		harness = undefined;
 	}
 }
 
-async function coldRestart(): Promise<void> {
-	const homes = [mkdtempSync(join(tmpdir(), "pi2-cold-gate-")), mkdtempSync(join(tmpdir(), "pi2-warm-gate-"))] as const;
-	const before = process.env.PI2_HOME;
-	try {
-		for (const home of homes) {
-			const seeded = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), COLD_SEED, home], { encoding: "utf8" });
-			assert.equal(seeded.status, 0, `the seeding process failed: ${seeded.stderr}${seeded.stdout}`);
+function storeReads(h: Harness, consulted: Consulted[]) {
+	const inbox = async (id: number) => (await h.snapshot(InboxDoc, chat(id), context))?.items.length ?? 0;
+	const summarizing = async (id: number) => (await h.snapshot(LiveDoc, chat(id), context))?.compactions?.length ?? 0;
+	const entriesOf = async (id: number) => (await (await h.conversation(chat(id), context))!.entries({ order: "ascending" }, 50, undefined, context)).items;
+	// The start's write: background.ts's note of a command the last engine left, in another conversation. It is display-only,
+	// so it places nothing where it lands, but like any submit it lets the Harness schedule what the last engine left.
+	const note = async (id: number) => {
+		const noted = await (await h.conversation(chat(id), context))!.submit({ type: "write", entry: { kind: BACKGROUND_ENTRY,
+			data: { id: "bg-1", command: "sleep 600", how: "ended when pi²’s engine stopped", seconds: 1 } } }, context);
+		return async () => ({ status: (await noted.status(context)).status, kinds: (await entriesOf(id)).map((one) => one.kind), consulted: consulted.filter((one) => one.conversation === id).length });
+	};
+	const settled = async (ids: number[]) => {
+		for (let i = 0; (await Promise.all(ids.map(summarizing))).some((count) => count > 0); i++) {
+			assert.ok(i < 60_000, "the summaries the last engine left end once the Harness schedules");
+			await wait(5);
 		}
-		const ids = JSON.parse(readFileSync(join(homes[0], "ids.json"), "utf8")) as ColdIds;
-		assert.deepEqual(JSON.parse(readFileSync(join(homes[1], "ids.json"), "utf8")), ids, "both stores are seeded alike");
-		// Cold first: nothing of teams has been read or written in this process. Then the same store with the feature started.
-		const cold = await reopenSeeded(homes[0], ids, false);
-		const warm = await reopenSeeded(homes[1], ids, true);
+		for (const id of ids) await (await h.conversation(chat(id), context))!.waitForIdle(context);
+	};
+	const after = async (id: number, queued: number) => {
+		const status = await readIn(h, async (tx) => (await tx.submission(queued as never))?.status);
+		return { consulted: consulted.filter((one) => one.conversation === id).map(({ gates, allowed }) => ({ gates, allowed })),
+			given: status !== "queued", inbox: await inbox(id), ran: (await entriesOf(id)).some((one) => one.kind === UserEntry.kind), status };
+	};
+	return { inbox, summarizing, note, settled, after };
+}
+
+/** One reopening of a teamed store, cold (nothing of teams read in this process yet) or after the teams feature started. */
+async function reopenSeeded(home: string, ids: ColdIds, warm: boolean) {
+	return reopened(home, warm, async (h, lead, { inbox, summarizing, note, settled, after }) => {
+		const stored = (await h.snapshot(Teams, context))!;
+		const before = { preview: stored.preview?.on, paused: stored.projects[projectId]?.teams[team]?.paused !== undefined,
+			inbox: [await inbox(ids.current), await inbox(ids.flat)], summarizing: [await summarizing(ids.current), await summarizing(ids.flat)] };
+		const direct = await readIn(h, async (tx) => {
+			const kept = await storedProjectTeamsIn(tx, projectId);
+			return { inStore: await tx.hasDoc(Teams), preview: kept.preview, entry: kept.entry !== undefined,
+				applies: await lead.submitGateAppliesIn!(tx, ids.current), reserving: kindOf(await wakeTargetIn(tx, ids.current, true)), placing: kindOf(await wakeTargetIn(tx, ids.current)),
+				queuedGate: await lead.submitGate!(tx, ids.current, { person: false }, "submit", "queued") ?? "passes", flatApplies: await lead.submitGateAppliesIn!(tx, ids.flat) };
+		});
+		const noted = await note(ids.other);
+		await settled([ids.current, ids.flat]);
+		return { before, direct, noted: await noted(), lead: await after(ids.current, ids.queued.lead), flat: await after(ids.flat, ids.queued.flat) };
+	});
+}
+
+/**
+ * A store that never had a team, reopened cold after a cold read of the teamed one: what was staged in a commit is read
+ * there, a committed read makes no `pi2.teams`, and the flat conversation's queued input is placed as before teams.
+ */
+async function reopenAbsent(home: string, ids: AbsentIds) {
+	return reopened(home, false, async (h, lead, { inbox, summarizing, note, settled, after }) => {
+		const before = { teams: await h.snapshot(Teams, context), inbox: await inbox(ids.flat), summarizing: await summarizing(ids.flat) };
+		// Staged in a commit thrown away, without teams.ts's writes (which would mark the document as stored for good).
+		const staged = await readIn(h, async (tx) => {
+			const missing = await tx.hasDoc(Teams);
+			(await tx.doc(Teams)).projects[flatProject] = { teams: {}, members: {}, news: {} };
+			const kept = await storedProjectTeamsIn(tx, flatProject);
+			return { missing, inStore: await tx.hasDoc(Teams), preview: kept.preview, entry: kept.entry !== undefined };
+		});
+		const direct = await h.commit(async (tx) => {
+			const kept = await storedProjectTeamsIn(tx, flatProject);
+			const read = { preview: kept.preview, entry: kept.entry !== undefined, applies: await lead.submitGateAppliesIn!(tx, ids.flat),
+				reserving: kindOf(await wakeTargetIn(tx, ids.flat, true)), placing: kindOf(await wakeTargetIn(tx, ids.flat)),
+				queuedGate: await lead.submitGate!(tx, ids.flat, { person: false }, "submit", "queued") ?? "passes" };
+			return { ...read, inStore: await tx.hasDoc(Teams) };
+		}, context);
+		const committed = await h.snapshot(Teams, context);
+		const noted = await note(ids.flatRoot);
+		await settled([ids.flat]);
+		return { before, staged, direct, committed, noted: await noted(), flat: await after(ids.flat, ids.queued.flat), teams: await h.snapshot(Teams, context) };
+	});
+}
+
+async function coldRestart(): Promise<void> {
+	const before = process.env.PI2_HOME;
+	const homes: string[] = [];
+	const seed = (kind: SeedKind) => {
+		const home = mkdtempSync(join(tmpdir(), SEED_PREFIX[kind]));
+		homes.push(home);
+		// Its own data folder from its first line, whatever this process was given; no flag of this process is passed on.
+		const seeded = spawnSync(process.execPath, [fileURLToPath(import.meta.url), COLD_SEED, kind, home], { encoding: "utf8", env: { ...process.env, PI2_HOME: home } });
+		assert.equal(seeded.status, 0, `the seeding process failed: ${seeded.stderr}${seeded.stdout}`);
+		return { home, ids: JSON.parse(readFileSync(join(home, "ids.json"), "utf8")) as unknown };
+	};
+	try {
+		const coldStore = seed("teamed"), warmStore = seed("teamed"), absentStore = seed("absent");
+		const ids = coldStore.ids as ColdIds;
+		assert.deepEqual(warmStore.ids, ids, "both teamed stores are seeded alike");
+		// Cold first: nothing of teams has been read or written in this process. Then a store with no teams, still cold. Then
+		// the same teamed store with the feature started.
+		const cold = await reopenSeeded(coldStore.home, ids, false);
+		const absent = await reopenAbsent(absentStore.home, absentStore.ids as AbsentIds);
+		const warm = await reopenSeeded(warmStore.home, ids, true);
+		assert.deepEqual([absent.before, absent.staged], [{ teams: undefined, inbox: 1, summarizing: 1 }, { missing: false, inStore: true, preview: false, entry: true }],
+			"with no pi2.teams stored, a cold read in a commit follows what that commit staged");
+		assert.deepEqual([absent.direct, absent.committed], [{ preview: false, entry: false, applies: false, reserving: "legacy", placing: "legacy", queuedGate: "passes", inStore: false }, undefined],
+			"with no pi2.teams stored, a committed cold read is flat and makes none, after a cold read of a store that had one");
+		assert.deepEqual([absent.noted.status, absent.noted.kinds.at(-1), absent.noted.consulted], ["done", BACKGROUND_ENTRY, 0], "the start's note is appended at once and asks no gate");
+		const { status: _absentStatus, ...absentFlat } = absent.flat;
+		assert.deepEqual([absentFlat, absent.teams], [{ consulted: [{ gates: 0, allowed: true }], given: true, inbox: 0, ran: true }, undefined],
+			"with no pi2.teams stored, the flat conversation's queued input is placed at the summary's end, and none is made");
 		const seeded = { preview: true, paused: true, inbox: [1, 1], summarizing: [1, 1] };
 		assert.deepEqual([cold.before, warm.before], [seeded, seeded], "each store holds the paused lead, the preview on, both queued inputs and both summaries");
 		for (const each of [cold, warm]) {
@@ -301,7 +396,7 @@ async function coldRestart(): Promise<void> {
 		const neverRuns = { consulted: [{ gates: 1, allowed: false }], given: false, inbox: 1, ran: false, status: "queued" };
 		assert.deepEqual(warm.direct, held, "after the teams feature starts, the lead gate applies and holds the paused lead's queued input");
 		assert.deepEqual(warm.lead, neverRuns, "after the teams feature starts, the paused lead never runs");
-		// Red until the cold reads see the stored document: the same store, read before the feature started.
+		// The same store, read before the feature started (#1693).
 		assert.deepEqual({ direct: cold.direct, lead: cold.lead }, { direct: held, lead: neverRuns },
 			"at a cold restart the paused lead's queued input is held exactly as after the teams feature starts");
 	} finally {
@@ -311,16 +406,9 @@ async function coldRestart(): Promise<void> {
 	}
 }
 
-/** Reported here and thrown at the end, so that the rest of the file still runs while the cold case is red (#1384). */
-let coldFailure: unknown;
 if (process.argv[2] === undefined || process.argv[2] === COLD) {
-	try {
-		await coldRestart();
-		console.log(`ok  ${COLD}`);
-	} catch (error) {
-		coldFailure = error;
-		console.log(`not ok  ${COLD}`);
-	}
+	await coldRestart();
+	console.log(`ok  ${COLD}`);
 }
 
 await fixture(async (store) => {
@@ -3463,5 +3551,4 @@ for (const how of ["stop", "archive", "restart"] as const) await fixture(async (
 	assert.deepEqual([(await f.doc()).arrived, await f.inbox()], [{}, []], "looking again gives the sub-chat nothing");
 }, `a lead's answer queued at its sub-chat through Start fresh, then ${how}`);
 
-if (coldFailure !== undefined) throw coldFailure;
 console.log("Wake placement checks passed.");
