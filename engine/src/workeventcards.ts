@@ -1,12 +1,12 @@
 // Saved and proposed work-list wake cards (15.8). Construction is separate from attachment and approval.
-import type { Tx } from "@earendil-works/pi-durable";
-import { defineNeedKind, GONE, needsIn, onAnswer, putNeed, type AnswerHandler, type NeedAnswer, type NeedKindDefinition } from "./needs.ts";
+import type { JsonObject, SessionDocToken, Tx } from "@earendil-works/pi-durable";
+import { allowEvidenceDoc, defineNeedKind, GONE, type HumanNeedRevision, needsIn, onAnswer, putNeed, type AnswerHandler, type NeedAnswer, type NeedKindDefinition } from "./needs.ts";
 import { canonical, copy, deviceActedForIn } from "./reach.ts";
 import { Agents } from "./state.ts";
 import { STANDING_UNREADABLE, storedTeamIn } from "./teams.ts";
 import { checkTeamCallerIn, type TeamCaller, type TeamProposalRules } from "./teamtool.ts";
 import { wakeTargetIn, type WakeTarget } from "./wakeadmission.ts";
-import { allowWakeup, shownOf, wakeKind, WakeKindRefusal, wakeSiteIn, Wakeups, type WakeCard, type WakeUp } from "./wakeups.ts";
+import { allowWakeup, cardAttributionOf, savedAuthorOf, shownOf, wakeKind, WakeKindRefusal, wakeSiteIn, Wakeups, type WakeCard, type WakeUp } from "./wakeups.ts";
 import { parseWorkWakeSpec, type WorkWakeSpec } from "./workeventdelta.ts";
 
 type WorkWakeCard = {
@@ -37,13 +37,14 @@ const workWakeCardKind: NeedKindDefinition<"workWake"> = {
 		a.revision >= 0 && Object.keys(a).length === 3,
 	item: ({ proposer, card: { revision, teamId, lead, wakeupId, wakeupTitle, words, every, tell, spec: { list, events } } }) => ({
 		revision, teamId, lead, wakeupId, wakeupTitle, words, every, tell, spec: { list, events },
-		...(proposer === undefined ? {} : { agentId: proposer.agentId, agentName: proposer.agentName }),
+		...cardAttributionOf(proposer, changed),
 	}),
 };
 
 const changed = () => new WakeKindRefusal("This work-list wake-up no longer fits its team or list: save it again.");
+
 const proposalRevision = 1;
-const proposerOf = (wake: Readonly<WakeUp>) => wake.createdBy.kind === "proposal" ? wake.createdBy.proposer : undefined;
+const plainRecord = (value: unknown): value is Readonly<Record<string, unknown>> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 function display(wake: Readonly<Pick<WakeUp, "id" | "team" | "revision" | "title" | "words" | "every">>, lead: string, spec: WorkWakeSpec): WorkWakeCard {
 	return { revision: wake.revision, teamId: wake.team, lead, wakeupId: wake.id, wakeupTitle: wake.title,
@@ -78,9 +79,10 @@ export function registerWorkWakeCardsForFixture(): void {
 		}
 		const allowed = await allowWakeup(tx, id, receipt, answer.revision, (_bound, live) => {
 			const row = items[id];
+			const author = savedAuthorOf(row?.createdBy);
 			return live.conversationId === target && stillWaiting(row) &&
 				canonical(display(row, live.lead, parseWorkWakeSpec(copy(row.spec)))) === canonical(card) &&
-				canonical(proposerOf(row)) === canonical(proposer);
+				author !== undefined && Object.hasOwn(need.data, "proposer") === (author !== null) && canonical(author) === canonical(proposer);
 		}).catch((error: unknown) => {
 			if (error instanceof WakeKindRefusal || (error instanceof Error && error.message === STANDING_UNREADABLE)) return false;
 			throw error;
@@ -88,6 +90,59 @@ export function registerWorkWakeCardsForFixture(): void {
 		if (!allowed) throw changed(); // The claim's removal of the card rolls back with a refused Allow.
 	});
 }
+
+// ---- A saved work-list wake-up's revision for the person's list (#1383; 15.4, Projection; 15.8, Check cards)
+//
+// Dormant, as checks.ts's `commandCheckRevision` is: nothing passes it to `humanNeedItems`, no route sends that list, and
+// the kind is registered by fixtures alone. The very frozen `Wakeups` token is opted in to owners' readings here, as this
+// module loads. Nothing imports this module, so it is in no cycle: needs.ts and wakeups.ts, which import each other, have
+// both run before this line does. checks.ts opts the same token in; whichever loads second changes nothing, even once
+// readings have begun. Loaded first after a reading has begun, it would throw: at cutover it is imported before any.
+allowEvidenceDoc(Wakeups as unknown as SessionDocToken<JsonObject>);
+
+/**
+ * The exact current revision of a waiting card of a saved work-list wake-up, read from the committed wake-up store alone,
+ * never from the card: the one stored wake-up asking this card, still as the answer path takes it. The card is a saved
+ * one's (no call, no draft, its conversation its target, a generation); the row is a work wake-up telling that it fired,
+ * on, not allowed, of the card's project, team, wake-up id and generation, with the binding and shown digest the card was
+ * put for, the display and proposer Allow compares, at the card's revision, a positive safe integer. Its author is the
+ * row's exactly as written (`savedAuthorOf`), on the card too: the proposer for a proposal's, and none for the person's.
+ * A store that is not as written, a second row asking the card, or anything that differs, is none. The lead, its
+ * standing and the list's reach are the answer's to check live: nothing here reads a list, a secret, a file or the teams.
+ */
+const workWakeRevisionIn: HumanNeedRevision["revisionIn"] = async (read, need) => {
+	const data: unknown = need.kind === "workWake" ? need.data : undefined;
+	if (!plainRecord(data) || Object.hasOwn(data, "draft") || !plainRecord(data.card) || need.callId !== null) return;
+	const { card, shown, binding, target, generation, proposer } = data as Readonly<Record<string, unknown>> & { card: Readonly<Record<string, unknown>> };
+	const { teamId, wakeupId, revision, lead } = card;
+	if (typeof need.id !== "string" || typeof need.projectId !== "string" || typeof teamId !== "string" || typeof wakeupId !== "string" ||
+		typeof lead !== "string" || typeof shown !== "string" || typeof binding !== "string" || !binding ||
+		!Number.isSafeInteger(generation) || !Number.isSafeInteger(target) || target !== need.conversationId) return;
+	const store: unknown = await read.doc(Wakeups as unknown as SessionDocToken<JsonObject>);
+	if (!plainRecord(store) || !plainRecord(store.items) || !Number.isSafeInteger(store.next) || (store.next as number) < 1) return;
+	const items = Object.entries(store.items);
+	if (!items.every(([, wake]) => plainRecord(wake))) return;
+	const asking = items.filter(([, wake]) => (wake as Readonly<Record<string, unknown>>).asking === need.id);
+	if (asking.length !== 1) return;
+	const [key, wake] = asking[0]! as [string, Readonly<Record<string, unknown>>];
+	const stored = wake.revision;
+	if (key !== wakeupId || wake.id !== key || wake.kind !== "work" || wake.tell !== "fired" || wake.on !== true || wake.allowed !== null ||
+		wake.projectId !== need.projectId || wake.team !== teamId || wake.generation !== generation || wake.lastBinding !== binding ||
+		!Number.isSafeInteger(stored) || (stored as number) < 1 || stored !== revision) return;
+	const { title, words, spec, every, createdBy } = wake;
+	if (typeof title !== "string" || typeof words !== "string" || !plainRecord(spec) || !Number.isSafeInteger(every)) return;
+	const row = { id: key, team: teamId, revision: stored as number, title, words, every: every as number };
+	if (shownOf({ ...row, kind: "work", spec: spec as JsonObject, tell: "fired" }) !== shown) return;
+	let parsed: WorkWakeSpec;
+	try { parsed = parseWorkWakeSpec(copy(spec)); } catch { return; }
+	const author = savedAuthorOf(createdBy);
+	if (author === undefined || Object.hasOwn(data, "proposer") !== (author !== null) ||
+		canonical(display(row, lead, parsed)) !== canonical(card) || canonical(author) !== canonical(proposer)) return;
+	return stored as number;
+};
+
+/** Dormant (#1383): for the person's list at cutover, beside the card's registration; nothing reads with it yet. */
+export const workWakeRevision: HumanNeedRevision = Object.freeze({ kind: "workWake", revisionIn: workWakeRevisionIn });
 
 /** Stores only the card, for a row already saved in this transaction's view. Never sets asking or allowed. */
 export async function putWorkWakeCardIn(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget): Promise<WakeCard> {
@@ -112,8 +167,9 @@ export async function putWorkWakeCardIn(tx: Tx, wake: Readonly<WakeUp>, target: 
 	const kind = wakeKind("work");
 	if (kind === undefined || !kind.firedOnly || kind.isCheck) throw changed();
 	const row = saved();
-	const proposer = copy(proposerOf(row));
-	if (row.createdBy.kind === "proposal" && proposer === undefined) throw changed(); // Do not attribute legacy agent words to the lead.
+	const author = savedAuthorOf(row.createdBy);
+	if (author === undefined) throw changed(); // Never attribute agent words to the lead: an author not as written is none.
+	const proposer = author === null ? undefined : copy(author);
 	let spec: WorkWakeSpec;
 	try {
 		// Bind the exact saved spec through the work kind; a list id alone says nothing about live reach or ownership.
