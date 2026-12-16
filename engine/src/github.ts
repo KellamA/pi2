@@ -602,7 +602,7 @@ function provedBy(comments: readonly GhComment[], intents: Record<string, Intent
  * original (#1624): none of them is pi²'s, so none names a holder, releases, closes or is attributed. Each is the
  * person's, with `copyOf` naming the intent for a take's race check alone.
  */
-function parseComments(comments: GhComment[] | null | undefined, intents: Record<string, Intent>, kind: "issue" | "pull", number: number): Parsed[] {
+function parseComments(comments: readonly GhComment[] | null | undefined, intents: Record<string, Intent>, kind: "issue" | "pull", number: number): Parsed[] {
 	const list = comments ?? [];
 	const posted = provedBy(list, intents, kind, number);
 	const found = new Map<Intent, number>();
@@ -3591,7 +3591,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels, closingState: checkedClosingState };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels, closingState: checkedClosingState, claimEvidence: checkedClaimEvidence, claimRace: checkedClaimRace };
 
 type ReconcileMode = "active" | "observation";
 
@@ -4407,6 +4407,171 @@ async function checkedClosingDone(site: GithubListSite, id: number | null, by: W
 	} catch (error) {
 		throw closedPartly(error, site.target.list, number, labels, close);
 	}
+}
+
+// ---- A checked take or assignment's own claim (P4e1 of #1377): evidence alone, no sender or caller
+
+const CLAIM_STEP = "claim";
+type ClaimIdentity = Readonly<{ site: GithubListSite; call: string; number: number; by: Who; action: "take" | "assign" }>;
+type ClaimIssue = Readonly<Pick<GhIssue, "number" | "url"> & { comments?: readonly Readonly<GhComment>[] }>;
+type ClaimEvidence = Readonly<{ kind: "unproven"; why: "record" | "comment" }> | Readonly<{ kind: "own"; index: number; url: string }>;
+
+/**
+ * Locate this invocation's own take comment on a fresh `checkedIssue`, from the deciding commit's `ledgerIn`. The
+ * claim record must pin the exact call binding (`callSiteOf`), not just its ledger's origin. Admission alone proves
+ * nothing: the last guard must have committed dispatch eligibility, and the issue must show the comment itself.
+ * `index` is its position in the supplied read, not proof that the read is complete or in order, or that it holds.
+ */
+function checkedClaimEvidence(issue: ClaimIssue, ledger: ListingLedger, expected: ClaimIdentity): ClaimEvidence {
+	const { site, call, number, by, action } = expected;
+	const id = stepKeyOf(call, CLAIM_STEP), origin = originOf(site);
+	const intent = Object.hasOwn(ledger.intents, id) ? ledger.intents[id] : undefined;
+	const address = itemAddress(issue.url), actor = whoOf(by), writer = whoOf(intent?.args.by);
+	if (issue.number !== number || address?.kind !== "issue" || address.number !== number || !sameRepository(address, site.repository)
+		|| !sameOrigin(ledger.origin, origin) || intent?.id !== id || !sameOrigin(intent.origin, origin)
+		|| intent.action !== "issue.comment" || intent.args.role !== "take" || intent.args.action !== action
+		|| intent.args.site !== callSiteOf(site) || intent.args.call !== call || intent.args.number !== number
+		|| actor === undefined || (action === "take" && actor.kind !== "agent") || JSON.stringify(writer) !== JSON.stringify(actor)
+		|| intent.dispatchEligible !== true || intent.dispatchRefused === true || intent.observationOnly === true
+		|| (intent.state !== "done" && intent.state !== "pending" && intent.state !== "unknown")) {
+		return { kind: "unproven", why: "record" };
+	}
+	const body = intent.args.body, recorded = (intent.result as { url?: unknown } | null | undefined)?.url;
+	if (typeof body !== "string" || TRAILING_MARKER.exec(body)?.[1] !== id || (recorded !== undefined && (typeof recorded !== "string" || recorded === ""))) {
+		return { kind: "unproven", why: "record" };
+	}
+	const comments = issue.comments;
+	if (!Array.isArray(comments) || comments.some((row) => typeof row?.body !== "string")) return { kind: "unproven", why: "comment" };
+	const text = normalText(body);
+	// Even at a proved address, an edited claim is not evidence of the exact comment we sent. Without an address,
+	// count all exact texts: another intent proving one of the copies must not hide that copy from the count.
+	const candidates = comments.filter(recorded === undefined ? (row) => normalText(row.body!) === text
+		: (row) => typeof row.url === "string" && commentId(row.url) === commentId(recorded));
+	if (candidates.length !== 1 || normalText(candidates[0]!.body!) !== text) return { kind: "unproven", why: "comment" };
+	const index = parseComments(comments, ledger.intents, "issue", number).findIndex((row) => row.intent === intent);
+	const url = comments[index]?.url;
+	return typeof url === "string" && url !== "" ? { kind: "own", index, url } : { kind: "unproven", why: "comment" };
+}
+
+// ---- A checked claim's race (P4e2 of #1377): pure, no reader or sender
+
+// Neither `checkedIssue` nor a `gh issue view` array that happens to pass the race's shape checks attests completeness
+// or order. Only a future reader may attest them, and only the strictly ordered case, not order within a timestamp.
+type ClaimRaceRead = Readonly<{ kind: "complete-ordered"; issue: ClaimIssue & Readonly<{ state: string; comments: readonly Readonly<GhComment>[] }> }>;
+type ClaimHolder = Readonly<NonNullable<Parsed["holder"]>>;
+// Both fields are pinned outside the ledger: the assigned agent and its exact holder (null before start), and the
+// URLs this invocation originally saw. Neither can be reconstructed from the new read or inferred from a parent chat.
+type ClaimRaceIdentity = ClaimIdentity & Readonly<{ holder: ClaimHolder; seen: readonly string[] }>;
+type RaceClaim = Readonly<{ url: string; holder: ClaimHolder }>;
+type ClaimRace = Readonly<
+	| { kind: "unproven" }
+	| { kind: "own" | "rival"; claim: RaceClaim; winner: RaceClaim }
+	| { kind: "defensive-rival"; claim: RaceClaim; winner: RaceClaim; rival: RaceClaim }
+>;
+const UNPROVEN_CLAIM_RACE = Object.freeze({ kind: "unproven" } as const);
+
+function claimHolder(value: unknown): value is ClaimHolder {
+	const holder = value as Partial<ClaimHolder> | null | undefined;
+	return typeof holder?.agentId === "string" && holder.agentId !== "" && (holder.conversationId === null
+		|| (typeof holder.conversationId === "number" && Number.isSafeInteger(holder.conversationId) && holder.conversationId > 0));
+}
+
+function claimCommentAddress(url: unknown) {
+	if (typeof url !== "string") return undefined;
+	const match = /#issuecomment-([1-9]\d*)$/.exec(url);
+	const item = match === null ? null : itemAddress(url.slice(0, match.index));
+	return match !== null && item?.kind === "issue" ? { ...item, id: match[1]! } : undefined;
+}
+
+const claimRaceIssueUrl = (repository: Repository, number: number) => `https://github.com/${repoName(repository)}/issues/${number}`;
+
+function claimCreationTime(value: unknown): number {
+	if (typeof value !== "string") return NaN;
+	const fields = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/.exec(value);
+	if (fields === null) return NaN;
+	const at = Date.parse(value);
+	// Date.parse can roll an impossible calendar date into the next month. Reject rather than normalize it.
+	return Number.isFinite(at) && new Date(at).toISOString() === `${fields[1]}.${(fields[2] ?? "").padEnd(3, "0")}Z` ? at : NaN;
+}
+
+function claimSeen(value: unknown, number: number): value is readonly string[] {
+	return Array.isArray(value) && new Set(value).size === value.length
+		&& [...value].every((url) => claimCommentAddress(url)?.number === number);
+}
+
+/** Evidence about this read only. In particular a defensive rival is not attributed a hold, and no result admits a write. */
+function checkedClaimRace(read: ClaimRaceRead | undefined, ledger: ListingLedger, expected: ClaimRaceIdentity): ClaimRace {
+	const unproven = UNPROVEN_CLAIM_RACE;
+	if (read?.kind !== "complete-ordered" || read.issue?.state !== "OPEN" || !Array.isArray(read.issue.comments) || read.issue.comments.length > 100) return unproven;
+	const { issue } = read, { number, site, seen, holder, by } = expected;
+	if (issue.url !== claimRaceIssueUrl(site.repository, number)) return unproven;
+	const ids = new Set<string>();
+	let last = -Infinity;
+	for (const row of issue.comments) {
+		const address = claimCommentAddress(row?.url), at = claimCreationTime(row?.createdAt);
+		if (typeof row?.body !== "string" || address === undefined || row.url !== `${issue.url}#issuecomment-${address.id}`
+			|| ids.has(address.id) || !Number.isFinite(at) || at <= last) return unproven;
+		ids.add(address.id);
+		last = at;
+	}
+	const proof = checkedClaimEvidence(issue, ledger, expected);
+	if (proof.kind !== "own") return unproven;
+	const parsed = parseComments(issue.comments, ledger.intents, "issue", number), mine = parsed[proof.index]!;
+	const recordedSeen = mine.intent?.args.seen;
+	if (!claimHolder(holder) || !claimHolder(mine.holder) || !sameHolder(holder, mine.holder)
+		|| (expected.action === "take" && (by.kind !== "agent" || !sameHolder(by, holder)))
+		|| !claimSeen(seen, number) || !claimSeen(recordedSeen, number)
+		|| seen.length !== recordedSeen.length || seen.some((url, i) => url !== recordedSeen[i])) return unproven;
+
+	// A relevant but invalid or unknown record is not safe to count, nor to omit to let our claim win. Check only
+	// ordinary evidence here: a doubtful copy must not clear an ordinary rival any more than a known copy can.
+	const invalid = (intent: Intent | undefined): boolean => {
+		if (intent === undefined) return false;
+		const { role, holder, seen } = intent.args;
+		if (role !== "take" && role !== "release" && role !== "done" && role !== "dropped") return false;
+		return (intent.state !== "done" && intent.state !== "pending") || intent.dispatchEligible === false
+			|| intent.dispatchRefused === true || intent.observationOnly === true
+			|| ((role === "take" || role === "release") && !claimHolder(holder))
+			|| (role === "take" && seen !== undefined && !claimSeen(seen, number));
+	};
+	if (parsed.some((row) => invalid(row.intent))) return unproven;
+
+	const standingNow = standing(parsed);
+	// Exact claim identity, not the same holder under a newer comment. A release or close can end this claim even
+	// when the issue is open again or another claim by that holder stands.
+	if (!standingNow.includes(mine)) return unproven;
+	const prefix = parsed.slice(0, proof.index + 1), ordinary = holding(standing(prefix)), current = holding(standingNow);
+	const claimOf = (url: string, holder: ClaimHolder): RaceClaim => ({ url, holder: { agentId: holder.agentId, conversationId: holder.conversationId } });
+	const claim = claimOf(proof.url, holder);
+	const rivalAt = (row: Parsed | undefined, now: Parsed | undefined): RaceClaim | undefined => {
+		// A later change can invalidate race evidence, never supply a new rival or turn a loss into a win.
+		if (row === undefined || row !== now || !claimHolder(row.holder) || sameHolder(row.holder, holder)) return undefined;
+		return claimOf(row.url, row.holder);
+	};
+	if (ordinary !== mine) {
+		const winner = rivalAt(ordinary, current);
+		return winner === undefined ? unproven : { kind: "rival", claim, winner };
+	}
+	if (current !== mine) return unproven;
+
+	// #1624: separately weigh only the first of the ambiguous exact copies of each rival take. This pass can add a
+	// rival, but cannot clear the ordinary result or give anyone a hold. Our own comment is never supplied this way.
+	const firsts = new Set<Intent>(), defensive = prefix.slice();
+	for (const [i, row] of prefix.entries()) {
+		const intent = row.copyOf;
+		if (intent?.args.role !== "take" || firsts.has(intent)) continue;
+		if (invalid(intent)) return unproven;
+		firsts.add(intent);
+		defensive[i] = parseComment(issue.comments[i]!, intent);
+	}
+	if (firsts.size > 0) {
+		const held = holding(standing(defensive));
+		if (held !== mine) {
+			const rival = rivalAt(held, holding(standing([...defensive, ...parsed.slice(prefix.length)])));
+			return rival === undefined ? unproven : { kind: "defensive-rival", claim, winner: claim, rival };
+		}
+	}
+	return { kind: "own", claim, winner: claim };
 }
 
 // ---- Work on GitHub: one row of the table (3.11) as writes
