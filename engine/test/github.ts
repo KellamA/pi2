@@ -2168,8 +2168,9 @@ try {
 			// Another project's binding, compared without case; an archived project's counts.
 			const listed = await refused("p-new", "example/held");
 			for (const full of ["EXAMPLE/HELD", "Example/Held", "example/twice", "example/shelved", "Example/SHELVED"]) await refused("p-new", full);
-			// The same refusal on a paired device: its own words, never a stand-in for them.
-			assert.deepEqual(deviceRequestRefusal("github.attach", listed, false), { error: REPOSITORY_HAS_LIST });
+			// The same refusal on a paired device: its own words, never a stand-in for them. As a device's line gives it: no
+			// GitHub write started (the attach only reads the repository first), and a request the devices' log records.
+			assert.deepEqual(deviceRequestRefusal("github.attach", listed, false, true), { error: REPOSITORY_HAS_LIST });
 			assert.deepEqual(Object.keys(listed), [], "the refusal carries nothing but its words");
 			// A deleted project's binding is let go; then a changed binding is checked as a new one is, and a project's own
 			// repository again, in another case, is no second list.
@@ -2209,7 +2210,8 @@ try {
 	// ---- The same through github.attach, from a clone's origin and by name. Then the duplicate an older version could
 	// leave, made in the store as such a version left it (#1694's second part): two flat projects already attached to one
 	// repository, whose takes of one issue at once could both be told they hold it (#1377). Neither makes a new claim,
-	// take or assignment, there: refused in 15.6's words before anything is read or written on GitHub, and again in the
+	// take or assignment, there: refused in 15.6's words before anything is written on GitHub, and before the backend
+	// reads anything for the claim (the work tool's take reads the issue once first, its own `show`), and again in the
 	// commit that records the claim; what either holds already stays its holder's, and a detach lifts it.
 	{
 		const sharedName = "example/shared";

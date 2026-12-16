@@ -4719,7 +4719,8 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 		if (live.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
 	};
 	// A new claim on a repository another project lists too (15.6, #1694): refused after the writer's own checks and
-	// before anything is read or made on GitHub, so that it names no one and makes no label, comment or start; and again
+	// before this backend reads or makes anything on GitHub (the work tool's take has read the issue once already, its
+	// own `show`), so that it names no one and makes no label, comment or start; and again
 	// in the commit that records the claim, the last before it is posted. This call's claim recorded already goes on.
 	// An assignment was refused by the same check before its item was read (work.ts); this is its second look.
 	if (action === "take" || action === "assign") await commit((tx) => refuseNewClaimIn(tx, project, step("claim")), call);
