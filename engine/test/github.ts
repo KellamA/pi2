@@ -210,10 +210,8 @@ const refusal = (tool: { isError: boolean; text: string }, why: RegExp) => {
 };
 
 let client = await Client.connect(engine, home);
-/** Stop the engine, look at or change its database, and start it again. */
-const offline = async (edit: (harness: Harness) => Promise<void>) => {
-	client.close();
-	await stop(engine);
+/** Look at or change the database of the engine, stopped. */
+const inStore = async (edit: (harness: Harness) => Promise<void>) => {
 	const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
 	const harness = await Harness.open(storage, { registry: createRegistry(), models: createModels() }, context);
 	try {
@@ -221,6 +219,12 @@ const offline = async (edit: (harness: Harness) => Promise<void>) => {
 	} finally {
 		await harness.close(context);
 	}
+};
+/** Stop the engine, look at or change its database, and start it again. */
+const offline = async (edit: (harness: Harness) => Promise<void>) => {
+	client.close();
+	await stop(engine);
+	await inStore(edit);
 	engine = start();
 	client = await Client.connect(engine, home);
 };
@@ -1174,7 +1178,7 @@ try {
 	step("with GitHub unreachable or its rate limit reached, the listing stays as it was, saying why, and a write fails without being unknown");
 
 	// ---- The engine killed between an intent and its write, and between the write and its record
-	const restartAtWrite = async (meanwhile?: () => void) => {
+	const restartAtWrite = async (meanwhile?: () => void | Promise<void>) => {
 		const pid = Number(readFileSync(`${state}.blocked`, "utf8"));
 		blockedPids.push(pid);
 		client.close();
@@ -1182,7 +1186,7 @@ try {
 		process.kill(pid, "SIGKILL");
 		rmSync(`${state}.blocked`);
 		changeStandIn((whole) => delete whole.block);
-		meanwhile?.();
+		await meanwhile?.();
 		engine = start();
 		client = await Client.connect(engine, home);
 	};
@@ -2479,6 +2483,91 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.deepEqual(conversations.filter(([, meta]) => meta.parent === a.lead || meta.parent === b.lead).map(([id]) => id), [], "no sub-chat was ever made");
 		});
 		step("an older duplicate binding: no refused assignment made a sub-chat, even for a moment (#1694)");
+
+		// A claim the call recorded already, run again after a restart, is no new claim, unless GitHub refused it (3.11, #1694).
+		// Smith's take is held by the stand-in at a step of its own while Shared A alone lists the repository; the engine is
+		// killed there, and started again on a store where Shared B lists it too, as a restored store could bring it back. The
+		// same call, run again, finds what it recorded. Listing reads fail meanwhile: the engine's own look once it is ready
+		// waits on one, so only the call run again settles the claim it left, in the state the store held at the restart.
+		for (const id of [a.conversation, b.conversation]) await client.call("conversation.open", { id });
+		const takeAcrossRestart = async (n: number, hold: () => Promise<unknown>, settle: (claim: Intent) => void) => {
+			const prompt = `/tool work ${JSON.stringify({ action: "take", id: n })}`;
+			await client.call("submit", { id: a.conversation, text: prompt });
+			await hold();
+			const logged = calls().length;
+			await restartAtWrite(async () => {
+				changeStandIn((whole) => void (whole.fail = { kind: "unreachable", match: `issue list --repo ${sharedName}` }));
+				await inStore((harness) => harness.commit(async (tx) => {
+					const claims = Object.values(((await tx.doc(Github)) as unknown as GithubDoc).projects[aId]?.intents ?? {})
+						.filter((one) => one.action === "issue.comment" && one.args.role === "take" && one.args.number === n);
+					assert.equal(claims.length, 1, `one claim of #${n} recorded`);
+					settle(claims[0]!);
+					(await tx.doc(Projects)).projects[bId]!.repository = { owner: "example", name: "shared" };
+				}, context));
+			});
+			for (const id of [a.conversation, b.conversation]) await client.call("conversation.open", { id });
+			// Its answer is the work result after its own prompt: the take of `n` was asked once.
+			const answer = await client.until(`the take of #${n} run again`, () => {
+				const conversation = client.conversations.get(a.conversation);
+				const items: any[] = conversation?.items ?? [];
+				const asked = items.findLastIndex((item) => item.kind === "user" && item.text === prompt);
+				return !conversation?.state.busy && asked >= 0 && items.slice(asked + 1).find((item) => item.kind === "tool" && item.name === "work");
+			});
+			changeStandIn((whole) => delete whole.fail);
+			await boundTo(bId, sharedName);
+			return { answer, logged };
+		};
+		const heldAt = (what: string, name = "") => until(`Smith's take held ${what}`, () => existsSync(`${state}.blocked${name}`));
+		const postedSince = (logged: number) => writesSince(logged).filter(({ args }) => args[1] === "comment");
+		const smithHolds = { agentId: a.agentId, conversationId: a.conversation };
+
+		// Pending: its claim posted, and the engine killed before it was marked. Found, not posted again, and the take ends.
+		const pendingN = newIssue("Claimed before a restart");
+		changeStandIn((whole) => void (whole.block = { match: claimOf(a), when: "after" }));
+		const pending = await takeAcrossRestart(pendingN, () => heldAt("after its claim"), (claim) => assert.equal(claim.state, "pending", "the claim pending at the restart"));
+		assert.equal(said(pending.answer), `Took #${pendingN} “Claimed before a restart”: in progress, held by you.`);
+		assert.deepEqual([postedOn(pendingN), postedSince(pending.logged)], [[claimOf(a)], []], "posted once, before the restart");
+		assert.deepEqual(await holderIn(a, pendingN), smithHolds);
+		// Another call is a new claim, Smith's of another issue and Jones's of this one: refused while both lists stand.
+		const another = newIssue("Not claimed by the call run again");
+		logged = calls().length;
+		refusedShared(await client.work(a.conversation, "take", { id: another }), "another call of Smith's");
+		refusedShared(await client.work(b.conversation, "take", { id: pendingN }), "Jones's take of what Smith holds");
+		assert.deepEqual([writesSince(logged), postedOn(another), postedOn(pendingN)], [[], [], [claimOf(a)]], "nothing written");
+		step("an older duplicate binding: a take's claim posted and pending at a restart is found by the same call run again, not refused or posted again; another call is refused (#1694)");
+
+		// Done: its claim marked, and the engine killed at the take's next step, its read back of the issue.
+		await client.call("github.detach", { projectId: bId });
+		await boundTo(bId, null);
+		const doneN = newIssue("Claim marked before a restart");
+		changeStandIn((whole) => void (whole.block = [{ name: "claimed", match: claimOf(a), when: "after" }]));
+		const done = await takeAcrossRestart(doneN, async () => {
+			await heldAt("after its claim", ".claimed");
+			changeStandIn((whole) => void (whole.block = { match: `issue view ${doneN} --repo ${sharedName}`, when: "before" }));
+			writeFileSync(`${state}.release.claimed`, "");
+			await heldAt("at its read back");
+			for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.claimed`, { force: true });
+		}, (claim) => assert.equal(claim.state, "done", "the claim marked done before the restart"));
+		assert.equal(said(done.answer), `Took #${doneN} “Claim marked before a restart”: in progress, held by you.`);
+		assert.deepEqual([postedOn(doneN), postedSince(done.logged)], [[claimOf(a)], []], "posted once, before the restart");
+		assert.deepEqual(await holderIn(a, doneN), smithHolds);
+		step("an older duplicate binding: a take's claim marked done before a restart goes on in the same call run again, not refused or posted again (#1694)");
+
+		// Failed: GitHub refused the claim, as `run` marks a refused write, and the engine was gone before the call answered.
+		// No command the stand-in holds falls between that mark and the answer, so the store is given it while the engine is
+		// down, in place of a claim held before it was sent. Run again, the call's claim is a new one, and refused.
+		await client.call("github.detach", { projectId: bId });
+		await boundTo(bId, null);
+		const failedN = newIssue("Claim refused before a restart");
+		changeStandIn((whole) => void (whole.block = { match: claimOf(a), when: "before" }));
+		const failed = await takeAcrossRestart(failedN, () => heldAt("before its claim"), (claim) => {
+			assert.equal(claim.state, "pending", "the claim pending, never sent");
+			Object.assign(claim, { state: "failed", result: { error: "GitHub refused the comment." } });
+		});
+		refusedShared(failed.answer, "the same call run again after its claim failed");
+		assert.deepEqual([writesSince(failed.logged), postedOn(failedN)], [[], []], "nothing written");
+		assert.equal(await holderIn(a, failedN), null);
+		step("an older duplicate binding: a take's claim GitHub refused is a new claim when the same call runs again after a restart, refused with nothing posted (#1694)");
 		for (const id of made) if (!deleted.includes(id)) await client.call("projects.archive", { id });
 	}
 
