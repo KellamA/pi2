@@ -76,8 +76,8 @@ import { forTheHelper } from "../src/answers.ts";
 import { deviceConversationParams } from "../src/answers.ts";
 import { activeDevices, devicesEvent, type DevicesState, helperReported, PAIRING_AT_ANOTHER_RELAY, PAIRING_AT_ANOTHER_RELAY_OFF, PAIRING_AT_NO_RELAY, pushClockChanged, RELAY_WORD_MISSING } from "../src/devices.ts";
 import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/devices.ts";
-import { deviceLine, deviceRequestRefusal, failedStoreLine, helperRequests, LOGGED_PER_MINUTE, MAX_FAILED_STORE_CAUSE, stopRemote, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
-import { isStorageFailure, markStorageCommits } from "../src/storagecommit.ts";
+import { deviceLine, deviceRequestRefusal, failedStoreLine, helperRequests, LOGGED_PER_MINUTE, stopRemote, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
+import { isStorageFailure, markStorageCommits, MAX_FAILED_STORE_CAUSE } from "../src/storagecommit.ts";
 import { DeviceNonces, ofRecord, owedAtRelay } from "../src/devices.ts";
 import { helperWant, INVISIBLE_NON_JOINERS, joiningType, KIND_KEPT, OWED_LONGEST_WAIT_MS, OWED_TRY_MS, owedTry, readsOtherwise } from "../src/devices.ts";
 import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.ts";
@@ -88,7 +88,7 @@ import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { askWidening, completeWidening, devicesClientGone, GITHUB_TROUBLE, shownToTheDevice, toldTheDevice } from "../src/devices.ts";
-import { STORAGE_READ_FAILED } from "../src/devices.ts";
+import { failedLogLine, INTENT_NOT_SAVED, STORAGE_READ_FAILED } from "../src/devices.ts";
 import { githubListRechecked } from "../src/work.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
@@ -4658,6 +4658,74 @@ async function failedStoreLines(fixture: StoreReadFixture, failures: string[]): 
 	});
 }
 
+// #1254: the devices' log's own writes on the Mac's failed store, as a phone polls. The log is kept in the engine's own
+// store, so once a real SQLite commit of it fails, every later write meets pi-durable's SessionFailed: a request the log
+// records is written by the timer two seconds after it (`flushDeviceLog`), and a request that widens writes its intent at
+// once. The first write's failure is said as it always was, the first SessionFailed with the failure's cause on one line,
+// and those after it only counted (`logNotWritten`, by a tally of its own apart from a request's lines), never a line
+// each, since engine.log is never rotated. A function of its own, called from #1496's fixture, for #1638.
+type FailedLogFixture = {
+	/** The devices' own SQLite store. */
+	file: string;
+	engineLog: string;
+	ask: (method: string, params?: Record<string, unknown>) => Promise<any>;
+	/** Resolves when the devices' harness next begins a commit. */
+	nextCommit: () => Promise<void>;
+	/** Closes the devices' harness, opens it again and wires the devices to it. */
+	restart: () => Promise<void>;
+};
+async function failedLogWrites(fixture: FailedLogFixture, failures: string[]): Promise<void> {
+	const { file, engineLog, ask, nextCommit, restart } = fixture;
+	const words = `synthetic devices' log failure of ${file}`;
+	const notWritten = "devices: the log could not be written";
+	await checkDeviceCase(failures, "failedLogLine says the devices' log's first write on a failed store with its cause, then only counts, a minute after, in a tally of its own: a failure a device's request was said with is said once for the log too, and neither count holds the other's", async () => {
+		const start = Date.parse("2026-01-02T00:00:00.000Z");
+		const cause = new Error("a store failed under both");
+		const request = "remote: a device's request met the Mac's failed store: search";
+		const write = `${notWritten}, as the Mac's store had failed:`;
+		assert.equal(failedStoreLine(request, new SessionFailed(cause), start), `${request} a store failed under both`);
+		assert.equal(failedLogLine(write, new SessionFailed(cause), start), `${write} a store failed under both`, "the log's own first");
+		assert.equal(failedLogLine(write, new SessionFailed(cause), start + 30_000), null);
+		assert.equal(failedLogLine(write, new SessionFailed(cause), start + 60_000),
+			`${notWritten} 2 more times since the last line said of it, the Mac's store having failed; the first, at 2026-01-02T00:00:00.000Z, says why`);
+		assert.equal(failedStoreLine(request, new SessionFailed(cause), start + 60_000),
+			"remote: devices' requests met the Mac's failed store 1 more times since the last line said of it; the first, at 2026-01-02T00:00:00.000Z, says why it failed");
+		assert.equal(failedLogLine(write, new SessionFailed(new Error("another failure")), start + 70_000), `${write} another failure`, "another failure is its own first");
+	});
+	await checkDeviceCase(failures, "a phone polling requests the log records, and widening ones, on the devices' failed SQLite store is answered each time, and engine.log says the store's failure once, the first write's failure, and the failed Session's first with its cause, and none after", async () => {
+		await flushDeviceLog();
+		const before = readFileSync(engineLog, "utf8");
+		{
+			using db = new DatabaseSync(file);
+			db.exec(`CREATE TRIGGER fail_log BEFORE INSERT ON document_revisions BEGIN SELECT RAISE(ABORT, '${words.replaceAll("'", "''")}'); END`);
+		}
+		try {
+			for (let poll = 0; poll < 6; poll++) {
+				const began = nextCommit();
+				// Narrowing: logged, and needing no store of its own.
+				assert.deepEqual((await ask("teams.setPreview", { on: false })).result, {}, "each poll is answered");
+				// The timer's write began; a flush queued after it waits for it and for its line, and finds nothing left to write.
+				await began;
+				await flushDeviceLog();
+			}
+			for (let poll = 0; poll < 6; poll++) assert.equal((await ask("teams.setPreview", { on: true })).error, INTENT_NOT_SAVED, "each widening is refused");
+			const added = readFileSync(engineLog, "utf8").slice(before.length).split("\n");
+			assert.deepEqual(added.filter((line) => line.startsWith("storage: ")), [`storage: a commit could not be written: Error: ${words}`], "the store's own line, once");
+			assert.deepEqual(added.filter((line) => line.startsWith(notWritten)), [
+				`${notWritten}: ${words}`,
+				`${notWritten}, as the Mac's store had failed: ${words}`,
+			], "the first write's failure as before, then the failed Session's first, with its cause, for twelve requests");
+			assert.deepEqual(added.filter((line) => line.includes("failed store")), [], "no request's own handling met the store");
+		} finally {
+			{
+				using db = new DatabaseSync(file);
+				db.exec("DROP TRIGGER fail_log");
+			}
+			await restart();
+		}
+	});
+}
+
 // #1496: the request's SQLite commit fails, not the nonce or log commit. Durable latches a failed store, so the
 // stand-in handlers write to a second real SQLite store and leave the devices' harness able to write and read the log.
 const storageRefusalFailures: string[] = [];
@@ -5267,6 +5335,13 @@ const storageRefusalFailures: string[] = [];
 			assert.deepEqual([reached, answer.error, stops], [true, saveWords, before]);
 			assert.deepEqual(await nonces(), stored);
 		});
+		// The other device's session: the phone's logged requests this minute are near LOGGED_PER_MINUTE by now.
+		installCommitFault();
+		await failedLogWrites({
+			file, engineLog: path, restart,
+			ask: (method, params) => remote.inSession(secondSession, method, params),
+			nextCommit: () => new Promise<void>((resolve) => { beforeCommit = async () => resolve(); }),
+		}, storageRefusalFailures);
 		installCommitFault();
 		for (const lost of ["session", "device", "target"] as const) await checkOutboxStop(`losing the ${lost} during the live nonce take stops dispatch`, async () => {
 			await flushDeviceLog();
