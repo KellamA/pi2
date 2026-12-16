@@ -397,7 +397,13 @@ function renderTable(header: string[], align: Align[], rows: string[][], options
 	if (options.lean) return renderTextGrid(header, align, rows, inline);
 	const style = (c: number) => (align[c] === "" || align[c] === undefined ? "" : ` style="text-align:${align[c]}"`);
 	const head = header.map((cell, c) => `<th${style(c)}>${inline(cell)}</th>`).join("");
-	const body = rows.map((row) => `<tr>${row.map((cell, c) => `<td${style(c)}>${inline(cell)}</td>`).join("")}</tr>`).join("");
+	// Short rows are filled out with empty cells so the table keeps its borders, unless that would add more than twice
+	// the cells the Markdown wrote (the header counts twice, with the delimiter row under it). Filling every row of a
+	// wide header grows with rows × columns; a table that sparse keeps its short rows as they are.
+	let given = 0;
+	for (const row of rows) given += row.length;
+	const fill = rows.length * header.length - given <= 2 * (2 * header.length + given);
+	const body = rows.map((row) => `<tr>${(fill ? header : row).map((_, c) => `<td${style(c)}>${inline(row[c] ?? "")}</td>`).join("")}</tr>`).join("");
 	return `<table border="1" cellspacing="0" cellpadding="6"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>\n`;
 }
 
@@ -523,7 +529,8 @@ export function renderBlocks(lines: string[], depth = 0, options: Options = {}, 
 				i += 2;
 				while (i < lines.length && !isBlank(lines[i]!) && lines[i]!.includes("|") && !startsBlock(lines[i]!)) {
 					const cells = splitRow(lines[i]!);
-					rows.push(options.lean ? cells.slice(0, header.length) : header.map((_, c) => cells[c] ?? ""));
+					// Kept as written, never filled out to the header here: renderTable decides what a short row gets.
+					rows.push(cells.length > header.length ? cells.slice(0, header.length) : cells);
 					i++;
 				}
 				out += renderTable(header, align, rows, options, depth);
