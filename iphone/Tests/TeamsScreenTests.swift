@@ -169,6 +169,98 @@ struct TeamsScreenTests {
         }
     }
 
+    // MARK: - Lead row commands
+
+    @Test func rowCommandsOpenOnlyACurrentConversationAndStopOnlyItsOwnWork() async throws {
+        let activity = Self.nowActivity([
+            Self.nowRun(21, team: Self.ids[0]), Self.nowRun(51, team: Self.ids[0]),
+            Self.nowRun(22, team: Self.ids[0]), // Web's earlier conversation.
+            Self.nowRun(40, team: Self.ids[3], status: "waiting"), Self.nowRun(42, team: Self.ids[3]),
+        ])
+        let (session, wire) = try await Self.session(Self.agents, activity, Self.event())
+        let rows = TeamsScreenRow.rows(try #require(TeamsShown.project("p1", in: session)), engine: session.engine)
+        let commands = rows.map { TeamsRowCommands(row: $0, projectID: "p1", session: session) }
+        #expect(commands.map(\.openConversation) == [.conversation(21), nil, nil, .conversation(40)])
+        #expect(commands.map { $0.stopOffer?.conversation } == [21, nil, nil, nil])
+        let before = wire.requests.count
+        #expect(try await Self.draws(NavigationStack { TeamsView(projectID: "p1") }, session: session))
+        #expect(wire.requests.count == before, "drawing the rows must not send a request")
+
+        let stop = try #require(commands[0].stopOffer)
+        #expect(await commands[0].stop(stop) == nil)
+        let request = try #require(wire.requests.dropFirst(before).first)
+        #expect(wire.requests.count == before + 1)
+        #expect(request.method == "abort")
+        #expect(request.params.keys.sorted() == ["id"] && request.params["id"] as? Int == 21)
+
+        let refusal = "This conversation cannot be stopped."
+        wire.refusals["abort"] = refusal
+        #expect(await commands[0].stop(stop) == refusal)
+
+        wire.play(Self.nowActivity([Self.nowRun(51, team: Self.ids[0]), Self.nowRun(22, team: Self.ids[0])]))
+        #expect(commands[0].openConversation == .conversation(21), "an idle lead still opens")
+        #expect(commands[0].stopOffer == nil, "neither a sub-chat nor an earlier conversation enables Stop")
+        _ = await commands[0].stop(stop)
+        #expect(wire.sent("abort").count == 2)
+    }
+
+    @Test func aStaleMenuCannotActOnAReplacedConversationOrHiddenLead() async throws {
+        let (session, wire) = try await Self.session(Self.agents, Self.activity, Self.event())
+        let project = try #require(TeamsShown.project("p1", in: session))
+        let row = try #require(TeamsScreenRow.rows(project, engine: session.engine).first)
+        let commands = TeamsRowCommands(row: row, projectID: "p1", session: session)
+        let stop = try #require(commands.stopOffer)
+
+        wire.play(Self.nowActivity([Self.nowRun(40), Self.nowRun(21)]))
+        #expect(commands.stopOffer?.conversation == 21, "the same conversation has a later run")
+        _ = await commands.stop(stop)
+        #expect(wire.sent("abort").isEmpty, "the old menu cannot stop the later run")
+        wire.play(Self.activity)
+
+        for event in [
+            Self.event { if $0 == 0 { $1["conversation"] = 41 } },
+            Self.event { if $0 == 0 { $1["removedAt"] = 50 } },
+            Self.event(preview: false),
+        ] {
+            wire.play(event)
+            #expect(commands.openConversation == nil)
+            #expect(commands.stopOffer == nil)
+            _ = await commands.stop(stop)
+        }
+        wire.play(Self.event())
+        let release = TeamsRowCommands(row: row, projectID: "p1", session: session, development: false)
+        #expect(release.openConversation == nil && release.stopOffer == nil)
+        _ = await release.stop(stop)
+        #expect(wire.sent("abort").isEmpty)
+    }
+
+    @Test func stopIsBoundToTheLiveChannelButTheKeptConversationStillOpens() async throws {
+        let (session, wire) = try await Self.session(Self.agents, Self.activity, Self.event())
+        let project = try #require(TeamsShown.project("p1", in: session))
+        let row = try #require(TeamsScreenRow.rows(project, engine: session.engine).first)
+        let commands = TeamsRowCommands(row: row, projectID: "p1", session: session)
+        let stop = try #require(commands.stopOffer)
+
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(commands.openConversation == .conversation(21))
+        #expect(commands.stopOffer == nil)
+        #expect(await commands.stop(stop) == ConversationMenuRequests.notOnItsConnection)
+        session.connection = .connected(.home)
+
+        let detached = TeamsRowCommands(row: row, projectID: "p1", session: session, attachedNow: { false })
+        #expect(detached.stopOffer == nil, "the phone link can lose the Mac before the session reflects it")
+        #expect(await detached.stop(stop) == ConversationMenuRequests.notOnItsConnection)
+
+        let replacement = TeamsWire()
+        session.start(replacement, as: .connected(.home))
+        #expect(await Wait.until { session.engine.status == .connected })
+        replacement.play(Self.event())
+        replacement.play(Self.activity)
+        #expect(commands.stopOffer != nil, "a new menu can Stop on the replacement channel")
+        #expect(await commands.stop(stop) == ConversationMenuRequests.notOnItsConnection)
+        #expect(wire.sent("abort").isEmpty && replacement.sent("abort").isEmpty)
+    }
+
     // MARK: - Hand-offs open
 
     @Test func handoffsShowOnlyOpenRowsAndTheSuppliedCounts() async throws {

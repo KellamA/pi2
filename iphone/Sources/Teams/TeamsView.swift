@@ -3,10 +3,10 @@ import EngineKit
 import PiModels
 import SwiftUI
 
-/// The Teams screen (35.3, the scaffold; docs/iphone-app.md, "Teams"): a row per lead in the wire's tree order, one step
-/// in per level, each opening its lead's current conversation. Drawn only while the preview is on and the project has a
-/// live team; otherwise it draws nothing and goes back, as the Mac's board leaves its Teams tab. Not yet: the
-/// Orchestrator's row, a row's menu and New Lead, whose place holds the scaffold's line.
+/// The Teams screen (35.3–5, docs/iphone-app.md, "Teams"): a row per lead in the wire's tree order, one step in per
+/// level, each opening its lead's current conversation. Drawn only while the preview is on and the project has a live
+/// team; otherwise it draws nothing and goes back, as the Mac's board leaves its Teams tab. Not yet: the Orchestrator's
+/// row or New Lead, whose place holds the scaffold's line.
 struct TeamsView: View {
     let projectID: String
 
@@ -37,34 +37,72 @@ struct TeamsView: View {
     }
 }
 
-/// The rows and the line under them, apart from the session so that a test or a picture can draw them from a fixture.
-struct TeamsList: View {
+private struct TeamsList: View {
     let rows: [TeamsScreenRow]
-    var projectID: String? = nil
-    var handoffs: TeamsHandOffs.Reading? = nil
+    let projectID: String
+    let handoffs: TeamsHandOffs.Reading?
 
     var body: some View {
         List {
             Section {
                 ForEach(rows) { row in
-                    if let conversation = row.conversation {
-                        NavigationLink(value: Route.conversation(conversation)) { TeamsRowLabel(row: row) }
-                    } else {
-                        TeamsRowLabel(row: row)
-                    }
+                    TeamsLeadRow(row: row, projectID: projectID)
                 }
             } footer: {
                 Text(TeamsPhoneWords.beingBuilt)
             }
             if let handoffs { TeamsHandOffs(reading: handoffs) }
-            if let projectID {
-                TeamsLeftForYou(projectID: projectID)
-                TeamsReportsToYou(projectID: projectID)
-                TeamsPauseAll(projectID: projectID)
-                TeamsLoopNotices(projectID: projectID)
-            }
+            TeamsLeftForYou(projectID: projectID)
+            TeamsReportsToYou(projectID: projectID)
+            TeamsPauseAll(projectID: projectID)
+            TeamsLoopNotices(projectID: projectID)
         }
         .listStyle(.insetGrouped)
+    }
+}
+
+private struct TeamsLeadRow: View {
+    let row: TeamsScreenRow
+    let projectID: String
+
+    @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
+    @Environment(\.openRoute) private var openRoute
+    @State private var stopping = false
+    @State private var problem: String?
+
+    var body: some View {
+        let commands = TeamsRowCommands(row: row, projectID: projectID, session: session,
+                                       attachedNow: ConversationMenuRequests.parityAttachedNow(link))
+        if let route = commands.openConversation {
+            let stop = commands.stopOffer
+            NavigationLink(value: route) { TeamsRowLabel(row: row) }
+                .contextMenu {
+                    Button("Open Conversation", systemImage: "bubble.left") {
+                        if commands.openConversation == route { openRoute(route) }
+                    }
+                    if let stop { stopButton(stop, commands: commands) }
+                }
+                .accessibilityActions {
+                    if let stop { stopButton(stop, commands: commands) }
+                }
+            if let problem { HubProblem(text: problem) }
+        } else {
+            TeamsRowLabel(row: row)
+        }
+    }
+
+    private func stopButton(_ offer: TeamsRowCommands.Stop, commands: TeamsRowCommands) -> some View {
+        Button("Stop", systemImage: "stop.fill", role: .destructive) {
+            guard !stopping else { return }
+            stopping = true
+            problem = nil
+            Task {
+                problem = await commands.stop(offer)
+                stopping = false
+            }
+        }
+        .disabled(stopping)
     }
 }
 
