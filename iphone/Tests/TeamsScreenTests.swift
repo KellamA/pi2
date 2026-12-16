@@ -285,6 +285,88 @@ struct TeamsScreenTests {
         }
     }
 
+    // MARK: - Home search
+
+    @Test func homeSearchFindsTeamsForVisibleProjectsWithOrWithoutLeads() async throws {
+        func project(_ id: String, _ name: String, archived: Bool = false, deleted: Bool = false) -> [String: Any] {
+            var row = HubRecordingTransport.projectJSON(conversation: nil, archived: archived)
+            row["id"] = id
+            row["name"] = name
+            if deleted { row["deletedAt"] = 50 }
+            return row
+        }
+        let projects = Self.line(["event": "projects", "projects": [
+            project("p1", "Demo Shop"), project("p2", "Demo Studio"), project("p3", "Demo Site"),
+            project("archived", "Demo Old", archived: true), project("deleted", "Demo Gone", deleted: true),
+        ]])
+        let (session, wire) = try await Self.session(projects, Self.agents)
+        let search = HomeActingCommands(watched: DashboardWatched(chosen: []))
+        let before = wire.requests.count
+        #expect(search.matching("teams", in: session).isEmpty, "a Mac without the event offers no Teams commands")
+        wire.play(Self.event { index, lead in
+            if index == 0 { lead["confirmedName"] = "Web platform" }
+        })
+        let teams = try #require(session.engine.teams)
+        #expect(teams.visibleProject("p1")?.activeTeams.count == 4)
+        #expect(teams.projects["p2"] != nil && teams.visibleProject("p2") == nil)
+        #expect(teams.projects["p3"] == nil)
+
+        let commands = search.matching("  TEAMS demo\n", in: session)
+        #expect(commands.map(\.id) == ["project-p1-teams", "project-p2-teams", "project-p3-teams"])
+        #expect(commands.map(\.title) == ["Demo Shop › Teams", "Demo Studio › Teams", "Demo Site › Teams"])
+        #expect(commands.map(\.action) == [.open(.teams(project: "p1")), .open(.teams(project: "p2")), .open(.teams(project: "p3"))])
+        #expect(search.matching("site tea", in: session).map(\.id) == ["project-p3-teams"])
+        #expect(search.matching(" \n", in: session).allSatisfy { !$0.id.hasSuffix("-teams") })
+        #expect(search.matching("web platform", in: session).isEmpty, "piece 36 owns lead destinations")
+        #expect(search.matching("interfaces page", in: session).isEmpty, "no link to an unavailable lead page")
+        #expect(TeamsSearchEntries.matching("teams", projects: session.engine.projects, teams: teams).map(\.id) == commands.map(\.id))
+        #expect(TeamsSearchEntries.matching("teams", projects: session.engine.projects, teams: teams, development: false).isEmpty)
+        #expect(wire.requests.count == before)
+    }
+
+    @Test func aTeamsSearchCommandRechecksItsDestinationBeforeOpening() async throws {
+        let active = Self.projectEvent(9)
+        let (session, wire) = try await Self.session(active, Self.event())
+        let search = HomeActingCommands(watched: DashboardWatched(chosen: []))
+        let before = wire.requests.count
+        let command = try #require(search.matching("teams", in: session).first)
+        let actions = HomeActions()
+        var opened: [Route] = []
+        func choose() async {
+            await command.action.run(in: session, using: actions, open: OpenRoute { opened.append($0) }, newChat: {
+                Issue.record("Teams search opened a chat")
+            }, act: { _ in Issue.record("Teams search ran another command") })
+        }
+
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(search.matching("teams", in: session).map(\.id) == [command.id])
+        #expect(command.enabled(reachesMac: false, makingChat: false))
+        await choose()
+        #expect(opened == [.teams(project: "p1")])
+        opened.removeAll()
+
+        var archived = HubRecordingTransport.projectJSON(conversation: 9, archived: true)
+        archived["id"] = "p1"
+        for changedProjects in [
+            #"{"event":"projects","projects":[]}"#,
+            Self.projectEvent(9, deleted: true),
+            Self.line(["event": "projects", "projects": [archived]]),
+        ] {
+            wire.play(changedProjects)
+            #expect(search.matching("teams", in: session).isEmpty)
+            await choose()
+            #expect(opened.isEmpty)
+        }
+        wire.play(active)
+        var off = Self.object(Self.event())
+        off["preview"] = false
+        wire.play(Self.line(off))
+        #expect(search.matching("teams", in: session).isEmpty)
+        await choose()
+        #expect(opened.isEmpty)
+        #expect(wire.requests.count == before, "matching and opening never need a request")
+    }
+
     // MARK: - Its work
 
     @Test func workCountsOnceAtTheLocalOwnersAndUsesTheThreeExactStates() async throws {

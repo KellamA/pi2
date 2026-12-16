@@ -11,7 +11,7 @@ import PiModels
 @MainActor
 enum TeamsShown {
     /// Whether this build may show teams at all. Tests pass their own.
-    static let development = BuildInfo.isDebug
+    nonisolated static let development = BuildInfo.isDebug
 
     /// The last `teams` event, kept copy included, or nil where teams show nothing: a Release build, or no event.
     static func event(in session: AppSession, development: Bool = development) -> TeamsEvent? {
