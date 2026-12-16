@@ -21,6 +21,7 @@
 // the conversation that handed it the work, saying whose question it was (#507; wakes.ts, `relay`).
 
 import { createHash } from "node:crypto";
+import { types } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import { type CommitChange, type ConversationId, defineDoc, defineTool, type JsonObject, LiveDoc, type SessionDocToken, type TaskId, type ToolExecutionResult, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
@@ -1811,7 +1812,8 @@ export async function teamsNeedItems(): Promise<{ items: NeedItem[]; registered:
 // read: its owner declares a reader here, called in the same commit as the rest, and a card it does not answer for with
 // an exact revision is not shown at all, since nothing else may stand in for it. The reader is never given that commit
 // (P5g-1e): only `CommittedEvidence`, frozen copies of the session documents present in it, which can make, change or
-// stage nothing there, and which ends with its call. Its typed payload is shown only with
+// stage nothing there, and which ends with its call; and of those, only the documents an engine module opted in by its
+// own token (P5g-1h, `allowEvidenceDoc`), known by that token's identity alone. Its typed payload is shown only with
 // the teams preview on in that same commit and its fields declared; otherwise it is the status-only frame (the engine's
 // frame, its kind and that revision), and its projector is never called (15.4, Projection; 15.12, Preview off).
 
@@ -1825,10 +1827,12 @@ export type HumanNeedAdmission = { kind: string; fields: readonly string[] };
 export type HumanNeedRevision = { kind: string; revisionIn: (read: CommittedEvidence, card: Readonly<RegisteredStoredNeed>) => number | undefined | Promise<number | undefined> };
 /**
  * All an owner reads a card's revision from (P5g-1e), in place of the list's commit: a session singleton as that commit
- * holds it, as a copy frozen throughout, or `undefined` where it holds none. It never makes a missing document, never
- * hands over a draft or the commit, and takes no document that could migrate what is stored, of another scope, or of a
- * family; those reject, as does any call once the owner's call has settled. What an owner tries on a copy changes
- * nothing stored and nothing a later owner reads; every read it started is waited for before the next owner is asked.
+ * holds it, as a copy frozen throughout, or `undefined` where it holds none. It never makes a missing document and never
+ * hands over a draft or the commit. It reads only a token opted in with `allowEvidenceDoc` (P5g-1h), that very object:
+ * any other is refused before anything of it is read, so no getter or proxy trap of it runs, and no copy of an opted-in
+ * token, of the same kind and version or a forged one, is taken for it. A call once the owner's call has settled rejects
+ * too. What an owner tries on a copy changes nothing stored and nothing a later owner reads; every read it started is
+ * waited for before the next owner is asked.
  */
 export type CommittedEvidence = { readonly doc: <T extends JsonObject>(token: SessionDocToken<T>) => Promise<CommittedCopy<T> | undefined> };
 /** A committed document as an owner is given it: a plain copy, read-only throughout. */
@@ -1916,6 +1920,58 @@ async function exactRevisionIn(tx: Tx, revisionIn: RevisionIn, need: RegisteredS
 }
 
 const READING_OVER = "This reading is over.";
+const NOT_EVIDENCE = "Only a document opted in for owners' readings is read here.";
+
+/**
+ * The session singletons owners may read (P5g-1h), by their tokens' identity: a set lookup runs nothing of the value
+ * looked up, where reading a token's `definition` could run a getter or a proxy's trap, and give one definition to the
+ * check and another to `tx.hasDoc` and `tx.doc`. A forged definition given to `tx` could migrate what is stored, or
+ * leave its failed read in the commit for every later read of that document, by the next owner and the list itself.
+ * Opting in ends once the first owner's reading begins, so no owner can add a token while it reads.
+ */
+const evidenceTokens = new Set<object>();
+const evidenceKinds = new Set<string>();
+let evidenceOpen = true;
+
+/** The own keys a document's definition opted in may have: a session singleton's, and none that migrates. */
+const EVIDENCE_DEFINITION_KEYS: ReadonlySet<string> = new Set(["kind", "version", "scope", "initial", "checkpointWhen"]);
+
+/**
+ * `value` if it is a plain object (not a proxy) that is frozen, with exactly `keys` as its own keys, each a data
+ * property. Every step reads only what the engine itself defines of an object that is no proxy, so none runs its code.
+ */
+function frozenPlain(value: unknown, keys: ReadonlySet<string>): Readonly<Record<string, unknown>> | undefined {
+	if (typeof value !== "object" || value === null || types.isProxy(value)) return;
+	const prototype: unknown = Object.getPrototypeOf(value);
+	if ((prototype !== Object.prototype && prototype !== null) || !Object.isFrozen(value)) return;
+	const own = Reflect.ownKeys(value);
+	if (own.length !== keys.size || !own.every((key) => typeof key === "string" && keys.has(key))) return;
+	if (!own.every((key) => Object.hasOwn(Object.getOwnPropertyDescriptor(value, key)!, "value"))) return;
+	return value as Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Opts an engine module's own session singleton in to owners' readings (P5g-1h), at the module's load, before any list
+ * is read; nothing opts one in yet. Its token, the very constant the module reads with, must be frozen, as must its
+ * definition, both plain objects whose properties are all data: `{ definition }`, and `{ kind, version, scope:
+ * "session", initial, checkpointWhen }` with no `migrate` or `family`, own or inherited. A second token of a kind opted in
+ * already, and any token once owners' readings have begun, is refused. A refusal throws and opts in nothing; opting the
+ * same token in again changes nothing.
+ */
+export function allowEvidenceDoc(token: SessionDocToken<JsonObject>): void {
+	if (evidenceTokens.has(token)) return;
+	if (!evidenceOpen) throw new Error("Owners' readings have begun: no document is opted in now.");
+	const wrapper = frozenPlain(token, new Set(["definition"]));
+	const definition = wrapper === undefined ? undefined : frozenPlain(wrapper.definition, EVIDENCE_DEFINITION_KEYS);
+	const stable = definition !== undefined && typeof definition.kind === "string" && !blank(definition.kind) && Number.isSafeInteger(definition.version) &&
+		(definition.version as number) >= 1 && definition.scope === "session" && typeof definition.initial === "function" &&
+		typeof definition.checkpointWhen === "function" && !("migrate" in definition) && !("family" in definition);
+	if (!stable) throw new TypeError("Only a frozen session singleton that cannot migrate is opted in for owners' readings.");
+	const kind = definition.kind as string;
+	if (evidenceKinds.has(kind)) throw new TypeError(`Another document of the kind ${kind} is opted in already.`);
+	evidenceKinds.add(kind);
+	evidenceTokens.add(token);
+}
 
 /** A plain copy, frozen throughout: a write to it throws, in strict code as this is, and changes nothing. */
 function frozenCopy<T>(value: T): T {
@@ -1930,19 +1986,18 @@ function frozenCopy<T>(value: T): T {
 }
 
 /**
- * One owner's `CommittedEvidence` in `tx`. A session singleton is read only once `tx.hasDoc` finds it, since `tx.doc`
- * would make a missing one; a definition with `migrate` is refused before `tx` is asked, since loading an older stored
- * copy with it would rewrite it in this commit (no engine document has one). `close` ends the reading, then waits for
- * every read the owner started, awaited or not: one still pending would fail the commit, and every other owner's card.
+ * One owner's `CommittedEvidence` in `tx`. Only a token opted in is read, found by its identity before anything of it is
+ * read (P5g-1h); one opted in is frozen whole and cannot migrate, so what `tx` is given is what was checked, and loading
+ * it rewrites nothing in this commit. It is read only once `tx.hasDoc` finds it, since `tx.doc` would make a missing
+ * one. `close` ends the reading, then waits for every read the owner started, awaited or not: one still pending would
+ * fail the commit, and every other owner's card.
  */
 function evidenceIn(tx: Tx): { read: CommittedEvidence; close(): Promise<void> } {
+	evidenceOpen = false;
 	let open = true;
 	const started = new Set<Promise<unknown>>();
 	const copyIn = async (token: unknown): Promise<unknown> => {
-		const definition: unknown = isObject(token) ? token.definition : undefined;
-		if (!isObject(definition) || definition.scope !== "session" || definition.family !== undefined || definition.migrate !== undefined) {
-			throw new TypeError("Only a session document is read here.");
-		}
+		if (typeof token !== "object" || token === null || !evidenceTokens.has(token)) throw new TypeError(NOT_EVIDENCE);
 		const singleton = token as SessionDocToken<JsonObject>;
 		return (await tx.hasDoc(singleton)) ? frozenCopy(await tx.doc(singleton)) : undefined;
 	};
