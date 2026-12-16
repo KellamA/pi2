@@ -1130,6 +1130,87 @@ export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<Tea
 	return working.sort((a, b) => a.createdAt - b.createdAt || a.row.conversation - b.row.conversation).map(({ row }) => row);
 }
 
+type PlacedWorkerEvidence = {
+	conversation: number;
+	agent: string;
+	evidence: "unknown" | "no-live-doc" | "no-run" | "no-active-input" | "task-mismatch" | "not-generation" | "generation-match";
+};
+
+/** Identity evidence only, deliberately not a TeamWorkingRow[]. A match identifies an admitted generation, not
+ * whether it is executing, idle or held. Scope must agree before probing any worker, and a watcher must not probe at all. */
+export async function teamWorkingPlacementIdentityIn(
+	tx: Tx, conversationId: number, placement: TeamPlacementEvidence, watcherProofIn: TeamWatcherProofIn,
+): Promise<{ kind: "watcher" } | { kind: "lead"; workers: PlacedWorkerEvidence[] } | undefined> {
+	try {
+		const site = await teamStatePlacementReceiverIn(tx, conversationId, { conversationExists: placement.conversationExists, watcherProofIn });
+		if (site === undefined) return;
+		if (site.watcher) return { kind: "watcher" };
+		const { projectId, team, lead, entry } = site;
+		const { projects } = await tx.doc(Projects);
+		const { conversations } = await tx.doc(Library);
+		const { agents } = await tx.doc(Agents);
+		const scope = await reportPlacementScopeIn(tx, projectId, team);
+		const earlier = new Set(entry.teams[team]!.earlier);
+		const metaOf = (id: number) => Object.hasOwn(conversations, id) ? conversations[id] : undefined;
+		const agentOf = (id: number) => runsAs(metaOf(id), agents, (key) => key !== undefined && projects[key]?.deletedAt !== undefined);
+		const workers = new Map<number, string>();
+		for (const [key, meta] of Object.entries(conversations)) {
+			const id = Number(key);
+			if (!stateChatId(id) || String(id) !== key || id === conversationId || !stateRecord(meta) || meta.projectId !== projectId ||
+				isPutAway(meta) || !scope.includes(id, meta, false) || !entry.conversationTeams ||
+				!Object.hasOwn(entry.conversationTeams, key) || entry.conversationTeams[key] !== team) continue;
+			const agent = agentOf(id);
+			if (!teamStateToken(agent) || scope.leads.has(agent) || (meta.projectAgentId !== undefined && meta.projectAgentId !== agent) ||
+				!Object.hasOwn(agents, agent) || !Object.hasOwn(entry.members, agent) || entry.members[agent] !== team) continue;
+			const profile = agents[agent];
+			if (profile?.id === agent && profile.projectId === projectId && profile.removedAt === undefined) workers.set(id, agent);
+		}
+		const ownsLineage = (chat: number) => {
+			const seen = new Set([chat]);
+			for (let parent: unknown = metaOf(chat)!.parent; parent !== undefined && parent !== conversationId;) {
+				if (!stateChatId(parent) || seen.has(parent)) return false;
+				const meta = metaOf(parent);
+				if (earlier.has(parent)) {
+					return meta?.projectId === projectId && meta.parent === undefined && !isPutAway(meta) &&
+						scope.includes(parent, meta, true) && agentOf(parent) === lead;
+				}
+				if (!workers.has(parent)) return false;
+				seen.add(parent);
+				parent = meta!.parent;
+			}
+			return true;
+		};
+		const evidence: PlacedWorkerEvidence[] = [];
+		for (const [conversation, agent] of workers) {
+			if (!ownsLineage(conversation)) continue;
+			const chat = conversation as unknown as ConversationId;
+			const exists = await placement.conversationExists(chat);
+			if (exists === undefined) return; // Do not name an unproved conversation or claim the scan was complete.
+			if (exists !== true) continue;
+			evidence.push({ conversation, agent, evidence: await placedRunIdentityIn(chat, placement) });
+		}
+		return { kind: "lead", workers: evidence };
+	} catch {
+		return undefined;
+	}
+}
+
+async function placedRunIdentityIn(chat: ConversationId, placement: TeamPlacementEvidence): Promise<PlacedWorkerEvidence["evidence"]> {
+	const run = await placement.liveRunFacts(chat);
+	if (run === undefined) return "unknown";
+	if (run === null) return "no-live-doc";
+	if (run.kind === "noRun") return "no-run";
+	// After answering, a generation may retain its task for after-run hooks with an empty input list.
+	if (run.firstSubmissionId === null) return "no-active-input";
+	const task = await placement.taskFacts(run.taskId);
+	if (task === undefined) return "unknown";
+	if (task === null || task.id !== run.taskId || task.conversationId !== chat || task.abortRequested !== false ||
+		(task.status !== "pending" && task.status !== "running" && task.status !== "waiting" && task.status !== "sleeping")) return "task-mismatch";
+	// Only the placement proof knows the registered kind. Do not return the task or submission ID.
+	if (task.isGeneration === true) return "generation-match";
+	return task.isGeneration === false ? "not-generation" : "unknown";
+}
+
 export type TeamReportRow = { conversation: number; at: number; outcome: NonNullable<Report["ended"]>["outcome"] };
 type TeamPlacementEvidence = Parameters<NonNullable<HarnessSettings["placeInput"]>>[3];
 type TeamPlacementExistence = Pick<TeamPlacementEvidence, "conversationExists">;
