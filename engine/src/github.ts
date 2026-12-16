@@ -4718,6 +4718,15 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 		if (live?.repository == null || live.deletedAt !== undefined || !sameRepository(live.repository, repositoryOf(project))) throw new Error(PERMISSION_CHANGED);
 		if (live.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
 	};
+	// A new claim on a repository another project lists too (15.6, #1694): refused after the writer's own checks and
+	// before anything is read or made on GitHub, so that it names no one and makes no label, comment or start; and again
+	// in the commit that records the claim, the last before it is posted. This call's claim recorded already goes on.
+	const recordedClaim = action === "take" || action === "assign" ? intentsOf(project)[step("claim")] : undefined;
+	if ((action === "take" || action === "assign") && (recordedClaim === undefined || recordedClaim.state === "failed")) await commit((tx) => refuseSharedListIn(tx, project.id), call);
+	const checkClaim: typeof checkIntent = async (tx, entry) => {
+		await checkIntent(tx, entry);
+		await refuseSharedListIn(tx, project.id);
+	};
 	await ensureLabels(project);
 	let number = id;
 	let issue = number === null ? undefined : await viewIssue(project, number);
@@ -4728,7 +4737,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	const after = workTransition(before, number ?? 1, action, by, args, Date.now(), action === "assign" ? { agentId: "", conversationId: 0 } : undefined);
 	const text = typeof args.text === "string" ? args.text : undefined;
 	const comment = async (key: string, role: string, said: string, extra: Record<string, unknown> = {}) =>
-		write(project, step(key), "issue.comment", { ...base, number, role, body: compose(project, by, said, step(key)), summary: `commenting on #${number}`, ...extra }, role === "release" && (key === "lost" || key === "letgo") ? undefined : checkIntent);
+		write(project, step(key), "issue.comment", { ...base, number, role, body: compose(project, by, said, step(key)), summary: `commenting on #${number}`, ...extra }, role === "release" && (key === "lost" || key === "letgo") ? undefined : key === "claim" ? checkClaim : checkIntent);
 	const labels = async (state: WorkState | null, tier?: WorkItem["tier"], extra: string[] = []) => {
 		const now = await viewIssue(project, number!);
 		const change = labelChange((now.labels ?? []).map((label) => label.name), state, tier, extra);
@@ -5265,6 +5274,22 @@ export async function checkRepository(repository: Repository, cwd: string): Prom
 /** 15.6's one list per repository: another project, archived or not, already lists it. Names no project. */
 export const REPOSITORY_HAS_LIST = "That repository already has a work list. Use the list above or choose another repository.";
 
+/** Whether a project other than `projectId`, archived or not but not deleted, lists `repository`, compared without case (15.6). */
+function listedElsewhere(projects: Record<string, Project>, projectId: string, repository: Repository | null | undefined): boolean {
+	return Object.entries(projects).some(([id, other]) => id !== projectId && other.deletedAt === undefined && sameRepository(other.repository, repository));
+}
+
+/**
+ * A new claim (`take`, `assign`) on a repository another project lists too, as an older version could leave two lists of
+ * one repository (setRepositoryIn refuses a new one): refused in the commit `tx`, in 15.6's words alone, for both of them,
+ * until one is detached or deleted (#1694). What either holds already is left to its holder: release, finish and the
+ * rest, and a claim recorded before, run again, are no new claim.
+ */
+async function refuseSharedListIn(tx: Tx, projectId: string): Promise<void> {
+	const projects = (await tx.doc(Projects)).projects;
+	if (listedElsewhere(projects, projectId, projects[projectId]?.repository)) throw new Error(REPOSITORY_HAS_LIST);
+}
+
 /**
  * Attach `repository` to project `projectId`, or detach with null, in the commit `tx`: what `github.attach` and
  * `github.detach` do, and the project's `repository` field when an agent's request for it is allowed (changes.ts).
@@ -5281,11 +5306,8 @@ export async function setRepositoryIn(tx: Tx, projectId: string, repository: Rep
 		if (open.length > 0) throw new Error(`Close or move this project's open work first: ${open.slice(0, 10).map((item) => `#${item.id} “${short(item.title)}”`).join(", ")}${open.length > 10 ? `, and ${open.length - 10} more` : ""}.`);
 		// After the last read of this commit, so that of two attaches at once the second sees the first (15.6). A project
 		// attaching what it has already is no new list; a deleted project's binding is let go (3.6). Duplicates an older
-		// version left are neither repaired nor detached here: their takes are #1694's next part.
-		if (!sameRepository(project.repository, repository)
-			&& Object.entries(projects).some(([id, other]) => id !== projectId && other.deletedAt === undefined && sameRepository(other.repository, repository))) {
-			throw new Error(REPOSITORY_HAS_LIST);
-		}
+		// version left are neither repaired nor detached here: refuseSharedListIn refuses their new claims.
+		if (!sameRepository(project.repository, repository) && listedElsewhere(projects, projectId, repository)) throw new Error(REPOSITORY_HAS_LIST);
 	}
 	project.repository = repository === null ? null : { owner: repository.owner, name: repository.name };
 	project.updatedAt = Date.now();

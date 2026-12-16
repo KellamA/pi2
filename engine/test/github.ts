@@ -11,7 +11,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineTask, Harness, ToolTask, type Tx } from "@earendil-works/pi-durable";
@@ -2208,12 +2207,10 @@ try {
 	}
 
 	// ---- The same through github.attach, from a clone's origin and by name. Then the duplicate an older version could
-	// leave, made in the store as such a version left it, for #1694's next part: two flat projects already attached to one
-	// repository take one issue at once (#1377). Both agents read the issue before either claim is posted, and both claims
-	// are on GitHub before either reads it back: at most one may be told it holds it. Until that part guards an older
-	// duplicate's takes this fails, and the failure is kept here and thrown at the end of the file, so that everything
-	// after it still runs.
-	let crossProjectRed: unknown;
+	// leave, made in the store as such a version left it (#1694's second part): two flat projects already attached to one
+	// repository, whose takes of one issue at once could both be told they hold it (#1377). Neither makes a new claim,
+	// take or assignment, there: refused in 15.6's words before anything is read or written on GitHub, and again in the
+	// commit that records the claim; what either holds already stays its holder's, and a detach lifts it.
 	{
 		const sharedName = "example/shared";
 		changeStandIn((whole) => {
@@ -2225,13 +2222,18 @@ try {
 			mkdirSync(at);
 			const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { cwd: at, stdio: "pipe" });
 			git("init", "-q", "-b", "main");
+			// A first commit, so that an assignment's worktree can be made from it.
+			git("commit", "-q", "--allow-empty", "-m", "first");
 			git("remote", "add", "origin", "https://github.com/example/shared.git");
 			return realpathSync(at);
 		};
 		const made: string[] = [], deleted: string[] = [];
+		// Each project's orchestrator's conversation, which an assignment's sub-chat is made under.
+		const leads = new Map<string, number>();
 		const make = async (name: string, at: string) => {
-			const { id }: { id: string } = await client.call("projects.create", { folder: at, name });
+			const { id, conversation }: { id: string; conversation: number } = await client.call("projects.create", { folder: at, name });
 			made.push(id);
+			leads.set(id, conversation);
 			return id;
 		};
 		const attachOf = (projectId: string, repository?: string) => client.call("github.attach", { projectId, ...(repository === undefined ? {} : { repository }) });
@@ -2282,112 +2284,170 @@ try {
 		assert.equal(calls().filter(({ args }) => args[0] === "label" || args[1] === "comment" || args[1] === "create" || args[1] === "edit").length, writesBefore, "no write to GitHub");
 		step("github.attach: a second project's attach of a listed repository, from a clone's origin or by name in another case, changed to from another, or listed by an archived project, is refused in 15.6's words; of two at once, one; its own again allowed; a deleted project's let go (#1694)");
 
-		// The duplicate an older version could leave: Shared B bound to example/shared in the store, as no attach can now.
-		await offline(async (harness) => {
-			await harness.commit(async (tx) => {
-				const stored = (await tx.doc(Projects)).projects[bId]!;
-				assert.equal(stored.repository, null);
-				stored.repository = { owner: "example", name: "shared" };
-			}, context);
-		});
-		// Left as it is: each attaches its own again, and a third is still refused.
-		assert.deepEqual((await attachOf(aId)).repository, { owner: "example", name: "shared" }, "Shared A attaches its own again");
-		await assert.rejects(attachOf(loser, sharedName), hasList, "a third project");
-		for (const id of [aId, bId]) await boundTo(id, sharedName);
-		type Side = { projectId: string; folder: string; agent: string; agentId: string; conversation: number };
+		// The duplicate an older version could leave, or a restored store bring back: Shared B bound to example/shared too,
+		// as no attach can bind it now. A feature of the test's own binds it in the running engine's store, as such a version
+		// left it, so that it can land between a take's first check and its claim's commit.
+		const bindTwice = join(ghFolder, "bind-twice");
+		const bindPreload = join(ghFolder, "bind-twice.mjs");
+		const srcOf = (name: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", name)).href);
+		writeFileSync(bindPreload, `
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { FEATURES } from ${srcOf("features.ts")};
+import { Projects, reloadProjects } from ${srcOf("projects.ts")};
+FEATURES.push((_host, engine) => ({ start: async () => {
+  setInterval(async () => {
+    if (!existsSync(${JSON.stringify(bindTwice)})) return;
+    const { projectId, repository } = JSON.parse(readFileSync(${JSON.stringify(bindTwice)}, 'utf8'));
+    rmSync(${JSON.stringify(bindTwice)});
+    let said = '';
+    try {
+      await engine.harness().commit(async (tx) => { (await tx.doc(Projects)).projects[projectId].repository = repository; }, engine.context());
+      await reloadProjects();
+    } catch (error) { said = String(error); }
+    writeFileSync(${JSON.stringify(`${bindTwice}.done`)}, said);
+  }, 10).unref();
+} }));`);
+		reviewFixture = pathToFileURL(bindPreload).href;
+		await offline(async () => {});
+		reviewFixture = undefined;
+		const bindInStore = async (projectId: string, repository: { owner: string; name: string }) => {
+			rmSync(`${bindTwice}.done`, { force: true });
+			writeFileSync(`${bindTwice}.next`, JSON.stringify({ projectId, repository }));
+			renameSync(`${bindTwice}.next`, bindTwice);
+			await until("the binding made in the store", () => existsSync(`${bindTwice}.done`));
+			assert.equal(readFileSync(`${bindTwice}.done`, "utf8"), "", "bound in the store");
+		};
+		type Side = { projectId: string; folder: string; agent: string; agentId: string; conversation: number; lead: number };
 		const sides: Side[] = [];
 		for (const [projectId, at, agent] of [[aId, aFolder, "Smith"], [bId, bFolder, "Jones"]] as const) {
-			await client.call("github.refresh", { projectId });
 			const { id: agentId } = await client.call("projects.addAgent", { projectId, agent: { name: agent, access: "full", model: demo } });
 			const { id: conversation } = await client.call("conversation.create", { agentId });
 			await client.call("conversation.open", { id: conversation });
-			sides.push({ projectId, folder: at, agent, agentId, conversation });
+			await client.call("conversation.open", { id: leads.get(projectId)! });
+			sides.push({ projectId, folder: at, agent, agentId, conversation, lead: leads.get(projectId)! });
 		}
-		{
-			const [a, b] = sides as [Side, Side];
-			for (const side of sides) {
-				const row = await client.until(`${side.agent}'s project attached`, () => client.events.projects?.projects?.find((one: any) => one.id === side.projectId && one.repository !== null));
-				assert.deepEqual([row.folder, row.repository, row.archivedAt, row.deletedAt], [side.folder, { owner: "example", name: "shared" }, undefined, undefined], "attached, as stored");
-				await client.until(`${side.agent}'s project listed`, () => client.github(side.projectId)?.state === "ok");
-			}
-			assert.notEqual(a.folder, b.folder);
+		const [a, b] = sides as [Side, Side];
+		assert.notEqual(a.folder, b.folder);
+		const newIssue = (title: string) => {
 			let number = 0;
 			changeStandIn((whole) => {
 				const repo = whole.repos[sharedName];
 				number = repo.next++;
 				const at = new Date().toISOString();
-				repo.issues.push({ number, title: "Shared work", body: "One repository, two projects.", state: "OPEN", stateReason: null, labels: [{ name: "backlog" }], url: `https://github.com/${sharedName}/issues/${number}`, createdAt: at, updatedAt: at, closedAt: null, comments: [], author: { login: "stand-in" } });
+				repo.issues.push({ number, title, body: "One repository, two projects.", state: "OPEN", stateReason: null, labels: [{ name: "backlog" }], url: `https://github.com/${sharedName}/issues/${number}`, createdAt: at, updatedAt: at, closedAt: null, comments: [], author: { login: "stand-in" } });
 			});
-			for (const side of sides) assert.match(said(await client.work(side.conversation, "show", { id: number })), new RegExp(`^#${number} open · no tier · `), `${side.agent} sees it open, held by no one`);
-			const sharedIssue = () => repos()[sharedName]!.issues.find((one) => one.number === number);
-			const claims = () => sharedIssue().comments.map((comment: any) => comment.body.split("\n\n")[1]);
-			const claimOf = (side: Side) => `Taken by ${side.agent}, in conversation ${side.conversation}.`;
-			const logged = calls().length;
-			// A is held with its claim unposted, after its first read; B, after posting its claim, before its read-back.
-			changeStandIn((whole) => void (whole.block = [{ name: "shared-a", match: claimOf(a), when: "before" }, { name: "shared-b", match: claimOf(b), when: "after" }]));
-			const early = (side: Side) => (answer: unknown) => assert.fail(`${side.agent} answered before its claim was held: ${answer instanceof Error ? answer.message : JSON.stringify(answer)}`);
-			const aTake = client.work(a.conversation, "take", { id: number });
-			aTake.catch(() => {});
-			let bTake: ReturnType<typeof client.work> | undefined;
-			let aAnswer: any, bAnswer: any;
-			try {
-				blockedPids.push(await Promise.race([hold("shared-a"), aTake.then(early(a), early(a))]));
-				assert.deepEqual(claims(), [], "A has read the issue; no claim is posted");
-				bTake = client.work(b.conversation, "take", { id: number });
-				bTake.catch(() => {});
-				const bHeld = await Promise.race([hold("shared-b"), bTake.then(early(b), early(b))]);
-				blockedPids.push(bHeld);
-				assert.deepEqual(claims(), [claimOf(b)], "B read it with no claim posted, then posted its own");
-				changeStandIn((whole) => delete whole.block);
-				letGo("shared-a");
-				aAnswer = await aTake;
-				assert.doesNotThrow(() => process.kill(bHeld, 0), "B's claim is still held before its read-back");
-				assert.deepEqual(claims().slice(0, 2), [claimOf(b), claimOf(a)], "both claims on GitHub before B reads back");
-			} finally {
-				changeStandIn((whole) => delete whole.block);
-				letGo("shared-a");
-				letGo("shared-b");
-			}
-			bAnswer = await bTake!;
-			for (const name of ["shared-a", "shared-b"]) for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.${name}`, { force: true });
+			return number;
+		};
+		const issueOf = (number: number) => repos()[sharedName]!.issues.find((one) => one.number === number);
+		const postedOn = (number: number) => issueOf(number).comments.map((comment: any) => comment.body.split("\n\n")[1]);
+		const claimOf = (side: Side) => `Taken by ${side.agent}, in conversation ${side.conversation}.`;
+		const writesSince = (logged: number) => calls().slice(logged).filter(({ args }) => args[0] === "label" || (["issue", "pr"].includes(args[0]!) && ["comment", "edit", "create", "close", "reopen", "merge"].includes(args[1]!)));
+		const refusedShared = (tool: { isError: boolean; text: string }, what: string) => assert.deepEqual([tool.isError, tool.text], [true, REPOSITORY_HAS_LIST], what);
+		const holderIn = async (side: Side, number: number) => (await client.call("github.show", { projectId: side.projectId, number })).item.takenBy;
+		const held = newIssue("Held before"), number = newIssue("Shared work");
 
-			// The order, from the stand-in's log, in each project's own folder: its reads of the issue (the tool's and the
-			// take's) ended before its claim began, and its read-back began after the claim ended, and so, for A, after B's claim
-			// was posted (above), and for B after A's claim had ended too. Nothing of either read the issue during its claim.
-			type Logged = { args: string[]; cwd: string; at: number; ended: number };
-			const log = (calls() as Logged[]).slice(logged).filter(({ args }) => args[0] === "issue" && args[2] === String(number));
-			const claimed = (side: Side) => log.find(({ args }) => args[1] === "comment" && args.at(-1)!.includes(claimOf(side)))!;
-			const readBack = (side: Side) => {
-				const claim = claimed(side), views = log.filter(({ args, cwd }) => args[1] === "view" && cwd === side.folder);
-				const before = views.filter((one) => one.ended <= claim.at), after = views.filter((one) => one.at >= claim.ended);
-				const shown = JSON.stringify(log.map(({ args, cwd, at, ended }) => [args[1], cwd, at, ended]));
-				assert.ok(before.length > 0 && after.length > 0 && before.length + after.length === views.length, `${side.agent}: read, claimed, read back: ${shown}`);
-				return after[0]!;
-			};
-			readBack(a);
-			assert.ok(readBack(b).at >= claimed(a).ended, "B reads back after A's claim is posted");
-			const markers = [a, b].map((side) => /<!-- pi2:([0-9a-f]{16}) -->$/.exec(claimed(side).args.at(-1)!)?.[1]);
-			assert.ok(markers[0] !== undefined && markers[1] !== undefined && markers[0] !== markers[1], "two calls, two markers");
+		// Before the duplicate: Shared A alone lists it, and Smith takes one issue.
+		await client.call("github.refresh", { projectId: aId });
+		await client.until("Shared A listed", () => client.github(aId)?.state === "ok");
+		assert.equal(said(await client.work(a.conversation, "take", { id: held })), `Took #${held} “Held before”: in progress, held by you.`);
 
-			const answers = [aAnswer, bAnswer].map((one) => ({ isError: one.isError, text: one.text }));
-			// Who each project names, read whole from GitHub now, as the person's github.show reads it.
-			const holders = [];
-			for (const side of sides) holders.push((await client.call("github.show", { projectId: side.projectId, number })).item.takenBy);
-			const onGithub = claims();
-			console.log(`    two flat projects, one repository: answers ${JSON.stringify(answers)}; holders ${JSON.stringify(holders)}; comments ${JSON.stringify(onGithub)}`);
-			const told = sides.filter((_side, i) => !answers[i]!.isError);
-			try {
-				assert.ok(told.length <= 1, `both takes were told they hold #${number}: ${JSON.stringify(answers)}`);
-				// A project names no holder but the one told it holds it, and the one told names itself.
-				const holderOf = (side: Side) => ({ agentId: side.agentId, conversationId: side.conversation });
-				for (const [i, holder] of holders.entries()) assert.ok(holder === null || told.some((side) => isDeepStrictEqual(holder, holderOf(side))), `${sides[i]!.agent}'s project names ${JSON.stringify(holder)}`);
-				for (const side of told) assert.deepEqual(holders[sides.indexOf(side)], holderOf(side), `${side.agent} was told it holds #${number}`);
-				step("an older duplicate binding: two flat projects already attached to one repository, of two takes of one issue, read before either claim and read back after both, at most one holds it (#1377, #1694's next part)");
-			} catch (error) {
-				crossProjectRed = error;
-				console.log(`not ok  an older duplicate binding: two flat projects already attached to one repository: ${(error as Error).message} (#1377, #1694's next part; failed at the end of the file)`);
-			}
+		// The duplicate made while Smith's take of the other is past its first check, at the backend's read of the issue
+		// (the tool's own read is the first): the commit that records the claim refuses it, and nothing is posted.
+		rmSync(finishGate, { recursive: true, force: true });
+		mkdirSync(finishGate);
+		writeFileSync(join(finishGate, "number"), String(number));
+		let logged = calls().length;
+		const late = client.work(a.conversation, "take", { id: number });
+		late.catch(() => {});
+		try {
+			await Promise.race([
+				until("Smith's take past its first check, at the backend's read", () => existsSync(join(finishGate, "second"))),
+				late.then((answer) => assert.fail(`answered before the backend's read: ${answer.text}`)),
+			]);
+			await bindInStore(bId, { owner: "example", name: "shared" });
+		} finally {
+			writeFileSync(join(finishGate, "go"), "");
 		}
+		refusedShared(await late, "refused in the claim's commit");
+		rmSync(finishGate, { recursive: true, force: true });
+		assert.deepEqual(writesSince(logged), [], "nothing written");
+		assert.deepEqual(postedOn(number), [], "no claim posted");
+		await boundTo(bId, sharedName);
+		await boundTo(aId, sharedName);
+		await client.call("github.refresh", { projectId: bId });
+		await client.until("Shared B listed", () => client.github(bId)?.state === "ok");
+		// Left as it is: each attaches its own again, and a third is still refused.
+		assert.deepEqual((await attachOf(aId)).repository, { owner: "example", name: "shared" }, "Shared A attaches its own again");
+		await assert.rejects(attachOf(loser, sharedName), hasList, "a third project");
+		step("an older duplicate binding made while a take is past its first check: the commit that records its claim refuses it in 15.6's words, and nothing is posted (#1694)");
+
+		// Two takes of one issue at once, both after the duplicate (#1377). Each claim is held by the stand-in before it
+		// could reach GitHub; each wait ends with its take's answer as well, so that neither waits for a claim never made.
+		logged = calls().length;
+		const claimNames = ["shared-a", "shared-b"];
+		changeStandIn((whole) => void (whole.block = sides.map((side, i) => ({ name: claimNames[i], match: claimOf(side), when: "before" }))));
+		const answered = new Set<number>();
+		const takes = sides.map((side, i) => client.work(side.conversation, "take", { id: number }).finally(() => answered.add(i)));
+		for (const take of takes) take.catch(() => {});
+		let claimsHeld: (number | null)[] = [];
+		try {
+			claimsHeld = await Promise.all(sides.map((side, i) => until(`${side.agent}'s claim held, or its answer`, () => {
+				const blocked = `${state}.blocked.${claimNames[i]}`;
+				return existsSync(blocked) ? Number(readFileSync(blocked, "utf8")) : answered.has(i) ? null : undefined;
+			})));
+			blockedPids.push(...claimsHeld.filter((pid): pid is number => pid !== null));
+		} finally {
+			changeStandIn((whole) => delete whole.block);
+			for (const name of claimNames) letGo(name);
+		}
+		const answers = await Promise.all(takes);
+		for (const name of claimNames) for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.${name}`, { force: true });
+		assert.deepEqual(claimsHeld, [null, null], "neither claim reached GitHub");
+		for (const [i, answer] of answers.entries()) refusedShared(answer, `${sides[i]!.agent}'s take`);
+		// Each read the issue once, the tool's own read, and its take read nothing more: no holder of the other's named.
+		const views = calls().slice(logged).filter(({ args }) => args[0] === "issue" && args[1] === "view" && args[2] === String(number));
+		assert.deepEqual(sides.map((side) => views.filter(({ cwd }) => cwd === side.folder).length), [1, 1], "one read each, before the refusal");
+		assert.deepEqual(writesSince(logged), [], "nothing written");
+		assert.deepEqual(postedOn(number), [], "no claim posted");
+		for (const side of sides) assert.equal(await holderIn(side, number), null, `${side.agent}'s project names no holder`);
+		step("an older duplicate binding: of two takes of one issue at once, neither is posted, both are refused in 15.6's words, and neither project names a holder (#1377, #1694)");
+
+		// Assignments, by an orchestrator and by the person, in the project's folder and in a worktree: refused alike, with
+		// nothing posted, no sub-chat left and no branch left. The worktree's sub-chat is made before the work is claimed
+		// (#596, work.ts), so it is made and put away again.
+		logged = calls().length;
+		const conversationsNow = () => client.events.library.conversations.length;
+		const conversationsBefore = await client.until("the library", () => client.events.library && conversationsNow());
+		refusedShared(await client.work(a.lead, "assign", { id: number, agent: a.agent, worktree: false }), "Shared A's orchestrator assigning");
+		await assert.rejects(client.call("work.act", { projectId: aId, id: number, action: "assign", agentId: a.agentId, worktree: false }), hasList, "the person assigning in Shared A");
+		await assert.rejects(client.call("work.act", { projectId: bId, id: number, action: "assign", agentId: b.agentId }), hasList, "the person assigning in Shared B, with a worktree");
+		await client.until("no sub-chat left", () => conversationsNow() === conversationsBefore);
+		const gitOut = (at: string, ...args: string[]) => execFileSync("git", args, { cwd: at, stdio: "pipe" }).toString();
+		for (const side of sides) {
+			assert.deepEqual(gitOut(side.folder, "branch", "--list", "--format=%(refname:short)").trim().split("\n"), ["main"], `${side.agent}'s folder: no branch left`);
+			assert.equal(gitOut(side.folder, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree ")).length, 1, `${side.agent}'s folder: no worktree left`);
+		}
+		assert.deepEqual(writesSince(logged), [], "nothing written");
+		assert.deepEqual(postedOn(number), [], "no claim posted");
+		for (const side of sides) assert.equal(await holderIn(side, number), null, `${side.agent}'s project names no holder`);
+		step("an older duplicate binding: an orchestrator's and the person's assignments, with a worktree or without, are refused in 15.6's words, with nothing posted and no sub-chat started (#1694)");
+
+		// What is held already stays its holder's: a note, and a release, which posts as before. Taking it again is a new
+		// claim. An archived project's binding counts; a detach lets the other claim again.
+		said(await client.work(a.conversation, "note", { id: held, text: "Still mine." }));
+		assert.equal(said(await client.work(a.conversation, "release", { id: held })), `Released #${held} “Held before”: open, held by nobody.`);
+		assert.deepEqual(postedOn(held), [claimOf(a), "Still mine.", "Released: Smith no longer works on it."]);
+		assert.deepEqual(issueOf(held).labels.map((label: any) => label.name).sort(), ["agent", "backlog"]);
+		refusedShared(await client.work(a.conversation, "take", { id: held }), "taking it again");
+		await client.call("projects.archive", { id: bId });
+		refusedShared(await client.work(a.conversation, "take", { id: number }), "Shared B archived");
+		await client.call("projects.unarchive", { id: bId });
+		await client.call("github.detach", { projectId: bId });
+		await boundTo(bId, null);
+		assert.equal(said(await client.work(a.conversation, "take", { id: number })), `Took #${number} “Shared work”: in progress, held by you.`);
+		assert.deepEqual(postedOn(number), [claimOf(a)]);
+		assert.deepEqual(await holderIn(a, number), { agentId: a.agentId, conversationId: a.conversation });
+		step("an older duplicate binding: what is held stays its holder's to note and release, taking again is refused, an archived project's binding counts, and a detach lets the other claim again (#1694)");
 		for (const id of made) if (!deleted.includes(id)) await client.call("projects.archive", { id });
 	}
 
@@ -8400,9 +8460,6 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		if (previousGh === undefined) delete process.env.PI2_GH;
 		else process.env.PI2_GH = previousGh;
 	}
-	// An older duplicate binding's two takes of one issue (#1377, #1694's next part), kept where they ran so that everything
-	// after them ran too.
-	if (crossProjectRed !== undefined) throw crossProjectRed;
 } finally {
 	client.close();
 	await stop(engine);
