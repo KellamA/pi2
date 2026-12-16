@@ -6,7 +6,7 @@ import SwiftUI
 /// The Teams screen (35.3, the scaffold; docs/iphone-app.md, "Teams"): a row per lead in the wire's tree order, one step
 /// in per level, each opening its lead's current conversation. Drawn only while the preview is on and the project has a
 /// live team; otherwise it draws nothing and goes back, as the Mac's board leaves its Teams tab. Not yet: the
-/// Orchestrator's row, a row's menu, hand-offs and New Lead, whose place holds the scaffold's line.
+/// Orchestrator's row, a row's menu and New Lead, whose place holds the scaffold's line.
 struct TeamsView: View {
     let projectID: String
 
@@ -21,7 +21,10 @@ struct TeamsView: View {
         let project = TeamsShown.project(projectID, in: session)
         Group {
             if let project {
-                TeamsList(rows: TeamsScreenRow.rows(project, engine: session.engine), projectID: projectID)
+                TeamsList(
+                    rows: TeamsScreenRow.rows(project, engine: session.engine), projectID: projectID,
+                    handoffs: TeamsHandOffs.Reading(project, projectID: projectID, agentName: { session.engine.agent($0)?.name })
+                )
             } else {
                 Color.clear
             }
@@ -38,6 +41,7 @@ struct TeamsView: View {
 struct TeamsList: View {
     let rows: [TeamsScreenRow]
     var projectID: String? = nil
+    var handoffs: TeamsHandOffs.Reading? = nil
 
     var body: some View {
         List {
@@ -52,6 +56,7 @@ struct TeamsList: View {
             } footer: {
                 Text(TeamsPhoneWords.beingBuilt)
             }
+            if let handoffs { TeamsHandOffs(reading: handoffs) }
             if let projectID {
                 TeamsLeftForYou(projectID: projectID)
                 TeamsReportsToYou(projectID: projectID)
