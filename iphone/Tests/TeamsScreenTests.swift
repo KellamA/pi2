@@ -715,17 +715,18 @@ struct TeamsScreenTests {
         let rows = [
             Self.handoff("h1", at: 1000),
             Self.handoff("h2", at: 2000, state: "blocked", earlier: 7),
+            Self.handoff("h10", at: 2000),
             Self.handoff("h3", at: 3000, state: "done"),
             Self.handoff("h4", at: 4000, state: "future-state"),
             Self.handoff("h5", at: 5000, to: "unresolved"),
         ]
         wire.play(Self.handoffEvent(rows, omitted: 31))
         let reading = try #require(Self.handoffReading(session))
-        #expect(reading.rows.map(\.id) == ["h2", "h1"])
-        #expect(reading.rows.map(\.heading) == ["h2 · Orchestrator → Web", "h1 · Orchestrator → Web"])
-        #expect(reading.rows.map(\.blocked) == [true, false])
-        #expect(reading.rows.map(\.earlier) == ["7 earlier messages", nil], "not inferred from thread ids or filtered rows")
-        #expect(reading.rows.map(\.report) == [nil, "no report yet"], "an incomplete preview cannot prove no report")
+        #expect(reading.rows.map(\.id) == ["h2", "h10", "h1"], "keep the wire's order at equal opening times")
+        #expect(reading.rows.map(\.heading) == ["h2 · Orchestrator → Web", "h10 · Orchestrator → Web", "h1 · Orchestrator → Web"])
+        #expect(reading.rows.map(\.blocked) == [true, false, false])
+        #expect(reading.rows.map(\.earlier) == ["7 earlier messages", nil, nil], "not inferred from thread ids or filtered rows")
+        #expect(reading.rows.map(\.report) == [nil, "no report yet", "no report yet"], "an incomplete preview cannot prove no report")
         #expect(reading.more == "and 31 more")
 
         session.connection = .outOfReach(lastSeen: nil)
@@ -735,10 +736,12 @@ struct TeamsScreenTests {
         #expect(wire.requests.map(\.method) == requestsBeforeDrawing)
         #expect(Self.handoffReading(session, development: false) == nil)
 
-        wire.play(Self.handoffEvent([], omitted: 31))
-        #expect(Self.handoffReading(session)?.more == "and 31 more", "no need to invent a row to show the count")
-        wire.play(Self.handoffEvent([rows[2]], omitted: 0))
-        #expect(Self.handoffReading(session) == nil)
+        let filtered = Array(rows.suffix(3))
+        wire.play(Self.handoffEvent(filtered, omitted: 31))
+        let omissionsOnly = try #require(Self.handoffReading(session))
+        #expect(omissionsOnly.rows.isEmpty && omissionsOnly.more == "and 31 more")
+        wire.play(Self.handoffEvent(filtered, omitted: 0))
+        #expect(Self.handoffReading(session) == nil, "filtered rows are not omissions from the wire part")
         wire.play(Self.event()) // A Mac from before the bounded part was sent.
         #expect(Self.handoffReading(session) == nil)
         var off = Self.object(Self.handoffEvent(rows, omitted: 31))
@@ -748,9 +751,11 @@ struct TeamsScreenTests {
     }
 
     @Test func anAttributedHandoffClaimDoesNotBecomeEvidence() async throws {
-        var handoff = Self.handoff("h8", at: 2000, earlier: 1)
+        var handoff = Self.handoff("h8", at: 2000)
+        handoff["thread"] = ["m0", "m1", "m2", "m3"]
         handoff["messages"] = [
-            Self.object(#"{"id":"m1","kind":"report","text":"First report","textBy":"agent","outcome":"blocked","at":2000,"given":null}"#),
+            Self.object(#"{"id":"m0","kind":"message","text":"Check the build","textBy":"agent","at":2000,"given":null}"#),
+            Self.object(#"{"id":"m1","kind":"report","text":"First report","textBy":"agent","outcome":"blocked","at":3000,"given":null}"#),
             Self.object(#"{"id":"m2","kind":"report","text":"Second report","textBy":"agent","outcome":"progress","at":3000,"given":null}"#),
             Self.object(#"{"id":"m3","kind":"ask","text":"How is it going?","textBy":"agent","at":4000,"given":null}"#),
         ]
@@ -759,8 +764,8 @@ struct TeamsScreenTests {
         let when = Date(timeIntervalSince1970: 3).formatted(.dateTime.hour().minute())
         #expect(preview.title == "Check the build" && preview.from == "Orchestrator")
         #expect(preview.opened == Date(timeIntervalSince1970: 2))
-        #expect(preview.report == "Web reports progress at \(when)")
-        #expect(preview.earlier == "1 earlier message")
+        #expect(preview.report == "Web reports progress at \(when)", "the last report in thread order wins even at equal times")
+        #expect(preview.earlier == nil)
         #expect(preview.evidence.isEmpty, "no observations before piece 22")
 
         handoff["evidence"] = [
@@ -781,14 +786,90 @@ struct TeamsScreenTests {
         #expect(stale.evidence.first == "pi² saw this when it was last listed")
     }
 
+    @Test func handoffsNameLocalEvidenceFromTheProjectAndTeamLists() async throws {
+        let now = Date(timeIntervalSince1970: 90_000)
+        let dayAgo = 3_600_000
+        let fresh = 89_940_000
+        let ahead = 90_060_000
+        func time(_ milliseconds: Int) -> String {
+            Date(timeIntervalSince1970: Double(milliseconds) / 1000).formatted(.dateTime.hour().minute())
+        }
+        let projectList = "pi2:p1"
+        let teamList = "pi2:\(Self.ids[0])"
+        let refs: [[String: Any]] = [
+            ["list": projectList, "number": 7], ["list": teamList, "number": 7],
+            ["list": teamList, "number": 8], ["list": projectList, "number": 9],
+        ]
+        var handoff = Self.handoff("h11", at: 2000, state: "blocked")
+        handoff["refs"] = refs
+        handoff["evidence"] = [
+            ["ref": refs[0], "state": "done", "pulls": [], "at": dayAgo],
+            ["ref": refs[1], "state": "in_progress", "pulls": [], "at": fresh],
+            ["ref": refs[2], "state": "waiting", "pulls": [], "at": ahead],
+            ["ref": refs[3], "state": "blocked", "pulls": [], "at": dayAgo - 1],
+        ] as [[String: Any]]
+        let tree = Self.event(teams: [0, 1, 3]) { index, row in
+            if index == 0 { row["confirmedName"] = "Web platform" }
+        }
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents,
+                                                    Self.handoffEvent([handoff], omitted: 0, tree: tree))
+        let row = try #require(Self.handoffReading(session, now: now)?.rows.first)
+        #expect(row.heading == "h11 · Orchestrator → Web platform")
+        #expect(row.blocked && row.report == "no report yet", "item state is not the hand-off's state or a lead's report")
+        let expected = [
+            "pi² saw at \(time(dayAgo)): Project list #7 done",
+            "pi² saw at \(time(fresh)): Web platform #7 in progress",
+            // The Mac's age check has only an upper bound; keep the supplied time even if the phone's clock is behind.
+            "pi² saw at \(time(ahead)): Web platform #8 waiting",
+            "pi² saw this when it was last listed",
+        ]
+        #expect(row.evidence == expected)
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(Self.handoffReading(session, now: now)?.rows.first?.evidence == expected)
+        #expect(wire.sent("teams.list").isEmpty)
+    }
+
+    @Test func handoffsDoNotUseLeadsOutsideTheProjectsBoard() async throws {
+        let tree = Self.event(teams: [0, 1, 3]) { index, row in
+            if index == 1 { row["projectId"] = "p2" }
+            if index == 3 { row["removedAt"] = 50 }
+        }
+        let rows = [Self.handoff("h1", at: 1000), Self.handoff("h2", at: 2000, to: Self.ids[1]),
+                    Self.handoff("h3", at: 3000, to: Self.ids[3])]
+        let (session, _) = try await Self.session(Self.projectEvent(9), Self.agents,
+                                                 Self.handoffEvent(rows, omitted: 2, tree: tree))
+        let reading = try #require(Self.handoffReading(session))
+        #expect(reading.rows.map(\.heading) == ["h1 · Orchestrator → Web"])
+        #expect(reading.more == "and 2 more")
+    }
+
+    @Test func aBoundedThreadDoesNotSupplyMissingWordsOrObservations() async throws {
+        var handoff = Self.handoff("h12", at: 1000, earlier: 1)
+        handoff["title"] = ""
+        let refs: [[String: Any]] = [["list": "pi2:p1", "number": 7]]
+        handoff["refs"] = refs
+        handoff["thread"] = (1...21).map { "m\($0)" }
+        handoff["messages"] = (2...21).map { index -> [String: Any] in
+            ["id": "m\(index)", "kind": "ask", "text": "How is it going?", "textBy": "agent", "at": index * 1000, "given": NSNull()]
+        }
+        let listing = Self.line(["event": "work", "projects": ["p1": [Self.workItem(7, "done")]]])
+        let (session, _) = try await Self.session(Self.projectEvent(9), Self.agents, listing,
+                                                 Self.handoffEvent([handoff], omitted: 0))
+        let row = try #require(Self.handoffReading(session)?.rows.first)
+        #expect(row.earlier == "1 earlier message")
+        #expect(row.title.isEmpty && row.report == nil && row.evidence.isEmpty,
+                "neither the thread preview nor today's work list supplies the missing title, report or evidence")
+        #expect(Self.handoffReading(session)?.more == nil)
+    }
+
     private static func handoff(_ id: String, at: Int, state: String = "open", to: String = ids[0], earlier: Int = 0) -> [String: Any] {
         ["id": id, "projectId": "p1", "from": "p1", "to": to, "title": "Check the build", "titleBy": "agent",
          "refs": [[String: Any]](), "state": state, "thread": ["m5"], "createdAt": at, "updatedAt": at,
          "closedAt": state == "done" ? at as Any : NSNull(), "earlierMessages": earlier, "messages": [[String: Any]]()]
     }
 
-    private static func handoffEvent(_ rows: [[String: Any]], omitted: Int) -> String {
-        var frame = object(event(teams: [0]))
+    private static func handoffEvent(_ rows: [[String: Any]], omitted: Int, tree: String? = nil) -> String {
+        var frame = object(tree ?? event(teams: [0]))
         var projects = frame["projects"] as? [String: [String: Any]] ?? [:]
         projects["p1"]?["handoffs"] = ["rows": rows, "omitted": omitted]
         frame["projects"] = projects
