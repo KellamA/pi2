@@ -28,7 +28,7 @@ import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { claim, GONE, needs, Needs, needsIn, personOnlyStateCardsIn, type StoredNeed, withdrawNeed } from "../src/needs.ts";
 import type { CardOrigin } from "../src/needstree.ts";
-import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamLiveInboxNeedsIn, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamOrdinaryNeedsIn, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamLiveInboxNeedsIn, teamNeedsIn, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamOrdinaryNeedsIn, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, ALLOWED_BY_EVERYTHING, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -2464,13 +2464,13 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 			await pinTeamIn(tx, projectId, worker, { teamId: team });
 			return { ...ids, worker };
 		});
-		const [own, member, child, wrong, aborted, terminal, waitingToRun, unasked] = await commit(async (tx) => [
+		const [own, member, child, wrong, aborted, terminal, waitingToRun, unasked, hidden] = await commit(async (tx) => [
 			await task(tx, current), await task(tx, worker), await task(tx, other), await task(tx, root),
-			await task(tx, worker), await task(tx, worker), await task(tx, worker), await task(tx, worker),
+			await task(tx, worker), await task(tx, worker), await task(tx, worker), await task(tx, worker), await task(tx, root),
 		] as const);
 		// Publish fixture task records independently of the real Inbox. Even a running task need not be asking.
 		await commit(async (tx) => {
-			const records = await Promise.all([own, member, child, wrong, aborted, terminal, unasked].map(async (id) => (await tx.task(id))!));
+			const records = await Promise.all([own, member, child, wrong, aborted, terminal, unasked, hidden].map(async (id) => (await tx.task(id))!));
 			for (const record of records) {
 				if (record.id === terminal) replaceTask(tx, { ...record, memos: undefined, state: { status: "terminal", outcome: { status: "completed", result: null } } });
 				else replaceTask(tx, { ...record, state: { status: "running", checkpoint: { phase: "held" } },
@@ -2487,19 +2487,21 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 		const missing = Number.MAX_SAFE_INTEGER as TaskId;
 		// Each is in scope; none is corroborated: another conversation's task, an abort, an end, a task not yet running, none.
 		for (const id of [wrong, aborted, terminal, waitingToRun, missing]) ask(item(id, worker));
-		const expected = [
-			{ id: String(child), conversation: other, kind: "decision", createdAt: 1 },
-			{ id: old.id, conversation: worker, kind: "approval", createdAt: 2 },
-			{ id: String(own), conversation: current, kind: "question", createdAt: 3 },
-		];
+		// Out of every receiver's scope below, though its task is published and running.
+		ask(item(hidden, root));
+		const childLive = { id: String(child), conversation: other, kind: "decision" } as const;
+		const memberLive = { id: old.id, conversation: worker, kind: "approval" } as const;
+		const ownLive = { id: String(own), conversation: current, kind: "question" } as const;
+		const expected = [{ ...childLive, createdAt: 1 }, { ...memberLive, createdAt: 2 }, { ...ownLive, createdAt: 3 }];
 		const conv = (await h.conversation(cid(current), context))!;
-		const queued = await commit(async (tx) => {
+		const enqueue = (text: string) => commit(async (tx) => {
 			const live = await tx.doc(LiveDoc, conv.id);
 			live.compactions = [{ taskId: "test-inbox-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
-			const id = await conv.submit(tx, { ...input("queued live needs"), whenBusy: "steer" });
+			const id = await conv.submit(tx, { ...input(text), whenBusy: "steer" });
 			delete live.compactions;
 			return id;
 		});
+		const queued = await enqueue("queued live needs");
 		const queue = async () => (await h.snapshot(InboxDoc, conv.id, context))?.items.map(({ id }) => id);
 		const entries = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items;
 		assert.deepEqual(await queue(), [queued]);
@@ -2513,6 +2515,8 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 			await assert.rejects(tx.conversation(id), ReadAfterWrite);
 			await assert.rejects(tx.task(member), ReadAfterWrite);
 			assert.equal(await teamLiveInboxNeedsIn(tx, current, inbox, teamWatcherProofIn), undefined, "no table fallback");
+			assert.deepEqual(await teamNeedsIn(tx, current, new Inbox(), teamWatcherProofIn, placement), { rows: [], text: "Under Needs you: none." },
+				"proved empty for an ordinary lead with no stored Needs, no cards and no live waits");
 			const status = (receiver = current) => teamLiveInboxNeedsIn(tx, receiver, inbox, async (original, site) => {
 				assert.equal(original, tx, "watcher proof uses the original placement transaction");
 				return teamWatcherProofIn(original, site);
@@ -2564,6 +2568,138 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 		assert.ok(waits.every((wait) => inbox.stillWaiting(wait)), "the reads neither answer nor replace any wait");
 		assert.equal(await h.snapshot(Needs, context), undefined);
 		assert.equal(await h.snapshot(Wakeups, context), undefined);
+		step("queued SQLite placement corroborates real Inbox attempts with published task facts and rechecks them before rollback and retry");
+
+		// Put the durable needs in after enqueue, so the combined part must read them at the actual placement.
+		const queuedCombined = await enqueue("queued combined needs");
+		const { ownStored, late, first, rest } = await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			const stored = (conversationId: number, createdAt: number): TeamNeedRow => {
+				const id = `n${doc.next++}`;
+				doc.items[id] = { id, kind: "question", projectId, conversationId, createdAt, callId: null, question: secret };
+				return { id, kind: "question", conversation: conversationId };
+			};
+			// Retained cards with private origins, neither registered nor activated; the frame names the wrong scope.
+			const card = (kind: string, createdAt: number, origin?: CardOrigin): TeamNeedRow => {
+				const id = `n${doc.next++}`;
+				doc.registeredItems ??= {};
+				doc.registeredItems[id] = { id, kind, projectId, conversationId: root, callId: null, createdAt, revision: 1,
+					data: { team, text: secret } } as never;
+				if (origin !== undefined) {
+					doc.origins ??= {};
+					doc.origins[id] = { card: origin };
+				}
+				return { id, kind };
+			};
+			const ownStored = stored(current, 2), late = stored(worker, 90);
+			stored(root, 0);
+			const origin: CardOrigin = { projectId, team: otherTeam, by: { person: true } };
+			const first = card("teamSettings", 1, origin);
+			const rest = Array.from({ length: 27 }, (_, i) => card("teamRule", 4 + i, origin));
+			card("teamSettings", 0, { ...origin, team });
+			card("teamSettings", 0, { ...origin, by: { agentId: lead, conversationId: earlier } });
+			card("teamSettings", 0); // A card with a plausible display frame but no origin proves nothing.
+			return { ownStored, late, first, rest };
+		});
+		const want = [childLive, first, memberLive, ownStored, ownLive, ...rest, late];
+		const part = (rows: readonly TeamNeedRow[]) => {
+			const shown = rows.slice(0, 30).map(({ id, kind, conversation }) =>
+				conversation === undefined ? `${id} (${kind})` : `${id} (${kind}), conversation ${conversation}`);
+			return { rows, text: `Under Needs you: ${shown.join("; ") || "none"}${rows.length > 30 ? `; and ${rows.length - 30} more` : ""}.` };
+		};
+		const savedNeeds = await h.snapshot(Needs, context);
+		const combinedKind = "test.combined-needs-status";
+		const beforeCombined = await entries();
+		const discardCombined = new Error("discard combined Needs you placement");
+		assert.deepEqual(await queue(), [queuedCombined]);
+		discard = true;
+		calls = 0;
+		place = async (tx, id, _now, placement) => {
+			assert.equal(id, current);
+			if (++calls !== 2) return;
+			await assert.rejects(tx.conversation(id), ReadAfterWrite);
+			await assert.rejects(tx.task(member), ReadAfterWrite);
+			const status = (receiver = current, evidence = placement, waits = inbox) => teamNeedsIn(tx, receiver, waits, async (original, site) => {
+				assert.equal(original, tx, "watcher proof uses the original placement transaction");
+				return teamWatcherProofIn(original, site);
+			}, evidence);
+			let readCards = false, sampledAfterCards = false, samples = 0, replaced = false;
+			const sample = inbox.waitingMetadata.bind(inbox);
+			const sampling = mock.method(inbox, "waitingMetadata", () => {
+				samples++;
+				sampledAfterCards = readCards;
+				return sample();
+			});
+			workPolicyWatcher = async (teamId, original) => {
+				assert.equal(original, tx, "the private-card reader uses the original placement transaction");
+				assert.equal(teamId, team);
+				readCards = true;
+				return false;
+			};
+			let result;
+			try {
+				result = await status(current, { ...placement, taskFacts: async (taskId) => {
+					assert.notEqual(taskId, hidden, "an out-of-scope wait's task is never looked up");
+					const facts = await placement.taskFacts(taskId);
+					if (discard && taskId === missing) {
+						replaced = inbox.answer(old.id, "done");
+						ask(old); // The published task still matches, but this is not the sampled attempt.
+					}
+					return facts;
+				} });
+			} finally {
+				sampling.mock.restore();
+				workPolicyWatcher = undefined;
+			}
+			assert.equal(samples, 1, "one Inbox sample");
+			assert.ok(sampledAfterCards, "the live sample follows the durable reads");
+			assert.equal(replaced, discard);
+			assert.deepEqual(result, part(discard ? want.filter(({ id }) => id !== old.id) : want),
+				"one ordered list and one cap, out-of-scope cards and waits left out, the exact live attempts rechecked");
+			assert.ok(!JSON.stringify(result).includes(secret), "no words of a need, card or wait");
+			await tx.appendEntry(id, { kind: combinedKind, data: JSON.parse(JSON.stringify(result)) });
+			if (!discard) return;
+
+			assert.equal(await status(root), undefined, "the top has its own reader");
+			assert.equal(await status(earlier), undefined, "an earlier lead is not a receiver");
+			const stagedWait = await task(tx, worker);
+			ask(item(stagedWait, worker));
+			try { assert.equal(await status(), undefined, "a staged task is unknown, so the whole part is"); }
+			finally { inbox.answer(String(stagedWait), "done"); }
+			const doc = await needsIn(tx);
+			delete doc.origins![first.id];
+			assert.deepEqual(await status(), part(want.filter(({ id }) => id !== first.id)), "an unproved card is out before counting");
+			doc.registeredItems = "damaged" as never;
+			assert.equal(await status(), undefined, "unknown card evidence omits the ordinary lead's whole part");
+			const agent = (await tx.doc(Agents)).agents[lead]!;
+			agent.mcpServers = ["test-outside-source"];
+			workPolicyWatcher = async () => assert.fail("a proved watcher must not call the private-card reader");
+			try {
+				assert.deepEqual(await status(), part([ownStored, ownLive]), "a watcher gets only its own stored and live rows, even with unreadable cards");
+				delete doc.items[ownStored.id];
+				assert.deepEqual(await status(current, placement, new Inbox()), part([]), "no own needs and no own waits is proved empty");
+				agent.mcpServers = "damaged" as never;
+				assert.equal(await status(), undefined, "unknown watcher standing is not proved empty");
+			} finally { workPolicyWatcher = undefined; }
+			throw discardCombined;
+		};
+		const drainCombined = () => conv.submit(input("drain queued combined needs"), context);
+		await assert.rejects(drainCombined(), discardCombined);
+		assert.equal(calls, 2);
+		assert.deepEqual(await entries(), beforeCombined, "both placements rolled back");
+		assert.deepEqual(await queue(), [queuedCombined], "the earlier input remains queued");
+		assert.deepEqual(await h.snapshot(Needs, context), savedNeeds, "staged card and ordinary changes rolled back");
+		const beforeRetry = inbox.waitingMetadata();
+		discard = false;
+		calls = 0;
+		await drainCombined();
+		await conv.waitForIdle(context);
+		assert.equal(calls, 2);
+		assert.deepEqual((await entries()).filter((entry) => entry.kind === combinedKind).map(({ data }) => data), [part(want)]);
+		assert.deepEqual(await queue(), []);
+		assert.deepEqual(await h.snapshot(Needs, context), savedNeeds, "the combined read consumes no stored needs or cards");
+		assert.ok(beforeRetry.every((wait) => inbox.stillWaiting(wait)), "the combined read neither answers nor replaces any wait");
+		assert.equal(await h.snapshot(Wakeups, context), undefined);
 	} finally {
 		for (const { id } of inbox.waitingMetadata()) inbox.answer(id, "done");
 		await Promise.all(pending);
@@ -2571,7 +2707,7 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 		finally { rmSync(home, { recursive: true, force: true }); }
 	}
 }
-step("queued SQLite placement corroborates real Inbox attempts with published task facts and rechecks them before rollback and retry");
+step("queued SQLite placement reads the combined Needs you part in the original transaction after writes, with rollback, retry and no consumption");
 
 await withWakeStore(async ({ commit, preview, read, restart }) => {
 	const inbox = new Inbox();
