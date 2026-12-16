@@ -6,14 +6,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type ConversationId, createRegistry, Harness, LiveDoc } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, Harness, LiveDoc, MemoryStorage, SessionFailed } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { DEFAULT_ORCHESTRATOR, type Project, PROJECT_ARCHIVED, Projects, type Who } from "../src/projects.ts";
+import { DEFAULT_ORCHESTRATOR, PERMISSION_CHANGED, type Project, PROJECT_ARCHIVED, Projects, type Who } from "../src/projects.ts";
+import { STORAGE_READ_FAILED } from "../src/devices.ts";
+import { deviceRequestRefusal } from "../src/remote.ts";
+import { isStorageFailure, markStorageCommits } from "../src/storagecommit.ts";
 import { TEAM_SWITCHES, Teams, type Team } from "../src/teams.ts";
 import { TeamWork } from "../src/teamwork.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
-import { checkWorkTransition, recordWork, Work, type WorkAction, type WorkItem } from "../src/work.ts";
+import { checkWorkTransition, githubListRechecked, recordWork, Work, type WorkAction, type WorkItem } from "../src/work.ts";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-work-"));
@@ -135,6 +138,90 @@ const refusal = (tool: { isError: boolean; text: string }, why: RegExp) => {
 	// Only a literal true is a lead: no other value is read as one.
 	assert.equal(outcome(held, "release", lead, "yes" as unknown as boolean), holderOnly);
 	step("the shared transition check takes the owner's lead role, true or false, and keeps the flat rule without one");
+}
+
+{
+	// The person's read of a team's GitHub list (#1254): the site is checked again after GitHub answered or failed. Stand-ins
+	// for both, and a real Harness on a marked MemoryStorage for a store that fails under the read: no GitHub, no engine.
+	const items = [{ id: 45, title: "Listed" }];
+	const github = new Error("gh: HTTP 502 for https://api.github.com/repos/acme/private at /Users/someone/acme");
+	const diagnostic = "disk I/O error at /Users/someone/Library/Application Support/pi2/session.sqlite";
+	const outcome = async (read: () => Promise<unknown>, recheck: () => Promise<unknown>) => {
+		let checked = 0;
+		try {
+			return { value: await githubListRechecked(read, async () => { checked++; return recheck(); }) };
+		} catch (error) {
+			return { error };
+		} finally {
+			assert.equal(checked, 1, "checked again once, after the read, whatever came of it");
+		}
+	};
+	const answers = async () => items, fails = async () => { throw github; }, stands = async () => undefined;
+	const lost = (why: unknown) => async () => { throw why; };
+	const withheld = (result: { value?: unknown; error?: unknown }, what: string) => {
+		assert.equal(result.value, undefined, `${what}: no items`);
+		assert.ok(result.error instanceof Error && result.error.message === PERMISSION_CHANGED, `${what}: ${String(result.error)}`);
+		assert.notEqual(result.error, github, `${what}: not GitHub's error`);
+		assert.equal(result.error.cause, undefined, `${what}: nothing underneath`);
+	};
+	// Standing: the items, or GitHub's own error, as before.
+	assert.deepEqual(await outcome(answers, stands), { value: items });
+	assert.deepEqual(await outcome(fails, stands), { error: github });
+	// Lost access, a changed binding, a list no longer seen, and any other failure of the check: fail closed as before.
+	const refusals = [new Error(PERMISSION_CHANGED), new Error("This iPhone is no longer paired with this Mac."), new Error("Unknown list: gh:acme/shop"),
+		new TypeError("Cannot read properties of undefined"), "not an Error", undefined, new Error(diagnostic),
+		// Not traversed: a store's failure only as the cause of another error is that error's, not the store's.
+		new Error("wrapped", { cause: new SessionFailed(new Error(diagnostic)) })];
+	for (const [index, why] of refusals.entries()) {
+		withheld(await outcome(answers, lost(why)), `refusal ${index} after items`);
+		withheld(await outcome(fails, lost(why)), `refusal ${index} after GitHub failed`);
+	}
+	// The store failing under the check: told as the store's, the same error the check met, so that a phone is told
+	// STORAGE_READ_FAILED by deviceRequestRefusal (its 4.2 Reading row), never that access changed; no items, no GitHub error.
+	const harnesses: Harness[] = [];
+	const openStore = async () => {
+		const memory = new MemoryStorage(), fail = { writes: false, reads: false };
+		const write = memory.commit.bind(memory), find = memory.findDocument.bind(memory);
+		memory.commit = async (...args) => { if (fail.writes) throw new Error(diagnostic); return write(...args); };
+		memory.findDocument = async (...args) => { if (fail.reads) throw new Error(diagnostic); return find(...args); };
+		const harness = await Harness.open(markStorageCommits(memory, () => {}), { registry: createRegistry(), models: createModels() }, context);
+		harnesses.push(harness);
+		// Each check reads a document, as the site's does; a failed read is of one the Session has not read before.
+		const check = (firstRead = false) => harness.commit(async (tx) => { await (firstRead ? tx.doc(Projects) : tx.doc(Work)); }, context);
+		return { harness, fail, check };
+	};
+	const storeFailed = (result: { value?: unknown; error?: unknown }, met: unknown, what: string) => {
+		assert.equal(result.value, undefined, `${what}: no items`);
+		assert.equal(result.error, met, `${what}: the error the check met, as it was`);
+		assert.ok(isStorageFailure(result.error), what);
+		assert.deepEqual(deviceRequestRefusal("work.list", result.error, undefined, false), { error: STORAGE_READ_FAILED }, `${what}: a phone's words`);
+		assert.ok(!JSON.stringify(deviceRequestRefusal("work.list", result.error, undefined, false)).includes("someone"), `${what}: no path to a phone`);
+	};
+	try {
+		let met: unknown;
+		const meeting = (check: () => Promise<unknown>) => () => check().catch((error: unknown) => { met = error; throw error; });
+		// A read of the store that fails in the check, after items and after GitHub failed.
+		for (const [read, what] of [[answers, "after items"], [fails, "after GitHub failed"]] as const) {
+			const store = await openStore();
+			assert.deepEqual(await outcome(answers, () => store.check()), { value: items }, `a working store ${what}`);
+			store.fail.reads = true;
+			met = undefined;
+			storeFailed(await outcome(read, meeting(() => store.check(true))), met, `a failed read in the check ${what}`);
+		}
+		// A Session failed since by a commit of anything else: the check meets pi-durable's SessionFailed.
+		const store = await openStore();
+		store.fail.writes = true;
+		await assert.rejects(store.harness.commit(async (tx) => { (await tx.doc(Work)).projects["p-store"] = { items: {}, next: 1 }; }, context), (error) => isStorageFailure(error));
+		for (const [read, what] of [[answers, "after items"], [fails, "after GitHub failed"]] as const) {
+			met = undefined;
+			const result = await outcome(read, meeting(() => store.check()));
+			assert.ok(met instanceof SessionFailed, `${what}: ${String(met)}`);
+			storeFailed(result, met, `a failed Session ${what}`);
+		}
+	} finally {
+		for (const harness of harnesses) await harness.close(context).catch(() => {});
+	}
+	step("a team's GitHub list read for the person: withheld as a changed permission when the check fails, and as the store's failure when the store failed under it");
 }
 
 try {

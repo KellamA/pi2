@@ -1254,6 +1254,15 @@ function teamWorkParts(host: Host, engine: Engine) {
 
 const routed = (projectId: unknown, list: unknown) => teamRouting !== undefined && (teamOwned(list) || (typeof projectId === "string" && teamWorkOnNow(projectId)));
 
+/**
+ * The person's read of a team's GitHub list (`work.list`), which runs outside any commit: the site is checked again in a
+ * commit after it, whether it answered or failed, and a check that fails withholds the items and GitHub's own error.
+ */
+export async function githubListRechecked<T>(read: () => Promise<T>, recheck: () => Promise<unknown>): Promise<T> {
+	try { return await read(); }
+	finally { await recheck().catch(() => { throw new Error(PERMISSION_CHANGED); }); }
+}
+
 async function personWork(project: Project, action: WorkAction | "list", args: Record<string, unknown>, client?: Client) {
 	const { commit, siteIn, again, run } = teamRouting!;
 	const requested = args.list;
@@ -1271,10 +1280,7 @@ async function personWork(project: Project, action: WorkAction | "list", args: R
 			const show = await itemProjectionIn(tx);
 			return raw.flatMap((item) => show(item) ?? []);
 		});
-		else {
-			try { items = await githubListShim(githubWorkBackend).list(target, { states }); }
-			finally { await commit(check).catch(() => { throw new Error(PERMISSION_CHANGED); }); }
-		}
+		else items = await githubListRechecked(() => githubListShim(githubWorkBackend).list(target, { states }), () => commit(check));
 		return { items, readAt: onGithub ? github?.readAt(project) ?? null : null };
 	}
 	const id = action === "file" ? null : numberId(args.id);
