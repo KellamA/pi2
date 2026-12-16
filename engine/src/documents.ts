@@ -342,27 +342,68 @@ function delimiterRow(line: string, columns: number): Align[] | undefined {
 
 const MAX_COLUMN = 60;
 
+function renderTextGrid(header: string[], align: Align[], rows: string[][], inline: (cell: string) => string): string {
+	const widths = header.map(() => 3);
+	const grid = [header, ...rows].map((row) => {
+		let compactLength = -2; // Leading space, and separators only between cells.
+		let overflow = false;
+		const cells = row.map((cell, c) => {
+			const value = plainText(inline(cell));
+			compactLength += value.length + 3;
+			let width = 0;
+			// Count code points only as far as we can align; never slice a cell to fit.
+			for (const _ of value) if (++width > MAX_COLUMN) break;
+			if (width <= MAX_COLUMN) widths[c] = Math.max(widths[c]!, width);
+			else overflow = true;
+			return { value, width };
+		});
+		return { cells, compactLength, overflow, nearlyFull: cells.length >= header.length - 1 };
+	});
+	const gridWidth = widths.reduce((sum, width) => sum + width + 3, -2);
+	// Let rows with at most one missing cell share an alignment allowance. A wider neighbour can
+	// then cover the padding of short rows. Decide before rendering so row order cannot use it up,
+	// and keep very sparse rows and overlong cells out of the allowance.
+	let alignedTotal = 0;
+	let compactTotal = 0;
+	for (const row of grid) {
+		if (row.overflow || !row.nearlyFull) continue;
+		alignedTotal += gridWidth;
+		compactTotal += row.compactLength;
+	}
+	const alignShortRows = alignedTotal <= 8 * compactTotal;
+	const line = (row: (typeof grid)[number]) => {
+		// Check the bound before walking all the columns; missing cells don't take space in the grid above.
+		if (row.overflow || (!(alignShortRows && row.nearlyFull) && gridWidth > 4 * row.compactLength)) {
+			return ` ${row.cells.map((cell) => cell.value).join(" | ")}`;
+		}
+		return ` ${widths.map((width, c) => {
+			const cell = row.cells[c];
+			const value = cell?.value ?? "";
+			const gap = width - (cell?.width ?? 0);
+			if (align[c] === "right") return " ".repeat(gap) + value;
+			if (align[c] === "center") return " ".repeat(gap >> 1) + value + " ".repeat(gap - (gap >> 1));
+			return value + " ".repeat(gap);
+		}).join(" | ")}`.trimEnd();
+	};
+	const rule = widths.map((w) => "-".repeat(w + 2)).join("+");
+	const lines = [line(grid[0]!), rule];
+	for (let r = 1; r < grid.length; r++) lines.push(line(grid[r]!));
+	return `<pre>${escapeHtml(lines.join("\n"))}</pre>\n`;
+}
+
 function renderTable(header: string[], align: Align[], rows: string[][], options: Options, depth: number): string {
 	const inline = (cell: string) => renderInline(cell, depth, options);
-	if (options.lean) {
-		// A grid of text in a monospace face: the one table a Word file from textutil can show.
-		const grid = [header, ...rows].map((row) => row.map((cell) => plainText(inline(cell))));
-		const widths = header.map((_, c) => Math.min(MAX_COLUMN, Math.max(3, ...grid.map((row) => [...row[c]!].length))));
-		const pad = (value: string, c: number) => {
-			const cut = [...value].length > widths[c]! ? `${[...value].slice(0, widths[c]! - 1).join("")}…` : value;
-			const gap = widths[c]! - [...cut].length;
-			if (align[c] === "right") return " ".repeat(gap) + cut;
-			if (align[c] === "center") return " ".repeat(gap >> 1) + cut + " ".repeat(gap - (gap >> 1));
-			return cut + " ".repeat(gap);
-		};
-		const line = (row: string[]) => ` ${row.map((cell, c) => pad(cell, c)).join(" | ")}`.trimEnd();
-		const rule = widths.map((w) => "-".repeat(w + 2)).join("+");
-		const [head, ...body] = grid;
-		return `<pre>${escapeHtml([line(head!), rule, ...body.map(line)].join("\n"))}</pre>\n`;
-	}
+	// textutil's Word writer drops real tables, but keeps monospace text.
+	if (options.lean) return renderTextGrid(header, align, rows, inline);
 	const style = (c: number) => (align[c] === "" || align[c] === undefined ? "" : ` style="text-align:${align[c]}"`);
 	const head = header.map((cell, c) => `<th${style(c)}>${inline(cell)}</th>`).join("");
-	const body = rows.map((row) => `<tr>${row.map((cell, c) => `<td${style(c)}>${inline(cell)}</td>`).join("")}</tr>`).join("");
+	// Short rows are filled out with empty cells so the table keeps its borders, unless that would add more than twice
+	// the cells the Markdown wrote (the header counts twice, with the delimiter row under it). Filling every row of a
+	// wide header grows with rows × columns; a table that sparse keeps its short rows as they are.
+	let given = 0;
+	for (const row of rows) given += row.length;
+	const fill = rows.length * header.length - given <= 2 * (2 * header.length + given);
+	const body = rows.map((row) => `<tr>${(fill ? header : row).map((_, c) => `<td${style(c)}>${inline(row[c] ?? "")}</td>`).join("")}</tr>`).join("");
 	return `<table border="1" cellspacing="0" cellpadding="6"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>\n`;
 }
 
@@ -488,7 +529,8 @@ export function renderBlocks(lines: string[], depth = 0, options: Options = {}, 
 				i += 2;
 				while (i < lines.length && !isBlank(lines[i]!) && lines[i]!.includes("|") && !startsBlock(lines[i]!)) {
 					const cells = splitRow(lines[i]!);
-					rows.push(header.map((_, c) => cells[c] ?? ""));
+					// Kept as written, never filled out to the header here: renderTable decides what a short row gets.
+					rows.push(cells.length > header.length ? cells.slice(0, header.length) : cells);
 					i++;
 				}
 				out += renderTable(header, align, rows, options, depth);
@@ -662,7 +704,7 @@ export async function writeDocument(root: string, args: { path: string; markdown
 		if ((error as { code?: string }).code === "EEXIST") return refuse(`${shown} already exists. To replace it, call again with overwrite: true; or choose another name.`);
 		return refuse(`The ${kind.name} could not be written: ${error instanceof Error ? error.message : String(error)}.`);
 	}
-	const notes = lean ? " Tables are written as aligned text and link addresses are shown after the link text, because Word files made here cannot hold either." : "";
+	const notes = lean ? " Tables are written as aligned text where they fit, with long rows or rows that would need a lot of padding kept as pipe-separated text. Link addresses are shown after the link text, because Word files made here cannot hold tables or hyperlinks." : "";
 	return { text: `Wrote ${shown} (${kind.name}).${notes}`, path: target.full };
 }
 

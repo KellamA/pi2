@@ -37,7 +37,7 @@ import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unknownTeamWords } from "./devices.ts";
 import { limitOf } from "./limitwait.ts";
-import { type NeedItem, needItems } from "./needs.ts";
+import { type NeedItem, needItems, Needs, needsIn, type StoredNeed } from "./needs.ts";
 import { PERSON_ONLY_KINDS, type PersonOnlyCardRow } from "./needstree.ts";
 import {
 	allProjects,
@@ -92,7 +92,7 @@ import {
 	wireTeamsShown,
 	type WorkRef,
 } from "./teams.ts";
-import { type AgentProfile, Agents, Library, type Meta, runsAs } from "./state.ts";
+import { type AgentProfile, Agents, type Inbox, type InboxWaitMetadata, Library, type Meta, runsAs } from "./state.ts";
 import { TeamWork } from "./teamwork.ts";
 import { checkTeamWorkIn } from "./teamworkpolicy.ts";
 import { wakeTargetIn } from "./wakeadmission.ts";
@@ -729,6 +729,238 @@ export async function summaryState(tx: Tx, conversationId: number): Promise<stri
 
 // ---- State rows of a team below the top (15.11)
 
+const storedOrdinaryNeedKinds = new Set<unknown>(["question", "decision", "reach", "rule", "limit"] satisfies StoredNeed["kind"][]);
+
+/** Dormant internal evidence only, uncut. A missing Needs singleton is empty only with proved standing; a failed
+ * reader or store proof is unknown, and so are in-scope rows that are all malformed or ambiguous. Neither the answer
+ * policy, registered cards nor the Inbox can add a row. */
+export async function teamOrdinaryNeedsIn(
+	tx: Tx, conversationId: number, watcherProofIn?: TeamWatcherProofIn,
+): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
+	try {
+		const scope = await ordinaryNeedScopeIn(tx, conversationId, watcherProofIn);
+		if (scope === undefined) return;
+		return (await storedOrdinaryNeedRowsIn(tx, scope))?.sort((a, b) => a.createdAt - b.createdAt || Number(a.id.slice(1)) - Number(b.id.slice(1)));
+	} catch {
+		return undefined;
+	}
+}
+
+/** A wait's id is the decimal number of its tool task (`String(api.taskId)`); nothing else is a live row. */
+const liveWaitId = /^[1-9][0-9]*$/u;
+
+/** Dormant live evidence, apart from stored needs and placement. Call in a read-only transaction with
+ * `teamWatcherProofIn` from watchers.ts. Missing standing or classification is unknown, not an empty Inbox. The rows
+ * carry no words and give no authority to answer. */
+export async function teamLiveInboxNeedsIn(
+	tx: Tx, conversationId: number, inbox: Inbox, watcherProofIn?: TeamWatcherProofIn,
+): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
+	try {
+		// Sample before the first await: a wait that begins during the scope read belongs to the next read.
+		const samples = inbox.waitingMetadata();
+		const scope = await ordinaryNeedScopeIn(tx, conversationId, watcherProofIn);
+		if (scope === undefined) return;
+
+		const eligible: InboxWaitMetadata[] = [];
+		const visible = new Map<number, boolean>();
+		for (const sample of samples) {
+			const { id, kind, conversation, createdAt } = sample;
+			if (typeof id !== "string" || !liveWaitId.test(id) || !stateChatId(Number(id)) || !stateChatId(conversation) ||
+				!stateTime(createdAt) || (kind !== "approval" && kind !== "question" && kind !== "decision")) continue;
+			let canSee = visible.get(conversation);
+			if (canSee === undefined) {
+				canSee = await scope.includes(conversation);
+				visible.set(conversation, canSee);
+			}
+			if (canSee) eligible.push(sample);
+		}
+		// A later conversation's scope read can yield to a claim, cancellation or replacement of an earlier sample.
+		// Check every original sample together after the last await, with no await between: a matching id proves nothing.
+		return eligible.filter((sample) => inbox.stillWaiting(sample))
+			.map(({ id, kind, conversation, createdAt }) => ({ id, kind, conversation, createdAt }))
+			.sort((a, b) => a.createdAt - b.createdAt || Number(a.id) - Number(b.id));
+	} catch {
+		return undefined;
+	}
+}
+
+async function storedOrdinaryNeedRowsIn(tx: Tx, scope: OrdinaryNeedScope): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
+	if (!await tx.hasDoc(Needs)) return [];
+	const items = stateRecord((await needsIn(tx)).items);
+	if (items === undefined) return;
+
+	// A second claim to a stored id is ambiguous even when the other claimant would be out of scope.
+	const names = new Map<string, number>();
+	for (const [key, value] of Object.entries(items)) {
+		const id = stateRecord(value)?.id;
+		for (const name of typeof id === "string" && id !== key ? [key, id] : [key]) {
+			names.set(name, (names.get(name) ?? 0) + 1);
+		}
+	}
+	const rows: TeamOrdinaryNeedEvidence[] = [];
+	const visible = new Map<number, boolean>();
+	let rejected = false;
+	for (const [id, value] of Object.entries(items)) {
+		// Scope first, from the row's own project, ordinary kind and conversation: a row that cannot be placed in this
+		// receiver's scope, a card among them, is hidden and can neither be shown nor make the part unknown.
+		const row = stateRecord(value);
+		if (row === undefined || row.projectId !== scope.projectId) continue;
+		const { kind, conversationId: chat, createdAt, callId } = row;
+		if (!isOrdinaryTeamNeedKind(kind) || !storedOrdinaryNeedKinds.has(kind) || !stateChatId(chat)) continue;
+		let canSee = visible.get(chat);
+		if (canSee === undefined) {
+			canSee = await scope.includes(chat);
+			visible.set(chat, canSee);
+		}
+		if (!canSee) continue;
+		const number = Number(id.slice(1));
+		if (row.id !== id || names.get(id) !== 1 || !stateChatId(number) || id !== `n${number}` || !stateTime(createdAt) ||
+			(callId !== null && (typeof callId !== "string" || callId.length === 0))) {
+			// An in-scope row we cannot read is never shown or counted, but it rules out a proved empty part.
+			rejected = true;
+			continue;
+		}
+		rows.push({ id, kind, conversation: chat, createdAt });
+	}
+	// As projectTeamNeeds: wholly rejected evidence is unknown, never none. Valid rows beside a rejected one still stand.
+	if (rows.length === 0 && rejected) return;
+	return rows;
+}
+
+type OrdinaryNeedScope = { projectId: string; includes: (chat: number) => Promise<boolean> };
+
+/** One transaction's lineage and placement. First-match team lookups hide conflicts with retained or foreign records. */
+async function ordinaryNeedScopeIn(tx: Tx, receiver: number, watcherProofIn: TeamWatcherProofIn | undefined): Promise<OrdinaryNeedScope | undefined> {
+	if (watcherProofIn === undefined || !stateChatId(receiver) || !await tx.hasDoc(Library) ||
+		!await tx.hasDoc(Projects) || !await tx.hasDoc(Teams) || !await tx.hasDoc(Agents)) return;
+	const { conversations } = await tx.doc(Library);
+	const { projects } = await tx.doc(Projects);
+	const { agents } = await tx.doc(Agents);
+	const doc = await tx.doc(Teams);
+	if (doc.preview?.on !== true || !stateRecord(doc.projects) || !stateRecord(projects) || !stateRecord(conversations) || !stateRecord(agents)) return;
+	const projectId = Object.hasOwn(conversations, receiver) ? conversations[receiver]?.projectId : undefined;
+	if (!teamStateToken(projectId) || !Object.hasOwn(projects, projectId) || !Object.hasOwn(doc.projects, projectId)) return;
+	const project = projects[projectId]!;
+	const entry = doc.projects[projectId]!;
+	if (project.id !== projectId || project.archivedAt !== undefined || project.deletedAt !== undefined || !stateRecord(entry.members)) return;
+
+	const claims = new Map<number, string | null>();
+	const teams = new Map<string, Team | null>();
+	const leadAgents = new Set<string>();
+	const leadTeams = new Map<string, string | null>();
+	const claimLead = (agent: string, id: string) => leadTeams.set(agent, leadTeams.has(agent) ? null : id);
+	const pins = new Map<string, { projectId: string; teamId: string } | null>();
+	const hidden = new Set<string>();
+	const marked = new Set<number>();
+	const claim = (chat: number, current: string | null) => claims.set(chat, claims.has(chat) ? null : current);
+	const lineage = (id: string, row: Project | Team) => {
+		if (!Array.isArray(row.earlier) || !row.earlier.every(stateChatId) || (row.conversation !== null && !stateChatId(row.conversation))) return false;
+		if (row.conversation !== null) claim(row.conversation, id);
+		for (const chat of row.earlier) claim(chat, null);
+		return true;
+	};
+	for (const [id, row] of Object.entries(projects)) {
+		if (!stateRecord(row) || row.id !== id || !teamStateToken(row.orchestratorId) || !lineage(id, row)) return;
+		leadAgents.add(row.orchestratorId);
+		if (row.deletedAt === undefined) claimLead(row.orchestratorId, id);
+	}
+	for (const [owner, tree] of Object.entries(doc.projects)) {
+		if (!stateRecord(tree) || !stateRecord(tree.teams)) return;
+		for (const [id, row] of Object.entries(tree.teams)) {
+			if (!stateRecord(row) || row.id !== id || !teamStateToken(row.lead) || !lineage(id, row)) return;
+			leadAgents.add(row.lead);
+			if (row.removedAt === undefined) claimLead(row.lead, id);
+			teams.set(id, teams.has(id) || row.projectId !== owner || Object.hasOwn(projects, id) ? null : row);
+			if (row.outsideTextIn !== undefined) {
+				if (!Array.isArray(row.outsideTextIn) || !row.outsideTextIn.every(stateChatId)) return;
+				for (const chat of row.outsideTextIn) marked.add(chat);
+			}
+		}
+		if (tree.conversationTeams !== undefined) {
+			if (!stateRecord(tree.conversationTeams)) return;
+			for (const [chat, teamId] of Object.entries(tree.conversationTeams)) {
+				pins.set(chat, pins.has(chat) || typeof teamId !== "string" || !teamStateId.test(teamId) ? null : { projectId: owner, teamId });
+			}
+		}
+		const frozen = (tree as { frozenConversations?: unknown }).frozenConversations;
+		if (frozen !== undefined) {
+			const records = stateRecord(frozen);
+			if (records === undefined) return;
+			for (const chat of Object.keys(records)) hidden.add(chat);
+		}
+	}
+
+	const metaOf = (chat: number) => {
+		const meta = Object.hasOwn(conversations, chat) ? conversations[chat] : undefined;
+		if (meta === undefined || !stateRecord(meta) || meta.projectId !== projectId || meta.archivedAt !== undefined ||
+			(meta.deleted !== undefined && meta.deleted !== false) || (meta.archived !== undefined && meta.archived !== false) ||
+			meta.chat !== undefined || meta.version !== undefined || meta.sideChat !== undefined || hidden.has(String(chat))) return;
+		return meta;
+	};
+	const agentOf = (meta: Meta, teamId: string) => {
+		const id = runsAs(meta, agents, (key) => key !== undefined && projects[key]?.deletedAt !== undefined);
+		if (!teamStateToken(id) || (meta.projectAgentId !== undefined && meta.projectAgentId !== id) ||
+			!Object.hasOwn(agents, id) || !Object.hasOwn(entry.members, id) || entry.members[id] !== teamId) return;
+		const profile = agents[id];
+		if (profile?.id === id && profile.projectId === projectId && profile.removedAt === undefined) return id;
+	};
+	const pinFits = (chat: number, teamId: string, required: boolean) => {
+		const pin = pins.get(String(chat));
+		return pin === undefined ? !required : pin?.projectId === projectId && pin.teamId === teamId;
+	};
+	const exists = async (chat: number) => (await tx.conversation(chat as unknown as ConversationId))?.id === chat;
+	const currentLead = (id: string, chat: number) => {
+		if (!teamStateId.test(id) || claims.get(chat) !== id || !pinFits(chat, id, false)) return;
+		const row = teams.get(id);
+		const meta = metaOf(chat);
+		if (row?.projectId !== projectId || row.removedAt !== undefined || row.conversation !== chat || leadTeams.get(row.lead) !== id ||
+			meta === undefined || meta.parent !== undefined || agentOf(meta, id) !== row.lead) return;
+		return row;
+	};
+	const teamId = claims.get(receiver);
+	if (typeof teamId !== "string") return;
+	const site = currentLead(teamId, receiver);
+	if (site === undefined) return;
+	const path = new Set([teamId]);
+	for (let parent = site.above; parent !== projectId;) {
+		if (typeof parent !== "string" || !teamStateId.test(parent) || path.has(parent)) return;
+		const row = teams.get(parent);
+		if (row?.projectId !== projectId || row.removedAt !== undefined) return;
+		path.add(parent);
+		parent = row.above;
+	}
+	if (await exists(receiver) !== true) return;
+	const proof = await watcherProofIn(tx, { projectId, teamId, lead: site.lead, conversationId: receiver });
+	if (proof === "watcher") return { projectId, includes: async (chat: number) => chat === receiver };
+	if (proof !== "non-watcher" || marked.has(receiver)) return;
+
+	const includes = async (chat: number) => {
+		if (chat === receiver) return true;
+		if (claims.has(chat)) {
+			const child = claims.get(chat);
+			if (typeof child !== "string" || teams.get(child)?.above !== teamId || currentLead(child, chat) === undefined) return false;
+			return exists(chat);
+		}
+		// A worker needs both its creation pin and today's membership. Follow the whole live parent chain: a
+		// pinned child of a foreign, hidden or earlier parent is not a live conversation of this team.
+		const seen = new Set<number>();
+		for (let at: unknown = chat; at !== undefined && at !== receiver;) {
+			if (!stateChatId(at) || seen.has(at) || claims.has(at) || marked.has(at) || !pinFits(at, teamId, true)) return false;
+			const meta = metaOf(at);
+			const agent = meta === undefined ? undefined : agentOf(meta, teamId);
+			if (meta === undefined || agent === undefined || (agent !== site.lead && leadAgents.has(agent))) return false;
+			seen.add(at);
+			at = meta.parent;
+		}
+		for (const member of seen) {
+			const found = await exists(member);
+			if (found !== true) return found;
+		}
+		return true;
+	};
+	return { projectId, includes };
+}
+
 async function teamStateLeadIn(tx: Tx, conversationId: number) {
 	if (!stateChatId(conversationId) || !await tx.conversation(conversationId as unknown as ConversationId)) return;
 	const standing = await wakeTargetIn(tx, conversationId);
@@ -872,7 +1104,7 @@ const stateChatId = (value: unknown): value is number => stateTime(value) && val
 
 type TeamStateSite = Readonly<{ projectId: string; teamId: string; lead: string; conversationId: number }>;
 /** Prove the exact lead's classification in the original tx without creating documents. Unknown is not non-watcher. */
-type TeamWatcherProofIn = (tx: Tx, site: TeamStateSite) => Promise<"watcher" | "non-watcher" | undefined>;
+export type TeamWatcherProofIn = (tx: Tx, site: TeamStateSite) => Promise<"watcher" | "non-watcher" | undefined>;
 type TeamStateReaders = { watcherProofIn?: TeamWatcherProofIn };
 
 export type TeamUnderRow = { teamId: string; state: "working" | "idle" | "paused" | "waiting" };

@@ -169,6 +169,100 @@ struct TeamsScreenTests {
         }
     }
 
+    // MARK: - Hand-offs open
+
+    @Test func handoffsShowOnlyOpenRowsAndTheSuppliedCounts() async throws {
+        let (session, wire) = try await Self.session(Self.agents)
+        let rows = [
+            Self.handoff("h1", at: 1000),
+            Self.handoff("h2", at: 2000, state: "blocked", earlier: 7),
+            Self.handoff("h3", at: 3000, state: "done"),
+            Self.handoff("h4", at: 4000, state: "future-state"),
+            Self.handoff("h5", at: 5000, to: "unresolved"),
+        ]
+        wire.play(Self.handoffEvent(rows, omitted: 31))
+        let reading = try #require(Self.handoffReading(session))
+        #expect(reading.rows.map(\.id) == ["h2", "h1"])
+        #expect(reading.rows.map(\.heading) == ["h2 · Orchestrator → Web", "h1 · Orchestrator → Web"])
+        #expect(reading.rows.map(\.blocked) == [true, false])
+        #expect(reading.rows.map(\.earlier) == ["7 earlier messages", nil], "not inferred from thread ids or filtered rows")
+        #expect(reading.rows.map(\.report) == [nil, "no report yet"], "an incomplete preview cannot prove no report")
+        #expect(reading.more == "and 31 more")
+
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(Self.handoffReading(session)?.more == "and 31 more")
+        let requestsBeforeDrawing = wire.requests.map(\.method)
+        #expect(try await Self.draws(NavigationStack { TeamsView(projectID: "p1") }, session: session))
+        #expect(wire.requests.map(\.method) == requestsBeforeDrawing)
+        #expect(Self.handoffReading(session, development: false) == nil)
+
+        wire.play(Self.handoffEvent([], omitted: 31))
+        #expect(Self.handoffReading(session)?.more == "and 31 more", "no need to invent a row to show the count")
+        wire.play(Self.handoffEvent([rows[2]], omitted: 0))
+        #expect(Self.handoffReading(session) == nil)
+        wire.play(Self.event()) // A Mac from before the bounded part was sent.
+        #expect(Self.handoffReading(session) == nil)
+        var off = Self.object(Self.handoffEvent(rows, omitted: 31))
+        off["preview"] = false
+        wire.play(Self.line(off))
+        #expect(Self.handoffReading(session) == nil)
+    }
+
+    @Test func anAttributedHandoffClaimDoesNotBecomeEvidence() async throws {
+        var handoff = Self.handoff("h8", at: 2000, earlier: 1)
+        handoff["messages"] = [
+            Self.object(#"{"id":"m1","kind":"report","text":"First report","textBy":"agent","outcome":"blocked","at":2000,"given":null}"#),
+            Self.object(#"{"id":"m2","kind":"report","text":"Second report","textBy":"agent","outcome":"progress","at":3000,"given":null}"#),
+            Self.object(#"{"id":"m3","kind":"ask","text":"How is it going?","textBy":"agent","at":4000,"given":null}"#),
+        ]
+        let (session, wire) = try await Self.session(Self.agents, Self.handoffEvent([handoff], omitted: 0))
+        let preview = try #require(Self.handoffReading(session)?.rows.first)
+        let when = Date(timeIntervalSince1970: 3).formatted(.dateTime.hour().minute())
+        #expect(preview.title == "Check the build" && preview.from == "Orchestrator")
+        #expect(preview.opened == Date(timeIntervalSince1970: 2))
+        #expect(preview.report == "Web reports progress at \(when)")
+        #expect(preview.earlier == "1 earlier message")
+        #expect(preview.evidence.isEmpty, "no observations before piece 22")
+
+        handoff["evidence"] = [
+            Self.object(#"{"ref":{"list":"gh:acme/code","number":7},"state":"open","pulls":[{"list":"gh:acme/code","number":9,"merged":false,"checks":"failed"}],"at":5000}"#),
+            Self.object(#"{"ref":{"list":"pi2:p1","number":8},"state":"done","pulls":[],"at":null}"#),
+            Self.object(#"{"ref":{"list":"pi2:p1","number":9},"state":"unknown","pulls":[],"at":null}"#),
+        ]
+        wire.play(Self.handoffEvent([handoff], omitted: 0))
+        let observed = try #require(Self.handoffReading(session)?.rows.first)
+        let seenAt = Date(timeIntervalSince1970: 5).formatted(.dateTime.hour().minute())
+        #expect(observed.report == preview.report)
+        #expect(observed.evidence == [
+            "pi² saw at \(seenAt): acme/code #7 open; PR #9 not merged; checks failed",
+            "pi² saw this when it was last listed",
+            "pi² has no verified listing for this item.",
+        ])
+        let stale = try #require(Self.handoffReading(session, now: Date(timeIntervalSince1970: 86_406))?.rows.first)
+        #expect(stale.evidence.first == "pi² saw this when it was last listed")
+    }
+
+    private static func handoff(_ id: String, at: Int, state: String = "open", to: String = ids[0], earlier: Int = 0) -> [String: Any] {
+        ["id": id, "projectId": "p1", "from": "p1", "to": to, "title": "Check the build", "titleBy": "agent",
+         "refs": [[String: Any]](), "state": state, "thread": ["m5"], "createdAt": at, "updatedAt": at,
+         "closedAt": state == "done" ? at as Any : NSNull(), "earlierMessages": earlier, "messages": [[String: Any]]()]
+    }
+
+    private static func handoffEvent(_ rows: [[String: Any]], omitted: Int) -> String {
+        var frame = object(event(teams: [0]))
+        var projects = frame["projects"] as? [String: [String: Any]] ?? [:]
+        projects["p1"]?["handoffs"] = ["rows": rows, "omitted": omitted]
+        frame["projects"] = projects
+        return line(frame)
+    }
+
+    private static func handoffReading(_ session: AppSession, development: Bool = TeamsShown.development,
+                                       now: Date = Date(timeIntervalSince1970: 100)) -> TeamsHandOffs.Reading? {
+        TeamsShown.project("p1", in: session, development: development).flatMap { project in
+            TeamsHandOffs.Reading(project, projectID: "p1", now: now, agentName: { session.engine.agent($0)?.name })
+        }
+    }
+
     // MARK: - The Settings switch
 
     @Test func settingsCopyStaysExactThroughThePhoneAlias() {
