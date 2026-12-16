@@ -18,14 +18,16 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
 import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { Needs, needsIn, personOnlyStateCardsIn, type StoredNeed, withdrawNeed } from "../src/needs.ts";
+import type { Host } from "../src/extensions.ts";
+import type { Engine } from "../src/features.ts";
+import { claim, GONE, needs, Needs, needsIn, personOnlyStateCardsIn, type StoredNeed, withdrawNeed } from "../src/needs.ts";
 import type { CardOrigin } from "../src/needstree.ts";
 import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamOrdinaryNeedsIn, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
-import { Agents, Library, type Meta } from "../src/state.ts";
+import { Agents, ALLOWED_BY_EVERYTHING, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
 import { addTeamNews, isWatcher, pinTeamIn, putMember, putTeam, storedTeamIn, Teams, wireWatcher, type WorkRef } from "../src/teams.ts";
 import { type Handoff, Handoffs, recordTeamCallIn, TeamCallReceipts } from "../src/teamtool.ts";
 import { teamArrival } from "../src/teamwake.ts";
@@ -1506,6 +1508,121 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 	});
 	step("the dormant under read shows only proved direct lead states without words, writes, counts or watcher reads");
 }
+
+// ---- Live Inbox evidence, apart from placement and the durable store
+
+{
+	const defer = <T>() => {
+		let resolve!: (value: T) => void;
+		const promise = new Promise<T>((done) => { resolve = done; });
+		return { promise, resolve };
+	};
+	const allow = defer<boolean>();
+	const inbox = new Inbox(() => allow.promise);
+	// Give claim a real Inbox, without starting Needs, registering tools or providing any store.
+	needs({ inbox } as Host, {} as Engine);
+	const secret = "Private Inbox words";
+	const question: InboxItem = {
+		id: "wait-1", kind: "question", conversationId: 14, callId: "call-1", tool: "ask_user",
+		arguments: { question: secret }, question: secret, createdAt: 12,
+	};
+	const decision: InboxItem = {
+		...question, id: "wait-2", callId: "call-2", tool: "present", createdAt: 11,
+		choices: [{ id: "c1", label: secret }], presentation: { conversationId: 14, presentation: "private", version: 1 },
+	};
+	const approval: InboxItem = {
+		...question, id: "wait-3", callId: "call-3", kind: "approval", conversationId: 15, tool: "bash", projectSwitch: "merge",
+		arguments: { command: secret }, createdAt: 10,
+	};
+	const api = { memo: async () => assert.fail("a real wait must not memoize auto-allow") };
+	const asking = inbox.ask(question, api, BACKGROUND_CONTEXT);
+	const choosing = inbox.ask(decision, api, BACKGROUND_CONTEXT);
+	const approving = inbox.ask(approval, api, BACKGROUND_CONTEXT);
+	const samples = inbox.waitingMetadata();
+	assert.deepEqual([...samples].sort((a, b) => a.createdAt - b.createdAt), [
+		{ id: approval.id, kind: "approval", createdAt: 10, conversation: 15 },
+		{ id: decision.id, kind: "decision", createdAt: 11, conversation: 14 },
+		{ id: question.id, kind: "question", createdAt: 12, conversation: 14 },
+	]);
+	for (const row of samples) {
+		assert.deepEqual(Reflect.ownKeys(row).sort(), ["conversation", "createdAt", "id", "kind"]);
+		assert.equal(inbox.stillWaiting(row), true);
+		assert.equal(inbox.stillWaiting({ ...row }), false, "the four fields alone are not proof");
+	}
+	const chosen = samples.find((row) => row.id === decision.id)!;
+	await assert.rejects(claim(decision.id, { kind: "decision", choice: "missing" }), /There is no choice/);
+	assert.equal(inbox.stillWaiting(chosen), true, "a refusal leaves the same attempt waiting across the scope read");
+	const scope = defer<void>();
+	const checked = scope.promise.then(() => inbox.stillWaiting(chosen));
+	const claimed = claim(decision.id, { kind: "decision", choice: "c1" });
+	assert.equal(inbox.stillWaiting(chosen), false, "claim takes it synchronously");
+	scope.resolve();
+	assert.equal(await checked, false);
+	assert.deepEqual(await claimed, {});
+	assert.deepEqual(JSON.parse(await choosing), { chose: secret, choice: "c1" });
+	await assert.rejects(claim(decision.id, { kind: "decision", choice: "c1" }), { message: GONE });
+	assert.equal(inbox.stillWaiting(chosen), false, "a claimed attempt stays unusable after its call has its answer");
+	await claim(approval.id, { kind: "approval", decision: "deny" });
+	await claim(question.id, { kind: "question", text: "first answer" });
+	assert.deepEqual(await Promise.all([approving, asking]), ["deny", "first answer"]);
+	assert.deepEqual(inbox.waitingMetadata(), []);
+	for (const row of samples) assert.equal(inbox.stillWaiting(row), false, "no claimed sample is proof afterwards");
+
+	const stopped = withCancel(BACKGROUND_CONTEXT);
+	const cancelled = assert.rejects(inbox.ask(question, api, stopped.context), { name: "AbortError" });
+	const [old] = inbox.waitingMetadata();
+	const gap = defer<void>();
+	const afterScope = gap.promise.then(() => {
+		assert.equal(inbox.get(question.id), question, "the old item is still in the map before finally");
+		assert.equal(inbox.stillWaiting(old!), false, "cancellation alone invalidates the sample");
+		assert.deepEqual(inbox.waitingMetadata(), [], "do not sample a cancelled wait before finally either");
+		// Replace it before its finally runs, using the very same id, item object and call id.
+		return { answer: inbox.ask(question, api, BACKGROUND_CONTEXT) };
+	});
+	gap.resolve();
+	stopped.cancel();
+	const { answer: replacement } = await afterScope;
+	await cancelled;
+	const [current] = inbox.waitingMetadata();
+	assert.deepEqual(current, old);
+	assert.equal(inbox.stillWaiting(old!), false);
+	assert.equal(inbox.stillWaiting(current!), true, "the old finally did not remove its replacement");
+	await claim(question.id, { kind: "question", text: "replacement answer" });
+	assert.equal(await replacement, "replacement answer");
+	assert.equal(inbox.stillWaiting(old!), false, "the cancelled sample stays unusable after its replacement is answered");
+
+	// A replay parks the same call again after it was taken, but old evidence cannot come back to life.
+	const replay = inbox.ask(question, api, BACKGROUND_CONTEXT);
+	const [replayed] = inbox.waitingMetadata();
+	assert.deepEqual(replayed, current);
+	assert.equal(inbox.stillWaiting(old!), false);
+	assert.equal(inbox.stillWaiting(current!), false);
+	assert.equal(inbox.stillWaiting(replayed!), true);
+	await claim(question.id, { kind: "question", text: "replayed answer" });
+	assert.equal(await replay, "replayed answer");
+
+	const memoStarted = defer<void>();
+	const memoDone = defer<void>();
+	const bypass = inbox.ask({ ...approval, projectSwitch: undefined }, {
+		async memo<T>(key: string, ...args: [Context] | [T, Context]): Promise<T> {
+			assert.ok(args.length === 2);
+			assert.deepEqual([key, ...args], [ALLOWED_BY_EVERYTHING, true, BACKGROUND_CONTEXT]);
+			memoStarted.resolve();
+			await memoDone.promise;
+			return args[0];
+		},
+	}, BACKGROUND_CONTEXT);
+	assert.deepEqual(inbox.waitingMetadata(), [], "not yet a real wait while checking auto-allow");
+	allow.resolve(true);
+	// Surface a bypass failure instead of hanging if it fails before reaching the memo.
+	await Promise.race([memoStarted.promise, bypass]);
+	assert.equal(inbox.get(approval.id), undefined);
+	assert.deepEqual(inbox.waitingMetadata(), [], "not a wait while memoizing auto-allow");
+	memoDone.resolve();
+	assert.equal(await bypass, "once");
+	assert.deepEqual(inbox.waitingMetadata(), []);
+}
+step("live Inbox metadata contains no words and rechecks the exact wait across claim, cancellation, replacement, replay and auto-allow");
 
 // ---- A real engine
 
