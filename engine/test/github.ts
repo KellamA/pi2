@@ -22,13 +22,14 @@ import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { Handoffs } from "../src/teamtool.ts";
 import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type GithubOpenRead, type GithubWorkSnapshot, githubWorkSiteDigestIn, type Intent, issueItem, openObservation, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, pullLines, type RetainedRefCheck, readGithubList, readGithubOpen, readGithubWorkSnapshot, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
-import { allProjects, defaultProjectSettings, PERMISSION_CHANGED, type Project, projects, Projects } from "../src/projects.ts";
+import { allProjects, defaultProjectSettings, PERMISSION_CHANGED, PROJECT_ARCHIVED, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
 import { listNow, TEAM_SWITCHES, teams, Teams, type Team } from "../src/teams.ts";
-import { type Call, checkWorkTransition, type PullAction, type WorkItem, workReceiptOf } from "../src/work.ts";
+import { type Call, checkWorkTransition, type PullAction, Work, type WorkItem, workReceiptOf } from "../src/work.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
-import { editedIssueBody, filingOf, pullOf } from "../src/github.ts";
+import { editedIssueBody, filingOf, pullOf, REPOSITORY_HAS_LIST, setRepositoryIn } from "../src/github.ts";
+import { deviceRequestRefusal } from "../src/remote.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
 const ghFolder = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
@@ -1658,10 +1659,20 @@ try {
 		step("update_pull_request keeps the marker and opener of this very opening: a quote ahead of its own is dropped and grants no one; an opener stored alone, or an opening alone by this repository's address or an older record's number, counts, and a renamed repository's beside a stored opener; records that disagree, an unfinished opening, one alone with another repository's or a malformed address or evidence, two unclaimed markers for a text (nothing changed), or its own marker gone are refused (#1624)");
 	}
 
-	// ---- A first read reads everything, and what is closed comes brief until it is opened (#599)
+	// ---- A first read reads everything, and what is closed comes brief until it is opened (#599). The second project reads
+	// a copy of example/widgets, as it is now: example/widgets itself is Widgets' list, so attaching it to a second project,
+	// in any case, is refused in the commit and changes nothing (15.6, #1694), and Widgets can attach it again below.
+	const anewName = "example/widgets-anew";
+	changeStandIn((whole) => void (whole.repos[anewName] = JSON.parse(JSON.stringify(whole.repos["example/widgets"]).replaceAll("github.com/example/widgets/", `github.com/${anewName}/`))));
 	const secondFolder = realpathSync(mkdtempSync(join(tmpdir(), "pi2-github-anew-")));
 	const { id: anew } = await client.call("projects.create", { folder: secondFolder, name: "Widgets anew" });
-	await client.call("github.attach", { projectId: anew, repository: "example/widgets" });
+	for (const name of ["example/widgets", "Example/WIDGETS"]) {
+		await assert.rejects(client.call("github.attach", { projectId: anew, repository: name }), (error: Error) => error.message === REPOSITORY_HAS_LIST, name);
+	}
+	assert.equal((await client.until("Widgets anew made", () => client.events.projects?.projects?.find((row: any) => row.id === anew))).repository, null, "Widgets anew attached nothing");
+	assert.equal(client.github(anew), undefined, "and lists nothing");
+	assert.equal(client.github(projectId).repository.name, "widgets", "Widgets keeps its list");
+	await client.call("github.attach", { projectId: anew, repository: anewName });
 	const whole = await client.until("the first read", () => client.github(anew)?.state === "ok" && client.github(anew));
 	const brief = whole.issues.find((one: any) => one.id === 1);
 	assert.deepEqual([brief.state, brief.partial, brief.text, brief.notes], ["done", true, "", []]);
@@ -1679,7 +1690,7 @@ try {
 	await assert.rejects(client.call("github.show", { projectId: anew, number: 99 }), /#99/);
 	await client.call("projects.archive", { id: anew });
 	rmSync(secondFolder, { recursive: true, force: true });
-	step("a first read reads everything, what is closed comes brief, and github.show reads one whole into the listing");
+	step("a second project cannot attach a repository another lists, in any case (#1694); a first read reads everything, what is closed comes brief, and github.show reads one whole into the listing");
 
 	// ---- The tool's list leaves merged and closed pull requests out unless asked for, then gives them a page at a time (#790)
 	const added: number[] = [];
@@ -2109,15 +2120,105 @@ try {
 		step("a take with no address, exactly copied, then two later takes: the assignment that saw it but not the other gives way to the other, and starts nothing (#1624)");
 	}
 
-	// ---- Two flat projects attached to one repository take one issue at once (#1377). Each is a clone of example/shared
-	// attached by the person's github.attach from its origin, as the first project here was; teams are off. Both agents
-	// read the issue before either claim is posted, and both claims are on GitHub before either reads it back: at most one
-	// may be told it holds it. A second attach refused with 15.6's words means the case cannot arise, and passes. A failure
-	// is kept here and thrown at the end of the file, so that everything after it still runs.
+	// ---- One work list per repository (15.6, #1694): attaching a repository another project lists is refused in the
+	// writing commit, after its last read, with 15.6's words alone, naming no project and changing nothing. The bindings
+	// of archived projects count, those of deleted ones do not; a project attaching what it has already makes no second
+	// list; and a duplicate an older version left is neither detached nor repaired. On a store of its own, through the
+	// one function every path uses (github.attach, an agent's allowed request and its Undo, changes.ts).
+	{
+		const seam = await Harness.open(await openNodeSqliteStorage(join(home, "attach-seam.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+		try {
+			const repo = (full: string) => ({ owner: full.split("/")[0]!, name: full.split("/")[1]! });
+			const row = (id: string, full: string | null, more: Partial<Project> = {}): Project => ({
+				id, name: id, folder, repository: full === null ? null : repo(full), orchestratorId: `${id}-lead`, conversation: null, earlier: [],
+				settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1, ...more,
+			});
+			await seam.commit(async (tx) => {
+				const rows = (await tx.doc(Projects)).projects;
+				for (const one of [
+					row("p-new", null), row("p-other", null), row("p-race-a", null), row("p-race-b", null), row("p-busy", null),
+					row("p-archived", null, { archivedAt: 2 }), row("p-loose", null, { folder: null }), row("p-held", "Example/Held"),
+					row("p-shelved", "example/shelved", { archivedAt: 2 }), row("p-gone", "example/gone", { deletedAt: 2 }),
+					row("p-twice-a", "example/twice"), row("p-twice-b", "example/twice"),
+				]) rows[one.id] = one;
+				(await tx.doc(Work)).projects["p-busy"] = { items: { 1: { id: 1, title: "Open here", state: "open" } }, next: 2 } as never;
+			}, context);
+			const bindings = async () => Object.fromEntries(Object.entries((await seam.snapshot(Projects, context))!.projects)
+				.map(([id, one]) => [id, one.repository === null ? null : `${one.repository.owner}/${one.repository.name}`]));
+			const attach = (id: string, full: string | null) => seam.commit((tx) => setRepositoryIn(tx, id, full === null ? null : repo(full)), context);
+			const refused = async (id: string, full: string, why = REPOSITORY_HAS_LIST) => {
+				const before = await bindings();
+				let thrown: unknown;
+				await assert.rejects(attach(id, full), (error: Error) => {
+					thrown = error;
+					return error.message === why;
+				}, `${id} attaching ${full}`);
+				assert.deepEqual(await bindings(), before, `${id} attaching ${full}: nothing written`);
+				return thrown as Error;
+			};
+			const attached = async (id: string, full: string | null) => {
+				await attach(id, full);
+				assert.equal((await bindings())[id], full, `${id} attached ${full}`);
+			};
+
+			// The gates there were come first, each with its own words, for a repository listed elsewhere too.
+			await refused("p-gone", "example/fresh", "Unknown project: p-gone");
+			await refused("p-archived", "example/held", PROJECT_ARCHIVED);
+			await refused("p-loose", "example/held", "This project has no folder. Give it the repository's folder first.");
+			await refused("p-busy", "example/held", "Close or move this project's open work first: #1 “Open here”.");
+			// Another project's binding, compared without case; an archived project's counts.
+			const listed = await refused("p-new", "example/held");
+			for (const full of ["EXAMPLE/HELD", "Example/Held", "example/twice", "example/shelved", "Example/SHELVED"]) await refused("p-new", full);
+			// The same refusal on a paired device: its own words, never a stand-in for them.
+			assert.deepEqual(deviceRequestRefusal("github.attach", listed, false), { error: REPOSITORY_HAS_LIST });
+			assert.deepEqual(Object.keys(listed), [], "the refusal carries nothing but its words");
+			// A deleted project's binding is let go; then a changed binding is checked as a new one is, and a project's own
+			// repository again, in another case, is no second list.
+			await attached("p-new", "example/gone");
+			await refused("p-new", "Example/Held");
+			await attached("p-new", "Example/Gone");
+			await attached("p-new", "example/fresh");
+			await attached("p-held", "example/held");
+			await refused("p-other", "example/fresh");
+			await attached("p-other", "example/gone");
+			// A duplicate left by an older version: each may attach its own again and is left bound, the other too; neither
+			// lets a third in, nor changes to a repository listed elsewhere; detaching one leaves the other's list.
+			await attached("p-twice-a", "example/twice");
+			await attached("p-twice-b", "Example/Twice");
+			assert.deepEqual([(await bindings())["p-twice-a"], (await bindings())["p-twice-b"]], ["example/twice", "Example/Twice"], "both still bound");
+			await refused("p-twice-a", "example/held");
+			await attached("p-twice-b", null);
+			await refused("p-other", "example/twice");
+			await attached("p-twice-a", null);
+			await attached("p-other", "example/twice");
+			// Two attaches at once of one repository: the commit that comes second sees the first.
+			const both = await Promise.allSettled([attach("p-race-a", "example/race"), attach("p-race-b", "Example/Race")]);
+			assert.deepEqual(both.map((one) => one.status).sort(), ["fulfilled", "rejected"], "one of two");
+			assert.equal((both.find((one) => one.status === "rejected") as PromiseRejectedResult).reason.message, REPOSITORY_HAS_LIST);
+			const now = await bindings();
+			assert.deepEqual(Object.values(now).filter((full) => full?.toLowerCase() === "example/race").length, 1, "one list");
+			assert.deepEqual(now, {
+				...now, "p-new": "example/fresh", "p-other": "example/twice", "p-held": "example/held", "p-shelved": "example/shelved", "p-gone": "example/gone",
+				"p-twice-a": null, "p-twice-b": null, "p-busy": null, "p-archived": null, "p-loose": null,
+			}, "every other binding as it was left");
+			step("one work list per repository, in the attach's commit: gates first, then another project's binding, archived too and in any case, refused in 15.6's words alone, the same on a device; a deleted one's let go; a changed binding checked; a project's own again allowed; an older duplicate left as it is; of two at once, one (#1694)");
+		} finally {
+			await seam.close(context);
+		}
+	}
+
+	// ---- The same through github.attach, from a clone's origin and by name. Then the duplicate an older version could
+	// leave, made in the store as such a version left it, for #1694's next part: two flat projects already attached to one
+	// repository take one issue at once (#1377). Both agents read the issue before either claim is posted, and both claims
+	// are on GitHub before either reads it back: at most one may be told it holds it. Until that part guards an older
+	// duplicate's takes this fails, and the failure is kept here and thrown at the end of the file, so that everything
+	// after it still runs.
 	let crossProjectRed: unknown;
 	{
 		const sharedName = "example/shared";
-		changeStandIn((whole) => void (whole.repos[sharedName] = empty()));
+		changeStandIn((whole) => {
+			for (const name of [sharedName, "example/race"]) whole.repos[name] = empty();
+		});
 		assert.deepEqual(client.events.teams, { event: "teams", preview: false, projects: {} }, "the flat path: teams are off");
 		const clone = (name: string) => {
 			const at = join(ghFolder, name);
@@ -2127,29 +2228,82 @@ try {
 			git("remote", "add", "origin", "https://github.com/example/shared.git");
 			return realpathSync(at);
 		};
-		type Side = { projectId: string; folder: string; agent: string; agentId: string; conversation: number };
-		const sides: Side[] = [], made: string[] = [];
-		let refusedAttach: string | undefined;
-		for (const [name, agent, cloned] of [["Shared A", "Smith", "shared-a"], ["Shared B", "Jones", "shared-b"]] as const) {
-			const at = clone(cloned);
+		const made: string[] = [], deleted: string[] = [];
+		const make = async (name: string, at: string) => {
 			const { id }: { id: string } = await client.call("projects.create", { folder: at, name });
 			made.push(id);
-			const attached = await client.call("github.attach", { projectId: id }).then((answer: any) => answer, (error: Error) => error);
-			if (attached instanceof Error) {
-				assert.equal(sides.length, 1, `the first attach: ${attached.message}`);
-				assert.equal(attached.message, "That repository already has a work list. Use the list above or choose another repository.");
-				refusedAttach = attached.message;
-				break;
-			}
-			assert.deepEqual(attached.repository, { owner: "example", name: "shared" });
-			const { id: agentId } = await client.call("projects.addAgent", { projectId: id, agent: { name: agent, access: "full", model: demo } });
+			return id;
+		};
+		const attachOf = (projectId: string, repository?: string) => client.call("github.attach", { projectId, ...(repository === undefined ? {} : { repository }) });
+		const hasList = (error: Error) => error.message === REPOSITORY_HAS_LIST;
+		const boundTo = (id: string, full: string | null) => client.until(`project ${id} attached to ${full}`, () => {
+			const found = client.events.projects?.projects?.find((one: any) => one.id === id);
+			return found !== undefined && (found.repository === null ? null : `${found.repository.owner}/${found.repository.name}`) === full && found;
+		});
+		const aFolder = clone("shared-a"), bFolder = clone("shared-b");
+		const aId = await make("Shared A", aFolder), bId = await make("Shared B", bFolder);
+		assert.deepEqual((await attachOf(aId)).repository, { owner: "example", name: "shared" });
+		await client.until("Shared A listed", () => client.github(aId)?.state === "ok");
+		const writesBefore = calls().filter(({ args }) => args[0] === "label" || args[1] === "comment" || args[1] === "create" || args[1] === "edit").length;
+		await assert.rejects(attachOf(bId), hasList, "from its origin, a clone of the same repository");
+		await assert.rejects(attachOf(bId, "Example/SHARED"), hasList, "by name, in another case");
+		await boundTo(bId, null);
+		assert.equal(client.github(bId), undefined, "Shared B lists nothing");
+		// A changed binding is checked as a new one is.
+		await attachOf(bId, "example/other");
+		await boundTo(bId, "example/other");
+		await assert.rejects(attachOf(bId, sharedName), hasList, "changed to a listed repository");
+		await boundTo(bId, "example/other");
+		await client.call("github.detach", { projectId: bId });
+		await boundTo(bId, null);
+		// An archived project's binding counts.
+		await client.call("projects.archive", { id: aId });
+		await assert.rejects(attachOf(bId), hasList, "Shared A archived");
+		await client.call("projects.unarchive", { id: aId });
+		await boundTo(aId, sharedName);
+		// Two attaches at once: one list. The winner attaching its own again is no second list; once it is deleted, the
+		// other may attach it.
+		const raceFolders = ["race-c", "race-d"].map((name) => {
+			mkdirSync(join(ghFolder, name));
+			return realpathSync(join(ghFolder, name));
+		});
+		const racers = [await make("Race C", raceFolders[0]!), await make("Race D", raceFolders[1]!)];
+		const both = await Promise.allSettled([attachOf(racers[0]!, "example/race"), attachOf(racers[1]!, "Example/Race")]);
+		assert.deepEqual(both.map((one) => one.status).sort(), ["fulfilled", "rejected"], "one of two attaches at once");
+		const won = both.findIndex((one) => one.status === "fulfilled");
+		assert.equal((both[1 - won] as PromiseRejectedResult).reason.message, REPOSITORY_HAS_LIST);
+		const [winner, loser] = [racers[won]!, racers[1 - won]!];
+		await boundTo(winner, "example/race");
+		await boundTo(loser, null);
+		assert.deepEqual((await attachOf(winner, "EXAMPLE/race")).repository, { owner: "example", name: "race" }, "its own again");
+		await client.call("projects.delete", { id: winner });
+		deleted.push(winner);
+		assert.deepEqual((await attachOf(loser, "example/race")).repository, { owner: "example", name: "race" }, "a deleted project's list let go");
+		assert.equal(calls().filter(({ args }) => args[0] === "label" || args[1] === "comment" || args[1] === "create" || args[1] === "edit").length, writesBefore, "no write to GitHub");
+		step("github.attach: a second project's attach of a listed repository, from a clone's origin or by name in another case, changed to from another, or listed by an archived project, is refused in 15.6's words; of two at once, one; its own again allowed; a deleted project's let go (#1694)");
+
+		// The duplicate an older version could leave: Shared B bound to example/shared in the store, as no attach can now.
+		await offline(async (harness) => {
+			await harness.commit(async (tx) => {
+				const stored = (await tx.doc(Projects)).projects[bId]!;
+				assert.equal(stored.repository, null);
+				stored.repository = { owner: "example", name: "shared" };
+			}, context);
+		});
+		// Left as it is: each attaches its own again, and a third is still refused.
+		assert.deepEqual((await attachOf(aId)).repository, { owner: "example", name: "shared" }, "Shared A attaches its own again");
+		await assert.rejects(attachOf(loser, sharedName), hasList, "a third project");
+		for (const id of [aId, bId]) await boundTo(id, sharedName);
+		type Side = { projectId: string; folder: string; agent: string; agentId: string; conversation: number };
+		const sides: Side[] = [];
+		for (const [projectId, at, agent] of [[aId, aFolder, "Smith"], [bId, bFolder, "Jones"]] as const) {
+			await client.call("github.refresh", { projectId });
+			const { id: agentId } = await client.call("projects.addAgent", { projectId, agent: { name: agent, access: "full", model: demo } });
 			const { id: conversation } = await client.call("conversation.create", { agentId });
 			await client.call("conversation.open", { id: conversation });
-			sides.push({ projectId: id, folder: at, agent, agentId, conversation });
+			sides.push({ projectId, folder: at, agent, agentId, conversation });
 		}
-		if (refusedAttach !== undefined) {
-			step("a second flat project cannot attach a repository another project lists: no two projects take one issue (#1377)");
-		} else {
+		{
 			const [a, b] = sides as [Side, Side];
 			for (const side of sides) {
 				const row = await client.until(`${side.agent}'s project attached`, () => client.events.projects?.projects?.find((one: any) => one.id === side.projectId && one.repository !== null));
@@ -2228,13 +2382,13 @@ try {
 				const holderOf = (side: Side) => ({ agentId: side.agentId, conversationId: side.conversation });
 				for (const [i, holder] of holders.entries()) assert.ok(holder === null || told.some((side) => isDeepStrictEqual(holder, holderOf(side))), `${sides[i]!.agent}'s project names ${JSON.stringify(holder)}`);
 				for (const side of told) assert.deepEqual(holders[sides.indexOf(side)], holderOf(side), `${side.agent} was told it holds #${number}`);
-				step("two flat projects attached to one repository: of two takes of one issue, read before either claim and read back after both, at most one holds it (#1377)");
+				step("an older duplicate binding: two flat projects already attached to one repository, of two takes of one issue, read before either claim and read back after both, at most one holds it (#1377, #1694's next part)");
 			} catch (error) {
 				crossProjectRed = error;
-				console.log(`not ok  two flat projects attached to one repository: ${(error as Error).message} (#1377; failed at the end of the file)`);
+				console.log(`not ok  an older duplicate binding: two flat projects already attached to one repository: ${(error as Error).message} (#1377, #1694's next part; failed at the end of the file)`);
 			}
 		}
-		for (const id of made) await client.call("projects.archive", { id });
+		for (const id of made) if (!deleted.includes(id)) await client.call("projects.archive", { id });
 	}
 
 	const team = "t-20000000-0000-4000-8000-000000000001";
@@ -8246,7 +8400,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		if (previousGh === undefined) delete process.env.PI2_GH;
 		else process.env.PI2_GH = previousGh;
 	}
-	// Two flat projects' takes of one issue (#1377), kept where they ran so that everything after them ran too.
+	// An older duplicate binding's two takes of one issue (#1377, #1694's next part), kept where they ran so that everything
+	// after them ran too.
 	if (crossProjectRed !== undefined) throw crossProjectRed;
 } finally {
 	client.close();
