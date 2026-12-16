@@ -88,7 +88,7 @@ What does not survive, anywhere:
 
 What does not survive in `.docx` in particular: the Word writer in macOS's `textutil` keeps no tables, no hyperlinks and no paragraph or code shading. Rather than lose them silently, the converter changes the content for `.docx` only:
 
-- **A table becomes an aligned text grid** in the monospace face, with a line of dashes under the header. It reads well and prints well, but it is text, not a Word table. If the person needs a real table, `.rtf` or `.odt` have it (Word, Pages and LibreOffice open both).
+- **A table becomes a monospace text grid**, with a line of dashes under the header. Short rows stay aligned where they fit. Rows with a cell longer than 60 characters, or that would otherwise need a lot of padding, keep their full text separated by pipes instead. Long values, including unbroken ones, are not shortened. This is text, not a Word table. If the person needs a real table, `.rtf` or `.odt` have it (Word, Pages and LibreOffice open both).
 - **A link is written as its words followed by the address in brackets**, "the report (https://example.com)", so a printed copy keeps the address.
 
 The tool's answer tells the model when it did this, so it can say so to the person.
