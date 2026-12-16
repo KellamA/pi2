@@ -694,12 +694,73 @@ await withWakeStore(async ({ commit, preview, read, restart }) => {
 	}), rollback);
 	await restart();
 	await commit(async (tx) => assert.deepEqual(await inTx(tx), want, "reopen retains only committed placement and evidence"));
+	const storedOrdinary = new Set<unknown>(["question", "decision", "reach", "rule", "limit"]);
 	await commit(async (tx) => {
 		(await tx.doc(WatcherEvidence)).watcher = true;
 		assert.equal((await withdrawNeed(tx, own[0]!.id))?.id, own[0]!.id);
+		assert.equal(await inTx(tx), undefined, "its own conversation's malformed and ambiguous rows alone are not a proved empty part");
+		const doc = await needsIn(tx);
+		for (const [key, row] of Object.entries(doc.items)) {
+			if (row.projectId === projectId && row.conversationId === current && storedOrdinary.has(row.kind)) delete doc.items[key];
+		}
+		// What is left in its conversation is a foreign project's row, a stored approval, a card and a registered row.
 		assert.deepEqual(await inTx(tx), [], "a proved watcher can have zero rows even while other needs wait");
 	});
 	await restart();
+	await commit(async (tx) => assert.deepEqual(await inTx(tx), []));
+
+	// Every valid row is gone from here on, so whatever a case adds decides between none, unknown and its own rows.
+	await assert.rejects(commit(async (tx) => {
+		const evidence = await tx.doc(WatcherEvidence);
+		evidence.watcher = false;
+		const doc = await needsIn(tx);
+		for (const { id } of want) delete doc.items[id];
+		const hiddenMalformed = [excluded[0]!, excluded[1]!].map((chat, n) => {
+			const key = `n${930 + n}`;
+			doc.items[key] = { id: key, projectId, conversationId: chat, callId: null, createdAt: "1" as never, ...question };
+			return key;
+		});
+		doc.items.n940 = { id: "n940", projectId: "p-foreign", conversationId: eligible[1]!, callId: "", createdAt: 1, ...question };
+		doc.items.n941 = { id: "n941", projectId, conversationId: eligible[1]!, callId: null, createdAt: 1, kind: "teamLead" } as never;
+		doc.items.n942 = { id: "n942", projectId, conversationId: "14" as never, callId: null, createdAt: "1" as never, ...question };
+		assert.deepEqual(await inTx(tx), [], "hidden, foreign, card and unplaceable rows, malformed or not, prove nothing and count nothing");
+
+		const base = { projectId, conversationId: eligible[1]!, callId: null, createdAt: 1, ...question };
+		const valid = { id: "n960", projectId, conversationId: eligible[2]!, callId: null, createdAt: 7, ...question };
+		const validRow = { id: "n960", kind: "question", conversation: eligible[2]!, createdAt: 7 };
+		const cases: [string, string, Record<string, unknown>][] = [
+			["a time that is not a number", "n950", { ...base, id: "n950", createdAt: "1" }],
+			["an empty call id", "n950", { ...base, id: "n950", callId: "" }],
+			["a key that is not its id", "n950", { ...base, id: "n951" }],
+			["a missing id", "n950", { ...base }],
+			["a number that is not stored", "950", { ...base, id: "950" }],
+			["a padded id", "n0950", { ...base, id: "n0950" }],
+			["an unsafe id", "n9007199254740992", { ...base, id: "n9007199254740992" }],
+		];
+		for (const [label, key, record] of cases) {
+			doc.items[key] = record as never;
+			assert.equal(await inTx(tx), undefined, `${label}, in scope and alone, is unknown rather than none`);
+			evidence.watcher = true;
+			assert.deepEqual(await inTx(tx), [], `${label} in a conversation hidden from a watcher changes nothing for it`);
+			evidence.watcher = false;
+			doc.items.n960 = valid;
+			assert.deepEqual(await inTx(tx), [validRow], `${label} beside a valid row is neither shown nor counted`);
+			delete doc.items.n960;
+			delete doc.items[key];
+		}
+
+		doc.items.n950 = { ...base, id: "n950" };
+		assert.deepEqual(await inTx(tx), [{ id: "n950", kind: "question", conversation: eligible[1]!, createdAt: 1 }]);
+		doc.items.n951 = { ...base, id: "n950", conversationId: root };
+		assert.equal(await inTx(tx), undefined, "an in-scope row whose id is claimed twice is unknown, even by a hidden claimant");
+		doc.items.n960 = valid;
+		assert.deepEqual(await inTx(tx), [validRow], "the ambiguous row is not counted beside a valid one");
+		delete doc.items.n960;
+		delete doc.items.n950;
+		assert.deepEqual(await inTx(tx), [], "the hidden claimant alone is neither shown nor unknown");
+		for (const key of hiddenMalformed) assert.ok(doc.items[key], "the hidden malformed rows were there throughout");
+		throw rollback;
+	}), rollback);
 	await commit(async (tx) => assert.deepEqual(await inTx(tx), []));
 });
 step("SQLite ordinary Needs evidence is uncut, wordless and scoped to proved live placement, including after rollback and reopen");
