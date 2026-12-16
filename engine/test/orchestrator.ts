@@ -19,7 +19,9 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
-import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { createModels } from "@earendil-works/pi-ai";
+import { type ConversationId, createRegistry, defineDoc, defineTask, Harness, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { claim, GONE, needs, Needs, needsIn, personOnlyStateCardsIn, type StoredNeed, withdrawNeed } from "../src/needs.ts";
@@ -28,7 +30,7 @@ import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews,
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, ALLOWED_BY_EVERYTHING, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
-import { addTeamNews, isWatcher, pinTeamIn, putMember, putTeam, storedTeamIn, Teams, wireWatcher, type WorkRef } from "../src/teams.ts";
+import { addTeamNews, isWatcher, pinTeamIn, putMember, putTeam, recordOutsideTextIn, storedTeamIn, Teams, wireWatcher, type WorkRef } from "../src/teams.ts";
 import { type Handoff, Handoffs, recordTeamCallIn, TeamCallReceipts } from "../src/teamtool.ts";
 import { teamArrival } from "../src/teamwake.ts";
 import { TeamWork, resolveLocalWorkItemIn } from "../src/teamwork.ts";
@@ -1796,6 +1798,185 @@ await withWakeStore(async ({ commit, preview, read }) => {
 	}
 });
 step("live Inbox rows use committed SQLite scope and watcher evidence, then recheck wait identity after the last scope read");
+
+await withWakeStore(async ({ commit, preview, read, restart }) => {
+	const inbox = new Inbox();
+	const context = BACKGROUND_CONTEXT;
+	// Opening SQLite storage runs its migrations; the durable session opened read-only refuses any commit with writes.
+	const readOnly = async <T>(fn: (tx: Tx) => Promise<T>): Promise<T> => {
+		const storage = await openNodeSqliteStorage(join(process.env.PI2_HOME!, "session.sqlite"));
+		const session = await Harness.open(storage, { registry: createRegistry(), models: createModels(), readOnly: true }, context);
+		try { return await session.commit(fn, context); }
+		finally { await session.close(context); }
+	};
+	type Receiver = Parameters<typeof projectTeamNeeds>[2];
+	type Gap = (sampled: readonly TeamOrdinaryNeedEvidence[] | undefined) => void | Promise<void>;
+	// The test joins the three sources itself, in one read-only transaction; it relies on no engine reader that joins them.
+	const evidenceIn = async (tx: Tx, conversation: number, receiver: Receiver, gap?: Gap) => {
+		const ordinary = await teamOrdinaryNeedsIn(tx, conversation, teamWatcherProofIn);
+		const cards = await personOnlyStateCardsIn(tx, conversation);
+		// The Inbox is not part of the SQLite snapshot. Sample it last, after the durable evidence reads.
+		const sampled = await teamLiveInboxNeedsIn(tx, conversation, inbox, teamWatcherProofIn);
+		await gap?.(sampled);
+		// A wait can end during any await after the reader's own recheck. Check every live row against the waits as they
+		// are now, then join and project with no await in between.
+		const waiting = inbox.waitingMetadata();
+		const live = sampled?.filter((row) => waiting.some((wait) => wait.id === row.id && wait.kind === row.kind &&
+			wait.conversation === row.conversation && wait.createdAt === row.createdAt && inbox.stillWaiting(wait)));
+		const needs = ordinary === undefined || live === undefined ? undefined : [...ordinary, ...live];
+		return { evidence: { ordinary, cards, live, needs }, rows: projectTeamNeeds(needs, cards, receiver), text: formatTeamNeeds(needs, cards, receiver) };
+	};
+	const checkIn = async (tx: Tx, conversation: number, receiver: Receiver, want: readonly TeamNeedRow[] | undefined, gap?: Gap) => {
+		const { evidence, rows, text } = await evidenceIn(tx, conversation, receiver, gap);
+		assert.deepEqual(rows, want, "exact eligible count, joint order and closed rows before the cut");
+		const shown = want?.slice(0, 30).map(({ id, kind, conversation }) =>
+			conversation === undefined ? `${id} (${kind})` : `${id} (${kind}), conversation ${conversation}`);
+		const more = (want?.length ?? 0) - 30;
+		assert.equal(text, shown === undefined ? undefined : `Under Needs you: ${shown.join("; ") || "none"}${more > 0 ? `; and ${more} more` : ""}.`);
+		return evidence;
+	};
+	const unknown = { ordinary: undefined, cards: undefined, live: undefined, needs: undefined };
+	await readOnly(async (tx) => {
+		assert.deepEqual(await checkIn(tx, 1, "lead", undefined), unknown, "no standing is not proved empty");
+		for (const token of [Library, Projects, Teams, Agents, Needs, Wakeups]) assert.equal(await tx.hasDoc(token), false, token.definition.kind);
+	});
+
+	const ids = await commit(projectIn);
+	const { root, current, earlier, other } = ids;
+	await preview();
+	const { worker, sameAgent } = await commit(async (tx) => {
+		await teamIn(tx, ids);
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+		const { agents } = await tx.doc(Agents), { conversations } = await tx.doc(Library);
+		const workerId = "test-snapshot-worker";
+		agents[workerId] = { ...agents[lead]!, id: workerId };
+		await putMember(tx, projectId, workerId, team);
+		const make = async (agentId: string, teamId: string) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[id] = { ...conversations[current]!, agentId };
+			await pinTeamIn(tx, projectId, id, { teamId });
+			return id;
+		};
+		const worker = await make(workerId, team), sameAgent = await make(otherLead, otherTeam);
+		// A leaf with retained outside text is a watcher, without a live server, registered kind or watcher stub.
+		assert.equal(await recordOutsideTextIn(tx, otherTeam, other), true);
+		return { worker, sameAgent };
+	});
+	const watcher = { watcherConversation: other };
+	await readOnly(async (tx) => {
+		assert.deepEqual(await checkIn(tx, current, "lead", []), { ordinary: [], cards: [], live: [], needs: [] });
+		assert.deepEqual(await checkIn(tx, other, watcher, []), { ordinary: [], cards: undefined, live: [], needs: [] });
+		for (const id of [root, earlier, worker, sameAgent]) {
+			assert.deepEqual(await checkIn(tx, id, "lead", undefined), unknown, "do not substitute a current lead for this conversation");
+		}
+		assert.equal(await tx.hasDoc(Needs), false);
+		assert.equal(await tx.hasDoc(Wakeups), false);
+	});
+
+	const secret = "Private Needs you wording";
+	const at = 1_789_000_123_456;
+	const childOrigin: CardOrigin = { projectId, team: otherTeam, by: { person: true } };
+	const { own, child, late, bulk, first } = await commit(async (tx) => {
+		const doc = await needsIn(tx);
+		const stored = (conversationId: number, createdAt: number, kind: "question" | "decision" = "question"): TeamNeedRow => {
+			const id = `n${doc.next++}`;
+			const frame = { id, conversationId, createdAt, callId: null, projectId, question: secret };
+			doc.items[id] = kind === "question" ? { ...frame, kind } :
+				{ ...frame, kind, choices: [{ id: "pick", label: secret }], words: true };
+			return { id, kind, conversation: conversationId };
+		};
+		// Seed retained cards and private origins without registering or activating a card owner. The frame and payload
+		// deliberately disagree with the origin so they cannot furnish the card's scope by accident.
+		const card = (kind: string, createdAt: number, origin?: CardOrigin): TeamNeedRow => {
+			const id = `n${doc.next++}`;
+			doc.registeredItems ??= {};
+			doc.registeredItems[id] = {
+				id, kind, projectId, conversationId: root, callId: null, createdAt, revision: 1, data: { text: secret, team },
+			} as never;
+			if (origin !== undefined) {
+				doc.origins ??= {};
+				doc.origins[id] = { card: origin };
+			}
+			return { id, kind };
+		};
+		const own = stored(current, at, "decision");
+		const child = stored(other, at + 57);
+		const late = stored(worker, at + 65);
+		for (const id of [root, earlier, sameAgent]) stored(id, at - 1);
+		const bulk = Array.from({ length: 30 }, (_, i) => card("teamSettings", at + 4 + 2 * i, childOrigin));
+		const first = card("teamLead", at, childOrigin);
+		for (let i = 0; i < 30; i++) card("teamRule", at - 100 + i, { ...childOrigin, team });
+		card("teamLead", at - 3, { ...childOrigin, by: { agentId: lead, conversationId: current } });
+		card("teamSettings", at - 2);
+		return { own, child, late, bulk, first };
+	});
+	const wait = (id: string, conversationId: number, createdAt: number, fields: Partial<InboxItem> = {}): InboxItem => ({
+		id, conversationId, createdAt, callId: `call-${id}`, kind: "question", question: secret, tool: "ask_user",
+		arguments: { question: secret }, ...fields,
+	});
+	// Decimal task ids, as the live reader takes them. Waits 3 and 4 are hidden from every receiver below.
+	const waits = [
+		wait("10", worker, at, { kind: "approval", tool: "bash", arguments: { command: secret } }),
+		wait("11", current, at + 53, { tool: "present", choices: [{ id: "pick", label: secret }],
+			presentation: { conversationId: current, presentation: "private", version: 1 } }),
+		wait("2", other, at),
+		wait("3", sameAgent, at - 1),
+		wait("4", root, at - 1),
+	];
+	const approval = { id: "10", kind: "approval", conversation: worker } as const;
+	const decision = { id: "11", kind: "decision", conversation: current } as const;
+	const question = { id: "2", kind: "question", conversation: other } as const;
+	const api = { memo: async () => assert.fail("an Inbox wait does not memoize auto-allow") };
+	const answers = waits.map((item) => inbox.ask(item, api, context));
+	// The first four tie across all three sources; the live decision at row 30 precedes the next stored card.
+	const want = [question, approval, own, first, ...bulk.slice(0, 25), decision, ...bulk.slice(25, 27), child, ...bulk.slice(27), late];
+	assert.equal(want.length, 37);
+	const withoutFirst = want.filter(({ id }) => id !== first.id);
+	try {
+		await readOnly(async (tx) => {
+			const result = await checkIn(tx, current, "lead", want);
+			assert.deepEqual(result.ordinary?.map(({ id }) => id), [own.id, child.id, late.id]);
+			assert.deepEqual(result.live?.map(({ id }) => id), [question.id, approval.id, decision.id]);
+			assert.deepEqual(result.cards?.map(({ id }) => id), [first.id, ...bulk.map(({ id }) => id)]);
+			const ownOnly = await checkIn(tx, other, watcher, [question, child]);
+			assert.deepEqual(ownOnly.ordinary, [{ ...child, createdAt: at + 57 }]);
+			assert.deepEqual(ownOnly.live, [{ ...question, createdAt: at }]);
+			assert.equal(ownOnly.cards, undefined, "the persisted watcher mark excludes the private card reader");
+			assert.deepEqual(projectTeamNeeds(result.needs, result.cards, watcher), [question, child],
+				"even a full lead's evidence cannot give the exact watcher other waits, any card, or an excess count");
+			assert.equal(await tx.hasDoc(Wakeups), false, "classification does not instantiate Wakeups");
+		});
+
+		const rollback = new Error("roll back withdrawal");
+		const withdrawFirst = async (tx: Tx) => assert.equal((await withdrawNeed(tx, first.id))?.id, first.id);
+		await assert.rejects(commit(async (tx) => { await withdrawFirst(tx); throw rollback; }), rollback);
+		await readOnly((tx) => checkIn(tx, current, "lead", want));
+		await commit(withdrawFirst);
+		await restart();
+		await readOnly((tx) => checkIn(tx, current, "lead", withoutFirst));
+
+		// The reader sampled the child's wait and it was still waiting at its own recheck; it ends at the next await.
+		await readOnly((tx) => checkIn(tx, current, "lead", withoutFirst.filter(({ id }) => id !== question.id), async (sampled) => {
+			assert.deepEqual(sampled?.map(({ id }) => id), [question.id, approval.id, decision.id]);
+			await Promise.resolve();
+			assert.equal(inbox.answer(question.id, "answered"), true);
+		}));
+		assert.equal(await answers[2], "answered");
+		await commit(async (tx) => assert.equal((await withdrawNeed(tx, child.id))?.id, child.id));
+		await readOnly((tx) => checkIn(tx, other, watcher, []));
+		await commit(async (tx) => { (await needsIn(tx)).registeredItems = "damaged" as never; });
+		await readOnly(async (tx) => {
+			const incomplete = await checkIn(tx, current, "lead", undefined);
+			assert.ok(incomplete.ordinary?.length && incomplete.live?.length);
+			assert.equal(incomplete.cards, undefined, "with two readable sources, an unreadable third must not yield a partial part");
+		});
+		assert.equal(await read().snapshot(Wakeups, context), undefined);
+	} finally {
+		for (const { id } of waits) inbox.answer(id, "done");
+		await Promise.all(answers);
+	}
+});
+step("read-only SQLite ordinary needs, private cards and live Inbox waits join before one cap, live rows rechecked after the last await");
 
 // ---- A real engine
 
