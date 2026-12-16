@@ -19,20 +19,24 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
-import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { createModels } from "@earendil-works/pi-ai";
+import { type ConversationId, createRegistry, defineDoc, defineTask, Harness, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { claim, GONE, needs, Needs, needsIn, personOnlyStateCardsIn, type StoredNeed, withdrawNeed } from "../src/needs.ts";
 import type { CardOrigin } from "../src/needstree.ts";
-import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamOrdinaryNeedsIn, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamLiveInboxNeedsIn, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamOrdinaryNeedsIn, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, ALLOWED_BY_EVERYTHING, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
-import { addTeamNews, isWatcher, pinTeamIn, putMember, putTeam, storedTeamIn, Teams, wireWatcher, type WorkRef } from "../src/teams.ts";
+import { addTeamNews, isWatcher, pinTeamIn, putMember, putTeam, recordOutsideTextIn, storedTeamIn, Teams, wireWatcher, type WorkRef } from "../src/teams.ts";
 import { type Handoff, Handoffs, recordTeamCallIn, TeamCallReceipts } from "../src/teamtool.ts";
 import { teamArrival } from "../src/teamwake.ts";
 import { TeamWork, resolveLocalWorkItemIn } from "../src/teamwork.ts";
 import { wakeTargetIn } from "../src/wakeadmission.ts";
+import { teamWatcherProofIn } from "../src/watchers.ts";
+import { Wakeups } from "../src/wakeups.ts";
 import { Wakes } from "../src/wakes.ts";
 import { Work, type WorkItem } from "../src/work.ts";
 import { EngineClient, exited, leaveOut, running, standInApp, stop, testKeychain } from "./patience.ts";
@@ -694,12 +698,73 @@ await withWakeStore(async ({ commit, preview, read, restart }) => {
 	}), rollback);
 	await restart();
 	await commit(async (tx) => assert.deepEqual(await inTx(tx), want, "reopen retains only committed placement and evidence"));
+	const storedOrdinary = new Set<unknown>(["question", "decision", "reach", "rule", "limit"]);
 	await commit(async (tx) => {
 		(await tx.doc(WatcherEvidence)).watcher = true;
 		assert.equal((await withdrawNeed(tx, own[0]!.id))?.id, own[0]!.id);
+		assert.equal(await inTx(tx), undefined, "its own conversation's malformed and ambiguous rows alone are not a proved empty part");
+		const doc = await needsIn(tx);
+		for (const [key, row] of Object.entries(doc.items)) {
+			if (row.projectId === projectId && row.conversationId === current && storedOrdinary.has(row.kind)) delete doc.items[key];
+		}
+		// What is left in its conversation is a foreign project's row, a stored approval, a card and a registered row.
 		assert.deepEqual(await inTx(tx), [], "a proved watcher can have zero rows even while other needs wait");
 	});
 	await restart();
+	await commit(async (tx) => assert.deepEqual(await inTx(tx), []));
+
+	// Every valid row is gone from here on, so whatever a case adds decides between none, unknown and its own rows.
+	await assert.rejects(commit(async (tx) => {
+		const evidence = await tx.doc(WatcherEvidence);
+		evidence.watcher = false;
+		const doc = await needsIn(tx);
+		for (const { id } of want) delete doc.items[id];
+		const hiddenMalformed = [excluded[0]!, excluded[1]!].map((chat, n) => {
+			const key = `n${930 + n}`;
+			doc.items[key] = { id: key, projectId, conversationId: chat, callId: null, createdAt: "1" as never, ...question };
+			return key;
+		});
+		doc.items.n940 = { id: "n940", projectId: "p-foreign", conversationId: eligible[1]!, callId: "", createdAt: 1, ...question };
+		doc.items.n941 = { id: "n941", projectId, conversationId: eligible[1]!, callId: null, createdAt: 1, kind: "teamLead" } as never;
+		doc.items.n942 = { id: "n942", projectId, conversationId: "14" as never, callId: null, createdAt: "1" as never, ...question };
+		assert.deepEqual(await inTx(tx), [], "hidden, foreign, card and unplaceable rows, malformed or not, prove nothing and count nothing");
+
+		const base = { projectId, conversationId: eligible[1]!, callId: null, createdAt: 1, ...question };
+		const valid = { id: "n960", projectId, conversationId: eligible[2]!, callId: null, createdAt: 7, ...question };
+		const validRow = { id: "n960", kind: "question", conversation: eligible[2]!, createdAt: 7 };
+		const cases: [string, string, Record<string, unknown>][] = [
+			["a time that is not a number", "n950", { ...base, id: "n950", createdAt: "1" }],
+			["an empty call id", "n950", { ...base, id: "n950", callId: "" }],
+			["a key that is not its id", "n950", { ...base, id: "n951" }],
+			["a missing id", "n950", { ...base }],
+			["a number that is not stored", "950", { ...base, id: "950" }],
+			["a padded id", "n0950", { ...base, id: "n0950" }],
+			["an unsafe id", "n9007199254740992", { ...base, id: "n9007199254740992" }],
+		];
+		for (const [label, key, record] of cases) {
+			doc.items[key] = record as never;
+			assert.equal(await inTx(tx), undefined, `${label}, in scope and alone, is unknown rather than none`);
+			evidence.watcher = true;
+			assert.deepEqual(await inTx(tx), [], `${label} in a conversation hidden from a watcher changes nothing for it`);
+			evidence.watcher = false;
+			doc.items.n960 = valid;
+			assert.deepEqual(await inTx(tx), [validRow], `${label} beside a valid row is neither shown nor counted`);
+			delete doc.items.n960;
+			delete doc.items[key];
+		}
+
+		doc.items.n950 = { ...base, id: "n950" };
+		assert.deepEqual(await inTx(tx), [{ id: "n950", kind: "question", conversation: eligible[1]!, createdAt: 1 }]);
+		doc.items.n951 = { ...base, id: "n950", conversationId: root };
+		assert.equal(await inTx(tx), undefined, "an in-scope row whose id is claimed twice is unknown, even by a hidden claimant");
+		doc.items.n960 = valid;
+		assert.deepEqual(await inTx(tx), [validRow], "the ambiguous row is not counted beside a valid one");
+		delete doc.items.n960;
+		delete doc.items.n950;
+		assert.deepEqual(await inTx(tx), [], "the hidden claimant alone is neither shown nor unknown");
+		for (const key of hiddenMalformed) assert.ok(doc.items[key], "the hidden malformed rows were there throughout");
+		throw rollback;
+	}), rollback);
 	await commit(async (tx) => assert.deepEqual(await inTx(tx), []));
 });
 step("SQLite ordinary Needs evidence is uncut, wordless and scoped to proved live placement, including after rollback and reopen");
@@ -1511,12 +1576,13 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 
 // ---- Live Inbox evidence, apart from placement and the durable store
 
+const defer = <T>() => {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((done) => { resolve = done; });
+	return { promise, resolve };
+};
+
 {
-	const defer = <T>() => {
-		let resolve!: (value: T) => void;
-		const promise = new Promise<T>((done) => { resolve = done; });
-		return { promise, resolve };
-	};
 	const allow = defer<boolean>();
 	const inbox = new Inbox(() => allow.promise);
 	// Give claim a real Inbox, without starting Needs, registering tools or providing any store.
@@ -1623,6 +1689,294 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 	assert.deepEqual(inbox.waitingMetadata(), []);
 }
 step("live Inbox metadata contains no words and rechecks the exact wait across claim, cancellation, replacement, replay and auto-allow");
+
+await withWakeStore(async ({ commit, preview, read }) => {
+	const inbox = new Inbox();
+	needs({ inbox } as Host, {} as Engine); // Only supply the real Inbox to claim; do not start Needs.
+	const inTx = (tx: Tx, receiver: number) => teamLiveInboxNeedsIn(tx, receiver, inbox, teamWatcherProofIn);
+	const rows = (receiver: number) => commit((tx) => inTx(tx, receiver));
+	assert.equal(await rows(1), undefined, "an empty Inbox without proved scope is unknown");
+	for (const token of [Library, Projects, Teams, Agents, Wakeups, Needs]) {
+		assert.equal(await read().snapshot(token, BACKGROUND_CONTEXT), undefined, "a cold read must not create evidence");
+	}
+
+	const leads = await commit(projectIn);
+	const { root, current, earlier, other } = leads;
+	await preview();
+	const { ownWorker, childWorker } = await commit(async (tx) => {
+		await teamIn(tx, leads);
+		await putTeam(tx, { ...otherTeamFixture(leads), above: team });
+		const { agents } = await tx.doc(Agents), { conversations } = await tx.doc(Library);
+		const make = async (agentId: string, teamId: string, parent: number) => {
+			agents[agentId] = { ...agents[lead]!, id: agentId };
+			await putMember(tx, projectId, agentId, teamId);
+			const chat = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[chat] = { ...conversations[parent]!, agentId, parent };
+			await pinTeamIn(tx, projectId, chat, { teamId });
+			return chat;
+		};
+		return { ownWorker: await make("test-inbox-worker", team, current), childWorker: await make("test-inbox-child-worker", otherTeam, other) };
+	});
+	assert.equal(await commit((tx) => teamLiveInboxNeedsIn(tx, current, inbox)), undefined, "missing classifier is not empty");
+	assert.deepEqual(await rows(current), [], "proved scope and no waits");
+	assert.equal(await read().snapshot(Wakeups, BACKGROUND_CONTEXT), undefined, "the watcher proof does not create wake-ups");
+
+	const secret = "Private wait payload";
+	const item = (id: string, conversationId: number, createdAt: number, fields: Partial<InboxItem> = {}): InboxItem => ({
+		id, conversationId, createdAt, kind: "question", callId: `call-${id}`, tool: "ask_user", arguments: { text: secret }, question: secret, ...fields,
+	});
+	const own = item("1", current, 20);
+	const worker = item("10", ownWorker, 5, { kind: "approval", projectSwitch: "merge", tool: "bash", arguments: { command: secret } });
+	const child = item("2", other, 5, { tool: "present", choices: [{ id: "c1", label: secret }] });
+	const hidden = item("3", childWorker, 0);
+	const replacement = item("11", ownWorker, 6);
+	const cancelled = item("12", ownWorker, 7);
+	// Not decimal task ids: never rows, whatever conversation they wait in.
+	const odd = ["01", "1e3", "0x10", "-4", "1.0", " 5", "wait-6", "9007199254740993", "0"].map((id) => item(id, current, 1));
+	const api = { memo: async () => assert.fail("an Inbox wait does not memoize auto-allow") };
+	const pending: Promise<string>[] = [];
+	const ask = (value: InboxItem) => pending.push(inbox.ask(value, api, BACKGROUND_CONTEXT));
+	const row = ({ id, conversationId, createdAt, kind, choices }: InboxItem): TeamOrdinaryNeedEvidence => ({
+		id, kind: kind === "question" && choices !== undefined ? "decision" : kind, conversation: conversationId, createdAt,
+	});
+	const writes: string[] = [];
+	const observed = read().observeCommits({ advance: ({ changes }) => writes.push(...changes.map(({ type }) => type)), end: () => {} });
+	const stop = withCancel(BACKGROUND_CONTEXT);
+	const rejection = assert.rejects(inbox.ask(cancelled, api, stop.context), { name: "AbortError" });
+	try {
+		for (const value of [own, worker, replacement, hidden, child, item("4", root, 0), item("5", earlier, 0), ...odd]) ask(value);
+		assert.deepEqual(await rows(current), [row(child), row(worker), row(replacement), row(cancelled), row(own)],
+			"only own team and the exact child lead; decimal ids and metadata only, ordered by time then id");
+		assert.deepEqual(await rows(other), [row(hidden), row(child)], "the child's worker is visible only in its own team's scope");
+		for (const receiver of [root, earlier, ownWorker, childWorker]) assert.equal(await rows(receiver), undefined);
+		for (const { id } of odd) inbox.answer(id, "done");
+
+		const reached = defer<void>(), release = defer<void>();
+		let checkedWorker = false;
+		const reading = commit((tx) => inTx(new Proxy(tx, {
+			get(target, key) {
+				if (key === "conversation") return async (id: ConversationId) => {
+					if (Number(id) === ownWorker) checkedWorker = true;
+					if (Number(id) === other) {
+						reached.resolve();
+						await release.promise;
+					}
+					return target.conversation(id);
+				};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}), current));
+		try {
+			await Promise.race([reached.promise, reading.then(() => assert.fail("the child's scope read was not reached"))]);
+			assert.equal(checkedWorker, true, "the later scope read follows the worker's eligibility check");
+			await claim(worker.id, { kind: "approval", decision: "deny" });
+			await claim(replacement.id, { kind: "question", text: "old answer" });
+			ask(replacement); // Exactly the same item and id, but a new wait.
+		} finally {
+			stop.cancel();
+			release.resolve();
+			await Promise.all([rejection, reading]);
+		}
+		assert.deepEqual(await reading, [row(child), row(own)], "claim, cancellation and replacement invalidate samples already in scope");
+		assert.deepEqual(await rows(current), [row(child), row(replacement), row(own)], "only a new read can see the replacement");
+		assert.deepEqual(writes, [], "live reads do not write or advance the transcript");
+
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.mcpServers = ["test-outside-source"]; });
+		assert.deepEqual(await rows(current), [row(own)], "the real classifier restricts a watcher to its exact conversation");
+		inbox.answer(own.id, "done");
+		assert.deepEqual(await rows(current), [], "proved empty for a watcher while other conversations wait");
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.mcpServers = "damaged" as never; });
+		assert.equal(await rows(current), undefined, "unreadable watcher evidence is not an empty result");
+		assert.equal(await read().snapshot(Needs, BACKGROUND_CONTEXT), undefined);
+		assert.equal(await read().snapshot(Wakeups, BACKGROUND_CONTEXT), undefined);
+	} finally {
+		observed.detach();
+		stop.cancel();
+		for (const { id } of inbox.waitingMetadata()) inbox.answer(id, "done");
+		await Promise.all([rejection, ...pending]);
+	}
+});
+step("live Inbox rows use committed SQLite scope and watcher evidence, then recheck wait identity after the last scope read");
+
+await withWakeStore(async ({ commit, preview, read, restart }) => {
+	const inbox = new Inbox();
+	const context = BACKGROUND_CONTEXT;
+	// Opening SQLite storage runs its migrations; the durable session opened read-only refuses any commit with writes.
+	const readOnly = async <T>(fn: (tx: Tx) => Promise<T>): Promise<T> => {
+		const storage = await openNodeSqliteStorage(join(process.env.PI2_HOME!, "session.sqlite"));
+		const session = await Harness.open(storage, { registry: createRegistry(), models: createModels(), readOnly: true }, context);
+		try { return await session.commit(fn, context); }
+		finally { await session.close(context); }
+	};
+	type Receiver = Parameters<typeof projectTeamNeeds>[2];
+	type Gap = (sampled: readonly TeamOrdinaryNeedEvidence[] | undefined) => void | Promise<void>;
+	// The test joins the three sources itself, in one read-only transaction; it relies on no engine reader that joins them.
+	const evidenceIn = async (tx: Tx, conversation: number, receiver: Receiver, gap?: Gap) => {
+		const ordinary = await teamOrdinaryNeedsIn(tx, conversation, teamWatcherProofIn);
+		const cards = await personOnlyStateCardsIn(tx, conversation);
+		// The Inbox is not part of the SQLite snapshot. Sample it last, after the durable evidence reads.
+		const sampled = await teamLiveInboxNeedsIn(tx, conversation, inbox, teamWatcherProofIn);
+		await gap?.(sampled);
+		// A wait can end during any await after the reader's own recheck. Check every live row against the waits as they
+		// are now, then join and project with no await in between.
+		const waiting = inbox.waitingMetadata();
+		const live = sampled?.filter((row) => waiting.some((wait) => wait.id === row.id && wait.kind === row.kind &&
+			wait.conversation === row.conversation && wait.createdAt === row.createdAt && inbox.stillWaiting(wait)));
+		const needs = ordinary === undefined || live === undefined ? undefined : [...ordinary, ...live];
+		return { evidence: { ordinary, cards, live, needs }, rows: projectTeamNeeds(needs, cards, receiver), text: formatTeamNeeds(needs, cards, receiver) };
+	};
+	const checkIn = async (tx: Tx, conversation: number, receiver: Receiver, want: readonly TeamNeedRow[] | undefined, gap?: Gap) => {
+		const { evidence, rows, text } = await evidenceIn(tx, conversation, receiver, gap);
+		assert.deepEqual(rows, want, "exact eligible count, joint order and closed rows before the cut");
+		const shown = want?.slice(0, 30).map(({ id, kind, conversation }) =>
+			conversation === undefined ? `${id} (${kind})` : `${id} (${kind}), conversation ${conversation}`);
+		const more = (want?.length ?? 0) - 30;
+		assert.equal(text, shown === undefined ? undefined : `Under Needs you: ${shown.join("; ") || "none"}${more > 0 ? `; and ${more} more` : ""}.`);
+		return evidence;
+	};
+	const unknown = { ordinary: undefined, cards: undefined, live: undefined, needs: undefined };
+	await readOnly(async (tx) => {
+		assert.deepEqual(await checkIn(tx, 1, "lead", undefined), unknown, "no standing is not proved empty");
+		for (const token of [Library, Projects, Teams, Agents, Needs, Wakeups]) assert.equal(await tx.hasDoc(token), false, token.definition.kind);
+	});
+
+	const ids = await commit(projectIn);
+	const { root, current, earlier, other } = ids;
+	await preview();
+	const { worker, sameAgent } = await commit(async (tx) => {
+		await teamIn(tx, ids);
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+		const { agents } = await tx.doc(Agents), { conversations } = await tx.doc(Library);
+		const workerId = "test-snapshot-worker";
+		agents[workerId] = { ...agents[lead]!, id: workerId };
+		await putMember(tx, projectId, workerId, team);
+		const make = async (agentId: string, teamId: string) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[id] = { ...conversations[current]!, agentId };
+			await pinTeamIn(tx, projectId, id, { teamId });
+			return id;
+		};
+		const worker = await make(workerId, team), sameAgent = await make(otherLead, otherTeam);
+		// A leaf with retained outside text is a watcher, without a live server, registered kind or watcher stub.
+		assert.equal(await recordOutsideTextIn(tx, otherTeam, other), true);
+		return { worker, sameAgent };
+	});
+	const watcher = { watcherConversation: other };
+	await readOnly(async (tx) => {
+		assert.deepEqual(await checkIn(tx, current, "lead", []), { ordinary: [], cards: [], live: [], needs: [] });
+		assert.deepEqual(await checkIn(tx, other, watcher, []), { ordinary: [], cards: undefined, live: [], needs: [] });
+		for (const id of [root, earlier, worker, sameAgent]) {
+			assert.deepEqual(await checkIn(tx, id, "lead", undefined), unknown, "do not substitute a current lead for this conversation");
+		}
+		assert.equal(await tx.hasDoc(Needs), false);
+		assert.equal(await tx.hasDoc(Wakeups), false);
+	});
+
+	const secret = "Private Needs you wording";
+	const at = 1_789_000_123_456;
+	const childOrigin: CardOrigin = { projectId, team: otherTeam, by: { person: true } };
+	const { own, child, late, bulk, first } = await commit(async (tx) => {
+		const doc = await needsIn(tx);
+		const stored = (conversationId: number, createdAt: number, kind: "question" | "decision" = "question"): TeamNeedRow => {
+			const id = `n${doc.next++}`;
+			const frame = { id, conversationId, createdAt, callId: null, projectId, question: secret };
+			doc.items[id] = kind === "question" ? { ...frame, kind } :
+				{ ...frame, kind, choices: [{ id: "pick", label: secret }], words: true };
+			return { id, kind, conversation: conversationId };
+		};
+		// Seed retained cards and private origins without registering or activating a card owner. The frame and payload
+		// deliberately disagree with the origin so they cannot furnish the card's scope by accident.
+		const card = (kind: string, createdAt: number, origin?: CardOrigin): TeamNeedRow => {
+			const id = `n${doc.next++}`;
+			doc.registeredItems ??= {};
+			doc.registeredItems[id] = {
+				id, kind, projectId, conversationId: root, callId: null, createdAt, revision: 1, data: { text: secret, team },
+			} as never;
+			if (origin !== undefined) {
+				doc.origins ??= {};
+				doc.origins[id] = { card: origin };
+			}
+			return { id, kind };
+		};
+		const own = stored(current, at, "decision");
+		const child = stored(other, at + 57);
+		const late = stored(worker, at + 65);
+		for (const id of [root, earlier, sameAgent]) stored(id, at - 1);
+		const bulk = Array.from({ length: 30 }, (_, i) => card("teamSettings", at + 4 + 2 * i, childOrigin));
+		const first = card("teamLead", at, childOrigin);
+		for (let i = 0; i < 30; i++) card("teamRule", at - 100 + i, { ...childOrigin, team });
+		card("teamLead", at - 3, { ...childOrigin, by: { agentId: lead, conversationId: current } });
+		card("teamSettings", at - 2);
+		return { own, child, late, bulk, first };
+	});
+	const wait = (id: string, conversationId: number, createdAt: number, fields: Partial<InboxItem> = {}): InboxItem => ({
+		id, conversationId, createdAt, callId: `call-${id}`, kind: "question", question: secret, tool: "ask_user",
+		arguments: { question: secret }, ...fields,
+	});
+	// Decimal task ids, as the live reader takes them. Waits 3 and 4 are hidden from every receiver below.
+	const waits = [
+		wait("10", worker, at, { kind: "approval", tool: "bash", arguments: { command: secret } }),
+		wait("11", current, at + 53, { tool: "present", choices: [{ id: "pick", label: secret }],
+			presentation: { conversationId: current, presentation: "private", version: 1 } }),
+		wait("2", other, at),
+		wait("3", sameAgent, at - 1),
+		wait("4", root, at - 1),
+	];
+	const approval = { id: "10", kind: "approval", conversation: worker } as const;
+	const decision = { id: "11", kind: "decision", conversation: current } as const;
+	const question = { id: "2", kind: "question", conversation: other } as const;
+	const api = { memo: async () => assert.fail("an Inbox wait does not memoize auto-allow") };
+	const answers = waits.map((item) => inbox.ask(item, api, context));
+	// The first four tie across all three sources; the live decision at row 30 precedes the next stored card.
+	const want = [question, approval, own, first, ...bulk.slice(0, 25), decision, ...bulk.slice(25, 27), child, ...bulk.slice(27), late];
+	assert.equal(want.length, 37);
+	const withoutFirst = want.filter(({ id }) => id !== first.id);
+	try {
+		await readOnly(async (tx) => {
+			const result = await checkIn(tx, current, "lead", want);
+			assert.deepEqual(result.ordinary?.map(({ id }) => id), [own.id, child.id, late.id]);
+			assert.deepEqual(result.live?.map(({ id }) => id), [question.id, approval.id, decision.id]);
+			assert.deepEqual(result.cards?.map(({ id }) => id), [first.id, ...bulk.map(({ id }) => id)]);
+			const ownOnly = await checkIn(tx, other, watcher, [question, child]);
+			assert.deepEqual(ownOnly.ordinary, [{ ...child, createdAt: at + 57 }]);
+			assert.deepEqual(ownOnly.live, [{ ...question, createdAt: at }]);
+			assert.equal(ownOnly.cards, undefined, "the persisted watcher mark excludes the private card reader");
+			assert.deepEqual(projectTeamNeeds(result.needs, result.cards, watcher), [question, child],
+				"even a full lead's evidence cannot give the exact watcher other waits, any card, or an excess count");
+			assert.equal(await tx.hasDoc(Wakeups), false, "classification does not instantiate Wakeups");
+		});
+
+		const rollback = new Error("roll back withdrawal");
+		const withdrawFirst = async (tx: Tx) => assert.equal((await withdrawNeed(tx, first.id))?.id, first.id);
+		await assert.rejects(commit(async (tx) => { await withdrawFirst(tx); throw rollback; }), rollback);
+		await readOnly((tx) => checkIn(tx, current, "lead", want));
+		await commit(withdrawFirst);
+		await restart();
+		await readOnly((tx) => checkIn(tx, current, "lead", withoutFirst));
+
+		// The reader sampled the child's wait and it was still waiting at its own recheck; it ends at the next await.
+		await readOnly((tx) => checkIn(tx, current, "lead", withoutFirst.filter(({ id }) => id !== question.id), async (sampled) => {
+			assert.deepEqual(sampled?.map(({ id }) => id), [question.id, approval.id, decision.id]);
+			await Promise.resolve();
+			assert.equal(inbox.answer(question.id, "answered"), true);
+		}));
+		assert.equal(await answers[2], "answered");
+		await commit(async (tx) => assert.equal((await withdrawNeed(tx, child.id))?.id, child.id));
+		await readOnly((tx) => checkIn(tx, other, watcher, []));
+		await commit(async (tx) => { (await needsIn(tx)).registeredItems = "damaged" as never; });
+		await readOnly(async (tx) => {
+			const incomplete = await checkIn(tx, current, "lead", undefined);
+			assert.ok(incomplete.ordinary?.length && incomplete.live?.length);
+			assert.equal(incomplete.cards, undefined, "with two readable sources, an unreadable third must not yield a partial part");
+		});
+		assert.equal(await read().snapshot(Wakeups, context), undefined);
+	} finally {
+		for (const { id } of waits) inbox.answer(id, "done");
+		await Promise.all(answers);
+	}
+});
+step("read-only SQLite ordinary needs, private cards and live Inbox waits join before one cap, live rows rechecked after the last await");
 
 // ---- A real engine
 

@@ -92,7 +92,7 @@ import {
 	wireTeamsShown,
 	type WorkRef,
 } from "./teams.ts";
-import { type AgentProfile, Agents, Library, type Meta, runsAs } from "./state.ts";
+import { type AgentProfile, Agents, type Inbox, type InboxWaitMetadata, Library, type Meta, runsAs } from "./state.ts";
 import { TeamWork } from "./teamwork.ts";
 import { checkTeamWorkIn } from "./teamworkpolicy.ts";
 import { wakeTargetIn } from "./wakeadmission.ts";
@@ -732,7 +732,8 @@ export async function summaryState(tx: Tx, conversationId: number): Promise<stri
 const storedOrdinaryNeedKinds = new Set<unknown>(["question", "decision", "reach", "rule", "limit"] satisfies StoredNeed["kind"][]);
 
 /** Dormant internal evidence only, uncut. A missing Needs singleton is empty only with proved standing; a failed
- * reader or store proof is unknown. Neither the answer policy, registered cards nor the Inbox can add a row. */
+ * reader or store proof is unknown, and so are in-scope rows that are all malformed or ambiguous. Neither the answer
+ * policy, registered cards nor the Inbox can add a row. */
 export async function teamOrdinaryNeedsIn(
 	tx: Tx, conversationId: number, watcherProofIn?: TeamWatcherProofIn,
 ): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
@@ -740,6 +741,44 @@ export async function teamOrdinaryNeedsIn(
 		const scope = await ordinaryNeedScopeIn(tx, conversationId, watcherProofIn);
 		if (scope === undefined) return;
 		return (await storedOrdinaryNeedRowsIn(tx, scope))?.sort((a, b) => a.createdAt - b.createdAt || Number(a.id.slice(1)) - Number(b.id.slice(1)));
+	} catch {
+		return undefined;
+	}
+}
+
+/** A wait's id is the decimal number of its tool task (`String(api.taskId)`); nothing else is a live row. */
+const liveWaitId = /^[1-9][0-9]*$/u;
+
+/** Dormant live evidence, apart from stored needs and placement. Call in a read-only transaction with
+ * `teamWatcherProofIn` from watchers.ts. Missing standing or classification is unknown, not an empty Inbox. The rows
+ * carry no words and give no authority to answer. */
+export async function teamLiveInboxNeedsIn(
+	tx: Tx, conversationId: number, inbox: Inbox, watcherProofIn?: TeamWatcherProofIn,
+): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
+	try {
+		// Sample before the first await: a wait that begins during the scope read belongs to the next read.
+		const samples = inbox.waitingMetadata();
+		const scope = await ordinaryNeedScopeIn(tx, conversationId, watcherProofIn);
+		if (scope === undefined) return;
+
+		const eligible: InboxWaitMetadata[] = [];
+		const visible = new Map<number, boolean>();
+		for (const sample of samples) {
+			const { id, kind, conversation, createdAt } = sample;
+			if (typeof id !== "string" || !liveWaitId.test(id) || !stateChatId(Number(id)) || !stateChatId(conversation) ||
+				!stateTime(createdAt) || (kind !== "approval" && kind !== "question" && kind !== "decision")) continue;
+			let canSee = visible.get(conversation);
+			if (canSee === undefined) {
+				canSee = await scope.includes(conversation);
+				visible.set(conversation, canSee);
+			}
+			if (canSee) eligible.push(sample);
+		}
+		// A later conversation's scope read can yield to a claim, cancellation or replacement of an earlier sample.
+		// Check every original sample together after the last await, with no await between: a matching id proves nothing.
+		return eligible.filter((sample) => inbox.stillWaiting(sample))
+			.map(({ id, kind, conversation, createdAt }) => ({ id, kind, conversation, createdAt }))
+			.sort((a, b) => a.createdAt - b.createdAt || Number(a.id) - Number(b.id));
 	} catch {
 		return undefined;
 	}
@@ -760,21 +799,31 @@ async function storedOrdinaryNeedRowsIn(tx: Tx, scope: OrdinaryNeedScope): Promi
 	}
 	const rows: TeamOrdinaryNeedEvidence[] = [];
 	const visible = new Map<number, boolean>();
+	let rejected = false;
 	for (const [id, value] of Object.entries(items)) {
+		// Scope first, from the row's own project, ordinary kind and conversation: a row that cannot be placed in this
+		// receiver's scope, a card among them, is hidden and can neither be shown nor make the part unknown.
 		const row = stateRecord(value);
-		if (row === undefined || row.id !== id || names.get(id) !== 1 || row.projectId !== scope.projectId) continue;
-		const number = Number(id.slice(1));
-		if (!stateChatId(number) || id !== `n${number}`) continue;
+		if (row === undefined || row.projectId !== scope.projectId) continue;
 		const { kind, conversationId: chat, createdAt, callId } = row;
-		if (!isOrdinaryTeamNeedKind(kind) || !storedOrdinaryNeedKinds.has(kind) || !stateChatId(chat) || !stateTime(createdAt) ||
-			(callId !== null && (typeof callId !== "string" || callId.length === 0))) continue;
+		if (!isOrdinaryTeamNeedKind(kind) || !storedOrdinaryNeedKinds.has(kind) || !stateChatId(chat)) continue;
 		let canSee = visible.get(chat);
 		if (canSee === undefined) {
 			canSee = await scope.includes(chat);
 			visible.set(chat, canSee);
 		}
-		if (canSee) rows.push({ id, kind, conversation: chat, createdAt });
+		if (!canSee) continue;
+		const number = Number(id.slice(1));
+		if (row.id !== id || names.get(id) !== 1 || !stateChatId(number) || id !== `n${number}` || !stateTime(createdAt) ||
+			(callId !== null && (typeof callId !== "string" || callId.length === 0))) {
+			// An in-scope row we cannot read is never shown or counted, but it rules out a proved empty part.
+			rejected = true;
+			continue;
+		}
+		rows.push({ id, kind, conversation: chat, createdAt });
 	}
+	// As projectTeamNeeds: wholly rejected evidence is unknown, never none. Valid rows beside a rejected one still stand.
+	if (rows.length === 0 && rejected) return;
 	return rows;
 }
 
