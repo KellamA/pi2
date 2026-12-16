@@ -20,9 +20,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, defineDoc, defineTask, LiveDoc, type Tx } from "@earendil-works/pi-durable";
-import { Needs, needsIn, personOnlyStateCardsIn, withdrawNeed } from "../src/needs.ts";
+import { Needs, needsIn, personOnlyStateCardsIn, type StoredNeed, withdrawNeed } from "../src/needs.ts";
 import type { CardOrigin } from "../src/needstree.ts";
-import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamOrdinaryNeedsIn, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
@@ -544,6 +544,163 @@ wireWatcher(async (id, tx) => {
 	assert.ok(tx);
 	return readWatcherEvidence ? (await tx.doc(WatcherEvidence)).watcher : watcher === id;
 });
+
+await withWakeStore(async ({ commit, preview, read, restart }) => {
+	const cold = (tx: Tx) => teamOrdinaryNeedsIn(tx, 1, async () => assert.fail("unproved receiver"));
+	assert.equal(await commit(cold), undefined);
+	for (const token of [Library, Projects, Teams, Agents, Needs]) {
+		assert.equal(await read().snapshot(token, BACKGROUND_CONTEXT), undefined, "a cold read must not create evidence");
+	}
+	const ids = await commit(projectIn);
+	const { root, current, earlier, other } = ids;
+	const worker = "test-ordinary-worker", secret = "Private Needs you words";
+	const idFor = (id: number) => `t-00000000-0000-0000-0000-${String(id).padStart(12, "0")}`;
+	const { eligible, excluded, sameAgent, subchat, missingRow } = await commit(async (tx) => {
+		await teamIn(tx, ids);
+		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+		const { conversations } = await tx.doc(Library), { agents } = await tx.doc(Agents);
+		const tree = (await tx.doc(Teams)).projects[projectId]!;
+		const make = async (meta: Partial<Meta> = {}, pin = team) => {
+			const chat = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[chat] = { ...conversations[current]!, agentId: worker, ...meta };
+			if (tree.conversationTeams === undefined) tree.conversationTeams = { [chat]: pin };
+			else tree.conversationTeams[chat] = pin;
+			return chat;
+		};
+		const workerChat = await make();
+		agents[worker] = { ...agents[lead]!, id: worker };
+		await putMember(tx, projectId, worker, team);
+		const subchat = await make({ parent: current });
+		const nested = await make({ parent: subchat });
+		const sameAgent = await make({ agentId: lead });
+		const unpinned = await make();
+		delete tree.conversationTeams![unpinned];
+		const removedAgent = "test-retired-worker";
+		agents[removedAgent] = { ...agents[worker]!, id: removedAgent, removedAt: 1 };
+		tree.members[removedAgent] = team;
+		const hidden = await make();
+		Object.assign(tree, { frozenConversations: { [hidden]: true } });
+		const missingRow = 9_999_998;
+		conversations[missingRow] = { ...conversations[workerChat]! };
+		tree.conversationTeams![missingRow] = team;
+		const removedParent = await make({ deleted: true });
+		const loop = await make();
+		conversations[loop]!.parent = loop;
+		const childEarlier = await make({ agentId: otherLead }, otherTeam);
+		tree.teams[otherTeam]!.earlier = [childEarlier];
+		const excluded = [root, earlier, childEarlier, unpinned, hidden, missingRow, 9_999_999, loop,
+			await make({ projectId: "p-foreign" }), await make({ parent: earlier }), await make({ parent: removedParent }),
+			await make({ archivedAt: 1 }), await make({ archived: true }), await make({ agentId: removedAgent }),
+			await make({ chat: true }), await make({ version: true }), await make({ sideChat: { projectId } }), await make({}, otherTeam)];
+		for (const [n, above, removed] of [[3, projectId, false], [4, otherTeam, false], [5, team, true]] as const) {
+			const id = idFor(n), agent = `test-lead-${n}`;
+			agents[agent] = { ...agents[lead]!, id: agent };
+			const chat = await make({ agentId: agent }, id);
+			await putTeam(tx, teamFixture(ids, { id, above, lead: agent, conversation: chat, earlier: [], ...(removed ? { removedAt: 2 } : {}) }));
+			excluded.push(chat);
+		}
+		return { eligible: [current, workerChat, subchat, nested, other], excluded, sameAgent, subchat, missingRow };
+	});
+	const inTx = (tx: Tx, chat = current) => teamOrdinaryNeedsIn(tx, chat, async (from, site) => {
+		assert.equal(from, tx);
+		assert.deepEqual(site, { projectId, teamId: team, lead, conversationId: current });
+		if (!await from.hasDoc(WatcherEvidence)) return;
+		return (await from.doc(WatcherEvidence)).watcher ? "watcher" : "non-watcher";
+	});
+	assert.equal(await commit((tx) => inTx(tx)), undefined, "preview off");
+	await preview();
+	await commit(async (tx) => {
+		assert.equal(await teamOrdinaryNeedsIn(tx, current), undefined, "an unwired classifier is not proof");
+		assert.equal(await inTx(tx), undefined, "missing classification is not empty");
+		assert.equal(await tx.hasDoc(WatcherEvidence), false);
+		assert.equal(await teamOrdinaryNeedsIn(tx, current, async () => { throw new Error("unreadable proof"); }), undefined);
+		await tx.doc(WatcherEvidence);
+		assert.deepEqual(await inTx(tx), []);
+		assert.equal(await tx.hasDoc(Needs), false, "proved empty without allocating Needs");
+		for (const id of [root, earlier, sameAgent, subchat, missingRow, 9_999_999]) {
+			let consulted = false;
+			assert.equal(await teamOrdinaryNeedsIn(tx, id, async () => { consulted = true; return "watcher"; }), undefined);
+			assert.equal(consulted, false, "classification cannot lend standing to an unproved recipient");
+		}
+	});
+
+	type Payload<N extends StoredNeed = StoredNeed> = N extends StoredNeed ? Omit<N, "id" | "projectId" | "conversationId" | "createdAt" | "callId"> : never;
+	const question = { kind: "question", question: secret } as const;
+	const want = await commit(async (tx) => {
+		const doc = await needsIn(tx);
+		const put = (conversation: number, createdAt: number, payload: Payload = question): TeamOrdinaryNeedEvidence => {
+			const id = `n${doc.next++}`;
+			doc.items[id] = { id, projectId, conversationId: conversation, callId: null, createdAt, ...payload };
+			return { id, conversation, createdAt, kind: payload.kind };
+		};
+		const rows = [
+			put(eligible[0]!, 9, { kind: "decision", question: secret, choices: [{ id: "pick", label: secret }], words: true }),
+			put(eligible[1]!, 1, { kind: "reach", change: { summary: secret, target: { kind: "project" }, fields: [], op: secret }, why: secret }),
+			put(eligible[2]!, 0, { kind: "rule", text: secret, binds: "everyone", why: secret }),
+			put(eligible[3]!, 2, { kind: "limit", start: { by: { kind: "agent", agentId: worker, conversationId: subchat }, agentId: worker,
+				agentName: secret, kind: "assign", parent: subchat, chat: null, work: 1, title: secret, task: secret, options: {} },
+				limit: { id: "r1", limit: "dailySpend", reason: secret, provider: null, window: null, used: 2, max: 1, resetsAt: 3 } }),
+			put(sameAgent, 3),
+			...Array.from({ length: 32 }, () => put(other, 5)),
+		];
+		for (const chat of excluded) put(chat, 0);
+		const foreign = put(current, 0);
+		doc.items[foreign.id]!.projectId = "p-foreign";
+		const duplicate = put(current, 0);
+		const alias = put(root, 0);
+		doc.items[alias.id]!.id = duplicate.id;
+		const malformed = put(current, 0);
+		Object.assign(doc.items[malformed.id]!, { createdAt: "0" });
+		for (const bad of ["42", "n01", "n9007199254740992", "n999\n"]) {
+			doc.items[bad] = { ...doc.items[malformed.id]!, id: bad, createdAt: 1 };
+		}
+		const row = { ...doc.items[malformed.id]!, createdAt: 1 };
+		doc.items.n900 = { ...row, id: "n900", kind: "approval" } as never;
+		doc.items.n901 = { ...row, id: "n901", kind: "teamLead" } as never;
+		// Even an ordinary-looking row in the registered store cannot enter this read.
+		doc.registeredItems = { n902: { ...row, id: "n902", kind: "question" } as never };
+		return rows.sort((a, b) => a.createdAt - b.createdAt || Number(a.id.slice(1)) - Number(b.id.slice(1)));
+	});
+	await commit(async (tx) => {
+		assert.deepEqual(await inTx(tx), want, "closed shapes, exact scope and more than 30 rows, ordered as stored");
+	});
+	const rollback = new Error("roll back ordinary evidence");
+	const own = want.filter((row) => row.conversation === current);
+	await assert.rejects(commit(async (tx) => {
+		const evidence = await tx.doc(WatcherEvidence);
+		evidence.watcher = true;
+		assert.deepEqual(await inTx(tx), own, "watcher sees just its exact conversation, not even another chat of its agent");
+		evidence.watcher = false;
+		const tree = (await tx.doc(Teams)).projects[projectId]!;
+		tree.teams[otherTeam]!.earlier.push(current);
+		assert.equal(await inTx(tx), undefined, "a duplicate lineage claim is not standing");
+		tree.teams[otherTeam]!.earlier.pop();
+		tree.conversationTeams![current] = otherTeam;
+		assert.equal(await inTx(tx), undefined, "a conflicting pin cannot prove a recipient");
+		delete tree.conversationTeams![current];
+		tree.teams[team]!.outsideTextIn = [current];
+		assert.equal(await inTx(tx), undefined, "outside-text history contradicts non-watcher proof");
+		delete tree.teams[team]!.outsideTextIn;
+		tree.teams[otherTeam]!.removedAt = 1;
+		assert.deepEqual(await inTx(tx), want.filter(({ conversation }) => conversation !== other));
+		(await needsIn(tx)).items = [] as never;
+		assert.equal(await inTx(tx), undefined, "unreadable store is not empty");
+		await tx.retireDoc(Teams);
+		assert.equal(await inTx(tx), undefined, "retired placement cannot prove a reader");
+		assert.equal(await tx.hasDoc(Teams), false, "a read must not resurrect placement");
+		throw rollback;
+	}), rollback);
+	await restart();
+	await commit(async (tx) => assert.deepEqual(await inTx(tx), want, "reopen retains only committed placement and evidence"));
+	await commit(async (tx) => {
+		(await tx.doc(WatcherEvidence)).watcher = true;
+		assert.equal((await withdrawNeed(tx, own[0]!.id))?.id, own[0]!.id);
+		assert.deepEqual(await inTx(tx), [], "a proved watcher can have zero rows even while other needs wait");
+	});
+	await restart();
+	await commit(async (tx) => assert.deepEqual(await inTx(tx), []));
+});
+step("SQLite ordinary Needs evidence is uncut, wordless and scoped to proved live placement, including after rollback and reopen");
 
 await withWakeStore(async ({ commit, preview, restart }) => {
 	const ids = await commit(projectIn);
