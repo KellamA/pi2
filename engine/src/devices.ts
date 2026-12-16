@@ -1781,13 +1781,18 @@ export function requestLogged(method: string): string {
  * one of the device's from the last minute, about the same thing (`mergedBy`), adds to that entry's `count` and `lastAt`
  * instead of making one; the entry keeps the first one's words.
  */
-type LogInput = Omit<DeviceLogEntry, "at" | "intentId" | "intentNoticeHanded"> & { at?: number };
+type LogInput = Omit<DeviceLogEntry, "at" | "intentId" | "intentNoticeHanded"> & {
+	at?: number;
+	/** remote.ts's word that this failure is a logged reading's that met the Mac's failed store (#1254); never stored. */
+	readFailed?: boolean;
+};
 function makeLogEntry(entry: LogInput): DeviceLogEntry {
 	const at = entry.at ?? Date.now();
 	const method = loggedMethod(entry.method);
-	const { labels: given, why: reason, ...rest } = entry;
+	const { labels: given, why: reason, readFailed, ...rest } = entry;
+	const readWords = readFailed === true && entry.outcome === "failed" && LOGGED_READINGS.has(method) && reason === STORAGE_READ_FAILED;
 	const why = reason === undefined ? undefined
-		: entry.outcome === "done" ? clip(logLine(reason), MAX_WHY) : auditReason(reason);
+		: entry.outcome === "done" ? clip(logLine(reason), MAX_WHY) : readWords ? STORAGE_READ_FAILED : auditReason(reason);
 	const labels: LogLabel[] = [];
 	for (const label of given ?? []) {
 		if (!labelKinds.includes(label?.kind)) continue;
@@ -1930,13 +1935,20 @@ export function shownToTheDevice(entry: DeviceLogEntry): boolean {
 export const STORAGE_COMMIT_FAILED = "Your Mac could not save this. Look on the Mac for why.";
 
 /**
- * What a device is told when its reading, a request of 4.2's Reading row that the devices' log does not record, met
- * the Mac's store failing: at a read, at a commit, or failed since (#1254). PROVISIONAL, not for publication: the owner
- * has not chosen these words yet. Until then it is the generic pointer to the Mac that the GitHub rows' log already
- * shows (`githubLogWhy`), kept here alone so that the owner's sentence replaces it in one place. A reading is never
- * logged, so this is not one of the log's fixed reasons.
+ * What a device is told when its reading, a request of 4.2's Reading row or one of `LOGGED_READINGS`, met the Mac's
+ * store failing: at a read, at a commit, or failed since (#1254). PROVISIONAL, not for publication: the owner has not
+ * chosen these words yet. Until then it is the generic pointer to the Mac that the GitHub rows' log already shows
+ * (`githubLogWhy`), kept here alone so that the owner's sentence replaces it in one place. Since those words are also
+ * that fallback, they are not one of the log's fixed reasons (`auditReason`): the log keeps them only for a logged
+ * reading's failure that remote.ts says met the failed store (`readFailed`), never for another method or failure.
  */
 export const STORAGE_READ_FAILED = "Look on the Mac for why.";
+
+/**
+ * The requests the devices' log records that only read (4.4): an export and a file shown copy data out, and
+ * `devices.self` is a device's own record. A failed store under one is a reading's failure, not a save's (#1254).
+ */
+export const LOGGED_READINGS: ReadonlySet<string> = new Set(["conversation.export", "files.preview", "devices.self"]);
 
 /** The fixed GitHub and Work reasons; their stored failures may expose one of these or the storage reason (#1445). */
 export const GITHUB_TROUBLE = {

@@ -82,6 +82,7 @@ import {
 	GITHUB_CHANGE_ROWS,
 	GITHUB_LIST_ROWS,
 	GITHUB_TROUBLE,
+	LOGGED_READINGS,
 	STORAGE_COMMIT_FAILED,
 	STORAGE_READ_FAILED,
 	helperReported,
@@ -1868,10 +1869,12 @@ function githubRequestRefusal(method: string, error: unknown, writeStarted: bool
 }
 
 /**
- * The one refusal used for a device handler's reply, mailbox receipt and log. `change`: the request is one the devices'
- * log records, a change, not 4.2's Reading row.
+ * The one refusal used for a device handler's reply, mailbox receipt and log. `logged`: the request is one the devices'
+ * log records, or one that widens; of those, all but `LOGGED_READINGS` are changes, and the readings fail as 4.2's
+ * Reading row does (#1254).
  */
-export function deviceRequestRefusal(method: string, error: unknown, writeStarted: boolean | undefined, change: boolean): ReturnType<typeof refusal> {
+export function deviceRequestRefusal(method: string, error: unknown, writeStarted: boolean | undefined, logged: boolean): ReturnType<typeof refusal> {
+	const change = logged && !LOGGED_READINGS.has(method);
 	// A local save may have failed after GitHub took the change; do not invite a repeat in that case.
 	const github = githubRequestRefusal(method, error, writeStarted);
 	if (github !== undefined) return github;
@@ -2237,9 +2240,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const follow = stopsFollow ? pushes?.followForLog(deviceId, params.activity) : undefined;
 	const logParams = stopsFollow ? { ...params, projectId: follow?.projectId } : params;
 	const words = logged ? describeDeviceAction(requestLogged(method), logParams, sideChat || method === "sideChat.open", withdrawnFrom, wakeTargetForLog) : { summary: requestSummary };
-	const writeLog = (outcome: "done" | "failed", why?: string) => {
+	const writeLog = (outcome: "done" | "failed", why?: string, readFailed = false) => {
 		const details = outcome === "done" && (follow?.stillLive() ?? true) ? words : { summary: requestSummary };
-		if (!widens) return logDevice({ device: deviceId, path, method, ...details, presence: true, outcome, why }).catch(logFailed);
+		if (!widens) return logDevice({ device: deviceId, path, method, ...details, presence: true, outcome, why, readFailed }).catch(logFailed);
 		if (intent === undefined) return; // A fault sending the answer doesn't complete the same intent twice.
 		const id = intent;
 		intent = undefined;
@@ -2295,7 +2298,8 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		}
 		const refused = deviceRequestRefusal(method, error, writeAttempt?.started, logged || widens);
 		if (tellMe) pushes?.answerNotWanted(device.id, conversation);
-		if (logged || widens) await writeLog("failed", refused.error);
+		// A logged reading that met the failed store keeps the reading's words in the log too (#1254); only from here.
+		if (logged || widens) await writeLog("failed", refused.error, refused.error === STORAGE_READ_FAILED && isStorageFailure(error));
 		answerOnce(refused);
 		return "failed";
 	}

@@ -4259,6 +4259,8 @@ type StoreReadFixture = {
 	log: (...parts: unknown[]) => void;
 	/** What the next phone request's stand-in handler does. */
 	serve: (handler: () => Promise<unknown>) => void;
+	/** What devices.self does in place of the engine's own, until given none again. */
+	serveSelf: (handler: (() => Promise<unknown>) | undefined) => void;
 	ask: (method: string, params?: Record<string, unknown>) => Promise<any>;
 	leave: (method: string, params: Record<string, unknown>) => Promise<any>;
 	/** The devices' log as the Mac, devices.self and devices.selfLog show it. */
@@ -4360,9 +4362,10 @@ async function storageReadRefusals(fixture: StoreReadFixture, failures: string[]
 // #1254: the words a phone's reading is told when the Mac's store failed under it, STORAGE_READ_FAILED, provisional until
 // the owner chooses them (the test names the constant, never its text), beside a change's save sentence, which stays;
 // every other reading and GitHub's rows, by deviceRequestRefusal itself; and a store's read that failed as its request
-// was cancelled, which pi-durable lets fail that read alone, against the cancellation itself, which stays as it is.
+// was cancelled, which pi-durable lets fail that read alone, against the cancellation itself, which stays as it is; and
+// the readings the devices' log records (`LOGGED_READINGS`), told and logged the reading's words, never the save sentence.
 async function storageReadWords(fixture: StoreReadFixture, failures: string[]): Promise<void> {
-	const { folder, engineLog, log, serve, ask, views } = fixture;
+	const { folder, engineLog, log, serve, serveSelf, ask, views } = fixture;
 	const saveWords = "Your Mac could not save this. Look on the Mac for why.";
 	const stores: { close: (given: typeof context) => Promise<unknown> }[] = [];
 	// As storageReadRefusals' stores: SQLite's own error for a broken read names the store's path.
@@ -4425,6 +4428,53 @@ async function storageReadWords(fixture: StoreReadFixture, failures: string[]): 
 				assert.deepEqual(deviceRequestRefusal("github.merge", error, true, true), { error: GITHUB_TROUBLE.unknownWrite }, "a GitHub write may have started");
 			}
 			assert.deepEqual(deviceRequestRefusal("search", new Error("That conversation is not open"), undefined, false), { error: "That conversation is not open" });
+		});
+		await checkDeviceCase(failures, "a logged reading (conversation.export, files.preview, devices.self) on a failed store is told and logged STORAGE_READ_FAILED, not the save sentence, while a change beside it keeps the save sentence, and those words are logged for no other method or failure", async () => {
+			const broken = await openStore("logged");
+			serve(async () => { broken.breakReads(); return broken.read(); });
+			const exported = await ask("conversation.export", { id: "storage-read-export" });
+			serve(() => failedRead.read());
+			const previewed = await ask("files.preview", { id: "storage-read-preview", path: "notes.md" });
+			serveSelf(() => failedCommit.read());
+			const self = await ask("devices.self").finally(() => serveSelf(undefined));
+			serve(() => broken.change());
+			const changed = await ask("memory.add", { projectId: "storage-read-logged", text: "A note from the phone" });
+			// A failure that is not the store's, in the placeholder's words: told as it is, but never kept as the reading's words.
+			serve(async () => { throw new Error(STORAGE_READ_FAILED); });
+			const ownExport = await ask("conversation.export", { id: "storage-read-export" });
+			const ownChange = await ask("memory.edit", { projectId: "storage-read-logged", index: 0, text: "An edit from the phone" });
+			const replies = [exported, previewed, self, changed, ownExport, ownChange];
+			assert.deepEqual(replies.map((reply) => reply.error), [...Array(3).fill(STORAGE_READ_FAILED), saveWords, STORAGE_READ_FAILED, STORAGE_READ_FAILED], "each answer");
+			const shown = await views();
+			const readings = ["conversation.export", "files.preview", "devices.self"];
+			for (const entries of shown) {
+				const failed = entries.filter((entry) => entry.outcome === "failed" && readings.includes(entry.method));
+				assert.deepEqual(failed.map((entry) => [entry.method, entry.why, entry.count ?? 1]).sort(), [
+					["conversation.export", STORAGE_READ_FAILED, 1], ["conversation.export", undefined, 1], ["devices.self", STORAGE_READ_FAILED, 1], ["files.preview", STORAGE_READ_FAILED, 1],
+				].sort(), "each logged reading's row, the store's failure apart from the handler's own");
+				const changes = entries.filter((entry) => entry.outcome === "failed" && entry.method.startsWith("memory."));
+				assert.ok(changes.some((entry) => entry.method === "memory.add" && entry.why === saveWords), "the change keeps the save sentence");
+				assert.ok(changes.some((entry) => entry.method === "memory.edit" && entry.why === undefined), "a change's own failure in the placeholder's words is not kept");
+			}
+			// GitHub's rows show their own fallback to the phone, so only the Mac's view says which methods the log kept them for.
+			assert.deepEqual([...new Set(shown[0]!.filter((entry) => entry.why === STORAGE_READ_FAILED).map((entry) => entry.method))].sort(), ["conversation.export", "devices.self", "files.preview"]);
+			const exposed = JSON.stringify([replies, shown]);
+			for (const words of [folder, "no such table", "Session failed"]) assert.ok(!exposed.includes(words), `the phone is not shown ${words}`);
+			assert.doesNotMatch(exposed, /sqlite/i);
+			const kept = readFileSync(engineLog, "utf8");
+			assert.ok(kept.includes(`storage: a read failed: Error: ${broken.diagnostic}`), "engine.log keeps the failed read's own words");
+			for (const [method, words] of [["files.preview", failedRead.diagnostic], ["devices.self", commitWords]]) {
+				assert.ok(kept.includes(`remote: a device's request met the Mac's failed store: ${method} ${words}`), `engine.log says ${method} met the failed store`);
+			}
+			// By deviceRequestRefusal itself: a logged reading is no change; the changes logged beside it are, and GitHub's keep precedence.
+			for (const error of [await caught(failedRead.read()), await caught(failedCommit.read())]) {
+				for (const method of readings) assert.deepEqual(deviceRequestRefusal(method, error, undefined, true), { error: STORAGE_READ_FAILED }, method);
+				for (const method of ["memory.add", "devices.forgetSelf", "conversation.rename", "conversation.delete"]) {
+					assert.deepEqual(deviceRequestRefusal(method, error, undefined, true), { error: saveWords }, method);
+				}
+				assert.deepEqual(deviceRequestRefusal("github.attach", error, true, true), { error: GITHUB_TROUBLE.unknownWrite }, "a GitHub write may have started");
+			}
+			assert.deepEqual(deviceRequestRefusal("files.preview", new Error("That file is not one the conversation links to."), undefined, true), { error: "That file is not one the conversation links to." });
 		});
 		await checkDeviceCase(failures, "a store's read that fails as its request is cancelled is told in fixed words, its diagnostic kept on the Mac, while the cancellation itself keeps its own error", async () => {
 			const cancelling = new AbortController();
@@ -4519,6 +4569,7 @@ const storageRefusalFailures: string[] = [];
 	};
 	const cannotWrite = async () => { throw new Error("fixture: the devices log write failed"); };
 	let storeRead: () => Promise<unknown> = async () => assert.fail("no phone request reaches the read fixture's stores yet");
+	let selfRead: (() => Promise<unknown>) | undefined;
 	const starts: string[] = [];
 	const latch = () => {
 		let resolve!: () => void;
@@ -4560,6 +4611,9 @@ const storageRefusalFailures: string[] = [];
 			"memory.edit": () => storeRead(),
 			"needs.answer": () => storeRead(),
 			search: () => storeRead(),
+			"conversation.export": () => storeRead(),
+			"files.preview": () => storeRead(),
+			"devices.self": (params, client) => selfRead?.() ?? deviceRequests["devices.self"]!(params, client),
 			abort: async (params) => {
 				stops++;
 				const held = holdStop;
@@ -4618,6 +4672,7 @@ const storageRefusalFailures: string[] = [];
 		await storageReadRefusals({
 			folder, engineLog: path, log, ask, leave,
 			serve: (handler) => { storeRead = handler; },
+			serveSelf: (handler) => { selfRead = handler; },
 			views: async () => {
 				await flushDeviceLog();
 				const stored = (await deviceRequests["devices.log"]!({ device: phone.id }, mac) as { entries: DeviceLogEntry[] }).entries;
