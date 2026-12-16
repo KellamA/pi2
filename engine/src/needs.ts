@@ -21,8 +21,9 @@
 // the conversation that handed it the work, saying whose question it was (#507; wakes.ts, `relay`).
 
 import { createHash } from "node:crypto";
+import { types } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
-import { type CommitChange, type ConversationId, defineDoc, defineTool, type JsonObject, LiveDoc, type TaskId, type ToolExecutionResult, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
+import { type CommitChange, type ConversationId, defineDoc, defineTool, type JsonObject, LiveDoc, type SessionDocToken, type TaskId, type ToolExecutionResult, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
@@ -1755,23 +1756,40 @@ async function committedNeedsIn(tx: Tx): Promise<NeedsDoc> {
 	return (await tx.hasDoc(Needs)) ? detached(await needsIn(tx)) : emptyNeeds();
 }
 
+const UNFRAMED = "What waits for you cannot be shown: its conversations or agents are not recorded.";
+
 /**
  * `committed`: project `pi2.needs` as committed in the same commit as the framing and anything `then` reads (the
  * person's list, whose owners read their cards' revisions there). Otherwise `current`, as `teamsNeedItems` reads it.
+ * A committed read makes nothing (P5g-1f): `tx.doc` would make a document missing from the commit, and the commit would
+ * store it. With something waiting and `pi2.library` or `pi2.agents` missing, nothing it frames can be proved, so it
+ * fails before `then` is called, rather than frame from nothing or list nothing. A committed read also fails, with the
+ * list's own words and before anything is looked up or framed, where a waiting store or any record in it is not an
+ * object (P5g-1g): such a record could be an approval that still waits, or a card of any id. A person-only card whose ids are not proved
+ * (`provedCardIds`) is not looked up for framing; the legacy read is as it was.
  */
 async function framedRead<T>(then: (read: FramedRead) => T | Promise<T>, committed = false): Promise<T | undefined> {
 	if (running === undefined) return;
 	return running.harness().commit(async (tx) => {
 		// Either is one object the whole projection uses: `reload` replaces `current` whole and never changes it.
 		const doc = committed ? await committedNeedsIn(tx) : current;
+		const buckets = [doc.items, doc.registeredItems === undefined ? {} : doc.registeredItems];
+		if (committed && !buckets.every((records) => isObject(records) && Object.values(records).every(isObject))) throw new Error(UNREADABLE_CARDS);
 		const inbox = wired?.inbox.list() ?? [];
-		const ids = new Set([...inbox, ...allStored(doc)].map((need) => need.conversationId));
+		const waiting = committed
+			? buckets.flatMap((records) => Object.entries(records).filter(([key, need]) => provedCardIds(key, need)).map(([, need]) => need))
+			: allStored(doc);
+		const ids = new Set([...inbox, ...waiting].map((need) => need.conversationId));
 		const framing = new Map<number, WireBase["askedIn"]>();
 		// Nothing waits, so there is nothing to frame and no record to read.
 		if (ids.size === 0) return then({ tx, doc, items: [], framing, records: { conversations: {}, agents: {} } });
+		if (committed && !((await tx.hasDoc(Library)) && (await tx.hasDoc(Agents)))) throw new Error(UNFRAMED);
 		const records = { conversations: (await tx.doc(Library)).conversations, agents: (await tx.doc(Agents)).agents };
 		// Resolve current, last-confirmed framing at dispatch (15.11); permission to answer is rechecked separately at claim.
-		for (const id of ids) framing.set(id, await askedInFor(id, tx));
+		// With no project or no team recorded in the commit, no asker is in a team (`askingSite`), and its reads, which
+		// would make either document, are not asked for: a committed read has no `askedIn` to give.
+		const teamed = !committed || ((await tx.hasDoc(Projects)) && (await tx.hasDoc(Teams)));
+		if (teamed) for (const id of ids) framing.set(id, await askedInFor(id, tx));
 		return then({ tx, doc, items: projectNeedItems(framing, doc, inbox, records), framing, records });
 	}, running.context());
 }
@@ -1792,18 +1810,33 @@ export async function teamsNeedItems(): Promise<{ items: NeedItem[]; registered:
 //
 // A card of the nine person-only kinds (needstree.ts) also needs its current revision, which only its owning piece can
 // read: its owner declares a reader here, called in the same commit as the rest, and a card it does not answer for with
-// an exact revision is not shown at all, since nothing else may stand in for it. Its typed payload is shown only with
+// an exact revision is not shown at all, since nothing else may stand in for it. The reader is never given that commit
+// (P5g-1e): only `CommittedEvidence`, frozen copies of the session documents present in it, which can make, change or
+// stage nothing there, and which ends with its call; and of those, only the documents an engine module opted in by its
+// own token (P5g-1h, `allowEvidenceDoc`), known by that token's identity alone. Its typed payload is shown only with
 // the teams preview on in that same commit and its fields declared; otherwise it is the status-only frame (the engine's
 // frame, its kind and that revision), and its projector is never called (15.4, Projection; 15.12, Preview off).
 
 /** A registered kind's admission to the person's own Needs you, as its reviewed contract declares it: the payload fields shown beside the engine's frame. */
 export type HumanNeedAdmission = { kind: string; fields: readonly string[] };
 /**
- * A person-only kind's owner's reading of a waiting card's exact current revision (a nonnegative safe integer), in the
- * commit `tx` the list is read in, given a copy of the card as stored; anything else, or a throw, and the card is not
- * shown. Nothing else is asked of it: it shows no field.
+ * A person-only kind's owner's reading of a waiting card's exact current revision (a nonnegative safe integer), from
+ * what is committed in the commit the list is read in, given a copy of the card as stored; anything else, or a throw,
+ * and the card is not shown. Nothing else is asked of it: it shows no field.
  */
-export type HumanNeedRevision = { kind: string; revisionIn: (tx: Tx, card: Readonly<RegisteredStoredNeed>) => number | undefined | Promise<number | undefined> };
+export type HumanNeedRevision = { kind: string; revisionIn: (read: CommittedEvidence, card: Readonly<RegisteredStoredNeed>) => number | undefined | Promise<number | undefined> };
+/**
+ * All an owner reads a card's revision from (P5g-1e), in place of the list's commit: a session singleton as that commit
+ * holds it, as a copy frozen throughout, or `undefined` where it holds none. It never makes a missing document and never
+ * hands over a draft or the commit. It reads only a token opted in with `allowEvidenceDoc` (P5g-1h), that very object:
+ * any other is refused before anything of it is read, so no getter or proxy trap of it runs, and no copy of an opted-in
+ * token, of the same kind and version or a forged one, is taken for it. A call once the owner's call has settled rejects
+ * too. What an owner tries on a copy changes nothing stored and nothing a later owner reads; every read it started is
+ * waited for before the next owner is asked.
+ */
+export type CommittedEvidence = { readonly doc: <T extends JsonObject>(token: SessionDocToken<T>) => Promise<CommittedCopy<T> | undefined> };
+/** A committed document as an owner is given it: a plain copy, read-only throughout. */
+export type CommittedCopy<T> = T extends readonly (infer U)[] ? readonly CommittedCopy<U>[] : T extends object ? { readonly [K in keyof T]: CommittedCopy<T[K]> } : T;
 /** A person-only card with its typed payload withheld: the engine's frame, its kind and its current revision. */
 export type StatusOnlyNeedItem = WireBase & { kind: string; revision: number };
 export type HumanNeedItem = NeedItem | RegisteredNeedItem | StatusOnlyNeedItem;
@@ -1875,12 +1908,113 @@ function revisionReaders(revisions: unknown): ReadonlyMap<string, RevisionIn> {
 
 /** The owner's exact revision of a card, read in `tx`, or nothing: never a value guessed, coerced or read from the card. */
 async function exactRevisionIn(tx: Tx, revisionIn: RevisionIn, need: RegisteredStoredNeed): Promise<number | undefined> {
+	const evidence = evidenceIn(tx);
 	try {
-		const revision: unknown = await revisionIn(tx, structuredClone(need));
+		const revision: unknown = await revisionIn(evidence.read, structuredClone(need));
 		return Number.isSafeInteger(revision) && (revision as number) >= 0 ? (revision as number) : undefined;
 	} catch {
 		return undefined;
+	} finally {
+		await evidence.close();
 	}
+}
+
+const READING_OVER = "This reading is over.";
+const NOT_EVIDENCE = "Only a document opted in for owners' readings is read here.";
+
+/**
+ * The session singletons owners may read (P5g-1h), by their tokens' identity: a set lookup runs nothing of the value
+ * looked up, where reading a token's `definition` could run a getter or a proxy's trap, and give one definition to the
+ * check and another to `tx.hasDoc` and `tx.doc`. A forged definition given to `tx` could migrate what is stored, or
+ * leave its failed read in the commit for every later read of that document, by the next owner and the list itself.
+ * Opting in ends once the first owner's reading begins, so no owner can add a token while it reads.
+ */
+const evidenceTokens = new Set<object>();
+const evidenceKinds = new Set<string>();
+let evidenceOpen = true;
+
+/** The own keys a document's definition opted in may have: a session singleton's, and none that migrates. */
+const EVIDENCE_DEFINITION_KEYS: ReadonlySet<string> = new Set(["kind", "version", "scope", "initial", "checkpointWhen"]);
+
+/**
+ * `value` if it is a plain object (not a proxy) that is frozen, with exactly `keys` as its own keys, each a data
+ * property. Every step reads only what the engine itself defines of an object that is no proxy, so none runs its code.
+ */
+function frozenPlain(value: unknown, keys: ReadonlySet<string>): Readonly<Record<string, unknown>> | undefined {
+	if (typeof value !== "object" || value === null || types.isProxy(value)) return;
+	const prototype: unknown = Object.getPrototypeOf(value);
+	if ((prototype !== Object.prototype && prototype !== null) || !Object.isFrozen(value)) return;
+	const own = Reflect.ownKeys(value);
+	if (own.length !== keys.size || !own.every((key) => typeof key === "string" && keys.has(key))) return;
+	if (!own.every((key) => Object.hasOwn(Object.getOwnPropertyDescriptor(value, key)!, "value"))) return;
+	return value as Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Opts an engine module's own session singleton in to owners' readings (P5g-1h), at the module's load, before any list
+ * is read; nothing opts one in yet. Its token, the very constant the module reads with, must be frozen, as must its
+ * definition, both plain objects whose properties are all data: `{ definition }`, and `{ kind, version, scope:
+ * "session", initial, checkpointWhen }` with no `migrate` or `family`, own or inherited. A second token of a kind opted in
+ * already, and any token once owners' readings have begun, is refused. A refusal throws and opts in nothing; opting the
+ * same token in again changes nothing.
+ */
+export function allowEvidenceDoc(token: SessionDocToken<JsonObject>): void {
+	if (evidenceTokens.has(token)) return;
+	if (!evidenceOpen) throw new Error("Owners' readings have begun: no document is opted in now.");
+	const wrapper = frozenPlain(token, new Set(["definition"]));
+	const definition = wrapper === undefined ? undefined : frozenPlain(wrapper.definition, EVIDENCE_DEFINITION_KEYS);
+	const stable = definition !== undefined && typeof definition.kind === "string" && !blank(definition.kind) && Number.isSafeInteger(definition.version) &&
+		(definition.version as number) >= 1 && definition.scope === "session" && typeof definition.initial === "function" &&
+		typeof definition.checkpointWhen === "function" && !("migrate" in definition) && !("family" in definition);
+	if (!stable) throw new TypeError("Only a frozen session singleton that cannot migrate is opted in for owners' readings.");
+	const kind = definition.kind as string;
+	if (evidenceKinds.has(kind)) throw new TypeError(`Another document of the kind ${kind} is opted in already.`);
+	evidenceKinds.add(kind);
+	evidenceTokens.add(token);
+}
+
+/** A plain copy, frozen throughout: a write to it throws, in strict code as this is, and changes nothing. */
+function frozenCopy<T>(value: T): T {
+	const freeze = (part: unknown): void => {
+		if (typeof part !== "object" || part === null) return;
+		for (const key of Object.keys(part)) freeze((part as Record<string, unknown>)[key]);
+		Object.freeze(part);
+	};
+	const copy = detached(value);
+	freeze(copy);
+	return copy;
+}
+
+/**
+ * One owner's `CommittedEvidence` in `tx`. Only a token opted in is read, found by its identity before anything of it is
+ * read (P5g-1h); one opted in is frozen whole and cannot migrate, so what `tx` is given is what was checked, and loading
+ * it rewrites nothing in this commit. It is read only once `tx.hasDoc` finds it, since `tx.doc` would make a missing
+ * one. `close` ends the reading, then waits for every read the owner started, awaited or not: one still pending would
+ * fail the commit, and every other owner's card.
+ */
+function evidenceIn(tx: Tx): { read: CommittedEvidence; close(): Promise<void> } {
+	evidenceOpen = false;
+	let open = true;
+	const started = new Set<Promise<unknown>>();
+	const copyIn = async (token: unknown): Promise<unknown> => {
+		if (typeof token !== "object" || token === null || !evidenceTokens.has(token)) throw new TypeError(NOT_EVIDENCE);
+		const singleton = token as SessionDocToken<JsonObject>;
+		return (await tx.hasDoc(singleton)) ? frozenCopy(await tx.doc(singleton)) : undefined;
+	};
+	const doc = (token: unknown): Promise<unknown> => {
+		const read = open ? copyIn(token) : Promise.reject(new Error(READING_OVER));
+		// Handled here too: a read the owner never awaits must not end the engine with an unhandled rejection.
+		read.catch(() => undefined);
+		if (open) started.add(read);
+		return read;
+	};
+	return {
+		read: Object.freeze({ doc: doc as CommittedEvidence["doc"] }),
+		async close() {
+			open = false;
+			await Promise.allSettled(started);
+		},
+	};
 }
 
 /**
@@ -1902,6 +2036,27 @@ function admittedCard(row: { kind: string }, fields: readonly string[], revision
 	}
 }
 
+const UNREADABLE_CARDS = "The cards waiting for you cannot be read.";
+
+/**
+ * Whether a record of the nine person-only kinds has ids that name it alone (P5g-1g): stored under its own card id, of
+ * a conversation by a positive safe integer, so that no text or list (`"5"`, `[5]`) reads as conversation 5. The person's
+ * list asks this before anything looks the record up, frames, projects or reads its revision; any other record is as
+ * it was.
+ */
+function provedCardIds(key: string, need: Readonly<AnyStoredNeed>): boolean {
+	if (!PERSON_ONLY_KINDS.has(need.kind)) return true;
+	return isCardId(key) && need.id === key && Number.isSafeInteger(need.conversationId) && need.conversationId > 0;
+}
+
+/** Whether a card names a project, and its conversation, by a positive safe integer, is recorded as of that same project. */
+function ofOwnProject(need: Readonly<RegisteredStoredNeed>, conversations: Record<string, Meta>): boolean {
+	if (!Number.isSafeInteger(need.conversationId) || need.conversationId <= 0) return false;
+	const key = String(need.conversationId);
+	const meta: unknown = Object.hasOwn(conversations, key) ? conversations[key] : undefined;
+	return isId(need.projectId) && isObject(meta) && meta.projectId === need.projectId;
+}
+
 /** A framed card with its projection, or nothing if its projector throws: a card is never shown in part. */
 function projectedSafely(card: FramedCard): RegisteredNeedItem | undefined {
 	try {
@@ -1916,29 +2071,38 @@ function projectedSafely(card: FramedCard): RegisteredNeedItem | undefined {
  * ambiguous and none of its rows is shown; a registered row must be the card stored under its own id, of its kind.
  * `projectId` keeps one project's, as `needs.list` does after checking it; given as anything but text, nothing. A card
  * is projected only once it is to be shown typed, so an undeclared kind's projector, and a person-only card's while it
- * is status-only, is never called; an owner's revision reader is called only for an eligible card of its kind.
+ * is status-only, is never called; an owner's revision reader is called only for an eligible card of its kind. A
+ * person-only card is of its own project alone: one that names none, or whose conversation is missing, of no project or
+ * of another, borrows no project from its frame and is not shown, nor is one whose ids are not proved
+ * (`provedCardIds`), which is not even framed. A store whose waiting cards cannot be read fails the list, as a Needs
+ * that cannot be read does, before any owner or projector is asked: an empty list would hide the built-in approvals
+ * that still wait, and say nothing waits.
  */
 async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: unknown, projectId?: unknown): Promise<HumanNeedItem[]> {
 	if (projectId !== undefined && typeof projectId !== "string") return [];
 	const { tx, doc, items } = read;
 	const names = cardRecordNames(doc);
-	if (names === undefined) return [];
+	if (names === undefined) throw new Error(UNREADABLE_CARDS);
 	const admitted = admittedKinds(admissions);
 	const readers = revisionReaders(revisions);
 	const stored = doc.registeredItems ?? {};
-	const cards = framedCards(read.framing, doc, read.records);
+	// Every record counted in `names` above, so a record left out here still makes the ids it shares ambiguous.
+	const proved = Object.fromEntries(Object.entries(stored).filter(([key, need]) => provedCardIds(key, need)));
+	const cards = framedCards(read.framing, { ...doc, registeredItems: proved }, read.records);
 	const shownIds = new Map<string, number>();
 	for (const { id } of [...items, ...cards.map(({ frame }) => frame)]) shownIds.set(id, (shownIds.get(id) ?? 0) + 1);
 	const eligible = (row: { id: string; projectId: string | null }) =>
 		shownIds.get(row.id) === 1 && (names.get(row.id) ?? 0) <= 1 && (projectId === undefined || row.projectId === projectId);
-	// The preview as stored in this same commit, by the card's own project; a tree that cannot be read is taken as off.
+	// The preview as stored in this same commit, by the card's own project; a tree that cannot be read is taken as off. With
+	// no `pi2.teams` in the commit it was never turned on, and the tree is not read, which would make the document there.
 	const previews = new Map<string, boolean>();
+	const teamsStored = await tx.hasDoc(Teams);
 	const previewIn = async (cardProject: unknown): Promise<boolean> => {
 		if (typeof cardProject !== "string") return false;
 		if (!previews.has(cardProject)) {
 			let on = false;
 			try {
-				on = (await storedProjectTeamsIn(tx, cardProject)).preview === true;
+				on = teamsStored && (await storedProjectTeamsIn(tx, cardProject)).preview === true;
 			} catch {
 				on = false;
 			}
@@ -1958,6 +2122,7 @@ async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: un
 			const projected = fields === undefined ? undefined : projectedSafely(card);
 			row = projected === undefined ? undefined : admittedCard(projected, fields!);
 		} else {
+			if (!ofOwnProject(need, read.records.conversations)) continue;
 			// No owner's reading, no card: a revision is never inferred, and a frame without one is not the contract's.
 			const reader = readers.get(need.kind);
 			const revision = reader === undefined ? undefined : await exactRevisionIn(tx, reader, need);
@@ -1981,7 +2146,10 @@ async function humanNeedsIn(read: FramedRead, admissions: unknown, revisions: un
  * `admissions`, and a person-only card only with its owner's revision reader in `revisions`. Nothing declares a kind yet.
  * Its stored cards are `pi2.needs` as committed in that read's own commit (P5g-1c), never the last reload's copy: an
  * owner's revision is read in the same commit, so it is never put beside a card's words that a commit just changed, nor
- * on a card just withdrawn. A store with no Needs lists none and is left with none; one that cannot be read fails the list.
+ * on a card just withdrawn. A store with no Needs lists none and is left with none; one that cannot be read, or whose
+ * waiting cards cannot be, fails the list (P5g-1d), never an empty one in its place. The list makes no document (P5g-1f):
+ * with something waiting and no conversations or agents recorded, it fails before any owner or projector is asked; with
+ * no project or no team recorded, it gives no `askedIn`, and with no team recorded, no typed card, as those records say.
  */
 export async function humanNeedItems(admissions: readonly HumanNeedAdmission[], projectId?: string, revisions: readonly HumanNeedRevision[] = []): Promise<HumanNeedItem[]> {
 	return (await framedRead((read) => humanNeedsIn(read, admissions, revisions, projectId), true)) ?? [];
