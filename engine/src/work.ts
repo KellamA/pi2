@@ -161,7 +161,7 @@ export type GithubWork = {
 	 * Refuse in `tx`, in 15.6's words, a new claim on the project's repository while another project lists it too (#1694):
 	 * the check the claim's own commit makes. A claim the tool call `callId` recorded already, run again, goes on.
 	 */
-	refuseNewClaimIn?(tx: Tx, project: Project, callId: string | undefined): Promise<void>;
+	refuseNewClaimIn(tx: Tx, project: Project, callId: string | undefined): Promise<void>;
 };
 let github: GithubWork | undefined;
 
@@ -1423,8 +1423,9 @@ export const work: Feature = (host, engine) => {
 		// names no holder and leaves nothing to put away. The claim's commit checks again (github.ts).
 		if (action === "assign" && project.repository !== null) {
 			const hooks = github;
+			if (hooks === undefined) throw new Error("GitHub work is not available yet.");
 			await (call?.api ?? engine.harness()).commit(async (tx) => {
-				await hooks?.refuseNewClaimIn?.(tx, project, call?.api.callId);
+				await hooks.refuseNewClaimIn(tx, project, call?.api.callId);
 			}, call?.context ?? engine.context());
 		}
 		const row = table[action];
@@ -1600,7 +1601,7 @@ export const work: Feature = (host, engine) => {
 			// On GitHub: the card's readings are checked in this commit; the claim and the start follow it (github.ts).
 			if (github === undefined) throw new Error("GitHub work is not available yet.");
 			// On a repository another project lists too (#1694), refused in the card's commit, so the card stays waiting.
-			await github.refuseNewClaimIn?.(tx, current, undefined);
+			await github.refuseNewClaimIn(tx, current, undefined);
 			const target = (await tx.doc(Agents)).agents[start.agentId];
 			if (target?.projectId !== projectId || target.removedAt !== undefined) throw new Error(`Unknown agent: ${start.agentId}`);
 			const here = (await tx.doc(AgentDoc, conversationId(start.parent!))).cwd ?? null;
