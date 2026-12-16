@@ -4721,8 +4721,8 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	// A new claim on a repository another project lists too (15.6, #1694): refused after the writer's own checks and
 	// before anything is read or made on GitHub, so that it names no one and makes no label, comment or start; and again
 	// in the commit that records the claim, the last before it is posted. This call's claim recorded already goes on.
-	const recordedClaim = action === "take" || action === "assign" ? intentsOf(project)[step("claim")] : undefined;
-	if ((action === "take" || action === "assign") && (recordedClaim === undefined || recordedClaim.state === "failed")) await commit((tx) => refuseSharedListIn(tx, project.id), call);
+	// An assignment was refused by the same check before its item was read (work.ts); this is its second look.
+	if (action === "take" || action === "assign") await commit((tx) => refuseNewClaimIn(tx, project, step("claim")), call);
 	const checkClaim: typeof checkIntent = async (tx, entry) => {
 		await checkIntent(tx, entry);
 		await refuseSharedListIn(tx, project.id);
@@ -5291,6 +5291,20 @@ async function refuseSharedListIn(tx: Tx, projectId: string): Promise<void> {
 }
 
 /**
+ * The one check of a new claim on `project`'s repository (#1694), in the commit `tx`: refuseSharedListIn, unless the
+ * claim `claim` (its intent id) was recorded already and GitHub did not refuse it. That one, run again after a restart,
+ * is no new claim and goes on. `applyOnGithub` makes it before a take's or an assignment's first read and in the claim's
+ * commit; work.ts before an assignment reads its item or makes anything for it, and in a Start Anyway's commit.
+ */
+async function refuseNewClaimIn(tx: Tx, project: Project, claim: string | undefined): Promise<void> {
+	if (claim !== undefined) {
+		const recorded = (await ledgerIn(tx, project)).intents[claim];
+		if (recorded !== undefined && recorded.state !== "failed") return;
+	}
+	await refuseSharedListIn(tx, project.id);
+}
+
+/**
  * Attach `repository` to project `projectId`, or detach with null, in the commit `tx`: what `github.attach` and
  * `github.detach` do, and the project's `repository` field when an agent's request for it is allowed (changes.ts).
  * `gh` is asked before, outside the commit.
@@ -5420,6 +5434,7 @@ export const github: Feature = (host, running) => {
 		listingNote,
 		pull: (project, action, by, args, call, check) => noting(project, pull(project, action, by, args, call, check)),
 		assignHeld,
+		refuseNewClaimIn: (tx, project, callId) => refuseNewClaimIn(tx, project, callId === undefined ? undefined : keysOf(project, callId).step("claim")),
 	});
 	wireWorkState(async (tx, project, local) => {
 		if (project.repository === null) return local(tx, project);

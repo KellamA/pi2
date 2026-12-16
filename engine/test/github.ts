@@ -2350,6 +2350,14 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		await client.call("github.refresh", { projectId: aId });
 		await client.until("Shared A listed", () => client.github(aId)?.state === "ok");
 		assert.equal(said(await client.work(a.conversation, "take", { id: held })), `Took #${held} “Held before”: in progress, held by you.`);
+		// And a start Shared A's limit holds back: its card waits under Needs you (#464), for Start Anyway after the duplicate.
+		const limited = newIssue("Held by a limit");
+		await client.until("Shared A's spending counted", () => client.events.usage?.projects?.find((row: any) => row.id === aId && row.today.cost >= 0.01));
+		await client.call("projects.set", { id: aId, settings: { limits: { planShare: null, dailySpend: 0.01 } } });
+		refusal(await client.work(a.lead, "assign", { id: limited, agent: a.agent }), /^Not started: the project has spent \$/);
+		const limitCards = () => (client.events.needs?.items ?? []).filter((item: any) => item.kind === "limit" && item.projectId === aId);
+		const limitCard = await client.until("Shared A's limit card", () => limitCards()[0]);
+		assert.deepEqual(postedOn(limited), [], "nothing claimed for a start held back");
 
 		// The duplicate made while Smith's take of the other is past its first check, at the backend's read of the issue
 		// (the tool's own read is the first): the commit that records the claim refuses it, and nothing is posted.
@@ -2412,15 +2420,25 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		for (const side of sides) assert.equal(await holderIn(side, number), null, `${side.agent}'s project names no holder`);
 		step("an older duplicate binding: of two takes of one issue at once, neither is posted, both are refused in 15.6's words, and neither project names a holder (#1377, #1694)");
 
-		// Assignments, by an orchestrator and by the person, in the project's folder and in a worktree: refused alike, with
-		// nothing posted, no sub-chat left and no branch left. The worktree's sub-chat is made before the work is claimed
-		// (#596, work.ts), so it is made and put away again.
+		// Assignments, by an orchestrator and by the person, in the project's folder and in a worktree, past Shared A's limit,
+		// and of an item Smith holds: refused alike, before the item is read, so that no holder is named, and before a
+		// sub-chat, a worktree or a limit's card is made, even for a moment: a sub-chat made and put away again stays in the
+		// store, marked deleted, which is looked at once the engine is stopped below.
 		logged = calls().length;
 		const conversationsNow = () => client.events.library.conversations.length;
 		const conversationsBefore = await client.until("the library", () => client.events.library && conversationsNow());
 		refusedShared(await client.work(a.lead, "assign", { id: number, agent: a.agent, worktree: false }), "Shared A's orchestrator assigning");
 		await assert.rejects(client.call("work.act", { projectId: aId, id: number, action: "assign", agentId: a.agentId, worktree: false }), hasList, "the person assigning in Shared A");
 		await assert.rejects(client.call("work.act", { projectId: bId, id: number, action: "assign", agentId: b.agentId }), hasList, "the person assigning in Shared B, with a worktree");
+		refusedShared(await client.work(a.lead, "assign", { id: number, agent: a.agent }), "Shared A's orchestrator assigning past its limit, with a worktree");
+		await assert.rejects(client.call("work.act", { projectId: aId, id: number, action: "assign", agentId: a.agentId }), hasList, "the person assigning past Shared A's limit, with a worktree");
+		refusedShared(await client.work(a.lead, "assign", { id: held, agent: a.agent }), "Shared A's orchestrator assigning what Smith holds");
+		await assert.rejects(client.call("work.act", { projectId: aId, id: held, action: "assign", agentId: a.agentId }), hasList, "the person assigning what Smith holds");
+		await assert.rejects(client.call("work.act", { projectId: bId, id: held, action: "assign", agentId: b.agentId, worktree: false }), hasList, "the person assigning in Shared B what Smith holds");
+		// Start Anyway on the card held back before the duplicate: refused in the card's commit, so the card stays waiting.
+		await assert.rejects(client.call("needs.answer", { id: limitCard.id, answer: { kind: "limit", start: true } }), hasList, "Start Anyway");
+		assert.deepEqual(limitCards().map((card: any) => card.id), [limitCard.id], "no card made, and the one held back still waits");
+		assert.deepEqual(calls().slice(logged).filter(({ args }) => args[0] === "issue" && args[1] === "view").map(({ args }) => args[2]), [], "no issue read");
 		await client.until("no sub-chat left", () => conversationsNow() === conversationsBefore);
 		const gitOut = (at: string, ...args: string[]) => execFileSync("git", args, { cwd: at, stdio: "pipe" }).toString();
 		for (const side of sides) {
@@ -2428,9 +2446,14 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.equal(gitOut(side.folder, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree ")).length, 1, `${side.agent}'s folder: no worktree left`);
 		}
 		assert.deepEqual(writesSince(logged), [], "nothing written");
-		assert.deepEqual(postedOn(number), [], "no claim posted");
+		assert.deepEqual([number, limited].map(postedOn), [[], []], "no claim posted");
+		assert.deepEqual(postedOn(held), [claimOf(a)], "Smith's claim alone");
 		for (const side of sides) assert.equal(await holderIn(side, number), null, `${side.agent}'s project names no holder`);
-		step("an older duplicate binding: an orchestrator's and the person's assignments, with a worktree or without, are refused in 15.6's words, with nothing posted and no sub-chat started (#1694)");
+		// The card left unstarted, and the limit lifted, for what follows.
+		await client.call("needs.answer", { id: limitCard.id, answer: { kind: "limit", start: false } });
+		await client.until("the card answered", () => limitCards().length === 0);
+		await client.call("projects.set", { id: aId, settings: { limits: { dailySpend: null } } });
+		step("an older duplicate binding: an orchestrator's and the person's assignments, with a worktree or without, past a limit or of an item held, and Start Anyway on a card held back before, are refused in 15.6's words before the item is read, with nothing posted and no sub-chat, worktree or card made (#1694)");
 
 		// What is held already stays its holder's: a note, and a release, which posts as before. Taking it again is a new
 		// claim. An archived project's binding counts; a detach lets the other claim again.
@@ -2448,6 +2471,12 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.deepEqual(postedOn(number), [claimOf(a)]);
 		assert.deepEqual(await holderIn(a, number), { agentId: a.agentId, conversationId: a.conversation });
 		step("an older duplicate binding: what is held stays its holder's to note and release, taking again is refused, an archived project's binding counts, and a detach lets the other claim again (#1694)");
+		// No assignment here started, so neither orchestrator has a sub-chat, not even one put away again.
+		await offline(async (harness) => {
+			const conversations = Object.entries((await harness.snapshot(Library, context))?.conversations ?? {});
+			assert.deepEqual(conversations.filter(([, meta]) => meta.parent === a.lead || meta.parent === b.lead).map(([id]) => id), [], "no sub-chat was ever made");
+		});
+		step("an older duplicate binding: no refused assignment made a sub-chat, even for a moment (#1694)");
 		for (const id of made) if (!deleted.includes(id)) await client.call("projects.archive", { id });
 	}
 
