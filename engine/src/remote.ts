@@ -66,6 +66,7 @@ import {
 	ITEM_TAKEN_BEFORE,
 	ItemNotYet,
 	ItemTakenBefore,
+	failedSessionOfTake,
 	takeDeviceNonce,
 	maskKeys,
 	remoteOn,
@@ -2196,7 +2197,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		try {
 			seen = await takeDeviceNonce(deviceId, params.outboxId as string);
 		} catch (error) {
-			logFailed(error);
+			// A take that met the failed Session is counted as the log's own writes are, by that SessionFailed alone; any other
+			// failure, the take's own first among them, is said as it is (#1254).
+			logFailed(failedSessionOfTake(error) ?? error);
 			return refuseStop(STORAGE_COMMIT_FAILED);
 		}
 		const target = stillHere() === null ? await deviceSideChatRefusal(method, params, path, () => stillHere() === null) : undefined;

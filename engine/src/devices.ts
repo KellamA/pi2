@@ -1856,7 +1856,8 @@ export const failedLogLine = failedStoreTally((more, first) =>
  * request a phone sends that the log records is written two seconds after it (`flushDeviceLog`), and one that widens at
  * once, so a phone that polls would be a line each, in a file that is never rotated. So of a SessionFailed, the first for
  * its cause is said, with the cause, and those after it only counted (`failedLogLine`); any other failure, the first
- * write's own among them, is said as it always was. `say`: remote.ts's own log, where it calls this.
+ * write's own among them, is said as it always was. `say`: remote.ts's own log, where it calls this, as it does with a
+ * live Stop's take of its Outbox id that met the failed Session (`failedSessionOfTake`).
  */
 export function logNotWritten(error: unknown, say: (...parts: unknown[]) => void = log): void {
 	if (error instanceof SessionFailed) {
@@ -3545,6 +3546,22 @@ export class ItemNotYet extends Error {}
 const nonceRemembered = (taken: Record<string, number>, key: string, now: number) =>
 	Object.hasOwn(taken, key) && now - taken[key]! <= NONCES_KEPT;
 
+/**
+ * The SessionFailed a nonce's take met, by the ItemNotYet it was thrown as (#1254), and only when what the take met was
+ * one: kept beside the error, not on it, so that the error stays as it was for every caller, the mailbox's and its
+ * helper's among them, and nothing of the failure goes with it.
+ */
+const takeMetFailedSession = new WeakMap<ItemNotYet, SessionFailed>();
+
+/**
+ * The SessionFailed under a live Stop's take of its Outbox id that `takeDeviceNonce` threw as ItemNotYet, or undefined
+ * for any other error (#1254): remote.ts tells engine.log of it by the devices' log's tally (`logNotWritten`), so that a
+ * phone sending Stops to a failed store is not a line each.
+ */
+export function failedSessionOfTake(error: unknown): SessionFailed | undefined {
+	return error instanceof ItemNotYet ? takeMetFailedSession.get(error) : undefined;
+}
+
 /** True for a repeat; otherwise durably claim the id before either path can run it. */
 export async function takeDeviceNonce(device: string, nonce: string, now?: number): Promise<boolean> {
 	try {
@@ -3558,7 +3575,9 @@ export async function takeDeviceNonce(device: string, nonce: string, now?: numbe
 			return false;
 		}, context);
 	} catch (error) {
-		throw new ItemNotYet(`The item's nonce could not be stored: ${error instanceof Error ? error.message : String(error)}`);
+		const notYet = new ItemNotYet(`The item's nonce could not be stored: ${error instanceof Error ? error.message : String(error)}`);
+		if (error instanceof SessionFailed) takeMetFailedSession.set(notYet, error);
+		throw notYet;
 	}
 }
 

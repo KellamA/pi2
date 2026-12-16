@@ -88,7 +88,7 @@ import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { askWidening, completeWidening, devicesClientGone, GITHUB_TROUBLE, shownToTheDevice, toldTheDevice } from "../src/devices.ts";
-import { failedLogLine, INTENT_NOT_SAVED, STORAGE_READ_FAILED } from "../src/devices.ts";
+import { failedLogLine, INTENT_NOT_SAVED, STORAGE_COMMIT_FAILED, STORAGE_READ_FAILED } from "../src/devices.ts";
 import { githubListRechecked } from "../src/work.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
@@ -4669,6 +4669,8 @@ type FailedLogFixture = {
 	file: string;
 	engineLog: string;
 	ask: (method: string, params?: Record<string, unknown>) => Promise<any>;
+	/** A live Stop kept in the Outbox, `abort { id, outboxId }` from ask's session, of a conversation it may stop. */
+	stop: (outboxId: string) => Promise<any>;
 	/** Resolves when the devices' harness next begins a commit. */
 	nextCommit: () => Promise<void>;
 	/** Closes the devices' harness, opens it again and wires the devices to it. */
@@ -4720,6 +4722,44 @@ async function failedLogWrites(fixture: FailedLogFixture, failures: string[]): P
 			{
 				using db = new DatabaseSync(file);
 				db.exec("DROP TRIGGER fail_log");
+			}
+			await restart();
+		}
+	});
+	await failedStopNonces(fixture, failures);
+}
+
+// #1254: a live Stop kept in the Outbox takes its id in the devices' nonces, in the same store as the log, before it is
+// dispatched (iphone.md 4.2). Once that store's Session has failed, each such Stop a phone sends again meets the
+// SessionFailed at its take, which takeDeviceNonce gives as ItemNotYet: the Stop is refused each time, and engine.log says
+// the first take's own failure as it is, then the failed Session once with its cause, in the log's tally
+// (`logNotWritten`), never a line each.
+async function failedStopNonces(fixture: FailedLogFixture, failures: string[]): Promise<void> {
+	const { file, engineLog, stop, restart } = fixture;
+	const words = `synthetic devices' nonce failure of ${file}`;
+	const notWritten = "devices: the log could not be written";
+	await checkDeviceCase(failures, "a phone sending live Stops kept in the Outbox again and again on the devices' failed SQLite store is refused each time, and engine.log says the first take's failure, then the failed Session's first with its cause, and none after", async () => {
+		await flushDeviceLog();
+		const before = readFileSync(engineLog, "utf8");
+		{
+			using db = new DatabaseSync(file);
+			db.exec(`CREATE TRIGGER fail_nonce BEFORE INSERT ON document_revisions BEGIN SELECT RAISE(ABORT, '${words.replaceAll("'", "''")}'); END`);
+		}
+		try {
+			const replies: unknown[] = [];
+			for (let poll = 0; poll < 8; poll++) replies.push((await stop(b64url(randomBytes(16)))).error);
+			assert.deepEqual(replies, Array(8).fill(STORAGE_COMMIT_FAILED), "each Stop is refused, its id not taken");
+			const added = readFileSync(engineLog, "utf8").slice(before.length).split("\n");
+			assert.deepEqual(added.filter((line) => line.startsWith("storage: ")), [`storage: a commit could not be written: Error: ${words}`], "the store's own line, once");
+			assert.deepEqual(added.filter((line) => line.startsWith(notWritten)), [
+				`${notWritten}: The item's nonce could not be stored: ${words}`,
+				`${notWritten}, as the Mac's store had failed: ${words}`,
+			], "the first take's failure as before, then the failed Session's first, with its cause, for eight Stops");
+			assert.deepEqual(added.filter((line) => line.includes("failed store")), [], "no request's own handling met the store");
+		} finally {
+			{
+				using db = new DatabaseSync(file);
+				db.exec("DROP TRIGGER fail_nonce");
 			}
 			await restart();
 		}
@@ -5340,6 +5380,7 @@ const storageRefusalFailures: string[] = [];
 		await failedLogWrites({
 			file, engineLog: path, restart,
 			ask: (method, params) => remote.inSession(secondSession, method, params),
+			stop: (outboxId) => liveStop(outboxId, secondSession),
 			nextCommit: () => new Promise<void>((resolve) => { beforeCommit = async () => resolve(); }),
 		}, storageRefusalFailures);
 		installCommitFault();
