@@ -9,8 +9,6 @@ import { createModels } from "@earendil-works/pi-ai";
 import { type ConversationId, createRegistry, Harness, LiveDoc, MemoryStorage, SessionFailed } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { DEFAULT_ORCHESTRATOR, PERMISSION_CHANGED, type Project, PROJECT_ARCHIVED, Projects, type Who } from "../src/projects.ts";
-import { STORAGE_READ_FAILED } from "../src/devices.ts";
-import { deviceRequestRefusal } from "../src/remote.ts";
 import { isStorageFailure, markStorageCommits } from "../src/storagecommit.ts";
 import { TEAM_SWITCHES, Teams, type Team } from "../src/teams.ts";
 import { TeamWork } from "../src/teamwork.ts";
@@ -176,8 +174,9 @@ const refusal = (tool: { isError: boolean; text: string }, why: RegExp) => {
 		withheld(await outcome(answers, lost(why)), `refusal ${index} after items`);
 		withheld(await outcome(fails, lost(why)), `refusal ${index} after GitHub failed`);
 	}
-	// The store failing under the check: told as the store's, the same error the check met, so that a phone is told
-	// STORAGE_READ_FAILED by deviceRequestRefusal (its 4.2 Reading row), never that access changed; no items, no GitHub error.
+	// The store failing under the check: told as the store's, the same error the check met, which deviceRequestRefusal tells
+	// a phone in the 4.2 Reading row's words, STORAGE_READ_FAILED, for work.list as for every reading (engine/test/devices.ts,
+	// storageReadWords), never that access changed; no items, no GitHub error.
 	const harnesses: Harness[] = [];
 	const openStore = async () => {
 		const memory = new MemoryStorage(), fail = { writes: false, reads: false };
@@ -194,8 +193,7 @@ const refusal = (tool: { isError: boolean; text: string }, why: RegExp) => {
 		assert.equal(result.value, undefined, `${what}: no items`);
 		assert.equal(result.error, met, `${what}: the error the check met, as it was`);
 		assert.ok(isStorageFailure(result.error), what);
-		assert.deepEqual(deviceRequestRefusal("work.list", result.error, undefined, false), { error: STORAGE_READ_FAILED }, `${what}: a phone's words`);
-		assert.ok(!JSON.stringify(deviceRequestRefusal("work.list", result.error, undefined, false)).includes("someone"), `${what}: no path to a phone`);
+		assert.notEqual(result.error, github, `${what}: not GitHub's error`);
 	};
 	try {
 		let met: unknown;

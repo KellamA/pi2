@@ -18,6 +18,7 @@ import { recordWorkChange } from "./changes.ts";
 import { locate, rootOf } from "./look.ts";
 import { handOffWords, reportRun, stageReportRun } from "./reports.ts";
 import { conversationScratch, SCRATCH_VARIABLE } from "./scratch.ts";
+import { isStorageFailure } from "./storagecommit.ts";
 import { Agents, type Access, type AgentProfile, Library, type Meta, runsAs } from "./state.ts";
 import { addTeamNews, deviceSees, deviceSeesWorkListIn, listsOf, storedTeamIn, teamName, teamWorkOnNow, Teams, teamsEventIn, teamsOn, wireItemResolver, wireListsForDevice, type ItemResolver, type ListsForDevice, type WorkRef } from "./teams.ts";
 import type { TeamAssignArgs, TeamAssignDeps, TeamAssignment } from "./teamworkassign.ts";
@@ -1257,10 +1258,13 @@ const routed = (projectId: unknown, list: unknown) => teamRouting !== undefined 
 /**
  * The person's read of a team's GitHub list (`work.list`), which runs outside any commit: the site is checked again in a
  * commit after it, whether it answered or failed, and a check that fails withholds the items and GitHub's own error.
+ * It fails as lost access, unless the store itself failed under it (#1254): that error goes on as it was, as at the
+ * first check, so a phone is told the Reading row's words for a failed store by deviceRequestRefusal, not a changed
+ * permission. Only the error itself is asked, never what it was caused by.
  */
 export async function githubListRechecked<T>(read: () => Promise<T>, recheck: () => Promise<unknown>): Promise<T> {
 	try { return await read(); }
-	finally { await recheck().catch(() => { throw new Error(PERMISSION_CHANGED); }); }
+	finally { await recheck().catch((error: unknown) => { throw isStorageFailure(error) ? error : new Error(PERMISSION_CHANGED); }); }
 }
 
 async function personWork(project: Project, action: WorkAction | "list", args: Record<string, unknown>, client?: Client) {
