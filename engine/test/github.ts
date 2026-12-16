@@ -3380,10 +3380,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							out.push(await harness.commit(async tx => {
 								const ledger = await ledgerIn(tx, site);
 								if (admission === "claim-evidence") return checkedWrites.claimEvidence(one.issue, ledger, expected);
-								const race = checkedWrites.claimRace(one.read, ledger, expected);
-								if (race.kind === "unproven") return race;
-								if (race.kind === "own") return { kind: "own", url: race.claim.url };
-								return { kind: "rival", ...(race.kind === "defensive-rival" ? race.rival : race.winner) };
+								// The whole race, so each case names its kind, its claim, the winner and any defensive rival exactly.
+								return checkedWrites.claimRace(one.read, ledger, expected);
 							}, context));
 						}
 					} finally { await set(before); }
@@ -6287,6 +6285,19 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				["refused", { issue: issue(mine), record: { ...record, state: "failed" } }, lacking("record")],
 				["dispatch refused", { issue: issue(mine), record: { ...record, state: "unknown", dispatchRefused: true } }, lacking("record")],
 				["observation only", { issue: issue(mine), record: { ...record, observationOnly: true } }, lacking("record")],
+				// Follow-up of #1377: the read's own address, the recorded address and the marker, each at its first check.
+				["a pull request's address in the read", { issue: { ...issue(mine), url: url.replace("/issues/", "/pull/") }, record }, lacking("record")],
+				["another issue's address in the read", { issue: { ...issue(mine), url: url.replace("/issues/7", "/issues/8") }, record }, lacking("record")],
+				["an empty recorded address", { issue: issue(mine), record: { ...record, result: { url: "" } } }, lacking("record")],
+				["a recorded address that is not text", { issue: issue(mine), record: { ...record, result: { url: 13771 } } }, lacking("record")],
+				["the exact text read back with no address", { issue: issue({ ...mine, url: "" }), record }, lacking("comment")],
+				["a recorded text with no marker", { issue: issue(mine), record: changed({ body: body.split("\n")[0]! }) }, lacking("record")],
+				["a recorded text ending in another claim's marker", { issue: issue(other), record: changed({ body: other.body }) }, lacking("record")],
+				["a recorded marker with more text after it", { issue: issue({ ...mine, body: `${body}\nMore.` }), record: changed({ body: `${body}\nMore.` }) }, lacking("record")],
+				["a take is never the person's", { issue: issue(mine), record: changed({ by: assignBy }), expected: { by: assignBy } }, lacking("record")],
+				["an actor with no whole conversation", { issue: issue(mine), record: changed({ by: { ...by, conversationId: 1.5 } }), expected: { by: { ...by, conversationId: 1.5 } } }, lacking("record")],
+				// More than a page: evidence only locates the comment. Completeness and the 100-row limit are the race's.
+				["a long read locates own by its position alone", { issue: issue(...Array.from({ length: 100 }, (_, i) => ({ ...mine, body: "A note.", url: commentUrl(20000 + i) })), mine), record }, own(100)],
 			] as const;
 			const before = await bEntry(), start = started();
 			const answers = JSON.parse(String(await writeResult("issue.comment", { expected, cases: cases.map(([, input]) => input) }, seed, "claim-evidence")));
@@ -6325,9 +6336,24 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const assigned = comment(id, 13800, 11, "Taken by a worker, assigned by the person.");
 			const assignment = (holder: typeof prepared | typeof startedHolder) => record(id, assigned, holder, { by: person, action: "assign" });
 			const assigning = { by: person, action: "assign" };
-			const unproven = { kind: "unproven" }, own = { kind: "own", url: mine.url };
-			const rival = (row: typeof mine, holder: { agentId: string; conversationId: number | null }) => ({ kind: "rival", url: row.url, holder });
+			// Each answer names its claim and its winner exactly: an ordinary rival is the winner, a defensive one is named
+			// beside a winner that is still our own claim, since it is never attributed a hold.
+			const claimAs = (holder: { agentId: string; conversationId: number | null }) => ({ url: mine.url, holder });
+			const ownAs = (holder: { agentId: string; conversationId: number | null }) => ({ kind: "own", claim: claimAs(holder), winner: claimAs(holder) });
+			const unproven = { kind: "unproven" }, own = ownAs(holder);
+			const rival = (row: typeof mine, winner: { agentId: string; conversationId: number | null }, claim = claimAs(holder)) =>
+				({ kind: "rival", claim, winner: { url: row.url, holder: winner } });
+			const defensive = (row: typeof mine, rival: { agentId: string; conversationId: number | null }, claim = claimAs(holder)) =>
+				({ kind: "defensive-rival", claim, winner: claim, rival: { url: row.url, holder: rival } });
 			const seen = [x.url, copyX.url];
+			// Our own comment, `ms` after `row`.
+			const shifted = (row: typeof mine, ms: number) => ({ ...mine, createdAt: new Date(Date.parse(row.createdAt) + ms).toISOString() });
+			const tenMinutes = 10 * 60_000, onIssue8 = (n: number) => `${url.replace("/issues/7", "/issues/8")}#issuecomment-${n}`;
+			const readAt = (address: string, ...comments: readonly object[]) => ({ kind: "complete-ordered", issue: { number, state: "OPEN", url: address, comments } });
+			const notes = (count: number) => Array.from({ length: count }, (_, i) =>
+				({ url: `${url}#issuecomment-${20000 + i}`, body: "A note.", createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, i)).toISOString() }));
+			const assignedTo = (holder: { agentId: string; conversationId: number | null }) =>
+				({ read: read(assigned), record: record(id, assigned, holder, assigning), expected: { ...assigning, holder } });
 			const cases = [
 				["exact claim still holds", { read: read(mine), record: ownRecord }, own],
 				["unique exact unaddressed claim", { read: read(mine), record: { ...unaddressed, state: "pending" } }, own],
@@ -6337,8 +6363,8 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				["addressed own does not become ambiguous from a copy", { read: read(mine, copyMine), record: ownRecord }, own],
 				["an earlier ordinary rival wins", { read: read(c, mine), record: ownRecord, others: { [cId]: cRecord } }, rival(c, rivalHolder)],
 				["three-way X/C/A: weighing X could clear C, but ordinary C wins first", { read: read(x, copyX, c, assigned),
-					record: record(id, assigned, prepared, { ...assigning, seen }), expected: { ...assigning, holder: prepared, seen }, others: { [xId]: xRecord, [cId]: cRecord } }, rival(c, rivalHolder)],
-				["an earlier duplicated unaddressed rival may add a defensive loss", { read: read(x, copyX, mine), record: ownRecord, others: { [xId]: xRecord } }, rival(x, cloneHolder)],
+					record: record(id, assigned, prepared, { ...assigning, seen }), expected: { ...assigning, holder: prepared, seen }, others: { [xId]: xRecord, [cId]: cRecord } }, rival(c, rivalHolder, claimAs(prepared))],
+				["an earlier duplicated unaddressed rival may add a defensive loss", { read: read(x, copyX, mine), record: ownRecord, others: { [xId]: xRecord } }, defensive(x, cloneHolder)],
 				["an ambiguous unknown claim cannot clear an ordinary rival", { read: read(x, copyX, c, mine), record: ownRecord,
 					others: { [xId]: { ...xRecord, state: "unknown" }, [cId]: cRecord } }, rival(c, rivalHolder)],
 				["an ambiguous unknown claim cannot supply a defensive rival or make us win", { read: read(x, copyX, mine), record: ownRecord,
@@ -6365,10 +6391,10 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					others: { [doneId]: { ...record(doneId, done, holder, { role: "done" }), result: undefined } } }, own],
 				["a closed issue cannot support even earlier rival evidence", { read: { ...read(), issue: { ...issue(c, mine), state: "CLOSED" } }, record: ownRecord,
 					others: { [cId]: cRecord } }, unproven],
-				["a prepared assignment pins null, not the lead's conversation", { read: read(assigned), record: assignment(prepared), expected: { ...assigning, holder: prepared } }, own],
+				["a prepared assignment pins null, not the lead's conversation", { read: read(assigned), record: assignment(prepared), expected: { ...assigning, holder: prepared } }, ownAs(prepared)],
 				["a prepared expectation cannot credit a started holder", { read: read(assigned), record: assignment(startedHolder), expected: { ...assigning, holder: prepared } }, unproven],
 				["a started expectation cannot credit a prepared holder", { read: read(assigned), record: assignment(prepared), expected: { ...assigning, holder: startedHolder } }, unproven],
-				["a started holder matches only that exact conversation", { read: read(assigned), record: assignment(startedHolder), expected: { ...assigning, holder: startedHolder } }, own],
+				["a started holder matches only that exact conversation", { read: read(assigned), record: assignment(startedHolder), expected: { ...assigning, holder: startedHolder } }, ownAs(startedHolder)],
 				["assignment's target agent is pinned independently", { read: read(assigned), record: assignment(prepared), expected: { ...assigning, holder: { ...prepared, agentId: "other" } } }, unproven],
 				["a take's holder must be its actor", { read: read(mine), record: record(id, mine, rivalHolder), expected: { holder: rivalHolder } }, unproven],
 				["invalid holder", { read: read(mine), record: record(id, mine, { ...holder, conversationId: -1 }) }, unproven],
@@ -6385,6 +6411,59 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				["a tie anywhere, even between unrelated comments after ours, is unproved", { read: read(mine, release, { ...done, createdAt: release.createdAt }), record: ownRecord }, unproven],
 				["unusable time cannot prove the ten-minute rule", { read: read({ ...mine, createdAt: "unknown" }), record: ownRecord }, unproven],
 				["a rolled-over date cannot prove order", { read: read({ ...mine, createdAt: "2026-02-29T00:01:00Z" }), record: ownRecord }, unproven],
+				// Follow-up of #1377. Winners exactly: a rival's prepared assignment is named with its null conversation, and a
+				// defensive loss names its rival beside a winner that is still the claim (an ordinary one ahead of it: three-way above).
+				["an ordinary rival's prepared assignment wins with its null conversation", { read: read(c, mine), record: ownRecord,
+					others: { [cId]: record(cId, c, { ...rivalHolder, conversationId: null }, { by: person, action: "assign" }) } }, rival(c, { ...rivalHolder, conversationId: null })],
+				["a defensive loss of an assignment keeps the prepared claim as its winner", { read: read(x, copyX, assigned), record: record(id, assigned, prepared, assigning),
+					expected: { ...assigning, holder: prepared }, others: { [xId]: xRecord } }, defensive(x, cloneHolder, claimAs(prepared))],
+				// A page of 100 rows is the most a read can attest.
+				["exactly 100 rows can prove own", { read: read(...notes(99), mine), record: ownRecord }, own],
+				["101 rows prove nothing", { read: read(...notes(100), mine), record: ownRecord }, unproven],
+				// The issue's and every comment's address, even a comment that is not a claim.
+				["another issue's address in the read", { read: readAt(url.replace("/issues/7", "/issues/8"), mine), record: ownRecord }, unproven],
+				["a pull request's address in the read", { read: readAt(url.replace("/issues/", "/pull/"), mine), record: ownRecord }, unproven],
+				["another repository's address in the read", { read: readAt(url.replace(bName, aName), mine), record: ownRecord }, unproven],
+				["an issue address with a trailing slash", { read: readAt(`${url}/`, mine), record: ownRecord }, unproven],
+				["another issue's number at this issue's address", { read: { kind: "complete-ordered", issue: { ...issue(mine), number: 8 } }, record: ownRecord }, unproven],
+				["a later note at another issue's comment address", { read: read(mine, { ...release, body: "A note.", url: onIssue8(13811) }), record: ownRecord }, unproven],
+				["a comment id of zero", { read: read(mine, { ...release, body: "A note.", url: `${url}#issuecomment-0` }), record: ownRecord }, unproven],
+				["a comment id with a leading zero", { read: read({ ...mine, url: `${url}#issuecomment-013800` }), record: { ...ownRecord, result: { url: `${url}#issuecomment-013800` } } }, unproven],
+				["a comment address with a query", { read: read(mine, { ...release, body: "A note.", url: `${url}?page=2#issuecomment-13811` }), record: ownRecord }, unproven],
+				["a later row with no text", { read: readAt(url, mine, { url: `${url}#issuecomment-13811`, createdAt: at(12) }), record: ownRecord }, unproven],
+				// A marker: our comment's edited to another claim's (the record's own text is checked with the evidence above).
+				["our comment's marker edited to another claim's", { read: read({ ...mine, body: mine.body.replace(id, cId) }), record: ownRecord }, unproven],
+				// Seen lists, pinned and recorded, and a rival's: each whole and exact, or nothing is proved.
+				["a pinned seen that is not a list", { read: read(mine), record: ownRecord, expected: { seen: x.url } }, unproven],
+				["a seen list repeating an address", { read: read(mine), record: record(id, mine, holder, { seen: [x.url, x.url] }), expected: { seen: [x.url, x.url] } }, unproven],
+				["a seen list naming another issue's comment", { read: read(mine), record: record(id, mine, holder, { seen: [onIssue8(13802)] }), expected: { seen: [onIssue8(13802)] } }, unproven],
+				["a seen list naming the issue, not a comment", { read: read(mine), record: record(id, mine, holder, { seen: [url] }), expected: { seen: [url] } }, unproven],
+				["a seen list in another order", { read: read(x, copyX, mine), record: record(id, mine, holder, { seen }), expected: { seen: [copyX.url, x.url] }, others: { [xId]: xRecord } }, unproven],
+				["a rival take with an invalid seen list is neither weighed nor ignored", { read: read(c, mine), record: ownRecord,
+					others: { [cId]: record(cId, c, rivalHolder, { seen: [x.url, x.url] }) } }, unproven],
+				// Holders: an assignment's is checked by its shape alone, as is a rival's or a release's.
+				["an assigned holder with no agent", assignedTo({ agentId: "", conversationId: null }), unproven],
+				["an assigned holder in conversation 0", assignedTo({ ...holder, conversationId: 0 }), unproven],
+				["an assigned holder in a fractional conversation", assignedTo({ ...holder, conversationId: 1.5 }), unproven],
+				["an assigned holder past the safe integers", assignedTo({ ...holder, conversationId: Number.MAX_SAFE_INTEGER + 1 }), unproven],
+				["no pinned holder at all", { ...assignedTo(prepared), expected: { ...assigning, holder: null } }, unproven],
+				["a rival with an invalid holder is neither weighed nor ignored", { read: read(c, mine), record: ownRecord,
+					others: { [cId]: record(cId, c, { ...rivalHolder, conversationId: 0 }, { seen: [] }) } }, unproven],
+				["a later release with an invalid holder", { read: read(mine, release), record: ownRecord,
+					others: { [releaseId]: record(releaseId, release, { agentId: "", conversationId: 92 }, { role: "release" }) } }, unproven],
+				// Time: the ten-minute rule at its exact edge, a rival seen and one not, and times only as GitHub writes them.
+				["a seen rival exactly ten minutes before does not hold", { read: read(c, shifted(c, tenMinutes)), record: record(id, shifted(c, tenMinutes), holder, { seen: [c.url] }),
+					expected: { seen: [c.url] }, others: { [cId]: cRecord } }, own],
+				["a seen rival a millisecond under ten minutes before holds", { read: read(c, shifted(c, tenMinutes - 1)), record: record(id, shifted(c, tenMinutes - 1), holder, { seen: [c.url] }),
+					expected: { seen: [c.url] }, others: { [cId]: cRecord } }, rival(c, rivalHolder)],
+				["an unseen rival holds however long before", { read: read(c, shifted(c, tenMinutes)), record: record(id, shifted(c, tenMinutes), holder), others: { [cId]: cRecord } }, rival(c, rivalHolder)],
+				["a seen defensive copy exactly ten minutes before does not hold", { read: read(x, copyX, shifted(x, tenMinutes)), record: record(id, shifted(x, tenMinutes), holder, { seen }),
+					expected: { seen }, others: { [xId]: xRecord } }, own],
+				["a seen defensive copy a millisecond under ten minutes before is a defensive loss", { read: read(x, copyX, shifted(x, tenMinutes - 1)),
+					record: record(id, shifted(x, tenMinutes - 1), holder, { seen }), expected: { seen }, others: { [xId]: xRecord } }, defensive(x, cloneHolder)],
+				["a millisecond apart is in order", { read: read(mine, { ...shifted(mine, 1), body: "A note.", url: `${url}#issuecomment-13811` }), record: ownRecord }, own],
+				["four fractional digits are not GitHub's time", { read: read({ ...mine, createdAt: "2026-01-01T00:11:00.0001Z" }), record: ownRecord }, unproven],
+				["an offset in place of Z is not GitHub's time", { read: read({ ...mine, createdAt: "2026-01-01T00:11:00+00:00" }), record: ownRecord }, unproven],
 			] as const;
 			const before = await bEntry(), start = started(), expected = { number, by, action: "take", holder, seen: [] };
 			const answers = JSON.parse(String(await writeResult("issue.comment", { expected, cases: cases.map(([, input]) => input) }, seed, "claim-race")));
