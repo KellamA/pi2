@@ -1936,13 +1936,12 @@ export const STORAGE_COMMIT_FAILED = "Your Mac could not save this. Look on the 
 
 /**
  * What a device is told when its reading, a request of 4.2's Reading row or one of `LOGGED_READINGS`, met the Mac's
- * store failing: at a read, at a commit, or failed since (#1254). PROVISIONAL, not for publication: the owner has not
- * chosen these words yet. Until then it is the generic pointer to the Mac that the GitHub rows' log already shows
- * (`githubLogWhy`), kept here alone so that the owner's sentence replaces it in one place. Since those words are also
- * that fallback, they are not one of the log's fixed reasons (`auditReason`): the log keeps them only for a logged
- * reading's failure that remote.ts says met the failed store (`readFailed`), never for another method or failure.
+ * store failing: at a read, at a commit, or failed since (#1254), in the owner's words, beside a change's
+ * `STORAGE_COMMIT_FAILED`. They are not one of the log's fixed reasons (`auditReason`): the log keeps them only for a
+ * logged reading's failure that remote.ts says met the failed store (`readFailed`), so that a row never says the store
+ * failed when only a handler's own error, or another method's, came in the same words.
  */
-export const STORAGE_READ_FAILED = "Look on the Mac for why.";
+export const STORAGE_READ_FAILED = "Your Mac could not read this. Look on the Mac for why.";
 
 /**
  * The requests the devices' log records that only read (4.4): an export and a file shown copy data out, and
