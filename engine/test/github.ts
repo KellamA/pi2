@@ -3380,8 +3380,10 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 							out.push(await harness.commit(async tx => {
 								const ledger = await ledgerIn(tx, site);
 								if (admission === "claim-evidence") return checkedWrites.claimEvidence(one.issue, ledger, expected);
+								// A case with a wire reply is decoded first (P4e4), on this site's repository and the expected number.
+								const read = Object.hasOwn(one, "wire") ? checkedWrites.claimRaceRead(one.wire, { ...one.pins, repository: site.repository, number: expected.number }) : one.read;
 								// The whole race, so each case names its kind, its claim, the winner and any defensive rival exactly.
-								return checkedWrites.claimRace(one.read, ledger, expected);
+								return checkedWrites.claimRace(read, ledger, expected);
 							}, context));
 						}
 					} finally { await set(before); }
@@ -6326,6 +6328,16 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const release = comment(releaseId, 13806, 12, "Released: stopped."), done = comment(doneId, 13807, 13, "**Done.**");
 			const issue = (...comments: (typeof mine)[]) => ({ number, state: "OPEN", url, comments });
 			const read = (...comments: (typeof mine)[]) => ({ kind: "complete-ordered", issue: issue(...comments) });
+			// Stand-ins for the decoder (P4e4): pinned node IDs, and a reply in the fixed query's shape. Nothing sends that query.
+			const pins = { repositoryNodeId: "R_a-pinned-node", issueNodeId: "I_another-pinned-node" };
+			const pinned = (...comments: (typeof mine)[]) => ({ ...read(...comments), pins });
+			const wire = (...comments: (typeof mine)[]) => ({ data: { repository: {
+				__typename: "Repository", nameWithOwner: bName, id: pins.repositoryNodeId,
+				issue: { __typename: "Issue", id: pins.issueNodeId, number, url, state: "OPEN", comments: {
+					totalCount: comments.length, pageInfo: { hasNextPage: false, hasPreviousPage: false },
+					nodes: comments.map((row, i) => ({ ...row, id: `IC_${i}` })),
+				} },
+			} } });
 			const record = (id: string, row: typeof mine, holder: { agentId: string; conversationId: number | null }, args: object = {}): Intent =>
 				({ id, action: "issue.comment", args: { call, number, by, action: "take", role: "take", holder, seen: [], body: row.body, ...args },
 					at: Date.parse(row.createdAt), state: "done", result: { url: row.url }, dispatchEligible: true, origin: bOrigin });
@@ -6464,6 +6476,13 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				["a millisecond apart is in order", { read: read(mine, { ...shifted(mine, 1), body: "A note.", url: `${url}#issuecomment-13811` }), record: ownRecord }, own],
 				["four fractional digits are not GitHub's time", { read: read({ ...mine, createdAt: "2026-01-01T00:11:00.0001Z" }), record: ownRecord }, unproven],
 				["an offset in place of Z is not GitHub's time", { read: read({ ...mine, createdAt: "2026-01-01T00:11:00+00:00" }), record: ownRecord }, unproven],
+				// P4e4: the same race on a decoded reply, which attests completeness and order and arbitrates nothing itself.
+				["decoded exact claim still holds", { wire: wire(mine), pins, record: ownRecord }, own],
+				["decoded earlier rival still wins", { wire: wire(c, mine), pins, record: ownRecord, others: { [cId]: cRecord } }, rival(c, rivalHolder)],
+				["decoded ties cannot arbitrate even with a known earlier rival", { wire: wire({ ...c, createdAt: mine.createdAt }, mine), pins,
+					record: ownRecord, others: { [cId]: cRecord } }, unproven],
+				["two exact copies are still ambiguous after successful decoding", { wire: wire(mine, { ...copyMine, createdAt: at(12) }), pins,
+					record: unaddressed }, unproven],
 			] as const;
 			const before = await bEntry(), start = started(), expected = { number, by, action: "take", holder, seen: [] };
 			const answers = JSON.parse(String(await writeResult("issue.comment", { expected, cases: cases.map(([, input]) => input) }, seed, "claim-race")));
@@ -6472,6 +6491,110 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			assert.equal(started(), start, "arbitration runs no gh commands");
 			assert.deepEqual(await bEntry(), before, "the committed ledger is unchanged outside fixture seeding");
 			step("a checked claim arbitrates only complete ordered evidence for its exact claim, with ordinary rivals ahead of defensive copies and no new rival from a later change");
+
+			// P4e4: give the pure decoder the untrusted object directly so we can inspect and mutate both graphs.
+			const privateUrl = `${import.meta.resolve("../src/github.ts")}?claim-race-read`;
+			const expose = registerHooks({ load(url, options, next) {
+				if (url !== privateUrl) return next(url, options);
+				return { format: "module-typescript", shortCircuit: true, source: `${readFileSync(new URL(url.replace(/\?.*$/, "")), "utf8")}\nexport { checkedWrites };` };
+			} });
+			const { claimRaceRead: decode } = (await import(privateUrl).finally(() => expose.deregister())).checkedWrites;
+			const [owner, name] = bName.split("/"), target = { repository: { owner: owner!, name: name! }, number, ...pins };
+			assert.deepEqual(decode(wire(), target), pinned(), "an explicitly complete empty connection");
+			for (const badPins of [
+				{}, { repositoryNodeId: pins.repositoryNodeId }, { issueNodeId: pins.issueNodeId },
+				{ ...pins, repositoryNodeId: "" }, { ...pins, issueNodeId: " " }, { ...pins, issueNodeId: 7 },
+				{ ...pins, issueNodeId: pins.repositoryNodeId }, { ...pins, repositoryNodeId: "a-different-repository" },
+				{ ...pins, issueNodeId: "a-different-issue" },
+			]) assert.equal(decode(wire(mine), { repository: target.repository, number, ...badPins }), undefined, JSON.stringify(badPins));
+			for (const badNumber of [0, -1, 7.5, "7", 8, Number.MAX_SAFE_INTEGER + 1]) {
+				assert.equal(decode(wire(mine), { ...target, number: badNumber }), undefined, String(badNumber));
+			}
+
+			const raw = { ...c, body: " \r\n**raw** & <quoted>\r\n ", createdAt: "2024-02-29T23:59:59.9Z" };
+			const seconds = { ...mine, createdAt: mine.createdAt.replace(".000Z", "Z") };
+			const original = { ...wire(raw, seconds), errors: [] };
+			const repo = original.data.repository, originalIssue = repo.issue, connection = originalIssue.comments;
+			Object.assign(repo, { description: "not in evidence" });
+			Object.assign(originalIssue, { title: "not in evidence" });
+			Object.assign(connection.nodes[0]!, { author: { login: "not in evidence" } });
+			const decoded = decode(original, target);
+			assert.deepEqual(decoded, pinned(raw, seconds), "pins and the reducer's fields, in server order and without normalizing body or time");
+			for (const part of [decoded, decoded.pins, decoded.issue, decoded.issue.comments, ...decoded.issue.comments]) assert.ok(Object.isFrozen(part));
+			assert.notStrictEqual(decoded.issue.comments[0], connection.nodes[0]);
+			Object.assign(connection.nodes[0]!, { body: "edited", createdAt: at(60), url: mine.url });
+			connection.nodes.reverse().pop();
+			connection.pageInfo.hasNextPage = true;
+			originalIssue.state = "CLOSED";
+			repo.id = "redirected";
+			assert.deepEqual(decoded, pinned(raw, seconds), "edits to the wire graph cannot change decoded evidence");
+			assert.equal(decode(original, target), undefined, "a new read of those edited values is not proved");
+
+			for (const malformed of [undefined, null, [], "not an envelope", {}, { data: null }, { data: { repository: null } }]) {
+				assert.equal(decode(malformed, target), undefined, JSON.stringify(malformed));
+			}
+			for (const errors of [null, {}, "", [{ message: "partial data" }]]) {
+				assert.equal(decode({ ...wire(mine), errors }, target), undefined, `errors: ${JSON.stringify(errors)}`);
+			}
+			for (const fields of [
+				{ __typename: undefined }, { __typename: "Organization" }, { id: undefined }, { id: 7 }, { id: "other" },
+				{ nameWithOwner: undefined }, { nameWithOwner: bName.toUpperCase() }, { nameWithOwner: aName }, { issue: null },
+			]) {
+				const candidate = wire(mine);
+				Object.assign(candidate.data.repository, fields);
+				assert.equal(decode(candidate, target), undefined, `repository: ${JSON.stringify(fields)}`);
+			}
+			const noncanonicalIssues = [url.replace(bName, aName), url.replace(bName, bName.toUpperCase()), url.replace("/issues/", "/pull/"),
+				url.replace("/7", "/07"), `${url}/`, `${url}?x=1`, `${url}#anything`, ` ${url}`, url.replace("https:", "http:"),
+				url.replace("github.com", "github.com.example"), url.replace("github.com", "user@github.com"),
+				url.replace("github.com", "github.com:443"), url.replace("/issues/", "/path/../issues/")];
+			for (const fields of [
+				{ __typename: undefined }, { __typename: "PullRequest" }, { number: "7" }, { number: 8 }, { number: undefined },
+				{ id: undefined }, { id: "other" }, { url: undefined }, { state: "open" }, { state: "CLOSED" }, { state: undefined },
+				{ comments: null }, ...noncanonicalIssues.map((url) => ({ url })),
+			]) {
+				const candidate = wire(mine);
+				Object.assign(candidate.data.repository.issue, fields);
+				assert.equal(decode(candidate, target), undefined, `issue: ${JSON.stringify(fields)}`);
+			}
+			for (const fields of [
+				{ nodes: undefined }, { nodes: { 0: mine, length: 1 } }, { nodes: [null] }, { nodes: Array(1) },
+				{ totalCount: undefined }, { totalCount: "1" }, { totalCount: 0 }, { totalCount: 1.5 }, { totalCount: 2 },
+				{ pageInfo: null }, { pageInfo: { hasNextPage: false } }, { pageInfo: { hasPreviousPage: false } },
+				{ pageInfo: { hasNextPage: false, hasPreviousPage: true } }, { pageInfo: { hasNextPage: 0, hasPreviousPage: false } },
+			]) {
+				const candidate = wire(mine);
+				Object.assign(candidate.data.repository.issue.comments, fields);
+				assert.equal(decode(candidate, target), undefined, `connection: ${JSON.stringify(fields)}`);
+			}
+			const invalidTimes = [undefined, null, 1, "2026-01-01", "2026-01-01 00:01:00Z", "2026-01-01T00:01:00",
+				"2026-01-01T00:01:00z", "2026-01-01T00:01:00+00:00", "2026-01-01T00:01:00.0001Z", "2026-01-01T00:01:00Z\n",
+				"2026-02-29T00:01:00Z", "2026-01-01T24:00:00Z", "2026-01-01T00:00:60Z"];
+			for (const fields of [
+				{ id: undefined }, { id: "" }, { id: " " }, { id: 123 }, { id: pins.issueNodeId }, { id: "IC_0" },
+				{ url: undefined }, { url: mine.url.replace(/-\d+$/, "-0") }, { url: `${mine.url}\n` }, { url: c.url },
+				...noncanonicalIssues.map((url) => ({ url: `${url}#issuecomment-13800` })), { url: mine.url.replace("/7#", "/8#") },
+				{ body: undefined }, { body: null }, { body: [mine.body] }, ...invalidTimes.map((createdAt) => ({ createdAt })),
+			]) {
+				const candidate = wire(c, mine);
+				Object.assign(candidate.data.repository.issue.comments.nodes[1]!, fields);
+				assert.equal(decode(candidate, target), undefined, `comment: ${JSON.stringify(fields)}`);
+			}
+			assert.equal(decode(wire(mine, c), target), undefined, "a reversed page is not sorted");
+			assert.equal(decode(wire({ ...c, createdAt: mine.createdAt.replace(".000Z", "Z") }, mine), target), undefined,
+				"the same instant, in different valid UTC spellings, is still a tie");
+			const many = Array.from({ length: 101 }, (_, i) => ({ url: `${url}#issuecomment-${1000 - i}`, body: "",
+				createdAt: `2026-01-01T00:00:00.${String(i).padStart(3, "0")}Z` }));
+			const full = wire(...many.slice(0, 100)), fullPage = full.data.repository.issue.comments;
+			assert.deepEqual(decode(full, target), pinned(...many.slice(0, 100)), "a full page with both ends proved, even when URL ids descend");
+			fullPage.pageInfo.hasNextPage = true;
+			assert.equal(decode(full, target), undefined, "a full page visibly cut off");
+			fullPage.pageInfo.hasNextPage = false;
+			fullPage.totalCount = 101;
+			assert.equal(decode(full, target), undefined, "a full page with more rows than it returned, despite pageInfo");
+			assert.equal(decode(wire(...many), target), undefined, "more than the fixed query's maximum, even with matching count");
+			assert.equal(started(), start, "decoding runs no gh commands");
+			step("a fixed query response proves only an exact pinned open issue's complete, strictly ordered visible comment page");
 		}
 
 		{
