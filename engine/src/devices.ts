@@ -1929,6 +1929,15 @@ export function shownToTheDevice(entry: DeviceLogEntry): boolean {
  */
 export const STORAGE_COMMIT_FAILED = "Your Mac could not save this. Look on the Mac for why.";
 
+/**
+ * What a device is told when its reading, a request of 4.2's Reading row that the devices' log does not record, met
+ * the Mac's store failing: at a read, at a commit, or failed since (#1254). PROVISIONAL, not for publication: the owner
+ * has not chosen these words yet. Until then it is the generic pointer to the Mac that the GitHub rows' log already
+ * shows (`githubLogWhy`), kept here alone so that the owner's sentence replaces it in one place. A reading is never
+ * logged, so this is not one of the log's fixed reasons.
+ */
+export const STORAGE_READ_FAILED = "Look on the Mac for why.";
+
 /** The fixed GitHub and Work reasons; their stored failures may expose one of these or the storage reason (#1445). */
 export const GITHUB_TROUBLE = {
 	rate_limited: "GitHub's rate limit is reached for your Mac's sign-in. Try again later.",

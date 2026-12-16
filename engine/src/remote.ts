@@ -83,6 +83,7 @@ import {
 	GITHUB_LIST_ROWS,
 	GITHUB_TROUBLE,
 	STORAGE_COMMIT_FAILED,
+	STORAGE_READ_FAILED,
 	helperReported,
 	helperWant,
 	relayHeard,
@@ -1874,13 +1875,13 @@ export function deviceRequestRefusal(method: string, error: unknown, writeStarte
 	// A local save may have failed after GitHub took the change; do not invite a repeat in that case.
 	const github = githubRequestRefusal(method, error, writeStarted);
 	if (github !== undefined) return github;
-	if (isStorageCommitFailure(error)) return { error: STORAGE_COMMIT_FAILED };
-	// A change whose read failed, or that met the Session failed since, was not saved either (#1254). The store logged its
-	// own failure; which request met it is said here. A Reading row's request keeps its words until a sentence for it
-	// is chosen.
-	if (change && isStorageFailure(error)) {
+	if (change && isStorageCommitFailure(error)) return { error: STORAGE_COMMIT_FAILED };
+	// A change whose read failed, or that met the Session failed since, was not saved either (#1254); a reading that met
+	// the store failing, at a read, at a commit or since, is told so in words of its own, never SQLite's, which can name
+	// the Mac's path, or pi-durable's. The store logged its own failure; which request met it is said here.
+	if (isStorageFailure(error)) {
 		if (error instanceof SessionFailed) log("remote: a device's request met the Mac's failed store:", method, error.cause instanceof Error ? error.cause.message : error.cause);
-		return { error: STORAGE_COMMIT_FAILED };
+		return { error: change ? STORAGE_COMMIT_FAILED : STORAGE_READ_FAILED };
 	}
 	return method === "github.show" ? githubShowRefusal(error) : refusal(error);
 }

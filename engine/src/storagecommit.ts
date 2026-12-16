@@ -2,7 +2,10 @@ import type { Context } from "@earendil-works/chord/context";
 import { type CommitResult, SessionFailed, type Storage, StorageRequestError } from "@earendil-works/pi-durable";
 
 const failures = new WeakSet<Error>();
-/** A Storage call besides a commit that failed: pi-durable fails the Session for it as for a commit (#1254). */
+/**
+ * A Storage call besides a commit that failed (#1254): pi-durable fails the Session for it as for a commit, unless the
+ * read's caller had cancelled it by then, when it fails that read alone and still rethrows the store's own error.
+ */
 const readFailures = new WeakSet<Error>();
 
 /** The Storage calls pi-durable guards besides commit, each with its read's context last, if it has one. */
@@ -37,9 +40,17 @@ export function markStorageCommits<T extends Storage>(storage: T, log: (...parts
 			try {
 				return await read(...args);
 			} catch (error) {
-				// What pi-durable lets fail that read alone, as saying nothing of the store, stays as it is.
-				const context = args.at(-1) as Partial<Context> | undefined;
-				if (error instanceof StorageRequestError || context?.abortSignal?.aborted === true) throw error;
+				// An invalid read, in pi-durable's own words of what was asked, says nothing of the store: it stays as it is.
+				if (error instanceof StorageRequestError) throw error;
+				const signal = (args.at(-1) as Partial<Context> | undefined)?.abortSignal;
+				if (signal?.aborted === true) {
+					// The cancellation itself stays the cancellation, for pi-durable and for whoever asked.
+					if (error === signal.reason || (error instanceof Error && error.name === "AbortError")) throw error;
+					// A real failure of the store that came as its read was cancelled: pi-durable lets it fail that read alone,
+					// by the signal, whatever is marked here, and rethrows it to whoever asked, so it is marked to be told in
+					// fixed words, as any failed read is, and not in SQLite's, which can name the Mac's path.
+					throw mark(error, readFailures, "storage: a read failed as it was cancelled:");
+				}
 				throw mark(error, readFailures, "storage: a read failed:");
 			}
 		};
@@ -55,7 +66,8 @@ export function isStorageCommitFailure(error: unknown): boolean {
 
 /**
  * Whether the store failed under a request (#1254): a commit or a read failed, or pi-durable's Session had failed already,
- * by whatever error, so that nothing more is saved until the engine opens it again.
+ * by whatever error, so that nothing more is saved until the engine opens it again. A read that failed as it was
+ * cancelled counts too, though it did not fail the Session: its error is still the store's own.
  */
 export function isStorageFailure(error: unknown): boolean {
 	return error instanceof SessionFailed || (error instanceof Error && (failures.has(error) || readFailures.has(error)));

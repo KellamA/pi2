@@ -88,6 +88,7 @@ import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { askWidening, completeWidening, devicesClientGone, GITHUB_TROUBLE, shownToTheDevice, toldTheDevice } from "../src/devices.ts";
+import { STORAGE_READ_FAILED } from "../src/devices.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { ModelInfo, Providers } from "../src/providers.ts";
@@ -4352,6 +4353,105 @@ async function storageReadRefusals(fixture: StoreReadFixture, failures: string[]
 	} finally {
 		serve(async () => assert.fail("no phone request reaches the read fixture's stores now"));
 		for (const store of [live, mailbox, reading, committed]) await store.harness.close(context).catch(() => {});
+	}
+	await storageReadWords(fixture, failures);
+}
+
+// #1254: the words a phone's reading is told when the Mac's store failed under it, STORAGE_READ_FAILED, provisional until
+// the owner chooses them (the test names the constant, never its text), beside a change's save sentence, which stays;
+// every other reading and GitHub's rows, by deviceRequestRefusal itself; and a store's read that failed as its request
+// was cancelled, which pi-durable lets fail that read alone, against the cancellation itself, which stays as it is.
+async function storageReadWords(fixture: StoreReadFixture, failures: string[]): Promise<void> {
+	const { folder, engineLog, log, serve, ask, views } = fixture;
+	const saveWords = "Your Mac could not save this. Look on the Mac for why.";
+	const stores: { close: (given: typeof context) => Promise<unknown> }[] = [];
+	// As storageReadRefusals' stores: SQLite's own error for a broken read names the store's path.
+	const openStore = async (name: string) => {
+		const file = join(folder, `words-${name}.sqlite`);
+		const storage = markStorageCommits(await openNodeSqliteStorage(file), log);
+		const harness = await Harness.open(storage, { registry: createRegistry(), models: createModels() }, context);
+		stores.push(harness);
+		const gone = `${file} gone`;
+		const breakReads = () => {
+			using db = new DatabaseSync(file, { enableForeignKeyConstraints: false });
+			const table = `"${gone.replaceAll("\"", "\"\"")}"`;
+			db.exec(`ALTER TABLE documents RENAME TO ${table}; CREATE VIEW documents AS SELECT * FROM ${table}; DROP TABLE ${table}`);
+		};
+		const failCommits = (words: string) => {
+			using db = new DatabaseSync(file);
+			db.exec(`CREATE TRIGGER fail_save BEFORE INSERT ON document_revisions BEGIN SELECT RAISE(ABORT, '${words.replaceAll("'", "''")}'); END`);
+		};
+		const change = () => harness.commit(async (tx) => { (await tx.doc(Devices)).macName = "not saved"; }, context);
+		const read = () => harness.snapshot(Devices, context);
+		return { file, storage, diagnostic: `no such table: main.${gone}`, breakReads, failCommits, change, read };
+	};
+	const caught = (promise: Promise<unknown>) => promise.then(() => assert.fail("the store did not fail"), (error: unknown) => error);
+	try {
+		const failedRead = await openStore("read");
+		const failedCommit = await openStore("commit");
+		const commitWords = `synthetic commit failure, for the reading's words, of ${failedCommit.file}`;
+		await checkDeviceCase(failures, "a phone's reading on a failed store is told STORAGE_READ_FAILED at the failed read, after it, and after a failed commit, with no row in the devices' log, while a change on either store keeps the save sentence", async () => {
+			serve(async () => { failedRead.breakReads(); return failedRead.read(); });
+			const first = await ask("search", { query: "a synthetic query" });
+			serve(() => failedRead.read());
+			const after = await ask("search", { query: "a second synthetic query" });
+			serve(() => failedRead.change());
+			const changeAfterRead = await ask("memory.add", { projectId: "storage-read-words", text: "A note from the phone" });
+			failedCommit.failCommits(commitWords);
+			await assert.rejects(failedCommit.change(), "the Mac's own commit on that store fails");
+			serve(() => failedCommit.read());
+			const afterCommit = await ask("search", { query: "a third synthetic query" });
+			serve(() => failedCommit.change());
+			const changeAfterCommit = await ask("memory.edit", { projectId: "storage-read-words", index: 0, text: "An edit from the phone" });
+			assert.deepEqual([first, after, afterCommit].map((reply) => reply.error), Array(3).fill(STORAGE_READ_FAILED), "each reading");
+			assert.deepEqual([changeAfterRead.error, changeAfterCommit.error], [saveWords, saveWords], "each change keeps the save sentence");
+			const shown = await views();
+			assert.deepEqual(shown.map((entries) => entries.filter((entry) => entry.method === "search")), [[], [], []], "no reading is logged");
+			const kept = readFileSync(engineLog, "utf8");
+			assert.ok(kept.includes(`storage: a read failed: Error: ${failedRead.diagnostic}`), "engine.log keeps the failed read's own words");
+			for (const words of [failedRead.diagnostic, commitWords]) {
+				assert.ok(kept.includes(`remote: a device's request met the Mac's failed store: search ${words}`), `engine.log says a reading met the store failed by ${words}`);
+			}
+		});
+		await checkDeviceCase(failures, "every reading meets the failed store in STORAGE_READ_FAILED, GitHub's rows keep their precedence, a change keeps the save sentence, and a reading's own refusal keeps its words", async () => {
+			const sessionFailed = await caught(failedRead.read());
+			const afterCommit = await caught(failedCommit.read());
+			for (const error of [sessionFailed, afterCommit]) {
+				for (const method of ["search", "conversation.open", "projects.list", "github.show", "github.diff", "github.refresh", "work.list", "devices.selfLog"]) {
+					assert.deepEqual(deviceRequestRefusal(method, error, undefined, false), { error: STORAGE_READ_FAILED }, method);
+				}
+				assert.deepEqual(deviceRequestRefusal("memory.add", error, undefined, true), { error: saveWords });
+				assert.deepEqual(deviceRequestRefusal("github.merge", error, false, true), { error: saveWords }, "no GitHub write started");
+				assert.deepEqual(deviceRequestRefusal("github.merge", error, true, true), { error: GITHUB_TROUBLE.unknownWrite }, "a GitHub write may have started");
+			}
+			assert.deepEqual(deviceRequestRefusal("search", new Error("That conversation is not open"), undefined, false), { error: "That conversation is not open" });
+		});
+		await checkDeviceCase(failures, "a store's read that fails as its request is cancelled is told in fixed words, its diagnostic kept on the Mac, while the cancellation itself keeps its own error", async () => {
+			const cancelling = new AbortController();
+			cancelling.abort();
+			const cancelled = { ...context, abortSignal: cancelling.signal };
+			const query = { scope: { kind: "session" }, at: "current" } as const;
+			const broken = await openStore("cancelled");
+			broken.breakReads();
+			const genuine = await caught(broken.storage.scanDocuments(query, 1, undefined, cancelled));
+			assert.ok(genuine instanceof Error && genuine.message === broken.diagnostic, "the store's own error is rethrown as it was");
+			assert.deepEqual(deviceRequestRefusal("search", genuine, undefined, false), { error: STORAGE_READ_FAILED });
+			assert.deepEqual(deviceRequestRefusal("memory.add", genuine, undefined, true), { error: saveWords });
+			assert.ok(readFileSync(engineLog, "utf8").includes(`storage: a read failed as it was cancelled: Error: ${broken.diagnostic}`), "engine.log keeps it");
+			// The cancellation itself, from the store, is rethrown as it is and told in its own words, with nothing logged.
+			const before = readFileSync(engineLog, "utf8");
+			const raw = await openNodeSqliteStorage(join(folder, "words-stopping.sqlite"));
+			raw.scanDocuments = async (_query, _limit, _cursor, given) => { throw given.abortSignal?.reason; };
+			const stopping = markStorageCommits(raw, log);
+			stores.push(stopping);
+			const cancellation = await caught(stopping.scanDocuments(query, 1, undefined, cancelled));
+			assert.equal(cancellation, cancelling.signal.reason);
+			assert.deepEqual(deviceRequestRefusal("search", cancellation, undefined, false), { error: (cancellation as Error).message });
+			assert.equal(readFileSync(engineLog, "utf8"), before, "nothing logged for a cancellation");
+		});
+	} finally {
+		serve(async () => assert.fail("no phone request reaches the read fixture's stores now"));
+		for (const store of stores) await store.close(context).catch(() => {});
 	}
 }
 
