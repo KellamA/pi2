@@ -46,7 +46,7 @@
 // device's table (`deviceMay`) before its handler runs, and logged (devices.ts).
 
 import { type ChildProcess, spawn } from "node:child_process";
-import type { Tx } from "@earendil-works/pi-durable";
+import { SessionFailed, type Tx } from "@earendil-works/pi-durable";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
@@ -122,7 +122,7 @@ import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
 import { type Params, repeated } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
-import { isStorageCommitFailure } from "./storagecommit.ts";
+import { isStorageCommitFailure, isStorageFailure } from "./storagecommit.ts";
 import { testSwitch } from "./testswitches.ts";
 import { publishedHandoffs, teamResultDetailsForDevice } from "./teamtool.ts";
 import { projectPagedTeamWakePart } from "./teamwakefordevice.ts";
@@ -1866,12 +1866,22 @@ function githubRequestRefusal(method: string, error: unknown, writeStarted: bool
 	return { error: kind === "refused" && change ? GITHUB_TROUBLE.changeRefused : kind === "refused" && list ? GITHUB_TROUBLE.listRefused : GITHUB_TROUBLE[kind] };
 }
 
-/** The one refusal used for a device handler's reply, mailbox receipt and log. */
-export function deviceRequestRefusal(method: string, error: unknown, writeStarted: boolean | undefined): ReturnType<typeof refusal> {
+/**
+ * The one refusal used for a device handler's reply, mailbox receipt and log. `change`: the request is one the devices'
+ * log records, a change, not 4.2's Reading row.
+ */
+export function deviceRequestRefusal(method: string, error: unknown, writeStarted: boolean | undefined, change: boolean): ReturnType<typeof refusal> {
 	// A local save may have failed after GitHub took the change; do not invite a repeat in that case.
 	const github = githubRequestRefusal(method, error, writeStarted);
 	if (github !== undefined) return github;
 	if (isStorageCommitFailure(error)) return { error: STORAGE_COMMIT_FAILED };
+	// A change whose read failed, or that met the Session failed since, was not saved either (#1254). The store logged its
+	// own failure; which request met it is said here. A Reading row's request keeps its words until a sentence for it
+	// is chosen.
+	if (change && isStorageFailure(error)) {
+		if (error instanceof SessionFailed) log("remote: a device's request met the Mac's failed store:", method, error.cause instanceof Error ? error.cause.message : error.cause);
+		return { error: STORAGE_COMMIT_FAILED };
+	}
 	return method === "github.show" ? githubShowRefusal(error) : refusal(error);
 }
 
@@ -2282,7 +2292,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			faultAfterAnswer(device.id, path, method, error);
 			return "done";
 		}
-		const refused = deviceRequestRefusal(method, error, writeAttempt?.started);
+		const refused = deviceRequestRefusal(method, error, writeAttempt?.started, logged || widens);
 		if (tellMe) pushes?.answerNotWanted(device.id, conversation);
 		if (logged || widens) await writeLog("failed", refused.error);
 		answerOnce(refused);

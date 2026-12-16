@@ -1923,7 +1923,10 @@ export function shownToTheDevice(entry: DeviceLogEntry): boolean {
 	return entry.presence;
 }
 
-/** What a device is told when the storage commit for its request fails (#1496). */
+/**
+ * What a device is told when the storage commit for its request fails (#1496), and when a change of its met the store
+ * failing at a read, or failed since (#1254).
+ */
 export const STORAGE_COMMIT_FAILED = "Your Mac could not save this. Look on the Mac for why.";
 
 /** The fixed GitHub and Work reasons; their stored failures may expose one of these or the storage reason (#1445). */

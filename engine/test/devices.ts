@@ -4246,6 +4246,75 @@ class App extends EngineClient {
 	}
 }
 
+// #1254: a phone's change whose real SQLite read fails, on the live and the mailbox paths, and the changes after it, which
+// meet the store's failed Session. As with #1496's commit, the phone is told the fixed sentence in its answer, its receipt
+// and both views of its log, and the Mac keeps SQLite's own words in engine.log. A function of its own, called from
+// #1496's fixture below for its paired phone, to keep the module's top level small (#1638).
+type StoreReadFixture = {
+	folder: string;
+	engineLog: string;
+	log: (...parts: unknown[]) => void;
+	/** What the next phone request's stand-in handler does. */
+	serve: (handler: () => Promise<unknown>) => void;
+	ask: (method: string, params?: Record<string, unknown>) => Promise<any>;
+	leave: (method: string, params: Record<string, unknown>) => Promise<any>;
+	/** The devices' log as the Mac, devices.self and devices.selfLog show it. */
+	views: () => Promise<DeviceLogEntry[][]>;
+};
+async function storageReadRefusals(fixture: StoreReadFixture, failures: string[]): Promise<void> {
+	const { folder, engineLog, log, serve, ask, leave, views } = fixture;
+	const saveWords = "Your Mac could not save this. Look on the Mac for why.";
+	// Each store's read breaks just before it is made: `documents` is renamed to a name holding the store's path and
+	// dropped behind a view of it, so that SQLite's own error names the path, as a real failure can.
+	const openStore = async (name: string) => {
+		const file = join(folder, `read-${name}.sqlite`);
+		const harness = await Harness.open(markStorageCommits(await openNodeSqliteStorage(file), log), { registry: createRegistry(), models: createModels() }, context);
+		const gone = `${file} gone`;
+		const table = `"${gone.replaceAll("\"", "\"\"")}"`;
+		const breakReads = () => {
+			using db = new DatabaseSync(file, { enableForeignKeyConstraints: false });
+			db.exec(`ALTER TABLE documents RENAME TO ${table}; CREATE VIEW documents AS SELECT * FROM ${table}; DROP TABLE ${table}`);
+		};
+		// A change that reads before it writes, as a handler's commit does.
+		const change = () => harness.commit(async (tx) => { (await tx.doc(Devices)).macName = "not saved"; }, context);
+		return { harness, diagnostic: `no such table: main.${gone}`, breakReads, change };
+	};
+	const live = await openStore("live");
+	const mailbox = await openStore("mailbox");
+	try {
+		await checkDeviceCase(failures, "a phone's change whose SQLite read fails, and each change after it on the failed store, on either path, keeps only the fixed sentence in the answer, receipt and devices' log, and the SQLite diagnostic in engine.log", async () => {
+			serve(async () => { live.breakReads(); return live.change(); });
+			const first = await ask("memory.add", { projectId: "storage-read", text: "A note from the phone" });
+			serve(async () => { mailbox.breakReads(); return mailbox.change(); });
+			const firstLeft = await leave("needs.answer", { id: "storage-read", answer: { kind: "question", text: "An answer from the phone" } });
+			// Both stores' Sessions have failed: what comes next is pi-durable's SessionFailed, with SQLite's error as its cause.
+			serve(() => live.change());
+			const after = await ask("memory.edit", { projectId: "storage-read", index: 0, text: "An edit from the phone" });
+			serve(() => mailbox.change());
+			const afterLeft = await leave("needs.answer", { id: "storage-read-after", answer: { kind: "question", text: "Another answer" } });
+			assert.deepEqual([first.error, firstLeft.why, after.error, afterLeft.why], Array(4).fill(saveWords), "answers and receipts, at the read and after it");
+			const rows = (await views()).map((entries) => entries.filter((entry) => entry.outcome === "failed" &&
+				((entry.path === "relay" && entry.method.startsWith("memory.")) || (entry.path === "mailbox" && entry.method === "needs.answer"))));
+			for (const shown of rows) {
+				assert.deepEqual(shown.map((entry) => entry.why), Array(shown.length).fill(saveWords));
+				assert.deepEqual(shown.map((entry) => `${entry.method} ${entry.path}`).sort(), ["memory.add relay", "memory.edit relay", "needs.answer mailbox"]);
+				assert.equal(shown.reduce((sum, entry) => sum + (entry.count ?? 1), 0), 4, "the mailbox's two failures are one entry, counted twice");
+			}
+			const exposed = JSON.stringify([first, firstLeft, after, afterLeft, rows]);
+			for (const words of [folder, "no such table", "Session failed"]) assert.ok(!exposed.includes(words), `the phone is not shown ${words}`);
+			assert.doesNotMatch(exposed, /sqlite/i);
+			const kept = readFileSync(engineLog, "utf8");
+			for (const store of [live, mailbox]) assert.ok(kept.includes(`storage: a read failed: Error: ${store.diagnostic}`), "engine.log keeps SQLite's words and the store's path");
+			for (const [method, store] of [["memory.edit", live], ["needs.answer", mailbox]] as const) {
+				assert.ok(kept.includes(`remote: a device's request met the Mac's failed store: ${method} ${store.diagnostic}`), `engine.log says ${method} met the failed store, and why it failed`);
+			}
+		});
+	} finally {
+		serve(async () => assert.fail("no phone request reaches the read fixture's stores now"));
+		for (const store of [live, mailbox]) await store.harness.close(context).catch(() => {});
+	}
+}
+
 // #1496: the request's SQLite commit fails, not the nonce or log commit. Durable latches a failed store, so the
 // stand-in handlers write to a second real SQLite store and leave the devices' harness able to write and read the log.
 const storageRefusalFailures: string[] = [];
@@ -4309,6 +4378,7 @@ const storageRefusalFailures: string[] = [];
 		}) as typeof commit;
 	};
 	const cannotWrite = async () => { throw new Error("fixture: the devices log write failed"); };
+	let storeRead: () => Promise<unknown> = async () => assert.fail("no phone request reaches the read fixture's stores yet");
 	const starts: string[] = [];
 	const latch = () => {
 		let resolve!: () => void;
@@ -4346,6 +4416,9 @@ const storageRefusalFailures: string[] = [];
 			"conversation.older": conversationRequests["conversation.older"]!,
 			"github.attach": async () => failSave("session"),
 			"inbox.answer": async () => failSave("mailbox"),
+			"memory.add": () => storeRead(),
+			"memory.edit": () => storeRead(),
+			"needs.answer": () => storeRead(),
 			abort: async (params) => {
 				stops++;
 				const held = holdStop;
@@ -4401,6 +4474,15 @@ const storageRefusalFailures: string[] = [];
 				console.error(`not ok  ${what}`, error);
 			}
 		}
+		await storageReadRefusals({
+			folder, engineLog: path, log, ask, leave,
+			serve: (handler) => { storeRead = handler; },
+			views: async () => {
+				await flushDeviceLog();
+				const stored = (await deviceRequests["devices.log"]!({ device: phone.id }, mac) as { entries: DeviceLogEntry[] }).entries;
+				return [stored, (await ask("devices.self")).result.log, (await ask("devices.selfLog")).result.entries];
+			},
+		}, storageRefusalFailures);
 		const params = { id: "not open" };
 		assert.equal((await ask("abort", params)).error, engineWords);
 		assert.equal((await leave("abort", params)).why, engineWords);
@@ -4410,7 +4492,7 @@ const storageRefusalFailures: string[] = [];
 		step("an ordinary engine refusal from inside a commit's edit keeps its own words in the reply, receipt and both phone log views");
 		await assert.rejects(failSave("mac"), (error: Error) => {
 			assert.equal(error.message, diagnostic("mac"), "the same commit's error reaching the Mac keeps the original words");
-			assert.deepEqual(deviceRequestRefusal("github.sendBack", error, true), {
+			assert.deepEqual(deviceRequestRefusal("github.sendBack", error, true, true), {
 				error: "pi² could not tell whether GitHub took this change. Look at the repository before trying again.",
 			});
 			return true;
