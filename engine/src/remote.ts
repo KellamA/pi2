@@ -2062,10 +2062,15 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const answer = tooLong === null ? deviceMay(method, params as Params, gate) : "no";
 	// The log's own names (a pairing, an offer of a Face ID key) are the engine's to write: a device's are "unknown" (#786).
 	const requestSummary = summarize(requestLogged(method), tooLong !== null);
-	const record = (outcome: "done" | "refused" | "failed", why?: string, presence = true) =>
-		void logDevice({ device: deviceId, path, method: requestLogged(method), summary: requestSummary, presence, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
+	const record = (outcome: "done" | "refused" | "failed", why?: string, presence = true, readFailed = false) =>
+		void logDevice({ device: deviceId, path, method: requestLogged(method), summary: requestSummary, presence, outcome, ...(why === undefined ? {} : { why }), ...(readFailed ? { readFailed } : {}) }).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
+	// The target's lookup (`deviceSideChatRefusal`), which reads a submission's record to find its owner, met the Mac's
+	// failed store (#1254): nothing was dispatched, and the request is told, and logged if the log records it, in the
+	// words its handler's own failure would get (`deviceRequestRefusal`), never left to fail the line in DEVICE_LINE_FAILED's.
+	// Any other fault of the lookup is still the line's, thrown as it was. The device's standing is checked first.
+	const lookupRefusal = (error: unknown, logged: boolean) => deviceRequestRefusal(method, error, undefined, logged).error;
 	if (tooLong !== null) {
 		answerOnce({ error: tooLong });
 		record("refused", tooLong);
@@ -2100,9 +2105,23 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	if (refuseGone()) return "refused";
 	// A side chat the device cannot reach looks absent on both paths and in the device's log.
 	let withdrawnFrom: number | undefined;
-	const unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null,
-		method === "withdraw" ? (id) => { withdrawnFrom = id; } : undefined);
+	let unavailable: string | undefined;
+	let lookupFailed: { error: unknown } | undefined;
+	try {
+		unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null,
+			method === "withdraw" ? (id) => { withdrawnFrom = id; } : undefined);
+	} catch (error) {
+		if (!isStorageFailure(error)) throw error;
+		lookupFailed = { error };
+	}
 	if (refuseGone()) return "refused";
+	if (lookupFailed !== undefined) {
+		const logged = deviceLogged(method, params as Params) || answer === "face";
+		const why = lookupRefusal(lookupFailed.error, logged);
+		answerOnce({ error: why });
+		if (logged) record("failed", why, true, why === STORAGE_READ_FAILED);
+		return "failed";
+	}
 	if (unavailable !== undefined || answer === "no") {
 		const why = unavailable ?? ONLY_ON_THE_MAC;
 		answerOnce({ error: why });
@@ -2179,16 +2198,28 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		(path !== "mailbox" && !sessions.has(client.device!.session)) ? OPEN_WITH_FACE_ID : null);
 	if (turn !== undefined || keptStop) {
 		// A queued request or an intent write yielded: recheck the originating transport and admission.
-		const target = stillHere() === null ? await deviceSideChatRefusal(method, params, path, () => stillHere() === null) : undefined;
-		const why = stillHere() ?? target ??
+		let target: string | undefined;
+		let lookupFailed: { error: unknown } | undefined;
+		if (stillHere() === null) {
+			try {
+				target = await deviceSideChatRefusal(method, params, path, () => stillHere() === null);
+			} catch (error) {
+				if (!isStorageFailure(error)) throw error;
+				lookupFailed = { error };
+			}
+		}
+		const gone = stillHere();
+		const failed = gone === null && lookupFailed !== undefined ? lookupRefusal(lookupFailed.error, logged || widens) : undefined;
+		const why = gone ?? failed ?? target ??
 			(deviceMay(method, params, gate) !== answer ? (allowsHiddenApproval(method, params, gate) ? hiddenFromThePhone(method, params) : ONLY_ON_THE_MAC) : null) ??
 			(deviceListRefused(method, params) ? unknownListWords(params.list) : undefined);
 		if (why !== undefined) {
 			refundReset?.();
-			if (intent === undefined) record("refused", why);
-			else await completeWidening(intent, "refused", { summary: requestSummary }, why).catch(logFailed);
+			const outcome = failed === undefined ? "refused" : "failed";
+			if (intent === undefined) record(outcome, why, true, failed === STORAGE_READ_FAILED);
+			else await completeWidening(intent, outcome, { summary: requestSummary }, why).catch(logFailed);
 			answerOnce({ error: why });
-			return "refused";
+			return outcome;
 		}
 		sideChat = isOpenSideChatId(params.id) && deviceSideChatAllowed(method, params, path);
 	}
