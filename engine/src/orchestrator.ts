@@ -732,7 +732,8 @@ export async function summaryState(tx: Tx, conversationId: number): Promise<stri
 const storedOrdinaryNeedKinds = new Set<unknown>(["question", "decision", "reach", "rule", "limit"] satisfies StoredNeed["kind"][]);
 
 /** Dormant internal evidence only, uncut. A missing Needs singleton is empty only with proved standing; a failed
- * reader or store proof is unknown. Neither the answer policy, registered cards nor the Inbox can add a row. */
+ * reader or store proof is unknown, and so are in-scope rows that are all malformed or ambiguous. Neither the answer
+ * policy, registered cards nor the Inbox can add a row. */
 export async function teamOrdinaryNeedsIn(
 	tx: Tx, conversationId: number, watcherProofIn?: TeamWatcherProofIn,
 ): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
@@ -760,21 +761,31 @@ async function storedOrdinaryNeedRowsIn(tx: Tx, scope: OrdinaryNeedScope): Promi
 	}
 	const rows: TeamOrdinaryNeedEvidence[] = [];
 	const visible = new Map<number, boolean>();
+	let rejected = false;
 	for (const [id, value] of Object.entries(items)) {
+		// Scope first, from the row's own project, ordinary kind and conversation: a row that cannot be placed in this
+		// receiver's scope, a card among them, is hidden and can neither be shown nor make the part unknown.
 		const row = stateRecord(value);
-		if (row === undefined || row.id !== id || names.get(id) !== 1 || row.projectId !== scope.projectId) continue;
-		const number = Number(id.slice(1));
-		if (!stateChatId(number) || id !== `n${number}`) continue;
+		if (row === undefined || row.projectId !== scope.projectId) continue;
 		const { kind, conversationId: chat, createdAt, callId } = row;
-		if (!isOrdinaryTeamNeedKind(kind) || !storedOrdinaryNeedKinds.has(kind) || !stateChatId(chat) || !stateTime(createdAt) ||
-			(callId !== null && (typeof callId !== "string" || callId.length === 0))) continue;
+		if (!isOrdinaryTeamNeedKind(kind) || !storedOrdinaryNeedKinds.has(kind) || !stateChatId(chat)) continue;
 		let canSee = visible.get(chat);
 		if (canSee === undefined) {
 			canSee = await scope.includes(chat);
 			visible.set(chat, canSee);
 		}
-		if (canSee) rows.push({ id, kind, conversation: chat, createdAt });
+		if (!canSee) continue;
+		const number = Number(id.slice(1));
+		if (row.id !== id || names.get(id) !== 1 || !stateChatId(number) || id !== `n${number}` || !stateTime(createdAt) ||
+			(callId !== null && (typeof callId !== "string" || callId.length === 0))) {
+			// An in-scope row we cannot read is never shown or counted, but it rules out a proved empty part.
+			rejected = true;
+			continue;
+		}
+		rows.push({ id, kind, conversation: chat, createdAt });
 	}
+	// As projectTeamNeeds: wholly rejected evidence is unknown, never none. Valid rows beside a rejected one still stand.
+	if (rows.length === 0 && rejected) return;
 	return rows;
 }
 
