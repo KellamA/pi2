@@ -46,7 +46,7 @@
 // device's table (`deviceMay`) before its handler runs, and logged (devices.ts).
 
 import { type ChildProcess, spawn } from "node:child_process";
-import type { Tx } from "@earendil-works/pi-durable";
+import { SessionFailed, type Tx } from "@earendil-works/pi-durable";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
@@ -82,7 +82,9 @@ import {
 	GITHUB_CHANGE_ROWS,
 	GITHUB_LIST_ROWS,
 	GITHUB_TROUBLE,
+	LOGGED_READINGS,
 	STORAGE_COMMIT_FAILED,
+	STORAGE_READ_FAILED,
 	helperReported,
 	helperWant,
 	relayHeard,
@@ -122,7 +124,7 @@ import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
 import { type Params, repeated } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
-import { isStorageCommitFailure } from "./storagecommit.ts";
+import { isStorageCommitFailure, isStorageFailure } from "./storagecommit.ts";
 import { testSwitch } from "./testswitches.ts";
 import { publishedHandoffs, teamResultDetailsForDevice } from "./teamtool.ts";
 import { projectPagedTeamWakePart } from "./teamwakefordevice.ts";
@@ -1866,12 +1868,24 @@ function githubRequestRefusal(method: string, error: unknown, writeStarted: bool
 	return { error: kind === "refused" && change ? GITHUB_TROUBLE.changeRefused : kind === "refused" && list ? GITHUB_TROUBLE.listRefused : GITHUB_TROUBLE[kind] };
 }
 
-/** The one refusal used for a device handler's reply, mailbox receipt and log. */
-export function deviceRequestRefusal(method: string, error: unknown, writeStarted: boolean | undefined): ReturnType<typeof refusal> {
+/**
+ * The one refusal used for a device handler's reply, mailbox receipt and log. `logged`: the request is one the devices'
+ * log records, or one that widens; of those, all but `LOGGED_READINGS` are changes, and the readings fail as 4.2's
+ * Reading row does (#1254).
+ */
+export function deviceRequestRefusal(method: string, error: unknown, writeStarted: boolean | undefined, logged: boolean): ReturnType<typeof refusal> {
+	const change = logged && !LOGGED_READINGS.has(method);
 	// A local save may have failed after GitHub took the change; do not invite a repeat in that case.
 	const github = githubRequestRefusal(method, error, writeStarted);
 	if (github !== undefined) return github;
-	if (isStorageCommitFailure(error)) return { error: STORAGE_COMMIT_FAILED };
+	if (change && isStorageCommitFailure(error)) return { error: STORAGE_COMMIT_FAILED };
+	// A change whose read failed, or that met the Session failed since, was not saved either (#1254); a reading that met
+	// the store failing, at a read, at a commit or since, is told so in words of its own, never SQLite's, which can name
+	// the Mac's path, or pi-durable's. The store logged its own failure; which request met it is said here.
+	if (isStorageFailure(error)) {
+		if (error instanceof SessionFailed) log("remote: a device's request met the Mac's failed store:", method, error.cause instanceof Error ? error.cause.message : error.cause);
+		return { error: change ? STORAGE_COMMIT_FAILED : STORAGE_READ_FAILED };
+	}
 	return method === "github.show" ? githubShowRefusal(error) : refusal(error);
 }
 
@@ -2226,9 +2240,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const follow = stopsFollow ? pushes?.followForLog(deviceId, params.activity) : undefined;
 	const logParams = stopsFollow ? { ...params, projectId: follow?.projectId } : params;
 	const words = logged ? describeDeviceAction(requestLogged(method), logParams, sideChat || method === "sideChat.open", withdrawnFrom, wakeTargetForLog) : { summary: requestSummary };
-	const writeLog = (outcome: "done" | "failed", why?: string) => {
+	const writeLog = (outcome: "done" | "failed", why?: string, readFailed = false) => {
 		const details = outcome === "done" && (follow?.stillLive() ?? true) ? words : { summary: requestSummary };
-		if (!widens) return logDevice({ device: deviceId, path, method, ...details, presence: true, outcome, why }).catch(logFailed);
+		if (!widens) return logDevice({ device: deviceId, path, method, ...details, presence: true, outcome, why, readFailed }).catch(logFailed);
 		if (intent === undefined) return; // A fault sending the answer doesn't complete the same intent twice.
 		const id = intent;
 		intent = undefined;
@@ -2282,9 +2296,10 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			faultAfterAnswer(device.id, path, method, error);
 			return "done";
 		}
-		const refused = deviceRequestRefusal(method, error, writeAttempt?.started);
+		const refused = deviceRequestRefusal(method, error, writeAttempt?.started, logged || widens);
 		if (tellMe) pushes?.answerNotWanted(device.id, conversation);
-		if (logged || widens) await writeLog("failed", refused.error);
+		// A logged reading that met the failed store keeps the reading's words in the log too (#1254); only from here.
+		if (logged || widens) await writeLog("failed", refused.error, refused.error === STORAGE_READ_FAILED && isStorageFailure(error));
 		answerOnce(refused);
 		return "failed";
 	}

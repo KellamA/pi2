@@ -18,6 +18,7 @@ import { recordWorkChange } from "./changes.ts";
 import { locate, rootOf } from "./look.ts";
 import { handOffWords, reportRun, stageReportRun } from "./reports.ts";
 import { conversationScratch, SCRATCH_VARIABLE } from "./scratch.ts";
+import { isStorageFailure } from "./storagecommit.ts";
 import { Agents, type Access, type AgentProfile, Library, type Meta, runsAs } from "./state.ts";
 import { addTeamNews, deviceSees, deviceSeesWorkListIn, listsOf, storedTeamIn, teamName, teamWorkOnNow, Teams, teamsEventIn, teamsOn, wireItemResolver, wireListsForDevice, type ItemResolver, type ListsForDevice, type WorkRef } from "./teams.ts";
 import type { TeamAssignArgs, TeamAssignDeps, TeamAssignment } from "./teamworkassign.ts";
@@ -1259,6 +1260,20 @@ function teamWorkParts(host: Host, engine: Engine) {
 
 const routed = (projectId: unknown, list: unknown) => teamRouting !== undefined && (teamOwned(list) || (typeof projectId === "string" && teamWorkOnNow(projectId)));
 
+/**
+ * The person's read of a team's GitHub list (`work.list`), which runs outside any commit: the site is checked again in a
+ * commit after it, whether it answered or failed, and a check that fails withholds the items and GitHub's own error.
+ * It fails as lost access, unless the reader is a paired device's session and the store itself failed under it (#1254):
+ * that error goes on as it was, as at the first check, so the phone is told the Reading row's words for a failed store by
+ * deviceRequestRefusal, not a changed permission. Any other connection is answered with a refusal's own message, so a
+ * store's error, whose SQLite words can name the Mac's path, would reach it as it is: it is told a changed permission, as
+ * before. Only the error itself is asked, never what it was caused by.
+ */
+export async function githubListRechecked<T>(read: () => Promise<T>, recheck: () => Promise<unknown>, device: boolean): Promise<T> {
+	try { return await read(); }
+	finally { await recheck().catch((error: unknown) => { throw device && isStorageFailure(error) ? error : new Error(PERMISSION_CHANGED); }); }
+}
+
 async function personWork(project: Project, action: WorkAction | "list", args: Record<string, unknown>, client?: Client) {
 	const { commit, siteIn, again, run } = teamRouting!;
 	const requested = args.list;
@@ -1276,10 +1291,7 @@ async function personWork(project: Project, action: WorkAction | "list", args: R
 			const show = await itemProjectionIn(tx);
 			return raw.flatMap((item) => show(item) ?? []);
 		});
-		else {
-			try { items = await githubListShim(githubWorkBackend).list(target, { states }); }
-			finally { await commit(check).catch(() => { throw new Error(PERMISSION_CHANGED); }); }
-		}
+		else items = await githubListRechecked(() => githubListShim(githubWorkBackend).list(target, { states }), () => commit(check), client?.device !== undefined);
 		return { items, readAt: onGithub ? github?.readAt(project) ?? null : null };
 	}
 	const id = action === "file" ? null : numberId(args.id);
