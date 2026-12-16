@@ -3038,9 +3038,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				if (admission.startsWith("rebase-")) source = source.replace('return { issues: [...issues.values()].sort(byNumber.issues),',
 					'await globalThis.afterIncrementalSnapshot(); return { issues: [...issues.values()].sort(byNumber.issues),');
 				return {format: "module-typescript", shortCircuit: true,
-					source: source + "\\nexport { write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall };"};
+					source: source + "\\nexport { write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall, callSiteOf, ledgerIn };"};
 			}});
-			const { github, readListing, readGithubList, resolveGithubListIn, reconcileGithubList, githubListNote, write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall } = await import(githubUrl);
+			const { github, Github, readListing, readGithubList, resolveGithubListIn, reconcileGithubList, githubListNote, write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall, callSiteOf, ledgerIn } = await import(githubUrl);
 			const assertSame = (a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error("replay did not share the admitted result"); };
 			const { Teams, teams } = await import(${JSON.stringify(import.meta.resolve("../src/teams.ts"))});
 			const { projects } = await import(${JSON.stringify(import.meta.resolve("../src/projects.ts"))});
@@ -3364,6 +3364,29 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 						out.push({ ...ran, ...(one.probe ? { staging: one.staging ?? null } : {}), ...(one.whole ? { wholeStaged: one.wholeStaged ?? null, wholeReceipt: whose(kept?.item) } : {}), seen, staged: await staged() - before,
 							receipt: kept === undefined ? null : { list: kept.list ?? null, listName: kept.listName ?? null, change: kept.change ?? null, notes: kept.item?.notes.length ?? null, ...(one.op === "classify" ? { tier: kept.item?.tier ?? null } : {}), ...(stated ? { state: kept.item?.state ?? null } : {}) } });
 					}
+					reply = JSON.stringify(out);
+				}
+				else if (admission === "claim-evidence" || admission === "claim-race") {
+					// Only fixture seeding writes. The helper gets a checked site and each case's separately committed ledger.
+					const before = (await harness.snapshot(Github, context)).lists[list].intents;
+					const set = intents => harness.commit(async tx => { (await tx.doc(Github)).lists[list].intents = intents; }, context);
+					const out = [];
+					try {
+						for (const one of args.cases) {
+							const expected = { site, call: keys.call, ...args.expected, ...one.expected };
+							const intents = { ...before, ...one.others };
+							if (one.record !== undefined) intents[keys.step("claim")] = { ...one.record, args: { site: callSiteOf(site), ...one.record.args } };
+							await set(intents);
+							out.push(await harness.commit(async tx => {
+								const ledger = await ledgerIn(tx, site);
+								if (admission === "claim-evidence") return checkedWrites.claimEvidence(one.issue, ledger, expected);
+								const race = checkedWrites.claimRace(one.read, ledger, expected);
+								if (race.kind === "unproven") return race;
+								if (race.kind === "own") return { kind: "own", url: race.claim.url };
+								return { kind: "rival", ...(race.kind === "defensive-rival" ? race.rival : race.winner) };
+							}, context));
+						}
+					} finally { await set(before); }
 					reply = JSON.stringify(out);
 				}
 				else if (admission === "closing-read") {
@@ -6209,6 +6232,167 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				else doc.lists![aList] = aLedger;
 			});
 			step("a checked reopen changes its status labels, then its state, each once a confirmed call, and nothing else");
+		}
+
+		{
+			// P4e1: snapshots of the same issue before and after its own claim is visible. No sending or race decision.
+			const seed = "checked-claim-evidence", id = intentId(seed, "claim"), call = hash(JSON.stringify([top, bList, seed]));
+			const by = { kind: "agent" as const, agentId: "worker-b", conversationId: 92 };
+			const holder = { agentId: by.agentId, conversationId: by.conversationId };
+			const url = `https://github.com/${bName}/issues/7`, commentUrl = (n: number) => `${url}#issuecomment-${n}`;
+			const body = `Taken by Worker, in conversation 92.\n\n<!-- pi2:${id} -->`;
+			const mine = { body, url: commentUrl(13771), createdAt: "2026-01-01T00:01:00Z" };
+			const clone = { ...mine, url: commentUrl(13772) };
+			const otherId = intentId("other-checked-claim", "claim"), other = { ...mine, url: commentUrl(13773), body: body.replace(id, otherId) };
+			const record: Intent = { id, action: "issue.comment", args: { call, number: 7, by, action: "take", role: "take", holder, body },
+				at: 1, state: "done", result: { url: mine.url }, origin: bOrigin, dispatchEligible: true };
+			const noAddress = { ...record, result: undefined }, changed = (args: object): Intent => ({ ...record, args: { ...record.args, ...args } });
+			const sameHolderOther = { [otherId]: { ...record, id: otherId, args: { ...record.args, call: "another call", body: other.body }, result: { url: other.url } } };
+			const issue = (...comments: typeof mine[]) => ({ number: 7, title: "B", state: "OPEN", url, comments });
+			const expected = { by, number: 7, action: "take" };
+			const lacking = (why: "record" | "comment") => ({ kind: "unproven", why });
+			const own = (index: number, address = mine.url) => ({ kind: "own", index, url: address });
+			const assigned = { ...mine, body: `Taken by Worker, assigned by the person.\n\n<!-- pi2:${id} -->` };
+			const assignBy = { kind: "person" as const };
+			const assignment = changed({ by: assignBy, action: "assign", body: assigned.body, holder: { ...holder, conversationId: null } });
+			const bothMarkers = `<!-- pi2:${otherId} -->\n${body}`;
+			const competingProof = { [otherId]: { ...sameHolderOther[otherId], result: { url: mine.url } } };
+			const cases = [
+				["returned address not in the issue", { issue: issue(), record }, lacking("comment")],
+				["same-holder take of another call", { issue: issue(other), record, others: sameHolderOther }, lacking("comment")],
+				["a copy at another address", { issue: issue(clone), record }, lacking("comment")],
+				["the recorded address without its marker", { issue: issue({ ...mine, body: body.split("\n")[0]! }), record }, lacking("comment")],
+				["an edit keeping the marker", { issue: issue({ ...mine, body: body.replace("Worker", "Another") }), record }, lacking("comment")],
+				["the exact comment is back, after the other claim and the copy", { issue: issue(other, clone, mine), record, others: sameHolderOther }, own(2)],
+				["shared address proof survives a rename", { issue: issue(mine), record: { ...record, result: { url: mine.url.replace(bName, "example/old") } } }, own(0)],
+				["two normalized exact copies without a recorded address", { issue: issue(mine, { ...clone, body: body.replaceAll("\n", "\r\n") }), record: noAddress }, lacking("comment")],
+				["an edit without a recorded address", { issue: issue({ ...mine, body: body.replace("Worker", "Another") }), record: noAddress }, lacking("comment")],
+				["a unique exact normalized comment without an address on the record", { issue: issue({ ...mine, body: `\r\n${body.replaceAll("\n", "\r\n")}\r\n` }), record: { ...noAddress, state: "pending" } }, own(0)],
+				["two ledger intents prove the same addressed comment", { issue: issue({ ...mine, body: bothMarkers }), record: changed({ body: bothMarkers }), others: competingProof }, lacking("comment")],
+				["another intent's address proof cannot hide an exact copy from the fallback", { issue: issue({ ...mine, body: bothMarkers }, { ...clone, body: bothMarkers }),
+					record: { ...changed({ body: bothMarkers }), result: undefined }, others: competingProof }, lacking("comment")],
+				["missing record", { issue: issue(mine) }, lacking("record")],
+				["right repo and origin but wrong exact binding", { issue: issue(mine), record: changed({ site: "other binding" }) }, lacking("record")],
+				["wrong origin", { issue: issue(mine), record: { ...record, origin: { ...bOrigin, owner: "other" } } }, lacking("record")],
+				["wrong call", { issue: issue(mine), record: changed({ call: "another call" }) }, lacking("record")],
+				["wrong issue on the record", { issue: issue(mine), record: changed({ number: 8 }) }, lacking("record")],
+				["wrong issue in the read", { issue: { ...issue(mine), number: 8 }, record }, lacking("record")],
+				["wrong repository in the read", { issue: { ...issue(mine), url: url.replace(bName, aName) }, record }, lacking("record")],
+				["wrong conversation, even with the same agent and holder", { issue: issue(mine), record: changed({ by: { ...by, conversationId: 93 } }) }, lacking("record")],
+				["wrong role", { issue: issue(mine), record: changed({ role: "note" }) }, lacking("record")],
+				["the same role from an assignment is not a take", { issue: issue(mine), record: changed({ action: "assign" }) }, lacking("record")],
+				["the person's own assignment", { issue: issue(assigned), record: assignment, expected: { by: assignBy, action: "assign" } }, own(0)],
+				["only admitted, final guard not committed", { issue: issue(mine), record: { ...noAddress, state: "pending", dispatchEligible: false } }, lacking("record")],
+				["no positive dispatch fence", { issue: issue(mine), record: { ...record, dispatchEligible: undefined } }, lacking("record")],
+				["refused", { issue: issue(mine), record: { ...record, state: "failed" } }, lacking("record")],
+				["dispatch refused", { issue: issue(mine), record: { ...record, state: "unknown", dispatchRefused: true } }, lacking("record")],
+				["observation only", { issue: issue(mine), record: { ...record, observationOnly: true } }, lacking("record")],
+			] as const;
+			const before = await bEntry(), start = started();
+			const answers = JSON.parse(String(await writeResult("issue.comment", { expected, cases: cases.map(([, input]) => input) }, seed, "claim-evidence")));
+			assert.equal(answers.length, cases.length);
+			for (const [i, [name, , answer]] of cases.entries()) assert.deepEqual(answers[i], answer, name);
+			assert.equal(started(), start, "the claim evidence helper runs no gh commands");
+			assert.deepEqual(await bEntry(), before, "the committed ledger is unchanged outside fixture seeding");
+			step("a checked take or assignment proves only its own exact comment, never a returned address alone, a copy, another claim or an admission");
+		}
+
+		{
+			// P4e2: only these fixtures attest completeness and order. The helper does not fetch or infer them.
+			const seed = "checked-claim-race", id = intentId(seed, "claim"), call = hash(JSON.stringify([top, bList, seed]));
+			const url = `https://github.com/${bName}/issues/7`, number = 7;
+			const holder = { agentId: "worker-b", conversationId: 92 }, by = { kind: "agent", ...holder };
+			const person = { kind: "person" }, prepared = { ...holder, conversationId: null }, startedHolder = { ...holder, conversationId: 95 };
+			const rivalHolder = { agentId: "worker-c", conversationId: 93 }, cloneHolder = { agentId: "worker-x", conversationId: 94 };
+			const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+			const comment = (key: string, n: number, minute: number, words = "Taken by a worker.") =>
+				({ url: `${url}#issuecomment-${n}`, body: `${words}\n\n<!-- pi2:${key} -->`, createdAt: at(minute) });
+			const mine = comment(id, 13800, 11), copyMine = { ...mine, url: `${url}#issuecomment-13801`, createdAt: at(12) };
+			const xId = intentId("checked-race-X", "claim"), cId = intentId("checked-race-C", "claim");
+			const x = comment(xId, 13802, 0), copyX = { ...x, url: `${url}#issuecomment-13803`, createdAt: at(1) };
+			const c = comment(cId, 13804, 5), later = comment(cId, 13805, 22);
+			const releaseId = intentId("checked-race-release", "release"), doneId = intentId("checked-race-done", "done");
+			const release = comment(releaseId, 13806, 12, "Released: stopped."), done = comment(doneId, 13807, 13, "**Done.**");
+			const issue = (...comments: (typeof mine)[]) => ({ number, state: "OPEN", url, comments });
+			const read = (...comments: (typeof mine)[]) => ({ kind: "complete-ordered", issue: issue(...comments) });
+			const record = (id: string, row: typeof mine, holder: { agentId: string; conversationId: number | null }, args: object = {}): Intent =>
+				({ id, action: "issue.comment", args: { call, number, by, action: "take", role: "take", holder, seen: [], body: row.body, ...args },
+					at: Date.parse(row.createdAt), state: "done", result: { url: row.url }, dispatchEligible: true, origin: bOrigin });
+			const ownRecord = record(id, mine, holder), unaddressed = { ...ownRecord, result: undefined };
+			const xRecord = { ...record(xId, x, cloneHolder), result: undefined, state: "pending" as const };
+			const cRecord = record(cId, c, rivalHolder, { seen: [x.url, copyX.url] });
+			const laterRecord = record(cId, later, rivalHolder, { seen: [mine.url] });
+			const assigned = comment(id, 13800, 11, "Taken by a worker, assigned by the person.");
+			const assignment = (holder: typeof prepared | typeof startedHolder) => record(id, assigned, holder, { by: person, action: "assign" });
+			const assigning = { by: person, action: "assign" };
+			const unproven = { kind: "unproven" }, own = { kind: "own", url: mine.url };
+			const rival = (row: typeof mine, holder: { agentId: string; conversationId: number | null }) => ({ kind: "rival", url: row.url, holder });
+			const seen = [x.url, copyX.url];
+			const cases = [
+				["exact claim still holds", { read: read(mine), record: ownRecord }, own],
+				["unique exact unaddressed claim", { read: read(mine), record: { ...unaddressed, state: "pending" } }, own],
+				["no synthetic own in the ordinary race", { read: read(c), record: unaddressed, others: { [cId]: cRecord } }, unproven],
+				["no synthetic own in the defensive race", { read: read(x, copyX), record: unaddressed, others: { [xId]: xRecord } }, unproven],
+				["two unaddressed exact copies cannot supply own", { read: read(c, mine, copyMine), record: unaddressed, others: { [cId]: cRecord } }, unproven],
+				["addressed own does not become ambiguous from a copy", { read: read(mine, copyMine), record: ownRecord }, own],
+				["an earlier ordinary rival wins", { read: read(c, mine), record: ownRecord, others: { [cId]: cRecord } }, rival(c, rivalHolder)],
+				["three-way X/C/A: weighing X could clear C, but ordinary C wins first", { read: read(x, copyX, c, assigned),
+					record: record(id, assigned, prepared, { ...assigning, seen }), expected: { ...assigning, holder: prepared, seen }, others: { [xId]: xRecord, [cId]: cRecord } }, rival(c, rivalHolder)],
+				["an earlier duplicated unaddressed rival may add a defensive loss", { read: read(x, copyX, mine), record: ownRecord, others: { [xId]: xRecord } }, rival(x, cloneHolder)],
+				["an ambiguous unknown claim cannot clear an ordinary rival", { read: read(x, copyX, c, mine), record: ownRecord,
+					others: { [xId]: { ...xRecord, state: "unknown" }, [cId]: cRecord } }, rival(c, rivalHolder)],
+				["an ambiguous unknown claim cannot supply a defensive rival or make us win", { read: read(x, copyX, mine), record: ownRecord,
+					others: { [xId]: { ...xRecord, state: "unknown" } } }, unproven],
+				["old defensive rival already seen, with URLs frozen at admission", { read: read(x, copyX, mine), record: record(id, mine, holder, { seen }), expected: { seen }, others: { [xId]: xRecord } }, own],
+				["a rewritten seen list cannot clear that rival", { read: read(x, copyX, mine), record: record(id, mine, holder, { seen }), others: { [xId]: xRecord } }, unproven],
+				["no reconstruction of missing seen", { read: read(mine), record: record(id, mine, holder, { seen: undefined }) }, unproven],
+				["a later take that gives way leaves the exact own standing", { read: read(mine, later), record: ownRecord, others: { [cId]: record(cId, later, rivalHolder) } }, own],
+				["a later take that wins is not the race rival", { read: read(mine, later), record: ownRecord, others: { [cId]: laterRecord } }, unproven],
+				["a later replacement by the same holder is not own", { read: read(mine, later), record: ownRecord, others: { [cId]: record(cId, later, holder) } }, unproven],
+				["a release ends own even with a previous rival", { read: read(c, mine, release), record: ownRecord,
+					others: { [cId]: cRecord, [releaseId]: record(releaseId, release, holder, { role: "release" }) } }, unproven],
+				["a later release of the rival cannot revive own", { read: read(c, mine, release), record: ownRecord,
+					others: { [cId]: cRecord, [releaseId]: record(releaseId, release, rivalHolder, { role: "release" }) } }, unproven],
+				["a later replacement by the rival holder cannot substitute for the original rival", { read: read(c, mine, comment(xId, 13809, 22)), record: ownRecord,
+					others: { [cId]: cRecord, [xId]: record(xId, comment(xId, 13809, 22), rivalHolder, { seen: [mine.url] }) } }, unproven],
+				["a later release of the defensive rival cannot revive own", { read: read(x, copyX, mine, release), record: ownRecord,
+					others: { [xId]: xRecord, [releaseId]: record(releaseId, release, cloneHolder, { role: "release" }) } }, unproven],
+				["copies of a release do not release", { read: read(mine, release, { ...release, url: `${url}#issuecomment-13808`, createdAt: at(13) }), record: ownRecord,
+					others: { [releaseId]: { ...record(releaseId, release, holder, { role: "release" }), result: undefined } } }, own],
+				["an open issue's later close comment ends own", { read: read(mine, done), record: ownRecord,
+					others: { [doneId]: record(doneId, done, holder, { role: "done" }) } }, unproven],
+				["copies of a close do not close", { read: read(mine, done, { ...done, url: `${url}#issuecomment-13810`, createdAt: at(14) }), record: ownRecord,
+					others: { [doneId]: { ...record(doneId, done, holder, { role: "done" }), result: undefined } } }, own],
+				["a closed issue cannot support even earlier rival evidence", { read: { ...read(), issue: { ...issue(c, mine), state: "CLOSED" } }, record: ownRecord,
+					others: { [cId]: cRecord } }, unproven],
+				["a prepared assignment pins null, not the lead's conversation", { read: read(assigned), record: assignment(prepared), expected: { ...assigning, holder: prepared } }, own],
+				["a prepared expectation cannot credit a started holder", { read: read(assigned), record: assignment(startedHolder), expected: { ...assigning, holder: prepared } }, unproven],
+				["a started expectation cannot credit a prepared holder", { read: read(assigned), record: assignment(prepared), expected: { ...assigning, holder: startedHolder } }, unproven],
+				["a started holder matches only that exact conversation", { read: read(assigned), record: assignment(startedHolder), expected: { ...assigning, holder: startedHolder } }, own],
+				["assignment's target agent is pinned independently", { read: read(assigned), record: assignment(prepared), expected: { ...assigning, holder: { ...prepared, agentId: "other" } } }, unproven],
+				["a take's holder must be its actor", { read: read(mine), record: record(id, mine, rivalHolder), expected: { holder: rivalHolder } }, unproven],
+				["invalid holder", { read: read(mine), record: record(id, mine, { ...holder, conversationId: -1 }) }, unproven],
+				["a refused dispatch cannot count", { read: read(mine), record: { ...ownRecord, dispatchRefused: true } }, unproven],
+				["an unknown own record does not count, even addressed", { read: read(mine), record: { ...ownRecord, state: "unknown" } }, unproven],
+				["an unknown competing claim cannot be credited or ignored", { read: read(c, mine), record: ownRecord, others: { [cId]: { ...cRecord, state: "unknown" } } }, unproven],
+				["a raw issue view does not attest completeness", { read: issue(mine), record: ownRecord }, unproven],
+				["explicit incomplete evidence", { read: { kind: "incomplete", issue: issue(mine) }, record: ownRecord }, unproven],
+				["even an attestation needs comment rows", { read: { kind: "complete-ordered", issue: { ...issue(), comments: null } }, record: ownRecord }, unproven],
+				["a duplicate address is not two comments", { read: read(mine, { ...later, url: mine.url }), record: ownRecord }, unproven],
+				["out of order is never silently sorted", { read: read(mine, c), record: ownRecord, others: { [cId]: cRecord } }, unproven],
+				["ties cannot arbitrate even in an attested page", { read: read({ ...c, createdAt: mine.createdAt }, mine), record: ownRecord,
+					others: { [cId]: cRecord } }, unproven],
+				["a tie anywhere, even between unrelated comments after ours, is unproved", { read: read(mine, release, { ...done, createdAt: release.createdAt }), record: ownRecord }, unproven],
+				["unusable time cannot prove the ten-minute rule", { read: read({ ...mine, createdAt: "unknown" }), record: ownRecord }, unproven],
+				["a rolled-over date cannot prove order", { read: read({ ...mine, createdAt: "2026-02-29T00:01:00Z" }), record: ownRecord }, unproven],
+			] as const;
+			const before = await bEntry(), start = started(), expected = { number, by, action: "take", holder, seen: [] };
+			const answers = JSON.parse(String(await writeResult("issue.comment", { expected, cases: cases.map(([, input]) => input) }, seed, "claim-race")));
+			assert.equal(answers.length, cases.length);
+			for (const [i, [name, , answer]] of cases.entries()) assert.deepEqual(answers[i], answer, name);
+			assert.equal(started(), start, "arbitration runs no gh commands");
+			assert.deepEqual(await bEntry(), before, "the committed ledger is unchanged outside fixture seeding");
+			step("a checked claim arbitrates only complete ordered evidence for its exact claim, with ordinary rivals ahead of defensive copies and no new rival from a later change");
 		}
 
 		{
