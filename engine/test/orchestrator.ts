@@ -1592,6 +1592,41 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 			await tx.appendEntry(id, { kind: resultKind, data: observed! });
 			if (!discard) return;
 
+			// An injected classifier answers only watcher or not. It never decides that a chat, a version or a side chat is
+			// a lead's conversation: the placement receiver refuses those before any classifier or existence probe.
+			let classified = 0;
+			const injected = async () => { classified++; return "non-watcher" as const; };
+			const evidence = { conversationExists: proof.conversationExists, watcherProofIn: injected };
+			const readers = {
+				identity: () => teamWorkingPlacementIdentityIn(tx, Number(id), proof, injected),
+				reports: () => teamReportsIn(tx, Number(id), evidence),
+				work: () => teamWorkIn(tx, Number(id), evidence),
+				handoffs: () => teamHandoffsIn(tx, Number(id), undefined, evidence),
+				under: () => teamUnderIn(tx, Number(id), { watcherProofIn: injected }, { conversationExists: proof.conversationExists }),
+			};
+			for (const [name, reader] of Object.entries(readers)) {
+				const before = classified;
+				await reader();
+				assert.ok(classified > before, `${name}: the injected non-watcher reaches the ordinary lead`);
+			}
+			assert.deepEqual(await readers.identity(), expected, "the injected non-watcher is otherwise taken as the live lead");
+			const forget = () => { exists.splice(0); runs.splice(0); tasks.splice(0); };
+			forget();
+			classified = 0;
+			const receiverMeta: Partial<Meta> = (await tx.doc(Library)).conversations[Number(id)]!;
+			const kinds: Partial<Meta>[] = [{ chat: true }, { version: true }, { sideChat: { projectId } },
+				{ chat: false as never }, { version: null as never }, { sideChat: null as never }];
+			for (const kind of kinds) {
+				Object.assign(receiverMeta, kind);
+				for (const [name, reader] of Object.entries(readers)) {
+					assert.equal(await reader(), undefined, `${name}: ${JSON.stringify(kind)} is never a live lead`);
+				}
+				for (const key of Object.keys(kind) as (keyof Meta)[]) delete receiverMeta[key];
+			}
+			assert.deepEqual([classified, exists, runs, tasks], [0, [], [], []], "refused before any classifier or existence probe");
+			assert.deepEqual(await readers.identity(), expected, "the restored lead reads as before");
+			forget();
+
 			replace(tx, { ...task!, abortRequested: true });
 			const overlap = expected.workers.map((row) => row.conversation === Number(linked) || row.conversation === Number(wrong)
 				? { ...row, evidence: "unknown" } : row);

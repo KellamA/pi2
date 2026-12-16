@@ -1225,7 +1225,13 @@ async function teamStatePlacementReceiverIn(tx: Tx, conversationId: number, plac
 	const standing = await wakeTargetIn(tx, conversationId);
 	if (standing.kind !== "lead" || standing.target.conversationId !== conversationId) return;
 	const { projectId, team, lead } = standing.target;
-	if (team === projectId || await placement.conversationExists(conversationId as unknown as ConversationId) !== true) return;
+	if (team === projectId) return;
+	// Wake standing does not look at the conversation's kind, and an injected classifier is trusted only for watcher
+	// or not. Refuse any chat, version or side chat marker, damaged ones too, before probing existence or classifying.
+	const { conversations } = await tx.doc(Library);
+	const meta = stateRecord(Object.hasOwn(conversations, conversationId) ? conversations[conversationId] : undefined);
+	if (meta === undefined || meta.chat !== undefined || meta.version !== undefined || meta.sideChat !== undefined) return;
+	if (await placement.conversationExists(conversationId as unknown as ConversationId) !== true) return;
 	const proof = await placement.watcherProofIn(tx, { projectId, teamId: team, lead, conversationId });
 	if (proof !== "watcher" && proof !== "non-watcher") return;
 	const { entry } = await storedProjectTeamsIn(tx, projectId);
