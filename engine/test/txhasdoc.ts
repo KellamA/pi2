@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { createSession, defineDoc, defineDocFamily, defineTask, StorageRequestError, type Session, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { createSession, defineDoc, defineDocFamily, defineTask, SessionFailed, StorageRequestError, type Session, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 // The class behind `Tx`, which the package does not export: its own declaration must carry `hasDoc` too.
 import type { Transaction } from "../node_modules/@earendil-works/pi-durable/dist/session/transaction.js";
@@ -69,6 +69,49 @@ async function stored(value: number) {
 	return token;
 }
 const valueOf = async (token: ReturnType<typeof singleton>) => (await session.snapshot(token, context))?.value;
+
+/**
+ * Commits `write`, held in Storage (`held`), then a commit whose `lookup` meets it admitted to the group and not yet
+ * published, and answers with what the lookup answered. Checks that the lookup was called while the earlier commit was
+ * held, and settled only once it was released, having read nothing from Storage before. Nothing is timed: the lookup
+ * says it was called through a gate of the test's own, and its settling records whether the release came first. The one
+ * macrotask between is no guess at a duration: every microtask runs before it, so a lookup that did not wait at the key's
+ * gate would have settled by then, or been counted reading Storage, which the guard calls synchronously.
+ */
+async function behindUnpublished<T>(what: string, write: (tx: Tx) => Promise<unknown>, lookup: (tx: Tx) => Promise<T>): Promise<T> {
+	const storedBefore = counts.stored;
+	let release!: () => void;
+	held = new Promise((resolve) => { release = resolve; });
+	const earlier = commit(write);
+	let called!: (found: number) => void;
+	const lookupCalled = new Promise<number>((resolve) => { called = resolve; });
+	let released = false;
+	let settledEarly: boolean | undefined;
+	const later = commit((tx) => {
+		const found = counts.found;
+		const answer = lookup(tx);
+		const settled = () => { settledEarly = !released; };
+		answer.then(settled, settled);
+		called(found);
+		return answer;
+	});
+	try {
+		const foundWhenCalled = await lookupCalled;
+		await turns(1);
+		assert.equal(counts.stored, storedBefore + 1, `the earlier commit is in Storage, held there (${what})`);
+		assert.equal(settledEarly, undefined, `the lookup, called, waits for the earlier commit's publication (${what})`);
+		assert.equal(counts.found, foundWhenCalled, `having read nothing from Storage (${what})`);
+	} finally {
+		// Released whatever the checks found, so that a failed one does not leave the Session's close waiting on it.
+		released = true;
+		release();
+		held = undefined;
+	}
+	await earlier;
+	const answer = await later;
+	assert.equal(settledEarly, false, `it settled once the earlier commit was released (${what})`);
+	return answer;
+}
 
 try {
 	// ---- A miss leaves the commit as it was
@@ -250,19 +293,7 @@ try {
 		["retired", (tx: Tx, token: ReturnType<typeof singleton>) => tx.retireDoc(token), false],
 	] as const) {
 		const token = what === "created" ? singleton() : await stored(2);
-		let release!: () => void;
-		held = new Promise((resolve) => { release = resolve; });
-		const earlier = commit((tx) => write(tx, token));
-		let started = false;
-		let answer: boolean | undefined;
-		const later = commit(async (tx) => { started = true; answer = await tx.hasDoc(token); return answer; });
-		await turns();
-		assert.equal(started, true, `the later commit runs while the earlier is stored (${what})`);
-		assert.equal(answer, undefined, `and its lookup waits for the earlier one's publication (${what})`);
-		release();
-		held = undefined;
-		await earlier;
-		assert.equal(await later, expected, `then sees it ${what}`);
+		assert.equal(await behindUnpublished(what, (tx) => write(tx, token), (tx) => tx.hasDoc(token)), expected, `then sees it ${what}`);
 	}
 	step("a lookup waits for an earlier commit of the group that writes the singleton, then sees it created or retired");
 
@@ -746,13 +777,22 @@ try {
 			const migrated = sameMigrations;
 			before = counted();
 			const besideBefore = besideValue;
+			// Storage lookups made by the reads of `token` alone, the write beside them left out.
+			let lookups = 0;
 			assert.deepEqual(await commit(async (tx) => {
+				let from = counts.found;
 				const seen = [await tx.sameVersionDoc(token), await tx.hasDoc(token)];
+				lookups += counts.found - from;
 				await writeBeside(tx);
+				from = counts.found;
 				seen.push(await tx.sameVersionDoc(token));
 				await assert.rejects(tx.existingDoc(token), refusal, "existingDoc() still refuses it");
+				lookups += counts.found - from;
 				return seen;
 			}), [undefined, true, undefined], `a miss, though present, and the commit goes on (${what}, ${temperature})`);
+			assert.equal(lookups, temperature === "warm" ? 0 : 4, temperature === "warm"
+				? `cached at another version: answered with no Storage lookup for it (${what})`
+				: `not cached: each of the four reads looked it up in Storage (${what})`);
 			assert.equal(sameMigrations, migrated, `nothing migrated (${what}, ${temperature})`);
 			assert.deepEqual([counts.minted, counts.stored], [before.minted + (besideBefore === 0 ? 1 : 0), before.stored + 1], `only the write beside it stored (${what}, ${temperature})`);
 			await reopen();
@@ -769,7 +809,7 @@ try {
 	await reopen();
 	assert.equal((await commit(async (tx) => (await tx.sameVersionDoc(older1))?.value)), 3, "the older one at its own, from SQLite");
 	assert.deepEqual([await inSqlite("older"), await inSqlite("newer")], [older, newer], "both as they were in SQLite");
-	step("sameVersionDoc: a singleton stored at an older or newer version, cold or cached, is undefined, unmigrated and unwritten, and the commit goes on");
+	step("sameVersionDoc: a singleton stored at an older or newer version, cold or cached, is undefined, unmigrated and unwritten, cached with no lookup, and the commit goes on");
 
 	// ---- A real rollback
 
@@ -850,17 +890,9 @@ try {
 	for (const [what, token, expected] of [["older", 1, undefined], ["its own", 2, 60]] as const) {
 		const kind = `gated-${token}`;
 		await storedAt(kind, 1, 6);
-		let release!: () => void;
-		held = new Promise((resolve) => { release = resolve; });
-		const earlier = commit(async (tx) => { await tx.doc(sameVersioned(kind, 2)); }); // migrates it to version 2
-		let answered = false;
-		const later = commit(async (tx) => { const draft = await tx.sameVersionDoc(sameVersioned(kind, token)); answered = true; return draft?.value; });
-		await turns();
-		assert.equal(answered, false, `the lookup waits for the earlier commit's publication (${what})`);
-		release();
-		held = undefined;
-		await earlier;
-		assert.equal(await later, expected, `then sees it at version 2 (${what})`);
+		assert.equal(await behindUnpublished(what,
+			(tx) => tx.doc(sameVersioned(kind, 2)), // migrates it to version 2
+			async (tx) => (await tx.sameVersionDoc(sameVersioned(kind, token)))?.value), expected, `then sees it at version 2 (${what})`);
 	}
 	step("sameVersionDoc waits for an earlier commit of the group, then answers by the version it published");
 
@@ -946,10 +978,18 @@ try {
 	await assert.rejects(failing, (error) => error === failure || (error as Error).cause === failure, "and the commit fails with it");
 	fault = undefined;
 	besideValue--;
+	// The same Session, before it is opened afresh: failed, it refuses what comes next, running and reading nothing.
+	const afterFailure = counted();
+	const failedWith = (error: unknown) => error instanceof SessionFailed && error.cause === failure;
+	let ran = false;
+	await assert.rejects(commit(async (tx) => { ran = true; return tx.sameVersionDoc(older1); }), failedWith, "the next commit is refused with SessionFailed");
+	await assert.rejects(session.snapshot(older1, context), failedWith, "and so is a read");
+	assert.equal(ran, false, "the next commit's callback never ran");
+	assert.deepEqual(counted(), afterFailure, "nothing was looked up, minted or stored");
 	await reopen();
 	assert.deepEqual([await inSqlite("older"), await inSqlite("beside")], [older, besideBefore], "nothing in SQLite changed");
 	assert.equal((await commit(async (tx) => (await tx.sameVersionDoc(older1))?.value)), 3, "read again on a Session opened afresh");
-	step("a Storage failure under sameVersionDoc fails its commit, writing nothing, and the file reads as before once opened afresh");
+	step("a Storage failure under sameVersionDoc fails its commit, writing nothing; the same Session refuses the next, and the file reads as before once opened afresh");
 } finally {
 	try { await session.close(context); }
 	finally { rmSync(home, { recursive: true, force: true }); }
