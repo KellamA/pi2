@@ -18,10 +18,12 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock } from "node:test";
 import { BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type ConversationId, createRegistry, defineDoc, defineTask, Harness, type HarnessSettings, InboxDoc, LiveDoc, ReadAfterWrite, type Tx } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, defineDoc, defineTask, Harness, type HarnessSettings, InboxDoc, LiveDoc, ReadAfterWrite, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import type { Transaction } from "../node_modules/@earendil-works/pi-durable/dist/session/transaction.js";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { claim, GONE, needs, Needs, needsIn, personOnlyStateCardsIn, type StoredNeed, withdrawNeed } from "../src/needs.ts";
@@ -2425,6 +2427,151 @@ await withWakeStore(async ({ commit, preview, read }) => {
 	}
 });
 step("live Inbox rows use committed SQLite scope and watcher evidence, then recheck wait identity after the last scope read");
+
+{
+	const context = BACKGROUND_CONTEXT;
+	const home = mkdtempSync(join(tmpdir(), "pi2-inbox-placement-"));
+	const inbox = new Inbox();
+	const pending: Promise<string>[] = [];
+	const ask = (item: InboxItem) => pending.push(inbox.ask(item, { memo: async () => assert.fail("no auto-allow") }, context, { personOnly: true }));
+	const secret = "DO NOT SHOW: task, question or command words";
+	const cid = (id: number) => id as unknown as ConversationId;
+	const fixture = defineTask({ name: "test.inbox-placement", version: 1, initial: () => ({ phase: "held" as const }),
+		phases: { held: async () => assert.fail("the fixture task is not registered") }, abort: async () => assert.fail("the fixture never runs") });
+	const task = (tx: Tx, chat: number) => tx.createTask(fixture, secret, { ownership: { kind: "conversation" }, conversationId: cid(chat), background: true });
+	const replaceTask = (tx: Tx, record: Parameters<Transaction["setTask"]>[0]) => (tx as Tx & Pick<Transaction, "setTask">).setTask(record);
+	const input = (text: string) => ({ type: "input" as const, content: text, requestId: text });
+	const kind = "test.live-inbox-status";
+	let harness: Harness | undefined;
+	let place: HarnessSettings["placeInput"];
+	try {
+		const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
+		const h = harness = await Harness.open(storage, {
+			registry: createRegistry(), models: createModels(), settings: { placeInput: async (...args) => place?.(...args) },
+		}, context);
+		const commit = <T>(fn: (tx: Tx) => Promise<T>) => h.commit(fn, context);
+		const { current, other, earlier, root, worker } = await commit(async (tx) => {
+			const ids = await projectIn(tx);
+			(await tx.doc(Teams)).preview = { on: true, at: 0 };
+			await teamIn(tx, ids);
+			await putTeam(tx, { ...otherTeamFixture(ids), above: team });
+			const agent = "test-inbox-placement-worker";
+			const { agents } = await tx.doc(Agents), { conversations } = await tx.doc(Library);
+			agents[agent] = { ...agents[lead]!, id: agent };
+			await putMember(tx, projectId, agent, team);
+			const worker = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[worker] = { ...conversations[ids.current]!, agentId: agent, parent: ids.current };
+			await pinTeamIn(tx, projectId, worker, { teamId: team });
+			return { ...ids, worker };
+		});
+		const [own, member, child, wrong, aborted, terminal, waitingToRun, unasked] = await commit(async (tx) => [
+			await task(tx, current), await task(tx, worker), await task(tx, other), await task(tx, root),
+			await task(tx, worker), await task(tx, worker), await task(tx, worker), await task(tx, worker),
+		] as const);
+		// Publish fixture task records independently of the real Inbox. Even a running task need not be asking.
+		await commit(async (tx) => {
+			const records = await Promise.all([own, member, child, wrong, aborted, terminal, unasked].map(async (id) => (await tx.task(id))!));
+			for (const record of records) {
+				if (record.id === terminal) replaceTask(tx, { ...record, memos: undefined, state: { status: "terminal", outcome: { status: "completed", result: null } } });
+				else replaceTask(tx, { ...record, state: { status: "running", checkpoint: { phase: "held" } },
+					...(record.id === aborted ? { abortRequested: true, abortReason: "restart" } : {}) });
+			}
+		});
+		const item = (id: number, conversationId: number, createdAt = 0, extra: Partial<InboxItem> = {}): InboxItem => ({
+			id: String(id), conversationId, createdAt, kind: "question", callId: secret, tool: "ask_user", arguments: { question: secret }, question: secret, ...extra,
+		});
+		const old = item(member, worker, 2, { kind: "approval", tool: "bash", arguments: { command: secret } });
+		ask(old);
+		ask(item(child, other, 1, { choices: [{ id: "choice", label: secret }] }));
+		ask(item(own, current, 3));
+		const missing = Number.MAX_SAFE_INTEGER as TaskId;
+		// Each is in scope; none is corroborated: another conversation's task, an abort, an end, a task not yet running, none.
+		for (const id of [wrong, aborted, terminal, waitingToRun, missing]) ask(item(id, worker));
+		const expected = [
+			{ id: String(child), conversation: other, kind: "decision", createdAt: 1 },
+			{ id: old.id, conversation: worker, kind: "approval", createdAt: 2 },
+			{ id: String(own), conversation: current, kind: "question", createdAt: 3 },
+		];
+		const conv = (await h.conversation(cid(current), context))!;
+		const queued = await commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, conv.id);
+			live.compactions = [{ taskId: "test-inbox-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+			const id = await conv.submit(tx, { ...input("queued live needs"), whenBusy: "steer" });
+			delete live.compactions;
+			return id;
+		});
+		const queue = async () => (await h.snapshot(InboxDoc, conv.id, context))?.items.map(({ id }) => id);
+		const entries = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items;
+		assert.deepEqual(await queue(), [queued]);
+		const before = await entries();
+		const rollback = new Error("discard live Inbox placement");
+		let discard = true, calls = 0, staged: TaskId | undefined;
+		place = async (tx, id, _now, placement) => {
+			assert.equal(id, current);
+			if (++calls !== 2) return;
+			// Harness has already placed the queued input's entry in this commit: no Session table read may answer.
+			await assert.rejects(tx.conversation(id), ReadAfterWrite);
+			await assert.rejects(tx.task(member), ReadAfterWrite);
+			assert.equal(await teamLiveInboxNeedsIn(tx, current, inbox, teamWatcherProofIn), undefined, "no table fallback");
+			const status = (receiver = current) => teamLiveInboxNeedsIn(tx, receiver, inbox, async (original, site) => {
+				assert.equal(original, tx, "watcher proof uses the original placement transaction");
+				return teamWatcherProofIn(original, site);
+			}, placement);
+
+			let replaced = false;
+			const readTask = storage.task.bind(storage);
+			// The published tasks can be cached; the last sample's miss goes to SQLite after the other facts reads.
+			const pointRead = discard ? mock.method(storage, "task", async (taskId: TaskId, ctx: Context) => {
+				const row = await readTask(taskId, ctx);
+				if (taskId === missing) {
+					replaced = inbox.answer(old.id, "done");
+					ask(old); // Same id and same item; a different in-memory attempt.
+				}
+				return row;
+			}) : undefined;
+			let rows;
+			try { rows = await status(); }
+			finally { pointRead?.mock.restore(); }
+			if (discard) assert.ok(replaced, "the last task's point read replaced the first wait");
+			assert.deepEqual(rows, discard ? [expected[0], expected[2]] : expected, "only corroborated attempts still waiting, with closed metadata");
+			await tx.appendEntry(id, { kind, data: rows! });
+			if (!discard) return;
+
+			assert.equal(await status(earlier), undefined, "an earlier lead is not a receiver");
+			staged = await task(tx, worker);
+			ask(item(staged, worker));
+			try {
+				assert.equal(await status(), undefined, "a staged task is unknown, not a miss or a partial list");
+				(await tx.doc(Agents)).agents[lead]!.mcpServers = ["test-outside-source"];
+				assert.deepEqual(await status(), expected.slice(2), "a real watcher only checks its own wait, not a worker with overlapping staging");
+			} finally { inbox.answer(String(staged), "done"); }
+			throw rollback;
+		};
+		const drain = () => conv.submit(input("drain queued live needs"), context);
+		await assert.rejects(drain(), rollback);
+		assert.equal(calls, 2);
+		assert.deepEqual(await entries(), before, "both placements rolled back");
+		assert.deepEqual(await queue(), [queued], "the earlier input remains queued");
+		assert.equal(await h.getTask(staged!, context), undefined, "the staged task rolled back");
+		const waits = inbox.waitingMetadata();
+		discard = false;
+		calls = 0;
+		await drain();
+		await conv.waitForIdle(context);
+		assert.equal(calls, 2);
+		assert.deepEqual((await entries()).filter((entry) => entry.kind === kind).map(({ data }) => data), [expected]);
+		assert.deepEqual(await queue(), []);
+		assert.ok(waits.every((wait) => inbox.stillWaiting(wait)), "the reads neither answer nor replace any wait");
+		assert.equal(await h.snapshot(Needs, context), undefined);
+		assert.equal(await h.snapshot(Wakeups, context), undefined);
+	} finally {
+		for (const { id } of inbox.waitingMetadata()) inbox.answer(id, "done");
+		await Promise.all(pending);
+		try { await harness?.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
+	}
+}
+step("queued SQLite placement corroborates real Inbox attempts with published task facts and rechecks them before rollback and retry");
 
 await withWakeStore(async ({ commit, preview, read, restart }) => {
 	const inbox = new Inbox();

@@ -32,7 +32,7 @@
 // `project` section's texts for a team. Where teams are on for no project (the preview off, or no team), none of it
 // adds a field, a line, a timer or a document: what is kept of leads here is read only from projects where teams are on.
 
-import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, type HarnessSettings, InboxDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unknownTeamWords } from "./devices.ts";
@@ -751,16 +751,17 @@ export async function teamOrdinaryNeedsIn(
 /** A wait's id is the decimal number of its tool task (`String(api.taskId)`); nothing else is a live row. */
 const liveWaitId = /^[1-9][0-9]*$/u;
 
-/** Dormant live evidence, apart from stored needs and placement. Call in a read-only transaction with
- * `teamWatcherProofIn` from watchers.ts. Missing standing or classification is unknown, not an empty Inbox. The rows
- * carry no words and give no authority to answer. */
+/** Dormant live evidence, apart from stored needs. Call in a read-only transaction, or at placement with the
+ * invocation's evidence, with `teamWatcherProofIn` from watchers.ts. Missing standing or classification is unknown,
+ * not an empty Inbox. At placement a published running task of the wait's conversation can corroborate an Inbox
+ * sample, never supply one. The rows carry no words and give no authority to answer. */
 export async function teamLiveInboxNeedsIn(
-	tx: Tx, conversationId: number, inbox: Inbox, watcherProofIn?: TeamWatcherProofIn,
+	tx: Tx, conversationId: number, inbox: Inbox, watcherProofIn?: TeamWatcherProofIn, placement?: TeamPlacementEvidence,
 ): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
 	try {
 		// Sample before the first await: a wait that begins during the scope read belongs to the next read.
 		const samples = inbox.waitingMetadata();
-		const scope = await ordinaryNeedScopeIn(tx, conversationId, watcherProofIn);
+		const scope = await ordinaryNeedScopeIn(tx, conversationId, watcherProofIn, placement);
 		if (scope === undefined) return;
 
 		const eligible: InboxWaitMetadata[] = [];
@@ -772,11 +773,21 @@ export async function teamLiveInboxNeedsIn(
 			let canSee = visible.get(conversation);
 			if (canSee === undefined) {
 				canSee = await scope.includes(conversation);
+				if (canSee === undefined) return; // Overlap at placement is unknown, not a partial or empty list.
 				visible.set(conversation, canSee);
 			}
-			if (canSee) eligible.push(sample);
+			// Scope first: a hidden wait's task is never looked up, so its staging cannot make the part unknown.
+			if (!canSee) continue;
+			if (placement !== undefined) {
+				const taskId = Number(id) as TaskId;
+				const facts = await placement.taskFacts(taskId);
+				if (facts === undefined) return; // Staging is unknown, unlike a published miss.
+				if (facts === null || facts.id !== taskId || facts.conversationId !== conversation ||
+					facts.abortRequested !== false || facts.status !== "running") continue;
+			}
+			eligible.push(sample);
 		}
-		// A later conversation's scope read can yield to a claim, cancellation or replacement of an earlier sample.
+		// A later scope or task read can yield to a claim, cancellation or replacement of an earlier sample.
 		// Check every original sample together after the last await, with no await between: a matching id proves nothing.
 		return eligible.filter((sample) => inbox.stillWaiting(sample))
 			.map(({ id, kind, conversation, createdAt }) => ({ id, kind, conversation, createdAt }))
@@ -1072,7 +1083,8 @@ export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<Tea
 }
 
 export type TeamReportRow = { conversation: number; at: number; outcome: NonNullable<Report["ended"]>["outcome"] };
-type TeamPlacementExistence = Pick<Parameters<NonNullable<HarnessSettings["placeInput"]>>[3], "conversationExists">;
+type TeamPlacementEvidence = Parameters<NonNullable<HarnessSettings["placeInput"]>>[3];
+type TeamPlacementExistence = Pick<TeamPlacementEvidence, "conversationExists">;
 type TeamStatePlacement = TeamPlacementExistence & {
 	/** Use the exact watcher classifier (`teamWatcherProofIn`), not the installed `isWatcher` predicate. */
 	watcherProofIn?: TeamWatcherProofIn;
