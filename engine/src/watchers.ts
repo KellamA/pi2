@@ -8,9 +8,10 @@ import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { wireReadOnlyApprovalCheck } from "./extensions.ts";
 import type { Feature } from "./features.ts";
 import { McpServers, type McpToolReceipt } from "./mcp.ts";
+import type { TeamWatcherProofIn } from "./orchestrator.ts";
 import { Projects, type Project } from "./projects.ts";
 import { copy } from "./reach.ts";
-import { Agents, type AgentProfile, Library, type Meta } from "./state.ts";
+import { Agents, type AgentProfile, Library, type Meta, runsAs } from "./state.ts";
 import { maskForDevice } from "./teamtool.ts";
 import {
 	aboveOf,
@@ -385,7 +386,7 @@ function* positions(facts: Pick<Facts, "doc" | "projects">): Generator<Position>
 	}
 }
 
-function leadIn(facts: Facts, { project, team }: Position): AgentProfile {
+function leadIn(facts: Pick<Facts, "agents">, { project, team }: Position): AgentProfile {
 	const agent = own(facts.agents, team?.lead ?? project.orchestratorId);
 	if (agent === undefined || agent.projectId !== project.id || agent.removedAt !== undefined) throw new Error(CHECK_FAILED);
 	return agent;
@@ -439,6 +440,99 @@ async function factsIn(tx: Tx, conversationId?: number, { createWakeups = true }
 	const agents = (await tx.doc(Agents)).agents as Record<string, AgentProfile>;
 	const wakes = (createWakeups || await tx.hasDoc(Wakeups)) ? Object.values((await tx.doc(Wakeups)).items) as WakeUp[] : [];
 	return { doc, projects, agents, wakes };
+}
+
+const chatId = (id: unknown): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+const teamIdShape = /^t-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/** Dormant state reader for receivers below the top. Missing standing or unreadable policy is not a negative. */
+export const teamWatcherProofIn: TeamWatcherProofIn = (tx, site) => watcherProofIn(tx, site, "non-top");
+
+/** Dormant proof for an exact top peer (teamId is projectId), not a fallback for the non-top readers. */
+export const topWatcherProofIn: TeamWatcherProofIn = (tx, site) => watcherProofIn(tx, site, "top");
+
+async function watcherProofIn(tx: Tx, { projectId, teamId, lead, conversationId }: Parameters<TeamWatcherProofIn>[1], kind: "top" | "non-top") {
+	const top = kind === "top";
+	try {
+		if (!chatId(conversationId) || !ref(projectId) || !ref(lead) || !ref(teamId) ||
+			(top ? teamId !== projectId : !teamIdShape.test(teamId)) ||
+			!await tx.hasDoc(Teams) || !await tx.hasDoc(Projects) || !await tx.hasDoc(Library) || !await tx.hasDoc(Agents)) return;
+		const doc = await tx.doc(Teams);
+		const { projects } = await tx.doc(Projects);
+		const { conversations } = await tx.doc(Library);
+		const { agents } = await tx.doc(Agents);
+		if (doc.preview?.on !== true || !plain(doc.projects) || !plain(projects) || !plain(conversations) || !plain(agents)) return;
+		const project = own(projects, projectId), entry = own(doc.projects, projectId);
+		if (!plain(project) || project.id !== projectId || project.archivedAt !== undefined || project.deletedAt !== undefined ||
+			!plain(entry) || !plain(entry.teams) || !plain(entry.members)) return;
+		let team: Team | undefined;
+		if (top) {
+			if (project.orchestratorId !== lead || project.conversation !== conversationId) return;
+		} else {
+			team = own(entry.teams, teamId);
+			if (own(entry.members, lead) !== teamId || !plain(team) || team.lead !== lead ||
+				team.conversation !== conversationId || team.removedAt !== undefined) return;
+		}
+
+		// Library and the stored lead binding are available even after the placement commit has staged table writes.
+		// A pin corroborates a binding, but proves none by itself. Retained lineage can contradict a live claim.
+		const meta = own(conversations, String(conversationId));
+		if (!plain(meta) || meta.projectId !== projectId || meta.parent !== undefined || meta.chat !== undefined ||
+			meta.version !== undefined || meta.sideChat !== undefined || meta.archivedAt !== undefined ||
+			(meta.archived !== undefined && meta.archived !== false) || (meta.deleted !== undefined && meta.deleted !== false) ||
+			(meta.projectAgentId !== undefined && meta.projectAgentId !== lead) ||
+			runsAs(meta, agents, (id) => id !== undefined && own(projects, id)?.deletedAt !== undefined) !== lead) return;
+		const agent = leadIn({ agents }, { project, team });
+		if (agent.id !== lead || (top && (!plain(agent) || (meta.agentId !== undefined && !ref(meta.agentId))))) return;
+		const noOtherLineage = (row: Project | Team, receiver: boolean) =>
+			(row.conversation === null || chatId(row.conversation)) && (receiver || row.conversation !== conversationId) &&
+			Array.isArray(row.earlier) && row.earlier.every(chatId) && !row.earlier.includes(conversationId);
+		for (const [id, row] of Object.entries(projects)) {
+			const receiver = top && id === projectId;
+			if (!plain(row) || row.id !== id || !ref(row.orchestratorId) || !noOtherLineage(row, receiver) ||
+				(!receiver && row.orchestratorId === lead && (id === projectId || row.deletedAt === undefined))) return;
+		}
+		const ids = new Set(Object.keys(projects));
+		const chat = String(conversationId);
+		for (const [owner, tree] of Object.entries(doc.projects)) {
+			if (!plain(tree) || !plain(tree.teams)) return;
+			// The top has neither a membership entry nor a pin. Carry-over can keep a second agent id in Library.
+			if (top && (!plain(tree.members) || Object.hasOwn(tree.members, lead) ||
+				(meta.agentId !== undefined && Object.hasOwn(tree.members, meta.agentId)))) return;
+			const pins = tree.conversationTeams;
+			const { frozenConversations: frozen } = tree as ProjectTeams & { frozenConversations?: unknown };
+			if ((pins !== undefined && (!plain(pins) || (Object.hasOwn(pins, chat) && (top || owner !== projectId || pins[chat] !== teamId)))) ||
+				(frozen !== undefined && (!plain(frozen) || Object.hasOwn(frozen, chat)))) return;
+			for (const [id, row] of Object.entries(tree.teams)) {
+				const receiver = !top && owner === projectId && id === teamId;
+				if (ids.has(id) || !plain(row) || row.id !== id || row.projectId !== owner || !ref(row.lead) || !noOtherLineage(row, receiver) ||
+					(!receiver && row.removedAt === undefined && row.lead === lead)) return;
+				if (row.outsideTextIn !== undefined && (!Array.isArray(row.outsideTextIn) || !row.outsideTextIn.every(chatId) ||
+					(!receiver && row.outsideTextIn.includes(conversationId)))) return;
+				ids.add(id);
+			}
+		}
+		if (!liveTeams(projectId, entry).some(({ id }) => top ? teamIdShape.test(id) : id === teamId)) return;
+
+		// The top has no Team row for marks. A retained team's mark for the top chat is a conflict, checked above.
+		// Validate evidence before asking the very same classifier used by the installed watcher policy. A malformed
+		// row can hide a source; a well-formed wake of an unregistered kind is not a source under that policy.
+		if (!serversOf(agent).every(ref) || (doc.ownData !== undefined && (!plain(doc.ownData) ||
+			!Object.values(doc.ownData).every((at) => Number.isSafeInteger(at) && at >= 0)))) return;
+		const wakes: WakeUp[] = [];
+		if (await tx.hasDoc(Wakeups)) {
+			const { items } = await tx.doc(Wakeups);
+			if (!plain(items)) return;
+			for (const [id, wake] of Object.entries(items)) {
+				if (!plain(wake) || wake.id !== id || !ref(wake.projectId) || !ref(wake.team) ||
+					typeof wake.on !== "boolean" || (wake.tell !== "fired" && wake.tell !== "found") || !ref(wake.kind)) return;
+				wakes.push(wake);
+			}
+		}
+		return whyOf(agent, team, projectId, doc, wakes).length > 0 ? "watcher" : "non-watcher";
+	} catch {
+		return undefined;
+	}
 }
 
 export type Proposal = {
@@ -604,6 +698,7 @@ export const watchers: Feature = (host, engine) => {
 		return agent === undefined ? CHECK_FAILED : topSourceRefusal(agent, (await tx.doc(Teams) as TeamsDoc).ownData, serverName);
 	};
 	wireWatcher(async (teamId, tx) => {
+		// This predicate is also a policy recheck; a lookup alone must not initialize any policy singleton.
 		if (tx !== undefined && (!await tx.hasDoc(Teams) || !await tx.hasDoc(Projects) || !await tx.hasDoc(Agents) ||
 			!(await storedProjectTeamsIn(tx, teamId)).preview)) return false;
 		// A lookup must not create Wakeups; a miss removes only the wake source from the standing check.

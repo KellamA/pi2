@@ -318,6 +318,22 @@ export type InboxItem = {
 	createdAt: number;
 };
 
+/** In-process evidence of a wait, not an Inbox item or a way to answer it. */
+export type InboxWaitMetadata = Readonly<{
+	id: string;
+	kind: "approval" | "question" | "decision";
+	createdAt: number;
+	conversation: number;
+}>;
+
+type InboxWait = {
+	item: InboxItem;
+	resolve: (answer: string) => void;
+	personOnly?: true;
+	attempt: symbol;
+	signal: AbortSignal | undefined;
+};
+
 /** The tool task remembers why its approval was skipped, even if it is interrupted by a restart. */
 export const ALLOWED_BY_EVERYTHING = "pi2.allowedByEverything";
 
@@ -326,7 +342,9 @@ export const ALLOWED_BY_EVERYTHING = "pi2.allowedByEverything";
  * Harness runs that code again, so the item reappears; nothing here needs to be stored.
  */
 export class Inbox {
-	readonly #waiting = new Map<string, { item: InboxItem; resolve: (answer: string) => void; personOnly?: true }>();
+	readonly #waiting = new Map<string, InboxWait>();
+	// Keep the proof off the sampled row, and do not let an old sample retain the waiting call.
+	readonly #sampledAttempts = new WeakMap<InboxWaitMetadata, symbol>();
 	readonly #personApprovals = new WeakSet<InboxItem>();
 	readonly #unasked: (conversationId: number) => Promise<boolean>;
 	onChange: () => void = () => {};
@@ -352,7 +370,10 @@ export class Inbox {
 		}
 		let resolve!: (answer: string) => void;
 		const answer = new Promise<string>((given) => (resolve = given));
-		this.#waiting.set(item.id, options?.personOnly === true ? { item, resolve, personOnly: true } : { item, resolve });
+		this.#waiting.set(item.id, {
+			item, resolve, attempt: Symbol(), signal: context.abortSignal,
+			...(options?.personOnly === true ? { personOnly: true } : {}),
+		});
 		this.onChange();
 		try {
 			return await awaitWithContext(answer, context);
@@ -393,5 +414,31 @@ export class Inbox {
 
 	list(): InboxItem[] {
 		return [...this.#waiting.values()].map((w) => w.item).sort((a, b) => a.createdAt - b.createdAt);
+	}
+
+	/** Sample real waits, before any awaited scope checks. The rows carry no scope or placement proof. */
+	waitingMetadata(): readonly InboxWaitMetadata[] {
+		const rows: InboxWaitMetadata[] = [];
+		for (const { item, attempt, signal } of this.#waiting.values()) {
+			if (signal?.aborted === true) continue;
+			const row: InboxWaitMetadata = Object.freeze({
+				id: item.id,
+				kind: item.kind === "question" && item.choices !== undefined ? "decision" : item.kind,
+				createdAt: item.createdAt,
+				conversation: item.conversationId,
+			});
+			this.#sampledAttempts.set(row, attempt);
+			rows.push(row);
+		}
+		return rows;
+	}
+
+	/** Check the original sample after scope work. Same id or item is not enough on replacement or replay. */
+	stillWaiting(sample: InboxWaitMetadata): boolean {
+		const attempt = this.#sampledAttempts.get(sample);
+		if (attempt === undefined) return false;
+		const waiting = this.#waiting.get(sample.id);
+		// Cancellation is visible even in the turn before ask's finally removes the item.
+		return waiting?.attempt === attempt && waiting.signal?.aborted !== true;
 	}
 }

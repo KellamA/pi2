@@ -44,6 +44,8 @@ final class LyingRelay: RelayConnector {
     /// The connection that carried each `dropToken` the phone sent (#1188), answered `ok` after `ready` unless the script
     /// is silent.
     let tokenDrops = Mutex<[Int]>([])
+    /// The connection (from 1) each `ready` was said on, in order, as it was said (#1682); `readyThenSay`'s is not counted.
+    let readies = Mutex<[Int]>([])
     /// The sockets it gave, for `dropAll`.
     private let sockets = Mutex<[LyingSocket]>([])
     /// Whether each `ready` waits for `releaseReady` (#1430), and the sockets whose `ready` waits.
@@ -170,6 +172,7 @@ final class LyingSocket: RelaySocket {
     }
 
     fileprivate func sayReady() {
+        relay?.readies.withLock { $0.append(number) }
         frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
     }
 

@@ -474,6 +474,8 @@ After the seams, each piece changes only its own files, below; a phone piece usi
 | 35.7 | 28.8 | **"New Lead"** in the navigation bar (37's), or until 30 and 37 have merged, 28.8's line | Same words; "New Lead" is the short label |
 | 35.8 | 28.10 | **Home's search**: "<project> › Teams", "<project> › <name>" (its page) | Same entries; differs: Home's search is the phone's palette |
 
+**Built for 35.5:** `Teams/TeamsHandOffs.swift` reads the bounded `handoffs` part of the same `teams` event as the Teams screen, including its kept copy. It shows open and blocked rows newest first, with attributed titles and the latest report in each preview separate from any listing evidence. It uses `omitted` and `earlierMessages` as sent. When an incomplete preview has no report, it shows the earlier-message count without claiming no report has been made. It sends no request, draws no evidence before it is sent, and stays behind the screen's development and preview gates.
+
 Guests on the Teams screen: 38.5, 38.11 (Left for you, Reports to you), 40.1, 40.2 (Pause All, loop notices).
 
 **Tests** (`TeamsScreenTests`): the decoders on a fixture of every part and on one with none; the tree's order, names (an id, never "Lead"), state words and badges; a run with no `teamId` under the project; nothing drawn with the preview off; `teams.setPreview` sent after its confirmation; T74 with an absent or invalid device level; no switch at `teams: 1` or at a higher safe integer the phone does not yet understand. **Pictures** (`app/build/shots/1405/`): the Teams screen (drawing D 1), Now by team, the switch and its confirmation, a paused lead, a watcher, no lead, out of reach.
