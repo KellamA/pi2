@@ -87,8 +87,7 @@ struct TeamsScreenTests {
             if index == 1 { row["paused"] = ["at": 51, "by": "person"] }
             if index == 2 { row["watcher"] = ["why": ["it has the tool server Mail"]] }
         })
-        let project = try #require(TeamsShown.project("p1", in: session))
-        let rows = TeamsScreenRow.rows(project, engine: session.engine)
+        let rows = try #require(TeamsScreenReading("p1", in: session)).leads
 
         // The wire's order and levels, never sorted or worked out again: one step in for each level under the top.
         #expect(rows.map(\.id) == Self.ids)
@@ -97,20 +96,19 @@ struct TeamsScreenTests {
         #expect(rows.map(\.name) == ["Web", "Interfaces", "t-fd8f39", "API"])
         #expect(!rows.contains { $0.name == "Lead" })
         #expect(rows.map(\.marks) == [[], ["paused"], ["watcher"], []])
-        // T45's order, of what the engine sends today: paused, working, needs you, else asleep (a watcher) or idle.
-        #expect(rows.map(\.state) == ["working", "paused", "asleep", "needs you"])
-        #expect(rows.map(\.activity) == ["1 working", "paused", "asleep", "needs you"])
-        // The count of what needs the person in the lead's conversation, in a badge; none, no badge.
-        #expect(rows.map(\.badge) == [2, nil, nil, 1])
+        // Before pins and frames, the exact live conversation still proves activity, but no team count.
+        #expect(rows.map(\.state) == ["working", "paused", "asleep", "working"])
+        #expect(rows.map(\.activity) == ["working", "paused", "asleep", "working"])
+        #expect(rows.allSatisfy { $0.badge == nil })
         // Today's spending waits for `spend`.
         #expect(rows.allSatisfy { $0.spend == "—" })
         // A row with a conversation opens it; one without has nothing to open.
         #expect(rows.map(\.conversation) == [21, nil, nil, 40])
-        #expect(rows.map(\.spoken) == [
-            "Web, Level 1, working, 2 need you, 1 working",
-            "Interfaces, Level 2, paused, 0 need you, 0 working",
-            "t-fd8f39, Level 3, asleep, 0 need you, 0 working, watcher",
-            "API, Level 1, needs you, 1 need you, 0 working",
+        #expect(rows.map(\.spokenLine) == [
+            "Web, Level 1, working, 0 need you, 1 agents, Lead: Web, 0 working, today —",
+            "Interfaces, Level 2, paused, 0 need you, 1 agents, Lead: Interfaces, 0 working, shares Web's work list, today —",
+            "t-fd8f39, Level 3, asleep, 0 need you, 1 agents, 0 working, watcher, acme/pixel, today —",
+            "API, Level 1, working, 0 need you, 1 agents, Lead: API, 0 working, shares Orchestrator's work list, today —",
         ])
 
         // A confirmed name goes first; a pause says who paused it; an idle lead with nothing waiting is idle.
@@ -118,7 +116,7 @@ struct TeamsScreenTests {
             if index == 0 { row["confirmedName"] = "Web platform" }
             if index == 1 { row["paused"] = ["at": 51, "by": "all"] }
         }).0
-        let other = TeamsScreenRow.rows(try #require(TeamsShown.project("p1", in: named)), engine: named.engine)
+        let other = try #require(TeamsScreenReading("p1", in: named)).leads
         #expect(other.map(\.name) == ["Web platform", "Interfaces", "API"])
         #expect(other.map(\.state) == ["idle", "paused with all leads", "idle"])
 
@@ -126,18 +124,97 @@ struct TeamsScreenTests {
         #expect(try await Self.draws(NavigationStack { TeamsView(projectID: "p1") }, session: session))
     }
 
+    @Test func pausedWatcherKeepsItsAttributedBadgeAndReadsOnlyItsNextLook() async throws {
+        let id = Self.ids[0]
+        let tree = Self.event(teams: [0]) { _, row in
+            row["confirmedName"] = "Feedback"
+            row["watcher"] = ["why": ["reads outside text"]]
+        }
+        let at = 1_765_000_900_000.0
+        let wake: [String: Any] = ["id": "look", "projectId": "p1", "team": id, "title": "Outside title", "words": "Outside text",
+                                   "kind": "work", "spec": ["list": "pi2:p1", "events": ["issueOpened"]], "every": 10,
+                                   "tell": "fired", "on": true, "allowed": true, "asking": NSNull(), "revision": 1,
+                                   "nextRunAt": at, "lastRun": NSNull(), "failures": 0, "found": [], "pending": 0,
+                                   "wokenThisHour": 0, "createdAt": 1, "updatedAt": 1, "createdBy": ["kind": "person"]]
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents, tree)
+        func playTree(paused: Bool, wakeups: Bool = true) throws {
+            var event = Self.object(tree)
+            var projects = try #require(event["projects"] as? [String: [String: Any]])
+            var rows = try #require(projects["p1"]?["teams"] as? [[String: Any]])
+            if paused { rows[0]["paused"] = ["at": 51, "by": "all"] }
+            projects["p1"]?["teams"] = rows
+            if wakeups {
+                let other: [[String: Any]] = [
+                    ["id": "later", "nextRunAt": at + 60_000], ["id": "off", "nextRunAt": at - 60_000, "on": false],
+                    ["id": "foreign", "nextRunAt": at - 60_000, "projectId": "p2"],
+                    ["id": "unseen", "nextRunAt": at - 60_000, "team": Self.ids[1]],
+                    ["id": "unknown", "nextRunAt": NSNull()], ["id": "invalid", "nextRunAt": 0],
+                ]
+                projects["p1"]?["wakeups"] = other.map { wake.merging($0) { _, new in new } } + [wake]
+            }
+            event["projects"] = projects
+            wire.play(Self.line(event))
+        }
+        func row() throws -> TeamsScreenRow {
+            try #require(TeamsScreenReading("p1", in: session)?.leads.first)
+        }
+        let before = wire.requests.count
+        let run = Self.nowRun(51, team: id)
+        var waitingLead = Self.nowRun(21, status: "waiting")
+        waitingLead["projectId"] = nil // The old exact conversation is evidence of state, but is not a pinned Working row.
+        wire.play(Self.nowActivity([waitingLead, run, run, Self.nowRun(50),
+                                   Self.nowRun(52, team: "t-unseen"), Self.nowRun(55, team: id, project: "p2"),
+                                   Self.nowRun(56, team: id, chat: true)]))
+        let need = Self.orchestratorNeed("worker", conversation: 51, askedIn: id)
+        wire.play(Self.line(["event": "needs", "items": [need, need, Self.orchestratorNeed("unframed", conversation: 21),
+            Self.orchestratorNeed("other", conversation: 21, projectID: "p2", askedIn: id),
+            Self.orchestratorNeed("unknown", conversation: 21, askedIn: "t-unseen"),
+        ]]))
+        wire.play(#"{"event":"wakes","items":[],"held":[{"conversationId":21,"why":"paused"},{"conversationId":21,"why":"stopped"}],"leadCounts":{"21":{"thisHour":0,"today":3}}}"#)
+        #expect(try row().state == "working")
+        #expect(try row().status.nextLook == nil)
+        #expect(Self.nowReading(session)?.groups.first?.spoken == "Feedback, watcher, working")
+
+        try playTree(paused: true)
+        let when = Date(timeIntervalSince1970: at / 1000).formatted(.dateTime.hour().minute())
+        let paused = try row()
+        #expect(paused.marks == ["watcher", "paused"] && paused.badge == 1)
+        #expect(paused.activityLine == "paused with all leads · 1 working · 0 wakes this hour · 3 today")
+        #expect(paused.status.nextLook == "next look \(when)")
+        #expect(paused.spokenLine == "Feedback, Level 1, paused with all leads, 1 need you, 1 agents, Lead: Web, 1 working, watcher, 0 wakes this hour · 3 today, next look \(when), today —")
+        #expect(Self.nowReading(session)?.groups.first?.spoken == "Feedback, watcher, paused with all leads, next look \(when)")
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(try row() == paused)
+        #expect(try await Self.draws(NavigationStack { TeamsView(projectID: "p1") }, session: session))
+
+        try playTree(paused: false)
+        wire.play(Self.nowActivity([run]))
+        #expect(try row().activity == "needs you · 1 working", "a worker's pin counts but doesn't make the lead live")
+        #expect(Self.nowReading(session)?.groups.first?.state == "needs you")
+        wire.play(#"{"event":"needs","items":[]}"#)
+        #expect(try row().activity == "held: you stopped it · 1 working")
+        #expect(Self.nowReading(session)?.groups.first?.spoken == "Feedback, watcher, held: you stopped it, next look \(when)")
+        wire.play(#"{"event":"activity","runs":[]}"#)
+        wire.play(#"{"event":"wakes","items":[],"held":[{"conversationId":21,"why":"paused"},{"conversationId":22,"why":"budget"}]}"#)
+        #expect(try row().state == "asleep" && row().badge == nil && row().status.nextLook == "next look \(when)")
+        try playTree(paused: false, wakeups: false)
+        #expect(try row().status.nextLook == nil)
+        #expect(Self.nowReading(session) == nil)
+        #expect(wire.requests.count == before)
+    }
+
     @Test func theOrchestratorUsesItsOwnCurrentConversationAndRole() async throws {
         var agents = Self.object(Self.agents)
         var profiles = try #require(agents["agents"] as? [[String: Any]])
         profiles.append(profiles[0].merging(["id": "orchestrator-1", "name": "Another name", "color": "teal"]) { _, new in new })
         agents["agents"] = profiles
-        let work = Self.nowRun(9)
-        let activity = Self.nowActivity([work, work, Self.nowRun(21, team: Self.ids[0])])
-        let need = Self.orchestratorNeed("n1", conversation: 9)
+        let work = Self.nowRun(9, team: "p1")
+        let activity = Self.nowActivity([work, work, Self.nowRun(21, team: Self.ids[0]), Self.nowRun(51)])
+        let need = Self.orchestratorNeed("n1", conversation: 9, askedIn: "p1")
         let needs = Self.line(["event": "needs", "items": [
-            need, need, Self.orchestratorNeed("n2", conversation: 9),
-            Self.orchestratorNeed("lead", conversation: 21), Self.orchestratorNeed("child", conversation: 51),
-            Self.orchestratorNeed("other project", conversation: 9, projectID: "p2"),
+            need, need, Self.orchestratorNeed("n2", conversation: 51, askedIn: "p1"),
+            Self.orchestratorNeed("unframed", conversation: 9), Self.orchestratorNeed("child", conversation: 51),
+            Self.orchestratorNeed("other project", conversation: 9, projectID: "p2", askedIn: "p1"),
             Self.orchestratorNeed("team card", conversation: 9, askedIn: Self.ids[0]),
         ]])
         let (session, wire) = try await Self.session(Self.line(agents), Self.projectEvent(9), activity, needs, Self.event())
@@ -145,8 +222,8 @@ struct TeamsScreenTests {
         #expect(row.name == "Orchestrator" && row.color == "teal" && row.indent == 0)
         #expect(row.route == .conversation(9))
         #expect(row.marks.isEmpty && row.state == "working" && row.activity == "1 working")
-        #expect(row.working == 1 && row.needs == 2 && row.badge == 2)
-        #expect(row.spend == "—" && row.spoken == "Orchestrator, working, 2 need you, 1 working")
+        #expect(row.status.working == 1 && row.badge == 2)
+        #expect(row.spend == "—" && row.spokenLine == "Orchestrator, Level 0, working, 2 need you, 1 agents, Lead: Another name, 1 working, today —")
 
         session.connection = .outOfReach(lastSeen: nil)
         #expect(Self.orchestratorRow(session) == row)
@@ -157,7 +234,8 @@ struct TeamsScreenTests {
         wire.play(Self.projectEvent(30))
         let replacement = try #require(Self.orchestratorRow(session))
         #expect(replacement.route == .conversation(30))
-        #expect(replacement.state == "idle" && replacement.badge == nil && replacement.working == 0)
+        #expect(replacement.state == "needs you" && replacement.badge == 2 && replacement.status.working == 1,
+                "a replacement conversation changes the state, not the team's attributed counts")
     }
 
     @Test func theOrchestratorsStateUsesCommittedPauseThenOwnWorkNeedsAndHold() async throws {
@@ -165,20 +243,20 @@ struct TeamsScreenTests {
             if index == 0 { row["paused"] = ["at": 51, "by": "all"] }
         })
         let otherRuns = [
-            Self.nowRun(21, team: Self.ids[0]), Self.nowRun(50), Self.nowRun(9, status: "waiting"),
-            Self.nowRun(9, team: Self.ids[0]), Self.nowRun(9, team: "t-unseen"),
+            Self.nowRun(21, team: Self.ids[0]), Self.nowRun(50), Self.nowRun(51, team: "t-unseen"),
             Self.nowRun(9, project: "p2"), Self.nowRun(9, chat: true),
         ]
         wire.play(Self.nowActivity(otherRuns))
         wire.play(#"{"event":"wakes","items":[],"held":[{"conversationId":21,"why":"budget"},{"conversationId":9,"why":"paused"},{"conversationId":9,"why":"stopped"}]}"#)
         #expect(Self.orchestratorRow(session)?.state == "held: you stopped it")
         #expect(Self.orchestratorRow(session)?.marks == [], "a child pause and a wake hold are not the top's pause")
-        #expect(Self.orchestratorRow(session)?.working == 0)
+        #expect(Self.orchestratorRow(session)?.status.working == 0)
 
-        wire.play(Self.line(["event": "needs", "items": [Self.orchestratorNeed("ask", conversation: 9)]]))
+        wire.play(Self.line(["event": "needs", "items": [Self.orchestratorNeed("ask", conversation: 9, askedIn: "p1")]]))
         #expect(Self.orchestratorRow(session)?.state == "needs you")
-        wire.play(Self.nowActivity([Self.nowRun(9)]))
-        #expect(Self.orchestratorRow(session)?.state == "working")
+        wire.play(Self.nowActivity([Self.nowRun(9, status: "waiting")]))
+        #expect(Self.orchestratorRow(session)?.activity == "working", "the waiting conversation is live but does not add to the tally")
+        wire.play(Self.nowActivity([Self.nowRun(9, team: "p1")]))
         wire.play(Self.event(topPaused: true))
         #expect(Self.orchestratorRow(session)?.marks == ["paused"])
         #expect(Self.orchestratorRow(session)?.activity == "paused · 1 working")
@@ -383,13 +461,13 @@ struct TeamsScreenTests {
         let top = reading.orchestrator
         let leads = reading.leads
         #expect(top.activityLine == "idle · 1 open · 1 in progress · 1 blocked")
-        #expect(top.spokenLine == "Orchestrator, idle, 0 need you, 0 working, 1 open · 1 in progress · 1 blocked")
+        #expect(top.spokenLine == "Orchestrator, Level 0, idle, 0 need you, 1 agents, 0 working, 1 open · 1 in progress · 1 blocked, today —")
         #expect(leads.map(\.itsWork) == [
             "0 open · 0 in progress · 1 blocked", "shares Web platform's work list",
             "shares Web platform's work list", "shares Orchestrator's work list",
         ])
         #expect(leads[1].activityLine == "idle · shares Web platform's work list")
-        #expect(leads[1].spokenLine.hasSuffix(", shares Web platform's work list"))
+        #expect(leads[1].spokenLine.hasSuffix(", shares Web platform's work list, today —"))
         #expect(top.spend == "—" && leads.allSatisfy { $0.spend == "—" })
 
         session.connection = .outOfReach(lastSeen: nil)
@@ -400,8 +478,10 @@ struct TeamsScreenTests {
         #expect(wire.requests.count == before)
         #expect(TeamsScreenReading("p1", in: session, development: false) == nil)
         wire.play(Self.event(teams: []))
-        #expect(TeamsScreenReading("p1", in: session)?.orchestrator == top)
-        #expect(TeamsScreenReading("p1", in: session)?.leads.isEmpty == true)
+        let noLeads = try #require(TeamsScreenReading("p1", in: session))
+        #expect(noLeads.orchestrator.route == top.route && noLeads.orchestrator.activityLine == top.activityLine)
+        #expect(noLeads.orchestrator.agentCount == 4, "without team memberships the project profiles belong to the top")
+        #expect(noLeads.leads.isEmpty)
         wire.play(Self.event(preview: false))
         #expect(TeamsScreenReading("p1", in: session) == nil)
     }
@@ -414,7 +494,7 @@ struct TeamsScreenTests {
         wire.play(#"{"event":"wakes","items":[],"held":[],"leadCounts":{"9":{"thisHour":2,"today":3},"21":{"thisHour":0,"today":0},"22":{"thisHour":3,"today":9}}}"#)
         #expect(screen()?.orchestrator.activityLine == "idle · 2 wakes this hour · 3 today")
         #expect(screen()?.leads.map(\.wakeLine) == ["0 wakes this hour · 0 today", nil, nil, nil])
-        #expect(screen()?.leads.first?.spokenLine.hasSuffix(", 0 wakes this hour · 0 today") == true)
+        #expect(screen()?.leads.first?.spokenLine.hasSuffix(", 0 wakes this hour · 0 today, today —") == true)
         wire.play(Self.event { if $0 == 0 { $1["conversation"] = 41 } })
         wire.play(Self.projectEvent(30))
         #expect(screen()?.orchestrator.wakeLine == nil && screen()?.leads.first?.wakeLine == nil)
@@ -577,7 +657,7 @@ struct TeamsScreenTests {
         }
         try play("person", proposals)
         #expect(try row().activityLine == "asleep · 2 left for you")
-        #expect(try row().spokenLine.hasSuffix("watcher, 2 left for you"))
+        #expect(try row().spokenLine.hasSuffix("watcher, 2 left for you, today —"))
         session.connection = .outOfReach(lastSeen: nil)
         #expect(try row().itsWork == "2 left for you")
         try play("turn", proposals)
@@ -618,7 +698,7 @@ struct TeamsScreenTests {
             Self.nowRun(40, team: Self.ids[3], status: "waiting"), Self.nowRun(42, team: Self.ids[3]),
         ])
         let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents, activity, Self.event())
-        let rows = TeamsScreenRow.rows(try #require(TeamsShown.project("p1", in: session)), engine: session.engine)
+        let rows = try #require(TeamsScreenReading("p1", in: session)).leads
         let commands = rows.map { TeamsRowCommands(row: $0, projectID: "p1", session: session) }
         #expect(commands.map(\.openConversation) == [.conversation(21), nil, nil, .conversation(40)])
         #expect(commands.map { $0.stopOffer?.conversation } == [21, nil, nil, nil])
@@ -646,8 +726,7 @@ struct TeamsScreenTests {
 
     @Test func aStaleMenuCannotActOnAReplacedConversationOrHiddenLead() async throws {
         let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents, Self.activity, Self.event())
-        let project = try #require(TeamsShown.project("p1", in: session))
-        let row = try #require(TeamsScreenRow.rows(project, engine: session.engine).first)
+        let row = try #require(TeamsScreenReading("p1", in: session)?.leads.first)
         let commands = TeamsRowCommands(row: row, projectID: "p1", session: session)
         let stop = try #require(commands.stopOffer)
 
@@ -682,8 +761,7 @@ struct TeamsScreenTests {
 
     @Test func stopIsBoundToTheLiveChannelButTheKeptConversationStillOpens() async throws {
         let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents, Self.activity, Self.event())
-        let project = try #require(TeamsShown.project("p1", in: session))
-        let row = try #require(TeamsScreenRow.rows(project, engine: session.engine).first)
+        let row = try #require(TeamsScreenReading("p1", in: session)?.leads.first)
         let commands = TeamsRowCommands(row: row, projectID: "p1", session: session)
         let stop = try #require(commands.stopOffer)
 
@@ -911,7 +989,8 @@ struct TeamsScreenTests {
         #expect(reading.projectRuns.map(\.id) == [50, 52, 53, 54])
         #expect(reading.groups.map(\.id) == [Self.ids[0], Self.ids[1], Self.ids[3]])
         #expect(reading.groups.map(\.name) == ["Web platform", "Interfaces", "API"])
-        #expect(reading.groups.map(\.state) == ["working", "paused with its team", "needs you"])
+        #expect(reading.groups.map(\.state) == ["working", "paused with its team", "working"])
+        #expect(reading.groups.map(\.spoken) == ["Web platform, working", "Interfaces, paused with its team", "API, working"])
         #expect(reading.groups.map { $0.runs.map(\.id) } == [[21, 51], [57], [40]])
         #expect(reading.groups[0].runs.last?.runsAs == "api", "the pin wins over today's membership and agent")
         #expect(reading.groups.last?.runs.first?.status == "waiting", "the existing waiting row is retained")
