@@ -109,10 +109,60 @@ func checkTeams28() async {
     expect(sidebarConversations("p1") == [21, 30, 40], "visible tree doesn't duplicate the lead's ordinary row")
     expect(session.teams?.visibleProject("flat") == nil && sidebarConversations("flat") == ordinary,
            "no team record: unchanged sidebar and no scaffold Teams tab")
+
+    // #1392's producer isn't live. Replay a complete activity event with the run's original team, not its current one.
+    guard let pinData = try? Data(contentsOf: folder.appendingPathComponent("teams-28/pinned-activity.json")),
+          var pinEvent = (try? JSONSerialization.jsonObject(with: pinData)) as? [String: Any],
+          var activity = pinEvent["runs"] as? [[String: Any]],
+          let moved = activity.firstIndex(where: { $0["conversationId"] as? Int == 30 })
+    else { fail("Teams 28: cannot read pinned activity fixture") }
+    play(pinEvent)
+    func sidebarRuns() -> [ActivityRun] {
+        session.activity.filter { $0.projectId == "p1" && $0.chat != true && $0.conversationId != 20 }
+    }
+    let runs = sidebarRuns()
+    let runIDs = runs.map(\.conversationId)
+    expect(runIDs == [21, 30, 31, 51, 32, 33, 40, 34], "eligible working rows keep their existing activity order")
+    expect(runs.map(\.teamId) == [ids[0], ids[0], ids[1], ids[0], nil, "t-unknown", ids[3], "p1"],
+           "the activity event keeps pins, including an absent pin and pins that can't resolve in the tree")
+    expect(updated.members["worker"] == ids[1] && runs[1].runsAs == "worker" && runs[1].teamId == ids[0]
+           && runs[3].parent == 21 && runs[4].parent == 21,
+           "the fixture distinguishes the run pin from current membership and a sub-chat's parent")
+    let sentBeforePlacement = transport.sent.count
+
+    // The client-check target doesn't link the app executable. For the focused Mac check, compile this test with
+    // TeamsSidebarPlacement.swift as well, so it exercises the actual sidebar helper rather than copying its logic.
+    #if TEAMS28_MAC_PLACEMENT_CHECK
+    func placement(_ project: String = "p1", runs: [Int]? = nil) -> TeamsSidebarPlacement {
+        TeamsSidebarPlacement(project: project, teams: session.teams?.visibleProject(project),
+                              runs: runs ?? sidebarRuns().map(\.conversationId), activity: session.activity)
+    }
+    let pinned = placement(runs: runIDs + [30, 51, 33])
+    expect(pinned.byTeam == [ids[0]: [30, 51], ids[1]: [31]],
+           "pins, including the lead's sub-chat and a waiting worker, place each live row once and in order")
+    expect(pinned.atProject == [32, 33, 40, 34],
+           "unresolved, removed and top-team pins stay at the project in order; the current lead isn't duplicated")
+    expect(placement("flat").byTeam.isEmpty && placement("flat").atProject == runIDs,
+           "no visible tree leaves the ordinary rows unchanged")
+    #endif
+
+    activity[moved]["teamId"] = ids[1]
+    pinEvent["runs"] = activity
+    play(pinEvent)
+    expect(sidebarRuns().map(\.conversationId) == runIDs && sidebarRuns().first { $0.id == 30 }?.teamId == ids[1],
+           "a pin-only activity update is read even when the sidebar's run IDs and order didn't change")
+    #if TEAMS28_MAC_PLACEMENT_CHECK
+    expect(placement().byTeam == [ids[0]: [51], ids[1]: [30, 31]], "pin-only update moves the row without reordering its bucket")
+    #endif
+
     event["preview"] = false  // Even if the event includes old rows, the off switch hides them.
     play(event)
     expect(session.teams?.visibleProject("p1") == nil && sidebarConversations("p1") == ordinary,
            "preview off: unchanged sidebar and no Teams tab")
+    #if TEAMS28_MAC_PLACEMENT_CHECK
+    expect(placement().byTeam.isEmpty && placement().atProject == runIDs, "preview off ignores even a resolved pin")
+    #endif
+    expect(transport.sent.count == sentBeforePlacement, "activity placement sends no request")
     transport.play(#"{"event":"teams","preview":false,"projects":{}}"#)
 
     // The Settings binding uses this exact request and reads only session.teams.preview back. The reply alone is not
@@ -142,5 +192,8 @@ func checkTeams28() async {
     await change(true)
     await change(false, refusal: "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.")
     await change(false)
-    print("pi2-client-check: Teams 28 — tree, names, marks, counts, bounded hand-offs, visibility, and preview request and refusal")
+    print("pi2-client-check: Teams 28 — tree, names, marks, counts, bounded hand-offs, pinned activity, visibility, and preview request and refusal")
+    #if TEAMS28_MAC_PLACEMENT_CHECK
+    print("pi2-client-check: Teams 28.3 — Mac sidebar placement")
+    #endif
 }
