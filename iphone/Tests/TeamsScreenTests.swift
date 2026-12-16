@@ -206,9 +206,10 @@ struct TeamsScreenTests {
         }
     }
 
-    private static func projectEvent(_ conversation: Int?) -> String {
+    private static func projectEvent(_ conversation: Int?, repository: [String: String]? = nil) -> String {
         var project = HubRecordingTransport.projectJSON(conversation: conversation)
         project["id"] = "p1"
+        if let repository { project["repository"] = repository }
         return line(["event": "projects", "projects": [project]])
     }
 
@@ -264,6 +265,190 @@ struct TeamsScreenTests {
         for project in session.engine.projects {
             #expect(!TeamsMoreRow.shows(project.id, in: session))
         }
+    }
+
+    // MARK: - Its work
+
+    @Test func workCountsOnceAtTheLocalOwnersAndUsesTheThreeExactStates() async throws {
+        let list = "pi2:\(Self.ids[0])"
+        let rows = ["open", "in_progress", "blocked", "waiting", "done", "dropped"].enumerated().map {
+            Self.workItem($0.offset + 1, $0.element)
+        }
+        let work = Self.line(["event": "work", "projects": ["p1": rows], "lists": [list: [Self.workItem(1, "blocked")]]])
+        let (session, wire) = try await Self.session(Self.agents, Self.projectEvent(9), work, Self.event { index, row in
+            if index == 0 { row["confirmedName"] = "Web platform" }
+            if index == 2 { row["list"] = "above"; row["listNow"] = list }
+        })
+        let tree = try #require(TeamsShown.project("p1", in: session))
+        let reading = try #require(Self.workReading(session))
+        let top = try #require(TeamsOrchestratorRow.read("p1", tree: tree, engine: session.engine, work: reading))
+        let leads = TeamsScreenRow.rows(tree, engine: session.engine, work: reading)
+        #expect(top.activityLine == "idle · 1 open · 1 in progress · 1 blocked")
+        #expect(top.spokenLine == "Orchestrator, idle, 0 need you, 0 working, 1 open · 1 in progress · 1 blocked")
+        #expect(leads.map(\.itsWork) == [
+            "0 open · 0 in progress · 1 blocked", "shares Web platform's work list",
+            "shares Web platform's work list", "shares Orchestrator's work list",
+        ])
+        #expect(leads[1].activityLine == "idle · shares Web platform's work list")
+        #expect(leads[1].spokenLine.hasSuffix(", shares Web platform's work list"))
+        #expect(leads.allSatisfy { $0.spend == "—" })
+
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(Self.workReading(session)?.top == reading.top)
+        let before = wire.requests.count
+        #expect(try await Self.draws(NavigationStack { TeamsView(projectID: "p1") }, session: session))
+        #expect(wire.requests.count == before)
+        #expect(Self.workReading(session, development: false) == nil)
+        wire.play(Self.event(preview: false))
+        #expect(Self.workReading(session) == nil)
+    }
+
+    @Test func absentMalformedAndExplicitlyEmptyWorkListsStayDifferent() async throws {
+        let list = "pi2:\(Self.ids[0])"
+        let (session, wire) = try await Self.session(Self.projectEvent(nil), Self.event())
+        #expect(Self.workReading(session)?.top == nil && Self.workReading(session)?[Self.ids[0]] == nil)
+        #expect(Self.workReading(session)?[Self.ids[3]] == "shares Orchestrator's work list", "ownership does not need item counts")
+        wire.play(Self.line(["event": "work", "projects": ["elsewhere": []], "lists": ["pi2:elsewhere": []]]))
+        #expect(Self.workReading(session)?.top == nil && Self.workReading(session)?[Self.ids[0]] == nil)
+        wire.play(Self.line(["event": "work", "projects": ["p1": [["id": 1, "title": "Unknown state"]]],
+                             "lists": [list: [Self.workItem(1, "future-state")]]]))
+        #expect(Self.workReading(session)?.top == nil && Self.workReading(session)?[Self.ids[0]] == nil)
+        let unsafe = [["id": 1e30, "title": "Bad ID", "state": "open"]]
+        wire.play(Self.line(["event": "work", "projects": ["p1": unsafe], "lists": [list: []]]))
+        #expect(Self.workReading(session)?.top == nil)
+        #expect(Self.workReading(session)?[Self.ids[0]] == "0 open · 0 in progress · 0 blocked")
+        wire.play(Self.line(["event": "work", "projects": ["p1": [], "elsewhere": unsafe], "lists": [list: []]]))
+        #expect(Self.workReading(session)?.top == "0 open · 0 in progress · 0 blocked")
+        #expect(Self.workReading(session)?[Self.ids[0]] == "0 open · 0 in progress · 0 blocked")
+    }
+
+    @Test func ownershipIsNotFilledInFromAnIDOrAHiddenOrUnrelatedTeam() async throws {
+        let list = "pi2:p-former"
+        let work = Self.line(["event": "work", "lists": [list: [Self.workItem(1, "open")]]])
+        let (session, wire) = try await Self.session(Self.projectEvent(9), work)
+        for carries in [true, false] {
+            wire.play(Self.event { index, row in
+                if index == 0 {
+                    if carries { row["ownedListId"] = list }
+                    row["listNow"] = list
+                }
+                if index == 1 || index == 3 { row["listNow"] = list }
+            })
+            #expect(Self.workReading(session)?[Self.ids[0]] == (carries ? "1 open · 0 in progress · 0 blocked" : nil))
+            #expect(Self.workReading(session)?[Self.ids[1]] == (carries ? "shares t-b53162's work list" : nil))
+            #expect(Self.workReading(session)?[Self.ids[3]] == nil, "same list ID off the owner's path proves nothing")
+        }
+        wire.play(Self.event { index, row in
+            if index == 0 { row["removedAt"] = 50 }
+        })
+        #expect(Self.workReading(session)?[Self.ids[1]] == nil)
+        wire.play(Self.event { index, row in
+            let otherList = "pi2:\(Self.ids[2])"
+            if index < 2 { row["list"] = "above"; row["listNow"] = otherList }
+            if index == 0 { row["above"] = Self.ids[1] }
+            if index == 2 { row["list"] = "own"; row["listNow"] = otherList; row["above"] = "p1" }
+        })
+        #expect(Self.workReading(session)?[Self.ids[1]] == nil, "an owner outside a cyclic path is not a fallback")
+        wire.play(#"{"event":"projects","projects":[]}"#)
+        #expect(Self.workReading(session) == nil)
+    }
+
+    @Test func repositoryCountsNeedTheExactListingAndAnActualRead() async throws {
+        let projectRepo = ["owner": "Acme", "name": "shop"]
+        let list = "gh:acme/pixel"
+        let (session, wire) = try await Self.session(Self.projectEvent(9, repository: projectRepo), Self.event { index, row in
+            if index == 3 { row["listNow"] = "gh:acme/Shop" }
+        })
+        let issues = [Self.workItem(1, "open"), Self.workItem(2, "waiting"), Self.workItem(3, "in_progress")]
+        let pulls = [Self.pull(4, "open", draft: true), Self.pull(5, "merged"), Self.pull(6, "closed")]
+        var top: [String: Any] = ["state": "ok", "reading": true, "readAt": 1000, "repository": projectRepo,
+                                  "issues": issues, "pulls": pulls, "unknown": [[String: Any]]()]
+        var team = top
+        team["repository"] = nil
+        team["projectId"] = "p1"
+        team["issues"] = [Self.workItem(1, "blocked")]
+        func play(_ teamKey: String = "gh:acme/pixel") {
+            wire.play(Self.line(["event": "github", "projects": ["p1": top], "lists": [teamKey: team]]))
+        }
+        play()
+        #expect(Self.workReading(session)?.top == "1 open · 1 in progress · 0 blocked · 1 PR")
+        #expect(Self.workReading(session)?[Self.ids[2]] == "0 open · 0 in progress · 1 blocked · 1 PR")
+        #expect(Self.workReading(session)?[Self.ids[3]] == "shares Orchestrator's work list")
+        play("gh:Acme/pixel")
+        #expect(Self.workReading(session)?[Self.ids[2]] == nil, "the listing key is exact even though repo identity folds case")
+        team["projectId"] = "other"
+        top["readAt"] = NSNull()
+        play()
+        #expect(Self.workReading(session)?.top == nil && Self.workReading(session)?[Self.ids[2]] == nil)
+        team["projectId"] = "p1"
+        team["pulls"] = nil
+        top["readAt"] = 1000
+        top["repository"] = ["owner": "acme", "name": "old"]
+        play()
+        #expect(Self.workReading(session)?.top == nil && Self.workReading(session)?[Self.ids[2]] == nil)
+        top["repository"] = projectRepo
+        top["state"] = "unreachable"
+        play()
+        #expect(Self.workReading(session)?.top == nil, "a troubled read is not silently reported as a current total")
+        top["state"] = "ok"
+        top["pulls"] = [["number": 1e30, "title": "Bad ID", "state": "open"]]
+        team["pulls"] = []
+        play()
+        #expect(Self.workReading(session)?.top == nil)
+        #expect(Self.workReading(session)?[Self.ids[2]] == "0 open · 0 in progress · 1 blocked · 0 PR")
+        wire.play(Self.projectEvent(9, repository: ["owner": "acme", "name": "pixel"]))
+        #expect(Self.workReading(session)?[Self.ids[2]] == nil, "a conflicting claim at the top must not count twice")
+    }
+
+    @Test func watcherCountsRequireACompleteVisibleReadingAndTheEffectiveLookOverRoute() async throws {
+        let watcher = Self.ids[3]
+        func proposal(_ id: String, _ state: String, project: String = "p1", by: String = Self.ids[3]) -> [String: Any] {
+            ["id": id, "state": state, "projectId": project, "watcher": by, "agentId": "api", "conversationId": 40,
+             "callId": "call-\(id)", "list": "pi2:p1", "title": "Outside title", "text": "", "sameAs": NSNull(), "at": 1]
+        }
+        let proposals = [proposal("p1", "waiting"), proposal("p2", "left"), proposal("p2", "left"), proposal("p3", "filed"),
+                         proposal("p4", "waiting", project: "other"), proposal("p5", "left", by: Self.ids[0])]
+        let (session, wire) = try await Self.session(Self.projectEvent(9))
+        let routes: [(String, String?)] = [("person", "2 left for you"), ("turn", "1 left for you"), ("", nil)]
+        for (route, expected) in routes {
+            var frame = Self.object(Self.event { index, row in
+                if index == 3 {
+                    row["watcher"] = ["why": ["reads outside text"]]
+                    row["lookOver"] = "person"
+                    if !route.isEmpty { row["lookOverActive"] = route }
+                }
+            })
+            var projects = try #require(frame["projects"] as? [String: [String: Any]])
+            projects["p1"]?["proposals"] = proposals
+            frame["projects"] = projects
+            wire.play(Self.line(frame))
+            let project = try #require(session.engine.hubProject("p1"))
+            let tree = try #require(TeamsShown.project("p1", in: session))
+            let rows = try #require(tree.proposals)
+            #expect(rows.count == proposals.count)
+            #expect(Self.workReading(session)?[watcher] == nil, "the actual preview is bounded, so not a total")
+            let proven = TeamsWorkReading(project: project, tree: tree, work: nil, github: nil, completeVisibleProposals: rows,
+                                          agentName: { _ in nil })
+            #expect(proven[watcher] == expected)
+        }
+    }
+
+    private static func workReading(_ session: AppSession, development: Bool = TeamsShown.development) -> TeamsWorkReading? {
+        TeamsShown.project("p1", in: session, development: development).flatMap {
+            TeamsWorkReading.read("p1", tree: $0, engine: session.engine)
+        }
+    }
+
+    private static func workItem(_ id: Int, _ state: String) -> [String: Any] {
+        ["id": id, "state": state, "title": "Work item \(id)", "text": "", "tier": NSNull(), "takenBy": NSNull(),
+         "notes": [[String: Any]](), "result": NSNull(), "filedBy": ["kind": "person"],
+         "createdAt": 1, "updatedAt": 2, "closedAt": NSNull()]
+    }
+
+    private static func pull(_ number: Int, _ state: String, draft: Bool = false) -> [String: Any] {
+        ["number": number, "state": state, "title": "Pull \(number)", "url": "https://example.com/pull/\(number)",
+         "head": "patch", "base": "main", "author": "sample", "draft": draft, "checks": "none", "mergeable": "unknown",
+         "failingChecks": [[String: Any]](), "findings": [[String: Any]](), "openedBy": NSNull(), "work": NSNull()]
     }
 
     // MARK: - Lead row commands

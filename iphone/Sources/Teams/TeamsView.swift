@@ -20,9 +20,10 @@ struct TeamsView: View {
         let project = TeamsShown.project(projectID, in: session)
         Group {
             if let project {
+                let work = TeamsWorkReading.read(projectID, tree: project, engine: session.engine)
                 TeamsList(
-                    orchestrator: TeamsOrchestratorRow.read(projectID, tree: project, engine: session.engine),
-                    rows: TeamsScreenRow.rows(project, engine: session.engine), projectID: projectID,
+                    orchestrator: TeamsOrchestratorRow.read(projectID, tree: project, engine: session.engine, work: work),
+                    rows: TeamsScreenRow.rows(project, engine: session.engine, work: work), projectID: projectID,
                     handoffs: TeamsHandOffs.Reading(project, projectID: projectID, agentName: { session.engine.agent($0)?.name })
                 )
             } else {
@@ -114,7 +115,7 @@ private struct TeamsLeadRow: View {
     }
 }
 
-/// A row's mark and name with its marks, then its state, then today's spending (currently "—"),
+/// A row's mark and name with its marks, then its state and its work, then today's spending (currently "—"),
 /// and the needs-you count in a badge at the end.
 struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
     let row: Row
@@ -145,13 +146,13 @@ struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
                             .background(.orange, in: Capsule())
                     }
                 }
-                Text(row.activity).font(.subheadline).foregroundStyle(.secondary)
+                Text(row.activityLine).font(.subheadline).foregroundStyle(.secondary)
                 Text(row.spend).font(.subheadline).foregroundStyle(.tertiary)
             }
         }
         .padding(.leading, CGFloat(row.indent) * Self.step)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(row.spoken)
+        .accessibilityLabel(row.spokenLine)
     }
 
     private var name: some View {
