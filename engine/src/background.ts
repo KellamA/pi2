@@ -22,7 +22,7 @@ import { realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
 import { awaitWithContext, type Context } from "@earendil-works/chord/context";
 import { type ConversationId, defineDoc, defineTool, section, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
-import { int, num, obj, opt, str } from "@earendil-works/pi-schema";
+import { bool, int, num, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Client } from "./clients.ts";
 import { maskKeysFrom } from "./devices.ts";
 import { commandEnvironment } from "./environment.ts";
@@ -734,15 +734,16 @@ function backgroundDeclaration(subChat: boolean) {
 		description:
 			"Work with the commands you started in the background in this conversation, with bash and `background: true`. Actions:\n" +
 			"- list: each one's id, its command, whether it is running or how it ended, and how much of its output you have not read.\n" +
-			`- read: what \`id\` has printed since you last read it, standard output and errors together, and whether it is still running. With \`wait\`, when there is nothing new it waits up to that many seconds (${MAX_WAIT_SECONDS} at most) for more output or for the command to end; a longer pause costs more than reading again. With \`tail\`, it gives the last \`tail\` lines instead, read or not, and what counts as read stays as it was.\n` +
+			`- read: what \`id\` has printed since you last read it, standard output and errors together, and whether it is still running. With \`wait\`, when there is nothing new it waits up to that many seconds (${MAX_WAIT_SECONDS} at most) for more output or for the command to end; a longer pause costs more than reading again. With \`untilEnd: true\` and a \`wait\` above 0, it does not return for output, even output already waiting: only when the command ends, the wait runs out or the person sends a message, and then it gives what you have not read, as any read does; use it when only the end of a command that prints often matters. With \`tail\`, it gives the last \`tail\` lines instead, read or not, and what counts as read stays as it was.\n` +
 			"- stop: stop `id` and everything it started, and give what it printed since you last read it. What it started that left its process group (`setsid`, `detached: true`) is stopped only where pi² can tell it came from the command, by `PI2_RUN` in its environment or the run's file still open, which includes a helper it started that is still running (a tmux server, an ssh master, an app it launched); anything else outside the group keeps running. Start a tmux server or an ssh master outside a background command if it should outlive the command.\n" +
 			(subChat ? "" : "- wake: wake you when running `id` ends, with how it ended and the end of its output.\n") +
 			`Only the last ${KEEP_CHARS / 1024} KB a command printed is kept, and one read gives at most ${READ_CHARS.toLocaleString("en-US")} characters or ${READ_LINES.toLocaleString("en-US")} lines: read again for the rest.`,
 		parameters: obj({
 			action: str({ description: subChat ? "list, read or stop" : "list, read, stop or wake" }),
 			id: opt(str({ description: subChat ? 'For read and stop: the command\'s id, such as "bg-1"' : 'For read, stop and wake: the command\'s id, such as "bg-1"' })),
-			wait: opt(num({ description: `For read: seconds to wait for new output when there is none, up to ${MAX_WAIT_SECONDS}` })),
+			wait: opt(num({ description: `For read: seconds to wait for new output when there is none, or with untilEnd for the command to end, up to ${MAX_WAIT_SECONDS}` })),
 			tail: opt(int({ description: "For read: give the last this many lines, read or not, instead of what is new" })),
+			untilEnd: opt(bool({ description: "For read, with a wait above 0 and without tail: wait for the command to end, up to wait seconds, rather than for its next output" })),
 		}),
 	};
 }
@@ -773,6 +774,7 @@ export const background: Feature = (_host, running) => {
 		execute: async (args, api, context) => {
 			const conversationId = api.conversationId as unknown as number;
 			const action = args.action.trim().toLowerCase();
+			if (args.untilEnd === true && action !== "read") return fail("`untilEnd` is only for read, with a `wait` above 0: it waits for the command to end.");
 			if (action === "list") {
 				const own = [...commands.values()].filter((command) => command.conversationId === conversationId).sort((a, b) => a.startedAt - b.startedAt);
 				if (own.length === 0) return { output: text("This conversation has no background commands. Start one with bash and `background: true`."), details: { action, count: 0, running: 0 } };
@@ -815,6 +817,10 @@ export const background: Feature = (_host, running) => {
 
 			if (args.wait !== undefined && !(Number.isFinite(args.wait) && args.wait >= 0)) return fail("`wait` must be a number of seconds, 0 or more.");
 			if (args.tail !== undefined && !(Number.isInteger(args.tail) && args.tail >= 1)) return fail("`tail` must be a whole number of lines, 1 or more.");
+			const untilEnd = args.untilEnd === true;
+			if (untilEnd && args.tail !== undefined) return fail("`untilEnd` waits for what the command has not printed yet, and `tail` looks again at what it has: ask for one or the other.");
+			if (untilEnd && !((args.wait ?? 0) > 0)) return fail(`\`untilEnd\` needs a \`wait\` above 0: the most seconds to wait for the command to end, up to ${MAX_WAIT_SECONDS}.`);
+			const waitSeconds = Math.min(args.wait ?? 0, MAX_WAIT_SECONDS);
 			const head = () => `${command.id} (\`${commandLine(command.command)}\`): ${standing(command)}.`;
 			if (args.tail !== undefined) {
 				const lines = command.output.replace(/\n$/, "").split("\n");
@@ -826,8 +832,11 @@ export const background: Feature = (_host, running) => {
 			}
 			const nothingNew = () => command.total - Math.max(command.read, command.total - command.output.length) === 0;
 			let messaged = false;
-			if (nothingNew() && isRunning(command) && (args.wait ?? 0) > 0) {
-				// Until it prints, ends, the time is up, the run is stopped, or the person sends a message (heed.ts).
+			const waited = isRunning(command) && waitSeconds > 0 && (untilEnd || nothingNew());
+			if (waited) {
+				// Until it prints, ends, the time is up, the run is stopped, or the person sends a message (heed.ts). With
+				// `untilEnd`, output does not end it, so a command that prints line after line costs one read, not one a line
+				// (#1690): its end does, which wakes every waiter (`end` in follow) once `ended` is set and its output is in.
 				let waiter: (() => void) | undefined;
 				let timer: ReturnType<typeof setTimeout> | undefined;
 				try {
@@ -836,9 +845,15 @@ export const background: Feature = (_host, running) => {
 						(waiting) =>
 							awaitWithContext(
 								new Promise<void>((resolve) => {
-									waiter = resolve;
-									command.waiters.add(resolve);
-									timer = setTimeout(resolve, Math.min(args.wait!, MAX_WAIT_SECONDS) * 1000);
+									if (untilEnd) {
+										// It may have ended while the wait looked for a message from the person.
+										if (!isRunning(command)) return resolve();
+										waiter = () => {
+											if (!isRunning(command)) resolve();
+										};
+									} else waiter = resolve;
+									command.waiters.add(waiter);
+									timer = setTimeout(resolve, waitSeconds * 1000);
 								}),
 								waiting,
 							),
@@ -852,7 +867,9 @@ export const background: Feature = (_host, running) => {
 			}
 			const part = unread(command);
 			const lines = [head()];
-			if (messaged) lines.push(`[The person sent you a message, so this read stopped waiting; their message follows.${isRunning(command) ? ` ${command.id} is still running: read it again with wait to carry on waiting.` : ""}]`);
+			const again = `read it again with wait${untilEnd ? " and untilEnd" : ""} to carry on waiting`;
+			if (messaged) lines.push(`[The person sent you a message, so this read stopped waiting; their message follows.${isRunning(command) ? ` ${command.id} is still running: ${again}.` : ""}]`);
+			else if (waited && untilEnd && isRunning(command)) lines.push(`[It did not end within the ${waitSeconds} second${waitSeconds === 1 ? "" : "s"} this read waited, and is still running: ${again}.]`);
 			// Said whether or not it came to waiting, so that the next read asks for no more than it gets.
 			if ((args.wait ?? 0) > MAX_WAIT_SECONDS) lines.push(`[The wait was lowered to ${MAX_WAIT_SECONDS} seconds, the most a read waits: a longer pause costs more than reading again.]`);
 			if (command.child === undefined) lines.push("Its output was in the engine that stopped, and was not kept.");
