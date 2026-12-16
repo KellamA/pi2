@@ -45,7 +45,7 @@ The Markdown is converted to clean, styled HTML by a small converter in the engi
 - fenced code blocks (and indented lists inside lists, quotes in lists, and so on, to a depth of 12)
 - bullet and numbered lists, nested; a numbered list keeps its first number
 - task lists (`- [ ]`, `- [x]`), shown as ☐ and ☑ in front of the item
-- tables, with column alignment and `\|` for a pipe in a cell
+- tables, with column alignment and `\|` for a pipe in a cell; a short row is filled out with empty cells to the header's width, unless the empty cells would be more than twice the cells the table was given (a wide header over many near-empty rows), in which case its rows are kept as written
 - block quotes, horizontal rules
 - links to `http`, `https` and `mailto` addresses, and bare addresses
 
@@ -88,7 +88,7 @@ What does not survive, anywhere:
 
 What does not survive in `.docx` in particular: the Word writer in macOS's `textutil` keeps no tables, no hyperlinks and no paragraph or code shading. Rather than lose them silently, the converter changes the content for `.docx` only:
 
-- **A table becomes an aligned text grid** in the monospace face, with a line of dashes under the header. It reads well and prints well, but it is text, not a Word table. If the person needs a real table, `.rtf` or `.odt` have it (Word, Pages and LibreOffice open both).
+- **A table becomes a monospace text grid**, with a line of dashes under the header. Short rows stay aligned alongside wider cells, including when the final cell is missing, as long as the table can do so without excessive padding. Rows with a cell longer than 60 characters or too much padding for the grid keep their full text separated by pipes instead. Long values, including unbroken ones, are not shortened. This is text, not a Word table. If the person needs a real table, `.rtf` or `.odt` have it (Word, Pages and LibreOffice open both).
 - **A link is written as its words followed by the address in brackets**, "the report (https://example.com)", so a printed copy keeps the address.
 
 The tool's answer tells the model when it did this, so it can say so to the person.

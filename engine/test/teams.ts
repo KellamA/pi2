@@ -3158,8 +3158,7 @@ FEATURES.push((host) => {
 		`import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
-import { defineTool, GenerationTask, hook } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
-import { InboxDoc } from ${JSON.stringify(new URL("./harness/inbox.js", import.meta.resolve("@earendil-works/pi-durable")).href)};
+import { defineTool, GenerationTask, hook, InboxDoc, LiveDoc } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 import { FEATURES } from ${source("features.ts")};
 import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams, wireWatcher } from ${source("teams.ts")};
@@ -3173,6 +3172,7 @@ import { USER_ENTRY_KIND, userContent, userEntryData } from ${source("attachment
 import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh, wireFreshClock } from ${source("orchestrator.ts")};
 import { Agents, Library } from ${source("state.ts")};
 import { Wakes } from ${source("wakes.ts")};
+import { Background } from ${source("background.ts")};
 import { Reports, settle } from ${source("reports.ts")};
 const folder = process.env.LEAD_OPS;
 // The clock of starting afresh by itself: the test's (set by a step, or in a file before the engine starts), else the Mac's.
@@ -3318,6 +3318,16 @@ FEATURES.push((host, engine) => {
 		wakes: async ({ conversation, woken, why = "cap" }) => { await commit(async (tx) => { const wakes = await tx.doc(Wakes); const at = Date.now(); wakes.arrived[String(conversation)] = [{ key: "test:arrived", kind: "answer", ref: "x", label: "an answer", ended: "answered", text: "It arrived.", at }]; wakes.woken[String(conversation)] = woken.map((ago) => at - ago); if (why !== null) wakes.held[String(conversation)] = { why, since: at }; }); return null; },
 		clearWakes: async ({ conversation }) => { await commit(async (tx) => { const wakes = await tx.doc(Wakes); delete wakes.arrived[String(conversation)]; delete wakes.held[String(conversation)]; delete wakes.woken[String(conversation)]; }); return null; },
 		wakesOf: async ({ conversations }) => { const doc = await engine.harness().snapshot(Wakes, engine.context()); return Object.fromEntries(conversations.map((id) => [id, { arrived: doc?.arrived[String(id)] ?? null, woken: doc?.woken[String(id)]?.length ?? 0, held: doc?.held[String(id)]?.why ?? null, watching: Object.values(doc?.watching ?? {}).filter((one) => one.conversationId === id).map((one) => ({ kind: one.kind, label: one.label })) }])); },
+		freshPending: ({ conversation, backgroundFrom }) => commit(async (tx) => {
+			const wakes = await tx.doc(Wakes);
+			const live = await tx.doc(LiveDoc, conversation);
+			return {
+				watches: Object.values(wakes.watching).filter((watch) => watch.conversationId === conversation).length,
+				arrivals: wakes.arrived[conversation]?.length ?? 0,
+				runningCommands: Object.values((await tx.doc(Background)).running).filter((command) => command.conversationId === backgroundFrom).length,
+				run: live.run !== undefined,
+			};
+		}),
 		record: async ({ teamId }) => (await teamRecord(teamId)) ?? null,
 		// A pin taken away, as a damaged or older store may have it: a lead is still found by its team's record.
 		unpin: async ({ projectId, conversation }) => { await commit(async (tx) => { delete (await tx.doc(Teams)).projects[projectId].conversationTeams[String(conversation)]; }); return null; },
@@ -3821,7 +3831,10 @@ FEATURES.push((host, engine) => {
 		step("3: a summary asked for while a Start fresh would commit takes its turn: admitted in the current conversation, and the Start fresh refused, never a summary in an earlier conversation");
 
 		// ---- 4: starting afresh by itself, with a driven clock
+		const today = new Date();
+		const day = (days: number, hour: number) => new Date(today.getFullYear(), today.getMonth(), today.getDate() + days, hour).getTime();
 		assert.equal(await op("armed"), null, "no team set to: no timer");
+		await op("clock", { at: day(1, 3) });
 		await op("set", { teamId: team, fields: { startsFresh: { every: "day" } } });
 		const armed = await (async () => {
 			for (let tries = 0; tries < 500; tries++) {
@@ -3831,11 +3844,7 @@ FEATURES.push((host, engine) => {
 			}
 			return null;
 		})();
-		assert.ok(armed !== null && armed > Date.now() && new Date(armed).getMinutes() === 0 && new Date(armed).getHours() >= 4, String(armed));
-		const day = (days: number, hour: number) => {
-			const d = new Date();
-			return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days, hour).getTime();
-		};
+		assert.equal(armed, day(1, 4), "the timer is armed for 04:00");
 		await app.until("its lead idle", () => app.state(nc)?.busy === false && !app.events.inbox?.items?.some((item: any) => item.conversationId === nc));
 		assert.deepEqual(await op("tickAt", { at: day(1, 3) }), [], "nothing before 04:00");
 		// The person's Stop on it, and something arrived for it, held by the Stop.
@@ -3879,21 +3888,27 @@ FEATURES.push((host, engine) => {
 			"nothing handed over by pi²: it waits, held by nothing",
 		);
 		await op("clearWakes", { conversation: crossed!.conversation! });
-		await op("clock", { at: day(3, 4) + 30 * minutes });
-		await app.call("teams.startFresh", { teamId: team });
-		assert.deepEqual(await op("tickAt", { at: day(3, 5) }), [], "begun by the person at 04:30: not again that day");
-		// ---- 5: an engine started at 04:00 looks at that hour once, at once, not first at 05:00.
-		const beforeStart = (await op("record", { teamId: team })).conversation as number;
-		// What it still waits for (the gated sub-chat and background command) let end first, so that nothing wakes it as the
-		// engine starts: an engine started finds a command its last one left and wakes the lead for it.
+		// Drain the gated work on this lead before making the conversation for the restart check. The last arrival can
+		// disappear in the commit that starts its wake turn, while the app still says idle. Read both in the same commit;
+		// stopping before that turn ends would leave a run for the new engine to resume at the first scheduled look.
 		g.open();
 		b.open();
-		await app.open(beforeStart);
+		const settled = { watches: 0, arrivals: 0, runningCommands: 0, run: false };
+		let pending;
 		for (let tries = 0; tries < 6_000; tries++) {
-			const waits = (await op("wakesOf", { conversations: [beforeStart] }))[beforeStart];
-			if (waits.watching.length === 0 && (waits.arrived === null || waits.held !== null) && app.state(beforeStart)?.busy === false) break;
+			pending = await op("freshPending", { conversation: crossed!.conversation!, backgroundFrom: lc });
+			if (Object.values(pending).every((value) => value === 0 || value === false)) break;
 			await new Promise((resolve) => setTimeout(resolve, 20));
 		}
+		assert.deepEqual(pending, settled, "gated work and any resulting wake turn settled before making the restart fixture");
+		await op("clock", { at: day(3, 4) + 30 * minutes });
+		const { conversation: beforeStart } = await app.call("teams.startFresh", { teamId: team });
+		assert.deepEqual(await op("tickAt", { at: day(3, 5) }), [], "begun by the person at 04:30: not again that day");
+		// ---- 5: an engine started at 04:00 looks at that hour once, at once, not first at 05:00.
+		const scheduled = await op("record", { teamId: team });
+		assert.equal(scheduled.conversation, beforeStart);
+		assert.deepEqual(scheduled.startsFresh, { every: "day" });
+		assert.equal(await op("armed"), day(4, 4), "the next look is at 04:00 the next day");
 		app.close();
 		await stop(engine!);
 		writeFileSync(join(lead3, "clock.json"), JSON.stringify({ at: day(4, 4) }));

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type Conversation, type ConversationId, type ConversationDocToken, createRegistry, type EntryDraft, type EntryRecord, Harness, type HookApi, type JsonObject, type SessionDocToken, type ToolExecutionApi, type ToolExecutionResult, type ToolHookCall, type ToolHooks, type Tx } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type ConversationDocToken, createRegistry, createSession, type EntryDraft, type EntryRecord, Harness, type HookApi, type JsonObject, type SessionDocToken, type Storage, type ToolExecutionApi, type ToolExecutionResult, type ToolHookCall, type ToolHooks, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { McpClient, StdioTransport, StreamableHttpTransport } from "@earendil-works/pi-mcp";
 import { AppCheck } from "../src/answers.ts";
@@ -15,18 +15,19 @@ import { conversationRequests, wireConversationEvents } from "../src/conversatio
 import { type Host, pi2Extension } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { McpServers } from "../src/mcp.ts";
+import { personOnlyStateCardsIn } from "../src/needs.ts";
 import { FIRST_BYTES, OLDER_BYTES } from "../src/opening.ts";
-import { teamWorkIn } from "../src/orchestrator.ts";
+import { teamOrdinaryNeedsIn, teamWorkIn } from "../src/orchestrator.ts";
 import { type Project, Projects } from "../src/projects.ts";
 import { entryPartsForDevice, type EntryPartForDevice, type EntrySlot } from "../src/remote.ts";
-import { type AgentProfile, Agents, Library } from "../src/state.ts";
+import { type AgentProfile, Agents, Library, type Meta } from "../src/state.ts";
 import { checkTeamCallerIn, maskForDevice } from "../src/teamtool.ts";
 import { checkTeamWorkIn } from "../src/teamworkpolicy.ts";
 import { freshMoved, isWatcher, pinTeamIn, putMember, putTeam, type Team, teams, Teams, type TeamsDoc, teamsEventIn, TEAM_SWITCHES, topRefusalIn, wireFreshMoved, wireItemResolver, wireRetainedLookOver, type WorkRef } from "../src/teams.ts";
 import { type Item, toItem, withOutsideText } from "../src/transcript.ts";
 import { arriveIn, WAKE_ENTRY, Wakes, wireWatcherCheck } from "../src/wakes.ts";
 import { allowWakeup, askWakeupIn, defineWakeKind, saveWakeupIn, shownOf, type WakeCard, type WakeDraft, type WakeUp, Wakeups, wakeSiteIn } from "../src/wakeups.ts";
-import { markOutsideText, outsideCallsReader, outsideTextForDevice, placeWatcherFindsIn, type OutsideCallLookup, type Proposal, proposalsIn, sourceRefusal, type WatcherFacts, watcherFindsMayWait, watcherReasons, watchers, watcherToolNames } from "../src/watchers.ts";
+import { markOutsideText, outsideCallsReader, outsideTextForDevice, placeWatcherFindsIn, type OutsideCallLookup, type Proposal, proposalsIn, sourceRefusal, teamWatcherProofIn, topWatcherProofIn, type WatcherFacts, watcherFindsMayWait, watcherReasons, watchers, watcherToolNames } from "../src/watchers.ts";
 import { lead as stateLead, projectIn, projectId as stateProject, team as stateTeam, teamIn } from "./wakefixtures.ts";
 
 const wakeReason = "A wake-up gives this lead text from outside the project.";
@@ -311,6 +312,243 @@ const waitPoint = () => {
 	return { release, done };
 };
 
+test("dormant team watcher proof follows the exact receiver and evidence in SQLite", async () => {
+	const home = mkdtempSync(join(tmpdir(), "pi2-team-watcher-proof-"));
+	const counts = { minted: 0, stored: 0 };
+	const open = async () => {
+		const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
+		return createSession(new Proxy(storage, {
+			get(target, key) {
+				if (key === "mintId") return (...args: Parameters<Storage["mintId"]>) => { counts.minted++; return target.mintId(...args); };
+				if (key === "commit") return (...args: Parameters<Storage["commit"]>) => { counts.stored++; return target.commit(...args); };
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}));
+	};
+	let session = await open();
+	const commit = <T,>(edit: (tx: Tx) => Promise<T>) => session.commit(edit, context);
+	const reopen = async () => { await session.close(context); session = await open(); };
+	const receiver = { projectId: PROJECT, teamId: WEB, lead: "web", conversationId: 1 };
+	const classify = (tx: Tx, patch: Partial<typeof receiver> = {}) => teamWatcherProofIn(tx, { ...receiver, ...patch });
+	const proof = (patch?: Partial<typeof receiver>) => commit((tx) => classify(tx, patch));
+	const classifyTop = (tx: Tx, conversationId: number, patch: Partial<typeof receiver> = {}) =>
+		topWatcherProofIn(tx, { projectId: PROJECT, teamId: PROJECT, lead: "top", conversationId, ...patch });
+	const spawnLead = async (tx: Tx, lead: string) => {
+		const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+		(await tx.doc(Library)).conversations[id] = { title: "", createdAt: 1, updatedAt: 1, agentId: lead, projectId: PROJECT, access: "ask" };
+		return id;
+	};
+	const required = [Teams, Projects, Library, Agents] as const;
+	const discarded = new Error("discard fixture edits");
+	const rollback = (edit: (tx: Tx) => Promise<void>) => assert.rejects(commit(async (tx) => { await edit(tx); throw discarded; }), discarded);
+	try {
+		const cold = { ...counts };
+		assert.equal(await proof(), undefined);
+		assert.equal(await commit((tx) => classifyTop(tx, 1)), undefined);
+		assert.deepEqual(counts, cold, "a cold read allocates and writes nothing");
+		assert.deepEqual(await commit(async (tx) => [await tx.hasDoc(Teams), await tx.hasDoc(Projects), await tx.hasDoc(Library), await tx.hasDoc(Agents), await tx.hasDoc(Wakeups)]),
+			[false, false, false, false, false]);
+
+		const top = await commit(async (tx) => {
+			const top = await spawnLead(tx, "top");
+			const { projects } = await tx.doc(Projects);
+			projects[PROJECT] = { ...structuredClone(project), conversation: top, earlier: [] };
+			Object.assign((await tx.doc(Agents)).agents, { top: profile("top", "Top"), web: profile("web", "Web"), child: profile("child", "Child") });
+			const doc = await tx.doc(Teams);
+			doc.projects[PROJECT] = { teams: { [WEB]: row(WEB, { conversation: null, earlier: [] }) }, members: { web: WEB }, news: {} };
+			receiver.conversationId = await spawnLead(tx, "web");
+			const entry = doc.projects[PROJECT]!;
+			entry.teams[WEB]!.conversation = receiver.conversationId;
+			assert.equal(await classify(tx), undefined, "missing preview reads as off");
+			assert.equal(await classifyTop(tx, top), undefined);
+			doc.preview = { on: false, at: 1 };
+			assert.equal(await classify(tx), undefined, "explicit preview off");
+			assert.equal(await classifyTop(tx, top), undefined);
+			doc.preview.on = true;
+			assert.equal(await classify(tx), "non-watcher", "first receiver creation is visible in the original transaction without a pin");
+			await tx.appendEntry(idOf(receiver.conversationId), { kind: "test.placement", data: "already staged" });
+			assert.equal(await classifyTop(tx, top), "non-watcher", "top proof works after another conversation's table writes");
+			entry.conversationTeams = { [receiver.conversationId]: WEB };
+			return top;
+		});
+		const topProof = (patch?: Partial<typeof receiver>) => commit((tx) => classifyTop(tx, top, patch));
+		assert.equal(await proof(), "non-watcher");
+		assert.equal(await proof({ conversationId: top, lead: "top", teamId: PROJECT }), undefined, "the existing reader is still non-top only");
+		assert.equal(await topProof(receiver), undefined, "top proof is not a fallback for a non-top team");
+		for (const site of [{ projectId: "other" }, { teamId: CHILD }, { lead: "child" }, { conversationId: 999 }, { conversationId: 0 }]) {
+			assert.equal(await proof(site), undefined, JSON.stringify(site));
+			assert.equal(await topProof(site), undefined, JSON.stringify(site));
+		}
+		const beforeReads = { ...counts };
+		await reopen();
+		assert.equal(await proof(), "non-watcher", "restart still reads an absent Wakeups as empty");
+		assert.equal(await topProof(), "non-watcher", "the unpinned current top is proved after reopen");
+		assert.equal(await session.snapshot(Wakeups, context), undefined);
+		assert.deepEqual(await commit((tx) => teamOrdinaryNeedsIn(tx, receiver.conversationId, teamWatcherProofIn)), []);
+		assert.deepEqual(counts, beforeReads, "even after reopening, proof writes no documents and allocates no ids");
+		for (const token of required) {
+			await rollback(async (tx) => {
+				const present = token as SessionDocToken<JsonObject>;
+				await tx.retireDoc(present);
+				const afterRetire = { ...counts };
+				assert.equal(await classify(tx), undefined, token.definition.kind);
+				assert.equal(await classifyTop(tx, top), undefined, token.definition.kind);
+				assert.equal(await tx.hasDoc(present), false);
+				assert.deepEqual(counts, afterRetire, "proof did not recreate a retired singleton");
+			});
+		}
+
+		const wakeKind = "state-proof-outside", workKind = "state-proof-work";
+		const outsideKind = { isCheck: true, carriesOutsideText: true, check: async () => {},
+			binding: async () => ({ digest: "not-read", handle: null }), run: async () => { throw new Error("Fixture does not run checks"); } };
+		defineWakeKind(wakeKind, outsideKind);
+		defineWakeKind(workKind, { ...outsideKind, carriesOutsideText: false });
+		const wakeup = { ...wake, id: "u1", kind: wakeKind } as WakeUp;
+		await rollback(async (tx) => {
+			const { items } = await tx.doc(Wakeups);
+			items.u1 = wakeup;
+			assert.equal(await classifyTop(tx, top), "non-watcher", "a child's wake is not a top source");
+			items.u1 = { ...wakeup, team: PROJECT };
+			assert.equal(await classifyTop(tx, top), "watcher", "a top find source cannot be assumed impossible");
+			items.u1.tell = "fired";
+			assert.equal(await classifyTop(tx, top), "non-watcher");
+			(await tx.doc(Agents)).agents.top!.mcpServers = ["mail"];
+			assert.equal(await classifyTop(tx, top), "watcher", "a configured MCP server does not need a live connection to count");
+			await editTeams(tx, (doc) => { doc.ownData = { mail: 0 }; });
+			assert.equal(await classifyTop(tx, top), "non-watcher", "the exact own-data declaration counts");
+			const meta = (await tx.doc(Library)).conversations[top]!;
+			meta.agentId = "old-template";
+			meta.projectAgentId = "top";
+			assert.equal(await classifyTop(tx, top), "non-watcher", "a carried conversation can still run as the exact top profile");
+			await editTeams(tx, (_, tree) => { tree.members["old-template"] = WEB; });
+			assert.equal(await classifyTop(tx, top), undefined, "the retained agent id cannot carry a conflicting membership");
+		});
+		await rollback(async (tx) => {
+			assert.equal(await classify(tx), "non-watcher");
+			const { items } = await tx.doc(Wakeups);
+			assert.equal(await classify(tx), "non-watcher", "the first staged, empty singleton is empty too");
+			for (const fields of [{ on: false }, { tell: "fired" }, { kind: workKind }, { kind: "not-registered" }, { team: CHILD }, { projectId: "other" }] as const) {
+				items.u1 = { ...wakeup, ...fields };
+				assert.equal(await classify(tx), "non-watcher", JSON.stringify(fields));
+			}
+			items.u1 = wakeup;
+			assert.equal(await classify(tx), "watcher", "an enabled find-carrying wake already counts before any result or approval");
+		});
+		await reopen();
+		assert.equal(await session.snapshot(Wakeups, context), undefined, "first wake creation rolled back");
+		assert.equal(await proof(), "non-watcher");
+		await commit(async (tx) => { (await tx.doc(Wakeups)).items.u1 = wakeup; });
+		await reopen();
+		assert.equal(await proof(), "watcher");
+		const previous = receiver.conversationId;
+		const fresh = await commit(async (tx) => {
+			(await tx.doc(Wakeups)).items.u1!.on = false;
+			assert.equal(await classify(tx), "non-watcher", "a disabled wake stops being a source");
+			const web = (await tx.doc(Agents)).agents.web!;
+			web.mcpServers = ["disabled-or-disconnected-server"];
+			assert.equal(await classify(tx), "watcher", "MCP uses the lead's configuration even with no catalogue or connection");
+			(await tx.doc(Teams)).ownData = { "disabled-or-disconnected-server": 0 };
+			assert.equal(await classify(tx), "non-watcher", "a declaration with timestamp zero still counts");
+			await editTeams(tx, (_, tree) => { tree.teams[WEB]!.outsideTextIn = [previous]; });
+			web.mcpServers = [];
+			assert.equal(await classify(tx), "watcher", "a current mark outlasts the sources");
+			const next = await spawnLead(tx, "web");
+			await editTeams(tx, (_, tree) => { tree.teams[WEB]!.conversation = next; tree.teams[WEB]!.earlier.push(previous); tree.conversationTeams![next] = WEB; });
+			assert.equal(await classify(tx), undefined, "do not follow an earlier receiver to the current one");
+			assert.equal(await classify(tx, { conversationId: next }), "non-watcher", "the old mark does not mark the fresh conversation");
+			return next;
+		});
+		await reopen();
+		assert.equal(await proof(), undefined);
+		receiver.conversationId = fresh;
+		assert.equal(await proof(), "non-watcher");
+
+		const change = (edit: Parameters<typeof editTeams>[1]) => (tx: Tx) => editTeams(tx, edit);
+		const badCases: [string, (tx: Tx) => Promise<void>][] = [
+			["missing Library receiver", async (tx) => { delete (await tx.doc(Library)).conversations[fresh]; }],
+			["sub-chat", async (tx) => { (await tx.doc(Library)).conversations[fresh]!.parent = previous; }],
+			["wrong running agent", async (tx) => { (await tx.doc(Library)).conversations[fresh]!.agentId = "child"; }],
+			["archived project", async (tx) => { (await tx.doc(Projects)).projects[PROJECT]!.archivedAt = 2; }],
+			["missing lead profile", async (tx) => { delete (await tx.doc(Agents)).agents.web; }],
+			["wrong recorded membership", change((_, tree) => { tree.members.web = CHILD; })],
+			["conflicting pin", change((_, tree) => { tree.conversationTeams![fresh] = CHILD; })],
+			["frozen placement", change((_, tree) => { Object.assign(tree, { frozenConversations: { [fresh]: true } }); })],
+			["removed team", change((_, tree) => { tree.teams[WEB]!.removedAt = 2; })],
+			["removed ancestor", change((_, tree) => { tree.teams[WEB]!.above = CHILD; tree.teams[CHILD] = row(CHILD, { conversation: null, removedAt: 2 }); })],
+			["another team retains the current conversation", change((_, tree) => { tree.teams[CHILD] = row(CHILD, { conversation: null, earlier: [fresh], removedAt: 2 }); })],
+			["a second team claims the lead", change((_, tree) => { tree.teams[CHILD] = row(CHILD, { conversation: null, lead: "web" }); })],
+			["another project claims the conversation", async (tx) => { (await tx.doc(Projects)).projects.other = { ...project, id: "other", conversation: fresh }; }],
+			["damaged outside marks", change((_, tree) => { Object.assign(tree.teams[WEB]!, { outsideTextIn: [null] }); })],
+			["misplaced outside mark", change((_, tree) => { tree.teams[CHILD] = row(CHILD, { conversation: null, outsideTextIn: [fresh] }); })],
+			["damaged own-data declaration", change((doc) => { Object.assign(doc, { ownData: { mail: null } }); })],
+			["damaged server list", async (tx) => { Object.assign((await tx.doc(Agents)).agents.web!, { mcpServers: [false] }); }],
+			["damaged wake map", async (tx) => { Object.assign(await tx.doc(Wakeups), { items: [] }); }],
+			["damaged wake row", async (tx) => { Object.assign((await tx.doc(Wakeups)).items.u1!, { on: "false" }); }],
+		];
+		for (const [label, edit] of badCases) {
+			await rollback(async (tx) => {
+				await edit(tx);
+				assert.equal(await classify(tx), undefined, label);
+			});
+		}
+		const topMeta = (fields: Partial<Meta>) => async (tx: Tx) => { Object.assign((await tx.doc(Library)).conversations[top]!, fields); };
+		const topProject = (fields: Partial<Project>) => async (tx: Tx) => { Object.assign((await tx.doc(Projects)).projects[PROJECT]!, fields); };
+		const foreignTree = (fields: Partial<TeamsDoc["projects"][string]> & { frozenConversations?: Record<number, true> }) => change((doc) => {
+			doc.projects.other = { teams: {}, members: {}, news: {}, ...fields };
+		});
+		const badTopCases: typeof badCases = [
+			["no live team in the tree", change((_, tree) => { tree.teams[WEB]!.removedAt = 2; })],
+			["earlier top conversation", topProject({ conversation: null, earlier: [top] })],
+			["top chat is both current and earlier", topProject({ earlier: [top] })],
+			["changed orchestrator", topProject({ orchestratorId: "child" })],
+			["archived project", topProject({ archivedAt: 2 })],
+			["deleted project", topProject({ deletedAt: 2 })],
+			["missing Library row", async (tx) => { delete (await tx.doc(Library)).conversations[top]; }],
+			["foreign Library row", topMeta({ projectId: "other" })],
+			["archived Library row", topMeta({ archivedAt: 2 })],
+			["sub-chat", topMeta({ parent: fresh })],
+			["side chat", topMeta({ sideChat: { projectId: PROJECT } })],
+			["wrong running agent", topMeta({ agentId: "child" })],
+			["removed profile", async (tx) => { (await tx.doc(Agents)).agents.top!.removedAt = 2; }],
+			["top lead has a membership", change((_, tree) => { tree.members.top = WEB; })],
+			["foreign membership", foreignTree({ members: { top: CHILD } })],
+			["damaged membership", change((_, tree) => { Object.assign(tree, { members: [] }); })],
+			["top chat has a non-top pin", change((_, tree) => { tree.conversationTeams![top] = WEB; })],
+			["foreign pin", foreignTree({ conversationTeams: { [top]: CHILD } })],
+			["foreign frozen chat", foreignTree({ frozenConversations: { [top]: true } })],
+			["retained team claims top chat", change((_, tree) => { tree.teams[CHILD] = row(CHILD, { conversation: null, earlier: [top], removedAt: 2 }); })],
+			["foreign project retains top chat", async (tx) => {
+				(await tx.doc(Projects)).projects.other = { ...project, id: "other", orchestratorId: "other-lead", conversation: null, earlier: [top], deletedAt: 2 };
+			}],
+			["second live team claims top lead", change((_, tree) => { tree.teams[CHILD] = row(CHILD, { conversation: null, lead: "top" }); })],
+			["another team's outside-text mark", change((_, tree) => { tree.teams[WEB]!.outsideTextIn = [top]; })],
+			["damaged outside marks", change((_, tree) => { Object.assign(tree.teams[WEB]!, { outsideTextIn: [null] }); })],
+			["damaged own-data declaration", change((doc) => { Object.assign(doc, { ownData: { mail: null } }); })],
+			["damaged top server list", async (tx) => { Object.assign((await tx.doc(Agents)).agents.top!, { mcpServers: [false] }); }],
+			["damaged wake row", async (tx) => { Object.assign((await tx.doc(Wakeups)).items.u1!, { on: "false" }); }],
+		];
+		for (const [label, edit] of badTopCases) {
+			await rollback(async (tx) => {
+				await edit(tx);
+				assert.equal(await classifyTop(tx, top), undefined, label);
+			});
+		}
+		await rollback(async (tx) => {
+			await tx.appendEntry(idOf(fresh), { kind: "test.placement", data: "already staged" });
+			assert.equal(await classifyTop(tx, top), "non-watcher");
+			(await tx.doc(Agents)).agents.top!.mcpServers = ["mail"];
+			assert.equal(await classifyTop(tx, top), "watcher", "proof reads the current draft after table writes, not the last committed profile");
+		});
+		await reopen();
+		assert.equal(await proof(), "non-watcher", "no unproved or rolled-back evidence survives restart");
+		assert.equal(await topProof(), "non-watcher");
+	} finally {
+		try { await session.close(context); }
+		finally { rmSync(home, { recursive: true, force: true }); }
+	}
+});
+
 async function ordinaryTrace(host: Host) {
 	const trace: string[] = [], bytes: string[] = [];
 	const past = resetRow(1);
@@ -391,6 +629,42 @@ test("watcher feature installed only in the fixture", async (t) => {
 	assert.equal(watcherFindsMayWait(undefined), false, "no find is placed before the feature has wired both fences");
 	const feature = watchers(host, engine);
 	assert.equal(watcherFindsMayWait(undefined), true, "an unknown conversation is looked at in the commit");
+	await t.test("the private card state read does not persist Wakeups with the installed watcher callback", async () => {
+		// Use the fixture's one installation, before its runtime starts, but pass the callback a real SQLite transaction.
+		const path = join(home, "private-card-state.sqlite");
+		const open = async () => Harness.open(await openNodeSqliteStorage(path), { registry: createRegistry(), models: createModels() }, context);
+		const session = await open();
+		try {
+			const current = await session.commit(async (tx) => {
+				const ids = await projectIn(tx);
+				(await tx.doc(Teams)).preview = { on: true, at: 1 };
+				await teamIn(tx, ids);
+				await pinTeamIn(tx, stateProject, ids.current, { teamId: stateTeam });
+				return ids.current;
+			}, context);
+			assert.equal(await session.snapshot(Wakeups, context), undefined, "the seeded store has no Wakeups singleton");
+
+			// Configuration alone makes this same receiver a watcher; no server is contacted. Roll back the control so
+			// the measured commit starts without that source or any Wakeups the control might have opened.
+			const rollback = new Error("discard watcher positive control");
+			await assert.rejects(session.commit(async (tx) => {
+				(await tx.doc(Agents)).agents[stateLead]!.mcpServers = ["not-connected"];
+				assert.equal(await isWatcher(stateTeam, tx), true, "the real callback classifies the configured source");
+				assert.equal(await personOnlyStateCardsIn(tx, current), undefined, "the reader honors the installed callback");
+				throw rollback;
+			}, context), rollback);
+
+			const cards = await session.commit(async (tx) => {
+				assert.equal(await tx.hasDoc(Wakeups), false, "Wakeups is absent at the start of the read commit");
+				return personOnlyStateCardsIn(tx, current);
+			}, context);
+			assert.deepEqual(cards, [], "an eligible non-watcher has proved empty cards, not undefined");
+		} finally { await session.close(context); }
+		const reopened = await open();
+		try {
+			assert.equal(await reopened.snapshot(Wakeups, context), undefined, "the read must not persist a blank Wakeups singleton");
+		} finally { await reopened.close(context); }
+	});
 	host.features.push(teamFeature, feature);
 	await teamFeature.start!();
 	await t.test("the installed watcher lookup and work policy recheck leave Wakeups absent in SQLite", async () => {
