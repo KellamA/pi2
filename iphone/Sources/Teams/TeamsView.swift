@@ -17,14 +17,12 @@ struct TeamsView: View {
     }
 
     var body: some View {
-        let project = TeamsShown.project(projectID, in: session)
+        let reading = TeamsScreenReading(projectID, in: session)
         Group {
-            if let project {
-                let work = TeamsWorkReading.read(projectID, tree: project, engine: session.engine)
+            if let reading {
                 TeamsList(
-                    orchestrator: TeamsOrchestratorRow.read(projectID, tree: project, engine: session.engine, work: work),
-                    rows: TeamsScreenRow.rows(project, engine: session.engine, work: work), projectID: projectID,
-                    handoffs: TeamsHandOffs.Reading(project, projectID: projectID, agentName: { session.engine.agent($0)?.name })
+                    orchestrator: reading.orchestrator, rows: reading.leads, projectID: projectID,
+                    handoffs: TeamsHandOffs.Reading(reading.tree, projectID: projectID, agentName: { session.engine.agent($0)?.name })
                 )
             } else {
                 Color.clear
@@ -32,7 +30,7 @@ struct TeamsView: View {
         }
         .navigationTitle(TeamsPhoneWords.title)
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: project == nil, initial: true) { _, gone in
+        .onChange(of: reading == nil, initial: true) { _, gone in
             if gone { dismiss() }
         }
     }
@@ -115,7 +113,7 @@ private struct TeamsLeadRow: View {
     }
 }
 
-/// A row's mark and name with its marks, then its state and its work, then today's spending (currently "—"),
+/// A row's mark and name with its marks, then its state, work and wake counts, then today's spending (currently "—"),
 /// and the needs-you count in a badge at the end.
 struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
     let row: Row
