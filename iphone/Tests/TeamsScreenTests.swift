@@ -83,7 +83,7 @@ struct TeamsScreenTests {
     // MARK: - The Teams screen
 
     @Test func theScreenDrawsTheTreeAsTheEngineSentIt() async throws {
-        let (session, _) = try await Self.session(Self.agents, Self.activity, Self.needs, Self.event { index, row in
+        let (session, _) = try await Self.session(Self.projectEvent(9), Self.agents, Self.activity, Self.needs, Self.event { index, row in
             if index == 1 { row["paused"] = ["at": 51, "by": "person"] }
             if index == 2 { row["watcher"] = ["why": ["it has the tool server Mail"]] }
         })
@@ -114,7 +114,7 @@ struct TeamsScreenTests {
         ])
 
         // A confirmed name goes first; a pause says who paused it; an idle lead with nothing waiting is idle.
-        let named = try await Self.session(Self.agents, Self.event(teams: [0, 1, 3]) { index, row in
+        let named = try await Self.session(Self.projectEvent(9), Self.agents, Self.event(teams: [0, 1, 3]) { index, row in
             if index == 0 { row["confirmedName"] = "Web platform" }
             if index == 1 { row["paused"] = ["at": 51, "by": "all"] }
         }).0
@@ -187,28 +187,46 @@ struct TeamsScreenTests {
         #expect(Self.orchestratorRow(session)?.state == "working" && Self.orchestratorRow(session)?.marks == [])
     }
 
-    @Test func missingProjectEvidenceAndInterimGatesDoNotMakeATopRowOrRoute() async throws {
-        let (session, wire) = try await Self.session(Self.event())
-        #expect(Self.orchestratorRow(session) == nil, "a teams tree alone does not give the top's identity")
-        wire.play(Self.projectEvent(nil))
-        let row = try #require(Self.orchestratorRow(session))
-        #expect(row.route == nil && row.state == "idle" && row.badge == nil)
-        #expect(Self.orchestratorRow(session, development: false) == nil)
-        wire.play(Self.event(teams: []))
-        #expect(Self.orchestratorRow(session) == nil && !TeamsMoreRow.shows("p1", in: session))
-        wire.play(Self.event(preview: false))
-        #expect(Self.orchestratorRow(session) == nil)
+    @Test func beforeTheFirstLeadMoreOpensTheOrchestratorWithoutMakingATree() async throws {
+        let noTree = #"{"event":"teams","preview":true,"projects":{}}"#
+        let work = Self.line(["event": "work", "projects": ["p1": [Self.workItem(1, "open")]]])
+        let (session, wire) = try await Self.session(Self.projectEvent(9), work, noTree)
+        let before = wire.requests.count
+        let route = Route.teams(project: "p1")
+        #expect(TeamsMoreRow.shows("p1", in: session))
+        let reading = try #require(TeamsScreenReading("p1", in: session))
+        #expect(reading.tree == nil && reading.leads.isEmpty)
+        #expect(reading.orchestrator.name == "Orchestrator" && reading.orchestrator.route == .conversation(9))
+        #expect(reading.orchestrator.activityLine == "idle · 1 open · 0 in progress · 0 blocked")
+        #expect(try await Self.draws(NavigationStack { RouteView(route) }, session: session))
+
+        wire.play(Self.event())
+        #expect(TeamsScreenReading("p1", in: session)?.leads.map(\.id) == Self.ids)
+        wire.play(Self.event(teams: [], topPaused: true))
+        #expect(TeamsMoreRow.shows("p1", in: session))
+        #expect(TeamsScreenReading("p1", in: session)?.leads.isEmpty == true)
+        #expect(Self.orchestratorRow(session)?.marks == ["paused"], "read the real top pause even with no leads")
+
+        // An entry with a removed lead is not a live tree. The kept project still has its Teams page.
+        wire.play(Self.projectEvent(nil, id: "p2"))
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(TeamsMoreRow.shows("p2", in: session))
+        let removed = try #require(TeamsScreenReading("p2", in: session))
+        #expect(removed.tree == nil && removed.leads.isEmpty)
+        #expect(removed.orchestrator.route == nil && removed.orchestrator.state == "idle")
+        #expect(TeamsShown.project("p2", in: session) == nil)
+        #expect(wire.requests.count == before)
     }
 
-    private static func orchestratorRow(_ session: AppSession, development: Bool = TeamsShown.development) -> TeamsOrchestratorRow? {
-        TeamsShown.project("p1", in: session, development: development).flatMap {
-            TeamsOrchestratorRow.read("p1", tree: $0, engine: session.engine)
-        }
+    private static func orchestratorRow(_ session: AppSession) -> TeamsOrchestratorRow? {
+        TeamsScreenReading("p1", in: session)?.orchestrator
     }
 
-    private static func projectEvent(_ conversation: Int?, repository: [String: String]? = nil) -> String {
+    fileprivate static func projectEvent(_ conversation: Int?, id: String = "p1", deleted: Bool = false,
+                                         repository: [String: String]? = nil) -> String {
         var project = HubRecordingTransport.projectJSON(conversation: conversation)
-        project["id"] = "p1"
+        project["id"] = id
+        if deleted { project["deletedAt"] = 50 }
         if let repository { project["repository"] = repository }
         return line(["event": "projects", "projects": [project]])
     }
@@ -221,36 +239,36 @@ struct TeamsScreenTests {
         return need
     }
 
-    @Test func nothingOfTeamsWithThePreviewOffNoLiveTeamOrAReleaseBuild() async throws {
-        let (session, wire) = try await Self.session(Self.agents, Self.event())
-        #expect(TeamsMoreRow.shows("p1", in: session))
+    @Test func moreAndTheDestinationBothRequireAVisibleProjectInDevelopmentPreview() async throws {
+        let (session, wire) = try await Self.session(Self.event())
+        func expectHidden(_ session: AppSession, development: Bool = true) {
+            #expect(!TeamsMoreRow.shows("p1", in: session, development: development))
+            #expect(TeamsScreenReading("p1", in: session, development: development) == nil)
+        }
+        expectHidden(session) // A teams tree alone doesn't establish project visibility.
+        wire.play(Self.projectEvent(9, deleted: true))
+        expectHidden(session)
+        wire.play(Self.projectEvent(9))
+        #expect(TeamsMoreRow.shows("p1", in: session) && TeamsScreenReading("p1", in: session) != nil)
         #expect(TeamsPreviewSwitch(session: session).shown)
 
-        // A project with no team, and one whose only team was removed.
-        #expect(!TeamsMoreRow.shows("p3", in: session))
-        #expect(!TeamsMoreRow.shows("p2", in: session))
-        #expect(TeamsShown.project("p2", in: session) == nil)
-
-        // A Release build shows nothing of teams, the switch included (T67).
-        #expect(!TeamsMoreRow.shows("p1", in: session, development: false))
+        expectHidden(session, development: false)
         #expect(!TeamsPreviewSwitch(session: session, development: false).shown)
         #expect(TeamsShown.event(in: session, development: false) == nil)
 
         // The preview off: the switch stays, off, and nothing else.
         wire.play(Self.event(preview: false))
-        #expect(!TeamsMoreRow.shows("p1", in: session))
+        expectHidden(session)
         #expect(TeamsShown.project("p1", in: session) == nil)
         #expect(TeamsPreviewSwitch(session: session).shown && !TeamsPreviewSwitch(session: session).isOn)
-        // An event that is off names no project, but a peer sending one anyway still shows nothing.
         var off = Self.object(Self.event())
         off["preview"] = false
         wire.play(Self.line(off))
-        #expect(!TeamsMoreRow.shows("p1", in: session))
+        expectHidden(session)
 
-        // A Mac that sends no `teams` event: no switch either.
-        let (older, _) = try await Self.session(Self.agents)
+        let (older, _) = try await Self.session(Self.projectEvent(9))
         #expect(!TeamsPreviewSwitch(session: older).shown)
-        #expect(!TeamsMoreRow.shows("p1", in: older))
+        expectHidden(older)
     }
 
     @Test func theDemoShowsNothingOfTeams() async throws {
@@ -280,7 +298,7 @@ struct TeamsScreenTests {
             if index == 2 { row["list"] = "above"; row["listNow"] = list }
         })
         let reading = try #require(TeamsScreenReading("p1", in: session))
-        let top = try #require(reading.orchestrator)
+        let top = reading.orchestrator
         let leads = reading.leads
         #expect(top.activityLine == "idle · 1 open · 1 in progress · 1 blocked")
         #expect(top.spokenLine == "Orchestrator, idle, 0 need you, 0 working, 1 open · 1 in progress · 1 blocked")
@@ -300,7 +318,8 @@ struct TeamsScreenTests {
         #expect(wire.requests.count == before)
         #expect(TeamsScreenReading("p1", in: session, development: false) == nil)
         wire.play(Self.event(teams: []))
-        #expect(TeamsScreenReading("p1", in: session) == nil)
+        #expect(TeamsScreenReading("p1", in: session)?.orchestrator == top)
+        #expect(TeamsScreenReading("p1", in: session)?.leads.isEmpty == true)
         wire.play(Self.event(preview: false))
         #expect(TeamsScreenReading("p1", in: session) == nil)
     }
@@ -308,15 +327,15 @@ struct TeamsScreenTests {
     @Test func wakeTotalsUseOnlyTheRowsCurrentConversation() async throws {
         let (session, wire) = try await Self.session(Self.projectEvent(9), Self.event())
         func screen() -> TeamsScreenReading? { TeamsScreenReading("p1", in: session) }
-        #expect(screen()?.orchestrator?.activityLine == "idle")
+        #expect(screen()?.orchestrator.activityLine == "idle")
         #expect(screen()?.leads.allSatisfy { $0.wakeLine == nil } == true)
         wire.play(#"{"event":"wakes","items":[],"held":[],"leadCounts":{"9":{"thisHour":2,"today":3},"21":{"thisHour":0,"today":0},"22":{"thisHour":3,"today":9}}}"#)
-        #expect(screen()?.orchestrator?.activityLine == "idle · 2 wakes this hour · 3 today")
+        #expect(screen()?.orchestrator.activityLine == "idle · 2 wakes this hour · 3 today")
         #expect(screen()?.leads.map(\.wakeLine) == ["0 wakes this hour · 0 today", nil, nil, nil])
         #expect(screen()?.leads.first?.spokenLine.hasSuffix(", 0 wakes this hour · 0 today") == true)
         wire.play(Self.event { if $0 == 0 { $1["conversation"] = 41 } })
         wire.play(Self.projectEvent(30))
-        #expect(screen()?.orchestrator?.wakeLine == nil && screen()?.leads.first?.wakeLine == nil)
+        #expect(screen()?.orchestrator.wakeLine == nil && screen()?.leads.first?.wakeLine == nil)
         wire.play(Self.event())
         wire.play(#"{"event":"wakes","items":[],"held":[]}"#)
         #expect(screen()?.leads.first?.activityLine == "idle")
@@ -436,15 +455,15 @@ struct TeamsScreenTests {
         local([open, open])
         github(issues: [blocked, blocked], pulls: [pull, pull])
         #expect(screen()?.leads.first?.activityLine == "idle · 1 open · 0 in progress · 0 blocked")
-        #expect(screen()?.orchestrator?.activityLine == "idle · 0 open · 0 in progress · 1 blocked · 1 PR")
+        #expect(screen()?.orchestrator.activityLine == "idle · 0 open · 0 in progress · 1 blocked · 1 PR")
         local([blocked, open])
         #expect(screen()?.leads.first?.activityLine == "idle")
         github(issues: [open, blocked], pulls: [pull])
-        #expect(screen()?.orchestrator?.activityLine == "idle")
+        #expect(screen()?.orchestrator.activityLine == "idle")
         github(issues: [open], pulls: [pull, closed])
-        #expect(screen()?.orchestrator?.activityLine == "idle")
+        #expect(screen()?.orchestrator.activityLine == "idle")
         github(issues: [], pulls: [], readAt: 0)
-        #expect(screen()?.orchestrator?.activityLine == "idle")
+        #expect(screen()?.orchestrator.activityLine == "idle")
     }
 
     @Test func watcherCountsOnlyVisiblePersonFacingProposalsAndDoesNotAssertZero() async throws {
@@ -491,10 +510,9 @@ struct TeamsScreenTests {
         #expect(try row().activityLine == "asleep")
     }
 
-    private static func workReading(_ session: AppSession, development: Bool = TeamsShown.development) -> TeamsWorkReading? {
-        TeamsShown.project("p1", in: session, development: development).flatMap {
-            TeamsWorkReading.read("p1", tree: $0, engine: session.engine)
-        }
+    private static func workReading(_ session: AppSession) -> TeamsWorkReading? {
+        guard let (project, teams) = TeamsShown.screen("p1", in: session) else { return nil }
+        return TeamsWorkReading(project: project, tree: teams.visibleProject(project.id), engine: session.engine)
     }
 
     private static func workItem(_ id: Int, _ state: String) -> [String: Any] {
@@ -517,7 +535,7 @@ struct TeamsScreenTests {
             Self.nowRun(22, team: Self.ids[0]), // Web's earlier conversation.
             Self.nowRun(40, team: Self.ids[3], status: "waiting"), Self.nowRun(42, team: Self.ids[3]),
         ])
-        let (session, wire) = try await Self.session(Self.agents, activity, Self.event())
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents, activity, Self.event())
         let rows = TeamsScreenRow.rows(try #require(TeamsShown.project("p1", in: session)), engine: session.engine)
         let commands = rows.map { TeamsRowCommands(row: $0, projectID: "p1", session: session) }
         #expect(commands.map(\.openConversation) == [.conversation(21), nil, nil, .conversation(40)])
@@ -545,7 +563,7 @@ struct TeamsScreenTests {
     }
 
     @Test func aStaleMenuCannotActOnAReplacedConversationOrHiddenLead() async throws {
-        let (session, wire) = try await Self.session(Self.agents, Self.activity, Self.event())
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents, Self.activity, Self.event())
         let project = try #require(TeamsShown.project("p1", in: session))
         let row = try #require(TeamsScreenRow.rows(project, engine: session.engine).first)
         let commands = TeamsRowCommands(row: row, projectID: "p1", session: session)
@@ -560,6 +578,7 @@ struct TeamsScreenTests {
         for event in [
             Self.event { if $0 == 0 { $1["conversation"] = 41 } },
             Self.event { if $0 == 0 { $1["removedAt"] = 50 } },
+            Self.event(teams: []),
             Self.event(preview: false),
         ] {
             wire.play(event)
@@ -568,6 +587,11 @@ struct TeamsScreenTests {
             _ = await commands.stop(stop)
         }
         wire.play(Self.event())
+        wire.play(#"{"event":"projects","projects":[]}"#)
+        #expect(!TeamsMoreRow.shows("p1", in: session) && TeamsScreenReading("p1", in: session) == nil)
+        #expect(commands.openConversation == nil && commands.stopOffer == nil, "a stale teams event cannot keep the menu alive")
+        _ = await commands.stop(stop)
+        wire.play(Self.projectEvent(9))
         let release = TeamsRowCommands(row: row, projectID: "p1", session: session, development: false)
         #expect(release.openConversation == nil && release.stopOffer == nil)
         _ = await release.stop(stop)
@@ -575,7 +599,7 @@ struct TeamsScreenTests {
     }
 
     @Test func stopIsBoundToTheLiveChannelButTheKeptConversationStillOpens() async throws {
-        let (session, wire) = try await Self.session(Self.agents, Self.activity, Self.event())
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents, Self.activity, Self.event())
         let project = try #require(TeamsShown.project("p1", in: session))
         let row = try #require(TeamsScreenRow.rows(project, engine: session.engine).first)
         let commands = TeamsRowCommands(row: row, projectID: "p1", session: session)
@@ -594,6 +618,7 @@ struct TeamsScreenTests {
         let replacement = TeamsWire()
         session.start(replacement, as: .connected(.home))
         #expect(await Wait.until { session.engine.status == .connected })
+        replacement.play(Self.projectEvent(9))
         replacement.play(Self.event())
         replacement.play(Self.activity)
         #expect(commands.stopOffer != nil, "a new menu can Stop on the replacement channel")
@@ -604,7 +629,7 @@ struct TeamsScreenTests {
     // MARK: - Hand-offs open
 
     @Test func handoffsShowOnlyOpenRowsAndTheSuppliedCounts() async throws {
-        let (session, wire) = try await Self.session(Self.agents)
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents)
         let rows = [
             Self.handoff("h1", at: 1000),
             Self.handoff("h2", at: 2000, state: "blocked", earlier: 7),
@@ -647,7 +672,7 @@ struct TeamsScreenTests {
             Self.object(#"{"id":"m2","kind":"report","text":"Second report","textBy":"agent","outcome":"progress","at":3000,"given":null}"#),
             Self.object(#"{"id":"m3","kind":"ask","text":"How is it going?","textBy":"agent","at":4000,"given":null}"#),
         ]
-        let (session, wire) = try await Self.session(Self.agents, Self.handoffEvent([handoff], omitted: 0))
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents, Self.handoffEvent([handoff], omitted: 0))
         let preview = try #require(Self.handoffReading(session)?.rows.first)
         let when = Date(timeIntervalSince1970: 3).formatted(.dateTime.hour().minute())
         #expect(preview.title == "Check the build" && preview.from == "Orchestrator")
@@ -738,7 +763,7 @@ struct TeamsScreenTests {
 
     @Test func nowStaysFlatWithoutVisibleTeamPinsOrOutsideThePreview() async throws {
         let oldActivity = Self.nowActivity([Self.nowRun(50), Self.nowRun(21)])
-        let (session, wire) = try await Self.session(Self.agents, oldActivity)
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.agents, oldActivity)
         #expect(Self.nowReading(session) == nil)
         wire.play(Self.event())
         #expect(Self.nowReading(session) == nil, "an older Mac sends no pin, even for the lead itself")
@@ -838,7 +863,7 @@ struct TeamsScreenTests {
     }
 
     @Test func outOfReachTheSwitchNeedsTheMac() async throws {
-        let (session, wire) = try await Self.session(Self.event(preview: false))
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.event(preview: false))
         for connection: AppSession.Connection in [.outOfReach(lastSeen: nil), .connecting] {
             session.connection = connection
             let control = TeamsPreviewSwitch(session: session)
@@ -883,7 +908,7 @@ struct TeamsScreenTests {
 struct TeamsScreenShots {
     @Test func theScaffold() async throws {
         let (session, _) = try await TeamsScreenTests.session(
-            TeamsScreenTests.agents, TeamsScreenTests.activity, TeamsScreenTests.needs,
+            TeamsScreenTests.projectEvent(9), TeamsScreenTests.agents, TeamsScreenTests.activity, TeamsScreenTests.needs,
             TeamsScreenTests.event(teams: [0, 1, 2]) { index, row in
                 if index == 1 { row["paused"] = ["at": 51, "by": "person"] }
                 if index == 2 {
