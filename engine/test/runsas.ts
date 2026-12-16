@@ -10,7 +10,7 @@ import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
 import { AGENT_IN_FOLDER, delegateTargets, projectAgentFolder, projectAgents, removeAgent, templateChanges } from "../src/projectagents.ts";
 import { defaultProjectSettings, PROJECT_ARCHIVED, type Project, type ProjectsDoc, projects } from "../src/projects.ts";
-import { type AgentProfile, agentOf, type Meta, runsAs } from "../src/state.ts";
+import { type AgentProfile, Agents, agentOf, type Meta, runsAs } from "../src/state.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -86,7 +86,8 @@ const engine = {
 	harness: () => ({
 		snapshot: async () => structuredClone(stored),
 		observeCommits: () => ({ detach() {} }),
-		commit: async (edit: (tx: unknown) => Promise<unknown>) => edit({ doc: async () => ({ agents }) }),
+		// A commit over a store that holds the agents, and so no pi2.teams.
+		commit: async (edit: (tx: unknown) => Promise<unknown>) => edit({ doc: async () => ({ agents }), hasDoc: async (token: unknown) => token === Agents }),
 	}),
 	context: () => BACKGROUND_CONTEXT,
 	setting: (key: string) => saved[key],
