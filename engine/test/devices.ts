@@ -4249,7 +4249,9 @@ class App extends EngineClient {
 // #1254: a phone's change whose real SQLite read fails, on the live and the mailbox paths, and the changes after it, which
 // meet the store's failed Session. As with #1496's commit, the phone is told the fixed sentence in its answer, its receipt
 // and both views of its log, and the Mac keeps SQLite's own words in engine.log. A function of its own, called from
-// #1496's fixture below for its paired phone, to keep the module's top level small (#1638).
+// #1496's fixture below for its paired phone, to keep the module's top level small (#1638). Its second case, a reading
+// of 4.2's Reading row on the same kind of failed store, is a red checkpoint: it fails until the phone's words for a
+// reading the Mac's store failed are chosen (#1254), and checks only what those words must not hold.
 type StoreReadFixture = {
 	folder: string;
 	engineLog: string;
@@ -4277,10 +4279,14 @@ async function storageReadRefusals(fixture: StoreReadFixture, failures: string[]
 		};
 		// A change that reads before it writes, as a handler's commit does.
 		const change = () => harness.commit(async (tx) => { (await tx.doc(Devices)).macName = "not saved"; }, context);
-		return { harness, diagnostic: `no such table: main.${gone}`, breakReads, change };
+		// A reading, as a Reading row's handler makes one: no commit, only the store's read.
+		const read = () => harness.snapshot(Devices, context);
+		return { file, harness, diagnostic: `no such table: main.${gone}`, breakReads, change, read };
 	};
 	const live = await openStore("live");
 	const mailbox = await openStore("mailbox");
+	const reading = await openStore("reading");
+	const committed = await openStore("committed");
 	try {
 		await checkDeviceCase(failures, "a phone's change whose SQLite read fails, and each change after it on the failed store, on either path, keeps only the fixed sentence in the answer, receipt and devices' log, and the SQLite diagnostic in engine.log", async () => {
 			serve(async () => { live.breakReads(); return live.change(); });
@@ -4309,9 +4315,43 @@ async function storageReadRefusals(fixture: StoreReadFixture, failures: string[]
 				assert.ok(kept.includes(`remote: a device's request met the Mac's failed store: ${method} ${store.diagnostic}`), `engine.log says ${method} met the failed store, and why it failed`);
 			}
 		});
+		// RED CHECKPOINT (#1254), failing on purpose until the owner chooses the words: a reading answers with SQLite's own
+		// words and the store's path at the failed read, and with pi-durable's SessionFailed after it. Only what the answer
+		// must not hold is checked, so that no wording is chosen here.
+		await checkDeviceCase(failures, "RED until #1254's words for a reading are chosen: a phone's reading on the live path whose SQLite read fails, the reading after it on the failed store, and a reading after a failed commit are not told SQLite's words, the Mac's path or pi-durable's, are not in the devices' log, and the Mac keeps the diagnostics in engine.log", async () => {
+			// A synthetic marker, with the store's path in it as a real failure's can have.
+			const commitWords = `synthetic commit failure, for the reading check, of ${committed.file}`;
+			{
+				using db = new DatabaseSync(committed.file);
+				db.exec(`CREATE TRIGGER fail_save BEFORE INSERT ON document_revisions BEGIN SELECT RAISE(ABORT, '${commitWords.replaceAll("'", "''")}'); END`);
+			}
+			await assert.rejects(committed.change(), "the Mac's own commit on that store fails");
+			serve(async () => { reading.breakReads(); return reading.read(); });
+			const first = await ask("search", { query: "a synthetic query from the phone" });
+			serve(() => reading.read());
+			const after = await ask("search", { query: "another synthetic query" });
+			serve(() => committed.read());
+			const afterCommit = await ask("search", { query: "a third synthetic query" });
+			const replies = { first, after, afterCommit };
+			for (const reply of Object.values(replies)) assert.ok(typeof reply.error === "string" && reply.result === undefined, `a refusal: ${JSON.stringify(reply)}`);
+			const shown = await views();
+			assert.deepEqual(shown.map((entries) => entries.filter((entry) => entry.method === "search")), [[], [], []], "a reading has no row in the devices' log, on the Mac or the phone");
+			const logged = JSON.stringify(shown);
+			for (const words of [reading.diagnostic, commitWords, "Session failed"]) assert.ok(!logged.includes(words), `no view of the devices' log holds ${words}`);
+			const kept = readFileSync(engineLog, "utf8");
+			assert.ok(kept.includes(`storage: a read failed: Error: ${reading.diagnostic}`), "engine.log keeps SQLite's words and the store's path for the failed read");
+			assert.ok(kept.includes(`storage: a commit could not be written: Error: ${commitWords}`), "engine.log keeps the failed commit's words and the store's path");
+			// Last, so that the failure shows each answer as the phone got it.
+			const leaks = Object.values(replies).map((reply) => {
+				const text = JSON.stringify(reply);
+				const found = [folder, reading.diagnostic, commitWords, "no such table", "Session failed", "close and reopen"].filter((words) => text.includes(words));
+				return /sqlite/i.test(text) ? [...found, "sqlite"] : found;
+			});
+			assert.deepEqual(leaks, [[], [], []], `the phone is shown none of SQLite's words, the Mac's path or pi-durable's: ${JSON.stringify(replies)}`);
+		});
 	} finally {
 		serve(async () => assert.fail("no phone request reaches the read fixture's stores now"));
-		for (const store of [live, mailbox]) await store.harness.close(context).catch(() => {});
+		for (const store of [live, mailbox, reading, committed]) await store.harness.close(context).catch(() => {});
 	}
 }
 
@@ -4419,6 +4459,7 @@ const storageRefusalFailures: string[] = [];
 			"memory.add": () => storeRead(),
 			"memory.edit": () => storeRead(),
 			"needs.answer": () => storeRead(),
+			search: () => storeRead(),
 			abort: async (params) => {
 				stops++;
 				const held = holdStop;
