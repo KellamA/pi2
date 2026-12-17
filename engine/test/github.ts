@@ -2334,13 +2334,13 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		}
 		const [a, b] = sides as [Side, Side];
 		assert.notEqual(a.folder, b.folder);
-		const newIssue = (title: string) => {
+		const newIssue = (title: string, name = sharedName) => {
 			let number = 0;
 			changeStandIn((whole) => {
-				const repo = whole.repos[sharedName];
+				const repo = whole.repos[name];
 				number = repo.next++;
 				const at = new Date().toISOString();
-				repo.issues.push({ number, title, body: "One repository, two projects.", state: "OPEN", stateReason: null, labels: [{ name: "backlog" }], url: `https://github.com/${sharedName}/issues/${number}`, createdAt: at, updatedAt: at, closedAt: null, comments: [], author: { login: "stand-in" } });
+				repo.issues.push({ number, title, body: "One repository, two projects.", state: "OPEN", stateReason: null, labels: [{ name: "backlog" }], url: `https://github.com/${name}/issues/${number}`, createdAt: at, updatedAt: at, closedAt: null, comments: [], author: { login: "stand-in" } });
 			});
 			return number;
 		};
@@ -2568,6 +2568,123 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		assert.deepEqual([writesSince(failed.logged), postedOn(failedN)], [[], []], "nothing written");
 		assert.equal(await holderIn(a, failedN), null);
 		step("an older duplicate binding: a take's claim GitHub refused is a new claim when the same call runs again after a restart, refused with nothing posted (#1694)");
+
+		// The person's assignment and Start Anyway while the project's repository changes under them (#1694). Drift C lists
+		// example/drift-x and asks there; while the backend reads the issue, or once the claim is posted, Drift C is moved to
+		// example/drift-y and Drift D attaches example/drift-x, each through github.attach. One list per repository holds
+		// throughout, so only the repository the call began on can stop it: the claim's commit and the start's check it, the
+		// person's as an agent's, so that nothing is posted on the list Drift D has now and no sub-chat starts.
+		{
+			const [xName, yName] = ["example/drift-x", "example/drift-y"];
+			changeStandIn((whole) => {
+				for (const name of [xName, yName]) whole.repos[name] = empty();
+			});
+			const cId = await make("Drift C", clone("drift-c")), dId = await make("Drift D", clone("drift-d"));
+			const cLead = leads.get(cId)!;
+			await client.call("conversation.open", { id: cLead });
+			assert.deepEqual((await attachOf(cId, xName)).repository, { owner: "example", name: "drift-x" });
+			const { id: drifter } = await client.call("projects.addAgent", { projectId: cId, agent: { name: "Drifter", access: "full", model: demo } });
+			const drift = async () => {
+				assert.deepEqual((await attachOf(cId, yName)).repository, { owner: "example", name: "drift-y" }, "Drift C moved");
+				assert.deepEqual((await attachOf(dId, xName)).repository, { owner: "example", name: "drift-x" }, "Drift D attached what Drift C had");
+			};
+			const back = async () => {
+				await client.call("github.detach", { projectId: dId });
+				await attachOf(cId, xName);
+				await boundTo(dId, null);
+				await boundTo(cId, xName);
+			};
+			// What GitHub shows of an issue: its comments' words, without the agent's line and the marker, and its labels.
+			const shown = (name: string, n: number) => {
+				const issue = repos()[name]!.issues.find((one) => one.number === n);
+				return issue === undefined ? null : {
+					comments: issue.comments.map((comment: any) => comment.body.split("\n\n").find((part: string) => !part.startsWith("*From ") && !part.startsWith("<!-- pi2:"))),
+					labels: issue.labels.map((label: any) => label.name).sort(),
+				};
+			};
+			const issueWrites = (logged: number) => writesSince(logged).filter(({ args }) => args[0] !== "label");
+			const subChats = () => client.events.library.conversations.filter((row: any) => row.parent === cLead).length;
+			const gateAt = (n: number) => {
+				rmSync(finishGate, { recursive: true, force: true });
+				mkdirSync(finishGate);
+				writeFileSync(join(finishGate, "number"), String(n));
+			};
+			/** Moves the repositories while `asked` is held at the backend's read of the issue (the second; work's own is the first). */
+			const atRead = async (asked: Promise<unknown>, what: string) => {
+				asked.catch(() => {});
+				try {
+					await Promise.race([
+						until(`${what} at the backend's read`, () => existsSync(join(finishGate, "second"))),
+						asked.then((answer) => assert.fail(`${what} answered before the backend's read: ${JSON.stringify(answer)}`), (error: Error) => assert.fail(`${what} refused before the backend's read: ${error.message}`)),
+					]);
+					await drift();
+				} finally {
+					writeFileSync(join(finishGate, "go"), "");
+				}
+				const answer = await asked.then(() => "answered", (error: Error) => error.message);
+				rmSync(finishGate, { recursive: true, force: true });
+				return answer;
+			};
+			const outcomes: Record<string, unknown> = {};
+			const expected: Record<string, unknown> = {};
+			const untouched = { comments: [], labels: ["backlog"] };
+
+			// The person's assignment, moved at the backend's read: refused in the claim's commit, before anything is posted.
+			const atClaim = newIssue("Assigned as it moves", xName);
+			gateAt(atClaim);
+			let logged = calls().length;
+			const person = await atRead(client.call("work.act", { projectId: cId, id: atClaim, action: "assign", agentId: drifter, worktree: false }), "the person's assignment");
+			outcomes.atClaim = { answer: person, x: shown(xName, atClaim), y: shown(yName, atClaim), writes: issueWrites(logged).length, subChats: subChats() };
+			expected.atClaim = { answer: PERMISSION_CHANGED, x: untouched, y: null, writes: 0, subChats: 0 };
+			await back();
+
+			// Moved once its claim is posted on example/drift-x, while that was still Drift C's: the start's check refuses it,
+			// so no sub-chat starts, and the claim is let go where it was posted, as a start refused for any reason is.
+			const atStart = newIssue("Moved before its start", xName);
+			const claimed = "Taken by Drifter, assigned by the person.";
+			changeStandIn((whole) => void (whole.block = [{ name: "drift", match: claimed, when: "after" }]));
+			const late = client.call("work.act", { projectId: cId, id: atStart, action: "assign", agentId: drifter, worktree: false });
+			late.catch(() => {});
+			try {
+				await Promise.race([
+					until("the claim posted and held", () => existsSync(`${state}.blocked.drift`)),
+					late.then(() => assert.fail("answered before its claim"), (error: Error) => assert.fail(`refused before its claim: ${error.message}`)),
+				]);
+				changeStandIn((whole) => delete whole.block);
+				await drift();
+			} finally {
+				changeStandIn((whole) => delete whole.block);
+				letGo("drift");
+			}
+			const started = await late.then(() => "answered", (error: Error) => error.message);
+			for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.drift`, { force: true });
+			outcomes.atStart = { answer: started, x: shown(xName, atStart), y: shown(yName, atStart), subChats: subChats() };
+			expected.atStart = { answer: PERMISSION_CHANGED, x: { comments: [claimed, "Released: Drifter could not be started."], labels: ["backlog"] }, y: null, subChats: 0 };
+			await back();
+
+			// Start Anyway on a card the limit held back while Drift C listed example/drift-x, moved at the backend's read.
+			const anyway = newIssue("Started anyway as it moves", xName);
+			await client.work(cLead, "list");
+			await client.until("Drift C's spending counted", () => client.events.usage?.projects?.find((row: any) => row.id === cId && row.today.cost >= 0.01));
+			await client.call("projects.set", { id: cId, settings: { limits: { planShare: null, dailySpend: 0.01 } } });
+			gateAt(anyway);
+			refusal(await client.work(cLead, "assign", { id: anyway, agent: "Drifter" }), /^Not started: the project has spent \$/);
+			const cards = () => (client.events.needs?.items ?? []).filter((item: any) => item.kind === "limit" && item.projectId === cId);
+			const card = await client.until("Drift C's limit card", () => cards()[0]);
+			logged = calls().length;
+			const answer = await atRead(client.call("needs.answer", { id: card.id, answer: { kind: "limit", start: true } }), "Start Anyway");
+			outcomes.anyway = { answer, x: shown(xName, anyway), y: shown(yName, anyway), writes: issueWrites(logged).length, subChats: subChats() };
+			expected.anyway = { answer: PERMISSION_CHANGED, x: untouched, y: null, writes: 0, subChats: 0 };
+			await client.call("projects.set", { id: cId, settings: { limits: { dailySpend: null } } });
+			await back();
+
+			assert.deepEqual(outcomes, expected, "each refused with the project's permission changed, nothing posted on the list that has the repository now, and no sub-chat");
+			await offline(async (harness) => {
+				const conversations = Object.values((await harness.snapshot(Library, context))?.conversations ?? {});
+				assert.deepEqual(conversations.filter((meta) => meta.parent === cLead).length, 0, "no sub-chat was ever made");
+			});
+			step("the person's assignment and Start Anyway, the project moved to another repository and its old one attached by another meanwhile: refused with the permission changed at the claim, or once claimed at the start, letting go of its own claim; nothing posted on the other list and no sub-chat (#1694)");
+		}
 		for (const id of made) if (!deleted.includes(id)) await client.call("projects.archive", { id });
 	}
 

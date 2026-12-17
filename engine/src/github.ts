@@ -4724,8 +4724,17 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	// in the commit that records the claim, the last before it is posted. This call's claim recorded already goes on.
 	// An assignment was refused by the same check before its item was read (work.ts); this is its second look.
 	if (action === "take" || action === "assign") await commit((tx) => refuseNewClaimIn(tx, project, step("claim")), call);
+	// A claim and its start stay on the repository this call began on, the person's as an agent's: checkWriter compares it
+	// for an agent alone, and the one-list check reads the project as it is now. A project moved to another repository
+	// meanwhile, its old one attached by another project, would otherwise be claimed on, or started for, from that other
+	// project's list (#1694).
+	const onItsRepositoryIn = async (tx: Tx) => {
+		const live = (await tx.doc(Projects)).projects[project.id];
+		if (!sameRepository(live?.repository, repositoryOf(project)) || !sameRepository(repositoryOf(project), repositoryOf(given))) throw new Error(PERMISSION_CHANGED);
+	};
 	const checkClaim: typeof checkIntent = async (tx, entry) => {
 		await checkIntent(tx, entry);
+		await onItsRepositoryIn(tx);
 		await refuseSharedListIn(tx, project.id);
 	};
 	await ensureLabels(project);
@@ -4821,6 +4830,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 						const now = stored.args.holder as NonNullable<Parsed["holder"]>;
 						if (now.conversationId !== null) return;
 						await checkWriter(tx);
+						await onItsRepositoryIn(tx);
 						const started = await assign!.start(tx, project, before!, { note: (stored.args.admitted as string | undefined) ?? admittedNote });
 						stored.args.holder = started;
 					}, call);
