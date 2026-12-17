@@ -29,6 +29,7 @@ import { type Call, checkWorkTransition, type PullAction, Work, type WorkItem, w
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 import { editedIssueBody, filingOf, pullOf, REPOSITORY_HAS_LIST, setRepositoryIn } from "../src/github.ts";
 import { deviceRequestRefusal } from "../src/remote.ts";
+import { Needs, type NeedsDoc } from "../src/needs.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
 const ghFolder = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
@@ -2684,6 +2685,60 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				assert.deepEqual(conversations.filter((meta) => meta.parent === cLead).length, 0, "no sub-chat was ever made");
 			});
 			step("the person's assignment and Start Anyway, the project moved to another repository and its old one attached by another meanwhile: refused with the permission changed at the claim, or once claimed at the start, letting go of its own claim; nothing posted on the other list and no sub-chat (#1694)");
+
+			// Start Anyway on a card the limit held back while Drift C listed example/drift-x, answered only once Drift C has
+			// moved to example/drift-y, which has an issue of the same number (#1694). Not a move during the answer, as above:
+			// the answer begins on drift-y, with a card made for drift-x's issue, its title and its task. No second project
+			// lists either repository, so one list per repository has nothing to refuse. What the store, GitHub and the library
+			// hold afterwards is read first and printed, then held to what must not happen: a claim or a start on drift-y's
+			// issue of that number, or drift-x's task handed to a sub-chat there.
+			{
+				// The engine was started again above, so this connection follows the orchestrator's conversation anew.
+				await client.call("conversation.open", { id: cLead });
+				const heldN = newIssue("Held on drift-x", xName);
+				changeStandIn((whole) => void (whole.repos[yName].next = heldN));
+				const twinN = newIssue("Same number on drift-y", yName);
+				assert.equal(twinN, heldN, "one number on both repositories");
+				await client.call("projects.set", { id: cId, settings: { limits: { planShare: null, dailySpend: 0.01 } } });
+				refusal(await client.work(cLead, "assign", { id: heldN, agent: "Drifter" }), /^Not started: the project has spent \$/);
+				const card = await client.until("Drift C's card for drift-x's issue", () => cards().find((item: any) => item.start?.work === heldN));
+				assert.deepEqual([shown(xName, heldN), shown(yName, heldN), subChats()], [untouched, untouched, 0], "nothing claimed or started before the move");
+				assert.deepEqual((await attachOf(cId, yName)).repository, { owner: "example", name: "drift-y" }, "Drift C moved before the card is answered");
+				await boundTo(cId, yName);
+				assert.equal(cards().find((item: any) => item.id === card.id)?.start.title, "Held on drift-x", "the card still waits, for drift-x's issue");
+				logged = calls().length;
+				const answer = await client.call("needs.answer", { id: card.id, answer: { kind: "limit", start: true } }).then((result: unknown) => ({ result }), (error: Error) => ({ refused: error.message }));
+				const rows = client.events.library.conversations.filter((row: any) => row.parent === cLead);
+				const tasks: string[] = [];
+				for (const row of rows) {
+					await client.call("conversation.open", { id: row.id });
+					tasks.push(await client.until(`sub-chat ${row.id}'s task`, () => client.conversations.get(row.id)?.items.find((item: any) => item.kind === "user")?.text));
+				}
+				const onY = (await client.call("github.show", { projectId: cId, number: heldN })).item;
+				const observed: Record<string, unknown> = {
+					answer,
+					listedCard: cards().find((item: any) => item.id === card.id) === undefined ? "gone" : "waiting",
+					x: shown(xName, heldN),
+					y: shown(yName, heldN),
+					yItem: { title: onY.title, state: onY.state, takenBy: onY.takenBy },
+					writes: issueWrites(logged).map(({ args }) => args.slice(0, 5).join(" ")),
+					subChats: rows.map((row: any) => ({ title: row.title, task: tasks[rows.indexOf(row)] })),
+				};
+				await offline(async (harness) => {
+					const stored = Object.values(((await harness.snapshot(Needs, context)) as unknown as NeedsDoc | undefined)?.items ?? {}).find((need) => need.id === card.id);
+					observed.storedCard = stored === undefined ? null : stored.kind === "limit" ? { work: stored.start.work, title: stored.start.title } : stored.kind;
+					observed.storedSubChats = Object.values((await harness.snapshot(Library, context))?.conversations ?? {}).filter((meta) => meta.parent === cLead && meta.deleted !== true).map((meta) => meta.title);
+				});
+				console.log(`observed: ${JSON.stringify(observed)}`);
+				const held = Object.fromEntries(["x", "y", "yItem", "writes", "subChats", "storedSubChats"].map((key) => [key, observed[key]]));
+				assert.deepEqual(held, {
+					x: untouched, y: untouched, yItem: { title: "Same number on drift-y", state: "open", takenBy: null }, writes: [], subChats: [], storedSubChats: [],
+				}, "no claim or start on drift-y's issue of the same number, and drift-x's task handed to no sub-chat there");
+				await client.call("projects.set", { id: cId, settings: { limits: { dailySpend: null } } });
+				await attachOf(cId, xName);
+				await boundTo(cId, xName);
+				step("Start Anyway on an assignment's card held back on one repository, answered once the project lists another with an issue of the same number: nothing claimed or started on the other, and the held task handed to no sub-chat there (#1694)");
+			}
 		}
 		for (const id of made) if (!deleted.includes(id)) await client.call("projects.archive", { id });
 	}
