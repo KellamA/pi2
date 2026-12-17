@@ -1560,9 +1560,11 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 	await withWakeStore(async ({ commit, preview, read }) => {
 		const leads = await commit(projectIn);
 		const { root, earlier, current, other } = leads;
-		await commit(async (tx) => {
+		// A published conversation with no Library row yet: the positive control for placement's existence proof.
+		const spare = await commit(async (tx) => {
 			await teamIn(tx, leads);
 			await putTeam(tx, otherTeamFixture(leads));
+			return Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
 		});
 		await preview();
 		const conv = (await read().conversation(cid(current), context))!;
@@ -1644,6 +1646,11 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 					finally { workPolicyWatcher = classify; }
 					agent.mcpServers = "damaged" as never;
 					assert.equal(await status(), undefined, "unknown watcher standing is not ordinary or empty");
+					delete agent.mcpServers;
+					workPolicyWatcher = async (policyTeam) => policyTeam === team;
+					try { assert.equal(await status(), undefined, "the list policy cannot authorize a proved ordinary lead as a watcher"); }
+					finally { workPolicyWatcher = classify; }
+					assert.deepEqual(await status(), ordinary, "the same placement reads again once both classifiers agree");
 				}
 				delete agent.mcpServers;
 				await tx.appendEntry(id, { kind: statusKind, data: [ownStatus, parentStatus] });
@@ -1661,19 +1668,38 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 				sibling.earlier = [current];
 				assert.equal(await status(), undefined, "a conflicting retained claim defeats receiver proof");
 				sibling.earlier = [];
+				const { conversations } = await tx.doc(Library);
+				const teamsDoc = await tx.doc(Teams);
+				conversations[current]!.agentId = otherLead;
+				assert.equal(await status(), undefined, "a mismatched current lead cannot read status at placement");
+				conversations[current]!.agentId = lead;
+				teamsDoc.preview!.on = false;
+				assert.equal(await status(), undefined, "a staged preview off grants no standing at placement");
+				teamsDoc.preview!.on = true;
+				assert.deepEqual(await status(), ordinary, "the restored lead and preview read again in the same placement");
 				const work = (await tx.doc(TeamWork)).lists[own]!;
 				work.items[7]!.state = "open";
 				assert.deepEqual(await status(), { ...ordinary, counts: { ...ordinary.counts, open: 2 } }, "the read sees staged list edits");
+				const { items } = work;
 				Object.assign(work, { items: null });
 				assert.equal(await status(), undefined, "a malformed backing is not proved empty");
+				work.items = items;
+				work.items[7]!.state = "done";
+				assert.deepEqual(await status(), ordinary, "the restored backing reads again, so later refusals are not its");
 
-				const { conversations } = await tx.doc(Library);
+				// Each receiver differs only in its existence evidence: published (spare), absent, or staged in this commit.
 				const staged = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
-				for (const [replacement, exists] of [[9_999_999, false], [staged, undefined]] as const) {
+				for (const [replacement, exists] of [[spare, true], [9_999_999, false], [staged, undefined]] as const) {
 					conversations[replacement] = { ...conversations[current]! };
 					await teamIn(tx, leads, { conversation: replacement, earlier: [earlier, current] });
-					assert.equal(await conversationExists(cid(replacement)), exists);
-					assert.equal(await status(replacement), undefined, "a missing or overlapping durable conversation grants no standing");
+					assert.equal(await conversationExists(cid(replacement)), exists, "the invocation's real existence evidence");
+					for (const answer of [true, false, undefined]) {
+						const claimed = await teamWorkIn(tx, replacement, { conversationExists: async () => answer, watcherProofIn: teamWatcherProofIn });
+						assert.deepEqual(claimed, answer === true ? ordinary : undefined, "existence alone decides this receiver's standing");
+					}
+					assert.deepEqual(await status(replacement), exists === true ? ordinary : undefined,
+						"only a published durable conversation grants standing; missing or overlapping staging does not");
+					delete conversations[replacement];
 				}
 				throw rollback;
 			});
