@@ -402,7 +402,7 @@ The app sends a message to a working conversation either to steer it (the defaul
 |---|---|
 | `delegate` | Stops waiting. The result says the sub-chat is still working and nothing was stopped, and the sub-chat carries on as one handed over with `wait: false`: its answer comes to the agent as a message when it is done, waking it if it is not answering, and `sub_chats` with `wait` waits for it ([wakes.md](wakes.md)). A `delegate` that only starts after the message came (later in an answer whose calls run in order) hands its task over and does not wait. |
 | `sub_chats` with `wait` | Stops waiting; what has not come yet still comes as a message. |
-| `background`, a read with `wait` | Stops waiting, gives what there is, and says the command is still running. |
+| `background`, a read with `wait` | Stops waiting, gives what there is, and says the command is still running. The same with `untilEnd`, which output alone does not end ([background.md](background.md#what-the-agent-has)). |
 | `ask_user` | The question is taken away, and the result says the person wrote a message instead. |
 | Everything else | Left to finish, and the message comes after it: a command in the foreground, `write`, `edit` and `write_document`, an MCP tool, a code mode script (and every call it makes, `delegate` included, since they are part of the script), computer use, the browser, and a call waiting for the person's approval, which they answer on its card. |
 
