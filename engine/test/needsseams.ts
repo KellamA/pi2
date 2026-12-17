@@ -14,7 +14,7 @@ import { test } from "node:test";
 import { type ConversationId, defineDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, type ArriveLeadAnswerIn, checkAnswer, type CommittedEvidence, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, humanNeedItems, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, personOnlyStateCardsIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedItems, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
+import { allowEvidenceDoc, answerText, type ArriveLeadAnswerIn, checkAnswer, type CommittedEvidence, claim, claimAsLead, defineNeedKind, expireLeadWords, GONE, humanNeedItems, leadAnswerArrivalIn, leadAnsweredIn, leadAnsweredPart, leadAnswerRefreshIn, listLeadNeedsIn, type NeedItem, type NeedKindDefinition, needItems, needs, Needs, type NeedsDoc, type NeedDeviceProof, needsIn, leadAnswerSiteIn, leadNeedIn, onAnswer, onPrepare, personOnlyCardCountsIn, personOnlyCardFactsIn, personOnlyCardsIn, personOnlyReaderIn, personOnlyStateCardsIn, putNeed, putTeamNeed, registeredNeedItems, type StoredNeed, storedNeeds, type TeamCardOrigin, teamAnswerAction, teamsNeedItems, teamsNeedsYouTool, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, Projects, projects, type Start } from "../src/projects.ts";
 import { installLimitAnswers, onLimitAssignment } from "../src/projectlimitstarts.ts";
 import { type AgentProfile, Agents, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -32,6 +32,54 @@ function step(name: string): void {
 // Its place in FEATURES: after projects, so its greeting comes after the projects' (4.4).
 assert.ok(FEATURES.indexOf(projects) < FEATURES.indexOf(needs));
 step("the needs feature comes after projects in FEATURES");
+
+// #1383, P5g-1h: an owner reads only the documents engine modules opted in, by their very tokens, each frozen whole and
+// unable to migrate, before any list is read. Opted in here at load, as an owning module would, with Needs and Teams
+// frozen as their own modules would freeze them. Whatever is refused runs nothing of its token, and opts in nothing.
+/** A proxy that records each of its traps that runs, in `ran`, and otherwise does what its target does. */
+function traced<T extends object>(name: string, target: T, ran: string[]): T {
+	const traps = ["apply", "construct", "defineProperty", "deleteProperty", "get", "getOwnPropertyDescriptor", "getPrototypeOf", "has", "isExtensible", "ownKeys", "preventExtensions", "set", "setPrototypeOf"] as const;
+	return new Proxy(target, Object.fromEntries(traps.map((trap) => [trap, (...given: unknown[]) => {
+		ran.push(`${name}.${trap}`);
+		return (Reflect[trap] as (...args: unknown[]) => unknown)(...given);
+	}])) as ProxyHandler<T>);
+}
+const OwnerEvidence = Object.freeze(defineDoc(Object.freeze({ kind: "test.ownerEvidence", version: 1, scope: "session" as const, initial: () => ({ made: true }), checkpointWhen: () => true })));
+const optInRan: string[] = [];
+const optInRefused: [string, unknown][] = (() => {
+	const definition = (more: Record<string, unknown> = {}) => ({ kind: "test.optedIn", version: 1, scope: "session", initial: () => ({ made: true }), checkpointWhen: () => true, ...more });
+	const frozenToken = (given: object) => Object.freeze({ definition: Object.freeze(given) });
+	const inheritsMigrate = Object.freeze(Object.assign(Object.create({ migrate: () => ({}) }) as object, definition()));
+	return [
+		["an unfrozen token", { definition: Object.freeze(definition()) }],
+		["an unfrozen definition", Object.freeze({ definition: definition() })],
+		["a token whose definition is a getter", Object.freeze({ get definition() { optInRan.push("definition getter"); return Object.freeze(definition()); } })],
+		["a definition whose version is a getter", frozenToken(Object.defineProperty(definition(), "version", { enumerable: true, get: () => { optInRan.push("version getter"); return 1; } }))],
+		["a proxy of a frozen token", traced("token", frozenToken(definition()), optInRan)],
+		["a frozen token of a proxied definition", Object.freeze({ definition: traced("definition", Object.freeze(definition()), optInRan) })],
+		["a definition that migrates", frozenToken(definition({ migrate: () => ({}) }))],
+		["a definition that inherits a migration", Object.freeze({ definition: inheritsMigrate })],
+		["a family", frozenToken(definition({ family: true }))],
+		["a conversation document", frozenToken(definition({ scope: "conversation", history: "latest", fork: "current" }))],
+		["a task document", frozenToken(definition({ scope: "task" }))],
+		["version 0", frozenToken(definition({ version: 0 }))],
+		["a blank kind", frozenToken(definition({ kind: " " }))],
+		["a token with more than its definition", Object.freeze({ definition: Object.freeze(definition()), more: true })],
+		["a definition alone", Object.freeze(definition())],
+		["a second token of a kind opted in, frozen, by the same name and version", Object.freeze(defineDoc(Object.freeze({ ...Teams.definition })))],
+		["Teams' own definition in a token of its own", Object.freeze({ definition: Teams.definition })],
+		["null", null], ["text", "pi2.teams"],
+	];
+})();
+for (const token of [Needs, Teams]) {
+	Object.freeze(token.definition);
+	Object.freeze(token);
+}
+for (const token of [Needs, Teams, OwnerEvidence]) allowEvidenceDoc(token as never);
+for (const [name, token] of optInRefused) assert.throws(() => allowEvidenceDoc(token as never), TypeError, `${name}: refused`);
+assert.deepEqual(optInRan, [], "no getter or trap of a token refused ran");
+for (const token of [Needs, Teams, OwnerEvidence]) allowEvidenceDoc(token as never);
+step("owners' documents are opted in by their frozen tokens alone; any other is refused without running anything of it");
 
 // ---- A stand-in harness: documents by kind; one commit at a time; a commit that throws changes nothing
 
@@ -3333,7 +3381,7 @@ await test("the person's list, in SQLite: Needs as committed in the list's own c
 	const repair = (await read().snapshot(Needs, ctx))!.items;
 	await commit(async (tx) => { (await needsIn(tx)).items = null as never; });
 	asked.length = 0;
-	await assert.rejects(listed(), TypeError, "a Needs that cannot be read lists nothing, never the copy");
+	await assert.rejects(listed(), { name: "Error", message: "The cards waiting for you cannot be read." }, "a Needs that cannot be read lists nothing, never the copy");
 	assert.deepEqual(asked, []);
 	await commit(async (tx) => { (await needsIn(tx)).items = repair as never; });
 	assert.deepEqual(labels(registeredNeedItems()), stale, "the copy was still there to fall back on");
@@ -3482,11 +3530,128 @@ await test("the person's list, in SQLite: a damaged card store fails it; a mispl
 	assert.equal(await approval, "deny");
 }));
 
+// #1383, P5g-1g: a person-only card is of its own ids alone. Stored under a key that is not its own card id, or of a
+// conversation given as text, a list or any number but a positive safe integer ("5" or [5] would read as conversation
+// 5), it is not looked up, framed, projected or asked of, and the rest of the list stands. A waiting record that is not
+// an object fails the list with its fixed words, never a raw TypeError or an empty list. The list stores nothing, and
+// the legacy routes are as they were.
+await test("the person's list, in SQLite: a person-only card's ids are proved before any lookup; a damaged record fails it", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	await commit((tx) => putTeam(tx, teamFixture(ids)));
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const waiting = new Inbox();
+	const host = { inbox: waiting, conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} } as unknown as Engine;
+	await projects(host, engine).start!();
+	const needsPart = needs(host, engine);
+	waiting.onChange = () => needsPart.inboxChanged?.();
+	await needsPart.start!();
+
+	const approval = waiting.ask({ id: "1383-g", kind: "approval", conversationId: ids.root, callId: "call-1383-g", tool: "bash", arguments: { command: "make" }, question: null, createdAt: 40 }, api, ctx);
+	const question = await commit(async (tx) => (await putNeed(tx, { kind: "question", projectId, conversationId: ids.current, callId: null, createdAt: 50, question: "Asked below?" })).id);
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	const put = (kind: string, createdAt: number) => commit(async (tx) => (await putTeamNeed(tx,
+		{ kind, projectId, conversationId: ids.current, callId: null, createdAt, data: { label: "Card" } } as never, fromLead)).id);
+	const kept = await put("teamRule", 60);
+	const builtins = ["1383-g", question];
+	await until("waiting read back", () => registeredNeedItems().length === 1 && JSON.stringify(needItems().map(({ id }) => id)) === JSON.stringify(builtins));
+
+	const asked: string[] = [];
+	const owners = personOnlyKinds.map((kind) => ({ kind, revisionIn: (_read: CommittedEvidence, given: { id: string }) => { asked.push(given.id); return 3; } }));
+	const declared = personOnlyKinds.map((kind) => ({ kind, fields: ["label"] }));
+	const stored = async () => JSON.stringify(await Promise.all([Needs, Library, Agents, Projects, Teams].map((token) => read().snapshot(token as never, ctx))));
+	const listed = async (scope?: unknown) => {
+		asked.length = 0;
+		const from = projectorCalls.length;
+		const before = await stored();
+		const rows = (await humanNeedItems(declared, scope as never, owners as never)) as unknown as Record<string, unknown>[];
+		assert.equal(await stored(), before, "the list stores nothing");
+		return { ids: rows.map(({ id }) => id), asked: [...asked], projected: projectorCalls.slice(from) };
+	};
+	const whole = { ids: [...builtins, kept], asked: [kept], projected: ["teamRule"] };
+	assert.deepEqual(await listed(), whole, "the approval, the question and the card, its owner asked once");
+
+	// Each put whole, of the very conversation the kept card is of, and then given ids that only alias it.
+	const real = ids.current;
+	type Cards = Record<string, Record<string, unknown>>;
+	const rekeyed = (key: string) => (cards: Cards, id: string) => {
+		cards[key] = { ...cards[id]!, id: key };
+		delete cards[id];
+	};
+	const unproved: Record<string, (cards: Cards, id: string) => void> = {
+		"its conversation as text": (cards, id) => { cards[id]!.conversationId = String(real); },
+		"its conversation as a list": (cards, id) => { cards[id]!.conversationId = [real]; },
+		"its conversation as zero": (cards, id) => { cards[id]!.conversationId = 0; },
+		"its conversation below zero": (cards, id) => { cards[id]!.conversationId = -real; },
+		"its conversation as a fraction": (cards, id) => { cards[id]!.conversationId = real + 0.5; },
+		"its conversation past a safe integer": (cards, id) => { cards[id]!.conversationId = 2 ** 53; },
+		"its conversation as null": (cards, id) => { cards[id]!.conversationId = null; },
+		"no conversation": (cards, id) => { delete cards[id]!.conversationId; },
+		"its id as a number": (cards, id) => { cards[id]!.id = Number(id.slice(1)); },
+		"under a key that is not a card id": rekeyed("card-1383"),
+		"under a card id with a leading zero": rekeyed("n01383"),
+	};
+	const moved: string[] = [];
+	for (const [index, [name, move]] of Object.entries(unproved).entries()) {
+		const id = await put(personOnlyKinds[index % personOnlyKinds.length]!, 61 + index);
+		await commit(async (tx) => move((await needsIn(tx)).registeredItems as unknown as Cards, id));
+		moved.push(name);
+	}
+	await until("the moved cards read back", () => registeredNeedItems().length === 1 + moved.length);
+	for (const scope of [undefined, projectId]) {
+		assert.deepEqual(await listed(scope), whole, `scope ${String(scope)}: none of ${moved.join(", ")}`);
+	}
+	const setPreview = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview = { on, at: Date.now() }; });
+	await setPreview(false);
+	assert.deepEqual(await listed(), { ...whole, projected: [] }, "status-only, an unproved card is still never asked of");
+	await setPreview(true);
+	const legacy = await teamsNeedItems();
+	assert.deepEqual(legacy.items.map(({ id }) => id), builtins, "teamsNeedItems frames the built-ins as before");
+	assert.equal(legacy.registered.length, 1 + moved.length, "and every registered card, as before");
+	assert.deepEqual(needItems().map(({ id }) => id), builtins, "needItems is as before");
+	step("a person-only card whose key or conversation does not name it alone is never looked up, framed, projected or asked of");
+
+	// Records that are not objects: any could be an approval that still waits, or a card of any id.
+	const repair = structuredClone((await read().snapshot(Needs, ctx)) as NeedsDoc);
+	const damaged: [string, (doc: NeedsDoc) => void][] = [
+		["a waiting record as null", (doc) => { doc.items.n9999 = null as never; }],
+		["a waiting record as text", (doc) => { doc.items.n9999 = "damaged" as never; }],
+		["a waiting record as a list", (doc) => { doc.items.n9999 = [real] as never; }],
+		["a card as null", (doc) => { doc.registeredItems!.n9999 = null as never; }],
+		["a card as a number", (doc) => { doc.registeredItems!.n9999 = real as never; }],
+		["a card as a list", (doc) => { doc.registeredItems!.n9999 = [real] as never; }],
+		["the kept card as null", (doc) => { doc.registeredItems![kept] = null as never; }],
+		["built-ins as null", (doc) => { doc.items = null as never; }],
+		["cards as a number", (doc) => { doc.registeredItems = real as never; }],
+	];
+	for (const [name, damage] of damaged) {
+		await commit(async (tx) => damage(await needsIn(tx)));
+		const before = await stored();
+		for (const scope of [undefined, projectId]) {
+			asked.length = 0;
+			const from = projectorCalls.length;
+			await assert.rejects(humanNeedItems(declared, scope, owners as never), { name: "Error", message: "The cards waiting for you cannot be read." }, `${name}: its words, not a TypeError or an empty list`);
+			assert.deepEqual([asked, projectorCalls.slice(from)], [[], []], `${name}: no owner or projector asked`);
+		}
+		assert.equal(await stored(), before, `${name}: nothing stored by the list`);
+		await commit(async (tx) => { Object.assign(await needsIn(tx), structuredClone(repair)); });
+		assert.deepEqual(await listed(), whole, `${name}: repaired`);
+	}
+	await until("the repaired store read back", () => registeredNeedItems().length === 1 + moved.length);
+	step("a waiting record that is not an object fails the person's list with its words, before any owner or projector is asked");
+
+	assert.ok(waiting.answer("1383-g", "deny"));
+	assert.equal(await approval, "deny");
+}));
+
 // #1383, P5g-1e: an owner reading a card's revision is given no commit, draft or Session, only frozen copies of the
 // session documents present in the list's own commit. A missing one is never made; a write to a copy changes nothing
 // stored and nothing a later owner reads; a document that could migrate, or of another scope, is refused; the reading
 // ends with its owner's call, and waits out what it started; and the list is still one commit.
-const OwnerEvidence = defineDoc({ kind: "test.ownerEvidence", version: 1, scope: "session", initial: () => ({ made: true }), checkpointWhen: () => true });
 await test("an owner's reading, in SQLite: copies of documents present in the list's commit, never the commit", () => withWakeStore(async ({ commit, read, preview }) => {
 	const ctx = BACKGROUND_CONTEXT;
 	const ids = await commit(projectIn);
@@ -3524,14 +3689,14 @@ await test("an owner's reading, in SQLite: copies of documents present in the li
 		return rows.map(({ id, revision, label }) => [id, revision, label]);
 	};
 
-	const refusal = "Only a session document is read here.";
+	const refusal = "Only a document opted in for owners' readings is read here.";
 	const forged: [unknown, string][] = [
 		[{ definition: { ...Teams.definition, version: Teams.definition.version + 1, migrate: () => ({ preview: { on: false, at: 0 } }) } }, refusal],
 		[{ definition: { ...OwnerEvidence.definition, migrate: () => ({}) } }, refusal],
 		[{ definition: { ...OwnerEvidence.definition, family: true } }, refusal],
 		[{ definition: { ...OwnerEvidence.definition, scope: "conversation", history: "latest", fork: "current" } }, refusal],
 		[{ definition: { ...OwnerEvidence.definition, scope: "task" } }, refusal],
-		[{ get definition(): never { throw new Error("TOKEN WORDS"); } }, "TOKEN WORDS"],
+		[{ get definition(): never { throw new Error("TOKEN WORDS"); } }, refusal],
 		[{}, refusal], [null, refusal], ["pi2.teams", refusal], [Teams.definition, refusal],
 	];
 	const attempt = (write: () => void): string => {
@@ -3599,6 +3764,119 @@ await test("an owner's reading, in SQLite: copies of documents present in the li
 	assert.equal(await commit((tx) => tx.hasDoc(OwnerEvidence)), false);
 	assert.equal(JSON.stringify([needItems(), await teamsNeedItems()]), legacy, "the legacy routes are as before");
 	step("an owner that writes to its copy shows nothing of its own card and nothing to the next owner; the list stays one commit");
+}));
+
+// #1383, P5g-1h: an owner reads only a token opted in, that very object, found before anything of it is read. A token
+// whose definition is a getter or a proxy, which could give the check one definition and the commit another, a forged
+// version, with or without a migration, and a copy by the same name, version or definition, are each refused with no
+// getter or trap run: none can migrate what is stored, or leave a failed read in the commit for the owner after it or
+// for the list itself. No owner opts a document in while it reads. Each step reads the store's SQLite file itself.
+await test("an owner's reading, in SQLite: only a token opted in, by identity; a forged one runs nothing and spoils nothing", () => withWakeStore(async ({ commit, read, preview }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	await commit((tx) => putTeam(tx, teamFixture(ids)));
+	await preview();
+	for (const kind of personOnlyKinds) definePersonOnlyKind(kind);
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} } as unknown as Engine;
+	await projects(host, engine).start!();
+	await needs(host, engine).start!();
+	const fromLead: TeamCardOrigin = { projectId, team, by: { agentId: lead, conversationId: ids.current } };
+	const put = (kind: string, conversationId: number, createdAt: number, origin?: TeamCardOrigin) => commit(async (tx) => (await putTeamNeed(tx,
+		{ kind, projectId, conversationId, callId: null, createdAt, data: { label: "Card" } } as never, origin)).id);
+	const rule = await put("teamRule", ids.current, 60, fromLead);
+	const removal = await put("teamRemoval", ids.root, 61);
+	await until("cards read back", () => registeredNeedItems().length === 2);
+
+	// Every document as the store's SQLite file holds it: each revision's version and content, and the kinds stored.
+	const file = join(process.env.PI2_HOME!, "session.sqlite");
+	const inFile = <T>(query: string): T[] => {
+		const db = new DatabaseSync(file, { readOnly: true });
+		try {
+			return db.prepare(query).all() as T[];
+		} finally {
+			db.close();
+		}
+	};
+	const storedFile = () => JSON.stringify(inFile("SELECT d.id, d.kind, d.retired_at, r.seq, r.kind AS stored, r.version, r.content FROM documents d LEFT JOIN document_revisions r ON r.document_id = d.id ORDER BY d.id, r.seq"));
+	const storedKinds = () => inFile<{ kind: string }>("SELECT DISTINCT kind FROM documents ORDER BY kind").map(({ kind }) => JSON.parse(kind) as string);
+	assert.ok(storedKinds().includes("pi2.teams") && storedKinds().includes("pi2.needs"));
+	const teamsVersions = () => inFile<{ version: number }>("SELECT r.version FROM documents d JOIN document_revisions r ON r.document_id = d.id WHERE d.kind = '\"pi2.teams\"'").map(({ version }) => version);
+	assert.deepEqual([...new Set(teamsVersions())], [Teams.definition.version], "pi2.teams is stored at its own version");
+
+	const ran: string[] = [];
+	let given = 0;
+	const forged = Object.freeze({ ...Teams.definition, version: Teams.definition.version + 1, migrate: () => ({ preview: { on: false, at: 0 }, projects: {} }) });
+	const late = Object.freeze(defineDoc(Object.freeze({ kind: "test.optedInLate", version: 1, scope: "session" as const, initial: () => ({ made: true }), checkpointWhen: () => true })));
+	const tokens: [string, unknown][] = [
+		["a getter giving Teams' definition first, then a forged one that migrates", Object.freeze({ get definition() { ran.push("definition getter"); return given++ === 0 ? Teams.definition : forged; } })],
+		["a proxy of Teams' own token", traced("token", Teams, ran)],
+		["a token of a proxy of Teams' own definition", Object.freeze({ definition: traced("definition", Teams.definition, ran) })],
+		["a forged version of Teams, with no migration", Object.freeze(defineDoc(Object.freeze({ ...Teams.definition, version: Teams.definition.version + 1 })))],
+		["a forged version of Teams that migrates", Object.freeze({ definition: forged })],
+		["Teams' own definition in a token of its own", Object.freeze({ definition: Teams.definition })],
+		["Needs by its name and version alone", Object.freeze(defineDoc(Object.freeze({ ...Needs.definition })))],
+		["a document never opted in, missing from the commit", late],
+		...optInRefused,
+	];
+	const NOT_EVIDENCE = "Only a document opted in for owners' readings is read here.";
+	const optIn = (token: unknown) => {
+		try {
+			allowEvidenceDoc(token as never);
+			return "opted in";
+		} catch (error) {
+			return (error as Error).message;
+		}
+	};
+	// The owner after: shown only where it reads Teams and Needs as committed.
+	const later = async (reading: CommittedEvidence) => {
+		const teamsCopy = await reading.doc(Teams);
+		const needsCopy = (await reading.doc(Needs)) as unknown as NeedsDoc | undefined;
+		return teamsCopy?.preview?.on === true && (needsCopy?.registeredItems?.[removal]?.data as { label?: string } | undefined)?.label === "Card" ? 7 : undefined;
+	};
+	const both = [{ kind: "teamRule", fields: ["label"] }, { kind: "teamRemoval", fields: ["label"] }];
+	const listed = async (first: unknown, why: string) => {
+		const before = storedFile();
+		const rows = (await humanNeedItems(both, undefined, [{ kind: "teamRule", revisionIn: first }, { kind: "teamRemoval", revisionIn: later }] as never)) as unknown as Record<string, unknown>[];
+		assert.equal(storedFile(), before, `${why}: nothing stored changed, its versions included`);
+		return rows.map(({ id, revision, label }) => [id, revision, label]);
+	};
+	const whole = [[rule, 4, "Card"], [removal, 7, "Card"]];
+	assert.deepEqual(await listed(async () => 4, "an owner that reads nothing"), whole);
+
+	const outcomes: string[] = [];
+	const guarded = async (reading: CommittedEvidence) => {
+		for (const [, token] of tokens) outcomes.push(await reading.doc(token as never).then(() => "read", (error: Error) => error.message));
+		// Started and never awaited: refused as well, and waited out before the next owner.
+		for (const [, token] of tokens) void reading.doc(token as never);
+		outcomes.push(optIn(late), await reading.doc(late as never).then(() => "read", (error: Error) => error.message));
+		outcomes.push((await reading.doc(OwnerEvidence)) === undefined ? "absent" : "made");
+		return (await reading.doc(Teams))?.preview?.on === true ? 4 : undefined;
+	};
+	assert.deepEqual(await listed(guarded, "an owner that tries each"), whole, "its own card and the next owner's, typed: the list's own read of the preview is as committed");
+	assert.deepEqual(outcomes, [...tokens.map(() => NOT_EVIDENCE), "Owners' readings have begun: no document is opted in now.", NOT_EVIDENCE, "absent"]);
+	assert.deepEqual([ran, given], [[], 0], "no getter or trap of a token refused ran");
+	assert.deepEqual(optInRan, [], "nor of one refused at load");
+	step("an owner reads only a token opted in, by its identity: a getter, a proxy, a forged version or a copy by name is refused, running nothing of it");
+
+	for (const [name, token] of tokens) {
+		const unguarded = async (reading: CommittedEvidence) => {
+			await reading.doc(token as never);
+			return 4;
+		};
+		assert.deepEqual(await listed(unguarded, name), [[removal, 7, "Card"]], `${name}: the owner that read it shows nothing; the next reads as committed`);
+	}
+	assert.deepEqual([ran, given], [[], 0]);
+	assert.equal(optIn(Teams), "opted in", "the same token again changes nothing");
+	assert.equal(optIn(late), "Owners' readings have begun: no document is opted in now.");
+	assert.deepEqual(await listed(async () => 4, "after"), whole);
+	assert.deepEqual([...new Set(teamsVersions())], [Teams.definition.version], "pi2.teams is still stored at its own version");
+	assert.equal((await read().snapshot(Teams, ctx))?.preview?.on, true, "and read with its own token as before");
+	assert.ok(!storedKinds().some((kind) => kind.startsWith("test.")), "no document missing from the commit was made");
+	assert.equal(await commit((tx) => tx.hasDoc(late)), false);
+	step("an owner that fails on a refused token shows nothing of its own card, and the next owner and the list read as committed; nothing stored changes");
 }));
 
 // #1383, P5g-1f: the person's list reads what frames a waiting item (pi2.library, pi2.agents) and its asker's team

@@ -32,7 +32,7 @@
 // `project` section's texts for a team. Where teams are on for no project (the preview off, or no team), none of it
 // adds a field, a line, a timer or a document: what is kept of leads here is read only from projects where teams are on.
 
-import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unknownTeamWords } from "./devices.ts";
@@ -1050,51 +1050,125 @@ export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<Tea
 }
 
 export type TeamReportRow = { conversation: number; at: number; outcome: NonNullable<Report["ended"]>["outcome"] };
+type ReportPlacement = Pick<Parameters<NonNullable<HarnessSettings["placeInput"]>>[3], "conversationExists"> & {
+	/** Use the exact watcher classifier (`teamWatcherProofIn`), not the installed `isWatcher` predicate. */
+	watcherProofIn?: TeamWatcherProofIn;
+};
 
-/** Status only, never settlement: the full list, ordered by report time then conversation id for a later cap. */
-export async function teamReportsIn(tx: Tx, conversationId: number): Promise<TeamReportRow[] | undefined> {
-	const site = await teamStateReceiverIn(tx, conversationId);
-	if (site === undefined) return;
-	if (site.watcher) return [];
+async function reportPlacementReceiverIn(tx: Tx, conversationId: number, placement: ReportPlacement) {
+	if (placement.watcherProofIn === undefined || !stateChatId(conversationId) || !await tx.hasDoc(Library) ||
+		!await tx.hasDoc(Projects) || !await tx.hasDoc(Teams) || !await tx.hasDoc(Agents)) return;
+	const standing = await wakeTargetIn(tx, conversationId);
+	if (standing.kind !== "lead" || standing.target.conversationId !== conversationId) return;
+	const { projectId, team, lead } = standing.target;
+	if (team === projectId || await placement.conversationExists(conversationId as unknown as ConversationId) !== true) return;
+	const proof = await placement.watcherProofIn(tx, { projectId, teamId: team, lead, conversationId });
+	if (proof !== "watcher" && proof !== "non-watcher") return;
+	const { entry } = await storedProjectTeamsIn(tx, projectId);
+	if (entry !== undefined) return { projectId, team, entry, watcher: proof === "watcher" };
+}
 
-	const { projectId, team, entry } = site;
-	const { projects } = await tx.doc(Projects);
-	const { conversations } = await tx.doc(Library);
-	const { agents } = await tx.doc(Agents);
-	const reports = (await tx.doc(Reports)).projects[projectId] ?? [];
-	const leadAgents = new Set([projects[projectId]!.orchestratorId, ...Object.values(entry.teams).map((row) => row.lead)]);
-	const earlier = new Set(entry.teams[team]!.earlier);
-	const parents = new Map<number, boolean>([[conversationId, true]]);
-	const ownsParent = async (id: number): Promise<boolean> => {
-		const known = parents.get(id);
-		if (known !== undefined) return known;
-		const meta = conversations[id];
-		const pin = entry.conversationTeams?.[id];
-		const own = earlier.has(id) && meta?.projectId === projectId && meta.parent === undefined && meta.deleted !== true &&
-			(pin === undefined || pin === team) && (await teamOfConversation(id, tx))?.team === team &&
-			Boolean(await tx.conversation(id as unknown as ConversationId));
-		parents.set(id, own);
-		return own;
+/** Do not let a first-match lineage read or a local pin conceal a conflicting retained claim. The receiver's
+ * watcher proof has already validated the shapes of these maps. Start Fresh's earlier parents may be unpinned. */
+async function reportPlacementScopeIn(tx: Tx, projectId: string, team: string) {
+	const hidden = new Set<string>();
+	const claims = new Map<number, number>();
+	const leads = new Set<string>();
+	const claim = (id: number) => claims.set(id, (claims.get(id) ?? 0) + 1);
+	const lineage = (row: Project | Team) => {
+		if (row.conversation !== null) claim(row.conversation);
+		for (const id of row.earlier) claim(id);
 	};
-	// One status per run, not per conversation. A recorded delivery takes precedence over any duplicate unread row.
-	const seen = new Set(reports.filter((report) => report.delivered !== null).map((report) => report.submissionId));
-	const rows: (TeamReportRow & { submissionId: number })[] = [];
-	for (const { submissionId, conversationId: conversation, team: owner, agentId, ended } of reports) {
-		if (owner !== team || ended === null || seen.has(submissionId) || !Number.isFinite(ended.at) ||
-			(ended.outcome !== "answered" && ended.outcome !== "failed" && ended.outcome !== "stopped")) continue;
-		const meta = conversations[conversation];
-		if (meta?.projectId !== projectId || meta.parent === undefined || meta.deleted === true || meta.chat || meta.version ||
-			meta.sideChat !== undefined || entry.conversationTeams?.[conversation] !== team) continue;
-		// The report's recorded owner, the child's pin and its current worker placement must agree. None retargets the others.
-		const profile = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
-		if (profile?.id !== agentId || profile.projectId !== projectId || profile.removedAt !== undefined || leadAgents.has(agentId) ||
-			entry.members[agentId] !== team || runsAs(meta, agents, (id) => id !== undefined && projects[id]?.deletedAt !== undefined) !== agentId) continue;
-		if (!await ownsParent(meta.parent) || !await tx.conversation(conversation as unknown as ConversationId)) continue;
-		seen.add(submissionId);
-		rows.push({ conversation, at: ended.at, outcome: ended.outcome, submissionId });
+	const { projects } = await tx.doc(Projects);
+	for (const row of Object.values(projects)) {
+		lineage(row);
+		leads.add(row.orchestratorId);
 	}
-	return rows.sort((a, b) => a.at - b.at || a.conversation - b.conversation || a.submissionId - b.submissionId)
-		.map(({ conversation, at, outcome }) => ({ conversation, at, outcome }));
+	const doc = await tx.doc(Teams);
+	for (const [owner, tree] of Object.entries(doc.projects)) {
+		for (const [id, pin] of Object.entries(tree.conversationTeams ?? {})) {
+			if (owner !== projectId || pin !== team) hidden.add(id);
+		}
+		for (const id of Object.keys((tree as { frozenConversations?: unknown }).frozenConversations ?? {})) hidden.add(id);
+		for (const row of Object.values(tree.teams)) {
+			lineage(row);
+			leads.add(row.lead);
+			for (const id of row.outsideTextIn ?? []) hidden.add(String(id));
+		}
+	}
+	return {
+		leads,
+		includes: (id: number, meta: Meta, earlier: boolean) => !hidden.has(String(id)) &&
+			(claims.get(id) ?? 0) === (earlier ? 1 : 0) && (meta.deleted === undefined || meta.deleted === false) &&
+			(meta.archived === undefined || meta.archived === false) && meta.chat === undefined &&
+			meta.version === undefined && meta.sideChat === undefined,
+	};
+}
+
+/** Status only, never settlement. At placement only the invocation's existence proof may read a conversation table. */
+export async function teamReportsIn(tx: Tx, conversationId: number, placement?: ReportPlacement): Promise<TeamReportRow[] | undefined> {
+	try {
+		const site = placement === undefined ? await teamStateReceiverIn(tx, conversationId) : await reportPlacementReceiverIn(tx, conversationId, placement);
+		if (site === undefined) return;
+		if (site.watcher || !await tx.hasDoc(Reports)) return [];
+
+		const { projectId, team, entry } = site;
+		const { projects } = await tx.doc(Projects);
+		const { conversations } = await tx.doc(Library);
+		const { agents } = await tx.doc(Agents);
+		const stored = (await tx.doc(Reports)).projects;
+		if (!stateRecord(stored)) return;
+		if (!Object.hasOwn(stored, projectId)) return [];
+		const reports = stored[projectId];
+		if (!Array.isArray(reports)) return;
+		const scope = placement === undefined ? undefined : await reportPlacementScopeIn(tx, projectId, team);
+		const leadAgents = scope?.leads ?? new Set([projects[projectId]!.orchestratorId, ...Object.values(entry.teams).map((row) => row.lead)]);
+		const earlier = new Set(entry.teams[team]!.earlier);
+		const existence = new Map<number, boolean | undefined>([[conversationId, true]]);
+		const exists = async (id: number) => {
+			if (!existence.has(id)) {
+				const chat = id as unknown as ConversationId;
+				existence.set(id, placement === undefined ? (await tx.conversation(chat))?.id === chat : await placement.conversationExists(chat));
+			}
+			return existence.get(id);
+		};
+		const ownsParent = async (id: number) => {
+			if (id === conversationId) return true;
+			const meta = Object.hasOwn(conversations, id) ? conversations[id] : undefined;
+			const pin = entry.conversationTeams?.[id];
+			if (!stateChatId(id) || !earlier.has(id) || meta?.projectId !== projectId || meta.parent !== undefined || meta.deleted === true ||
+				(pin !== undefined && pin !== team)) return false;
+			if (scope !== undefined ? !scope.includes(id, meta, true) : (await teamOfConversation(id, tx))?.team !== team) return false;
+			return exists(id);
+		};
+		// One status per run, not per conversation. Delivery takes precedence over any duplicate unread row.
+		const seen = new Set(reports.filter((report) => report.delivered !== null).map((report) => report.submissionId));
+		const rows: (TeamReportRow & { submissionId: number })[] = [];
+		for (const { submissionId, conversationId: conversation, team: owner, agentId, ended } of reports) {
+			if (owner !== team || ended === null || seen.has(submissionId) || !stateChatId(conversation) || !Number.isFinite(ended.at) ||
+				(ended.outcome !== "answered" && ended.outcome !== "failed" && ended.outcome !== "stopped")) continue;
+			const meta = Object.hasOwn(conversations, conversation) ? conversations[conversation] : undefined;
+			if (meta?.projectId !== projectId || meta.parent === undefined || meta.deleted === true || meta.chat || meta.version ||
+				meta.sideChat !== undefined || entry.conversationTeams?.[conversation] !== team || scope?.includes(conversation, meta, false) === false) continue;
+			// The report's owner, the child's pin and its current worker placement must agree. None retargets the others.
+			const profile = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+			if (profile?.id !== agentId || profile.projectId !== projectId || profile.removedAt !== undefined || leadAgents.has(agentId) ||
+				!Object.hasOwn(entry.members, agentId) || entry.members[agentId] !== team ||
+				runsAs(meta, agents, (id) => id !== undefined && projects[id]?.deletedAt !== undefined) !== agentId) continue;
+			const parent = await ownsParent(meta.parent);
+			if (parent === undefined) return; // An overlapping write is not evidence of no unread report.
+			if (!parent) continue;
+			const worker = await exists(conversation);
+			if (worker === undefined) return;
+			if (!worker) continue;
+			seen.add(submissionId);
+			rows.push({ conversation, at: ended.at, outcome: ended.outcome, submissionId });
+		}
+		return rows.sort((a, b) => a.at - b.at || a.conversation - b.conversation || a.submissionId - b.submissionId)
+			.map(({ conversation, at, outcome }) => ({ conversation, at, outcome }));
+	} catch {
+		return undefined;
+	}
 }
 
 const stateRecord = (value: unknown): Record<string, unknown> | undefined =>
