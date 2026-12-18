@@ -21,13 +21,15 @@ import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { Handoffs } from "../src/teamtool.ts";
 import { GhOutputError, Github, type GithubDoc, github, type GithubItemObservation, githubListNote, GithubListRefusal, type GithubListSite, type GithubOpenRead, type GithubWorkSnapshot, githubWorkSiteDigestIn, type Intent, issueItem, openObservation, recordedGithubAuthor, observedGithubItemIn, prepareGithubItem, prepareRetainedGithubItem, pull, pullLines, type RetainedRefCheck, readGithubList, readGithubOpen, readGithubWorkSnapshot, readListing, reconcileDetachedGithubList, type DetachedLedgerCheck, reconcileGithubList, resolveGithubListIn, retainedGithubItemIn, retireSettledGithubLists } from "../src/github.ts";
-import { allProjects, defaultProjectSettings, PERMISSION_CHANGED, type Project, projects, Projects } from "../src/projects.ts";
+import { allProjects, defaultProjectSettings, PERMISSION_CHANGED, PROJECT_ARCHIVED, type Project, projects, Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
 import { listNow, TEAM_SWITCHES, teams, Teams, type Team } from "../src/teams.ts";
-import { type Call, checkWorkTransition, type PullAction, type WorkItem, workReceiptOf } from "../src/work.ts";
+import { type Call, checkWorkTransition, type PullAction, Work, type WorkItem, workReceiptOf } from "../src/work.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
-import { editedIssueBody, filingOf, pullOf } from "../src/github.ts";
+import { editedIssueBody, filingOf, pullOf, REPOSITORY_HAS_LIST, setRepositoryIn } from "../src/github.ts";
+import { deviceRequestRefusal } from "../src/remote.ts";
+import { Needs, type NeedsDoc } from "../src/needs.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
 // The stand-in's folder, inside one of its own, so that the exit can take it away whole before removing it (#707, #1701).
@@ -255,10 +257,8 @@ const refusal = (tool: { isError: boolean; text: string }, why: RegExp) => {
 };
 
 let client = await Client.connect(engine, home);
-/** Stop the engine, look at or change its database, and start it again. */
-const offline = async (edit: (harness: Harness) => Promise<void>) => {
-	client.close();
-	await stop(engine);
+/** Look at or change the database of the engine, stopped. */
+const inStore = async (edit: (harness: Harness) => Promise<void>) => {
 	const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
 	const harness = await Harness.open(storage, { registry: createRegistry(), models: createModels() }, context);
 	try {
@@ -266,6 +266,12 @@ const offline = async (edit: (harness: Harness) => Promise<void>) => {
 	} finally {
 		await harness.close(context);
 	}
+};
+/** Stop the engine, look at or change its database, and start it again. */
+const offline = async (edit: (harness: Harness) => Promise<void>) => {
+	client.close();
+	await stop(engine);
+	await inStore(edit);
 	engine = start();
 	client = await Client.connect(engine, home);
 };
@@ -1331,14 +1337,14 @@ try {
 	step("with GitHub unreachable or its rate limit reached, the listing stays as it was, saying why, and a write fails without being unknown");
 
 	// ---- The engine killed between an intent and its write, and between the write and its record
-	const restartAtWrite = async (meanwhile?: () => void) => {
+	const restartAtWrite = async (meanwhile?: () => void | Promise<void>) => {
 		client.close();
 		await stop(engine, "SIGKILL");
 		// The gh it was running ends where it is held, as a kill would have ended it (#1701).
 		await endHeld(`${state}.blocked`);
 		rmSync(`${state}.blocked`);
 		changeStandIn((whole) => delete whole.block);
-		meanwhile?.();
+		await meanwhile?.();
 		engine = start();
 		client = await Client.connect(engine, home);
 	};
@@ -1812,10 +1818,20 @@ try {
 		step("update_pull_request keeps the marker and opener of this very opening: a quote ahead of its own is dropped and grants no one; an opener stored alone, or an opening alone by this repository's address or an older record's number, counts, and a renamed repository's beside a stored opener; records that disagree, an unfinished opening, one alone with another repository's or a malformed address or evidence, two unclaimed markers for a text (nothing changed), or its own marker gone are refused (#1624)");
 	}
 
-	// ---- A first read reads everything, and what is closed comes brief until it is opened (#599)
+	// ---- A first read reads everything, and what is closed comes brief until it is opened (#599). The second project reads
+	// a copy of example/widgets, as it is now: example/widgets itself is Widgets' list, so attaching it to a second project,
+	// in any case, is refused in the commit and changes nothing (15.6, #1694), and Widgets can attach it again below.
+	const anewName = "example/widgets-anew";
+	changeStandIn((whole) => void (whole.repos[anewName] = JSON.parse(JSON.stringify(whole.repos["example/widgets"]).replaceAll("github.com/example/widgets/", `github.com/${anewName}/`))));
 	const secondFolder = realpathSync(mkdtempSync(join(tmpdir(), "pi2-github-anew-")));
 	const { id: anew } = await client.call("projects.create", { folder: secondFolder, name: "Widgets anew" });
-	await client.call("github.attach", { projectId: anew, repository: "example/widgets" });
+	for (const name of ["example/widgets", "Example/WIDGETS"]) {
+		await assert.rejects(client.call("github.attach", { projectId: anew, repository: name }), (error: Error) => error.message === REPOSITORY_HAS_LIST, name);
+	}
+	assert.equal((await client.until("Widgets anew made", () => client.events.projects?.projects?.find((row: any) => row.id === anew))).repository, null, "Widgets anew attached nothing");
+	assert.equal(client.github(anew), undefined, "and lists nothing");
+	assert.equal(client.github(projectId).repository.name, "widgets", "Widgets keeps its list");
+	await client.call("github.attach", { projectId: anew, repository: anewName });
 	const whole = await client.until("the first read", () => client.github(anew)?.state === "ok" && client.github(anew));
 	const brief = whole.issues.find((one: any) => one.id === 1);
 	assert.deepEqual([brief.state, brief.partial, brief.text, brief.notes], ["done", true, "", []]);
@@ -1833,7 +1849,7 @@ try {
 	await assert.rejects(client.call("github.show", { projectId: anew, number: 99 }), /#99/);
 	await client.call("projects.archive", { id: anew });
 	rmSync(secondFolder, { recursive: true, force: true });
-	step("a first read reads everything, what is closed comes brief, and github.show reads one whole into the listing");
+	step("a second project cannot attach a repository another lists, in any case (#1694); a first read reads everything, what is closed comes brief, and github.show reads one whole into the listing");
 
 	// ---- The tool's list leaves merged and closed pull requests out unless asked for, then gives them a page at a time (#790)
 	const added: number[] = [];
@@ -2261,6 +2277,654 @@ try {
 		// The sub-chat made before the claim (#596) is put away again, never started.
 		await client.until("the sub-chat made for it put away", () => client.events.library.conversations.length === conversationsBefore);
 		step("a take with no address, exactly copied, then two later takes: the assignment that saw it but not the other gives way to the other, and starts nothing (#1624)");
+	}
+
+	// ---- One work list per repository (15.6, #1694): attaching a repository another project lists is refused in the
+	// writing commit, after its last read, with 15.6's words alone, naming no project and changing nothing. The bindings
+	// of archived projects count, those of deleted ones do not; a project attaching what it has already makes no second
+	// list; and a duplicate an older version left is neither detached nor repaired. On a store of its own, through the
+	// one function every path uses (github.attach, an agent's allowed request and its Undo, changes.ts).
+	{
+		const seam = await Harness.open(await openNodeSqliteStorage(join(home, "attach-seam.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+		try {
+			const repo = (full: string) => ({ owner: full.split("/")[0]!, name: full.split("/")[1]! });
+			const row = (id: string, full: string | null, more: Partial<Project> = {}): Project => ({
+				id, name: id, folder, repository: full === null ? null : repo(full), orchestratorId: `${id}-lead`, conversation: null, earlier: [],
+				settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1, ...more,
+			});
+			await seam.commit(async (tx) => {
+				const rows = (await tx.doc(Projects)).projects;
+				for (const one of [
+					row("p-new", null), row("p-other", null), row("p-race-a", null), row("p-race-b", null), row("p-busy", null),
+					row("p-archived", null, { archivedAt: 2 }), row("p-loose", null, { folder: null }), row("p-held", "Example/Held"),
+					row("p-shelved", "example/shelved", { archivedAt: 2 }), row("p-gone", "example/gone", { deletedAt: 2 }),
+					row("p-twice-a", "example/twice"), row("p-twice-b", "example/twice"),
+				]) rows[one.id] = one;
+				(await tx.doc(Work)).projects["p-busy"] = { items: { 1: { id: 1, title: "Open here", state: "open" } }, next: 2 } as never;
+			}, context);
+			const bindings = async () => Object.fromEntries(Object.entries((await seam.snapshot(Projects, context))!.projects)
+				.map(([id, one]) => [id, one.repository === null ? null : `${one.repository.owner}/${one.repository.name}`]));
+			const attach = (id: string, full: string | null) => seam.commit((tx) => setRepositoryIn(tx, id, full === null ? null : repo(full)), context);
+			const refused = async (id: string, full: string, why = REPOSITORY_HAS_LIST) => {
+				const before = await bindings();
+				let thrown: unknown;
+				await assert.rejects(attach(id, full), (error: Error) => {
+					thrown = error;
+					return error.message === why;
+				}, `${id} attaching ${full}`);
+				assert.deepEqual(await bindings(), before, `${id} attaching ${full}: nothing written`);
+				return thrown as Error;
+			};
+			const attached = async (id: string, full: string | null) => {
+				await attach(id, full);
+				assert.equal((await bindings())[id], full, `${id} attached ${full}`);
+			};
+
+			// The gates there were come first, each with its own words, for a repository listed elsewhere too.
+			await refused("p-gone", "example/fresh", "Unknown project: p-gone");
+			await refused("p-archived", "example/held", PROJECT_ARCHIVED);
+			await refused("p-loose", "example/held", "This project has no folder. Give it the repository's folder first.");
+			await refused("p-busy", "example/held", "Close or move this project's open work first: #1 “Open here”.");
+			// Another project's binding, compared without case; an archived project's counts.
+			const listed = await refused("p-new", "example/held");
+			for (const full of ["EXAMPLE/HELD", "Example/Held", "example/twice", "example/shelved", "Example/SHELVED"]) await refused("p-new", full);
+			// The same refusal on a paired device: its own words, never a stand-in for them. As a device's line gives it: no
+			// GitHub write started (the attach only reads the repository first), and a request the devices' log records.
+			assert.deepEqual(deviceRequestRefusal("github.attach", listed, false, true), { error: REPOSITORY_HAS_LIST });
+			assert.deepEqual(Object.keys(listed), [], "the refusal carries nothing but its words");
+			// A deleted project's binding is let go; then a changed binding is checked as a new one is, and a project's own
+			// repository again, in another case, is no second list.
+			await attached("p-new", "example/gone");
+			await refused("p-new", "Example/Held");
+			await attached("p-new", "Example/Gone");
+			await attached("p-new", "example/fresh");
+			await attached("p-held", "example/held");
+			await refused("p-other", "example/fresh");
+			await attached("p-other", "example/gone");
+			// A duplicate left by an older version: each may attach its own again and is left bound, the other too; neither
+			// lets a third in, nor changes to a repository listed elsewhere; detaching one leaves the other's list.
+			await attached("p-twice-a", "example/twice");
+			await attached("p-twice-b", "Example/Twice");
+			assert.deepEqual([(await bindings())["p-twice-a"], (await bindings())["p-twice-b"]], ["example/twice", "Example/Twice"], "both still bound");
+			await refused("p-twice-a", "example/held");
+			await attached("p-twice-b", null);
+			await refused("p-other", "example/twice");
+			await attached("p-twice-a", null);
+			await attached("p-other", "example/twice");
+			// Two attaches at once of one repository: the commit that comes second sees the first.
+			const both = await Promise.allSettled([attach("p-race-a", "example/race"), attach("p-race-b", "Example/Race")]);
+			assert.deepEqual(both.map((one) => one.status).sort(), ["fulfilled", "rejected"], "one of two");
+			assert.equal((both.find((one) => one.status === "rejected") as PromiseRejectedResult).reason.message, REPOSITORY_HAS_LIST);
+			const now = await bindings();
+			assert.deepEqual(Object.values(now).filter((full) => full?.toLowerCase() === "example/race").length, 1, "one list");
+			assert.deepEqual(now, {
+				...now, "p-new": "example/fresh", "p-other": "example/twice", "p-held": "example/held", "p-shelved": "example/shelved", "p-gone": "example/gone",
+				"p-twice-a": null, "p-twice-b": null, "p-busy": null, "p-archived": null, "p-loose": null,
+			}, "every other binding as it was left");
+			step("one work list per repository, in the attach's commit: gates first, then another project's binding, archived too and in any case, refused in 15.6's words alone, the same on a device; a deleted one's let go; a changed binding checked; a project's own again allowed; an older duplicate left as it is; of two at once, one (#1694)");
+		} finally {
+			await seam.close(context);
+		}
+	}
+
+	// ---- The same through github.attach, from a clone's origin and by name. Then the duplicate an older version could
+	// leave, made in the store as such a version left it (#1694's second part): two flat projects already attached to one
+	// repository, whose takes of one issue at once could both be told they hold it (#1377). Neither makes a new claim,
+	// take or assignment, there: refused in 15.6's words before anything is written on GitHub, and before the backend
+	// reads anything for the claim (the work tool's take reads the issue once first, its own `show`), and again in the
+	// commit that records the claim; what either holds already stays its holder's, and a detach lifts it.
+	{
+		const sharedName = "example/shared";
+		changeStandIn((whole) => {
+			for (const name of [sharedName, "example/race"]) whole.repos[name] = empty();
+		});
+		assert.deepEqual(client.events.teams, { event: "teams", preview: false, projects: {} }, "the flat path: teams are off");
+		const clone = (name: string) => {
+			const at = join(ghFolder, name);
+			mkdirSync(at);
+			const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { cwd: at, stdio: "pipe" });
+			git("init", "-q", "-b", "main");
+			// A first commit, so that an assignment's worktree can be made from it.
+			git("commit", "-q", "--allow-empty", "-m", "first");
+			git("remote", "add", "origin", "https://github.com/example/shared.git");
+			return realpathSync(at);
+		};
+		const made: string[] = [], deleted: string[] = [];
+		// Each project's orchestrator's conversation, which an assignment's sub-chat is made under.
+		const leads = new Map<string, number>();
+		const make = async (name: string, at: string) => {
+			const { id, conversation }: { id: string; conversation: number } = await client.call("projects.create", { folder: at, name });
+			made.push(id);
+			leads.set(id, conversation);
+			return id;
+		};
+		const attachOf = (projectId: string, repository?: string) => client.call("github.attach", { projectId, ...(repository === undefined ? {} : { repository }) });
+		const hasList = (error: Error) => error.message === REPOSITORY_HAS_LIST;
+		const boundTo = (id: string, full: string | null) => client.until(`project ${id} attached to ${full}`, () => {
+			const found = client.events.projects?.projects?.find((one: any) => one.id === id);
+			return found !== undefined && (found.repository === null ? null : `${found.repository.owner}/${found.repository.name}`) === full && found;
+		});
+		const aFolder = clone("shared-a"), bFolder = clone("shared-b");
+		const aId = await make("Shared A", aFolder), bId = await make("Shared B", bFolder);
+		assert.deepEqual((await attachOf(aId)).repository, { owner: "example", name: "shared" });
+		await client.until("Shared A listed", () => client.github(aId)?.state === "ok");
+		const writesBefore = calls().filter(({ args }) => args[0] === "label" || args[1] === "comment" || args[1] === "create" || args[1] === "edit").length;
+		await assert.rejects(attachOf(bId), hasList, "from its origin, a clone of the same repository");
+		await assert.rejects(attachOf(bId, "Example/SHARED"), hasList, "by name, in another case");
+		await boundTo(bId, null);
+		assert.equal(client.github(bId), undefined, "Shared B lists nothing");
+		// A changed binding is checked as a new one is.
+		await attachOf(bId, "example/other");
+		await boundTo(bId, "example/other");
+		await assert.rejects(attachOf(bId, sharedName), hasList, "changed to a listed repository");
+		await boundTo(bId, "example/other");
+		await client.call("github.detach", { projectId: bId });
+		await boundTo(bId, null);
+		// An archived project's binding counts.
+		await client.call("projects.archive", { id: aId });
+		await assert.rejects(attachOf(bId), hasList, "Shared A archived");
+		await client.call("projects.unarchive", { id: aId });
+		await boundTo(aId, sharedName);
+		// Two attaches at once: one list. The winner attaching its own again is no second list; once it is deleted, the
+		// other may attach it.
+		const raceFolders = ["race-c", "race-d"].map((name) => {
+			mkdirSync(join(ghFolder, name));
+			return realpathSync(join(ghFolder, name));
+		});
+		const racers = [await make("Race C", raceFolders[0]!), await make("Race D", raceFolders[1]!)];
+		const both = await Promise.allSettled([attachOf(racers[0]!, "example/race"), attachOf(racers[1]!, "Example/Race")]);
+		assert.deepEqual(both.map((one) => one.status).sort(), ["fulfilled", "rejected"], "one of two attaches at once");
+		const won = both.findIndex((one) => one.status === "fulfilled");
+		assert.equal((both[1 - won] as PromiseRejectedResult).reason.message, REPOSITORY_HAS_LIST);
+		const [winner, loser] = [racers[won]!, racers[1 - won]!];
+		await boundTo(winner, "example/race");
+		await boundTo(loser, null);
+		assert.deepEqual((await attachOf(winner, "EXAMPLE/race")).repository, { owner: "example", name: "race" }, "its own again");
+		await client.call("projects.delete", { id: winner });
+		deleted.push(winner);
+		assert.deepEqual((await attachOf(loser, "example/race")).repository, { owner: "example", name: "race" }, "a deleted project's list let go");
+		assert.equal(calls().filter(({ args }) => args[0] === "label" || args[1] === "comment" || args[1] === "create" || args[1] === "edit").length, writesBefore, "no write to GitHub");
+		step("github.attach: a second project's attach of a listed repository, from a clone's origin or by name in another case, changed to from another, or listed by an archived project, is refused in 15.6's words; of two at once, one; its own again allowed; a deleted project's let go (#1694)");
+
+		// The duplicate an older version could leave, or a restored store bring back: Shared B bound to example/shared too,
+		// as no attach can bind it now. A feature of the test's own binds it in the running engine's store, as such a version
+		// left it, so that it can land between a take's first check and its claim's commit.
+		const bindTwice = join(ghFolder, "bind-twice");
+		const bindPreload = join(ghFolder, "bind-twice.mjs");
+		const srcOf = (name: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", name)).href);
+		writeFileSync(bindPreload, `
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { FEATURES } from ${srcOf("features.ts")};
+import { Projects, reloadProjects } from ${srcOf("projects.ts")};
+FEATURES.push((_host, engine) => ({ start: async () => {
+  setInterval(async () => {
+    if (!existsSync(${JSON.stringify(bindTwice)})) return;
+    const { projectId, repository } = JSON.parse(readFileSync(${JSON.stringify(bindTwice)}, 'utf8'));
+    rmSync(${JSON.stringify(bindTwice)});
+    let said = '';
+    try {
+      await engine.harness().commit(async (tx) => { (await tx.doc(Projects)).projects[projectId].repository = repository; }, engine.context());
+      await reloadProjects();
+    } catch (error) { said = String(error); }
+    writeFileSync(${JSON.stringify(`${bindTwice}.done`)}, said);
+  }, 10).unref();
+} }));`);
+		reviewFixture = pathToFileURL(bindPreload).href;
+		await offline(async () => {});
+		reviewFixture = undefined;
+		const bindInStore = async (projectId: string, repository: { owner: string; name: string }) => {
+			rmSync(`${bindTwice}.done`, { force: true });
+			writeFileSync(`${bindTwice}.next`, JSON.stringify({ projectId, repository }));
+			renameSync(`${bindTwice}.next`, bindTwice);
+			await until("the binding made in the store", () => existsSync(`${bindTwice}.done`));
+			assert.equal(readFileSync(`${bindTwice}.done`, "utf8"), "", "bound in the store");
+		};
+		type Side = { projectId: string; folder: string; agent: string; agentId: string; conversation: number; lead: number };
+		const sides: Side[] = [];
+		for (const [projectId, at, agent] of [[aId, aFolder, "Smith"], [bId, bFolder, "Jones"]] as const) {
+			const { id: agentId } = await client.call("projects.addAgent", { projectId, agent: { name: agent, access: "full", model: demo } });
+			const { id: conversation } = await client.call("conversation.create", { agentId });
+			await client.call("conversation.open", { id: conversation });
+			await client.call("conversation.open", { id: leads.get(projectId)! });
+			sides.push({ projectId, folder: at, agent, agentId, conversation, lead: leads.get(projectId)! });
+		}
+		const [a, b] = sides as [Side, Side];
+		assert.notEqual(a.folder, b.folder);
+		const newIssue = (title: string, name = sharedName) => {
+			let number = 0;
+			changeStandIn((whole) => {
+				const repo = whole.repos[name];
+				number = repo.next++;
+				const at = new Date().toISOString();
+				repo.issues.push({ number, title, body: "One repository, two projects.", state: "OPEN", stateReason: null, labels: [{ name: "backlog" }], url: `https://github.com/${name}/issues/${number}`, createdAt: at, updatedAt: at, closedAt: null, comments: [], author: { login: "stand-in" } });
+			});
+			return number;
+		};
+		const issueOf = (number: number) => repos()[sharedName]!.issues.find((one) => one.number === number);
+		const postedOn = (number: number) => issueOf(number).comments.map((comment: any) => comment.body.split("\n\n")[1]);
+		const claimOf = (side: Side) => `Taken by ${side.agent}, in conversation ${side.conversation}.`;
+		const writesSince = (logged: number) => calls().slice(logged).filter(({ args }) => args[0] === "label" || (["issue", "pr"].includes(args[0]!) && ["comment", "edit", "create", "close", "reopen", "merge"].includes(args[1]!)));
+		const refusedShared = (tool: { isError: boolean; text: string }, what: string) => assert.deepEqual([tool.isError, tool.text], [true, REPOSITORY_HAS_LIST], what);
+		const holderIn = async (side: Side, number: number) => (await client.call("github.show", { projectId: side.projectId, number })).item.takenBy;
+		const held = newIssue("Held before"), number = newIssue("Shared work");
+
+		// Before the duplicate: Shared A alone lists it, and Smith takes one issue.
+		await client.call("github.refresh", { projectId: aId });
+		await client.until("Shared A listed", () => client.github(aId)?.state === "ok");
+		assert.equal(said(await client.work(a.conversation, "take", { id: held })), `Took #${held} “Held before”: in progress, held by you.`);
+		// And a start Shared A's limit holds back: its card waits under Needs you (#464), for Start Anyway after the duplicate.
+		const limited = newIssue("Held by a limit");
+		await client.until("Shared A's spending counted", () => client.events.usage?.projects?.find((row: any) => row.id === aId && row.today.cost >= 0.01));
+		await client.call("projects.set", { id: aId, settings: { limits: { planShare: null, dailySpend: 0.01 } } });
+		refusal(await client.work(a.lead, "assign", { id: limited, agent: a.agent }), /^Not started: the project has spent \$/);
+		const limitCards = () => (client.events.needs?.items ?? []).filter((item: any) => item.kind === "limit" && item.projectId === aId);
+		const limitCard = await client.until("Shared A's limit card", () => limitCards()[0]);
+		assert.deepEqual(postedOn(limited), [], "nothing claimed for a start held back");
+
+		// The duplicate made while Smith's take of the other is past its first check, at the backend's read of the issue
+		// (the tool's own read is the first): the commit that records the claim refuses it, and nothing is posted.
+		rmSync(finishGate, { recursive: true, force: true });
+		mkdirSync(finishGate);
+		writeFileSync(join(finishGate, "number"), String(number));
+		let logged = calls().length;
+		const late = client.work(a.conversation, "take", { id: number });
+		late.catch(() => {});
+		try {
+			await Promise.race([
+				until("Smith's take past its first check, at the backend's read", () => existsSync(join(finishGate, "second"))),
+				late.then((answer) => assert.fail(`answered before the backend's read: ${answer.text}`)),
+			]);
+			await bindInStore(bId, { owner: "example", name: "shared" });
+		} finally {
+			writeFileSync(join(finishGate, "go"), "");
+		}
+		refusedShared(await late, "refused in the claim's commit");
+		rmSync(finishGate, { recursive: true, force: true });
+		assert.deepEqual(writesSince(logged), [], "nothing written");
+		assert.deepEqual(postedOn(number), [], "no claim posted");
+		await boundTo(bId, sharedName);
+		await boundTo(aId, sharedName);
+		await client.call("github.refresh", { projectId: bId });
+		await client.until("Shared B listed", () => client.github(bId)?.state === "ok");
+		// Left as it is: each attaches its own again, and a third is still refused.
+		assert.deepEqual((await attachOf(aId)).repository, { owner: "example", name: "shared" }, "Shared A attaches its own again");
+		await assert.rejects(attachOf(loser, sharedName), hasList, "a third project");
+		step("an older duplicate binding made while a take is past its first check: the commit that records its claim refuses it in 15.6's words, and nothing is posted (#1694)");
+
+		// Two takes of one issue at once, both after the duplicate (#1377). Each claim is held by the stand-in before it
+		// could reach GitHub; each wait ends with its take's answer as well, so that neither waits for a claim never made.
+		logged = calls().length;
+		const claimNames = ["shared-a", "shared-b"];
+		changeStandIn((whole) => void (whole.block = sides.map((side, i) => ({ name: claimNames[i], match: claimOf(side), when: "before" }))));
+		const answered = new Set<number>();
+		const takes = sides.map((side, i) => client.work(side.conversation, "take", { id: number }).finally(() => answered.add(i)));
+		for (const take of takes) take.catch(() => {});
+		let claimsHeld: (string | null)[] = [];
+		try {
+			claimsHeld = await Promise.all(sides.map((side, i) => until(`${side.agent}'s claim held, or its answer`, () => {
+				const blocked = `${state}.blocked.${claimNames[i]}`;
+				return existsSync(blocked) ? heldRun(blocked) : answered.has(i) ? null : undefined;
+			})));
+		} finally {
+			changeStandIn((whole) => delete whole.block);
+			for (const name of claimNames) letGo(name);
+		}
+		const answers = await Promise.all(takes);
+		for (const name of claimNames) for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.${name}`, { force: true });
+		assert.deepEqual(claimsHeld, [null, null], "neither claim reached GitHub");
+		for (const [i, answer] of answers.entries()) refusedShared(answer, `${sides[i]!.agent}'s take`);
+		// Each read the issue once, the tool's own read, and its take read nothing more: no holder of the other's named.
+		const views = calls().slice(logged).filter(({ args }) => args[0] === "issue" && args[1] === "view" && args[2] === String(number));
+		assert.deepEqual(sides.map((side) => views.filter(({ cwd }) => cwd === side.folder).length), [1, 1], "one read each, before the refusal");
+		assert.deepEqual(writesSince(logged), [], "nothing written");
+		assert.deepEqual(postedOn(number), [], "no claim posted");
+		for (const side of sides) assert.equal(await holderIn(side, number), null, `${side.agent}'s project names no holder`);
+		step("an older duplicate binding: of two takes of one issue at once, neither is posted, both are refused in 15.6's words, and neither project names a holder (#1377, #1694)");
+
+		// Assignments, by an orchestrator and by the person, in the project's folder and in a worktree, past Shared A's limit,
+		// and of an item Smith holds: refused alike, before the item is read, so that no holder is named, and before a
+		// sub-chat, a worktree or a limit's card is made, even for a moment: a sub-chat made and put away again stays in the
+		// store, marked deleted, which is looked at once the engine is stopped below.
+		logged = calls().length;
+		const conversationsNow = () => client.events.library.conversations.length;
+		const conversationsBefore = await client.until("the library", () => client.events.library && conversationsNow());
+		refusedShared(await client.work(a.lead, "assign", { id: number, agent: a.agent, worktree: false }), "Shared A's orchestrator assigning");
+		await assert.rejects(client.call("work.act", { projectId: aId, id: number, action: "assign", agentId: a.agentId, worktree: false }), hasList, "the person assigning in Shared A");
+		await assert.rejects(client.call("work.act", { projectId: bId, id: number, action: "assign", agentId: b.agentId }), hasList, "the person assigning in Shared B, with a worktree");
+		refusedShared(await client.work(a.lead, "assign", { id: number, agent: a.agent }), "Shared A's orchestrator assigning past its limit, with a worktree");
+		await assert.rejects(client.call("work.act", { projectId: aId, id: number, action: "assign", agentId: a.agentId }), hasList, "the person assigning past Shared A's limit, with a worktree");
+		refusedShared(await client.work(a.lead, "assign", { id: held, agent: a.agent }), "Shared A's orchestrator assigning what Smith holds");
+		await assert.rejects(client.call("work.act", { projectId: aId, id: held, action: "assign", agentId: a.agentId }), hasList, "the person assigning what Smith holds");
+		await assert.rejects(client.call("work.act", { projectId: bId, id: held, action: "assign", agentId: b.agentId, worktree: false }), hasList, "the person assigning in Shared B what Smith holds");
+		// Start Anyway on the card held back before the duplicate: refused in the card's commit, so the card stays waiting.
+		await assert.rejects(client.call("needs.answer", { id: limitCard.id, answer: { kind: "limit", start: true } }), hasList, "Start Anyway");
+		assert.deepEqual(limitCards().map((card: any) => card.id), [limitCard.id], "no card made, and the one held back still waits");
+		assert.deepEqual(calls().slice(logged).filter(({ args }) => args[0] === "issue" && args[1] === "view").map(({ args }) => args[2]), [], "no issue read");
+		await client.until("no sub-chat left", () => conversationsNow() === conversationsBefore);
+		const gitOut = (at: string, ...args: string[]) => execFileSync("git", args, { cwd: at, stdio: "pipe" }).toString();
+		for (const side of sides) {
+			assert.deepEqual(gitOut(side.folder, "branch", "--list", "--format=%(refname:short)").trim().split("\n"), ["main"], `${side.agent}'s folder: no branch left`);
+			assert.equal(gitOut(side.folder, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree ")).length, 1, `${side.agent}'s folder: no worktree left`);
+		}
+		assert.deepEqual(writesSince(logged), [], "nothing written");
+		assert.deepEqual([number, limited].map(postedOn), [[], []], "no claim posted");
+		assert.deepEqual(postedOn(held), [claimOf(a)], "Smith's claim alone");
+		for (const side of sides) assert.equal(await holderIn(side, number), null, `${side.agent}'s project names no holder`);
+		// The card left unstarted, and the limit lifted, for what follows.
+		await client.call("needs.answer", { id: limitCard.id, answer: { kind: "limit", start: false } });
+		await client.until("the card answered", () => limitCards().length === 0);
+		await client.call("projects.set", { id: aId, settings: { limits: { dailySpend: null } } });
+		step("an older duplicate binding: an orchestrator's and the person's assignments, with a worktree or without, past a limit or of an item held, and Start Anyway on a card held back before, are refused in 15.6's words before the item is read, with nothing posted and no sub-chat, worktree or card made (#1694)");
+
+		// What is held already stays its holder's: a note, and a release, which posts as before. Taking it again is a new
+		// claim. An archived project's binding counts; a detach lets the other claim again.
+		said(await client.work(a.conversation, "note", { id: held, text: "Still mine." }));
+		assert.equal(said(await client.work(a.conversation, "release", { id: held })), `Released #${held} “Held before”: open, held by nobody.`);
+		assert.deepEqual(postedOn(held), [claimOf(a), "Still mine.", "Released: Smith no longer works on it."]);
+		assert.deepEqual(issueOf(held).labels.map((label: any) => label.name).sort(), ["agent", "backlog"]);
+		refusedShared(await client.work(a.conversation, "take", { id: held }), "taking it again");
+		await client.call("projects.archive", { id: bId });
+		refusedShared(await client.work(a.conversation, "take", { id: number }), "Shared B archived");
+		await client.call("projects.unarchive", { id: bId });
+		await client.call("github.detach", { projectId: bId });
+		await boundTo(bId, null);
+		assert.equal(said(await client.work(a.conversation, "take", { id: number })), `Took #${number} “Shared work”: in progress, held by you.`);
+		assert.deepEqual(postedOn(number), [claimOf(a)]);
+		assert.deepEqual(await holderIn(a, number), { agentId: a.agentId, conversationId: a.conversation });
+		step("an older duplicate binding: what is held stays its holder's to note and release, taking again is refused, an archived project's binding counts, and a detach lets the other claim again (#1694)");
+		// No assignment here started, so neither orchestrator has a sub-chat, not even one put away again.
+		await offline(async (harness) => {
+			const conversations = Object.entries((await harness.snapshot(Library, context))?.conversations ?? {});
+			assert.deepEqual(conversations.filter(([, meta]) => meta.parent === a.lead || meta.parent === b.lead).map(([id]) => id), [], "no sub-chat was ever made");
+		});
+		step("an older duplicate binding: no refused assignment made a sub-chat, even for a moment (#1694)");
+
+		// A claim the call recorded already, run again after a restart, is no new claim, unless GitHub refused it (3.11, #1694).
+		// Smith's take is held by the stand-in at a step of its own while Shared A alone lists the repository; the engine is
+		// killed there, and started again on a store where Shared B lists it too, as a restored store could bring it back. The
+		// same call, run again, finds what it recorded. Listing reads fail meanwhile: the engine's own look once it is ready
+		// waits on one, so only the call run again settles the claim it left, in the state the store held at the restart.
+		for (const id of [a.conversation, b.conversation]) await client.call("conversation.open", { id });
+		const takeAcrossRestart = async (n: number, hold: () => Promise<unknown>, settle: (claim: Intent) => void) => {
+			const prompt = `/tool work ${JSON.stringify({ action: "take", id: n })}`;
+			await client.call("submit", { id: a.conversation, text: prompt });
+			await hold();
+			const logged = calls().length;
+			await restartAtWrite(async () => {
+				changeStandIn((whole) => void (whole.fail = { kind: "unreachable", match: `issue list --repo ${sharedName}` }));
+				await inStore((harness) => harness.commit(async (tx) => {
+					const claims = Object.values(((await tx.doc(Github)) as unknown as GithubDoc).projects[aId]?.intents ?? {})
+						.filter((one) => one.action === "issue.comment" && one.args.role === "take" && one.args.number === n);
+					assert.equal(claims.length, 1, `one claim of #${n} recorded`);
+					settle(claims[0]!);
+					(await tx.doc(Projects)).projects[bId]!.repository = { owner: "example", name: "shared" };
+				}, context));
+			});
+			for (const id of [a.conversation, b.conversation]) await client.call("conversation.open", { id });
+			// Its answer is the work result after its own prompt: the take of `n` was asked once.
+			const answer = await client.until(`the take of #${n} run again`, () => {
+				const conversation = client.conversations.get(a.conversation);
+				const items: any[] = conversation?.items ?? [];
+				const asked = items.findLastIndex((item) => item.kind === "user" && item.text === prompt);
+				return !conversation?.state.busy && asked >= 0 && items.slice(asked + 1).find((item) => item.kind === "tool" && item.name === "work");
+			});
+			changeStandIn((whole) => delete whole.fail);
+			await boundTo(bId, sharedName);
+			return { answer, logged };
+		};
+		const heldAt = (what: string, name = "") => until(`Smith's take held ${what}`, () => existsSync(`${state}.blocked${name}`));
+		const postedSince = (logged: number) => writesSince(logged).filter(({ args }) => args[1] === "comment");
+		const smithHolds = { agentId: a.agentId, conversationId: a.conversation };
+
+		// Pending: its claim posted, and the engine killed before it was marked. Found, not posted again, and the take ends.
+		const pendingN = newIssue("Claimed before a restart");
+		changeStandIn((whole) => void (whole.block = { match: claimOf(a), when: "after" }));
+		const pending = await takeAcrossRestart(pendingN, () => heldAt("after its claim"), (claim) => assert.equal(claim.state, "pending", "the claim pending at the restart"));
+		assert.equal(said(pending.answer), `Took #${pendingN} “Claimed before a restart”: in progress, held by you.`);
+		assert.deepEqual([postedOn(pendingN), postedSince(pending.logged)], [[claimOf(a)], []], "posted once, before the restart");
+		assert.deepEqual(await holderIn(a, pendingN), smithHolds);
+		// Another call is a new claim, Smith's of another issue and Jones's of this one: refused while both lists stand.
+		const another = newIssue("Not claimed by the call run again");
+		logged = calls().length;
+		refusedShared(await client.work(a.conversation, "take", { id: another }), "another call of Smith's");
+		refusedShared(await client.work(b.conversation, "take", { id: pendingN }), "Jones's take of what Smith holds");
+		assert.deepEqual([writesSince(logged), postedOn(another), postedOn(pendingN)], [[], [], [claimOf(a)]], "nothing written");
+		step("an older duplicate binding: a take's claim posted and pending at a restart is found by the same call run again, not refused or posted again; another call is refused (#1694)");
+
+		// Done: its claim marked, and the engine killed at the take's next step, its read back of the issue.
+		await client.call("github.detach", { projectId: bId });
+		await boundTo(bId, null);
+		const doneN = newIssue("Claim marked before a restart");
+		changeStandIn((whole) => void (whole.block = [{ name: "claimed", match: claimOf(a), when: "after" }]));
+		const done = await takeAcrossRestart(doneN, async () => {
+			await heldAt("after its claim", ".claimed");
+			changeStandIn((whole) => void (whole.block = { match: `issue view ${doneN} --repo ${sharedName}`, when: "before" }));
+			writeFileSync(`${state}.release.claimed`, "");
+			await heldAt("at its read back");
+			for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.claimed`, { force: true });
+		}, (claim) => assert.equal(claim.state, "done", "the claim marked done before the restart"));
+		assert.equal(said(done.answer), `Took #${doneN} “Claim marked before a restart”: in progress, held by you.`);
+		assert.deepEqual([postedOn(doneN), postedSince(done.logged)], [[claimOf(a)], []], "posted once, before the restart");
+		assert.deepEqual(await holderIn(a, doneN), smithHolds);
+		step("an older duplicate binding: a take's claim marked done before a restart goes on in the same call run again, not refused or posted again (#1694)");
+
+		// Failed: GitHub refused the claim, as `run` marks a refused write, and the engine was gone before the call answered.
+		// No command the stand-in holds falls between that mark and the answer, so the store is given it while the engine is
+		// down, in place of a claim held before it was sent. Run again, the call's claim is a new one, and refused.
+		await client.call("github.detach", { projectId: bId });
+		await boundTo(bId, null);
+		const failedN = newIssue("Claim refused before a restart");
+		changeStandIn((whole) => void (whole.block = { match: claimOf(a), when: "before" }));
+		const failed = await takeAcrossRestart(failedN, () => heldAt("before its claim"), (claim) => {
+			assert.equal(claim.state, "pending", "the claim pending, never sent");
+			Object.assign(claim, { state: "failed", result: { error: "GitHub refused the comment." } });
+		});
+		refusedShared(failed.answer, "the same call run again after its claim failed");
+		assert.deepEqual([writesSince(failed.logged), postedOn(failedN)], [[], []], "nothing written");
+		assert.equal(await holderIn(a, failedN), null);
+		step("an older duplicate binding: a take's claim GitHub refused is a new claim when the same call runs again after a restart, refused with nothing posted (#1694)");
+
+		// The person's assignment and Start Anyway while the project's repository changes under them (#1694). Drift C lists
+		// example/drift-x and asks there; while the backend reads the issue, or once the claim is posted, Drift C is moved to
+		// example/drift-y and Drift D attaches example/drift-x, each through github.attach. One list per repository holds
+		// throughout, so only the repository the call began on can stop it: the claim's commit and the start's check it, the
+		// person's as an agent's, so that nothing is posted on the list Drift D has now and no sub-chat starts.
+		{
+			const [xName, yName] = ["example/drift-x", "example/drift-y"];
+			changeStandIn((whole) => {
+				for (const name of [xName, yName]) whole.repos[name] = empty();
+			});
+			const cId = await make("Drift C", clone("drift-c")), dId = await make("Drift D", clone("drift-d"));
+			const cLead = leads.get(cId)!;
+			await client.call("conversation.open", { id: cLead });
+			assert.deepEqual((await attachOf(cId, xName)).repository, { owner: "example", name: "drift-x" });
+			const { id: drifter } = await client.call("projects.addAgent", { projectId: cId, agent: { name: "Drifter", access: "full", model: demo } });
+			const drift = async () => {
+				assert.deepEqual((await attachOf(cId, yName)).repository, { owner: "example", name: "drift-y" }, "Drift C moved");
+				assert.deepEqual((await attachOf(dId, xName)).repository, { owner: "example", name: "drift-x" }, "Drift D attached what Drift C had");
+			};
+			const back = async () => {
+				await client.call("github.detach", { projectId: dId });
+				await attachOf(cId, xName);
+				await boundTo(dId, null);
+				await boundTo(cId, xName);
+			};
+			// What GitHub shows of an issue: its comments' words, without the agent's line and the marker, and its labels.
+			const shown = (name: string, n: number) => {
+				const issue = repos()[name]!.issues.find((one) => one.number === n);
+				return issue === undefined ? null : {
+					comments: issue.comments.map((comment: any) => comment.body.split("\n\n").find((part: string) => !part.startsWith("*From ") && !part.startsWith("<!-- pi2:"))),
+					labels: issue.labels.map((label: any) => label.name).sort(),
+				};
+			};
+			const issueWrites = (logged: number) => writesSince(logged).filter(({ args }) => args[0] !== "label");
+			const subChats = () => client.events.library.conversations.filter((row: any) => row.parent === cLead).length;
+			const gateAt = (n: number) => {
+				rmSync(finishGate, { recursive: true, force: true });
+				mkdirSync(finishGate);
+				writeFileSync(join(finishGate, "number"), String(n));
+			};
+			/** Moves the repositories while `asked` is held at the backend's read of the issue (the second; work's own is the first). */
+			const atRead = async (asked: Promise<unknown>, what: string) => {
+				asked.catch(() => {});
+				try {
+					await Promise.race([
+						until(`${what} at the backend's read`, () => existsSync(join(finishGate, "second"))),
+						asked.then((answer) => assert.fail(`${what} answered before the backend's read: ${JSON.stringify(answer)}`), (error: Error) => assert.fail(`${what} refused before the backend's read: ${error.message}`)),
+					]);
+					await drift();
+				} finally {
+					writeFileSync(join(finishGate, "go"), "");
+				}
+				const answer = await asked.then(() => "answered", (error: Error) => error.message);
+				rmSync(finishGate, { recursive: true, force: true });
+				return answer;
+			};
+			const outcomes: Record<string, unknown> = {};
+			const expected: Record<string, unknown> = {};
+			const untouched = { comments: [], labels: ["backlog"] };
+
+			// The person's assignment, moved at the backend's read: refused in the claim's commit, before anything is posted.
+			const atClaim = newIssue("Assigned as it moves", xName);
+			gateAt(atClaim);
+			let logged = calls().length;
+			const person = await atRead(client.call("work.act", { projectId: cId, id: atClaim, action: "assign", agentId: drifter, worktree: false }), "the person's assignment");
+			outcomes.atClaim = { answer: person, x: shown(xName, atClaim), y: shown(yName, atClaim), writes: issueWrites(logged).length, subChats: subChats() };
+			expected.atClaim = { answer: PERMISSION_CHANGED, x: untouched, y: null, writes: 0, subChats: 0 };
+			await back();
+
+			// Moved once its claim is posted on example/drift-x, while that was still Drift C's: the start's check refuses it,
+			// so no sub-chat starts, and the claim is let go where it was posted, as a start refused for any reason is.
+			const atStart = newIssue("Moved before its start", xName);
+			const claimed = "Taken by Drifter, assigned by the person.";
+			changeStandIn((whole) => void (whole.block = [{ name: "drift", match: claimed, when: "after" }]));
+			const late = client.call("work.act", { projectId: cId, id: atStart, action: "assign", agentId: drifter, worktree: false });
+			late.catch(() => {});
+			try {
+				await Promise.race([
+					until("the claim posted and held", () => existsSync(`${state}.blocked.drift`)),
+					late.then(() => assert.fail("answered before its claim"), (error: Error) => assert.fail(`refused before its claim: ${error.message}`)),
+				]);
+				changeStandIn((whole) => delete whole.block);
+				await drift();
+			} finally {
+				changeStandIn((whole) => delete whole.block);
+				letGo("drift");
+			}
+			const started = await late.then(() => "answered", (error: Error) => error.message);
+			for (const end of ["blocked", "release"]) rmSync(`${state}.${end}.drift`, { force: true });
+			outcomes.atStart = { answer: started, x: shown(xName, atStart), y: shown(yName, atStart), subChats: subChats() };
+			expected.atStart = { answer: PERMISSION_CHANGED, x: { comments: [claimed, "Released: Drifter could not be started."], labels: ["backlog"] }, y: null, subChats: 0 };
+			await back();
+
+			// Start Anyway on a card the limit held back while Drift C listed example/drift-x, moved at the backend's read.
+			const anyway = newIssue("Started anyway as it moves", xName);
+			await client.work(cLead, "list");
+			await client.until("Drift C's spending counted", () => client.events.usage?.projects?.find((row: any) => row.id === cId && row.today.cost >= 0.01));
+			await client.call("projects.set", { id: cId, settings: { limits: { planShare: null, dailySpend: 0.01 } } });
+			gateAt(anyway);
+			refusal(await client.work(cLead, "assign", { id: anyway, agent: "Drifter" }), /^Not started: the project has spent \$/);
+			const cards = () => (client.events.needs?.items ?? []).filter((item: any) => item.kind === "limit" && item.projectId === cId);
+			const card = await client.until("Drift C's limit card", () => cards()[0]);
+			logged = calls().length;
+			const answer = await atRead(client.call("needs.answer", { id: card.id, answer: { kind: "limit", start: true } }), "Start Anyway");
+			outcomes.anyway = { answer, x: shown(xName, anyway), y: shown(yName, anyway), writes: issueWrites(logged).length, subChats: subChats() };
+			expected.anyway = { answer: PERMISSION_CHANGED, x: untouched, y: null, writes: 0, subChats: 0 };
+			await client.call("projects.set", { id: cId, settings: { limits: { dailySpend: null } } });
+			await back();
+
+			assert.deepEqual(outcomes, expected, "each refused with the project's permission changed, nothing posted on the list that has the repository now, and no sub-chat");
+			await offline(async (harness) => {
+				const conversations = Object.values((await harness.snapshot(Library, context))?.conversations ?? {});
+				assert.deepEqual(conversations.filter((meta) => meta.parent === cLead).length, 0, "no sub-chat was ever made");
+			});
+			step("the person's assignment and Start Anyway, the project moved to another repository and its old one attached by another meanwhile: refused with the permission changed at the claim, or once claimed at the start, letting go of its own claim; nothing posted on the other list and no sub-chat (#1694)");
+
+			// Start Anyway on a card the limit held back while Drift C listed example/drift-x, answered only once Drift C has
+			// moved to example/drift-y, which has an issue of the same number (#1694). Not a move during the answer, as above:
+			// the answer begins on drift-y, with a card made for drift-x's issue, its title and its task. No second project
+			// lists either repository, so one list per repository has nothing to refuse: the list the card was held on does,
+			// in the card's commit, so the card stays waiting, nothing is claimed or started on drift-y's issue of that number,
+			// and drift-x's task is handed to no sub-chat there. Back on drift-x, a card that names no list, as one held before
+			// it was kept, is refused the same way; one that names drift-x, in another case, starts there.
+			{
+				// The engine was started again above, so this connection follows the orchestrator's conversation anew.
+				await client.call("conversation.open", { id: cLead });
+				const heldN = newIssue("Held on drift-x", xName);
+				changeStandIn((whole) => void (whole.repos[yName].next = heldN));
+				const twinN = newIssue("Same number on drift-y", yName);
+				assert.equal(twinN, heldN, "one number on both repositories");
+				await client.call("projects.set", { id: cId, settings: { limits: { planShare: null, dailySpend: 0.01 } } });
+				refusal(await client.work(cLead, "assign", { id: heldN, agent: "Drifter" }), /^Not started: the project has spent \$/);
+				const card = await client.until("Drift C's card for drift-x's issue", () => cards().find((item: any) => item.start?.work === heldN));
+				assert.deepEqual([shown(xName, heldN), shown(yName, heldN), subChats()], [untouched, untouched, 0], "nothing claimed or started before the move");
+				assert.deepEqual((await attachOf(cId, yName)).repository, { owner: "example", name: "drift-y" }, "Drift C moved before the card is answered");
+				await boundTo(cId, yName);
+				assert.equal(cards().find((item: any) => item.id === card.id)?.start.title, "Held on drift-x", "the card still waits, for drift-x's issue");
+				const startChanged = "The list changed while this was being started. Look at it again.";
+				const twin = { title: "Same number on drift-y", state: "open", takenBy: null };
+				/** Start Anyway on the card, and what is left of it live: the answer, the card, both issues, what was written and the sub-chats. */
+				const anyway = async () => {
+					const since = calls().length;
+					const answer = await client.call("needs.answer", { id: card.id, answer: { kind: "limit", start: true } }).then((result: unknown) => ({ result }), (error: Error) => ({ refused: error.message }));
+					const { title, state, takenBy } = (await client.call("github.show", { projectId: cId, number: heldN })).item;
+					return {
+						answer, card: cards().some((item: any) => item.id === card.id) ? "waiting" : "gone", x: shown(xName, heldN), y: shown(yName, heldN),
+						shownItem: { title, state, takenBy }, writes: issueWrites(since).map(({ args }) => args.slice(0, 5).join(" ")), subChats: subChats(),
+					};
+				};
+				/** What the store keeps of the card and of the sub-chats under Drift C's orchestrator, and then `edit` of the card's start. */
+				const storedThen = async (edit?: (start: Record<string, unknown>) => void) => {
+					let kept: unknown;
+					await offline(async (harness) => {
+						const find = (doc: unknown) => Object.values((doc as NeedsDoc | undefined)?.items ?? {}).find((need) => need.id === card.id);
+						const stored = find(await harness.snapshot(Needs, context));
+						kept = {
+							card: stored?.kind === "limit" ? { work: stored.start.work, title: stored.start.title, list: stored.start.list } : stored ?? null,
+							subChats: Object.values((await harness.snapshot(Library, context))?.conversations ?? {}).filter((meta) => meta.parent === cLead && meta.deleted !== true).length,
+						};
+						if (edit !== undefined) await harness.commit(async (tx) => {
+							const need = find(await tx.doc(Needs));
+							assert.equal(need?.kind, "limit");
+							edit((need as { start: Record<string, unknown> }).start);
+						}, context);
+					});
+					await client.call("conversation.open", { id: cLead });
+					return kept;
+				};
+				const keptOnX = { card: { work: heldN, title: "Held on drift-x", list: `gh:${xName}` }, subChats: 0 };
+
+				// Answered on drift-y: refused in the card's commit, which is not made.
+				assert.deepEqual(await anyway(), { answer: { refused: startChanged }, card: "waiting", x: untouched, y: untouched, shownItem: twin, writes: [], subChats: 0 },
+					"refused as a list that changed, the card left waiting, nothing claimed or started on drift-y's issue of the same number");
+				// Back on drift-x, the card held before its list was kept, which names none: refused the same way.
+				assert.deepEqual((await attachOf(cId, xName)).repository, { owner: "example", name: "drift-x" });
+				await boundTo(cId, xName);
+				assert.deepEqual(await storedThen((start) => void delete start.list), keptOnX, "the card kept as it was held, and no sub-chat stored");
+				const onX = { title: "Held on drift-x", state: "open", takenBy: null };
+				assert.deepEqual(await anyway(), { answer: { refused: startChanged }, card: "waiting", x: untouched, y: untouched, shownItem: onX, writes: [], subChats: 0 },
+					"a card that names no list proves none: refused, left waiting, nothing claimed or started");
+				// The card naming drift-x in another case, as GitHub spells a repository either way: its list, so it starts there.
+				assert.deepEqual(await storedThen((start) => void (start.list = "gh:Example/DRIFT-X")), { ...keptOnX, card: { ...keptOnX.card, list: undefined } }, "the card left waiting with no list");
+				let started = await anyway();
+				for (let tries = 0; (started.answer as { result?: { held?: boolean } }).result?.held === true; tries++) {
+					assert.ok(tries < 5, "the card is taken once its reading covers the limit");
+					started = await anyway();
+				}
+				assert.deepEqual([started.answer, started.card, started.y], [{ result: {} }, "gone", untouched], "started on drift-x's issue, nothing on drift-y's");
+				const child = await client.until("Drifter's sub-chat", () => client.events.library.conversations.find((row: any) => row.parent === cLead));
+				await client.until("the claim on drift-x", () => shown(xName, heldN)?.comments.includes(claimed) || undefined);
+				assert.deepEqual((await client.call("github.show", { projectId: cId, number: heldN })).item.takenBy, { agentId: drifter, conversationId: child.id });
+				await client.call("conversation.open", { id: child.id });
+				const task = await client.until("the sub-chat's task", () => client.conversations.get(child.id)?.items.find((item: any) => item.kind === "user")?.text);
+				assert.match(task, new RegExp(`^Work #${heldN}: Held on drift-x`), "drift-x's task, on drift-x");
+				await client.until("the sub-chat answered", () => !client.conversations.get(child.id)?.state.busy && client.conversations.get(child.id)?.items.some((item: any) => item.kind === "assistant") || undefined);
+				assert.deepEqual(shown(yName, heldN), untouched, "drift-y's issue of the same number untouched throughout");
+				await client.call("projects.set", { id: cId, settings: { limits: { dailySpend: null } } });
+				step("Start Anyway on an assignment's card held back on one repository: answered once the project lists another with an issue of the same number, or with no list on the card, refused as a list that changed in the card's commit, the card left waiting, nothing claimed, posted or started; on its own list, in any case, it starts there (#1694)");
+			}
+		}
+		for (const id of made) if (!deleted.includes(id)) await client.call("projects.archive", { id });
 	}
 
 	const team = "t-20000000-0000-4000-8000-000000000001";
