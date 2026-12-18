@@ -83,10 +83,12 @@ function step(name: string): void {
 	};
 	for (const each of [watch(101, 11), watch(102, 12, "all", "b"), watch(103, 13, "all", "b"), watch(104, 14, "all", "b")]) docs.wakes.watching[each.key] = each;
 	const trace: string[] = [];
-	const tx = { doc: async ({ definition: { kind } }: { definition: { kind: string } }) => {
-		trace.push(kind);
-		return ({ "pi2.reports": docs.reports, "pi2.wakes": docs.wakes, "pi2.projects": docs.projects })[kind];
-	} } as never;
+	const held = (kind: string) => ({ "pi2.reports": docs.reports, "pi2.wakes": docs.wakes, "pi2.projects": docs.projects })[kind];
+	// What this store holds, as a commit says: no pi2.teams. `doc` alone is traced, the reads main's awaits are kept for.
+	const tx = {
+		doc: async ({ definition: { kind } }: { definition: { kind: string } }) => { trace.push(kind); return held(kind); },
+		hasDoc: async ({ definition: { kind } }: { definition: { kind: string } }) => held(kind) !== undefined,
+	} as never;
 	const news = () => docs.projects.news.p1 ?? [];
 	const end = (id: number, outcome: NonNullable<Report["ended"]>["outcome"]) => {
 		const row = docs.reports.projects.p1!.find((row) => row.submissionId === id)!;
