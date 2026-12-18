@@ -457,6 +457,48 @@ assert.equal(((await handlers["needs.list"]!({ projectId: "p1" })) as { items: N
 await assert.rejects(handlers["needs.list"]!({ projectId: "p9" }), { message: "Unknown project: p9" });
 step("needs.list of one project; an unknown project refused");
 
+// ---- A flat assignment's repository is kept, not sent (#1694)
+
+{
+	const reading = { id: "r1694", limit: "dailySpend", reason: "Over", provider: null, window: null, used: 21, max: 20, resetsAt: null } as const;
+	const assign = { ...start, kind: "assign", work: 7 } as const;
+	const held = { github: "gh:Acme/Shop", own: "pi2:p1", team: "pi2:t-1694" };
+	const cards = await harness.commit(async (tx) => {
+		const rows: Record<string, StoredNeed> = {};
+		for (const [name, list] of Object.entries(held)) {
+			rows[name] = await putNeed(tx, { kind: "limit", projectId: "p1", conversationId: 1, callId: null, start: { ...assign, list }, limit: reading, createdAt: 40 });
+		}
+		return rows;
+	});
+	const ids = Object.values(cards).map(({ id }) => id);
+	await until("the cards read back", () => ids.every((id) => storedNeeds().some((one) => one.id === id)) && ids.every((id) => lastNeeds().some((one) => one.id === id)));
+	await harness.commit(async (tx) => { ((await needsIn(tx)).items[cards.github!.id] as Extract<StoredNeed, { kind: "limit" }>).confirmed = [reading]; });
+	await until("the confirmation read back", () => storedNeeds().some((one) => one.id === cards.github!.id && one.kind === "limit" && one.confirmed !== undefined));
+	const storedJSON = JSON.stringify(docs.get("pi2.needs").items);
+	const sentStart = (items: readonly NeedItem[], id: string) => (items.find((one) => one.id === id) as Extract<NeedItem, { kind: "limit" }>).start;
+	const listed = ((await handlers["needs.list"]!({ projectId: "p1" })) as { items: NeedItem[] }).items;
+	const greeted = (needsFeature.greeting!()[0] as { items: NeedItem[] }).items;
+	for (const [what, items] of [["needItems", needItems()], ["needs.list", listed], ["the greeting", greeted]] as const) {
+		const github = sentStart(items, cards.github!.id);
+		assert.deepEqual(github, assign, `${what}: the repository is left out, the rest of the start sent`);
+		assert.ok(!("list" in github), `${what}: no list field`);
+		assert.ok(!("confirmed" in items.find((one) => one.id === cards.github!.id)!), `${what}: confirmations stay private`);
+		assert.equal(sentStart(items, cards.own!.id).list, held.own, `${what}: a project's own list as before`);
+		assert.equal(sentStart(items, cards.team!.id).list, held.team, `${what}: a team's list as before`);
+		assert.equal(items.find((one) => one.id === cards.team!.id)!.projectId, "p1", `${what}: the team's card framed in its project`);
+	}
+	assert.deepEqual(sentStart(await until("the event sent", () => lastNeeds()), cards.github!.id), assign, "the needs event too");
+	assert.equal(JSON.stringify(docs.get("pi2.needs").items), storedJSON, "projecting changed nothing stored");
+	const kept = storedNeeds().find((one) => one.id === cards.github!.id);
+	assert.ok(kept?.kind === "limit" && kept.start.list === held.github && kept.confirmed?.length === 1, "the store keeps the list and the confirmation");
+	const given: (string | undefined)[] = [];
+	onAnswer("limit", async (_tx, card) => { given.push(card.start.list); return undefined; });
+	for (const id of ids) await claim(id, { kind: "limit", start: true });
+	assert.deepEqual(given, [held.github, held.own, held.team], "the claim hands each handler its card's list");
+	await until("the cards taken", () => !storedNeeds().some((one) => ids.includes(one.id)) && !lastNeeds().some((one) => ids.includes(one.id)));
+}
+step("a flat assignment's repository stays on its stored card and its claim, and is left out of the list as sent");
+
 // ---- The nine person-only kinds are absent to the attributed conversation, even without registration or preview
 
 const teamsFeature = teams(host, engine);

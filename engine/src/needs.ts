@@ -1695,7 +1695,17 @@ function projectNeedItems(framing?: AskedInBy, doc = current, inbox = wired?.inb
 	const stored: NeedItem[] = builtInNeeds(doc).map((need) => {
 		const { id, projectId, conversationId, callId: _, createdAt, ...rest } = need;
 		// Earlier confirmations are private to the card handler; only the reading now asking is on the wire.
-		if (rest.kind === "limit") delete rest.confirmed;
+		if (rest.kind === "limit") {
+			delete rest.confirmed;
+			// A flat assignment's repository (`gh:owner/name`, #1694) is the card's proof for Start Anyway, kept in the store:
+			// once the project lists another, it would name a stale one. No team's card holds a `gh:` list (teamworkassign.ts),
+			// so a team's `pi2:t-…` and a project's own `pi2:…` are sent as before. A copy: the stored start is left whole.
+			const held: unknown = rest.start;
+			if (isObject(held) && typeof held.list === "string" && held.list.startsWith("gh:")) {
+				const { list: _list, ...start } = held;
+				rest.start = start as Start;
+			}
+		}
 		const frame = base(id, conversationId, projectId, false, createdAt);
 		// A limit on a team's own list is a device's to see only in its own stored project (`deviceSeesNeedIn`). A damaged card
 		// with none borrows no conversation's project, so the projection and the pushes leave out what claim answers as gone.
