@@ -21,6 +21,9 @@
 // appears, `closing` appears beside its file, or its file is gone with the test's folder: so a test ends a run without
 // signalling anything. However it ends, it says so last, in `<run>.ended`: "ended", "abort", "closing" or "signal".
 // Without GH_STAND_IN_RUN, `<state>.blocked` holds the process id, and a held run waits only for its release.
+// GH_STAND_IN_ABORT_KILLS=1, which only devices.ts's shim sets, makes a run ended by `<run>.abort` then end killed, by a
+// SIGKILL to itself alone once its `<run>.ended` is written, so that the engine sees its gh killed part way, as a read
+// lost part way is. It changes nothing else, and nothing without GH_STAND_IN_RUN.
 //
 // For measuring (#599), GH_STAND_IN_DELAY makes each command take as long as the real gh does: `400-900` waits a random
 // time in that many milliseconds, and `400-900+6.5` adds 6.5 ms for each kilobyte it prints, as a list with bodies and
@@ -36,6 +39,7 @@ if (!file) {
 	process.exit(2);
 }
 const run = process.env.GH_STAND_IN_RUN || undefined;
+const abortKills = run !== undefined && process.env.GH_STAND_IN_ABORT_KILLS === "1";
 /** How this run ended, for `<run>.ended`. Only one that ended by itself logs its line, as a killed one never did. */
 let ending = "ended";
 /** Ends this run where it is, writing nothing more but its `<run>.ended`. */
@@ -70,6 +74,8 @@ process.on("exit", () => {
 				writeFileSync(`${run}.ending`, ending);
 				renameSync(`${run}.ending`, `${run}.ended`);
 			} catch {}
+			// This process, still running, and no other: never an id read from anywhere.
+			if (abortKills && ending === "abort") process.kill(process.pid, "SIGKILL");
 		}
 	}
 });
