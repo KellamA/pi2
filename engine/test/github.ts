@@ -2689,9 +2689,10 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			// Start Anyway on a card the limit held back while Drift C listed example/drift-x, answered only once Drift C has
 			// moved to example/drift-y, which has an issue of the same number (#1694). Not a move during the answer, as above:
 			// the answer begins on drift-y, with a card made for drift-x's issue, its title and its task. No second project
-			// lists either repository, so one list per repository has nothing to refuse. What the store, GitHub and the library
-			// hold afterwards is read first and printed, then held to what must not happen: a claim or a start on drift-y's
-			// issue of that number, or drift-x's task handed to a sub-chat there.
+			// lists either repository, so one list per repository has nothing to refuse: the list the card was held on does,
+			// in the card's commit, so the card stays waiting, nothing is claimed or started on drift-y's issue of that number,
+			// and drift-x's task is handed to no sub-chat there. Back on drift-x, a card that names no list, as one held before
+			// it was kept, is refused the same way; one that names drift-x, in another case, starts there.
 			{
 				// The engine was started again above, so this connection follows the orchestrator's conversation anew.
 				await client.call("conversation.open", { id: cLead });
@@ -2706,38 +2707,67 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				assert.deepEqual((await attachOf(cId, yName)).repository, { owner: "example", name: "drift-y" }, "Drift C moved before the card is answered");
 				await boundTo(cId, yName);
 				assert.equal(cards().find((item: any) => item.id === card.id)?.start.title, "Held on drift-x", "the card still waits, for drift-x's issue");
-				logged = calls().length;
-				const answer = await client.call("needs.answer", { id: card.id, answer: { kind: "limit", start: true } }).then((result: unknown) => ({ result }), (error: Error) => ({ refused: error.message }));
-				const rows = client.events.library.conversations.filter((row: any) => row.parent === cLead);
-				const tasks: string[] = [];
-				for (const row of rows) {
-					await client.call("conversation.open", { id: row.id });
-					tasks.push(await client.until(`sub-chat ${row.id}'s task`, () => client.conversations.get(row.id)?.items.find((item: any) => item.kind === "user")?.text));
-				}
-				const onY = (await client.call("github.show", { projectId: cId, number: heldN })).item;
-				const observed: Record<string, unknown> = {
-					answer,
-					listedCard: cards().find((item: any) => item.id === card.id) === undefined ? "gone" : "waiting",
-					x: shown(xName, heldN),
-					y: shown(yName, heldN),
-					yItem: { title: onY.title, state: onY.state, takenBy: onY.takenBy },
-					writes: issueWrites(logged).map(({ args }) => args.slice(0, 5).join(" ")),
-					subChats: rows.map((row: any) => ({ title: row.title, task: tasks[rows.indexOf(row)] })),
+				const startChanged = "The list changed while this was being started. Look at it again.";
+				const twin = { title: "Same number on drift-y", state: "open", takenBy: null };
+				/** Start Anyway on the card, and what is left of it live: the answer, the card, both issues, what was written and the sub-chats. */
+				const anyway = async () => {
+					const since = calls().length;
+					const answer = await client.call("needs.answer", { id: card.id, answer: { kind: "limit", start: true } }).then((result: unknown) => ({ result }), (error: Error) => ({ refused: error.message }));
+					const { title, state, takenBy } = (await client.call("github.show", { projectId: cId, number: heldN })).item;
+					return {
+						answer, card: cards().some((item: any) => item.id === card.id) ? "waiting" : "gone", x: shown(xName, heldN), y: shown(yName, heldN),
+						shownItem: { title, state, takenBy }, writes: issueWrites(since).map(({ args }) => args.slice(0, 5).join(" ")), subChats: subChats(),
+					};
 				};
-				await offline(async (harness) => {
-					const stored = Object.values(((await harness.snapshot(Needs, context)) as unknown as NeedsDoc | undefined)?.items ?? {}).find((need) => need.id === card.id);
-					observed.storedCard = stored === undefined ? null : stored.kind === "limit" ? { work: stored.start.work, title: stored.start.title } : stored.kind;
-					observed.storedSubChats = Object.values((await harness.snapshot(Library, context))?.conversations ?? {}).filter((meta) => meta.parent === cLead && meta.deleted !== true).map((meta) => meta.title);
-				});
-				console.log(`observed: ${JSON.stringify(observed)}`);
-				const held = Object.fromEntries(["x", "y", "yItem", "writes", "subChats", "storedSubChats"].map((key) => [key, observed[key]]));
-				assert.deepEqual(held, {
-					x: untouched, y: untouched, yItem: { title: "Same number on drift-y", state: "open", takenBy: null }, writes: [], subChats: [], storedSubChats: [],
-				}, "no claim or start on drift-y's issue of the same number, and drift-x's task handed to no sub-chat there");
-				await client.call("projects.set", { id: cId, settings: { limits: { dailySpend: null } } });
-				await attachOf(cId, xName);
+				/** What the store keeps of the card and of the sub-chats under Drift C's orchestrator, and then `edit` of the card's start. */
+				const storedThen = async (edit?: (start: Record<string, unknown>) => void) => {
+					let kept: unknown;
+					await offline(async (harness) => {
+						const find = (doc: unknown) => Object.values((doc as NeedsDoc | undefined)?.items ?? {}).find((need) => need.id === card.id);
+						const stored = find(await harness.snapshot(Needs, context));
+						kept = {
+							card: stored?.kind === "limit" ? { work: stored.start.work, title: stored.start.title, list: stored.start.list } : stored ?? null,
+							subChats: Object.values((await harness.snapshot(Library, context))?.conversations ?? {}).filter((meta) => meta.parent === cLead && meta.deleted !== true).length,
+						};
+						if (edit !== undefined) await harness.commit(async (tx) => {
+							const need = find(await tx.doc(Needs));
+							assert.equal(need?.kind, "limit");
+							edit((need as { start: Record<string, unknown> }).start);
+						}, context);
+					});
+					await client.call("conversation.open", { id: cLead });
+					return kept;
+				};
+				const keptOnX = { card: { work: heldN, title: "Held on drift-x", list: `gh:${xName}` }, subChats: 0 };
+
+				// Answered on drift-y: refused in the card's commit, which is not made.
+				assert.deepEqual(await anyway(), { answer: { refused: startChanged }, card: "waiting", x: untouched, y: untouched, shownItem: twin, writes: [], subChats: 0 },
+					"refused as a list that changed, the card left waiting, nothing claimed or started on drift-y's issue of the same number");
+				// Back on drift-x, the card held before its list was kept, which names none: refused the same way.
+				assert.deepEqual((await attachOf(cId, xName)).repository, { owner: "example", name: "drift-x" });
 				await boundTo(cId, xName);
-				step("Start Anyway on an assignment's card held back on one repository, answered once the project lists another with an issue of the same number: nothing claimed or started on the other, and the held task handed to no sub-chat there (#1694)");
+				assert.deepEqual(await storedThen((start) => void delete start.list), keptOnX, "the card kept as it was held, and no sub-chat stored");
+				const onX = { title: "Held on drift-x", state: "open", takenBy: null };
+				assert.deepEqual(await anyway(), { answer: { refused: startChanged }, card: "waiting", x: untouched, y: untouched, shownItem: onX, writes: [], subChats: 0 },
+					"a card that names no list proves none: refused, left waiting, nothing claimed or started");
+				// The card naming drift-x in another case, as GitHub spells a repository either way: its list, so it starts there.
+				assert.deepEqual(await storedThen((start) => void (start.list = "gh:Example/DRIFT-X")), { ...keptOnX, card: { ...keptOnX.card, list: undefined } }, "the card left waiting with no list");
+				let started = await anyway();
+				for (let tries = 0; (started.answer as { result?: { held?: boolean } }).result?.held === true; tries++) {
+					assert.ok(tries < 5, "the card is taken once its reading covers the limit");
+					started = await anyway();
+				}
+				assert.deepEqual([started.answer, started.card, started.y], [{ result: {} }, "gone", untouched], "started on drift-x's issue, nothing on drift-y's");
+				const child = await client.until("Drifter's sub-chat", () => client.events.library.conversations.find((row: any) => row.parent === cLead));
+				await client.until("the claim on drift-x", () => shown(xName, heldN)?.comments.includes(claimed) || undefined);
+				assert.deepEqual((await client.call("github.show", { projectId: cId, number: heldN })).item.takenBy, { agentId: drifter, conversationId: child.id });
+				await client.call("conversation.open", { id: child.id });
+				const task = await client.until("the sub-chat's task", () => client.conversations.get(child.id)?.items.find((item: any) => item.kind === "user")?.text);
+				assert.match(task, new RegExp(`^Work #${heldN}: Held on drift-x`), "drift-x's task, on drift-x");
+				await client.until("the sub-chat answered", () => !client.conversations.get(child.id)?.state.busy && client.conversations.get(child.id)?.items.some((item: any) => item.kind === "assistant") || undefined);
+				assert.deepEqual(shown(yName, heldN), untouched, "drift-y's issue of the same number untouched throughout");
+				await client.call("projects.set", { id: cId, settings: { limits: { dailySpend: null } } });
+				step("Start Anyway on an assignment's card held back on one repository: answered once the project lists another with an issue of the same number, or with no list on the card, refused as a list that changed in the card's commit, the card left waiting, nothing claimed, posted or started; on its own list, in any case, it starts there (#1694)");
 			}
 		}
 		for (const id of made) if (!deleted.includes(id)) await client.call("projects.archive", { id });

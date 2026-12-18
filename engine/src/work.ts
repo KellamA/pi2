@@ -1055,6 +1055,12 @@ const watchKey = (id: number) => `work:assign:${id}`;
 const otherRepository = "This team's GitHub work list is not available yet.";
 const startChanged = "The list changed while this was being started. Look at it again.";
 const teamOwned = (list: unknown): list is string => typeof list === "string" && list.startsWith("pi2:t-");
+/**
+ * Whether `held`, the list a flat assignment's limit card was held on (`Start.list`), is `now`, the project's list as it
+ * is (#1694): a repository's owner and name without regard to case, as GitHub and 15.6 compare them; a list kept by pi²
+ * exactly. A card held before its list was kept names none, and proves nothing.
+ */
+const sameFlatList = (held: unknown, now: string) => typeof held === "string" && (held === now || (held.startsWith("gh:") && now.startsWith("gh:") && held.toLowerCase() === now.toLowerCase()));
 const noOutside: WorkOutside = () => false;
 let teamRouting: ReturnType<typeof teamWorkParts> | undefined;
 let publishWork: ((force?: boolean) => void) | undefined;
@@ -1485,7 +1491,8 @@ export const work: Feature = (host, engine) => {
 		const startOf = (item: WorkItem): Start => {
 			const task = [`Work #${item.id}: ${item.title}`, item.text, extra].filter(Boolean).join("\n\n");
 			const options = { ...(args.worktree === undefined ? {} : { worktree: args.worktree }), ...(args.from === undefined ? {} : { from: args.from }) };
-			return { by, agentId: target.id, agentName: target.name, kind: "assign", parent, chat: null, work: item.id, title: title ?? titleOf(item.title)!, task, options };
+			// The list the call began on (#1694), kept on a limit card so that Start Anyway starts it there or nowhere.
+			return { by, agentId: target.id, agentName: target.name, kind: "assign", list: legacyList(project), parent, chat: null, work: item.id, title: title ?? titleOf(item.title)!, task, options };
 		};
 		// The sub-chat is made before the work is claimed, so that its worktree can be made before anything is handed over
 		// (#596): a worktree that cannot be made then refuses the start with nothing claimed and no run begun.
@@ -1609,6 +1616,11 @@ export const work: Feature = (host, engine) => {
 			return { child: result.item.takenBy!.conversationId };
 		}
 		const current = liveProject((await tx.doc(Projects)).projects[projectId], projectId, true);
+		// Only on the list the card was held on (#1694): a project moved to another repository, or given one or none since,
+		// would otherwise claim and start that list's item of the same number with the card's task. Refused in the card's
+		// commit, so the card stays waiting, to be left or started once the project lists it again; so is a card that names
+		// no list, held before it was kept, which the person leaves and assigns again.
+		if (!sameFlatList(start.list, legacyList(current))) throw new Error(startChanged);
 		if (current.repository !== null) {
 			// On GitHub: the card's readings are checked in this commit; the claim and the start follow it (github.ts).
 			if (github === undefined) throw new Error("GitHub work is not available yet.");
