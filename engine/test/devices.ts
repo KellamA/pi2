@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, type KeyObject, randomBytes, randomUUID, sign } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer, type Socket } from "node:net";
 import { homedir, tmpdir, totalmem } from "node:os";
@@ -125,6 +125,8 @@ const memoryOnlySaid = (ok: boolean, message: string) => {
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-dev-")));
+/** A file for each run of the stand-in gh, made by the shim (#1363's below) with mktemp and never used again (#1701). */
+const ghRuns = join(work, "gh-1363-runs");
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-devices-${process.pid}`);
 const engines: ChildProcess[] = [];
 const execFileAsync = promisify(execFile);
@@ -133,6 +135,13 @@ process.on("SIGTERM", () => process.exit(143));
 process.on("SIGINT", () => process.exit(130));
 process.on("exit", () => {
 	for (const child of engines) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+	// A gh still held finds its run's file gone and ends where it is, writing nothing more: taken away whole first, so
+	// that nothing it says as it ends lands in a folder being removed (#707, #1701).
+	try {
+		renameSync(ghRuns, `${ghRuns}-gone`);
+	} catch {
+		// Never made.
+	}
 	rmSync(work, { recursive: true, force: true });
 	try {
 		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
@@ -4276,13 +4285,36 @@ await pairingTheRelayDoesNotKnow();
 
 const home = mkdtempSync(join(work, "home-"));
 const helperPath = join(work, "helper.sock");
+// The test's own line to each stand-in, beside the one it plays pi² Remote on, which is the engine's (#1701).
+const controlPath = join(work, "control.sock");
 const standIn = join(work, "stand-in.mjs");
 writeFileSync(
 	standIn,
-	`import { connect, Socket } from "node:net";
+	`import { randomUUID } from "node:crypto";
+import { connect, Socket } from "node:net";
 const engine = new Socket({ fd: 3, readable: true, writable: true });
 const test = connect(${JSON.stringify(helperPath)});
-test.write(JSON.stringify({ standIn: { pid: process.pid, ppid: process.ppid } }) + "\\n");
+// A word of this run's own, which names it on the test's control line: no process id is ever needed to stop it.
+const token = randomUUID();
+test.write(JSON.stringify({ standIn: { pid: process.pid, ppid: process.ppid, token } }) + "\\n");
+const control = connect(${JSON.stringify(controlPath)});
+control.on("error", () => {});
+control.write(token + "\\n");
+// Told to crash, in a line of that word alone, it stops at once as a crash does, killed: the signal goes from this
+// process to itself alone, so the engine sees its pi² Remote stop by itself, unasked, as it did when the test signalled
+// it by its number. A line may come in pieces, so it is gathered to its newline; anything else, or more than a short
+// line, ends the control line and leaves the stand-in running.
+let heard = "";
+control.setEncoding("utf8").on("data", (chunk) => {
+	heard += chunk;
+	const newline = heard.indexOf("\\n");
+	if (newline === -1) {
+		if (heard.length > 64) control.destroy();
+		return;
+	}
+	if (heard.slice(0, newline) === "crash") process.kill(process.pid, "SIGKILL");
+	control.destroy();
+});
 engine.pipe(test);
 test.pipe(engine);
 const end = () => process.exit(0);
@@ -4295,7 +4327,7 @@ class Remote {
 	readonly lines: string[] = [];
 	readonly events: any[] = [];
 	readonly sessionLines = new Map<string, any[]>();
-	standIn: { pid: number; ppid: number } | null = null;
+	standIn: { pid: number; ppid: number; token?: string } | null = null;
 	pairing = b64url(randomBytes(16));
 	macKeys = { identity: spki(p256().publicKey), channel: b64url(randomBytes(32)), record: spki(p256().publicKey), relay: spki(p256().publicKey), secureEnclave: false };
 	closed = false;
@@ -4375,11 +4407,38 @@ class Remote {
 	event(kind: string, after = 0): Promise<any> {
 		return until(`a remote event ${kind}`, () => this.events.slice(after).find((event) => event.kind === kind), { over: () => (this.closed ? "pi² Remote's connection closed" : undefined) });
 	}
+
+	/**
+	 * Makes this pi² Remote crash (#1701): told on the test's own control line, by the word it gave, it kills itself, and
+	 * this waits until its connection has closed. Nothing is signalled from here, and no process id is kept to signal: by
+	 * the time it is used, a number may be another process's.
+	 */
+	async crash(): Promise<void> {
+		const token = this.standIn?.token;
+		assert.ok(token !== undefined, "a pi² Remote with a control line of its own");
+		const control = await until(`the control line of pi² Remote ${token}`, () => controls.get(token));
+		control.write("crash\n");
+		await until("pi² Remote's connection closed as it crashed", () => this.closed);
+	}
 }
 
 const remotes: Remote[] = [];
 const server = createServer((socket) => remotes.push(new Remote(socket)));
 await new Promise<void>((resolve) => server.listen(helperPath, resolve));
+/** Each stand-in's control line, by the word it gave first on it. */
+const controls = new Map<string, Socket>();
+const controlServer = createServer((socket) => {
+	let said = "";
+	const first = (chunk: string) => {
+		said += chunk;
+		const newline = said.indexOf("\n");
+		if (newline === -1) return;
+		socket.off("data", first);
+		controls.set(said.slice(0, newline), socket);
+	};
+	socket.setEncoding("utf8").on("data", first).on("error", () => {});
+});
+await new Promise<void>((resolve) => controlServer.listen(controlPath, resolve));
 const nextRemote = (count: number) => until(`pi² Remote number ${count}`, () => remotes.length >= count && remotes[count - 1]!.standIn !== null && remotes[count - 1]!);
 
 class App extends EngineClient {
@@ -5616,10 +5675,16 @@ if [ -f '${ghState}.diag' ]; then
   fi
 fi
 if [ -f '${ghState}.stdout' ]; then cat '${ghState}.stdout'; exit 0; fi
-GH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
+# A file of this run's own (#1701): a held run says its name, not a process id, and is ended through it.
+run=$(mktemp '${ghRuns}/gh.XXXXXXXX') || exit 75
+# Told to end where it was held, it ends as the kill it stands in for: killed, by itself alone (GH_STAND_IN_ABORT_KILLS).
+GH_STAND_IN_STATE='${ghState}' GH_STAND_IN_RUN="$run" GH_STAND_IN_ABORT_KILLS=1 exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
 `,
 	{ mode: 0o755 },
 );
+mkdirSync(ghRuns);
+/** A run's name, as the shim's mktemp makes it. */
+const GH_RUN = /^gh\.[A-Za-z0-9]{8}$/;
 {
 	const at = "2026-12-01T10:00:00Z";
 	const issue = {
@@ -10229,14 +10294,18 @@ try {
 		const unheld = readFileSync(ghState, "utf8");
 		writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "issue view 3 ", when: "before", name: "kai" } }));
 		const heldRead = askKai("github.show", { projectId: widgets.id, number: 3 });
-		const heldPid = Number(await until("Kai's read held in gh", () => existsSync(`${ghState}.blocked.kai`) && readFileSync(`${ghState}.blocked.kai`, "utf8").trim()));
+		const heldRun = await until("Kai's read held in gh", () => existsSync(`${ghState}.blocked.kai`) && readFileSync(`${ghState}.blocked.kai`, "utf8"));
+		assert.match(heldRun, GH_RUN, "the held read names its run, never a process id");
+		assert.ok(existsSync(join(ghRuns, heldRun)), "a run of this test's own stand-in");
 		const whileHeld = await Promise.race([askKai("github.show", { projectId: widgets.id, number: 3 }), new Promise((resolve) => setTimeout(() => resolve({ error: "held as well" }), 10_000))]);
 		// Held too (the guard gone), it would wait in gh for good: both are let go before the test says so.
 		if ((whileHeld as { error?: string }).error === "held as well") writeFileSync(`${ghState}.release.kai`, "");
 		assert.equal((whileHeld as { error?: string }).error, GITHUB_READ_UNDER_WAY, "a second read while the first runs, refused at once");
 		await new Promise((resolve) => setTimeout(resolve, 4_500));
-		process.kill(heldPid, "SIGKILL");
+		// Killed where it is held, as the read lost part way it stands in for: its run's own marker, no process id (#1701).
+		writeFileSync(join(ghRuns, `${heldRun}.abort`), "");
 		assert.equal((await heldRead).error, GITHUB_TROUBLE.unclear, "the first, failed part way, answered");
+		assert.equal(readFileSync(join(ghRuns, `${heldRun}.ended`), "utf8"), "abort", "ended where it was held, never let go");
 		writeFileSync(ghState, unheld);
 		rmSync(`${ghState}.blocked.kai`, { force: true });
 		let kaiLeft = 0;
@@ -10892,7 +10961,13 @@ try {
 	const later = await attach();
 	const session3 = later.reply.result.session as string;
 	await until("the third session's greeting", () => remote.sessionLines.get(session3)?.some((line) => line.event === "device"));
-	process.kill(remote.standIn!.pid, "SIGKILL");
+	/** Crashes `one` through its control line, and waits for the engine to say it stopped by itself, killed (#1701). */
+	const crash = async (one: Remote) => {
+		const from = engineLog.length;
+		await one.crash();
+		await until("the engine to say its pi² Remote stopped by itself, killed", () => engineLog.slice(from).includes("remote: pi² Remote stopped by itself (SIGKILL)"));
+	};
+	await crash(remote);
 	const restarted = await nextRemote(2);
 	assert.equal(restarted.standIn!.ppid, engine.pid);
 	assert.deepEqual((await restarted.event("start")).devices.map((one: any) => one.id), [phone.id], "a new pi² Remote is given the paired devices' keys");
@@ -10949,7 +11024,7 @@ try {
 	assert.equal(app.devicesEvents.at(-1).devices.find((one: any) => one.id === phone2.id).name, "iPhone 17 Pro", "a name of nothing shown falls back");
 	const waiting = await claimIn(new Phone("Sky's iPhone"), {}, () => {}, restarted);
 	assert.ok(waiting.reply.result.claim);
-	process.kill(restarted.standIn!.pid, "SIGKILL");
+	await crash(restarted);
 	await app.until("the window closed with pi² Remote", () => /pi² Remote stopped while the code was open/.test(app.devicesEvents.at(-1)?.closed?.why ?? ""));
 	await assert.rejects(app.call("devices.pairConfirm", { digits: waiting.digits }), /No phone is waiting/, "nothing is saved that the phone could never be told of");
 	const third3 = await nextRemote(3);
@@ -11458,6 +11533,7 @@ try {
 	await stop(engine);
 	await stopBounded();
 	server.close();
+	controlServer.close();
 }
 assert.deepEqual(sideChatFailures, [], "the side chat and log checks above");
 assert.deepEqual(storageRefusalFailures, [], "the device storage refusal checks above");

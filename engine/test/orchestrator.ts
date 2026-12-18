@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type ConversationId, createRegistry, defineDoc, defineTask, Harness, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, defineDoc, defineTask, Harness, type HarnessSettings, InboxDoc, LiveDoc, ReadAfterWrite, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
@@ -995,6 +995,11 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 {
 	const worker = "test-worker", sibling = "test-sibling", foreign = "p-foreign";
 	const privateText = "DO NOT SHOW: report body, worker name, title, or task label";
+	const context = BACKGROUND_CONTEXT;
+	const cid = (id: number) => id as unknown as ConversationId;
+	const input = (text: string) => ({ type: "input" as const, content: text, requestId: text });
+	const statusKind = "test.report-status";
+	let place: HarnessSettings["placeInput"];
 	await withWakeStore(async ({ commit, preview, read, restart }) => {
 		const leads = await commit(projectIn);
 		const { root, current, earlier, other } = leads;
@@ -1003,6 +1008,20 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 		assert.equal(await rows(), undefined, "the preview is required");
 		await preview();
 		assert.deepEqual(await rows(), [], "no reports yields no rows");
+		assert.equal(await read().snapshot(Reports, context), undefined);
+		let checked = false;
+		place = async (tx, id, _now, placement) => {
+			assert.equal(id, current);
+			assert.equal(await teamReportsIn(tx, Number(id), placement), undefined, "a placement existence reader is not watcher proof");
+			assert.deepEqual(await teamReportsIn(tx, Number(id), { conversationExists: placement.conversationExists, watcherProofIn: teamWatcherProofIn }), []);
+			checked = true;
+		};
+		const first = (await read().conversation(cid(current), context))!;
+		await first.submit(input("no reports"), context);
+		await first.waitForIdle(context);
+		assert.ok(checked);
+		assert.equal(await read().snapshot(Reports, context), undefined, "placement does not create Reports");
+		place = undefined;
 
 		const { currentChild, earlierChild, archived, otherChild, receipt } = await commit(async (tx) => {
 			const { projects } = await tx.doc(Projects);
@@ -1090,6 +1109,97 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 		await restart();
 		assert.deepEqual(await rows(), expected, "unread status persists across reopen");
 
+		const conv = (await read().conversation(cid(current), context))!;
+		const reportState = () => Promise.all([read().snapshot(Reports, context), read().snapshot(Teams, context), read().snapshot(Wakes, context)]);
+		const saved = await reportState();
+		const entries = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items;
+		const inbox = () => read().snapshot(InboxDoc, conv.id, context);
+		const queued = await commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, conv.id);
+			live.compactions = [{ taskId: "test-report-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+			const id = await conv.submit(tx, { ...input("queued"), whenBusy: "steer" });
+			delete live.compactions;
+			return id;
+		});
+		const before = await entries();
+		const pending = await inbox();
+		assert.deepEqual(pending?.items.map(({ id }) => id), [queued]);
+		const retry = () => conv.submit(input("drain"), context);
+		const rollback = new Error("discard this placement after its status reads");
+		let placements = 0;
+		let discard = true;
+		place = async (tx, id, _now, placement) => {
+			assert.equal(id, current, "the read is for the real receiving conversation");
+			const status = (receiver = Number(id)) => teamReportsIn(tx, receiver, { conversationExists: placement.conversationExists, watcherProofIn: teamWatcherProofIn });
+			if (++placements === 2) {
+				// The first queued input has already placed an entry in this transaction.
+				await assert.rejects(tx.conversation(id), ReadAfterWrite);
+				assert.equal(await teamReportsIn(tx, Number(id)), undefined, "the ordinary read still cannot pass the table guard");
+			}
+			const statuses = await status();
+			assert.deepEqual(statuses, expected, "current and earlier parents both retain eligible unread status");
+			if (placements !== 2) return; // The first hook leaves the earlier table write to Harness.
+			await tx.appendEntry(id, { kind: statusKind, data: statuses! });
+			if (!discard) return;
+
+			assert.equal(await status(earlier), undefined, "do not route from an earlier receiver");
+			const doc = await tx.doc(Teams);
+			const siblingTeam = doc.projects[projectId]!.teams[otherTeam]!;
+			siblingTeam.earlier = [current];
+			assert.equal(await status(), undefined, "a retained claim conflicts with the exact receiver");
+			siblingTeam.earlier = [];
+			const { agents } = await tx.doc(Agents);
+			agents[lead]!.mcpServers = ["test-outside-source"];
+			assert.deepEqual(await status(), [], "a proved watcher gets no worker status");
+			agents[lead]!.mcpServers = "damaged" as never;
+			assert.equal(await status(), undefined, "unreadable watcher evidence is not an empty result");
+			delete agents[lead]!.mcpServers;
+
+			siblingTeam.conversation = earlier;
+			doc.projects[foreign] = { teams: {}, members: {}, news: {}, conversationTeams: { [currentChild]: team } };
+			assert.deepEqual(await status(), [{ conversation: archived, at: 25, outcome: "stopped" }],
+				"a conflicting earlier parent and a foreign pin are both hidden");
+			siblingTeam.conversation = other;
+			delete doc.projects[foreign];
+
+			const { conversations } = await tx.doc(Library);
+			const teamEntry = doc.projects[projectId]!;
+			const report = (await tx.doc(Reports)).projects[projectId]!.find((row) => row.submissionId === receipt)!;
+			const missing = 9_999_999;
+			conversations[missing] = { ...conversations[currentChild]! };
+			teamEntry.conversationTeams![missing] = team;
+			assert.deepEqual(await status(), expected, "a worker with Library and a pin but no SQLite conversation stays hidden");
+			const staged = (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
+			const stagedId = Number(staged);
+			conversations[stagedId] = { ...conversations[currentChild]! };
+			teamEntry.conversationTeams![stagedId] = team;
+			report.conversationId = stagedId;
+			assert.equal(await status(), undefined, "an overlapping worker creation is unknown, not absent");
+			report.conversationId = currentChild;
+			conversations[stagedId] = { ...conversations[earlier]! };
+			teamEntry.teams[team]!.earlier = [stagedId];
+			conversations[earlierChild]!.parent = stagedId;
+			assert.equal(await status(), undefined, "an overlapping earlier parent creation is unknown");
+			teamEntry.teams[team]!.conversation = stagedId;
+			teamEntry.teams[team]!.earlier = [earlier, current];
+			assert.equal(await status(stagedId), undefined, "a staged replacement cannot prove receiver existence");
+			throw rollback;
+		};
+		await assert.rejects(retry(), rollback);
+		assert.equal(placements, 2);
+		assert.deepEqual(await entries(), before, "the first input and the second placement's status entry both rolled back");
+		assert.deepEqual(await inbox(), pending, "the earlier input is still queued");
+		assert.deepEqual(await reportState(), saved, "reports, pending wakes and news are untouched by rollback");
+		discard = false;
+		placements = 0;
+		await retry();
+		await conv.waitForIdle(context);
+		assert.equal(placements, 2);
+		assert.deepEqual((await entries()).filter(({ kind }) => kind === statusKind).map(({ data }) => data), [expected]);
+		assert.deepEqual((await inbox())?.items, []);
+		assert.deepEqual(await reportState(), saved, "committed status did not give a report, consume a wake, or clear news");
+		place = undefined;
+
 		const fresh = await commit(async (tx) => {
 			const fresh = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
 			const { conversations } = await tx.doc(Library);
@@ -1113,8 +1223,8 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 			(await tx.doc(Teams)).preview!.on = false;
 			assert.equal(await teamReportsIn(tx, fresh), undefined);
 		});
-	});
-	step("the dormant lead report read gives only own unread status, without delivering it or retargeting it");
+	}, { placeInput: async (...args) => place?.(...args) });
+	step("the dormant lead report read uses exact placement evidence even after queued writes, without giving reports");
 }
 
 {

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -30,24 +30,42 @@ import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.
 import { editedIssueBody, filingOf, pullOf } from "../src/github.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
-const ghFolder = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
+// The stand-in's folder, inside one of its own, so that the exit can take it away whole before removing it (#707, #1701).
+const ghRoot = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
+const ghFolder = join(ghRoot, "gh");
 const folder = realpathSync(mkdtempSync(join(tmpdir(), "pi2-github-repo-")));
 const service = testKeychain(`dev.pi2.credentials.test-github-${process.pid}`);
-const state = join(ghFolder, "state.json");
-const shim = join(ghFolder, "gh");
-// Each says its process id first, which `exec` keeps, so that the test can wait for the last of them to end (#707).
-const mergeGate = join(ghFolder, "merge-check");
-const finishGate = join(ghFolder, "finish-check");
-const finishRestartGate = join(ghFolder, "finish-restart-check");
-const reviewGate = join(ghFolder, "review-standing");
-writeFileSync(shim, `#!/bin/sh
-echo $$ >> '${state}.started'
-if [ -f '${state}.capture-argv' ]; then printf '%s\\0' "$PWD" "$@" > '${state}.argv.'$$; fi
+/**
+ * A stand-in gh in `dir`, for `PI2_GH`: a shell script that names the stand-in's state file and holds at the gates the
+ * checks below open. Each run has a file of its own in `runs`, made by `mktemp` and never used again (#1701): `.started`
+ * lists its name, the stand-in ends it where it is held on `<run>.abort` or `runs/closing`, and it says it has ended in
+ * `<run>.ended` (gh-stand-in.mjs). No process id is kept: the system gives a process id to another process once its own
+ * has ended, and a test that waited on one, or signalled it, could wait on or kill that other process (#1694).
+ */
+function standInGh(dir: string) {
+	const state = join(dir, "state.json"), runs = join(dir, "runs"), shim = join(dir, "gh");
+	const mergeGate = join(dir, "merge-check"), finishGate = join(dir, "finish-check"), finishRestartGate = join(dir, "finish-restart-check"), reviewGate = join(dir, "review-standing");
+	mkdirSync(runs, { recursive: true });
+	writeFileSync(shim, `#!/bin/sh
+[ -e '${runs}/closing' ] && exit 75
+run=$(mktemp '${runs}/gh.XXXXXXXX') || exit 75
+id=\${run##*/}
+quit() { { echo "$1" > "$run.ending" && mv "$run.ending" "$run.ended"; } 2>/dev/null; exit 137; }
+trap 'quit signal' TERM
+# Waits while the gate is shut. Told to end meanwhile, or with the test's folder gone, the run ends there, writing nothing more.
+shut() {
+    while [ -d "$1" ] && [ ! -f "$1/go" ]; do
+        if [ -e "$run.abort" ]; then quit abort; fi
+        if [ ! -e "$run" ] || [ -e '${runs}/closing' ]; then quit closing; fi
+        sleep 0.05
+    done
+}
+echo "$id" >> '${state}.started'
+if [ -f '${state}.capture-argv' ]; then printf '%s\\0' "$PWD" "$@" > '${state}.argv.'"$id"; fi
 if [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 2 ] && [ -d '${mergeGate}' ]; then
     # The first view precedes requireSwitch; the second precedes the write intent.
     if mkdir '${mergeGate}/first' 2>/dev/null; then :
-    elif mkdir '${mergeGate}/second' 2>/dev/null; then
-        while [ -d '${mergeGate}' ] && [ ! -f '${mergeGate}/go' ]; do sleep 0.05; done
+    elif mkdir '${mergeGate}/second' 2>/dev/null; then shut '${mergeGate}'
     fi
 fi
 if [ "$1" = issue ] && [ "$2" = view ]; then
@@ -56,17 +74,44 @@ if [ "$1" = issue ] && [ "$2" = view ]; then
         # Hold the backend's read after work has checked the switch and before its first intent.
         if mkdir "$gate/first" 2>/dev/null; then :
         elif mkdir "$gate/second" 2>/dev/null; then
-            if [ "$gate" = '${finishRestartGate}' ]; then echo $$ > '${state}.blocked'; fi
-            while [ -d "$gate" ] && [ ! -f "$gate/go" ]; do sleep 0.05; done
+            if [ "$gate" = '${finishRestartGate}' ]; then printf '%s' "$id" > "$run.blocked" && mv "$run.blocked" '${state}.blocked'; fi
+            shut "$gate"
         fi
     done
 fi
 if [ "$1" = pr ] && [ "$2" = view ] && [ -f '${reviewGate}/number' ] && [ "$3" = "$(cat '${reviewGate}/number')" ]; then
     touch '${reviewGate}/reading'
-    while [ -d '${reviewGate}' ] && [ ! -f '${reviewGate}/go' ]; do sleep 0.05; done
+    shut '${reviewGate}'
 fi
-GH_STAND_IN_STATE='${state}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
+GH_STAND_IN_STATE='${state}' GH_STAND_IN_RUN="$run" exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
 `, { mode: 0o755 });
+	return { state, runs, shim, mergeGate, finishGate, finishRestartGate, reviewGate };
+}
+const { state, runs, shim, mergeGate, finishGate, finishRestartGate, reviewGate } = standInGh(ghFolder);
+/** A run's name, as the shim's `mktemp` makes it. */
+const RUN = /^gh\.[A-Za-z0-9]{8}$/;
+/** The run a stand-in says it holds in `blocked`, refused unless it is a run's name: never a process id (#1701). */
+function heldRun(blocked: string): string {
+	const id = readFileSync(blocked, "utf8");
+	assert.match(id, RUN, `${blocked} names no run of the stand-in`);
+	return id;
+}
+/**
+ * Ends the run held in `blocked` where it is, as a kill would have ended it: held before its write, it makes none, and
+ * after it, it answers and logs nothing. Nothing is signalled: the run reads the marker named after it, which no other
+ * run reads. Waits until the run says it has ended, after which it writes nothing more (#707, #1701).
+ */
+async function endHeld(blocked: string, at = runs): Promise<string> {
+	const id = heldRun(blocked);
+	writeFileSync(join(at, `${id}.abort`), "");
+	await until(`gh run ${id} to end where it is held`, () => existsSync(join(at, `${id}.ended`)));
+	return id;
+}
+/** Each run in `at`, with how it ended ("ended", "abort", "closing" or "signal"), or undefined while it has not. */
+const runsIn = (at: string) => new Map(readdirSync(at).filter((name) => RUN.test(name)).map((name) => {
+	const ended = join(at, `${name}.ended`);
+	return [name, existsSync(ended) ? readFileSync(ended, "utf8").trim() : undefined] as const;
+}));
 const empty = () => ({ defaultBranch: "main", issues: [], pulls: [], labels: [], next: 1 });
 writeFileSync(state, JSON.stringify({ repos: { "example/widgets": empty(), "example/other": empty() } }));
 
@@ -92,17 +137,18 @@ const env = {
 let reviewFixture: string | undefined;
 const start = () => spawn(process.execPath, [...(reviewFixture === undefined ? [] : ["--import", reviewFixture]), join(import.meta.dirname, "../src/main.ts")], { env, stdio: ["ignore", "ignore", "inherit"] });
 let engine = start();
-const blockedPids: number[] = [];
 process.on("exit", () => {
 	if (engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
-	for (const pid of blockedPids) {
-		try {
-			process.kill(pid, "SIGKILL");
-		} catch {
-			// Gone already.
-		}
+	// A run still held ends itself on this, writing nothing more; none is signalled (#1701). The folder is then taken
+	// away whole before it is removed, so that a run ending meanwhile finds none of its paths rather than writing into a
+	// folder being removed (#707), and a run still held finds its own file gone and ends too.
+	try {
+		writeFileSync(join(runs, "closing"), "");
+		renameSync(ghFolder, join(ghRoot, "gone"));
+	} catch {
+		// Never made, or gone already.
 	}
-	for (const path of [home, ghFolder, folder]) rmSync(path, { recursive: true, force: true });
+	for (const path of [home, ghRoot, folder]) rmSync(path, { recursive: true, force: true });
 	try {
 		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", service], { stdio: "ignore" });
 	} catch {
@@ -224,7 +270,119 @@ const offline = async (edit: (harness: Harness) => Promise<void>) => {
 	client = await Client.connect(engine, home);
 };
 
+let passed = false;
 try {
+	// ---- A run of the stand-in ends by a file of its own, never by a process id (#1701): a stand-in of its own, run by
+	// this test as the engine runs gh, through its own child handles, which are never signalled.
+	{
+		const labFolder = join(ghFolder, "lifetime");
+		const lab = standInGh(labFolder);
+		const labState = (block?: object) => {
+			writeFileSync(`${lab.state}.next`, JSON.stringify({ repos: { "example/widgets": JSON.parse(readFileSync(lab.state, "utf8")).repos["example/widgets"] }, ...(block === undefined ? {} : { block }) }));
+			renameSync(`${lab.state}.next`, lab.state);
+		};
+		writeFileSync(lab.state, JSON.stringify({ repos: { "example/widgets": empty() } }));
+		const gh = (...args: string[]) => {
+			const child = spawn(lab.shim, args, { cwd: folder, stdio: ["ignore", "pipe", "pipe"] });
+			let out = "";
+			child.stdout.on("data", (chunk) => { out += chunk; });
+			child.stderr.resume();
+			return once(child, "close").then(([code, signal]) => ({ code, signal, out }));
+		};
+		const create = (title: string) => gh("issue", "create", "--repo", "example/widgets", "--title", title);
+		const blocked = (name?: string) => `${lab.state}.blocked${name === undefined ? "" : `.${name}`}`;
+		const held = (name?: string) => until(`the lab's gh held ${name ?? "at its gate"}`, () => existsSync(blocked(name)) && blocked(name));
+		const how = (id: string) => readFileSync(join(lab.runs, `${id}.ended`), "utf8").trim();
+		const logged = () => (existsSync(`${lab.state}.log`) ? readFileSync(`${lab.state}.log`, "utf8").trim().split("\n").length : 0);
+		const titles = () => JSON.parse(readFileSync(lab.state, "utf8")).repos["example/widgets"].issues.map((issue: { title: string }) => issue.title);
+		const killed = { code: 137, signal: null, out: "" };
+
+		// Held before its write and told to end: nothing made, answered or logged, as a kill would have left it.
+		labState({ name: "early", match: "Ended early", when: "before" });
+		const early = create("Ended early");
+		const earlyId = await endHeld(await held("early"), lab.runs);
+		assert.deepEqual(await early, killed);
+		assert.deepEqual([how(earlyId), titles(), logged()], ["abort", [], 0]);
+		rmSync(blocked("early"));
+		// The same hold again is a new run, which the first one's marker, still there, does not end; let go, it writes.
+		const again = create("Ended early");
+		const againId = heldRun(await held("early"));
+		assert.notEqual(againId, earlyId);
+		assert.ok(existsSync(join(lab.runs, `${earlyId}.abort`)));
+		writeFileSync(`${lab.state}.release.early`, "");
+		assert.deepEqual(await again, { code: 0, signal: null, out: "https://github.com/example/widgets/issues/1\n" });
+		assert.deepEqual([how(againId), titles(), logged()], ["ended", ["Ended early"], 1]);
+		for (const end of ["blocked", "release"]) rmSync(`${lab.state}.${end}.early`);
+
+		// Held after its write and told to end: the write stands, and nothing is answered or logged.
+		labState({ name: "late", match: "Ended late", when: "after" });
+		const late = create("Ended late");
+		const lateId = await endHeld(await held("late"), lab.runs);
+		assert.deepEqual(await late, killed);
+		assert.deepEqual([how(lateId), titles(), logged()], ["abort", ["Ended early", "Ended late"], 1]);
+
+		// Held by the shim at a gate, before the stand-in runs: told to end, it never runs it.
+		labState();
+		mkdirSync(lab.finishRestartGate);
+		writeFileSync(join(lab.finishRestartGate, "number"), "1");
+		const view = ["issue", "view", "1", "--repo", "example/widgets", "--json", "number"];
+		assert.deepEqual(await gh(...view), { code: 0, signal: null, out: "{\"number\":1}\n" }, "the gate's first read goes by");
+		const gated = gh(...view);
+		const gatedId = await endHeld(await held(), lab.runs);
+		assert.deepEqual(await gated, killed);
+		assert.deepEqual([how(gatedId), logged()], ["abort", 2]);
+		rmSync(lab.finishRestartGate, { recursive: true });
+
+		// A record that names no run, a process id among them, is refused before anything is written. The process whose id
+		// it names is this test's own child, which runs on, and ends itself once its input closes.
+		const bystander = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+		try {
+			await once(bystander, "spawn");
+			const aborts = () => readdirSync(lab.runs).filter((name) => name.endsWith(".abort")).sort();
+			const before = aborts();
+			for (const forged of [String(bystander.pid), "0", "-1", "", `${earlyId}\n`, `${earlyId}/../x`]) {
+				writeFileSync(blocked("forged"), forged);
+				await assert.rejects(endHeld(blocked("forged"), lab.runs), /names no run of the stand-in/, JSON.stringify(forged));
+			}
+			assert.deepEqual(aborts(), before, "no run told to end");
+			assert.deepEqual([bystander.exitCode, bystander.signalCode], [null, null], "the child still runs");
+		} finally {
+			bystander.stdin.end();
+			await once(bystander, "close");
+		}
+		assert.equal(bystander.signalCode, null, "the child ended by itself");
+
+		// Held at the end of a test: `closing` ends it, and a run started after starts nothing.
+		labState({ name: "left", match: "Left held", when: "before" });
+		const left = create("Left held");
+		const leftId = heldRun(await held("left"));
+		writeFileSync(join(lab.runs, "closing"), "");
+		assert.deepEqual(await left, killed);
+		assert.equal(how(leftId), "closing");
+		const startedBefore = readFileSync(`${lab.state}.started`, "utf8");
+		assert.deepEqual(await gh("issue", "list", "--repo", "example/widgets"), { code: 75, signal: null, out: "" });
+		assert.equal(readFileSync(`${lab.state}.started`, "utf8"), startedBefore);
+		// Six runs, the gate's first read among them, each named once, by its file.
+		const named = startedBefore.trim().split("\n");
+		assert.deepEqual([named.length, new Set(named).size, named.every((id) => RUN.test(id))], [6, 6, true]);
+		assert.deepEqual([earlyId, againId, lateId, gatedId, leftId].filter((id) => !named.includes(id)), []);
+		rmSync(join(lab.runs, "closing"));
+		assert.deepEqual([...runsIn(lab.runs)].filter(([, ended]) => ended === undefined), [], "every run has ended");
+
+		// Held when the folder is taken away, as the exit does: it ends, and writes nothing into the folder.
+		labState({ name: "gone", match: "Folder gone", when: "before" });
+		const gone = create("Folder gone");
+		await held("gone");
+		const away = join(ghFolder, "lifetime-gone");
+		renameSync(labFolder, away);
+		const within = (at: string): string[] => readdirSync(at, { recursive: true }).map(String).sort();
+		const left0 = within(away);
+		assert.deepEqual(await gone, killed);
+		assert.deepEqual(within(away), left0, "nothing written after the folder went");
+		rmSync(away, { recursive: true });
+	}
+	step("a held run of the stand-in ends where it is on a file of its own, before or after its write and at the shim's gate, writing nothing more; a record naming no run, a process id among them, is refused; a run held at the end, or whose folder went, ends too (#1701)");
+
 	// ---- Whose comments are pi²'s (#1624): only the one an intent posted on that very item, by one rule everywhere
 	{
 		type Issue = Parameters<typeof issueItem>[0];
@@ -833,15 +991,15 @@ try {
 	// Two take it at once, in the order that once failed on CI by luck (#928): the Worker's take is held between its claim
 	// and its read-back until the Reviewer has claimed too, and the Reviewer's between its read-back and its letting go
 	// until the Worker has answered. The Worker reads back both claims standing, and holds it: the earlier claim stands.
-	const hold = (name: string) => client.until(`the stand-in held the ${name}`, () => (existsSync(`${state}.blocked.${name}`) ? Number(readFileSync(`${state}.blocked.${name}`, "utf8")) : undefined));
+	const hold = (name: string) => client.until(`the stand-in held the ${name}`, () => existsSync(`${state}.blocked.${name}`) && heldRun(`${state}.blocked.${name}`));
 	const letGo = (name: string) => writeFileSync(`${state}.release.${name}`, "");
 	changeStandIn((whole) => void (whole.block = [{ name: "worker", match: "Taken by Worker", when: "after" }, { name: "reviewer", match: "Released: Reviewer", when: "before" }]));
 	const workerTake = client.work(worker, "take", { id: 1 });
-	blockedPids.push(await hold("worker"));
+	await hold("worker");
 	const reviewerTake = client.work(reviewer, "take", { id: 1 });
 	// A check failing before it is awaited is what the run reports, not this wait ending with the connection.
 	reviewerTake.catch(() => {});
-	blockedPids.push(await hold("reviewer"));
+	await hold("reviewer");
 	letGo("worker");
 	assert.equal(said(await workerTake), "Took #1 “Make widgets blue”: in progress, held by you.");
 	// The listing says so too while the Reviewer's claim still stands, before it lets go.
@@ -865,7 +1023,7 @@ try {
 	changeStandIn((whole) => void (whole.block = [{ name: "late", match: "--add-label", when: "after" }]));
 	const lateTake = client.work(worker, "take", { id: 1 });
 	lateTake.catch(() => {});
-	blockedPids.push(await hold("late"));
+	await hold("late");
 	changeStandIn((whole) => delete whole.block);
 	said(await client.work(parent, "release", { id: 1 }));
 	assert.equal(said(await client.work(reviewer, "take", { id: 1 })), "Took #1 “Make widgets blue”: in progress, held by you.");
@@ -880,7 +1038,7 @@ try {
 	changeStandIn((whole) => void (whole.block = [{ name: "copied", match: "Taken by Reviewer", when: "after" }]));
 	const copiedTake = client.work(reviewer, "take", { id: 1 });
 	copiedTake.catch(() => {});
-	blockedPids.push(await hold("copied"));
+	await hold("copied");
 	changeStandIn((whole) => {
 		delete whole.block;
 		const one = whole.repos["example/widgets"].issues[0];
@@ -1174,11 +1332,10 @@ try {
 
 	// ---- The engine killed between an intent and its write, and between the write and its record
 	const restartAtWrite = async (meanwhile?: () => void) => {
-		const pid = Number(readFileSync(`${state}.blocked`, "utf8"));
-		blockedPids.push(pid);
 		client.close();
 		await stop(engine, "SIGKILL");
-		process.kill(pid, "SIGKILL");
+		// The gh it was running ends where it is held, as a kill would have ended it (#1701).
+		await endHeld(`${state}.blocked`);
 		rmSync(`${state}.blocked`);
 		changeStandIn((whole) => delete whole.block);
 		meanwhile?.();
@@ -1250,11 +1407,9 @@ try {
 		await client.until("the stand-in held after the comment", () => existsSync(`${state}.blocked`) || undefined);
 		const mine = () => widgets().issues.find((one) => one.number === 4).comments.filter((one: any) => one.body.includes(text));
 		assert.equal(mine().length, 1, "posted once before the crash");
-		const pid = Number(readFileSync(`${state}.blocked`, "utf8"));
-		blockedPids.push(pid);
 		client.close();
 		await stop(engine, "SIGKILL");
-		process.kill(pid, "SIGKILL");
+		await endHeld(`${state}.blocked`);
 		rmSync(`${state}.blocked`);
 		changeStandIn((whole) => {
 			delete whole.block;
@@ -2088,7 +2243,7 @@ try {
 		const assigning = client.call("work.act", { projectId, id: three, action: "assign", agentId: workerId });
 		assigning.catch(() => {});
 		const early = (why: string) => assert.fail(`answered before its claim: ${why}`);
-		blockedPids.push(await Promise.race([hold("three"), assigning.then(() => early("assigned"), (error: Error) => early(error.message))]));
+		await Promise.race([hold("three"), assigning.then(() => early("assigned"), (error: Error) => early(error.message))]);
 		// C lands after A's first read and before its claim.
 		changeStandIn((whole) => {
 			delete whole.block;
@@ -3038,9 +3193,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				if (admission.startsWith("rebase-")) source = source.replace('return { issues: [...issues.values()].sort(byNumber.issues),',
 					'await globalThis.afterIncrementalSnapshot(); return { issues: [...issues.values()].sort(byNumber.issues),');
 				return {format: "module-typescript", shortCircuit: true,
-					source: source + "\\nexport { write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall };"};
+					source: source + "\\nexport { write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall, callSiteOf, ledgerIn };"};
 			}});
-			const { github, readListing, readGithubList, resolveGithubListIn, reconcileGithubList, githubListNote, write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall } = await import(githubUrl);
+			const { github, Github, readListing, readGithubList, resolveGithubListIn, reconcileGithubList, githubListNote, write, keysOf, checkedWrites, checkedWorkReceiptIn, reconcileAll, GithubCall, callSiteOf, ledgerIn } = await import(githubUrl);
 			const assertSame = (a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error("replay did not share the admitted result"); };
 			const { Teams, teams } = await import(${JSON.stringify(import.meta.resolve("../src/teams.ts"))});
 			const { projects } = await import(${JSON.stringify(import.meta.resolve("../src/projects.ts"))});
@@ -3366,6 +3521,29 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 					}
 					reply = JSON.stringify(out);
 				}
+				else if (admission === "claim-evidence" || admission === "claim-race") {
+					// Only fixture seeding writes. The helper gets a checked site and each case's separately committed ledger.
+					const before = (await harness.snapshot(Github, context)).lists[list].intents;
+					const set = intents => harness.commit(async tx => { (await tx.doc(Github)).lists[list].intents = intents; }, context);
+					const out = [];
+					try {
+						for (const one of args.cases) {
+							const expected = { site, call: keys.call, ...args.expected, ...one.expected };
+							const intents = { ...before, ...one.others };
+							if (one.record !== undefined) intents[keys.step("claim")] = { ...one.record, args: { site: callSiteOf(site), ...one.record.args } };
+							await set(intents);
+							out.push(await harness.commit(async tx => {
+								const ledger = await ledgerIn(tx, site);
+								if (admission === "claim-evidence") return checkedWrites.claimEvidence(one.issue, ledger, expected);
+								const race = checkedWrites.claimRace(one.read, ledger, expected);
+								if (race.kind === "unproven") return race;
+								if (race.kind === "own") return { kind: "own", url: race.claim.url };
+								return { kind: "rival", ...(race.kind === "defensive-rival" ? race.rival : race.winner) };
+							}, context));
+						}
+					} finally { await set(before); }
+					reply = JSON.stringify(out);
+				}
 				else if (admission === "closing-read") {
 					// A checked finish's or close's deciding read (P4d4). A run may first post a closing's own steps, or a note, as one
 					// invocation of the real step runner of its task's call; then the read alone, which writes nothing. A run with op
@@ -3577,9 +3755,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				await until(`the writer holds ${name}`, () => existsSync(`${state}.blocked.${name}`), {
 					over: () => writer.exitCode !== null || writer.signalCode !== null ? reply() ?? "writer exited without a reply" : undefined,
 				});
-				const pid = Number(readFileSync(`${state}.blocked.${name}`, "utf8"));
-				try { assert.deepEqual(readFileSync(`${state}.argv.${pid}`, "utf8").split("\0"), [args[4] === aList ? folder : ownerFolder, ...argv, ""]); }
-				finally { await stop(writer, "SIGKILL"); process.kill(pid, "SIGKILL"); }
+				const id = heldRun(`${state}.blocked.${name}`);
+				try { assert.deepEqual(readFileSync(`${state}.argv.${id}`, "utf8").split("\0"), [args[4] === aList ? folder : ownerFolder, ...argv, ""]); }
+				finally { await stop(writer, "SIGKILL"); await endHeld(`${state}.blocked.${name}`); }
 			} finally {
 				await stop(writer, "SIGKILL");
 				clearGh();
@@ -6212,6 +6390,167 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		}
 
 		{
+			// P4e1: snapshots of the same issue before and after its own claim is visible. No sending or race decision.
+			const seed = "checked-claim-evidence", id = intentId(seed, "claim"), call = hash(JSON.stringify([top, bList, seed]));
+			const by = { kind: "agent" as const, agentId: "worker-b", conversationId: 92 };
+			const holder = { agentId: by.agentId, conversationId: by.conversationId };
+			const url = `https://github.com/${bName}/issues/7`, commentUrl = (n: number) => `${url}#issuecomment-${n}`;
+			const body = `Taken by Worker, in conversation 92.\n\n<!-- pi2:${id} -->`;
+			const mine = { body, url: commentUrl(13771), createdAt: "2026-01-01T00:01:00Z" };
+			const clone = { ...mine, url: commentUrl(13772) };
+			const otherId = intentId("other-checked-claim", "claim"), other = { ...mine, url: commentUrl(13773), body: body.replace(id, otherId) };
+			const record: Intent = { id, action: "issue.comment", args: { call, number: 7, by, action: "take", role: "take", holder, body },
+				at: 1, state: "done", result: { url: mine.url }, origin: bOrigin, dispatchEligible: true };
+			const noAddress = { ...record, result: undefined }, changed = (args: object): Intent => ({ ...record, args: { ...record.args, ...args } });
+			const sameHolderOther = { [otherId]: { ...record, id: otherId, args: { ...record.args, call: "another call", body: other.body }, result: { url: other.url } } };
+			const issue = (...comments: typeof mine[]) => ({ number: 7, title: "B", state: "OPEN", url, comments });
+			const expected = { by, number: 7, action: "take" };
+			const lacking = (why: "record" | "comment") => ({ kind: "unproven", why });
+			const own = (index: number, address = mine.url) => ({ kind: "own", index, url: address });
+			const assigned = { ...mine, body: `Taken by Worker, assigned by the person.\n\n<!-- pi2:${id} -->` };
+			const assignBy = { kind: "person" as const };
+			const assignment = changed({ by: assignBy, action: "assign", body: assigned.body, holder: { ...holder, conversationId: null } });
+			const bothMarkers = `<!-- pi2:${otherId} -->\n${body}`;
+			const competingProof = { [otherId]: { ...sameHolderOther[otherId], result: { url: mine.url } } };
+			const cases = [
+				["returned address not in the issue", { issue: issue(), record }, lacking("comment")],
+				["same-holder take of another call", { issue: issue(other), record, others: sameHolderOther }, lacking("comment")],
+				["a copy at another address", { issue: issue(clone), record }, lacking("comment")],
+				["the recorded address without its marker", { issue: issue({ ...mine, body: body.split("\n")[0]! }), record }, lacking("comment")],
+				["an edit keeping the marker", { issue: issue({ ...mine, body: body.replace("Worker", "Another") }), record }, lacking("comment")],
+				["the exact comment is back, after the other claim and the copy", { issue: issue(other, clone, mine), record, others: sameHolderOther }, own(2)],
+				["shared address proof survives a rename", { issue: issue(mine), record: { ...record, result: { url: mine.url.replace(bName, "example/old") } } }, own(0)],
+				["two normalized exact copies without a recorded address", { issue: issue(mine, { ...clone, body: body.replaceAll("\n", "\r\n") }), record: noAddress }, lacking("comment")],
+				["an edit without a recorded address", { issue: issue({ ...mine, body: body.replace("Worker", "Another") }), record: noAddress }, lacking("comment")],
+				["a unique exact normalized comment without an address on the record", { issue: issue({ ...mine, body: `\r\n${body.replaceAll("\n", "\r\n")}\r\n` }), record: { ...noAddress, state: "pending" } }, own(0)],
+				["two ledger intents prove the same addressed comment", { issue: issue({ ...mine, body: bothMarkers }), record: changed({ body: bothMarkers }), others: competingProof }, lacking("comment")],
+				["another intent's address proof cannot hide an exact copy from the fallback", { issue: issue({ ...mine, body: bothMarkers }, { ...clone, body: bothMarkers }),
+					record: { ...changed({ body: bothMarkers }), result: undefined }, others: competingProof }, lacking("comment")],
+				["missing record", { issue: issue(mine) }, lacking("record")],
+				["right repo and origin but wrong exact binding", { issue: issue(mine), record: changed({ site: "other binding" }) }, lacking("record")],
+				["wrong origin", { issue: issue(mine), record: { ...record, origin: { ...bOrigin, owner: "other" } } }, lacking("record")],
+				["wrong call", { issue: issue(mine), record: changed({ call: "another call" }) }, lacking("record")],
+				["wrong issue on the record", { issue: issue(mine), record: changed({ number: 8 }) }, lacking("record")],
+				["wrong issue in the read", { issue: { ...issue(mine), number: 8 }, record }, lacking("record")],
+				["wrong repository in the read", { issue: { ...issue(mine), url: url.replace(bName, aName) }, record }, lacking("record")],
+				["wrong conversation, even with the same agent and holder", { issue: issue(mine), record: changed({ by: { ...by, conversationId: 93 } }) }, lacking("record")],
+				["wrong role", { issue: issue(mine), record: changed({ role: "note" }) }, lacking("record")],
+				["the same role from an assignment is not a take", { issue: issue(mine), record: changed({ action: "assign" }) }, lacking("record")],
+				["the person's own assignment", { issue: issue(assigned), record: assignment, expected: { by: assignBy, action: "assign" } }, own(0)],
+				["only admitted, final guard not committed", { issue: issue(mine), record: { ...noAddress, state: "pending", dispatchEligible: false } }, lacking("record")],
+				["no positive dispatch fence", { issue: issue(mine), record: { ...record, dispatchEligible: undefined } }, lacking("record")],
+				["refused", { issue: issue(mine), record: { ...record, state: "failed" } }, lacking("record")],
+				["dispatch refused", { issue: issue(mine), record: { ...record, state: "unknown", dispatchRefused: true } }, lacking("record")],
+				["observation only", { issue: issue(mine), record: { ...record, observationOnly: true } }, lacking("record")],
+			] as const;
+			const before = await bEntry(), start = started();
+			const answers = JSON.parse(String(await writeResult("issue.comment", { expected, cases: cases.map(([, input]) => input) }, seed, "claim-evidence")));
+			assert.equal(answers.length, cases.length);
+			for (const [i, [name, , answer]] of cases.entries()) assert.deepEqual(answers[i], answer, name);
+			assert.equal(started(), start, "the claim evidence helper runs no gh commands");
+			assert.deepEqual(await bEntry(), before, "the committed ledger is unchanged outside fixture seeding");
+			step("a checked take or assignment proves only its own exact comment, never a returned address alone, a copy, another claim or an admission");
+		}
+
+		{
+			// P4e2: only these fixtures attest completeness and order. The helper does not fetch or infer them.
+			const seed = "checked-claim-race", id = intentId(seed, "claim"), call = hash(JSON.stringify([top, bList, seed]));
+			const url = `https://github.com/${bName}/issues/7`, number = 7;
+			const holder = { agentId: "worker-b", conversationId: 92 }, by = { kind: "agent", ...holder };
+			const person = { kind: "person" }, prepared = { ...holder, conversationId: null }, startedHolder = { ...holder, conversationId: 95 };
+			const rivalHolder = { agentId: "worker-c", conversationId: 93 }, cloneHolder = { agentId: "worker-x", conversationId: 94 };
+			const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+			const comment = (key: string, n: number, minute: number, words = "Taken by a worker.") =>
+				({ url: `${url}#issuecomment-${n}`, body: `${words}\n\n<!-- pi2:${key} -->`, createdAt: at(minute) });
+			const mine = comment(id, 13800, 11), copyMine = { ...mine, url: `${url}#issuecomment-13801`, createdAt: at(12) };
+			const xId = intentId("checked-race-X", "claim"), cId = intentId("checked-race-C", "claim");
+			const x = comment(xId, 13802, 0), copyX = { ...x, url: `${url}#issuecomment-13803`, createdAt: at(1) };
+			const c = comment(cId, 13804, 5), later = comment(cId, 13805, 22);
+			const releaseId = intentId("checked-race-release", "release"), doneId = intentId("checked-race-done", "done");
+			const release = comment(releaseId, 13806, 12, "Released: stopped."), done = comment(doneId, 13807, 13, "**Done.**");
+			const issue = (...comments: (typeof mine)[]) => ({ number, state: "OPEN", url, comments });
+			const read = (...comments: (typeof mine)[]) => ({ kind: "complete-ordered", issue: issue(...comments) });
+			const record = (id: string, row: typeof mine, holder: { agentId: string; conversationId: number | null }, args: object = {}): Intent =>
+				({ id, action: "issue.comment", args: { call, number, by, action: "take", role: "take", holder, seen: [], body: row.body, ...args },
+					at: Date.parse(row.createdAt), state: "done", result: { url: row.url }, dispatchEligible: true, origin: bOrigin });
+			const ownRecord = record(id, mine, holder), unaddressed = { ...ownRecord, result: undefined };
+			const xRecord = { ...record(xId, x, cloneHolder), result: undefined, state: "pending" as const };
+			const cRecord = record(cId, c, rivalHolder, { seen: [x.url, copyX.url] });
+			const laterRecord = record(cId, later, rivalHolder, { seen: [mine.url] });
+			const assigned = comment(id, 13800, 11, "Taken by a worker, assigned by the person.");
+			const assignment = (holder: typeof prepared | typeof startedHolder) => record(id, assigned, holder, { by: person, action: "assign" });
+			const assigning = { by: person, action: "assign" };
+			const unproven = { kind: "unproven" }, own = { kind: "own", url: mine.url };
+			const rival = (row: typeof mine, holder: { agentId: string; conversationId: number | null }) => ({ kind: "rival", url: row.url, holder });
+			const seen = [x.url, copyX.url];
+			const cases = [
+				["exact claim still holds", { read: read(mine), record: ownRecord }, own],
+				["unique exact unaddressed claim", { read: read(mine), record: { ...unaddressed, state: "pending" } }, own],
+				["no synthetic own in the ordinary race", { read: read(c), record: unaddressed, others: { [cId]: cRecord } }, unproven],
+				["no synthetic own in the defensive race", { read: read(x, copyX), record: unaddressed, others: { [xId]: xRecord } }, unproven],
+				["two unaddressed exact copies cannot supply own", { read: read(c, mine, copyMine), record: unaddressed, others: { [cId]: cRecord } }, unproven],
+				["addressed own does not become ambiguous from a copy", { read: read(mine, copyMine), record: ownRecord }, own],
+				["an earlier ordinary rival wins", { read: read(c, mine), record: ownRecord, others: { [cId]: cRecord } }, rival(c, rivalHolder)],
+				["three-way X/C/A: weighing X could clear C, but ordinary C wins first", { read: read(x, copyX, c, assigned),
+					record: record(id, assigned, prepared, { ...assigning, seen }), expected: { ...assigning, holder: prepared, seen }, others: { [xId]: xRecord, [cId]: cRecord } }, rival(c, rivalHolder)],
+				["an earlier duplicated unaddressed rival may add a defensive loss", { read: read(x, copyX, mine), record: ownRecord, others: { [xId]: xRecord } }, rival(x, cloneHolder)],
+				["an ambiguous unknown claim cannot clear an ordinary rival", { read: read(x, copyX, c, mine), record: ownRecord,
+					others: { [xId]: { ...xRecord, state: "unknown" }, [cId]: cRecord } }, rival(c, rivalHolder)],
+				["an ambiguous unknown claim cannot supply a defensive rival or make us win", { read: read(x, copyX, mine), record: ownRecord,
+					others: { [xId]: { ...xRecord, state: "unknown" } } }, unproven],
+				["old defensive rival already seen, with URLs frozen at admission", { read: read(x, copyX, mine), record: record(id, mine, holder, { seen }), expected: { seen }, others: { [xId]: xRecord } }, own],
+				["a rewritten seen list cannot clear that rival", { read: read(x, copyX, mine), record: record(id, mine, holder, { seen }), others: { [xId]: xRecord } }, unproven],
+				["no reconstruction of missing seen", { read: read(mine), record: record(id, mine, holder, { seen: undefined }) }, unproven],
+				["a later take that gives way leaves the exact own standing", { read: read(mine, later), record: ownRecord, others: { [cId]: record(cId, later, rivalHolder) } }, own],
+				["a later take that wins is not the race rival", { read: read(mine, later), record: ownRecord, others: { [cId]: laterRecord } }, unproven],
+				["a later replacement by the same holder is not own", { read: read(mine, later), record: ownRecord, others: { [cId]: record(cId, later, holder) } }, unproven],
+				["a release ends own even with a previous rival", { read: read(c, mine, release), record: ownRecord,
+					others: { [cId]: cRecord, [releaseId]: record(releaseId, release, holder, { role: "release" }) } }, unproven],
+				["a later release of the rival cannot revive own", { read: read(c, mine, release), record: ownRecord,
+					others: { [cId]: cRecord, [releaseId]: record(releaseId, release, rivalHolder, { role: "release" }) } }, unproven],
+				["a later replacement by the rival holder cannot substitute for the original rival", { read: read(c, mine, comment(xId, 13809, 22)), record: ownRecord,
+					others: { [cId]: cRecord, [xId]: record(xId, comment(xId, 13809, 22), rivalHolder, { seen: [mine.url] }) } }, unproven],
+				["a later release of the defensive rival cannot revive own", { read: read(x, copyX, mine, release), record: ownRecord,
+					others: { [xId]: xRecord, [releaseId]: record(releaseId, release, cloneHolder, { role: "release" }) } }, unproven],
+				["copies of a release do not release", { read: read(mine, release, { ...release, url: `${url}#issuecomment-13808`, createdAt: at(13) }), record: ownRecord,
+					others: { [releaseId]: { ...record(releaseId, release, holder, { role: "release" }), result: undefined } } }, own],
+				["an open issue's later close comment ends own", { read: read(mine, done), record: ownRecord,
+					others: { [doneId]: record(doneId, done, holder, { role: "done" }) } }, unproven],
+				["copies of a close do not close", { read: read(mine, done, { ...done, url: `${url}#issuecomment-13810`, createdAt: at(14) }), record: ownRecord,
+					others: { [doneId]: { ...record(doneId, done, holder, { role: "done" }), result: undefined } } }, own],
+				["a closed issue cannot support even earlier rival evidence", { read: { ...read(), issue: { ...issue(c, mine), state: "CLOSED" } }, record: ownRecord,
+					others: { [cId]: cRecord } }, unproven],
+				["a prepared assignment pins null, not the lead's conversation", { read: read(assigned), record: assignment(prepared), expected: { ...assigning, holder: prepared } }, own],
+				["a prepared expectation cannot credit a started holder", { read: read(assigned), record: assignment(startedHolder), expected: { ...assigning, holder: prepared } }, unproven],
+				["a started expectation cannot credit a prepared holder", { read: read(assigned), record: assignment(prepared), expected: { ...assigning, holder: startedHolder } }, unproven],
+				["a started holder matches only that exact conversation", { read: read(assigned), record: assignment(startedHolder), expected: { ...assigning, holder: startedHolder } }, own],
+				["assignment's target agent is pinned independently", { read: read(assigned), record: assignment(prepared), expected: { ...assigning, holder: { ...prepared, agentId: "other" } } }, unproven],
+				["a take's holder must be its actor", { read: read(mine), record: record(id, mine, rivalHolder), expected: { holder: rivalHolder } }, unproven],
+				["invalid holder", { read: read(mine), record: record(id, mine, { ...holder, conversationId: -1 }) }, unproven],
+				["a refused dispatch cannot count", { read: read(mine), record: { ...ownRecord, dispatchRefused: true } }, unproven],
+				["an unknown own record does not count, even addressed", { read: read(mine), record: { ...ownRecord, state: "unknown" } }, unproven],
+				["an unknown competing claim cannot be credited or ignored", { read: read(c, mine), record: ownRecord, others: { [cId]: { ...cRecord, state: "unknown" } } }, unproven],
+				["a raw issue view does not attest completeness", { read: issue(mine), record: ownRecord }, unproven],
+				["explicit incomplete evidence", { read: { kind: "incomplete", issue: issue(mine) }, record: ownRecord }, unproven],
+				["even an attestation needs comment rows", { read: { kind: "complete-ordered", issue: { ...issue(), comments: null } }, record: ownRecord }, unproven],
+				["a duplicate address is not two comments", { read: read(mine, { ...later, url: mine.url }), record: ownRecord }, unproven],
+				["out of order is never silently sorted", { read: read(mine, c), record: ownRecord, others: { [cId]: cRecord } }, unproven],
+				["ties cannot arbitrate even in an attested page", { read: read({ ...c, createdAt: mine.createdAt }, mine), record: ownRecord,
+					others: { [cId]: cRecord } }, unproven],
+				["a tie anywhere, even between unrelated comments after ours, is unproved", { read: read(mine, release, { ...done, createdAt: release.createdAt }), record: ownRecord }, unproven],
+				["unusable time cannot prove the ten-minute rule", { read: read({ ...mine, createdAt: "unknown" }), record: ownRecord }, unproven],
+				["a rolled-over date cannot prove order", { read: read({ ...mine, createdAt: "2026-02-29T00:01:00Z" }), record: ownRecord }, unproven],
+			] as const;
+			const before = await bEntry(), start = started(), expected = { number, by, action: "take", holder, seen: [] };
+			const answers = JSON.parse(String(await writeResult("issue.comment", { expected, cases: cases.map(([, input]) => input) }, seed, "claim-race")));
+			assert.equal(answers.length, cases.length);
+			for (const [i, [name, , answer]] of cases.entries()) assert.deepEqual(answers[i], answer, name);
+			assert.equal(started(), start, "arbitration runs no gh commands");
+			assert.deepEqual(await bEntry(), before, "the committed ledger is unchanged outside fixture seeding");
+			step("a checked claim arbitrates only complete ordered evidence for its exact claim, with ordinary rivals ahead of defensive copies and no new rival from a later change");
+		}
+
+		{
 			// A checked finish's or close's deciding read (P4d4), in the writer's process: nothing in the engine calls it yet. Its
 			// own steps, where a run has any, are posted first by the real step runner of the task's call, so the ids the read
 			// looks for (`closingOwnOf`) are checked against those the runner recorded, not stand-ins as P4d3's tests use.
@@ -7933,21 +8272,19 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		if (previousGh === undefined) delete process.env.PI2_GH;
 		else process.env.PI2_GH = previousGh;
 	}
+	passed = true;
 } finally {
 	client.close();
 	await stop(engine);
 	// A `gh` the engine started a moment before it stopped outlives it, as the real one would, and writes its line to
 	// the stand-in's log as it ends: into the folder the exit removes, which failed once in CI with "directory not empty"
-	// (#707). So the test ends once every one has; those it held were killed as it went.
-	// None at all if the test failed before the first: then the failure is what it ends with.
-	const started = () => (existsSync(`${state}.started`) ? readFileSync(`${state}.started`, "utf8").trim().split("\n").map(Number).filter((pid) => pid > 0) : []);
-	const runs = (pid: number) => {
-		try {
-			process.kill(pid, 0);
-			return true;
-		} catch {
-			return false;
-		}
-	};
-	await until("every gh the engines started to have ended", () => started().every((pid) => !runs(pid)));
+	// (#707). So the test ends once every run has said it ended, by its own file: a process id may be another process's
+	// by then, and a wait on one once never ended (#1694, #1701). A run still held ends where it is; in a test that
+	// passed none should be, and one that was fails it.
+	writeFileSync(join(runs, "closing"), "");
+	const unfinished = () => [...runsIn(runs)].filter(([, how]) => how === undefined).map(([name]) => name);
+	await until("every gh the engines started to have ended", () => unfinished().length === 0).catch((error: Error) => {
+		throw new Error(`${error.message} (still running: ${unfinished().join(", ")})`);
+	});
+	if (passed) assert.deepEqual([...runsIn(runs)].filter(([, how]) => how === "closing").map(([name]) => name), [], "runs of gh still held when the test ended");
 }

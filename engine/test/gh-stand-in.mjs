@@ -10,10 +10,20 @@
 // - `fail: { kind: "unreachable" | "rate_limited" | "signed_out", match? }` makes every command (or those whose
 //   arguments contain `match`) fail as gh does then.
 // - `block: { match, when: "before" | "after" }` makes the first command whose arguments contain `match` stop before
-//   or after it changes anything, write its process id to `<state>.blocked`, and wait until it is killed or
-//   `<state>.release` appears. `block` may also be a list of them, each with a `name`, to hold several commands at once
-//   and let each go by itself: `<state>.blocked.<name>` and `<state>.release.<name>` (#928).
+//   or after it changes anything, say so in `<state>.blocked`, and wait until `<state>.release` appears. `block` may
+//   also be a list of them, each with a `name`, to hold several commands at once and let each go by itself:
+//   `<state>.blocked.<name>` and `<state>.release.<name>` (#928).
 // Every command is logged, one JSON line each, to `<state>.log`, with when it began and ended (`at`, `ended`).
+//
+// GH_STAND_IN_RUN, which the test's shim sets, names a file of this run's own, made for it alone and never used again
+// (#1701). `<state>.blocked` then holds that file's name, not a process id, which may be another process's by the time it
+// is read. Held, the run ends where it is, writing nothing more, as a kill would have ended it, once `<run>.abort`
+// appears, `closing` appears beside its file, or its file is gone with the test's folder: so a test ends a run without
+// signalling anything. However it ends, it says so last, in `<run>.ended`: "ended", "abort", "closing" or "signal".
+// Without GH_STAND_IN_RUN, `<state>.blocked` holds the process id, and a held run waits only for its release.
+// GH_STAND_IN_ABORT_KILLS=1, which only devices.ts's shim sets, makes a run ended by `<run>.abort` then end killed, by a
+// SIGKILL to itself alone once its `<run>.ended` is written, so that the engine sees its gh killed part way, as a read
+// lost part way is. It changes nothing else, and nothing without GH_STAND_IN_RUN.
 //
 // For measuring (#599), GH_STAND_IN_DELAY makes each command take as long as the real gh does: `400-900` waits a random
 // time in that many milliseconds, and `400-900+6.5` adds 6.5 ms for each kilobyte it prints, as a list with bodies and
@@ -21,11 +31,28 @@
 // A search with a qualifier it cannot read (`closed:` or `updated:` without a date it takes) fails as GitHub refuses it.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 const file = process.env.GH_STAND_IN_STATE;
 if (!file) {
 	console.error("GH_STAND_IN_STATE is not set");
 	process.exit(2);
+}
+const run = process.env.GH_STAND_IN_RUN || undefined;
+const abortKills = run !== undefined && process.env.GH_STAND_IN_ABORT_KILLS === "1";
+/** How this run ended, for `<run>.ended`. Only one that ended by itself logs its line, as a killed one never did. */
+let ending = "ended";
+/** Ends this run where it is, writing nothing more but its `<run>.ended`. */
+const quit = (why) => {
+	ending = why;
+	process.exit(137);
+};
+// The engine's own limit on a command stops it with SIGTERM: it ends then as a killed run, and says so.
+if (run !== undefined) {
+	process.on("SIGTERM", () => {
+		ending = "signal";
+		process.exit(143);
+	});
 }
 const args = process.argv.slice(2);
 const began = Date.now();
@@ -37,7 +64,21 @@ const wait = (bytes) => {
 	const [low, high, perKb] = [Number(delay[1]), Number(delay[2]), Number(delay[3] ?? 0)];
 	sleep(low + Math.random() * (high - low) + (perKb * bytes) / 1024);
 };
-process.on("exit", () => appendFileSync(`${file}.log`, `${JSON.stringify({ args, cwd: process.cwd(), at: began, ended: Date.now() })}\n`));
+process.on("exit", () => {
+	try {
+		if (ending === "ended") appendFileSync(`${file}.log`, `${JSON.stringify({ args, cwd: process.cwd(), at: began, ended: Date.now() })}\n`);
+	} finally {
+		// Last, and whole: once the test reads it, this run writes nothing more. With the test's folder gone, there is nowhere to say it.
+		if (run !== undefined) {
+			try {
+				writeFileSync(`${run}.ending`, ending);
+				renameSync(`${run}.ending`, `${run}.ended`);
+			} catch {}
+			// This process, still running, and no other: never an id read from anywhere.
+			if (abortKills && ending === "abort") process.kill(process.pid, "SIGKILL");
+		}
+	}
+});
 const lock = `${file}.lock`;
 function withState(change) {
 	for (let tries = 0; ; tries++) {
@@ -96,12 +137,23 @@ if (state0.fail && (!state0.fail.match || line.includes(state0.fail.match))) {
 }
 
 const block = [state0.block ?? []].flat().find((one) => line.includes(one.match));
-function hold() {
+// It waits without holding the thread, so that the engine's SIGTERM ends it while it is held, before it writes, as it did
+// before it handled the signal.
+async function hold() {
 	const named = block.name === undefined ? "" : `.${block.name}`;
-	writeFileSync(`${file}.blocked${named}`, String(process.pid));
-	while (!existsSync(`${file}.release${named}`)) sleep(20);
+	if (run === undefined) writeFileSync(`${file}.blocked${named}`, String(process.pid));
+	else {
+		// Whole or not at all, so that the test never reads half a name.
+		writeFileSync(`${run}.blocked`, basename(run));
+		renameSync(`${run}.blocked`, `${file}.blocked${named}`);
+	}
+	while (!existsSync(`${file}.release${named}`)) {
+		if (run !== undefined && existsSync(`${run}.abort`)) quit("abort");
+		if (run !== undefined && (!existsSync(run) || existsSync(join(dirname(run), "closing")))) quit("closing");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
 }
-if (block?.when === "before") hold();
+if (block?.when === "before") await hold();
 
 // ---- Shapes
 
@@ -173,8 +225,8 @@ function comment(repo, item, kind) {
 function checkLabels(repo, names) {
 	for (const name of names) if (!repo.labels.some((label) => label.name === name)) fail(`could not add label: '${name}' not found`);
 }
-function done(output) {
-	if (block?.when === "after") hold();
+async function done(output) {
+	if (block?.when === "after") await hold();
 	wait(0);
 	if (output !== undefined) process.stdout.write(`${output}\n`);
 	process.exit(0);
@@ -204,7 +256,7 @@ switch (key) {
 			repo.labels.push({ name: positional[0], color: flags.color ?? "", description: flags.description ?? "" });
 			return true;
 		}) === false) fail(`label with name "${positional[0]}" already exists; use \`--force\` to update its color and description`);
-		done();
+		await done();
 		break;
 	case "issue list":
 		printJson(newest(filterState(repoIn(peek()).issues, "issue")).map((issue) => pick(issue, flags.json)));
@@ -227,12 +279,12 @@ switch (key) {
 			repo.issues.push(issue);
 			return issue.url;
 		});
-		done(url);
+		await done(url);
 		break;
 	}
 	case "issue comment":
 	case "pr comment":
-		done(withState((state) => {
+		await done(withState((state) => {
 			const repo = repoIn(state);
 			return comment(repo, find(repo, positional[0], group === "pr" ? "pr" : "issue"), group);
 		}));
@@ -250,7 +302,7 @@ switch (key) {
 			if (flags.body !== undefined) issue.body = flags.body;
 			issue.updatedAt = now();
 		});
-		done(`${urlOf(repoName, "issues", positional[0])}`);
+		await done(`${urlOf(repoName, "issues", positional[0])}`);
 		break;
 	case "issue close":
 		withState((state) => {
@@ -260,7 +312,7 @@ switch (key) {
 			issue.closedAt = now();
 			issue.updatedAt = now();
 		});
-		done();
+		await done();
 		break;
 	case "issue reopen":
 		withState((state) => {
@@ -270,7 +322,7 @@ switch (key) {
 			issue.closedAt = null;
 			issue.updatedAt = now();
 		});
-		done();
+		await done();
 		break;
 	case "pr list":
 		printJson(newest(filterState(repoIn(peek()).pulls, "pr")).map((pull) => pick(pull, flags.json)));
@@ -298,7 +350,7 @@ switch (key) {
 			repo.pulls.push(pull);
 			return pull.url;
 		});
-		done(url);
+		await done(url);
 		break;
 	}
 	case "pr edit":
@@ -308,7 +360,7 @@ switch (key) {
 			if (flags.body !== undefined) pull.body = flags.body;
 			pull.updatedAt = now();
 		});
-		done(`${urlOf(repoName, "pull", positional[0])}`);
+		await done(`${urlOf(repoName, "pull", positional[0])}`);
 		break;
 	case "pr merge":
 		withState((state) => {
@@ -326,7 +378,7 @@ switch (key) {
 				if (issue && issue.state === "OPEN") Object.assign(issue, { state: "CLOSED", stateReason: "COMPLETED", closedAt: now(), updatedAt: now() });
 			}
 		});
-		done();
+		await done();
 		break;
 	case "pr diff": {
 		const bytes = Buffer.from(peek().repos[repoName]?.diff ?? `diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n`);

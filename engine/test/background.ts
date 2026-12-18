@@ -9,7 +9,9 @@ import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rea
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { backgroundMarker, backgroundMarkerDetails, commandLine, elapsed, MAX_WAIT_SECONDS } from "../src/background.ts";
+import { BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
+import { backgroundForSubChat, backgroundMarker, backgroundMarkerDetails, commandLine, elapsed, MAX_WAIT_SECONDS, received, waitToRead } from "../src/background.ts";
+import { messageSent } from "../src/heed.ts";
 import { aProject, EngineClient, exited, PATIENT_MS, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // Commits made here use a fixed identity and none of the person's own git settings.
@@ -249,6 +251,127 @@ const logs = (text: string) => until(`engine.log to say: ${text}`, () => logged(
 let passed = false;
 let engine: ChildProcess = boot();
 try {
+	// ---- A read's wait, while it looks for a message from the person (#1692)
+	// The read's call looks for a message waiting first (heed.ts), and only then adds its waiter. Here that look is held open
+	// by the test, through the reader the call is given, so that output and the end come in that very moment, when nothing
+	// is listening for them yet: an ordinary read must then end at once, not run on to its wait's end, and one with
+	// `untilEnd` must still wait through output, for the end alone. "At once" is with no clock: by the next turn of the event
+	// loop, after everything the gate's opening set off has run.
+	{
+		type Kept = Parameters<typeof waitToRead>[0];
+		const aCommand = (read: string): Kept => ({ id: "bg-1", conversationId: 1, command: "noisy", cwd: scratch, startedAt: Date.now(), output: read, total: read.length, read: read.length, settled: Promise.resolve(), waiters: new Set() });
+		/** The reader a read's call is given, whose look for a message finds none once the test opens it. */
+		const gated = (callId = "call-1") => {
+			let open = () => {};
+			let looked = 0;
+			const gate = new Promise<void>((resolve) => (open = resolve));
+			const snapshot = async () => {
+				looked += 1;
+				await gate;
+				return { items: [] };
+			};
+			return { api: { conversationId: 1_692, callId, snapshot } as unknown as Parameters<typeof waitToRead>[3], open, looks: () => looked };
+		};
+		const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+		/** Whether `pending` has settled by the next turn of the event loop. */
+		const settled = async (pending: Promise<unknown>) => {
+			let done = false;
+			void pending.then(
+				() => (done = true),
+				() => (done = true),
+			);
+			await turn();
+			return done;
+		};
+		/** Runs `check` with a context of its own, cancelled after it whatever happens, so that no wait outlives it. */
+		const withWait = async (check: (context: Context) => Promise<void>) => {
+			const { context, cancel } = withCancel(BACKGROUND_CONTEXT);
+			try {
+				await check(context);
+			} finally {
+				cancel();
+			}
+		};
+
+		for (const arrives of ["output", "end"] as const) {
+			await withWait(async (context) => {
+				const command = aCommand("old\n");
+				const { api, open, looks } = gated();
+				const reading = waitToRead(command, false, MAX_WAIT_SECONDS, api, context);
+				await turn();
+				assert.ok(looks() === 1 && command.waiters.size === 0, "it looks for a message first, with nothing listening yet");
+				if (arrives === "output") received(command, "new\n");
+				// As `end` in follow sets it; the waiters it wakes then are none.
+				else command.ended = { at: Date.now(), how: "finished", failed: false };
+				open();
+				assert.equal(await settled(reading), true, `${arrives} that came while it looked ends an ordinary read's wait at once`);
+				assert.equal(await reading, false, "not as a message would");
+				assert.ok(command.waiters.size === 0 && command.read === 4, "it leaves no waiter, and reads nothing itself");
+			});
+		}
+		// Nothing came: it waits, and the person's message ends it.
+		await withWait(async (context) => {
+			const command = aCommand("");
+			const { api, open } = gated();
+			const reading = waitToRead(command, false, MAX_WAIT_SECONDS, api, context);
+			open();
+			assert.equal(await settled(reading), false, "with nothing new, it waits");
+			assert.equal(command.waiters.size, 1);
+			messageSent(api.conversationId as unknown as number);
+			assert.equal(await reading, true, "the person's message ends it, as it did");
+			assert.equal(command.waiters.size, 0);
+		});
+		// With `untilEnd`, output that came while it looked does not end it, and the end does.
+		await withWait(async (context) => {
+			const command = aCommand("old\n");
+			const { api, open } = gated();
+			const reading = waitToRead(command, true, MAX_WAIT_SECONDS, api, context);
+			await turn();
+			received(command, "new\n");
+			open();
+			assert.equal(await settled(reading), false, "output does not end a read with untilEnd");
+			received(command, "newer\n");
+			assert.equal(await settled(reading), false, "nor output that comes once it waits");
+			// As `end` in follow does: `ended` set, then every waiter woken.
+			command.ended = { at: Date.now(), how: "finished", failed: false };
+			for (const waiter of [...command.waiters]) waiter();
+			assert.equal(await reading, false, "its end does");
+		});
+		await withWait(async (context) => {
+			const command = aCommand("");
+			const { api, open } = gated();
+			const reading = waitToRead(command, true, MAX_WAIT_SECONDS, api, context);
+			await turn();
+			command.ended = { at: Date.now(), how: "finished", failed: false };
+			open();
+			assert.equal(await settled(reading), true, "an end that came while it looked ends a read with untilEnd at once");
+			assert.equal(await reading, false);
+		});
+		// Stopping the run ends the wait, which rejects, and leaves what is unread unread.
+		{
+			const command = aCommand("");
+			const { api, open } = gated();
+			const { context, cancel } = withCancel(BACKGROUND_CONTEXT);
+			const reading = waitToRead(command, false, MAX_WAIT_SECONDS, api, context);
+			open();
+			assert.equal(await settled(reading), false);
+			cancel();
+			await assert.rejects(reading);
+			assert.ok(command.waiters.size === 0 && command.read === 0, "the stopped wait leaves no waiter and reads nothing");
+		}
+		// A read a code mode script made does not look for a message, and none ends it: it waits as part of the script.
+		await withWait(async (context) => {
+			const command = aCommand("");
+			const { api, looks } = gated("script-1/call-1");
+			const reading = waitToRead(command, false, MAX_WAIT_SECONDS, api, context);
+			messageSent(api.conversationId as unknown as number);
+			assert.ok((await settled(reading)) === false && looks() === 0, "a message does not end a code mode script's read");
+			received(command, "new\n");
+			assert.equal(await reading, false, "its output does");
+		});
+		step("a read's wait ends at once for output or an end that came while it looked for a message, and with untilEnd for the end alone");
+	}
+
 	let client = await Client.attach(engine);
 	// The agents are a project's, one for each folder they work in, as every agent's conversation is a project's (#718).
 	const projects = new Map<string, string>();
@@ -545,6 +668,142 @@ try {
 		await assert.rejects(client.call("background.output", { id: "bg-9999" }), /no longer has this command's output/);
 		await assert.rejects(client.call("background.output", {}), /no longer has this command's output/);
 		step("the person can read a command's output from any point, waiting for more, without changing what the agent has read");
+	}
+
+	// ---- A read that waits for the end alone, however often the command prints (#1690)
+	{
+		const offered = backgroundForSubChat({ name: "background" } as never) as unknown as { description: string; parameters: { properties: Record<string, { type?: string }> } };
+		assert.equal(offered.parameters.properties.untilEnd?.type, "boolean", "a sub-chat, which cannot use wake, is offered untilEnd");
+		assert.match(offered.description, /With `untilEnd: true` and a `wait` above 0, it does not return for output/);
+		const q = await open(worker);
+		const state = () => client.conversations.get(q)?.state;
+		const waitingOn = (bg: string) => client.until(`the read's wait on ${bg}`, () => state()?.busy === true && state()?.messageWaits?.ends?.includes(`the wait for ${bg}`));
+		/** A command that prints a numbered line ten times a second until `gate` is made, then a last line, and exits with `code`. */
+		const noisy = (gate: string, code: number) => `i=0; while [ ! -e '${gate}' ]; do echo "tick $i"; i=$((i+1)); sleep 0.1; done; echo finale; exit ${code}`;
+		const ticks = (text: string) => [...text.matchAll(/^tick (\d+)$/gm)].map((found) => Number(found[1]));
+		/** Once the person's view of `bg` has more than `total` characters: output the agent has not read is waiting. */
+		const grown = async (bg: string, total: number): Promise<number> => {
+			for (const deadline = Date.now() + PATIENT_MS; ; ) {
+				const shown = await client.call("background.output", { id: bg, from: total, wait: 5 });
+				if (shown.total > total) return shown.total;
+				assert.ok(shown.running && Date.now() < deadline, `${bg} printed more: ${JSON.stringify(shown)}`);
+			}
+		};
+
+		// Output already waiting, and more coming while the read waits: only the end returns it, a failed one, with all it
+		// had not read, oldest first, and the end's own status.
+		const endGate = join(scratch, "gate-until-end");
+		const first = await client.start(q, noisy(endGate, 3));
+		const shownAtStart = ticks(first.result.text).map((n) => `tick ${n}\n`).join("").length;
+		await grown(first.bg, shownAtStart);
+		const reading = client.background(q, { action: "read", id: first.bg, wait: MAX_WAIT_SECONDS, untilEnd: true });
+		await waitingOn(first.bg);
+		// It prints on while the read waits, and the read goes on waiting: the command cannot end before the gate is made.
+		await grown(first.bg, (await client.call("background.output", { id: first.bg })).total);
+		assert.ok(state()?.busy === true && state()?.messageWaits?.ends?.includes(`the wait for ${first.bg}`), "output does not end the wait");
+		writeFileSync(endGate, "");
+		const ended = await answered("the read to return once the command ends", reading);
+		assert.equal(ended.isError, false);
+		assert.deepEqual({ ...ended.details, command: "" }, { action: "read", id: first.bg, command: "", status: "ended" });
+		assert.match(ended.text, new RegExp(`^${first.bg} \\(\`i=0; .*\`\\): exited with code 3 after \\d+ (?:seconds?|minutes?)\\.\\ntick \\d+\\n`), ended.text.slice(0, 300));
+		assert.doesNotMatch(ended.text, /did not end within|stopped waiting|were not kept/);
+		let all = first.result.text + ended.text;
+		for (let more = ended.text; /more: read again for them\.\]$/.test(more); all += more) more = (await client.background(q, { action: "read", id: first.bg })).text;
+		const numbers = ticks(all);
+		assert.ok(numbers.length > 0 && numbers.every((n, at) => n === at), `every line it printed, once and in order: ${numbers.join(" ")}`);
+		assert.ok(all.endsWith("finale\n"), all.slice(-80));
+		// Over already, it does not wait at all; a wait above the most is lowered and said, as for any read.
+		const over = await client.background(q, { action: "read", id: first.bg, wait: 600, untilEnd: true });
+		assert.match(over.text, new RegExp(`^${first.bg} \\(.*\\): exited with code 3 after .*\\.\\n\\[The wait was lowered to ${MAX_WAIT_SECONDS} seconds, the most a read waits: a longer pause costs more than reading again\\.\\]\\nNothing new since you last read it\\.$`), over.text);
+		step("a read with untilEnd waits through output already waiting and output that comes, returns when the command ends, with all it had not read in order and how it ended");
+
+		// Its wait running out, it gives what there is and says the command is still running.
+		const stillGate = join(scratch, "gate-until-end-never");
+		const second = await client.start(q, noisy(stillGate, 0));
+		await grown(second.bg, ticks(second.result.text).map((n) => `tick ${n}\n`).join("").length);
+		const asked = Date.now();
+		const timedOut = await client.background(q, { action: "read", id: second.bg, wait: 1, untilEnd: true });
+		assert.ok(Date.now() - asked >= 900, "it waited as long as it was asked, output or not");
+		assert.match(
+			timedOut.text,
+			new RegExp(`^${second.bg} \\(.*\\): running for .*\\.\\n\\[It did not end within the 1 second this read waited, and is still running: read it again with wait and untilEnd to carry on waiting\\.\\]\\n(?:tick \\d+\\n)+`),
+			timedOut.text,
+		);
+		assert.equal(timedOut.details.status, "running");
+		step("a read with untilEnd whose wait runs out gives what it had not read and says the command is still running");
+
+		// The person's message ends the wait, with the output waiting given and the command left running.
+		const toldBefore = (await client.call("background.output", { id: second.bg })).total;
+		const messaged = client.background(q, { action: "read", id: second.bg, wait: MAX_WAIT_SECONDS, untilEnd: true });
+		await waitingOn(second.bg);
+		await grown(second.bg, toldBefore);
+		await client.call("submit", { id: q, text: "a word while you wait", mode: "steer" });
+		const letGo = await answered("the read to give way to the message", messaged);
+		assert.equal(letGo.details?.waitEnded, true, JSON.stringify(letGo.details));
+		assert.match(
+			letGo.text,
+			new RegExp(`^${second.bg} \\(.*\\): running for .*\\.\\n\\[The person sent you a message, so this read stopped waiting; their message follows\\. ${second.bg} is still running: read it again with wait and untilEnd to carry on waiting\\.\\]\\n(?:tick \\d+\\n)+`),
+			letGo.text,
+		);
+		await client.until("the message answered", () => state()?.busy === false && client.items(q, "assistant").at(-1)?.text?.includes("a word while you wait"));
+		assert.ok(client.running().some((each) => each.id === second.bg), "the command is not stopped");
+		// One already waiting when the read comes to wait ends it at once: a command in the same answer holds the message.
+		const holdGate = join(scratch, "gate-until-end-held");
+		const holding = join(scratch, "until-end-held-started");
+		const calls = [
+			{ name: "bash", arguments: { command: `touch '${holding}'; while [ ! -e '${holdGate}' ]; do sleep 0.1; done; echo held-done`, timeout: 600 } },
+			{ name: "background", arguments: { action: "read", id: second.bg, wait: MAX_WAIT_SECONDS, untilEnd: true } },
+		];
+		const toolsBefore = client.items(q, "tool").length;
+		await client.call("submit", { id: q, text: `/tools ${JSON.stringify(calls)}` });
+		await until("the command in the same answer to start", () => existsSync(holding));
+		await client.call("submit", { id: q, text: "a word before you wait", mode: "steer" });
+		await client.until("the message held by the command", () => state()?.queued?.length === 1);
+		writeFileSync(holdGate, "");
+		await client.until("the message answered", () => state()?.busy === false && client.items(q, "assistant").at(-1)?.text?.includes("a word before you wait"));
+		const [heldCommand, heldRead] = client.items(q, "tool").slice(toolsBefore);
+		assert.match(heldCommand!.text, /held-done/);
+		assert.equal(heldRead!.details?.waitEnded, true, JSON.stringify(heldRead));
+		assert.match(heldRead!.text, new RegExp(`stopped waiting; their message follows\\. ${second.bg} is still running: read it again with wait and untilEnd`));
+		step("a read with untilEnd gives way to the person's message, sent while it waits or already waiting, and leaves the command running");
+
+		// Stopping the run ends the wait, and only the wait.
+		const runsBefore = client.items(q, "tool").length;
+		await client.call("submit", { id: q, text: `/tool background ${JSON.stringify({ action: "read", id: second.bg, wait: MAX_WAIT_SECONDS, untilEnd: true })}` });
+		await waitingOn(second.bg);
+		await client.call("abort", { id: q });
+		await client.until("the run stopped", () => state()?.busy === false);
+		for (const item of client.items(q, "tool").slice(runsBefore)) assert.doesNotMatch(item.text ?? "", /did not end within/, "the stop ended the wait, not its running out");
+		const after = await client.call("background.output", { id: second.bg });
+		assert.ok(after.running && client.running().some((each) => each.id === second.bg), "the command is not stopped with the run");
+		await grown(second.bg, after.total);
+		step("stopping the run ends a read with untilEnd and leaves the command running");
+
+		// What it is not for is refused, and nothing is read, waited for or stopped.
+		const refusals: [Record<string, unknown>, RegExp][] = [
+			[{ action: "read", id: second.bg, untilEnd: true }, /^`untilEnd` needs a `wait` above 0/],
+			[{ action: "read", id: second.bg, wait: 0, untilEnd: true }, /^`untilEnd` needs a `wait` above 0/],
+			[{ action: "read", id: second.bg, wait: 5, tail: 3, untilEnd: true }, /^`untilEnd` waits for what the command has not printed yet, and `tail` looks again/],
+			[{ action: "read", id: second.bg, wait: -1, untilEnd: true }, /^`wait` must be a number of seconds, 0 or more\.$/],
+			[{ action: "stop", id: second.bg, wait: 5, untilEnd: true }, /^`untilEnd` is only for read/],
+			[{ action: "wake", id: second.bg, wait: 5, untilEnd: true }, /^`untilEnd` is only for read/],
+			[{ action: "list", untilEnd: true }, /^`untilEnd` is only for read/],
+		];
+		// The last line the agent was given: every read since started where the one before it ended, and the one the run's
+		// stop ended gave nothing.
+		const lastGiven = Math.max(...[second.result.text, timedOut.text, letGo.text, heldRead!.text].flatMap((given) => ticks(given as string)));
+		for (const [args, said] of refusals) {
+			const refused = await client.background(q, args);
+			assert.equal(refused.isError, true, JSON.stringify(args));
+			assert.match(refused.text, said, `${JSON.stringify(args)}: ${refused.text}`);
+		}
+		assert.ok(client.running().some((each) => each.id === second.bg), "a refused stop stopped nothing");
+		const plainTail = await client.background(q, { action: "read", id: second.bg, tail: 1, untilEnd: false });
+		assert.match(plainTail.text, /: running for .*\. Its last line:\ntick \d+$/, "untilEnd: false is a read as before");
+		const rest = await client.background(q, { action: "read", id: second.bg });
+		assert.equal(ticks(rest.text)[0], lastGiven + 1, `what was waiting is still unread after the stopped wait, the refusals and the tail: ${rest.text.slice(0, 200)}`);
+		await client.background(q, { action: "stop", id: second.bg });
+		step("untilEnd without a wait above 0, with tail, or for anything but read is refused, and changes nothing");
 	}
 
 	// ---- Approvals and command rules
