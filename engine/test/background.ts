@@ -9,7 +9,9 @@ import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rea
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { backgroundForSubChat, backgroundMarker, backgroundMarkerDetails, commandLine, elapsed, MAX_WAIT_SECONDS } from "../src/background.ts";
+import { BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
+import { backgroundForSubChat, backgroundMarker, backgroundMarkerDetails, commandLine, elapsed, MAX_WAIT_SECONDS, received, waitToRead } from "../src/background.ts";
+import { messageSent } from "../src/heed.ts";
 import { aProject, EngineClient, exited, PATIENT_MS, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // Commits made here use a fixed identity and none of the person's own git settings.
@@ -249,6 +251,127 @@ const logs = (text: string) => until(`engine.log to say: ${text}`, () => logged(
 let passed = false;
 let engine: ChildProcess = boot();
 try {
+	// ---- A read's wait, while it looks for a message from the person (#1692)
+	// The read's call looks for a message waiting first (heed.ts), and only then adds its waiter. Here that look is held open
+	// by the test, through the reader the call is given, so that output and the end come in that very moment, when nothing
+	// is listening for them yet: an ordinary read must then end at once, not run on to its wait's end, and one with
+	// `untilEnd` must still wait through output, for the end alone. "At once" is with no clock: by the next turn of the event
+	// loop, after everything the gate's opening set off has run.
+	{
+		type Kept = Parameters<typeof waitToRead>[0];
+		const aCommand = (read: string): Kept => ({ id: "bg-1", conversationId: 1, command: "noisy", cwd: scratch, startedAt: Date.now(), output: read, total: read.length, read: read.length, settled: Promise.resolve(), waiters: new Set() });
+		/** The reader a read's call is given, whose look for a message finds none once the test opens it. */
+		const gated = (callId = "call-1") => {
+			let open = () => {};
+			let looked = 0;
+			const gate = new Promise<void>((resolve) => (open = resolve));
+			const snapshot = async () => {
+				looked += 1;
+				await gate;
+				return { items: [] };
+			};
+			return { api: { conversationId: 1_692, callId, snapshot } as unknown as Parameters<typeof waitToRead>[3], open, looks: () => looked };
+		};
+		const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+		/** Whether `pending` has settled by the next turn of the event loop. */
+		const settled = async (pending: Promise<unknown>) => {
+			let done = false;
+			void pending.then(
+				() => (done = true),
+				() => (done = true),
+			);
+			await turn();
+			return done;
+		};
+		/** Runs `check` with a context of its own, cancelled after it whatever happens, so that no wait outlives it. */
+		const withWait = async (check: (context: Context) => Promise<void>) => {
+			const { context, cancel } = withCancel(BACKGROUND_CONTEXT);
+			try {
+				await check(context);
+			} finally {
+				cancel();
+			}
+		};
+
+		for (const arrives of ["output", "end"] as const) {
+			await withWait(async (context) => {
+				const command = aCommand("old\n");
+				const { api, open, looks } = gated();
+				const reading = waitToRead(command, false, MAX_WAIT_SECONDS, api, context);
+				await turn();
+				assert.ok(looks() === 1 && command.waiters.size === 0, "it looks for a message first, with nothing listening yet");
+				if (arrives === "output") received(command, "new\n");
+				// As `end` in follow sets it; the waiters it wakes then are none.
+				else command.ended = { at: Date.now(), how: "finished", failed: false };
+				open();
+				assert.equal(await settled(reading), true, `${arrives} that came while it looked ends an ordinary read's wait at once`);
+				assert.equal(await reading, false, "not as a message would");
+				assert.ok(command.waiters.size === 0 && command.read === 4, "it leaves no waiter, and reads nothing itself");
+			});
+		}
+		// Nothing came: it waits, and the person's message ends it.
+		await withWait(async (context) => {
+			const command = aCommand("");
+			const { api, open } = gated();
+			const reading = waitToRead(command, false, MAX_WAIT_SECONDS, api, context);
+			open();
+			assert.equal(await settled(reading), false, "with nothing new, it waits");
+			assert.equal(command.waiters.size, 1);
+			messageSent(api.conversationId as unknown as number);
+			assert.equal(await reading, true, "the person's message ends it, as it did");
+			assert.equal(command.waiters.size, 0);
+		});
+		// With `untilEnd`, output that came while it looked does not end it, and the end does.
+		await withWait(async (context) => {
+			const command = aCommand("old\n");
+			const { api, open } = gated();
+			const reading = waitToRead(command, true, MAX_WAIT_SECONDS, api, context);
+			await turn();
+			received(command, "new\n");
+			open();
+			assert.equal(await settled(reading), false, "output does not end a read with untilEnd");
+			received(command, "newer\n");
+			assert.equal(await settled(reading), false, "nor output that comes once it waits");
+			// As `end` in follow does: `ended` set, then every waiter woken.
+			command.ended = { at: Date.now(), how: "finished", failed: false };
+			for (const waiter of [...command.waiters]) waiter();
+			assert.equal(await reading, false, "its end does");
+		});
+		await withWait(async (context) => {
+			const command = aCommand("");
+			const { api, open } = gated();
+			const reading = waitToRead(command, true, MAX_WAIT_SECONDS, api, context);
+			await turn();
+			command.ended = { at: Date.now(), how: "finished", failed: false };
+			open();
+			assert.equal(await settled(reading), true, "an end that came while it looked ends a read with untilEnd at once");
+			assert.equal(await reading, false);
+		});
+		// Stopping the run ends the wait, which rejects, and leaves what is unread unread.
+		{
+			const command = aCommand("");
+			const { api, open } = gated();
+			const { context, cancel } = withCancel(BACKGROUND_CONTEXT);
+			const reading = waitToRead(command, false, MAX_WAIT_SECONDS, api, context);
+			open();
+			assert.equal(await settled(reading), false);
+			cancel();
+			await assert.rejects(reading);
+			assert.ok(command.waiters.size === 0 && command.read === 0, "the stopped wait leaves no waiter and reads nothing");
+		}
+		// A read a code mode script made does not look for a message, and none ends it: it waits as part of the script.
+		await withWait(async (context) => {
+			const command = aCommand("");
+			const { api, looks } = gated("script-1/call-1");
+			const reading = waitToRead(command, false, MAX_WAIT_SECONDS, api, context);
+			messageSent(api.conversationId as unknown as number);
+			assert.ok((await settled(reading)) === false && looks() === 0, "a message does not end a code mode script's read");
+			received(command, "new\n");
+			assert.equal(await reading, false, "its output does");
+		});
+		step("a read's wait ends at once for output or an end that came while it looked for a message, and with untilEnd for the end alone");
+	}
+
 	let client = await Client.attach(engine);
 	// The agents are a project's, one for each folder they work in, as every agent's conversation is a project's (#718).
 	const projects = new Map<string, string>();
