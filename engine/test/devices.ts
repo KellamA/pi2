@@ -4150,10 +4150,20 @@ test.write(JSON.stringify({ standIn: { pid: process.pid, ppid: process.ppid, tok
 const control = connect(${JSON.stringify(controlPath)});
 control.on("error", () => {});
 control.write(token + "\\n");
-// Told to crash, it stops at once as a crash does, killed: the signal goes from this process to itself alone, so the
-// engine sees its pi² Remote stop by itself, unasked, as it did when the test signalled it by its number.
-control.setEncoding("utf8").on("data", (said) => {
-	if (said.includes("crash")) process.kill(process.pid, "SIGKILL");
+// Told to crash, in a line of that word alone, it stops at once as a crash does, killed: the signal goes from this
+// process to itself alone, so the engine sees its pi² Remote stop by itself, unasked, as it did when the test signalled
+// it by its number. A line may come in pieces, so it is gathered to its newline; anything else, or more than a short
+// line, ends the control line and leaves the stand-in running.
+let heard = "";
+control.setEncoding("utf8").on("data", (chunk) => {
+	heard += chunk;
+	const newline = heard.indexOf("\\n");
+	if (newline === -1) {
+		if (heard.length > 64) control.destroy();
+		return;
+	}
+	if (heard.slice(0, newline) === "crash") process.kill(process.pid, "SIGKILL");
+	control.destroy();
 });
 engine.pipe(test);
 test.pipe(engine);
@@ -4933,11 +4943,8 @@ fi
 if [ -f '${ghState}.stdout' ]; then cat '${ghState}.stdout'; exit 0; fi
 # A file of this run's own (#1701): a held run says its name, not a process id, and is ended through it.
 run=$(mktemp '${ghRuns}/gh.XXXXXXXX') || exit 75
-GH_STAND_IN_STATE='${ghState}' GH_STAND_IN_RUN="$run" '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
-code=$?
-# Told to end where it was held, it ends as the kill it stands in for: killed, a signal from this shell to itself alone.
-if [ "$(cat "$run.ended" 2>/dev/null)" = abort ]; then kill -KILL $$; fi
-exit $code
+# Told to end where it was held, it ends as the kill it stands in for: killed, by itself alone (GH_STAND_IN_ABORT_KILLS).
+GH_STAND_IN_STATE='${ghState}' GH_STAND_IN_RUN="$run" GH_STAND_IN_ABORT_KILLS=1 exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
 `,
 	{ mode: 0o755 },
 );
