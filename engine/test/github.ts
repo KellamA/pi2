@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -32,24 +32,42 @@ import { deviceRequestRefusal } from "../src/remote.ts";
 import { Needs, type NeedsDoc } from "../src/needs.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
-const ghFolder = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
+// The stand-in's folder, inside one of its own, so that the exit can take it away whole before removing it (#707, #1701).
+const ghRoot = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
+const ghFolder = join(ghRoot, "gh");
 const folder = realpathSync(mkdtempSync(join(tmpdir(), "pi2-github-repo-")));
 const service = testKeychain(`dev.pi2.credentials.test-github-${process.pid}`);
-const state = join(ghFolder, "state.json");
-const shim = join(ghFolder, "gh");
-// Each says its process id first, which `exec` keeps, so that the test can wait for the last of them to end (#707).
-const mergeGate = join(ghFolder, "merge-check");
-const finishGate = join(ghFolder, "finish-check");
-const finishRestartGate = join(ghFolder, "finish-restart-check");
-const reviewGate = join(ghFolder, "review-standing");
-writeFileSync(shim, `#!/bin/sh
-echo $$ >> '${state}.started'
-if [ -f '${state}.capture-argv' ]; then printf '%s\\0' "$PWD" "$@" > '${state}.argv.'$$; fi
+/**
+ * A stand-in gh in `dir`, for `PI2_GH`: a shell script that names the stand-in's state file and holds at the gates the
+ * checks below open. Each run has a file of its own in `runs`, made by `mktemp` and never used again (#1701): `.started`
+ * lists its name, the stand-in ends it where it is held on `<run>.abort` or `runs/closing`, and it says it has ended in
+ * `<run>.ended` (gh-stand-in.mjs). No process id is kept: the system gives a process id to another process once its own
+ * has ended, and a test that waited on one, or signalled it, could wait on or kill that other process (#1694).
+ */
+function standInGh(dir: string) {
+	const state = join(dir, "state.json"), runs = join(dir, "runs"), shim = join(dir, "gh");
+	const mergeGate = join(dir, "merge-check"), finishGate = join(dir, "finish-check"), finishRestartGate = join(dir, "finish-restart-check"), reviewGate = join(dir, "review-standing");
+	mkdirSync(runs, { recursive: true });
+	writeFileSync(shim, `#!/bin/sh
+[ -e '${runs}/closing' ] && exit 75
+run=$(mktemp '${runs}/gh.XXXXXXXX') || exit 75
+id=\${run##*/}
+quit() { { echo "$1" > "$run.ending" && mv "$run.ending" "$run.ended"; } 2>/dev/null; exit 137; }
+trap 'quit signal' TERM
+# Waits while the gate is shut. Told to end meanwhile, or with the test's folder gone, the run ends there, writing nothing more.
+shut() {
+    while [ -d "$1" ] && [ ! -f "$1/go" ]; do
+        if [ -e "$run.abort" ]; then quit abort; fi
+        if [ ! -e "$run" ] || [ -e '${runs}/closing' ]; then quit closing; fi
+        sleep 0.05
+    done
+}
+echo "$id" >> '${state}.started'
+if [ -f '${state}.capture-argv' ]; then printf '%s\\0' "$PWD" "$@" > '${state}.argv.'"$id"; fi
 if [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 2 ] && [ -d '${mergeGate}' ]; then
     # The first view precedes requireSwitch; the second precedes the write intent.
     if mkdir '${mergeGate}/first' 2>/dev/null; then :
-    elif mkdir '${mergeGate}/second' 2>/dev/null; then
-        while [ -d '${mergeGate}' ] && [ ! -f '${mergeGate}/go' ]; do sleep 0.05; done
+    elif mkdir '${mergeGate}/second' 2>/dev/null; then shut '${mergeGate}'
     fi
 fi
 if [ "$1" = issue ] && [ "$2" = view ]; then
@@ -58,17 +76,44 @@ if [ "$1" = issue ] && [ "$2" = view ]; then
         # Hold the backend's read after work has checked the switch and before its first intent.
         if mkdir "$gate/first" 2>/dev/null; then :
         elif mkdir "$gate/second" 2>/dev/null; then
-            if [ "$gate" = '${finishRestartGate}' ]; then echo $$ > '${state}.blocked'; fi
-            while [ -d "$gate" ] && [ ! -f "$gate/go" ]; do sleep 0.05; done
+            if [ "$gate" = '${finishRestartGate}' ]; then printf '%s' "$id" > "$run.blocked" && mv "$run.blocked" '${state}.blocked'; fi
+            shut "$gate"
         fi
     done
 fi
 if [ "$1" = pr ] && [ "$2" = view ] && [ -f '${reviewGate}/number' ] && [ "$3" = "$(cat '${reviewGate}/number')" ]; then
     touch '${reviewGate}/reading'
-    while [ -d '${reviewGate}' ] && [ ! -f '${reviewGate}/go' ]; do sleep 0.05; done
+    shut '${reviewGate}'
 fi
-GH_STAND_IN_STATE='${state}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
+GH_STAND_IN_STATE='${state}' GH_STAND_IN_RUN="$run" exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
 `, { mode: 0o755 });
+	return { state, runs, shim, mergeGate, finishGate, finishRestartGate, reviewGate };
+}
+const { state, runs, shim, mergeGate, finishGate, finishRestartGate, reviewGate } = standInGh(ghFolder);
+/** A run's name, as the shim's `mktemp` makes it. */
+const RUN = /^gh\.[A-Za-z0-9]{8}$/;
+/** The run a stand-in says it holds in `blocked`, refused unless it is a run's name: never a process id (#1701). */
+function heldRun(blocked: string): string {
+	const id = readFileSync(blocked, "utf8");
+	assert.match(id, RUN, `${blocked} names no run of the stand-in`);
+	return id;
+}
+/**
+ * Ends the run held in `blocked` where it is, as a kill would have ended it: held before its write, it makes none, and
+ * after it, it answers and logs nothing. Nothing is signalled: the run reads the marker named after it, which no other
+ * run reads. Waits until the run says it has ended, after which it writes nothing more (#707, #1701).
+ */
+async function endHeld(blocked: string, at = runs): Promise<string> {
+	const id = heldRun(blocked);
+	writeFileSync(join(at, `${id}.abort`), "");
+	await until(`gh run ${id} to end where it is held`, () => existsSync(join(at, `${id}.ended`)));
+	return id;
+}
+/** Each run in `at`, with how it ended ("ended", "abort", "closing" or "signal"), or undefined while it has not. */
+const runsIn = (at: string) => new Map(readdirSync(at).filter((name) => RUN.test(name)).map((name) => {
+	const ended = join(at, `${name}.ended`);
+	return [name, existsSync(ended) ? readFileSync(ended, "utf8").trim() : undefined] as const;
+}));
 const empty = () => ({ defaultBranch: "main", issues: [], pulls: [], labels: [], next: 1 });
 writeFileSync(state, JSON.stringify({ repos: { "example/widgets": empty(), "example/other": empty() } }));
 
@@ -94,17 +139,18 @@ const env = {
 let reviewFixture: string | undefined;
 const start = () => spawn(process.execPath, [...(reviewFixture === undefined ? [] : ["--import", reviewFixture]), join(import.meta.dirname, "../src/main.ts")], { env, stdio: ["ignore", "ignore", "inherit"] });
 let engine = start();
-const blockedPids: number[] = [];
 process.on("exit", () => {
 	if (engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
-	for (const pid of blockedPids) {
-		try {
-			process.kill(pid, "SIGKILL");
-		} catch {
-			// Gone already.
-		}
+	// A run still held ends itself on this, writing nothing more; none is signalled (#1701). The folder is then taken
+	// away whole before it is removed, so that a run ending meanwhile finds none of its paths rather than writing into a
+	// folder being removed (#707), and a run still held finds its own file gone and ends too.
+	try {
+		writeFileSync(join(runs, "closing"), "");
+		renameSync(ghFolder, join(ghRoot, "gone"));
+	} catch {
+		// Never made, or gone already.
 	}
-	for (const path of [home, ghFolder, folder]) rmSync(path, { recursive: true, force: true });
+	for (const path of [home, ghRoot, folder]) rmSync(path, { recursive: true, force: true });
 	try {
 		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", service], { stdio: "ignore" });
 	} catch {
@@ -230,7 +276,119 @@ const offline = async (edit: (harness: Harness) => Promise<void>) => {
 	client = await Client.connect(engine, home);
 };
 
+let passed = false;
 try {
+	// ---- A run of the stand-in ends by a file of its own, never by a process id (#1701): a stand-in of its own, run by
+	// this test as the engine runs gh, through its own child handles, which are never signalled.
+	{
+		const labFolder = join(ghFolder, "lifetime");
+		const lab = standInGh(labFolder);
+		const labState = (block?: object) => {
+			writeFileSync(`${lab.state}.next`, JSON.stringify({ repos: { "example/widgets": JSON.parse(readFileSync(lab.state, "utf8")).repos["example/widgets"] }, ...(block === undefined ? {} : { block }) }));
+			renameSync(`${lab.state}.next`, lab.state);
+		};
+		writeFileSync(lab.state, JSON.stringify({ repos: { "example/widgets": empty() } }));
+		const gh = (...args: string[]) => {
+			const child = spawn(lab.shim, args, { cwd: folder, stdio: ["ignore", "pipe", "pipe"] });
+			let out = "";
+			child.stdout.on("data", (chunk) => { out += chunk; });
+			child.stderr.resume();
+			return once(child, "close").then(([code, signal]) => ({ code, signal, out }));
+		};
+		const create = (title: string) => gh("issue", "create", "--repo", "example/widgets", "--title", title);
+		const blocked = (name?: string) => `${lab.state}.blocked${name === undefined ? "" : `.${name}`}`;
+		const held = (name?: string) => until(`the lab's gh held ${name ?? "at its gate"}`, () => existsSync(blocked(name)) && blocked(name));
+		const how = (id: string) => readFileSync(join(lab.runs, `${id}.ended`), "utf8").trim();
+		const logged = () => (existsSync(`${lab.state}.log`) ? readFileSync(`${lab.state}.log`, "utf8").trim().split("\n").length : 0);
+		const titles = () => JSON.parse(readFileSync(lab.state, "utf8")).repos["example/widgets"].issues.map((issue: { title: string }) => issue.title);
+		const killed = { code: 137, signal: null, out: "" };
+
+		// Held before its write and told to end: nothing made, answered or logged, as a kill would have left it.
+		labState({ name: "early", match: "Ended early", when: "before" });
+		const early = create("Ended early");
+		const earlyId = await endHeld(await held("early"), lab.runs);
+		assert.deepEqual(await early, killed);
+		assert.deepEqual([how(earlyId), titles(), logged()], ["abort", [], 0]);
+		rmSync(blocked("early"));
+		// The same hold again is a new run, which the first one's marker, still there, does not end; let go, it writes.
+		const again = create("Ended early");
+		const againId = heldRun(await held("early"));
+		assert.notEqual(againId, earlyId);
+		assert.ok(existsSync(join(lab.runs, `${earlyId}.abort`)));
+		writeFileSync(`${lab.state}.release.early`, "");
+		assert.deepEqual(await again, { code: 0, signal: null, out: "https://github.com/example/widgets/issues/1\n" });
+		assert.deepEqual([how(againId), titles(), logged()], ["ended", ["Ended early"], 1]);
+		for (const end of ["blocked", "release"]) rmSync(`${lab.state}.${end}.early`);
+
+		// Held after its write and told to end: the write stands, and nothing is answered or logged.
+		labState({ name: "late", match: "Ended late", when: "after" });
+		const late = create("Ended late");
+		const lateId = await endHeld(await held("late"), lab.runs);
+		assert.deepEqual(await late, killed);
+		assert.deepEqual([how(lateId), titles(), logged()], ["abort", ["Ended early", "Ended late"], 1]);
+
+		// Held by the shim at a gate, before the stand-in runs: told to end, it never runs it.
+		labState();
+		mkdirSync(lab.finishRestartGate);
+		writeFileSync(join(lab.finishRestartGate, "number"), "1");
+		const view = ["issue", "view", "1", "--repo", "example/widgets", "--json", "number"];
+		assert.deepEqual(await gh(...view), { code: 0, signal: null, out: "{\"number\":1}\n" }, "the gate's first read goes by");
+		const gated = gh(...view);
+		const gatedId = await endHeld(await held(), lab.runs);
+		assert.deepEqual(await gated, killed);
+		assert.deepEqual([how(gatedId), logged()], ["abort", 2]);
+		rmSync(lab.finishRestartGate, { recursive: true });
+
+		// A record that names no run, a process id among them, is refused before anything is written. The process whose id
+		// it names is this test's own child, which runs on, and ends itself once its input closes.
+		const bystander = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+		try {
+			await once(bystander, "spawn");
+			const aborts = () => readdirSync(lab.runs).filter((name) => name.endsWith(".abort")).sort();
+			const before = aborts();
+			for (const forged of [String(bystander.pid), "0", "-1", "", `${earlyId}\n`, `${earlyId}/../x`]) {
+				writeFileSync(blocked("forged"), forged);
+				await assert.rejects(endHeld(blocked("forged"), lab.runs), /names no run of the stand-in/, JSON.stringify(forged));
+			}
+			assert.deepEqual(aborts(), before, "no run told to end");
+			assert.deepEqual([bystander.exitCode, bystander.signalCode], [null, null], "the child still runs");
+		} finally {
+			bystander.stdin.end();
+			await once(bystander, "close");
+		}
+		assert.equal(bystander.signalCode, null, "the child ended by itself");
+
+		// Held at the end of a test: `closing` ends it, and a run started after starts nothing.
+		labState({ name: "left", match: "Left held", when: "before" });
+		const left = create("Left held");
+		const leftId = heldRun(await held("left"));
+		writeFileSync(join(lab.runs, "closing"), "");
+		assert.deepEqual(await left, killed);
+		assert.equal(how(leftId), "closing");
+		const startedBefore = readFileSync(`${lab.state}.started`, "utf8");
+		assert.deepEqual(await gh("issue", "list", "--repo", "example/widgets"), { code: 75, signal: null, out: "" });
+		assert.equal(readFileSync(`${lab.state}.started`, "utf8"), startedBefore);
+		// Six runs, the gate's first read among them, each named once, by its file.
+		const named = startedBefore.trim().split("\n");
+		assert.deepEqual([named.length, new Set(named).size, named.every((id) => RUN.test(id))], [6, 6, true]);
+		assert.deepEqual([earlyId, againId, lateId, gatedId, leftId].filter((id) => !named.includes(id)), []);
+		rmSync(join(lab.runs, "closing"));
+		assert.deepEqual([...runsIn(lab.runs)].filter(([, ended]) => ended === undefined), [], "every run has ended");
+
+		// Held when the folder is taken away, as the exit does: it ends, and writes nothing into the folder.
+		labState({ name: "gone", match: "Folder gone", when: "before" });
+		const gone = create("Folder gone");
+		await held("gone");
+		const away = join(ghFolder, "lifetime-gone");
+		renameSync(labFolder, away);
+		const within = (at: string): string[] => readdirSync(at, { recursive: true }).map(String).sort();
+		const left0 = within(away);
+		assert.deepEqual(await gone, killed);
+		assert.deepEqual(within(away), left0, "nothing written after the folder went");
+		rmSync(away, { recursive: true });
+	}
+	step("a held run of the stand-in ends where it is on a file of its own, before or after its write and at the shim's gate, writing nothing more; a record naming no run, a process id among them, is refused; a run held at the end, or whose folder went, ends too (#1701)");
+
 	// ---- Whose comments are pi²'s (#1624): only the one an intent posted on that very item, by one rule everywhere
 	{
 		type Issue = Parameters<typeof issueItem>[0];
@@ -839,15 +997,15 @@ try {
 	// Two take it at once, in the order that once failed on CI by luck (#928): the Worker's take is held between its claim
 	// and its read-back until the Reviewer has claimed too, and the Reviewer's between its read-back and its letting go
 	// until the Worker has answered. The Worker reads back both claims standing, and holds it: the earlier claim stands.
-	const hold = (name: string) => client.until(`the stand-in held the ${name}`, () => (existsSync(`${state}.blocked.${name}`) ? Number(readFileSync(`${state}.blocked.${name}`, "utf8")) : undefined));
+	const hold = (name: string) => client.until(`the stand-in held the ${name}`, () => existsSync(`${state}.blocked.${name}`) && heldRun(`${state}.blocked.${name}`));
 	const letGo = (name: string) => writeFileSync(`${state}.release.${name}`, "");
 	changeStandIn((whole) => void (whole.block = [{ name: "worker", match: "Taken by Worker", when: "after" }, { name: "reviewer", match: "Released: Reviewer", when: "before" }]));
 	const workerTake = client.work(worker, "take", { id: 1 });
-	blockedPids.push(await hold("worker"));
+	await hold("worker");
 	const reviewerTake = client.work(reviewer, "take", { id: 1 });
 	// A check failing before it is awaited is what the run reports, not this wait ending with the connection.
 	reviewerTake.catch(() => {});
-	blockedPids.push(await hold("reviewer"));
+	await hold("reviewer");
 	letGo("worker");
 	assert.equal(said(await workerTake), "Took #1 “Make widgets blue”: in progress, held by you.");
 	// The listing says so too while the Reviewer's claim still stands, before it lets go.
@@ -871,7 +1029,7 @@ try {
 	changeStandIn((whole) => void (whole.block = [{ name: "late", match: "--add-label", when: "after" }]));
 	const lateTake = client.work(worker, "take", { id: 1 });
 	lateTake.catch(() => {});
-	blockedPids.push(await hold("late"));
+	await hold("late");
 	changeStandIn((whole) => delete whole.block);
 	said(await client.work(parent, "release", { id: 1 }));
 	assert.equal(said(await client.work(reviewer, "take", { id: 1 })), "Took #1 “Make widgets blue”: in progress, held by you.");
@@ -886,7 +1044,7 @@ try {
 	changeStandIn((whole) => void (whole.block = [{ name: "copied", match: "Taken by Reviewer", when: "after" }]));
 	const copiedTake = client.work(reviewer, "take", { id: 1 });
 	copiedTake.catch(() => {});
-	blockedPids.push(await hold("copied"));
+	await hold("copied");
 	changeStandIn((whole) => {
 		delete whole.block;
 		const one = whole.repos["example/widgets"].issues[0];
@@ -1180,11 +1338,10 @@ try {
 
 	// ---- The engine killed between an intent and its write, and between the write and its record
 	const restartAtWrite = async (meanwhile?: () => void | Promise<void>) => {
-		const pid = Number(readFileSync(`${state}.blocked`, "utf8"));
-		blockedPids.push(pid);
 		client.close();
 		await stop(engine, "SIGKILL");
-		process.kill(pid, "SIGKILL");
+		// The gh it was running ends where it is held, as a kill would have ended it (#1701).
+		await endHeld(`${state}.blocked`);
 		rmSync(`${state}.blocked`);
 		changeStandIn((whole) => delete whole.block);
 		await meanwhile?.();
@@ -1256,11 +1413,9 @@ try {
 		await client.until("the stand-in held after the comment", () => existsSync(`${state}.blocked`) || undefined);
 		const mine = () => widgets().issues.find((one) => one.number === 4).comments.filter((one: any) => one.body.includes(text));
 		assert.equal(mine().length, 1, "posted once before the crash");
-		const pid = Number(readFileSync(`${state}.blocked`, "utf8"));
-		blockedPids.push(pid);
 		client.close();
 		await stop(engine, "SIGKILL");
-		process.kill(pid, "SIGKILL");
+		await endHeld(`${state}.blocked`);
 		rmSync(`${state}.blocked`);
 		changeStandIn((whole) => {
 			delete whole.block;
@@ -2104,7 +2259,7 @@ try {
 		const assigning = client.call("work.act", { projectId, id: three, action: "assign", agentId: workerId });
 		assigning.catch(() => {});
 		const early = (why: string) => assert.fail(`answered before its claim: ${why}`);
-		blockedPids.push(await Promise.race([hold("three"), assigning.then(() => early("assigned"), (error: Error) => early(error.message))]));
+		await Promise.race([hold("three"), assigning.then(() => early("assigned"), (error: Error) => early(error.message))]);
 		// C lands after A's first read and before its claim.
 		changeStandIn((whole) => {
 			delete whole.block;
@@ -2404,13 +2559,12 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const answered = new Set<number>();
 		const takes = sides.map((side, i) => client.work(side.conversation, "take", { id: number }).finally(() => answered.add(i)));
 		for (const take of takes) take.catch(() => {});
-		let claimsHeld: (number | null)[] = [];
+		let claimsHeld: (string | null)[] = [];
 		try {
 			claimsHeld = await Promise.all(sides.map((side, i) => until(`${side.agent}'s claim held, or its answer`, () => {
 				const blocked = `${state}.blocked.${claimNames[i]}`;
-				return existsSync(blocked) ? Number(readFileSync(blocked, "utf8")) : answered.has(i) ? null : undefined;
+				return existsSync(blocked) ? heldRun(blocked) : answered.has(i) ? null : undefined;
 			})));
-			blockedPids.push(...claimsHeld.filter((pid): pid is number => pid !== null));
 		} finally {
 			changeStandIn((whole) => delete whole.block);
 			for (const name of claimNames) letGo(name);
@@ -4265,9 +4419,9 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				await until(`the writer holds ${name}`, () => existsSync(`${state}.blocked.${name}`), {
 					over: () => writer.exitCode !== null || writer.signalCode !== null ? reply() ?? "writer exited without a reply" : undefined,
 				});
-				const pid = Number(readFileSync(`${state}.blocked.${name}`, "utf8"));
-				try { assert.deepEqual(readFileSync(`${state}.argv.${pid}`, "utf8").split("\0"), [args[4] === aList ? folder : ownerFolder, ...argv, ""]); }
-				finally { await stop(writer, "SIGKILL"); process.kill(pid, "SIGKILL"); }
+				const id = heldRun(`${state}.blocked.${name}`);
+				try { assert.deepEqual(readFileSync(`${state}.argv.${id}`, "utf8").split("\0"), [args[4] === aList ? folder : ownerFolder, ...argv, ""]); }
+				finally { await stop(writer, "SIGKILL"); await endHeld(`${state}.blocked.${name}`); }
 			} finally {
 				await stop(writer, "SIGKILL");
 				clearGh();
@@ -8782,21 +8936,19 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		if (previousGh === undefined) delete process.env.PI2_GH;
 		else process.env.PI2_GH = previousGh;
 	}
+	passed = true;
 } finally {
 	client.close();
 	await stop(engine);
 	// A `gh` the engine started a moment before it stopped outlives it, as the real one would, and writes its line to
 	// the stand-in's log as it ends: into the folder the exit removes, which failed once in CI with "directory not empty"
-	// (#707). So the test ends once every one has; those it held were killed as it went.
-	// None at all if the test failed before the first: then the failure is what it ends with.
-	const started = () => (existsSync(`${state}.started`) ? readFileSync(`${state}.started`, "utf8").trim().split("\n").map(Number).filter((pid) => pid > 0) : []);
-	const runs = (pid: number) => {
-		try {
-			process.kill(pid, 0);
-			return true;
-		} catch {
-			return false;
-		}
-	};
-	await until("every gh the engines started to have ended", () => started().every((pid) => !runs(pid)));
+	// (#707). So the test ends once every run has said it ended, by its own file: a process id may be another process's
+	// by then, and a wait on one once never ended (#1694, #1701). A run still held ends where it is; in a test that
+	// passed none should be, and one that was fails it.
+	writeFileSync(join(runs, "closing"), "");
+	const unfinished = () => [...runsIn(runs)].filter(([, how]) => how === undefined).map(([name]) => name);
+	await until("every gh the engines started to have ended", () => unfinished().length === 0).catch((error: Error) => {
+		throw new Error(`${error.message} (still running: ${unfinished().join(", ")})`);
+	});
+	if (passed) assert.deepEqual([...runsIn(runs)].filter(([, how]) => how === "closing").map(([name]) => name), [], "runs of gh still held when the test ended");
 }
