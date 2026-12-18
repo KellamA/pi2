@@ -9597,7 +9597,13 @@ try {
 			const clock = () => now;
 			const reader = "held-success";
 			const release = `${ghState}.release.success`;
-			writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "pr view 7 ", when: "before", name: "success" } }));
+			// Whole or not at all, as the stand-in's own withState writes it: gh reads the file without its lock (peek), and one
+			// truncated to be written again reads, in between, as empty JSON (#1708).
+			const putState = (text: string) => {
+				writeFileSync(`${ghState}.writing`, text);
+				renameSync(`${ghState}.writing`, ghState);
+			};
+			putState(JSON.stringify({ ...JSON.parse(unheld), block: { match: "pr view 7 ", when: "before", name: "success" } }));
 			githubReadCounted(reader, clock());
 			const read = githubShowFor(reader, async () => {
 				const { stdout } = await execFileAsync(ghShim, ["pr", "view", "7", "--repo", "example/widgets", "--json", "number"]);
@@ -9607,8 +9613,13 @@ try {
 				await until("the successful read held in gh", () => existsSync(`${ghState}.blocked.success`));
 				now += 4_500;
 			} finally {
-				writeFileSync(release, "");
-				writeFileSync(ghState, unheld);
+				// The unheld state in place before the release, so that the read let go finds it whole; and the release even if
+				// that write fails, for a gh left held would wait for good.
+				try {
+					putState(unheld);
+				} finally {
+					writeFileSync(release, "");
+				}
 			}
 			assert.deepEqual(await read, { pull: { number: 7 } });
 			for (let left = GITHUB_READS_PER_MINUTE - 3; left > 0; left--) githubReadCounted(reader, clock());
