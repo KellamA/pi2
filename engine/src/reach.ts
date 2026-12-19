@@ -169,11 +169,13 @@ export function deviceActedForIn(tx: Tx): string | undefined {
  * given as `mask`), so a folder whose path a mask changes comes back in the masked text it was shown. That text stands
  * for every folder stored that shows so, kept as stored, never as a folder of its own, and is matched before anything
  * is taken for an addition; those folders are removed together when the text is left out. Any other entry is as sent.
+ * A folder stored as that very text is one of them, never in place of the others (#1254); a stored folder sent back by
+ * its own text is still kept.
  */
 export function readFoldersAsStored(stored: readonly string[], wanted: readonly string[], mask: (text: string) => string): string[] {
 	const meant: string[] = [];
 	for (const path of wanted) {
-		const shownSo = stored.includes(path) ? [] : stored.filter((one) => mask(one) === path);
+		const shownSo = stored.filter((one) => one === path || mask(one) === path);
 		meant.push(...(shownSo.length > 0 ? shownSo : [path]));
 	}
 	return [...new Set(meant)];
