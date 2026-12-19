@@ -1484,9 +1484,17 @@ export async function worktreeOf(read: DocumentReader, id: number, context: Cont
 /** The kind of pi²'s record of the worktrees it made, for a reader that follows its commits (folders.ts, #1254). */
 export const WORKTREES_KIND = Worktrees.definition.kind;
 
-/** Every worktree pi² made and still has a record of, by conversation, read in `tx` without making the record (#1254). */
-export async function worktreesIn(tx: Tx): Promise<Record<string, Worktree>> {
-	return (await tx.existingDoc(Worktrees))?.conversations ?? {};
+/**
+ * pi²'s record of the worktrees it made as stored, unchecked, or undefined when there is none: read in `tx` without
+ * making or migrating it, for a reader that must tell a damaged record from an empty one (folders.ts, #1254).
+ */
+export async function worktreeRecordIn(tx: Tx): Promise<unknown> {
+	return await tx.existingDoc(Worktrees);
+}
+
+/** The same record read outside a commit, as stored, unchecked, or undefined when there is none (folders.ts, #1254). */
+export async function worktreeRecord(read: DocumentReader, context: Context): Promise<unknown> {
+	return await read.snapshot(Worktrees, context);
 }
 
 /** Every worktree pi² made and still has a record of, by conversation, read once for a list of many (#778). */
