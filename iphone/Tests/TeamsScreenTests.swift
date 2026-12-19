@@ -1171,8 +1171,12 @@ struct TeamsScreenTests {
             if index == 1 { row["projectId"] = "p2" }
             if index == 3 { row["removedAt"] = 50 }
         }
+        var foreignProject = Self.handoff("h4", at: 4000)
+        foreignProject["projectId"] = "p2" // Both endpoints would otherwise resolve.
+        var foreignSender = Self.handoff("h5", at: 5000)
+        foreignSender["from"] = Self.ids[1]
         let rows = [Self.handoff("h1", at: 1000), Self.handoff("h2", at: 2000, to: Self.ids[1]),
-                    Self.handoff("h3", at: 3000, to: Self.ids[3])]
+                    Self.handoff("h3", at: 3000, to: Self.ids[3]), foreignProject, foreignSender]
         let (session, _) = try await Self.session(Self.projectEvent(9), Self.agents,
                                                  Self.handoffEvent(rows, omitted: 2, tree: tree))
         let reading = try #require(Self.handoffReading(session))
@@ -1214,9 +1218,9 @@ struct TeamsScreenTests {
     }
 
     private static func handoffReading(_ session: AppSession, development: Bool = TeamsShown.development,
-                                       now: Date = Date(timeIntervalSince1970: 100)) -> TeamsHandOffs.Reading? {
+                                       now: Date = Date(timeIntervalSince1970: 100)) -> TeamHandoffReading? {
         TeamsShown.project("p1", in: session, development: development).flatMap { project in
-            TeamsHandOffs.Reading(project, projectID: "p1", now: now, agentName: { session.engine.agent($0)?.name })
+            TeamHandoffReading(project, projectID: "p1", now: now, agentName: { session.engine.agent($0)?.name })
         }
     }
 
