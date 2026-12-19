@@ -130,11 +130,9 @@ func checkTeams28() async {
            "the fixture distinguishes the run pin from current membership and a sub-chat's parent")
     let sentBeforePlacement = transport.sent.count
 
-    // The client-check target doesn't link the app executable. For the focused Mac check, compile this test with
-    // TeamsSidebarPlacement.swift as well, so it exercises the actual sidebar helper rather than copying its logic.
-    #if TEAMS28_MAC_PLACEMENT_CHECK
-    func placement(_ project: String = "p1", runs: [Int]? = nil) -> TeamsSidebarPlacement {
-        TeamsSidebarPlacement(project: project, teams: session.teams?.visibleProject(project),
+    // The sidebar's TeamsSidebarPlacement is PiModels' TeamRunPlacement, so this runs the app's own placement.
+    func placement(_ project: String = "p1", runs: [Int]? = nil) -> TeamRunPlacement {
+        TeamRunPlacement(project: project, teams: session.teams?.visibleProject(project),
                               runs: runs ?? sidebarRuns().map(\.conversationId), activity: session.activity)
     }
     let pinned = placement(runs: runIDs + [30, 51, 33])
@@ -144,24 +142,19 @@ func checkTeams28() async {
            "unresolved, removed and top-team pins stay at the project in order; the current lead isn't duplicated")
     expect(placement("flat").byTeam.isEmpty && placement("flat").atProject == runIDs,
            "no visible tree leaves the ordinary rows unchanged")
-    #endif
 
     activity[moved]["teamId"] = ids[1]
     pinEvent["runs"] = activity
     play(pinEvent)
     expect(sidebarRuns().map(\.conversationId) == runIDs && sidebarRuns().first { $0.id == 30 }?.teamId == ids[1],
            "a pin-only activity update is read even when the sidebar's run IDs and order didn't change")
-    #if TEAMS28_MAC_PLACEMENT_CHECK
     expect(placement().byTeam == [ids[0]: [51], ids[1]: [30, 31]], "pin-only update moves the row without reordering its bucket")
-    #endif
 
     event["preview"] = false  // Even if the event includes old rows, the off switch hides them.
     play(event)
     expect(session.teams?.visibleProject("p1") == nil && sidebarConversations("p1") == ordinary,
            "preview off: unchanged sidebar and no Teams tab")
-    #if TEAMS28_MAC_PLACEMENT_CHECK
     expect(placement().byTeam.isEmpty && placement().atProject == runIDs, "preview off ignores even a resolved pin")
-    #endif
     expect(transport.sent.count == sentBeforePlacement, "activity placement sends no request")
     transport.play(#"{"event":"teams","preview":false,"projects":{}}"#)
 
@@ -193,7 +186,5 @@ func checkTeams28() async {
     await change(false, refusal: "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.")
     await change(false)
     print("pi2-client-check: Teams 28 — tree, names, marks, counts, bounded hand-offs, pinned activity, visibility, and preview request and refusal")
-    #if TEAMS28_MAC_PLACEMENT_CHECK
-    print("pi2-client-check: Teams 28.3 — Mac sidebar placement")
-    #endif
+    print("pi2-client-check: Teams 28.3 — sidebar placement by pinned team")
 }
