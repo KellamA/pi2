@@ -61,3 +61,55 @@ struct TeamsScreenRow: Identifiable, Equatable {
             .map { TeamsScreenRow(overview: $0, color: engine.agent($0.team.lead)?.color) }
     }
 }
+
+/// Actions for the row as drawn (35.4). Read the live tree again before acting so an open menu cannot follow a
+/// replaced lead or stop a different conversation. The lead's page is only a placeholder until 36.
+@MainActor
+struct TeamsRowCommands {
+    struct Stop {
+        let conversation: Int
+        let since: Double
+        let channel: any EngineTransport
+    }
+
+    let row: TeamsScreenRow
+    let projectID: String
+    let session: AppSession
+    var attachedNow: (@MainActor () -> Bool)? = nil
+    var development = TeamsShown.development
+
+    private var currentTeam: TeamRow? {
+        TeamsShown.project(projectID, in: session, development: development)?.activeTeams.first {
+            $0.id == row.id && $0.projectId == projectID && $0.lead == row.overview.team.lead && $0.conversation == row.conversation
+        }
+    }
+
+    var openConversation: Route? {
+        currentTeam?.conversation.map(Route.conversation)
+    }
+
+    var stopOffer: Stop? {
+        guard let run = workingRun, let channel else { return nil }
+        return Stop(conversation: run.conversationId, since: run.since, channel: channel)
+    }
+
+    func stop(_ offer: Stop) async -> String? {
+        guard let run = workingRun, run.conversationId == offer.conversation, run.since == offer.since else { return nil }
+        guard channel === offer.channel else { return ConversationMenuRequests.notOnItsConnection }
+        return await HubRequests.stop(session.engine, conversation: offer.conversation)
+    }
+
+    private var channel: (any EngineTransport)? {
+        guard TeamsShown.reachesTheMac(session), attachedNow?() ?? true else { return nil }
+        return ConversationMenuRequests.channel(in: session)
+    }
+
+    private var workingRun: ActivityRun? {
+        guard let team = currentTeam, team.paused == nil, let conversation = team.conversation else { return nil }
+        return session.engine.activity.first {
+            // A worker or sub-chat may share the team or the root, but must never enable Stop for the lead.
+            $0.conversationId == conversation && $0.status == "working" && $0.limit == nil && $0.chat != true &&
+                ($0.projectId == nil || $0.projectId == projectID)
+        }
+    }
+}
