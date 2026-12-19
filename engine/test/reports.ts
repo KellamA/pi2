@@ -20,7 +20,7 @@ import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { heed } from "../src/heed.ts";
-import { projectLimits, reportPastLimit } from "../src/projectlimits.ts";
+import { projectLimits, reportPastLimit, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
 import { defaultProjectSettings, type Project, Projects, type ProjectsDoc, projects } from "../src/projects.ts";
 import { type Report, Reports, type ReportsDoc, type ReportWake, reportOf, reports, setWakeChoicesIn, settle, stageReportRun, waitForRun } from "../src/reports.ts";
 import { Agents, Inbox, Library, type Meta } from "../src/state.ts";
@@ -83,10 +83,12 @@ function step(name: string): void {
 	};
 	for (const each of [watch(101, 11), watch(102, 12, "all", "b"), watch(103, 13, "all", "b"), watch(104, 14, "all", "b")]) docs.wakes.watching[each.key] = each;
 	const trace: string[] = [];
-	const tx = { doc: async ({ definition: { kind } }: { definition: { kind: string } }) => {
-		trace.push(kind);
-		return ({ "pi2.reports": docs.reports, "pi2.wakes": docs.wakes, "pi2.projects": docs.projects })[kind];
-	} } as never;
+	const held = (kind: string) => ({ "pi2.reports": docs.reports, "pi2.wakes": docs.wakes, "pi2.projects": docs.projects })[kind];
+	// What this store holds, as a commit says: no pi2.teams. `doc` alone is traced, the reads main's awaits are kept for.
+	const tx = {
+		doc: async ({ definition: { kind } }: { definition: { kind: string } }) => { trace.push(kind); return held(kind); },
+		hasDoc: async ({ definition: { kind } }: { definition: { kind: string } }) => held(kind) !== undefined,
+	} as never;
 	const news = () => docs.projects.news.p1 ?? [];
 	const end = (id: number, outcome: NonNullable<Report["ended"]>["outcome"]) => {
 		const row = docs.reports.projects.p1!.find((row) => row.submissionId === id)!;
@@ -399,6 +401,71 @@ await withWakeStore(async ({ commit, read, preview }) => {
 		});
 	}
 	step("top failure counts an owned consumed failure, but excludes a proved departure without reviving unread reports");
+});
+
+// ---- The unscoped list names the limit that holds its own conversation's wakes (#1713): the orchestrator on one
+// subscription, its worker on another, then the project's daily spending.
+await withWakeStore(async ({ commit, read }) => {
+	const ids = await commit(projectIn);
+	const held = { provider: "held-plan", modelId: "m" }, free = { provider: "free-plan", modelId: "m" };
+	const view = (id: string, name: string, plan: string | null, usedPercent: number) => ({ id, name, plan, note: null, reports: "usage", fetchedAt: Date.now(), source: "usage",
+		error: null, errorAt: null, refreshing: false, account: "acct-secret-1713", windows: [{ id: "weekly", label: "This week", usedPercent, resetsAt: null }] });
+	let views = [view(held.provider, "Held Co", "Max", 95), view(free.provider, "Free Co", null, 10)];
+	let spent = 0;
+	wireProjectSpend(async () => spent);
+	const run = { submissionId: 1713, conversationId: ids.other, agentId: testLead, title: "Limited" };
+	const setModels = (top: typeof held, worker: typeof held) => commit(async (tx) => {
+		(await tx.doc(AgentDoc, ids.root as unknown as ConversationId)).model = top;
+		(await tx.doc(AgentDoc, ids.other as unknown as ConversationId)).model = worker;
+	});
+	await commit(async (tx) => {
+		(await tx.doc(Projects)).projects[testProject]!.settings.limits = { planShare: 80, dailySpend: 5 };
+		(await tx.doc(Library)).conversations[ids.other]!.parent = ids.root;
+		await stageReportRun(tx, testProject, run);
+		await settle(tx, run.submissionId, { by: "end", outcome: "answered" });
+	});
+	const library = await read().snapshot(Library, BACKGROUND_CONTEXT);
+	const host = { ready: new Promise(() => {}), conversations: () => library!.conversations, agent: () => ({ name: "Worker" }),
+		features: [{ planLimits: () => views }] } as unknown as Host;
+	const harness = { snapshot: read().snapshot.bind(read()), observeCommits: () => ({ detach() {} }) };
+	const engine = { harness: () => harness, context: () => BACKGROUND_CONTEXT, agents: () => ({}), broadcast() {}, log() {} } as unknown as Engine;
+	projectLimits(host, engine);
+	await projects(host, engine).start!();
+	const feature = reports(host, engine);
+	await feature.start!();
+	const list = async () => {
+		const result = await feature.tools![0]!.execute({ action: "list" } as never, { conversationId: ids.root, taskId: 1, callId: "list", commit, snapshot: read().snapshot.bind(read()) } as never, BACKGROUND_CONTEXT);
+		assert.notEqual(result.isError, true, JSON.stringify(result));
+		const said = (result.output as { text: string }[])[0]!.text;
+		assert.match(said, /^Reports not read yet \(1\):\n- Sub-chat \d+ “Limited” \(.+\) answered at \d\d:\d\d\.\nreports with action read gives them\./, "the unread count and guidance stay");
+		assert.doesNotMatch(said, /acct-secret|95%|\$|Free Co/, "no account, reading, cost or other subscription");
+		return said;
+	};
+	const after = "So no report wakes you now: they wait for you unread.";
+
+	await setModels(held, free);
+	assert.ok((await list()).endsWith(`\n\nThe project's plan limit holds report wakes for this conversation: the Held Co subscription (Max), which this conversation runs on, is past the share of its plan windows the project allows. ${after} This limit does not hold agents on another subscription.`));
+	assert.equal(await commit((tx) => wakePastLimit(tx, testProject, ids.other)), null, "the worker's subscription is not held");
+	step("orchestrator past its plan limit, worker on another subscription: the list names the orchestrator's subscription");
+
+	await setModels(free, held);
+	assert.doesNotMatch(await list(), /limit|wakes you now/);
+	step("worker's subscription past its plan limit, orchestrator's not: the list says nothing holds its wakes");
+
+	views = [{ ...view(held.provider, "", null, 95) }, views[1]!];
+	await setModels(held, free);
+	assert.ok((await list()).endsWith(`\n\nThe project's plan limit holds report wakes for this conversation: the subscription this conversation runs on is past the share of its plan windows the project allows. ${after} This limit does not hold agents on another subscription.`));
+	step("a plan with no name: generic words");
+
+	spent = 6;
+	assert.ok((await list()).endsWith(`\n\nTwo of the project's limits hold report wakes for this conversation: its plan limit, since the subscription this conversation runs on is past the share of its plan windows the project allows, and its daily spending limit, which holds the whole project. ${after}`));
+	views = [view(held.provider, "Held Co", "Max", 95), views[1]!];
+	await setModels(free, held);
+	const spend = await list();
+	assert.ok(spend.endsWith(`\n\nThe project's daily spending limit holds report wakes for this conversation: the project has reached it, and it holds the whole project, whatever subscription its agents run on. ${after}`));
+	assert.doesNotMatch(spend, /Held Co|6\.00|5\.00/);
+	step("daily spending: the project's daily limit, with no cost; both limits: each named");
+	wireProjectSpend(async () => 0);
 });
 
 // Stand in for the app's connection (#513), after the isolated transaction tests have finished.
@@ -785,7 +852,8 @@ try {
 	assert.equal(queue()[oc], undefined);
 	const flatEvent = JSON.stringify(c().events.reports);
 	const flatList = (await list(oc)).text;
-	assert.match(flatList, /^Reports not read yet \(1\):\n- Sub-chat \d+ “FlatLimited” \(Worker\) answered at \d\d:\d\d\.\nreports with action read gives them\.\n\nThe project is past one of its limits, so no report wakes you now: they wait for you unread\.$/);
+	assert.match(flatList, /^Reports not read yet \(1\):\n- Sub-chat \d+ “FlatLimited” \(Worker\) answered at \d\d:\d\d\.\nreports with action read gives them\.\n\nThe project's daily spending limit holds report wakes for this conversation: the project has reached it, and it holds the whole project, whatever subscription its agents run on\. So no report wakes you now: they wait for you unread\.$/);
+	assert.doesNotMatch(flatList, /\$|subscription \(|plan limit/, "no cost or subscription for a spending limit");
 
 	const teamFolder = join(scratch, "teamed-project");
 	mkdirSync(teamFolder);

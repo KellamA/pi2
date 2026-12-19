@@ -678,6 +678,7 @@ function stubGithub(load: () => Promise<WorkItem>) {
 		readAt: () => null, pulls: () => [{ number: 19, title: "Repository pull", state: "open", draft: false, checks: "none", findings: [] }],
 		listingNote: () => "Repository listing.",
 		pull: async () => assert.fail("unexpected pull action"), assignHeld: async () => assert.fail("unexpected assignment"),
+		refuseNewClaimIn: async () => assert.fail("unexpected claim"),
 	});
 }
 

@@ -6,14 +6,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type ConversationId, createRegistry, Harness, LiveDoc } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, Harness, LiveDoc, MemoryStorage, SessionFailed } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { DEFAULT_ORCHESTRATOR, type Project, PROJECT_ARCHIVED, Projects, type Who } from "../src/projects.ts";
+import { DEFAULT_ORCHESTRATOR, PERMISSION_CHANGED, type Project, PROJECT_ARCHIVED, Projects, type Who } from "../src/projects.ts";
+import { isStorageFailure, markStorageCommits } from "../src/storagecommit.ts";
 import { TEAM_SWITCHES, Teams, type Team } from "../src/teams.ts";
 import { TeamWork } from "../src/teamwork.ts";
+import { needsIn } from "../src/needs.ts";
 import { makeScratch } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
-import { checkWorkTransition, recordWork, Work, type WorkAction, type WorkItem } from "../src/work.ts";
+import { checkWorkTransition, githubListRechecked, recordWork, Work, type WorkAction, type WorkItem } from "../src/work.ts";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-work-"));
@@ -135,6 +137,107 @@ const refusal = (tool: { isError: boolean; text: string }, why: RegExp) => {
 	// Only a literal true is a lead: no other value is read as one.
 	assert.equal(outcome(held, "release", lead, "yes" as unknown as boolean), holderOnly);
 	step("the shared transition check takes the owner's lead role, true or false, and keeps the flat rule without one");
+}
+
+{
+	// The person's read of a team's GitHub list (#1254): the site is checked again after GitHub answered or failed. Stand-ins
+	// for both, and a real Harness on a marked MemoryStorage for a store that fails under the read: no GitHub, no engine.
+	// `device`: the reader is a paired device's session; any other connection, the Mac's app among them, is answered with a
+	// refusal's own message, so it is told a changed permission for every failed check, the store's included, as before.
+	const items = [{ id: 45, title: "Listed" }];
+	const github = new Error("gh: HTTP 502 for https://api.github.com/repos/acme/private at /Users/someone/acme");
+	const diagnostic = "disk I/O error at /Users/someone/Library/Application Support/pi2/session.sqlite";
+	const readers = [[true, "a device"], [false, "another connection"]] as const;
+	const outcome = async (read: () => Promise<unknown>, recheck: () => Promise<unknown>, device: boolean) => {
+		let checked = 0;
+		try {
+			return { value: await githubListRechecked(read, async () => { checked++; return recheck(); }, device) };
+		} catch (error) {
+			return { error };
+		} finally {
+			assert.equal(checked, 1, "checked again once, after the read, whatever came of it");
+		}
+	};
+	const answers = async () => items, fails = async () => { throw github; }, stands = async () => undefined;
+	const lost = (why: unknown) => async () => { throw why; };
+	const withheld = (result: { value?: unknown; error?: unknown }, what: string) => {
+		assert.equal(result.value, undefined, `${what}: no items`);
+		assert.ok(result.error instanceof Error && result.error.message === PERMISSION_CHANGED, `${what}: ${String(result.error)}`);
+		assert.notEqual(result.error, github, `${what}: not GitHub's error`);
+		assert.equal(result.error.cause, undefined, `${what}: nothing underneath`);
+	};
+	// Standing: the items, or GitHub's own error, as before, for either reader.
+	for (const [device, who] of readers) {
+		assert.deepEqual(await outcome(answers, stands, device), { value: items }, who);
+		assert.deepEqual(await outcome(fails, stands, device), { error: github }, who);
+	}
+	// Lost access, a changed binding, a list no longer seen, and any other failure of the check: fail closed as before.
+	const refusals = [new Error(PERMISSION_CHANGED), new Error("This iPhone is no longer paired with this Mac."), new Error("Unknown list: gh:acme/shop"),
+		new TypeError("Cannot read properties of undefined"), "not an Error", undefined, new Error(diagnostic),
+		// Not traversed: a store's failure only as the cause of another error is that error's, not the store's.
+		new Error("wrapped", { cause: new SessionFailed(new Error(diagnostic)) })];
+	for (const [device, who] of readers) {
+		for (const [index, why] of refusals.entries()) {
+			withheld(await outcome(answers, lost(why), device), `${who}: refusal ${index} after items`);
+			withheld(await outcome(fails, lost(why), device), `${who}: refusal ${index} after GitHub failed`);
+		}
+	}
+	// The store failing under the check: told a device as the store's, the same error the check met, which
+	// deviceRequestRefusal tells a phone in the 4.2 Reading row's words, STORAGE_READ_FAILED, for work.list as for every
+	// reading (engine/test/devices.ts, storageReadWords), never that access changed; no items, no GitHub error. Any other
+	// connection is told a changed permission, with nothing underneath, as before: never the store's own words.
+	const harnesses: Harness[] = [];
+	const openStore = async () => {
+		const memory = new MemoryStorage(), fail = { writes: false, reads: false };
+		const write = memory.commit.bind(memory), find = memory.findDocument.bind(memory);
+		memory.commit = async (...args) => { if (fail.writes) throw new Error(diagnostic); return write(...args); };
+		memory.findDocument = async (...args) => { if (fail.reads) throw new Error(diagnostic); return find(...args); };
+		const harness = await Harness.open(markStorageCommits(memory, () => {}), { registry: createRegistry(), models: createModels() }, context);
+		harnesses.push(harness);
+		// Each check reads a document, as the site's does; a failed read is of one the Session has not read before.
+		const check = (firstRead = false) => harness.commit(async (tx) => { await (firstRead ? tx.doc(Projects) : tx.doc(Work)); }, context);
+		return { harness, fail, check };
+	};
+	const storeFailed = (result: { value?: unknown; error?: unknown }, met: unknown, what: string) => {
+		assert.equal(result.value, undefined, `${what}: no items`);
+		assert.equal(result.error, met, `${what}: the error the check met, as it was`);
+		assert.ok(isStorageFailure(result.error), what);
+		assert.notEqual(result.error, github, `${what}: not GitHub's error`);
+	};
+	try {
+		let met: unknown;
+		const meeting = (check: () => Promise<unknown>) => () => check().catch((error: unknown) => { met = error; throw error; });
+		// A read of the store that fails in the check, after items and after GitHub failed; a store each, since a failed read
+		// fails the Session, and the next check would meet that instead.
+		for (const [device, who] of readers) {
+			for (const [read, what] of [[answers, "after items"], [fails, "after GitHub failed"]] as const) {
+				const store = await openStore();
+				assert.deepEqual(await outcome(answers, () => store.check(), device), { value: items }, `${who}: a working store ${what}`);
+				store.fail.reads = true;
+				met = undefined;
+				const result = await outcome(read, meeting(() => store.check(true)), device);
+				assert.ok(isStorageFailure(met), `${who} ${what}: ${String(met)}`);
+				if (device) storeFailed(result, met, `${who}: a failed read in the check ${what}`);
+				else withheld(result, `${who}: a failed read in the check ${what}`);
+			}
+		}
+		// A Session failed since by a commit of anything else: the check meets pi-durable's SessionFailed.
+		const store = await openStore();
+		store.fail.writes = true;
+		await assert.rejects(store.harness.commit(async (tx) => { (await tx.doc(Work)).projects["p-store"] = { items: {}, next: 1 }; }, context), (error) => isStorageFailure(error));
+		for (const [device, who] of readers) {
+			for (const [read, what] of [[answers, "after items"], [fails, "after GitHub failed"]] as const) {
+				met = undefined;
+				const result = await outcome(read, meeting(() => store.check()), device);
+				assert.ok(met instanceof SessionFailed, `${who} ${what}: ${String(met)}`);
+				if (device) storeFailed(result, met, `${who}: a failed Session ${what}`);
+				else withheld(result, `${who}: a failed Session ${what}`);
+			}
+		}
+	} finally {
+		for (const harness of harnesses) await harness.close(context).catch(() => {});
+	}
+	step("a team's GitHub list read for the person: withheld as a changed permission when the check fails, and as the store's failure when the store failed under a device's read alone");
 }
 
 try {
@@ -525,6 +628,79 @@ try {
 	await client.call("projects.delete", { id: projectId });
 	await assert.rejects(client.call("work.list", { projectId }), /Unknown project/);
 	step("work and news survive restart, and archived/deleted projects cannot change work");
+
+	// A held assignment's limit card on a list kept by pi² (#1694). Start Anyway starts it while the project lists the list
+	// it was held on. Once the project lists a repository instead, or for a card that names no list, held before its list
+	// was kept, it is refused in the card's commit: the card stays waiting, nothing is claimed or started, and the person
+	// may leave it, and assign the item again.
+	{
+		const now = () => client!;
+		const demo = { provider: "demo", modelId: "demo-1" };
+		const { id: heldProject, conversation: heldLead }: { id: string; conversation: number } = await now().call("projects.create", { folder: null, name: "Held" });
+		const { id: keeper } = await now().call("projects.addAgent", { projectId: heldProject, agent: { name: "Keeper", access: "full", model: demo } });
+		for (const title of ["Started anyway", "Held before a repository", "Held before its list was kept"]) await now().call("work.create", { projectId: heldProject, title });
+		// Nothing spends in this test: a daily limit of nothing holds every start back.
+		await offline(async (harness) => {
+			await harness.commit(async (tx) => {
+				(await tx.doc(Projects)).projects[heldProject]!.settings.limits = { planShare: null, dailySpend: 0 };
+			}, context);
+		});
+		await now().call("conversation.open", { id: heldLead });
+		const cardOf = (n: number) => now().events.needs?.items?.find((item: any) => item.kind === "limit" && item.projectId === heldProject && item.start?.work === n);
+		const cards: Record<number, string> = {};
+		for (const n of [1, 2, 3]) {
+			refusal(await now().tool(heldLead, "assign", { id: n, agent: "Keeper" }), /^Not started: the project has spent \$0\.00 today/);
+			cards[n] = (await now().until(`the card for #${n}`, () => cardOf(n))).id;
+		}
+		const answer = (n: number, start = true) => now().call("needs.answer", { id: cards[n], answer: { kind: "limit", start } }).then((result: unknown) => ({ result }), (error: Error) => ({ refused: error.message }));
+		const waiting = (n: number) => now().events.needs?.items?.some((item: any) => item.id === cards[n]) ? "waiting" : "gone";
+		const subChats = () => now().events.library.conversations.filter((row: any) => row.parent === heldLead);
+		const items = async () => Object.fromEntries((await now().call("work.list", { projectId: heldProject })).items.map((item: WorkItem) => [item.id, [item.state, item.takenBy?.agentId ?? null]]));
+		const startChanged = "The list changed while this was being started. Look at it again.";
+
+		// On the list it was held on: started, with its task.
+		assert.deepEqual(await answer(1), { result: {} });
+		const first = await now().until("the first sub-chat", () => subChats()[0]);
+		await now().call("conversation.open", { id: first.id });
+		assert.equal(await now().until("its task", () => now().conversations.get(first.id)?.items.find((item: any) => item.kind === "user")?.text), "Work #1: Started anyway");
+		assert.deepEqual(await items(), { 1: ["in_progress", keeper], 2: ["open", null], 3: ["open", null] });
+
+		// The project lists a repository now, and card 3 is made one held before its list was kept.
+		await offline(async (harness) => {
+			await harness.commit(async (tx) => {
+				(await tx.doc(Projects)).projects[heldProject]!.repository = { owner: "example", name: "moved" };
+				const stored = (await needsIn(tx)).items;
+				const [two, three] = [2, 3].map((n) => Object.values(stored).find((need) => need.id === cards[n]));
+				assert.ok(two?.kind === "limit" && three?.kind === "limit");
+				assert.deepEqual([two.start.list, three.start.list], [`pi2:${heldProject}`, `pi2:${heldProject}`], "held on the list kept by pi²");
+				delete three.start.list;
+			}, context);
+		});
+		await now().call("conversation.open", { id: heldLead });
+		assert.deepEqual([await answer(2), waiting(2), subChats().length], [{ refused: startChanged }, "waiting", 1], "refused on the repository's list, the card left waiting, nothing started");
+		assert.deepEqual([await answer(2, false), waiting(2), subChats().length], [{ result: {} }, "gone", 1], "and left by the person");
+
+		// Back on its own list, the card that names none is refused as well, and left; the person assigns the item again.
+		await offline(async (harness) => {
+			await harness.commit(async (tx) => {
+				(await tx.doc(Projects)).projects[heldProject]!.repository = null;
+			}, context);
+		});
+		await now().call("conversation.open", { id: heldLead });
+		assert.deepEqual([await answer(3), waiting(3), subChats().length], [{ refused: startChanged }, "waiting", 1], "a card that names no list proves none");
+		assert.deepEqual([await answer(3, false), waiting(3)], [{ result: {} }, "gone"]);
+		assert.deepEqual(await items(), { 1: ["in_progress", keeper], 2: ["open", null], 3: ["open", null] }, "nothing claimed by a refused or left card");
+		const assign = { projectId: heldProject, id: 3, action: "assign", agentId: keeper };
+		let limit: { id: string } | undefined;
+		await assert.rejects(now().call("work.act", assign), (error: Error & { data?: { limit: { id: string } } }) => {
+			limit = error.data?.limit;
+			return /^Past the project's limit: /.test(error.message);
+		});
+		assert.equal(typeof (await now().call("work.act", { ...assign, confirmLimit: limit!.id })).conversation, "number", "the person's confirmation starts it");
+		assert.deepEqual(await items(), { 1: ["in_progress", keeper], 2: ["open", null], 3: ["in_progress", keeper] });
+		assert.equal(subChats().length, 2);
+		step("Start Anyway on an assignment's card on a list kept by pi²: started on that list; once the project lists a repository, or for a card that names no list, refused as a list that changed, the card left waiting to be left, and the person assigns again (#1694)");
+	}
 
 	const { id: compatible, conversation } = await client.call("projects.create", { folder: null, name: "Compatibility" });
 	await client.call("work.create", { projectId: compatible, title: "Compatibility item" });

@@ -948,13 +948,38 @@ struct ConnectionTests {
     @Test func noTokenGoesOnTheLeavesConnectionWhenItComesReadyAfterTheTap() async throws {
         // Unpair tapped as the session starts, before the relay is ready: the session's connection carries the leave, and
         // its `ready`, which comes after the tap, gives no token (#1203's security read).
+        //
+        // The order is the test's, not the scheduler's (#1682): the relay holds its `ready` until a main-actor task enqueued
+        // before the tap releases it, as for the activities' tokens (#1430). `start()` and `unpairHere()` run on the main
+        // actor, and `unpairHere` tells the relay path to give none (`give(nil)`) before its first suspension, at the leave;
+        // the task runs only then. Without the gate, `start()` then the tap said nothing of when the relay came ready: the
+        // path's own task (connect, proof, `ready`, its giver) ran beside the main actor, and a main actor held up between
+        // the two lines let the relay come ready and the token go before the tap (#1681's run), which is no send after it:
+        // `noTokenIsGivenOnceThePhoneUnpairsNorForTheLeaveAlone` expects that token.
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
-        let relay = LyingRelay(.readyThenLeave)
+        let relay = LyingRelay(.readyThenLeave, holdingReady: true)
         let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(TestDeviceToken(Self.firstToken)))
+        @MainActor final class AtRelease { var connection: AppSession.Connection?, readies: [Int]?, tokens: Int? }
+        let atRelease = AtRelease()
         connection.start()
-        #expect(await connection.unpairHere())
-        try await Task.sleep(for: .milliseconds(500))
+        #expect(connection.connection == .connecting, "nothing else has run on the main actor since the start")
+        Task { @MainActor in
+            // `.outOfReach` with no last seen is what the tap's own `stop()` leaves, after its `give(nil)`; a release that
+            // ran before the tap would find `.connecting`, which the runner's first steps leave as it is.
+            atRelease.connection = connection.connection
+            atRelease.readies = relay.readies.withLock { $0 }
+            atRelease.tokens = relay.tokens.withLock { $0.count }
+            relay.releaseReady()
+        }
+        // Called outside `#expect`, so that nothing comes between the task above and the tap.
+        let told = await connection.unpairHere()
+        #expect(told, "the relay answered the leave")
+        #expect(atRelease.connection == .outOfReach(lastSeen: nil), "released after the tap's withdrawal: \(String(describing: atRelease.connection))")
+        #expect(atRelease.readies == [] && atRelease.tokens == 0, "no `ready` and no token before it")
+        // Once the leave is answered the socket is closed, and a token sent on it after is refused before it is recorded:
+        // what `tokens` holds now is all the relay will ever hold, so nothing is waited for.
+        #expect(relay.readies.withLock { $0 } == [1], "one `ready`, on the session's connection, after the release")
         #expect(relay.tokens.withLock { $0.isEmpty }, "no token: \(relay.tokens.withLock { $0.map(\.connection) })")
         #expect(relay.leaves.withLock { $0.count } == 1 && relay.connections.withLock { $0 } == 1, "one connection, one leave")
     }
