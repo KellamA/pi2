@@ -2,16 +2,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import type { Tx } from "@earendil-works/pi-durable";
+import { defineDoc, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { checkAnswer, claim, GONE, Needs, needs, registeredNeedItems, teamsNeedsYouTool, withdrawNeed, type NeedDeviceProof, type NeedsDoc } from "../src/needs.ts";
+import { allowEvidenceDoc, checkAnswer, claim, GONE, humanNeedItems, Needs, needs, putNeed, registeredNeedItems, teamsNeedItems, teamsNeedsYouTool, withdrawNeed, type NeedDeviceProof, type NeedsDoc } from "../src/needs.ts";
 import { Projects, projects } from "../src/projects.ts";
 import { Agents, Inbox, Library } from "../src/state.ts";
 import { deviceSeesIn, putTeam, Teams } from "../src/teams.ts";
 import { checkTeamCallerIn, type TeamCaller, type TeamWriteSite } from "../src/teamtool.ts";
 import { askWakeupIn, defineWakeKind, deleteWakeupIn, disallowWakeups, saveWakeupIn, shownOf, wakeKind, wakeSiteIn, Wakeups, type WakeDraft, type WakeUp } from "../src/wakeups.ts";
-import { putWorkWakeCardIn, registerWorkWakeCardsForFixture, workWakeProposalRules } from "../src/workeventcards.ts";
+import { putWorkWakeCardIn, registerWorkWakeCardsForFixture, workWakeProposalRules, workWakeRevision } from "../src/workeventcards.ts";
 import type { WorkWakeSpec } from "../src/workeventdelta.ts";
 import { bindLocalWorkSiteIn } from "../src/workeventlocal.ts";
 import { makeWorkWakeKind } from "../src/workevents.ts";
@@ -31,6 +31,11 @@ const teamRowIn = async (tx: Tx) => (await tx.doc(Teams)).projects[projectId]!.t
 
 assert.equal(wakeKind("work"), undefined, "importing does not install the work kind");
 assert.throws(() => checkAnswer(answer), /Unknown kind of answer/);
+// workeventcards.ts opted the very token in as it loaded: it is imported above workevents.ts, the one module here that
+// brings in checks.ts, which opts the same token in again. No other token of its kind is taken for it.
+assert(Object.isFrozen(Wakeups) && Object.isFrozen(Wakeups.definition) && Object.isFrozen(workWakeRevision));
+assert.throws(() => allowEvidenceDoc(Object.freeze(defineDoc(Object.freeze({ ...Wakeups.definition }))) as never),
+	{ name: "TypeError", message: "Another document of the kind pi2.wakeups is opted in already." });
 registerWorkWakeCardsForFixture();
 let owner = "owner";
 let duringBind: ((tx: Tx) => Promise<void>) | undefined;
@@ -671,4 +676,278 @@ test("proposal claim refuses mismatched display, reserved ids, cross-card drafts
 	await f.restart();
 	assert.deepEqual(await f.wakes(), before);
 	assert.deepEqual(await f.waiting(), { [first]: original, [second]: secondCard });
+}));
+
+// #1383: the person's list, read in one SQLite commit with the real token, shows a saved work-list wake-up's card only at
+// the revision the wake-up store holds for it, and only while the store is as the answer path would take it.
+test("the person's list takes a saved work-list wake-up's revision from the committed wake-up store alone", () => fixture(async (f) => {
+	type Revisions = Parameters<typeof humanNeedItems>[2];
+	const listed = async (admissions: { kind: string; fields: string[] }[] = [], revisions: Revisions = [workWakeRevision], scoped?: string) =>
+		(await humanNeedItems(admissions, scoped, revisions)) as unknown as Record<string, unknown>[];
+	const shown = async (id: string, revisions?: Revisions) => (await listed([], revisions)).filter((row) => row.id === id);
+	const framed: Revisions = [{ kind: "workWake", revisionIn: () => 1 }];
+	const stored = () => f.commit(async (tx) => JSON.stringify([await tx.doc(Wakeups), await tx.doc(Needs)]));
+	const card = await f.ask();
+	await f.restart();
+	await f.projectCards();
+	assert.deepEqual(await listed([], []), [], "no owner's reader, no card");
+	const before = await stored();
+	const [row, ...more] = await listed();
+	assert.deepEqual(more, []);
+	assert.deepEqual({ id: row?.id, kind: row?.kind, revision: row?.revision, projectId: row?.projectId, conversationId: row?.conversationId,
+		words: row?.words, spec: row?.spec }, { id: card.id, kind: "workWake", revision: card.revision, projectId, conversationId: f.ids.current,
+		words: undefined, spec: undefined }, "status-only, at the stored revision");
+	const [typed] = await listed([{ kind: "workWake", fields: ["wakeupId", "words", "spec"] }]);
+	assert.deepEqual({ revision: typed?.revision, wakeupId: typed?.wakeupId, words: typed?.words, spec: typed?.spec },
+		{ revision: card.revision, wakeupId: card.wakeupId, words: settings.words, spec: gitSpec });
+	assert.deepEqual(await listed([], undefined, "p-elsewhere"), []);
+	assert.equal(await stored(), before, "reading writes nothing");
+	// Opting the very token in again once readings have begun, as a second module's load would, changes nothing.
+	allowEvidenceDoc(Wakeups as never);
+	assert.throws(() => allowEvidenceDoc(Object.freeze(defineDoc(Object.freeze({ ...Wakeups.definition }))) as never), /Owners' readings have begun/);
+
+	type Row = Record<string, unknown> & { revision: number; generation: number };
+	type Card = { callId: string | null; data: Record<string, unknown> & { card: Record<string, unknown> & { revision: number }; proposer: Record<string, unknown> } };
+	type Edit = (wakeups: { items: Record<string, Row | null>; next: number }, need: Card, id: { wake: string; card: string }) => void;
+	const refused: [string, Edit][] = [
+		["the store's revision moved on", (w, _, { wake }) => { w.items[wake]!.revision++; }],
+		["the card's revision is not the store's", (_, need) => { need.data.card.revision++; }],
+		["a revision of 0 on both", (w, need, { wake }) => { w.items[wake]!.revision = 0; need.data.card.revision = 0; }],
+		["a revision that is text", (w, _, { wake }) => { w.items[wake]!.revision = String(w.items[wake]!.revision) as never; }],
+		["off", (w, _, { wake }) => { w.items[wake]!.on = false; }],
+		["allowed already", (w, _, { wake, card }) => { w.items[wake]!.allowed = { at: 1, need: card, revision: 1, shown: "x", binding: "x" }; }],
+		["telling what it found", (w, _, { wake }) => { w.items[wake]!.tell = "found"; }],
+		["not a work-list wake-up", (w, _, { wake }) => { w.items[wake]!.kind = "command"; }],
+		["a cancelled generation", (w, _, { wake }) => { w.items[wake]!.generation++; }],
+		["a card with no generation", (_, need) => { need.data.generation = null; }],
+		["another binding", (w, _, { wake }) => { w.items[wake]!.lastBinding = "another binding"; }],
+		["what it shows changed", (w, _, { wake }) => { w.items[wake]!.title = "Not the title shown"; }],
+		["the card's words are not the row's", (_, need) => { need.data.card.words = "Other words"; }],
+		["the card's list is not the row's", (_, need) => { need.data.card.spec = localSpec; }],
+		["another proposer", (_, need) => { need.data.proposer.agentName = "Different author"; }],
+		["a row the person made", (w, _, { wake }) => { w.items[wake]!.createdBy = { kind: "person" }; }],
+		["another project", (w, _, { wake }) => { w.items[wake]!.projectId = "p-elsewhere"; }],
+		["another team", (w, _, { wake }) => { w.items[wake]!.team = otherTeam; }],
+		["the card's conversation is not its target", (_, need) => { need.data.target = f.ids.earlier; }],
+		["a card with a call", (_, need) => { need.callId = "a-call"; }],
+		["asking another card", (w, _, { wake }) => { w.items[wake]!.asking = "n999999"; }],
+		["the card names another wake-up", (_, need) => { need.data.card.wakeupId = "u999999"; }],
+		["two wake-ups asking it", (w, _, { wake }) => { w.items.u999999 = { ...JSON.parse(JSON.stringify(w.items[wake])), id: "u999999" }; }],
+		["a damaged neighbour", (w) => { w.items.u999999 = null; }],
+		["items that are a list", (w) => { w.items = [] as never; }],
+		["a damaged store", (w) => { w.next = 0; }],
+	];
+	for (const [why, edit] of refused) {
+		const one = await f.ask();
+		assert.equal((await shown(one.id)).length, 1, `${why}: shown before`);
+		const saved = await f.commit(async (tx) => JSON.parse(JSON.stringify({ wakeups: await tx.doc(Wakeups),
+			need: (await tx.doc(Needs) as NeedsDoc).registeredItems![one.id] })));
+		await f.commit(async (tx) => edit((await tx.doc(Wakeups)) as never, (await tx.doc(Needs) as NeedsDoc).registeredItems![one.id] as never,
+			{ wake: one.wakeupId, card: one.id }));
+		assert.deepEqual(await shown(one.id), [], why);
+		assert.equal((await shown(one.id, framed)).length, 1, `${why}: framed, so the reading refused it`);
+		await f.commit(async (tx) => {
+			const doc = await tx.doc(Wakeups);
+			doc.items = saved.wakeups.items;
+			doc.next = saved.wakeups.next;
+			(await tx.doc(Needs) as NeedsDoc).registeredItems![one.id] = saved.need;
+		});
+		assert.equal((await shown(one.id)).length, 1, `${why}: shown again once restored`);
+	}
+
+	// A superseding save whose old card was left behind: the old card is none, the new one at the new revision.
+	const replacement = await f.ask({ id: card.wakeupId, spec: localSpec });
+	assert.equal(replacement.revision, card.revision + 1);
+	assert.deepEqual(await shown(card.id), []);
+	assert.deepEqual((await shown(replacement.id)).map(({ revision }) => revision), [replacement.revision]);
+
+	// A proposal's draft is no saved wake-up, even once a row matching it in every other way asks it.
+	const draft = proposalId(await f.propose("draft-revision"));
+	assert.equal((await shown(draft, framed)).length, 1, "a proposal's card is framed");
+	assert.deepEqual(await shown(draft), [], "a proposal's draft is no saved wake-up");
+	await f.commit(async (tx) => {
+		const { data: { card: { wakeupId }, draft: proposed, binding, proposer } } = await proposalIn(tx, draft);
+		(await tx.doc(Wakeups)).items[wakeupId] = { ...proposed!.wake, id: wakeupId, on: true, revision: 1, generation: 1, lastBinding: binding,
+			asking: draft, allowed: null, nextRunAt: null, lastRun: null, failures: 0, found: [], pending: [], createdAt: 1, updatedAt: 1,
+			createdBy: { kind: "proposal", need: draft, proposer: proposer! } };
+	});
+	assert.deepEqual(await shown(draft), [], "nor once a matching row asks it");
+	await f.commit(async (tx) => { (await proposalIn(tx, draft)).data.generation = 1; });
+	assert.deepEqual(await shown(draft), [], "nor with a generation");
+	await f.commit(async (tx) => { (await proposalIn(tx, draft)).callId = null; });
+	assert.deepEqual(await shown(draft), [], "nor with no call: its draft alone keeps it out");
+	await f.commit(async (tx) => { delete (await proposalIn(tx, draft)).data.draft; });
+	assert.deepEqual((await shown(draft)).map(({ revision }) => revision), [1], "the draft was all that kept it out");
+
+	// Pause keeps each revision but cancels its generation: the card is shown no longer, and cannot be answered either.
+	await f.commit((tx) => disallowWakeups(tx, team, "Paused", { cancelOnly: true }));
+	assert.deepEqual(await shown(replacement.id), []);
+	for (const decision of [answer, deny]) await assert.rejects(claim(replacement.id, { ...decision, revision: replacement.revision }), gone);
+}));
+
+// #1383: a saved wake-up's words are its recorded author's, and the card's frame names the lead's conversation. So where
+// the row and its card do not both say who wrote them, exactly as the person's save or a proposal writes it, nothing may
+// put, show or allow the card, which would show an agent's words as the lead's. Deny stays as narrow as it was.
+const authorOf = (author: unknown) => ({ kind: "proposal", need: "fixture-origin", proposer: author });
+const malformedAuthors = (proposer: Record<string, unknown>): [string, unknown][] => {
+	const { agentName: _name, ...unnamed } = proposer;
+	return [
+		["a proposal with no proposer", { kind: "proposal", need: "fixture-origin" }],
+		["an unrecognized creator kind", { kind: "template" }],
+		["an unrecognized creator kind naming a proposer", { ...authorOf(proposer), kind: "template" }],
+		["a null proposer", authorOf(null)],
+		["a proposer with no name", authorOf(unnamed)],
+		["a proposer whose name is not text", authorOf({ ...proposer, agentName: null })],
+		["a proposer whose agent is a number", authorOf({ ...proposer, agentId: 7 })],
+		["a proposer with an empty agent", authorOf({ ...proposer, agentId: "" })],
+		["a proposer with an empty team", authorOf({ ...proposer, team: "" })],
+		["a proposer whose conversation is text", authorOf({ ...proposer, conversationId: String(proposer.conversationId) })],
+		["a proposer whose conversation is 0", authorOf({ ...proposer, conversationId: 0 })],
+		["a proposer with another key", authorOf({ ...proposer, lead })],
+		["a proposer that is a list", authorOf([proposer])],
+		["a proposal with no need", { kind: "proposal", proposer }],
+		["a proposal whose need is not text", { ...authorOf(proposer), need: 1 }],
+		["a proposal with another key", { ...authorOf(proposer), lead }],
+	];
+};
+
+test("a work-list wake-up's card is put only for a row whose author is exactly as written", () => fixture(async (f) => {
+	for (const [why, by] of malformedAuthors(f.author.proposer)) {
+		const { wakeup } = await f.commit((tx) => saveWakeupIn(tx, settings, by as never));
+		await assert.rejects(f.commit((tx) => f.cardIn(tx, wakeup)), changed, why);
+	}
+	assert.deepEqual(await f.waiting(), {});
+	const { wakeup } = await f.commit((tx) => f.pendingIn(tx));
+	assert.equal((await f.commit((tx) => f.cardIn(tx, wakeup))).wakeupId, wakeup.id, "a proposal's row as written is carded");
+}));
+
+test("the person's list and Allow prove a saved work-list wake-up's author exactly, never the lead in its place", () => fixture(async (f) => {
+	const listed = async (id: string, typed: boolean, revisions: Parameters<typeof humanNeedItems>[2] = [workWakeRevision]) =>
+		((await humanNeedItems(typed ? [{ kind: "workWake", fields: ["wakeupId", "words"] }] : [], undefined, revisions)) as unknown as
+			Record<string, unknown>[]).filter((row) => row.id === id);
+	const dataIn = async (tx: Tx, id: string) => (await tx.doc(Needs) as NeedsDoc).registeredItems![id]!.data as unknown as Record<string, unknown>;
+	const { proposer } = f.author;
+	type Edit = (row: Record<string, unknown>, data: Record<string, unknown>) => void;
+	const both = (by: unknown): Edit => (row, data) => {
+		row.createdBy = by;
+		const author = (by as { kind?: unknown; proposer?: unknown } | null)?.kind === "proposal" ? (by as { proposer?: unknown }).proposer : undefined;
+		if (author === undefined) delete data.proposer;
+		else data.proposer = author;
+	};
+	const refused: [string, Edit][] = [
+		...malformedAuthors(proposer).map(([why, by]) => [`${why}, on the row and its card`, both(by)] as [string, Edit]),
+		["an unrecognized creator kind, its card naming the proposer", (row) => { row.createdBy = { ...authorOf(proposer), kind: "template" }; }],
+		["no creator", (row, data) => { delete row.createdBy; delete data.proposer; }],
+		["a creator that is text", (row, data) => { row.createdBy = "proposal"; delete data.proposer; }],
+		["a person's creator naming a proposer", (row, data) => { row.createdBy = { kind: "person", proposer }; delete data.proposer; }],
+		["a person's row whose card names a proposer", (row) => { row.createdBy = { kind: "person" }; }],
+		["a proposal whose card names nobody", (_, data) => { delete data.proposer; }],
+		["a proposal whose card's proposer is null", (_, data) => { data.proposer = null; }],
+		["a proposal whose card's proposer has no name", (_, data) => { delete (data.proposer as Record<string, unknown>).agentName; }],
+	];
+	await f.restart();
+	await f.projectCards();
+	for (const [why, edit] of refused) {
+		const one = await f.ask();
+		for (const typed of [false, true]) assert.equal((await listed(one.id, typed)).length, 1, `${why}: shown before`);
+		await f.commit(async (tx) => edit((await wakeIn(tx, one.wakeupId)) as never, await dataIn(tx, one.id)));
+		for (const typed of [false, true]) assert.deepEqual(await listed(one.id, typed), [], `${why}: ${typed ? "typed" : "status-only"}`);
+		assert.equal((await listed(one.id, false, [{ kind: "workWake", revisionIn: () => 1 }])).length, 1, `${why}: framed, so the reading refused it`);
+		const before = await f.row(one.wakeupId), waiting = await f.waiting();
+		await assert.rejects(claim(one.id, { ...answer, revision: one.revision }), changed, `${why}: Allow`);
+		assert.deepEqual(await f.row(one.wakeupId), before, why);
+		assert.deepEqual(await f.waiting(), waiting, why);
+		assert.deepEqual(await claim(one.id, { ...deny, revision: one.revision }), {}, `${why}: Deny is as it was`);
+		assert.deepEqual(await f.row(one.wakeupId), { ...before, on: false, asking: null, updatedAt: (await f.row(one.wakeupId))!.updatedAt,
+			revision: before!.revision + 1, generation: before!.generation + 1 }, `${why}: denied`);
+	}
+
+	// The person's own row, whose card names no author, and a proposal's as written: shown, attributed and allowed as before.
+	const person = await f.ask(), proposed = await f.ask();
+	await f.commit(async (tx) => both({ kind: "person" })((await wakeIn(tx, person.wakeupId)) as never, await dataIn(tx, person.id)));
+	for (const [card, agentId, agentName] of [[person, lead, undefined], [proposed, top, proposer.agentName]] as const) {
+		assert.deepEqual((await listed(card.id, false)).map(({ revision }) => revision), [card.revision]);
+		const [row] = await listed(card.id, true);
+		assert.deepEqual({ revision: row?.revision, wakeupId: row?.wakeupId, words: row?.words, agentId: row?.agentId },
+			{ revision: card.revision, wakeupId: card.wakeupId, words: settings.words, agentId });
+		if (agentName !== undefined) assert.equal(row?.agentName, agentName);
+		assert.deepEqual(await claim(card.id, { ...answer, revision: card.revision }), {});
+		assert.equal((await f.row(card.wakeupId))?.allowed?.need, card.id);
+	}
+}));
+
+// #1383, as for a command check (checkcards.ts): one waiting card whose stored author is damaged (null, or anything but
+// an author exactly as a proposal writes it) is left out of every list on its own. The question and the other cards
+// waiting beside it are listed exactly as before, and the damaged card is never shown in part, nor put down to the lead,
+// whose conversation frames it, even by a revision reader that vouches for it. Each list is read from a Needs started
+// again on the store (`projectCards`), never from a projection's throw or absence.
+test("one work-list card's damaged author leaves every list's other cards and questions as they were, and is never the lead's", () => fixture(async (f) => {
+	const { proposer } = f.author, { agentName: _name, ...unnamed } = proposer;
+	const typed = [{ kind: "workWake", fields: ["wakeupId", "words"] }];
+	type Row = Record<string, unknown> & { id: string; kind: string };
+	const lists: [string, () => Promise<Row[]>][] = [
+		["the registered cards", async () => (await f.projectCards()) as unknown as Row[]],
+		["teamsNeedItems", async () => { const { items, registered } = await teamsNeedItems(); return [...items, ...registered] as unknown as Row[]; }],
+		["the person's list, status-only", async () => (await humanNeedItems([], undefined, [workWakeRevision])) as unknown as Row[]],
+		["the person's list, typed", async () => (await humanNeedItems(typed, undefined, [workWakeRevision])) as unknown as Row[]],
+		["the person's list, typed, with a reader vouching for every card", async () =>
+			(await humanNeedItems(typed, undefined, [{ kind: "workWake", revisionIn: () => 1 }])) as unknown as Row[]],
+	];
+	/** Each list as it reads now, or what it threw: every list is read, in order, whatever another did. */
+	const readAll = async () => {
+		const read: (Row[] | string)[] = [];
+		for (const [, list] of lists) read.push(await list().catch((error: unknown) => `threw: ${(error as Error).message}`));
+		return read;
+	};
+	const cardsOf = (rows: Row[], but: string) => JSON.stringify(rows.filter(({ id, kind }) => id !== but && kind !== "question"));
+	const dataIn = async (tx: Tx, id: string) => (await tx.doc(Needs) as NeedsDoc).registeredItems![id]!.data as unknown as Record<string, unknown>;
+	const personsIn = async (tx: Tx, card: { id: string; wakeupId: string }) => {
+		(await wakeIn(tx, card.wakeupId)).createdBy = { kind: "person" };
+		delete (await dataIn(tx, card.id)).proposer;
+	};
+
+	// Beside every damaged card: the person's own wake-up, a proposal's saved one, a proposal's draft and a question.
+	const person = await f.ask();
+	await f.commit((tx) => personsIn(tx, person));
+	await f.ask();
+	await f.propose("valid-draft");
+	const asked = await f.commit(async (tx) => (await putNeed(tx, { kind: "question", projectId, conversationId: f.ids.current, callId: null, question: "Still waiting?" })).id);
+	let drafts = 0;
+	const damaged: [string, () => Promise<string>, unknown][] = [
+		...([
+			["a null author", null], ["an author that is a list", [proposer]], ["an author that is text", proposer.agentName],
+			["an author whose agent is a number", { ...proposer, agentId: 7 }], ["an author with an empty agent", { ...proposer, agentId: "" }],
+			["an author whose name is not text", { ...proposer, agentName: null }], ["an author with no name", unnamed],
+			["an author with another key", { ...proposer, lead }],
+		] as const).map(([why, author]): [string, () => Promise<string>, unknown] => [`a proposal's saved wake-up with ${why}`, async () => (await f.ask()).id, author]),
+		["a person's saved wake-up with a null author", async () => {
+			const card = await f.ask();
+			await f.commit((tx) => personsIn(tx, card));
+			return card.id;
+		}, null],
+		["a proposal's draft with a null author", async () => proposalId(await f.propose(`damaged-draft-${++drafts}`)), null],
+	];
+	const leaked: string[] = [];
+	for (const [why, put, author] of damaged) {
+		const id = await put();
+		const before = await readAll();
+		for (const [at, rows] of before.entries()) assert(typeof rows !== "string", `${why}: ${lists[at]![0]} read before`);
+		assert((before[0] as Row[]).some((row) => row.id === id), `${why}: listed before`);
+		await f.commit(async (tx) => { (await dataIn(tx, id)).proposer = JSON.parse(JSON.stringify(author)) as unknown; });
+		const after = await readAll();
+		after.forEach((rows, at) => {
+			const name = `${why}: ${lists[at]![0]}`, was = before[at]!;
+			if (typeof rows === "string") return leaked.push(`${name} ${rows}`);
+			const shown = rows.find((row) => row.id === id);
+			if (shown !== undefined) leaked.push(`${name} shows it, as ${JSON.stringify(shown.agentId)}`);
+			if (typeof was !== "string" && cardsOf(rows, id) !== cardsOf(was, id)) leaked.push(`${name} changed the other cards`);
+			if (at !== 0 && !rows.some((row) => row.id === asked)) leaked.push(`${name} left out the question`);
+		});
+		await f.commit((tx) => withdrawNeed(tx, id));
+	}
+	assert.deepEqual(leaked, [], "a card whose stored author is damaged is in no list, and every other row is as it was");
+	// What is left is listed as it was: the three cards beside the damaged ones, each with its own attribution.
+	const [registered] = await readAll();
+	assert(typeof registered !== "string");
+	assert.deepEqual(registered.map(({ agentId }) => agentId), [lead, top, lead]);
 }));
