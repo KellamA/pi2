@@ -46,43 +46,56 @@ private enum TeamsPicture {
 struct TeamsSidebarRows: View {
     let model: AppModel
     let project: String
-    let teams: TeamsRow
+    let teams: TeamsRow?
+    let runs: [Int]
 
     var body: some View {
+        let placement = TeamsSidebarPlacement(project: project, teams: teams, runs: runs,
+                                              activity: teams == nil ? [] : model.engine.activity)
+        if let teams {
+            ForEach(model.engine.teamOverviews(teams)) { row in
+                leadRow(row)
+                ProjectWorkingRows(model: model, project: project, ids: placement.byTeam[row.id, default: []],
+                                   indent: 14 + CGFloat(row.indentLevel) * 12)
+            }
+        }
+        ProjectWorkingRows(model: model, project: project, ids: placement.atProject)
+    }
+
+    @ViewBuilder
+    private func leadRow(_ row: TeamOverview) -> some View {
         #if PI2_DEVELOPMENT
         let textScale = TeamsPicture.textScale
         #else
         let textScale: CGFloat = 1
         #endif
-        ForEach(model.engine.teamOverviews(teams)) { row in
-            let color = model.engine.agent(row.team.lead)?.color
-            let label = TeamsSidebarLabel(row: row, color: color, textScale: textScale)
-            #if PI2_DEVELOPMENT
-            let route = LeadPageRoute(projectID: project, teamID: row.id)
-            Group {
-                if let conversation = row.team.conversation {
-                    Button { LeadPage.follow(.row, model: model, route: route) } label: { label.contentShape(.rect) }
-                        .buttonStyle(.plain)
-                        .tag(Selection.projectAgent(project: project, conversation: conversation))
-                } else {
-                    label.selectionDisabled()
-                }
-            }
-            .contextMenu(previewAs: row.name, row.id) {
-                Button("Open \(row.name)'s Page") { LeadPage.follow(.menu, model: model, route: route) }
-            }
-            #else
+        let color = model.engine.agent(row.team.lead)?.color
+        let label = TeamsSidebarLabel(row: row, color: color, textScale: textScale)
+        #if PI2_DEVELOPMENT
+        let route = LeadPageRoute(projectID: project, teamID: row.id)
+        Group {
             if let conversation = row.team.conversation {
-                Button { model.openAgent(conversation, in: project) } label: {
-                    label.contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .tag(Selection.projectAgent(project: project, conversation: conversation))
+                Button { LeadPage.follow(.row, model: model, route: route) } label: { label.contentShape(.rect) }
+                    .buttonStyle(.plain)
+                    .tag(Selection.projectAgent(project: project, conversation: conversation))
             } else {
                 label.selectionDisabled()
             }
-            #endif
         }
+        .contextMenu(previewAs: row.name, row.id) {
+            Button("Open \(row.name)'s Page") { LeadPage.follow(.menu, model: model, route: route) }
+        }
+        #else
+        if let conversation = row.team.conversation {
+            Button { model.openAgent(conversation, in: project) } label: {
+                label.contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .tag(Selection.projectAgent(project: project, conversation: conversation))
+        } else {
+            label.selectionDisabled()
+        }
+        #endif
     }
 }
 

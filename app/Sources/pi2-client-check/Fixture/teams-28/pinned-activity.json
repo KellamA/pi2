@@ -1,0 +1,16 @@
+{
+  "event": "activity",
+  "runs": [
+    {"conversationId":20,"rootConversationId":20,"title":"Orchestrator","projectId":"p1","status":"working","since":1},
+    {"conversationId":21,"rootConversationId":21,"title":"Web lead","projectId":"p1","status":"working","since":2,"teamId":"t-b531621d-f6d3-48d4-8ce2-183ff63edb8b"},
+    {"conversationId":30,"rootConversationId":30,"title":"Moved worker","projectId":"p1","runsAs":"worker","status":"working","since":3,"teamId":"t-b531621d-f6d3-48d4-8ce2-183ff63edb8b"},
+    {"conversationId":31,"rootConversationId":31,"title":"Nested worker","projectId":"p1","runsAs":"worker","status":"waiting","since":4,"teamId":"t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4"},
+    {"conversationId":51,"parent":21,"rootConversationId":21,"title":"Lead's sub-chat","projectId":"p1","status":"working","since":5,"teamId":"t-b531621d-f6d3-48d4-8ce2-183ff63edb8b"},
+    {"conversationId":32,"parent":21,"rootConversationId":21,"title":"Old sub-chat","projectId":"p1","runsAs":"worker","status":"working","since":6},
+    {"conversationId":33,"rootConversationId":33,"title":"Unknown pin","projectId":"p1","runsAs":"worker","status":"working","since":7,"teamId":"t-unknown"},
+    {"conversationId":40,"rootConversationId":40,"title":"Removed lead","projectId":"p1","status":"working","since":8,"teamId":"t-6791e822-9150-4016-9cd5-82d8ca328523"},
+    {"conversationId":34,"rootConversationId":34,"title":"Pinned to project","projectId":"p1","runsAs":"worker","status":"working","since":9,"teamId":"p1"},
+    {"conversationId":35,"rootConversationId":35,"title":"Ordinary chat","projectId":"p1","chat":true,"status":"working","since":10,"teamId":"t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4"},
+    {"conversationId":36,"rootConversationId":36,"title":"Other project","projectId":"p2","status":"working","since":11,"teamId":"t-b531621d-f6d3-48d4-8ce2-183ff63edb8b"}
+  ]
+}
