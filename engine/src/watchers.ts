@@ -136,15 +136,27 @@ export type WatcherFacts = {
 	readonly outsideTextIn?: readonly number[];
 };
 
+/**
+ * The committed own-data declarations, read as the exact proof reads them: a plain record whose every value is the time
+ * it was made, a nonnegative safe integer, 0 included. A server is declared only by an own entry; none stored is none.
+ * Anything else stored there is damage: it refuses the decision, and is never read as a declaration or as its absence.
+ */
+function declarations(ownData: unknown): Readonly<Record<string, number>> {
+	if (ownData === undefined) return {};
+	if (!plain(ownData) || !Object.values(ownData).every((at) => Number.isSafeInteger(at) && (at as number) >= 0)) throw new Error(CHECK_FAILED);
+	return ownData as Record<string, number>;
+}
+
 /** Reasons for the current lead to be a watcher. An empty list means it isn't one, not that its history is safe. */
-export function watcherReasons({ teamsOn, wakeups, mcpServers, ownData = {}, currentConversation, outsideTextIn }: WatcherFacts): readonly string[] {
+export function watcherReasons({ teamsOn, wakeups, mcpServers, ownData, currentConversation, outsideTextIn }: WatcherFacts): readonly string[] {
 	if (!teamsOn) return [];
+	const declared = declarations(ownData);
 	// One fixed sentence per kind of reason; the row must not quote any source or agent-supplied words.
 	const why: string[] = [];
 	if (wakeups.some((wake) => wake.on && wake.tell === "found" && wake.carriesOutsideText === true)) {
 		why.push("A wake-up gives this lead text from outside the project.");
 	}
-	if (mcpServers.some((server) => !Object.hasOwn(ownData, server))) {
+	if (mcpServers.some((server) => !Object.hasOwn(declared, server))) {
 		why.push("A tool server can give this lead text from outside the project.");
 	}
 	if (currentConversation !== null && outsideTextIn?.includes(currentConversation)) {
@@ -197,7 +209,11 @@ const stringList = (values: string[] | undefined): string[] => {
 	return values;
 };
 const serversOf = (agent: AgentProfile) => stringList(agent.mcpServers);
-const firstSource = (agent: AgentProfile, ownData: TeamsDoc["ownData"]) => serversOf(agent).find((id) => !Object.hasOwn(ownData === undefined ? {} : record(ownData), id));
+const firstSource = (agent: AgentProfile, ownData: TeamsDoc["ownData"]) => {
+	// Checked whether or not the agent has a server, as the proof checks it.
+	const declared = declarations(ownData);
+	return serversOf(agent).find((id) => !Object.hasOwn(declared, id));
+};
 type ServerName = (serverId: string) => string | undefined;
 function topSourceRefusal(agent: AgentProfile, ownData: TeamsDoc["ownData"], serverName?: ServerName): string | undefined {
 	const source = firstSource(agent, ownData);
@@ -227,7 +243,7 @@ function whyOf(agent: AgentProfile, team: Team | undefined, projectId: string, d
 		wakeups: wakeups.filter((wake) => wake.projectId === projectId && wake.team === (team?.id ?? projectId)).map((wake) => ({
 			on: wake.on, tell: wake.tell, carriesOutsideText: wakeKind(wake.kind)?.carriesOutsideText === true,
 		})),
-		mcpServers: serversOf(agent), ownData: doc.ownData === undefined ? undefined : record(doc.ownData),
+		mcpServers: serversOf(agent), ownData: doc.ownData,
 		currentConversation: team?.conversation ?? null,
 		outsideTextIn: marked && team?.conversation != null ? [team.conversation] : team?.outsideTextIn,
 	});
@@ -517,8 +533,8 @@ async function watcherProofIn(tx: Tx, { projectId, teamId, lead, conversationId 
 		// The top has no Team row for marks. A retained team's mark for the top chat is a conflict, checked above.
 		// Validate evidence before asking the very same classifier used by the installed watcher policy. A malformed
 		// row can hide a source; a well-formed wake of an unregistered kind is not a source under that policy.
-		if (!serversOf(agent).every(ref) || (doc.ownData !== undefined && (!plain(doc.ownData) ||
-			!Object.values(doc.ownData).every((at) => Number.isSafeInteger(at) && at >= 0)))) return;
+		if (!serversOf(agent).every(ref)) return;
+		declarations(doc.ownData);
 		const wakes: WakeUp[] = [];
 		if (await tx.hasDoc(Wakeups)) {
 			const { items } = await tx.doc(Wakeups);
@@ -906,7 +922,7 @@ export const watchers: Feature = (host, engine) => {
 				const denied = mcpRefusal(receipt.name, site.agent.name);
 				// Empty watcher reasons do not authorize a registration left over from an earlier agent configuration.
 				if (!serversOf(site.agent).includes(receipt.serverId)) throw new DispatchRefusal(denied);
-				const ownData = Object.hasOwn(facts.doc.ownData ?? {}, receipt.serverId);
+				const ownData = Object.hasOwn(declarations(facts.doc.ownData), receipt.serverId);
 				if (!watching && ownData) {
 					if (prior !== undefined) throw new DispatchRefusal(CHECK_FAILED);
 					return undefined;

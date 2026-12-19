@@ -1050,12 +1050,12 @@ export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<Tea
 }
 
 export type TeamReportRow = { conversation: number; at: number; outcome: NonNullable<Report["ended"]>["outcome"] };
-type ReportPlacement = Pick<Parameters<NonNullable<HarnessSettings["placeInput"]>>[3], "conversationExists"> & {
+type TeamStatePlacement = Pick<Parameters<NonNullable<HarnessSettings["placeInput"]>>[3], "conversationExists"> & {
 	/** Use the exact watcher classifier (`teamWatcherProofIn`), not the installed `isWatcher` predicate. */
 	watcherProofIn?: TeamWatcherProofIn;
 };
 
-async function reportPlacementReceiverIn(tx: Tx, conversationId: number, placement: ReportPlacement) {
+async function teamStatePlacementReceiverIn(tx: Tx, conversationId: number, placement: TeamStatePlacement) {
 	if (placement.watcherProofIn === undefined || !stateChatId(conversationId) || !await tx.hasDoc(Library) ||
 		!await tx.hasDoc(Projects) || !await tx.hasDoc(Teams) || !await tx.hasDoc(Agents)) return;
 	const standing = await wakeTargetIn(tx, conversationId);
@@ -1065,7 +1065,7 @@ async function reportPlacementReceiverIn(tx: Tx, conversationId: number, placeme
 	const proof = await placement.watcherProofIn(tx, { projectId, teamId: team, lead, conversationId });
 	if (proof !== "watcher" && proof !== "non-watcher") return;
 	const { entry } = await storedProjectTeamsIn(tx, projectId);
-	if (entry !== undefined) return { projectId, team, entry, watcher: proof === "watcher" };
+	if (entry !== undefined) return { projectId, team, lead, entry, watcher: proof === "watcher" };
 }
 
 /** Do not let a first-match lineage read or a local pin conceal a conflicting retained claim. The receiver's
@@ -1106,9 +1106,9 @@ async function reportPlacementScopeIn(tx: Tx, projectId: string, team: string) {
 }
 
 /** Status only, never settlement. At placement only the invocation's existence proof may read a conversation table. */
-export async function teamReportsIn(tx: Tx, conversationId: number, placement?: ReportPlacement): Promise<TeamReportRow[] | undefined> {
+export async function teamReportsIn(tx: Tx, conversationId: number, placement?: TeamStatePlacement): Promise<TeamReportRow[] | undefined> {
 	try {
-		const site = placement === undefined ? await teamStateReceiverIn(tx, conversationId) : await reportPlacementReceiverIn(tx, conversationId, placement);
+		const site = placement === undefined ? await teamStateReceiverIn(tx, conversationId) : await teamStatePlacementReceiverIn(tx, conversationId, placement);
 		if (site === undefined) return;
 		if (site.watcher || !await tx.hasDoc(Reports)) return [];
 
@@ -1275,13 +1275,19 @@ export type TeamWorkSnapshot = {
 /**
  * Inert status of the exact effective local list (the list above a watcher). Once the receiving lead's watcher
  * status is proven, read only the authorized list's backing singleton, including staged writes. A missing work
- * singleton is empty; a failed or malformed read is unknown.
+ * singleton is empty; a failed or malformed read is unknown. At placement, after a table write, the invocation's
+ * `conversationExists` proves existence in place of a conversation table read; the exact watcher proof and the list
+ * policy must still agree on the receiver's role.
  */
-export async function teamWorkIn(tx: Tx, conversationId: number, readers: TeamStateReaders = {}): Promise<TeamWorkSnapshot | undefined> {
-	const site = await provedTeamStateReceiverIn(tx, conversationId, readers.watcherProofIn);
-	if (site === undefined) return;
-	const { projectId, team, lead, watcher, entry } = site;
+export async function teamWorkIn(tx: Tx, conversationId: number, readers: TeamStateReaders & Partial<Pick<TeamStatePlacement, "conversationExists">> = {}): Promise<TeamWorkSnapshot | undefined> {
 	try {
+		const { conversationExists, watcherProofIn } = readers;
+		const site = conversationExists === undefined ? await provedTeamStateReceiverIn(tx, conversationId, watcherProofIn)
+			: await teamStatePlacementReceiverIn(tx, conversationId, { conversationExists, watcherProofIn });
+		if (site === undefined) return;
+		const { projectId, team, lead, watcher, entry } = site;
+		const meta = (await tx.doc(Library)).conversations[conversationId];
+		if (meta === undefined || meta.chat || meta.version || meta.sideChat !== undefined) return;
 		const list = await listNow(watcher ? entry.teams[team]!.above : team, tx);
 		if (!/^pi2:[pt]-[a-zA-Z0-9_-]+$/u.test(list)) return;
 		const { target, caller } = await checkTeamWorkIn(tx, projectId, { kind: "agent", agentId: lead, conversationId }, "list", list);

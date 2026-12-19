@@ -48,9 +48,56 @@ export type WakeUp = Shown & WakeScope & {
 		proposer?: { team: string; agentId: string; agentName: string; conversationId: number } };
 };
 export type WakeupsDoc = { items: Record<string, WakeUp>; next: number };
-export const Wakeups = defineDoc<WakeupsDoc>({
+type WakeProposer = NonNullable<Extract<WakeUp["createdBy"], { kind: "proposal" }>["proposer"]>;
+
+const plainRecord = (value: unknown): value is Readonly<Record<string, unknown>> => typeof value === "object" && value !== null && !Array.isArray(value);
+const exactly = (value: Readonly<Record<string, unknown>>, keys: readonly string[]) =>
+	Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+const named = (value: unknown): value is string => typeof value === "string" && value !== "";
+
+/**
+ * Who wrote a saved row's words, exactly as the person's save or a proposal's Allow writes it: `null` for the person's
+ * (`{ kind: "person" }` alone), the proposer for a proposal's (`{ kind, need, proposer }`, the proposer's team, agent,
+ * name and conversation, nothing else). Anything else, a legacy proposal with no proposer among them, is `undefined`,
+ * and its card is none: a saved card's frame names the lead's conversation, so an author not proved would show an
+ * agent's words as the lead's (#1383). Shared by every kind's saved card (checks.ts, workeventcards.ts); it reads
+ * nothing but the value it is given.
+ */
+export function savedAuthorOf(createdBy: unknown): WakeProposer | null | undefined {
+	if (!plainRecord(createdBy)) return;
+	if (createdBy.kind === "person") return exactly(createdBy, ["kind"]) ? null : undefined;
+	if (createdBy.kind !== "proposal" || !exactly(createdBy, ["kind", "need", "proposer"]) || !named(createdBy.need)) return;
+	return proposerOf(createdBy.proposer);
+}
+
+/** A proposer exactly as a proposal writes one: its team, agent, name and conversation, nothing else; else `undefined`. */
+function proposerOf(proposer: unknown): WakeProposer | undefined {
+	if (!plainRecord(proposer) || !exactly(proposer, ["team", "agentId", "agentName", "conversationId"]) || !named(proposer.team) ||
+		!named(proposer.agentId) || typeof proposer.agentName !== "string" || !Number.isSafeInteger(proposer.conversationId) ||
+		(proposer.conversationId as number) < 1) return;
+	return proposer as WakeProposer;
+}
+
+/**
+ * A saved card's attribution as its kind projects it (checks.ts, workeventcards.ts): none for the person's card, whose
+ * frame is the lead's conversation, and otherwise its proposer exactly as a proposal writes one (`proposerOf`, the rule
+ * `savedAuthorOf` holds a row's to). Anything else stored (null, a list, a field missing, of another type or added)
+ * throws the kind's own `refuse`, so that the card is in no list (`projectedSafely` in needs.ts), never shown with the
+ * lead in its author's place, which the frame would give where the projection names no agent.
+ */
+export function cardAttributionOf(proposer: unknown, refuse: () => Error): { agentId?: string; agentName?: string } {
+	if (proposer === undefined) return {};
+	const author = proposerOf(proposer);
+	if (!author) throw refuse();
+	return { agentId: author.agentId, agentName: author.agentName };
+}
+/**
+ * Frozen whole, token and definition, so that an owner's reading of Needs you may be given a copy of it (#1383,
+ * `allowEvidenceDoc`). It is opted in by checks.ts, not here: this module and needs.ts import each other.
+ */
+export const Wakeups = Object.freeze(defineDoc<WakeupsDoc>(Object.freeze({
 	kind: "pi2.wakeups", scope: "session", version: 1, initial: () => ({ items: {}, next: 1 }), checkpointWhen: () => true,
-});
+} as const)));
 
 export type WakeKind = {
 	isCheck: boolean;
