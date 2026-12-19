@@ -170,13 +170,16 @@ public final class EngineSession<Draft: MessageDraft> {
     public private(set) var teamsArrival: UInt64 = 0
     /// The `teams` event as read on the current connection, for a reader that must not take the kept `teams` for this
     /// connection's (32.2, 38.3, #1405): `teams` stays across a reconnect, and may not have come again yet. Nil from
-    /// connecting until the connection is ready and a `teams` line on it reads; nil again once a `teams` line, or any line,
-    /// on it does not read (it may have been the `teams` event), and once the connection fails, closes or is replaced. An
-    /// equal event sent again on the same connection holds anew. A line still coming in pieces is no line yet: until its
-    /// line break comes no other line is read, so nothing reads the snapshot before it. `teams` and `teamsArrival` are as
-    /// before. Only a transport connected as live (`connect(_:live:)`) ever gives one: on the phone, a `teams` line its kept
-    /// copy, the demo, a debug build's replay or the locked stand-in plays is never this connection's, whenever it comes, so
-    /// that nothing kept or made up on the phone stands for what the Mac says now. Nothing reads it yet.
+    /// connecting until the connection is ready and a `teams` line on it reads; nil again once a `teams` line on it does not
+    /// read as the event, or a line on it does not read as an event at all (no envelope: it may have been the `teams`
+    /// event), and once the connection fails, closes or is replaced. A malformed event of another kind the client knows
+    /// (an envelope that reads, naming another `event`) is no `teams` line, and leaves it as it was. An equal event sent
+    /// again on the same connection holds anew. A line still coming in pieces is no line yet: until its line break comes no
+    /// other line is read, so nothing reads the snapshot before it. `teams` and `teamsArrival` are as before. Only a
+    /// transport connected as live (`connect(_:live:)`) ever gives one: on the phone, a `teams` line its kept copy, the
+    /// demo, a debug build's replay or the locked stand-in plays is never this connection's, whenever it comes, so that
+    /// nothing kept or made up on the phone stands for what the Mac says now. Its one reader is the phone's Settings switch
+    /// "Teams (Preview)" (`TeamsPreviewSwitch`), which offers and sends a change only from it; nothing on the Mac reads it.
     public private(set) var teamsThisConnection: TeamsEvent?
     /// Whether the current transport said it is ready, and has not failed, closed or been replaced since.
     @ObservationIgnored private var connectionReady = false

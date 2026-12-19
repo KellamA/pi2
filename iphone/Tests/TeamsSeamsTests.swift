@@ -174,6 +174,9 @@ struct TeamsSeamsTests {
         // Another event between leaves it as it was.
         wire.play(#"{"event":"wakes","items":[],"held":[]}"#)
         #expect(engine.teamsThisConnection == shown && engine.teamsArrival == 6)
+        // So does a malformed event of another kind the client knows: its envelope reads, and it is no `teams` line.
+        wire.play(#"{"event":"wakes","items":"none"}"#)
+        #expect(engine.teamsThisConnection == shown && engine.teams == shown && engine.teamsArrival == 6)
     }
 
     /// Replaced, closed, failed and connected again: each clears it at once, nothing the transport before says afterwards is
@@ -342,6 +345,33 @@ struct TeamsSeamsTests {
         #expect(await Wait.until(90) { phone.link.carrier == .cached && engine.status == .connected })
         #expect(await Wait.until { engine.teamsArrival > beforeKept }, "the kept copy's teams is read")
         #expect(engine.teams == shown && engine.teamsThisConnection == nil)
+    }
+
+    /// `PhoneLink`'s other live start (`clientLost`): the Mac cannot resume the session, so the channel's transport lets the
+    /// client go while the link stays on the channel, and the link connects the client to the next transport, live, a new
+    /// session at the engine. Nothing of the session before is this connection's until the Mac says it on the new one.
+    @Test func aSessionTheMacCannotResumeIsLiveOnceTheMacSaysItAgain() async throws {
+        let phone = try await AppStartTests.pairedPhone()
+        defer { phone.stop() }
+        let engine = phone.session.engine
+        let shown = try Self.read(Self.shown)
+        phone.link.didPair(phone.record)
+        #expect(await Wait.until { phone.link.steps.contains(.outboxSent) && engine.projects.count == 2 })
+        try #require(phone.link.carrier == .live && engine.status == .connected)
+        phone.mac.sendEvent(Self.shown)
+        #expect(await Wait.until { engine.teamsThisConnection == shown })
+        let first = try #require(engine.transport)
+        let firstSession = phone.mac.state.withLock { $0.current }
+
+        phone.mac.rules.withLock { $0.resumes = false }
+        phone.mac.dropChannels()
+        // The carrier never leaves the channel, so `follow` starts nothing: the next transport is `clientLost`'s.
+        #expect(await Wait.until { engine.transport != nil && engine.transport !== first && engine.status == .connected })
+        #expect(phone.link.carrier == .live)
+        #expect(phone.mac.state.withLock { $0.current } != firstSession, "a new session, not a resumed one")
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown, "nothing of the session before")
+        phone.mac.sendEvent(Self.shown)
+        #expect(await Wait.until { engine.teamsThisConnection == shown }, "the next transport is connected as live")
     }
 
     private func pixels(_ view: some View, in session: AppSession) -> Data? {

@@ -1383,7 +1383,7 @@ struct TeamsScreenTests {
         }
     }
 
-    /// #1728: a new tap on a replacement connection is offered only once that connection, ready and live, has sent its own
+    /// #1405: a new tap on a replacement connection is offered only once that connection, ready and live, has sent its own
     /// `teams` event. Until then the switch shows the reading kept from before, a line played before ready or on a
     /// transport that is not live among them, and offers nothing, though the channel's own gates already pass.
     @Test func aNewTapOnAReplacementWaitsForThatConnectionsOwnTeamsEvent() async throws {
@@ -1427,9 +1427,10 @@ struct TeamsScreenTests {
         }
     }
 
-    /// #1728: a pending tap, with a confirmation or without, ends when this connection's `teams` stops reading (a
+    /// #1405: a pending tap, with a confirmation or without, ends when this connection's `teams` stops reading (a
     /// malformed `teams` event, or a line that is no envelope at all), even if the same valid event comes again before it
-    /// is spent; the switch then shows the kept reading and offers nothing until the event reads again.
+    /// is spent; the switch then shows the kept reading and offers nothing until the event reads again. A malformed event
+    /// of another kind is no `teams` line, and leaves both as they were.
     @Test func aPendingOfferEndsWhenThisConnectionsTeamsStopsReading() async throws {
         let unreadable = [#"{"event":"teams","preview":"yes","projects":{}}"#, #"{"event":"teams","#, "not a line of the engine"]
         for leads in [[0], []] {
@@ -1452,6 +1453,16 @@ struct TeamsScreenTests {
                 await control.send(again)
                 #expect(wire.sent("teams.setPreview").count == 1)
             }
+
+            // Control: a malformed event of another kind the client knows leaves this connection's reading and the tap.
+            let (session, wire) = try await Self.session(event)
+            let control = TeamsPreviewSwitch(session: session)
+            let pending = try #require(control.offer(false))
+            let reading = session.engine.teamsThisConnection
+            wire.play(#"{"event":"wakes","items":"none"}"#)
+            #expect(reading != nil && session.engine.teamsThisConnection == reading && control.available)
+            await control.send(pending)
+            #expect(wire.sent("teams.setPreview").count == 1, "a malformed wakes event is not a teams line")
         }
     }
 

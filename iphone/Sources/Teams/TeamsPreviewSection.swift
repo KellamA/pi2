@@ -90,10 +90,11 @@ struct TeamsPreviewSwitch {
         return ConversationMenuRequests.channel(in: session)
     }
 
-    /// The `teams` event this connection sent, ready and live (`EngineSession.teamsThisConnection`, #1728): the only
+    /// The `teams` event this connection sent, ready and live (`EngineSession.teamsThisConnection`, #1405): the only
     /// reading a change is offered or sent from. `event`, which the switch shows, can be one kept from a connection
-    /// before, the kept copy's, or a line that came before ready; nil also from the moment one of this connection's lines
-    /// does not read, so an offer made before it is spent, even if the same event reads again.
+    /// before, the kept copy's, or a line that came before ready; nil also from the moment a `teams` line of this
+    /// connection, or a line that is no event at all, does not read, so an offer made before it is spent, even if the same
+    /// event reads again. A malformed event of another kind leaves it, and the offer, as they were.
     private var fresh: TeamsEvent? {
         guard development else { return nil }
         return engine.teamsThisConnection
