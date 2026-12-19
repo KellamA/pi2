@@ -19,7 +19,7 @@ import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Context } from "@earendil-works/chord/context";
-import { defineDoc, type Harness } from "@earendil-works/pi-durable";
+import { defineDoc, type Harness, SessionFailed } from "@earendil-works/pi-durable";
 import { type DevicePath, DEVICE_REST_TOO_LONG, deviceConversationParams, deviceMay, type DeviceSession, devicePlacement, forgetOfferedTo, ONLY_ON_THE_MAC, REACH_HIDDEN_FROM_THE_PHONE } from "./answers.ts";
 import { AppAttestError, type AppAttestEnvironment, type AppAttestResult, verifyAttestation } from "./appattest.ts";
 import type { Client } from "./clients.ts";
@@ -30,6 +30,7 @@ import { RequestError } from "./requesterror.ts";
 import { SECRET_HIDDEN, secretSpans } from "./secrets.ts";
 import { MODEL_NOT_OFFERED } from "./settingsrequests.ts";
 import { UNKNOWN_DEVICE_SUBMISSION } from "./sidechat.ts";
+import { failedStoreTally } from "./storagecommit.ts";
 import { deviceSees, PREVIEW_UNREADABLE, teamForLogLine, teamShown } from "./teams.ts";
 import { releaseEngine, testCopySuffix, testSwitch } from "./testswitches.ts";
 
@@ -1836,9 +1837,35 @@ export async function logDevice(entry: LogInput, urgent = false): Promise<void> 
 	}
 	if (urgent) return flushDeviceLog();
 	if (flushTimer === undefined) {
-		flushTimer = setTimeout(() => void flushDeviceLog().catch((error) => log("devices: the log could not be written:", error instanceof Error ? error.message : error)), FLUSH_MS);
+		flushTimer = setTimeout(() => void flushDeviceLog().catch((error) => logNotWritten(error)), FLUSH_MS);
 		flushTimer.unref();
 	}
+}
+
+/**
+ * What engine.log says of the devices' log's writes that met the Mac's failed store (#1254), or null while nothing more
+ * is to be said: a tally of its own (`failedStoreTally`), apart from a device's request that met it (`failedStoreLine`
+ * in remote.ts), so that neither is counted as the other.
+ */
+export const failedLogLine = failedStoreTally((more, first) =>
+	`devices: the log could not be written ${more} more times since the last line said of it, the Mac's store having failed; the first, at ${first}, says why`);
+
+/**
+ * Says in engine.log that a write of the devices' log, or a mailbox nonce's beside it, failed (#1254). The log is kept in
+ * the engine's own store, and once its Session has failed every write meets that until the engine opens it again: each
+ * request a phone sends that the log records is written two seconds after it (`flushDeviceLog`), and one that widens at
+ * once, so a phone that polls would be a line each, in a file that is never rotated. So of a SessionFailed, the first for
+ * its cause is said, with the cause, and those after it only counted (`failedLogLine`); any other failure, the first
+ * write's own among them, is said as it always was. `say`: remote.ts's own log, where it calls this, as it does with a
+ * live Stop's take of its Outbox id that met the failed Session (`failedSessionOfTake`).
+ */
+export function logNotWritten(error: unknown, say: (...parts: unknown[]) => void = log): void {
+	if (error instanceof SessionFailed) {
+		const line = failedLogLine("devices: the log could not be written, as the Mac's store had failed:", error);
+		if (line !== null) say(line);
+		return;
+	}
+	say("devices: the log could not be written:", error instanceof Error ? error.message : error);
 }
 
 export const INTENT_NOT_SAVED = "Your Mac could not write to the devices log, so it did not run this request.";
@@ -3129,9 +3156,7 @@ export async function deviceLeft(params: Params): Promise<{ revoked: boolean }> 
 	}
 	log("devices: a phone unpaired itself: its leave, signed by its device key and passed on by the relay, was checked, and the device revoked");
 	// The device is revoked whatever the log's write does: a failure to write it is said in engine.log, not to pi² Remote.
-	await logDevice({ device: record.id, path: "relay", method: "leave", summary: summarize("leave"), presence: false, outcome: "done" }, true).catch((error) =>
-		log("devices: the log could not be written:", error instanceof Error ? error.message : error),
-	);
+	await logDevice({ device: record.id, path: "relay", method: "leave", summary: summarize("leave"), presence: false, outcome: "done" }, true).catch((error) => logNotWritten(error));
 	return { revoked: true };
 }
 
@@ -3187,7 +3212,7 @@ async function refusedUncounted(device: Device, path: DevicePath, method: string
 	try {
 		await logDevice({ device: device.id, path, method, summary: summarize(method), presence: false, outcome: "refused", why });
 	} catch (error) {
-		log("devices: the log could not be written:", error instanceof Error ? error.message : error);
+		logNotWritten(error);
 	}
 }
 
@@ -3521,6 +3546,22 @@ export class ItemNotYet extends Error {}
 const nonceRemembered = (taken: Record<string, number>, key: string, now: number) =>
 	Object.hasOwn(taken, key) && now - taken[key]! <= NONCES_KEPT;
 
+/**
+ * The SessionFailed a nonce's take met, by the ItemNotYet it was thrown as (#1254), and only when what the take met was
+ * one: kept beside the error, not on it, so that the error stays as it was for every caller, the mailbox's and its
+ * helper's among them, and nothing of the failure goes with it.
+ */
+const takeMetFailedSession = new WeakMap<ItemNotYet, SessionFailed>();
+
+/**
+ * The SessionFailed under a live Stop's take of its Outbox id that `takeDeviceNonce` threw as ItemNotYet, or undefined
+ * for any other error (#1254): remote.ts tells engine.log of it by the devices' log's tally (`logNotWritten`), so that a
+ * phone sending Stops to a failed store is not a line each.
+ */
+export function failedSessionOfTake(error: unknown): SessionFailed | undefined {
+	return error instanceof ItemNotYet ? takeMetFailedSession.get(error) : undefined;
+}
+
 /** True for a repeat; otherwise durably claim the id before either path can run it. */
 export async function takeDeviceNonce(device: string, nonce: string, now?: number): Promise<boolean> {
 	try {
@@ -3534,7 +3575,9 @@ export async function takeDeviceNonce(device: string, nonce: string, now?: numbe
 			return false;
 		}, context);
 	} catch (error) {
-		throw new ItemNotYet(`The item's nonce could not be stored: ${error instanceof Error ? error.message : String(error)}`);
+		const notYet = new ItemNotYet(`The item's nonce could not be stored: ${error instanceof Error ? error.message : String(error)}`);
+		if (error instanceof SessionFailed) takeMetFailedSession.set(notYet, error);
+		throw notYet;
 	}
 }
 
@@ -3567,7 +3610,7 @@ export async function checkRequestItem(device: string, item: unknown, approvals:
 		try {
 			await logDevice({ device, path: "mailbox", method, summary: summarize(method), presence: false, outcome: "refused", why });
 		} catch (error) {
-			log("devices: the log could not be written:", error instanceof Error ? error.message : error);
+			logNotWritten(error);
 		}
 		throw why === ITEM_TAKEN_BEFORE ? new ItemTakenBefore(why) : new Error(why);
 	};
