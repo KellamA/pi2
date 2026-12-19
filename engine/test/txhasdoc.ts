@@ -5,13 +5,15 @@
 // tasks it reads, and to hold a commit in flight so that a later commit's lookup meets an earlier one admitted to the
 // group and not yet published. No harness, engine, model or socket; the tasks are records no scheduler runs. Then
 // `tx.existingDoc()` (#1377), which takes the same arguments and answers with the draft `doc()` gives, only for one that
-// exists, without creating, retiring or migrating anything.
+// exists, without creating, retiring or migrating anything. Last `tx.sameVersionDoc()` (#1383), `existingDoc()` for a
+// session singleton with one stored, cached or staged at another version a miss rather than a refusal, checked against
+// what SQLite holds, read beside the Session; Storage's own read failures, injected, are passed on, never a miss.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { createSession, defineDoc, defineDocFamily, defineTask, type Session, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { createSession, defineDoc, defineDocFamily, defineTask, StorageRequestError, type Session, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 // The class behind `Tx`, which the package does not export: its own declaration must carry `hasDoc` too.
 import type { Transaction } from "../node_modules/@earendil-works/pi-durable/dist/session/transaction.js";
@@ -21,23 +23,30 @@ function step(name: string): void {
 }
 
 type Same<A, B> = (<X>() => X extends A ? 1 : 2) extends (<X>() => X extends B ? 1 : 2) ? true : false;
-const declared: [Same<Transaction["hasDoc"], Tx["hasDoc"]>, Same<ReturnType<Tx["hasDoc"]>, Promise<boolean>>, Same<Transaction["existingDoc"], Tx["existingDoc"]>] = [true, true, true];
-assert.deepEqual(declared, [true, true, true]);
+const declared: [Same<Transaction["hasDoc"], Tx["hasDoc"]>, Same<ReturnType<Tx["hasDoc"]>, Promise<boolean>>, Same<Transaction["existingDoc"], Tx["existingDoc"]>,
+	Same<Transaction["sameVersionDoc"], Tx["sameVersionDoc"]>] = [true, true, true, true];
+assert.deepEqual(declared, [true, true, true, true]);
 
 const home = mkdtempSync(join(tmpdir(), "pi2-txhasdoc-"));
 const counts = { minted: 0, stored: 0, found: 0, tasks: 0 };
 let held: Promise<void> | undefined;
 let finding: Promise<void> | undefined;
+/** A read of Storage's that fails, as a disk or the database would, while set. */
+let fault: { method: "findDocument" | "document"; error: Error } | undefined;
+/** The SQLite storage the Session last opened, unwrapped and uncounted: what is committed, read beside the Session. */
+let backing!: Storage;
 /** The SQLite storage, counted, with `commit()` held while `held` is pending and `findDocument()` while `finding` is. */
 async function storage(): Promise<Storage> {
 	const inner = await openNodeSqliteStorage(join(home, "session.sqlite"));
+	backing = inner;
 	return new Proxy(inner, {
 		get(target, name) {
 			const value = Reflect.get(target, name, target) as unknown;
 			if (typeof value !== "function") return value;
 			const call = (...args: unknown[]) => (value as (...args: unknown[]) => unknown).apply(target, args);
 			if (name === "mintId") return (...args: unknown[]) => (counts.minted++, call(...args));
-			if (name === "findDocument") return async (...args: unknown[]) => { counts.found++; await finding; return call(...args); };
+			if (name === "findDocument") return async (...args: unknown[]) => { counts.found++; await finding; if (fault?.method === name) throw fault.error; return call(...args); };
+			if (name === "document") return async (...args: unknown[]) => { if (fault?.method === name) throw fault.error; return call(...args); };
 			if (name === "commit") return async (...args: unknown[]) => { counts.stored++; await held; return call(...args); };
 			if (name === "task") return (...args: unknown[]) => (counts.tasks++, call(...args));
 			return call;
@@ -666,6 +675,281 @@ try {
 	}
 	assert.equal(await valueOf(existingMissing), undefined);
 	step("existingDoc refuses hasDoc's malformed inputs and a terminal owner, waits for an earlier commit of the group, and is tracked");
+
+	// ==== tx.sameVersionDoc() (#1383): existingDoc() for a session singleton, with another version a miss
+
+	let sameMigrations = 0;
+	const sameVersioned = (kind: string, version: number) => defineDoc<{ value: number }>({ kind: `test.same.${kind}`, scope: "session", version,
+		initial: () => ({ value: 0 }), migrate: (value) => (sameMigrations++, { value: (value.value as number) * 10 }), checkpointWhen: () => true });
+	/** What SQLite holds for the session singleton `test.same.<kind>`, read beside the Session: incarnation, version, value. */
+	const inSqlite = async (kind: string) => {
+		const record = await backing.findDocument({ kind: `test.same.${kind}`, scope: { kind: "session" } }, "current", context);
+		const found = record === undefined ? undefined : await backing.document(record.id, "current", context);
+		return found === undefined ? undefined : { id: found.record.id, version: found.version, value: found.value };
+	};
+	/** `test.same.<kind>` stored at `version` with `value`: created at that version, so nothing migrated it. */
+	const storedAt = async (kind: string, version: number, value: number) => {
+		const token = sameVersioned(kind, version);
+		await commit(async (tx) => { (await tx.doc(token)).value = value; });
+		const found = await inSqlite(kind);
+		assert.deepEqual([found?.version, found?.value], [version, { value }], `${kind} stored at version ${version}`);
+		return found!;
+	};
+	/** A singleton beside the one asked about, which the same commit writes, to show the commit went on and was stored. */
+	const beside = sameVersioned("beside", 1);
+	let besideValue = 0;
+	const writeBeside = async (tx: Tx) => { (await tx.doc(beside)).value = ++besideValue; };
+
+	// ---- Absent, and its own version
+
+	const sameMissing = sameVersioned("missing", 1);
+	before = counted();
+	assert.deepEqual(await commit(async (tx) => [await tx.sameVersionDoc(sameMissing), await tx.sameVersionDoc(sameMissing), await tx.hasDoc(sameMissing)]),
+		[undefined, undefined, false]);
+	untouched(before, "a miss");
+	assert.equal(await inSqlite("missing"), undefined, "nothing in SQLite");
+
+	for (const temperature of ["warm", "cold"] as const) {
+		const kind = `own-${temperature}`;
+		const token = sameVersioned(kind, 1);
+		const was = await storedAt(kind, 1, 40);
+		if (temperature === "cold") await reopen();
+		before = counted();
+		assert.deepEqual(await commit(async (tx) => {
+			const draft = await tx.sameVersionDoc(token);
+			return [draft?.value, draft === await tx.doc(token), draft === await tx.existingDoc(token), draft === await tx.sameVersionDoc(token)];
+		}), [40, true, true, true], `its own version: the stored value, as the draft doc() gives (${temperature})`);
+		untouched(before, `a read alone (${temperature})`);
+		await commit(async (tx) => { (await tx.sameVersionDoc(token))!.value = 41; });
+		assert.equal(counts.stored, before.stored + 1, `a change through it is stored (${temperature})`);
+		assert.equal(counts.minted, before.minted);
+		await reopen();
+		assert.deepEqual(await inSqlite(kind), { ...was, value: { value: 41 } }, `in SQLite, the same incarnation at the same version (${temperature})`);
+		assert.equal((await session.snapshot(token, context))?.value, 41);
+	}
+	step("sameVersionDoc: undefined for a miss, the live draft for its own version, warm or cold, and a change through it committed to SQLite");
+
+	// ---- Another version, older or newer, is a miss: nothing migrated, cached, staged or stored, and the commit goes on
+
+	const older = await storedAt("older", 1, 3);
+	const [older1, older2] = [sameVersioned("older", 1), sameVersioned("older", 2)];
+	const newer = await storedAt("newer", 2, 7);
+	const [newer1, newer2] = [sameVersioned("newer", 1), sameVersioned("newer", 2)];
+	for (const [what, token, kind, was, refusal] of [
+		["older", older2, "older", older, /is at version 1, not 2: Tx\.existingDoc\(\) does not migrate it/],
+		["newer", newer1, "newer", newer, /is at version 2, not 1: Tx\.existingDoc\(\) does not migrate it/],
+	] as const) {
+		for (const temperature of ["cold", "warm"] as const) {
+			await reopen();
+			// Warm: the Session's cache has it, migrated for the newer token when it is older, as a snapshot leaves it.
+			if (temperature === "warm") await session.snapshot(what === "older" ? older2 : newer2, context);
+			const migrated = sameMigrations;
+			before = counted();
+			const besideBefore = besideValue;
+			assert.deepEqual(await commit(async (tx) => {
+				const seen = [await tx.sameVersionDoc(token), await tx.hasDoc(token)];
+				await writeBeside(tx);
+				seen.push(await tx.sameVersionDoc(token));
+				await assert.rejects(tx.existingDoc(token), refusal, "existingDoc() still refuses it");
+				return seen;
+			}), [undefined, true, undefined], `a miss, though present, and the commit goes on (${what}, ${temperature})`);
+			assert.equal(sameMigrations, migrated, `nothing migrated (${what}, ${temperature})`);
+			assert.deepEqual([counts.minted, counts.stored], [before.minted + (besideBefore === 0 ? 1 : 0), before.stored + 1], `only the write beside it stored (${what}, ${temperature})`);
+			await reopen();
+			assert.deepEqual(await inSqlite(kind), was, `untouched in SQLite (${what}, ${temperature})`);
+			const written = await inSqlite("beside");
+			assert.deepEqual([written?.version, written?.value], [1, { value: besideValue }], "the write beside it committed");
+		}
+	}
+	// A cache another version's token migrated is no way in for either.
+	await reopen();
+	assert.equal((await session.snapshot(older2, context))?.value, 30);
+	assert.deepEqual(await commit(async (tx) => [await tx.sameVersionDoc(older1), await tx.sameVersionDoc(older2)]), [undefined, undefined]);
+	assert.equal((await commit(async (tx) => (await tx.sameVersionDoc(newer2))?.value)), 7, "the newer one opens at its own version");
+	await reopen();
+	assert.equal((await commit(async (tx) => (await tx.sameVersionDoc(older1))?.value)), 3, "the older one at its own, from SQLite");
+	assert.deepEqual([await inSqlite("older"), await inSqlite("newer")], [older, newer], "both as they were in SQLite");
+	step("sameVersionDoc: a singleton stored at an older or newer version, cold or cached, is undefined, unmigrated and unwritten, and the commit goes on");
+
+	// ---- A real rollback
+
+	for (const [what, token, kind, was] of [["own version", older1, "older", older], ["other version", newer1, "newer", newer]] as const) {
+		before = counted();
+		const besideBefore = await inSqlite("beside");
+		await assert.rejects(commit(async (tx) => {
+			const draft = await tx.sameVersionDoc(token);
+			if (draft !== undefined) draft.value = 99;
+			await writeBeside(tx);
+			throw new Error("rolled back");
+		}), /rolled back/);
+		besideValue--;
+		assert.equal(counts.stored, before.stored, `nothing reached Storage (${what})`);
+		assert.equal((await commit(async (tx) => (await tx.sameVersionDoc(token))?.value)), what === "own version" ? 3 : undefined, `the Session as it was (${what})`);
+		await reopen();
+		assert.deepEqual([await inSqlite(kind), await inSqlite("beside")], [was, besideBefore], `and SQLite (${what})`);
+	}
+	step("a commit that fails after sameVersionDoc opened or missed leaves the Session and SQLite as they were");
+
+	// ---- What the transaction stages: followed, and never handed out through another version's token
+
+	const stagedOwn = await storedAt("staged", 1, 4);
+	const [staged1, staged2] = [sameVersioned("staged", 1), sameVersioned("staged", 2)];
+	await reopen();
+	before = counted();
+	const stagedMigrations = sameMigrations;
+	assert.deepEqual(await commit(async (tx) => {
+		const missed = await tx.sameVersionDoc(staged2); // stages nothing: what follows loads as if it had not been asked
+		const opened = await tx.doc(staged1);
+		const seen = [missed, await tx.sameVersionDoc(staged2), await tx.sameVersionDoc(staged1) === opened, await tx.existingDoc(staged1) === opened];
+		opened.value = 5;
+		return seen;
+	}), [undefined, undefined, true, true], "a v1 draft staged by doc(): not through the v2 token, the same draft through the v1 one");
+	assert.equal(sameMigrations, stagedMigrations, "nothing migrated");
+	assert.equal(counts.minted, before.minted, "nothing minted");
+	await reopen();
+	assert.deepEqual(await inSqlite("staged"), { ...stagedOwn, value: { value: 5 } }, "its change committed at version 1");
+
+	const migratedHere = await storedAt("migrated", 1, 6);
+	const [migrated1, migrated2] = [sameVersioned("migrated", 1), sameVersioned("migrated", 2)];
+	await reopen();
+	assert.deepEqual(await commit(async (tx) => {
+		const under = tx.sameVersionDoc(migrated1); // reading Storage when doc() of the newer version is staged
+		const opened = await tx.doc(migrated2);
+		return [await under, await tx.sameVersionDoc(migrated2) === opened, opened.value];
+	}), [undefined, true, 60], "a read under way follows a doc() staged through the newer token: not through the older one");
+	await reopen();
+	assert.deepEqual([(await inSqlite("migrated"))?.version, (await inSqlite("migrated"))?.id], [2, migratedHere.id], "doc() stored its migration");
+
+	const replacedSame = await storedAt("replaced", 1, 8);
+	const [replaced1, replaced2] = [sameVersioned("replaced", 1), sameVersioned("replaced", 2)];
+	await reopen();
+	before = counted();
+	assert.deepEqual(await commit(async (tx) => {
+		const under = tx.sameVersionDoc(replaced1);
+		await tx.retireDoc(replaced1);
+		const seen: unknown[] = [await under, await tx.sameVersionDoc(replaced1)];
+		const replacement = await tx.doc(replaced2);
+		seen.push(await tx.sameVersionDoc(replaced1), await tx.sameVersionDoc(replaced2) === replacement, replacement.value);
+		replacement.value = 9;
+		return seen;
+	}), [undefined, undefined, undefined, true, 0], "a retirement followed; its replacement at version 2 not through the version 1 token");
+	assert.equal(counts.minted, before.minted + 1, "the replacement's id");
+	await reopen();
+	const replacement = await inSqlite("replaced");
+	assert.deepEqual([replacement?.version, replacement?.value, replacement?.id === replacedSame.id], [2, { value: 9 }, false], "the replacement committed");
+	assert.deepEqual(await commit(async (tx) => {
+		const opened = await tx.sameVersionDoc(replaced2);
+		await tx.retireDoc(replaced2);
+		return [opened?.value, await tx.sameVersionDoc(replaced2), await tx.hasDoc(replaced2)];
+	}), [9, undefined, false], "what it opened, retired here, is gone");
+	assert.equal(await inSqlite("replaced"), undefined, "and from SQLite");
+	step("sameVersionDoc follows a write, retirement or replacement staged here, at its own version only, and its miss stages nothing");
+
+	// ---- An earlier commit admitted to the group and not yet published
+
+	for (const [what, token, expected] of [["older", 1, undefined], ["its own", 2, 60]] as const) {
+		const kind = `gated-${token}`;
+		await storedAt(kind, 1, 6);
+		let release!: () => void;
+		held = new Promise((resolve) => { release = resolve; });
+		const earlier = commit(async (tx) => { await tx.doc(sameVersioned(kind, 2)); }); // migrates it to version 2
+		let answered = false;
+		const later = commit(async (tx) => { const draft = await tx.sameVersionDoc(sameVersioned(kind, token)); answered = true; return draft?.value; });
+		await turns();
+		assert.equal(answered, false, `the lookup waits for the earlier commit's publication (${what})`);
+		release();
+		held = undefined;
+		await earlier;
+		assert.equal(await later, expected, `then sees it at version 2 (${what})`);
+	}
+	step("sameVersionDoc waits for an earlier commit of the group, then answers by the version it published");
+
+	// ---- Failures are passed on, never a miss
+
+	before = counted();
+	await commit(async (tx) => {
+		const acquired = tx.doc(newer1);
+		const lookup = tx.sameVersionDoc(newer1);
+		await assert.rejects(acquired, /has newer version 2 than 1/);
+		await assert.rejects(lookup, /has newer version 2 than 1/, "doc()'s failed acquisition, passed on");
+		await assert.rejects(tx.sameVersionDoc(newer1), /has newer version 2 than 1/, "and again once it has failed");
+	});
+	untouched(before, "a failed acquisition");
+	for (const method of ["findDocument", "document"] as const) {
+		await reopen(); // so that the lookup reads Storage
+		before = counted();
+		const besideBefore = await inSqlite("beside");
+		assert.equal(await commit(async (tx) => {
+			fault = { method, error: new StorageRequestError(`${method} refused`) };
+			await assert.rejects(tx.sameVersionDoc(older1), { name: "StorageRequestError", message: `${method} refused` }, `${method}'s failure passed on`);
+			await assert.rejects(tx.sameVersionDoc(newer1), { name: "StorageRequestError", message: `${method} refused` }, `at another version too (${method})`);
+			fault = undefined;
+			await writeBeside(tx);
+			return (await tx.sameVersionDoc(older1))?.value;
+		}), 3, `a caller that catches it goes on, and the next read answers (${method})`);
+		assert.equal(counts.stored, before.stored + 1);
+		await reopen();
+		assert.deepEqual([await inSqlite("older"), await inSqlite("newer"), (await inSqlite("beside"))?.value], [older, newer, { value: besideValue }]);
+		assert.notDeepEqual(await inSqlite("beside"), besideBefore);
+	}
+	step("sameVersionDoc passes on an acquisition's failure and Storage's read failures, at its version or another, and stages nothing for them");
+
+	// ---- Refusals and tracking
+
+	before = counted();
+	await commit(async (tx) => {
+		// @ts-expect-error a task singleton is not taken, with its task or without
+		await assert.rejects(tx.sameVersionDoc(ofA, taskA), { name: "TypeError", message: /^Tx\.sameVersionDoc\(\) takes a session singleton, not test\.taskHasDoc\d+$/ });
+		// @ts-expect-error a task singleton is not taken, with its task or without
+		await assert.rejects(tx.sameVersionDoc(inTask), { name: "TypeError", message: /session singleton, not test\.taskDoc$/ });
+		// @ts-expect-error nor a conversation document
+		await assert.rejects(tx.sameVersionDoc(inConversation), { name: "TypeError", message: /session singleton, not test\.conversationDoc$/ });
+		// @ts-expect-error nor a family member
+		await assert.rejects(tx.sameVersionDoc(family), { name: "TypeError", message: /session singleton, not test\.family$/ });
+		// @ts-expect-error a session singleton takes no key
+		await assert.rejects(tx.sameVersionDoc(older1, 1), { name: "TypeError", message: /^Tx\.sameVersionDoc\(\) takes test\.same\.older alone$/ });
+		// @ts-expect-error nor anything else
+		await assert.rejects(tx.sameVersionDoc({}), TypeError);
+		// @ts-expect-error nor nothing
+		await assert.rejects(tx.sameVersionDoc(undefined), TypeError);
+	});
+	assert.deepEqual(counted(), before, "refused before any read");
+
+	let escapedSame: Tx | undefined;
+	await commit(async (tx) => { escapedSame = tx; });
+	await assert.rejects(escapedSame!.sameVersionDoc(older1), /Transaction has settled/);
+	await reopen();
+	{
+		let release!: () => void;
+		finding = new Promise((resolve) => { release = resolve; });
+		let pending: Promise<unknown> | undefined;
+		const failed = commit(async (tx) => { pending = tx.sameVersionDoc(newer1); pending.catch(() => {}); });
+		failed.catch(() => {});
+		await turns();
+		release();
+		finding = undefined;
+		await assert.rejects(failed, /settled before its pending Tx operations/);
+		await assert.rejects(pending!, /Transaction has settled/);
+	}
+	step("sameVersionDoc refuses anything but a session singleton alone before any read, and is tracked");
+
+	// ---- A read that fails Storage fails the commit, and the Session, with nothing written
+
+	await reopen();
+	const besideBefore = await inSqlite("beside");
+	const failure = new Error("disk I/O error");
+	const failing = commit(async (tx) => {
+		await writeBeside(tx);
+		fault = { method: "document", error: failure };
+		await assert.rejects(tx.sameVersionDoc(older1), (error) => error === failure, "the failure itself, passed on");
+	});
+	await assert.rejects(failing, (error) => error === failure || (error as Error).cause === failure, "and the commit fails with it");
+	fault = undefined;
+	besideValue--;
+	await reopen();
+	assert.deepEqual([await inSqlite("older"), await inSqlite("beside")], [older, besideBefore], "nothing in SQLite changed");
+	assert.equal((await commit(async (tx) => (await tx.sameVersionDoc(older1))?.value)), 3, "read again on a Session opened afresh");
+	step("a Storage failure under sameVersionDoc fails its commit, writing nothing, and the file reads as before once opened afresh");
 } finally {
 	try { await session.close(context); }
 	finally { rmSync(home, { recursive: true, force: true }); }
