@@ -66,6 +66,7 @@ import {
 	ITEM_TAKEN_BEFORE,
 	ItemNotYet,
 	ItemTakenBefore,
+	failedSessionOfTake,
 	takeDeviceNonce,
 	maskKeys,
 	remoteOn,
@@ -91,6 +92,7 @@ import {
 	owedClock,
 	OWED_LONGEST_WAIT_MS,
 	logDevice,
+	logNotWritten,
 	macNameNow,
 	MINIMUM_PHONE_BUILD,
 	maskValue,
@@ -124,7 +126,7 @@ import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
 import { type Params, repeated } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
-import { isStorageCommitFailure, isStorageFailure } from "./storagecommit.ts";
+import { failedStoreTally, faultWords, isStorageCommitFailure, isStorageFailure, MAX_FAULT_DETAIL } from "./storagecommit.ts";
 import { testSwitch } from "./testswitches.ts";
 import { publishedHandoffs, teamResultDetailsForDevice } from "./teamtool.ts";
 import { projectPagedTeamWakePart } from "./teamwakefordevice.ts";
@@ -1504,49 +1506,8 @@ const MAX_FAULT_LINES = 30;
 /** The most names of placed methods (`devicePlacement`) a counted fault's line says, each a fixed name from a list. */
 const MAX_FAULT_METHODS = 3;
 
-/**
- * The most characters of a fault's own words that one line is said with: a fault can carry a deep stack, or a value a
- * phone chose, and engine.log is never rotated. The line's fixed words come on top of it.
- */
-export const MAX_FAULT_DETAIL = 4096;
-
-/** What a fault is said with when it is an error that has neither a stack nor a message: fixed words of our own. */
-const ERROR_WITH_NO_WORDS = "an error with no words";
-
-/** What a fault is said with when it is an object, an array or a function: never its own text, which can throw or be vast. */
-const NOT_AN_ERROR = "a value that is not an error";
-
-/** What a fault is said with when even reading it threw: a getter on `stack`, say. */
-const UNSPEAKABLE_FAULT = "a fault that could not be put in words";
-
-/**
- * A fault's own words, always a string of at most `MAX_FAULT_DETAIL` characters, and never a throw of its own: a fault
- * is `unknown` out of a `catch`, so it can be anything a step threw, and `engine.log` is never rotated.
- *
- * An error is said by its `stack`, its `message` when the stack is no string, or `ERROR_WITH_NO_WORDS`; a string, a
- * number, a boolean, a bigint, a symbol, `undefined` and `null` by `String` of themselves (which does not throw for any
- * of them); anything else — an object, an array, a function — by `NOT_AN_ERROR`, never `String(value)` or
- * `JSON.stringify(value)`, since an object's own `toString` can throw and its keys can number in the hundreds of
- * thousands, which `util.inspect` in `log` writes out (devices.ts's `said` refuses an object's text for the same
- * reason). Reading a fault's `stack` can throw as well, so the whole is in a `try`.
- */
-function faultWords(error: unknown): string {
-	try {
-		const words =
-			error instanceof Error
-				? typeof error.stack === "string"
-					? error.stack
-					: typeof error.message === "string"
-						? error.message
-						: ERROR_WITH_NO_WORDS
-				: typeof error === "string" || typeof error === "number" || typeof error === "boolean" || typeof error === "bigint" || typeof error === "symbol" || error === undefined || error === null
-					? String(error)
-					: NOT_AN_ERROR;
-		return words.slice(0, MAX_FAULT_DETAIL);
-	} catch {
-		return UNSPEAKABLE_FAULT;
-	}
-}
+// A fault's own words, and their bound, are storagecommit.ts's, which says a failed store's cause with them (#1254).
+export { MAX_FAULT_DETAIL };
 
 /**
  * What is said of faults while a minute lasts, by the device's id alone: when its last line was said (`at`), how many
@@ -1869,6 +1830,15 @@ function githubRequestRefusal(method: string, error: unknown, writeStarted: bool
 }
 
 /**
+ * What engine.log should say of a device's request that met the Mac's failed store, or null while nothing more is to be
+ * said (#1254): the first request to meet a store's failure, as `first` and the cause in one short line, then only a
+ * count, a minute after it, then twice as long each time, up to an hour (`failedStoreTally` in storagecommit.ts). A
+ * tally of its own, apart from the devices' log's writes (`logNotWritten` in devices.ts), so neither is counted as the other.
+ */
+export const failedStoreLine = failedStoreTally((more, first) =>
+	`remote: devices' requests met the Mac's failed store ${more} more times since the last line said of it; the first, at ${first}, says why it failed`);
+
+/**
  * The one refusal used for a device handler's reply, mailbox receipt and log. `logged`: the request is one the devices'
  * log records, or one that widens; of those, all but `LOGGED_READINGS` are changes, and the readings fail as 4.2's
  * Reading row does (#1254).
@@ -1881,9 +1851,13 @@ export function deviceRequestRefusal(method: string, error: unknown, writeStarte
 	if (change && isStorageCommitFailure(error)) return { error: STORAGE_COMMIT_FAILED };
 	// A change whose read failed, or that met the Session failed since, was not saved either (#1254); a reading that met
 	// the store failing, at a read, at a commit or since, is told so in words of its own, never SQLite's, which can name
-	// the Mac's path, or pi-durable's. The store logged its own failure; which request met it is said here.
+	// the Mac's path, or pi-durable's. The store logged its own failure; which request met it first is said here, and how
+	// many met it after, at most a line an hour once the first hour is over (`failedStoreLine`).
 	if (isStorageFailure(error)) {
-		if (error instanceof SessionFailed) log("remote: a device's request met the Mac's failed store:", method, error.cause instanceof Error ? error.cause.message : error.cause);
+		if (error instanceof SessionFailed) {
+			const said = failedStoreLine(`remote: a device's request met the Mac's failed store: ${method}`, error);
+			if (said !== null) log(said);
+		}
 		return { error: change ? STORAGE_COMMIT_FAILED : STORAGE_READ_FAILED };
 	}
 	return method === "github.show" ? githubShowRefusal(error) : refusal(error);
@@ -2088,10 +2062,15 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const answer = tooLong === null ? deviceMay(method, params as Params, gate) : "no";
 	// The log's own names (a pairing, an offer of a Face ID key) are the engine's to write: a device's are "unknown" (#786).
 	const requestSummary = summarize(requestLogged(method), tooLong !== null);
-	const record = (outcome: "done" | "refused" | "failed", why?: string, presence = true) =>
-		void logDevice({ device: deviceId, path, method: requestLogged(method), summary: requestSummary, presence, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
+	const record = (outcome: "done" | "refused" | "failed", why?: string, presence = true, readFailed = false) =>
+		void logDevice({ device: deviceId, path, method: requestLogged(method), summary: requestSummary, presence, outcome, ...(why === undefined ? {} : { why }), ...(readFailed ? { readFailed } : {}) }).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
+	// The target's lookup (`deviceSideChatRefusal`), which reads a submission's record to find its owner, met the Mac's
+	// failed store (#1254): nothing was dispatched, and the request is told, and logged if the log records it, in the
+	// words its handler's own failure would get (`deviceRequestRefusal`), never left to fail the line in DEVICE_LINE_FAILED's.
+	// Any other fault of the lookup is still the line's, thrown as it was. The device's standing is checked first.
+	const lookupRefusal = (error: unknown, logged: boolean) => deviceRequestRefusal(method, error, undefined, logged).error;
 	if (tooLong !== null) {
 		answerOnce({ error: tooLong });
 		record("refused", tooLong);
@@ -2126,9 +2105,23 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	if (refuseGone()) return "refused";
 	// A side chat the device cannot reach looks absent on both paths and in the device's log.
 	let withdrawnFrom: number | undefined;
-	const unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null,
-		method === "withdraw" ? (id) => { withdrawnFrom = id; } : undefined);
+	let unavailable: string | undefined;
+	let lookupFailed: { error: unknown } | undefined;
+	try {
+		unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null,
+			method === "withdraw" ? (id) => { withdrawnFrom = id; } : undefined);
+	} catch (error) {
+		if (!isStorageFailure(error)) throw error;
+		lookupFailed = { error };
+	}
 	if (refuseGone()) return "refused";
+	if (lookupFailed !== undefined) {
+		const logged = deviceLogged(method, params as Params) || answer === "face";
+		const why = lookupRefusal(lookupFailed.error, logged);
+		answerOnce({ error: why });
+		if (logged) record("failed", why, true, why === STORAGE_READ_FAILED);
+		return "failed";
+	}
 	if (unavailable !== undefined || answer === "no") {
 		const why = unavailable ?? ONLY_ON_THE_MAC;
 		answerOnce({ error: why });
@@ -2190,7 +2183,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		}
 	}
 	let intent: string | undefined;
-	const logFailed = (error: unknown) => log("devices: the log could not be written:", error instanceof Error ? error.message : error);
+	const logFailed = (error: unknown) => logNotWritten(error, log);
 	if (widens) {
 		try {
 			intent = await askWidening({ device: deviceId, path, method, summary: requestSummary, presence: true });
@@ -2205,16 +2198,28 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		(path !== "mailbox" && !sessions.has(client.device!.session)) ? OPEN_WITH_FACE_ID : null);
 	if (turn !== undefined || keptStop) {
 		// A queued request or an intent write yielded: recheck the originating transport and admission.
-		const target = stillHere() === null ? await deviceSideChatRefusal(method, params, path, () => stillHere() === null) : undefined;
-		const why = stillHere() ?? target ??
+		let target: string | undefined;
+		let lookupFailed: { error: unknown } | undefined;
+		if (stillHere() === null) {
+			try {
+				target = await deviceSideChatRefusal(method, params, path, () => stillHere() === null);
+			} catch (error) {
+				if (!isStorageFailure(error)) throw error;
+				lookupFailed = { error };
+			}
+		}
+		const gone = stillHere();
+		const failed = gone === null && lookupFailed !== undefined ? lookupRefusal(lookupFailed.error, logged || widens) : undefined;
+		const why = gone ?? failed ?? target ??
 			(deviceMay(method, params, gate) !== answer ? (allowsHiddenApproval(method, params, gate) ? hiddenFromThePhone(method, params) : ONLY_ON_THE_MAC) : null) ??
 			(deviceListRefused(method, params) ? unknownListWords(params.list) : undefined);
 		if (why !== undefined) {
 			refundReset?.();
-			if (intent === undefined) record("refused", why);
-			else await completeWidening(intent, "refused", { summary: requestSummary }, why).catch(logFailed);
+			const outcome = failed === undefined ? "refused" : "failed";
+			if (intent === undefined) record(outcome, why, true, failed === STORAGE_READ_FAILED);
+			else await completeWidening(intent, outcome, { summary: requestSummary }, why).catch(logFailed);
 			answerOnce({ error: why });
-			return "refused";
+			return outcome;
 		}
 		sideChat = isOpenSideChatId(params.id) && deviceSideChatAllowed(method, params, path);
 	}
@@ -2223,7 +2228,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		try {
 			seen = await takeDeviceNonce(deviceId, params.outboxId as string);
 		} catch (error) {
-			logFailed(error);
+			// A take that met the failed Session is counted as the log's own writes are, by that SessionFailed alone; any other
+			// failure, the take's own first among them, is said as it is (#1254).
+			logFailed(failedSessionOfTake(error) ?? error);
 			return refuseStop(STORAGE_COMMIT_FAILED);
 		}
 		const target = stillHere() === null ? await deviceSideChatRefusal(method, params, path, () => stillHere() === null) : undefined;
