@@ -76,8 +76,8 @@ import { forTheHelper } from "../src/answers.ts";
 import { deviceConversationParams } from "../src/answers.ts";
 import { activeDevices, devicesEvent, type DevicesState, helperReported, PAIRING_AT_ANOTHER_RELAY, PAIRING_AT_ANOTHER_RELAY_OFF, PAIRING_AT_NO_RELAY, pushClockChanged, RELAY_WORD_MISSING } from "../src/devices.ts";
 import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/devices.ts";
-import { deviceLine, deviceRequestRefusal, helperRequests, LOGGED_PER_MINUTE, stopRemote, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
-import { isStorageFailure, markStorageCommits } from "../src/storagecommit.ts";
+import { deviceLine, deviceRequestRefusal, failedStoreLine, helperRequests, LOGGED_PER_MINUTE, stopRemote, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
+import { isStorageFailure, markStorageCommits, MAX_FAILED_STORE_CAUSE } from "../src/storagecommit.ts";
 import { DeviceNonces, ofRecord, owedAtRelay } from "../src/devices.ts";
 import { helperWant, INVISIBLE_NON_JOINERS, joiningType, KIND_KEPT, OWED_LONGEST_WAIT_MS, OWED_TRY_MS, owedTry, readsOtherwise } from "../src/devices.ts";
 import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.ts";
@@ -88,7 +88,7 @@ import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { askWidening, completeWidening, devicesClientGone, GITHUB_TROUBLE, shownToTheDevice, toldTheDevice } from "../src/devices.ts";
-import { STORAGE_READ_FAILED } from "../src/devices.ts";
+import { failedLogLine, INTENT_NOT_SAVED, STORAGE_COMMIT_FAILED, STORAGE_READ_FAILED } from "../src/devices.ts";
 import { githubListRechecked } from "../src/work.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
@@ -1461,6 +1461,154 @@ async function sealedItemsFromTheMailbox(): Promise<void> {
 	step(`the devices' log: a method it does not know is "unknown", every field cut short, refusals made one entry with a count, one device's flood of ${flood} pushes out neither another's entries nor its own pairing, and entries wait in memory but for urgent ones and a stop`);
 }
 await sealedItemsFromTheMailbox();
+
+// #1254: a phone's submission.get or withdraw whose lookup of the submission's owner, before anything is dispatched,
+// meets the Mac's failed store: at the first lookup, and at the second, made after the request waited its turn behind a
+// widening answer. Each is answered in the fixed words a handler's own failure gets, a reading the read sentence and with
+// no row in the devices' log, a change the save sentence in its row, never the line's fault words; no handler runs; a
+// revocation meanwhile still comes first. Through real live sessions, the answers carried by the fixture's pi² Remote
+// (`deviceLine`'s caller answers a line that rejects with DEVICE_LINE_FAILED, and logs it as failed), on in-memory lookup
+// stores whose synthetic failure, naming a made-up path, `markStorageCommits` marks as it marks the engine's own. A
+// function of its own, called from #1496's fixture below, for #1638.
+type FailedLookupFixture = {
+	/** Pairs a new phone and attaches it live, on the relay path, through the fixture's pi² Remote. */
+	pair: (name: string) => Promise<{ device: string; session: string }>;
+	/** A request in that session, and its answer as pi² Remote carries it. */
+	ask: (session: string, method: string, params: Record<string, unknown>) => Promise<{ error?: unknown }>;
+	revoke: (device: string) => Promise<unknown>;
+	/** A step awaited before the devices' harness's next commit. */
+	beforeNextCommit: (step: () => Promise<unknown>) => void;
+	/** The device's rows of the devices' log, as the Mac reads them. */
+	rows: (device: string) => Promise<DeviceLogEntry[]>;
+	/** The stand-in handlers of submission.get and withdraw that ran, by method. */
+	ran: string[];
+	engineLog: string;
+	log: (...parts: unknown[]) => void;
+};
+async function failedSubmissionLookups(fixture: FailedLookupFixture): Promise<void> {
+	const { pair, ask, revoke, beforeNextCommit, rows: logRows, ran, engineLog, log } = fixture;
+	const fault = "synthetic submission lookup failure of /synthetic/pi2-lookup/session.sqlite";
+	const gone = "No such device is paired with this Mac.";
+	const ordinary = 904;
+	const library: { conversations: Record<string, Meta> } = { conversations: { [ordinary]: { title: "Ordinary", createdAt: 0, updatedAt: 0, access: "read" } } };
+	let lookupHarness: Harness | undefined;
+	sideChatFeature({} as never, { library: () => library, harness: () => lookupHarness!, context: () => context } as Engine);
+	const logged = readFileSync(engineLog, "utf8").length;
+	const said = () => readFileSync(engineLog, "utf8").slice(logged).split("\n");
+	const opened: Harness[] = [];
+	// A lookup store whose submission read fails once `failing`, after `before`: nothing on the disk is touched.
+	const lookupStore = async () => {
+		const storage = new MemoryStorage();
+		const state = { failing: false, reads: 0, before: async (): Promise<unknown> => undefined };
+		storage.submission = async (id): Promise<SubmissionRecord | undefined> => {
+			state.reads++;
+			await state.before();
+			if (state.failing) throw new Error(fault);
+			return { id, type: "input", status: "queued", conversationId: ordinary as unknown as ConversationId };
+		};
+		const harness = await Harness.open(markStorageCommits(storage, log), { registry: createRegistry(), models: createModels() }, context);
+		opened.push(harness);
+		lookupHarness = harness;
+		return state;
+	};
+	const phoneAt = async (name: string) => {
+		const { device, session } = await pair(name);
+		const send = async (method: string, params: Record<string, unknown>) => (await ask(session, method, params)).error;
+		// Straight to `deviceLine`, for a device revoked meanwhile, whose closed session is carried no answer.
+		const line = (method: string, params: Record<string, unknown>) =>
+			deviceLine(session, { id: "revoked meanwhile", method, params }).then(() => "settled", (error: unknown) => error);
+		const rows = async (method: string) => (await logRows(device)).filter((entry) => entry.method === method);
+		return { device, send, line, rows };
+	};
+	type LivePhone = Awaited<ReturnType<typeof phoneAt>>;
+	type LookupStore = Awaited<ReturnType<typeof lookupStore>>;
+	// A withdraw queued behind a widening answer held at its intent's write, so that it looks its target up again after its
+	// turn; `atSecond` is done to the store after its first lookup's read, before the second.
+	// The widening's intent is then not written, so that it runs nothing; its turn ends with its refusal.
+	const queuedWithdraw = async <T>(phone: LivePhone, store: LookupStore, withdraw: () => Promise<T>, atSecond: () => void) => {
+		let release!: () => void;
+		const held = new Promise<void>((done) => { release = done; });
+		let holding = false;
+		await flushDeviceLog(); // Nothing else left to write, so the step meets the widening's intent.
+		beforeNextCommit(async () => {
+			holding = true;
+			await held;
+			throw new Error("fixture: the widening's intent is not written");
+		});
+		const widening = phone.send("teams.setPreview", { on: true });
+		await until("the widening answer's intent write waits", () => holding);
+		const withdrawn = withdraw();
+		await until("the withdraw's first lookup read its record", () => store.reads === 1);
+		atSecond();
+		release();
+		const [widened, taken] = await Promise.all([widening, withdrawn]);
+		assert.equal(widened, INTENT_NOT_SAVED, "the widening answer ran nothing");
+		return taken;
+	};
+	const exposed = (shown: unknown) => ["/synthetic/", "synthetic", "Session failed", "close and reopen"].filter((words) => JSON.stringify(shown).includes(words));
+	const metFailedStore = () => said().filter((line) => line.includes("the Mac's failed store"));
+	try {
+		const phone = await phoneAt("Failed lookup iPhone");
+		const store = await lookupStore();
+		store.failing = true;
+		await checkSideChat("a phone's submission.get whose owner lookup meets the Mac's failed store, at the failed read and after it, is told the read sentence, reaches no handler and has no row in the devices' log", async () => {
+			ran.length = 0;
+			const first = await phone.send("submission.get", { id: ordinary, submissionId: 50 });
+			const after = await phone.send("submission.get", { id: ordinary, submissionId: 50 });
+			assert.deepEqual([first, after], [STORAGE_READ_FAILED, STORAGE_READ_FAILED], "the read sentence, not the line's failure");
+			assert.equal(store.reads, 1, "one record read, at the first lookup");
+			assert.deepEqual(ran, [], "no handler ran");
+			assert.deepEqual(await phone.rows("submission.get"), [], "a reading has no row");
+			assert.deepEqual(exposed([first, after]), [], "the phone is told nothing of the store's words or path");
+		});
+		await checkSideChat("a phone's withdraw whose owner lookup meets the Mac's failed store is told the save sentence, again and again, reaches no handler, is logged in those words alone, and engine.log says the failed store once", async () => {
+			ran.length = 0;
+			const tries = [];
+			for (let poll = 0; poll < 4; poll++) tries.push(await phone.send("withdraw", { submissionId: 50 }));
+			assert.deepEqual(tries, Array(4).fill(STORAGE_COMMIT_FAILED), "the save sentence, not the line's failure");
+			assert.deepEqual(ran, [], "no handler ran");
+			const rows = await phone.rows("withdraw");
+			assert.deepEqual([...new Set(rows.map((row) => `${row.outcome} ${row.why} ${row.summary}`))], [`failed ${STORAGE_COMMIT_FAILED} Took back a message`]);
+			assert.equal(rows.reduce((sum, row) => sum + (row.count ?? 1), 0), 4, "every try counted");
+			assert.deepEqual(exposed([tries, rows]), [], "the phone and the log are told nothing of the store's words or path");
+			assert.equal(store.reads, 1, "the failed Session reads nothing more");
+			assert.deepEqual(said().filter((line) => line.startsWith("storage: ")), [`storage: a read failed: Error: ${fault}`], "the store's own line, once");
+			assert.deepEqual(metFailedStore(), [`remote: a device's request met the Mac's failed store: submission.get ${fault}`], "the first request to meet the failed Session, once, on one short line");
+			assert.deepEqual(said().filter((line) => line.includes("failed in the engine")), [], "no line said as the engine's fault");
+		});
+		await checkSideChat("a withdraw whose second owner lookup, after waiting its turn behind a widening answer, meets the Mac's failed store is told and logged the save sentence, and reaches no handler", async () => {
+			const queued = await phoneAt("Queued lookup iPhone");
+			const second = await lookupStore();
+			ran.length = 0;
+			const taken = await queuedWithdraw(queued, second, () => queued.send("withdraw", { submissionId: 50 }), () => { second.failing = true; });
+			assert.equal(taken, STORAGE_COMMIT_FAILED);
+			assert.equal(second.reads, 2, "one record read at each lookup");
+			assert.deepEqual(ran, [], "no handler ran");
+			const rows = await queued.rows("withdraw");
+			assert.deepEqual(rows.map((row) => [row.outcome, row.why, row.summary, row.count ?? 1]), [["failed", STORAGE_COMMIT_FAILED, "Took back a message", 1]]);
+			assert.deepEqual(exposed([taken, rows]), [], "the phone and the log are told nothing of the store's words or path");
+		});
+		await checkSideChat("a device revoked while its owner lookup's read fails is refused as revoked, at the first lookup and at the second, and nothing is dispatched", async () => {
+			const first = await phoneAt("Revoked at the first lookup");
+			const atFirst = await lookupStore();
+			Object.assign(atFirst, { failing: true, before: () => revoke(first.device) });
+			ran.length = 0;
+			const settledFirst = await first.line("withdraw", { submissionId: 50 });
+			const second = await phoneAt("Revoked at the second lookup");
+			const atSecond = await lookupStore();
+			const settledSecond = await queuedWithdraw(second, atSecond, () => second.line("withdraw", { submissionId: 50 }),
+				() => Object.assign(atSecond, { failing: true, before: () => revoke(second.device) }));
+			assert.deepEqual([settledFirst, settledSecond], ["settled", "settled"], "neither line was left to fail");
+			assert.deepEqual([atFirst.reads, atSecond.reads], [1, 2]);
+			assert.deepEqual(ran, [], "no handler ran");
+			for (const phone of [first, second]) assert.deepEqual((await phone.rows("withdraw")).map((row) => [row.outcome, row.why]), [["refused", gone]]);
+		});
+	} finally {
+		// No lookup is left on a closed store: what comes next in the fixture names no conversation by its number.
+		sideChatFeature({} as never, { library: () => ({ conversations: {} }) } as unknown as Engine);
+		for (const harness of opened) await harness.close(context).catch(() => {});
+	}
+}
 
 // ---- #712's security read (#1088): a device checked again at the last moment, the rate of what the log records, what
 // the log keeps apart, a revocation owed to the relay, and an approval that reads otherwise than it runs
@@ -4521,8 +4669,10 @@ async function storageReadWords(fixture: StoreReadFixture, failures: string[]): 
 			assert.doesNotMatch(exposed, /sqlite/i);
 			const kept = readFileSync(engineLog, "utf8");
 			assert.ok(kept.includes(`storage: a read failed: Error: ${broken.diagnostic}`), "engine.log keeps the failed read's own words");
+			// Both stores' failures were said at the first request that met each, in the case before: these are only counted,
+			// so that a phone polling a failed store is not a line of engine.log each (failedStoreLines).
 			for (const [method, words] of [["files.preview", failedRead.diagnostic], ["devices.self", commitWords]]) {
-				assert.ok(kept.includes(`remote: a device's request met the Mac's failed store: ${method} ${words}`), `engine.log says ${method} met the failed store`);
+				assert.ok(!kept.includes(`remote: a device's request met the Mac's failed store: ${method} ${words}`), `engine.log does not say again that ${method} met a failure it said`);
 			}
 			// By deviceRequestRefusal itself: a logged reading is no change; the changes logged beside it are, and GitHub's keep precedence.
 			for (const error of [await caught(failedRead.read()), await caught(failedCommit.read())]) {
@@ -4645,6 +4795,182 @@ async function storageReadSentence(fixture: StoreReadFixture, failures: string[]
 		serve(async () => assert.fail("no phone request reaches the read fixture's stores now"));
 		for (const harness of harnesses) await harness.close(context).catch(() => {});
 	}
+	await failedStoreLines(fixture, failures);
+}
+
+// #1254: a phone that polls the Mac's failed store is not a line of engine.log each, which is never rotated. The first
+// request to meet a store's failure is said with its cause, on one short line; those after it are only counted, and the
+// count said a minute after, then twice as long each time, up to an hour, by failedStoreLine on a clock of the test's
+// own; and on a real failed SQLite store, a phone's polled readings add that one line, each still told the read sentence.
+async function failedStoreLines(fixture: StoreReadFixture, failures: string[]): Promise<void> {
+	const { folder, engineLog, log, serve, ask } = fixture;
+	const first = "remote: a device's request met the Mac's failed store: search";
+	const counted = /^remote: devices' requests met the Mac's failed store (\d+) more times since the last line said of it; the first, at (\S+), says why it failed$/;
+	await checkDeviceCase(failures, "failedStoreLine says the first request to meet a failed store with its cause in one short line, then only counts, a minute after it, then twice as long each time up to an hour, apart for each failure", async () => {
+		const start = Date.parse("2026-01-01T00:00:00.000Z");
+		const cause = new Error(`no such table: main.${"x".repeat(1000)}\nat a second line\u2028and a third`);
+		const said = failedStoreLine(first, new SessionFailed(cause), start);
+		assert.ok(said !== null && said.startsWith(`${first} no such table: main.xxx`), `the first, with its cause: ${said}`);
+		assert.doesNotMatch(said, /[\n\r\u2028\u2029]|at a second line/, "on one line, and never the stack");
+		assert.equal(said.length, first.length + 1 + MAX_FAILED_STORE_CAUSE + 1, "its cause shortened");
+		assert.ok(said.endsWith("\u2026"));
+		// A phone polling every five seconds for three hours: each request meets a SessionFailed of its own, with the one cause.
+		const lines: [number, string][] = [];
+		for (let at = start + 5_000; at <= start + 3 * 3_600_000; at += 5_000) {
+			const line = failedStoreLine(first, new SessionFailed(cause), at);
+			if (line !== null) lines.push([(at - start) / 1_000, line]);
+		}
+		assert.deepEqual(lines.map(([seconds]) => seconds), [60, 180, 420, 900, 1_860, 3_780, 7_380], "a minute after the first, then twice as long each time, up to an hour");
+		const counts = lines.map(([, line]) => counted.exec(line));
+		assert.ok(counts.every((match) => match !== null && match[2] === "2026-01-01T00:00:00.000Z"), `each a count, naming when the first was said: ${JSON.stringify(lines)}`);
+		assert.deepEqual(counts.map((match) => Number(match![1])), [12, 24, 48, 96, 192, 384, 720], "every request counted, once");
+		assert.equal(lines.filter(([seconds]) => seconds <= 3_600).length + 1, 6, "six lines the first hour");
+		// Another store's failure, meanwhile, is said as its own first.
+		const other = new Error("another store's failure");
+		assert.equal(failedStoreLine(first, new SessionFailed(other), start + 10_000), `${first} another store's failure`);
+		assert.equal(failedStoreLine(first, new SessionFailed(other), start + 15_000), null);
+		// A cause that is no error, or that throws as it is read, in words that are the line's own.
+		const words = "a cause\r\nthat is a string";
+		assert.equal(failedStoreLine(first, new SessionFailed(words), start), `${first} a cause that is a string`, "a string cause, on one line");
+		assert.equal(failedStoreLine(first, new SessionFailed(words), start + 1_000), null, "counted with every cause that is no object");
+		const hostile = new Error("unseen");
+		Object.defineProperty(hostile, "message", { get() { throw new Error("a getter that throws"); } });
+		assert.equal(failedStoreLine(first, new SessionFailed(hostile), start), `${first} a fault that could not be put in words`);
+		assert.equal(failedStoreLine(first, new SessionFailed(new Error("")), start), `${first} an error with no words`);
+	});
+	await checkDeviceCase(failures, "a phone polling a reading on a real failed SQLite store is told the read sentence each time, and engine.log says the first that met it, on one line with SQLite's words, and none after it within the minute", async () => {
+		const file = join(folder, "polled.sqlite");
+		const harness = await Harness.open(markStorageCommits(await openNodeSqliteStorage(file), log), { registry: createRegistry(), models: createModels() }, context);
+		try {
+			const gone = `${file} gone`;
+			const before = readFileSync(engineLog, "utf8");
+			serve(async () => {
+				using db = new DatabaseSync(file, { enableForeignKeyConstraints: false });
+				const table = `"${gone.replaceAll("\"", "\"\"")}"`;
+				db.exec(`ALTER TABLE documents RENAME TO ${table}; CREATE VIEW documents AS SELECT * FROM ${table}; DROP TABLE ${table}`);
+				return harness.snapshot(Devices, context);
+			});
+			const replies = [await ask("search", { query: "a polled query" })];
+			serve(() => harness.snapshot(Devices, context));
+			for (let poll = 0; poll < 20; poll++) replies.push(await ask("search", { query: "a polled query" }));
+			assert.deepEqual(replies.map((reply) => reply.error), Array(21).fill(STORAGE_READ_FAILED), "each poll is told the read sentence");
+			const added = readFileSync(engineLog, "utf8").slice(before.length).split("\n");
+			const met = added.filter((line) => line.includes("the Mac's failed store"));
+			assert.deepEqual(met, [`${first} no such table: main.${gone}`], "one line for twenty-one polls, with SQLite's words");
+			assert.deepEqual(added.filter((line) => line.startsWith("storage: ")), [`storage: a read failed: Error: no such table: main.${gone}`], "the store's own line, once");
+		} finally {
+			serve(async () => assert.fail("no phone request reaches the read fixture's stores now"));
+			await harness.close(context).catch(() => {});
+		}
+	});
+}
+
+// #1254: the devices' log's own writes on the Mac's failed store, as a phone polls. The log is kept in the engine's own
+// store, so once a real SQLite commit of it fails, every later write meets pi-durable's SessionFailed: a request the log
+// records is written by the timer two seconds after it (`flushDeviceLog`), and a request that widens writes its intent at
+// once. The first write's failure is said as it always was, the first SessionFailed with the failure's cause on one line,
+// and those after it only counted (`logNotWritten`, by a tally of its own apart from a request's lines), never a line
+// each, since engine.log is never rotated. A function of its own, called from #1496's fixture, for #1638.
+type FailedLogFixture = {
+	/** The devices' own SQLite store. */
+	file: string;
+	engineLog: string;
+	ask: (method: string, params?: Record<string, unknown>) => Promise<any>;
+	/** A live Stop kept in the Outbox, `abort { id, outboxId }` from ask's session, of a conversation it may stop. */
+	stop: (outboxId: string) => Promise<any>;
+	/** Resolves when the devices' harness next begins a commit. */
+	nextCommit: () => Promise<void>;
+	/** Closes the devices' harness, opens it again and wires the devices to it. */
+	restart: () => Promise<void>;
+};
+async function failedLogWrites(fixture: FailedLogFixture, failures: string[]): Promise<void> {
+	const { file, engineLog, ask, nextCommit, restart } = fixture;
+	const words = `synthetic devices' log failure of ${file}`;
+	const notWritten = "devices: the log could not be written";
+	await checkDeviceCase(failures, "failedLogLine says the devices' log's first write on a failed store with its cause, then only counts, a minute after, in a tally of its own: a failure a device's request was said with is said once for the log too, and neither count holds the other's", async () => {
+		const start = Date.parse("2026-01-02T00:00:00.000Z");
+		const cause = new Error("a store failed under both");
+		const request = "remote: a device's request met the Mac's failed store: search";
+		const write = `${notWritten}, as the Mac's store had failed:`;
+		assert.equal(failedStoreLine(request, new SessionFailed(cause), start), `${request} a store failed under both`);
+		assert.equal(failedLogLine(write, new SessionFailed(cause), start), `${write} a store failed under both`, "the log's own first");
+		assert.equal(failedLogLine(write, new SessionFailed(cause), start + 30_000), null);
+		assert.equal(failedLogLine(write, new SessionFailed(cause), start + 60_000),
+			`${notWritten} 2 more times since the last line said of it, the Mac's store having failed; the first, at 2026-01-02T00:00:00.000Z, says why`);
+		assert.equal(failedStoreLine(request, new SessionFailed(cause), start + 60_000),
+			"remote: devices' requests met the Mac's failed store 1 more times since the last line said of it; the first, at 2026-01-02T00:00:00.000Z, says why it failed");
+		assert.equal(failedLogLine(write, new SessionFailed(new Error("another failure")), start + 70_000), `${write} another failure`, "another failure is its own first");
+	});
+	await checkDeviceCase(failures, "a phone polling requests the log records, and widening ones, on the devices' failed SQLite store is answered each time, and engine.log says the store's failure once, the first write's failure, and the failed Session's first with its cause, and none after", async () => {
+		await flushDeviceLog();
+		const before = readFileSync(engineLog, "utf8");
+		{
+			using db = new DatabaseSync(file);
+			db.exec(`CREATE TRIGGER fail_log BEFORE INSERT ON document_revisions BEGIN SELECT RAISE(ABORT, '${words.replaceAll("'", "''")}'); END`);
+		}
+		try {
+			for (let poll = 0; poll < 6; poll++) {
+				const began = nextCommit();
+				// Narrowing: logged, and needing no store of its own.
+				assert.deepEqual((await ask("teams.setPreview", { on: false })).result, {}, "each poll is answered");
+				// The timer's write began; a flush queued after it waits for it and for its line, and finds nothing left to write.
+				await began;
+				await flushDeviceLog();
+			}
+			for (let poll = 0; poll < 6; poll++) assert.equal((await ask("teams.setPreview", { on: true })).error, INTENT_NOT_SAVED, "each widening is refused");
+			const added = readFileSync(engineLog, "utf8").slice(before.length).split("\n");
+			assert.deepEqual(added.filter((line) => line.startsWith("storage: ")), [`storage: a commit could not be written: Error: ${words}`], "the store's own line, once");
+			assert.deepEqual(added.filter((line) => line.startsWith(notWritten)), [
+				`${notWritten}: ${words}`,
+				`${notWritten}, as the Mac's store had failed: ${words}`,
+			], "the first write's failure as before, then the failed Session's first, with its cause, for twelve requests");
+			assert.deepEqual(added.filter((line) => line.includes("failed store")), [], "no request's own handling met the store");
+		} finally {
+			{
+				using db = new DatabaseSync(file);
+				db.exec("DROP TRIGGER fail_log");
+			}
+			await restart();
+		}
+	});
+	await failedStopNonces(fixture, failures);
+}
+
+// #1254: a live Stop kept in the Outbox takes its id in the devices' nonces, in the same store as the log, before it is
+// dispatched (iphone.md 4.2). Once that store's Session has failed, each such Stop a phone sends again meets the
+// SessionFailed at its take, which takeDeviceNonce gives as ItemNotYet: the Stop is refused each time, and engine.log says
+// the first take's own failure as it is, then the failed Session once with its cause, in the log's tally
+// (`logNotWritten`), never a line each.
+async function failedStopNonces(fixture: FailedLogFixture, failures: string[]): Promise<void> {
+	const { file, engineLog, stop, restart } = fixture;
+	const words = `synthetic devices' nonce failure of ${file}`;
+	const notWritten = "devices: the log could not be written";
+	await checkDeviceCase(failures, "a phone sending live Stops kept in the Outbox again and again on the devices' failed SQLite store is refused each time, and engine.log says the first take's failure, then the failed Session's first with its cause, and none after", async () => {
+		await flushDeviceLog();
+		const before = readFileSync(engineLog, "utf8");
+		{
+			using db = new DatabaseSync(file);
+			db.exec(`CREATE TRIGGER fail_nonce BEFORE INSERT ON document_revisions BEGIN SELECT RAISE(ABORT, '${words.replaceAll("'", "''")}'); END`);
+		}
+		try {
+			const replies: unknown[] = [];
+			for (let poll = 0; poll < 8; poll++) replies.push((await stop(b64url(randomBytes(16)))).error);
+			assert.deepEqual(replies, Array(8).fill(STORAGE_COMMIT_FAILED), "each Stop is refused, its id not taken");
+			const added = readFileSync(engineLog, "utf8").slice(before.length).split("\n");
+			assert.deepEqual(added.filter((line) => line.startsWith("storage: ")), [`storage: a commit could not be written: Error: ${words}`], "the store's own line, once");
+			assert.deepEqual(added.filter((line) => line.startsWith(notWritten)), [
+				`${notWritten}: The item's nonce could not be stored: ${words}`,
+				`${notWritten}, as the Mac's store had failed: ${words}`,
+			], "the first take's failure as before, then the failed Session's first, with its cause, for eight Stops");
+			assert.deepEqual(added.filter((line) => line.includes("failed store")), [], "no request's own handling met the store");
+		} finally {
+			{
+				using db = new DatabaseSync(file);
+				db.exec("DROP TRIGGER fail_nonce");
+			}
+			await restart();
+		}
+	});
 }
 
 // #1496: the request's SQLite commit fails, not the nonce or log commit. Durable latches a failed store, so the
@@ -4713,6 +5039,7 @@ const storageRefusalFailures: string[] = [];
 	let storeRead: (client?: Client) => Promise<unknown> = async () => assert.fail("no phone request reaches the read fixture's stores yet");
 	let selfRead: (() => Promise<unknown>) | undefined;
 	const starts: string[] = [];
+	const lookedUp: string[] = [];
 	const latch = () => {
 		let resolve!: () => void;
 		const promise = new Promise<void>((done) => { resolve = done; });
@@ -4757,6 +5084,8 @@ const storageRefusalFailures: string[] = [];
 			"files.preview": () => storeRead(),
 			"work.list": (_params, client) => storeRead(client),
 			"devices.self": (params, client) => selfRead?.() ?? deviceRequests["devices.self"]!(params, client),
+			"submission.get": async () => { lookedUp.push("submission.get"); return {}; },
+			withdraw: async () => { lookedUp.push("withdraw"); return {}; },
 			abort: async (params) => {
 				stops++;
 				const held = holdStop;
@@ -4829,6 +5158,34 @@ const storageRefusalFailures: string[] = [];
 				return [stored, (await askRead("devices.self")).result.log, (await askRead("devices.selfLog")).result.entries];
 			},
 		}, storageRefusalFailures);
+		// #1254's submission lookups, each from a phone of its own, removed after.
+		const lookupPhones: string[] = [];
+		await failedSubmissionLookups({
+			pair: async (name) => {
+				const device = new Phone(name);
+				device.id = `dev_${b64url(randomBytes(16))}`;
+				lookupPhones.push(device.id);
+				await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push({ id: device.id, ...device.description(), pendingPresenceKey: null, attestKeyId: device.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null }), context);
+				await wire();
+				const challenge = (await remote.call("remote.attachBegin")).result.challenge;
+				const bound = randomBytes(32);
+				const { session } = (await remote.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: bound }), binding: b64url(bound), path: "relay" })).result;
+				return { device: device.id, session };
+			},
+			ask: (session, method, params) => remote.inSession(session, method, params),
+			revoke: (device) => deviceRequests["devices.revoke"]!({ device }, mac),
+			beforeNextCommit: (step) => { beforeCommit = step; },
+			rows: async (device) => {
+				await flushDeviceLog();
+				return (await deviceRequests["devices.log"]!({ device }, mac) as { entries: DeviceLogEntry[] }).entries;
+			},
+			ran: lookedUp, engineLog: path, log,
+		});
+		await harness.commit(async (tx) => {
+			const doc = await tx.doc(Devices);
+			doc.devices = doc.devices.filter((device) => !lookupPhones.includes(device.id));
+		}, context);
+		await wire();
 		const params = { id: "not open" };
 		assert.equal((await ask("abort", params)).error, engineWords);
 		assert.equal((await leave("abort", params)).why, engineWords);
@@ -5256,6 +5613,14 @@ const storageRefusalFailures: string[] = [];
 			assert.deepEqual([reached, answer.error, stops], [true, saveWords, before]);
 			assert.deepEqual(await nonces(), stored);
 		});
+		// The other device's session: the phone's logged requests this minute are near LOGGED_PER_MINUTE by now.
+		installCommitFault();
+		await failedLogWrites({
+			file, engineLog: path, restart,
+			ask: (method, params) => remote.inSession(secondSession, method, params),
+			stop: (outboxId) => liveStop(outboxId, secondSession),
+			nextCommit: () => new Promise<void>((resolve) => { beforeCommit = async () => resolve(); }),
+		}, storageRefusalFailures);
 		installCommitFault();
 		for (const lost of ["session", "device", "target"] as const) await checkOutboxStop(`losing the ${lost} during the live nonce take stops dispatch`, async () => {
 			await flushDeviceLog();
@@ -9966,7 +10331,13 @@ try {
 			const clock = () => now;
 			const reader = "held-success";
 			const release = `${ghState}.release.success`;
-			writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "pr view 7 ", when: "before", name: "success" } }));
+			// Whole or not at all, as the stand-in's own withState writes it: gh reads the file without its lock (peek), and one
+			// truncated to be written again reads, in between, as empty JSON (#1708).
+			const putState = (text: string) => {
+				writeFileSync(`${ghState}.writing`, text);
+				renameSync(`${ghState}.writing`, ghState);
+			};
+			putState(JSON.stringify({ ...JSON.parse(unheld), block: { match: "pr view 7 ", when: "before", name: "success" } }));
 			githubReadCounted(reader, clock());
 			const read = githubShowFor(reader, async () => {
 				const { stdout } = await execFileAsync(ghShim, ["pr", "view", "7", "--repo", "example/widgets", "--json", "number"]);
@@ -9976,8 +10347,13 @@ try {
 				await until("the successful read held in gh", () => existsSync(`${ghState}.blocked.success`));
 				now += 4_500;
 			} finally {
-				writeFileSync(release, "");
-				writeFileSync(ghState, unheld);
+				// The unheld state in place before the release, so that the read let go finds it whole; and the release even if
+				// that write fails, for a gh left held would wait for good.
+				try {
+					putState(unheld);
+				} finally {
+					writeFileSync(release, "");
+				}
 			}
 			assert.deepEqual(await read, { pull: { number: 7 } });
 			for (let left = GITHUB_READS_PER_MINUTE - 3; left > 0; left--) githubReadCounted(reader, clock());
@@ -11091,13 +11467,21 @@ try {
 				rmSync(localModels);
 			}
 		});
+		// The gate holds this selection's own check by name, never the first check of any kind (#1706): a check a provider
+		// change begins (`providersChanged`, begun only after the `agentDefault` event a test waits for), or one dropped and
+		// asked again, can reach the gate after it is written and be held in this one's place, so that the choice runs unheld
+		// and is stored before `during` happens.
 		const heldChoice = async (selection: Record<string, unknown>, during: () => Promise<unknown>) => {
-			writeFileSync(offeredGate, "hold");
+			const check = `configure ${id} ${selection.model === undefined ? "thinking" : "model"}`;
+			writeFileSync(offeredGate, `hold ${check}`);
 			const requestId = "side-chat-held-choice";
 			const after = (sideRemote.sessionLines.get(session) ?? []).length;
 			sideRemote.socket.write(`${JSON.stringify({ session, message: { id: requestId, method: "conversation.configure", params: { id, ...selection } } })}\n`);
 			try {
-				await until("the selection's own catalog check is held", () => existsSync(`${offeredGate}.started`));
+				// Read once whole: the gate writes its name and line's end after it makes the file.
+				const held = await until("the selection's own catalog check is held", () => existsSync(`${offeredGate}.started`) &&
+					readFileSync(`${offeredGate}.started`, "utf8").endsWith("\n") && readFileSync(`${offeredGate}.started`, "utf8"));
+				assert.equal(held, `${check}\n`, "the gate holds this selection's own check");
 				await during();
 			} finally {
 				rmSync(offeredGate, { force: true });
@@ -11127,13 +11511,21 @@ try {
 		});
 		await checkSideChat("a device revoked during its own model check cannot store the choice", async () => {
 			await heldChoice({ thinkingLevel: null }, () => sideMac.call("devices.revoke", { device: phone2.id }));
-			// Revocation closes the session; the handler's failure is still logged.
+			// Revocation closes the session; the handler's failure, at the write's own check of the device, is still logged.
 			const logged = await until("the revoked choice finishes", () => onDisk((entry) => entry.device === phone2.id &&
-				entry.method === "conversation.configure" && entry.why === "No such device is paired with this Mac." &&
+				entry.method === "conversation.configure" && entry.outcome === "failed" && entry.why === "No such device is paired with this Mac." &&
 				entry.summary === "Changed settings for a conversation" && entry.labels === undefined));
 			assert.ok(logged);
 			assert.ok(onDisk((entry) => entry.device === phone2.id && entry.method === "conversation.configure" && entry.why === "No such device is paired with this Mac."));
 			assert.equal(sideMac.conversations.get(id)?.state.sideChatModel.next.thinkingLevel, "low");
+			// Nothing stored: the project's choice on disk is the Mac's, as it was before the phone's.
+			const read = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+			try {
+				const revision = read.prepare("SELECT r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1").get(JSON.stringify("pi2.projects"))!;
+				assert.deepEqual(JSON.parse(String(revision.content)).sideChatModels[fresh.id], { model: demo, thinkingLevel: "low" });
+			} finally {
+				read.close();
+			}
 		});
 	} finally {
 		sideMac.close();
