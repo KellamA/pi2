@@ -4,8 +4,8 @@ import PiModels
 import SwiftUI
 
 /// The Teams screen (35.3–5, docs/iphone-app.md, "Teams"): the Orchestrator, then the leads in the wire's tree order,
-/// one step in per level. Rows with a current conversation open it. The interim gate still requires the preview and
-/// a live team; otherwise the screen draws nothing and goes back. New Lead's place still holds the scaffold's line.
+/// one step in per level. Rows with a current conversation open it. A project without leads shows the Orchestrator
+/// and the scaffold's line. When the preview or the project is no longer visible, the screen draws nothing and goes back.
 struct TeamsView: View {
     let projectID: String
 
@@ -22,14 +22,16 @@ struct TeamsView: View {
             if let reading {
                 TeamsList(
                     orchestrator: reading.orchestrator, rows: reading.leads, projectID: projectID,
-                    handoffs: TeamsHandOffs.Reading(reading.tree, projectID: projectID, agentName: { session.engine.agent($0)?.name })
+                    handoffs: reading.tree.flatMap { tree in
+                        TeamsHandOffs.Reading(tree, projectID: projectID, agentName: { session.engine.agent($0)?.name })
+                    }
                 )
+                .navigationTitle(TeamsPhoneWords.title)
+                .navigationBarTitleDisplayMode(.inline)
             } else {
                 Color.clear
             }
         }
-        .navigationTitle(TeamsPhoneWords.title)
-        .navigationBarTitleDisplayMode(.inline)
         .onChange(of: reading == nil, initial: true) { _, gone in
             if gone { dismiss() }
         }
@@ -37,7 +39,7 @@ struct TeamsView: View {
 }
 
 private struct TeamsList: View {
-    let orchestrator: TeamsOrchestratorRow?
+    let orchestrator: TeamsOrchestratorRow
     let rows: [TeamsScreenRow]
     let projectID: String
     let handoffs: TeamsHandOffs.Reading?
@@ -45,12 +47,10 @@ private struct TeamsList: View {
     var body: some View {
         List {
             Section {
-                if let orchestrator {
-                    if let route = orchestrator.route {
-                        NavigationLink(value: route) { TeamsRowLabel(row: orchestrator) }
-                    } else {
-                        TeamsRowLabel(row: orchestrator)
-                    }
+                if let route = orchestrator.route {
+                    NavigationLink(value: route) { TeamsRowLabel(row: orchestrator) }
+                } else {
+                    TeamsRowLabel(row: orchestrator)
                 }
                 ForEach(rows) { row in
                     TeamsLeadRow(row: row, projectID: projectID)
@@ -59,10 +59,12 @@ private struct TeamsList: View {
                 Text(TeamsPhoneWords.beingBuilt)
             }
             if let handoffs { TeamsHandOffs(reading: handoffs) }
-            TeamsLeftForYou(projectID: projectID)
-            TeamsReportsToYou(projectID: projectID)
-            TeamsPauseAll(projectID: projectID)
-            TeamsLoopNotices(projectID: projectID)
+            if !rows.isEmpty {
+                TeamsLeftForYou(projectID: projectID)
+                TeamsReportsToYou(projectID: projectID)
+                TeamsPauseAll(projectID: projectID)
+                TeamsLoopNotices(projectID: projectID)
+            }
         }
         .listStyle(.insetGrouped)
     }

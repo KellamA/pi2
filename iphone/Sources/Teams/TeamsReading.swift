@@ -11,7 +11,7 @@ import PiModels
 @MainActor
 enum TeamsShown {
     /// Whether this build may show teams at all. Tests pass their own.
-    static let development = BuildInfo.isDebug
+    nonisolated static let development = BuildInfo.isDebug
 
     /// The last `teams` event, kept copy included, or nil where teams show nothing: a Release build, or no event.
     static func event(in session: AppSession, development: Bool = development) -> TeamsEvent? {
@@ -19,9 +19,16 @@ enum TeamsShown {
         return session.engine.teams
     }
 
-    /// A project's tree, only while the preview is on and the project has a live team (`TeamsEvent.visibleProject`).
+    /// The Teams screen belongs to a visible hub, even before the `teams` event has an entry for it (T46).
+    static func screen(_ id: String, in session: AppSession, development: Bool = development) -> (project: ProjectRow, teams: TeamsEvent)? {
+        guard let teams = event(in: session, development: development), teams.preview,
+              let project = session.engine.hubProject(id) else { return nil }
+        return (project, teams)
+    }
+
+    /// Lead actions and Now still need a live team in the visible project.
     static func project(_ id: String, in session: AppSession, development: Bool = development) -> TeamsRow? {
-        event(in: session, development: development)?.visibleProject(id)
+        screen(id, in: session, development: development)?.teams.visibleProject(id)
     }
 
     /// Whether a request teams add may be sent now: only on the live channel to the Mac, never from the kept copy or
@@ -33,19 +40,21 @@ enum TeamsShown {
     }
 }
 
-/// The rows of 35.3, from the same preview-gated tree as the rest of the screen.
+/// The rows of 35.3: the Orchestrator from the visible project, and leads from the wire tree, if there is one.
 @MainActor
 struct TeamsScreenReading {
-    let tree: TeamsRow
-    let orchestrator: TeamsOrchestratorRow?
+    let tree: TeamsRow?
+    let orchestrator: TeamsOrchestratorRow
     let leads: [TeamsScreenRow]
 
     init?(_ projectID: String, in session: AppSession, development: Bool = TeamsShown.development) {
-        guard let tree = TeamsShown.project(projectID, in: session, development: development) else { return nil }
+        guard let (project, teams) = TeamsShown.screen(projectID, in: session, development: development) else { return nil }
+        let tree = teams.visibleProject(projectID)
         self.tree = tree
-        let work = TeamsWorkReading.read(projectID, tree: tree, engine: session.engine)
-        orchestrator = TeamsOrchestratorRow.read(projectID, tree: tree, engine: session.engine, work: work)
-        leads = TeamsScreenRow.rows(tree, engine: session.engine, work: work)
+        let work = TeamsWorkReading(project: project, tree: tree, engine: session.engine)
+        orchestrator = TeamsOrchestratorRow.read(project, topPaused: teams.projects[projectID]?.topPaused,
+                                                 engine: session.engine, work: work)
+        leads = tree.map { TeamsScreenRow.rows($0, engine: session.engine, work: work) } ?? []
     }
 }
 
@@ -57,15 +66,14 @@ struct TeamsWorkReading {
     subscript(teamID: String) -> String? { leads[teamID] }
 
     @MainActor
-    static func read(_ projectID: String, tree: TeamsRow, engine: EngineSession<MessageField>) -> Self? {
-        guard let project = engine.hubProject(projectID) else { return nil }
-        return Self(project: project, tree: tree, work: engine.extras["work"], github: engine.extras["github"],
-                    agentName: { engine.agent($0)?.name })
+    init(project: ProjectRow, tree: TeamsRow?, engine: EngineSession<MessageField>) {
+        self.init(project: project, tree: tree, work: engine.extras["work"], github: engine.extras["github"],
+                  agentName: { engine.agent($0)?.name })
     }
 
-    private init(project: ProjectRow, tree: TeamsRow, work: JSONValue?, github: JSONValue?, agentName: (String) -> String?) {
+    private init(project: ProjectRow, tree: TeamsRow?, work: JSONValue?, github: JSONValue?, agentName: (String) -> String?) {
         let topList = project.repository.map { "gh:\($0.owner)/\($0.name)" } ?? "pi2:\(project.id)"
-        let teams = Dictionary(grouping: tree.activeTeams.filter { $0.projectId == project.id && $0.id != project.id }, by: \.id)
+        let teams = Dictionary(grouping: (tree?.activeTeams ?? []).filter { $0.projectId == project.id && $0.id != project.id }, by: \.id)
         var claims = [Self.identity(topList): [project.id]]
         for team in teams.values.joined() where team.watcher == nil {
             if let list = Self.claim(team) { claims[Self.identity(list), default: []].append(team.id) }
@@ -126,7 +134,7 @@ struct TeamsWorkReading {
         var lines: [String: String] = [:]
         for team in teams.values.joined() where teams[team.id]?.count == 1 {
             if team.watcher != nil {
-                lines[team.id] = Self.leftForYou(team, tree.proposals)
+                lines[team.id] = Self.leftForYou(team, tree?.proposals)
             } else if let owner = owner(team) {
                 if owner == team.id { lines[team.id] = summary(team.listNow, owner: owner) }
                 else if owner == project.id { lines[team.id] = "shares \(TeamWords.orchestrator)'s work list" }
@@ -278,13 +286,13 @@ struct TeamsOrchestratorRow: Equatable, TeamsRowPresentation {
     var spoken: String { "\(name), \(state), \(needs) need you, \(working) working" }
     var route: Route? { conversation.map(Route.conversation) }
 
-    private init(project: ProjectRow, tree: TeamsRow, color: String?, activity: [ActivityRun], needs: [NeedItem], holds: [WakeHold],
+    private init(project: ProjectRow, topPaused: Bool?, color: String?, activity: [ActivityRun], needs: [NeedItem], holds: [WakeHold],
                  itsWork: String?, wakeLine: String?) {
         conversation = project.conversation
         self.color = color
         self.itsWork = itsWork
         self.wakeLine = wakeLine
-        paused = tree.topPaused == true
+        paused = topPaused == true
         guard let current = project.conversation else {
             working = 0
             self.needs = 0
@@ -309,13 +317,11 @@ struct TeamsOrchestratorRow: Equatable, TeamsRowPresentation {
         }.first
     }
 
-    /// The caller already holds the visible tree. A missing project event supplies no Orchestrator to show or open.
     @MainActor
-    static func read(_ projectID: String, tree: TeamsRow, engine: EngineSession<MessageField>, work: TeamsWorkReading? = nil) -> Self? {
-        guard let project = engine.hubProject(projectID) else { return nil }
-        return Self(project: project, tree: tree, color: engine.agent(project.orchestratorId)?.color,
-                    activity: engine.activity, needs: engine.needs, holds: engine.wakeHolds, itsWork: work?.top,
-                    wakeLine: teamsWakeLine(project.conversation, counts: engine.leadWakeCounts))
+    static func read(_ project: ProjectRow, topPaused: Bool?, engine: EngineSession<MessageField>, work: TeamsWorkReading) -> Self {
+        Self(project: project, topPaused: topPaused, color: engine.agent(project.orchestratorId)?.color,
+             activity: engine.activity, needs: engine.needs, holds: engine.wakeHolds, itsWork: work.top,
+             wakeLine: teamsWakeLine(project.conversation, counts: engine.leadWakeCounts))
     }
 }
 
