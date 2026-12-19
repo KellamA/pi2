@@ -6,15 +6,24 @@
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { BACKGROUND_CONTEXT as storeContext } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai";
+import { createRegistry, Harness, MemoryStorage, SessionFailed } from "@earendil-works/pi-durable";
 import { broadcast, broadcastWatchers, type Client, clients } from "../src/clients.ts";
 import { forDevice } from "../src/remote.ts";
-import { APPROVAL_DEPTH, hidesSomething, KEY_HIDDEN, PART_HIDDEN, TOO_DEEP } from "../src/devices.ts";
+import { APPROVAL_DEPTH, deviceRequests, Devices, hidesSomething, KEY_HIDDEN, PART_HIDDEN, remoteHooks, TOO_DEEP, wireDevices } from "../src/devices.ts";
+import type { Host } from "../src/extensions.ts";
+import type { Engine } from "../src/features.ts";
+import { Projects, projects as projectsFeature, reloadProjects } from "../src/projects.ts";
+import { isStorageCommitFailure, isStorageFailure, markStorageCommits } from "../src/storagecommit.ts";
 import type { NeedItem } from "../src/needs.ts";
 import { deviceSeesNeedItem, teamsFieldsForDevice } from "../src/teams.ts";
 import { forgetEverySecret, forgetSecrets, knowSecrets, SECRET_HIDDEN } from "../src/secrets.ts";
 import {
 	ACTIVITY_EVERY_MS,
 	type AlertBody,
+	devicePushes,
+	DevicePushes,
 	FOLLOW_KEPT_MS,
 	GONE_TOGETHER_MS,
 	highEntropy,
@@ -29,6 +38,7 @@ import {
 	type Push,
 	type PushParts,
 	Pushes,
+	pushes as choice,
 	type PushSettings,
 	SHOWN_IN_WORDS,
 } from "../src/pushes.ts";
@@ -44,7 +54,7 @@ const key = "sk-ant-api03-aKeyShapedStringInACommand0123456789";
 type Device = { id: string; suspendedAt: number | null; lastSeenAt: number | null };
 
 /** A choice with stand-ins: the clock, the devices, pi² Remote (what it is sent), and the wake-ups asked for. */
-function world(options: { devices?: string[]; log?: (text: string) => void } = {}) {
+function world(options: { devices?: string[]; log?: (text: string) => void; parts?: Partial<PushParts> } = {}) {
 	const state = {
 		clock: 1_000_000,
 		devices: (options.devices ?? ["dev_a"]).map((id): Device => ({ id, suspendedAt: null, lastSeenAt: 0 })),
@@ -86,6 +96,7 @@ function world(options: { devices?: string[]; log?: (text: string) => void } = {
 		orchestrator: (id) => state.orchestrators.get(id),
 		clock: (wrong) => state.clocks.push(wrong),
 		...(options.log === undefined ? {} : { log: options.log }),
+		...options.parts,
 	};
 	const pushes = new Pushes(parts, {});
 	return {
@@ -1285,5 +1296,1342 @@ const goneNamed = (pushes: Push[]) => pushes.map((push) => [...(push as Extract<
 	held.at(-1)!();
 	assert.deepEqual(given.map(([what, kept]) => [what, kept.length]), [["needs", 2], ["limits", 1]], "nothing is given after stopping");
 	step("what an event keeps for the choice is given once in a turn of its own, the latest whole list of each kind, one fault logged and the other still given, and nothing after stopping");
+}
+
+// ---- A device's own settings when the Mac's store fails (#1254)
+//
+// iphone.md 4.2: a phone's change that meets the Mac's failed store, at its commit or before, is told "Your Mac could not
+// save this.", which deviceRequest (remote.ts) answers only for a handler that rejects with the store's own error
+// (deviceRequestRefusal); one that resolves is answered `{ result }` and logged done. 7.1: the settings are kept in
+// pi2.devicePushes. Here the feature's own wired handlers (`devicePushes`), with the devices' record read by
+// `wireDevices`, on a real pi-durable Harness whose memory storage fails its commits when told, as a SQLite commit can,
+// or holds them until let go: the first failure is the storage's own, and the Session then fails every commit and read
+// after it (SessionFailed). deviceRequest itself is not run: it needs a session, which only an attach through pi² Remote
+// makes. A change the store did not keep leaves the choice's memory, what is owed and the Live Activities as they were.
+
+/** A memory store that fails its commits when told, and keeps what it holds when the failed Session closes it, as a file does. */
+class FailingStorage extends MemoryStorage {
+	failing = false;
+	/**
+	 * The next commit is stored, its receipts given, and then throws: pi-durable publishes it, durable, and still rejects it
+	 * with the store's error (its spec's 10.1), failing the Session, as a commit can be stored and still refused.
+	 */
+	storedThenRefused = false;
+	commits = 0;
+	#held: Promise<void> | null = null;
+	/** Holds every commit from now, before it is written, until the function given back is called. */
+	hold(): () => void {
+		let release = () => {};
+		this.#held = new Promise((resolve) => (release = resolve));
+		return () => {
+			this.#held = null;
+			release();
+		};
+	}
+	override async commit(...args: Parameters<MemoryStorage["commit"]>): ReturnType<MemoryStorage["commit"]> {
+		this.commits += 1;
+		if (this.#held !== null) await this.#held;
+		if (this.failing) throw new Error("synthetic commit failure, for a device's push settings (#1254)");
+		if (!this.storedThenRefused) return super.commit(...args);
+		this.storedThenRefused = false;
+		await super.commit(...args);
+		throw new Error("synthetic commit failure after the commit was stored, for a device's push settings (#1254)");
+	}
+	override async close(): Promise<void> {}
+}
+
+const ACTIVITY = "AAAAAAAAAAAAAAAAAAAAAA";
+const STORED_ACTIVITY = "BBBBBBBBBBBBBBBBBBBBBA";
+const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** An activity no device follows: stopping it changes nothing, and is answered in turn after every save asked before it. */
+const NEVER_FOLLOWED = "CCCCCCCCCCCCCCCCCCCCCA";
+const ALL_ON = { needs: true, limits: true, answers: true, quiet: [], follows: [] };
+
+/** dev_a and dev_b paired, project p1, the settings `stored`; the feature started on them, pi² Remote not running until told. */
+async function onAFailingStore(stored: Record<string, PushSettings> = {}) {
+	const lines: string[] = [];
+	const log = (...parts: unknown[]) => void lines.push(parts.map((part) => (part instanceof Error ? `${part.name}: ${part.message}` : String(part))).join(" "));
+	const storage = markStorageCommits(new FailingStorage(), log);
+	const open = (readOnly: boolean) => Harness.open(storage, { registry: createRegistry(), models: createModels(), readOnly }, storeContext);
+	const harness = await open(false);
+	const at = Date.now();
+	await harness.commit(async (tx) => {
+		const record = await tx.doc(Devices);
+		record.remote = { on: true, relay: true, home: true, direct: false, preview: true };
+		record.devices = ["dev_a", "dev_b"].map((id) => ({
+			id, name: "iPhone", model: "iPhone", system: "iOS", deviceKey: `${id}-key`, presenceKey: null, pendingPresenceKey: null, channelKey: `${id}-channel`,
+			recordKey: `${id}-record`, attestKeyId: "", build: "1", suspendedAt: null, pairedAt: at, lastSeenAt: at, lastPath: "relay" as const, revokedAt: null,
+		}));
+		const projects = await tx.doc(Projects);
+		projects.projects = { p1: { id: "p1", name: "Pi Squared", folder: null, createdAt: at } } as unknown as typeof projects.projects;
+		(await tx.doc(DevicePushes)).devices = structuredClone(stored);
+	}, storeContext);
+	await wireDevices({ harness, context: storeContext, log, release: false, names: { conversation: () => undefined, project: () => undefined } });
+	const engine = {
+		harness: () => harness, context: () => storeContext, log, broadcast: () => {}, agents: () => ({}),
+		library: () => ({ conversations: { 1: { projectId: "p1" } } }),
+	} as unknown as Engine;
+	const host = { inbox: { get: () => undefined, list: () => [] } } as unknown as Host;
+	projectsFeature(host, engine);
+	await reloadProjects();
+	const sent: Push[] = [];
+	const hooks = { ...remoteHooks };
+	const state = { running: false, failAtRevocation: false };
+	Object.assign(remoteHooks, {
+		helper: () => ({ running: state.running, stoppedInLastHour: 0 }),
+		toHelper: (event: Record<string, unknown>) => void (event.kind === "push" && sent.push(event.push as Push)),
+		// Called in a revocation once its record is stored, before the watchers hear of it: the store fails from there.
+		changed: () => void (state.failAtRevocation && (storage.failing = true)),
+	});
+	const feature = devicePushes(host, engine);
+	await feature.start!();
+	return {
+		storage, state, sent, lines, feature,
+		/** `device`'s request to the wired handler, dev_a's unless named: its answer, or what it was refused with. */
+		call(method: "pushes.set" | "pushes.follow", params: Record<string, unknown>, device = "dev_a") {
+			const phone = { device: { id: device, session: `s-1254-${device}` } } as unknown as Client;
+			const answer = feature.handlers![method]!(params, phone).then(
+				(result) => ({ result: result as ReturnType<Pushes["settings"]>, error: undefined }),
+				(error: unknown) => ({ result: undefined, error }),
+			);
+			return { answer };
+		},
+		/** Waits, a turn at a time and not for a time, until `check` holds; whether it did. */
+		async until(check: () => boolean): Promise<boolean> {
+			for (let turns = 0; turns < 1000; turns++) {
+				if (check()) return true;
+				await turn();
+			}
+			return check();
+		},
+		/** Waits for engine.log to say, after line `from`, a line that begins `words`. */
+		async said(from: number, words = "pushes: the devices' settings could not be saved:"): Promise<string | undefined> {
+			await this.until(() => lines.slice(from).some((line) => line.startsWith(words)));
+			return lines.slice(from).find((line) => line.startsWith(words));
+		},
+		/** Every save asked so far has been tried: a change that changes nothing, which waits its turn after them. Its answer. */
+		saved() {
+			return this.call("pushes.follow", { activity: NEVER_FOLLOWED, on: false }).answer;
+		},
+		/** What the next start reads: the settings as stored, through a Harness of its own. */
+		async nextStart(): Promise<Record<string, PushSettings>> {
+			const fresh = await open(true);
+			try {
+				return (await fresh.snapshot(DevicePushes, storeContext))?.devices ?? {};
+			} finally {
+				await fresh.close(storeContext);
+			}
+		},
+		async close() {
+			await feature.stopping!();
+			Object.assign(remoteHooks, hooks);
+			await harness.close(storeContext).catch(() => {});
+		},
+	};
+}
+
+/** Each change the store did not keep: a rejection deviceRequestRefusal reads as the store's. */
+const toldUnsaved: { what: string; answer: { result: unknown; error: unknown } }[] = [];
+const activityPushes = (pushes: Push[], activity: string) => pushes.filter((push): push is Extract<Push, { kind: "activity" }> => push.kind === "activity" && push.activity === activity);
+
+{
+	const store = await onAFailingStore();
+	try {
+		// A read: `pushes.set` with nothing, the Reading row's (answers.ts). It writes nothing, on a healthy store or a failed one.
+		const commitsBefore = store.storage.commits;
+		assert.deepEqual((await store.call("pushes.set", {}).answer).result, ALL_ON);
+		assert.equal(store.storage.commits, commitsBefore, "a read tries no commit");
+		// An item comes while pi² Remote is not running: owed to dev_a.
+		broadcast({ event: "needs", items: [] });
+		await turn();
+		const waiting = need();
+		broadcast({ event: "needs", items: [waiting] });
+		await turn();
+		// The store fails at this change's own commit.
+		store.storage.failing = true;
+		const from = store.lines.length;
+		const offAnswer = await store.call("pushes.set", { needs: false }).answer;
+		toldUnsaved.push({ what: "pushes.set { needs: false }, the store failing at its commit", answer: offAnswer });
+		assert.ok(isStorageCommitFailure(offAnswer.error), "refused with the store's own error, from its own commit");
+		assert.ok(store.lines.slice(from).some((line) => line.startsWith("storage: a commit could not be written:")), "which the store said itself");
+		assert.ok(!store.lines.slice(from).some((line) => line.startsWith("pushes:")), "and nothing said it again as if after an answer");
+		// What the choice holds now, as the next start reads it.
+		const commitsNow = store.storage.commits;
+		const memory = await store.call("pushes.set", {}).answer;
+		assert.equal(memory.error, undefined, "a read answers from memory on the failed Session");
+		assert.equal(store.storage.commits, commitsNow, "and tries no commit");
+		assert.deepEqual(memory.result, ALL_ON, "the switch the store did not keep is not in memory");
+		assert.deepEqual(await store.nextStart(), {}, "nor read at the next start");
+		// What was owed while needs were on is still owed.
+		store.state.running = true;
+		choice!.flush();
+		assert.equal(alerts(store.sent).filter((push) => push.device === "dev_a" && push.body.need === waiting.id).length, 1, "the owed alert still goes");
+		// The Session has failed since: a change met at once by SessionFailed.
+		const limitsAnswer = await store.call("pushes.set", { limits: false }).answer;
+		toldUnsaved.push({ what: "pushes.set { limits: false }, on a Session failed before it", answer: limitsAnswer });
+		assert.ok(limitsAnswer.error instanceof SessionFailed, "refused with the failed Session's own error");
+		assert.deepEqual((await store.call("pushes.set", {}).answer).result, ALL_ON);
+		assert.deepEqual(await store.nextStart(), {});
+		step("a device's switch the store did not keep, at its commit or on the failed Session: refused with the store's error, kept nowhere, and what was owed still goes; a read answers from memory");
+	} finally {
+		await store.close();
+	}
+}
+
+{
+	// A follow stored in a project no longer listed, which `pushes.follow` off still takes away; then one followed anew.
+	const since = Date.now();
+	const store = await onAFailingStore({ dev_a: { needs: true, limits: true, answers: true, quiet: [], follows: [{ projectId: "p9", activity: STORED_ACTIVITY, since }] } });
+	try {
+		store.storage.failing = true;
+		const stopAnswer = await store.call("pushes.follow", { activity: STORED_ACTIVITY, on: false }).answer;
+		toldUnsaved.push({ what: "pushes.follow off, the store failing at its commit", answer: stopAnswer });
+		assert.ok(isStorageCommitFailure(stopAnswer.error), "refused with the store's own error, from its own commit");
+		const startAnswer = await store.call("pushes.follow", { projectId: "p1", activity: ACTIVITY, on: true }).answer;
+		toldUnsaved.push({ what: "pushes.follow on, on a Session failed before it", answer: startAnswer });
+		assert.ok(startAnswer.error instanceof SessionFailed, "refused with the failed Session's own error");
+		const stored = [{ projectId: "p9", activity: STORED_ACTIVITY }];
+		assert.deepEqual((await store.call("pushes.set", {}).answer).result?.follows, stored, "the stored follow stays, and the new one is not followed");
+		assert.deepEqual((await store.nextStart()).dev_a?.follows, [{ ...stored[0], since }]);
+		// Stopping an activity not followed would change nothing; but the store's last write was refused, and a refused write
+		// can be stored all the same, so the stop is written, and refused by the failed Session before it reaches the store.
+		const commitsNow = store.storage.commits;
+		const never = await store.saved();
+		toldUnsaved.push({ what: "pushes.follow off of an activity not followed, after a refused write", answer: never });
+		assert.ok(never.error instanceof SessionFailed, "refused with the failed Session's own error");
+		assert.equal(store.storage.commits, commitsNow, "which reaches no store");
+		// The project's numbers change with pi² Remote running: the follow the store never kept is not pushed to.
+		store.state.running = true;
+		store.feature.runsChanged!(new Set([1]));
+		assert.deepEqual(activityPushes(store.sent, ACTIVITY), [], "no Live Activity push for a follow the store did not keep");
+		step("a Live Activity followed or stopped that the store did not keep: refused with the store's error, the follows as they were, and nothing pushed to it");
+	} finally {
+		await store.close();
+	}
+}
+
+{
+	// A revocation stored, then the store failing before the device's settings are dropped from it.
+	const since = Date.now();
+	const store = await onAFailingStore({ dev_a: { needs: false, limits: true, answers: true, quiet: ["p1"], follows: [{ projectId: "p1", activity: ACTIVITY, since }] } });
+	try {
+		store.state.failAtRevocation = true;
+		const from = store.lines.length;
+		const mac = { socket: { destroyed: false, write: () => true } } as unknown as Client;
+		await deviceRequests["devices.revoke"]!({ device: "dev_a" }, mac);
+		assert.equal(store.storage.failing, true, "the store failed inside the revocation, after its record was stored");
+		assert.ok((await store.said(from)) !== undefined, "the revoked device's settings could not be dropped from the store, said in engine.log");
+		assert.deepEqual(choice!.settings("dev_a"), { needs: true, limits: true, answers: true, quiet: [], follows: [] }, "its settings are gone from memory");
+		const asked = await store.call("pushes.set", { needs: true }).answer;
+		assert.match(String(asked.error), /Only a paired device/, "and the revoked device's own request is refused");
+		store.state.running = true;
+		store.feature.runsChanged!(new Set([1]));
+		assert.deepEqual(store.sent, [], "nothing is pushed to it");
+		step("a device revoked while its settings cannot be dropped from the store: dropped from memory, refused, and pushed nothing");
+	} finally {
+		await store.close();
+	}
+}
+
+{
+	// A healthy store whose commits are held: what a change does waits for its own commit, and nothing undoes another's.
+	const stored = { dev_a: { ...ALL_ON, needs: false }, dev_b: { ...ALL_ON, limits: false } };
+	const store = await onAFailingStore(stored);
+	try {
+		store.state.running = true;
+		broadcast({ event: "needs", items: [] });
+		await turn();
+		const release = store.storage.hold();
+		const commitsBefore = store.storage.commits;
+		const on = store.call("pushes.set", { needs: true });
+		const follow = store.call("pushes.follow", { projectId: "p1", activity: ACTIVITY, on: true });
+		assert.ok(await store.until(() => store.storage.commits > commitsBefore), "the first change's commit is held");
+		// Meanwhile: an item comes, p1 gets busy, and another device's settings are dropped, a save asked of its own.
+		const early = need();
+		broadcast({ event: "needs", items: [early] });
+		await turn();
+		store.feature.runsChanged!(new Set([1]));
+		choice!.forget("dev_b");
+		assert.deepEqual(choice!.settings("dev_a"), { ...ALL_ON, needs: false }, "memory waits for the commits");
+		assert.deepEqual(alerts(store.sent).filter((push) => push.device === "dev_a"), [], "no alert for a switch turned on and not yet saved");
+		assert.deepEqual(activityPushes(store.sent, ACTIVITY), [], "no Live Activity push for a follow not yet saved");
+		release();
+		const [onAnswer, followAnswer] = await Promise.all([on.answer, follow.answer]);
+		assert.equal(onAnswer.error, undefined);
+		assert.equal(followAnswer.error, undefined);
+		const kept = { ...ALL_ON, follows: [{ projectId: "p1", activity: ACTIVITY }] };
+		assert.deepEqual(onAnswer.result, { ...ALL_ON }, "each answered once its own commit is written");
+		assert.deepEqual(followAnswer.result, kept);
+		assert.deepEqual(choice!.settings("dev_a"), kept);
+		await store.saved();
+		const next = await store.nextStart();
+		assert.deepEqual(Object.keys(next), ["dev_a"], "the other device's save, asked while the changes waited, wrote the settings as they were at its turn");
+		assert.deepEqual({ ...next.dev_a, follows: next.dev_a!.follows.map(({ projectId, activity }) => ({ projectId, activity })) }, kept);
+		// From here what is now on works: a later item is alerted, the one before is not, and the project's numbers go.
+		const later = need();
+		broadcast({ event: "needs", items: [early, later] });
+		await turn();
+		assert.deepEqual(alerts(store.sent).filter((push) => push.device === "dev_a").map((push) => push.body.need), [later.id]);
+		assert.deepEqual(activityPushes(store.sent, ACTIVITY).map((push) => [push.event, push.state.working, push.state.needs]), [["update", 1, 2]]);
+		// A device revoked while its change is being written: refused, and nothing of it put back, in memory or the store.
+		const hold = store.storage.hold();
+		const commitsNow = store.storage.commits;
+		const off = store.call("pushes.set", { needs: false });
+		assert.ok(await store.until(() => store.storage.commits > commitsNow));
+		choice!.forget("dev_a");
+		hold();
+		assert.match(String((await off.answer).error), /Only a paired device/);
+		assert.deepEqual(choice!.settings("dev_a"), ALL_ON, "its settings stay gone from memory");
+		await store.saved();
+		assert.deepEqual(await store.nextStart(), {}, "and from the store");
+		step("a device's change answered once its own commit is written, in turn with every save: nothing pushed or followed before, another's save not undone by it nor it by another's, and a revocation meanwhile never undone");
+	} finally {
+		await store.close();
+	}
+}
+
+{
+	// A device's first change ever, nothing of it in memory or the store, revoked while that change's commit is held: the
+	// commit writes it, and the revocation, finding no settings in memory to drop, must still write the store without it.
+	const store = await onAFailingStore({ dev_b: { ...ALL_ON, limits: false } });
+	try {
+		const release = store.storage.hold();
+		const commitsBefore = store.storage.commits;
+		const first = store.call("pushes.set", { needs: false });
+		assert.ok(await store.until(() => store.storage.commits > commitsBefore), "the first change's commit is held");
+		choice!.forget("dev_a");
+		release();
+		assert.match(String((await first.answer).error), /Only a paired device/, "the change is refused");
+		await store.saved();
+		assert.deepEqual(choice!.settings("dev_a"), ALL_ON, "nothing of it is in memory");
+		assert.deepEqual(Object.keys(await store.nextStart()), ["dev_b"], "nor in the store, for the next start to read");
+		// Neither another device's change nor a save in the background, after it, puts it back.
+		assert.equal((await store.call("pushes.set", { answers: false }, "dev_b").answer).error, undefined);
+		choice!.set("dev_b", { needs: false });
+		await store.saved();
+		assert.deepEqual(await store.nextStart(), { dev_b: { ...ALL_ON, needs: false, limits: false, answers: false } });
+		step("a device's first change, revoked while its commit is written: refused, and the store written again without it, which no later change or save undoes");
+	} finally {
+		await store.close();
+	}
+}
+
+{
+	// The same, the engine stopping while the commit is held: the store is written without it before the stop ends.
+	const store = await onAFailingStore();
+	try {
+		const release = store.storage.hold();
+		const commitsBefore = store.storage.commits;
+		const first = store.call("pushes.follow", { projectId: "p1", activity: ACTIVITY, on: true });
+		assert.ok(await store.until(() => store.storage.commits > commitsBefore), "the first change's commit is held");
+		choice!.forget("dev_a");
+		const stopping = store.feature.stopping!();
+		release();
+		await stopping;
+		assert.match(String((await first.answer).error), /Only a paired device/, "the change is refused");
+		assert.deepEqual(await store.nextStart(), {}, "and nothing of it is stored once the engine has stopped");
+		step("a device's first change, revoked while its commit is written and the engine stopping: nothing of it stored once stopped");
+	} finally {
+		await store.close();
+	}
+}
+
+{
+	// The same through the Mac's own revocation, its record stored as the change's commit waits behind it. A guard: the
+	// watchers hear of it only once its record is written, after the change is in memory, which forget then drops.
+	const store = await onAFailingStore();
+	try {
+		const release = store.storage.hold();
+		const commitsBefore = store.storage.commits;
+		const first = store.call("pushes.set", { limits: false });
+		assert.ok(await store.until(() => store.storage.commits > commitsBefore), "the first change's commit is held");
+		const mac = { socket: { destroyed: false, write: () => true } } as unknown as Client;
+		const revoked = deviceRequests["devices.revoke"]!({ device: "dev_a" }, mac);
+		release();
+		await revoked;
+		await first.answer;
+		await store.call("pushes.set", { answers: false }, "dev_b").answer;
+		assert.deepEqual(choice!.settings("dev_a"), ALL_ON, "nothing of it is in memory");
+		assert.deepEqual(await store.nextStart(), { dev_b: { ...ALL_ON, answers: false } }, "nor in the store");
+		step("a device's first change, revoked by the Mac while its commit is written: nothing of it kept");
+	} finally {
+		await store.close();
+	}
+}
+
+{
+	// A phone's new follow, its commit held, and meanwhile the relay's refusal of an idle end puts back the follow that
+	// end let go (#1254). The new choice is the one written and answered: it wins, the follow put back gives way to it with
+	// its Live Activity, and nothing passes MAX_FOLLOWS, in memory, in the save the refusal asked, or at the next start.
+	// The stand-ins write as the engine's feature does: every save in turn (`serial`), the background one with the
+	// settings as they are at its turn.
+	const id = (n: number) => Buffer.alloc(16, n).toString("base64url");
+	const race = async (newProject: string) => {
+		const store = { stored: {} as Record<string, PushSettings>, commits: 0, held: null as Promise<void> | null };
+		let saving: Promise<unknown> = Promise.resolve();
+		const serial = <T>(step: () => Promise<T>): Promise<T> => {
+			const run = saving.then(step);
+			saving = run.then(
+				() => {},
+				() => {},
+			);
+			return run;
+		};
+		const commit = async (all: Record<string, PushSettings>) => {
+			store.commits += 1;
+			if (store.held !== null) await store.held;
+			store.stored = structuredClone(all);
+		};
+		const box: { pushes?: Pushes } = {};
+		const saved = () => void serial(async () => {
+			const all = box.pushes!.all();
+			await commit(all);
+			box.pushes!.written(all);
+		});
+		const { state, pushes, later, sentOf } = world({ parts: { serial, commit, saved } });
+		box.pushes = pushes;
+		const written = () => serial(async () => {});
+		for (let n = 1; n <= MAX_FOLLOWS; n++) state.conversations.set(n, { projectId: `p${n}`, chat: false });
+		pushes.needs([]);
+		pushes.runs(new Set([1, 2, 3, 4, 5]));
+		for (let n = 1; n <= MAX_FOLLOWS; n++) await pushes.save("dev_a", "pushes.follow", { projectId: `p${n}`, activity: id(n), on: true });
+		// p5 idle: its end goes once idle IDLE_FOR_MS, and the follow is let go.
+		pushes.runs(new Set([1, 2, 3, 4]));
+		later(IDLE_FOR_MS);
+		const end = activityPushes(sentOf("activity"), id(5)).at(-1);
+		assert.equal(end?.event, "end", "the idle project's activity ended");
+		assert.equal(pushes.settings("dev_a").follows.length, MAX_FOLLOWS - 1, "and is followed no more");
+		await written();
+		// The phone follows another: room for it now, at its turn, and its commit held.
+		let release = () => {};
+		store.held = new Promise((resolve) => (release = resolve));
+		const commitsBefore = store.commits;
+		const answer = pushes.save("dev_a", "pushes.follow", { projectId: newProject, activity: id(6), on: true }).then(
+			(result) => ({ result, error: undefined as unknown }),
+			(error: unknown) => ({ result: undefined, error }),
+		);
+		for (let turns = 0; turns < 100 && store.commits === commitsBefore; turns++) await turn();
+		assert.equal(store.commits, commitsBefore + 1, "the new follow's commit is held");
+		// Meanwhile the relay refuses the end for a while: the follow it let go is put back.
+		assert.equal(pushes.refused(end!.id, "push-later"), true);
+		assert.ok(pushes.settings("dev_a").follows.some((one) => one.activity === id(5)), "the refusal put the ended follow back");
+		store.held = null;
+		release();
+		const { result, error } = await answer;
+		const want = [...[1, 2, 3, 4].map((n) => ({ projectId: `p${n}`, activity: id(n) })), { projectId: newProject, activity: id(6) }];
+		assert.equal(error, undefined, "written, so answered as kept: never refused after its commit");
+		assert.deepEqual(result?.follows, want, "the new follow wins, and the one put back gives way, not one followed before");
+		assert.deepEqual(pushes.settings("dev_a").follows, want, "in memory");
+		await written();
+		const stored = (store.stored.dev_a?.follows ?? []).map(({ projectId, activity }) => ({ projectId, activity }));
+		assert.deepEqual(stored, want, "and in the save the refusal asked, written at its turn");
+		const restarted = world();
+		restarted.pushes.load(structuredClone(store.stored));
+		assert.deepEqual(restarted.pushes.settings("dev_a").follows, want, "which the next start reads");
+		// The follow put back is gone with its Live Activity: its end, held a minute, never goes, and the others go on.
+		const sentBefore = state.sent.length;
+		later(MINUTE);
+		pushes.runs(new Set([1, 2, 3]));
+		later(MINUTE + IDLE_FOR_MS);
+		assert.deepEqual(activityPushes(sentOf("activity", "dev_a", sentBefore), id(5)), [], "nothing more for the follow that gave way");
+		assert.ok(activityPushes(sentOf("activity", "dev_a", sentBefore), id(4)).length > 0, "a follow from before goes on");
+		assert.ok(pushes.settings("dev_a").follows.length <= MAX_FOLLOWS);
+	};
+	await race("p6");
+	// The same, the new follow for the ended one's own project: one activity a project, so the one put back goes as before.
+	await race("p5");
+	step("a new follow, its commit held while a refused end puts back the follow it let go: the new one wins, at most MAX_FOLLOWS in memory, in the save asked meanwhile and at the next start");
+}
+
+{
+	// A push about a Live Activity, and then the phone stops that activity, or follows another for its project, and the
+	// change is written: the relay's late refusal of the push is about a follow let go (#1254). It puts nothing back, keeps
+	// no numbers for it and makes no second follow of the project, at the cap or under it; what the refusal holds for the
+	// device (the relay's hold, the clock) stands. An idle end refused with no such change is still put back and sent again,
+	// a follow kept is still sent again after its hold, and a dead token still ends the activity it names.
+	const id = (n: number) => Buffer.alloc(16, n).toString("base64url");
+	const [A, B, C] = [id(21), id(22), id(23)];
+	const lateWorld = (devices = ["dev_a"]) => {
+		const store = { stored: {} as Record<string, PushSettings>, failing: false, held: null as Promise<void> | null, commits: 0 };
+		let saving: Promise<unknown> = Promise.resolve();
+		const serial = <T>(step: () => Promise<T>): Promise<T> => {
+			const run = saving.then(step);
+			saving = run.then(
+				() => {},
+				() => {},
+			);
+			return run;
+		};
+		const commit = async (all: Record<string, PushSettings>) => {
+			store.commits += 1;
+			if (store.held !== null) await store.held;
+			if (store.failing) throw new Error("synthetic commit failure, for a device's push settings (#1254)");
+			store.stored = structuredClone(all);
+		};
+		const box: { pushes?: Pushes } = {};
+		// As the feature's: a refused background save tells the choice it may have been stored (`notWritten`).
+		const saved = () =>
+			void serial(async () => {
+				const all = box.pushes!.all();
+				try {
+					await commit(all);
+				} catch (error) {
+					box.pushes!.notWritten();
+					throw error;
+				}
+				box.pushes!.written(all);
+			}).catch(() => {});
+		const w = world({ devices, parts: { serial, commit, saved } });
+		box.pushes = w.pushes;
+		for (let n = 1; n <= 6; n++) w.state.conversations.set(n, { projectId: `p${n}`, chat: false });
+		w.pushes.needs([]);
+		w.pushes.runs(new Set());
+		return {
+			...w,
+			store,
+			/** The phone's own `pushes.follow`, answered once its commit is written: its answer, or what refused it. */
+			follow: (projectId: string, activity: string, on = true, device = "dev_a") =>
+				w.pushes.save(device, "pushes.follow", on ? { projectId, activity, on } : { activity, on }).then(
+					(result) => ({ result, error: undefined as unknown }),
+					(error: unknown) => ({ result: undefined, error }),
+				),
+			followed: (device = "dev_a") => w.pushes.settings(device).follows.map(({ projectId, activity }) => `${projectId} ${activity}`),
+			kept: (device = "dev_a") => w.pushes.activitiesKept(device),
+			written: () => serial(async () => {}),
+			stored: (device = "dev_a") => (store.stored[device]?.follows ?? []).map(({ projectId, activity }) => `${projectId} ${activity}`),
+			of: (activity: string, from = 0, device = "dev_a") => activityPushes(w.sentOf("activity", device, from), activity),
+			/** Waits, a turn at a time, until the store has been asked for one more commit than `before`. */
+			async committing(before: number) {
+				for (let turns = 0; turns < 100 && store.commits === before; turns++) await turn();
+				assert.equal(store.commits, before + 1, "the change's commit is held");
+			},
+		};
+	};
+	/** A follow of A on p1, busy, and an update for it handed to pi² Remote, not yet answered. */
+	const updated = async () => {
+		const t = lateWorld();
+		t.pushes.runs(new Set([1]));
+		assert.equal((await t.follow("p1", A)).error, undefined);
+		t.pushes.needs([need({ projectId: "p1" })]);
+		const update = t.of(A).at(-1);
+		assert.equal(update?.event, "update", "an update for A went");
+		return { t, update: update! };
+	};
+	/** A follow of A on p1 whose project went idle: its end handed to pi² Remote, and the follow let go. */
+	const ended = async () => {
+		const t = lateWorld();
+		t.pushes.runs(new Set([1]));
+		assert.equal((await t.follow("p1", A)).error, undefined);
+		t.pushes.runs(new Set());
+		t.later(IDLE_FOR_MS);
+		const end = t.of(A).at(-1);
+		assert.equal(end?.event, "end", "the idle project's activity ended");
+		assert.deepEqual(t.followed(), [], "and is followed no more");
+		return { t, end: end! };
+	};
+
+	{
+		// Stopped after an update went: the refusal puts back nothing, and the relay's hold still holds the device's others.
+		const { t, update } = await updated();
+		assert.equal((await t.follow("p1", A, false)).error, undefined);
+		assert.deepEqual([t.followed(), t.kept()], [[], []]);
+		assert.equal(t.pushes.refused(update.id, "push-later"), true);
+		assert.deepEqual(t.followed(), [], "a late refusal puts back no follow the phone stopped");
+		assert.deepEqual(t.kept(), [], "nor keeps numbers for it");
+		t.pushes.runs(new Set([1, 2]));
+		assert.equal((await t.follow("p2", B)).error, undefined);
+		t.pushes.needs([need({ projectId: "p2" })]);
+		assert.deepEqual(t.of(B), [], "the relay's minute still holds the device's Live Activities");
+		const from = t.state.sent.length;
+		t.later(MINUTE);
+		assert.deepEqual(t.of(B, from).map((push) => push.event), ["update"], "which go once it ends");
+		t.later(2 * MINUTE);
+		assert.deepEqual(t.of(A, from), [], "and nothing more for the one stopped");
+		await t.written();
+		assert.deepEqual(t.stored(), [`p2 ${B}`]);
+	}
+	{
+		// A genuine idle end refused, with no change by the phone: put back, and sent again once the hold ends.
+		const { t, end } = await ended();
+		assert.equal(t.pushes.refused(end.id, "push-later"), true);
+		assert.deepEqual(t.followed(), [`p1 ${A}`], "an end refused is put back, so that it ends when the hold does");
+		const from = t.state.sent.length;
+		t.later(MINUTE);
+		assert.deepEqual(t.of(A, from).map((push) => push.event), ["end"], "and its end goes again");
+		assert.deepEqual([t.followed(), t.kept()], [[], []]);
+	}
+	{
+		// A stale end: the phone stopped the activity its end had already let go. The clock's refusal is still remembered.
+		const { t, end } = await ended();
+		assert.deepEqual((await t.follow("p1", A, false)).result?.follows, []);
+		assert.equal(t.pushes.refused(end.id, "clock"), true);
+		assert.deepEqual(t.state.clocks, [true], "the Devices page is told of the clock all the same");
+		assert.deepEqual([t.followed(), t.kept()], [[], []], "an end the phone stopped since is not put back");
+		const from = t.state.sent.length;
+		t.later(2 * MINUTE);
+		assert.deepEqual(t.of(A, from), [], "nor sent again");
+	}
+	{
+		// Replaced after an update went: one follow of the project, the new one, and the relay's hold still stands.
+		const { t, update } = await updated();
+		assert.equal((await t.follow("p1", B)).error, undefined);
+		assert.equal(t.pushes.refused(update.id, "push-limit"), true);
+		assert.deepEqual(t.followed(), [`p1 ${B}`], "no second follow of the project, and not the one replaced");
+		assert.deepEqual(t.kept(), [B]);
+		t.pushes.needs([]);
+		const from = t.state.sent.length;
+		t.later(MINUTE);
+		assert.deepEqual(t.of(B, from), [], "the push limit's quarter hour still holds");
+		t.later(14 * MINUTE);
+		assert.deepEqual(t.of(B, from).map((push) => push.event), ["update"]);
+		assert.deepEqual(t.of(A, from), []);
+	}
+	{
+		// Replaced after an idle end let it go.
+		const { t, end } = await ended();
+		assert.equal((await t.follow("p1", B)).error, undefined);
+		assert.equal(t.pushes.refused(end.id, "push-later"), true);
+		assert.deepEqual([t.followed(), t.kept()], [[`p1 ${B}`], [B]], "the end of the one replaced puts nothing back");
+		await t.written();
+		assert.deepEqual(t.stored(), [`p1 ${B}`]);
+	}
+	for (const replaced of [false, true]) {
+		// At the cap: an idle end let A go, the phone followed another (on A's project, or a sixth), and the end is refused.
+		const t = lateWorld();
+		t.pushes.runs(new Set([1, 2, 3, 4, 5]));
+		for (let n = 1; n <= 4; n++) assert.equal((await t.follow(`p${n}`, id(30 + n))).error, undefined);
+		assert.equal((await t.follow("p5", A)).error, undefined);
+		t.pushes.runs(new Set([1, 2, 3, 4]));
+		t.later(IDLE_FOR_MS);
+		const end = t.of(A).at(-1)!;
+		assert.equal(end.event, "end");
+		const next = replaced ? { project: "p5", activity: B } : { project: "p6", activity: C };
+		assert.equal((await t.follow(next.project, next.activity)).error, undefined);
+		assert.equal(t.pushes.refused(end.id, "push-later"), true);
+		const want = [...[1, 2, 3, 4].map((n) => `p${n} ${id(30 + n)}`), `${next.project} ${next.activity}`];
+		assert.deepEqual(t.followed(), want, "at most MAX_FOLLOWS, the new one kept");
+		assert.deepEqual(t.kept().sort(), [...[1, 2, 3, 4].map((n) => id(30 + n)), next.activity].sort(), "no numbers kept for the follow not put back");
+		const from = t.state.sent.length;
+		t.later(2 * MINUTE);
+		assert.deepEqual(t.of(A, from), []);
+	}
+	{
+		// The same activity followed again, nothing stopped: still valid, so sent again once the hold ends, and ended by a dead token.
+		const { t, update } = await updated();
+		assert.equal((await t.follow("p1", A)).error, undefined);
+		assert.equal(t.pushes.refused(update.id, "push-later"), true);
+		assert.deepEqual(t.followed(), [`p1 ${A}`], "followed once");
+		const from = t.state.sent.length;
+		t.later(MINUTE);
+		const again = t.of(A, from);
+		assert.deepEqual(again.map((push) => push.event), ["update"], "a follow still kept is sent again after the hold");
+		assert.equal(t.pushes.refused(again[0]!.id, "token-dead"), true);
+		assert.deepEqual([t.followed(), t.kept()], [[], []], "and a dead token ends it");
+	}
+	{
+		// Stopped, then the same activity followed again: the old push's missing token holds nothing of the new follow, but a
+		// dead one still ends the activity it names.
+		const { t, update } = await updated();
+		assert.equal((await t.follow("p1", A, false)).error, undefined);
+		assert.equal((await t.follow("p1", A)).error, undefined);
+		assert.equal(t.pushes.refused(update.id, "no-token"), true);
+		assert.deepEqual(t.followed(), [`p1 ${A}`]);
+		const from = t.state.sent.length;
+		t.pushes.needs([]);
+		const fresh = t.of(A, from);
+		assert.deepEqual(fresh.map((push) => push.event), ["update"], "the follow made since is not held for the token the old push lacked");
+		assert.equal((await t.follow("p1", A, false)).error, undefined);
+		assert.equal((await t.follow("p1", A)).error, undefined);
+		assert.equal(t.pushes.refused(fresh[0]!.id, "token-dead"), true);
+		assert.deepEqual([t.followed(), t.kept()], [[], []], "a dead token ends the activity it names");
+	}
+	{
+		// A stop and a replacement the store did not keep: the follow stands, and its refused update goes again.
+		const { t, update } = await updated();
+		t.store.failing = true;
+		assert.match(String((await t.follow("p1", A, false)).error), /synthetic commit failure/);
+		assert.match(String((await t.follow("p1", B)).error), /synthetic commit failure/);
+		t.store.failing = false;
+		assert.equal(t.pushes.refused(update.id, "push-later"), true);
+		assert.deepEqual([t.followed(), t.kept()], [[`p1 ${A}`], [A]]);
+		const from = t.state.sent.length;
+		t.later(MINUTE);
+		assert.deepEqual(t.of(A, from).map((push) => push.event), ["update"], "sent again once the hold ends");
+	}
+	{
+		// Refused while the stop's commit is held: the follow is still in memory then, and goes once the stop is written.
+		const { t, update } = await updated();
+		let release = () => {};
+		t.store.held = new Promise((resolve) => (release = resolve));
+		const before = t.store.commits;
+		const stop = t.follow("p1", A, false);
+		await t.committing(before);
+		assert.equal(t.pushes.refused(update.id, "push-later"), true);
+		assert.deepEqual(t.followed(), [`p1 ${A}`], "still followed while the stop is written");
+		t.store.held = null;
+		release();
+		assert.equal((await stop).error, undefined);
+		assert.deepEqual([t.followed(), t.kept()], [[], []]);
+		const from = t.state.sent.length;
+		t.later(2 * MINUTE);
+		assert.deepEqual(t.of(A, from), []);
+	}
+	{
+		// Its end goes while the stop's commit is held, and is refused once the stop is written: put back no more.
+		const t = lateWorld();
+		t.pushes.runs(new Set([1]));
+		assert.equal((await t.follow("p1", A)).error, undefined);
+		let release = () => {};
+		t.store.held = new Promise((resolve) => (release = resolve));
+		const before = t.store.commits;
+		const stop = t.follow("p1", A, false);
+		await t.committing(before);
+		t.pushes.runs(new Set());
+		t.later(IDLE_FOR_MS);
+		const end = t.of(A).at(-1)!;
+		assert.equal(end.event, "end", "the end went while the stop was written");
+		t.store.held = null;
+		release();
+		assert.equal((await stop).error, undefined);
+		assert.equal(t.pushes.refused(end.id, "push-later"), true);
+		assert.deepEqual([t.followed(), t.kept()], [[], []], "its refusal puts back nothing the phone stopped");
+		const from = t.state.sent.length;
+		t.later(2 * MINUTE);
+		assert.deepEqual(t.of(A, from), []);
+		await t.written();
+		assert.deepEqual(t.stored(), []);
+	}
+	step("a refused push about a Live Activity the phone stopped or replaced since, its change written: nothing put back, no second follow or numbers kept, at the cap or under it, the relay's hold and the clock still kept; a genuine end, a follow kept and a dead token as before");
+
+	// Two pushes about one Live Activity awaiting pi² Remote's answers, the first refused for a dead token and then the
+	// second for no token or the clock (#1254). The dead token ended the activity: the second refusal puts nothing of it
+	// back, keeps no numbers and holds nothing for it, so it takes no slot; the clock's warning and the relay's hold of the
+	// device's Live Activities still stand. Another device's, another activity's and a follow made after the refusal are
+	// not let go with it, and an idle end refused with no dead token is still put back and ended again.
+	/** An update for A handed to pi² Remote, then a second push about A a minute later, neither answered. */
+	const twoAwaiting = async (second: "update" | "end") => {
+		const { t, update } = await updated();
+		if (second === "update") t.pushes.needs([need({ projectId: "p1" }), need({ projectId: "p1" })]);
+		else {
+			t.pushes.needs([]);
+			t.pushes.runs(new Set());
+		}
+		t.later(MINUTE);
+		const late = t.of(A).at(-1)!;
+		assert.deepEqual([late.event, late.id === update.id], [second, false], `a second push about A, the ${second}, went`);
+		return { t, first: update, late };
+	};
+	for (const second of ["update", "end"] as const) {
+		for (const why of ["no-token", "clock"] as const) {
+			const { t, first, late } = await twoAwaiting(second);
+			assert.equal(t.pushes.refused(first.id, "token-dead"), true);
+			assert.deepEqual([t.followed(), t.kept()], [[], []], "a dead token ends the activity");
+			assert.equal(t.pushes.refused(late.id, why), true);
+			const what = `the ${second} refused for ${why} after a dead token`;
+			assert.deepEqual(t.followed(), [], `${what}: the activity stays ended`);
+			assert.deepEqual(t.kept(), [], `${what}: no numbers kept for it`);
+			assert.deepEqual(t.state.clocks, why === "clock" ? [true] : [], `${what}: the clock's warning as the refusal says`);
+			// The device's Live Activities: held a minute for the clock, not at all for a missing token.
+			const from = t.state.sent.length;
+			t.pushes.runs(new Set([1, 2]));
+			assert.equal((await t.follow("p2", B)).error, undefined);
+			t.pushes.needs([need({ projectId: "p2" })]);
+			assert.equal(t.of(B, from).length, why === "clock" ? 0 : 1, `${what}: the relay's hold of the device as the refusal says`);
+			t.later(MINUTE);
+			assert.deepEqual(t.of(B, from).map((push) => push.event), ["update"], `${what}: another follow goes once any hold ends`);
+			assert.deepEqual(t.state.clocks, why === "clock" ? [true] : [], `${what}: the clock's warning still stands`);
+			t.later(2 * MINUTE);
+			assert.deepEqual(t.of(A, from), [], `${what}: nothing more for A, its project busy`);
+			// It takes no slot: four more projects are followed beside B.
+			for (let n = 3; n <= 6; n++) assert.equal((await t.follow(`p${n}`, id(40 + n))).error, undefined, `${what}: room for p${n}`);
+			const want = [`p2 ${B}`, ...[3, 4, 5, 6].map((n) => `p${n} ${id(40 + n)}`)];
+			assert.deepEqual(t.followed(), want, `${what}: A takes no slot`);
+			await t.written();
+			assert.deepEqual(t.stored(), want, `${what}: nor in the store`);
+		}
+	}
+	{
+		// Controls: the same activity's id followed by another device, and another activity of this device, each with a push
+		// awaiting its answer when the dead token is refused, are not let go with it: refused for a minute, each goes again.
+		const t = lateWorld(["dev_a", "dev_b"]);
+		t.pushes.runs(new Set([1, 2]));
+		assert.equal((await t.follow("p1", A)).error, undefined);
+		assert.equal((await t.follow("p2", B)).error, undefined);
+		assert.equal((await t.follow("p1", A, true, "dev_b")).error, undefined);
+		t.pushes.needs([need({ projectId: "p1" }), need({ projectId: "p2" })]);
+		t.later(MINUTE);
+		t.pushes.needs([need({ projectId: "p1" }), need({ projectId: "p1" }), need({ projectId: "p2" }), need({ projectId: "p2" })]);
+		const [firstA, lateA] = t.of(A);
+		const lateB = t.of(B).at(-1)!;
+		const otherA = t.of(A, 0, "dev_b").at(-1)!;
+		assert.ok(firstA !== undefined && lateA !== undefined && lateB !== undefined && otherA !== undefined, "pushes about each awaiting their answers");
+		assert.equal(t.pushes.refused(firstA.id, "token-dead"), true);
+		assert.equal(t.pushes.refused(lateA.id, "no-token"), true);
+		assert.equal(t.pushes.refused(lateB.id, "push-later"), true);
+		assert.equal(t.pushes.refused(otherA.id, "push-later"), true);
+		assert.deepEqual([t.followed(), t.kept()], [[`p2 ${B}`], [B]], "A ended on this device alone");
+		assert.deepEqual([t.followed("dev_b"), t.kept("dev_b")], [[`p1 ${A}`], [A]], "the other device's follow of the same id stands");
+		const from = t.state.sent.length;
+		t.later(MINUTE);
+		assert.deepEqual(t.of(B, from).map((push) => push.event), ["update"], "another activity of the device goes again after its hold");
+		assert.deepEqual(t.of(A, from, "dev_b").map((push) => push.event), ["update"], "and so does the other device's");
+		assert.deepEqual(t.of(A, from), [], "and nothing for the one ended");
+	}
+	{
+		// A follow of the same activity made after the dead token's refusal is not held for the token the older push lacked,
+		// and a push about it refused later is its own: sent again once its hold ends.
+		const { t, first, late } = await twoAwaiting("update");
+		assert.equal(t.pushes.refused(first.id, "token-dead"), true);
+		assert.equal((await t.follow("p1", A)).error, undefined);
+		assert.equal(t.pushes.refused(late.id, "no-token"), true);
+		assert.deepEqual(t.followed(), [`p1 ${A}`], "the follow made since stands, once");
+		const from = t.state.sent.length;
+		t.pushes.needs([need({ projectId: "p1" })]);
+		const fresh = t.of(A, from);
+		assert.deepEqual(fresh.map((push) => push.event), ["update"], "and is not held for the older push's missing token");
+		assert.equal(t.pushes.refused(fresh[0]!.id, "push-later"), true);
+		t.later(MINUTE);
+		assert.deepEqual(t.of(A, from).map((push) => push.event), ["update", "update"], "its own refused push goes again");
+	}
+	{
+		// A genuine idle end, with an earlier push refused for a while and no dead token: put back, and ended again.
+		const { t, first, late } = await twoAwaiting("end");
+		assert.equal(t.pushes.refused(first.id, "push-later"), true);
+		assert.equal(t.pushes.refused(late.id, "push-later"), true);
+		assert.deepEqual(t.followed(), [`p1 ${A}`], "the end refused is put back");
+		const from = t.state.sent.length;
+		t.later(MINUTE);
+		assert.deepEqual(t.of(A, from).map((push) => push.event), ["end"], "and its end goes again");
+		assert.deepEqual([t.followed(), t.kept()], [[], []]);
+	}
+	step("two pushes about a Live Activity awaiting answers, the first refused for a dead token, then the second for no token or the clock: the activity stays ended, takes no slot and keeps no numbers, the device's hold and the clock's warning stand; another device's, another activity's and a follow made since go on, and a genuine end is put back");
+}
+
+{
+	const wrong = toldUnsaved.filter(({ answer }) => !isStorageFailure(answer.error)).map(({ what, answer }) => `${what}: answered ${JSON.stringify(answer.result ?? String(answer.error))}`);
+	assert.deepEqual(wrong, [], "a device's push setting the store did not keep is answered as saved (iphone.md 4.2: \"Your Mac could not save this.\")");
+	step("a device's push setting the store did not keep is refused as the store's failure, at its commit and after it");
+}
+
+// ---- A phone's stop of a Live Activity an idle end let go, the end's own save failed (#1254)
+//
+// 7.1: an idle end lets its follow go in memory and asks a save of its own, in the background, whose failure engine.log
+// alone says. 4.2: a phone's change the store did not keep is told "Your Mac could not save this." Here, on the failing
+// Harness and through the feature's wired handler, the end's save fails, so the store still holds the follow, and the
+// phone then stops that activity on the same failed Session: answered as kept, the stop must be what the next start reads;
+// else it is refused as the store's failure. deviceRequest (remote.ts) answers `{ result }` for a handler that resolves,
+// whether or not the devices' log could be written. Controls: the same on a healthy store, and an activity never followed.
+{
+	/** p1 busy with ACTIVITY following it, then idle IDLE_FOR_MS: its end handed to pi² Remote, its save failing if `failing`. */
+	const idleEnded = async (failing: boolean) => {
+		const store = await onAFailingStore();
+		store.state.running = true;
+		broadcast({ event: "needs", items: [] });
+		await turn();
+		store.feature.runsChanged!(new Set([1]));
+		assert.equal((await store.call("pushes.follow", { projectId: "p1", activity: ACTIVITY, on: true }).answer).error, undefined, "followed, on a healthy store");
+		store.feature.runsChanged!(new Set());
+		store.storage.failing = failing;
+		const from = store.lines.length;
+		const realNow = Date.now;
+		Date.now = () => realNow() + IDLE_FOR_MS + 1_000;
+		try {
+			choice!.flush();
+		} finally {
+			Date.now = realNow;
+		}
+		assert.equal(activityPushes(store.sent, ACTIVITY).at(-1)?.event, "end", "the idle project's activity ended");
+		assert.deepEqual(choice!.settings("dev_a").follows, [], "and is followed no more in memory");
+		if (failing) assert.ok((await store.said(from)) !== undefined, "the end's own save failed, said in engine.log");
+		else assert.equal((await store.saved()).error, undefined, "the end's own save is written");
+		return store;
+	};
+	const storedFollows = async (store: Awaited<ReturnType<typeof onAFailingStore>>) =>
+		((await store.nextStart()).dev_a?.follows ?? []).map(({ projectId, activity }) => ({ projectId, activity }));
+	{
+		// Control: a healthy store. The end's save took the follow away, and the stop changes nothing more.
+		const store = await idleEnded(false);
+		try {
+			assert.deepEqual(await storedFollows(store), [], "the store holds the follow no more");
+			const commitsNow = store.storage.commits;
+			const stop = await store.call("pushes.follow", { activity: ACTIVITY, on: false }).answer;
+			assert.equal(stop.error, undefined);
+			assert.deepEqual(stop.result?.follows, []);
+			assert.equal(store.storage.commits, commitsNow, "a stop that changes nothing stored tries no commit");
+			assert.deepEqual(await storedFollows(store), [], "nor does the next start");
+			step("a phone's stop of a Live Activity an idle end let go, the end's save written: answered as kept, kept, and no commit tried");
+		} finally {
+			await store.close();
+		}
+	}
+	{
+		const store = await idleEnded(true);
+		try {
+			assert.deepEqual(await storedFollows(store), [{ projectId: "p1", activity: ACTIVITY }], "the end's save failed: the store still holds the follow");
+			// An activity never followed, stopped on the failed Session: nothing of it is stored, but the last write of the whole
+			// list was refused, and one can be stored all the same; one flag says so, not which follows, so it is written too.
+			const commitsNow = store.storage.commits;
+			const never = await store.saved();
+			assert.ok(never.error instanceof SessionFailed, "refused with the failed Session's own error");
+			assert.equal(store.storage.commits, commitsNow, "which reaches no store");
+			assert.ok(!(await storedFollows(store)).some((one) => one.activity === NEVER_FOLLOWED), "nothing of it is stored");
+			step("a phone's stop of an activity never followed, after a refused write of the whole list: written, so refused on the failed Session, with nothing of it stored");
+			// The phone stops the activity the end let go, on the Session the end's save failed.
+			const stop = await store.call("pushes.follow", { activity: ACTIVITY, on: false }).answer;
+			const kept = (await storedFollows(store)).some((one) => one.activity === ACTIVITY);
+			assert.ok(
+				isStorageFailure(stop.error) || (stop.error === undefined && !kept),
+				`a phone's stop of a Live Activity whose idle end's save failed is answered ${JSON.stringify(stop.result ?? String(stop.error))}, and the next start ${kept ? "still follows it" : "does not"} (iphone.md 4.2: "Your Mac could not save this.")`,
+			);
+			step("a phone's stop of a Live Activity an idle end let go, the end's save failed: refused as the store's failure, or kept");
+			// Nothing of it comes back in memory, and another device's stop of the same id is written as any stop is meanwhile.
+			assert.deepEqual(choice!.settings("dev_a").follows, [], "the refused stop puts no follow back in memory");
+			assert.deepEqual(choice!.activitiesKept("dev_a"), [], "nor its numbers");
+			const commitsBefore = store.storage.commits;
+			const other = await store.call("pushes.follow", { activity: ACTIVITY, on: false }, "dev_b").answer;
+			assert.ok(other.error instanceof SessionFailed, "another device's stop, after the refused write, is refused by the failed Session");
+			assert.equal(store.storage.commits, commitsBefore, "which reaches no store");
+			assert.deepEqual(choice!.settings("dev_b").follows, [], "and changes nothing in memory");
+			step("after it, nothing is put back in memory, and another device's stop of the same id is written too, so refused on the failed Session");
+		} finally {
+			await store.close();
+		}
+	}
+}
+
+{
+	// What the store may still hold is known from the start's read and from every committed save, a background one's too,
+	// not only from a phone's own writes (#1254). On the failing Harness, through the wired handler: a follow stored before
+	// the engine started, and one an idle end let go that the end's refusal put back and the background save alone stored
+	// again (a phone's own change of its switches, written between, was the last write of its own and held no follow).
+	// Each is then let go automatically, by an idle end or by a dead token, while the store fails, so the store still
+	// holds it; the phone's stop of it is written, and refused as the store's failure, never answered as kept. Controls:
+	// the same on a healthy store, where the automatic removal is written, and the stop then tries no commit.
+	let ahead = 0;
+	/** Looks again as the wake-up would, the clock `ms` further on than at the look before: never back, as the clock goes. */
+	const flushAhead = (ms = 2 * MINUTE) => {
+		ahead += ms;
+		const realNow = Date.now;
+		Date.now = () => realNow() + ahead;
+		try {
+			choice!.flush();
+		} finally {
+			Date.now = realNow;
+		}
+	};
+	const storedFollows = async (store: Awaited<ReturnType<typeof onAFailingStore>>) =>
+		((await store.nextStart()).dev_a?.follows ?? []).map(({ projectId, activity }) => ({ projectId, activity }));
+	const p1 = [{ projectId: "p1", activity: ACTIVITY }];
+	const preloaded = async () => {
+		const store = await onAFailingStore({ dev_a: { ...ALL_ON, follows: [{ projectId: "p1", activity: ACTIVITY, since: Date.now() }] } });
+		store.state.running = true;
+		broadcast({ event: "needs", items: [] });
+		await turn();
+		assert.deepEqual(choice!.settings("dev_a").follows, p1, "the follow stored before the start is read");
+		return store;
+	};
+	const restored = async () => {
+		const store = await onAFailingStore();
+		store.state.running = true;
+		broadcast({ event: "needs", items: [] });
+		await turn();
+		store.feature.runsChanged!(new Set([1]));
+		assert.equal((await store.call("pushes.follow", { projectId: "p1", activity: ACTIVITY, on: true }).answer).error, undefined);
+		store.feature.runsChanged!(new Set());
+		flushAhead();
+		const end = activityPushes(store.sent, ACTIVITY).at(-1);
+		assert.equal(end?.event, "end", "the idle project's activity ended");
+		await store.saved();
+		assert.deepEqual(await storedFollows(store), [], "and its save took the follow away");
+		// The phone's own last write, before the follow is put back: it holds none.
+		assert.equal((await store.call("pushes.set", { needs: false }).answer).error, undefined);
+		assert.equal(choice!.refused(end!.id, "push-later"), true);
+		assert.deepEqual(choice!.settings("dev_a").follows, p1, "the refused end put the follow back");
+		await store.saved();
+		assert.deepEqual(await storedFollows(store), p1, "and the background save alone stored it again");
+		return store;
+	};
+	const letGo = async (store: Awaited<ReturnType<typeof onAFailingStore>>, how: "an idle end" | "a dead token", failing: boolean) => {
+		const from = store.lines.length;
+		if (how === "an idle end") {
+			store.feature.runsChanged!(new Set());
+			store.storage.failing = failing;
+			// The first look may only find it idle; the second is past the idle wait and any hold.
+			flushAhead();
+			flushAhead();
+			assert.equal(activityPushes(store.sent, ACTIVITY).at(-1)?.event, "end", "the idle project's activity ended");
+		} else {
+			store.feature.runsChanged!(new Set([1]));
+			flushAhead();
+			const update = activityPushes(store.sent, ACTIVITY).at(-1);
+			assert.equal(update?.event, "update", "an update for the busy project went");
+			store.storage.failing = failing;
+			assert.equal(choice!.refused(update!.id, "token-dead"), true);
+		}
+		assert.deepEqual(choice!.settings("dev_a").follows, [], "let go in memory");
+		if (failing) {
+			assert.ok((await store.said(from)) !== undefined, "its own save failed, said in engine.log");
+			assert.deepEqual(await storedFollows(store), p1, "so the store still holds the follow");
+		} else {
+			assert.equal((await store.saved()).error, undefined);
+			assert.deepEqual(await storedFollows(store), [], "its own save took the follow away");
+		}
+	};
+	for (const [origin, made] of [
+		["stored before the start", preloaded],
+		["put back by a refused end and stored by the background save alone", restored],
+	] as const) {
+		for (const how of ["an idle end", "a dead token"] as const) {
+			for (const failing of [true, false]) {
+				const what = `a follow ${origin}, let go by ${how}, ${failing ? "its save failed" : "its save written"}`;
+				const store = await made();
+				try {
+					await letGo(store, how, failing);
+					const commitsBefore = store.storage.commits;
+					const stop = await store.call("pushes.follow", { activity: ACTIVITY, on: false }).answer;
+					const stored = await storedFollows(store);
+					if (failing) {
+						assert.ok(
+							isStorageFailure(stop.error),
+							`${what}: the phone's stop is refused as the store's failure, not answered ${JSON.stringify(stop.result ?? String(stop.error))} (iphone.md 4.2: "Your Mac could not save this.")`,
+						);
+						assert.deepEqual(stored, p1, `${what}: the store still holds it, as the refusal says`);
+						assert.deepEqual([choice!.settings("dev_a").follows, choice!.activitiesKept("dev_a")], [[], []], `${what}: nothing put back in memory`);
+					} else {
+						assert.equal(stop.error, undefined, `${what}: the stop is answered`);
+						assert.deepEqual(stop.result?.follows, [], `${what}: with nothing followed`);
+						assert.equal(store.storage.commits, commitsBefore, `${what}: the stop changes nothing stored and tries no commit`);
+						assert.deepEqual(stored, [], `${what}: nor does the next start follow it`);
+					}
+				} finally {
+					await store.close();
+				}
+			}
+		}
+	}
+	step("a follow stored before the start, or put back by a refused end and stored by the background save alone, let go by an idle end or a dead token whose save failed: the phone's stop is refused as the store's failure, never answered as kept; on a healthy store it tries no commit");
+}
+
+{
+	// The same with the stand-ins, which write as the engine's feature does (every save in turn, the background one with the
+	// settings at its turn, and the choice told what was committed): once the store takes writes again, the stop is written
+	// and kept, and then changes nothing; the end's refusal, late, puts nothing back. The end's refused save may have been
+	// stored, so until a write is confirmed every stop is written, one past FOLLOW_KEPT_MS too; on a healthy store, a
+	// follow the store still holds but no longer counts is a stop that changes nothing. A revoked device's stop is refused
+	// (#1254).
+	const A = Buffer.alloc(16, 31).toString("base64url");
+	/** dev_a follows A on p1, busy, written on a healthy store. */
+	const followed = async () => {
+		const store = { stored: {} as Record<string, PushSettings>, failing: false, commits: 0 };
+		let saving: Promise<unknown> = Promise.resolve();
+		const serial = <T>(step: () => Promise<T>): Promise<T> => {
+			const run = saving.then(step);
+			saving = run.then(
+				() => {},
+				() => {},
+			);
+			return run;
+		};
+		const commit = async (all: Record<string, PushSettings>) => {
+			store.commits += 1;
+			if (store.failing) throw new Error("synthetic commit failure, for a device's push settings (#1254)");
+			store.stored = structuredClone(all);
+		};
+		const box: { pushes?: Pushes } = {};
+		// As the feature's: a refused background save tells the choice it may have been stored (`notWritten`).
+		const saved = () =>
+			void serial(async () => {
+				const all = box.pushes!.all();
+				try {
+					await commit(all);
+				} catch (error) {
+					box.pushes!.notWritten();
+					throw error;
+				}
+				box.pushes!.written(all);
+			}).catch(() => {});
+		const w = world({ devices: ["dev_a", "dev_b"], parts: { serial, commit, saved } });
+		box.pushes = w.pushes;
+		w.state.conversations.set(1, { projectId: "p1", chat: false });
+		w.pushes.needs([]);
+		w.pushes.runs(new Set([1]));
+		await w.pushes.save("dev_a", "pushes.follow", { projectId: "p1", activity: A, on: true });
+		const written = () => serial(async () => {});
+		await written();
+		const stop = (device = "dev_a") =>
+			w.pushes.save(device, "pushes.follow", { activity: A, on: false }).then(
+				(result) => ({ result, error: undefined as unknown }),
+				(error: unknown) => ({ result: undefined, error }),
+			);
+		const stored = () => (store.stored.dev_a?.follows ?? []).map((one) => one.activity);
+		return { ...w, store, stop, written, stored };
+	};
+	/** The same, then p1 idle: its end lets A go, and the end's own save fails, so the store still holds A. */
+	const ended = async () => {
+		const t = await followed();
+		t.store.failing = true;
+		t.pushes.runs(new Set());
+		t.later(IDLE_FOR_MS);
+		const end = activityPushes(t.sentOf("activity"), A).at(-1);
+		assert.equal(end?.event, "end", "the idle project's activity ended");
+		assert.deepEqual(t.pushes.settings("dev_a").follows, [], "and is followed no more in memory");
+		await t.written();
+		assert.deepEqual(t.stored(), [A], "its save failed: the store still holds it");
+		return { ...t, end: end! };
+	};
+	{
+		const t = await ended();
+		let before = t.store.commits;
+		const refused = await t.stop();
+		assert.match(String(refused.error), /synthetic commit failure/, "on the failing store, the stop is refused with the store's own error");
+		assert.equal(t.store.commits, before + 1, "after one commit tried");
+		before = t.store.commits;
+		// The end's save and the stop's own write were refused, and a refused write can be stored all the same: one flag, for
+		// the whole list, so another device's stop of the same id is written too until a write is confirmed.
+		assert.match(String((await t.stop("dev_b")).error), /synthetic commit failure/, "another device's stop of the same id is written too, and refused");
+		assert.equal(t.store.commits, before + 1, "after one commit tried");
+		before = t.store.commits;
+		t.store.failing = false;
+		const kept = await t.stop();
+		assert.equal(kept.error, undefined, "once the store takes writes again, the stop is written and answered as kept");
+		assert.equal(t.store.commits, before + 1);
+		assert.deepEqual(t.store.stored.dev_a?.follows, [], "and the store holds the follow no more");
+		before = t.store.commits;
+		assert.equal((await t.stop()).error, undefined);
+		assert.equal(t.store.commits, before, "a stop after it changes nothing and tries no commit");
+		// The end's refusal comes late, after the stop was written: nothing of it is put back.
+		assert.equal(t.pushes.refused(t.end.id, "push-later"), true);
+		assert.deepEqual([t.pushes.settings("dev_a").follows, t.pushes.activitiesKept("dev_a")], [[], []], "the late refusal puts nothing back");
+		await t.written();
+		assert.deepEqual(t.store.stored.dev_a?.follows ?? [], [], "nor in the store");
+	}
+	{
+		// Past 12 hours after the end's refused save: it may have been stored, so the stop is written all the same, refused
+		// while the store fails, and kept once it takes writes again.
+		const t = await ended();
+		t.later(FOLLOW_KEPT_MS);
+		let before = t.store.commits;
+		assert.match(String((await t.stop()).error), /synthetic commit failure/, "past 12 hours, after a refused save, the stop is written, and refused while the store fails");
+		assert.equal(t.store.commits, before + 1, "after one commit tried");
+		assert.deepEqual(t.stored(), [A], "the store as it was");
+		t.store.failing = false;
+		before = t.store.commits;
+		assert.equal((await t.stop()).error, undefined, "once the store takes writes again, the stop is written and kept");
+		assert.equal(t.store.commits, before + 1);
+		assert.deepEqual(t.stored(), [], "and the store holds it no more");
+		before = t.store.commits;
+		assert.equal((await t.stop()).error, undefined);
+		assert.equal(t.store.commits, before, "then a stop changes nothing and tries no commit");
+	}
+	{
+		// A healthy store, nothing refused: a follow the store holds past 12 hours counts no more, and its stop writes nothing.
+		// The clock moves on with no look meanwhile, which would forget the follow and write that: the stop comes first.
+		const t = await followed();
+		t.state.clock += FOLLOW_KEPT_MS;
+		assert.deepEqual(t.stored(), [A], "the store still holds the follow, past 12 hours");
+		const before = t.store.commits;
+		const stop = await t.stop();
+		assert.equal(stop.error, undefined, "a follow the store holds past 12 hours counts no more: answered as kept");
+		assert.equal(t.store.commits, before, "with no commit tried");
+	}
+	{
+		const t = await ended();
+		t.store.failing = false;
+		t.pushes.forget("dev_a");
+		await t.written();
+		assert.match(String((await t.stop()).error), /Only a paired device/, "a revoked device's stop is refused");
+		assert.equal(t.store.stored.dev_a, undefined, "and nothing of it is written");
+	}
+	step("a stop of a follow an idle end's failed save left stored: refused while the store fails, then written once, then a no-op; a late refusal puts nothing back; another device's written too after a refused write; past 12 hours, written after a refused save and no commit on a healthy store; revoked, refused");
+}
+
+// ---- A write of the devices' settings stored and still refused (#1254)
+//
+// A commit can be stored and still reject: pi-durable publishes a part whose Storage call rejected after its receipts,
+// durable but refused (its spec's 10.1), and fails the Session. So a phone's follow refused as the store's failure, or a
+// background save of a follow a refused end put back, may be what the next start reads, though neither memory nor what
+// the choice last knew written holds it. A phone's stop of it must then be written, and refused as the store's failure
+// if that fails ("Your Mac could not save this.", iphone.md 4.2, which deviceRequest in remote.ts answers only for a
+// handler that rejects), never answered as kept while the next start still follows it. Here on the failing Harness,
+// through the wired handler, the storage storing the commit and then throwing; then a start on what it stored.
+{
+	let ahead = 0;
+	/** Looks again as the wake-up would, the clock `ms` further on than at the look before: never back, as the clock goes. */
+	const flushAhead = (ms = 2 * MINUTE) => {
+		ahead += ms;
+		const realNow = Date.now;
+		Date.now = () => realNow() + ahead;
+		try {
+			choice!.flush();
+		} finally {
+			Date.now = realNow;
+		}
+	};
+	const storedFollows = async (store: Awaited<ReturnType<typeof onAFailingStore>>) =>
+		((await store.nextStart()).dev_a?.follows ?? []).map(({ projectId, activity }) => ({ projectId, activity }));
+	const p1 = [{ projectId: "p1", activity: ACTIVITY }];
+	/** Each stop answered as kept while the next start still follows what it stopped. */
+	const answeredAsKept: string[] = [];
+	/** The phone stops ACTIVITY while the store holds it and the Session has failed: refused, the store and memory as they were. */
+	const stopRefused = async (store: Awaited<ReturnType<typeof onAFailingStore>>, what: string) => {
+		const stop = await store.call("pushes.follow", { activity: ACTIVITY, on: false }).answer;
+		const stored = await storedFollows(store);
+		assert.deepEqual(stored, p1, `${what}: the store still holds the follow`);
+		if (!isStorageFailure(stop.error)) answeredAsKept.push(`${what}: the phone's stop is answered ${JSON.stringify(stop.result ?? String(stop.error))}, and the next start still follows it`);
+		assert.deepEqual([choice!.settings("dev_a").follows, choice!.activitiesKept("dev_a")], [[], []], `${what}: nothing put back in memory`);
+	};
+	/** The engine started again on what the store held: it follows ACTIVITY, and the phone's stop is written and kept. */
+	const restarted = async (stored: Record<string, PushSettings>, what: string) => {
+		const again = await onAFailingStore(stored);
+		try {
+			assert.deepEqual(choice!.settings("dev_a").follows, p1, `${what}: started again, the engine follows it, as the refused stop left it`);
+			const stop = await again.call("pushes.follow", { activity: ACTIVITY, on: false }).answer;
+			assert.equal(stop.error, undefined, `${what}: the stop on a healthy store is written`);
+			assert.deepEqual(stop.result?.follows, []);
+			assert.deepEqual(await storedFollows(again), [], `${what}: and kept`);
+			// Started anew, nothing is uncertain: a stop that changes nothing tries no commit.
+			const commitsBefore = again.storage.commits;
+			assert.equal((await again.saved()).error, undefined);
+			assert.equal(again.storage.commits, commitsBefore, `${what}: a stop of one never followed tries no commit`);
+		} finally {
+			await again.close();
+		}
+	};
+	{
+		// The phone's own follow, stored and refused.
+		const what = "a follow stored and refused at its own commit";
+		const store = await onAFailingStore();
+		let stored: Record<string, PushSettings>;
+		try {
+			store.state.running = true;
+			broadcast({ event: "needs", items: [] });
+			await turn();
+			store.storage.storedThenRefused = true;
+			const follow = await store.call("pushes.follow", { projectId: "p1", activity: ACTIVITY, on: true }).answer;
+			assert.ok(isStorageCommitFailure(follow.error), `${what}: refused with the store's own error, from its own commit`);
+			assert.deepEqual(choice!.settings("dev_a").follows, [], `${what}: not followed in memory`);
+			assert.deepEqual(await storedFollows(store), p1, `${what}: yet stored, so the next start follows it`);
+			await stopRefused(store, what);
+			stored = await store.nextStart();
+		} finally {
+			await store.close();
+		}
+		await restarted(stored, what);
+	}
+	{
+		// A follow an idle end let go, put back by the end's refusal, and the background save of that stored and refused; then
+		// let go again by the next end, whose save meets the failed Session.
+		const what = "a follow a refused end put back, its background save stored and refused, then let go again";
+		const store = await onAFailingStore();
+		let stored: Record<string, PushSettings>;
+		try {
+			store.state.running = true;
+			broadcast({ event: "needs", items: [] });
+			await turn();
+			store.feature.runsChanged!(new Set([1]));
+			assert.equal((await store.call("pushes.follow", { projectId: "p1", activity: ACTIVITY, on: true }).answer).error, undefined);
+			store.feature.runsChanged!(new Set());
+			flushAhead();
+			const end = activityPushes(store.sent, ACTIVITY).at(-1);
+			assert.equal(end?.event, "end", "the idle project's activity ended");
+			assert.equal((await store.saved()).error, undefined);
+			assert.deepEqual(await storedFollows(store), [], `${what}: the end's own save took the follow away`);
+			store.storage.storedThenRefused = true;
+			let from = store.lines.length;
+			assert.equal(choice!.refused(end!.id, "push-later"), true);
+			assert.deepEqual(choice!.settings("dev_a").follows, p1, `${what}: the refused end put the follow back`);
+			assert.ok((await store.said(from)) !== undefined, `${what}: its background save was refused, said in engine.log`);
+			assert.deepEqual(await storedFollows(store), p1, `${what}: yet stored`);
+			from = store.lines.length;
+			// The first look may only find it idle; the second is past the idle wait and the hold.
+			flushAhead();
+			flushAhead();
+			assert.equal(activityPushes(store.sent, ACTIVITY).at(-1)?.event, "end", `${what}: its end went again`);
+			assert.deepEqual(choice!.settings("dev_a").follows, [], `${what}: let go in memory`);
+			assert.ok((await store.said(from)) !== undefined, `${what}: and that end's own save failed, said in engine.log`);
+			await stopRefused(store, what);
+			stored = await store.nextStart();
+		} finally {
+			await store.close();
+		}
+		await restarted(stored, what);
+	}
+	assert.deepEqual(answeredAsKept, [], "a phone's stop answered as kept while the next start still follows it (iphone.md 4.2: \"Your Mac could not save this.\")");
+	step("a follow stored and still refused, at the phone's own commit or at the background save of one a refused end put back: the phone's stop is refused as the store's failure, never answered as kept; started again, the engine follows it, and the stop is written");
+}
+
+{
+	// The same with the stand-ins, on a store that takes writes again: the flag is one, for the whole list, and the next
+	// write of the whole list confirmed clears it, a device's own or the background save's (#1254). Until then any stop is
+	// written, once; after it, a stop that changes nothing tries no commit, so a healthy store never writes for nothing.
+	const A = Buffer.alloc(16, 51).toString("base64url");
+	const NEVER = Buffer.alloc(16, 52).toString("base64url");
+	const store = { stored: {} as Record<string, PushSettings>, storedThenRefused: false, commits: 0 };
+	let saving: Promise<unknown> = Promise.resolve();
+	const serial = <T>(step: () => Promise<T>): Promise<T> => {
+		const run = saving.then(step);
+		saving = run.then(
+			() => {},
+			() => {},
+		);
+		return run;
+	};
+	const commit = async (all: Record<string, PushSettings>) => {
+		store.commits += 1;
+		store.stored = structuredClone(all);
+		if (store.storedThenRefused) {
+			store.storedThenRefused = false;
+			throw new Error("synthetic commit failure after the commit was stored, for a device's push settings (#1254)");
+		}
+	};
+	const box: { pushes?: Pushes } = {};
+	const saved = () =>
+		void serial(async () => {
+			const all = box.pushes!.all();
+			try {
+				await commit(all);
+			} catch (error) {
+				box.pushes!.notWritten();
+				throw error;
+			}
+			box.pushes!.written(all);
+		}).catch(() => {});
+	const w = world({ devices: ["dev_a", "dev_b"], parts: { serial, commit, saved } });
+	box.pushes = w.pushes;
+	w.state.conversations.set(1, { projectId: "p1", chat: false });
+	w.pushes.needs([]);
+	const answer = (device: string, params: Record<string, unknown>) =>
+		w.pushes.save(device, "pushes.follow", params).then(
+			(result) => ({ result, error: undefined as unknown }),
+			(error: unknown) => ({ result: undefined, error }),
+		);
+	const stored = () => (store.stored.dev_a?.follows ?? []).map((one) => one.activity);
+	store.storedThenRefused = true;
+	assert.match(String((await answer("dev_a", { projectId: "p1", activity: A, on: true })).error), /synthetic commit failure/, "the follow is refused");
+	assert.deepEqual([w.pushes.settings("dev_a").follows, stored()], [[], [A]], "not followed in memory, yet stored");
+	let before = store.commits;
+	assert.equal((await answer("dev_b", { activity: NEVER, on: false })).error, undefined, "another device's stop of one never followed is written, and kept");
+	assert.equal(store.commits, before + 1, "once");
+	assert.deepEqual(stored(), [], "and the store, written whole, holds the refused follow no more");
+	before = store.commits;
+	assert.equal((await answer("dev_a", { activity: A, on: false })).error, undefined);
+	assert.equal((await answer("dev_b", { activity: NEVER, on: false })).error, undefined);
+	assert.equal(store.commits, before, "after that write, a stop that changes nothing tries no commit");
+	// A background save stored and refused, then one confirmed: the first makes any stop a write, the second a read again.
+	store.storedThenRefused = true;
+	w.pushes.set("dev_b", { needs: false });
+	await serial(async () => {});
+	before = store.commits;
+	assert.equal((await answer("dev_a", { activity: NEVER, on: false })).error, undefined);
+	assert.equal(store.commits, before + 1, "after a refused background save, a stop is written");
+	store.storedThenRefused = true;
+	w.pushes.set("dev_b", { needs: true });
+	w.pushes.set("dev_b", { limits: false });
+	await serial(async () => {});
+	before = store.commits;
+	assert.equal((await answer("dev_a", { activity: NEVER, on: false })).error, undefined);
+	assert.equal(store.commits, before, "and after a background save confirmed since, it tries no commit");
+	step("a write stored and still refused makes any stop a write, once: the next write of the whole list confirmed, a device's own or the background save's, clears it, and a stop that changes nothing then tries no commit");
 }
 
