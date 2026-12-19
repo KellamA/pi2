@@ -8465,6 +8465,117 @@ try {
 	assert.ok(!JSON.stringify(savesLogged).includes(work), "never a folder's path, only its last name");
 	step("from a phone: a folder an agent may read removed, or added only from those the Mac offers, checked again at the commit; any other refused in one sentence whether it is there or not; logged by the folder's name; a phone's duplicate keeps them; a project agent made with one offered");
 
+	// #1254, the whole way: the live engine's projects.folders (folders.ts), carried to the phone by pi² Remote and kept
+	// as its offer (remote.ts, `foldersSent`), then given back to projects.create and to an agent's read folders, each
+	// checked again in its commit (`offeredIn`). A conversation pi² made a worktree for lends no folder whatever its path
+	// says: here one set through another name for the worktrees' folder, then a link out on its branch, which no check of
+	// the path tells from a folder outside pi²'s. That folder is offered once something else lends it, and so is another
+	// source's. A folder the phone was sent while a conversation lent it is not taken once that conversation has a
+	// worktree record, though it works in the same folder and the phone still holds the offer. And a fork of the managed
+	// conversation, which takes its folder but has no worktree record of its own, lends nothing through the worktrees on
+	// its way, while a fork of a conversation in an ordinary folder lends that one by itself. All in this test's own
+	// temporary folders, with the Mac's own requests.
+	// A function of its own: grown by it, the file's top-level body hits a V8 code-size crash (Maglev, arm64, #1638).
+	await (async () => {
+		const managedRoot = realpathSync(mkdtempSync(join(work, "managed-offer-")));
+		const [linkedOut, lentElsewhere, checkout, laterManaged, forkSafe] = ["linked-out", "lent-elsewhere", "checkout", "later-managed", "fork-safe"].map((name) => join(managedRoot, name));
+		for (const folder of [linkedOut, lentElsewhere, checkout, laterManaged, forkSafe]) mkdirSync(folder);
+		const gitIn = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", ...args], { cwd, stdio: "pipe" });
+		gitIn(checkout, "init", "-q", "-b", "main");
+		symlinkSync(linkedOut, join(checkout, "linked"));
+		gitIn(checkout, "add", "linked");
+		gitIn(checkout, "commit", "-q", "-m", "a link out on its branch");
+		gitIn(laterManaged, "init", "-q", "-b", "main");
+		gitIn(laterManaged, "commit", "-q", "--allow-empty", "-m", "first");
+		const demoIn = async (cwd: string) => {
+			const { id } = await app.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
+			await app.call("conversation.configure", { id, cwd });
+			return id as number;
+		};
+		const lend = async (name: string, cwd: string | null) => {
+			const id = agentNamed(name)?.id;
+			await app.call("agents.save", { agent: { ...(id === undefined ? {} : { id }), name, cwd } });
+			await app.until(`${name} on the Mac`, () => agentNamed(name)?.cwd === cwd);
+		};
+		const sentNow = async () => new Set((await ask("projects.folders")).result.folders.map((folder: any) => folder.path as string));
+		const createFrom = async (folder: string) => (await ask("projects.create", { folder, name: `Managed offer ${folder.split("/").at(-1)}` })).error ?? "made";
+		// The managed conversation, its folder set on the Mac through another name for the worktrees' folder.
+		const managed = await demoIn(checkout);
+		const made = await app.call("worktree.create", { id: managed });
+		const worktrees = join(home, "worktrees");
+		assert.ok(made.path.startsWith(`${worktrees}/`), made.path);
+		const alias = join(managedRoot, "another-name-for-worktrees");
+		symlinkSync(worktrees, alias);
+		const viaAlias = join(alias, made.path.slice(worktrees.length + 1), "linked");
+		assert.equal(realpathSync(viaAlias), linkedOut, "the fixture's path leads out of pi²'s folders");
+		await app.call("conversation.configure", { id: managed, cwd: viaAlias });
+		await lend("Elsewhere lender", lentElsewhere);
+		const lateId = await demoIn(laterManaged);
+		const first = await sentNow();
+		const offeredFirst = [first.has(linkedOut), first.has(viaAlias), first.has(lentElsewhere), first.has(laterManaged)];
+		const freshRedeemed = [await createFrom(linkedOut), (await phoneSave([originalFolder, linkedOut], "Must not be written: managed"))[0]];
+		const otherSource = await phoneSave([originalFolder, lentElsewhere], "Another source's folder");
+		// The same folder, lent by an agent: offered, the managed conversation notwithstanding.
+		await lend("Link target lender", linkedOut);
+		const lentOnce = (await sentNow()).has(linkedOut);
+		await lend("Link target lender", null);
+		const goneWithLender = (await sentNow()).has(linkedOut);
+		// Offered while an unmanaged conversation lent it; then, with the phone's offer as it was, the conversation is given a
+		// worktree and set back to work in the same folder.
+		assert.ok((await sentNow()).has(laterManaged), "the phone holds the offer");
+		await app.call("worktree.create", { id: lateId });
+		await app.call("conversation.configure", { id: lateId, cwd: laterManaged });
+		const obsolete = [await createFrom(laterManaged), (await phoneSave([originalFolder, laterManaged], "Must not be written: managed later"))[0]];
+		const offeredAfter = (await sentNow()).has(laterManaged);
+		const stillLent = (await sentNow()).has(lentElsewhere);
+		// Forks, each at an answer of the demo model: a fork copies its source's folder, by the path as set, and pi² makes no
+		// worktree record for it.
+		const forkAt = async (id: number) => {
+			await app.call("conversation.open", { id });
+			await app.call("submit", { id, text: "Something to fork at" });
+			const entryId = await app.until(`an answer in ${id} to fork at`, () => {
+				const conversation = app.conversations.get(id);
+				return conversation?.state?.busy === false ? conversation.items.findLast((item: any) => item.kind === "assistant")?.id : undefined;
+			});
+			const { id: fork } = await app.call("conversation.fork", { id, entryId });
+			await app.call("conversation.open", { id: fork });
+			return [fork as number, await app.until(`fork ${fork}'s folder`, () => app.conversations.get(fork)?.state?.agent?.cwd)] as const;
+		};
+		// An ordinary folder: its source then works in none, so only the fork lends it.
+		const plainSource = await demoIn(forkSafe);
+		const [plainFork, plainForkFolder] = await forkAt(plainSource);
+		await app.call("conversation.configure", { id: plainSource, cwd: null });
+		const [managedFork, managedForkFolder] = await forkAt(managed);
+		const forked = await sentNow();
+		const forkOffered = [forked.has(forkSafe), forked.has(linkedOut), forked.has(viaAlias), forked.has(lentElsewhere)];
+		const forkRedeemed = [await createFrom(linkedOut), (await phoneSave([originalFolder, linkedOut], "Must not be written: a fork"))[0]];
+		const plainForkTaken = await phoneSave([originalFolder, forkSafe], "A plain fork's folder");
+		const madeProjects = (app.events.projects?.projects ?? []).filter((project: any) => typeof project.name === "string" && project.name.startsWith("Managed offer")).map((project: any) => project.name);
+		assert.deepEqual({ offeredFirst, freshRedeemed, otherSource, lentOnce, goneWithLender, obsolete, offeredAfter, stillLent, forks: [plainForkFolder, managedForkFolder, managedFork !== managed], forkOffered, forkRedeemed, plainForkTaken, madeProjects }, {
+			offeredFirst: [false, false, true, true],
+			freshRedeemed: [ONLY_ON_THE_MAC, READ_FOLDER_NOT_OFFERED],
+			otherSource: ["saved", [originalFolder, lentElsewhere], "Another source's folder"],
+			lentOnce: true,
+			goneWithLender: false,
+			obsolete: [NOT_OFFERED, READ_FOLDER_NOT_OFFERED],
+			offeredAfter: false,
+			stillLent: true,
+			forks: [forkSafe, viaAlias, true],
+			forkOffered: [true, false, false, true],
+			forkRedeemed: [ONLY_ON_THE_MAC, READ_FOLDER_NOT_OFFERED],
+			plainForkTaken: ["saved", [originalFolder, forkSafe], "A plain fork's folder"],
+			madeProjects: [],
+		});
+		// Put away what this made, so that the engine carries none of it into the measures below: the worktrees, the
+		// conversations the app opened, and each conversation.
+		for (const id of [managed, lateId]) await app.call("worktree.remove", { id, force: true, deleteBranch: true });
+		for (const id of [plainSource, plainFork, managed, managedFork]) await app.call("conversation.close", { id });
+		for (const id of [managed, lateId, plainSource, plainFork, managedFork]) await app.call("conversation.archive", { id });
+		await lend("Elsewhere lender", null);
+		await setFolders([originalFolder]);
+		step("from a phone, the whole way: a conversation pi² made a worktree for lends no folder, through another name for the worktrees' folder and a link out too, nor does a fork of it, while another source's folder and a plain fork's are offered and taken; a folder sent while an unmanaged conversation lent it is refused to projects.create and an agent's read folders once that conversation has a worktree record");
+	})();
+
 	const folderTarget = madeWithoutFolder.result.id;
 	const targetName = "Phone no folder fixture";
 	const readFolderList = () => app.events.agents?.agents?.find((a: any) => a.id === folderTarget)?.readFolders;
