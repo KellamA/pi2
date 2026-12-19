@@ -9,10 +9,19 @@ struct TeamsNow<WorkingRow: View>: View {
     var body: some View {
         ForEach(reading.groups) { group in
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: group.name).font(.headline)
+                HStack(spacing: 6) {
+                    Text(verbatim: group.name).font(.headline)
+                    if group.status.watcher {
+                        Text("watcher").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Text(verbatim: group.state).font(.subheadline).foregroundStyle(.secondary)
+                if let nextLook = group.status.nextLook {
+                    Text(verbatim: nextLook).font(.subheadline).foregroundStyle(.secondary)
+                }
             }
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(group.spoken)
             .accessibilityAddTraits(.isHeader)
             ForEach(group.runs, content: row)
         }
@@ -23,8 +32,13 @@ struct TeamsNowReading {
     struct TeamGroup: Identifiable {
         let id: String
         let name: String
-        let state: String
+        let status: TeamsStatusReading.Row
         let runs: [ActivityRun]
+
+        var state: String { status.state }
+        var spoken: String {
+            [name, status.watcher ? "watcher" : nil, state, status.nextLook].compactMap { $0 }.joined(separator: ", ")
+        }
     }
 
     let projectRuns: [ActivityRun]
@@ -35,8 +49,9 @@ struct TeamsNowReading {
     init?(_ projectID: String, session: AppSession, runs: [ActivityRun], needs: [NeedItem],
           development: Bool = TeamsShown.development) {
         guard let tree = TeamsShown.project(projectID, in: session, development: development) else { return nil }
-        let teams = tree.activeTeams.filter { $0.projectId == projectID && $0.id != projectID }
-        let ids = Set(teams.map(\.id))
+        let status = TeamsStatusReading(projectID, tree: tree, activity: session.engine.activity, needs: needs,
+                                        holds: session.engine.wakeHolds)
+        let ids = Set(status.leads.map(\.id))
         var byTeam: [String: [ActivityRun]] = [:]
         var atProject: [ActivityRun] = []
         for run in runs {
@@ -48,22 +63,12 @@ struct TeamsNowReading {
         }
         // Older Macs and kept readings without pins retain the flat Working section, with no guessed attribution.
         guard !byTeam.isEmpty else { return nil }
-        let askedIn = Set(needs.compactMap { $0.askedIn?.team })
-        let holds = Dictionary(grouping: session.engine.wakeHolds, by: \.conversationId)
         projectRuns = atProject
-        groups = teams.compactMap { team in
+        groups = status.leads.compactMap { team in
             guard let runs = byTeam.removeValue(forKey: team.id) else { return nil }
-            let working = runs.contains { $0.conversationId == team.conversation && $0.status != "waiting" }
-            let held = team.conversation.flatMap { id in
-                holds[id]?.lazy.compactMap { hold in
-                    TeamWords.hold(hold) { Date(timeIntervalSince1970: $0 / 1000).formatted(.dateTime.hour().minute()) }
-                }.first
-            }
             return TeamGroup(id: team.id,
                              name: TeamWords.name(of: team, leadName: session.engine.agent(team.lead)?.name),
-                             state: TeamWords.state(pausedBy: team.paused?.by, working: working,
-                                                    needs: askedIn.contains(team.id), held: held, watcher: team.watcher != nil),
-                             runs: runs)
+                             status: status.lead(team), runs: runs)
         }
     }
 }

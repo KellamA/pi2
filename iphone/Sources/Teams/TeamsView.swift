@@ -115,8 +115,8 @@ private struct TeamsLeadRow: View {
     }
 }
 
-/// A row's mark and name with its marks, then its state, work and wake counts, then today's spending (currently "—"),
-/// and the needs-you count in a badge at the end.
+/// A row's mark and name with its marks, then its state, work and wakes, then today's spending (currently "—"),
+/// and the needs-you count in a badge at the end. A watcher's next look is separate from its state.
 struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
     let row: Row
     /// One step in, the same at every text size: at the largest, the words need the width more.
@@ -147,6 +147,9 @@ struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
                     }
                 }
                 Text(row.activityLine).font(.subheadline).foregroundStyle(.secondary)
+                if let nextLook = row.status.nextLook {
+                    Text(verbatim: nextLook).font(.subheadline).foregroundStyle(.secondary)
+                }
                 Text(row.spend).font(.subheadline).foregroundStyle(.tertiary)
             }
         }
