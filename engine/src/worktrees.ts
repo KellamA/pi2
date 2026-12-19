@@ -1481,6 +1481,14 @@ export async function worktreeOf(read: DocumentReader, id: number, context: Cont
 	return doc?.conversations[String(id)];
 }
 
+/** The kind of pi²'s record of the worktrees it made, for a reader that follows its commits (folders.ts, #1254). */
+export const WORKTREES_KIND = Worktrees.definition.kind;
+
+/** Every worktree pi² made and still has a record of, by conversation, read in `tx` without making the record (#1254). */
+export async function worktreesIn(tx: Tx): Promise<Record<string, Worktree>> {
+	return (await tx.existingDoc(Worktrees))?.conversations ?? {};
+}
+
 /** Every worktree pi² made and still has a record of, by conversation, read once for a list of many (#778). */
 export async function allWorktrees(read: DocumentReader, context: Context): Promise<Record<string, Worktree>> {
 	return (await read.snapshot(Worktrees, context))?.conversations ?? {};

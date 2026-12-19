@@ -9,7 +9,10 @@
 //   a folder has one project at most and `projects.create` refuses a second;
 // - the folder of every agent not removed (templates and projects' agents), as the person set it;
 // - the folder of each of the RECENT_CONVERSATIONS newest conversations the person started (not a sub-chat, not a
-//   chat, not deleted), as it works now: set when it was made, or changed in its settings.
+//   chat, not deleted), as it works now: set when it was made, or changed in its settings. Not one pi² made a
+//   worktree for, by its record of that worktree, whatever the path says: a path through another name for the
+//   worktrees' folder, then a link out on its branch, looks like a folder outside pi²'s (#1254). Its folder is still
+//   offered when something else lends it.
 // A deleted project lends none of these, through itself, its agents or its conversations. Never a folder's contents,
 // never a parent of one, never a folder that is not there now, never the data folder or anything in it (pi²'s own
 // worktrees among them) or the scratch folders, by the path as used or once links are followed, nor a folder that
@@ -43,8 +46,10 @@
 // - Each conversation's folder, read from its AgentDoc once and then kept up to date from the documents' commits: a
 //   commit that changes the AgentDoc gives the new one, a retirement or a copy forgets it, and a read a commit
 //   overtook is not kept.
+// - Which conversations pi² made a worktree for, read from its record once and then kept up to date from its commits,
+//   as each conversation's folder is.
 // - The last answer of `projects.folders`, for OFFERED_MS, while what it was made of is the same: the folders used
-//   (projects', agents' and the recent conversations', each with when) and the projects' names and repositories, all
+//   (projects', agents' and the recent conversations' but those pi² made a worktree for, each with when) and the projects' names and repositories, all
 //   in memory. A project deleted or renamed, an agent removed, a conversation deleted, moved or used, and the key
 //   differs. Before it is given again, each folder used that it offers is checked to have the real path it had, and
 //   each folder it offers to be a folder still (a system call each): one gone, moved behind a link, or a link pointed
@@ -72,7 +77,7 @@ import { wireReadFolderOffers } from "./reach.ts";
 import { scratchRoot } from "./scratch.ts";
 import { type AgentProfile, Agents, Library, type Meta } from "./state.ts";
 import { toItem } from "./transcript.ts";
-import { allWorktrees } from "./worktrees.ts";
+import { allWorktrees, WORKTREES_KIND, worktreesIn } from "./worktrees.ts";
 
 /** The most folders offered at once. */
 export const MAX_FOLDERS = 50;
@@ -122,6 +127,10 @@ type Kept = {
 	cwds: Map<number, string | null>;
 	/** The reads of a conversation's AgentDoc under way: a commit to it marks them overtaken, and they are not kept. */
 	reading: Map<number, Set<{ overtaken: boolean }>>;
+	/** The conversations pi² made a worktree for, by its record, kept up to date from its commits; undefined until read. */
+	managed?: ReadonlySet<string>;
+	/** The reads of that record under way: a commit to it marks them overtaken, and they are not kept. */
+	readingManaged: Set<{ overtaken: boolean }>;
 	/** The last answer, what it was made of, and the folders used that it offers, each by the real path it had then. */
 	offered?: { key: string; at: number; folders: OfferedFolder[]; sources: [string, string][] };
 	/** By conversation, the files its transcript links to, as of its newest entry, read with its folder then. */
@@ -142,11 +151,17 @@ const cwdIn = (doc: unknown): string | null => {
  */
 export function keepFolders(engine: Engine, now: () => number = Date.now): void {
 	if (kept.has(engine)) return;
-	const state: Kept = { now, cwds: new Map(), reading: new Map(), linked: new Map() };
+	const state: Kept = { now, cwds: new Map(), reading: new Map(), readingManaged: new Set(), linked: new Map() };
 	kept.set(engine, state);
 	engine.harness().observeCommits({
 		advance: ({ changes }) => {
 			for (const change of changes) {
+				if ((change.type === "document" || change.type === "document.copy") && change.record.kind === WORKTREES_KIND) {
+					for (const read of state.readingManaged) read.overtaken = true;
+					// The whole record as committed; one retired or copied is read again when asked for, never taken for none.
+					state.managed = change.type === "document" && change.kind === "change" ? managedIn(change.value) : undefined;
+					continue;
+				}
 				if ((change.type !== "document" && change.type !== "document.copy") || change.record.kind !== AGENT_DOC || change.conversationId === undefined) continue;
 				const id = Number(change.conversationId);
 				for (const read of state.reading.get(id) ?? []) read.overtaken = true;
@@ -158,6 +173,26 @@ export function keepFolders(engine: Engine, now: () => number = Date.now): void 
 		// Nothing more is seen of the documents, so nothing kept could be trusted.
 		end: () => void kept.delete(engine),
 	});
+}
+
+/** The conversations pi²'s record of the worktrees it made names, by id. */
+const managedIn = (doc: unknown): ReadonlySet<string> => {
+	const conversations = (doc as { conversations?: unknown } | undefined)?.conversations;
+	return new Set(conversations !== null && typeof conversations === "object" ? Object.keys(conversations) : []);
+};
+
+/** The conversations pi² made a worktree for: kept, or read from the record and kept unless a commit overtook the read. */
+async function managedOf(engine: Engine, keeping: Kept | undefined): Promise<ReadonlySet<string>> {
+	if (keeping?.managed !== undefined) return keeping.managed;
+	const read = { overtaken: false };
+	keeping?.readingManaged.add(read);
+	try {
+		const managed = managedIn({ conversations: await allWorktrees(engine.harness(), engine.context()) });
+		if (keeping !== undefined && !read.overtaken) keeping.managed = managed;
+		return managed;
+	} finally {
+		keeping?.readingManaged.delete(read);
+	}
 }
 
 /** Conversation `id`'s folder: kept, or read from its AgentDoc and kept unless a commit overtook the read. */
@@ -287,8 +322,9 @@ function chosenFolders(home: string, used: Map<string, number>, projects: Projec
 
 /**
  * The paths `offeredFolders` would offer at this moment, read inside the commit `tx` that is about to let an agent read
- * a folder a paired phone added or allowed (#1464 and its security read): the projects, the agents, the library and
- * each recent conversation's folder all from that commit's own documents, so the whole set is worked out from one view
+ * a folder a paired phone added or allowed (#1464 and its security read): the projects, the agents, the library, pi²'s
+ * record of the worktrees it made (read without making it) and each recent conversation's folder all from that
+ * commit's own documents, so the whole set is worked out from one view
  * and from all of it, never from what is kept between requests nor from the last answer; each folder used is resolved
  * again on the disk. Only reads through `tx` are awaited: the caller checks and writes after it with nothing awaited.
  */
@@ -298,7 +334,10 @@ export async function offeredIn(tx: Tx, home: string | undefined = wired?.home):
 	const agents = Object.values((await tx.doc(Agents)).agents);
 	const { conversations } = await tx.doc(Library);
 	const { used, use, projects, started } = usedFolders(all, agents, conversations);
-	for (const [id, meta] of started) use(cwdIn(await tx.doc(AgentDoc, Number(id) as unknown as ConversationId)), meta.updatedAt);
+	const managed = managedIn({ conversations: await worktreesIn(tx) });
+	for (const [id, meta] of started) {
+		if (!managed.has(id)) use(cwdIn(await tx.doc(AgentDoc, Number(id) as unknown as ConversationId)), meta.updatedAt);
+	}
 	return new Set(chosenFolders(home, used, projects).paths);
 }
 
@@ -307,7 +346,8 @@ export async function offeredFolders(engine: Engine | undefined = wired): Promis
 	if (engine === undefined) return [];
 	const { used, use, projects, started } = usedFolders(Object.values(allProjects()), Object.values(engine.agents()), engine.library().conversations);
 	const keeping = kept.get(engine);
-	for (const [id, meta] of started) use(await folderOf(engine, Number(id), keeping), meta.updatedAt);
+	const managed = await managedOf(engine, keeping);
+	for (const [id, meta] of started) if (!managed.has(id)) use(await folderOf(engine, Number(id), keeping), meta.updatedAt);
 	// Folders of conversations no longer among the newest are forgotten now and then: read again should they come back.
 	if (keeping !== undefined && keeping.cwds.size > 2 * RECENT_CONVERSATIONS) {
 		const recent = new Set(started.map(([id]) => Number(id)));
