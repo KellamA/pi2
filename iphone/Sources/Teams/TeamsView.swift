@@ -17,8 +17,15 @@ struct TeamsView: View {
     }
 
     var body: some View {
-        let reading = TeamsScreenReading(projectID, in: session)
-        Group {
+        // A kept snapshot stops being today's spend at local midnight, even without another event.
+        TimelineView(.everyMinute) { context in
+            content(at: context.date)
+        }
+    }
+
+    private func content(at date: Date) -> some View {
+        let reading = TeamsScreenReading(projectID, in: session, now: date)
+        return Group {
             if let reading {
                 TeamsList(
                     orchestrator: reading.orchestrator, rows: reading.leads, projectID: projectID,
@@ -115,7 +122,7 @@ private struct TeamsLeadRow: View {
     }
 }
 
-/// A row's mark and name with its marks, then its state, work and wakes, then today's spending (currently "—"),
+/// A row's mark and name with its marks, then its state, work and wakes, then today's spending,
 /// and the needs-you count in a badge at the end. A watcher's next look is separate from its state.
 struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
     let row: Row
@@ -150,7 +157,7 @@ struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
                 if let nextLook = row.status.nextLook {
                     Text(verbatim: nextLook).font(.subheadline).foregroundStyle(.secondary)
                 }
-                Text(row.spend).font(.subheadline).foregroundStyle(.tertiary)
+                Text(verbatim: row.spend).font(.subheadline).foregroundStyle(.tertiary)
             }
         }
         .padding(.leading, CGFloat(row.indent) * Self.step)
