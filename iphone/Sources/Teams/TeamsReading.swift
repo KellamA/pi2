@@ -47,10 +47,12 @@ struct TeamsScreenReading {
     let orchestrator: TeamsOrchestratorRow
     let leads: [TeamsScreenRow]
 
-    init?(_ projectID: String, in session: AppSession, development: Bool = TeamsShown.development) {
+    init?(_ projectID: String, in session: AppSession, development: Bool = TeamsShown.development, now: Date = .now) {
         guard let (project, teams) = TeamsShown.screen(projectID, in: session, development: development) else { return nil }
         let tree = teams.visibleProject(projectID)
         self.tree = tree
+        let projectTeams = teams.projects[projectID]
+        let spend = projectTeams?.spend.flatMap { $0.day == Self.localDay(at: now) ? $0 : nil }
         let engine = session.engine
         let work = TeamsWorkReading(project: project, tree: tree, engine: engine)
         let status = TeamsStatusReading(projectID, tree: tree, activity: engine.activity, needs: engine.needs,
@@ -62,19 +64,26 @@ struct TeamsScreenReading {
         let others = Set(byID.keys).subtracting([project.orchestratorId])
         orchestrator = TeamsOrchestratorRow(
             conversation: project.conversation, color: byID[project.orchestratorId]?.color,
-            status: status.row(projectID, project.conversation, pausedBy: teams.projects[projectID]?.topPaused == true ? "person" : nil),
+            status: status.row(projectID, project.conversation, pausedBy: projectTeams?.topPaused == true ? "person" : nil),
             leadName: byID[project.orchestratorId]?.name,
             agentCount: 1 + others.count { members[$0] == nil || members[$0] == projectID },
             repository: project.repository.map { "\($0.owner)/\($0.name)" },
-            itsWork: work.top, wakeLine: teamsWakeLine(project.conversation, counts: engine.leadWakeCounts)
+            itsWork: work.top, wakeLine: teamsWakeLine(project.conversation, counts: engine.leadWakeCounts),
+            spending: TeamsSpendLine(spend, lead: project.orchestratorId, team: projectID)
         )
         let memberCounts = Dictionary(grouping: members.filter { $0.key != project.orchestratorId && leadIDs.contains($0.value) }, by: \.value)
         leads = status.leads.map { team in
             let profile = byID[team.lead]
             return TeamsScreenRow(team: team, name: TeamWords.name(of: team, leadName: profile?.name), color: profile?.color,
                                   status: status.lead(team), leadName: profile?.name, agentCount: memberCounts[team.id]?.count ?? 0,
-                                  itsWork: work[team.id], wakeLine: teamsWakeLine(team.conversation, counts: engine.leadWakeCounts))
+                                  itsWork: work[team.id], wakeLine: teamsWakeLine(team.conversation, counts: engine.leadWakeCounts),
+                                  spending: TeamsSpendLine(spend, lead: team.lead, team: team.id, watcher: team.watcher != nil))
         }
+    }
+
+    private static func localDay(at date: Date) -> String {
+        date.formatted(Date.ISO8601FormatStyle(timeZone: Calendar.current.timeZone)
+            .year().month().day().dateSeparator(.dash))
     }
 }
 
@@ -304,6 +313,30 @@ struct TeamsWorkReading {
     }
 }
 
+/// The same attributed amounts as the Mac's Today column, with no fallback to Usage or a sum of agents.
+struct TeamsSpendLine: Equatable {
+    let text: String
+    let spoken: String
+
+    init(_ spend: TeamSpendRow?, lead: String, team: String, watcher: Bool = false) {
+        let own = spend?.leads[lead]?.costText
+        let total = watcher ? nil : spend?.teams[team]?.total.costText
+        if own == nil && total == nil {
+            text = TeamWords.noSpend
+            spoken = "today \(text)"
+        } else if watcher, let own {
+            text = "\(own) today"
+            spoken = "today \(own)"
+        } else {
+            // Keep the slots distinct when only one amount arrived; the team's own is not its total.
+            let leadText = own ?? TeamWords.noSpend
+            let teamText = total ?? TeamWords.noSpend
+            text = "\(leadText) · \(teamText) today"
+            spoken = "today \(leadText), team \(teamText)"
+        }
+    }
+}
+
 /// The three lines and badge both kinds of row draw. The top team is not a `TeamRow`.
 protocol TeamsRowPresentation {
     var name: String { get }
@@ -316,19 +349,20 @@ protocol TeamsRowPresentation {
     var repository: String? { get }
     var itsWork: String? { get }
     var wakeLine: String? { get }
+    var spending: TeamsSpendLine { get }
 }
 
 extension TeamsRowPresentation {
     var marks: [String] { [status.watcher ? "watcher" : nil, status.paused ? "paused" : nil].compactMap { $0 } }
     var state: String { status.state }
     var activity: String { status.activity }
-    var spend: String { TeamWords.noSpend }
+    var spend: String { spending.text }
     var badge: Int? { status.needs > 0 ? status.needs : nil }
     var activityLine: String { [activity, itsWork, wakeLine].compactMap { $0 }.joined(separator: " · ") }
     var spokenLine: String {
         let identity = [name, "Level \(level)", state, "\(status.needs) need you", "\(agentCount) agents"]
         let details: [String?] = [leadName.map { "Lead: \($0)" }, "\(status.working) working", status.watcher ? "watcher" : nil,
-                                  repository, wakeLine, status.nextLook, itsWork, "today \(spend)"]
+                                  repository, wakeLine, status.nextLook, itsWork, spending.spoken]
         return (identity + details.compactMap { $0 }).joined(separator: ", ")
     }
 }
@@ -348,6 +382,7 @@ struct TeamsScreenRow: Identifiable, Equatable, TeamsRowPresentation {
     let agentCount: Int
     let itsWork: String?
     let wakeLine: String?
+    let spending: TeamsSpendLine
 
     var id: String { team.id }
     var level: Int { team.level }
@@ -368,6 +403,7 @@ struct TeamsOrchestratorRow: Equatable, TeamsRowPresentation {
     let repository: String?
     let itsWork: String?
     let wakeLine: String?
+    let spending: TeamsSpendLine
 
     var name: String { TeamWords.orchestrator }
     var level: Int { 0 }

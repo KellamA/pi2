@@ -1,5 +1,7 @@
 
 import EngineKit
+import Observation
+import os
 import PiModels
 import SwiftUI
 
@@ -39,7 +41,32 @@ struct TeamsPreviewSwitch {
         var on: Bool { self == .turnOn }
     }
 
+    /// One tap, with or without a confirmation. An observed change invalidates it synchronously, even if the
+    /// connection or the event is back to the same value by the time the button's task runs.
+    final class Offer {
+        let on: Bool
+        let ask: Ask?
+        fileprivate let channel: any EngineTransport
+        private let unused: OSAllocatedUnfairLock<Bool>
+
+        fileprivate init(on: Bool, ask: Ask?, channel: any EngineTransport, unused: OSAllocatedUnfairLock<Bool>) {
+            self.on = on
+            self.ask = ask
+            self.channel = channel
+            self.unused = unused
+        }
+
+        func cancel() { unused.withLock { $0 = false } }
+        fileprivate func take() -> Bool {
+            unused.withLock { live in
+                defer { live = false }
+                return live
+            }
+        }
+    }
+
     let session: AppSession
+    var attachedNow: (@MainActor () -> Bool)? = nil
     var development = TeamsShown.development
 
     private var engine: EngineSession<MessageField> { session.engine }
@@ -50,38 +77,41 @@ struct TeamsPreviewSwitch {
     /// The switch's state: the last event's, whatever was asked or answered since.
     var isOn: Bool { event?.preview ?? false }
     /// Whether a change can be sent now: on the live channel to the Mac, not the kept copy, one change at a time.
-    var reachable: Bool { TeamsShown.reachesTheMac(session) }
+    var reachable: Bool { channel != nil }
     var available: Bool { shown && reachable && !engine.teamsPreviewChanging }
     /// The engine's refusal of the last change, as it worded it.
     var problem: String? { engine.teamsPreviewProblem }
     /// T58's line, while the switch's next act is to turn it on.
     var widens: Bool { !isOn }
-    /// Every lead of every project, from the event.
-    var leads: Int { event?.projects.values.reduce(0) { $0 + $1.activeTeams.count } ?? 0 }
 
-    /// What turning the switch to `on` asks first; nil for turning it off with no lead, which asks nothing.
-    func ask(_ on: Bool) -> Ask? {
+    private var channel: (any EngineTransport)? {
+        guard TeamsShown.reachesTheMac(session), attachedNow?() ?? true else { return nil }
+        return ConversationMenuRequests.channel(in: session)
+    }
+
+    private func confirmation(_ on: Bool, from event: TeamsEvent) -> Ask? {
         if on { return .turnOn }
+        let leads = event.projects.values.reduce(0) { $0 + $1.activeTeams.count }
         return leads > 0 ? .turnOff(leads: leads) : nil
     }
 
-    /// The person turned the switch to `on`: the confirmation to show, and nothing sent yet; or, where none is asked,
-    /// nil, and the change is sent.
-    func toggled(_ on: Bool) -> Ask? {
-        if let ask = ask(on) { return ask }
-        Task { await send(on) }
-        return nil
+    /// Capture the committed reading and channel at the tap, before an alert or an immediate task can yield.
+    func offer(_ on: Bool) -> Offer? {
+        let unused = OSAllocatedUnfairLock(initialState: true)
+        return withObservationTracking {
+            guard let event, event.preview != on, let channel, !engine.teamsPreviewChanging else { return nil }
+            return Offer(on: on, ask: confirmation(on, from: event), channel: channel, unused: unused)
+        } onChange: {
+            unused.withLock { $0 = false }
+        }
     }
 
-    /// The person confirmed `ask`: its change is sent.
-    func confirmed(_ ask: Ask) async {
-        await send(ask.on)
-    }
-
-    /// Sends `teams.setPreview { on }` on the live channel; nothing out of reach. A refusal is `problem`.
-    private func send(_ on: Bool) async {
-        guard available else { return }
-        await engine.setTeamsPreview(on)
+    /// The alert's affirmative button (or the tap itself when no confirmation is needed) spends this offer once.
+    func send(_ offer: Offer) async {
+        guard offer.take(), !Task.isCancelled, channel === offer.channel, !engine.teamsPreviewChanging,
+              let event, event.preview != offer.on, confirmation(offer.on, from: event) == offer.ask else { return }
+        // EngineKit sends before it first suspends, so the connection cannot change between this check and the send.
+        await engine.setTeamsPreview(offer.on)
     }
 }
 
@@ -90,22 +120,30 @@ struct TeamsPreviewSwitch {
 /// the Mac is out of reach or the screen shows the kept copy, and the Mac's footer lines.
 struct TeamsPreviewSection: View {
     @Environment(AppSession.self) private var session
-    @State private var asking: TeamsPreviewSwitch.Ask?
+    @Environment(PhoneLink.self) private var link: PhoneLink?
+    @State private var pending: TeamsPreviewSwitch.Offer?
+    @State private var sampleAsk: TeamsPreviewSwitch.Ask?
 
     init() {}
 
-    /// For a picture of a confirmation, which is otherwise shown only after a tap.
+    /// For a picture of a confirmation, without an offer that can be sent.
     init(asking: TeamsPreviewSwitch.Ask?) {
-        _asking = State(initialValue: asking)
+        _sampleAsk = State(initialValue: asking)
     }
 
     var body: some View {
-        let control = TeamsPreviewSwitch(session: session)
+        let control = TeamsPreviewSwitch(session: session, attachedNow: ConversationMenuRequests.parityAttachedNow(link))
+        let offer = pending
+        let ask = offer?.ask ?? sampleAsk
         if control.shown {
             Section {
                 Toggle(TeamsPhoneWords.switchTitle, isOn: Binding(
                     get: { control.isOn },
-                    set: { asking = control.toggled($0) }
+                    set: { on in
+                        guard pending == nil, let offer = control.offer(on) else { return }
+                        if offer.ask != nil { pending = offer }
+                        else { Task { await control.send(offer) } }
+                    }
                 ))
                 .disabled(!control.available)
                 if !control.reachable {
@@ -124,24 +162,35 @@ struct TeamsPreviewSection: View {
                     Text(TeamsPhoneWords.beingBuilt)
                 }
             }
-            .alert(asking?.title ?? "", isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
-                   presenting: asking) { ask in
+            .alert(ask?.title ?? "", isPresented: Binding(
+                get: { pending != nil || sampleAsk != nil }, set: { if !$0 { dismiss() } }
+            ), presenting: ask) { ask in
                 Button(ask.button, role: ask.on ? nil : .destructive) {
-                    Task { await control.confirmed(ask) }
+                    guard let offer, pending === offer else { return }
+                    // Take the presented offer before the alert dismisses. Only the affirmative button does this.
+                    pending = nil
+                    Task { await control.send(offer) }
                 }
-                Button(TeamsPhoneWords.cancel, role: .cancel) {}
+                Button(TeamsPhoneWords.cancel, role: .cancel) { dismiss() }
             } message: { ask in
                 Text(ask.message)
             }
+            .onDisappear { dismiss() }
             #if DEBUG
             // `PI2_SETTINGS_PRESS=teams-preview` turns the switch over once the Mac is reached, as a tap and its
             // confirmation would, so that the Mac's answer to it can be seen.
             .task(id: control.available) {
-                guard control.available, SettingsSamples.shouldPress("teams-preview") else { return }
-                let on = !control.isOn
-                if let ask = control.toggled(on) { await control.confirmed(ask) }
+                guard control.available, SettingsSamples.shouldPress("teams-preview"),
+                      let offer = control.offer(!control.isOn) else { return }
+                await control.send(offer)
             }
             #endif
         }
+    }
+
+    private func dismiss() {
+        pending?.cancel()
+        pending = nil
+        sampleAsk = nil
     }
 }

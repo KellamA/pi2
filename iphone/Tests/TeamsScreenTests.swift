@@ -1,6 +1,7 @@
 
 import EngineKit
 import Foundation
+import Observation
 import PiModels
 import SwiftUI
 import Testing
@@ -100,7 +101,7 @@ struct TeamsScreenTests {
         #expect(rows.map(\.state) == ["working", "paused", "asleep", "working"])
         #expect(rows.map(\.activity) == ["working", "paused", "asleep", "working"])
         #expect(rows.allSatisfy { $0.badge == nil })
-        // Today's spending waits for `spend`.
+        // A Mac without the `spend` field still shows a dash.
         #expect(rows.allSatisfy { $0.spend == "—" })
         // A row with a conversation opens it; one without has nothing to open.
         #expect(rows.map(\.conversation) == [21, nil, nil, 40])
@@ -526,6 +527,106 @@ struct TeamsScreenTests {
         await choose()
         #expect(opened.isEmpty)
         #expect(wire.requests.count == before, "matching and opening never need a request")
+    }
+
+    // MARK: - Today's spending
+
+    @Test func spendingPairsTheLeadAndTeamTotalButShowsOnlyTheWatchersOwn() async throws {
+        let now = try Self.spendDayStart()
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.spendingEvent(Self.dailySpend))
+        let before = wire.requests.count
+        let reading = try #require(TeamsScreenReading("p1", in: session, now: now))
+        let lead = try #require(reading.leads.first)
+        let watcher = try #require(reading.leads.last)
+        #expect(reading.orchestrator.spend == "$0.00 · $4.56 today")
+        #expect(reading.orchestrator.spokenLine.hasSuffix(", today $0.00, team $4.56"))
+        #expect(lead.spend == "< $0.01 · $2.20 today")
+        #expect(lead.spokenLine.hasSuffix(", today < $0.01, team $2.20"))
+        #expect(watcher.spend == "$0.90 today")
+        #expect(watcher.spokenLine.hasSuffix(", watcher, today $0.90"))
+        let tree = try #require(reading.tree)
+        let mac = try #require(LeadPageToday.spending(project: tree, team: lead.team, localDay: "2026-12-07"))
+        let macOwn = try #require(mac.lead)
+        let macTotal = try #require(mac.team)
+        #expect(lead.spend == "\(macOwn.costText) · \(macTotal.costText) today")
+
+        session.connection = .outOfReach(lastSeen: nil)
+        let kept = try #require(TeamsScreenReading("p1", in: session, now: now))
+        #expect(kept.orchestrator == reading.orchestrator && kept.leads == reading.leads)
+        #expect(try await Self.draws(VStack {
+            TeamsRowLabel(row: reading.orchestrator)
+            TeamsRowLabel(row: lead)
+            TeamsRowLabel(row: watcher)
+        }, session: session))
+        #expect(wire.requests.count == before)
+        #expect(TeamsScreenReading("p1", in: session, development: false, now: now) == nil)
+    }
+
+    @Test func spendingKeepsPartialAmountsAndExpiresAtLocalMidnight() async throws {
+        let start = try Self.spendDayStart()
+        let next = try #require(Calendar.current.date(byAdding: .day, value: 1, to: start))
+        let (session, wire) = try await Self.session(Self.projectEvent(9))
+        var spend = Self.dailySpend
+        spend["leads"] = ["ui": Self.amount(0), "web": ["tokens": 100]] // Web's lead amount did not decode.
+        wire.play(try Self.spendingEvent(spend))
+        let reading = try #require(TeamsScreenReading("p1", in: session, now: next.addingTimeInterval(-1)))
+        #expect(reading.leads.map(\.spend) == ["— · $2.20 today", "$0.00 · — today", "—", "—"])
+        #expect(reading.leads[0].spokenLine.hasSuffix(", today —, team $2.20"))
+        #expect(reading.leads[1].spokenLine.hasSuffix(", today $0.00, team —"))
+        #expect(reading.orchestrator.spend == "— · $4.56 today")
+
+        func expectNoSpend(at date: Date) throws {
+            let reading = try #require(TeamsScreenReading("p1", in: session, now: date))
+            #expect(reading.orchestrator.spend == "—" && reading.leads.allSatisfy { $0.spend == "—" })
+        }
+        session.connection = .outOfReach(lastSeen: nil)
+        try expectNoSpend(at: next)
+        try expectNoSpend(at: start.addingTimeInterval(-1)) // Future-dated is not today either.
+        wire.play(try Self.spendingEvent(nil))
+        try expectNoSpend(at: start)
+    }
+
+    @Test func theTopUsesOnlyItsProjectsSpendEvenWithoutLiveLeads() async throws {
+        let now = try Self.spendDayStart()
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.spendingEvent(Self.dailySpend, leads: []))
+        let topOnly = try #require(TeamsScreenReading("p1", in: session, now: now))
+        #expect(topOnly.tree == nil && topOnly.leads.isEmpty)
+        #expect(topOnly.orchestrator.spend == "$0.00 · $4.56 today")
+
+        // Mismatched project, project-wide Usage, and Usage's separate team projection are not this screen's source.
+        wire.play(try Self.spendingEvent(Self.dailySpend, project: "p2"))
+        let amount = Self.amount(8)
+        wire.play(Self.line(["event": "usage", "models": [], "agents": [], "conversations": [], "days": [],
+                             "today": amount, "total": amount, "budget": [:], "overBudget": false,
+                             "projects": [["id": "p1", "today": amount, "total": amount]], "teamSpend": ["p1": Self.dailySpend]]))
+        #expect(session.engine.usage?.teamSpend?["p1"] != nil)
+        let unrelated = try #require(TeamsScreenReading("p1", in: session, now: now))
+        #expect(unrelated.orchestrator.spend == "—" && unrelated.leads.allSatisfy { $0.spend == "—" })
+    }
+
+    private static func spendDayStart() throws -> Date {
+        try #require(Calendar(identifier: .gregorian).date(from: DateComponents(timeZone: .current, year: 2026, month: 12, day: 7)))
+    }
+
+    private static func amount(_ cost: Double) -> [String: Any] { ["cost": cost, "tokens": 100] }
+
+    private static var dailySpend: [String: Any] {
+        ["day": "2026-12-07", "unattributed": amount(8),
+         "leads": ["orchestrator-1": amount(0), "web": amount(0.004), "api": amount(0.90)],
+         "agents": ["orchestrator-1": amount(5), "web": amount(6), "api": amount(7)],
+         "teams": ["p1": ["own": amount(1.23), "total": amount(4.56)],
+                   ids[0]: ["own": amount(1.11), "total": amount(2.20)],
+                   ids[3]: ["own": amount(0.90), "total": amount(1.99)]]]
+    }
+
+    private static func spendingEvent(_ spend: [String: Any]?, project: String = "p1", leads: [Int] = [0, 1, 2, 3]) throws -> String {
+        var frame = object(event(teams: leads) { index, row in
+            if index == 3 { row["watcher"] = ["why": ["reads outside text"]] }
+        })
+        var projects = try #require(frame["projects"] as? [String: [String: Any]])
+        projects[project]?["spend"] = spend
+        frame["projects"] = projects
+        return line(frame)
     }
 
     // MARK: - Its work
@@ -1217,14 +1318,16 @@ struct TeamsScreenTests {
         #expect(control.widens)
 
         // Turned on: 28's confirmation, and nothing sent until it is confirmed.
-        let ask = try #require(control.toggled(true))
+        let onOffer = try #require(control.offer(true))
+        let ask = try #require(onOffer.ask)
         #expect(ask == .turnOn)
         #expect(ask.title == "Turn On Teams?" && ask.button == "Turn On")
         #expect(ask.message == "Each project's Orchestrator is offered the team tool, to propose a lead to you. Nothing else changes until you make a lead. Do not open this data folder in a version from before teams: it cannot enforce watcher isolation.")
         try await Task.sleep(for: .milliseconds(100))
         #expect(wire.sent("teams.setPreview").isEmpty)
 
-        await control.confirmed(ask)
+        await control.send(onOffer)
+        await control.send(onOffer) // The same confirmation cannot be used twice, even before the event changes.
         let sent = wire.sent("teams.setPreview")
         #expect(sent.count == 1)
         #expect(sent.first?.keys.sorted() == ["on"] && sent.first?["on"] as? Bool == true, "exactly { on: true }")
@@ -1235,21 +1338,100 @@ struct TeamsScreenTests {
         #expect(!TeamsPreviewSwitch(session: session).widens)
 
         // Turned off while leads exist: the count of every lead, and nothing sent until confirmed.
-        let off = try #require(TeamsPreviewSwitch(session: session).toggled(false))
+        let offOffer = try #require(TeamsPreviewSwitch(session: session).offer(false))
+        let off = try #require(offOffer.ask)
         #expect(off == .turnOff(leads: 4))
         #expect(off.title == "Turn Off Teams?" && off.button == "Turn Off")
         #expect(off.message == "4 leads are paused, their turns and checks stop, and nothing of teams is shown until you turn this on again. They come back paused.")
         try await Task.sleep(for: .milliseconds(100))
         #expect(wire.sent("teams.setPreview").count == 1)
-        await TeamsPreviewSwitch(session: session).confirmed(off)
+        await TeamsPreviewSwitch(session: session).send(offOffer)
         #expect(wire.sent("teams.setPreview").last?.keys.sorted() == ["on"] && wire.sent("teams.setPreview").last?["on"] as? Bool == false)
         #expect(TeamsPreviewSwitch(session: session).isOn, "still on until the event says otherwise")
 
-        // Off with no lead: no question, sent at once.
-        wire.play(#"{"event":"teams","preview":true,"projects":{}}"#)
-        #expect(TeamsPreviewSwitch(session: session).toggled(false) == nil)
-        #expect(await Wait.until { wire.sent("teams.setPreview").count == 3 })
+        // Off with no lead: no question; send the same request.
+        wire.play(Self.event(teams: []))
+        let withoutLeads = try #require(control.offer(false))
+        #expect(withoutLeads.ask == nil)
+        await control.send(withoutLeads)
+        #expect(wire.sent("teams.setPreview").count == 3)
         #expect(wire.sent("teams.setPreview").last?["on"] as? Bool == false)
+    }
+
+    @Test func previewOffersCannotCrossToAReplacementChannel() async throws {
+        for leads in [[0], []] {
+            let event = Self.event(teams: leads)
+            let (session, original) = try await Self.session(event)
+            let control = TeamsPreviewSwitch(session: session)
+            let old = try #require(control.offer(false))
+            #expect(old.ask == (leads.isEmpty ? nil : .turnOff(leads: 1)))
+
+            let replacement = TeamsWire()
+            session.start(replacement, as: .connected(.home))
+            // EngineKit announces its open conversations on connection; the preview must add nothing to that.
+            #expect(await Wait.until { replacement.sent("conversations.shown").count == 1 })
+            replacement.play(event)
+            await control.send(old)
+            #expect(original.sent("teams.setPreview").isEmpty)
+            #expect(replacement.requests.map(\.method) == ["conversations.shown"])
+
+            let fresh = try #require(control.offer(false))
+            replacement.play(event) // An identical frame does not change the committed reading.
+            await control.send(fresh)
+            #expect(replacement.requests.map(\.method) == ["conversations.shown", "teams.setPreview"])
+        }
+    }
+
+    @Test func previewOffersExpireWhenTheEventChanges() async throws {
+        let (session, wire) = try await Self.session(Self.event(teams: [0]))
+        let control = TeamsPreviewSwitch(session: session)
+        #expect(control.offer(true) == nil, "already on")
+
+        // Same count but a different lead, a different count, no leads, or already off.
+        for changed in [Self.event(teams: [1]), Self.event(teams: [0, 1]), Self.event(teams: []), Self.event(preview: false)] {
+            wire.play(Self.event(teams: [0]))
+            let offer = try #require(control.offer(false))
+            wire.play(changed)
+            await control.send(offer)
+        }
+
+        let turnOn = try #require(control.offer(true))
+        wire.play(Self.event())
+        wire.play(Self.event(preview: false))
+        await control.send(turnOn)
+
+        wire.play(Self.event(teams: []))
+        let immediate = try #require(control.offer(false))
+        #expect(immediate.ask == nil)
+        wire.play(Self.event(teams: [0]))
+        await control.send(immediate)
+        #expect(wire.sent("teams.setPreview").isEmpty, "off now needs a confirmation")
+    }
+
+    @Test func previewOffersExpireOnCancellationOrADropBeforeTheSessionFollows() async throws {
+        let (session, wire) = try await Self.session(Self.event(preview: false))
+        let attachment = PreviewAttachment()
+        let control = TeamsPreviewSwitch(session: session, attachedNow: { attachment.attached })
+        let dismissed = try #require(control.offer(true))
+        dismissed.cancel()
+        await control.send(dismissed)
+
+        let queued = try #require(control.offer(true))
+        let task = Task { await control.send(queued) }
+        task.cancel()
+        await task.value
+        await control.send(queued) // A cancelled task cannot leave behind a reusable offer.
+
+        let disconnected = try #require(control.offer(true))
+        attachment.attached = false
+        #expect(!control.reachable && control.offer(true) == nil)
+        attachment.attached = true
+        await control.send(disconnected)
+        #expect(wire.sent("teams.setPreview").isEmpty, "an offer cannot survive a drop even if the same transport resumes")
+    }
+
+    @Observable fileprivate final class PreviewAttachment {
+        var attached = true
     }
 
     @Test func aRefusalIsShownAsTheEngineWordedIt() async throws {
@@ -1257,23 +1439,25 @@ struct TeamsScreenTests {
         let refusal = "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any."
         wire.refusals["teams.setPreview"] = refusal
         let control = TeamsPreviewSwitch(session: session)
-        await control.confirmed(try #require(control.toggled(false)))
+        await control.send(try #require(control.offer(false)))
         #expect(TeamsPreviewSwitch(session: session).problem == refusal)
         #expect(TeamsPreviewSwitch(session: session).isOn)
     }
 
     @Test func outOfReachTheSwitchNeedsTheMac() async throws {
         let (session, wire) = try await Self.session(Self.projectEvent(9), Self.event(preview: false))
+        let control = TeamsPreviewSwitch(session: session)
         for connection: AppSession.Connection in [.outOfReach(lastSeen: nil), .connecting] {
+            let offer = try #require(control.offer(true))
             session.connection = connection
-            let control = TeamsPreviewSwitch(session: session)
             // Shown from the kept copy, as it was, and unavailable: a request teams add goes only on the live channel.
-            #expect(control.shown && !control.reachable && !control.available)
-            let ask = try #require(control.toggled(true))
-            await control.confirmed(ask)
+            #expect(control.shown && !control.reachable && !control.available && control.offer(true) == nil)
+            await control.send(offer)
+            session.connection = .connected(.home)
+            await control.send(offer)
         }
-        try await Task.sleep(for: .milliseconds(100))
         #expect(wire.sent("teams.setPreview").isEmpty)
+        session.connection = .outOfReach(lastSeen: nil)
 
         // The kept copy's tree still reads, as every screen reads it out of reach.
         wire.play(Self.event())
@@ -1328,7 +1512,7 @@ struct TeamsScreenShots {
         let (refused, wire) = try await TeamsScreenTests.session(TeamsScreenTests.event())
         wire.refusals["teams.setPreview"] = "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any."
         let control = TeamsPreviewSwitch(session: refused)
-        await control.confirmed(try #require(control.toggled(false)))
+        await control.send(try #require(control.offer(false)))
         try await PairingShots.shoot("teams-switch-refused", [.light]) { Form { TeamsPreviewSection() }.environment(refused) }
 
         settings.connection = .outOfReach(lastSeen: Date(timeIntervalSinceNow: -40 * 60))
