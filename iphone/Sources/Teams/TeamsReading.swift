@@ -297,9 +297,13 @@ struct TeamsOrchestratorRow: Equatable, TeamsRowPresentation {
             $0.conversationId == current && $0.status == "working" && $0.chat != true && $0.teamId == nil &&
                 ($0.projectId == nil || $0.projectId == project.id)
         } ? 1 : 0
+        // Only the top team's items come without `askedIn` (15.10), so an item that carried the key at all, whole or not
+        // (null or unreadable included), is a team's, even in the current conversation. An id sent with it anywhere
+        // stays out too: a repeated id never counts by its unmarked copy.
+        let teamItems = Set(needs.lazy.filter(\.askedInPresent).map(\.id))
         self.needs = Set(needs.lazy.filter {
-            $0.conversationId == current && $0.askedIn == nil && ($0.projectId == nil || $0.projectId == project.id)
-        }.map(\.id)).count
+            $0.conversationId == current && !$0.askedInPresent && ($0.projectId == nil || $0.projectId == project.id)
+        }.map(\.id)).subtracting(teamItems).count
         held = holds.lazy.filter { $0.conversationId == current }.compactMap { hold in
             TeamWords.hold(hold) { Date(timeIntervalSince1970: $0 / 1000).formatted(.dateTime.hour().minute()) }
         }.first

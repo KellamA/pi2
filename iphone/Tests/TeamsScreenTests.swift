@@ -187,6 +187,67 @@ struct TeamsScreenTests {
         #expect(Self.orchestratorRow(session)?.state == "working" && Self.orchestratorRow(session)?.marks == [])
     }
 
+    /// An item of a team under the top carries `askedIn` (15.10); only the top's come without it. One that carried it
+    /// but does not read whole (null, the wrong type, a field missing or mistyped) is a team's all the same, in the
+    /// Orchestrator's current conversation too, so it never counts on the top row. Each case is a raw `needs` event,
+    /// read by the session's own decoder, beside the same card sent with no `askedIn`, which counts.
+    @Test func aNeedThatCarriedAnyAskedInIsNotTheOrchestrators() async throws {
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.event())
+        func play(_ items: String...) { wire.play(#"{"event":"needs","items":["# + items.joined(separator: ",") + "]}") }
+
+        // The control: the same card with no `askedIn` key is the top's, alone and beside a second one.
+        play(Self.rawNeed("plain"))
+        let control = try #require(session.engine.needs.first)
+        #expect(session.engine.needs.count == 1 && control.askedIn == nil && !control.askedInPresent)
+        #expect(Self.orchestratorRow(session)?.needs == 1 && Self.orchestratorRow(session)?.state == "needs you")
+        play(Self.rawNeed("plain"), Self.rawNeed("other"))
+        #expect(Self.orchestratorRow(session)?.needs == 2 && Self.orchestratorRow(session)?.badge == 2)
+
+        let unread = [
+            "null", "\"Web\"", "7", "true", "[]", #"["Web"]"#, "{}",
+            #"{"line":"Web","watcher":false}"#, #"{"team":"\#(Self.ids[0])","watcher":false}"#,
+            #"{"team":"\#(Self.ids[0])","line":"Web"}"#, #"{"team":7,"line":"Web","watcher":false}"#,
+            #"{"team":null,"line":"Web","watcher":false}"#, #"{"team":"\#(Self.ids[0])","line":null,"watcher":false}"#,
+            #"{"team":"\#(Self.ids[0])","line":"Web","watcher":"false"}"#,
+        ]
+        for value in unread {
+            play(Self.rawNeed("plain"), Self.rawNeed("asks", askedIn: value))
+            let items = session.engine.needs
+            #expect(items.map(\.id) == ["plain", "asks"], "the card is kept, as the decoder keeps it: \(value)")
+            #expect(items.last?.askedIn == nil && items.last?.askedInPresent == true, "read as unreadable: \(value)")
+            #expect(items.last?.conversationId == 9 && items.last?.projectId == "p1")
+            let row = try #require(Self.orchestratorRow(session))
+            #expect(row.needs == 1 && row.badge == 1, "only the unmarked card counts: \(value)")
+
+            // Alone, it leaves the top with nothing waiting.
+            play(Self.rawNeed("asks", askedIn: value))
+            let alone = try #require(Self.orchestratorRow(session))
+            #expect(alone.needs == 0 && alone.badge == nil && alone.state == "idle", "\(value)")
+            #expect(alone.spoken == "Orchestrator, idle, 0 need you, 0 working")
+
+            // A repeated id counts by neither copy, in either order, while one of them carried `askedIn`.
+            play(Self.rawNeed("plain"), Self.rawNeed("plain", askedIn: value))
+            #expect(session.engine.needs.count == 2 && Self.orchestratorRow(session)?.needs == 0, "\(value)")
+            play(Self.rawNeed("plain", askedIn: value), Self.rawNeed("plain"))
+            #expect(session.engine.needs.count == 2 && Self.orchestratorRow(session)?.needs == 0, "\(value)")
+            play(Self.rawNeed("plain"), Self.rawNeed("plain", askedIn: value, conversation: 21))
+            #expect(Self.orchestratorRow(session)?.needs == 0, "its marked copy elsewhere: \(value)")
+        }
+
+        // A whole `askedIn` is a team's as before; the unmarked repeated id still counts once.
+        play(Self.rawNeed("plain"), Self.rawNeed("asks", askedIn: #"{"team":"\#(Self.ids[0])","line":"Web","watcher":false}"#))
+        #expect(session.engine.needs.last?.askedIn?.team == Self.ids[0] && session.engine.needs.last?.askedInPresent == true)
+        #expect(Self.orchestratorRow(session)?.needs == 1)
+        play(Self.rawNeed("plain"), Self.rawNeed("plain"))
+        #expect(Self.orchestratorRow(session)?.needs == 1)
+    }
+
+    /// A question in project p1, as the engine sends it, with `askedIn` given as raw JSON or left out.
+    private static func rawNeed(_ id: String, askedIn: String? = nil, conversation: Int = 9) -> String {
+        let asked = askedIn.map { #","askedIn":"# + $0 } ?? ""
+        return #"{"id":"\#(id)","kind":"question","projectId":"p1","conversationId":\#(conversation),"rootConversationId":9,"title":"","rootTitle":"","blocking":false,"createdAt":1,"question":"Which build?""# + asked + "}"
+    }
+
     @Test func missingProjectEvidenceAndInterimGatesDoNotMakeATopRowOrRoute() async throws {
         let (session, wire) = try await Self.session(Self.event())
         #expect(Self.orchestratorRow(session) == nil, "a teams tree alone does not give the top's identity")
