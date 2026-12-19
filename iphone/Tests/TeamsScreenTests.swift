@@ -101,7 +101,7 @@ struct TeamsScreenTests {
         #expect(rows.map(\.state) == ["working", "paused", "asleep", "working"])
         #expect(rows.map(\.activity) == ["working", "paused", "asleep", "working"])
         #expect(rows.allSatisfy { $0.badge == nil })
-        // Today's spending waits for `spend`.
+        // A Mac without the `spend` field still shows a dash.
         #expect(rows.allSatisfy { $0.spend == "—" })
         // A row with a conversation opens it; one without has nothing to open.
         #expect(rows.map(\.conversation) == [21, nil, nil, 40])
@@ -527,6 +527,106 @@ struct TeamsScreenTests {
         await choose()
         #expect(opened.isEmpty)
         #expect(wire.requests.count == before, "matching and opening never need a request")
+    }
+
+    // MARK: - Today's spending
+
+    @Test func spendingPairsTheLeadAndTeamTotalButShowsOnlyTheWatchersOwn() async throws {
+        let now = try Self.spendDayStart()
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.spendingEvent(Self.dailySpend))
+        let before = wire.requests.count
+        let reading = try #require(TeamsScreenReading("p1", in: session, now: now))
+        let lead = try #require(reading.leads.first)
+        let watcher = try #require(reading.leads.last)
+        #expect(reading.orchestrator.spend == "$0.00 · $4.56 today")
+        #expect(reading.orchestrator.spokenLine.hasSuffix(", today $0.00, team $4.56"))
+        #expect(lead.spend == "< $0.01 · $2.20 today")
+        #expect(lead.spokenLine.hasSuffix(", today < $0.01, team $2.20"))
+        #expect(watcher.spend == "$0.90 today")
+        #expect(watcher.spokenLine.hasSuffix(", watcher, today $0.90"))
+        let tree = try #require(reading.tree)
+        let mac = try #require(LeadPageToday.spending(project: tree, team: lead.team, localDay: "2026-12-07"))
+        let macOwn = try #require(mac.lead)
+        let macTotal = try #require(mac.team)
+        #expect(lead.spend == "\(macOwn.costText) · \(macTotal.costText) today")
+
+        session.connection = .outOfReach(lastSeen: nil)
+        let kept = try #require(TeamsScreenReading("p1", in: session, now: now))
+        #expect(kept.orchestrator == reading.orchestrator && kept.leads == reading.leads)
+        #expect(try await Self.draws(VStack {
+            TeamsRowLabel(row: reading.orchestrator)
+            TeamsRowLabel(row: lead)
+            TeamsRowLabel(row: watcher)
+        }, session: session))
+        #expect(wire.requests.count == before)
+        #expect(TeamsScreenReading("p1", in: session, development: false, now: now) == nil)
+    }
+
+    @Test func spendingKeepsPartialAmountsAndExpiresAtLocalMidnight() async throws {
+        let start = try Self.spendDayStart()
+        let next = try #require(Calendar.current.date(byAdding: .day, value: 1, to: start))
+        let (session, wire) = try await Self.session(Self.projectEvent(9))
+        var spend = Self.dailySpend
+        spend["leads"] = ["ui": Self.amount(0), "web": ["tokens": 100]] // Web's lead amount did not decode.
+        wire.play(try Self.spendingEvent(spend))
+        let reading = try #require(TeamsScreenReading("p1", in: session, now: next.addingTimeInterval(-1)))
+        #expect(reading.leads.map(\.spend) == ["— · $2.20 today", "$0.00 · — today", "—", "—"])
+        #expect(reading.leads[0].spokenLine.hasSuffix(", today —, team $2.20"))
+        #expect(reading.leads[1].spokenLine.hasSuffix(", today $0.00, team —"))
+        #expect(reading.orchestrator.spend == "— · $4.56 today")
+
+        func expectNoSpend(at date: Date) throws {
+            let reading = try #require(TeamsScreenReading("p1", in: session, now: date))
+            #expect(reading.orchestrator.spend == "—" && reading.leads.allSatisfy { $0.spend == "—" })
+        }
+        session.connection = .outOfReach(lastSeen: nil)
+        try expectNoSpend(at: next)
+        try expectNoSpend(at: start.addingTimeInterval(-1)) // Future-dated is not today either.
+        wire.play(try Self.spendingEvent(nil))
+        try expectNoSpend(at: start)
+    }
+
+    @Test func theTopUsesOnlyItsProjectsSpendEvenWithoutLiveLeads() async throws {
+        let now = try Self.spendDayStart()
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.spendingEvent(Self.dailySpend, leads: []))
+        let topOnly = try #require(TeamsScreenReading("p1", in: session, now: now))
+        #expect(topOnly.tree == nil && topOnly.leads.isEmpty)
+        #expect(topOnly.orchestrator.spend == "$0.00 · $4.56 today")
+
+        // Mismatched project, project-wide Usage, and Usage's separate team projection are not this screen's source.
+        wire.play(try Self.spendingEvent(Self.dailySpend, project: "p2"))
+        let amount = Self.amount(8)
+        wire.play(Self.line(["event": "usage", "models": [], "agents": [], "conversations": [], "days": [],
+                             "today": amount, "total": amount, "budget": [:], "overBudget": false,
+                             "projects": [["id": "p1", "today": amount, "total": amount]], "teamSpend": ["p1": Self.dailySpend]]))
+        #expect(session.engine.usage?.teamSpend?["p1"] != nil)
+        let unrelated = try #require(TeamsScreenReading("p1", in: session, now: now))
+        #expect(unrelated.orchestrator.spend == "—" && unrelated.leads.allSatisfy { $0.spend == "—" })
+    }
+
+    private static func spendDayStart() throws -> Date {
+        try #require(Calendar(identifier: .gregorian).date(from: DateComponents(timeZone: .current, year: 2026, month: 12, day: 7)))
+    }
+
+    private static func amount(_ cost: Double) -> [String: Any] { ["cost": cost, "tokens": 100] }
+
+    private static var dailySpend: [String: Any] {
+        ["day": "2026-12-07", "unattributed": amount(8),
+         "leads": ["orchestrator-1": amount(0), "web": amount(0.004), "api": amount(0.90)],
+         "agents": ["orchestrator-1": amount(5), "web": amount(6), "api": amount(7)],
+         "teams": ["p1": ["own": amount(1.23), "total": amount(4.56)],
+                   ids[0]: ["own": amount(1.11), "total": amount(2.20)],
+                   ids[3]: ["own": amount(0.90), "total": amount(1.99)]]]
+    }
+
+    private static func spendingEvent(_ spend: [String: Any]?, project: String = "p1", leads: [Int] = [0, 1, 2, 3]) throws -> String {
+        var frame = object(event(teams: leads) { index, row in
+            if index == 3 { row["watcher"] = ["why": ["reads outside text"]] }
+        })
+        var projects = try #require(frame["projects"] as? [String: [String: Any]])
+        projects[project]?["spend"] = spend
+        frame["projects"] = projects
+        return line(frame)
     }
 
     // MARK: - Its work
