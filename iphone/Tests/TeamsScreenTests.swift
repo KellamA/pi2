@@ -239,6 +239,27 @@ struct TeamsScreenTests {
                 "a replacement conversation changes the state and its unmarked needs, not the team's pinned runs")
     }
 
+    /// As an engine sends it before any pin: the Orchestrator's own conversation working beside an unpinned worker of
+    /// its tree. The live conversation makes the top row's state, but neither run has a pin, so neither counts on any
+    /// team (Counted once): the top's tally is 0, no lead takes the worker, and Now stays flat.
+    @Test func anUnpinnedWorkingOrchestratorIsLiveWithoutATeamCount() async throws {
+        let worker = Self.nowRun(52).merging(["rootConversationId": 9]) { _, new in new }
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.event(), Self.nowActivity([Self.nowRun(9), worker]))
+        #expect(session.engine.activity.count == 2 && session.engine.activity.allSatisfy { $0.teamId == nil && $0.status == "working" })
+        let reading = try #require(TeamsScreenReading("p1", in: session))
+        let top = reading.orchestrator
+        #expect(top.state == "working" && top.activity == "working" && top.status.working == 0)
+        #expect(top.badge == nil && top.marks.isEmpty)
+        #expect(top.spokenLine == "Orchestrator, Level 0, working, 0 need you, 1 agents, 0 working, today —")
+        #expect(!reading.leads.isEmpty && reading.leads.allSatisfy { $0.status.working == 0 && $0.state != "working" })
+        #expect(Self.nowReading(session) == nil, "no pin, so Now's Working stays flat")
+
+        wire.play(Self.projectEvent(30))
+        let replacement = try #require(Self.orchestratorRow(session))
+        #expect(replacement.route == .conversation(30))
+        #expect(replacement.state == "idle" && replacement.activity == "idle" && replacement.status.working == 0)
+    }
+
     @Test func theOrchestratorsStateUsesCommittedPauseThenOwnWorkNeedsAndHold() async throws {
         let (session, wire) = try await Self.session(Self.projectEvent(9), Self.event { index, row in
             if index == 0 { row["paused"] = ["at": 51, "by": "all"] }
