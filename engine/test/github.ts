@@ -3836,7 +3836,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			import { createModels } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
 			import { openNodeSqliteStorage } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable/storage/sqlite/node"))};
 			import { BACKGROUND_CONTEXT as context } from ${JSON.stringify(import.meta.resolve("@earendil-works/chord/context"))};
-			const { db, home, projectId, list, action, args, seed, admission, taskId } = JSON.parse(process.argv[2]);
+			const { db, home, projectId, list, action, args, seed, admission, taskId } = JSON.parse(readFileSync(process.argv[2], "utf8"));
 			const githubUrl = ${JSON.stringify(githubUrl)};
 			registerHooks({ load(url, options, next) {
 				if (url !== githubUrl) return next(url, options);
@@ -4389,9 +4389,16 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		const writerFile = join(ghFolder, "journal-writer.mjs");
 		writeFileSync(writerFile, writerSource);
 		writeFileSync(`${state}.capture-argv`, "");
-		const startWriter = (action: string, args: object, seed: string, admission = "allow", list = bList) => spawn(process.execPath, [writerFile,
-			JSON.stringify({ db: join(home, "pr-seam.sqlite"), home, projectId: top, list, action, args, seed, admission, taskId })],
-			{ env, stdio: ["ignore", "ignore", "inherit", "ipc"] });
+		// Each writer's input is a file of its own in the stand-in's folder, never its argv: Linux caps one argument at 128 KiB
+		// (MAX_ARG_STRLEN), and the claim cases together passed it (E2BIG). The folder goes with the stand-in's at exit (#1701).
+		const writerInputs = join(ghFolder, "journal-writer-inputs");
+		mkdirSync(writerInputs);
+		let writerInput = 0;
+		const startWriter = (action: string, args: object, seed: string, admission = "allow", list = bList) => {
+			const input = join(writerInputs, `${++writerInput}.json`);
+			writeFileSync(input, JSON.stringify({ db: join(home, "pr-seam.sqlite"), home, projectId: top, list, action, args, seed, admission, taskId }), { flag: "wx" });
+			return spawn(process.execPath, [writerFile, input], { env, stdio: ["ignore", "ignore", "inherit", "ipc"] });
+		};
 		const writerReply = (writer: ReturnType<typeof startWriter>) => {
 			let reply: string | undefined;
 			writer.on("message", (message) => { reply = String(message); });
