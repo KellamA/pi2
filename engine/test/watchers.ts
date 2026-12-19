@@ -68,6 +68,19 @@ test("an inherited ownData entry is not a declaration", () => {
 	assert.deepEqual(reasons({ mcpServers: ["constructor"], ownData: {} }), [serverReason]);
 });
 
+test("a damaged ownData value is neither a declaration nor its absence", () => {
+	for (const at of [null, -1, 0.5, 2 ** 53, "0", true, {}, [0]]) {
+		const ownData = { declared: at } as unknown as Record<string, number>;
+		assert.throws(() => reasons({ mcpServers: ["declared"], ownData }), { message: "pi² could not check this conversation's watcher tools." }, String(at));
+		assert.throws(() => reasons({ mcpServers: [], ownData }), { message: "pi² could not check this conversation's watcher tools." }, "whether or not it is configured");
+		assert.deepEqual(reasons({ teamsOn: false, mcpServers: ["declared"], ownData }), [], "teams off decides nothing");
+	}
+	for (const ownData of [null, ["declared"]] as unknown as Record<string, number>[]) {
+		assert.throws(() => reasons({ mcpServers: ["declared"], ownData }), { message: "pi² could not check this conversation's watcher tools." });
+	}
+	assert.deepEqual(reasons({ mcpServers: ["declared"], ownData: { declared: Number.MAX_SAFE_INTEGER } }), []);
+});
+
 test("only a mark on the current conversation makes it a watcher after its sources are gone", () => {
 	const outsideTextIn = [42, 17];
 	assert.deepEqual(reasons({ outsideTextIn }), [historyReason]);
@@ -708,6 +721,66 @@ test("watcher feature installed only in the fixture", async (t) => {
 			assert.equal(await reopened.snapshot(Wakeups, context), undefined, "the read does not persist a blank Wakeups singleton");
 		} finally { await reopened.close(context); }
 	});
+	await t.test("a stored own-data value declares a configured server only as the exact proof reads one, in SQLite", async () => {
+		const path = join(home, "own-data-state.sqlite");
+		let stored = 0;
+		const open = async () => {
+			const storage = await openNodeSqliteStorage(path);
+			return Harness.open(new Proxy(storage, {
+				get(target, key) {
+					if (key === "commit") return (...args: Parameters<Storage["commit"]>) => { stored++; return target.commit(...args); };
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			}), { registry: createRegistry(), models: createModels() }, context);
+		};
+		let session = await open();
+		try {
+			const ids = await session.commit(async (tx) => {
+				const ids = await projectIn(tx);
+				(await tx.doc(Teams)).preview = { on: true, at: 1 };
+				await teamIn(tx, ids);
+				await pinTeamIn(tx, stateProject, ids.current, { teamId: stateTeam });
+				return ids;
+			}, context);
+			const site = { projectId: stateProject, teamId: stateTeam, lead: stateLead, conversationId: ids.current };
+			// Commit the evidence, then judge it from the reopened file, so no draft or cached copy decides.
+			const judged = async (servers: string[], ownData: unknown) => {
+				await session.commit(async (tx) => {
+					(await tx.doc(Agents)).agents[stateLead]!.mcpServers = servers;
+					const doc = await tx.doc(Teams);
+					if (ownData === undefined) delete doc.ownData;
+					else Object.assign(doc, { ownData });
+				}, context);
+				await session.close(context);
+				session = await open();
+				const before = stored;
+				const verdict = await session.commit(async (tx) => {
+					let installed: boolean | string;
+					try { installed = await isWatcher(stateTeam, tx); }
+					catch (error) { installed = (error as Error).message; }
+					return [installed, await teamWatcherProofIn(tx, site) ?? "unproved", await tx.hasDoc(Wakeups)];
+				}, context);
+				assert.equal(stored, before, "a verdict, or a refusal, writes nothing");
+				return verdict;
+			};
+			const server = "not-connected";
+			assert.deepEqual(await judged([server], undefined), [true, "watcher", false], "no declarations: the configured server is external");
+			assert.deepEqual(await judged([server], { other: 0 }), [true, "watcher", false], "another server's declaration is not this one's");
+			assert.deepEqual(await judged(["toString"], {}), [true, "watcher", false], "an inherited name is not a declaration");
+			for (const at of [0, 1_700_000_000_000, Number.MAX_SAFE_INTEGER]) {
+				assert.deepEqual(await judged([server], { [server]: at }), [false, "non-watcher", false], `declared at ${at}`);
+			}
+			// Damage is neither a grant nor a confirmed answer: the installed policy refuses where the proof is unproved.
+			for (const [label, ownData] of [
+				["null", { [server]: null }], ["negative", { [server]: -1 }], ["fraction", { [server]: 0.5 }], ["unsafe", { [server]: 2 ** 53 }],
+				["text", { [server]: "0" }], ["boolean", { [server]: true }], ["object", { [server]: {} }], ["list", { [server]: [0] }],
+				["another entry damaged", { [server]: 0, other: null }], ["not a record", [server]], ["null record", null],
+			] as const) {
+				assert.deepEqual(await judged([server], ownData), [CHECK_FAILED, "unproved", false], label);
+			}
+		} finally { await session.close(context); }
+	});
 	// Every observer attached from here is the watcher feature's.
 	const watcherObservers = store.observerCount();
 	const readsInWatcherAdvance = () => Object.entries(flags.advanceReads).reduce((sum, [index, count]) => Number(index) >= watcherObservers ? sum + count : sum, 0);
@@ -1195,6 +1268,86 @@ test("watcher feature installed only in the fixture", async (t) => {
 			assert.equal(await topRefusalIn(tx, PROJECT, "top"), words("Mail"));
 			assert.equal(await sourceRefusal(tx, PROJECT), words("mail"));
 		});
+	});
+
+	await t.test("a damaged own-data value is refused on every authority path, never read as a declaration", async () => {
+		const proposeTool = feature.tools!.find((tool) => tool.name === "propose")!;
+		const refusedIn = (check: (tx: Tx) => Promise<string | undefined>) => commit(async (tx) => {
+			const refused = await check(tx);
+			if (refused !== undefined) throw new Error(refused);
+		});
+		const marks = async () => (await snapshot(Teams)).projects[PROJECT].teams[WEB].outsideTextIn;
+		let receipts = 0;
+		flags.outsideWrite = async () => { receipts++; };
+		try {
+			for (const ownData of [{ mail: null }, { mail: -1 }, { mail: 0.5 }, { mail: "0" }, { mail: true }, { mail: {} }, { mail: [0] }, { mail: 0, other: null }]) {
+				const label = JSON.stringify(ownData);
+				const damage = () => stage((doc) => { Object.assign(doc, { ownData }); });
+				const called = calls;
+
+				// A current lead whose only source is the damaged server: standing, offering, each call, propose and fork.
+				reset();
+				await select(mcpName);
+				await stage((doc) => { doc.ownData = { mail: 0 }; });
+				assert.equal(await keptByFeature(42), undefined, `${label}: the declared control is ordinary`);
+				await damage();
+				await assert.rejects(watcherIn(), { message: CHECK_FAILED }, label);
+				for (const id of [10, 42, 44]) assert.deepEqual(await keptByFeature(id), new Set(), `${label}: conversation ${id}`);
+				assert.equal(await keptByFeature(999), undefined, `${label}: a flat conversation keeps its tools`);
+				for (const name of ["bash", mcpName, "propose"]) await mustRefuse(invocation(name), CHECK_FAILED);
+				assert.deepEqual(await feature.toolNames!("none", profile("web", "Web"), { subChat: false, conversationId: 42 }), [], label);
+				const words = { title: "x", text: "y" };
+				const proposal = await proposeTool.execute(words, invocation("propose", words).api, context);
+				assert.deepEqual([proposal.isError, proposal.output], [true, [{ type: "text", text: "pi² could not check or keep this proposal." }]], label);
+				assert.deepEqual((await commit(proposalsIn)).items, {}, label);
+				assert.equal(await fork(42), CHECK_FAILED, label);
+
+				// Dispatch after the call's own checks passed, with the damage published as its commit publishes.
+				reset();
+				await stage((doc) => { doc.ownData = { mail: 0 }; });
+				await select(mcpName);
+				const request = invocation(mcpName);
+				assert.equal(await request.before(), undefined, label);
+				flags.beforePublish = damage;
+				await assert.rejects(registration().execute({}, request.api, context), { message: CHECK_FAILED }, label);
+				assert.equal(calls, called, `${label}: no invocation, so no unmarked result`);
+				assert.equal(await marks(), undefined, label);
+				assert.equal(receipts, 0, `${label}: no receipt written`);
+
+				// The top: its check, the source check, its own save, and a first team that a later publication damages.
+				reset([]);
+				await commit((tx) => saveServers(tx, "top", ["mail"]));
+				await damage();
+				await assert.rejects(refusedIn((tx) => topRefusalIn(tx, PROJECT, "top")), { message: CHECK_FAILED }, label);
+				await assert.rejects(refusedIn((tx) => sourceRefusal(tx, PROJECT)), { message: CHECK_FAILED }, label);
+				await assert.rejects(commit((tx) => saveServers(tx, "top", ["mail", "other"], feature.agentSavingIn)), { message: CHECK_FAILED }, label);
+				assert.deepEqual((await snapshot(Agents)).agents.top.mcpServers, ["mail"], label);
+				await stage((_, tree) => { tree.teams = {}; tree.members = {}; });
+				await stage((doc) => { doc.ownData = { mail: 0 }; });
+				flags.beforePublish = damage;
+				await assert.rejects(commit((tx) => putTeam(tx, row())), { message: CHECK_FAILED }, label);
+				assert.deepEqual((await snapshot(Teams)).projects[PROJECT].teams, {}, label);
+
+				// A lead with someone under it: saving the server, and a team put under it.
+				reset([]);
+				await stage((_, tree) => { tree.members.member = WEB; });
+				await damage();
+				await assert.rejects(commit((tx) => saveServers(tx, "web", ["mail"], feature.agentSavingIn)), { message: CHECK_FAILED }, label);
+				assert.deepEqual((await snapshot(Agents)).agents.web.mcpServers, [], label);
+				reset();
+				await stage((doc) => { doc.ownData = { mail: 0 }; });
+				flags.beforePublish = damage;
+				await assert.rejects(commit((tx) => putTeam(tx, row(CHILD, { above: WEB }))), { message: CHECK_FAILED }, label);
+				assert.equal((await snapshot(Teams)).projects[PROJECT].teams[CHILD].above, PROJECT, label);
+				assert.equal(flags.approvals, 0, label);
+			}
+		} finally { flags.outsideWrite = undefined; }
+		// The fixed words, and the healthy paths, are as they were.
+		reset([]);
+		await stage((_, tree) => { tree.members.member = WEB; });
+		await stage((doc) => { doc.ownData = { mail: 0 }; });
+		await commit((tx) => saveServers(tx, "web", ["mail"], feature.agentSavingIn));
+		await assert.rejects(commit((tx) => saveServers(tx, "web", ["mail", "other"], feature.agentSavingIn)), { message: SOURCE });
 	});
 
 	await t.test("source, tree, save, duplicate and restore retries refuse the whole commit", async () => {
