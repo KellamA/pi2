@@ -888,6 +888,25 @@ test("watcher feature installed only in the fixture", async (t) => {
 	const stage = (edit: Parameters<typeof editTeams>[1]) => commit((tx) => editTeams(tx, edit));
 	const select = (...names: string[]) => stage((_, tree) => { tree.teams[WEB]!.watcherTools = names; });
 	const mustRefuse = async (result: { before(): Promise<string | undefined> }, words: string) => assert.equal(await result.before(), words);
+	// A competing publication between a commit's first attempt and its publication, traced in order. The fixture takes the
+	// hook only once an attempt's edit has returned, so [attempt, published, attempt] shows that this commit's checks passed
+	// once, the publication landed inside it, and the retry read it: no earlier refusal, and no other commit, took the hook.
+	const trace: string[] = [];
+	const attempt = <T,>(edit: (tx: Tx) => Promise<T>) => (tx: Tx) => { trace.push("attempt"); return edit(tx); };
+	const lateOn = (publish: () => Promise<unknown>) => { flags.beforePublish = async () => { trace.push("published"); await publish(); }; };
+	const traced = <T extends { api: object }>(request: T): T => {
+		Object.assign(request.api, { commit: (edit: (tx: Tx) => Promise<unknown>) => commit(attempt(edit)) });
+		return request;
+	};
+	const lateTrace = () => {
+		assert.equal(flags.beforePublish, undefined, "the hook was taken");
+		return trace.splice(0);
+	};
+	const retried = ["attempt", "published", "attempt"];
+	const ownDataTo = (ownData: unknown) => (doc: TeamsDoc) => { if (ownData === undefined) delete doc.ownData; else Object.assign(doc, { ownData }); };
+	const damagedOwnData: unknown[] = [{ mail: null }, { mail: -1 }, { mail: 0.5 }, { mail: 2 ** 53 }, { mail: "0" }, { mail: true }, { mail: {} }, { mail: [0] }, { mail: 0, other: null }, ["mail"], null];
+	const ran = async (run: () => Promise<unknown>) => { try { await run(); return "ran"; } catch (error) { return (error as Error).message; } };
+	const answered = async (run: () => Promise<unknown>) => { try { return { value: await run() }; } catch (error) { return { refused: (error as Error).message }; } };
 
 	await t.test("standing and the watcher row use configured sources, registered wake kinds, and current marks only", async () => {
 		reset([]);
@@ -1280,6 +1299,35 @@ test("watcher feature installed only in the fixture", async (t) => {
 		let receipts = 0;
 		flags.outsideWrite = async () => { receipts++; };
 		try {
+			// Positive controls for the late publications below: the same commits, with a valid declaration published at the
+			// same point, are retried and go through. Only the damage refuses them.
+			const redeclare = () => stage((doc) => { doc.ownData = { mail: 1 }; });
+			reset();
+			await stage((doc) => { doc.ownData = { mail: 0 }; });
+			await select(mcpName);
+			const control = traced(invocation(mcpName));
+			assert.equal(await control.before(), undefined);
+			const before = calls;
+			lateOn(redeclare);
+			await registration().execute({}, control.api, context);
+			assert.deepEqual(lateTrace(), retried, "the control dispatch was retried");
+			assert.equal(calls, before + 1, "the declared server's call runs after the retry");
+			assert.deepEqual([await marks(), receipts], [undefined, 0]);
+			reset([]);
+			await commit((tx) => saveServers(tx, "top", ["mail"]));
+			await stage((_, tree) => { tree.teams = {}; tree.members = {}; });
+			await stage((doc) => { doc.ownData = { mail: 0 }; });
+			lateOn(redeclare);
+			await commit(attempt((tx) => putTeam(tx, row())));
+			assert.deepEqual(lateTrace(), retried, "the control first team was retried");
+			assert.equal((await snapshot(Teams)).projects[PROJECT].teams[WEB].lead, "web");
+			reset();
+			await stage((doc) => { doc.ownData = { mail: 0 }; });
+			lateOn(redeclare);
+			await commit(attempt((tx) => putTeam(tx, row(CHILD, { above: WEB }))));
+			assert.deepEqual(lateTrace(), retried, "the control team under the lead was retried");
+			assert.equal((await snapshot(Teams)).projects[PROJECT].teams[CHILD].above, WEB);
+
 			for (const ownData of [{ mail: null }, { mail: -1 }, { mail: 0.5 }, { mail: "0" }, { mail: true }, { mail: {} }, { mail: [0] }, { mail: 0, other: null }]) {
 				const label = JSON.stringify(ownData);
 				const damage = () => stage((doc) => { Object.assign(doc, { ownData }); });
@@ -1306,10 +1354,12 @@ test("watcher feature installed only in the fixture", async (t) => {
 				reset();
 				await stage((doc) => { doc.ownData = { mail: 0 }; });
 				await select(mcpName);
-				const request = invocation(mcpName);
+				const request = traced(invocation(mcpName));
 				assert.equal(await request.before(), undefined, label);
-				flags.beforePublish = damage;
+				lateOn(damage);
 				await assert.rejects(registration().execute({}, request.api, context), { message: CHECK_FAILED }, label);
+				assert.deepEqual(lateTrace(), retried, `${label}: the dispatch commit passed once, then its retry read the damage`);
+				assert.deepEqual((await snapshot(Teams)).ownData, ownData, label);
 				assert.equal(calls, called, `${label}: no invocation, so no unmarked result`);
 				assert.equal(await marks(), undefined, label);
 				assert.equal(receipts, 0, `${label}: no receipt written`);
@@ -1324,8 +1374,10 @@ test("watcher feature installed only in the fixture", async (t) => {
 				assert.deepEqual((await snapshot(Agents)).agents.top.mcpServers, ["mail"], label);
 				await stage((_, tree) => { tree.teams = {}; tree.members = {}; });
 				await stage((doc) => { doc.ownData = { mail: 0 }; });
-				flags.beforePublish = damage;
-				await assert.rejects(commit((tx) => putTeam(tx, row())), { message: CHECK_FAILED }, label);
+				lateOn(damage);
+				await assert.rejects(commit(attempt((tx) => putTeam(tx, row()))), { message: CHECK_FAILED }, label);
+				assert.deepEqual(lateTrace(), retried, `${label}: the first team passed once, then its retry read the damage`);
+				assert.deepEqual((await snapshot(Teams)).ownData, ownData, label);
 				assert.deepEqual((await snapshot(Teams)).projects[PROJECT].teams, {}, label);
 
 				// A lead with someone under it: saving the server, and a team put under it.
@@ -1336,8 +1388,10 @@ test("watcher feature installed only in the fixture", async (t) => {
 				assert.deepEqual((await snapshot(Agents)).agents.web.mcpServers, [], label);
 				reset();
 				await stage((doc) => { doc.ownData = { mail: 0 }; });
-				flags.beforePublish = damage;
-				await assert.rejects(commit((tx) => putTeam(tx, row(CHILD, { above: WEB }))), { message: CHECK_FAILED }, label);
+				lateOn(damage);
+				await assert.rejects(commit(attempt((tx) => putTeam(tx, row(CHILD, { above: WEB })))), { message: CHECK_FAILED }, label);
+				assert.deepEqual(lateTrace(), retried, `${label}: the team under the lead passed once, then its retry read the damage`);
+				assert.deepEqual((await snapshot(Teams)).ownData, ownData, label);
 				assert.equal((await snapshot(Teams)).projects[PROJECT].teams[CHILD].above, PROJECT, label);
 				assert.equal(flags.approvals, 0, label);
 			}
@@ -1348,6 +1402,126 @@ test("watcher feature installed only in the fixture", async (t) => {
 		await stage((doc) => { doc.ownData = { mail: 0 }; });
 		await commit((tx) => saveServers(tx, "web", ["mail"], feature.agentSavingIn));
 		await assert.rejects(commit((tx) => saveServers(tx, "web", ["mail", "other"], feature.agentSavingIn)), { message: SOURCE });
+	});
+
+	// What one conversation is offered, may call, dispatch to MCP and fork, judged as a call would meet it. A dispatch here
+	// is unbound (no checked call before it), as an ordinary conversation's is.
+	const conversationVerdict = async (id: number) => {
+		const kept = await keptByFeature(id);
+		const before = calls;
+		return {
+			kept: kept === undefined ? "every tool" : [...kept],
+			bash: await invocation("bash", {}, id).before() ?? "runs",
+			mcp: await invocation(mcpName, {}, id).before() ?? "runs",
+			offered: await feature.toolNames!("none", profile("web", "Web"), { subChat: false, conversationId: id }),
+			fork: await fork(id) ?? "forks",
+			dispatch: await ran(() => registration().execute({}, invocation(mcpName, {}, id).api, context)),
+			invoked: calls - before,
+		};
+	};
+	const ordinaryVerdict = { kept: "every tool", bash: "runs", mcp: "runs", offered: [], fork: "forks", dispatch: "ran", invoked: 1 };
+	// A declaration damaged by a commit that lands while an ordinary conversation's MCP dispatch commits.
+	const lateDispatch = async (id: number, ownData: unknown) => {
+		await stage((doc) => { doc.ownData = { mail: 0 }; });
+		const request = traced(invocation(mcpName, {}, id));
+		const before = calls;
+		// The preview's stamp moves too, so even an unchanged value is a competing publication that forces the retry.
+		lateOn(() => stage((doc) => { doc.preview!.at++; ownDataTo(ownData)(doc); }));
+		const dispatch = await ran(() => registration().execute({}, request.api, context));
+		assert.deepEqual((await snapshot(Teams)).ownData, ownData, "the publication landed");
+		return { dispatch, trace: lateTrace(), invoked: calls - before };
+	};
+
+	await t.test("with the preview off, a damaged own-data value changes no decision a valid or missing one makes", async () => {
+		const proposeTool = feature.tools!.find((tool) => tool.name === "propose")!;
+		let receipts = 0;
+		flags.outsideWrite = async () => { receipts++; };
+		const verdicts = async (ownData: unknown) => {
+			reset();
+			await select(mcpName);
+			await stage((doc) => { doc.preview!.on = false; ownDataTo(ownData)(doc); });
+			const conversations: Record<number, Awaited<ReturnType<typeof conversationVerdict>>> = {};
+			for (const id of [10, 40, 41, 42, 44, 90, 999]) conversations[id] = await conversationVerdict(id);
+			const late = [await lateDispatch(999, ownData), await lateDispatch(10, ownData)];
+			const words = { title: "x", text: "y" };
+			const team = {
+				watcher: [await answered(() => watcherIn()), await answered(() => isWatcher(WEB))],
+				source: [await answered(() => commit((tx) => sourceRefusal(tx, WEB))), await answered(() => commit((tx) => sourceRefusal(tx, PROJECT)))],
+				top: await answered(() => commit((tx) => topRefusalIn(tx, PROJECT, "top"))),
+				propose: (await proposeTool.execute(words, invocation("propose", words).api, context)).output,
+				proposals: (await commit(proposalsIn)).items,
+				marks: (await snapshot(Teams)).projects[PROJECT].teams[WEB].outsideTextIn,
+			};
+			await stage((_, tree) => { tree.members.member = WEB; });
+			const saves = [
+				await ran(() => commit((tx) => saveServers(tx, "top", ["mail", "other"], feature.agentSavingIn))),
+				await ran(() => commit((tx) => saveServers(tx, "web", ["mail", "other"], feature.agentSavingIn))),
+				await ran(() => commit((tx) => putTeam(tx, row(CHILD, { above: WEB })))),
+			];
+			await stage((_, tree) => { tree.teams = {}; tree.members = {}; });
+			saves.push(await ran(() => commit((tx) => putTeam(tx, row()))));
+			assert.deepEqual((await snapshot(Teams)).ownData, ownData, "nothing rewrote the stored value");
+			return { conversations, late, team, saves, approvals: flags.approvals };
+		};
+		try {
+			const declared = await verdicts({ mail: 0 });
+			// The control, as it was before the damage was judged: ordinary conversations keep everything and dispatch; a
+			// retained lead's, an earlier one's and a look-over are fenced by the preview, not by own data.
+			for (const id of [10, 40, 999]) assert.deepEqual(declared.conversations[id], ordinaryVerdict, `conversation ${id}`);
+			for (const id of [41, 42, 44, 90]) {
+				assert.deepEqual(declared.conversations[id], { kept: [], bash: PREVIEW_OFF, mcp: PREVIEW_OFF, offered: [], fork: PREVIEW_OFF, dispatch: PREVIEW_OFF, invoked: 0 }, `conversation ${id}`);
+			}
+			assert.deepEqual(declared.late, [{ dispatch: "ran", trace: retried, invoked: 1 }, { dispatch: "ran", trace: retried, invoked: 1 }]);
+			assert.deepEqual([declared.team.watcher, declared.team.source, declared.team.top, declared.team.marks],
+				[[{ value: false }, { value: false }], [{ value: undefined }, { value: undefined }], { value: undefined }, undefined]);
+			assert.deepEqual(declared.team.proposals, {});
+			assert.deepEqual(declared.saves.slice(0, 2), ["ran", "ran"], "with teams off, a server is saved as before teams");
+			assert.equal(declared.approvals, 3, "each ordinary MCP call still reaches its approval, and only those");
+			assert.deepEqual(await verdicts(undefined), declared, "no declaration");
+			for (const ownData of damagedOwnData) assert.deepEqual(await verdicts(ownData), declared, JSON.stringify(ownData));
+			assert.equal(receipts, 0, "no ordinary call wrote a receipt");
+		} finally { flags.outsideWrite = undefined; }
+	});
+
+	await t.test("with the preview on, a damaged own-data value leaves an ordinary chat's calls and MCP dispatch as they were", async () => {
+		let receipts = 0;
+		flags.outsideWrite = async () => { receipts++; };
+		const verdicts = async (ownData: unknown) => {
+			reset();
+			await select(mcpName);
+			await stage(ownDataTo(ownData));
+			// The lead's current conversation in the same store, so the damage is shown to be in force where it should be.
+			const leadKept = await keptByFeature(42);
+			const lead = { kept: leadKept === undefined ? "every tool" : [...leadKept], dispatch: await ran(() => registration().execute({}, invocation(mcpName).api, context)) };
+			const conversations: Record<string, Awaited<ReturnType<typeof conversationVerdict>>> = {};
+			// A chat in no team, and the lead agent's own conversation (pinned, but not the team's).
+			for (const id of [40, 999]) conversations[id] = await conversationVerdict(id);
+			const late = [await lateDispatch(999, ownData), await lateDispatch(40, ownData)];
+			const marks = (await snapshot(Teams)).projects[PROJECT].teams[WEB].outsideTextIn;
+			// A project whose teams are all gone is no team position: its orchestrator's chat is ordinary again.
+			await stage((_, tree) => { tree.teams = {}; tree.members = {}; });
+			conversations.top = await conversationVerdict(10);
+			late.push(await lateDispatch(10, ownData));
+			assert.deepEqual((await snapshot(Teams)).ownData, ownData, "nothing rewrote the stored value");
+			return { lead, ordinary: { conversations, late, marks, approvals: flags.approvals } };
+		};
+		try {
+			const declared = await verdicts({ mail: 0 });
+			assert.deepEqual(declared.lead, { kept: "every tool", dispatch: "ran" }, "the declared lead is ordinary");
+			for (const id of ["40", "999", "top"]) assert.deepEqual(declared.ordinary.conversations[id], ordinaryVerdict, `conversation ${id}`);
+			assert.deepEqual(declared.ordinary.late, [0, 1, 2].map(() => ({ dispatch: "ran", trace: retried, invoked: 1 })));
+			assert.deepEqual([declared.ordinary.marks, declared.ordinary.approvals], [undefined, 3], "each ordinary MCP call still reaches its approval");
+			const missing = await verdicts(undefined);
+			assert.equal(missing.lead.dispatch, denied, "an undeclared server makes the lead a watcher");
+			assert.deepEqual(missing.ordinary, declared.ordinary, "no declaration");
+			for (const ownData of damagedOwnData) {
+				const label = JSON.stringify(ownData);
+				const damaged = await verdicts(ownData);
+				assert.deepEqual(damaged.lead, { kept: [], dispatch: CHECK_FAILED }, `${label}: the damage is in force for the lead`);
+				assert.deepEqual(damaged.ordinary, declared.ordinary, `${label}: and for nothing ordinary`);
+			}
+			assert.equal(receipts, 0, "no ordinary call wrote a receipt");
+		} finally { flags.outsideWrite = undefined; }
 	});
 
 	await t.test("source, tree, save, duplicate and restore retries refuse the whole commit", async () => {
