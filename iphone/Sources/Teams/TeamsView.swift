@@ -17,13 +17,12 @@ struct TeamsView: View {
     }
 
     var body: some View {
-        let project = TeamsShown.project(projectID, in: session)
+        let reading = TeamsScreenReading(projectID, in: session)
         Group {
-            if let project {
+            if let reading {
                 TeamsList(
-                    orchestrator: TeamsOrchestratorRow.read(projectID, tree: project, engine: session.engine),
-                    rows: TeamsScreenRow.rows(project, engine: session.engine), projectID: projectID,
-                    handoffs: TeamsHandOffs.Reading(project, projectID: projectID, agentName: { session.engine.agent($0)?.name })
+                    orchestrator: reading.orchestrator, rows: reading.leads, projectID: projectID,
+                    handoffs: TeamsHandOffs.Reading(reading.tree, projectID: projectID, agentName: { session.engine.agent($0)?.name })
                 )
             } else {
                 Color.clear
@@ -31,7 +30,7 @@ struct TeamsView: View {
         }
         .navigationTitle(TeamsPhoneWords.title)
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: project == nil, initial: true) { _, gone in
+        .onChange(of: reading == nil, initial: true) { _, gone in
             if gone { dismiss() }
         }
     }
@@ -114,7 +113,7 @@ private struct TeamsLeadRow: View {
     }
 }
 
-/// A row's mark and name with its marks, then its state, then today's spending (currently "—"),
+/// A row's mark and name with its marks, then its state, work and wake counts, then today's spending (currently "—"),
 /// and the needs-you count in a badge at the end.
 struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
     let row: Row
@@ -145,13 +144,13 @@ struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
                             .background(.orange, in: Capsule())
                     }
                 }
-                Text(row.activity).font(.subheadline).foregroundStyle(.secondary)
+                Text(row.activityLine).font(.subheadline).foregroundStyle(.secondary)
                 Text(row.spend).font(.subheadline).foregroundStyle(.tertiary)
             }
         }
         .padding(.leading, CGFloat(row.indent) * Self.step)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(row.spoken)
+        .accessibilityLabel(row.spokenLine)
     }
 
     private var name: some View {
