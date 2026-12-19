@@ -37,7 +37,8 @@ struct TeamsScreenTests {
     }
 
     /// A `teams` event: project p1 with `teams` (each changed by `change`, by its index), and p2 with only a removed one.
-    static func event(preview: Bool = true, teams: [Int] = [0, 1, 2, 3], change: (Int, inout [String: Any]) -> Void = { _, _ in }) -> String {
+    static func event(preview: Bool = true, teams: [Int] = [0, 1, 2, 3], topPaused: Bool? = nil,
+                      change: (Int, inout [String: Any]) -> Void = { _, _ in }) -> String {
         guard preview else { return #"{"event":"teams","preview":false,"projects":{}}"# }
         let rows: [[String: Any]] = teams.map { index in
             var row = object(Self.teams[index])
@@ -48,10 +49,12 @@ struct TeamsScreenTests {
         removed["projectId"] = "p2"
         removed["removedAt"] = 50
         let members = Dictionary(uniqueKeysWithValues: rows.map { ($0["lead"] as? String ?? "", $0["id"] as? String ?? "") })
+        var project: [String: Any] = ["depth": 3, "answerQuestions": false, "teams": rows, "members": members]
+        project["topPaused"] = topPaused
         return line([
             "event": "teams", "preview": true,
             "projects": [
-                "p1": ["depth": 3, "answerQuestions": false, "teams": rows, "members": members],
+                "p1": project,
                 "p2": ["depth": 3, "answerQuestions": false, "teams": [removed], "members": [String: String](), "removed": [removed]],
             ],
         ])
@@ -121,6 +124,100 @@ struct TeamsScreenTests {
 
         // Drawn, in the hub's navigation stack.
         #expect(try await Self.draws(NavigationStack { TeamsView(projectID: "p1") }, session: session))
+    }
+
+    @Test func theOrchestratorUsesItsOwnCurrentConversationAndRole() async throws {
+        var agents = Self.object(Self.agents)
+        var profiles = try #require(agents["agents"] as? [[String: Any]])
+        profiles.append(profiles[0].merging(["id": "orchestrator-1", "name": "Another name", "color": "teal"]) { _, new in new })
+        agents["agents"] = profiles
+        let work = Self.nowRun(9)
+        let activity = Self.nowActivity([work, work, Self.nowRun(21, team: Self.ids[0])])
+        let need = Self.orchestratorNeed("n1", conversation: 9)
+        let needs = Self.line(["event": "needs", "items": [
+            need, need, Self.orchestratorNeed("n2", conversation: 9),
+            Self.orchestratorNeed("lead", conversation: 21), Self.orchestratorNeed("child", conversation: 51),
+            Self.orchestratorNeed("other project", conversation: 9, projectID: "p2"),
+            Self.orchestratorNeed("team card", conversation: 9, askedIn: Self.ids[0]),
+        ]])
+        let (session, wire) = try await Self.session(Self.line(agents), Self.projectEvent(9), activity, needs, Self.event())
+        let row = try #require(Self.orchestratorRow(session))
+        #expect(row.name == "Orchestrator" && row.color == "teal" && row.indent == 0)
+        #expect(row.route == .conversation(9))
+        #expect(row.marks.isEmpty && row.state == "working" && row.activity == "1 working")
+        #expect(row.working == 1 && row.needs == 2 && row.badge == 2)
+        #expect(row.spend == "—" && row.spoken == "Orchestrator, working, 2 need you, 1 working")
+
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(Self.orchestratorRow(session) == row)
+        let before = wire.requests.count
+        #expect(try await Self.draws(NavigationStack { TeamsView(projectID: "p1") }, session: session))
+        #expect(wire.requests.count == before)
+
+        wire.play(Self.projectEvent(30))
+        let replacement = try #require(Self.orchestratorRow(session))
+        #expect(replacement.route == .conversation(30))
+        #expect(replacement.state == "idle" && replacement.badge == nil && replacement.working == 0)
+    }
+
+    @Test func theOrchestratorsStateUsesCommittedPauseThenOwnWorkNeedsAndHold() async throws {
+        let (session, wire) = try await Self.session(Self.projectEvent(9), Self.event { index, row in
+            if index == 0 { row["paused"] = ["at": 51, "by": "all"] }
+        })
+        let otherRuns = [
+            Self.nowRun(21, team: Self.ids[0]), Self.nowRun(50), Self.nowRun(9, status: "waiting"),
+            Self.nowRun(9, team: Self.ids[0]), Self.nowRun(9, team: "t-unseen"),
+            Self.nowRun(9, project: "p2"), Self.nowRun(9, chat: true),
+        ]
+        wire.play(Self.nowActivity(otherRuns))
+        wire.play(#"{"event":"wakes","items":[],"held":[{"conversationId":21,"why":"budget"},{"conversationId":9,"why":"paused"},{"conversationId":9,"why":"stopped"}]}"#)
+        #expect(Self.orchestratorRow(session)?.state == "held: you stopped it")
+        #expect(Self.orchestratorRow(session)?.marks == [], "a child pause and a wake hold are not the top's pause")
+        #expect(Self.orchestratorRow(session)?.working == 0)
+
+        wire.play(Self.line(["event": "needs", "items": [Self.orchestratorNeed("ask", conversation: 9)]]))
+        #expect(Self.orchestratorRow(session)?.state == "needs you")
+        wire.play(Self.nowActivity([Self.nowRun(9)]))
+        #expect(Self.orchestratorRow(session)?.state == "working")
+        wire.play(Self.event(topPaused: true))
+        #expect(Self.orchestratorRow(session)?.marks == ["paused"])
+        #expect(Self.orchestratorRow(session)?.activity == "paused · 1 working")
+        #expect(Self.orchestratorRow(session)?.badge == 1)
+        wire.play(Self.event(topPaused: false))
+        #expect(Self.orchestratorRow(session)?.state == "working" && Self.orchestratorRow(session)?.marks == [])
+    }
+
+    @Test func missingProjectEvidenceAndInterimGatesDoNotMakeATopRowOrRoute() async throws {
+        let (session, wire) = try await Self.session(Self.event())
+        #expect(Self.orchestratorRow(session) == nil, "a teams tree alone does not give the top's identity")
+        wire.play(Self.projectEvent(nil))
+        let row = try #require(Self.orchestratorRow(session))
+        #expect(row.route == nil && row.state == "idle" && row.badge == nil)
+        #expect(Self.orchestratorRow(session, development: false) == nil)
+        wire.play(Self.event(teams: []))
+        #expect(Self.orchestratorRow(session) == nil && !TeamsMoreRow.shows("p1", in: session))
+        wire.play(Self.event(preview: false))
+        #expect(Self.orchestratorRow(session) == nil)
+    }
+
+    private static func orchestratorRow(_ session: AppSession, development: Bool = TeamsShown.development) -> TeamsOrchestratorRow? {
+        TeamsShown.project("p1", in: session, development: development).flatMap {
+            TeamsOrchestratorRow.read("p1", tree: $0, engine: session.engine)
+        }
+    }
+
+    private static func projectEvent(_ conversation: Int?) -> String {
+        var project = HubRecordingTransport.projectJSON(conversation: conversation)
+        project["id"] = "p1"
+        return line(["event": "projects", "projects": [project]])
+    }
+
+    private static func orchestratorNeed(_ id: String, conversation: Int, projectID: String = "p1",
+                                         askedIn: String? = nil) -> [String: Any] {
+        var need: [String: Any] = ["id": id, "kind": "question", "projectId": projectID, "conversationId": conversation,
+                                   "rootConversationId": 9, "title": "", "rootTitle": "", "createdAt": 1, "blocking": false]
+        if let askedIn { need["askedIn"] = ["team": askedIn, "line": "Web", "watcher": false] }
+        return need
     }
 
     @Test func nothingOfTeamsWithThePreviewOffNoLiveTeamOrAReleaseBuild() async throws {
@@ -259,6 +356,81 @@ struct TeamsScreenTests {
         #expect(commands.stopOffer != nil, "a new menu can Stop on the replacement channel")
         #expect(await commands.stop(stop) == ConversationMenuRequests.notOnItsConnection)
         #expect(wire.sent("abort").isEmpty && replacement.sent("abort").isEmpty)
+    }
+
+    /// `abort { id }` names only the conversation, and the Mac stops whatever it runs when the request arrives: the phone
+    /// alone checks that it is the lead and the run it drew. Each case keeps the conversation, and the run's start, as
+    /// they were when Stop was offered, so only the lead or the kind of run differs.
+    @Test func stopNeedsTheSameLeadAndAWorkingRunOfItsOwnKind() async throws {
+        let (session, wire) = try await Self.session(Self.agents, Self.activity, Self.event())
+        let row = try Self.webRow(session)
+        let commands = TeamsRowCommands(row: row, projectID: "p1", session: session)
+        let stop = try #require(commands.stopOffer)
+        #expect(stop.conversation == 21 && stop.since == 1)
+
+        // Another lead now holds the same team and the same conversation: the menu drawn for Web's lead does neither.
+        wire.play(Self.event { if $0 == 0 { $1["lead"] = "web-2" } })
+        let changed = try Self.webRow(session)
+        #expect(changed.id == row.id && changed.conversation == 21 && changed.overview.team.lead == "web-2")
+        #expect(session.engine.activity.contains { $0.conversationId == 21 && $0.status == "working" && $0.since == stop.since })
+        #expect(commands.openConversation == nil && commands.stopOffer == nil)
+        _ = await commands.stop(stop)
+        #expect(wire.sent("abort").isEmpty, "the earlier offer cannot stop the new lead's conversation")
+        wire.play(Self.event())
+
+        // In the lead's own conversation, at the same start: a chat answering, a wait for a provider's limit, a run of
+        // another project.
+        let limit: [String: Any] = ["kind": "rate_limit", "since": 1, "until": 2, "told": false, "refusals": 1, "provider": "Anthropic"]
+        let runs: [(run: [String: Any], read: (ActivityRun) -> Bool)] = [
+            (Self.nowRun(21, chat: true), { $0.chat == true }),
+            (Self.nowRun(21).merging(["limit": limit]) { _, new in new }, { $0.limit != nil }),
+            (Self.nowRun(21, project: "p2"), { $0.projectId == "p2" }),
+        ]
+        for (run, read) in runs {
+            wire.play(Self.nowActivity([run]))
+            let seen = try #require(session.engine.activity.first)
+            #expect(session.engine.activity.count == 1 && seen.conversationId == 21 && seen.status == "working")
+            #expect(seen.since == stop.since && read(seen), "the run as the case means it, not an event left unread")
+            #expect(commands.openConversation == .conversation(21))
+            #expect(commands.stopOffer == nil)
+            _ = await commands.stop(stop)
+        }
+        #expect(wire.sent("abort").isEmpty)
+
+        // The same run of the lead's own kind offers Stop again, with the same start: only the kind differed above.
+        wire.play(Self.nowActivity([Self.nowRun(21)]))
+        #expect(commands.stopOffer?.conversation == 21 && commands.stopOffer?.since == stop.since)
+        #expect(wire.sent("abort").isEmpty)
+    }
+
+    @Test func aPausedLeadOffersNoStopAndAnEarlierOfferSendsNothing() async throws {
+        let (session, wire) = try await Self.session(Self.agents, Self.activity, Self.event())
+        let row = try Self.webRow(session)
+        let commands = TeamsRowCommands(row: row, projectID: "p1", session: session)
+        let stop = try #require(commands.stopOffer)
+
+        for by in ["person", "all"] {
+            wire.play(Self.event { if $0 == 0 { $1["paused"] = ["at": 51, "by": by] } })
+            let paused = try Self.webRow(session)
+            #expect(paused.marks == ["paused"] && paused.conversation == 21)
+            #expect(session.engine.activity.contains { $0.conversationId == 21 && $0.status == "working" && $0.since == stop.since },
+                    "its run is still reported working")
+            #expect(commands.openConversation == .conversation(21), "a paused lead still opens")
+            #expect(commands.stopOffer == nil)
+            #expect(TeamsRowCommands(row: paused, projectID: "p1", session: session).stopOffer == nil, "nor does a menu drawn now")
+            _ = await commands.stop(stop)
+        }
+        #expect(wire.sent("abort").isEmpty)
+
+        wire.play(Self.event())
+        #expect(commands.stopOffer?.conversation == 21, "resumed, the same run offers Stop again")
+        #expect(wire.sent("abort").isEmpty)
+    }
+
+    /// Web's row, the first in the visible tree as it is now.
+    private static func webRow(_ session: AppSession) throws -> TeamsScreenRow {
+        let project = try #require(TeamsShown.project("p1", in: session))
+        return try #require(TeamsScreenRow.rows(project, engine: session.engine).first)
     }
 
     // MARK: - Hand-offs open
