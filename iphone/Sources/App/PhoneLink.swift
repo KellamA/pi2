@@ -436,7 +436,7 @@ final class PhoneLink {
         switch wanted {
         case .live where carrier != .live:
             carrier = .live
-            session.start(RecordingTransport(connection.transport(), store: store), as: state)
+            session.start(RecordingTransport(connection.transport(), store: store), as: state, live: true)
             step(.live)
         case .cached where carrier != .cached:
             carrier = .cached
@@ -494,7 +494,7 @@ final class PhoneLink {
     /// a new session at the engine, whose greeting comes on it.
     private func clientLost() {
         guard carrier == .live, paired, keyring.session.state == .open, let connection, !connection.unpaired else { return }
-        session.start(RecordingTransport(connection.transport(), store: store), as: connection.connection)
+        session.start(RecordingTransport(connection.transport(), store: store), as: connection.connection, live: true)
     }
 
     /// **Try again** on the connection's problem.
