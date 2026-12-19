@@ -1704,6 +1704,8 @@ A switch that is off makes the tool call ask through the Inbox, as an approval w
 
 Past a limit of the project, no report wakes the orchestrator, whatever was chosen: it stays undelivered, for the next turn or a `read` ([8.3](#83-limits-and-the-one-admission-check)). The wakes' own bounds hold as always: the budget, the turn limit and 30 an hour.
 
+The check is on the conversation the report would wake, on the model it runs on, so a plan limit there holds nothing of agents on another subscription. The orchestrator's `reports` `list` says which kind of limit holds its own wakes (#1713): the plan limit, naming the subscription it runs on as `sub_chats` names it (or "the subscription this conversation runs on" when no name is known), the project's daily spending limit, or both. It gives no reading, cost or account. A lead's list, with teams on, says it per report instead ("wake held by a project limit").
+
 ### 8.3 Limits, and the one admission check
 
 | Limit | Default, new project | Default, carried over |

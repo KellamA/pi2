@@ -587,6 +587,7 @@ const legacyEventCount = broadcasts.filter((message) => message.event === "needs
 step("with nothing registered, the six kinds' list and event match the main JSON");
 
 const TEST_KIND = "testCard";
+const REFUSED_LABEL = "Refused by its projection";
 declare module "../src/needs.ts" {
 	interface NeedKindTypes {
 		testCard: { data: { label: string; internal: string }; answer: { allow: boolean }; item: { label: string } };
@@ -599,6 +600,7 @@ const definition: NeedKindDefinition<typeof TEST_KIND> = {
 		return answer.kind === TEST_KIND && typeof answer.allow === "boolean" && Object.keys(answer).length === 2;
 	},
 	item: ({ label }, frame) => {
+		if (label === REFUSED_LABEL) throw new Error("PROJECTOR WORDS"); // A kind refusing what is stored of its card.
 		const fakeFrame = {
 			id: "payload-id", conversation: 701, conversationId: 702, rootConversationId: 703, projectId: "payload-project",
 			blocking: true, createdAt: 704, kind: "approval", title: "Payload title", rootTitle: "Payload root title",
@@ -3178,6 +3180,39 @@ await test("one list for the person, in SQLite: the same read's framing, by decl
 	step("with Teams on, the person's list keeps the same read's framing, by declaration only, with no origin or data");
 }));
 
+// #1383: a card its kind's projection refuses (a damaged author, say) is left out of the registered bucket on its own, as
+// the person's list leaves it out: the built-ins framed beside it and every other card are listed exactly as before, and
+// nothing of the refused card or the projector's words is. The edit is read back by a question put in its own commit.
+await test("a card its projection refuses is left out alone; the built-ins and the other cards stand, in SQLite", () => withWakeStore(async ({ commit, read }) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	const library = (await read().snapshot(Library, ctx))!;
+	const agents = (await read().snapshot(Agents, ctx))!.agents;
+	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [], working: () => false } as unknown as Host;
+	const engine = { harness: read, context: () => ctx, library: () => library, agents: () => agents, broadcast() {}, log() {} } as unknown as Engine;
+	await projects(host, engine).start!();
+	await needs(host, engine).start!();
+	const putCard = (tx: Tx, label: string) => putNeed(tx, { kind: TEST_KIND, projectId, conversationId: ids.current, callId: null, createdAt: 60, data: { label, internal: "INTERNAL WORDS" } });
+	const ask = (tx: Tx, question: string) => putNeed(tx, { kind: "question", projectId, conversationId: ids.current, callId: null, createdAt: 50, question });
+	const kept = await commit(async (tx) => (await putCard(tx, "Card")).id);
+	const asked = await commit(async (tx) => (await ask(tx, "Asked first?")).id);
+	await until("cards read back", () => registeredNeedItems().length === 1 && needItems().some(({ id }) => id === asked));
+	const declared = [{ kind: TEST_KIND, fields: ["label"] }];
+	const lists = async () => ({ registered: registeredNeedItems(), teams: await teamsNeedItems(), person: await humanNeedItems(declared) });
+	const before = await lists();
+	assert.deepEqual(before.registered.map(({ id }) => id), [kept]);
+	const { refused, mark } = await commit(async (tx) => ({ refused: (await putCard(tx, REFUSED_LABEL)).id, mark: (await ask(tx, "Read back?")).id }));
+	await until("the refused card read back", () => needItems().some(({ id }) => id === mark));
+	assert.ok((await read().snapshot(Needs, ctx) as NeedsDoc).registeredItems![refused], "the refused card is stored, waiting");
+	const after = await lists();
+	assert.equal(JSON.stringify(after.registered), JSON.stringify(before.registered), "the registered bucket is as before");
+	assert.equal(JSON.stringify(after.teams.registered), JSON.stringify(before.teams.registered), "teamsNeedItems' registered bucket too");
+	assert.deepEqual(after.teams.items.map(({ id }) => id), [...before.teams.items.map(({ id }) => id), mark], "and its built-ins, with the one asked since");
+	assert.deepEqual(after.person.map(({ id }) => id), [asked, mark, kept], "the person's list leaves it out as it did");
+	assert.doesNotMatch(JSON.stringify(after), new RegExp(`${refused}"|PROJECTOR WORDS|INTERNAL WORDS|${REFUSED_LABEL}`, "u"));
+	step("a card its projection refuses is in no list, and every list's other rows are as they were");
+}));
+
 // #1383, P5g-1b: a person-only card reaches the person's list only with its owner's exact current revision, read in the
 // same commit; typed only with the preview on in that commit and its fields declared, else the status-only frame (the
 // engine's frame, its kind and that revision), and then its projector is never called.
@@ -3574,7 +3609,8 @@ await test("the person's list, in SQLite: a damaged card store fails it; a mispl
 
 // #1383, P5g-1g: a person-only card is of its own ids alone. Stored under a key that is not its own card id, or of a
 // conversation given as text, a list or any number but a positive safe integer ("5" or [5] would read as conversation
-// 5), it is not looked up, framed, projected or asked of, and the rest of the list stands. A waiting record that is not
+// 5), or with a time that is not a finite number, which the answer path never takes (#1678 N3), it is not looked up,
+// framed, sorted, projected or asked of, and the rest of the list stands. A waiting record that is not
 // an object fails the list with its fixed words, never a raw TypeError or an empty list. The list stores nothing, and
 // the legacy routes are as they were.
 await test("the person's list, in SQLite: a person-only card's ids are proved before any lookup; a damaged record fails it", () => withWakeStore(async ({ commit, read, preview }) => {
@@ -3636,6 +3672,13 @@ await test("the person's list, in SQLite: a person-only card's ids are proved be
 		"its id as a number": (cards, id) => { cards[id]!.id = Number(id.slice(1)); },
 		"under a key that is not a card id": rekeyed("card-1383"),
 		"under a card id with a leading zero": rekeyed("n01383"),
+		// #1678 N3: the answer path takes only a finite time (`waitingCard`); the list frames and sorts by none other.
+		"its time as text": (cards, id) => { cards[id]!.createdAt = "60"; },
+		"its time as null": (cards, id) => { cards[id]!.createdAt = null; },
+		"no time": (cards, id) => { delete cards[id]!.createdAt; },
+		"its time as true": (cards, id) => { cards[id]!.createdAt = true; },
+		"its time as a list": (cards, id) => { cards[id]!.createdAt = [60]; },
+		"its time as an object": (cards, id) => { cards[id]!.createdAt = { at: 60 }; },
 	};
 	const moved: string[] = [];
 	for (const [index, [name, move]] of Object.entries(unproved).entries()) {
@@ -3655,7 +3698,24 @@ await test("the person's list, in SQLite: a person-only card's ids are proved be
 	assert.deepEqual(legacy.items.map(({ id }) => id), builtins, "teamsNeedItems frames the built-ins as before");
 	assert.equal(legacy.registered.length, 1 + moved.length, "and every registered card, as before");
 	assert.deepEqual(needItems().map(({ id }) => id), builtins, "needItems is as before");
-	step("a person-only card whose key or conversation does not name it alone is never looked up, framed, projected or asked of");
+
+	// Left unframed, a card with no finite time still names its id: a built-in stored under the same id is in no row either.
+	const timeless = await put("teamRule", 80);
+	await commit(async (tx) => {
+		const doc = await needsIn(tx);
+		(doc.registeredItems as unknown as Cards)[timeless]!.createdAt = "80";
+		doc.items[timeless] = { kind: "question", id: timeless, projectId, conversationId: real, callId: null, createdAt: 80, question: "Shares an id?" };
+	});
+	for (const scope of [undefined, projectId]) {
+		assert.deepEqual(await listed(scope), whole, `scope ${String(scope)}: neither the timeless card nor the built-in sharing its id`);
+	}
+	await commit(async (tx) => {
+		const doc = await needsIn(tx);
+		delete doc.items[timeless];
+		delete doc.registeredItems![timeless];
+	});
+	assert.deepEqual(await listed(), whole);
+	step("a person-only card whose key, conversation or time does not name it alone is never looked up, framed, projected or asked of");
 
 	// Records that are not objects: any could be an approval that still waits, or a card of any id.
 	const repair = structuredClone((await read().snapshot(Needs, ctx)) as NeedsDoc);
