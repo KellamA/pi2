@@ -23,7 +23,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { type CommitChange, defineDoc, defineTool, type SettledSubmissionRecord, type SubmissionId, type ToolExecutionApi, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
 import { arr, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { type Host, subChatResult } from "./extensions.ts";
-import { reportPastLimit } from "./projectlimits.ts";
+import { reportPastLimit, type WakeLimit, wakeLimitsPast } from "./projectlimits.ts";
 import type { Engine, Feature } from "./features.ts";
 import { waitForChat } from "./heed.ts";
 import { ownsSubChat } from "./orchestrator.ts";
@@ -1001,9 +1001,9 @@ function reportsTool() {
 					}
 				}
 				if (scoped === null) {
-					const past = await api.commit(async (tx) => await stillHere(tx) ? reportPastLimit(tx, site.project.id, caller) : undefined, context);
+					const past = await api.commit(async (tx) => await stillHere(tx) ? wakeLimitsPast(tx, site.project.id, caller) : undefined, context);
 					if (past === undefined) return changed();
-					if (past) lines.push("", "The project is past one of its limits, so no report wakes you now: they wait for you unread.");
+					if (past.length > 0) lines.push("", heldWords(past));
 				}
 				return { output: text(lines.join("\n")), details: { action, unread: unread.length, working: runs.length } };
 			}
@@ -1049,6 +1049,25 @@ function reportsTool() {
 }
 
 const capital = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+
+/**
+ * Which of the project's limits hold this conversation's report wakes (#1713). A plan limit is judged on the model this
+ * conversation runs on, so it holds nothing of agents on another subscription; the daily spending limit is the whole
+ * project's.
+ */
+export function heldWords(past: readonly WakeLimit[]): string {
+	const after = "So no report wakes you now: they wait for you unread.";
+	const plan = past.find((each) => each.limit === "planShare");
+	const spend = past.some((each) => each.limit === "dailySpend");
+	const subscription = plan?.subscription == null ? "the subscription this conversation runs on" : `${plan.subscription}, which this conversation runs on,`;
+	if (plan !== undefined && spend) {
+		return `Two of the project's limits hold report wakes for this conversation: its plan limit, since ${subscription} is past the share of its plan windows the project allows, and its daily spending limit, which holds the whole project. ${after}`;
+	}
+	if (plan !== undefined) {
+		return `The project's plan limit holds report wakes for this conversation: ${subscription} is past the share of its plan windows the project allows. ${after} This limit does not hold agents on another subscription.`;
+	}
+	return `The project's daily spending limit holds report wakes for this conversation: the project has reached it, and it holds the whole project, whatever subscription its agents run on. ${after}`;
+}
 
 // ---- The feature
 
