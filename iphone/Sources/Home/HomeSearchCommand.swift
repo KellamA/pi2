@@ -13,6 +13,7 @@ struct HomeSearchCommand: Identifiable {
                             act: (HomeActingCommand) async -> Void = { _ in }) async {
             switch self {
             case .open(let route):
+                if case .teams(let id) = route, !TeamsSearchEntries.canOpen(id, in: session) { return }
                 open(route)
             case .newChat:
                 guard HomeSearch.canReachMac(in: session), !actions.makingChat else { return }
