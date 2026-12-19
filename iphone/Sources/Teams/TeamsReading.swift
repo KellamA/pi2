@@ -33,6 +33,174 @@ enum TeamsShown {
     }
 }
 
+/// The rows of 35.3, from the same preview-gated tree as the rest of the screen.
+@MainActor
+struct TeamsScreenReading {
+    let tree: TeamsRow
+    let orchestrator: TeamsOrchestratorRow?
+    let leads: [TeamsScreenRow]
+
+    init?(_ projectID: String, in session: AppSession, development: Bool = TeamsShown.development) {
+        guard let tree = TeamsShown.project(projectID, in: session, development: development) else { return nil }
+        self.tree = tree
+        let work = TeamsWorkReading.read(projectID, tree: tree, engine: session.engine)
+        orchestrator = TeamsOrchestratorRow.read(projectID, tree: tree, engine: session.engine, work: work)
+        leads = TeamsScreenRow.rows(tree, engine: session.engine, work: work)
+    }
+}
+
+/// The "Its work" part of 28.6 / 35.3. Only an owner gets counts; a sharer needs an unbroken path to that owner.
+struct TeamsWorkReading {
+    let top: String?
+    private let leads: [String: String]
+
+    subscript(teamID: String) -> String? { leads[teamID] }
+
+    @MainActor
+    static func read(_ projectID: String, tree: TeamsRow, engine: EngineSession<MessageField>) -> Self? {
+        guard let project = engine.hubProject(projectID) else { return nil }
+        return Self(project: project, tree: tree, work: engine.extras["work"], github: engine.extras["github"],
+                    agentName: { engine.agent($0)?.name })
+    }
+
+    private init(project: ProjectRow, tree: TeamsRow, work: JSONValue?, github: JSONValue?, agentName: (String) -> String?) {
+        let topList = project.repository.map { "gh:\($0.owner)/\($0.name)" } ?? "pi2:\(project.id)"
+        let teams = Dictionary(grouping: tree.activeTeams.filter { $0.projectId == project.id && $0.id != project.id }, by: \.id)
+        var claims = [Self.identity(topList): [project.id]]
+        for team in teams.values.joined() where team.watcher == nil {
+            if let list = Self.claim(team) { claims[Self.identity(list), default: []].append(team.id) }
+        }
+
+        func summary(_ list: String, owner: String) -> String? {
+            let isTop = owner == project.id
+            if list.hasPrefix("pi2:") {
+                guard let raw = isTop ? work?["projects"]?[project.id] : work?["lists"]?[list] else { return nil }
+                let model: ProjectWork?
+                if isTop {
+                    guard Self.safeLegacyItems(raw) else { return nil }
+                    model = ProjectWork(raw)
+                } else { model = WorkLists(Self.scopedList(raw, list)).lists?[list] }
+                guard let items = model?.items, let states = Self.states(raw, items: items) else { return nil }
+                return Self.counts(states.values)
+            }
+            guard let raw = isTop ? github?["projects"]?[project.id] : github?["lists"]?[list],
+                  raw["state"] == .string("ok"), case .number(let readAt)? = raw["readAt"],
+                  readAt.isFinite, readAt > 0 else { return nil }
+            // A queued or kept event for the old attachment is not evidence about the new repository.
+            if isTop || raw["repository"] != nil {
+                guard let repo = raw["repository"], let owner = repo["owner"]?.stringValue, let name = repo["name"]?.stringValue,
+                      Self.identity("gh:\(owner)/\(name)") == Self.identity(list) else { return nil }
+            }
+            let model: GitHubWork
+            if isTop {
+                guard Self.safeLegacyItems(raw["issues"]), raw["pulls"]?.arrayValue?.allSatisfy({
+                    Self.validID($0["number"]) && Self.validOptionalID($0["openedBy"]?["conversationId"]) && Self.validOptionalID($0["work"])
+                }) == true else { return nil }
+                model = GitHubWork(raw)
+            } else {
+                guard let listing = GitHubWorkLists(Self.scopedList(raw, list)).lists?[list], listing.projectId == project.id else { return nil }
+                model = listing.work
+            }
+            guard let issues = Self.states(raw["issues"], items: model.issues),
+                  let pulls = Self.states(raw["pulls"], ids: model.pulls.map(\.number), states: model.pulls.map(\.state),
+                                          idKey: "number", known: ["open", "merged", "closed"]) else { return nil }
+            return Self.counts(issues.values) + " · \(pulls.values.count { $0 == "open" }) PR"
+        }
+
+        func owner(_ team: TeamRow) -> String? {
+            let list = Self.identity(team.listNow)
+            guard let owners = claims[list], owners.count == 1, let claimedBy = owners.first else { return nil }
+            var row = team
+            var seen: Set<String> = []
+            while Self.identity(row.listNow) == list, seen.insert(row.id).inserted {
+                if row.id == claimedBy { return claimedBy }
+                guard row.list == .named("above") else { return nil }
+                if row.above == project.id { return claimedBy == project.id ? claimedBy : nil }
+                guard let above = teams[row.above], above.count == 1, let parent = above.first, parent.watcher == nil else { return nil }
+                row = parent
+            }
+            return nil
+        }
+
+        top = claims[Self.identity(topList)] == [project.id] ? summary(topList, owner: project.id) : nil
+        var lines: [String: String] = [:]
+        for team in teams.values.joined() where teams[team.id]?.count == 1 {
+            if team.watcher != nil {
+                lines[team.id] = Self.leftForYou(team, tree.proposals)
+            } else if let owner = owner(team) {
+                if owner == team.id { lines[team.id] = summary(team.listNow, owner: owner) }
+                else if owner == project.id { lines[team.id] = "shares \(TeamWords.orchestrator)'s work list" }
+                else if let lead = teams[owner]?.first {
+                    lines[team.id] = "shares \(TeamWords.name(of: lead, leadName: agentName(lead.lead)))'s work list"
+                }
+            }
+        }
+        leads = lines
+    }
+
+    /// Repository claims compare case-insensitively (15.6); the listing lookup still uses the owner's exact wire key.
+    private static func identity(_ list: String) -> String { list.hasPrefix("gh:") ? list.lowercased() : list }
+
+    private static func claim(_ team: TeamRow) -> String? {
+        switch team.list {
+        case .named("own"):
+            let expected = team.ownedListId ?? "pi2:\(team.id)"
+            return expected.hasPrefix("pi2:") && expected.count > 4 && team.listNow == expected ? expected : nil
+        case .repository(let repo):
+            let expected = "gh:\(repo.owner)/\(repo.name)"
+            return !repo.owner.isEmpty && !repo.name.isEmpty && identity(team.listNow) == identity(expected) ? team.listNow : nil
+        default: return nil
+        }
+    }
+
+    // Pass only the already-selected list to the shared decoder; unrelated rows are not evidence about this list.
+    private static func scopedList(_ raw: JSONValue, _ list: String) -> JSONValue { .object(["lists": .object([list: raw])]) }
+
+    // The legacy project models convert these numbers to Int while decoding.
+    private static func safeLegacyItems(_ raw: JSONValue?) -> Bool {
+        raw?.arrayValue?.allSatisfy { validID($0["id"]) && validOptionalID($0["takenBy"]?["conversationId"]) } == true
+    }
+
+    private static func validID(_ field: JSONValue?) -> Bool {
+        guard case .number(let number)? = field, let id = Int(exactly: number) else { return false }
+        return (1...9_007_199_254_740_991).contains(id)
+    }
+
+    private static func validOptionalID(_ field: JSONValue?) -> Bool {
+        field == nil || field == .null || validID(field)
+    }
+
+    // Legacy decoders default a missing state to open; team-list decoders can drop bad rows. Neither proves a total.
+    private static func states(_ raw: JSONValue?, items: [WorkPiece]) -> [Int: String]? {
+        states(raw, ids: items.map(\.id), states: items.map(\.state), idKey: "id", known: Set(ProjectWork.groups.map(\.state)))
+    }
+
+    private static func states(_ raw: JSONValue?, ids: [Int], states: [String], idKey: String, known: Set<String>) -> [Int: String]? {
+        guard let rows = raw?.arrayValue, rows.count == ids.count else { return nil }
+        var byID: [Int: String] = [:]
+        for (row, (id, state)) in zip(rows, zip(ids, states)) {
+            guard row[idKey] == .number(Double(id)), row["state"] == .string(state), known.contains(state),
+                  byID[id].map({ $0 == state }) != false else { return nil }
+            byID[id] = state
+        }
+        return byID
+    }
+
+    private static func counts(_ states: some Sequence<String>) -> String {
+        let counts = states.reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+        return "\(counts["open", default: 0]) open · \(counts["in_progress", default: 0]) in progress · \(counts["blocked", default: 0]) blocked"
+    }
+
+    private static func leftForYou(_ team: TeamRow, _ proposals: [ProposalRow]?) -> String? {
+        // Like the Mac, count only the visible 32.5 rows. An empty bounded preview cannot prove zero.
+        let ids = Set((proposals ?? []).lazy.filter {
+            $0.projectId == team.projectId && $0.watcher == team.id && !$0.id.isEmpty &&
+                ($0.state == "left" || ($0.state == "waiting" && team.lookOverActive == "person"))
+        }.map(\.id))
+        return ids.isEmpty ? nil : "\(ids.count) left for you"
+    }
+}
+
 /// The three lines and badge both kinds of row draw. The top team is not a `TeamRow`.
 protocol TeamsRowPresentation {
     var name: String { get }
@@ -40,9 +208,21 @@ protocol TeamsRowPresentation {
     var indent: Int { get }
     var marks: [String] { get }
     var activity: String { get }
+    var itsWork: String? { get }
+    var wakeLine: String? { get }
     var spend: String { get }
     var badge: Int? { get }
     var spoken: String { get }
+}
+
+extension TeamsRowPresentation {
+    var activityLine: String { [activity, itsWork, wakeLine].compactMap { $0 }.joined(separator: " · ") }
+    var spokenLine: String { [spoken, itsWork, wakeLine].compactMap { $0 }.joined(separator: ", ") }
+}
+
+private func teamsWakeLine(_ conversation: Int?, counts: [String: LeadWakeCounts]?) -> String? {
+    guard let conversation, let count = counts?[String(conversation)] else { return nil }
+    return "\(count.thisHour) wakes this hour · \(count.today) today"
 }
 
 /// One lead's row of the Teams screen (35.3), in the wire's tree order.
@@ -50,6 +230,8 @@ struct TeamsScreenRow: Identifiable, Equatable, TeamsRowPresentation {
     let overview: TeamOverview
     /// The lead agent's colour, for its mark.
     let color: String?
+    let itsWork: String?
+    let wakeLine: String?
 
     var id: String { overview.id }
     /// Confirmed name, then the lead agent's, then the id cut to "t-" and six characters; never "Lead" (T44).
@@ -68,9 +250,10 @@ struct TeamsScreenRow: Identifiable, Equatable, TeamsRowPresentation {
     var conversation: Int? { overview.team.conversation }
 
     @MainActor
-    static func rows(_ project: TeamsRow, engine: EngineSession<MessageField>) -> [TeamsScreenRow] {
+    static func rows(_ project: TeamsRow, engine: EngineSession<MessageField>, work: TeamsWorkReading? = nil) -> [TeamsScreenRow] {
         TeamOverview.rows(project, agentName: { engine.agent($0)?.name }, activity: engine.activity, needs: engine.needs)
-            .map { TeamsScreenRow(overview: $0, color: engine.agent($0.team.lead)?.color) }
+            .map { TeamsScreenRow(overview: $0, color: engine.agent($0.team.lead)?.color, itsWork: work?[$0.id],
+                                  wakeLine: teamsWakeLine($0.team.conversation, counts: engine.leadWakeCounts)) }
     }
 }
 
@@ -80,6 +263,8 @@ struct TeamsOrchestratorRow: Equatable, TeamsRowPresentation {
     let color: String?
     let working: Int
     let needs: Int
+    let itsWork: String?
+    let wakeLine: String?
     private let paused: Bool
     private let held: String?
 
@@ -93,9 +278,12 @@ struct TeamsOrchestratorRow: Equatable, TeamsRowPresentation {
     var spoken: String { "\(name), \(state), \(needs) need you, \(working) working" }
     var route: Route? { conversation.map(Route.conversation) }
 
-    init(project: ProjectRow, tree: TeamsRow, color: String?, activity: [ActivityRun], needs: [NeedItem], holds: [WakeHold]) {
+    private init(project: ProjectRow, tree: TeamsRow, color: String?, activity: [ActivityRun], needs: [NeedItem], holds: [WakeHold],
+                 itsWork: String?, wakeLine: String?) {
         conversation = project.conversation
         self.color = color
+        self.itsWork = itsWork
+        self.wakeLine = wakeLine
         paused = tree.topPaused == true
         guard let current = project.conversation else {
             working = 0
@@ -119,10 +307,11 @@ struct TeamsOrchestratorRow: Equatable, TeamsRowPresentation {
 
     /// The caller already holds the visible tree. A missing project event supplies no Orchestrator to show or open.
     @MainActor
-    static func read(_ projectID: String, tree: TeamsRow, engine: EngineSession<MessageField>) -> Self? {
+    static func read(_ projectID: String, tree: TeamsRow, engine: EngineSession<MessageField>, work: TeamsWorkReading? = nil) -> Self? {
         guard let project = engine.hubProject(projectID) else { return nil }
         return Self(project: project, tree: tree, color: engine.agent(project.orchestratorId)?.color,
-                    activity: engine.activity, needs: engine.needs, holds: engine.wakeHolds)
+                    activity: engine.activity, needs: engine.needs, holds: engine.wakeHolds, itsWork: work?.top,
+                    wakeLine: teamsWakeLine(project.conversation, counts: engine.leadWakeCounts))
     }
 }
 
