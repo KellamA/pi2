@@ -81,11 +81,14 @@ function contextOf(view: ConversationView, model: ModelRef | undefined) {
 function failureDetail(failure: { reason: string; detail?: string }, model: ModelRef | undefined): string | null {
 	const provider = model === undefined ? undefined : providers.models.getProvider(model.provider);
 	if (failure.reason === "no_model" && model !== undefined) {
-		// A model that ran on this Mac is held when it is not there now, never swapped for another (#1736, `localChoice`).
+		// A model that ran on this Mac is held when it is not there now, never swapped for another (#1736, `localChoice`);
+		// so is one added by hand that is still saved but cannot be set up now (#1751, `heldChoice`).
 		const what =
 			model.provider === RETIRED_LOCAL_PROVIDER
 				? `${model.modelId} ran on this Mac, and is not set up here now. pi² has not sent this to any other model.`
-				: provider === undefined
+				: providers.heldAdded(model.provider, model.modelId)
+					? `${model.modelId} was added by hand to ${provider?.name ?? model.provider}, and pi² cannot set it up from what is saved of it now. pi² has not sent this to any other model.`
+					: provider === undefined
 					? `${model.modelId}'s provider, ${model.provider}, is no longer connected.`
 					: `${provider.name} has no model ${model.modelId} now. A model added by hand and then removed, or one a provider no longer lists, cannot be used.`;
 		return `${what} Choose another model from the toolbar, then press Continue.`;

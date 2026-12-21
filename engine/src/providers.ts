@@ -1015,8 +1015,18 @@ export class Providers {
 	}
 
 	#addedEntry(providerId: string, id: string): AddedModel | undefined {
-		const entry = this.#added[providerId]?.find((model) => model.id === id);
+		const entry = this.#added[providerId]?.find((model) => typeof model === "object" && model !== null && model.id === id);
 		return entry !== undefined && this.#catalogs.get(providerId)?.getModels().some((model) => model.id === id) !== true ? entry : undefined;
+	}
+
+	/**
+	 * Whether `id` is a model added to `providerId` that is still stored, that its catalog does not list, and that cannot be
+	 * set up safely now (#1751): no model of the catalog speaks its API, or what is saved of it is not a model addModel would
+	 * have saved, so `#builtModels` leaves it out. A choice of it is held, never passed by for another model (`heldChoice` in
+	 * defaultmodel.ts). Not one removed (no longer stored), nor one the catalog lists or offers now.
+	 */
+	heldAdded(providerId: string, id: string): boolean {
+		return this.#addedEntry(providerId, id) !== undefined && !this.#builtModels(providerId).some((model) => model.id === id);
 	}
 
 	/** Whether an added model is still in use as added, so its price is not known. */

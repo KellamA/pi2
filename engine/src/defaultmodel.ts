@@ -56,14 +56,15 @@ export async function announceProviders(): Promise<void> {
 /**
  * The model an agent with none of its own starts a conversation on: the one chosen in Settings › General (#617) while
  * its provider offers it and it is not switched off; else the one last picked in a conversation, if still usable; else
- * the demo model. A model that ran on this Mac is never passed by (`localChoice`).
+ * the demo model. A model that ran on this Mac, or one added by hand that cannot be set up now, is never passed by
+ * (`heldChoice`); the latter is, as any other, when switched off in Models….
  */
 export async function defaultModel(): Promise<ModelRef> {
 	const chosen = settings.agentDefault?.model;
 	const model =
-		chosen !== undefined && (localChoice(chosen) || (!hiddenModel(chosen) && (await usable(chosen))))
+		chosen !== undefined && (localChoice(chosen) || (!hiddenModel(chosen) && (addedHeld(chosen) || (await usable(chosen)))))
 			? chosen
-			: settings.defaultModel !== undefined && (localChoice(settings.defaultModel) || (await usable(settings.defaultModel)))
+			: settings.defaultModel !== undefined && (heldChoice(settings.defaultModel) || (await usable(settings.defaultModel)))
 				? settings.defaultModel
 				: { provider: DEMO_PROVIDER, modelId: DEMO_MODEL };
 	if (!sameModel(model, defaultNow)) {
@@ -93,9 +94,22 @@ export const RETIRED_LOCAL_PROVIDER = "local";
  * is used as before, switched off in Models… or not. Once no provider has it (its pack removed, or pi² no longer running
  * models itself), what runs on it ends at once with `no_model`, before any request, and asks for another model
  * (conversationevents.ts), until the person chooses one. Nothing stored is changed. A model of any other provider that
- * is not offered, or switched off, is passed by as before.
+ * is not offered, or switched off, is passed by as before, but for one added by hand that cannot be set up (`addedHeld`).
  */
 export const localChoice = (model: ModelRef | null | undefined): model is ModelRef => model?.provider === RETIRED_LOCAL_PROVIDER;
+
+/**
+ * A stored choice of a model added by hand to a built-in provider that is still saved in `added-models.json`, that the
+ * provider's catalog does not list, and that pi² cannot set up safely now (#1751, `Providers.heldAdded`). It is held as
+ * `localChoice` is, wherever that is: passing it by would send the person's work to a model they did not choose, on
+ * another provider's terms or another price. What runs on it ends with `no_model` before any request, saying it was
+ * added by hand (conversationevents.ts). Not one removed in Models…, which is no longer saved; not one its provider still
+ * builds, which is used, or passed by when signed out or switched off, as before.
+ */
+const addedHeld = (model: ModelRef): boolean => providers?.heldAdded(model.provider, model.modelId) === true;
+
+/** A stored choice that is held, never passed by for another model: `localChoice`, or `addedHeld` (#1751). */
+export const heldChoice = (model: ModelRef | null | undefined): model is ModelRef => localChoice(model) || (model != null && addedHeld(model));
 
 /** The thinking level of a conversation on the default model: the one chosen with it in Settings, else the model's own. */
 export function defaultModelThinking(model: ModelRef): string | null {
@@ -139,11 +153,11 @@ export async function usable(model: ModelRef): Promise<boolean> {
 /**
  * The model a new chat starts with: the one used last in a chat, else chat mode's default model, else the agent view's.
  * Choosing a default model in Settings forgets the last one used (`chat.set`), so the choice counts from the next chat.
- * A model that ran on this Mac is never passed by, as for agents (`localChoice`).
+ * A held choice is never passed by, as for agents (`heldChoice`).
  */
 export async function chatModel(): Promise<ModelRef> {
 	for (const wanted of [settings.lastChatModel, chatSettings(settings.chat).defaultModel]) {
-		if (wanted !== undefined && wanted !== null && (localChoice(wanted) || (await usable(wanted)))) return wanted;
+		if (wanted !== undefined && wanted !== null && (heldChoice(wanted) || (await usable(wanted)))) return wanted;
 	}
 	return defaultModel();
 }

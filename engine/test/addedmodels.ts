@@ -456,7 +456,13 @@ try {
 	]);
 	assert.equal(readFileSync(file, "utf8"), saved, "the stored file is left as it was");
 
+	// Saved but not set up: a choice of one is held, not passed by for another model (#1751). Not one set up, one the
+	// catalog lists, one never added, nor one removed.
+	const ids = ["keyed-stored", "keyed-mismatch", "keyed-older", "keyed-kept", "not a model id", "keyed-1", "never-added"];
+	assert.deepEqual(ids.map((id) => providers.heldAdded("keyed", id)), [false, true, true, false, true, false, false]);
+
 	providers.removeModel("keyed", "keyed-mismatch");
+	assert.equal(providers.heldAdded("keyed", "keyed-mismatch"), false, "removed, it is no longer held");
 	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).keyed.map((e: { id: string }) => e.id), ["keyed-stored", "keyed-older", "keyed-kept", "not a model id"]);
 	step("an added model whose template is gone is sent only to its provider's current address; one with no safe match stays stored, unoffered");
 	step("saved sampling settings and malformed saved choices never reach an added model's request, whether its template is gone or kept");
