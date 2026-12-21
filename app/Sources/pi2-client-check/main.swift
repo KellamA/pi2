@@ -5,8 +5,8 @@ import Foundation
 // (`Fixture/session.jsonl`), is played to the client, EngineKit's `EngineSession` (`Replay`), and what every view would
 // read is written out and compared with `Fixture/expected.txt`. That file was made by this program built with the models
 // as they were in the app before they moved (commit 4241886: the app's `Models.swift`, `TranscriptFeed.swift`, and the
-// models of `Projects.swift`, `ProjectHub.swift`, `ProjectRulesTab.swift`, `Attachments.swift` and
-// `LocalModelViews.swift`, compiled into the check itself, with a copy of `EngineClient.handle`'s reading of each event).
+// models of `Projects.swift`, `ProjectHub.swift`, `ProjectRulesTab.swift` and `Attachments.swift`, compiled into
+// the check itself with a copy of `EngineClient.handle`'s reading of each event).
 // A model or the client changed in what it reads or works out changes the text, and the check fails at the first line
 // that differs.
 //
@@ -44,6 +44,7 @@ checkReadFolders()
 checkDeviceLog()
 checkModelsRefresh()
 checkEndpointEditor()
+checkLocalModelGone()
 await checkEventsNotAnswers()
 await checkReplacedTransport()
 await checkSideChat()

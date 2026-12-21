@@ -204,6 +204,10 @@ struct BoardAgentForm: View {
         } footer: {
             if draft.model == nil {
                 Text("With App default, it starts each new conversation on the default model for agents, chosen in Settings, and follows it when it changes.")
+            } else if let held = draft.model, LocalModelGone.isGone(held, in: data.allModels) {
+                // Held rather than passed by (#1736); left as it is unless the person chooses another above.
+                Label(LocalModelGone.words(held, .agent, onPhone: true), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
             }
         }
     }

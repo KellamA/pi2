@@ -68,6 +68,9 @@ struct ConversationMenuReading: Equatable {
     var selectedModel: ModelRef?
     /// The model's name as the menu says it ("Opus 5.5"), the app default's for an agent with none.
     var modelName = ""
+    /// The model in use ran on the Mac and is not set up there now, and nothing takes its place (#1736): the menu says to
+    /// choose another.
+    var modelHeld = false
     var thinkingLevels: [String] = []
     var thinkingLevel: String?
     /// What an export is named, before its extension.
@@ -173,6 +176,7 @@ struct ConversationMenuReading: Equatable {
             reading.selectedModel = agent.model
             let current = models.first { $0.ref == (agent.model ?? defaultModel) }
             reading.modelName = current?.name ?? agent.model?.modelId ?? defaultModel?.modelId ?? "None"
+            reading.modelHeld = LocalModelGone.isGone(agent.model ?? defaultModel, in: models)
             reading.thinkingLevels = current?.thinkingLevels ?? []
             reading.thinkingLevel = agent.thinkingLevel
         } else if !chat, agent == nil {
@@ -185,6 +189,7 @@ struct ConversationMenuReading: Equatable {
             reading.selectedModel = info.model
             let current = info.model.flatMap { ref in models.first { $0.ref == ref } }
             reading.modelName = current?.name ?? info.model?.modelId ?? "Model"
+            reading.modelHeld = LocalModelGone.isGone(info.model, in: models)
             reading.thinkingLevels = current?.thinkingLevels ?? []
             reading.thinkingLevel = info.thinkingLevel
         }
@@ -213,6 +218,7 @@ struct ConversationMenuReading: Equatable {
         reading.selectedModel = agent.model
         let current = models.first { $0.ref == (agent.model ?? defaultModel) }
         reading.modelName = current?.name ?? agent.model?.modelId ?? defaultModel?.modelId ?? "None"
+        reading.modelHeld = LocalModelGone.isGone(agent.model ?? defaultModel, in: models)
         reading.thinkingLevels = current?.thinkingLevels ?? []
         reading.thinkingLevel = agent.thinkingLevel
         return reading

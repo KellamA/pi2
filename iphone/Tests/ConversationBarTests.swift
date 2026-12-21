@@ -211,6 +211,29 @@ struct ConversationBarTests {
         #expect(try ConversationMenuReading.orchestrator(of: project(), live: false, agents: agents(), models: models(), defaultModel: nil)?.live == false)
     }
 
+    /// A model an earlier pi² ran on the Mac is held, not passed by (#1736): the menu still names it,
+    /// as it always has, ticks nothing in its place, and says to choose another.
+    @Test func aModelThatRanOnTheMacAndIsGoneSaysToChooseAnother() throws {
+        let held = ModelRef(provider: "local", modelId: "qwen3-8b")
+        let chatState = try state(#""chat":true,"web":false,"agent":{"model":{"provider":"local","modelId":"qwen3-8b"},"thinkingLevel":null,"cwd":"/c","access":"ask","agentId":null,"parent":null}"#)
+        let chat = try decode(ConversationSummary.self, #"{"id":223,"title":"Trip ideas","updatedAt":0,"busy":false,"agentId":null,"parent":null,"chat":true}"#)
+        let bar = try reading(223, state: chatState, conversations: [chat])
+        #expect(bar.selectedModel == held && bar.modelName == "qwen3-8b" && bar.modelHeld)
+        #expect(LocalModelGone.phoneMenuNote == "An earlier pi² ran it on your Mac. Choose another model.")
+        // The default for agents held on it: an agent with none of its own says so too.
+        let hub = try #require(ConversationMenuReading.orchestrator(of: project(), live: true, agents: agents().map { agent in
+            var agent = agent
+            agent.model = nil
+            return agent
+        }, models: models(), defaultModel: held))
+        #expect(hub.selectedModel == nil && hub.modelName == "qwen3-8b" && hub.modelHeld)
+        // Any other model not offered keeps its own words, and one the Mac lists says nothing.
+        let other = try state(#""chat":true,"web":false,"agent":{"model":{"provider":"gone","modelId":"qwen3-8b"},"thinkingLevel":null,"cwd":"/c","access":"ask","agentId":null,"parent":null}"#)
+        #expect(try !reading(223, state: other, conversations: [chat]).modelHeld)
+        let listed = try #require(ConversationMenuReading.orchestrator(of: project(), live: true, agents: agents(), models: models(), defaultModel: held))
+        #expect(!listed.modelHeld, "the orchestrator's own model is one the Mac lists")
+    }
+
     @Test func freshConversationsLinkEachOther() throws {
         let old = try summary(5, #","projectId":"p-1","orchestrator":"earlier""#)
         let new = try summary(9, #","projectId":"p-1","orchestrator":"current","freshFrom":5"#)

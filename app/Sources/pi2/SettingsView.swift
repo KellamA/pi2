@@ -19,7 +19,7 @@ enum SettingsSection: String {
     // Chat
     case instructions, newChats = "new-chats", memory, agentNotes = "agent-notes"
     // Providers
-    case subscriptions, endpoints, local, keys
+    case subscriptions, endpoints, keys
     // Tools
     case servers, commits, priority
     // Storage
@@ -35,7 +35,7 @@ extension SettingsSection: CaseIterable {
         switch self {
         case .appearance, .notifications, .agents, .summaries, .awake, .background, .updates, .teams: .general
         case .instructions, .newChats, .memory, .agentNotes: .chat
-        case .subscriptions, .endpoints, .local, .keys: .providers
+        case .subscriptions, .endpoints, .keys: .providers
         case .servers, .commits, .priority: .tools
         case .folder, .backup: .storage
         case .reach, .paired: .devices
@@ -52,9 +52,6 @@ struct SettingsLaunch {
     /// On Providers, `#models=<provider>` opens that provider's Models sheet, and `#add-model=<provider>/<id>` its sheet
     /// for adding a model by id, with the id typed and looked up: the provider and, when asked, the id.
     var modelsSheet: (provider: String, adding: String?)?
-    /// On Providers, `#local=engine`, `#local=model` or `#local=configure:<model id>` opens that sheet of the section for
-    /// models on this Mac, once it has what it needs.
-    var localSheet: String?
     /// On Tools, `#variables=<server id>` opens that MCP server's Variables sheet.
     var variablesSheet: String?
     /// On Devices, `#pair` opens the pairing sheet, which asks the engine for a code, `#log=<device's name or id>`
@@ -70,9 +67,6 @@ struct SettingsLaunch {
             section = SettingsSection(rawValue: part)
             if part.hasPrefix("models=") {
                 modelsSheet = (String(part.dropFirst("models=".count)), nil)
-            } else if part.hasPrefix("local=") {
-                section = .local
-                localSheet = String(part.dropFirst("local=".count))
             } else if part.hasPrefix("add-model=") {
                 let target = part.dropFirst("add-model=".count).split(separator: "/", maxSplits: 1)
                 if let provider = target.first { modelsSheet = (String(provider), target.count > 1 ? String(target[1]) : "") }
@@ -88,7 +82,6 @@ struct SettingsLaunch {
     /// A request's sheet opens as its tab is drawn, so one asked for while that tab already shows waits until it is
     /// drawn again.
     @MainActor private static var sheetShown = -1
-    @MainActor private static var localShown = -1
     @MainActor private static var variablesShown = -1
     @MainActor private static var devicesShown = -1
     @MainActor private static var addingShown = -1
@@ -97,12 +90,6 @@ struct SettingsLaunch {
     @MainActor static func takeModelsSheet() -> String? {
         guard let sheet = asked?.modelsSheet, asked?.tab == .providers, ShowAsked.shared.take(&sheetShown) else { return nil }
         return sheet.provider
-    }
-
-    /// The sheet of the section for models on this Mac that was asked for, once.
-    @MainActor static func takeLocalSheet() -> String? {
-        guard let sheet = asked?.localSheet, asked?.tab == .providers, ShowAsked.shared.take(&localShown) else { return nil }
-        return sheet
     }
 
     /// The MCP server whose Variables sheet was asked for, once.
@@ -142,7 +129,7 @@ struct SettingsLaunch {
     static func refusal(_ value: String) -> String? {
         guard let asked = SettingsLaunch(value), let hash = value.firstIndex(of: "#") else { return nil }
         let part = String(value[value.index(after: hash)...])
-        if ["models=", "local=", "add-model=", "variables=", "log="].contains(where: part.hasPrefix) || part == "pair" || part == "start-again" { return nil }
+        if ["models=", "add-model=", "variables=", "log="].contains(where: part.hasPrefix) || part == "pair" || part == "start-again" { return nil }
         if let section = asked.section, section.tab == asked.tab { return nil }
         let sections = SettingsSection.allCases.filter { $0.tab == asked.tab }.map { "#\($0.rawValue)" }.joined(separator: ", ")
         return "Settings' \(asked.tab.rawValue.capitalized) tab has no section #\(part); use \(sections)"
@@ -506,9 +493,6 @@ private struct ProvidersSettings: View {
                 Text("Any server that speaks the OpenAI or Anthropic API: Ollama, LM Studio, vLLM, llama.cpp, or a gateway you run.").formFooter()
             }
             .id(SettingsSection.endpoints)
-
-            LocalModelsSection(engine: engine)
-                .id(SettingsSection.local)
 
             Section("API keys") {
                 TextField("Search providers", text: $search)

@@ -46,7 +46,6 @@ enum SettingsReach: Equatable {
         ("Models for pictures", "They spend on the Mac’s keys.", "photo"),
         ("Agents’ variables", "Their values are secrets; agents’ pages show the names.", "lock"),
         ("MCP servers, computer use and pi²’s browser", "Programs and permissions of the Mac.", "desktopcomputer"),
-        ("Local models", "Installed and run on the Mac.", "internaldrive"),
         ("Command priority", "The Mac’s own upkeep.", "speedometer"),
         ("Storage, backups and updates", "The Mac’s own upkeep.", "externaldrive"),
         ("Devices and pairing", "Only at the Mac, so a lost phone cannot add one.", "iphone"),
