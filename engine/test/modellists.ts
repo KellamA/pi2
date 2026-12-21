@@ -236,6 +236,7 @@ const run = async (target: Providers, provider: string, id: string) => {
 	return { error: answer.errorMessage ?? "", sent: asked.slice(before).filter((a) => !a.path.endsWith("/models")).map((a) => [a.path, a.headers.authorization]) };
 };
 const unconfirmedKey = /pi² could not save this endpoint's key\. Save the endpoint with its key again\./;
+const moveNeedsKey = "Enter this endpoint's key again: its address or API style would change, and pi² sends a key only to the address and API style it was saved with. Nothing was saved. If the server needs no key, remove this endpoint and add it again without one.";
 const restoredKeyWhy = "This endpoint was restored from a backup, so pi² holds back the key kept for it. Enter its key again on the Mac, in Settings › Providers.";
 
 // What settings say of each provider.
@@ -1539,6 +1540,10 @@ try {
 		assert.deepEqual(editedStyled.sent, []);
 		assert.deepEqual((await run(restored, "custom-free-moved", "custom-free-moved-model")).sent, [["/keyless/v1/chat/completions", "Bearer no-key"]]);
 		assert.deepEqual(await keys.read("custom-styled"), { type: "api_key", key: "styled-fixture-key" });
+		// Nor does moving it back, without a key, to the API style that key was saved with bring the key back into use.
+		await assert.rejects(restored.saveEndpoint({ ...then[5]!, api: "openai-completions" }), { message: moveNeedsKey });
+		assert.deepEqual(touched, []);
+		assert.deepEqual(await shown(), read);
 		step("an ordinary edit of a restored endpoint keeps its key held back, a keyless one working, and every key as it was");
 
 		// Entering its key again where the write fails: it says the save failed, sends nothing, keeps the key it had, and the
@@ -1602,6 +1607,231 @@ try {
 		step("an endpoint whose key save failed sends nothing, even with no key kept, after a restart too");
 	} finally {
 		rmSync(restoreWork, { recursive: true, force: true });
+	}
+
+	// A key goes only to the address and API style it was saved with (#1747). An edit that changes either needs the key
+	// again: left blank, it is refused with nothing written, unless no key is kept. No failed save, stale edit, return to
+	// an earlier address or restart sends a key anywhere else, and only removing the key makes the endpoint keyless.
+	const movesHome = mkdtempSync(join(tmpdir(), "pi2-lists-moves-"));
+	try {
+		const file = join(movesHome, "endpoints.json");
+		const touched: string[] = [];
+		let failing: "read" | "modify" | "delete" | undefined;
+		let reading: ReturnType<typeof gate> | undefined, writing: ReturnType<typeof gate> | undefined;
+		const keys = new class extends InMemoryCredentialStore {
+			override async read(...args: Parameters<InMemoryCredentialStore["read"]>) {
+				if (failing === "read") throw new Error("credential fixture read failed");
+				const pending = reading, stored = await super.read(...args);
+				if (pending !== undefined) {
+					pending.started.resolve();
+					await pending.release.promise;
+				}
+				return stored;
+			}
+
+			override async delete(...args: Parameters<InMemoryCredentialStore["delete"]>) {
+				touched.push(`delete ${args[0]}`);
+				if (failing === "delete") throw new Error("credential fixture removal failed");
+				return super.delete(...args);
+			}
+
+			override async modify(...args: Parameters<InMemoryCredentialStore["modify"]>) {
+				touched.push(`modify ${args[0]}`);
+				const pending = writing;
+				if (pending !== undefined) {
+					pending.started.resolve();
+					await pending.release.promise;
+				}
+				if (failing === "modify") throw new Error("credential fixture write failed");
+				return super.modify(...args);
+			}
+		}();
+		const openMoves = () => new Providers(movesHome, keys, () => "device", { builtins: standIns, hideNewModels: () => {} });
+		let moves = openMoves();
+		const at = (path: string, api = "openai-completions") => ({ name: "Moved", baseUrl: `${origin}/${path}/v1`, api, models: [{ id: "m" }] });
+		const key = async (id: string) => {
+			const stored = await keys.read(id);
+			return stored?.type === "api_key" ? stored.key : undefined;
+		};
+		/** Every request, a model's and a refresh's, goes to `path` with `sent`; none goes at all where `path` is undefined. */
+		const goesOnlyTo = async (id: string, path: string | undefined, sent?: string) => {
+			for (const restart of [false, true]) {
+				if (restart) moves = openMoves();
+				const before = asked.length;
+				const answer = await run(moves, id, "m");
+				await moves.refresh({ id });
+				const requests = asked.slice(before);
+				if (path === undefined) {
+					assert.match(answer.error, unconfirmedKey);
+					assert.deepEqual(requests, [], "nothing is sent");
+					continue;
+				}
+				assert.ok(requests.some((a) => a.path === `/${path}/v1/models`) && requests.some((a) => a.path !== `/${path}/v1/models`), `a refresh and a model request: ${JSON.stringify(requests.map((a) => a.path))}`);
+				for (const a of requests) {
+					assert.ok(a.path.startsWith(`/${path}/`), `${a.path} is not at ${path}`);
+					const listing = a.path.endsWith("/models");
+					const carried = a.headers["x-api-key"] ?? a.headers.authorization;
+					if (sent === undefined) assert.equal(carried, listing ? undefined : "Bearer no-key");
+					else assert.ok(carried === sent || carried === `Bearer ${sent}`, `${a.path} went with another key`);
+				}
+			}
+		};
+		/** An edit that is refused writes neither the file nor a key. */
+		const refusedAsItWas = async (edit: Parameters<Providers["saveEndpoint"]>[0], message: string | RegExp) => {
+			const text = readFileSync(file, "utf8"), wrote = touched.length;
+			await assert.rejects(moves.saveEndpoint(edit), (error: Error) => {
+				if (typeof message === "string") assert.equal(error.message, message);
+				else assert.match(error.message, message);
+				return true;
+			});
+			assert.equal(readFileSync(file, "utf8"), text);
+			assert.equal(touched.length, wrote);
+		};
+		asked.length = 0;
+
+		const { id } = await moves.saveEndpoint({ ...at("move-a"), key: "key-for-a" });
+		for (const blank of [undefined, null, "", "  "]) {
+			for (const elsewhere of [at("move-b"), at("move-a", "anthropic-messages"), at("move-a", "openai-responses"), at("move-b", "anthropic-messages")]) {
+				await refusedAsItWas({ ...elsewhere, id, ...(blank === undefined ? {} : { key: blank as string }) }, moveNeedsKey);
+			}
+		}
+		failing = "read";
+		try { await refusedAsItWas({ ...at("move-b"), id }, /^pi² could not check whether it keeps a key for this endpoint/); } finally { failing = undefined; }
+		assert.equal(await key(id), "key-for-a");
+		await goesOnlyTo(id, "move-a", "key-for-a");
+		touched.length = 0;
+		await moves.saveEndpoint({ ...at("move-a"), id, name: "Renamed", baseUrl: ` ${origin}/move-a/v1// ` });
+		assert.deepEqual(touched, [], "at the same address and API style, a blank key keeps the one saved");
+		await goesOnlyTo(id, "move-a", "key-for-a");
+		step("an endpoint's address or API style changes only with its key entered again; a blank one is refused with nothing written, or keeps the key where it was");
+
+		await moves.saveEndpoint({ ...at("move-b"), id, key: "key-for-b" });
+		await goesOnlyTo(id, "move-b", "key-for-b");
+		await refusedAsItWas({ ...at("move-a"), id }, moveNeedsKey);
+		await goesOnlyTo(id, "move-b", "key-for-b");
+		await moves.saveEndpoint({ ...at("move-b", "anthropic-messages"), id, key: "key-for-b-messages" });
+		await goesOnlyTo(id, "move-b", "key-for-b-messages");
+		await moves.saveEndpoint({ ...at("move-b"), id, key: "key-for-b" });
+
+		// The key's write fails on the way to C: C is kept, marked, and the key for B stays where it was, used for nothing.
+		failing = "modify";
+		try { await assert.rejects(moves.saveEndpoint({ ...at("move-c"), id, key: "key-for-c" }), /credential fixture write failed/); } finally { failing = undefined; }
+		assert.equal(await key(id), "key-for-b");
+		await goesOnlyTo(id, undefined);
+		for (const back of ["move-b", "move-a"]) await refusedAsItWas({ ...at(back), id }, moveNeedsKey);
+		await moves.saveEndpoint({ ...at("move-c"), id });
+		await goesOnlyTo(id, undefined);
+		assert.equal(await key(id), "key-for-b", "the key kept is not removed");
+		await moves.saveEndpoint({ ...at("move-c"), id, key: "key-for-c" });
+		await goesOnlyTo(id, "move-c", "key-for-c");
+		// The row cannot be written: nothing has moved, and the key for C stays in use there.
+		mkdirSync(`${file}.new`);
+		try { await assert.rejects(moves.saveEndpoint({ ...at("move-a"), id, key: "key-for-a" })); } finally { rmSync(`${file}.new`, { recursive: true }); }
+		await goesOnlyTo(id, "move-c", "key-for-c");
+		step("moving back, a failed key write, a failed file write and a restart bring no earlier key back into use, and remove none");
+
+		// An edit sent while another is being saved is held to what that one leaves, whether its key is written or not.
+		for (const fails of [false, true]) {
+			const pending = gate();
+			writing = pending;
+			const first = moves.saveEndpoint({ ...at("move-b"), id, key: "key-for-b" });
+			const firstEnds = fails ? assert.rejects(first, /credential fixture write failed/) : first;
+			const staleEnds = assert.rejects(moves.saveEndpoint({ ...at("move-c"), id, name: "Stale" }), { message: moveNeedsKey });
+			try {
+				await pending.started.promise;
+				failing = fails ? "modify" : undefined;
+			} finally { writing = undefined; pending.release.resolve(); }
+			try { await firstEnds; } finally { failing = undefined; }
+			await staleEnds;
+			if (fails) await goesOnlyTo(id, undefined);
+			else {
+				await goesOnlyTo(id, "move-b", "key-for-b");
+				await moves.saveEndpoint({ ...at("move-c"), id, key: "key-for-c" });
+			}
+		}
+		await moves.saveEndpoint({ ...at("move-c"), id, key: "key-for-c" });
+		// A model request begun before the endpoint moved goes with the address and key as they are now, or not at all where
+		// the API style changed: never with one of the old and one of the new.
+		for (const [to, api, newKey] of [["move-b", "openai-completions", "key-for-b"], ["move-b", "anthropic-messages", "key-for-b-messages"]] as const) {
+			const pending = gate();
+			reading = pending;
+			const inFlight = run(moves, id, "m");
+			try {
+				await pending.started.promise;
+				reading = undefined;
+				await moves.saveEndpoint({ ...at(to, api), id, key: newKey });
+			} finally { reading = undefined; pending.release.resolve(); }
+			const answer = await inFlight;
+			if (api === "openai-completions") assert.deepEqual(answer.sent, [["/move-b/v1/chat/completions", "Bearer key-for-b"]]);
+			else {
+				assert.match(answer.error, /This endpoint's API style changed before the request was sent, so nothing was sent\. Try again\./);
+				assert.deepEqual(answer.sent, []);
+			}
+		}
+		step("a stale edit beside another save is refused, and a request under way when the endpoint moves mixes no old key, address or API style with a new one");
+
+		// With no key kept, it moves freely, and no key set by itself meanwhile moves with it.
+		const free = (await moves.saveEndpoint({ ...at("free-a"), name: "Free" })).id;
+		touched.length = 0;
+		await goesOnlyTo(free, "free-a");
+		await moves.saveEndpoint({ ...at("free-b"), name: "Free", id: free });
+		await goesOnlyTo(free, "free-b");
+		assert.deepEqual(touched, [], "no key is written or removed");
+		const setting = gate();
+		writing = setting;
+		const direct = moves.setKey(free, "key-for-free-b");
+		try {
+			await setting.started.promise;
+			await refusedAsItWas({ ...at("free-c"), name: "Free", id: free }, "This endpoint's key is being changed. Try again once it is saved.");
+		} finally { writing = undefined; setting.release.resolve(); }
+		await direct;
+		await refusedAsItWas({ ...at("free-c"), name: "Free", id: free }, moveNeedsKey);
+		await goesOnlyTo(free, "free-b", "key-for-free-b");
+
+		// Removing the key is asked for by itself. One that fails leaves the endpoint used for nothing; once it is done, the
+		// endpoint is keyless where it is and wherever it moves, whatever marks it had.
+		failing = "delete";
+		try { await assert.rejects(moves.logout(free)); } finally { failing = undefined; }
+		await goesOnlyTo(free, undefined);
+		await refusedAsItWas({ ...at("free-c"), name: "Free", id: free }, moveNeedsKey);
+		mkdirSync(`${file}.new`);
+		try { await moves.logout(free); } finally { rmSync(`${file}.new`, { recursive: true }); }
+		await goesOnlyTo(free, undefined);
+		await moves.logout(free);
+		assert.equal(await key(free), undefined);
+		await goesOnlyTo(free, "free-b");
+		await moves.saveEndpoint({ ...at("free-c"), name: "Free", id: free });
+		await goesOnlyTo(free, "free-c");
+
+		// A key set by itself as a keyless endpoint's move reads that none is kept: read again, it refuses the move.
+		const passing = gate();
+		reading = passing;
+		const moving = assert.rejects(moves.saveEndpoint({ ...at("free-a"), name: "Free", id: free }), { message: moveNeedsKey });
+		try {
+			await passing.started.promise;
+			reading = undefined;
+			await moves.setKey(free, "key-for-free-c");
+		} finally { reading = undefined; passing.release.resolve(); }
+		await moving;
+		await goesOnlyTo(free, "free-c", "key-for-free-c");
+		step("a keyless endpoint moves freely and stays usable, and only removing a kept key makes an endpoint keyless");
+
+		// Over all of it, each key went only where it was saved for.
+		const chatsAt = (path: string) => new RegExp(`^/${path}/v1/(models|chat/completions)$`);
+		const owners: Record<string, RegExp> = {
+			"key-for-a": chatsAt("move-a"), "key-for-b": chatsAt("move-b"), "key-for-b-messages": /^\/move-b\/v1\/(models|.*messages(\?.*)?)$/,
+			"key-for-c": chatsAt("move-c"), "key-for-free-b": chatsAt("free-b"), "key-for-free-c": chatsAt("free-c"),
+		};
+		for (const a of asked) {
+			for (const header of [a.headers.authorization, a.headers["x-api-key"]]) {
+				if (header === undefined || header === "Bearer no-key") continue;
+				const own = owners[String(header).replace(/^Bearer /, "")];
+				assert.ok(own !== undefined && own.test(a.path), `a key went to ${a.path}`);
+			}
+		}
+		step("no endpoint's key went to an address or API style it was not saved with");
+	} finally {
+		rmSync(movesHome, { recursive: true, force: true });
 	}
 } finally {
 	standIn.close();
