@@ -895,6 +895,23 @@ try {
 			const refused = await run(providers, reusedId, "already");
 			assert.match(refused.error, unconfirmedKey);
 			assert.deepEqual(refused.sent, [], "nor is a model request sent with the key left under the id");
+			// Opened again before any key is saved: the old key is still stored, and still goes nowhere.
+			providers = setup();
+			assert.deepEqual(await credentials.read(reusedId), { type: "api_key", key: oldKeyValue });
+			asked.length = 0;
+			assert.deepEqual(resultOf(await providers.refreshStored(), reusedId), refusal);
+			assert.deepEqual(resultOf(await providers.refresh({ id: reusedId }), reusedId), refusal);
+			const reopened = await run(providers, reusedId, "already");
+			assert.match(reopened.error, unconfirmedKey);
+			assert.deepEqual(asked.filter((a) => a.path.startsWith("/reused")), [], "after a restart, neither a refresh nor a model request is sent");
+			assert.ok(!JSON.stringify(asked.map((a) => a.headers)).includes(oldKeyValue), "and the old key goes nowhere");
+			// Saving the endpoint with a key of its own is the way back.
+			await providers.saveEndpoint({ ...newAddress, id: reusedId, key: "reused-new-fixture-key" });
+			assert.equal(Object.hasOwn(JSON.parse(readFileSync(endpointFile, "utf8")).find((e: { id: string }) => e.id === reusedId), "keyUnconfirmed"), false);
+			assert.equal(resultOf(await providers.refresh({ id: reusedId }), reusedId).outcome, "same");
+			assert.deepEqual((await run(providers, reusedId, "already")).sent, [["/reused/v1/chat/completions", "Bearer reused-new-fixture-key"]]);
+			assert.deepEqual(asked.filter((a) => a.path.startsWith("/reused")).map((a) => [a.path, a.headers.authorization]), [["/reused/v1/models", "Bearer reused-new-fixture-key"], ["/reused/v1/chat/completions", "Bearer reused-new-fixture-key"]]);
+			assert.ok(!JSON.stringify(asked.map((a) => a.headers)).includes(oldKeyValue));
 		} else {
 			assert.equal(await credentials.read(reusedId), undefined);
 			assert.equal(daily, undefined, "a keyless endpoint is not asked by itself");
@@ -1356,6 +1373,54 @@ try {
 		step("edits and removals of a withheld id are refused, new endpoints take ids of their own, and a restart withholds the same");
 	} finally {
 		rmSync(twinsHome, { recursive: true, force: true });
+	}
+
+	// One malformed entry of pi²'s own form, with no twin and an old key under its id: the id stays its own, so an
+	// endpoint saved again under the same name takes another, clears nothing, and is never sent that key.
+	const soloHome = mkdtempSync(join(tmpdir(), "pi2-lists-solo-"));
+	try {
+		const file = join(soloHome, "endpoints.json");
+		const malformed = { id: "custom-solo", name: "Solo", baseUrl: `${origin}/solo-old/v1`, api: "carrier-pigeon", models: [{ id: "solo-1" }] };
+		writeFileSync(file, JSON.stringify([malformed]));
+		const touched: string[] = [];
+		const keys = new class extends InMemoryCredentialStore {
+			override async delete(...args: Parameters<InMemoryCredentialStore["delete"]>) {
+				touched.push(`delete ${args[0]}`);
+				return super.delete(...args);
+			}
+
+			override async modify(...args: Parameters<InMemoryCredentialStore["modify"]>) {
+				touched.push(`modify ${args[0]}`);
+				return super.modify(...args);
+			}
+		}();
+		const oldKey = { type: "api_key" as const, key: "solo-old-fixture-key" };
+		await keys.modify("custom-solo", async () => oldKey);
+		touched.length = 0;
+		const openSolo = () => new Providers(soloHome, keys, () => "device", { builtins: standIns, hideNewModels: () => {} });
+		let solo = openSolo();
+		assert.equal(solo.models.getProvider("custom-solo"), undefined);
+		asked.length = 0;
+		const again = await solo.saveEndpoint({ name: "Solo", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "solo-1" }] });
+		assert.equal(again.id, "custom-solo-2", "the malformed entry's id is kept for it");
+		assert.deepEqual(touched, ["delete custom-solo-2"], "only the new id is cleared");
+		const soloRun = async () => {
+			assert.equal((await solo.refresh({ id: again.id })).providers.find((p) => p.id === again.id)?.outcome, "same");
+			assert.deepEqual((await run(solo, again.id, "solo-1")).sent, [["/keyless/v1/chat/completions", "Bearer no-key"]]);
+			assert.deepEqual((await solo.refresh({ id: "custom-solo" })).providers, []);
+			assert.ok(!asked.some((a) => a.path.startsWith("/solo-old")), "nothing goes to the malformed entry's address");
+			assert.ok(!JSON.stringify(asked.map((a) => a.headers)).includes(oldKey.key), "nor anywhere with its key");
+			assert.deepEqual(await keys.read("custom-solo"), oldKey, "which is neither used nor removed");
+		};
+		await soloRun();
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).at(-1), malformed, "the malformed entry stays in the file as it was");
+		solo = openSolo();
+		asked.length = 0;
+		await soloRun();
+		assert.deepEqual(touched, ["delete custom-solo-2"]);
+		step("one malformed entry's id, with an old key and no twin, is kept: a new endpoint of the same name takes another and is never sent that key");
+	} finally {
+		rmSync(soloHome, { recursive: true, force: true });
 	}
 } finally {
 	standIn.close();
