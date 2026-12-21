@@ -2315,7 +2315,10 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		// The folders offered, as this device was sent them, masked (#1464): what its next choice of one is checked against.
 		// Only an answer that went to pi² Remote as made, in the session still open (#1254): one never written, refused in its
 		// place, or after the session ended or the device was revoked offers nothing, and leaves the offer sent before.
-		if (method === "projects.folders" && handedOff) offeredToDevice(deviceId, foldersSent(result));
+		// Handed to pi² Remote is not delivered to the phone, which the engine cannot know. And only while the device still
+		// holds, asked here with nothing awaited since the answer was handed off: a device suspended (or remote access turned
+		// off) while the answer was made is offered nothing, even in the moment before its sessions are closed.
+		if (method === "projects.folders" && handedOff && deviceHolds(deviceId) === null) offeredToDevice(deviceId, foldersSent(result));
 		// A fault in a step after the answer, for a test (#905): `PI2_DEVICE_FAULT_AFTER`'s method, asked with the id
 		// "after-answer", throws here so that engine/test/devices.ts meets the one-answer-per-id rule. A development
 		// engine only; a release one ignores it.
