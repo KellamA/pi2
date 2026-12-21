@@ -3,15 +3,15 @@
 // pi durable sends a conversation's prompt once and then only what changed, as a later system message: a section whose
 // text changed, under its name (the background commands, as one starts and as it ends, most often). pi-ai sends that
 // message where it is only to a model whose `compat.supportsMidConvoSystemMessages` is set (Anthropic's own models and
-// Codex, the models on this Mac); for any other, and always for Google's and Bedrock's APIs, it folds every later system
+// Codex); for any other, and always for Google's and Bedrock's APIs, it folds every later system
 // message back into the first. The start of the prompt then changes at each change, and a prompt cache keeps nothing
 // from there: the whole conversation is read, and paid for, as new. That was DeepSeek on OpenRouter, GLM and DeepSeek on
 // OpenCode Go, 391 of OpenRouter's 403 models, and every endpoint of one's own (llama.cpp, LM Studio, Ollama, vLLM).
 // Turning the flag on for them is no answer: many chat templates refuse a system message that is not first.
 //
 // So for such a model pi² sends the change itself, where it happened, as what every model and template takes: text in a
-// user message whose first line says it is from pi², not the person, and asks for no answer, much as Strata's server does
-// with a later system message for the model on this Mac (#606). The first system message is then the same at every
+// user message whose first line says it is from pi², not the person, and asks for no answer, much as Strata's server did
+// with a later system message for the models pi² once ran on this Mac (#606). The first system message is then the same at every
 // request, byte for byte, and only what comes after the change is new to the provider.
 //
 // - Where: right after the message it follows. pi durable writes a change just before a request, after the person's

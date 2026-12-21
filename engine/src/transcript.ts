@@ -8,7 +8,6 @@ import { BACKGROUND_ENTRY, backgroundMarker, backgroundMarkerDetails } from "./b
 import { type CompactionMarker, compactionMarker } from "./compaction.ts";
 import { githubItem } from "./github.ts";
 import { CARRY_ON_ENTRY } from "./limitwait.ts";
-import { LOCAL_RETRY_ENTRY } from "./localrun.ts";
 import { NETWORK_RESUMED_ENTRY } from "./networkwait.ts";
 import { projectItem } from "./orchestrator.ts";
 import { sideChatItem } from "./sidechat.ts";
@@ -20,6 +19,12 @@ import { THINKING_RETRY_ENTRY } from "./thinkingretry.ts";
 import type { OutsideCallLookup, OutsideEntryMark } from "./watchers.ts";
 import { WAKE_ENTRY, WAKE_NOTE, wakeMarker, wakeMarkerDetails, wakeNoteMarker } from "./wakes.ts";
 import { SETUP_ENTRY, setupItem } from "./worktrees.ts";
+
+/**
+ * The line a conversation kept when a model pi² ran on this Mac was started again during an answer. Nothing writes it
+ * since that hosting was removed (#1738); an older conversation still shows the ones it has.
+ */
+const LOCAL_RETRY_ENTRY = "pi2.localRetry";
 
 export function textOf(content: unknown, markImages = true): string {
 	if (typeof content === "string") return content;

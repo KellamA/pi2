@@ -162,13 +162,14 @@ try {
 	assert.deepEqual(app.events.schedules?.schedules ?? [], [], "no schedule was added");
 	// Refused before the request is looked at, so it says nothing about whether the agent or folder exists.
 	assert.equal((await other.call("rules.add", { agentId: "no-such-agent" })).error, SETTINGS_ONLY_IN_THE_APP, "it is refused before the request is looked at");
-	for (const method of ["conversation.carryOn", "conversation.fork", "work.create", "work.act", "auth.cancel", "backup.create", "endpoints.probe", "mcp.reconnect", "recovery.dismiss", "limits.dismiss", "local.download.pause", "local.download.resume", "local.download.cancel"]) {
+	for (const method of ["conversation.carryOn", "conversation.fork", "work.create", "work.act", "auth.cancel", "backup.create", "endpoints.probe", "mcp.reconnect", "recovery.dismiss", "limits.dismiss"]) {
 		assert.equal((await other.call(method)).error, SETTINGS_ONLY_IN_THE_APP, method);
 	}
 	// Presenting's (#963, #946): the app's host role and the person's network switch, refused before their handlers are reached.
 	for (const method of ["present.register", "present.drawn", "presented.network"]) assert.equal((await other.call(method, { allow: false })).error, SETTINGS_ONLY_IN_THE_APP, method);
 	for (const method of ["presented.list", "presented.picture", "presented.file"]) assert.equal((await other.call(method)).error, "id must be a conversation's number", `${method} is open to any, and reaches its handler`);
-	for (const method of ["test-copy.answerer", "test-copy.fill", "test-copy.fillProject", "not-a-request"]) {
+	// No request at all here: a test copy's own, made up, or one of the models pi² once ran on this Mac (#1738).
+	for (const method of ["test-copy.answerer", "test-copy.fill", "test-copy.fillProject", "not-a-request", "local.status", "local.start", "local.download.pause", "local.model.install"]) {
 		assert.equal((await other.call(method)).error, `Unknown method: ${method}`);
 	}
 	const demo = { provider: "demo", modelId: "demo-1" };

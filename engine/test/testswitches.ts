@@ -7,9 +7,10 @@
 //
 // Checked: the development engine offers the demo models the switches add (the text-only one, the picture models, a
 // demo model that thinks), prices the demo model, holds a backup at its gate until the gate's file goes, and writes no
-// line about ignoring anything. The release engine offers the demo model alone and as it ships, counts its spend as
-// free, makes a backup at once with the gate's file there, touches no gate, and names in one line, once, every switch
-// it was given. And in the sources: every test switch named in src is on the list, and none is read but through it.
+// line about ignoring anything; started on what an engine that ran models on this Mac left (#1738), it offers none of
+// them, answers no `local.*` request and leaves those files as they were. The release engine offers the demo model
+// alone and as it ships, counts its spend as free, makes a backup at once with the gate's file there, touches no gate,
+// and names in one line, once, every switch it was given. And in the sources: every test switch named in src is on the list, and none is read but through it.
 //
 // The stand-ins and tunings only tests set (#743) are given too, each its usual value or a stand-in nothing here reaches
 // (their own tests show a development engine honours them); the release engine names them with the rest. It is told
@@ -22,7 +23,6 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KeychainCredentialStore } from "../src/credentials.ts";
-import { CATALOG, KEEP_FREE_BYTES } from "../src/localcatalog.ts";
 import { ignoredLine, TEST_SWITCHES } from "../src/testswitches.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -73,15 +73,14 @@ const SWITCHES: Record<string, string> = {
 	PI2_DEMO_TOKENS_PER_SECOND: "100000",
 	PI2_TEST_COPY: "test-switches",
 	PI2_MODEL_REFRESH: "1",
-	// The stand-ins: addresses nothing here asks (no provider is signed in, no page fetched), the stand-in for caffeinate
-	// that patience.ts names, and the catalog as it ships.
+	// The stand-ins: addresses nothing here asks (no provider is signed in, no page fetched), and the stand-in for
+	// caffeinate that patience.ts names.
 	PI2_TEST_ALLOW_ADDRESS: "127.0.0.1:9",
 	PI2_LIMITS_ANTHROPIC_URL: "http://127.0.0.1:9/usage",
 	PI2_LIMITS_CODEX_URL: "http://127.0.0.1:9/usage",
 	PI2_LIMITS_KIMI_URL: "http://127.0.0.1:9/usage",
 	PI2_AWAKE_PROGRAM: process.env.PI2_AWAKE_PROGRAM!,
 	PI2_AWAKE_POWER: "ac",
-	PI2_LOCAL_CATALOG: join(work, "catalog.json"),
 	// Paired devices: nothing pairs here, so pi² Remote's stand-in is never started nor App Attest's asked; an empty
 	// PI2_UNPLACED_HANDLER adds no request, so the engine starts, and an empty PI2_DEVICE_FAULT or PI2_DEVICE_FAULT_AFTER
 	// faults no request.
@@ -107,15 +106,8 @@ const SWITCHES: Record<string, string> = {
 	PI2_LIMIT_WAIT_MAX_MS: "21600000",
 	PI2_LIMIT_REMEMBER_MS: "60000",
 	PI2_LIMIT_REACHED_MS: "300000",
-	PI2_LOCAL_STALL_MS: "60000",
-	PI2_LOCAL_RETRY_MS: "2000",
-	PI2_LOCAL_RETRIES: "8",
-	PI2_LOCAL_KEEP_FREE: String(KEEP_FREE_BYTES),
-	PI2_LOCAL_MEMORY_GB: "64",
-	PI2_LOCAL_RUN_RETRY_MS: "2000",
 	PI2_WAKES_PER_HOUR: "30",
 };
-writeFileSync(SWITCHES.PI2_LOCAL_CATALOG!, JSON.stringify(CATALOG));
 assert.deepEqual(Object.keys(SWITCHES).sort(), [...TEST_SWITCHES].sort(), "this test gives every test switch");
 const armGates = () => {
 	for (const file of Object.values(gates)) {
@@ -162,10 +154,21 @@ async function start(name: string, main: string, extra: Record<string, string> =
 
 // ---- A development engine honours them
 
+// What an engine that ran models on this Mac left in its data folder (#1738): the engine starts with them there, offers
+// none of them, answers no `local.*` request and sends no `local` event, and leaves every one of them as it was.
+const STRATA_LEFT: Record<string, string> = {
+	"local-models.json": JSON.stringify({ engine: { version: "0.1.63", path: join(work, "no-such-strata") }, models: [{ id: "old-pack", name: "An old pack", pack: "IQ3_S", path: join(work, "no-such-pack"), contextSize: 32768, options: { vision: false, parallel: 1 } }] }),
+	"local-setup.json": JSON.stringify({ folder: null, downloads: [{ id: "engine", kind: "engine", state: "running", stage: "download" }] }),
+	"local/logs/old-pack.log": "what an old run printed\n",
+};
+
 {
 	armGates();
 	// A backup is the person's to ask for (#504): the stand-in takes this test's connection for the app's.
-	const { client, engine, log } = await start("development", join(source, "main.ts"), { PI2_APP_BUNDLE: standInApp() });
+	const { client, engine, home, log } = await start("development", join(source, "main.ts"), { PI2_APP_BUNDLE: standInApp() }, async (home) => {
+		mkdirSync(join(home, "local", "logs"), { recursive: true });
+		for (const [name, text] of Object.entries(STRATA_LEFT)) writeFileSync(join(home, name), text);
+	});
 	try {
 		const demo = await client.demoModels();
 		assert.deepEqual(demo.map((model) => model.id), ["demo-1", "demo-text"], "PI2_DEMO_TEXT_MODEL adds the text-only model");
@@ -190,11 +193,21 @@ async function start(name: string, main: string, extra: Record<string, string> =
 		await until("the side chat's gate refused", () => log().includes("PI2_SIDE_CHAT_OFFERED_GATE does not name a file in this engine's data folder"));
 		assert.ok(!existsSync(`${gates.PI2_SIDE_CHAT_OFFERED_GATE}.started`), "a gate's file out of the data folder holds nothing");
 		assert.ok(!log().includes("set and ignored"), "a development engine ignores none of them");
+
+		const listed = client.events.providers;
+		assert.ok(!listed.providers.some((provider: any) => provider.id === "local") && !listed.models.some((model: any) => model.provider === "local"), "no provider or model on this Mac is offered");
+		for (const event of ["local", "local.running", "local.progress"]) assert.equal(client.events[event], undefined, `no ${event} event`);
+		await assert.rejects(client.call("local.status"), /Unknown method: local\.status/, "local.status is answered by no handler");
+		await assert.rejects(client.call("conversation.create", { chat: true, model: { provider: "local", modelId: "old-pack" } }), /Unknown model: local\/old-pack/, "a model on this Mac is refused, not replaced by another");
+		for (const [name, text] of Object.entries(STRATA_LEFT)) assert.equal(readFileSync(join(home, name), "utf8"), text, `${name} left as it was`);
+		assert.deepEqual(readdirSync(join(home, "local"), { recursive: true }).sort(), ["logs", join("logs", "old-pack.log")], "nothing added to local/");
+		assert.ok(!log().includes("Strata"), "nothing about Strata in the log");
 	} finally {
 		client.close();
 		await stop(engine);
 	}
 	step("a development engine honours the gates and the demo model's switches, and ignores none");
+	step("with what an engine that ran models on this Mac left: no such model or provider offered, no local.* request or event, a model of it refused rather than replaced, and every file left as it was");
 }
 
 // ---- A release engine ignores them, and says so once

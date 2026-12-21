@@ -28,7 +28,7 @@ import {
 	type Tx,
 	UsageDoc,
 } from "@earendil-works/pi-durable";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { type AssistantMessage, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -54,7 +54,6 @@ import { type Host, pi2Extension } from "./extensions.ts";
 import { type Engine, FEATURES, type FeatureParts } from "./features.ts";
 import { carriedProjectFor } from "./carryover.ts";
 import { duration, noticingRefusals } from "./limitwait.ts";
-import { retryLocalEngine } from "./localrun.ts";
 import { NETWORK_RESUMED_ENTRY, type NetworkWait, retryNetwork, transportFailureOf } from "./networkwait.ts";
 import { promptCacheLifetimes } from "./cache.ts";
 import { retryThinking } from "./thinkingretry.ts";
@@ -81,7 +80,7 @@ import { claim, deviceSeesNeedIn, needItems, type NeedDeviceProof } from "./need
 import { presentedStorage } from "./presented.ts";
 import { ComputerHost, hasApps } from "./computer.ts";
 import { startDailyRefresh } from "./modelrefresh.ts";
-import { DEMO_MODEL, DEMO_PROVIDER, defaultThinking, LOCAL_PROVIDER, Providers } from "./providers.ts";
+import { DEMO_MODEL, DEMO_PROVIDER, defaultThinking, Providers } from "./providers.ts";
 import { scheduleLeadGate, Schedules } from "./schedules.ts";
 import { checkQueuedWakeInput } from "./wakeadmission.ts";
 import { withdrawLegacyAnswers } from "./wakes.ts";
@@ -651,15 +650,15 @@ const harness = await Harness.open(
 			},
 			...(submitGates.length === 0 ? {} : { checkQueuedInput }),
 			retry: {
-				host: (message: Parameters<typeof retryLocalEngine>[0], attempt: number, id: unknown, localRetries = 0, network?: NetworkWait, now = Date.now()) => {
-					const local = retryLocalEngine(message, localRetries, home);
+				// The fourth argument, a count the patch keeps for the retries of the models pi² once ran on this Mac, is unused
+				// since that hosting was removed (#1738), and stays in its place so that the ones after it keep theirs.
+				host: (message: AssistantMessage | undefined, attempt: number, id: unknown, _localRetries?: number, network?: NetworkWait, now = Date.now()) => {
 					const feature = host.features.find((candidate) => candidate.retry !== undefined);
 					const limit = feature?.retry?.(message, attempt, id as number);
-					if (local !== undefined) return local;
 					const spent = (limit?.spent ?? 0) + (network?.count ?? 0);
 					// A stream the provider closed is waited out as a network that is away is (#550), and the conversation is
 					// told which of the two it was; a provider that asked for less begins at the longer waits.
-					const failure = message?.provider === LOCAL_PROVIDER ? undefined : transportFailureOf(message);
+					const failure = transportFailureOf(message);
 					if (failure !== undefined) return { ...retryNetwork(network, now, undefined, failure), spent };
 					return { ...limit, spent };
 				},
@@ -1242,7 +1241,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	...conversationRequests,
 	/**
 	 * The conversations the app shows now: those open in its panes, and chat mode's current chat. Sent whenever that
-	 * changes, and as it connects. A model on this Mac counts as used while a conversation using it is shown (localrun.ts).
+	 * changes, and as it connects. Features that follow what is on screen are told (`shownChanged`).
 	 */
 	"conversations.shown": async (params, client) => {
 		const ids = params.ids;
@@ -1463,7 +1462,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		}
 		if (params.model !== undefined) {
 			const model = params.model as ModelRef;
-			// A model on this Mac comes with its own thinking level when the conversation has none (defaultThinking).
+			// A model that comes with a thinking level of its own takes it when the conversation has none (defaultThinking).
 			const thinking = params.thinkingLevel === undefined && ((await harness.snapshot(AgentDoc, conv.id, context))?.thinkingLevel ?? null) === null ? defaultThinking(model) : null;
 			await conv.configure({ model: { provider: model.provider, modelId: model.modelId }, ...(thinking === null ? {} : { thinkingLevel: thinking }) }, context);
 			rememberModel({ provider: model.provider, modelId: model.modelId }, chat);
@@ -1974,7 +1973,7 @@ function dropClient(client: Client): boolean {
 	if (computerClients.delete(client)) computer.unregister(computerHostOf.get(client));
 	if (browserClients.delete(client)) browser.unregister(browserHostOf.get(client));
 	for (const subscription of client.subscriptions.values()) void subscription.stop();
-	// An app that quits closes its panes: what they showed is no longer shown (docs/local-models-running.md).
+	// An app that quits closes its panes: what they showed is no longer shown.
 	if (client.shown.size > 0) for (const feature of host.features) feature.shownChanged?.();
 	for (const feature of host.features) feature.disconnected?.(client);
 	devicesClientGone(client);
