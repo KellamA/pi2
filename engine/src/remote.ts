@@ -120,7 +120,7 @@ import {
 	DEVICE_FAULT,
 	DEVICE_FAULT_AFTER,
 } from "./devices.ts";
-import { allProjects, type SwitchName } from "./projects.ts";
+import { allProjects, type SwitchName, wireProjectDeviceStanding } from "./projects.ts";
 import { workChangeLinesForDevice } from "./changes.ts";
 import { type AnsweredRow, type NeedItem, needItems, wireNeedDeviceStanding } from "./needs.ts";
 import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
@@ -247,6 +247,8 @@ function bound(session: Session): void {
 export function wireRemote(parts: RemoteParts): void {
 	({ log, bundle, handlers, greet, drop, approvalSwitch } = parts);
 	wireNeedDeviceStanding(deviceAnswerStandingIn);
+	// Never by the mailbox, so a live session's client alone.
+	wireProjectDeviceStanding(liveDeviceStandingIn);
 	wireWakeupDelivery({ deviceStandingIn: liveDeviceStandingIn, invalidate: () => { wakeView = undefined; }, publish(view) {
 		wakeView = view;
 		if (view !== undefined) for (const session of sessions.values()) send(session.client, view.socket);

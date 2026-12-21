@@ -40,7 +40,7 @@ import { checkEntryParts, ENTRY_SLOTS, entryPartsForDevice, wireEntryPart, withE
 import { teamWakeContext, teamWakeItems, toItem, withTeamWake } from "../src/transcript.ts";
 import { WAKE_ENTRY, WAKE_NOTE } from "../src/wakes.ts";
 import { FIRST_COUNT } from "../src/opening.ts";
-import { READ_FOLDER_NOT_OFFERED } from "../src/reach.ts";
+import { READ_FOLDER_NOT_OFFERED, wireReadFolderOffers } from "../src/reach.ts";
 import { forgetEverySecret, forgetSecrets, knowSecrets, LEAST_SECRET, RETIRED_KEPT, SECRET_HIDDEN, secretCount, secretSpans } from "../src/secrets.ts";
 
 /** A run of base64 a picture's bytes can hold that is shaped as a key (#956): `AIza` and 35 letters and digits. */
@@ -97,12 +97,12 @@ import { GITHUB_READ_UNDER_WAY, githubElapsedPages, githubExtraPages, githubShow
 import { GITHUB_READS_PER_MINUTE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { LEGACY_SIDE_CHAT, SIDE_CHAT_REFUSALS, TOO_MANY_SIDE_CHATS, UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { chooseSideChatModel, deviceSideChatRefusal, sideChat as sideChatFeature, wireSideChat } from "../src/sidechat.ts";
-import { defaultProjectSettings, PERMISSION_CHANGED, Projects, projects as projectsFeature, reloadProjects } from "../src/projects.ts";
+import { defaultProjectSettings, PERMISSION_CHANGED, Projects, projects as projectsFeature, reloadProjects, wireOfferedFolder } from "../src/projects.ts";
 import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
 import * as answers from "../src/answers.ts";
 import type { Engine, FeatureParts } from "../src/features.ts";
 import { devicePushes, DevicePushes, type PushSettings } from "../src/pushes.ts";
-import { Library, type Meta } from "../src/state.ts";
+import { Agents, Library, type Meta } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
 import { Handoffs, type HandoffsDoc } from "../src/teamtool.ts";
 import { TeamWork, type TeamWorkDoc } from "../src/teamwork.ts";
@@ -5252,6 +5252,150 @@ async function foldersOfferedOnHandOff(fixture: FoldersOfferedFixture, failures:
 	});
 }
 
+// #1254 (#1789's follow-up): a phone's projects.create, let in while its device stood and its folder was offered, whose
+// device is suspended or revoked, whose session ends and is replaced, whose remote access goes off, or whose folder is no
+// longer offered, before the commit that makes the project. The real handler, store and live sessions of #1496's fixture
+// below, with a stand-in for what the Mac offers and a step run after the handler's first check, as it works out the
+// orchestrator. A function of its own, called from that fixture, for #1638.
+type ProjectInFlightFixture = {
+	/** Pairs a new phone and attaches it live, on the relay path, through the fixture's pi² Remote. */
+	pair: (name: string) => Promise<{ device: string; session: string }>;
+	/** Attaches a phone `pair` made again, and gives its new session. */
+	attachAgain: (device: string) => Promise<string>;
+	ask: (session: string, method: string, params?: Record<string, unknown>) => Promise<any>;
+	endSession: (session: string) => Promise<unknown>;
+	revoke: (device: string) => Promise<unknown>;
+	/** The device's rows of the devices' log, as the Mac reads them. */
+	rows: (device: string) => Promise<DeviceLogEntry[]>;
+	harness: () => Harness;
+	mac: Client;
+	/** What answers projects.create. */
+	serve: (handler: NonNullable<FeatureParts["handlers"]>[string] | undefined) => void;
+};
+async function projectsMadeInFlight(fixture: ProjectInFlightFixture, failures: string[]): Promise<void> {
+	const { pair, attachAgain, ask, endSession, revoke, rows, harness, mac, serve } = fixture;
+	const root = mkdtempSync(join(work, "project-in-flight-"));
+	const [folder, unoffered] = [join(root, "offered"), join(root, "unoffered")];
+	for (const path of [folder, unoffered]) mkdirSync(path);
+	let offers = new Set([folder]);
+	let meanwhile: (() => Promise<unknown>) | undefined;
+	const host = {
+		features: [],
+		conversations: () => ({}),
+		agentChange: async () => {
+			const step = meanwhile;
+			meanwhile = undefined;
+			await step?.();
+			return {};
+		},
+	} as never;
+	const runtime = { harness, context: () => context, agents: () => ({}), broadcast: () => {}, log: () => {} } as unknown as Engine;
+	const create = projectsFeature(host, runtime).handlers!["projects.create"]!;
+	wireOfferedFolder(async (value) => value as string | null, NOT_OFFERED);
+	wireReadFolderOffers(async () => offers);
+	serve(create);
+	// All a project's commit writes, as stored.
+	const stored = async () => JSON.stringify([await harness().snapshot(Projects, context), await harness().snapshot(Agents, context), await harness().snapshot(Library, context)]);
+	const names = async () => Object.values((await harness().snapshot(Projects, context))?.projects ?? {}).map((project) => project.name);
+	const removeMade = () => harness().commit(async (tx) => {
+		const { projects } = await tx.doc(Projects);
+		const { agents } = await tx.doc(Agents);
+		const { conversations } = await tx.doc(Library);
+		for (const id of Object.keys(projects)) delete projects[id];
+		for (const [id, agent] of Object.entries(agents)) if (agent.projectId !== undefined) delete agents[id];
+		for (const [id, meta] of Object.entries(conversations)) if (meta.projectId !== undefined) delete conversations[id];
+	}, context);
+	// The record alone, as a commit left it: what the engine keeps in memory, and the session, are as they were, as in the
+	// moment before a suspension closes the device's sessions. So only what the project's own commit reads can refuse it.
+	const committed = (edit: (doc: DevicesState) => void) => harness().commit(async (tx) => edit(await tx.doc(Devices)), context);
+	const recordOf = (doc: DevicesState, device: string) => doc.devices.find((one) => one.id === device)!;
+	type LivePhone = Awaited<ReturnType<typeof pair>>;
+	const createWhile = async (name: string, step: (phone: LivePhone) => Promise<unknown>, given: string | null = folder) => {
+		const phone = await pair(name);
+		offeredToDevice(phone.device, [folder]);
+		const before = await stored();
+		let reached = false;
+		meanwhile = async () => {
+			reached = true;
+			await step(phone);
+		};
+		try {
+			// Straight to `deviceLine`, whose answer goes nowhere once the session is closed.
+			await deviceLine(phone.session, { id: "in flight", method: "projects.create", params: { folder: given, name } });
+		} finally {
+			meanwhile = undefined;
+		}
+		const wrote = (await stored()) !== before;
+		const logged = (await rows(phone.device)).filter((entry) => entry.method === "projects.create").map((entry) => [entry.outcome, entry.why]);
+		return { phone, result: { reached, wrote, logged } };
+	};
+	const refused = (why: string) => ({ reached: true, wrote: false, logged: [["failed", why]] });
+	try {
+		await checkDeviceCase(failures, "a phone's projects.create whose device is suspended before the commit, its session still open, makes nothing, with a folder or none", async () => {
+			for (const given of [folder, null]) {
+				let device = "";
+				try {
+					const { result } = await createWhile("Suspended creating iPhone", async (phone) => {
+						device = phone.device;
+						await committed((doc) => { recordOf(doc, device).suspendedAt = Date.now(); });
+					}, given);
+					assert.deepEqual(result, refused("This device is suspended. Resume it on the Mac's Devices page."));
+				} finally {
+					if (device !== "") await committed((doc) => { recordOf(doc, device).suspendedAt = null; });
+				}
+			}
+		});
+		await checkDeviceCase(failures, "a phone's projects.create makes nothing once remote access is off before the commit, while the Mac's own, from a folder never offered, is made", async () => {
+			try {
+				const { result } = await createWhile("Remote off creating iPhone", () => committed((doc) => { doc.remote.on = false; }));
+				assert.deepEqual(result, refused("Reach from an iPhone is off on this Mac."));
+				await create({ folder: unoffered, name: "The Mac's own" }, mac);
+				assert.deepEqual(await names(), ["The Mac's own"]);
+			} finally {
+				await committed((doc) => { doc.remote.on = true; });
+				await removeMade();
+			}
+		});
+		await checkDeviceCase(failures, "a phone's projects.create whose device is revoked before the commit makes nothing", async () => {
+			const { result } = await createWhile("Revoked creating iPhone", (phone) => revoke(phone.device));
+			assert.deepEqual(result, refused(OPEN_WITH_FACE_ID));
+		});
+		await checkDeviceCase(failures, "a phone's projects.create whose session is replaced before the commit makes nothing, though its device stands; asked in the new session, the project is made", async () => {
+			let replacement = "";
+			try {
+				const { result } = await createWhile("Replaced session iPhone", async (phone) => {
+					await endSession(phone.session);
+					replacement = await attachAgain(phone.device);
+				});
+				assert.deepEqual(result, refused(OPEN_WITH_FACE_ID));
+				assert.equal((await ask(replacement, "projects.create", { folder, name: "Asked again" })).error, undefined);
+				assert.deepEqual(await names(), ["Asked again"]);
+			} finally {
+				await removeMade();
+			}
+		});
+		await checkDeviceCase(failures, "a phone's projects.create whose folder the Mac no longer offers, or a later answer to that phone left out, before the commit makes nothing", async () => {
+			try {
+				const { result } = await createWhile("Folder gone iPhone", async () => { offers = new Set([unoffered]); });
+				assert.deepEqual(result, refused(NOT_OFFERED));
+			} finally {
+				offers = new Set([folder]);
+			}
+			const { result } = await createWhile("Later offer iPhone", async (phone) => offeredToDevice(phone.device, [unoffered]));
+			assert.deepEqual(result, refused(NOT_OFFERED));
+		});
+	} finally {
+		// As before this: no folder is a phone's, and nothing answers it.
+		serve(undefined);
+		wireOfferedFolder(async (value) => {
+			if (value === null) return null;
+			throw new Error(NOT_OFFERED);
+		}, NOT_OFFERED);
+		wireReadFolderOffers(async () => new Set());
+		await reloadProjects();
+	}
+}
+
 // #1496: the request's SQLite commit fails, not the nonce or log commit. Durable latches a failed store, so the
 // stand-in handlers write to a second real SQLite store and leave the devices' harness able to write and read the log.
 const storageRefusalFailures: string[] = [];
@@ -5322,6 +5466,7 @@ const storageRefusalFailures: string[] = [];
 	const pushRequest = (method: string) => (params: Record<string, unknown>, client: Client) =>
 		(pushHandlers?.[method] ?? (async () => assert.fail(`no ${method} is served yet`)))(params, client);
 	let foldersRead: () => Promise<unknown> = async () => assert.fail("no phone asks for the folders here yet");
+	let projectCreate: NonNullable<FeatureParts["handlers"]>[string] | undefined;
 	const starts: string[] = [];
 	const lookedUp: string[] = [];
 	const latch = () => {
@@ -5371,6 +5516,7 @@ const storageRefusalFailures: string[] = [];
 			"pushes.set": pushRequest("pushes.set"),
 			"pushes.follow": pushRequest("pushes.follow"),
 			"projects.folders": () => foldersRead(),
+			"projects.create": async (params, client) => (projectCreate ?? assert.fail("no phone makes a project here yet"))(params, client),
 			"submission.get": async () => { lookedUp.push("submission.get"); return {}; },
 			withdraw: async () => { lookedUp.push("withdraw"); return {}; },
 			abort: async (params) => {
@@ -5448,6 +5594,12 @@ const storageRefusalFailures: string[] = [];
 		// #1254's submission lookups, each from a phone of its own, removed after.
 		const lookupPhones: string[] = [];
 		const livePhones = new Map<string, Phone>();
+		const attachLive = async (device: Phone) => {
+			const challenge = (await remote.call("remote.attachBegin")).result.challenge;
+			const bound = randomBytes(32);
+			const { session } = (await remote.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: bound }), binding: b64url(bound), path: "relay" })).result;
+			return session as string;
+		};
 		const pairLive = async (name: string) => {
 			const device = new Phone(name);
 			device.id = `dev_${b64url(randomBytes(16))}`;
@@ -5455,10 +5607,7 @@ const storageRefusalFailures: string[] = [];
 			livePhones.set(device.id, device);
 			await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push({ id: device.id, ...device.description(), pendingPresenceKey: null, attestKeyId: device.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null }), context);
 			await wire();
-			const challenge = (await remote.call("remote.attachBegin")).result.challenge;
-			const bound = randomBytes(32);
-			const { session } = (await remote.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: bound }), binding: b64url(bound), path: "relay" })).result;
-			return { device: device.id, session: session as string };
+			return { device: device.id, session: await attachLive(device) };
 		};
 		const macRows = async (device: string) => {
 			await flushDeviceLog();
@@ -5497,6 +5646,17 @@ const storageRefusalFailures: string[] = [];
 				}
 			},
 			serve: (handler) => { foldersRead = handler; },
+		}, storageRefusalFailures);
+		await projectsMadeInFlight({
+			pair: pairLive,
+			attachAgain: (device) => attachLive(livePhones.get(device)!),
+			ask: (session, method, params) => remote.inSession(session, method, params),
+			endSession: (session) => remote.call("remote.sessionEnd", { session }),
+			revoke: (device) => deviceRequests["devices.revoke"]!({ device }, mac),
+			rows: macRows,
+			harness: () => harness,
+			mac,
+			serve: (handler) => { projectCreate = handler; },
 		}, storageRefusalFailures);
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Devices);
