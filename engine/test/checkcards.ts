@@ -14,7 +14,7 @@ import { projects } from "../src/projects.ts";
 import { Agents, Inbox, Library } from "../src/state.ts";
 import { putTeam, Teams, wireWakeupTeam, type TeamsEvent } from "../src/teams.ts";
 import type { TeamWriteSite } from "../src/teamtool.ts";
-import { VariableValues, variableRevisionsNow, variables } from "../src/variables.ts";
+import { prepareVariableValues, VariableValues, variableRevisionsNow, variables, variablesAccount } from "../src/variables.ts";
 import { wakeUpRowFor, wakeViewsIn, type WakeUpRow } from "../src/wakeuprows.ts";
 import { runWakeupNow, saveWakeup, turnOffWakeup, type WakeupSettings } from "../src/wakeuprequests.ts";
 import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
@@ -28,6 +28,7 @@ const input = { title: "Poll", words: "Read the result", every: 3, tell: "fired"
 	spec: { command: "  printf stand-in\n", variables: ["UNSET", "SET"], when: "changed" } } as const;
 const spec = { ...input.spec, variables: [...input.spec.variables] };
 const value = "variable-value-not-on-card";
+const OWNER = /^variables\/owner\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const viewRows = (view: TeamsEvent | undefined) => view?.projects[projectId]?.wakeups as WakeUpRow[] | undefined;
 assert.equal(wakeKind("command"), undefined);
 registerCommandWakeKind();
@@ -49,21 +50,42 @@ async function setup({ read, commit, preview, restart }: Parameters<Parameters<t
 	await commit(async (tx) => {
 		await teamIn(tx, ids, { folder: alias });
 		await putTeam(tx, { ...otherTeamFixture(ids), above: team });
-		(await tx.doc(Agents)).agents[lead]!.variables = [{ name: "SET", set: true }, { name: "UNSET", set: false }];
+		// Neither has a value yet: only the feature's own handler, below, gives SET one, in an item of the lead's own.
+		(await tx.doc(Agents)).agents[lead]!.variables = [{ name: "SET", set: false }, { name: "UNSET", set: false }];
 	});
-	const library = (await read().snapshot(Library, context))!, agents = (await read().snapshot(Agents, context))!.agents;
+	const refresh = async () => (await read().snapshot(Agents, context))!.agents;
+	const library = (await read().snapshot(Library, context))!;
+	// The profiles as the engine holds them, read again after each change the variables feature stores (its incarnation too).
+	let agents = await refresh();
 	const host = { inbox: new Inbox(), conversations: () => library.conversations, features: [] } as unknown as Host;
 	const events: unknown[] = [];
 	const engine = { harness: read, context: () => context, library: () => library, agents: () => agents,
 		broadcast(event: unknown) { events.push(event); }, log(...line: unknown[]) { events.push(line); } } as unknown as Engine;
-	let raw: unknown = { SET: value }, onRead: (() => Promise<void>) | undefined;
-	const values = new VariableValues({ async read() {
+	// Synthetic stand-in items by account: no Keychain.
+	const items = new Map<string, Record<string, unknown>>();
+	let onRead: (() => Promise<void>) | undefined;
+	const values = new VariableValues({ async read(key) {
 		const hook = onRead; onRead = undefined;
 		await hook?.();
-		return structuredClone(raw) as Record<string, unknown>;
-	}, async write(_, item) { raw = structuredClone(item); }, async delete() { raw = undefined; }, exclusive: async (_, change) => change() });
+		return structuredClone(items.get(key));
+	}, async write(key, item) { items.set(key, structuredClone(item) as Record<string, unknown>); },
+	async delete(key) { items.delete(key); }, exclusive: async (_, change) => change() });
 	const variablesFeature = variables(host, engine, values);
 	await variablesFeature.start!();
+	await prepareVariableValues(lead, []); // Drain startup's reconciliation on the lead's own gate.
+	const setValue = async (next: string) => {
+		await variablesFeature.handlers!["variables.set"]!({ agentId: lead, name: "SET", value: next }, undefined as never);
+		agents = await refresh();
+	};
+	await setValue(value);
+	assert.deepEqual(agents[lead]?.variables, [{ name: "SET", set: true }, { name: "UNSET", set: false }]);
+	const ownAccount = () => {
+		const [key, ...others] = [...items.keys()];
+		assert(key !== undefined && others.length === 0 && OWNER.test(key), "the value is in one item named by the lead's private identity");
+		return key;
+	};
+	assert.deepEqual(items.get(ownAccount()), { SET: value });
+	assert(!items.has(variablesAccount(lead)), "never an item named by the lead's id");
 	await projects(host, engine).start!();
 	const needsFeature = needs(host, engine);
 	await needsFeature.start!();
@@ -84,7 +106,8 @@ async function setup({ read, commit, preview, restart }: Parameters<Parameters<t
 	const settings: WakeupSettings = { putCardIn: commandWakeKind.putCardIn, async changeAndCancel(fn) { return commit(fn); } };
 	const person = { provePerson: () => true };
 	const waiting = (id: string) => commit(async (tx) => Object.hasOwn((await needsIn(tx)).registeredItems ?? {}, id));
-	return { answer, ids, commit, row, save, wire, alias, events, waiting, replaceAccount: () => { raw = { SET: value }; },
+	// The lead's own item, replaced by one with the same value and no generation marker: its stamp no longer proves it.
+	return { answer, ids, commit, row, save, wire, alias, events, waiting, replaceAccount: () => { items.set(ownAccount(), { SET: value }); },
 		restart: async () => { await restart(); await needsFeature.start!(); },
 		async putAway(owner: number, kind: "archive" | "delete", withdrawn: string) {
 			const mark = kind === "archive" ? { archivedAt: 1 } : { deleted: true };
@@ -112,8 +135,8 @@ async function setup({ read, commit, preview, restart }: Parameters<Parameters<t
 			assert(await askWakeupIn(tx, id, card, card.revision, true));
 			return card;
 		}),
-		frameRecords: { agents, library }, beforeVariableRead: (hook: () => Promise<void>) => { onRead = hook; },
-		changeValue: () => variablesFeature.handlers!["variables.set"]!({ agentId: lead, name: "SET", value: "fresh stand-in value" }, undefined as never),
+		frameRecords: { get agents() { return agents; }, library }, beforeVariableRead: (hook: () => Promise<void>) => { onRead = hook; },
+		changeValue: () => setValue("fresh stand-in value"),
 		saveSettings: (wakeup: Record<string, unknown>) => saveWakeup(settings, person, { wakeup }),
 		off: (id: string) => turnOffWakeup(settings, person, { id }),
 		propose: (target: string, callId: string, agent = lead) => commandCheckProposalRules.run(
