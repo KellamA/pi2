@@ -1413,14 +1413,31 @@ public struct EndpointModel: Codable, Equatable, Hashable, Sendable {
     /// Whether the person marked the model as able to see pictures.
     public var vision: Bool? = nil
 
-    /// What the engine's `endpoints.save` takes; fields that are not set are left out.
+    /// What the engine's `endpoints.save` takes; fields that are not set are left out, so the engine's default stays
+    /// theirs, and one said to be false is sent as false (#1735).
     public var payload: [String: Any] {
         var result: [String: Any] = ["id": id]
         if let name { result["name"] = name }
         if let contextWindow { result["contextWindow"] = contextWindow }
         if let reasoning { result["reasoning"] = reasoning }
-        if vision == true { result["vision"] = true }
+        if let vision { result["vision"] = vision }
         return result
+    }
+
+    /// The model with what the person changed of it in the endpoint editor; a field they left alone keeps its value,
+    /// unset included. Fails with what to put right when the context window typed is not one.
+    public func applying(_ edit: EndpointModelEdit) -> Result<EndpointModel, EndpointModelProblem> {
+        var model = self
+        if let typed = edit.contextWindow {
+            switch EndpointContextWindow.read(typed) {
+            case .blank: model.contextWindow = nil
+            case .tokens(let tokens): model.contextWindow = tokens
+            case .invalid(let why): return .failure(EndpointModelProblem(model: id, message: "\(id): \(why)"))
+            }
+        }
+        if let reasoning = edit.reasoning { model.reasoning = reasoning }
+        if let vision = edit.vision { model.vision = vision }
+        return .success(model)
     }
 
     public init(id: String, name: String? = nil, contextWindow: Int? = nil, reasoning: Bool? = nil, vision: Bool? = nil) {
@@ -1429,6 +1446,74 @@ public struct EndpointModel: Codable, Equatable, Hashable, Sendable {
         self.contextWindow = contextWindow
         self.reasoning = reasoning
         self.vision = vision
+    }
+}
+
+/// What the person changed of one of an endpoint's models in Settings' endpoint editor (#1735), kept by the model's id
+/// while the editor is open, through its being unticked and ticked again and the server's list being fetched again.
+/// A field left nil was not touched: the value saved before stays, or the engine's default where none was.
+public struct EndpointModelEdit: Equatable, Sendable {
+    /// The context window as typed, in tokens; blank for the engine's default.
+    public var contextWindow: String?
+    /// Whether the model thinks before answering, and so takes the thinking choices.
+    public var reasoning: Bool?
+    /// Whether the model takes pictures, and so is sent the ones attached and computer use's screenshots.
+    public var vision: Bool?
+
+    public init(contextWindow: String? = nil, reasoning: Bool? = nil, vision: Bool? = nil) {
+        self.contextWindow = contextWindow
+        self.reasoning = reasoning
+        self.vision = vision
+    }
+
+    /// The models an endpoint is saved with: those with the ids given, in that order, each as it was saved before (what
+    /// the server or the person said of it, its name and context window among them) or new, with the person's edits.
+    /// Fails at the first whose edit cannot be saved.
+    public static func models(_ ids: [String], saved: [EndpointModel], edits: [String: EndpointModelEdit]) -> Result<[EndpointModel], EndpointModelProblem> {
+        var models: [EndpointModel] = []
+        for id in ids {
+            let model = saved.first { $0.id == id } ?? EndpointModel(id: id)
+            switch model.applying(edits[id] ?? EndpointModelEdit()) {
+            case .success(let edited): models.append(edited)
+            case .failure(let problem): return .failure(problem)
+            }
+        }
+        return .success(models)
+    }
+}
+
+public struct EndpointModelProblem: LocalizedError, Equatable, Sendable {
+    public let model: String
+    public let message: String
+    public var errorDescription: String? { message }
+}
+
+/// An endpoint model's context window as the person types it in the endpoint editor.
+public enum EndpointContextWindow {
+    /// From 1 token, as for a model added by hand by its ID (`providers.addModel`), up to the largest whole number the
+    /// engine's JSON reads exactly. A number outside it is refused, never cut to fit.
+    public static let range: ClosedRange<Int> = 1...9_007_199_254_740_991
+
+    public enum Reading: Equatable, Sendable {
+        /// Nothing typed: the engine's default.
+        case blank
+        case tokens(Int)
+        /// Not a context window, and why, as the person reads it.
+        case invalid(String)
+    }
+
+    /// Reads what was typed. Commas, spaces and underscores between digits are taken as grouping, as in 131,072.
+    public static func read(_ text: String) -> Reading {
+        let digits = String(text.filter { !$0.isWhitespace && $0 != "," && $0 != "_" })
+        if digits.isEmpty { return .blank }
+        guard digits.allSatisfy({ ("0"..."9").contains($0) }) else {
+            return .invalid("the context window is a whole number of tokens, such as 32768, or blank for the default.")
+        }
+        guard let tokens = Int(digits), tokens <= range.upperBound else {
+            return .invalid("the context window can be at most 9,007,199,254,740,991 tokens.")
+        }
+        guard tokens >= range.lowerBound else { return .invalid("the context window must be at least 1 token.") }
+        return .tokens(tokens)
     }
 }
 
