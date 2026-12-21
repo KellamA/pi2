@@ -18,7 +18,7 @@ import { agents, chatOf, library, versions } from "./indexes.ts";
 import { storedNeeds } from "./needs.ts";
 import { FIRST_BYTES, FIRST_COUNT, ItemJSON, OLDER_BYTES, olderPart, partStart } from "./opening.ts";
 import { preparePlan } from "./plan.ts";
-import type { Providers } from "./providers.ts";
+import { LOCAL_PROVIDER, type Providers } from "./providers.ts";
 import { type Params, repeated, text } from "./requests.ts";
 import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
@@ -80,10 +80,13 @@ function contextOf(view: ConversationView, model: ModelRef | undefined) {
 function failureDetail(failure: { reason: string; detail?: string }, model: ModelRef | undefined): string | null {
 	const provider = model === undefined ? undefined : providers.models.getProvider(model.provider);
 	if (failure.reason === "no_model" && model !== undefined) {
+		// A model that ran on this Mac is held when it is not there now, never swapped for another (#1736, `missingLocal`).
 		const what =
-			provider === undefined
-				? `${model.modelId}'s provider, ${model.provider}, is no longer connected.`
-				: `${provider.name} has no model ${model.modelId} now. A model added by hand and then removed, or one a provider no longer lists, cannot be used.`;
+			model.provider === LOCAL_PROVIDER
+				? `${model.modelId} ran on this Mac, and is not set up here now. pi² has not sent this to any other model.`
+				: provider === undefined
+					? `${model.modelId}'s provider, ${model.provider}, is no longer connected.`
+					: `${provider.name} has no model ${model.modelId} now. A model added by hand and then removed, or one a provider no longer lists, cannot be used.`;
 		return `${what} Choose another model from the toolbar, then press Continue.`;
 	}
 	if (failure.reason === "model_error" && model !== undefined && providers.isAddedByHand(model.provider, model.modelId)) {

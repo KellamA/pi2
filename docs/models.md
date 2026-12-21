@@ -52,6 +52,8 @@ A new agent has no model of its own until you choose one in its settings: it sho
 
 If the chosen model is switched off or its provider signed out, agents start on the model used last (else the demo model) until it is back, and Settings says so.
 
+A model that ran **On this Mac** is the exception (#1736). If it is no longer set up there, pi² does not put another model in its place, since you may have chosen it so that nothing leaves the Mac. That holds wherever it was chosen: the default for agents, an agent's own model, the model used last in a conversation or a chat, a project's side chat, and the work of a schedule. A conversation on it stops before anything is sent, keeps what it already has, and says to choose another model. Choose one in Settings › General, in the agent's settings, in the conversation's toolbar or in the side chat's menu, then press Continue (in a side chat, ask again). A paired iPhone can choose the default for agents and the side chat's model. Nothing you chose is changed until you choose again.
+
 The orchestrator's model and thinking level are also in its project's bar, and on the project's Settings tab. Chat mode has its own default, in **Settings › Chat** ([chat.md](chat.md)).
 
 ## Without a model

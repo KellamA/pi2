@@ -58,7 +58,7 @@ import { CATCH_UP_ENTRY, orchestratorStanding, STATE_ENTRY, type Standing, state
 import { projectNotesFor } from "./projectnotes.ts";
 import { projectRulesSection } from "./projectrules.ts";
 import { allProjects, type Project, PROJECT_ARCHIVED, Projects, type ProjectsDoc, reloadProjects, type SideChatChosen, type SideChatModel, setSideChatModel, sideChatModelsOf } from "./projects.ts";
-import { defaultThinking } from "./providers.ts";
+import { defaultThinking, LOCAL_PROVIDER } from "./providers.ts";
 import { testSwitch } from "./testswitches.ts";
 import { reportAsRead } from "./reports.ts";
 import { deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
@@ -1000,6 +1000,9 @@ function nextOf(chosen: SideChatChosen | undefined, last: SideChatModel | undefi
 		if (tier === undefined) continue;
 		if (isOffered(tier.model)) return { next: { model: { ...tier.model }, thinkingLevel: thinking(tier.model, tier.thinkingLevel) }, from, gone };
 		gone ??= { ...tier.model };
+		// A model that ran on this Mac and is not there now is held, not passed by for a later tier's (#1736,
+		// `missingLocal` in defaultmodel.ts): the question ends unanswered, asking for another model, until one is chosen.
+		if (tier.model.provider === LOCAL_PROVIDER) break;
 	}
 	return { next: { model: { ...NO_MODEL }, thinkingLevel: null }, from: "none", gone };
 }

@@ -1393,6 +1393,29 @@ try {
 	assert.deepEqual(c.state(anew.id)!.sideChatModel, { from: "project", gone: null, next: { ...demoText, thinkingLevel: null } }, "another project's own choice is untouched");
 	step("a side chat's model is the project's: its next side chat has it, a project with none starts from the last picked, a model is found by provider and id, and one removed is passed by and said");
 
+	// ---- A model that ran on this Mac, no longer there (#1736): held, not passed by for the orchestrator's
+
+	// Set up with no engine to run it, as local-models.json said before the local runtime was retired: the `local` provider
+	// lists it, so it can be picked. Nothing is sent to it.
+	const localModels = join(home, "local-models.json");
+	const pack = { provider: "local", modelId: "pack-1736" };
+	writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack of #1736", pack: "pack-1736", path: join(home, "no-such-pack") }] }));
+	await c.call("conversation.configure", { id: ns, model: pack });
+	await c.until("the pack picked", () => c.state(ns)?.sideChatModel?.from === "project" && c.state(ns)?.sideChatModel?.next?.provider === "local");
+	rmSync(localModels);
+	const [answersBefore, requestsBefore, outboundBefore] = [c.items(ns, "assistant").length, failingRequests, proxied.length];
+	await c.call("submit", { id: ns, text: "Only on this Mac." });
+	const heldLocal = await c.until("held, not answered", () => c.items(ns, "user").some((item) => item.text === "Only on this Mac.") && c.state(ns)?.busy === false && c.state(ns)?.failure?.reason === "no_model" && c.state(ns));
+	assert.deepEqual(heldLocal.sideChatModel, { from: "none", gone: pack, next: null }, "the orchestrator's model, offered, is not taken in its place");
+	assert.equal(heldLocal.failure.detail, "No model is available for the side chat: sign in to its provider again in Settings › Providers, or choose a model that is offered in the menu below, then ask again.");
+	assert.deepEqual([c.items(ns, "assistant").length, failingRequests, proxied.length], [answersBefore, requestsBefore, outboundBefore], "no answer, and no request to any provider");
+	assert.deepEqual(chosenFor(N)?.model, pack, "the choice is kept as it was");
+	// Another model chosen in the menu: the next question is answered on it.
+	await c.call("conversation.configure", { id: ns, model: demoText });
+	await c.answer(ns, "And on the model chosen now?");
+	assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text");
+	step("a side chat's model that ran on this Mac and is gone is held, the question ending with no request, until another is chosen");
+
 	// ---- A provider signed out, checked by the question itself; and not one model offered (#1347)
 
 	const GROQ_KEY = "gsk_test_not_a_real_key";
