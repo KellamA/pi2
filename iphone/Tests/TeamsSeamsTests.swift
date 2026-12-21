@@ -121,6 +121,259 @@ struct TeamsSeamsTests {
         #expect(LeadArchive.override(archive, archived: [], projects: [], agents: []) == nil)
     }
 
+    // MARK: - This connection's `teams` (38.3's prerequisite, #1405)
+
+    private static let shown = #"{"event":"teams","preview":true,"projects":{}}"#
+    /// The same event in other bytes: an equal arrival.
+    private static let shownAgain = #"{"event":"teams","projects":{},"preview":true}"#
+    private static let hidden = #"{"event":"teams","preview":false,"projects":{}}"#
+    /// A `teams` line that does not read: its `preview` is no Bool.
+    private static let invalid = #"{"event":"teams","preview":"yes","projects":{}}"#
+
+    private static func read(_ line: String) throws -> TeamsEvent {
+        try TeamWireAudience.device.decoder().decode(TeamsEvent.self, from: Data(line.utf8))
+    }
+
+    /// The real client on a live stand-in for the Mac's channel, line by line: nothing before the connection is ready,
+    /// each reading arrival held and counted (an equal one too), one that does not read, or a line that does not, clears
+    /// it, a line in pieces holds only once whole, and the kept `teams` stays through all of it.
+    @Test func thisConnectionHoldsOnlyWhatTheLiveConnectionSaid() throws {
+        let session = AppSession()
+        let engine = session.engine
+        let wire = TeamsLiveWire()
+        engine.connect(wire, live: true)
+        let shown = try Self.read(Self.shown), hidden = try Self.read(Self.hidden)
+
+        wire.play(Self.shown)
+        #expect(engine.teams == shown && engine.teamsThisConnection == nil && engine.teamsArrival == 1, "before ready")
+        wire.ready()
+        #expect(engine.status == .connected && engine.teamsThisConnection == nil, "ready alone says nothing of teams")
+        wire.play(Self.shown)
+        #expect(engine.teamsThisConnection == shown && engine.teamsArrival == 2)
+        wire.play(Self.shownAgain)
+        #expect(engine.teamsThisConnection == shown && engine.teamsArrival == 3, "an equal arrival counts")
+
+        wire.play(Self.invalid)
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown && engine.teamsArrival == 3, "an invalid one clears")
+        #expect(engine.lastError != nil)
+        wire.play(Self.shown)
+        #expect(engine.teamsThisConnection == shown && engine.teamsArrival == 4)
+        wire.play(#"{"event":"teams","preview":true"#)
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown && engine.teamsArrival == 4, "a malformed line clears")
+        wire.play(#"{"event":7}"#)
+        #expect(engine.teamsThisConnection == nil)
+        wire.play(Self.hidden)
+        #expect(engine.teamsThisConnection == hidden && engine.teamsArrival == 5)
+
+        let (head, tail) = (String(Self.shown.prefix(20)), String(Self.shown.dropFirst(20)))
+        wire.piece(head)
+        #expect(engine.teamsThisConnection == hidden && engine.teamsArrival == 5, "a line in pieces is no line yet")
+        wire.piece(tail + "\n")
+        #expect(engine.teamsThisConnection == shown && engine.teamsArrival == 6)
+
+        // Another event between leaves it as it was.
+        wire.play(#"{"event":"wakes","items":[],"held":[]}"#)
+        #expect(engine.teamsThisConnection == shown && engine.teamsArrival == 6)
+        // So does a malformed event of another kind the client knows: its envelope reads, and it is no `teams` line.
+        wire.play(#"{"event":"wakes","items":"none"}"#)
+        #expect(engine.teamsThisConnection == shown && engine.teams == shown && engine.teamsArrival == 6)
+    }
+
+    /// Replaced, closed, failed and connected again: each clears it at once, nothing the transport before says afterwards is
+    /// read, a line cut by the replacement is no line on the next, and the next holds only once ready and told.
+    @Test func thisConnectionGoesWithItsConnection() throws {
+        let session = AppSession()
+        let engine = session.engine
+        let first = TeamsLiveWire()
+        engine.connect(first, live: true)
+        first.ready()
+        first.play(Self.shown)
+        let shown = try Self.read(Self.shown), hidden = try Self.read(Self.hidden)
+        #expect(engine.teamsThisConnection == shown)
+
+        // Replaced with half a line on its way: the rest, on the next connection, does not join it.
+        first.piece(String(Self.hidden.prefix(25)))
+        let second = TeamsLiveWire()
+        engine.connect(second, live: true)
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown, "replaced: cleared at once")
+        first.play(Self.shown)
+        #expect(engine.teamsThisConnection == nil && engine.teamsArrival == 1, "a stale line of the transport before")
+        second.ready()
+        second.piece(String(Self.hidden.dropFirst(25)) + "\n")
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown && engine.teamsArrival == 1, "no line is joined across")
+        second.play(Self.hidden)
+        #expect(engine.teamsThisConnection == hidden && engine.teamsArrival == 2)
+
+        // Closed: cleared; the client lets it go; a line after that is not read.
+        second.close()
+        #expect(engine.teamsThisConnection == nil && engine.teams == hidden && engine.transport == nil && engine.status == .restarting)
+        second.play(Self.shown)
+        #expect(engine.teamsThisConnection == nil && engine.teams == hidden && engine.teamsArrival == 2)
+
+        // Connected again: nothing until ready and told; failed: cleared.
+        let third = TeamsLiveWire()
+        engine.connect(third, live: true)
+        third.play(Self.shown)
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown && engine.teamsArrival == 3)
+        third.ready()
+        third.play(Self.shown)
+        #expect(engine.teamsThisConnection == shown && engine.teamsArrival == 4)
+        third.fail()
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown && engine.transport == nil)
+        third.play(Self.hidden)
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown && engine.teamsArrival == 4)
+
+        // Retried: a resumed channel (`cut`) keeps the session, and what it said of teams.
+        let fourth = TeamsLiveWire()
+        engine.connect(fourth, live: true)
+        fourth.ready()
+        fourth.play(Self.hidden)
+        fourth.cut()
+        #expect(engine.teamsThisConnection == hidden && engine.status == .connected)
+    }
+
+    /// What the phone kept, the demo, a debug build's replay and the locked stand-in, each started as `AppSession.start`
+    /// starts it, and a stand-in connected as the app connects every transport but the Mac's channel (not live): each
+    /// `teams` it plays is read, kept and counted, and never this connection's, ready or not, after a live one, before one,
+    /// or arriving after it was replaced by one.
+    @Test func keptDemoAndReplayedTeamsAreNeverThisConnections() async throws {
+        let shown = try Self.read(Self.shown), hidden = try Self.read(Self.hidden)
+        var cache = StateCache()
+        let kept = cache.take(Data(Self.hidden.utf8), at: Date())
+        #expect(kept, "the ordinary teams cache keeps the line")
+
+        let session = AppSession()
+        let engine = session.engine
+        let live = TeamsLiveWire()
+        engine.connect(live, live: true)
+        live.ready()
+        live.play(Self.shown)
+        #expect(engine.teamsThisConnection == shown && engine.teamsArrival == 1)
+
+        // The Mac out of reach: the kept copy, ready at once, then its lines.
+        session.start(CachedTransport(cache), as: .outOfReach(lastSeen: nil))
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown, "cleared as the kept copy comes in")
+        #expect(await Wait.until { engine.teams == hidden })
+        #expect(engine.status == .connected && engine.teamsThisConnection == nil && engine.teamsArrival == 2)
+
+        // A transport that is not live, then the live channel in its place: a line the one before plays after it was
+        // replaced is not read.
+        let late = TeamsLiveWire()
+        session.start(late, as: .outOfReach(lastSeen: nil))
+        late.ready()
+        late.play(Self.hidden)
+        let back = TeamsLiveWire()
+        engine.connect(back, live: true)
+        late.play(Self.shown)
+        #expect(engine.teamsThisConnection == nil && engine.teams == hidden && engine.teamsArrival == 3)
+        back.ready()
+        back.play(Self.shown)
+        #expect(engine.teamsThisConnection == shown && engine.teamsArrival == 4)
+
+        // Locked: the stand-in clears it as it comes in, and closes.
+        session.start(LockedTransport(), as: .outOfReach(lastSeen: nil))
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown)
+        #expect(await Wait.until { engine.transport == nil })
+        #expect(engine.teamsThisConnection == nil && engine.teamsArrival == 4)
+
+        // The demo.
+        session.start(DemoTransport(recording: Self.hidden + "\n"), as: .demo)
+        #expect(engine.teamsThisConnection == nil)
+        #expect(await Wait.until { engine.teams == hidden })
+        #expect(engine.status == .connected && engine.teamsThisConnection == nil && engine.teamsArrival == 5)
+
+        #if DEBUG
+        // A debug build's replay, which the bar may say is connected.
+        session.start(ReplayTransport(recording: Self.shown + "\n"), as: .connected(.home))
+        #expect(await Wait.until { engine.teams == shown })
+        #expect(engine.status == .connected && engine.teamsThisConnection == nil && engine.teamsArrival == 6)
+        #endif
+
+        // Any transport `AppSession.start` connects, the bar saying connected: not live until connected as live.
+        let unsaid = TeamsLiveWire()
+        session.start(unsaid, as: .connected(.home))
+        let before = engine.teamsArrival
+        unsaid.ready()
+        unsaid.play(Self.hidden)
+        unsaid.play(Self.hidden)
+        #expect(TeamsShown.reachesTheMac(session) && engine.teams == hidden && engine.teamsThisConnection == nil)
+        #expect(engine.teamsArrival == before + 2)
+    }
+
+    /// The app's own path, paired with a test Mac: `PhoneLink` connects the Mac's channel as live, so what the Mac says of
+    /// teams on it is this connection's, an equal event counted again. A lock lets it go at once; Face ID again connects
+    /// a new session, with nothing of the one before until the Mac says it anew; and the kept copy, once the Mac is out
+    /// of reach, plays the last kept `teams` into `teams` but never into this connection's.
+    @Test func onlyThePairedMacsChannelGivesThisConnection() async throws {
+        let phone = try await AppStartTests.pairedPhone()
+        defer { phone.stop() }
+        let engine = phone.session.engine
+        let shown = try Self.read(Self.shown), hidden = try Self.read(Self.hidden)
+        phone.link.didPair(phone.record)
+        #expect(await Wait.until { phone.link.steps.contains(.outboxSent) && engine.projects.count == 2 })
+        try #require(phone.link.carrier == .live && engine.status == .connected)
+        #expect(engine.teamsThisConnection == nil, "the greeting says nothing of teams")
+
+        phone.mac.sendEvent(Self.shown)
+        #expect(await Wait.until { engine.teamsThisConnection == shown })
+        let arrival = engine.teamsArrival
+        phone.mac.sendEvent(Self.shownAgain)
+        #expect(await Wait.until { engine.teamsArrival == arrival + 1 })
+        #expect(engine.teamsThisConnection == shown, "an equal event holds anew")
+        phone.mac.sendEvent(Self.invalid)
+        phone.mac.sendEvent(Self.hidden)
+        #expect(await Wait.until { engine.teamsThisConnection == hidden && engine.teamsArrival == arrival + 2 })
+
+        // Locked: the locked stand-in in its place at once.
+        phone.keyring.session.end(.lockButton)
+        #expect(await Wait.until { phone.link.carrier == .none })
+        #expect(engine.teamsThisConnection == nil && engine.teams == hidden)
+        #expect(await Wait.until { phone.mac.state.withLock { $0.sessionEnds } == 1 && engine.status != .connected })
+        #expect(engine.teamsThisConnection == nil)
+
+        // Face ID again: a new session on the channel, live, with nothing of this connection's until the Mac says it.
+        await phone.keyring.session.open()
+        #expect(await Wait.until { phone.mac.state.withLock { $0.attachedCount } == 2 })
+        #expect(await Wait.until { engine.status == .connected && phone.link.carrier == .live })
+        #expect(engine.teamsThisConnection == nil && engine.teams == hidden, "nothing of the session before")
+        phone.mac.sendEvent(Self.shown)
+        #expect(await Wait.until { engine.teamsThisConnection == shown })
+
+        // The Mac out of reach: the kept copy replays the kept `teams`, which is never this connection's.
+        let beforeKept = engine.teamsArrival
+        phone.mac.stop()
+        #expect(await Wait.until(90) { phone.link.carrier == .cached && engine.status == .connected })
+        #expect(await Wait.until { engine.teamsArrival > beforeKept }, "the kept copy's teams is read")
+        #expect(engine.teams == shown && engine.teamsThisConnection == nil)
+    }
+
+    /// `PhoneLink`'s other live start (`clientLost`): the Mac cannot resume the session, so the channel's transport lets the
+    /// client go while the link stays on the channel, and the link connects the client to the next transport, live, a new
+    /// session at the engine. Nothing of the session before is this connection's until the Mac says it on the new one.
+    @Test func aSessionTheMacCannotResumeIsLiveOnceTheMacSaysItAgain() async throws {
+        let phone = try await AppStartTests.pairedPhone()
+        defer { phone.stop() }
+        let engine = phone.session.engine
+        let shown = try Self.read(Self.shown)
+        phone.link.didPair(phone.record)
+        #expect(await Wait.until { phone.link.steps.contains(.outboxSent) && engine.projects.count == 2 })
+        try #require(phone.link.carrier == .live && engine.status == .connected)
+        phone.mac.sendEvent(Self.shown)
+        #expect(await Wait.until { engine.teamsThisConnection == shown })
+        let first = try #require(engine.transport)
+        let firstSession = phone.mac.state.withLock { $0.current }
+
+        phone.mac.rules.withLock { $0.resumes = false }
+        phone.mac.dropChannels()
+        // The carrier never leaves the channel, so `follow` starts nothing: the next transport is `clientLost`'s.
+        #expect(await Wait.until { engine.transport != nil && engine.transport !== first && engine.status == .connected })
+        #expect(phone.link.carrier == .live)
+        #expect(phone.mac.state.withLock { $0.current } != firstSession, "a new session, not a resumed one")
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown, "nothing of the session before")
+        phone.mac.sendEvent(Self.shown)
+        #expect(await Wait.until { engine.teamsThisConnection == shown }, "the next transport is connected as live")
+    }
+
     private func pixels(_ view: some View, in session: AppSession) -> Data? {
         let renderer = ImageRenderer(content: view.environment(session).environment(\.placement, .inline))
         renderer.proposedSize = ProposedViewSize(width: 320, height: nil)
@@ -140,4 +393,22 @@ private final class SeamsTransport: EngineTransport {
     func send(_ data: Data) { sent.append(data) }
     func cancel() { handler = nil }
     func emit(_ line: String) { handler?(.received(Data((line + "\n").utf8))) }
+}
+
+/// A stand-in for the Mac's channel that does each thing only when the test says, in its order. It keeps its handler when
+/// cancelled, so that a line it plays after it was replaced reaches the client, as a late one could.
+@MainActor
+private final class TeamsLiveWire: EngineTransport {
+    private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+
+    func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) { self.handler = handler }
+    func send(_ data: Data) {}
+    func cancel() {}
+
+    func ready() { handler?(.ready) }
+    func play(_ line: String) { piece(line + "\n") }
+    func piece(_ text: String) { handler?(.received(Data(text.utf8))) }
+    func close() { handler?(.closed("The channel closed.")) }
+    func fail() { handler?(.failed("The channel failed.")) }
+    func cut() { handler?(.cut([])) }
 }

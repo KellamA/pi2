@@ -4,18 +4,23 @@
 // same names refused; a change starts the server again without cutting off a call running on it (#138); removing the
 // server removes its values. The stand-in server reports the environment it was started with, through a tool and in a
 // file it writes as it starts, and has a tool that answers only once a file is there.
+//
+// Each stand-in keeps a connection to this test, on a socket in the test's own folder, for as long as it runs: the test
+// tells it has ended when that closes, however it ended, and asks it to end on it. A stand-in ends by itself when its
+// input closes, a held call or not, when asked, and when the test is gone; the test never signals one (#1749).
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { KeychainObjects } from "../src/credentials.ts";
 import { McpServers, serverVariablesAccount } from "../src/mcp.ts";
 import { socketPathFor } from "../src/socket.ts";
 import { refusal, VariableValues } from "../src/variables.ts";
-import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
+import { EngineClient, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -31,14 +36,66 @@ const startsFile = join(scratch, "starts");
 function step(name: string): void {
 	console.log(`ok  ${name}`);
 }
-const alive = (pid: number): boolean => {
+
+/** One of this run's stand-ins, by the connection it keeps to the test while it runs; `bye` is how it said it ended. */
+type StandIn = { name: string; pid: number; socket: Socket; closed: boolean; pongs: number; bye?: string };
+const standIns = new Map<number, StandIn>();
+let tearingDown = false;
+// In the test's own folder (mkdtemp's, which only this user can enter), so that only this run's stand-ins reach it.
+const control = createServer((socket) => {
+	let standIn: StandIn | undefined;
+	let buffer = "";
+	socket.setEncoding("utf8");
+	socket.on("error", () => {});
+	socket.on("close", () => {
+		if (standIn !== undefined) standIn.closed = true;
+	});
+	socket.on("data", (chunk: string) => {
+		buffer += chunk;
+		const lines = buffer.split("\n");
+		buffer = lines.pop()!;
+		for (const line of lines) {
+			if (standIn === undefined) {
+				const [word, name, pid] = line.split(" ");
+				if (word !== "hello" || name === undefined || !/^[1-9][0-9]*$/.test(pid ?? "")) return void socket.destroy();
+				standIn = { name, pid: Number(pid), socket, closed: false, pongs: 0 };
+				standIns.set(standIn.pid, standIn);
+				// It writes nothing and reads no input until welcomed, so every start the test reads is of one it knows.
+				socket.write(tearingDown ? "stop\n" : "welcome\n");
+			} else if (line === "pong") standIn.pongs++;
+			else if (line.startsWith("bye ")) standIn.bye = line.slice(4);
+		}
+	});
+});
+await new Promise<void>((resolve, reject) => control.once("error", reject).listen(join(scratch, "ctl"), resolve));
+/** Whether the stand-in `pid` has ended: its connection to the test is closed. */
+const gone = (pid: number): boolean => standIns.get(pid)?.closed === true;
+/** Whether the stand-in `pid` is running now: it answers on its connection. */
+async function answers(pid: number): Promise<boolean> {
+	const standIn = standIns.get(pid);
+	if (standIn === undefined || standIn.closed) return false;
+	const before = standIn.pongs;
+	standIn.socket.write("ping\n");
+	return (await until(`stand-in ${pid} to answer`, () => standIn.pongs > before || (standIn.closed && "ended"))) === true;
+}
+/**
+ * Asks every stand-in of this run's that is still running to end, and waits until each has. One that does not is named
+ * and left, never signalled; the test then fails. Closing the connections then ends any that started meanwhile.
+ */
+async function standDown(): Promise<void> {
+	tearingDown = true;
+	const left = [...standIns.values()].filter((standIn) => !standIn.closed);
+	for (const standIn of left) standIn.socket.write("stop\n");
 	try {
-		process.kill(pid, 0);
-		return true;
+		await until("this run's stand-ins to end as asked", () => left.every((standIn) => standIn.closed));
 	} catch {
-		return false;
+		const names = left.filter((standIn) => !standIn.closed).map((standIn) => `${standIn.name} (${standIn.pid})`);
+		console.error(`Stand-ins that did not end when asked, left running: ${names.join(", ")}`);
+		process.exitCode = 1;
 	}
-};
+	control.close();
+	for (const standIn of standIns.values()) standIn.socket.destroy();
+}
 function starts(name: string): { name: string; pid: number }[] {
 	const lines = existsSync(startsFile) ? readFileSync(startsFile, "utf8").split("\n").filter((line) => line !== "") : [];
 	return lines.map((line) => line.split(" ")).map(([server, pid]) => ({ name: server!, pid: Number(pid) })).filter((start) => start.name === name);
@@ -52,17 +109,44 @@ const holding = (folder: string, text: string): string[] =>
 		.filter((entry) => entry.isFile() && readFileSync(join(entry.parentPath, entry.name)).includes(text))
 		.map((entry) => join(entry.parentPath, entry.name));
 
-// `node server.mjs <name> <starts file> <scratch>`: writes its environment to env-<pid>.json, then says it started;
-// answers `env` with its environment, and `hold` once the file named in its arguments is there (saying first, in the
-// file `held`, that it holds).
+// `node server.mjs <name> <starts file> <scratch>`: says hello to the test on its socket and, welcomed, writes its
+// environment to env-<pid>.json, then says it started; answers `env` with its environment, and `hold` once the file
+// named in its arguments is there (saying first, in the file `held`, that it holds). It ends, saying why and how many
+// calls it held, when its input closes, when the test asks, and at once when the test's connection closes.
 const serverPath = join(scratch, "server.mjs");
 writeFileSync(
 	serverPath,
 	`
 import { appendFileSync, existsSync, renameSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 const [name, startsFile, folder] = process.argv.slice(2);
+const holding = new Set();
+const control = connect(join(folder, "ctl"));
+control.setEncoding("utf8");
+control.on("error", () => {});
+control.on("close", () => process.exit(0));
+let ending = false;
+// Exiting stops every held call's timer with it, which would otherwise keep the process running.
+const end = (why) => {
+	if (ending) return;
+	ending = true;
+	control.write("bye " + why + ", holding " + holding.size + "\\n", () => process.exit(0));
+};
+let buffer = "";
+control.on("data", (chunk) => {
+	buffer += chunk;
+	const lines = buffer.split("\\n");
+	buffer = lines.pop();
+	for (const line of lines) {
+		if (line === "welcome") start();
+		else if (line === "ping") control.write("pong\\n");
+		else if (line === "stop") end("asked to stop");
+	}
+});
+control.write("hello " + name + " " + process.pid + "\\n");
+function start() {
 const envFile = join(folder, "env-" + process.pid + ".json");
 writeFileSync(envFile + ".part", JSON.stringify(process.env));
 renameSync(envFile + ".part", envFile);
@@ -70,7 +154,7 @@ appendFileSync(startsFile, name + " " + process.pid + "\\n");
 const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
 const text = (id, value) => reply(id, { content: [{ type: "text", text: value }] });
 const schema = { type: "object", properties: { gate: { type: "string" }, held: { type: "string" } } };
-createInterface({ input: process.stdin }).on("line", (line) => {
+createInterface({ input: process.stdin }).on("close", () => end("input closed")).on("line", (line) => {
 	const message = JSON.parse(line);
 	if (message.method === "initialize") reply(message.id, { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name, version: "1" } });
 	else if (message.method === "tools/list") reply(message.id, { tools: [
@@ -83,16 +167,40 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		const wait = setInterval(() => {
 			if (!existsSync(message.params.arguments.gate)) return;
 			clearInterval(wait);
+			holding.delete(wait);
 			text(message.id, "held by " + process.pid);
 		}, 25);
+		holding.add(wait);
 	}
 	else if (message.id !== undefined) reply(message.id, {});
 });
+}
 `,
 );
 const serverConfig = (id: string, name: string) => ({ id, name, transport: "stdio", command: process.execPath, args: [serverPath, id, startsFile, scratch], enabled: true });
 
 try {
+	// ---- The stand-ins themselves: one holding a call ends by itself when its input closes, and when this test asks
+	// with its input still open, rather than being kept running by the held call's timer (#1749)
+
+	for (const [how, why] of [["input", "input closed"], ["asked", "asked to stop"]] as const) {
+		const call = { held: join(scratch, `held-${how}`), gate: join(scratch, `gate-${how}`) };
+		const probe = spawn(process.execPath, [serverPath, `probe-${how}`, startsFile, scratch], { stdio: ["pipe", "ignore", "inherit"], env: {} });
+		probe.stdin!.on("error", () => {});
+		probe.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "hold", arguments: call } })}\n`);
+		await until(`stand-in probe-${how} to hold the call`, () => existsSync(call.held) && readFileSync(call.held, "utf8") !== "");
+		const pid = probe.pid!;
+		assert.ok(await answers(pid), "the stand-in runs while it holds the call");
+		if (how === "input") probe.stdin!.end();
+		else standIns.get(pid)!.socket.write("stop\n");
+		await until(`stand-in probe-${how} to end`, () => !running(probe) && gone(pid));
+		assert.deepEqual([probe.exitCode, probe.signalCode], [0, null], "it ended by itself, not by a signal");
+		assert.equal(standIns.get(pid)!.bye, `${why}, holding 1`, "with the call still held");
+		assert.ok(!existsSync(call.gate));
+		probe.stdin!.destroy();
+	}
+	step("a stand-in holding a call ends by itself when its input closes, and when the test asks");
+
 	// ---- In the engine's own process, calling the tools as a conversation would
 
 	{
@@ -133,10 +241,10 @@ try {
 			assert.notEqual(now.pid, first!.pid, "setting a variable starts the server again");
 			assert.equal(now.env.SERVER_TOKEN, TOKEN, "and the new copy gets it");
 			assert.equal(envOf(now.pid).SERVER_TOKEN, TOKEN, "from the moment it starts");
-			assert.ok(alive(first!.pid), "the copy the call is running on is left running");
+			assert.ok(await answers(first!.pid), "the copy the call is running on is left running");
 			writeFileSync(call.gate, "");
 			assert.equal(await held, `held by ${first!.pid}`, "and the call finishes there");
-			await until("the replaced copy to stop once its call is done", () => !alive(first!.pid));
+			await until("the replaced copy to stop once its call is done", () => gone(first!.pid));
 			step("setting a server's variable starts it again with it, without cutting off a call running on it");
 
 			assert.deepEqual(server("tok").variables, [{ name: "SERVER_TOKEN", set: true }], "the server's settings list the name, and that it has a value");
@@ -191,7 +299,7 @@ try {
 			const last = (await seen()).pid;
 			await servers.remove("tok");
 			assert.equal(keychain(serverVariablesAccount("tok")).status, 44, "removing a server removes its values from the Keychain");
-			await until("the removed server to stop", () => !alive(last));
+			await until("the removed server to stop", () => gone(last));
 			step("removing a server removes its values from the Keychain");
 
 			// Added with its variables (#298): checked first, kept in the Keychain, and the server started once, with them.
@@ -263,8 +371,9 @@ try {
 	for (const engine of engines) await stop(engine);
 	const reached = socketPathFor(join(scratch, "home"));
 	if (reached !== join(scratch, "home", "engine.sock")) rmSync(join(reached, ".."), { force: true });
+	// Every stand-in this run started, held calls and failed checks too, asked to end, never signalled.
+	await standDown();
 	for (const name of ["tok", "e"]) {
-		for (const { pid } of starts(name)) if (alive(pid) && spawnSync("/bin/ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout.includes(serverPath)) process.kill(pid, "SIGKILL");
 		// Whatever was left in this run's Keychain service, should a check have failed before it was removed.
 		const account = serverVariablesAccount(name);
 		spawnSync("/usr/bin/security", ["delete-generic-password", "-s", SERVICE, "-a", account]);
