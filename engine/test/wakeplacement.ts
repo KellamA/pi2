@@ -448,7 +448,11 @@ await fixture(async (store) => {
 	assert.deepEqual(f.logs, [`woke conversation ${f.current} for wake-up “Check”`], "only one wake placement was logged");
 }, "fired check held after completion");
 
-let scheduleClock = Date.now();
+// Each schedule fixture starts two days after the last, at local noon. A Run Now confirms the project's spend for the
+// Mac's local day (projects.md 8.3), and a fixture moves its clock minutes on before giving what it confirmed: from a
+// start read off the wall clock that could cross midnight, a new decision (#1704). Whole days of milliseconds keep the
+// start within an hour of noon across a change of the clock; "manual schedule receipt across midnight" crosses on purpose.
+let scheduleClock = new Date().setHours(12, 0, 0, 0);
 async function scheduled(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], gated = true) {
 	const f = await placement(store, true, scheduleClock += 2 * 86_400_000);
 	const { read, commit } = store;
@@ -983,6 +987,38 @@ await fixture(async (store) => {
 		assert.equal(Object.keys((await read().snapshot(Library, context))!.conversations).length, 4);
 	} finally { clearTimeout(scheduleTimer); f.unwire(); setAgents({}); setSchedules({}); }
 }, "manual schedule receipt and clock");
+
+// The control for the noon above: a receipt for one day's spend, given after the Mac's midnight, is held as a new day's.
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	const { commit } = store;
+	const midnight = new Date(Date.now()).setHours(24, 0, 0, 0);
+	const paused = (on: boolean) => commit(async (tx) => {
+		const row = (await tx.doc(Teams)).projects[projectId]!.teams[team]!;
+		if (on) row.paused = { at: Date.now(), by: "person" }; else delete row.paused;
+	});
+	try {
+		const schedule = await f.put({ nextRunAt: midnight + 3_600_000 });
+		await commit(async (tx) => {
+			(await tx.doc(Library)).conversations[f.current]!.ownModel = true;
+			(await tx.doc(AgentDoc, chat(f.current))).model = { provider: "demo", modelId: "demo-1" };
+		});
+		await f.sync();
+		f.setClock(midnight - 60_000);
+		let reading!: LimitReading;
+		await assert.rejects(runScheduleNow({ id: schedule.id }, person), (error) => { reading = limitOf(error); return true; });
+		assert.equal(reading.resetsAt, midnight, "the reading is for the day before midnight");
+		await paused(true);
+		assert.deepEqual(await runScheduleNow({ id: schedule.id, confirmLimit: reading.id }, person), { conversationId: f.current });
+		const key = (await f.reservations())!.runs[schedule.id]!.key;
+		await f.held(f.current, "paused", [key], "the confirmed run waits for its team");
+		f.setClock(midnight + 60_000);
+		await paused(false);
+		await arrivedIn(f.current);
+		await f.held(f.current, "limit", [key], "a receipt for the day before midnight does not cover the day after");
+		assert.equal(await f.entry(f.current, key), undefined);
+	} finally { clearTimeout(scheduleTimer); f.unwire(); setAgents({}); setSchedules({}); }
+}, "manual schedule receipt across midnight");
 
 const queuedWakeGate: NonNullable<HarnessSettings["checkQueuedInput"]> = (tx, id, origin) =>
 	origin !== undefined && "wakes" in origin ? checkQueuedWakeInput(tx, Number(id), origin, [leadSubmitGate])

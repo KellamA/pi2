@@ -1695,7 +1695,17 @@ function projectNeedItems(framing?: AskedInBy, doc = current, inbox = wired?.inb
 	const stored: NeedItem[] = builtInNeeds(doc).map((need) => {
 		const { id, projectId, conversationId, callId: _, createdAt, ...rest } = need;
 		// Earlier confirmations are private to the card handler; only the reading now asking is on the wire.
-		if (rest.kind === "limit") delete rest.confirmed;
+		if (rest.kind === "limit") {
+			delete rest.confirmed;
+			// A flat assignment's repository (`gh:owner/name`, #1694) is the card's proof for Start Anyway, kept in the store:
+			// once the project lists another, it would name a stale one. No team's card holds a `gh:` list (teamworkassign.ts),
+			// so a team's `pi2:t-…` and a project's own `pi2:…` are sent as before. A copy: the stored start is left whole.
+			const held: unknown = rest.start;
+			if (isObject(held) && typeof held.list === "string" && held.list.startsWith("gh:")) {
+				const { list: _list, ...start } = held;
+				rest.start = start as Start;
+			}
+		}
 		const frame = base(id, conversationId, projectId, false, createdAt);
 		// A limit on a team's own list is a device's to see only in its own stored project (`deviceSeesNeedIn`). A damaged card
 		// with none borrows no conversation's project, so the projection and the pushes leave out what claim answers as gone.
@@ -1705,7 +1715,10 @@ function projectNeedItems(framing?: AskedInBy, doc = current, inbox = wired?.inb
 	return [...waiting, ...stored].sort(oldestFirst);
 }
 
-/** Registered cards' human projection, oldest first. Not routed to any client or push yet. */
+/**
+ * Registered cards' human projection, oldest first. Not routed to any client or push yet. A card whose projector throws
+ * (its kind refusing what is stored of it) is left out alone, never shown in part: the others are listed as they are.
+ */
 export function registeredNeedItems(): RegisteredNeedItem[] {
 	return projectRegisteredNeedItems();
 }
@@ -1741,7 +1754,9 @@ function projectedCard({ need, frame, definition }: FramedCard): RegisteredNeedI
 }
 
 function projectRegisteredNeedItems(framing?: AskedInBy, doc = current, records?: FrameRecords): RegisteredNeedItem[] {
-	return framedCards(framing, doc, records).map(projectedCard).sort(oldestFirst);
+	// One damaged card fails its own projection only, as in the person's list: the built-ins framed beside it and every
+	// other card stand. What cannot be read of the store itself still fails the read (`framedRead`).
+	return framedCards(framing, doc, records).map(projectedSafely).filter((card) => card !== undefined).sort(oldestFirst);
 }
 
 /** One commit's read: the one `pi2.needs` everything is projected from, the built-ins framed, and what frames the rest. */
@@ -2040,13 +2055,17 @@ const UNREADABLE_CARDS = "The cards waiting for you cannot be read.";
 
 /**
  * Whether a record of the nine person-only kinds has ids that name it alone (P5g-1g): stored under its own card id, of
- * a conversation by a positive safe integer, so that no text or list (`"5"`, `[5]`) reads as conversation 5. The person's
- * list asks this before anything looks the record up, frames, projects or reads its revision; any other record is as
+ * a conversation by a positive safe integer, so that no text or list (`"5"`, `[5]`) reads as conversation 5, and with a
+ * time that is a finite number, as `waitingCard` takes for its answer and its owner's reads (#1678 N3), so none is framed
+ * or sorted by another. The person's list asks this before anything looks the record up, frames, projects or reads its
+ * revision; a record it refuses still names its ids for the ambiguity check (`cardRecordNames`). Any other record is as
  * it was.
  */
 function provedCardIds(key: string, need: Readonly<AnyStoredNeed>): boolean {
 	if (!PERSON_ONLY_KINDS.has(need.kind)) return true;
-	return isCardId(key) && need.id === key && Number.isSafeInteger(need.conversationId) && need.conversationId > 0;
+	const createdAt: unknown = need.createdAt;
+	return isCardId(key) && need.id === key && Number.isSafeInteger(need.conversationId) && need.conversationId > 0 &&
+		typeof createdAt === "number" && Number.isFinite(createdAt);
 }
 
 /** Whether a card names a project, and its conversation, by a positive safe integer, is recorded as of that same project. */

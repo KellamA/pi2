@@ -108,6 +108,19 @@ step("a phone removes any folder an agent may read, and adds only one the Mac of
 	assert.deepEqual(readFoldersAdded(["/k/sk-abc"], readFoldersAsStored(["/k/sk-abc"], ["/k/[hidden]"], mask)), [], "never taken for an addition");
 	assert.deepEqual(readFoldersAsStored(["/a"], ["/a", "/b", "/k/[hidden]"], mask), ["/a", "/b", "/k/[hidden]"], "anything else is as sent, to be checked as an addition");
 	assert.deepEqual(readFoldersAsStored([], [], mask), []);
+	// A folder stored as the very text another stored folder shows as (#1254): the phone was shown that text for both,
+	// so it stands for both, whichever is stored first, kept together and removed together.
+	assert.deepEqual(readFoldersAsStored(["/k/[hidden]", "/k/sk-abc"], ["/k/[hidden]"], mask), ["/k/[hidden]", "/k/sk-abc"], "the literal text stored first");
+	assert.deepEqual(readFoldersAsStored(["/k/sk-abc", "/k/[hidden]"], ["/k/[hidden]"], mask), ["/k/sk-abc", "/k/[hidden]"], "the literal text stored second");
+	assert.deepEqual(readFoldersAsStored(["/k/sk-abc", "/k/[hidden]", "/k/sk-def", "/a"], ["/a", "/k/[hidden]", "/k/[hidden]"], mask), ["/a", "/k/sk-abc", "/k/[hidden]", "/k/sk-def"], "with several masked, sent once or twice");
+	assert.deepEqual(readFoldersAsStored(["/k/sk-abc", "/k/[hidden]", "/k/sk-def", "/a"], ["/a"], mask), ["/a"], "all removed together when the text is left out");
+	for (const stored of [["/k/[hidden]", "/k/sk-abc"], ["/k/sk-abc", "/k/[hidden]"]]) {
+		assert.deepEqual(readFoldersAdded(stored, readFoldersAsStored(stored, ["/k/[hidden]"], mask)), [], "a no-op save adds nothing");
+		assert.deepEqual(readFoldersAdded(stored, readFoldersAsStored(stored, ["/k/[hidden]", "/b"], mask)), ["/b"], "only an unrelated folder is an addition");
+	}
+	// A stored folder sent back by its own unmasked text is that folder alone, as before.
+	assert.deepEqual(readFoldersAsStored(["/k/sk-abc", "/k/sk-def"], ["/k/sk-abc"], mask), ["/k/sk-abc"], "a raw path stands for itself");
+	assert.deepEqual(readFoldersAsStored(["/k/sk-abc"], ["/k/sk-abc", "/k/[hidden]"], mask), ["/k/sk-abc"], "raw and masked text for one folder");
 }
 step("a folder the phone was shown masked, sent back so, stands for the folder stored");
 

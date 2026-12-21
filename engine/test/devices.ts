@@ -10439,7 +10439,13 @@ try {
 			const clock = () => now;
 			const reader = "held-success";
 			const release = `${ghState}.release.success`;
-			writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "pr view 7 ", when: "before", name: "success" } }));
+			// Whole or not at all, as the stand-in's own withState writes it: gh reads the file without its lock (peek), and one
+			// truncated to be written again reads, in between, as empty JSON (#1708).
+			const putState = (text: string) => {
+				writeFileSync(`${ghState}.writing`, text);
+				renameSync(`${ghState}.writing`, ghState);
+			};
+			putState(JSON.stringify({ ...JSON.parse(unheld), block: { match: "pr view 7 ", when: "before", name: "success" } }));
 			githubReadCounted(reader, clock());
 			const read = githubShowFor(reader, async () => {
 				const { stdout } = await execFileAsync(ghShim, ["pr", "view", "7", "--repo", "example/widgets", "--json", "number"]);
@@ -10449,8 +10455,13 @@ try {
 				await until("the successful read held in gh", () => existsSync(`${ghState}.blocked.success`));
 				now += 4_500;
 			} finally {
-				writeFileSync(release, "");
-				writeFileSync(ghState, unheld);
+				// The unheld state in place before the release, so that the read let go finds it whole; and the release even if
+				// that write fails, for a gh left held would wait for good.
+				try {
+					putState(unheld);
+				} finally {
+					writeFileSync(release, "");
+				}
 			}
 			assert.deepEqual(await read, { pull: { number: 7 } });
 			for (let left = GITHUB_READS_PER_MINUTE - 3; left > 0; left--) githubReadCounted(reader, clock());
@@ -11564,13 +11575,21 @@ try {
 				rmSync(localModels);
 			}
 		});
+		// The gate holds this selection's own check by name, never the first check of any kind (#1706): a check a provider
+		// change begins (`providersChanged`, begun only after the `agentDefault` event a test waits for), or one dropped and
+		// asked again, can reach the gate after it is written and be held in this one's place, so that the choice runs unheld
+		// and is stored before `during` happens.
 		const heldChoice = async (selection: Record<string, unknown>, during: () => Promise<unknown>) => {
-			writeFileSync(offeredGate, "hold");
+			const check = `configure ${id} ${selection.model === undefined ? "thinking" : "model"}`;
+			writeFileSync(offeredGate, `hold ${check}`);
 			const requestId = "side-chat-held-choice";
 			const after = (sideRemote.sessionLines.get(session) ?? []).length;
 			sideRemote.socket.write(`${JSON.stringify({ session, message: { id: requestId, method: "conversation.configure", params: { id, ...selection } } })}\n`);
 			try {
-				await until("the selection's own catalog check is held", () => existsSync(`${offeredGate}.started`));
+				// Read once whole: the gate writes its name and line's end after it makes the file.
+				const held = await until("the selection's own catalog check is held", () => existsSync(`${offeredGate}.started`) &&
+					readFileSync(`${offeredGate}.started`, "utf8").endsWith("\n") && readFileSync(`${offeredGate}.started`, "utf8"));
+				assert.equal(held, `${check}\n`, "the gate holds this selection's own check");
 				await during();
 			} finally {
 				rmSync(offeredGate, { force: true });
@@ -11600,13 +11619,21 @@ try {
 		});
 		await checkSideChat("a device revoked during its own model check cannot store the choice", async () => {
 			await heldChoice({ thinkingLevel: null }, () => sideMac.call("devices.revoke", { device: phone2.id }));
-			// Revocation closes the session; the handler's failure is still logged.
+			// Revocation closes the session; the handler's failure, at the write's own check of the device, is still logged.
 			const logged = await until("the revoked choice finishes", () => onDisk((entry) => entry.device === phone2.id &&
-				entry.method === "conversation.configure" && entry.why === "No such device is paired with this Mac." &&
+				entry.method === "conversation.configure" && entry.outcome === "failed" && entry.why === "No such device is paired with this Mac." &&
 				entry.summary === "Changed settings for a conversation" && entry.labels === undefined));
 			assert.ok(logged);
 			assert.ok(onDisk((entry) => entry.device === phone2.id && entry.method === "conversation.configure" && entry.why === "No such device is paired with this Mac."));
 			assert.equal(sideMac.conversations.get(id)?.state.sideChatModel.next.thinkingLevel, "low");
+			// Nothing stored: the project's choice on disk is the Mac's, as it was before the phone's.
+			const read = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+			try {
+				const revision = read.prepare("SELECT r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1").get(JSON.stringify("pi2.projects"))!;
+				assert.deepEqual(JSON.parse(String(revision.content)).sideChatModels[fresh.id], { model: demo, thinkingLevel: "low" });
+			} finally {
+				read.close();
+			}
 		});
 	} finally {
 		sideMac.close();

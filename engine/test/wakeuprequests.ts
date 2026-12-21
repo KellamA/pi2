@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { AgentDoc, defineDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
@@ -314,8 +314,25 @@ const paused = "Resume this team first: it is paused.";
 const budget = "Today's budget of $0.00 is used up.";
 const past = (max: number) => `Past the project's limit: the project has spent $10.00 today, reaching its daily limit of $${max.toFixed(2)}. Work already running carries on.`;
 
-function runNowTest(name: string, check: (f: Awaited<ReturnType<typeof nowFixture>>) => Promise<void>) {
-	return test(name, () => withWakeStore(async (store) => { await check(await nowFixture(store)); }));
+/**
+ * Run Now confirms the project's spend for the Mac's local day (projects.md 8.3), so a reading and a run either side of
+ * midnight are two decisions. Each test runs on a clock that starts at tomorrow's local noon, always ahead of the wall
+ * clock, and moves with it, so its same-day checks never meet midnight by chance (#1704); `at` and `by` move it on purpose.
+ */
+function noonClock() {
+	const real = Date.now.bind(Date), noon = new Date(real());
+	noon.setDate(noon.getDate() + 1); noon.setHours(12, 0, 0, 0);
+	let offset = +noon - real();
+	const mocked = mock.method(Date, "now", () => real() + offset);
+	return { at: (time: number) => { offset = time - real(); }, by: (ms: number) => { offset += ms; }, restore: () => mocked.mock.restore() };
+}
+
+function runNowTest(name: string, check: (f: Awaited<ReturnType<typeof nowFixture>>, clock: ReturnType<typeof noonClock>) => Promise<void>) {
+	return test(name, async () => {
+		const clock = noonClock();
+		try { await withWakeStore(async (store) => { await check(await nowFixture(store), clock); }); }
+		finally { clock.restore(); }
+	});
 }
 
 let testKind = 0;
@@ -484,20 +501,19 @@ await runNowTest("Run Now fences stale revision and rechecks authority, identity
 	assert.deepEqual(await f.run({ confirmLimit: retry }), { ran: true, found: 0 });
 });
 
-await runNowTest("Run Now waits for its committed count and carries only confirmed readings", async (f) => {
+await runNowTest("Run Now waits for its committed count and carries only confirmed readings", async (f, clock) => {
 	await f.approve(); await f.spend(5);
 	const token = await f.limit(), release = deferred<void>();
 	const started = f.setResult(["first", "second", "third"], release.promise);
 	let settled = false;
-	const clock = Date.now;
-	Date.now = () => clock() + 90_000;
+	clock.by(90_000);
 	const done = f.run({ confirmLimit: token }).finally(() => { settled = true; });
 	try {
 		await Promise.race([started, done.then(() => assert.fail("did not wait for the kind"))]);
 		assert.equal(settled, false);
 		assert.equal((await f.row()).lastRun, null);
 		await f.denied(running, { confirmLimit: token });
-	} finally { release.resolve(); Date.now = clock; await done; }
+	} finally { release.resolve(); clock.by(-90_000); await done; }
 	assert.deepEqual(await done, { ran: true, found: 3 });
 	await f.restart();
 	assert.equal((await f.row()).lastRun?.outcome, "found");
@@ -514,6 +530,20 @@ await runNowTest("Run Now waits for its committed count and carries only confirm
 		await f.change((wake) => { wake.generation++; });
 	} finally { discard.resolve(); await refused; }
 	assert.deepEqual((await f.wakes())!.arrived[f.ids.current], [item]);
+});
+
+await runNowTest("Run Now's confirmation of a day's spend covers that day up to midnight, and not after", async (f, clock) => {
+	await f.approve(); await f.spend(5);
+	const midnight = new Date(Date.now()).setHours(24, 0, 0, 0);
+	clock.at(midnight - 60_000);
+	const late = await f.limit();
+	clock.at(midnight - 30_000);
+	assert.deepEqual(await f.run({ confirmLimit: late }), { ran: true, found: 0 }, "the same day, half a minute later");
+	const before = await f.limit();
+	clock.at(midnight + 30_000);
+	const after = await f.limit(before);
+	assert.notEqual(after, before, "the day after midnight is a new decision, with a reading of its own");
+	assert.deepEqual(await f.run({ confirmLimit: after }), { ran: true, found: 0 });
 });
 
 await runNowTest("Run Now refuses at the hourly cap or on a hidden entry without spending", async (f) => {

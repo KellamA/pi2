@@ -4718,6 +4718,25 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 		if (live?.repository == null || live.deletedAt !== undefined || !sameRepository(live.repository, repositoryOf(project))) throw new Error(PERMISSION_CHANGED);
 		if (live.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
 	};
+	// A new claim on a repository another project lists too (15.6, #1694): refused after the writer's own checks and
+	// before this backend reads or makes anything on GitHub (the work tool's take has read the issue once already, its
+	// own `show`), so that it names no one and makes no label, comment or start; and again
+	// in the commit that records the claim, the last before it is posted. This call's claim recorded already goes on.
+	// An assignment was refused by the same check before its item was read (work.ts); this is its second look.
+	if (action === "take" || action === "assign") await commit((tx) => refuseNewClaimIn(tx, project, step("claim")), call);
+	// A claim and its start stay on the repository this call began on, the person's as an agent's: checkWriter compares it
+	// for an agent alone, and the one-list check reads the project as it is now. A project moved to another repository
+	// meanwhile, its old one attached by another project, would otherwise be claimed on, or started for, from that other
+	// project's list (#1694).
+	const onItsRepositoryIn = async (tx: Tx) => {
+		const live = (await tx.doc(Projects)).projects[project.id];
+		if (!sameRepository(live?.repository, repositoryOf(project)) || !sameRepository(repositoryOf(project), repositoryOf(given))) throw new Error(PERMISSION_CHANGED);
+	};
+	const checkClaim: typeof checkIntent = async (tx, entry) => {
+		await checkIntent(tx, entry);
+		await onItsRepositoryIn(tx);
+		await refuseSharedListIn(tx, project.id);
+	};
 	await ensureLabels(project);
 	let number = id;
 	let issue = number === null ? undefined : await viewIssue(project, number);
@@ -4728,7 +4747,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	const after = workTransition(before, number ?? 1, action, by, args, Date.now(), action === "assign" ? { agentId: "", conversationId: 0 } : undefined);
 	const text = typeof args.text === "string" ? args.text : undefined;
 	const comment = async (key: string, role: string, said: string, extra: Record<string, unknown> = {}) =>
-		write(project, step(key), "issue.comment", { ...base, number, role, body: compose(project, by, said, step(key)), summary: `commenting on #${number}`, ...extra }, role === "release" && (key === "lost" || key === "letgo") ? undefined : checkIntent);
+		write(project, step(key), "issue.comment", { ...base, number, role, body: compose(project, by, said, step(key)), summary: `commenting on #${number}`, ...extra }, role === "release" && (key === "lost" || key === "letgo") ? undefined : key === "claim" ? checkClaim : checkIntent);
 	const labels = async (state: WorkState | null, tier?: WorkItem["tier"], extra: string[] = []) => {
 		const now = await viewIssue(project, number!);
 		const change = labelChange((now.labels ?? []).map((label) => label.name), state, tier, extra);
@@ -4811,6 +4830,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 						const now = stored.args.holder as NonNullable<Parsed["holder"]>;
 						if (now.conversationId !== null) return;
 						await checkWriter(tx);
+						await onItsRepositoryIn(tx);
 						const started = await assign!.start(tx, project, before!, { note: (stored.args.admitted as string | undefined) ?? admittedNote });
 						stored.args.holder = started;
 					}, call);
@@ -5262,19 +5282,57 @@ export async function checkRepository(repository: Repository, cwd: string): Prom
 	}
 }
 
+/** 15.6's one list per repository: another project, archived or not, already lists it. Names no project. */
+export const REPOSITORY_HAS_LIST = "That repository already has a work list. Use the list above or choose another repository.";
+
+/** Whether a project other than `projectId`, archived or not but not deleted, lists `repository`, compared without case (15.6). */
+function listedElsewhere(projects: Record<string, Project>, projectId: string, repository: Repository | null | undefined): boolean {
+	return Object.entries(projects).some(([id, other]) => id !== projectId && other.deletedAt === undefined && sameRepository(other.repository, repository));
+}
+
+/**
+ * A new claim (`take`, `assign`) on a repository another project lists too, as an older version could leave two lists of
+ * one repository (setRepositoryIn refuses a new one): refused in the commit `tx`, in 15.6's words alone, for both of them,
+ * until one is detached or deleted (#1694). What either holds already is left to its holder: release, finish and the
+ * rest, and a claim recorded before, run again, are no new claim.
+ */
+async function refuseSharedListIn(tx: Tx, projectId: string): Promise<void> {
+	const projects = (await tx.doc(Projects)).projects;
+	if (listedElsewhere(projects, projectId, projects[projectId]?.repository)) throw new Error(REPOSITORY_HAS_LIST);
+}
+
+/**
+ * The one check of a new claim on `project`'s repository (#1694), in the commit `tx`: refuseSharedListIn, unless the
+ * claim `claim` (its intent id) was recorded already and GitHub did not refuse it. That one, run again after a restart,
+ * is no new claim and goes on. `applyOnGithub` makes it before a take's or an assignment's first read and in the claim's
+ * commit; work.ts before an assignment reads its item or makes anything for it, and in a Start Anyway's commit.
+ */
+async function refuseNewClaimIn(tx: Tx, project: Project, claim: string | undefined): Promise<void> {
+	if (claim !== undefined) {
+		const recorded = (await ledgerIn(tx, project)).intents[claim];
+		if (recorded !== undefined && recorded.state !== "failed") return;
+	}
+	await refuseSharedListIn(tx, project.id);
+}
+
 /**
  * Attach `repository` to project `projectId`, or detach with null, in the commit `tx`: what `github.attach` and
  * `github.detach` do, and the project's `repository` field when an agent's request for it is allowed (changes.ts).
  * `gh` is asked before, outside the commit.
  */
 export async function setRepositoryIn(tx: Tx, projectId: string, repository: Repository | null): Promise<void> {
-	const project = (await tx.doc(Projects)).projects[projectId];
+	const projects = (await tx.doc(Projects)).projects;
+	const project = projects[projectId];
 	if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${projectId}`);
 	if (project.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
 	if (repository !== null) {
 		if (project.folder === null) throw new Error("This project has no folder. Give it the repository's folder first.");
 		const open = Object.values((await tx.doc(Work)).projects[projectId]?.items ?? {}).filter((item) => item.state !== "done" && item.state !== "dropped");
 		if (open.length > 0) throw new Error(`Close or move this project's open work first: ${open.slice(0, 10).map((item) => `#${item.id} “${short(item.title)}”`).join(", ")}${open.length > 10 ? `, and ${open.length - 10} more` : ""}.`);
+		// After the last read of this commit, so that of two attaches at once the second sees the first (15.6). A project
+		// attaching what it has already is no new list; a deleted project's binding is let go (3.6). Duplicates an older
+		// version left are neither repaired nor detached here: refuseSharedListIn refuses their new claims.
+		if (!sameRepository(project.repository, repository) && listedElsewhere(projects, projectId, repository)) throw new Error(REPOSITORY_HAS_LIST);
 	}
 	project.repository = repository === null ? null : { owner: repository.owner, name: repository.name };
 	project.updatedAt = Date.now();
@@ -5387,6 +5445,7 @@ export const github: Feature = (host, running) => {
 		listingNote,
 		pull: (project, action, by, args, call, check) => noting(project, pull(project, action, by, args, call, check)),
 		assignHeld,
+		refuseNewClaimIn: (tx, project, callId) => refuseNewClaimIn(tx, project, callId === undefined ? undefined : keysOf(project, callId).step("claim")),
 	});
 	wireWorkState(async (tx, project, local) => {
 		if (project.repository === null) return local(tx, project);
