@@ -131,6 +131,96 @@ public struct HandOffEvidence: Decodable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey { case ref, state, linked = "pulls", observed = "at" }
 }
 
+/// The shared “Hand-offs open” reading (28.7 / 35.5) of the bounded event, not a fresh listing of the work.
+public struct TeamHandoffReading: Sendable {
+    public let rows: [Row]
+    public let more: String?
+
+    /// Both clients read a visible project's bounded part with its live leads, through the same rules.
+    public init?(_ project: TeamsRow, projectID: String, now: Date = .now, agentName: (String) -> String?) {
+        guard let part = project.handoffs else { return nil }
+        self.init(part, projectID: projectID, teams: project.activeTeams, leadName: agentName, now: now)
+    }
+
+    /// `teams` are the visible leads; only those of `projectID` are named, and the top is synthetic. A heading may fall
+    /// back to the lead agent's name (T44), but what pi² saw names a lead's list by its confirmed name or id alone.
+    public init?(_ part: TeamEventRows<HandoffRow>, projectID: String, teams: [TeamRow], leadName: (String) -> String?,
+                 now: Date) {
+        var names: [String: String] = [:], owners: [String: String] = [:]
+        for team in teams where team.projectId == projectID && team.id != projectID {
+            names[team.id] = TeamWords.name(of: team, leadName: leadName(team.lead))
+            owners[team.id] = TeamWords.confirmedName(of: team)
+        }
+        names[projectID] = TeamWords.orchestrator
+        func listName(_ list: String) -> String {
+            if list.hasPrefix("gh:") { return String(list.dropFirst(3)) }
+            if list == "pi2:\(projectID)" { return "Project list" }
+            if list.hasPrefix("pi2:"), let owner = owners[String(list.dropFirst(4))] { return owner }
+            return list
+        }
+        rows = part.rows.sorted { $0.createdAt > $1.createdAt }.compactMap { handoff in
+            guard handoff.projectId == projectID, handoff.state == "open" || handoff.state == "blocked",
+                  let from = names[handoff.from], let to = names[handoff.to] else { return nil }
+            return Row(handoff, from: from, to: to, now: now, listName: listName)
+        }
+        // This counts omissions from the bounded wire part, not rows filtered out by this screen.
+        more = part.omitted > 0 ? "and \(part.omitted) more" : nil
+        if rows.isEmpty && more == nil { return nil }
+    }
+
+    public struct Row: Identifiable, Sendable {
+        public let id, heading, title, from: String
+        public let opened: Date
+        public let blocked: Bool
+        public let report, earlier: String?
+        public let evidence: [String]
+
+        fileprivate init(_ handoff: HandoffRow, from: String, to: String, now: Date, listName: (String) -> String) {
+            id = handoff.id
+            heading = "\(id) · \(from) → \(to)"
+            // The decoder accepts only an agent-attributed title. Never substitute text from the thread.
+            title = handoff.title
+            self.from = from
+            opened = Self.date(handoff.createdAt)
+            blocked = handoff.state == "blocked"
+            let count = handoff.earlierMessages
+            earlier = count == 1 ? "1 earlier message" : count > 1 ? "\(count) earlier messages" : nil
+            if let last = handoff.messages.last(where: { $0.kind == "report" }) {
+                report = last.outcome.map { "\(to) reports \($0) at \(Self.time(last.at))" }
+            } else {
+                // With an incomplete thread, do not claim a report was never made.
+                report = count == 0 ? "no report yet" : nil
+            }
+            evidence = handoff.evidence?.map { Self.observation($0, now: now, list: listName($0.ref.list)) } ?? []
+        }
+
+        private static func observation(_ seen: HandOffEvidence, now: Date, list: String) -> String {
+            guard ["open", "in_progress", "waiting", "blocked", "done", "dropped"].contains(seen.state) else {
+                return "pi² has no verified listing for this item."
+            }
+            // A time ahead of this clock is not proof of a fresh listing.
+            guard let at = seen.at, (0...24 * 60 * 60).contains(now.timeIntervalSince(date(at))) else {
+                return "pi² saw this when it was last listed"
+            }
+            let state = seen.state.replacingOccurrences(of: "_", with: " ")
+            let pulls = seen.pulls.map { pull in
+                let merge = pull.merged.map { $0 ? "merged" : "not merged" } ?? "merge unknown"
+                let checks = ["passed", "failed", "pending"].contains(pull.checks) ? pull.checks : "unknown"
+                return "PR #\(pull.number) \(merge); checks \(checks)"
+            }
+            return (["pi² saw at \(time(at)): \(list) #\(seen.ref.number) \(state)"] + pulls).joined(separator: "; ")
+        }
+
+        private static func date(_ milliseconds: Double) -> Date {
+            Date(timeIntervalSince1970: milliseconds / 1000)
+        }
+
+        private static func time(_ milliseconds: Double) -> String {
+            date(milliseconds).formatted(.dateTime.hour().minute())
+        }
+    }
+}
+
 /// A watcher report preview in the event, not the full `teams.report` reply.
 public struct WatcherReportRow: Decodable, Equatable, Identifiable, Sendable {
     public struct Sender: Decodable, Equatable, Sendable {

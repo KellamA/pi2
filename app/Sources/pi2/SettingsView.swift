@@ -19,7 +19,7 @@ enum SettingsSection: String {
     // Chat
     case instructions, newChats = "new-chats", memory, agentNotes = "agent-notes"
     // Providers
-    case subscriptions, endpoints, local, keys
+    case subscriptions, endpoints, keys
     // Tools
     case servers, commits, priority
     // Storage
@@ -35,7 +35,7 @@ extension SettingsSection: CaseIterable {
         switch self {
         case .appearance, .notifications, .agents, .summaries, .awake, .background, .updates, .teams: .general
         case .instructions, .newChats, .memory, .agentNotes: .chat
-        case .subscriptions, .endpoints, .local, .keys: .providers
+        case .subscriptions, .endpoints, .keys: .providers
         case .servers, .commits, .priority: .tools
         case .folder, .backup: .storage
         case .reach, .paired: .devices
@@ -52,9 +52,6 @@ struct SettingsLaunch {
     /// On Providers, `#models=<provider>` opens that provider's Models sheet, and `#add-model=<provider>/<id>` its sheet
     /// for adding a model by id, with the id typed and looked up: the provider and, when asked, the id.
     var modelsSheet: (provider: String, adding: String?)?
-    /// On Providers, `#local=engine`, `#local=model` or `#local=configure:<model id>` opens that sheet of the section for
-    /// models on this Mac, once it has what it needs.
-    var localSheet: String?
     /// On Tools, `#variables=<server id>` opens that MCP server's Variables sheet.
     var variablesSheet: String?
     /// On Devices, `#pair` opens the pairing sheet, which asks the engine for a code, `#log=<device's name or id>`
@@ -70,9 +67,6 @@ struct SettingsLaunch {
             section = SettingsSection(rawValue: part)
             if part.hasPrefix("models=") {
                 modelsSheet = (String(part.dropFirst("models=".count)), nil)
-            } else if part.hasPrefix("local=") {
-                section = .local
-                localSheet = String(part.dropFirst("local=".count))
             } else if part.hasPrefix("add-model=") {
                 let target = part.dropFirst("add-model=".count).split(separator: "/", maxSplits: 1)
                 if let provider = target.first { modelsSheet = (String(provider), target.count > 1 ? String(target[1]) : "") }
@@ -88,7 +82,6 @@ struct SettingsLaunch {
     /// A request's sheet opens as its tab is drawn, so one asked for while that tab already shows waits until it is
     /// drawn again.
     @MainActor private static var sheetShown = -1
-    @MainActor private static var localShown = -1
     @MainActor private static var variablesShown = -1
     @MainActor private static var devicesShown = -1
     @MainActor private static var addingShown = -1
@@ -97,12 +90,6 @@ struct SettingsLaunch {
     @MainActor static func takeModelsSheet() -> String? {
         guard let sheet = asked?.modelsSheet, asked?.tab == .providers, ShowAsked.shared.take(&sheetShown) else { return nil }
         return sheet.provider
-    }
-
-    /// The sheet of the section for models on this Mac that was asked for, once.
-    @MainActor static func takeLocalSheet() -> String? {
-        guard let sheet = asked?.localSheet, asked?.tab == .providers, ShowAsked.shared.take(&localShown) else { return nil }
-        return sheet
     }
 
     /// The MCP server whose Variables sheet was asked for, once.
@@ -142,7 +129,7 @@ struct SettingsLaunch {
     static func refusal(_ value: String) -> String? {
         guard let asked = SettingsLaunch(value), let hash = value.firstIndex(of: "#") else { return nil }
         let part = String(value[value.index(after: hash)...])
-        if ["models=", "local=", "add-model=", "variables=", "log="].contains(where: part.hasPrefix) || part == "pair" || part == "start-again" { return nil }
+        if ["models=", "add-model=", "variables=", "log="].contains(where: part.hasPrefix) || part == "pair" || part == "start-again" { return nil }
         if let section = asked.section, section.tab == asked.tab { return nil }
         let sections = SettingsSection.allCases.filter { $0.tab == asked.tab }.map { "#\($0.rawValue)" }.joined(separator: ", ")
         return "Settings' \(asked.tab.rawValue.capitalized) tab has no section #\(part); use \(sections)"
@@ -495,7 +482,7 @@ private struct ProvidersSettings: View {
                         Spacer()
                         modelsButton(provider)
                         Button("Edit…") { editingEndpoint = provider }
-                            .help("Change this endpoint's address or models, or say which of its models can see pictures")
+                            .help("Change this endpoint's address or models, or say what each model can do: its context window, pictures and thinking")
                         Button("Remove", role: .destructive) { engine.perform("endpoints.remove", ["id": provider.id]) }
                     }
                 }
@@ -506,9 +493,6 @@ private struct ProvidersSettings: View {
                 Text("Any server that speaks the OpenAI or Anthropic API: Ollama, LM Studio, vLLM, llama.cpp, or a gateway you run.").formFooter()
             }
             .id(SettingsSection.endpoints)
-
-            LocalModelsSection(engine: engine)
-                .id(SettingsSection.local)
 
             Section("API keys") {
                 TextField("Search providers", text: $search)
@@ -597,9 +581,8 @@ private struct ModelsSheet: View {
     private var newIDs: Set<String> { Set(models.filter { $0.new == true }.map(\.id)) }
 
     private var visibleResult: ModelsRefresh.Provider? {
-        guard refresh.scope == provider.id, let result = refresh.result,
-              result.at >= (provider.refreshedAt ?? 0) else { return nil }
-        return result.providers.first { $0.id == provider.id }
+        guard refresh.scope == provider.id else { return nil }
+        return refresh.result?.shown(for: provider)
     }
 
     /// The models the search leaves: every word typed has to be in the model's name or its id.
@@ -1086,10 +1069,12 @@ struct EndpointSheet: View {
     @State private var baseUrl = ""
     @State private var api = "openai-completions"
     @State private var key = ""
-    @State private var found: [String] = []
-    @State private var chosen: Set<String> = []
-    /// The chosen models the person says can see pictures. A server cannot be asked, so it is theirs to say.
-    @State private var vision: Set<String> = []
+    /// The models listed and which are on; see `EndpointModelChoices` for why one a refresh adds follows the address.
+    @State private var choices = EndpointModelChoices()
+    /// What the person changed of each model, by its id: its context window, whether it sees pictures and whether it
+    /// thinks. A server cannot be asked the last two, so they are the person's to say. Kept for a model unticked and
+    /// ticked again, and through a fetch of the server's list.
+    @State private var edits: [String: EndpointModelEdit] = [:]
     @State private var manualModel = ""
     @State private var error: String?
     @State private var working = false
@@ -1126,34 +1111,29 @@ struct EndpointSheet: View {
                     }
                     SecureField("API key", text: $key, prompt: Text(existing == nil ? "Optional" : "Leave empty to keep the one saved"))
                 }
-                Section("Models") {
-                    ForEach(found, id: \.self) { model in
+                Section {
+                    ForEach(choices.listed, id: \.self) { model in
                         Toggle(model, isOn: Binding(
-                            get: { chosen.contains(model) },
-                            set: { if $0 { chosen.insert(model) } else { chosen.remove(model) } }
+                            get: { choices.isOn(model, at: baseUrl, savedAt: savedAddress) },
+                            set: { choices.set(model, on: $0) }
                         ))
                     }
                     HStack {
                         TextField("Add a model by ID", text: $manualModel)
                             .onSubmit(addManual)
-                        Button("Add") { addManual() }.disabled(manualModel.trimmingCharacters(in: .whitespaces).isEmpty)
+                        Button("Add") { addManual() }.disabled(EndpointModelChoices.modelID(manualModel) == nil)
                     }
                     Button(fetching ? "Asking the server…" : "Fetch Models From Server") { fetch() }
                         .disabled(baseUrl.isEmpty || working)
-                }
-                if !chosen.isEmpty {
-                    Section {
-                        ForEach(found.filter { chosen.contains($0) }, id: \.self) { model in
-                            Toggle(model, isOn: Binding(
-                                get: { vision.contains(model) },
-                                set: { sees in if sees { vision.insert(model) } else { vision.remove(model) } }
-                            ))
-                        }
-                    } header: {
-                        Text("Can see pictures")
-                    } footer: {
-                        Text("Switch on the models that take pictures, such as LLaVA, Llama Vision or Qwen-VL. Pictures you attach and screenshots from computer use are sent only to those; pi² cannot ask the server which they are. A model that cannot see pictures, switched on here, will answer with an error or ignore them.").formFooter()
+                } header: {
+                    Text("Models")
+                } footer: {
+                    if !chosen.isEmpty {
+                        Text("Each model switched on above has its settings below. A context window left blank uses pi²'s default. Switch on Can see pictures for models that take pictures, such as LLaVA, Llama Vision or Qwen-VL: pictures you attach and screenshots from computer use are sent only to those. Switch on Thinks before answering for models that reason, such as Qwen3 or DeepSeek-R1: only those offer thinking levels. pi² cannot ask the server about either, and a model switched on here that cannot do it will answer with an error or ignore it.").formFooter()
                     }
+                }
+                ForEach(chosen, id: \.self) { id in
+                    modelSettings(id)
                 }
             }
             .formStyle(.grouped)
@@ -1166,44 +1146,111 @@ struct EndpointSheet: View {
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(existing == nil ? "Add Endpoint" : "Save") { save() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(name.isEmpty || baseUrl.isEmpty || chosen.isEmpty || working)
+                    .disabled(name.isEmpty || baseUrl.isEmpty || chosen.isEmpty || working || problem != nil)
             }
             .padding(20)
         }
-        .frame(width: 520, height: 600)
+        .frame(width: 520, height: 640)
         .onAppear {
             guard let existing else { return }
             name = existing.name
             baseUrl = existing.baseUrl
             api = existing.api
-            found = existing.models.map(\.id)
-            chosen = Set(found)
-            vision = Set(existing.models.filter { $0.vision == true }.map(\.id))
+            choices = EndpointModelChoices(saved: saved.map(\.id))
+        }
+        .onChange(of: saved.map(\.id)) { _, ids in
+            // A refresh added models to the endpoint while it was being edited: they are its own, so saving keeps them,
+            // while the address is still the one that refresh asked.
+            choices.saved(ids)
+        }
+    }
+
+    /// Where the endpoint is saved now, and so the server a refresh while the editor is open asks; nil when adding one.
+    private var savedAddress: String? {
+        guard let existing else { return nil }
+        return engine.providers.first { $0.id == existing.id }?.endpoint?.baseUrl ?? existing.baseUrl
+    }
+
+    /// The models switched on, in the order listed.
+    private var chosen: [String] {
+        choices.on(at: baseUrl, savedAt: savedAddress)
+    }
+
+    /// The endpoint's models as the engine has them now, which a refresh may have changed since the editor opened.
+    private var saved: [EndpointModel] {
+        guard let existing else { return [] }
+        return engine.providers.first { $0.id == existing.id }?.endpoint?.models ?? existing.models
+    }
+
+    private func savedModel(_ id: String) -> EndpointModel {
+        saved.first { $0.id == id } ?? EndpointModel(id: id)
+    }
+
+    /// The ticked models as they would be saved, in the order listed, or what keeps them from being saved.
+    private var toSave: Result<[EndpointModel], EndpointModelProblem> {
+        EndpointModelEdit.models(chosen, saved: saved, edits: edits)
+    }
+
+    private var problem: EndpointModelProblem? {
+        if case .failure(let problem) = toSave { return problem }
+        return nil
+    }
+
+    /// One ticked model's settings: a section of its own, named after it.
+    @ViewBuilder
+    private func modelSettings(_ id: String) -> some View {
+        let model = savedModel(id)
+        let named: String? = model.name.flatMap { name in name.isEmpty || name == id ? nil : name }
+        let label: String = named.map { "\($0) (\(id))" } ?? id
+        let typed = Binding<String>(
+            get: { edits[id]?.contextWindow ?? model.contextWindow.map { String($0) } ?? "" },
+            set: { edits[id, default: EndpointModelEdit()].contextWindow = $0 }
+        )
+        Section {
+            TextField("Context window, in tokens", text: typed, prompt: Text("Default"))
+                .accessibilityLabel("Context window of \(label), in tokens")
+            if case .invalid(let why) = EndpointContextWindow.read(typed.wrappedValue) {
+                Text(why.prefix(1).uppercased() + why.dropFirst())
+                    .font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Toggle("Can see pictures", isOn: Binding(
+                get: { edits[id]?.vision ?? model.vision ?? false },
+                set: { edits[id, default: EndpointModelEdit()].vision = $0 }
+            ))
+            .accessibilityLabel("\(label) can see pictures")
+            Toggle("Thinks before answering", isOn: Binding(
+                get: { edits[id]?.reasoning ?? model.reasoning ?? false },
+                set: { edits[id, default: EndpointModelEdit()].reasoning = $0 }
+            ))
+            .accessibilityLabel("\(label) thinks before answering")
+        } header: {
+            Text(label)
         }
     }
 
     private func addManual() {
-        let model = manualModel.trimmingCharacters(in: .whitespaces)
-        guard !model.isEmpty else { return }
-        if !found.contains(model) { found.append(model) }
-        chosen.insert(model)
-        manualModel = ""
+        if choices.add(typed: manualModel) { manualModel = "" }
     }
 
     private func fetch() {
         working = true
         fetching = true
         error = nil
+        // The address and the key as they are at the click, read together: the fields stay editable while the server is
+        // asked, and a key typed meanwhile must never go to the address asked, nor this one's to an address typed since.
+        let asked = baseUrl
+        let askedKey = key
         Task {
             defer {
                 working = false
                 fetching = false
             }
             do {
-                let result = try await engine.call("endpoints.probe", ["baseUrl": baseUrl, "key": key])
+                let result = try await engine.call("endpoints.probe", ["baseUrl": asked, "key": askedKey])
                 let models = (result["models"]?.arrayValue ?? []).compactMap(\.stringValue)
-                for model in models where !found.contains(model) { found.append(model) }
-                if chosen.isEmpty { chosen = Set(models) }
+                // The list of the address asked; dropped if the address was changed while it was asked.
+                choices.fetched(models, askedAt: asked, at: baseUrl, savedAt: savedAddress)
             } catch {
                 self.error = error.localizedDescription
             }
@@ -1213,18 +1260,24 @@ struct EndpointSheet: View {
     private func save() {
         working = true
         error = nil
+        // Everything saved is read here, at the click, together: the fields stay editable until the engine answers, and
+        // a key typed meanwhile must never be saved with an address it was not typed for, nor this one's with another.
+        // What an endpoint already says about a model (its name, its context window, whether it sees pictures or
+        // thinks, unset included) is kept when it is saved again, unless the person changed it here.
+        let models: [EndpointModel]
+        switch toSave {
+        case .success(let all): models = all
+        case .failure(let problem):
+            self.error = problem.message
+            working = false
+            return
+        }
+        var params: [String: Any] = ["name": name, "baseUrl": baseUrl, "api": api, "models": models.map(\.payload)]
+        if let existing { params["id"] = existing.id }
+        if !key.isEmpty { params["key"] = key }
         Task {
             defer { working = false }
             do {
-                // What an endpoint already says about a model (its name, its context size) is kept when it is saved again.
-                let models = found.filter { chosen.contains($0) }.map { id in
-                    var model = existing?.models.first { $0.id == id } ?? EndpointModel(id: id)
-                    model.vision = vision.contains(id)
-                    return model.payload
-                }
-                var params: [String: Any] = ["name": name, "baseUrl": baseUrl, "api": api, "models": models]
-                if let existing { params["id"] = existing.id }
-                if !key.isEmpty { params["key"] = key }
                 try await engine.call("endpoints.save", params)
                 dismiss()
             } catch {

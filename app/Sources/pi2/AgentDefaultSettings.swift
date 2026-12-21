@@ -55,7 +55,12 @@ struct AgentDefaultSettings: View {
                     ForEach(chosen.thinkingLevels, id: \.self) { Text($0.capitalized).tag(String?.some($0)) }
                 }
             }
-            if state.fellBack, let model = state.model {
+            if let held = LocalModelGone.heldDefault(state.using, in: engine.allModels) {
+                // Held rather than passed by (#1736): chosen here, or the model used last, also when a chosen model
+                // not available fell back to it, since agents then stop on it rather than start on it.
+                Label(LocalModelGone.words(held, .agentDefault), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else if state.fellBack, let model = state.model {
                 Label(
                     "\(chosen.map { "\($0.providerName) · \($0.name)" } ?? model.modelId) is \(chosen?.hidden == true ? "switched off" : "not available, as its provider is signed out or no longer offers it"), so agents start on \(engine.defaultModelName ?? "the demo model") instead until it is back.",
                     systemImage: "exclamationmark.triangle"

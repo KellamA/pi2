@@ -100,7 +100,8 @@ import { chooseSideChatModel, deviceSideChatRefusal, sideChat as sideChatFeature
 import { defaultProjectSettings, PERMISSION_CHANGED, Projects, projects as projectsFeature, reloadProjects } from "../src/projects.ts";
 import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
 import * as answers from "../src/answers.ts";
-import type { Engine } from "../src/features.ts";
+import type { Engine, FeatureParts } from "../src/features.ts";
+import { devicePushes, DevicePushes, type PushSettings } from "../src/pushes.ts";
 import { Library, type Meta } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
 import { Handoffs, type HandoffsDoc } from "../src/teamtool.ts";
@@ -4197,6 +4198,8 @@ await pairingTheRelayDoesNotKnow();
 		listModels: () => (hold ? new Promise<ModelInfo[]>((resolve) => (release = () => ((hold = false), resolve(listed)))) : Promise.resolve(listed)),
 		listProviders: async () => [],
 		isUnlisted: () => false,
+		// Nothing is added by hand here, and the list of added models reads, so no choice is held (#1751).
+		heldAdded: () => false,
 	} as unknown as Providers;
 	const settings: { agentDefault?: unknown; hiddenModels?: Record<string, string[]> } = {};
 	let saves = 0;
@@ -4973,6 +4976,144 @@ async function failedStopNonces(fixture: FailedLogFixture, failures: string[]): 
 	});
 }
 
+// #1254: a phone's own push settings when the Mac's store fails, end to end. pushes.ts checks that the feature's handlers
+// reject with the store's own error, but not deviceRequest's reply and log for that rejection, since its stand-ins have no
+// session. Here the feature itself (`devicePushes`), on a real SQLite store of its own, is what #1496's fixture's remote
+// dispatches `pushes.set` and `pushes.follow` to, from a live paired session through pi² Remote's stand-in. On a healthy
+// store, a switch and a stop are answered with the settings, stored and logged done, and a stop of an activity never
+// followed writes nothing. Once a SQLite trigger fails the store's commit, a switch is refused at its commit; then a stop
+// of an activity never followed, written because the refused write may have been stored (iphone.md 7.1), and a stop of
+// one followed meet the failed Session. Each is answered "Your Mac could not save this. Look on the Mac for why.", never
+// the settings, and logged failed in those words in all three views, with nothing of SQLite's or the store's path; the
+// store keeps what it had, while memory is silenced at once all the same (the owner's decision, #1254: what a phone turns
+// off or stops is made on this Mac before its write, and stays when the write fails), and engine.log has the store's own
+// line, with its words, once. Started again on the store once it takes writes, the engine reads what was stored, and the
+// same changes asked again are written and kept. A function of its own, called from #1496's fixture, for #1638.
+type FailedPushFixture = {
+	folder: string;
+	engineLog: string;
+	log: (...parts: unknown[]) => void;
+	/** Pairs a new phone and attaches it live, on the relay path, through the fixture's pi² Remote. */
+	pair: (name: string) => Promise<{ device: string; session: string }>;
+	/** A request in that session, and its answer as pi² Remote carries it. */
+	ask: (session: string, method: string, params?: Record<string, unknown>) => Promise<any>;
+	/** The handlers the fixture's remote dispatches pushes.set and pushes.follow to, until given none again. */
+	serve: (handlers: FeatureParts["handlers"]) => void;
+	/** The device's rows of the devices' log, as the Mac reads them. */
+	rows: (device: string) => Promise<DeviceLogEntry[]>;
+};
+async function failedPushSettings(fixture: FailedPushFixture, failures: string[]): Promise<void> {
+	const { folder, engineLog, log, pair, ask, serve, rows } = fixture;
+	const file = join(folder, "pushes.sqlite");
+	const words = `synthetic push settings failure of ${file}`;
+	const { device, session } = await pair("Push settings iPhone");
+	const [kept, stopped, unfollowed] = [61, 62, 63].map((byte) => Buffer.alloc(16, byte).toString("base64url"));
+	const since = Date.now();
+	const follows = [{ projectId: "p-push-kept", activity: kept, since }, { projectId: "p-push-stopped", activity: stopped, since }];
+	const openHarness = async () => Harness.open(markStorageCommits(await openNodeSqliteStorage(file), log), { registry: createRegistry(), models: createModels() }, context);
+	let harness = await openHarness();
+	await harness.commit(async (tx) => {
+		(await tx.doc(DevicePushes)).devices = { [device]: { needs: true, limits: true, answers: true, quiet: [], follows: structuredClone(follows) } };
+	}, context);
+	const engine = {
+		harness: () => harness, context: () => context, log, broadcast: () => {}, agents: () => ({}), library: () => ({ conversations: {} }),
+	} as unknown as Engine;
+	const host = { inbox: { get: () => undefined, list: () => [] } } as never;
+	let feature = devicePushes(host, engine);
+	/** What the store holds for the device now, read from the file beside the running harness. */
+	const stored = (): PushSettings | undefined => {
+		using db = new DatabaseSync(file, { readOnly: true });
+		const row = db.prepare(`SELECT r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id
+			WHERE d.kind = ? ORDER BY r.seq DESC LIMIT 1`).get(JSON.stringify("pi2.devicePushes")) as { content: string };
+		return JSON.parse(row.content).devices[device];
+	};
+	/** The device's rows for `method` with `outcome`, as the Mac, devices.self and devices.selfLog show them. */
+	const views = async (method: string, outcome: DeviceLogEntry["outcome"]) => {
+		await flushDeviceLog();
+		const all = [await rows(device), (await ask(session, "devices.self")).result.log, (await ask(session, "devices.selfLog")).result.entries] as DeviceLogEntry[][];
+		return all.map((entries) => entries.filter((entry) => entry.method === method && entry.outcome === outcome));
+	};
+	const shown = (follow: { projectId: string; activity: string }) => ({ projectId: follow.projectId, activity: follow.activity });
+	try {
+		await feature.start!();
+		serve(feature.handlers);
+		await checkDeviceCase(failures, "a phone's push settings on a healthy store, through its live session: a switch and a stop answered with the settings, stored and logged done, and a stop of an activity never followed answered and written nowhere", async () => {
+			const off = await ask(session, "pushes.set", { needs: false });
+			assert.deepEqual([off.error, off.result?.needs, off.result?.follows], [undefined, false, follows.map(shown)], "the switch is answered with the settings");
+			const stop = await ask(session, "pushes.follow", { activity: stopped, on: false });
+			assert.deepEqual([stop.error, stop.result?.follows], [undefined, [shown(follows[0]!)]], "the stop is answered with what is still followed");
+			assert.deepEqual([stored()?.needs, stored()?.follows], [false, [follows[0]]], "and both are stored");
+			using db = new DatabaseSync(file, { readOnly: true });
+			const revisions = () => (db.prepare("SELECT count(*) AS n FROM document_revisions").get() as { n: number }).n;
+			const before = revisions();
+			const nothing = await ask(session, "pushes.follow", { activity: unfollowed, on: false });
+			assert.deepEqual([nothing.error, nothing.result?.follows], [undefined, [shown(follows[0]!)]], "a stop of one never followed is answered");
+			assert.equal(revisions(), before, "and writes nothing on a healthy store");
+			for (const method of ["pushes.set", "pushes.follow"]) {
+				const done = await views(method, "done");
+				assert.ok(done.every((entries) => entries.length > 0), `${method} logged done in every view`);
+				assert.deepEqual(await views(method, "failed"), [[], [], []], `${method} logged failed in none`);
+			}
+		});
+		await checkDeviceCase(failures, "a phone's push settings the Mac's SQLite store fails to keep, through its live session: a switch refused at its commit, then a stop of an activity never followed and one followed on the failed Session, each answered and logged in the save sentence in every view, never as saved and never in SQLite's words or the store's path; memory silenced at once, the store as it was, and the store's own line once in engine.log", async () => {
+			const before = readFileSync(engineLog, "utf8").length;
+			{
+				using db = new DatabaseSync(file);
+				db.exec(`CREATE TRIGGER fail_pushes BEFORE INSERT ON document_revisions BEGIN SELECT RAISE(ABORT, '${words.replaceAll("'", "''")}'); END`);
+			}
+			const answers = [
+				await ask(session, "pushes.set", { limits: false }),
+				// Followed nowhere, but the refused write may have been stored: written, on the failed Session.
+				await ask(session, "pushes.follow", { activity: unfollowed, on: false }),
+				await ask(session, "pushes.follow", { activity: kept, on: false }),
+			];
+			assert.deepEqual(answers.map((answer) => [answer.error, answer.result]), Array(3).fill([STORAGE_COMMIT_FAILED, undefined]), "each answered the save sentence, never the settings");
+			assert.equal(STORAGE_COMMIT_FAILED, "Your Mac could not save this. Look on the Mac for why.");
+			// Owner's decision (#1254): what a phone turns off or stops is silenced on this Mac at once, its write refused or not.
+			const read = await ask(session, "pushes.set", {});
+			assert.deepEqual([read.error, read.result?.needs, read.result?.limits, read.result?.follows], [undefined, false, false, []], "memory is silenced all the same: limits off, the kept follow stopped");
+			assert.deepEqual([stored()?.needs, stored()?.limits, stored()?.follows], [false, true, [follows[0]]], "while the store keeps what it had");
+			const setRows = await views("pushes.set", "failed");
+			const followRows = await views("pushes.follow", "failed");
+			const counted = (entries: DeviceLogEntry[]) => entries.reduce((sum, entry) => sum + (entry.count ?? 1), 0);
+			assert.deepEqual([setRows.map(counted), followRows.map(counted)], [[1, 1, 1], [2, 2, 2]], "each logged failed in every view");
+			assert.ok([...setRows, ...followRows].flat().every((entry) => entry.why === STORAGE_COMMIT_FAILED), "in the save sentence");
+			const exposed = JSON.stringify([answers, setRows, followRows]);
+			for (const leak of [folder, words, "synthetic", "SQLITE", "SessionFailed", "Session failed"]) assert.ok(!exposed.includes(leak), `nothing told the phone or logged holds ${leak}`);
+			const added = readFileSync(engineLog, "utf8").slice(before).split("\n");
+			assert.deepEqual(added.filter((line) => line.startsWith("storage: ")).map((line) => line.includes(words)), [true], "the store's own line, with its words, once");
+			assert.deepEqual(added.filter((line) => line.includes("failed store")), [], "no request said again as meeting the failed store: the store's line said that commit");
+		});
+		await checkDeviceCase(failures, "a phone's push settings the failed store did not keep, the engine started again on the store once it takes writes: what was stored read back, and the same changes asked again written, kept and logged done", async () => {
+			{
+				using db = new DatabaseSync(file);
+				db.exec("DROP TRIGGER fail_pushes");
+			}
+			serve(undefined);
+			await feature.stopping!();
+			await harness.close(context).catch(() => {});
+			harness = await openHarness();
+			feature = devicePushes(host, engine);
+			await feature.start!();
+			serve(feature.handlers);
+			const read = await ask(session, "pushes.set", {});
+			assert.deepEqual([read.error, read.result?.needs, read.result?.limits, read.result?.follows], [undefined, false, true, [shown(follows[0]!)]], "started again, the engine reads the store as it was, the refused changes not in it");
+			const again = [await ask(session, "pushes.set", { limits: false }), await ask(session, "pushes.follow", { activity: kept, on: false })];
+			assert.deepEqual(again.map((answer) => answer.error), [undefined, undefined], "asked again, each is written and answered");
+			assert.deepEqual([again[0]!.result?.limits, again[1]!.result?.follows], [false, []]);
+			assert.deepEqual([stored()?.needs, stored()?.limits, stored()?.follows], [false, false, []], "and kept in the store");
+			for (const method of ["pushes.set", "pushes.follow"]) {
+				const done = await views(method, "done");
+				assert.ok(done.every((entries) => entries.length > 1), `${method} logged done again in every view`);
+			}
+		});
+	} finally {
+		serve(undefined);
+		await feature.stopping!();
+		await harness.close(context).catch(() => {});
+	}
+}
+
 // #1496: the request's SQLite commit fails, not the nonce or log commit. Durable latches a failed store, so the
 // stand-in handlers write to a second real SQLite store and leave the devices' harness able to write and read the log.
 const storageRefusalFailures: string[] = [];
@@ -5038,6 +5179,10 @@ const storageRefusalFailures: string[] = [];
 	const cannotWrite = async () => { throw new Error("fixture: the devices log write failed"); };
 	let storeRead: (client?: Client) => Promise<unknown> = async () => assert.fail("no phone request reaches the read fixture's stores yet");
 	let selfRead: (() => Promise<unknown>) | undefined;
+	// The push settings feature's own handlers, while failedPushSettings serves them (#1254).
+	let pushHandlers: FeatureParts["handlers"];
+	const pushRequest = (method: string) => (params: Record<string, unknown>, client: Client) =>
+		(pushHandlers?.[method] ?? (async () => assert.fail(`no ${method} is served yet`)))(params, client);
 	const starts: string[] = [];
 	const lookedUp: string[] = [];
 	const latch = () => {
@@ -5084,6 +5229,8 @@ const storageRefusalFailures: string[] = [];
 			"files.preview": () => storeRead(),
 			"work.list": (_params, client) => storeRead(client),
 			"devices.self": (params, client) => selfRead?.() ?? deviceRequests["devices.self"]!(params, client),
+			"pushes.set": pushRequest("pushes.set"),
+			"pushes.follow": pushRequest("pushes.follow"),
 			"submission.get": async () => { lookedUp.push("submission.get"); return {}; },
 			withdraw: async () => { lookedUp.push("withdraw"); return {}; },
 			abort: async (params) => {
@@ -5160,27 +5307,35 @@ const storageRefusalFailures: string[] = [];
 		}, storageRefusalFailures);
 		// #1254's submission lookups, each from a phone of its own, removed after.
 		const lookupPhones: string[] = [];
+		const pairLive = async (name: string) => {
+			const device = new Phone(name);
+			device.id = `dev_${b64url(randomBytes(16))}`;
+			lookupPhones.push(device.id);
+			await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push({ id: device.id, ...device.description(), pendingPresenceKey: null, attestKeyId: device.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null }), context);
+			await wire();
+			const challenge = (await remote.call("remote.attachBegin")).result.challenge;
+			const bound = randomBytes(32);
+			const { session } = (await remote.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: bound }), binding: b64url(bound), path: "relay" })).result;
+			return { device: device.id, session };
+		};
+		const macRows = async (device: string) => {
+			await flushDeviceLog();
+			return (await deviceRequests["devices.log"]!({ device }, mac) as { entries: DeviceLogEntry[] }).entries;
+		};
 		await failedSubmissionLookups({
-			pair: async (name) => {
-				const device = new Phone(name);
-				device.id = `dev_${b64url(randomBytes(16))}`;
-				lookupPhones.push(device.id);
-				await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push({ id: device.id, ...device.description(), pendingPresenceKey: null, attestKeyId: device.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null }), context);
-				await wire();
-				const challenge = (await remote.call("remote.attachBegin")).result.challenge;
-				const bound = randomBytes(32);
-				const { session } = (await remote.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: bound }), binding: b64url(bound), path: "relay" })).result;
-				return { device: device.id, session };
-			},
+			pair: pairLive,
 			ask: (session, method, params) => remote.inSession(session, method, params),
 			revoke: (device) => deviceRequests["devices.revoke"]!({ device }, mac),
 			beforeNextCommit: (step) => { beforeCommit = step; },
-			rows: async (device) => {
-				await flushDeviceLog();
-				return (await deviceRequests["devices.log"]!({ device }, mac) as { entries: DeviceLogEntry[] }).entries;
-			},
+			rows: macRows,
 			ran: lookedUp, engineLog: path, log,
 		});
+		// #1254's push settings, from a phone of its own, removed with the lookups' phones.
+		await failedPushSettings({
+			folder, engineLog: path, log, pair: pairLive, rows: macRows,
+			ask: (session, method, params) => remote.inSession(session, method, params),
+			serve: (handlers) => { pushHandlers = handlers; },
+		}, storageRefusalFailures);
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Devices);
 			doc.devices = doc.devices.filter((device) => !lookupPhones.includes(device.id));

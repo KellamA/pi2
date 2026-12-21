@@ -20,21 +20,23 @@ enum SideChatWords {
     static let close = "Close the side chat (⌃⌘W). It is put away in the Archive, where it can be read."
 
     /// The model menu's help beside its message field (#1347): what a choice is for, and where the model in use comes from.
-    static func modelHelp(_ source: SideChatModelSource?) -> String {
+    static func modelHelp(_ source: SideChatModelSource?, models: [ModelInfo]) -> String {
         let now = switch source?.from {
         case "project"?: "It is the one picked for this project’s side chats."
         case "last"?: "None is picked for this project, so it is the one last picked for any side chat."
-        case "none"?: "None it could use is offered now."
+        // Held, no other tried (#1736): others may well be offered.
+        case "none"? where LocalModelGone.heldBySideChat(source, in: models) != nil: LocalModelGone.sideChatOrigin()
+        // Held for another reason, a list not sent yet, or nothing offered: the client cannot tell which (#1736).
+        case "none"?: LocalModelGone.sideChatNoneOrigin
         default: "None is picked, so it is the orchestrator’s."
         }
         return "The model for this project’s side chats, from the next question. \(now)"
     }
 
-    /// A model chosen for the side chat that is not offered now, and what it answers on instead (#1347).
+    /// A model chosen for the side chat that is not offered now, and what it answers on instead (#1347). With nothing in
+    /// its place, neither a sign-in nor that no other model is offered is said: it may be held (#1736).
     static func gone(_ chosen: String, using: String?) -> String {
-        guard let using else {
-            return "\(chosen) is not offered now, and no other model the side chat could use is: sign in to its provider again in Settings › Providers, or choose a model that is offered below."
-        }
+        guard let using else { return LocalModelGone.sideChatNotOffered(chosen) }
         return "\(chosen) is not offered now: its provider is signed out or the model was removed. The next question is answered on \(using) instead; choose another model below, or connect it in Settings."
     }
 }
@@ -313,7 +315,10 @@ struct SideChatPane: View {
         let name = { (ref: ModelRef) in engine.allModels.first { $0.ref == ref }?.name ?? ref.modelId }
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warn)
-            Text(SideChatWords.gone(name(gone), using: using.map(name)))
+            // A model that ran on this Mac is held, no later choice tried in its place (#1736): no sign-in brings it back.
+            Text(using == nil && LocalModelGone.isGone(gone, in: engine.allModels)
+                ? LocalModelGone.words(gone, .sideChat)
+                : SideChatWords.gone(name(gone), using: using.map(name)))
                 .foregroundStyle(Theme.tx2)
                 .fixedSize(horizontal: false, vertical: true)
         }

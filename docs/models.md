@@ -92,6 +92,20 @@ A new agent has no model of its own until you choose one in its settings: it sho
 
 If the chosen model is switched off or its provider signed out, agents start on the model used last (else the demo model) until it is back, and Settings says so.
 
+A model that ran **On this Mac** is the exception (#1736). While it is set up, it stays the default even when switched off in **Models…**. If it is no longer set up there, pi² does not put another model in its place, since you may have chosen it so that nothing leaves the Mac. An endpoint of your own never stands in for it either: none can have the id `local`, and one saved under that id by hand in `endpoints.json` is left out, never asked, and never sent its key. That holds wherever it was chosen: the default for agents, an agent's own model, the model used last in a conversation or a chat, a project's side chat, and the work of a schedule. A conversation on it stops before anything is sent, keeps what it already has, and says to choose another model. Choose one in Settings › General, in the agent's settings, in the conversation's toolbar or in the side chat's menu, then press Continue (in a side chat, ask again). A paired iPhone can choose the default for agents and the side chat's model. Nothing you chose is changed until you choose again.
+
+A model you added by hand is held the same way when pi² can no longer set it up from what is saved of it (#1751): it is still in your added models, the provider's own list does not have it, and none of the provider's models now speaks its API. Wherever it was chosen, pi² does not put the model used last, the demo model, a later side-chat choice or any other model in its place; a conversation on it stops before anything is sent, says it was added by hand, and asks you to choose another model, as above. One you removed is passed by, and so, where they were before, are one switched off in **Models…** and one pi² can still set up whose provider is signed out.
+
+### If pi² cannot read the models you added
+
+pi² keeps the models added by ID, and those a refresh added, in `added-models.json` in its data folder (`~/Library/Application Support/pi2`). A copy put back from an old backup, or edited by hand, may not be one pi² can read: not JSON at all, empty, or with something other than a list where a provider's models should be. pi² then changes nothing in it. It never writes over that part, or over the whole file if it cannot read any of it, and the file stays byte for byte as it was, after a restart too.
+
+- The provider's own models still work, and so do the models you added to any other provider whose list pi² can read. A model of that list that pi² can read is used, and anything beside it that it cannot read is kept as it is.
+- **Add a Model by ID…**, **Remove** and **Refresh Models**, the daily refresh among them, change nothing for that provider, and its **Models…** says why: pi² cannot read the list it saved of the models added to it.
+- A model of that provider that pi² cannot find in its own list might be one you added, or might not: pi² cannot tell, so it holds it wherever it was chosen, as above, without saying it was added by hand. A conversation or side chat on it stops before anything is sent, says that pi² cannot read that list and so cannot check the model, and that nothing was sent to another model, and asks you to choose another. Nothing is sent to another model in its place, on the Mac or on a paired iPhone, until you choose another.
+
+Keep the file: it may still hold the models you added. To set it right, quit pi² and make a copy of the file as it is, somewhere outside the data folder. Then put back a copy pi² can read from a backup, or correct the copy in the data folder by hand, and start pi² again. pi² also reads the file again before it changes it, so a list put right while it runs is used from the next change, such as adding a model.
+
 The orchestrator's model and thinking level are also in its project's bar, and on the project's Settings tab. Chat mode has its own default, in **Settings › Chat** ([chat.md](chat.md)).
 
 ## Without a model

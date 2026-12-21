@@ -3,12 +3,12 @@
 // 127.0.0.1, answering as ChatGPT's Codex service, Anthropic, OpenAI and Google answer. No real provider is called.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type Api, createModels, type CreateModelsOptions, createProvider, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
+import { type Api, createModels, type CreateModelsOptions, createProvider, getSupportedThinkingLevels, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { providersEvent, wireDefaultModel } from "../src/defaultmodel.ts";
 import { CODEX_CLIENT_VERSION, listerFor, listingFailure } from "../src/modellists.ts";
@@ -54,6 +54,7 @@ let failBeforeReplacingKey = false;
 let endpointRefusal: string | undefined;
 let held: (ReturnType<typeof gate> & { path: string }) | undefined;
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+let optionsModels: unknown[] = [];
 let endpointModels: unknown[] = [{ id: "already" }, { id: "endpoint-fresh", name: "Fresh Endpoint", context_length: 4000, max_tokens: 500, vision: true, thinking_levels: ["off", "high"] }];
 let opusReply: "list" | "gone" | "partial" = "list";
 const pageSecret = "opaque-page-witness+cursor";
@@ -165,6 +166,7 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 		return json(response, 200, { models: endpointModels, has_more: endpointMore });
 	}
 	if (path === "/keyless/v1/models") return json(response, 200, { data: [] });
+	if (path === "/options/v1/models") return json(response, 200, { data: optionsModels });
 	if (path === "/refuse/v1/models") return json(response, 401, { error: { message: "Incorrect API key provided: sk-abcdefghijklmnopqrstuvwxyz123456.", type: "invalid_request_error" } });
 	if (path === "/redirect/v1/models") return response.writeHead(302, { location: "http://elsewhere.invalid/v1/models" }).end();
 	json(response, 404, { error: { message: `No route ${path}` } });
@@ -226,6 +228,13 @@ const credentials = new class extends InMemoryCredentialStore {
 }();
 const open = () => new Providers(home, credentials, () => "device", { builtins: standIns });
 let providers = open();
+/** A model request as a conversation makes one (#1745): what it ended with, and where it went with which key, if anywhere. */
+const run = async (target: Providers, provider: string, id: string) => {
+	const before = asked.length;
+	const answer = await target.models.complete(target.models.getModel(provider, id)!, { messages: [{ role: "user", content: "fixture", timestamp: 0 }] });
+	return { error: answer.errorMessage ?? "", sent: asked.slice(before).filter((a) => !a.path.endsWith("/models")).map((a) => [a.path, a.headers.authorization]) };
+};
+const unconfirmedKey = /pi² could not save this endpoint's key\. Save the endpoint with its key again\./;
 
 // What settings say of each provider.
 await credentials.modify("openai-codex", async () => ({ type: "oauth", access: token, refresh: "r", expires: Date.now() + 3_600_000 }));
@@ -714,10 +723,15 @@ try {
 		duringSave = providers.refresh({ id: endpoint.id });
 		await turn();
 		assert.equal(asked.length, 0, "refresh must not ask while the paired config and key are being saved");
+		const during = await run(providers, endpoint.id, "already");
+		assert.match(during.error, unconfirmedKey);
+		assert.equal(asked.length, 0, "nor a model request, to either address with either key");
 	} finally { keyWrite = undefined; pendingKey.release.resolve(); }
 	const saved = await save;
 	await duringSave!;
 	assert.deepEqual(asked.map((a) => [a.path, a.headers.authorization]), [["/endpoint-edited/v1/models", "Bearer endpoint-new-fixture-key"]]);
+	assert.deepEqual((await run(providers, endpoint.id, "already")).sent, [["/endpoint-edited/v1/chat/completions", "Bearer endpoint-new-fixture-key"]]);
+	step("a model request waits for no save: refused while the address and key are saved together, then sent with both");
 	assert.deepEqual(saved.models.map((m) => [m.found, m.new, m.unlisted, m.maxTokens, m.thinkingLevels]), [[undefined, undefined, undefined, undefined, undefined], ["refresh", undefined, true, 500, ["off", "high"]]]);
 	assert.equal((await row("endpoint-fresh"))?.name, "Edited endpoint model");
 	assert.throws(() => providers.removeModel(endpoint.id, "already"), /was not added by hand/);
@@ -741,6 +755,9 @@ try {
 		asked.length = 0;
 		assert.deepEqual(resultOf(await providers.refreshStored(), endpoint.id), skipped);
 		assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
+		const stale = await run(providers, endpoint.id, "already");
+		assert.match(stale.error, unconfirmedKey);
+		assert.deepEqual(stale.sent, [], "no model request goes with a key whose replacement failed, after a restart too");
 		assert.equal(asked.some((a) => a.path === "/endpoint/v1/models"), false);
 		const listed = (await providers.listProviders()).find((p) => p.id === endpoint.id)!;
 		assert.equal(Object.hasOwn(listed.endpoint!, "keyUnconfirmed"), false);
@@ -751,9 +768,12 @@ try {
 	asked.length = 0;
 	assert.equal(storedEndpoint().keyUnconfirmed, true);
 	assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
+	assert.match((await run(providers, endpoint.id, "already")).error, unconfirmedKey, "a key written by itself does not vouch for the address");
 	assert.equal(asked.length, 0);
 	await providers.saveEndpoint(changedEndpoint);
 	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
+	assert.deepEqual((await run(providers, endpoint.id, "already")).sent, [["/endpoint-edited/v1/chat/completions", "Bearer endpoint-new-fixture-key"]], "saving it again with its key is the retry");
+	asked.length = 0;
 	const forgedSet = { ...changedEndpoint, key: undefined, keyUnconfirmed: true };
 	await providers.saveEndpoint(forgedSet);
 	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
@@ -787,6 +807,35 @@ try {
 	await providers.saveEndpoint(changedEndpoint);
 	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
 	step("endpoint keys stay unconfirmed after a restart until a key save succeeds");
+
+	// A key changed by itself (providers.setKey from either client): no request goes with it while it is written, and one
+	// whose write failed is used for nothing until the endpoint is saved with its key again, after a restart too.
+	const changing = gate();
+	keyWrite = changing;
+	const direct = providers.setKey(endpoint.id, "endpoint-direct-fixture-key");
+	try {
+		await changing.started.promise;
+		const during = await run(providers, endpoint.id, "already");
+		assert.match(during.error, /This endpoint's key is being changed\. Try again once it is saved\./);
+		assert.deepEqual(during.sent, []);
+		assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [waitFailed]);
+	} finally { keyWrite = undefined; changing.release.resolve(); }
+	await direct;
+	assert.deepEqual((await run(providers, endpoint.id, "already")).sent, [["/endpoint-edited/v1/chat/completions", "Bearer endpoint-direct-fixture-key"]]);
+	keyWriteError = new Error("credential fixture write failed");
+	try {
+		await assert.rejects(providers.setKey(endpoint.id, "endpoint-lost-fixture-key"), /credential fixture write failed/);
+	} finally { keyWriteError = undefined; }
+	assert.equal(storedEndpoint().keyUnconfirmed, true);
+	assert.match((await run(providers, endpoint.id, "already")).error, unconfirmedKey);
+	providers = setup();
+	const lost = await run(providers, endpoint.id, "already");
+	assert.match(lost.error, unconfirmedKey);
+	assert.deepEqual(lost.sent, []);
+	assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
+	await providers.saveEndpoint(changedEndpoint);
+	assert.deepEqual((await run(providers, endpoint.id, "already")).sent, [["/endpoint-edited/v1/chat/completions", "Bearer endpoint-new-fixture-key"]]);
+	step("a key written by itself is used by no request while it is written, nor after its write failed, until saved again");
 
 	providers = setup(10);
 	const stuck = gate();
@@ -843,15 +892,245 @@ try {
 			assert.equal(row.keyUnconfirmed, true);
 			assert.equal(lines.filter((line) => line === "pi² could not clear a previous key for the new endpoint; refresh will skip it.").length, 1);
 			assert.equal(lines.some((line) => line.includes(oldKeyValue)), false);
+			const refused = await run(providers, reusedId, "already");
+			assert.match(refused.error, unconfirmedKey);
+			assert.deepEqual(refused.sent, [], "nor is a model request sent with the key left under the id");
+			// Opened again before any key is saved: the old key is still stored, and still goes nowhere.
+			providers = setup();
+			assert.deepEqual(await credentials.read(reusedId), { type: "api_key", key: oldKeyValue });
+			asked.length = 0;
+			assert.deepEqual(resultOf(await providers.refreshStored(), reusedId), refusal);
+			assert.deepEqual(resultOf(await providers.refresh({ id: reusedId }), reusedId), refusal);
+			const reopened = await run(providers, reusedId, "already");
+			assert.match(reopened.error, unconfirmedKey);
+			assert.deepEqual(asked.filter((a) => a.path.startsWith("/reused")), [], "after a restart, neither a refresh nor a model request is sent");
+			assert.ok(!JSON.stringify(asked.map((a) => a.headers)).includes(oldKeyValue), "and the old key goes nowhere");
+			// Saving the endpoint with a key of its own is the way back.
+			await providers.saveEndpoint({ ...newAddress, id: reusedId, key: "reused-new-fixture-key" });
+			assert.equal(Object.hasOwn(JSON.parse(readFileSync(endpointFile, "utf8")).find((e: { id: string }) => e.id === reusedId), "keyUnconfirmed"), false);
+			assert.equal(resultOf(await providers.refresh({ id: reusedId }), reusedId).outcome, "same");
+			assert.deepEqual((await run(providers, reusedId, "already")).sent, [["/reused/v1/chat/completions", "Bearer reused-new-fixture-key"]]);
+			assert.deepEqual(asked.filter((a) => a.path.startsWith("/reused")).map((a) => [a.path, a.headers.authorization]), [["/reused/v1/models", "Bearer reused-new-fixture-key"], ["/reused/v1/chat/completions", "Bearer reused-new-fixture-key"]]);
+			assert.ok(!JSON.stringify(asked.map((a) => a.headers)).includes(oldKeyValue));
 		} else {
 			assert.equal(await credentials.read(reusedId), undefined);
 			assert.equal(daily, undefined, "a keyless endpoint is not asked by itself");
 			assert.equal(manual.outcome, "same");
 			assert.deepEqual(requests.map((a) => [a.headers.authorization, a.headers["x-api-key"]]), [[undefined, undefined]]);
+			assert.deepEqual((await run(providers, reusedId, "already")).sent, [["/reused/v1/chat/completions", "Bearer no-key"]], "a keyless endpoint's model is asked without a key");
 		}
 		await providers.removeEndpoint(reusedId);
 	}
-	step("a new keyless endpoint never refreshes with the key left under a reused id");
+	step("a new keyless endpoint never refreshes or runs with the key left under a reused id");
+
+	// An endpoint's own settings for each model: context size, pictures and thinking, from the person or its server.
+	{
+		const optionsHome = mkdtempSync(join(tmpdir(), "pi2-lists-options-"));
+		const touched: string[] = [];
+		const store = new class extends InMemoryCredentialStore {
+			override async delete(...args: Parameters<InMemoryCredentialStore["delete"]>) {
+				touched.push(`delete ${args[0]}`);
+				return super.delete(...args);
+			}
+
+			override async modify(...args: Parameters<InMemoryCredentialStore["modify"]>) {
+				touched.push(`modify ${args[0]}`);
+				return super.modify(...args);
+			}
+		}();
+		const hiddenOptions: Record<string, string[]> = {};
+		const openOptions = () => new Providers(optionsHome, store, () => "device", {
+			builtins: standIns,
+			hideNewModels: (id, ids) => { hiddenOptions[id] = [...hiddenOptions[id] ?? [], ...ids]; },
+		});
+		let local = openOptions();
+		const file = join(optionsHome, "endpoints.json");
+		const storedModels = (id: string) => JSON.parse(readFileSync(file, "utf8")).find((e: { id: string }) => e.id === id).models as Record<string, unknown>[];
+		// What a request is built with, and what both clients are told of the model.
+		const shape = (provider: string, id: string) => {
+			const model = local.models.getModel(provider, id);
+			if (model === undefined) return undefined;
+			const { compat } = model as { compat?: { supportsReasoningEffort?: boolean } };
+			return {
+				api: model.api, contextWindow: model.contextWindow, maxTokens: model.maxTokens, input: model.input, reasoning: model.reasoning,
+				effort: compat?.supportsReasoningEffort, levels: model.reasoning ? getSupportedThinkingLevels(model) : [],
+			};
+		};
+		const offered = async (provider: string, id: string) => {
+			const row = (await local.listModels()).find((model) => model.provider === provider && model.id === id);
+			return row && { contextWindow: row.contextWindow, vision: row.vision, thinkingLevels: row.thinkingLevels };
+		};
+		const customIds = async () => (await local.listProviders()).filter((p) => p.kind === "custom").map((p) => p.id);
+		const api = "openai-completions";
+		const off = { api, contextWindow: 128_000, maxTokens: 16_384, input: ["text"], reasoning: false, effort: false, levels: [] };
+		try {
+			const base = { name: "Options", baseUrl: `${origin}/options/v1`, api };
+			const { id } = await local.saveEndpoint({ ...base, key: "options-fixture-key", models: [
+				{ id: " manual-wide ", name: " Wide ", contextWindow: 262_144, vision: true, reasoning: true },
+				{ id: "manual-off", vision: false, reasoning: false },
+				{ id: "manual-default", name: null, contextWindow: null, vision: null, reasoning: null } as never,
+				{ id: "manual-tiny", contextWindow: 1 },
+				{ id: "   " },
+			] });
+			assert.deepEqual(storedModels(id), [
+				{ id: "manual-wide", name: "Wide", contextWindow: 262_144, reasoning: true, vision: true },
+				{ id: "manual-off", reasoning: false, vision: false },
+				{ id: "manual-default" },
+				{ id: "manual-tiny", contextWindow: 1 },
+			]);
+			const thinks = shape(id, "manual-wide")!.levels;
+			assert.ok(thinks.includes("off") && thinks.includes("high"), thinks.join());
+			assert.deepEqual(shape(id, "manual-wide"), { api, contextWindow: 262_144, maxTokens: 16_384, input: ["text", "image"], reasoning: true, effort: true, levels: thinks });
+			assert.deepEqual(shape(id, "manual-off"), off);
+			assert.deepEqual(shape(id, "manual-default"), off);
+			assert.deepEqual(shape(id, "manual-tiny"), { ...off, contextWindow: 1, maxTokens: 1 });
+			assert.equal(local.models.getModel(id, "manual-wide")?.name, "Wide");
+			assert.deepEqual(await offered(id, "manual-wide"), { contextWindow: 262_144, vision: true, thinkingLevels: thinks });
+			assert.deepEqual(await offered(id, "manual-off"), { contextWindow: 128_000, vision: false, thinkingLevels: [] });
+			assert.deepEqual(await offered(id, "manual-tiny"), { contextWindow: 1, vision: false, thinkingLevels: [] });
+			assert.deepEqual(touched, [`modify ${id}`]);
+			step("manual ids keep the context size, pictures and thinking given, an explicit Off included; a model given none takes the defaults");
+
+			const savedFile = readFileSync(file, "utf8");
+			const before = JSON.stringify(["manual-wide", "manual-off", "manual-tiny"].map((model) => shape(id, model)));
+			const tokens = /^The context size of bad must be a whole number of tokens, from 1 to 9,007,199,254,740,991$/;
+			const refusals: [Record<string, unknown>, RegExp][] = [
+				...[0, -5, 1.5, "4096", true, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, 1e300].map((contextWindow): [Record<string, unknown>, RegExp] => [{ models: [{ id: "bad", contextWindow }] }, tokens]),
+				[{ models: [{ id: "bad", vision: "yes" }] }, /^Seeing pictures for bad must be on or off \(true or false\)$/],
+				[{ models: [{ id: "bad", vision: 0 }] }, /^Seeing pictures for bad must be on or off/],
+				[{ models: [{ id: "bad", reasoning: 1 }] }, /^Thinking for bad must be on or off \(true or false\)$/],
+				[{ models: [{ id: "bad", name: 5 }] }, /^The name of bad must be text$/],
+				[{ models: [{ id: "bad" }, { id: " bad" }] }, /^The model bad is listed twice$/],
+				[{ models: [{ id: "fine" }, null] }, /^Each of the endpoint's models needs its id, as the server names it$/],
+				[{ models: [{ id: 5 }] }, /^Each of the endpoint's models needs its id/],
+				[{ models: [["bad"]] }, /^Each of the endpoint's models needs its id/],
+				[{ models: [{ id: " " }] }, /^Add at least one model$/],
+				[{ models: "manual-wide" }, /^Add at least one model$/],
+				[{ models: undefined }, /^Add at least one model$/],
+				[{ name: 5 }, /^Give the endpoint a name$/],
+				[{ name: " " }, /^Give the endpoint a name$/],
+				[{ baseUrl: 5 }, /^The base URL must start with http:\/\/ or https:\/\/$/],
+				[{ baseUrl: "ftp://127.0.0.1/v1" }, /^The base URL must start/],
+				[{ api: "google-generative-ai" }, /^Unknown API style: google-generative-ai$/],
+				[{ key: 42 }, /^The endpoint's key must be text$/],
+				[{ id: 7 }, /^Unknown endpoint: 7$/],
+				[{ id: "custom-not-there" }, /^Unknown endpoint: custom-not-there$/],
+			];
+			for (const [change, refusal] of refusals) {
+				// As a new endpoint with a key and without one, and as an edit with a key and without one.
+				for (const form of [{ key: "options-other-key" }, {}, { id, key: "options-other-key" }, { id }]) {
+					await assert.rejects(local.saveEndpoint({ ...base, models: [{ id: "fine" }], ...form, ...change } as never), (error: Error) => {
+						assert.match(error.message, refusal, JSON.stringify([form, change]));
+						return true;
+					});
+				}
+			}
+			await assert.rejects(local.saveEndpoint(null as never), { message: "Give the endpoint a name" });
+			assert.equal(readFileSync(file, "utf8"), savedFile);
+			assert.deepEqual(touched, [`modify ${id}`], "no key was written or cleared");
+			assert.deepEqual(await store.read(id), { type: "api_key", key: "options-fixture-key" });
+			assert.equal(JSON.stringify(["manual-wide", "manual-off", "manual-tiny"].map((model) => shape(id, model))), before);
+			assert.deepEqual(await customIds(), [id]);
+			step("a malformed save is refused before anything is written or any key is written or cleared");
+
+			optionsModels = [
+				{ id: "manual-off", vision: true, thinking_levels: ["off", "high"], context_length: 999 },
+				{ id: "fetched-hints", name: "Fetched Hints", context_length: 32_768, max_tokens: 2048, vision: true, thinking_levels: ["off", "low", "high"] },
+				{ id: "fetched-bare" },
+				{ id: "fetched-odd", context_length: 1e300, max_tokens: 2 ** 53, vision: "yes", thinking_levels: ["lots"] },
+				{ id: " fetched-padded " },
+			];
+			const refreshed = (await local.refresh({ id })).providers.find((p) => p.id === id)!;
+			assert.deepEqual(refreshed.added.map((model) => model.id), ["fetched-hints", "fetched-bare", "fetched-odd"]);
+			assert.deepEqual(hiddenOptions[id], ["fetched-hints", "fetched-bare", "fetched-odd"]);
+			const fetched = storedModels(id);
+			assert.deepEqual(fetched.find((model) => model.id === "manual-off"), { id: "manual-off", reasoning: false, vision: false });
+			assert.deepEqual(fetched.find((model) => model.id === "fetched-hints"), {
+				id: "fetched-hints", name: "Fetched Hints", contextWindow: 32_768, maxTokens: 2048, vision: true, thinkingLevels: ["off", "low", "high"], reasoning: true, found: "refresh", new: true,
+			});
+			assert.deepEqual(fetched.find((model) => model.id === "fetched-bare"), { id: "fetched-bare", found: "refresh", new: true });
+			assert.deepEqual(fetched.find((model) => model.id === "fetched-odd"), { id: "fetched-odd", found: "refresh", new: true });
+			assert.deepEqual(shape(id, "manual-off"), off);
+			assert.deepEqual(shape(id, "fetched-hints"), { api, contextWindow: 32_768, maxTokens: 2048, input: ["text", "image"], reasoning: true, effort: true, levels: ["off", "low", "high"] });
+			assert.deepEqual(shape(id, "fetched-bare"), off);
+			assert.deepEqual(shape(id, "fetched-odd"), off);
+			assert.deepEqual(await offered(id, "fetched-hints"), { contextWindow: 32_768, vision: true, thinkingLevels: ["off", "low", "high"] });
+			step("a refresh adds fetched ids with the hints a model can use, and leaves a model the person set alone");
+
+			// As the Mac app saves an edit: what the endpoint has, with pictures sent only when ticked, and no key.
+			touched.length = 0;
+			await local.saveEndpoint({ ...base, id, models: [
+				{ id: "manual-wide", name: "Wide", contextWindow: 262_144, reasoning: true, vision: true },
+				{ id: "manual-off", reasoning: false },
+				{ id: "manual-tiny", contextWindow: Number.MAX_SAFE_INTEGER },
+				{ id: "fetched-hints", name: "Fetched Hints", contextWindow: 32_768, reasoning: false, vision: false },
+				{ id: "fetched-bare", contextWindow: 8192, reasoning: true, vision: true },
+				{ id: "fetched-odd" },
+				{ id: "manual-new", contextWindow: 4096 },
+			] });
+			assert.deepEqual(touched, [], "an edit without a key keeps the key as it was");
+			assert.deepEqual(await store.read(id), { type: "api_key", key: "options-fixture-key" });
+			const edited = storedModels(id);
+			assert.deepEqual(edited.map((model) => model.id), ["manual-wide", "manual-off", "manual-tiny", "fetched-hints", "fetched-bare", "fetched-odd", "manual-new"]);
+			assert.deepEqual(edited[1], { id: "manual-off", reasoning: false });
+			assert.deepEqual(edited[3], {
+				id: "fetched-hints", name: "Fetched Hints", contextWindow: 32_768, reasoning: false, vision: false, found: "refresh", new: true, maxTokens: 2048, thinkingLevels: ["off", "low", "high"],
+			});
+			assert.equal(local.models.getModel(id, "manual-default"), undefined);
+			assert.deepEqual(shape(id, "manual-off"), off);
+			assert.deepEqual(shape(id, "manual-tiny"), { ...off, contextWindow: Number.MAX_SAFE_INTEGER });
+			assert.deepEqual(shape(id, "fetched-hints"), { ...off, contextWindow: 32_768, maxTokens: 2048 });
+			assert.deepEqual(shape(id, "fetched-bare"), { api, contextWindow: 8192, maxTokens: 2048, input: ["text", "image"], reasoning: true, effort: true, levels: thinks });
+			assert.deepEqual(shape(id, "manual-new"), { ...off, contextWindow: 4096, maxTokens: 1024 });
+			assert.deepEqual(await offered(id, "fetched-hints"), { contextWindow: 32_768, vision: false, thinkingLevels: [] });
+			assert.deepEqual((await local.refresh({ id })).providers.find((p) => p.id === id)?.added, []);
+			assert.deepEqual(storedModels(id), edited, "the server's hints do not undo the person's Off for pictures or thinking");
+			const snapshot = async () => JSON.stringify(await Promise.all(edited.map(async (model) => [shape(id, model.id as string), await offered(id, model.id as string)])));
+			const beforeRestart = await snapshot();
+			local = openOptions();
+			assert.equal(await snapshot(), beforeRestart);
+			step("an edit keeps what a refresh learnt and the key; Off survives a refresh, and a restart builds the same models");
+
+			for (const other of ["openai-responses", "anthropic-messages"] as const) {
+				const { id: otherId } = await local.saveEndpoint({ name: `Options ${other}`, baseUrl: `${origin}/options/v1`, api: other, models: [
+					{ id: "other", contextWindow: 50_000, vision: true, reasoning: true },
+					{ id: "other-off", vision: false, reasoning: false },
+				] });
+				const model = local.models.getModel(otherId, "other")!;
+				assert.deepEqual([model.api, model.contextWindow, model.maxTokens, model.input, model.reasoning, "compat" in model], [other, 50_000, 12_500, ["text", "image"], true, false]);
+				assert.ok(getSupportedThinkingLevels(model).includes("high"));
+				assert.deepEqual(shape(otherId, "other-off"), { ...off, api: other, effort: undefined });
+				await local.removeEndpoint(otherId);
+			}
+			step("Responses and Anthropic Messages endpoints take the same settings, without Chat Completions' compatibility fields");
+
+			const stored = JSON.parse(readFileSync(file, "utf8"));
+			stored[0].models.push(
+				{ id: "stored-odd", name: 7, contextWindow: "big", maxTokens: -1, vision: "yes", reasoning: 1, thinkingLevels: "high", found: "elsewhere", new: "yes" },
+				{ id: "stored-thinks", reasoning: true, thinkingLevels: ["off", "lots"] },
+				{ name: "No id" },
+				null,
+				{ id: "manual-wide", contextWindow: 5 },
+			);
+			writeFileSync(file, JSON.stringify([...stored, { id: "broken", name: "Broken", baseUrl: `${origin}/options/v1`, api: "carrier-pigeon", models: [] }, null, "endpoint"]));
+			local = openOptions();
+			assert.deepEqual(await customIds(), [id]);
+			const shown = (await local.listProviders()).find((p) => p.id === id)!.endpoint!.models;
+			assert.deepEqual(shown.slice(-2), [{ id: "stored-odd" }, { id: "stored-thinks", reasoning: true, thinkingLevels: ["off"] }]);
+			assert.deepEqual(shape(id, "stored-odd"), off);
+			assert.equal(local.models.getModel(id, "stored-odd")?.name, "stored-odd");
+			assert.deepEqual(shape(id, "stored-thinks"), { ...off, reasoning: true, effort: true, levels: thinks }, "levels that leave only Off give way to the API's own");
+			assert.equal(shape(id, "manual-wide")?.contextWindow, 262_144, "the first stored entry for an id is the one used");
+			assert.equal(local.models.getModels(id).length, edited.length + 2);
+			writeFileSync(file, JSON.stringify({ not: "a list" }));
+			local = openOptions();
+			assert.deepEqual(await customIds(), []);
+			step("a stored endpoint or setting that cannot be used is left out or takes the default, without stopping the engine");
+		} finally {
+			optionsModels = [];
+			rmSync(optionsHome, { recursive: true, force: true });
+		}
+	}
 
 	const day = 86_400_000;
 	let now = 0;
@@ -946,6 +1225,203 @@ try {
 		assert.deepEqual([reports, logCalls], [2, 4]);
 	} finally { stopThrowing(); }
 	step("stopping a pending daily round suppresses publication and rearm; throwing callbacks cannot stop the next round");
+
+	// An endpoint saved under `local`, the id of the models pi² ran on this Mac (#1736), by hand or by anything else, beside
+	// one of the person's: never offered, asked or sent its key, so that it never answers a choice of one of those models.
+	const reservedHome = mkdtempSync(join(tmpdir(), "pi2-lists-reserved-"));
+	try {
+		const file = join(reservedHome, "endpoints.json");
+		writeFileSync(file, JSON.stringify([
+			{ id: "local", name: "Not this Mac's", baseUrl: `${origin}/reserved-local/v1`, api: "openai-completions", models: [{ id: "pack-1736" }] },
+			{ id: "custom-kept", name: "Kept", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "kept-1" }] },
+		]));
+		const written = readFileSync(file, "utf8");
+		const keys = new InMemoryCredentialStore();
+		await keys.modify("local", async () => ({ type: "api_key", key: "reserved-fixture-key" }));
+		const logged: string[] = [];
+		const reserved = new Providers(reservedHome, keys, () => "device", { builtins: standIns, log: (...parts) => logged.push(parts.join(" ")) });
+		asked.length = 0;
+		assert.equal(reserved.models.getModel("local", "pack-1736"), undefined, "its model is never offered");
+		assert.equal(reserved.models.getModel("custom-kept", "kept-1")?.baseUrl, `${origin}/keyless/v1`, "the person's other endpoint is as it was");
+		const rows = await reserved.listProviders();
+		assert.ok(rows.every((row) => row.endpoint?.id !== "local" && row.endpoint?.baseUrl !== `${origin}/reserved-local/v1`), "no endpoint row for it");
+		assert.ok(rows.some((row) => row.endpoint?.id === "custom-kept"));
+		await reserved.refresh({ id: "local" });
+		await reserved.refresh({ id: "custom-kept" });
+		await reserved.refreshStored();
+		assert.ok(!asked.some((request) => request.path.startsWith("/reserved-local")), `nothing is sent to its address: ${JSON.stringify(asked.map((request) => request.path))}`);
+		assert.ok(asked.some((request) => request.path === "/keyless/v1/models"), "the other endpoint is still asked");
+		assert.equal(readFileSync(file, "utf8"), written, "the file is not rewritten as it loads");
+		await assert.rejects(reserved.saveEndpoint({ id: "local", name: "Not this Mac's", baseUrl: `${origin}/reserved-local/v1`, api: "openai-completions", models: [{ id: "pack-1736" }], key: "another-fixture-key" }),
+			/Unknown endpoint: local/);
+		assert.ok((await reserved.saveEndpoint({ name: "local", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "kept-2" }] })).id.startsWith("custom-"), "a new one named local is given an id of its own");
+		assert.deepEqual(await keys.read("local"), { type: "api_key", key: "reserved-fixture-key" }, "the key under its id is neither used nor removed");
+		assert.ok(logged.some((line) => line.includes("the id local")), `said in the log: ${JSON.stringify(logged)}`);
+		step("an endpoint saved under local is never offered, asked, edited or sent its key; the person's other endpoints are as they were");
+	} finally {
+		rmSync(reservedHome, { recursive: true, force: true });
+	}
+
+	// Endpoints stored, by hand or restored from elsewhere, under an id that is not theirs to have (#1745): one id twice,
+	// with a malformed twin and with two readable ones; a built-in provider's, the demo's, an MCP server token's, a former
+	// provider's and ids pi² never gives endpoints; and a provider's that has pi²'s own form. A key is stored under the id
+	// alone, so none of them may be offered, asked or sent one; the person's own endpoint goes on as it was.
+	const twinsHome = mkdtempSync(join(tmpdir(), "pi2-lists-twins-"));
+	const unregistered = ["custom-twin", "custom-pair", "mcp-github", "palm", "Custom-shout", "custom-", "custom-dot.dot"];
+	const withSharedId = (options?: CreateModelsOptions) => {
+		const models = standIns(options);
+		models.setProvider(createProvider({ id: "custom-shared", name: "Shared", auth: { apiKey: keyAuth("Shared API key") } as never, models: [{ ...chat("shared-1", "openai-completions", `${origin}/shared/v1`), provider: "custom-shared" }], api: openAIResponsesApi() }));
+		return models;
+	};
+	try {
+		const file = join(twinsHome, "endpoints.json");
+		const stored = [
+			{ id: "custom-twin", name: "Twin", baseUrl: `${origin}/twin-a/v1`, api: "openai-completions", models: [{ id: "twin-1" }] },
+			{ id: "custom-twin", name: "Twin", baseUrl: `${origin}/twin-b/v1`, api: "carrier-pigeon", models: [] },
+			{ id: "custom-pair", name: "Pair A", baseUrl: `${origin}/pair-a/v1`, api: "openai-completions", models: [{ id: "pair-1" }] },
+			{ id: "custom-kept", name: "Kept", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "kept-1" }] },
+			{ id: "custom-pair", name: "Pair B", baseUrl: `${origin}/pair-b/v1`, api: "openai-completions", models: [{ id: "pair-1" }], keyUnconfirmed: true },
+			{ id: "anthropic", name: "Not Anthropic", baseUrl: `${origin}/not-anthropic/v1`, api: "anthropic-messages", models: [{ id: "claude-opus-5-5" }] },
+			{ id: "demo", name: "Not the demo", baseUrl: `${origin}/not-demo/v1`, api: "openai-completions", models: [{ id: "demo-1" }] },
+			{ id: "mcp-github", name: "Not a server's", baseUrl: `${origin}/not-mcp/v1`, api: "openai-completions", models: [{ id: "mcp-1" }] },
+			{ id: "palm", name: "Not a former provider's", baseUrl: `${origin}/not-former/v1`, api: "openai-completions", models: [{ id: "former-1" }] },
+			{ id: "Custom-shout", name: "Not pi²'s", baseUrl: `${origin}/not-upper/v1`, api: "openai-completions", models: [{ id: "upper-1" }] },
+			{ id: "custom-", name: "Not pi²'s", baseUrl: `${origin}/not-empty/v1`, api: "openai-completions", models: [{ id: "empty-1" }] },
+			{ id: "custom-dot.dot", name: "Not pi²'s", baseUrl: `${origin}/not-dot/v1`, api: "openai-completions", models: [{ id: "dot-1" }] },
+			{ id: "custom-shared", name: "Not Shared", baseUrl: `${origin}/not-shared/v1`, api: "openai-completions", models: [{ id: "shared-1" }] },
+		];
+		writeFileSync(file, JSON.stringify(stored));
+		const written = readFileSync(file, "utf8");
+		const touched: string[] = [];
+		const keys = new class extends InMemoryCredentialStore {
+			override async delete(...args: Parameters<InMemoryCredentialStore["delete"]>) {
+				touched.push(`delete ${args[0]}`);
+				return super.delete(...args);
+			}
+
+			override async modify(...args: Parameters<InMemoryCredentialStore["modify"]>) {
+				touched.push(`modify ${args[0]}`);
+				return super.modify(...args);
+			}
+		}();
+		const fixtureKeys: Record<string, string> = {
+			"custom-twin": "twin-fixture-key", "custom-pair": "pair-fixture-key", "custom-kept": "kept-fixture-key", anthropic: "anthropic-own-fixture-key",
+			"mcp-github": "mcp-fixture-token", palm: "former-fixture-key", "Custom-shout": "shout-fixture-key", "custom-shared": "shared-own-fixture-key",
+		};
+		for (const [id, key] of Object.entries(fixtureKeys)) await keys.modify(id, async () => ({ type: "api_key", key }));
+		touched.length = 0;
+		const logged: string[] = [];
+		let loaded: string[] = [];
+		const openTwins = () => {
+			logged.length = 0;
+			const opened = new Providers(twinsHome, keys, () => "device", { builtins: withSharedId, log: (...parts) => logged.push(parts.join(" ")), hideNewModels: () => {} });
+			loaded = [...logged];
+			return opened;
+		};
+		let twins = openTwins();
+		const extra: string[] = [];
+		const guarded = async () => {
+			for (const id of unregistered) assert.equal(twins.models.getProvider(id), undefined, `${id} is not registered`);
+			assert.equal(twins.models.getModel("demo", "demo-1")?.baseUrl.startsWith(origin), false, "the demo model is its own");
+			assert.equal(twins.models.getModel("anthropic", "claude-opus-5-5")?.baseUrl, `${origin}/anthropic`, "the built-in provider is its own");
+			assert.equal(twins.models.getModel("custom-shared", "shared-1")?.baseUrl, `${origin}/shared/v1`, "so is a provider with an id of pi²'s form");
+			const rows = await twins.listProviders();
+			assert.deepEqual(rows.filter((row) => row.kind === "custom").map((row) => [row.id, row.endpoint?.baseUrl]).sort(), [["custom-kept", `${origin}/keyless/v1`], ...extra.map((id) => [id, `${origin}/keyless/v1`])].sort());
+			for (const id of ["anthropic", "custom-shared"]) assert.equal(rows.find((row) => row.id === id)?.kind, "builtin");
+			asked.length = 0;
+			for (const id of unregistered) assert.deepEqual((await twins.refresh({ id })).providers, []);
+			await twins.refresh();
+			await twins.refreshStored();
+			for (const id of unregistered) {
+				const twin = { ...twins.models.getModel("custom-kept", "kept-1")!, provider: id, baseUrl: `${origin}/twin-a/v1` };
+				const answer = await twins.models.complete(twin, { messages: [{ role: "user", content: "fixture", timestamp: 0 }] });
+				assert.match(answer.errorMessage ?? "", new RegExp(`Unknown provider: ${id}`));
+			}
+			const kept = await run(twins, "custom-kept", "kept-1");
+			assert.deepEqual(kept.sent, [["/keyless/v1/chat/completions", "Bearer kept-fixture-key"]], "the person's own endpoint is asked with its own key");
+			const sentWith = asked.map((request) => [request.path, request.headers.authorization ?? request.headers["x-api-key"]]);
+			assert.ok(!sentWith.some(([path]) => /^\/(twin|pair|not-)/.test(String(path))), `nothing is sent to a stored address under a guarded id: ${JSON.stringify(sentWith)}`);
+			assert.ok(!sentWith.some(([, key]) => /twin-fixture|pair-fixture|mcp-fixture|former-fixture|shout-fixture/.test(String(key))), "nor any key stored under a guarded id");
+			assert.ok(sentWith.filter(([, key]) => String(key).includes("anthropic-own-fixture-key")).every(([path]) => String(path).startsWith("/anthropic/")), "the built-in key goes to its own provider alone");
+			assert.ok(sentWith.filter(([, key]) => String(key).includes("shared-own-fixture-key")).every(([path]) => String(path).startsWith("/shared/")));
+			assert.deepEqual(touched, [], "no key under any id was written or cleared");
+			for (const [id, key] of Object.entries(fixtureKeys)) assert.deepEqual(await keys.read(id), { type: "api_key", key });
+		};
+		await guarded();
+		assert.equal(readFileSync(file, "utf8"), written, "the file is not rewritten as it loads");
+		const twice = "a saved endpoint under an id stored for more than one endpoint was left out";
+		const notGiven = "a saved endpoint under an id pi² does not give endpoints was left out";
+		// Said, without repeating an id the file gave, in the file's order; the malformed twin is counted.
+		assert.deepEqual(loaded, [twice, twice, twice, ...Array(7).fill(notGiven), "a saved endpoint under the id of a provider pi² has was left out", "1 saved endpoint(s) could not be read and were left out"]);
+		step("a stored endpoint under an id stored twice, a malformed twin's too, or not one pi² gives endpoints is not registered, asked or sent a key");
+
+		for (const id of [...unregistered, "anthropic", "demo", "custom-shared"]) {
+			await assert.rejects(twins.saveEndpoint({ id, name: "Edited", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "m" }], key: "edit-fixture-key" }), new RegExp(`Unknown endpoint: ${id}`));
+			await assert.rejects(twins.removeEndpoint(id), new RegExp(`Unknown endpoint: ${id}`));
+		}
+		const added = await twins.saveEndpoint({ name: "Twin", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "kept-1" }] });
+		const pair = await twins.saveEndpoint({ name: "Pair", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "kept-1" }] });
+		assert.deepEqual([added.id, pair.id], ["custom-twin-2", "custom-pair-2"], "a new endpoint is never given a withheld id, nor its key");
+		extra.push(added.id, pair.id);
+		assert.deepEqual(touched.filter((entry) => !entry.endsWith("-2")), []);
+		touched.length = 0;
+		const saved = JSON.parse(readFileSync(file, "utf8")) as unknown[];
+		assert.deepEqual(saved.slice(3), stored.filter((_, index) => index !== 3), "what was left out stays in the file as it was");
+		twins = openTwins();
+		await guarded();
+		assert.deepEqual((await run(twins, added.id, "kept-1")).sent, [["/keyless/v1/chat/completions", "Bearer no-key"]]);
+		step("edits and removals of a withheld id are refused, new endpoints take ids of their own, and a restart withholds the same");
+	} finally {
+		rmSync(twinsHome, { recursive: true, force: true });
+	}
+
+	// One malformed entry of pi²'s own form, with no twin and an old key under its id: the id stays its own, so an
+	// endpoint saved again under the same name takes another, clears nothing, and is never sent that key.
+	const soloHome = mkdtempSync(join(tmpdir(), "pi2-lists-solo-"));
+	try {
+		const file = join(soloHome, "endpoints.json");
+		const malformed = { id: "custom-solo", name: "Solo", baseUrl: `${origin}/solo-old/v1`, api: "carrier-pigeon", models: [{ id: "solo-1" }] };
+		writeFileSync(file, JSON.stringify([malformed]));
+		const touched: string[] = [];
+		const keys = new class extends InMemoryCredentialStore {
+			override async delete(...args: Parameters<InMemoryCredentialStore["delete"]>) {
+				touched.push(`delete ${args[0]}`);
+				return super.delete(...args);
+			}
+
+			override async modify(...args: Parameters<InMemoryCredentialStore["modify"]>) {
+				touched.push(`modify ${args[0]}`);
+				return super.modify(...args);
+			}
+		}();
+		const oldKey = { type: "api_key" as const, key: "solo-old-fixture-key" };
+		await keys.modify("custom-solo", async () => oldKey);
+		touched.length = 0;
+		const openSolo = () => new Providers(soloHome, keys, () => "device", { builtins: standIns, hideNewModels: () => {} });
+		let solo = openSolo();
+		assert.equal(solo.models.getProvider("custom-solo"), undefined);
+		asked.length = 0;
+		const again = await solo.saveEndpoint({ name: "Solo", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "solo-1" }] });
+		assert.equal(again.id, "custom-solo-2", "the malformed entry's id is kept for it");
+		assert.deepEqual(touched, ["delete custom-solo-2"], "only the new id is cleared");
+		const soloRun = async () => {
+			assert.equal((await solo.refresh({ id: again.id })).providers.find((p) => p.id === again.id)?.outcome, "same");
+			assert.deepEqual((await run(solo, again.id, "solo-1")).sent, [["/keyless/v1/chat/completions", "Bearer no-key"]]);
+			assert.deepEqual((await solo.refresh({ id: "custom-solo" })).providers, []);
+			assert.ok(!asked.some((a) => a.path.startsWith("/solo-old")), "nothing goes to the malformed entry's address");
+			assert.ok(!JSON.stringify(asked.map((a) => a.headers)).includes(oldKey.key), "nor anywhere with its key");
+			assert.deepEqual(await keys.read("custom-solo"), oldKey, "which is neither used nor removed");
+		};
+		await soloRun();
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).at(-1), malformed, "the malformed entry stays in the file as it was");
+		solo = openSolo();
+		asked.length = 0;
+		await soloRun();
+		assert.deepEqual(touched, ["delete custom-solo-2"]);
+		step("one malformed entry's id, with an old key and no twin, is kept: a new endpoint of the same name takes another and is never sent that key");
+	} finally {
+		rmSync(soloHome, { recursive: true, force: true });
+	}
 } finally {
 	standIn.close();
 }

@@ -145,8 +145,6 @@ public final class EngineSession<Draft: MessageDraft> {
     public private(set) var wakes: [WakeItem] = []
     public private(set) var wakeHolds: [WakeHold] = []
     public private(set) var leadWakeCounts: [String: LeadWakeCounts]?
-    /// Models running on this Mac (`local.running`).
-    public private(set) var localRunning: [LocalServer] = []
     /// The conversations the window shows in its panes, as the engine was last told (`conversations.shown`).
     private var shown: Set<Int> = []
     public private(set) var schedules: [Schedule] = []
@@ -164,10 +162,27 @@ public final class EngineSession<Draft: MessageDraft> {
     public private(set) var projects: [ProjectRow] = []
     /// The whole tree and the preview switch, as the last `teams` event said (docs/projects.md, 15.4).
     public private(set) var teams: TeamsEvent?
-    #if os(macOS)
-    /// Check details can change without changing their summary. Only the event advances this reading.
+    /// Check details can change without changing their summary. Only the event advances this reading: every `teams` line
+    /// that reads, an equal one too, on any transport, the phone's kept copy and the demo included. A count of arrivals,
+    /// never evidence of what the Mac says now; that is `teamsThisConnection`.
     public private(set) var teamsArrival: UInt64 = 0
-    #endif
+    /// The `teams` event as read on the current connection, for a reader that must not take the kept `teams` for this
+    /// connection's (32.2, 38.3, #1405): `teams` stays across a reconnect, and may not have come again yet. Nil from
+    /// connecting until the connection is ready and a `teams` line on it reads; nil again once a `teams` line on it does not
+    /// read as the event, or a line on it does not read as an event at all (no envelope: it may have been the `teams`
+    /// event), and once the connection fails, closes or is replaced. A malformed event of another kind the client knows
+    /// (an envelope that reads, naming another `event`) is no `teams` line, and leaves it as it was. An equal event sent
+    /// again on the same connection holds anew. A line still coming in pieces is no line yet: until its line break comes no
+    /// other line is read, so nothing reads the snapshot before it. `teams` and `teamsArrival` are as before. Only a
+    /// transport connected as live (`connect(_:live:)`) ever gives one: on the phone, a `teams` line its kept copy, the
+    /// demo, a debug build's replay or the locked stand-in plays is never this connection's, whenever it comes, so that
+    /// nothing kept or made up on the phone stands for what the Mac says now. Its one reader is the phone's Settings switch
+    /// "Teams (Preview)" (`TeamsPreviewSwitch`), which offers and sends a change only from it; nothing on the Mac reads it.
+    public private(set) var teamsThisConnection: TeamsEvent?
+    /// Whether the current transport said it is ready, and has not failed, closed or been replaced since.
+    @ObservationIgnored private var connectionReady = false
+    /// Whether the current transport carries the engine's own lines as it sends them (`connect(_:live:)`).
+    @ObservationIgnored private var connectionLive = false
     public private(set) var teamsPreviewChanging = false
     public private(set) var teamsPreviewProblem: String?
     /// Everything waiting for the person, of every project and none, as the `needs` event sends it (docs/projects.md,
@@ -321,8 +336,8 @@ public final class EngineSession<Draft: MessageDraft> {
         }
     }
 
-    /// Tells the engine which conversations the panes show, when that changes: a model on this Mac stays loaded while a
-    /// conversation using it is shown (docs/local-models-running.md).
+    /// Tells the engine which conversations the panes show, when that changes (`conversations.shown`). The client also
+    /// keeps a shown conversation open past the idle sweep.
     public func setShown(_ ids: Set<Int>) {
         guard ids != shown else { return }
         // What was on screen until now was wanted until now.
@@ -514,7 +529,22 @@ public final class EngineSession<Draft: MessageDraft> {
     /// answer from the new transport can then settle a call the one before carried, and none waits on a transport that
     /// will never answer it (#1254). The Mac app connects only once the session has let the last transport go (`retry`),
     /// so it has nothing waiting here; the phone replaces its transport while one runs (`AppSession.start`).
+    ///
+    /// On the Mac the transport is the engine's socket, so it is live; on the phone it is not unless said
+    /// (`connect(_:live:)`), since most of the phone's transports play what was kept or made on it.
     public func connect(_ transport: any EngineTransport) {
+        #if os(macOS)
+        connect(transport, live: true)
+        #else
+        connect(transport, live: false)
+        #endif
+    }
+
+    /// Connects to the engine over `transport`, as above. `live` says that what comes on it is the engine's, as it sends it
+    /// now: the Mac's socket, the phone's channel to its Mac. Not the phone's kept copy (`CachedTransport`), the demo, a
+    /// debug build's replay or a stand-in while the phone is locked, each of which plays lines that are not the Mac's now:
+    /// what they say is read as ever, but never as this connection's `teams` (`teamsThisConnection`).
+    public func connect(_ transport: any EngineTransport, live: Bool) {
         let waiting = pending.values
         pending.removeAll()
         for continuation in waiting {
@@ -525,11 +555,15 @@ public final class EngineSession<Draft: MessageDraft> {
         #if os(macOS)
         update(\.mcpOwnData, nil)
         #endif
+        connectionReady = false
+        connectionLive = live
+        update(\.teamsThisConnection, nil)
         buffer.removeAll()
         transport.start { [weak self, weak transport] event in
             guard let self, let transport, self.transport === transport else { return }
             switch event {
             case .ready:
+                self.connectionReady = true
                 self.status = .connected
                 self.host?.sessionConnected()
                 // The engine forgets subscriptions with the connection; ask again for what is on screen.
@@ -673,7 +707,12 @@ public final class EngineSession<Draft: MessageDraft> {
     private func handle(_ line: Data) {
         let started = probe.now()
         let decoder = JSONDecoder()
-        guard let envelope = try? decoder.decode(Envelope.self, from: line) else { return }
+        guard let envelope = try? decoder.decode(Envelope.self, from: line) else {
+            // It may have been a `teams` event whose `event`, `id`, `error` or `data` is malformed, or cut short: what
+            // this connection last said of teams is no longer known to hold.
+            update(\.teamsThisConnection, nil)
+            return
+        }
         defer {
             let kind = envelope.event ?? envelope.id.flatMap { probe.answered($0) }.map { "reply \($0)" } ?? "reply"
             probe.event(kind, bytes: line.count, since: started)
@@ -727,8 +766,6 @@ public final class EngineSession<Draft: MessageDraft> {
                 update(\.wakes, event.items)
                 update(\.wakeHolds, event.held)
                 update(\.leadWakeCounts, event.leadCounts)
-            case "local.running":
-                update(\.localRunning, try decoder.decode(LocalRunningEvent.self, from: line).running)
             case "schedules":
                 update(\.schedules, try decoder.decode(SchedulesEvent.self, from: line).schedules)
             case "recovery":
@@ -761,10 +798,12 @@ public final class EngineSession<Draft: MessageDraft> {
                 #else
                 let teamsDecoder = TeamWireAudience.macSummaryDecoder()
                 #endif
-                update(\.teams, try teamsDecoder.decode(TeamsEvent.self, from: line))
-                #if os(macOS)
+                let event = Result { try teamsDecoder.decode(TeamsEvent.self, from: line) }
+                // Before the connection is ready (a replay of no connection's lines), or on a transport that is not live (the
+                // phone's kept copy, the demo, a replay, the locked stand-in), it holds nothing; one that does not read clears it.
+                update(\.teamsThisConnection, connectionReady && connectionLive ? (try? event.get()) : nil)
+                update(\.teams, try event.get())
                 teamsArrival &+= 1
-                #endif
             case "providers":
                 let event = try decoder.decode(ProvidersEvent.self, from: line)
                 update(\.providers, event.providers)
@@ -823,15 +862,10 @@ public final class EngineSession<Draft: MessageDraft> {
                 // The host's alone: sign-in, the Mac's host roles, the paired devices (docs/iphone.md 3.3), and what agents
                 // presented and the pages the Mac draws for them (docs/design/presenting.md).
                 try host?.handle(envelope.event ?? "", line, decoder: decoder)
-            case "limits", "memory", "coauthor", "priority", "local", "chat", "compactionSettings", "work", "github", "reports", "awake", "agentDefault":
+            case "limits", "memory", "coauthor", "priority", "chat", "compactionSettings", "work", "github", "reports", "awake", "agentDefault":
                 // Events that belong to a feature in a file of its own; it reads its latest one from `extras`.
                 extras[envelope.event ?? ""] = try decoder.decode(JSONValue.self, from: line)
                 if envelope.event == "limits" { host?.limitsArrived() }
-            case "local.progress":
-                // One download's progress, kept in the `local` event it belongs to (LocalModelsSettings.swift).
-                if let download = try decoder.decode(JSONValue.self, from: line)["download"], let local = extras["local"] {
-                    extras["local"] = local.replacingDownload(download)
-                }
             default:
                 // A reply is a line with no `event`. An event this app does not know (a newer engine's, or one the phone's
                 // cache kept and replays) may carry a top-level `id`, and must not settle the call that has that number
@@ -867,6 +901,9 @@ public final class EngineSession<Draft: MessageDraft> {
         #if os(macOS)
         update(\.mcpOwnData, nil)
         #endif
+        connectionReady = false
+        connectionLive = false
+        update(\.teamsThisConnection, nil)
         if status == .connected { status = .restarting }
         for continuation in pending.values { continuation.resume(throwing: EngineError(message: "The engine stopped before it answered.", unanswered: true)) }
         pending.removeAll()

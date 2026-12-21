@@ -76,8 +76,9 @@ struct TeamsPreviewSwitch {
     var shown: Bool { event != nil }
     /// The switch's state: the last event's, whatever was asked or answered since.
     var isOn: Bool { event?.preview ?? false }
-    /// Whether a change can be sent now: on the live channel to the Mac, not the kept copy, one change at a time.
-    var reachable: Bool { channel != nil }
+    /// Whether a change can be sent now: on the live channel to the Mac, not the kept copy, one change at a time, and
+    /// only once that channel has said what the preview is.
+    var reachable: Bool { channel != nil && fresh != nil }
     var available: Bool { shown && reachable && !engine.teamsPreviewChanging }
     /// The engine's refusal of the last change, as it worded it.
     var problem: String? { engine.teamsPreviewProblem }
@@ -87,6 +88,16 @@ struct TeamsPreviewSwitch {
     private var channel: (any EngineTransport)? {
         guard TeamsShown.reachesTheMac(session), attachedNow?() ?? true else { return nil }
         return ConversationMenuRequests.channel(in: session)
+    }
+
+    /// The `teams` event this connection sent, ready and live (`EngineSession.teamsThisConnection`, #1405): the only
+    /// reading a change is offered or sent from. `event`, which the switch shows, can be one kept from a connection
+    /// before, the kept copy's, or a line that came before ready; nil also from the moment a `teams` line of this
+    /// connection, or a line that is no event at all, does not read, so an offer made before it is spent, even if the same
+    /// event reads again. A malformed event of another kind leaves it, and the offer, as they were.
+    private var fresh: TeamsEvent? {
+        guard development else { return nil }
+        return engine.teamsThisConnection
     }
 
     private func confirmation(_ on: Bool, from event: TeamsEvent) -> Ask? {
@@ -99,8 +110,8 @@ struct TeamsPreviewSwitch {
     func offer(_ on: Bool) -> Offer? {
         let unused = OSAllocatedUnfairLock(initialState: true)
         return withObservationTracking {
-            guard let event, event.preview != on, let channel, !engine.teamsPreviewChanging else { return nil }
-            return Offer(on: on, ask: confirmation(on, from: event), channel: channel, unused: unused)
+            guard let fresh, fresh.preview != on, let channel, !engine.teamsPreviewChanging else { return nil }
+            return Offer(on: on, ask: confirmation(on, from: fresh), channel: channel, unused: unused)
         } onChange: {
             unused.withLock { $0 = false }
         }
@@ -109,7 +120,7 @@ struct TeamsPreviewSwitch {
     /// The alert's affirmative button (or the tap itself when no confirmation is needed) spends this offer once.
     func send(_ offer: Offer) async {
         guard offer.take(), !Task.isCancelled, channel === offer.channel, !engine.teamsPreviewChanging,
-              let event, event.preview != offer.on, confirmation(offer.on, from: event) == offer.ask else { return }
+              let fresh, fresh.preview != offer.on, confirmation(offer.on, from: fresh) == offer.ask else { return }
         // EngineKit sends before it first suspends, so the connection cannot change between this check and the send.
         await engine.setTeamsPreview(offer.on)
     }
@@ -117,7 +128,8 @@ struct TeamsPreviewSwitch {
 
 /// Settings' section for the preview (35.1), shown in a development build while the Mac sends the `teams` event: the
 /// switch, T58's line under it while turning it on would widen, a refusal as the engine worded it, "Needs your Mac" while
-/// the Mac is out of reach or the screen shows the kept copy, and the Mac's footer lines.
+/// the Mac is out of reach, the screen shows the kept copy, or this connection has not yet sent its own `teams` event,
+/// and the Mac's footer lines.
 struct TeamsPreviewSection: View {
     @Environment(AppSession.self) private var session
     @Environment(PhoneLink.self) private var link: PhoneLink?

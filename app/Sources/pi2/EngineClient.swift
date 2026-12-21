@@ -49,7 +49,6 @@ final class EngineClient: EngineSessionHost {
     var backgroundCommands: [BackgroundCommand] { session.backgroundCommands }
     var wakes: [WakeItem] { session.wakes }
     var wakeHolds: [WakeHold] { session.wakeHolds }
-    var localRunning: [LocalServer] { session.localRunning }
     var schedules: [Schedule] { session.schedules }
     var recovery: RecoveryReport? { session.recovery }
     var usage: UsageSummary? { session.usage }
