@@ -70,7 +70,8 @@ func checkTeams28() async {
         guard let row = session.teams?.visibleProject("p1") else { fail("Teams 28: hand-off update dropped the tree") }
         return row
     }
-    guard let bounded = readHandOffs(handoffs).handoffs, bounded.rows.count == 7 else { fail("Teams 28: missing bounded hand-offs") }
+    let boundedRow = readHandOffs(handoffs)
+    guard let bounded = boundedRow.handoffs, bounded.rows.count == 7 else { fail("Teams 28: missing bounded hand-offs") }
     let unreported = bounded.rows[0], blocked = bounded.rows[1], partial = bounded.rows[2], closed = bounded.rows[3]
     expect(bounded.rows.map(\.id) == ["h10", "h11", "h12", "h9", "h13", "h14", "h15"] && bounded.omitted == 3,
            "decoding keeps wire order and rejects unattributed titles without changing the wire omission count")
@@ -98,11 +99,11 @@ func checkTeams28() async {
 
     // Assert the shared display the board consumes, not a second implementation of the wire-to-text rules.
     let now = Date(timeIntervalSince1970: 1_765_000_400)
-    let projectNames = Dictionary(uniqueKeysWithValues: tree.map { ($0.id, $0.name) })
-    func reading(_ part: TeamEventRows<HandoffRow>?) -> TeamHandoffReading? {
-        part.flatMap { TeamHandoffReading($0, projectID: "p1", projectNames: projectNames, now: now) }
+    // The board's own call, with the same lead profiles as its tree; `profiles` stands in for an agent's own name.
+    func reading(_ row: TeamsRow, profiles: [String: String]? = nil) -> TeamHandoffReading? {
+        TeamHandoffReading(row, projectID: "p1", now: now, agentName: { (profiles ?? names)[$0] })
     }
-    guard let display = reading(bounded), display.rows.count == 3 else { fail("Teams 28.7: expected three visible hand-offs") }
+    guard let display = reading(boundedRow), display.rows.count == 3 else { fail("Teams 28.7: expected three visible hand-offs") }
     expect(display.rows.map(\.heading) == ["h12 · Orchestrator → Web platform", "h11 · Web platform → Interfaces",
                                           "h10 · Orchestrator → Web platform"],
            "newest openings first, with a synthetic top; no closed, foreign or unresolved rows")
@@ -129,14 +130,38 @@ func checkTeams28() async {
     let wireRows = handoffs["rows"] as! [[String: Any]]
     var reportOnly = wireRows[1]
     reportOnly["evidence"] = nil
-    let beforeEvidence = reading(readHandOffs(["rows": [reportOnly], "omitted": 0]).handoffs)
+    let beforeEvidence = reading(readHandOffs(["rows": [reportOnly], "omitted": 0]))
     expect(beforeEvidence?.rows.first?.report == lastReport && beforeEvidence?.rows.first?.evidence.isEmpty == true
            && beforeEvidence?.more == nil, "without evidence the claim is still only the lead's report")
-    let moreOnly = reading(readHandOffs(["rows": Array(wireRows.dropFirst(3)), "omitted": 3]).handoffs)
+    let moreOnly = reading(readHandOffs(["rows": Array(wireRows.dropFirst(3)), "omitted": 3]))
     expect(display.more == "and 3 more" && moreOnly?.rows.isEmpty == true && moreOnly?.more == display.more,
            "filtered and rejected rows do not add to the omissions; the wire count alone can keep the section visible")
-    expect(reading(readHandOffs(["rows": Array(wireRows.dropFirst(3)), "omitted": 0]).handoffs) == nil
-           && reading(readHandOffs(nil).handoffs) == nil && transport.sent.count == sentBeforeHandOffs,
+    // A lead agent's own name may head a row (T44) but never names a list in what pi² saw; nor does a time ahead of now
+    // make a listing fresh.
+    var spoofed = wireRows[1]
+    let seen = 1_765_000_250_000
+    spoofed["evidence"] = [
+        ["ref": ["list": "pi2:\(ids[1])", "number": 5], "state": "open", "at": seen, "pulls": []],
+        ["ref": ["list": "pi2:\(ids[0])", "number": 6], "state": "open", "at": seen, "pulls": []],
+        ["ref": ["list": "pi2:\(ids[3])", "number": 7], "state": "open", "at": seen, "pulls": []],
+        ["ref": ["list": "pi2:p1", "number": 8], "state": "done", "at": 1_765_000_460_000, "pulls": []],
+        ["ref": ["list": "pi2:p1", "number": 9], "state": "done", "at": 1_765_000_400_000, "pulls": []],
+    ] as [[String: Any]]
+    let spoofedRow = readHandOffs(["rows": [spoofed], "omitted": 0])
+    let named = reading(spoofedRow, profiles: names.merging(["ui": "Project list"]) { _, spoof in spoof })?.rows.first
+    let unnamed = reading(spoofedRow, profiles: [:])?.rows.first
+    let nowAt = now.formatted(.dateTime.hour().minute())
+    expect(named?.heading == "h11 · Web platform → Project list" && unnamed?.heading == "h11 · Web platform → t-d91b5e"
+           && named?.evidence == [
+               "pi² saw at \(seenAt): \(ids[1]) #5 open",
+               "pi² saw at \(seenAt): Web platform #6 open",
+               "pi² saw at \(seenAt): pi2:\(ids[3]) #7 open",
+               "pi² saw this when it was last listed",
+               "pi² saw at \(nowAt): Project list #9 done",
+           ] && unnamed?.evidence == named?.evidence,
+           "an unconfirmed lead's list is its id whatever its agent is called; a removed lead's stays the sent ref; a future time is not fresh")
+    expect(reading(readHandOffs(["rows": Array(wireRows.dropFirst(3)), "omitted": 0])) == nil
+           && reading(readHandOffs(nil)) == nil && transport.sent.count == sentBeforeHandOffs,
            "no section for an absent or empty reading; reading it sends no request")
 
     // Without visible teams the lead rows and their selection exclusions both go away, leaving the ordinary rows.
@@ -148,10 +173,59 @@ func checkTeams28() async {
     expect(sidebarConversations("p1") == [21, 30, 40], "visible tree doesn't duplicate the lead's ordinary row")
     expect(session.teams?.visibleProject("flat") == nil && sidebarConversations("flat") == ordinary,
            "no team record: unchanged sidebar and no scaffold Teams tab")
+
+    // #1392's producer isn't live. Replay a complete activity event with the run's original team, not its current one.
+    guard let pinData = try? Data(contentsOf: folder.appendingPathComponent("teams-28/pinned-activity.json")),
+          var pinEvent = (try? JSONSerialization.jsonObject(with: pinData)) as? [String: Any],
+          var activity = pinEvent["runs"] as? [[String: Any]],
+          let moved = activity.firstIndex(where: { $0["conversationId"] as? Int == 30 })
+    else { fail("Teams 28: cannot read pinned activity fixture") }
+    play(pinEvent)
+    func sidebarRuns() -> [ActivityRun] {
+        session.activity.filter { $0.projectId == "p1" && $0.chat != true && $0.conversationId != 20 }
+    }
+    let runs = sidebarRuns()
+    let runIDs = runs.map(\.conversationId)
+    expect(runIDs == [21, 30, 31, 51, 32, 33, 40, 34], "eligible working rows keep their existing activity order")
+    expect(runs.map(\.teamId) == [ids[0], ids[0], ids[1], ids[0], nil, "t-unknown", ids[3], "p1"],
+           "the activity event keeps pins, including an absent pin and pins that can't resolve in the tree")
+    expect(updated.members["worker"] == ids[1] && runs[1].runsAs == "worker" && runs[1].teamId == ids[0]
+           && runs[3].parent == 21 && runs[4].parent == 21,
+           "the fixture distinguishes the run pin from current membership and a sub-chat's parent")
+    let sentBeforePlacement = transport.sent.count
+
+    // The sidebar's TeamsSidebarPlacement is PiModels' TeamRunPlacement, so this runs the app's own placement.
+    func placement(_ project: String = "p1", runs: [Int]? = nil) -> TeamRunPlacement {
+        TeamRunPlacement(project: project, teams: session.teams?.visibleProject(project),
+                              runs: runs ?? sidebarRuns().map(\.conversationId), activity: session.activity)
+    }
+    let pinned = placement(runs: runIDs + [30, 51, 33])
+    expect(pinned.byTeam == [ids[0]: [30, 51], ids[1]: [31]],
+           "pins, including the lead's sub-chat and a waiting worker, place each live row once and in order")
+    expect(pinned.atProject == [32, 33, 40, 34],
+           "unresolved, removed and top-team pins stay at the project in order; the current lead isn't duplicated")
+    // The host draws `atProject` and TeamsSidebarRows draws `byTeam` from one placement, beside the leads' own rows.
+    let leadRuns = (session.teams?.visibleProject("p1")?.currentConversations ?? []).intersection(runIDs)
+    let drawn = pinned.atProject + pinned.byTeam.values.joined()
+    expect(drawn.count == Set(drawn).count && Set(drawn).isDisjoint(with: leadRuns)
+           && Set(drawn).union(leadRuns) == Set(runIDs) && !leadRuns.isEmpty,
+           "host and lead rows together draw every live run once: none lost, none twice")
+    expect(placement("flat").byTeam.isEmpty && placement("flat").atProject == runIDs,
+           "no visible tree leaves the ordinary rows unchanged")
+
+    activity[moved]["teamId"] = ids[1]
+    pinEvent["runs"] = activity
+    play(pinEvent)
+    expect(sidebarRuns().map(\.conversationId) == runIDs && sidebarRuns().first { $0.id == 30 }?.teamId == ids[1],
+           "a pin-only activity update is read even when the sidebar's run IDs and order didn't change")
+    expect(placement().byTeam == [ids[0]: [51], ids[1]: [30, 31]], "pin-only update moves the row without reordering its bucket")
+
     event["preview"] = false  // Even if the event includes old rows, the off switch hides them.
     play(event)
     expect(session.teams?.visibleProject("p1") == nil && sidebarConversations("p1") == ordinary,
            "preview off: unchanged sidebar and no Teams tab")
+    expect(placement().byTeam.isEmpty && placement().atProject == runIDs, "preview off ignores even a resolved pin")
+    expect(transport.sent.count == sentBeforePlacement, "activity placement sends no request")
     transport.play(#"{"event":"teams","preview":false,"projects":{}}"#)
 
     // The Settings binding uses this exact request and reads only session.teams.preview back. The reply alone is not
@@ -181,5 +255,6 @@ func checkTeams28() async {
     await change(true)
     await change(false, refusal: "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.")
     await change(false)
-    print("pi2-client-check: Teams 28 — tree, names, marks, counts, shared hand-off display, visibility, and preview request and refusal")
+    print("pi2-client-check: Teams 28 — tree, names, marks, counts, shared hand-off display, pinned activity, visibility, and preview request and refusal")
+    print("pi2-client-check: Teams 28.3 — sidebar placement by pinned team")
 }
