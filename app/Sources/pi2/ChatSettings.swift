@@ -62,6 +62,10 @@ struct ChatSettingsView: View {
                 ChatModelPicker(engine: engine, selection: settings.defaultModel) { model in
                     change(["defaultModel": model.map { ["provider": $0.provider, "modelId": $0.modelId] } ?? NSNull()])
                 }
+                if let held = settings.defaultModel, LocalModelGone.isGone(held, in: engine.allModels) {
+                    Label(LocalModelGone.words(held, .chatDefault), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
                 Toggle("Start with the web on", isOn: Binding(
                     get: { settings.web },
                     set: { on in change(["web": on]) }

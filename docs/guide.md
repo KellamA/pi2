@@ -189,8 +189,8 @@ An agent allowed to schedule its own work can set a schedule when you ask it to 
 ## Shared: Templates, Activity, Usage and the Archive
 
 - **Templates**: the agents kept outside any project. Open one to change its settings, duplicate it or delete it; **New Template** makes one. A project's agents made from a template keep their own settings until you update them.
-- **Activity**: what keeps running apart from the agents: commands an agent left running in the background, each with **Output**, **Open** and **Stop**, and models running on this Mac. The agents at work are on each project's Now tab and on the Dashboard.
-- **Usage**: what was spent, by model, by agent, by project today (with what each project's side chat spent of it) and by conversation, the last 14 days, your plan's limits, and the **Daily budget**. Cost is an estimate for models you pay for by use; subscriptions and local models count tokens only.
+- **Activity**: what keeps running apart from the agents: commands an agent left running in the background, each with **Output**, **Open** and **Stop**. The agents at work are on each project's Now tab and on the Dashboard.
+- **Usage**: what was spent, by model, by agent, by project today (with what each project's side chat spent of it) and by conversation, the last 14 days, your plan's limits, and the **Daily budget**. Cost is an estimate for models you pay for by use; subscriptions and models on servers of your own count tokens only.
 - **The Archive**: conversations put away, to read (**Open**), **Restore** or **Delete**, and side chats put away, named by their project, to read or delete (a side chat is not restored); archived projects, to restore; and deleted projects, whose conversations can each be put back into the project of their folder with **Restore to a Project…**, which shows first what it would do. pi² can also archive conversations nothing has happened in for a week, a month, three months or a year ([archive.md](archive.md)).
 
 ## Chat mode

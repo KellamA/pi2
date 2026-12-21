@@ -17,6 +17,7 @@ Read only the sections that apply to your work. For more on one feature, see its
 | Delegation and steering | [Sub-chats](#sub-chats), [A message while an agent waits](#a-message-while-an-agent-waits) |
 | Chat versions | [A chat's versions](#a-chats-versions) |
 | Provider thinking levels | [A thinking level refused by a provider](#a-thinking-level-refused-by-a-provider) |
+| Providers, endpoints and model lists | [models.md](models.md) for what the person sees, including a model server they run; `src/providers.ts`, `src/providerrequests.ts` and `src/modelrefresh.ts` in [Engine files](#engine-files). pi² connects to model servers and runs none itself: [local-models.md](local-models.md) is for someone moving from the models an earlier pi² ran, and [strata.md](strata.md) is kept as a record of them |
 | Shell commands and worktrees | [What commands can find](#what-commands-can-find), [What an agent's commands get](#what-an-agents-commands-get), [An agent's own variables](#an-agents-own-variables), [A scratch folder](#a-scratch-folder) |
 | Keeping the Mac awake | [Keeping the Mac awake while agents work](#keeping-the-mac-awake-while-agents-work) |
 | Shell command results and limits | [How long a command may run](#how-long-a-command-may-run), [A running command's clock](#a-running-commands-clock), [A command's exit code](#a-commands-exit-code), [A long output](#a-long-output), [A command's input](#a-commands-input) |

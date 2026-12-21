@@ -176,7 +176,7 @@ struct SettingsView: View {
                 }
                 .disabled(!source.connected)
             }
-            if let words = SettingsAgentDefault.fellBackWords(state, source) {
+            if let words = SettingsAgentDefault.fellBackWords(state, source) ?? SettingsAgentDefault.heldWords(state, source) {
                 Label(words, systemImage: "exclamationmark.triangle")
                     .font(.footnote)
                     .foregroundStyle(.orange)
@@ -216,6 +216,11 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.navigationLink)
                 .disabled(!source.connected)
+                if let words = chat.heldWords(source.allModels) {
+                    Label(words, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
                 Toggle("Start new chats with the web on", isOn: Binding(get: { chat.web }, set: { send(.chatWeb($0), row: "chat") }))
                     .disabled(!source.connected)
                 Toggle("Chat memory", isOn: Binding(get: { chat.memory }, set: { send(.chatMemory($0), row: "chat") }))

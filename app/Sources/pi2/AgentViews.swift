@@ -255,6 +255,10 @@ struct AgentEditor: View {
                             ForEach(levels, id: \.self) { Text($0.capitalized).tag(String?.some($0)) }
                         }
                     }
+                    if let held = agent.model, LocalModelGone.isGone(held, in: engine.allModels) {
+                        Label(LocalModelGone.words(held, .agent), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
                 } header: {
                     Text("Model")
                 } footer: {

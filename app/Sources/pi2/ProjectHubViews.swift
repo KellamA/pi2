@@ -281,6 +281,12 @@ struct OrchestratorModelMenu: View {
     private var ref: ModelRef? { agent?.model ?? engine.defaultModel }
     private var current: ModelInfo? { ref.flatMap { ref in engine.allModels.first { $0.ref == ref } } }
 
+    private var help: String {
+        // Held rather than passed by for another model (#1736).
+        if let ref, LocalModelGone.isGone(ref, in: engine.allModels) { return LocalModelGone.words(ref, .orchestrator) }
+        return "The orchestrator’s model, for all of \(agent?.name ?? "the orchestrator")’s conversations, from its next message"
+    }
+
     var body: some View {
         Menu {
             ModelChoices(engine: engine, selected: agent?.model) { model in choose(model) }
@@ -296,7 +302,7 @@ struct OrchestratorModelMenu: View {
         .menuStyle(.button)
         .controlSize(.small)
         .disabled(agent == nil || engine.status != .connected)
-        .help("The orchestrator’s model, for all of \(agent?.name ?? "the orchestrator")’s conversations, from its next message")
+        .help(help)
     }
 
     private func choose(_ model: ModelInfo) {
