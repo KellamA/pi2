@@ -11,6 +11,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { personOnly, SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
 import { NOT_OF_DELETED_PROJECT, RESTORE_CHANGED, RESTORE_FOLDER_MISSING, RESTORE_SUB_CHAT, STOP_RESTORE } from "../src/carryover.ts";
 import { KeychainObjects } from "../src/credentials.ts";
@@ -46,6 +47,25 @@ process.on("exit", () => {
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
+}
+
+/**
+ * The account of an agent's own item (src/variables.ts, #1756), named by a private identity that this test reads from its
+ * own throwaway data folder alone, where the engine records it. Undefined while the agent has none. Never printed.
+ */
+function ownAccount(agentId: string): string | undefined {
+	const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	try {
+		// Each write of the document is the whole of it (`checkpointWhen`), so its newest base is what it holds now.
+		const row = db
+			.prepare("SELECT r.content AS text FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL AND r.kind = 'base' ORDER BY r.document_id DESC, r.seq DESC LIMIT 1")
+			.get(JSON.stringify("pi2.variableOwners")) as { text: string } | undefined;
+		const agents: Record<string, unknown> = row === undefined ? {} : (JSON.parse(row.text).agents ?? {});
+		const owner = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+		return typeof owner === "string" ? `variables/owner/${owner}` : undefined;
+	} finally {
+		db.close();
+	}
 }
 
 // The folder the deleted project worked in: a real repository, so the grouping key is the folder itself.
@@ -261,7 +281,9 @@ try {
 		return copy?.variables?.length === 2 && copy.variables.every((variable: any) => variable.set === true) && (client.events.projects.carryOver?.secretsPending ?? []).length === 0;
 	});
 	assert.equal(restored.secretsPending.length, 0);
-	assert.deepEqual(await new KeychainObjects(KEYCHAIN_SERVICE).read(`variables/${workerIn.id}`), { GH_TOKEN: "token-531", SECOND_KEY: "second-531" });
+	const copyAccount = ownAccount(workerIn.id), sourceAccount = ownAccount(workerCopy);
+	assert.ok(copyAccount !== undefined && sourceAccount !== undefined && copyAccount !== sourceAccount, "the copy's values are in an item of its own, apart from its source's");
+	assert.deepEqual(await new KeychainObjects(KEYCHAIN_SERVICE).read(copyAccount), { GH_TOKEN: "token-531", SECOND_KEY: "second-531" });
 	assert.doesNotMatch(JSON.stringify(restored), /token-531|second-531/);
 	step("the stale plan refused with the new report; the restore moved the conversation and its sub-chat, under a copy of its agent, in one commit");
 

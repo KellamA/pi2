@@ -26,6 +26,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -67,11 +68,14 @@ function step(name: string): void {
 	console.log(`ok  ${name}`);
 }
 
-// ---- A copy of an agent's values takes only what the source's profile says it has (#1462), on a stand-in Keychain
+// ---- A copy of an agent's values takes only what the source's profile says it has (#1462), and only from the source's
+// own item (#1756), on a stand-in Keychain
 //
 // An agent's values are removed once it is deleted, and a removal that fails leaves them under its account; a template
-// made again with the same id must not have them copied by a carrying over still pending. No real Keychain here: the
-// variables feature is given a stand-in that keeps items in memory.
+// made again with the same id must not have them copied by a carrying over still pending. Engines before #1756 kept
+// them in an item named by the id alone: one is planted here as a decoy, which no request of the template's may read,
+// copy, change or remove, its profile restored as saying it has a value too. No real Keychain here: the variables
+// feature is given a stand-in that keeps items in memory, and its own requests and deletion set, copy and remove them.
 
 {
 	class StandInKeychain extends KeychainObjects {
@@ -90,41 +94,88 @@ function step(name: string): void {
 		}
 	}
 	const keychain = new StandInKeychain("dev.pi2.credentials.test-stand-in");
-	let stored: { agents: Record<string, any> } = {
-		agents: {
-			// A template made again under the id of one deleted whose values could not be removed: it has none of its own.
-			forge: { id: "forge", name: "Forge", variables: [{ name: "TOKEN", set: false }] },
-			copy: { id: "copy", name: "Forge", projectId: "p", variables: [{ name: "TOKEN", set: false }] },
+	// The documents the feature keeps, by kind: the agents', and its own private ones (src/variables.ts), which no request
+	// shows. Any other is refused, so that the stand-in stands for no more than these.
+	const kindOf = (token: unknown): string => (token as { definition: { kind: string } }).definition.kind;
+	const AGENTS = kindOf(Agents), OWNERS = "pi2.variableOwners";
+	const kinds = new Set([AGENTS, OWNERS, "pi2.variableRevisions"]);
+	const known = (token: unknown): string => {
+		const kind = kindOf(token);
+		assert.ok(kinds.has(kind), `a document the variables feature does not keep: ${kind}`);
+		return kind;
+	};
+	let stored: Record<string, any> = {
+		[AGENTS]: {
+			agents: {
+				// A template made again under the id of one deleted whose values could not be removed: it has none of its own.
+				forge: { id: "forge", name: "Forge", variables: [{ name: "TOKEN", set: false }] },
+				copy: { id: "copy", name: "Forge", projectId: "p", variables: [{ name: "TOKEN", set: false }] },
+			},
 		},
 	};
 	const standIn = {
 		harness: () => ({
-			snapshot: async (token: unknown) => (token === Agents ? structuredClone(stored) : undefined),
+			snapshot: async (token: unknown) => structuredClone(stored[known(token)]),
 			commit: async (edit: (tx: unknown) => Promise<unknown>) => {
 				const draft = structuredClone(stored);
-				const value = await edit({ doc: async (token: unknown) => (assert.equal(token, Agents), draft) });
+				const value = await edit({
+					doc: async (token: unknown) => (draft[known(token)] ??= (token as { definition: { initial(): unknown } }).definition.initial()),
+				});
 				stored = draft;
 				return value;
 			},
 		}),
 		context: () => context,
-		agents: () => stored.agents,
+		agents: () => stored[AGENTS].agents,
 		log: () => {},
 	};
-	variables({} as never, standIn as never, new VariableValues(keychain));
-	keychain.items.set(variablesAccount("forge"), { TOKEN: "left by the deleted Forge" });
+	const agentsNow = () => stored[AGENTS].agents;
+	/** The account of an agent's own item, by the identity the feature recorded for it; undefined while it has none. */
+	const ownItem = (id: string): string | undefined => {
+		const owner = stored[OWNERS]?.agents?.[id];
+		return typeof owner === "string" ? `variables/owner/${owner}` : undefined;
+	};
+	let feature = variables({} as never, standIn as never, new VariableValues(keychain));
+	// What an engine before #1756 kept under the id alone, for the deleted Forge: no later Forge's.
+	const decoy = { TOKEN: "left by the deleted Forge" };
+	keychain.items.set(variablesAccount("forge"), structuredClone(decoy));
 	await copyAgentValues("forge", "copy", ["TOKEN"]);
-	assert.deepEqual([...keychain.reads], [], "no account read where the source's profile marks no value");
-	assert.equal(keychain.items.has(variablesAccount("copy")), false, "nothing copied from an account the source's profile says nothing of");
-	assert.deepEqual(stored.agents.copy.variables, [{ name: "TOKEN", set: false }], "the copy's profile as it was");
-	// The person gives the template its own value: its profile says so, and that value is what is copied.
-	keychain.items.set(variablesAccount("forge"), { TOKEN: "the template's own" });
-	stored.agents.forge.variables = [{ name: "TOKEN", set: true }];
+	// Checked as yes or no, so that a failure prints no identity.
+	const onlyDecoy = () => keychain.items.size === 1 && keychain.items.has(variablesAccount("forge"));
+	assert.equal(keychain.reads.length, 0, "no account read where the source's profile marks no value");
+	assert.ok(onlyDecoy(), "nothing copied from an account the source's profile says nothing of");
+	assert.deepEqual(agentsNow().copy.variables, [{ name: "TOKEN", set: false }], "the copy's profile as it was");
+	// A profile that says the template has a value (restored from another history) proves nothing of the item its id names.
+	agentsNow().forge.variables = [{ name: "TOKEN", set: true }];
 	await copyAgentValues("forge", "copy", ["TOKEN"]);
-	assert.deepEqual(keychain.items.get(variablesAccount("copy")), { TOKEN: "the template's own" });
-	assert.ok(keychain.reads.includes(variablesAccount("forge")), "the source's account read once its profile marks a value");
-	assert.deepEqual(stored.agents.copy.variables, [{ name: "TOKEN", set: true }]);
-	step("a pending copy of an agent's values takes only those its source's profile says it has: none left by a deleted agent of the same id");
+	assert.equal(keychain.reads.length, 0, "the item its id names is not read without a stamp that could prove it");
+	assert.ok(onlyDecoy(), "nor anything copied from it");
+	assert.deepEqual(agentsNow().copy.variables, [{ name: "TOKEN", set: false }], "the copy's profile as it was");
+	// The person sets the template's value again, by the engine's own request: into an item of its own.
+	await feature.handlers!["variables.set"]!({ agentId: "forge", name: "TOKEN", value: "the template's own" });
+	const forgeItem = ownItem("forge");
+	assert.ok(forgeItem !== undefined, "the template is given an item of its own");
+	assert.deepEqual(keychain.items.get(forgeItem), { TOKEN: "the template's own" });
+	assert.deepEqual(keychain.items.get(variablesAccount("forge")), decoy, "the item its id names left as it was");
+	// Carrying over copies at an engine's start, with nothing read yet: a new feature on the same documents and items.
+	feature = variables({} as never, standIn as never, new VariableValues(keychain));
+	keychain.reads.length = 0;
+	await copyAgentValues("forge", "copy", ["TOKEN"]);
+	const copyItem = ownItem("copy");
+	assert.ok(copyItem !== undefined && copyItem !== forgeItem, "the copy is given an item of its own");
+	assert.deepEqual(keychain.items.get(copyItem), { TOKEN: "the template's own" });
+	assert.equal(keychain.items.has(variablesAccount("copy")), false, "nothing under the copy's id alone");
+	assert.ok(keychain.reads.includes(forgeItem), "the source's own item read once its profile marks a value");
+	assert.ok(!keychain.reads.includes(variablesAccount("forge")), "never the one its id names");
+	assert.deepEqual(agentsNow().copy.variables, [{ name: "TOKEN", set: true }]);
+	// The copy deleted (agents.delete asks once its commit is made): its identity goes, then its item, and nothing else.
+	delete agentsNow().copy;
+	await feature.deletingAgent!("copy");
+	assert.ok(ownItem("copy") === undefined, "its identity retired");
+	assert.equal(keychain.items.has(copyItem), false, "its item removed");
+	assert.deepEqual(keychain.items.get(forgeItem), { TOKEN: "the template's own" }, "its template's left");
+	assert.deepEqual(keychain.items.get(variablesAccount("forge")), decoy, "and the item the template's id names");
+	step("a pending copy of an agent's values takes only those its source's profile says it has, from its own item: none left by a deleted agent of the same id");
 }
 
 // ---- Folders: a real repository (pi² makes a worktree of it), a second one, a plain folder, one whose conversations
@@ -201,6 +252,26 @@ const refusal = async (promise: Promise<unknown>): Promise<any> => {
 const settingsFile = () => (existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : {});
 const backupsMade = () => (existsSync(backups) && statSync(backups).isDirectory() ? readdirSync(backups).sort() : []);
 const ready = (c: Client) => c.until("the greetings", () => c.events.projects && c.events.agents && c.events.library && c.events.memory);
+/**
+ * The account of an agent's own item (src/variables.ts, #1756), named by a private identity that this test reads from its
+ * own throwaway data folder alone, where the engine records it, while the engine runs too. Undefined while the agent has
+ * none. Never printed.
+ */
+function ownAccount(agentId: string): string | undefined {
+	const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	try {
+		// Each write of the document is the whole of it (`checkpointWhen`), so its newest base is what it holds now.
+		const row = db
+			.prepare("SELECT r.content AS text FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL AND r.kind = 'base' ORDER BY r.document_id DESC, r.seq DESC LIMIT 1")
+			.get(JSON.stringify("pi2.variableOwners")) as { text: string } | undefined;
+		const agents: Record<string, unknown> = row === undefined ? {} : (JSON.parse(row.text).agents ?? {});
+		const owner = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+		return typeof owner === "string" ? `variables/owner/${owner}` : undefined;
+	} finally {
+		db.close();
+	}
+}
+
 /** With the engine stopped: read or change its documents, as an older version stored them. */
 const offline = async <T>(edit: (harness: Harness) => Promise<T>): Promise<T> => {
 	const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
@@ -467,11 +538,21 @@ try {
 	await client.until("the values copied at start", () => client.events.projects.carryOver?.secretsPending?.length === 0);
 	const objects = process.platform === "linux" ? variableObjects(home) : new KeychainObjects(KEYCHAIN_SERVICE);
 	const copies = client.events.agents.agents.filter((agent: any) => agent.projectId !== undefined);
+	/** Every agent's own item seen so far: no two agents share one. */
+	const items = new Set<string>();
 	for (const [template, values] of [["forge", { GH_TOKEN: "token-458" }], ["atlas", { ATLAS_KEY: "key-458" }]] as const) {
+		const templateItem = ownAccount(template);
+		assert.ok(templateItem !== undefined && !items.has(templateItem), `${template} has an item of its own`);
+		items.add(templateItem);
 		const ids = copies.filter((agent: any) => agent.template?.id === template).map((agent: any) => agent.id);
 		assert.equal(ids.length, report.projects.filter((entry: any) => copyIn(entry, template) !== undefined).length);
 		for (const id of ids) {
-			assert.deepEqual(await objects.read(`variables/${id}`), values);
+			const item = ownAccount(id);
+			assert.ok(item !== undefined && !items.has(item), "each copy's values are in an item of its own, apart from its template's and every other copy's");
+			items.add(item);
+			assert.deepEqual(await objects.read(item), values);
+			// The fixture is this test's own file, so it can be asked about the item engines before #1756 used; the Keychain is not.
+			if (process.platform === "linux") assert.equal(await objects.read(variablesAccount(id)), undefined, "none under the copy's id alone");
 			await client.until("marked set", () => client.agent(id).variables?.[0]?.set === true);
 		}
 	}
