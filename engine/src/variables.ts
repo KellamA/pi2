@@ -287,14 +287,18 @@ export class VariableValues {
 		const values = Object.fromEntries(Object.entries(stored)
 			.filter((entry): entry is [string, string] => entry[0] !== MARKER && typeof entry[1] === "string"));
 		this.#keep(account, values);
-		return { values, marker: stored[MARKER] };
+		return { values, marker: stored[MARKER], marked: Object.hasOwn(stored, MARKER) };
 	}
 
-	/** The marker and the values must come from the very same read, never from the command cache. */
-	async readItem(account: string): Promise<{ values: Record<string, string>; generation: string | undefined }> {
-		const { values, marker } = await this.#load(account);
+	/**
+	 * The marker and the values must come from the very same read, never from the command cache. `damaged` says a marker is
+	 * there that does not seal these values, which is not the same as none, as an earlier pi² kept them: an MCP server's row
+	 * from before there were stamps takes the latter for its own, and never the former (mcp.ts, #1747).
+	 */
+	async readItem(account: string): Promise<{ values: Record<string, string>; generation: string | undefined; damaged?: true }> {
+		const { values, marker, marked } = await this.#load(account);
 		const generation = Array.isArray(marker) && marker.length === 2 && uuid(marker[0]) && marker[1] === seal(marker[0], values) ? marker[0] : undefined;
-		return { values, generation };
+		return { values, generation, ...(marked && generation === undefined ? { damaged: true as const } : {}) };
 	}
 
 	/** Used by the agent owner under its write gate, after the durable pending mark. */

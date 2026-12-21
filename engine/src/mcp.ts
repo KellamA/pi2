@@ -117,12 +117,13 @@ function tokenIsFor(row: McpServerConfig, stored: Credential): boolean {
 }
 
 /**
- * Whether values stamped with `generation` (undefined for none) are the ones set for the server as it is now (#1747).
+ * Whether values kept with the stamp `generation` (undefined for none) are the ones set for the server as it is now (#1747).
  * Values with no stamp, as an earlier pi² kept them, are taken only for a row such a pi² saved too, and stamped ones only
  * for the row that names their stamp: they do not say which program they were set for, so nothing else can vouch for them.
+ * Values whose stamp is there but `damaged` are no row's: no earlier pi² kept them so.
  */
-const variablesAreFor = (row: McpServerConfig, generation: string | undefined): boolean =>
-	Object.hasOwn(row, "variablesBinding") ? isBinding(row.variablesBinding) && row.variablesBinding === generation : generation === undefined;
+const variablesAreFor = (row: McpServerConfig, { generation, damaged }: { generation: string | undefined; damaged?: true }): boolean =>
+	damaged !== true && (Object.hasOwn(row, "variablesBinding") ? isBinding(row.variablesBinding) && row.variablesBinding === generation : generation === undefined);
 
 const TOKEN_UNCONFIRMED = "Its access token was not sent, since pi² cannot tell it was given for this address: save the server with its token again.";
 const CHANGED = "The server changed while pi² was starting it. Connect it again.";
@@ -603,7 +604,7 @@ export class McpServers {
 			// The values kept under a marked id may have been set for another program (#1747), and those stamped with another id
 			// than the row's are not the ones set for it: this one alone is given from now, the others listed as having none until
 			// each is set again, though what is kept for them stays kept.
-			const trusted = config.variablesUnconfirmed !== true && variablesAreFor(config, kept.generation);
+			const trusted = config.variablesUnconfirmed !== true && variablesAreFor(config, kept);
 			// The value first: mcp.json never says there is one that the Keychain does not hold. The mark, on disk since the
 			// restore, comes off as the row takes the new id, so a write of the value that fails leaves it marked; and a write cut
 			// off before that leaves the row naming another id than the values, whenever they land, and they are not given.
@@ -708,7 +709,8 @@ export class McpServers {
 	/**
 	 * Take one value out of what is kept for `config`, and the item with the last one. The rest keep the stamp they have
 	 * (#1747): values that are the row's stay so with no second write to cut off, and values that are not are vouched for no
-	 * more than before. The rest of an item with no stamp get one, which the row takes only if they were its own.
+	 * more than before. The rest of an item with no stamp, or a damaged one, get one, which the row takes only if they were
+	 * its own: those of a damaged one never were, and with a stamp no row names they are given to none.
 	 */
 	async #removeValue(config: McpServerConfig, name: string): Promise<McpServerConfig> {
 		const account = serverVariablesAccount(config.id);
@@ -723,7 +725,7 @@ export class McpServers {
 		const generation = kept.generation ?? randomUUID();
 		await this.#values.writeStamped(account, values, generation, "the change");
 		this.#held.set(account, { values, generation });
-		if (kept.generation !== undefined || config.variablesUnconfirmed === true || !variablesAreFor(config, undefined)) return config;
+		if (kept.generation !== undefined || config.variablesUnconfirmed === true || !variablesAreFor(config, kept)) return config;
 		return this.#changeVariables(config.id, (current) => current, generation);
 	}
 
@@ -800,9 +802,9 @@ export class McpServers {
 	async #variablesKept(config: McpServerConfig): Promise<{ values: Record<string, string>; own: boolean }> {
 		const account = serverVariablesAccount(config.id);
 		const held = this.#held.get(account);
-		if (held !== undefined && variablesAreFor(config, held.generation)) return { values: held.values, own: true };
-		const { values, generation } = await this.#values.readItem(account);
-		const own = variablesAreFor(config, generation);
+		if (held !== undefined && variablesAreFor(config, held)) return { values: held.values, own: true };
+		const item = await this.#values.readItem(account);
+		const { values, generation } = item, own = variablesAreFor(config, item);
 		if (own) this.#held.set(account, { values, generation });
 		return { values, own };
 	}

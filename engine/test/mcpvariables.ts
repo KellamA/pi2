@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { KeychainObjects } from "../src/credentials.ts";
-import { McpServers, serverVariablesAccount } from "../src/mcp.ts";
+import { guardRestoredMcp, McpServers, serverVariablesAccount } from "../src/mcp.ts";
 import { socketPathFor } from "../src/socket.ts";
 import { refusal, type VariableObjects, VariableValues } from "../src/variables.ts";
 import { EngineClient, running, standInApp, stop, testKeychain, until } from "./patience.ts";
@@ -299,6 +299,17 @@ try {
 			assert.equal(env.GONE, undefined);
 			step("a variable whose value the Keychain lacks is shown as not set when the engine starts");
 
+			/** A Keychain in memory, for `VariableValues`, and the items it holds. */
+			const inMemory = () => {
+				const items = new Map<string, object>();
+				const objects: VariableObjects = {
+					read: async (of) => structuredClone(items.get(of)) as Record<string, unknown> | undefined,
+					write: async (of, value) => void items.set(of, structuredClone(value)),
+					delete: async (of) => void items.delete(of),
+					exclusive: (_of, change) => change(),
+				};
+				return { items, objects };
+			};
 			// The same value missing, but the rest kept with no stamp, changed under their stamp, or with another save's: they
 			// may be another program's, so none is given and nothing kept is changed (#1747). Kept in memory, not in the
 			// Keychain, and the server is off until its values are refused, so nothing is started. `own` is the control: with
@@ -307,13 +318,7 @@ try {
 				const folder = join(scratch, `kept-${how}`);
 				mkdirSync(folder);
 				const account = serverVariablesAccount("kept");
-				const items = new Map<string, object>();
-				const objects: VariableObjects = {
-					read: async (of) => structuredClone(items.get(of)) as Record<string, unknown> | undefined,
-					write: async (of, value) => void items.set(of, structuredClone(value)),
-					delete: async (of) => void items.delete(of),
-					exclusive: (_of, change) => change(),
-				};
+				const { items, objects } = inMemory();
 				const openKept = () => new McpServers(folder, credentials as never, new VariableValues(objects));
 				const program = { name: "Kept", transport: "stdio", command: process.execPath, args: [serverPath, `kept-${how}`, startsFile, scratch] };
 				let kept = openKept();
@@ -344,6 +349,118 @@ try {
 				}
 			}
 			step("values kept without the stamp of the server's row are not given to it, and stay kept");
+
+			// A row from before there were stamps, which names none. `genuine` is the control: values with no stamp either, as an
+			// earlier pi² kept them, are its own. Values whose stamp is there but damaged are not, whatever the damage, and no
+			// start, restore, removal or value set again makes them so (#1747). In memory too, never in the Keychain.
+			{
+				const MARKER = "!pi2-variable-generation";
+				const account = serverVariablesAccount("old");
+				const values = { OLD_FIRST: "first old", OLD_SECOND: "second old" };
+				const stamped = inMemory(), stampedWith = randomUUID();
+				await new VariableValues(stamped.objects).writeStamped(account, values, stampedWith, "the values");
+				const sealed = stamped.items.get(account) as Record<string, unknown>;
+				const [, seal] = sealed[MARKER] as [string, string];
+				const kinds: [string, Record<string, unknown>][] = [
+					["genuine", { ...values }],
+					["altered", { ...sealed, OLD_FIRST: "another value" }],
+					["null", { ...values, [MARKER]: null }],
+					["text", { ...values, [MARKER]: stampedWith }],
+					["short", { ...values, [MARKER]: [stampedWith] }],
+					["long", { ...values, [MARKER]: [stampedWith, seal, seal] }],
+					["misnamed", { ...values, [MARKER]: ["not-an-id", seal] }],
+					["unsealed", { ...values, [MARKER]: [stampedWith, "not the seal"] }],
+				];
+				const both = (set: boolean) => [{ name: "OLD_FIRST", set }, { name: "OLD_SECOND", set }];
+				const oldServer = (label: string, item: object) => {
+					const folder = join(scratch, `old-${label}`), file = join(folder, "mcp.json");
+					const { items, objects } = inMemory();
+					const program = { id: "old", name: "Old", transport: "stdio", command: process.execPath, args: [serverPath, `old-${label}`, startsFile, scratch] };
+					const written = JSON.stringify([{ ...program, variables: both(true), enabled: false }]);
+					mkdirSync(folder);
+					writeFileSync(file, written);
+					items.set(account, structuredClone(item));
+					return {
+						program, file, written, objects,
+						open: () => new McpServers(folder, credentials as never, new VariableValues(objects)),
+						item: () => items.get(account) as Record<string, unknown>,
+						row: () => (JSON.parse(readFileSync(file, "utf8")) as { variables?: object[]; variablesBinding?: string; variablesUnconfirmed?: true }[])[0]!,
+						starts: () => starts(`old-${label}`),
+					};
+				};
+				/** Runs `use` on the servers of `old` as an engine starting now would hold them, then stops them. */
+				const using = async (old: ReturnType<typeof oldServer>, use: (servers: McpServers) => Promise<void>) => {
+					const servers = old.open();
+					try {
+						await use(servers);
+					} finally {
+						await servers.stop();
+					}
+				};
+				for (const [how, item] of kinds) {
+					const genuine = how === "genuine";
+
+					// Restored over the same row, which marks nothing by itself, then started and switched on.
+					const restored = oldServer(`restored-${how}`, item);
+					const read = await new VariableValues(restored.objects).readItem(account);
+					assert.deepEqual([read.generation, read.damaged], [undefined, genuine ? undefined : true], `${how}: a damaged stamp is told from none`);
+					const text = guardRestoredMcp(restored.written, restored.written, () => false);
+					assert.equal(text, restored.written, how);
+					writeFileSync(restored.file, text!);
+					await using(restored, async (servers) => {
+						await servers.start();
+						assert.deepEqual(servers.list()[0]!.variables, both(genuine), how);
+						assert.equal(servers.list()[0]!.variablesUnconfirmed, genuine ? undefined : true, how);
+						await servers.save({ ...restored.program, enabled: true });
+						if (genuine) {
+							assert.equal(servers.list()[0]!.status, "connected", servers.list()[0]!.error ?? "");
+							const env = envOf(restored.starts()[0]!.pid);
+							assert.deepEqual([env.OLD_FIRST, env.OLD_SECOND], ["first old", "second old"], "values from before there were stamps are given");
+						} else {
+							assert.equal(servers.list()[0]!.status, "error", how);
+							assert.match(servers.list()[0]!.error ?? "", /^It was not started, since pi² cannot tell its variables' values were set for this program/, how);
+							assert.deepEqual(restored.starts(), [], `${how}: nothing was started`);
+							const [older] = JSON.parse(guardRestoredMcp(readFileSync(restored.file, "utf8"), restored.written, () => false)!);
+							assert.equal(older.variablesUnconfirmed, true, `${how}: an unmarked backup restored does not take the mark off`);
+						}
+					});
+					assert.equal(restored.row().variablesUnconfirmed, genuine ? undefined : true, how);
+					assert.equal(restored.row().variablesBinding, undefined, `${how}: the row takes no stamp`);
+					assert.deepEqual(restored.item(), item, `${how}: what is kept stays as it was`);
+
+					// One removed before a start has marked the row: the row takes the stamp the other is then kept with only if it was its own.
+					const cut = oldServer(`cut-${how}`, item);
+					await using(cut, (servers) => servers.removeVariable("old", "OLD_SECOND"));
+					assert.deepEqual([cut.item().OLD_FIRST, cut.item().OLD_SECOND], [item.OLD_FIRST, undefined], `${how}: only the one removed goes`);
+					assert.equal(cut.row().variablesBinding, genuine ? (cut.item()[MARKER] as string[])[0] : undefined, how);
+					await using(cut, async (servers) => {
+						await servers.start();
+						assert.deepEqual(servers.list()[0]!.variables, [{ name: "OLD_FIRST", set: genuine }], how);
+						assert.equal(servers.list()[0]!.variablesUnconfirmed, genuine ? undefined : true, how);
+					});
+
+					// One set again before a start has marked the row: it alone is given, and the other stays kept and listed as not set.
+					const again = oldServer(`again-${how}`, item);
+					await using(again, (servers) => servers.setVariable("old", "OLD_FIRST", "first again"));
+					assert.deepEqual([again.item().OLD_FIRST, again.item().OLD_SECOND], ["first again", "second old"], how);
+					assert.deepEqual(again.row().variables, [{ name: "OLD_FIRST", set: true }, { name: "OLD_SECOND", set: genuine }], how);
+					await using(again, async (servers) => {
+						await servers.start();
+						await servers.save({ ...again.program, enabled: true });
+						assert.equal(servers.list()[0]!.status, "connected", servers.list()[0]!.error ?? "");
+						const env = envOf(again.starts()[0]!.pid);
+						assert.deepEqual([env.OLD_FIRST, env.OLD_SECOND], ["first again", genuine ? "second old" : undefined], how);
+					});
+					// The backup from before, which lists both, does not give the other back either.
+					writeFileSync(again.file, guardRestoredMcp(readFileSync(again.file, "utf8"), again.written, () => false)!);
+					await using(again, async (servers) => {
+						await servers.start();
+						assert.deepEqual(servers.list()[0]!.variables, both(genuine), how);
+						assert.equal(servers.list()[0]!.variablesUnconfirmed, genuine ? undefined : true, how);
+					});
+				}
+			}
+			step("values whose stamp is damaged are never taken for ones from before there were stamps, which are still given");
 
 			const last = (await seen()).pid;
 			await servers.remove("tok");
