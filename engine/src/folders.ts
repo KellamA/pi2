@@ -44,7 +44,8 @@
 // the worktree pi² made for this very conversation, or for the one a sub-chat works for, is its folder: not any other
 // in the data folder, #902), by its path, or by identity on the disk (device and inode) under another absolute name
 // macOS gives a folder that realpath keeps as given (`/System/Volumes/Data/…`, `/.nofollow/…`, #1254), a folder on its
-// way whose identity cannot be read counting as one of them; it is a regular file; git does not ignore it, and, in a
+// way whose identity cannot be read counting as one of them, and every file but in its own worktree while the identity
+// of the data folder or the scratch folders cannot be read; it is a regular file; git does not ignore it, and, in a
 // folder that is no git repository, no name on its path begins with a dot (`.env`, `.ssh/…`), the conversation's
 // folder's own path included (a conversation working in `~/.ssh` is shown none of it, #902); it has no other name (a hard link could make a file
 // from anywhere on the volume look as if it were in the folder); it is at
@@ -64,10 +65,12 @@
 //   (projects', agents' and the recent conversations' but those pi² made a worktree for, each with when), the
 //   worktrees' folders the record names, and the projects' names and repositories, all in memory. A project deleted or
 //   renamed, an agent removed, a conversation deleted, moved or used, a worktree made or removed, and the key differs.
-//   Before it is given again, each folder used that it offers is followed again on its way (`realOutside`) and checked
-//   to have the real path it had, and each folder it offers to be a folder still (a few system calls each): one gone,
-//   moved behind a link, a link pointed elsewhere, or a way that now passes through pi²'s folders though it ends where
-//   it did, makes it read everything again. What can be stale is only a repository's name read from `.git/config`,
+//   Before it is given again, each folder used that it offers is judged again in full (`lent`) against pi²'s folders
+//   and their identities read again then: followed again on its way (`realOutside`), checked to have the real path it
+//   had and to hold none of pi²'s folders (`holdsOwn`), and each folder it offers to be a folder still (some system
+//   calls a name of each way): one gone, moved behind a link, a link pointed elsewhere, a way that now passes through
+//   pi²'s folders though it ends where it did, or the identity of the data folder, a scratch folder or a worktree the
+//   record names that cannot be read now, makes it read everything again, and then nothing is offered. What can be stale is only a repository's name read from `.git/config`,
 //   for OFFERED_MS.
 // - The files each conversation links to, by its folder and its newest entry: entries never change once committed, so
 //   while the newest is the same, so is what the transcript links to. A new entry, or another folder, reads the
@@ -75,7 +78,7 @@
 //   each request, so a file that became ignored, or moved out, is refused at once.
 // And a device may ask for at most PREVIEWS_PER_MINUTE files a minute: each runs git, and each is logged.
 
-import { constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { type BigIntStats, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
@@ -390,14 +393,22 @@ function privateFolders(home: string, worktrees: readonly string[]): Privates {
  * own folder's names, from the whole path to its last name, is looked for under `found`, a name at a time with no link
  * followed, and is one if its identity is the own folder's. So `/System/Volumes/Data`, or the home folder by that name,
  * holds the data folder; a folder holding only a link to it, or a folder of the same name, does not. A name that is
- * there but cannot be read counts as one, since what is under it cannot be told. At most a few system calls a name.
+ * there but cannot be read counts as one, since what is under it cannot be told. `found` itself is read once, and then
+ * each name of a tail at most once.
  */
 function holdsOwn(found: string, privates: Privates): boolean {
+	let top: BigIntStats;
+	try {
+		top = lstatSync(found, { bigint: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code !== "ENOENT" && code !== "ENOTDIR";
+	}
 	for (const names of privates.ownNames) {
 		tails: for (let from = 0; from <= names.length; from++) {
 			let at = found;
 			try {
-				let info = lstatSync(at, { bigint: true });
+				let info = top;
 				for (const name of names.slice(from)) {
 					at = at === "/" ? `/${name}` : `${at}/${name}`;
 					info = lstatSync(at, { bigint: true });

@@ -918,6 +918,76 @@ const sameFolder = (alias: string, path: string) => {
 }
 
 {
+	// pi²'s folders whose identity cannot be read (#1254), made so only in this block's own folders, by a link to itself or
+	// a name longer than the system takes, never by a permission: no folder is offered, the kept answer included, and no
+	// file is shown but in a conversation's own worktree. The engine's data folder is a link here, so that it can loop.
+	const base = join(work, "unreadable");
+	const neighbour = join(base, "neighbour");
+	const dataFolder = join(base, "data");
+	const homeLink = join(base, "home");
+	const worktree = join(dataFolder, "worktrees", "repo-7", "branch");
+	const other = join(dataFolder, "worktrees", "repo-8", "branch");
+	for (const folder of [neighbour, worktree, dirname(other)]) mkdirSync(folder, { recursive: true });
+	for (const folder of [neighbour, worktree]) git(folder, "init", "-q", "-b", "main");
+	writeFileSync(join(neighbour, "notes.md"), "a neighbour's notes\n");
+	writeFileSync(join(worktree, "notes.md"), "in its worktree\n");
+	symlinkSync(dataFolder, homeLink);
+	const made = (path: string) => ({ path, branch: "branch", repo: base, origin: base, base: null, baseCommit: "0", createdAt: 0 });
+	// Conversation 1 works in the neighbour; pi² made `worktree` for conversation 2, and `other` for one since deleted.
+	const record = { conversations: { "2": made(worktree), "3": made(other) } };
+	const cwds: Record<string, string> = { "1": neighbour, "2": worktree };
+	const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
+	const standFor = (dataHome: string) =>
+		({
+			home: dataHome,
+			agents: () => ({}),
+			library: () => ({ conversations: { "1": meta(30), "2": meta(20) } }),
+			context: () => ({}),
+			harness: () => ({
+				snapshot: async (doc: unknown, id: unknown) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : record),
+				observeCommits: () => ({ detach() {} }),
+				conversation: async () => ({
+					entries: async () => ({ items: [{ id: 1, kind: "message", model: [{ role: "assistant", content: [{ type: "text", text: "[n](notes.md)" }] }] }] }),
+				}),
+			}),
+		}) as unknown as Engine;
+	const offered = async (engine: Engine) => (await offeredFolders(engine)).map((folder) => folder.path);
+	const preview = (engine: Engine, id: number) => previewFile({ id, path: "notes.md" }, engine).then((shown) => shown.text, (error: Error) => error.message);
+	const stand = standFor(homeLink);
+	let clock = 9_000_000;
+	keepFolders(stand, () => clock);
+	const readable = async (why: string) => {
+		assert.deepEqual(await offered(stand), [neighbour], `${why}: the neighbour is offered`);
+		assert.equal(await preview(stand, 1), "a neighbour's notes\n", `${why}: the neighbour's file is shown`);
+		assert.equal(await preview(stand, 2), "in its worktree\n", `${why}: its own worktree's file is shown`);
+	};
+	await readable("all readable");
+	// Within the kept answer's life, with nothing it was made of changed: a worktree the record names loops.
+	symlinkSync(other, other);
+	assert.deepEqual(await offered(stand), [], "a recorded worktree that cannot be read: not even the kept answer");
+	rmSync(other);
+	clock += OFFERED_MS;
+	await readable("the recorded worktree gone");
+	// The data folder, by the name the engine has, loops: nothing offered, the kept answer included, and nothing shown.
+	rmSync(homeLink);
+	symlinkSync(homeLink, homeLink);
+	assert.deepEqual(await offered(stand), [], "a data folder that cannot be read: not even the kept answer");
+	assert.equal(await preview(stand, 1), IN_PI2, "a data folder that cannot be read: not the neighbour's file");
+	assert.equal(await preview(stand, 2), IN_PI2, "nor the worktree's, which cannot be told to be in it");
+	rmSync(homeLink);
+	symlinkSync(dataFolder, homeLink);
+	clock += OFFERED_MS;
+	await readable("the data folder readable again");
+	// A data folder whose name is longer than the system takes (ENAMETOOLONG).
+	const tooLong = standFor(join(base, "n".repeat(300)));
+	assert.deepEqual(await offered(tooLong), [], "a data folder whose name is too long");
+	assert.equal(await preview(tooLong, 1), IN_PI2, "a data folder whose name is too long: not the neighbour's file");
+	step(
+		"pi²'s folders whose identity cannot be read (a loop of links, a name too long): no folder offered, the kept answer included, and no file shown, the neighbour's nor a worktree's; readable again, both are",
+	);
+}
+
+{
 	// projects.create from a phone (#1464): its folder checked again inside the commit that makes the project, from that
 	// commit's own documents and against what that phone was sent. Here the one conversation that used the folder is
 	// deleted between the first check and the commit.
