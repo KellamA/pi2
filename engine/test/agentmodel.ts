@@ -114,6 +114,12 @@ class Client extends EngineClient {
 
 const same = (a: Ref | null | undefined, b: Ref) => a?.provider === b.provider && a?.modelId === b.modelId;
 
+// A model added by hand to OpenAI (signed out here, so nothing could reach it), saved in an API no model of OpenAI's list
+// speaks: pi² cannot set it up, and leaves it saved and unoffered (#1751).
+const added: Ref = { provider: "openai", modelId: "gpt-held-1751" };
+writeFileSync(join(home, "added-models.json"), JSON.stringify({ openai: [{ id: added.modelId, name: added.modelId, basedOn: "a-model-the-library-dropped",
+	contextWindow: 100_000, maxTokens: 4096, vision: false, thinkingLevels: [], addedAt: 1, model: { id: added.modelId, api: "an-api-no-model-of-openai-speaks" } }] }));
+
 engine = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
 let c = await Client.connect(engine, home);
 try {
@@ -236,6 +242,25 @@ try {
 	}
 	assert.ok(same(c.agent(builder).model, pack) && same(c.agent(orchestratorId).model, pack), "the agents keep their choice");
 	step("a project agent's model that ran on this Mac and is gone is held: a worker's and an orchestrator's message end with no request, to the default or to an endpoint's model of the same id");
+
+	// The same for a model added by hand that pi² cannot set up now (#1751): not passed by for the default for agents.
+	await c.setModel(builder, added);
+	await c.setModel(orchestratorId, added);
+	await c.until("both say the added model", () => same(c.model(idle), added) && same(c.model(orchestrator), added), 60_000);
+	const fresh = (await c.call("conversation.create", { agentId: builder })).id as number;
+	await c.open(fresh);
+	assert.ok(same(c.model(fresh), added), `a new conversation of the agent starts on it: ${JSON.stringify(c.model(fresh))}`);
+	for (const [id, message] of [[idle, "a worker's task for the added model"], [orchestrator, "an orchestrator's task for the added model"]] as [number, string][]) {
+		const [before, askedBefore] = [c.answers(id).length, asked()];
+		await c.call("submit", { id, text: message });
+		const ended = await c.until(`${message} ended without a model`, () => (c.state(id)?.busy === false && c.state(id)?.failure?.reason === "no_model" ? c.state(id) : undefined));
+		assert.equal(ended.failure.detail, "gpt-held-1751 was added by hand to OpenAI, and pi² cannot set it up from what is saved of it now. pi² has not sent this to any other model. Choose another model from the toolbar, then press Continue.");
+		assert.ok(same(c.model(id), added), `it still says the added model: ${JSON.stringify(c.model(id))}`);
+		assert.equal(c.answers(id).length, before, "nothing answered it");
+		assert.equal(asked(), askedBefore, "no request reached any other model");
+	}
+	assert.ok(same(c.agent(builder).model, added) && same(c.agent(orchestratorId).model, added), "the agents keep their choice");
+	step("a project agent's model added by hand that pi² cannot set up is held: a new conversation starts on it, and a worker's and an orchestrator's message end with no request");
 
 	// Each agent given the endpoint's model on purpose: the next message runs on it.
 	await c.setModel(builder, onEndpoint);

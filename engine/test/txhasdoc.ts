@@ -7,13 +7,17 @@
 // `tx.existingDoc()` (#1377), which takes the same arguments and answers with the draft `doc()` gives, only for one that
 // exists, without creating, retiring or migrating anything. Last `tx.sameVersionDoc()` (#1383), `existingDoc()` for a
 // session singleton with one stored, cached or staged at another version a miss rather than a refusal, checked against
-// what SQLite holds, read beside the Session; Storage's own read failures, injected, are passed on, never a miss.
+// what SQLite holds, read beside the Session; Storage's own read failures, injected, are passed on, never a miss. Then
+// `tx.existingDoc(token, conversationId)` (#1384), a conversation singleton of exactly one conversation: absent, stored,
+// at another version, staged, copied by a fork of the same transaction, rolled back and behind an unpublished commit,
+// checked against SQLite, with no conversation read; and the arguments it refuses.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { createSession, defineDoc, defineDocFamily, defineTask, SessionFailed, StorageRequestError, type Session, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import type { Draft } from "@earendil-works/chord/delta";
+import { createSession, defineDoc, defineDocFamily, defineTask, SessionFailed, StorageRequestError, type ConversationDocToken, type ConversationId, type Session, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 // The class behind `Tx`, which the package does not export: its own declaration must carry `hasDoc` too.
 import type { Transaction } from "../node_modules/@earendil-works/pi-durable/dist/session/transaction.js";
@@ -26,9 +30,15 @@ type Same<A, B> = (<X>() => X extends A ? 1 : 2) extends (<X>() => X extends B ?
 const declared: [Same<Transaction["hasDoc"], Tx["hasDoc"]>, Same<ReturnType<Tx["hasDoc"]>, Promise<boolean>>, Same<Transaction["existingDoc"], Tx["existingDoc"]>,
 	Same<Transaction["sameVersionDoc"], Tx["sameVersionDoc"]>] = [true, true, true, true];
 assert.deepEqual(declared, [true, true, true, true]);
+// The conversation overload (#1384), as the installed declarations have it.
+const conversationOverload: (tx: Tx, token: ConversationDocToken<{ value: number }>, id: ConversationId) => Promise<Draft<{ value: number }> | undefined> =
+	(tx, token, id) => tx.existingDoc(token, id);
+void conversationOverload;
 
 const home = mkdtempSync(join(tmpdir(), "pi2-txhasdoc-"));
 const counts = { minted: 0, stored: 0, found: 0, tasks: 0 };
+/** Conversations read from Storage, apart from `counts`, which the sections before #1384's compare whole. */
+let conversationReads = 0;
 let held: Promise<void> | undefined;
 let finding: Promise<void> | undefined;
 /** A read of Storage's that fails, as a disk or the database would, while set. */
@@ -49,6 +59,7 @@ async function storage(): Promise<Storage> {
 			if (name === "document") return async (...args: unknown[]) => { if (fault?.method === name) throw fault.error; return call(...args); };
 			if (name === "commit") return async (...args: unknown[]) => { counts.stored++; await held; return call(...args); };
 			if (name === "task") return (...args: unknown[]) => (counts.tasks++, call(...args));
+			if (name === "conversation") return (...args: unknown[]) => (conversationReads++, call(...args));
 			return call;
 		},
 	});
@@ -237,6 +248,7 @@ try {
 	const inTask = defineDoc<{ value: number }>({ kind: "test.taskDoc", scope: "task", version: 1, initial: () => ({ value: 0 }), checkpointWhen: () => true });
 	const family = defineDocFamily<{ value: number }, number>({ kind: "test.family", scope: "session", family: true, version: 1, initial: (seed) => ({ value: seed }), checkpointWhen: () => true });
 	const inTaskFamily = defineDocFamily<{ value: number }, number>({ kind: "test.taskFamily", scope: "task", family: true, version: 1, initial: (seed) => ({ value: seed }), checkpointWhen: () => true });
+	const inConversationFamily = defineDocFamily<{ value: number }, number>({ kind: "test.conversationFamily", scope: "conversation", history: "latest", fork: "initial", family: true, version: 1, initial: (seed) => ({ value: seed }), checkpointWhen: () => true });
 	before = counted();
 	await commit(async (tx) => {
 		// @ts-expect-error a conversation document is not a session or task singleton
@@ -625,8 +637,8 @@ try {
 
 	before = counted();
 	await commit(async (tx) => {
-		// @ts-expect-error a conversation document is not a session or task singleton
-		await assert.rejects(tx.existingDoc(inConversation, 1 as never), { name: "TypeError", message: /Tx\.existingDoc\(\) takes a session or task singleton, not test\.conversationDoc/ });
+		// @ts-expect-error a conversation family member is not a singleton (#1384 takes conversation singletons)
+		await assert.rejects(tx.existingDoc(inConversationFamily, 1 as ConversationId, "key"), { name: "TypeError", message: /^Tx\.existingDoc\(\) takes a session, conversation or task singleton, not test\.conversationFamily$/ });
 		// @ts-expect-error nor a family member
 		await assert.rejects(tx.existingDoc(family), { name: "TypeError", message: /not test\.family/ });
 		// @ts-expect-error a session singleton takes no key
@@ -990,6 +1002,255 @@ try {
 	assert.deepEqual([await inSqlite("older"), await inSqlite("beside")], [older, besideBefore], "nothing in SQLite changed");
 	assert.equal((await commit(async (tx) => (await tx.sameVersionDoc(older1))?.value)), 3, "read again on a Session opened afresh");
 	step("a Storage failure under sameVersionDoc fails its commit, writing nothing; the same Session refuses the next, and the file reads as before once opened afresh");
+
+	// ==== tx.existingDoc() for a conversation singleton (#1384)
+
+	let chatMigrations = 0;
+	let chatKinds = 0;
+	const chatSingleton = (fork: "initial" | "current" = "initial", version = 1, kind = `test.chatExisting${++chatKinds}`) =>
+		defineDoc<{ value: number }>({ kind, scope: "conversation", history: "latest", fork, version, initial: () => ({ value: 0 }),
+			migrate: (value) => (chatMigrations++, { value: (value.value as number) * 10 }), checkpointWhen: () => true });
+	type ChatToken = ReturnType<typeof chatSingleton>;
+	const newChat = async () => (await commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }))).id;
+	const [chatA, chatB] = [await newChat(), await newChat()];
+	const unknownChat = Number.MAX_SAFE_INTEGER as ConversationId;
+	/** What SQLite holds for `token` in `chat`, read beside the Session: incarnation, version, value. */
+	const chatInSqlite = async (token: ChatToken, chat: ConversationId) => {
+		const record = await backing.findDocument({ kind: token.definition.kind, scope: { kind: "conversation", conversationId: chat } }, "current", context);
+		const found = record === undefined ? undefined : await backing.document(record.id, "current", context);
+		return found === undefined ? undefined : { id: found.record.id, version: found.version, value: found.value };
+	};
+	/** A conversation singleton of `chat` stored with `value`, through doc(). */
+	const storedIn = async (chat: ConversationId, value: number, token = chatSingleton()) => {
+		await commit(async (tx) => { (await tx.doc(token, chat)).value = value; });
+		return token;
+	};
+	const noChatRead = (from: number, what: string) => assert.equal(conversationReads, from, `${what}: no conversation read`);
+
+	// ---- Absent: in a conversation that exists, or in none
+
+	const chatMissing = chatSingleton();
+	before = counted();
+	let chatReads = conversationReads;
+	assert.deepEqual(await commit(async (tx) => [await tx.existingDoc(chatMissing, chatA), await tx.existingDoc(chatMissing, chatA), await tx.existingDoc(chatMissing, unknownChat)]),
+		[undefined, undefined, undefined]);
+	assert.deepEqual(counted(), { ...before, found: before.found + 3 }, "three lookups in Storage, no id minted, commit stored or task read");
+	noChatRead(chatReads, "misses");
+	assert.deepEqual([await chatInSqlite(chatMissing, chatA), await chatInSqlite(chatMissing, unknownChat)], [undefined, undefined], "nothing created in SQLite");
+	step("existingDoc of a conversation singleton: undefined when absent, in a conversation or none, creating nothing and reading no conversation");
+
+	// ---- Stored, for exactly its conversation
+
+	for (const temperature of ["warm", "cold"] as const) {
+		const token = await storedIn(chatA, 50);
+		const was = await chatInSqlite(token, chatA);
+		if (temperature === "cold") await reopen();
+		before = counted();
+		chatReads = conversationReads;
+		assert.deepEqual(await commit(async (tx) => {
+			const draft = await tx.existingDoc(token, chatA);
+			return [draft?.value, draft === await tx.doc(token, chatA), draft === await tx.existingDoc(token, chatA), await tx.existingDoc(token, chatB)];
+		}), [50, true, true, undefined], `the stored value, as the draft doc() gives, for its conversation only (${temperature})`);
+		untouched(before, `a read alone (${temperature})`);
+		noChatRead(chatReads, `a read alone (${temperature})`);
+		await commit(async (tx) => { (await tx.existingDoc(token, chatA))!.value = 51; });
+		assert.equal(counts.stored, before.stored + 1, `a change through it is stored (${temperature})`);
+		assert.equal(counts.minted, before.minted);
+		await reopen();
+		assert.deepEqual(await chatInSqlite(token, chatA), { ...was!, value: { value: 51 } }, `in SQLite, the same incarnation (${temperature})`);
+		assert.equal(await chatInSqlite(token, chatB), undefined, "and none in the other conversation");
+	}
+	step("existingDoc of a stored conversation singleton: the live draft, warm or cold, for its conversation alone; a change through it committed to SQLite");
+
+	// ---- Another stored version is refused, unmigrated
+
+	const [chatV1, chatV2] = [chatSingleton("initial", 1, "test.chatVersioned"), chatSingleton("initial", 2, "test.chatVersioned")];
+	await storedIn(chatA, 3, chatV1);
+	await storedIn(chatB, 7, chatV2);
+	const [olderChat, newerChat] = [await chatInSqlite(chatV1, chatA), await chatInSqlite(chatV2, chatB)];
+	assert.deepEqual([olderChat?.version, newerChat?.version], [1, 2]);
+	for (const temperature of ["cold", "warm"] as const) {
+		await reopen();
+		// Warm: the Session's cache has the older one migrated for the newer token, as a snapshot leaves it.
+		if (temperature === "warm") assert.equal((await session.snapshot(chatV2, chatA, context))?.value, 30);
+		const migrated = chatMigrations;
+		before = counted();
+		assert.equal(await commit(async (tx) => {
+			await assert.rejects(tx.existingDoc(chatV2, chatA), /is at version 1, not 2: Tx\.existingDoc\(\) does not migrate it/);
+			await assert.rejects(tx.existingDoc(chatV1, chatB), /is at version 2, not 1: Tx\.existingDoc\(\) does not migrate it/);
+			return tx.existingDoc(chatMissing, chatA);
+		}), undefined, `the commit goes on after the refusals it caught (${temperature})`);
+		untouched(before, `refused (${temperature})`);
+		assert.equal(chatMigrations, migrated, `nothing migrated (${temperature})`);
+		assert.deepEqual([await chatInSqlite(chatV1, chatA), await chatInSqlite(chatV2, chatB)], [olderChat, newerChat], `untouched in SQLite (${temperature})`);
+	}
+	await reopen();
+	assert.deepEqual(await commit(async (tx) => [(await tx.existingDoc(chatV1, chatA))?.value, (await tx.existingDoc(chatV2, chatB))?.value]), [3, 7], "each opens at its own version");
+	step("existingDoc refuses a conversation singleton stored at an older or newer version, cold or cached, before migrating or writing it");
+
+	// ---- What the transaction stages wins
+
+	const chatStaged = chatSingleton();
+	before = counted();
+	assert.deepEqual(await commit(async (tx) => {
+		const was = await tx.existingDoc(chatStaged, chatB);
+		const lookups = [tx.existingDoc(chatStaged, chatB), tx.existingDoc(chatStaged, chatB)];
+		const draft = tx.doc(chatStaged, chatB);
+		const found = await Promise.all(lookups);
+		const opened = await draft;
+		opened.value = 60;
+		return [was, found[0] === opened, found[1] === opened, await tx.existingDoc(chatStaged, chatA)];
+	}), [undefined, true, true, undefined], "a miss, then lookups under way when doc() staged it follow it to its draft, in its conversation alone");
+	assert.equal(counts.minted, before.minted + 1, "the write's id only");
+	assert.deepEqual((await chatInSqlite(chatStaged, chatB))?.value, { value: 60 });
+
+	const chatRetired = await storedIn(chatA, 61);
+	await reopen(); // so that the first lookup reads Storage
+	before = counted();
+	assert.deepEqual(await commit(async (tx) => {
+		const under = tx.existingDoc(chatRetired, chatA);
+		await tx.retireDoc(chatRetired, chatA);
+		const seen: unknown[] = [await under, await tx.existingDoc(chatRetired, chatA)];
+		const replacement = await tx.doc(chatRetired, chatA);
+		seen.push(await tx.existingDoc(chatRetired, chatA) === replacement, replacement.value);
+		await tx.retireDoc(chatRetired, chatA);
+		seen.push(await tx.existingDoc(chatRetired, chatA));
+		return seen;
+	}), [undefined, undefined, true, 0, undefined], "a read under way follows a retirement; a replacement is its draft; retired again, undefined");
+	assert.equal(await chatInSqlite(chatRetired, chatA), undefined, "retired in SQLite");
+
+	const chatOpenedThenRetired = await storedIn(chatB, 62);
+	assert.deepEqual(await commit(async (tx) => {
+		const draft = await tx.existingDoc(chatOpenedThenRetired, chatB);
+		await tx.retireDoc(chatOpenedThenRetired, chatB);
+		return [draft?.value, await tx.existingDoc(chatOpenedThenRetired, chatB)];
+	}), [62, undefined], "what it opened, retired here, is gone");
+	assert.equal(await chatInSqlite(chatOpenedThenRetired, chatB), undefined);
+
+	const inNewChat = chatSingleton();
+	chatReads = conversationReads;
+	const made = await commit(async (tx) => {
+		const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+		const was = await tx.existingDoc(inNewChat, id);
+		const draft = await tx.doc(inNewChat, id);
+		draft.value = 63;
+		return { id, seen: [was, await tx.existingDoc(inNewChat, id) === draft] };
+	});
+	assert.deepEqual(made.seen, [undefined, true], "in a conversation made in the same commit: a miss, then doc()'s draft");
+	noChatRead(chatReads, "a conversation made here");
+	assert.deepEqual((await chatInSqlite(inNewChat, made.id))?.value, { value: 63 });
+	step("existingDoc of a conversation singleton follows a write, retirement or replacement staged here, and a conversation made here");
+
+	// ---- A copy a fork of the same commit staged
+
+	const copied = chatSingleton("current");
+	const notCopied = chatSingleton("initial");
+	await commit(async (tx) => { (await tx.doc(copied, chatA)).value = 70; (await tx.doc(notCopied, chatA)).value = 71; });
+	const { id: forkAt } = await commit((tx) => tx.appendEntry(chatA, { kind: "test.forkPoint" }));
+	await reopen();
+	const forked = await commit(async (tx) => {
+		const child = await tx.forkConversation(chatA, forkAt, { ownership: { kind: "ownerless" } });
+		const draft = await tx.existingDoc(copied, child.id);
+		const seen = [draft?.value, draft === await tx.existingDoc(copied, child.id), draft === await tx.doc(copied, child.id), await tx.existingDoc(notCopied, child.id)];
+		draft!.value = 72;
+		return { child: child.id, seen };
+	});
+	assert.deepEqual(forked.seen, [70, true, true, undefined], "the copy opened from its source, as the draft doc() gives; a document forks leave out is a miss");
+	assert.deepEqual([(await chatInSqlite(copied, forked.child))?.value, (await chatInSqlite(copied, chatA))?.value, await chatInSqlite(notCopied, forked.child)],
+		[{ value: 72 }, { value: 70 }, undefined], "the change to the copy committed, its source untouched");
+
+	const copiedKind = "test.chatCopiedVersioned";
+	const [copied1, copied2] = [chatSingleton("current", 1, copiedKind), chatSingleton("current", 2, copiedKind)];
+	const rewindable = defineDoc<{ value: number }>({ kind: copiedKind, scope: "conversation", history: "rewindable", fork: "current", version: 1, initial: () => ({ value: 0 }), checkpointWhen: () => true });
+	await storedIn(chatB, 8, copied1);
+	const { id: forkAtB } = await commit((tx) => tx.appendEntry(chatB, { kind: "test.forkPoint" }));
+	const copiedMigrations = chatMigrations;
+	const forkedB = await commit(async (tx) => {
+		const child = await tx.forkConversation(chatB, forkAtB, { ownership: { kind: "ownerless" } });
+		await assert.rejects(tx.existingDoc(copied2, child.id), /is at version 1, not 2: Tx\.existingDoc\(\) does not migrate it/, "another version refused");
+		await assert.rejects(tx.existingDoc(rewindable, child.id), { name: "TypeError", message: /does not match the supplied definition semantics/ }, "and other semantics");
+		const seen: unknown[] = [(await tx.existingDoc(copied1, child.id))?.value];
+		await tx.retireDoc(copied1, child.id);
+		seen.push(await tx.existingDoc(copied1, child.id));
+		return { child: child.id, seen };
+	});
+	assert.deepEqual(forkedB.seen, [8, undefined], "after the refusals, nothing staged: its own version opens the copy; retired, undefined");
+	assert.equal(chatMigrations, copiedMigrations, "nothing migrated");
+	assert.deepEqual([await chatInSqlite(copied1, forkedB.child), (await chatInSqlite(copied1, chatB))?.value], [undefined, { value: 8 }]);
+	step("existingDoc opens a copy a fork of the same commit staged, at its own version and semantics only, and follows its retirement");
+
+	// ---- Rollback
+
+	const chatRolledBack = await storedIn(chatA, 80);
+	const chatRolledBackNew = chatSingleton();
+	before = counted();
+	await assert.rejects(commit(async (tx) => {
+		(await tx.existingDoc(chatRolledBack, chatA))!.value = 81;
+		assert.equal(await tx.existingDoc(chatRolledBackNew, chatA), undefined);
+		(await tx.doc(chatRolledBackNew, chatA)).value = 82;
+		assert.equal((await tx.existingDoc(chatRolledBackNew, chatA))?.value, 82);
+		throw new Error("rolled back");
+	}), /rolled back/);
+	assert.equal(counts.stored, before.stored, "nothing reached Storage");
+	assert.deepEqual(await commit(async (tx) => [(await tx.existingDoc(chatRolledBack, chatA))?.value, await tx.existingDoc(chatRolledBackNew, chatA)]), [80, undefined],
+		"the Session as it was");
+	await reopen();
+	assert.deepEqual([(await chatInSqlite(chatRolledBack, chatA))?.value, await chatInSqlite(chatRolledBackNew, chatA)], [{ value: 80 }, undefined], "and SQLite");
+	step("a commit that fails after existingDoc opened or missed a conversation singleton leaves the Session and SQLite as they were");
+
+	// ---- An earlier commit admitted to the group and not yet published
+
+	for (const [what, write, expected] of [
+		["created", async (tx: Tx, token: ChatToken) => { (await tx.doc(token, chatB)).value = 90; }, 90],
+		["retired", (tx: Tx, token: ChatToken) => tx.retireDoc(token, chatB), undefined],
+	] as const) {
+		const token = what === "created" ? chatSingleton() : await storedIn(chatB, 2);
+		assert.equal(await behindUnpublished(`conversation, ${what}`, (tx) => write(tx, token), async (tx) => (await tx.existingDoc(token, chatB))?.value), expected, `then sees it ${what}`);
+	}
+	step("existingDoc of a conversation singleton waits for an earlier commit of the group, then sees it created or retired");
+
+	// ---- What it refuses, and tracking
+
+	before = counted();
+	chatReads = conversationReads;
+	const wrongId = /^Tx\.existingDoc\(\) takes test\.chatExisting\d+ with one positive safe-integer conversation ID$/;
+	assert.equal(await commit(async (tx) => {
+		for (const id of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN, Number.POSITIVE_INFINITY, "1", null, undefined, {}] as unknown as ConversationId[]) {
+			await assert.rejects(tx.existingDoc(chatMissing, id), { name: "TypeError", message: wrongId }, `refused: ${String(id)}`);
+		}
+		// @ts-expect-error a conversation singleton needs its conversation
+		await assert.rejects(tx.existingDoc(chatMissing), { name: "TypeError", message: wrongId });
+		// @ts-expect-error one conversation id, no key after it
+		await assert.rejects(tx.existingDoc(chatMissing, chatA, "key"), { name: "TypeError", message: wrongId });
+		// @ts-expect-error nor a conversation family member, with its key or without
+		await assert.rejects(tx.existingDoc(inConversationFamily, chatA), { name: "TypeError", message: /^Tx\.existingDoc\(\) takes a session, conversation or task singleton, not test\.conversationFamily$/ });
+		// @ts-expect-error hasDoc() takes no conversation document, as before
+		await assert.rejects(tx.hasDoc(chatMissing, chatA), { name: "TypeError", message: /^Tx\.hasDoc\(\) takes a session or task singleton, not test\.chatExisting\d+$/ });
+		// @ts-expect-error nor does sameVersionDoc()
+		await assert.rejects(tx.sameVersionDoc(chatMissing, chatA), { name: "TypeError", message: /^Tx\.sameVersionDoc\(\) takes a session singleton, not test\.chatExisting\d+$/ });
+		return tx.existingDoc(chatMissing, chatA);
+	}), undefined, "the commit carries on after the caught refusals");
+	assert.deepEqual(counted(), { ...before, found: before.found + 1 }, "only the well-formed lookup read anything");
+	noChatRead(chatReads, "refusals");
+	assert.equal(await chatInSqlite(chatMissing, chatA), undefined, "and nothing was created");
+
+	let escapedChat: Tx | undefined;
+	await commit(async (tx) => { escapedChat = tx; });
+	await assert.rejects(escapedChat!.existingDoc(chatMissing, chatA), /Transaction has settled/);
+	{
+		let release!: () => void;
+		finding = new Promise((resolve) => { release = resolve; });
+		let pending: Promise<unknown> | undefined;
+		const failed = commit(async (tx) => { pending = tx.existingDoc(chatMissing, chatA); pending.catch(() => {}); });
+		failed.catch(() => {});
+		await turns();
+		release();
+		finding = undefined;
+		await assert.rejects(failed, /settled before its pending Tx operations/);
+		await assert.rejects(pending!, /Transaction has settled/);
+	}
+	assert.equal(await chatInSqlite(chatMissing, chatA), undefined);
+	step("existingDoc refuses a malformed, missing or extra conversation id and a conversation family before any read, and is tracked; hasDoc and sameVersionDoc still refuse conversation documents");
 } finally {
 	try { await session.close(context); }
 	finally { rmSync(home, { recursive: true, force: true }); }
