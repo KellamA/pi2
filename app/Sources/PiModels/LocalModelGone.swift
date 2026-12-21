@@ -34,6 +34,14 @@ public enum LocalModelGone {
         return !models.contains { $0.ref == ref }
     }
 
+    /// The model an agent with none of its own stops on, from the `agentDefault` event's `using`: one that ran on this Mac
+    /// and is gone, whether it was chosen, is the model used last, or is what the engine went to from a chosen model not
+    /// available (`fellBack`), since the model used last is held too. Its words then come in place of saying agents start
+    /// on it instead, which they do not: they stop. Nil when agents start on `using`.
+    public static func heldDefault(_ using: ModelRef?, in models: [ModelInfo]) -> ModelRef? {
+        isGone(using, in: models) ? using : nil
+    }
+
     /// The side chat's model the engine held, trying no other in its place (`from` "none" with it `gone`): one that ran
     /// on this Mac. Nil for any other side chat, whose words say what to sign in to or choose as before.
     public static func heldBySideChat(_ source: SideChatModelSource?, in models: [ModelInfo]) -> ModelRef? {

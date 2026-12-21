@@ -22,6 +22,18 @@ func checkLocalModelGone() {
     guard !LocalModelGone.isGone(gone, in: []), !LocalModelGone.isGone(nil, in: models) else {
         fail("local model gone: said before the Mac sent its models, or of no choice")
     }
+    // The default for agents: what both apps say comes from the model agents are on (`using`). Held, whether it was
+    // chosen, the model used last, or the model used last that a chosen cloud model not available or switched off fell
+    // back to, since agents stop on it rather than start on it; never a model the Mac lists, or an ordinary fallback.
+    guard LocalModelGone.heldDefault(gone, in: models) == gone else {
+        fail("local model gone: agents on a held model, chosen or fallen back to from a chosen cloud model, are not said to stop on it")
+    }
+    guard LocalModelGone.heldDefault(ModelRef(provider: "demo", modelId: "demo-1"), in: models) == nil,
+          LocalModelGone.heldDefault(ModelRef(provider: "local", modelId: "kept-8b"), in: models) == nil,
+          LocalModelGone.heldDefault(ModelRef(provider: "anthropic", modelId: "gone"), in: models) == nil,
+          LocalModelGone.heldDefault(nil, in: models) == nil, LocalModelGone.heldDefault(gone, in: []) == nil else {
+        fail("local model gone: agents on a model they start on (an ordinary fallback, one the Mac lists, switched off or not) are said to stop")
+    }
     let mac = "qwen3-8b was run on this Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place"
     let phone = "qwen3-8b was run on your Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place"
     let connect = " A model your Mac does not offer yet is connected on the Mac, in Settings › Providers."

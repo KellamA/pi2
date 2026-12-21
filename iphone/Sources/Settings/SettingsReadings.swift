@@ -142,21 +142,23 @@ struct SettingsAgentDefault: Equatable {
         return chosen.hidden == true ? (model, "\(chosen.providerName) · \(chosen.name) (hidden)") : nil
     }
 
-    /// What Settings says under the picker when the chosen model is not what agents start on, in the Mac's words.
+    /// What Settings says under the picker when the chosen model is not what agents start on, in the Mac's words. Nil
+    /// when what it fell back to is held (`heldWords`), since agents then stop on it rather than start on it.
     @MainActor
     static func fellBackWords(_ state: SettingsAgentDefault, _ source: SettingsSource) -> String? {
-        guard state.fellBack, let model = state.model else { return nil }
+        guard state.fellBack, let model = state.model, LocalModelGone.heldDefault(state.using, in: source.allModels) == nil else { return nil }
         let chosen = source.allModels.first { $0.ref == model }
         let name = chosen.map { "\($0.providerName) · \($0.name)" } ?? model.modelId
         let why = chosen?.hidden == true ? "switched off" : "not available, as its provider is signed out or no longer offers it"
         return "\(name) is \(why), so agents start on \(source.modelName(state.using) ?? "the demo model") instead until it is back."
     }
 
-    /// What Settings says when agents start on a model that ran on the Mac and is not set up there now, chosen or the
-    /// model used last: the Mac holds it rather than putting another in its place (#1736), so nothing fell back.
+    /// What Settings says when agents stop on a model that ran on the Mac and is not set up there now, chosen, the model
+    /// used last, or the model used last that a chosen model not available fell back to: the Mac holds it rather than
+    /// putting another in its place (#1736), as the Mac's Settings › General says.
     @MainActor
     static func heldWords(_ state: SettingsAgentDefault, _ source: SettingsSource) -> String? {
-        guard !state.fellBack, let held = state.using, LocalModelGone.isGone(held, in: source.allModels) else { return nil }
+        guard let held = LocalModelGone.heldDefault(state.using, in: source.allModels) else { return nil }
         return LocalModelGone.words(held, .agentDefault, onPhone: true)
     }
 }

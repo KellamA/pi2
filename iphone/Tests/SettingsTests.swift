@@ -285,6 +285,24 @@ struct SettingsTests {
         let fellBack = SettingsAgentDefault(model: held, using: ModelRef(provider: "demo", modelId: "demo-1"), fellBack: true)
         #expect(SettingsAgentDefault.heldWords(fellBack, source) == nil)
         #expect(SettingsAgentDefault.fellBackWords(fellBack, source)?.hasSuffix("instead until it is back.") == true)
+        // A chosen cloud model not available, or switched off, falls back to the model used last, held: agents stop on
+        // it, so the held words are said, not that they start on it instead.
+        let withHidden = try decode([ModelInfo].self, #"[{"provider":"demo","providerName":"Demo","id":"demo-1","name":"Demo model","thinkingLevels":[]},{"provider":"anthropic","providerName":"Anthropic","id":"off-1","name":"Off 1","thinkingLevels":[],"hidden":true}]"#)
+        for chosen in [ModelRef(provider: "anthropic", modelId: "signed-out"), ModelRef(provider: "anthropic", modelId: "off-1")] {
+            let cloud = SettingsAgentDefault(model: chosen, using: held, fellBack: true)
+            let cloudSource = SettingsSource(connected: true, projects: [], agents: [], agentDefault: cloud, allModels: withHidden)
+            #expect(SettingsAgentDefault.fellBackWords(cloud, cloudSource) == nil, "\(chosen.modelId)")
+            #expect(SettingsAgentDefault.heldWords(cloud, cloudSource) == words, "\(chosen.modelId)")
+            // An ordinary fallback, to a model the Mac offers, still says agents start on it.
+            let ordinary = SettingsAgentDefault(model: chosen, using: ModelRef(provider: "demo", modelId: "demo-1"), fellBack: true)
+            let ordinarySource = SettingsSource(connected: true, projects: [], agents: [], agentDefault: ordinary, allModels: withHidden)
+            #expect(SettingsAgentDefault.heldWords(ordinary, ordinarySource) == nil)
+            #expect(SettingsAgentDefault.fellBackWords(ordinary, ordinarySource)?.hasSuffix("so agents start on Demo · Demo model instead until it is back.") == true)
+        }
+        // A chosen model that is available is what agents start on: nothing is said.
+        let available = SettingsAgentDefault(model: ModelRef(provider: "demo", modelId: "demo-1"), using: ModelRef(provider: "demo", modelId: "demo-1"))
+        #expect(SettingsAgentDefault.fellBackWords(available, source) == nil)
+        #expect(SettingsAgentDefault.heldWords(available, source) == nil)
         // Nothing is said before the Mac's models have come, nor of a model the Mac lists.
         #expect(SettingsAgentDefault.heldWords(state, SettingsSource(connected: true, projects: [], agents: [], agentDefault: state)) == nil)
         #expect(SettingsAgentDefault.heldWords(SettingsAgentDefault(model: nil, using: ModelRef(provider: "demo", modelId: "demo-1")), source) == nil)
