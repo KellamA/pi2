@@ -70,7 +70,8 @@ func checkTeams28() async {
         guard let row = session.teams?.visibleProject("p1") else { fail("Teams 28: hand-off update dropped the tree") }
         return row
     }
-    guard let bounded = readHandOffs(handoffs).handoffs, bounded.rows.count == 7 else { fail("Teams 28: missing bounded hand-offs") }
+    let boundedRow = readHandOffs(handoffs)
+    guard let bounded = boundedRow.handoffs, bounded.rows.count == 7 else { fail("Teams 28: missing bounded hand-offs") }
     let unreported = bounded.rows[0], blocked = bounded.rows[1], partial = bounded.rows[2], closed = bounded.rows[3]
     expect(bounded.rows.map(\.id) == ["h10", "h11", "h12", "h9", "h13", "h14", "h15"] && bounded.omitted == 3,
            "decoding keeps wire order and rejects unattributed titles without changing the wire omission count")
@@ -98,11 +99,11 @@ func checkTeams28() async {
 
     // Assert the shared display the board consumes, not a second implementation of the wire-to-text rules.
     let now = Date(timeIntervalSince1970: 1_765_000_400)
-    let projectNames = Dictionary(uniqueKeysWithValues: tree.map { ($0.id, $0.name) })
-    func reading(_ part: TeamEventRows<HandoffRow>?) -> TeamHandoffReading? {
-        part.flatMap { TeamHandoffReading($0, projectID: "p1", projectNames: projectNames, now: now) }
+    // The board's own call, with the same lead profiles as its tree; `profiles` stands in for an agent's own name.
+    func reading(_ row: TeamsRow, profiles: [String: String]? = nil) -> TeamHandoffReading? {
+        TeamHandoffReading(row, projectID: "p1", now: now, agentName: { (profiles ?? names)[$0] })
     }
-    guard let display = reading(bounded), display.rows.count == 3 else { fail("Teams 28.7: expected three visible hand-offs") }
+    guard let display = reading(boundedRow), display.rows.count == 3 else { fail("Teams 28.7: expected three visible hand-offs") }
     expect(display.rows.map(\.heading) == ["h12 · Orchestrator → Web platform", "h11 · Web platform → Interfaces",
                                           "h10 · Orchestrator → Web platform"],
            "newest openings first, with a synthetic top; no closed, foreign or unresolved rows")
@@ -129,14 +130,38 @@ func checkTeams28() async {
     let wireRows = handoffs["rows"] as! [[String: Any]]
     var reportOnly = wireRows[1]
     reportOnly["evidence"] = nil
-    let beforeEvidence = reading(readHandOffs(["rows": [reportOnly], "omitted": 0]).handoffs)
+    let beforeEvidence = reading(readHandOffs(["rows": [reportOnly], "omitted": 0]))
     expect(beforeEvidence?.rows.first?.report == lastReport && beforeEvidence?.rows.first?.evidence.isEmpty == true
            && beforeEvidence?.more == nil, "without evidence the claim is still only the lead's report")
-    let moreOnly = reading(readHandOffs(["rows": Array(wireRows.dropFirst(3)), "omitted": 3]).handoffs)
+    let moreOnly = reading(readHandOffs(["rows": Array(wireRows.dropFirst(3)), "omitted": 3]))
     expect(display.more == "and 3 more" && moreOnly?.rows.isEmpty == true && moreOnly?.more == display.more,
            "filtered and rejected rows do not add to the omissions; the wire count alone can keep the section visible")
-    expect(reading(readHandOffs(["rows": Array(wireRows.dropFirst(3)), "omitted": 0]).handoffs) == nil
-           && reading(readHandOffs(nil).handoffs) == nil && transport.sent.count == sentBeforeHandOffs,
+    // A lead agent's own name may head a row (T44) but never names a list in what pi² saw; nor does a time ahead of now
+    // make a listing fresh.
+    var spoofed = wireRows[1]
+    let seen = 1_765_000_250_000
+    spoofed["evidence"] = [
+        ["ref": ["list": "pi2:\(ids[1])", "number": 5], "state": "open", "at": seen, "pulls": []],
+        ["ref": ["list": "pi2:\(ids[0])", "number": 6], "state": "open", "at": seen, "pulls": []],
+        ["ref": ["list": "pi2:\(ids[3])", "number": 7], "state": "open", "at": seen, "pulls": []],
+        ["ref": ["list": "pi2:p1", "number": 8], "state": "done", "at": 1_765_000_460_000, "pulls": []],
+        ["ref": ["list": "pi2:p1", "number": 9], "state": "done", "at": 1_765_000_400_000, "pulls": []],
+    ] as [[String: Any]]
+    let spoofedRow = readHandOffs(["rows": [spoofed], "omitted": 0])
+    let named = reading(spoofedRow, profiles: names.merging(["ui": "Project list"]) { _, spoof in spoof })?.rows.first
+    let unnamed = reading(spoofedRow, profiles: [:])?.rows.first
+    let nowAt = now.formatted(.dateTime.hour().minute())
+    expect(named?.heading == "h11 · Web platform → Project list" && unnamed?.heading == "h11 · Web platform → t-d91b5e"
+           && named?.evidence == [
+               "pi² saw at \(seenAt): \(ids[1]) #5 open",
+               "pi² saw at \(seenAt): Web platform #6 open",
+               "pi² saw at \(seenAt): pi2:\(ids[3]) #7 open",
+               "pi² saw this when it was last listed",
+               "pi² saw at \(nowAt): Project list #9 done",
+           ] && unnamed?.evidence == named?.evidence,
+           "an unconfirmed lead's list is its id whatever its agent is called; a removed lead's stays the sent ref; a future time is not fresh")
+    expect(reading(readHandOffs(["rows": Array(wireRows.dropFirst(3)), "omitted": 0])) == nil
+           && reading(readHandOffs(nil)) == nil && transport.sent.count == sentBeforeHandOffs,
            "no section for an absent or empty reading; reading it sends no request")
 
     // Without visible teams the lead rows and their selection exclusions both go away, leaving the ordinary rows.

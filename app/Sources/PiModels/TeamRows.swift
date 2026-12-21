@@ -136,14 +136,26 @@ public struct TeamHandoffReading: Sendable {
     public let rows: [Row]
     public let more: String?
 
-    /// `projectNames` contains only the visible leads of `projectID`, by team ID. The top is synthetic.
-    public init?(_ part: TeamEventRows<HandoffRow>, projectID: String, projectNames: [String: String], now: Date) {
-        var names = projectNames
+    /// Both clients read a visible project's bounded part with its live leads, through the same rules.
+    public init?(_ project: TeamsRow, projectID: String, now: Date = .now, agentName: (String) -> String?) {
+        guard let part = project.handoffs else { return nil }
+        self.init(part, projectID: projectID, teams: project.activeTeams, leadName: agentName, now: now)
+    }
+
+    /// `teams` are the visible leads; only those of `projectID` are named, and the top is synthetic. A heading may fall
+    /// back to the lead agent's name (T44), but what pi² saw names a lead's list by its confirmed name or id alone.
+    public init?(_ part: TeamEventRows<HandoffRow>, projectID: String, teams: [TeamRow], leadName: (String) -> String?,
+                 now: Date) {
+        var names: [String: String] = [:], owners: [String: String] = [:]
+        for team in teams where team.projectId == projectID && team.id != projectID {
+            names[team.id] = TeamWords.name(of: team, leadName: leadName(team.lead))
+            owners[team.id] = TeamWords.confirmedName(of: team)
+        }
         names[projectID] = TeamWords.orchestrator
         func listName(_ list: String) -> String {
             if list.hasPrefix("gh:") { return String(list.dropFirst(3)) }
             if list == "pi2:\(projectID)" { return "Project list" }
-            if list.hasPrefix("pi2:"), let owner = names[String(list.dropFirst(4))] { return owner }
+            if list.hasPrefix("pi2:"), let owner = owners[String(list.dropFirst(4))] { return owner }
             return list
         }
         rows = part.rows.sorted { $0.createdAt > $1.createdAt }.compactMap { handoff in
@@ -186,7 +198,8 @@ public struct TeamHandoffReading: Sendable {
             guard ["open", "in_progress", "waiting", "blocked", "done", "dropped"].contains(seen.state) else {
                 return "pi² has no verified listing for this item."
             }
-            guard let at = seen.at, now.timeIntervalSince(date(at)) <= 24 * 60 * 60 else {
+            // A time ahead of this clock is not proof of a fresh listing.
+            guard let at = seen.at, (0...24 * 60 * 60).contains(now.timeIntervalSince(date(at))) else {
                 return "pi² saw this when it was last listed"
             }
             let state = seen.state.replacingOccurrences(of: "_", with: " ")

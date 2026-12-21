@@ -36,13 +36,10 @@ struct TeamsTab: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let projectID = model.shownProject, let part = project.handoffs {
-                // Reuse the board's project-scoped lead names; the reading supplies the Orchestrator.
-                let names = Dictionary(rows.lazy.filter { $0.team.projectId == projectID }.map { ($0.id, $0.name) },
-                                       uniquingKeysWith: { _, name in name })
-                if let handoffs = TeamHandoffReading(part, projectID: projectID, projectNames: names, now: .now) {
-                    TeamsHandOffs(reading: handoffs)
-                }
+            // The phone's reading too: the board's lead names in headings, confirmed names or ids in what pi² saw.
+            if let projectID = model.shownProject,
+               let handoffs = TeamHandoffReading(project, projectID: projectID, agentName: { engine.agent($0)?.name }) {
+                TeamsHandOffs(reading: handoffs)
             }
             TeamLifecycle.allControls(model: model, project: project)
             TeamLoops.notices(model: model, project: project)
