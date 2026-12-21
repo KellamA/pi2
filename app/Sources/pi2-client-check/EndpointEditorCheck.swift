@@ -108,4 +108,97 @@ func checkEndpointEditor() {
         }
     }
     print("pi2-client-check: endpoint models keep unset and false through the editor; context windows from 1 to 9,007,199,254,740,991 tokens, refused outside it")
+    checkEndpointEditorChoices(saved)
+}
+
+/// Which models the endpoint editor switches on (#1735): a model a refresh of the saved address adds, or a list fetched
+/// from an address, is never switched on for another address the person typed meanwhile, and nothing the person said is
+/// overridden. A model ID pasted with white space around it is cut as the engine cuts it before it is listed.
+private func checkEndpointEditorChoices(_ saved: EndpointConfig) {
+    let home = saved.baseUrl, other = "http://127.0.0.1:10/v1"
+    let opened = saved.models.map(\.id)
+    var choices = EndpointModelChoices(saved: opened)
+    func on(_ address: String) -> [String] { choices.on(at: address, savedAt: home) }
+    guard choices.listed == opened, on(home) == opened, on(other) == opened else {
+        fail("endpoint editor: an endpoint opened with \(opened) lists \(choices.listed), on \(on(home)) and \(on(other))")
+    }
+
+    // A refresh of the saved address adds a model while the address is still that one, however it is written: it is the
+    // endpoint's own, and on.
+    choices.saved(opened + ["fresh"])
+    guard on(home) == opened + ["fresh"], on(" \(home)//\n") == opened + ["fresh"] else {
+        fail("endpoint editor: a refresh of the same address left on \(on(home))")
+    }
+    // With another address typed, the previous server's models a refresh added, before or after, are listed but off;
+    // those saved as the editor opened stay on. Put back, the address takes them again.
+    choices.saved(opened + ["fresh", "late"])
+    guard choices.listed == opened + ["fresh", "late"], on(other) == opened, on(home) == opened + ["fresh", "late"] else {
+        fail("endpoint editor: a refresh while the address was changed left on \(on(other)), and \(on(home)) once put back")
+    }
+    // Saved at the other address, the endpoint has only the models the person kept, with their edits, unset and false
+    // as they were.
+    let refreshedModels = saved.models + [EndpointModel(id: "fresh", vision: false), EndpointModel(id: "late", reasoning: true)]
+    guard case .success(let sent) = EndpointModelEdit.models(on(other), saved: refreshedModels, edits: ["plain": EndpointModelEdit(vision: false)]),
+          sent.map(\.id) == opened, sent[0] == EndpointModel(id: "plain", vision: false), sent[1] == saved.models[1] else {
+        fail("endpoint editor: saved at a changed address, the models were \(on(other))")
+    }
+    // A model the person switches on or off stays so at either address; one they switched off stays off when a later
+    // refresh lists it again.
+    choices.set("late", on: true)
+    choices.set("fresh", on: false)
+    choices.set("plain", on: false)
+    choices.saved(opened + ["fresh", "late"])
+    guard on(other) == ["said", "found", "late"], on(home) == ["said", "found", "late"] else {
+        fail("endpoint editor: the person's own choices gave \(on(other)) and \(on(home))")
+    }
+    // With no saved address (a new endpoint), nothing is on that the person did not choose.
+    guard EndpointModelChoices(saved: []).isOn("fresh", at: home, savedAt: nil) == false else {
+        fail("endpoint editor: a new endpoint switched on a model nobody chose")
+    }
+
+    // A list fetched from one address arrives after the address was changed: it is dropped. Changed back before it
+    // arrives, it is taken, and with nothing on, every model of it the person has said nothing of is switched on.
+    var adding = EndpointModelChoices()
+    adding.set("kept-off", on: false)
+    guard !adding.fetched(["a", "b"], askedAt: home, at: other, savedAt: nil), adding.listed == ["kept-off"] else {
+        fail("endpoint editor: a list asked of one address was taken at another: \(adding.listed)")
+    }
+    guard adding.fetched(["a", "kept-off", "b"], askedAt: home, at: "\(home)/", savedAt: nil),
+          adding.listed == ["kept-off", "a", "b"], adding.on(at: home, savedAt: nil) == ["a", "b"] else {
+        fail("endpoint editor: a list fetched at the same address gave \(adding.listed), on \(adding.on(at: home, savedAt: nil))")
+    }
+    // A second list, once something is on, adds what is new switched off.
+    guard adding.fetched(["b", "c"], askedAt: home, at: home, savedAt: nil), adding.on(at: home, savedAt: nil) == ["a", "b"],
+          adding.listed == ["kept-off", "a", "b", "c"] else {
+        fail("endpoint editor: a second list gave \(adding.listed), on \(adding.on(at: home, savedAt: nil))")
+    }
+    // The previous server's list never reaches an endpoint being edited at another address either.
+    choices = EndpointModelChoices(saved: opened)
+    guard !choices.fetched(["elsewhere"], askedAt: home, at: other, savedAt: home), choices.listed == opened else {
+        fail("endpoint editor: an edited endpoint took a list asked of its previous address")
+    }
+
+    // A model ID typed or pasted is cut as JavaScript's trim cuts it, then listed once.
+    let ids: [(String, String?)] = [
+        ("  qwen3:32b\n", "qwen3:32b"), ("\r\nqwen3:32b\r\n", "qwen3:32b"), ("\u{FEFF}qwen3:32b\u{3000}\u{A0}", "qwen3:32b"),
+        ("\t\u{2028}qwen3:32b\u{2029}\u{0B}\u{0C}", "qwen3:32b"), ("\u{85}qwen3:32b\u{85}", "\u{85}qwen3:32b\u{85}"),
+        ("\u{200B}qwen3:32b", "\u{200B}qwen3:32b"), ("a b", "a b"), (" \u{301}x", "\u{301}x"),
+        ("", nil), (" \n\t\u{FEFF}\u{3000}", nil),
+    ]
+    for (typed, id) in ids where EndpointModelChoices.modelID(typed) != id {
+        fail("endpoint editor: \(typed.debugDescription) was read as the ID \(String(describing: EndpointModelChoices.modelID(typed)?.debugDescription))")
+    }
+    var manual = EndpointModelChoices(saved: ["qwen3:32b"])
+    manual.set("qwen3:32b", on: false)
+    guard manual.add(typed: " qwen3:32b\n"), manual.add(typed: "\u{FEFF}other\r\n"), manual.add(typed: "other "),
+          !manual.add(typed: " \n"), manual.listed == ["qwen3:32b", "other"], manual.on(at: home, savedAt: home) == ["qwen3:32b", "other"] else {
+        fail("endpoint editor: IDs added by hand gave \(manual.listed), on \(manual.on(at: home, savedAt: home))")
+    }
+
+    // Addresses are the same when the engine would ask the same server: trimmed and without slashes at the end.
+    guard EndpointAddress.normalized(" \u{FEFF}http://127.0.0.1:9/v1//\n") == home, EndpointAddress.same(home, "\(home)/"),
+          !EndpointAddress.same(home, other), !EndpointAddress.same(home, "\(home)/x"), EndpointAddress.normalized("/") == "" else {
+        fail("endpoint editor: addresses are not compared as the engine reads them")
+    }
+    print("pi2-client-check: the endpoint editor never switches on a model from a previous address; IDs pasted are trimmed as the engine trims them")
 }
