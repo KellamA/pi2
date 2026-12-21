@@ -799,10 +799,49 @@ writeFileSync(join(home, "added-models.json"), JSON.stringify({ openai: [storedE
 const KEPT = ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "PI2_RUN"];
 const environment = Object.fromEntries(KEPT.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
 let log = "";
+// Each engine refuses, in its own process, every connection that is not to 127.0.0.1 or a Unix socket, as this process
+// does: at the socket, below fetch, the other HTTP clients and TLS, so a redirect is refused too, before any name is
+// looked up. Only the host and port are written down, to a file of the test's own, so a refusal the engine catches and
+// carries on past still fails the test.
+const barrierFolder = mkdtempSync(join(tmpdir(), "pi2-added-barrier-"));
+temporary.push(barrierFolder);
+const engineRefusals = join(barrierFolder, "refused.log");
+function engineRefusedOffLoopback(): string[] {
+	try {
+		return readFileSync(engineRefusals, "utf8").split("\n").filter((line) => line !== "");
+	} catch {
+		return [];
+	}
+}
+// Before the folders above are removed: a refusal anywhere fails the run, even one swallowed on the way to an assertion.
+process.prependListener("exit", () => {
+	const refused = [...refusedOffLoopback, ...engineRefusedOffLoopback()];
+	if (refused.length === 0) return;
+	process.stderr.write(`addedmodels.ts: refused connections off loopback, to ${refused.join(", ")}. Nothing in this test may reach a real provider: check where models are now sent.\n`);
+	process.exitCode = 1;
+});
 function startEngine(modelRefresh = false): ChildProcess {
 	const loopbackOnly = `import fs from "node:fs";
+	import net from "node:net";
 	import { syncBuiltinESMExports } from "node:module";
 	import { dirname } from "node:path";
+	const connect = net.Socket.prototype.connect;
+	net.Socket.prototype.connect = function (...args) {
+		const first = args[0];
+		const options = Array.isArray(first) ? first[0]
+			: first !== null && typeof first === "object" ? first
+			: typeof first === "string" && !/^\\d+$/.test(first) ? { path: first }
+			: { port: first, host: typeof args[1] === "string" ? args[1] : undefined };
+		if (typeof options?.path === "string" && options.path !== "") return connect.apply(this, args);
+		const host = typeof options?.host === "string" && options.host !== "" ? options.host : "localhost";
+		if (host === "127.0.0.1") return connect.apply(this, args);
+		const where = host + ":" + String(options?.port);
+		fs.appendFileSync(${JSON.stringify(engineRefusals)}, where + "\\n");
+		process.stderr.write("addedmodels.ts: the engine was refused a connection off loopback, to " + where + "\\n");
+		const error = Object.assign(new Error("addedmodels.ts refused a connection off loopback, to " + where), { code: "ECONNREFUSED" });
+		process.nextTick(() => this.destroy(error));
+		return this;
+	};
 	const settings = ${JSON.stringify(join(home, "settings.json"))};
 	const check = ${JSON.stringify(join(home, "inspect-settings-rename"))};
 	const rename = fs.renameSync;
@@ -1223,3 +1262,5 @@ try {
 	await stop(engine);
 	standIn.close();
 }
+assert.deepEqual([...refusedOffLoopback, ...engineRefusedOffLoopback()], [], "nothing, here or in an engine, tried to leave loopback");
+step("no connection off loopback was refused, here or in any engine");
