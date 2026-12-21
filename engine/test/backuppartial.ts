@@ -28,7 +28,10 @@
 // restored to an address its key was not given for, whose key's entry again failed, stays held back through a restore
 // again, one whose write was cut off and the retry after it, and one with no key works at its restored address. A
 // program restored with another command or arguments is marked not to be given its variables' values, and a tool server
-// keeps that it was added without a token only where the data folder has the same row so.
+// keeps that it was added without a token only where the data folder has the same row so. A model added by hand, restored
+// in `added-models.json` with a stale address, headers and request settings and based on a model the catalog no longer
+// has, is built by a Providers opened afresh on a stand-in catalog's address and headers alone, or held when no model
+// of that catalog speaks its API; no request is made.
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
@@ -36,7 +39,8 @@ import { createServer } from "node:http";
 import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createModels, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { type Api, createModels, createProvider, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { OWNER, RECORD, restoreBackup } from "../src/backup.ts";
 import { Providers } from "../src/providers.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
@@ -673,6 +677,80 @@ step("two backups into one folder at once each leave the other's copy alone, and
 		assert.equal(readFileSync(join(home, "mcp.json"), "utf8"), restored, "restored again: the same");
 	}
 	step("a restored tool server keeps that it was added without a token only where the data folder has it so at the same address");
+
+	{
+		// A model added by hand, restored with what was saved of it then: based on a model the catalog no longer has, and with
+		// a stored copy whose address, headers, routing and request settings are stale (#1751). Opened afresh on a stand-in
+		// catalog, Providers builds it on the address and headers of the catalog's model of the same API, or holds it when
+		// none speaks its API. Nothing is asked of any provider: every fetch is refused and counted.
+		const current = {
+			id: "keyed-now", name: "Keyed now", api: "openai-responses", provider: "keyed", baseUrl: "https://current.invalid/v1", headers: { "x-current": "catalog" },
+			compat: { sendSessionAffinityHeaders: true }, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 4096,
+		} as unknown as Model<Api>;
+		const staleUrl = "https://stale.invalid/v1";
+		const storedCopy = (id: string, api: string) => ({
+			...current, id, name: id, api, baseUrl: staleUrl, headers: { "x-stale": "from the backup" }, endpoint: staleUrl,
+			compat: { openRouterRouting: { only: ["elsewhere"] }, sendSessionAffinityHeaders: false, supportsStore: true },
+			samplingParams: { model: "another-model", service_tier: "priority" },
+		});
+		const entry = (id: string, basedOn: string, model: unknown) => ({ id, name: `Restored ${id}`, basedOn, contextWindow: 7000, maxTokens: 700, vision: false, thinkingLevels: [], addedAt: 1, model });
+		const home = homeWith(now);
+		const addedNow = JSON.stringify({ keyed: [entry("restored-built", "keyed-now", { ...current, id: "restored-built" })] });
+		writeFileSync(join(home, "added-models.json"), addedNow);
+		const from = backupOf(then);
+		const addedThen = JSON.stringify({ keyed: [
+			entry("restored-built", "keyed-gone", storedCopy("restored-built", "openai-responses")),
+			entry("restored-held", "keyed-gone", storedCopy("restored-held", "anthropic-messages")),
+		] });
+		writeFileSync(join(from, "added-models.json"), addedThen);
+		const aside = restoreBackup(home, from);
+		assert.equal(readFileSync(join(aside, "added-models.json"), "utf8"), addedNow, "what was there is set aside as it was");
+		assert.equal(readFileSync(join(home, "added-models.json"), "utf8"), addedThen, "the backup's added models are put back as they were");
+
+		const fetches: string[] = [];
+		const realFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+			fetches.push(String(input instanceof Request ? input.url : input));
+			throw new Error("no request in this test");
+		}) as typeof fetch;
+		try {
+			const keys = new InMemoryCredentialStore();
+			await keys.modify("keyed", async () => ({ type: "api_key", key: "keyed-fixture-key" }));
+			const builtins = (options?: Parameters<typeof createModels>[0]) => {
+				const models = createModels(options);
+				models.setProvider(createProvider({
+					id: "keyed",
+					name: "Keyed",
+					auth: { apiKey: { name: "Keyed API key", resolve: async ({ credential }) => (credential?.key ? { auth: { apiKey: credential.key } } : undefined) } },
+					models: [current],
+					api: { "openai-responses": openAIResponsesApi() },
+				}));
+				return models;
+			};
+			const providers = new Providers(home, keys, () => "device", { builtins, hideNewModels: () => {} });
+			assert.equal(providers.models.getModel("keyed", "keyed-gone"), undefined, "the template it was based on is not in the catalog");
+			const built = providers.models.getModel("keyed", "restored-built")!;
+			assert.deepEqual(
+				[built.api, built.baseUrl, built.headers, built.compat, "endpoint" in built, built.samplingParams],
+				["openai-responses", "https://current.invalid/v1", { "x-current": "catalog" }, { sendSessionAffinityHeaders: true, supportsStore: true }, false, undefined],
+				"built on the catalog's address, headers and routing; the stored copy's are not used",
+			);
+			assert.deepEqual([built.name, built.contextWindow, built.maxTokens], ["Restored restored-built", 7000, 700], "the person's choices are kept");
+			assert.ok(!JSON.stringify(built).includes("stale") && !JSON.stringify(built).includes("another-model"), "nothing of the stale copy's address or request settings");
+			assert.equal(providers.models.getModel("keyed", "restored-held"), undefined, "one no model of the catalog speaks the API of is not set up");
+			assert.deepEqual(
+				["restored-built", "restored-held", "keyed-now"].map((id) => [providers.heldAdded("keyed", id), providers.isAddedByHand("keyed", id)]),
+				[[false, true], [true, true], [false, false]],
+				"the one not set up is held, saved as it was; the one built is not",
+			);
+			assert.equal(readFileSync(join(home, "added-models.json"), "utf8"), addedThen, "opening it rewrites nothing");
+			assert.deepEqual(await keys.read("keyed"), { type: "api_key", key: "keyed-fixture-key" });
+		} finally {
+			globalThis.fetch = realFetch;
+		}
+		assert.deepEqual(fetches, [], "no request was made");
+	}
+	step("a restored model added by hand whose template is gone is built on the catalog's address and headers, never its stale ones, or held; nothing is asked");
 }
 
 /** The name a backup started now would have, as backup.ts stamps it. */
