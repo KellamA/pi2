@@ -426,6 +426,158 @@ struct TeamsSeamsTests {
         #expect(await Wait.until { engine.teamsThisConnection == hidden })
     }
 
+    private static let needs = #"{"event":"needs","items":[{"id":"n","projectId":"p","kind":"question","conversationId":1,"rootConversationId":1,"title":"t","rootTitle":"t","agentId":null,"agentName":"Agent","blocking":true,"createdAt":0}]}"#
+    private static let inbox = #"{"event":"inbox","items":[{"id":"n","kind":"question","conversationId":1,"callId":"c-1","tool":"ask_user","arguments":{},"question":"Now?","title":"t","agentName":"Agent","rootConversationId":1}]}"#
+    private static func needs(_ id: String) -> String { needs.replacingOccurrences(of: #""id":"n""#, with: #""id":"\#(id)""#) }
+    private static func inbox(_ id: String) -> String { inbox.replacingOccurrences(of: #""id":"n""#, with: #""id":"\#(id)""#) }
+
+    /// #1408's engine half (remote.ts's `readingsAgain`), on the same loopback path: a resume has no greeting, and the
+    /// engine sends a session a `needs` or `inbox` line only when it changes, so once the Mac has answered a resume it
+    /// sends that session both lines, made now, right after the answer (`EngineReadingsLines`). The proof is the lines the
+    /// client reads on the resumed connection (`ReadLines`), never the lists the kept copy left on screen, which hold the
+    /// same cards whether anything was sent or not. Unchanged: one `needs` and one `inbox` line on the resumed connection.
+    /// Changed while the phone showed the kept copy: the lines that waited for the session, then the lines made now, and
+    /// the old card gone from both lists.
+    @Test func aSessionResumedAfterTheKeptCopyHearsNeedsAndInboxAgain() async throws {
+        let phone = try await AppStartTests.pairedPhone()
+        defer { phone.stop() }
+        let engine = phone.session.engine
+        let lines = EngineReadingsLines(phone.mac)
+        phone.link.didPair(phone.record)
+        #expect(await Wait.until { phone.link.steps.contains(.outboxSent) && engine.projects.count == 2 })
+        let connection = try #require(phone.link.connection)
+        connection.backoff = RelayBackoff(first: 100, longest: 200)
+        try #require(phone.link.carrier == .live && engine.status == .connected)
+        #expect(lines.send(needs: Self.needs("a"), inbox: Self.inbox("a")) == 2)
+        #expect(await Wait.until { engine.needs.map(\.id) == ["a"] && engine.inbox.map(\.id) == ["a"] })
+        #expect(await Wait.until { connection.transport().received == UInt64(phone.mac.sentInSession) }, "the phone has had them, so a resume serves neither again")
+        let channel = connection.transport()
+        let session = try #require(phone.mac.state.withLock { $0.current })
+
+        /// Out of reach, showing the kept copy, while `away` runs; then the same session resumed on the same transport.
+        func outOfReach(while away: () -> Void) async throws {
+            let attached = phone.mac.state.withLock { $0.attachedCount }
+            ReadLines.watch(engine)
+            phone.mac.rules.withLock { $0.proofKey = P256.Signing.PrivateKey() }
+            phone.mac.dropChannels()
+            #expect(await Wait.until(30) { phone.link.carrier == .cached && engine.status == .connected })
+            #expect(engine.needs.map(\.id) == ["a"] && engine.inbox.map(\.id) == ["a"], "the kept copy still shows what it kept")
+            away()
+            phone.mac.rules.withLock { $0.proofKey = nil }
+            #expect(await Wait.until(30) {
+                phone.link.carrier == .live && engine.status == .connected && phone.mac.state.withLock { $0.attachedCount } == attached + 1
+            })
+            try #require(phone.mac.state.withLock { $0.current } == session, "resumed, not a new session")
+            try #require(connection.transport() === channel, "the same transport: the Mac resumed the session")
+        }
+        /// What the client read on the resumed connection alone, the kept copy's replay apart.
+        func resumedKinds() throws -> [String] {
+            let resumed = try #require(engine.transport.map { ObjectIdentifier($0) })
+            return ReadLines.kinds(on: resumed)
+        }
+
+        // Unchanged: nothing of either is owed by the session's buffer, so only the lines made now can say them.
+        try await outOfReach {}
+        #expect(await Wait.until { lines.resends == 1 })
+        #expect(await Wait.until { channel.received == UInt64(phone.mac.sentInSession) }, "every line the session sent has reached the client")
+        // One `needs` line and one `inbox` line, in that order. Anything else is an answer to the client's own request,
+        // never an event: the client asks `conversations.shown` at every ready (`sendShown`), and the Mac's answer may come
+        // before or after them.
+        let read = try resumedKinds()
+        #expect(read.filter { $0 == "needs" || $0 == "inbox" } == ["needs", "inbox"], "\(read)")
+        #expect(read.filter { $0 != "needs" && $0 != "inbox" }.allSatisfy { $0.hasPrefix("reply ") }, "\(read)")
+        #expect(engine.needs.map(\.id) == ["a"] && engine.inbox.map(\.id) == ["a"])
+        #expect(lines.send(needs: Self.needs("a"), inbox: Self.inbox("a")) == 0, "the engine's rule: an equal line is not sent again")
+
+        // Changed while the kept copy shows the old card: the Mac sends the session its new lists, which wait for it.
+        try await outOfReach {
+            #expect(lines.send(needs: Self.needs("b"), inbox: Self.inbox("b")) == 2)
+        }
+        #expect(await Wait.until { lines.resends == 2 })
+        #expect(await Wait.until { channel.received == UInt64(phone.mac.sentInSession) })
+        let changed = try resumedKinds()
+        #expect(changed.filter { $0 == "needs" || $0 == "inbox" } == ["needs", "inbox", "needs", "inbox"],
+                "the lines that waited, then the lines made now: \(changed)")
+        #expect(engine.needs.map(\.id) == ["b"] && engine.inbox.map(\.id) == ["b"], "the kept card is gone")
+
+        // Live again, a change gets through at once.
+        #expect(lines.send(needs: Self.needs("c"), inbox: Self.inbox("c")) == 2)
+        #expect(await Wait.until { engine.needs.map(\.id) == ["c"] && engine.inbox.map(\.id) == ["c"] })
+    }
+
+    private static func wakes(_ thisHour: Int, _ today: Int) -> String {
+        #"{"event":"wakes","items":[],"held":[],"leadCounts":{"7":{"thisHour":\#(thisHour),"today":\#(today)}}}"#
+    }
+
+    /// #1730's lead wake counts, on the same loopback path (#1754): the client forgets them at every connection
+    /// (`EngineSession.connect`) and takes them from a `wakes` line, which the engine sends a session only when it changes.
+    /// With the device's wake-up views published, once the Mac has answered a resume the engine sends the session its
+    /// `teams` line and its `wakes` line made now (`EngineReadingsLines` with those kinds, remote.ts's `teamsAgain`). So a
+    /// session resumed after the kept copy reads one `wakes` line on the resumed connection, and its counts are the Mac's
+    /// now: the same when unchanged, the new ones when they changed while the phone showed what it kept.
+    @Test func aSessionResumedAfterTheKeptCopyHearsLeadWakeCountsAgain() async throws {
+        let phone = try await AppStartTests.pairedPhone()
+        defer { phone.stop() }
+        let engine = phone.session.engine
+        let shown = try Self.read(Self.shown)
+        let lines = EngineReadingsLines(phone.mac, kinds: ["teams", "wakes"])
+        func counts() -> [Int]? { engine.leadWakeCounts?["7"].map { [$0.thisHour, $0.today] } }
+        phone.link.didPair(phone.record)
+        #expect(await Wait.until { phone.link.steps.contains(.outboxSent) && engine.projects.count == 2 })
+        let connection = try #require(phone.link.connection)
+        connection.backoff = RelayBackoff(first: 100, longest: 200)
+        try #require(phone.link.carrier == .live && engine.status == .connected)
+        #expect(lines.send([Self.shown, Self.wakes(1, 3)]) == 2)
+        #expect(await Wait.until { engine.teamsThisConnection == shown && counts() == [1, 3] })
+        #expect(await Wait.until { connection.transport().received == UInt64(phone.mac.sentInSession) }, "the phone has had them, so a resume serves neither again")
+        let channel = connection.transport()
+        let session = try #require(phone.mac.state.withLock { $0.current })
+
+        /// Out of reach, showing the kept copy, while `away` runs; then the same session resumed on the same transport.
+        func outOfReach(while away: () -> Void) async throws {
+            let attached = phone.mac.state.withLock { $0.attachedCount }
+            ReadLines.watch(engine)
+            phone.mac.rules.withLock { $0.proofKey = P256.Signing.PrivateKey() }
+            phone.mac.dropChannels()
+            #expect(await Wait.until(30) { phone.link.carrier == .cached && engine.status == .connected })
+            #expect(await Wait.until { counts() == [1, 3] }, "the kept copy shows the counts it kept")
+            away()
+            phone.mac.rules.withLock { $0.proofKey = nil }
+            #expect(await Wait.until(30) {
+                phone.link.carrier == .live && engine.status == .connected && phone.mac.state.withLock { $0.attachedCount } == attached + 1
+            })
+            try #require(phone.mac.state.withLock { $0.current } == session, "resumed, not a new session")
+            try #require(connection.transport() === channel, "the same transport: the Mac resumed the session")
+        }
+        /// The kinds read on the resumed connection alone, the kept copy's replay apart.
+        func resumedKinds(_ kind: String) throws -> [String] {
+            let resumed = try #require(engine.transport.map { ObjectIdentifier($0) })
+            return ReadLines.kinds(on: resumed).filter { $0 == kind }
+        }
+
+        // Unchanged: the session's buffer owes neither line, so only the lines made now can say them.
+        try await outOfReach {}
+        #expect(await Wait.until { lines.resends == 1 })
+        #expect(await Wait.until { channel.received == UInt64(phone.mac.sentInSession) }, "every line the session sent has reached the client")
+        #expect(try resumedKinds("wakes") == ["wakes"] && resumedKinds("teams") == ["teams"], "one of each, made now")
+        #expect(counts() == [1, 3] && engine.teamsThisConnection == shown, "the same counts, read on this connection")
+        #expect(lines.send([Self.shown, Self.wakes(1, 3)]) == 0, "the engine's rule: an equal line is not sent again")
+
+        // Changed while the kept copy shows the old counts: the Mac sends the session its new `wakes` line, which waits.
+        try await outOfReach {
+            #expect(lines.send([Self.shown, Self.wakes(2, 5)]) == 1)
+        }
+        #expect(await Wait.until { lines.resends == 2 })
+        #expect(await Wait.until { channel.received == UInt64(phone.mac.sentInSession) })
+        #expect(try resumedKinds("wakes") == ["wakes", "wakes"], "the line that waited, then the line made now")
+        #expect(try resumedKinds("teams") == ["teams"])
+        #expect(counts() == [2, 5], "the Mac's counts now, not the kept ones")
+
+        // Live again, a change gets through at once.
+        #expect(lines.send([Self.shown, Self.wakes(3, 6)]) == 1)
+        #expect(await Wait.until { counts() == [3, 6] })
+    }
+
     private func pixels(_ view: some View, in session: AppSession) -> Data? {
         let renderer = ImageRenderer(content: view.environment(session).environment(\.placement, .inline))
         renderer.proposedSize = ProposedViewSize(width: 320, height: nil)
@@ -493,6 +645,90 @@ private final class EngineTeamsLines {
         resends += 1
         mac.sendEvent(now)
     }
+}
+
+/// The engine's rule for a phone's lines of `kinds` that a resume owes again, played over the test Mac
+/// (engine/src/remote.ts): `needs` and `inbox` (`readingsAgain`, #1408), or `teams` and, with the device's wake-up views
+/// published, `wakes` (`teamsAgain`, #1730). None is sent to a session again while unchanged, and once the Mac has
+/// answered a resume the session is sent each, made now, in that order after the answer, whatever it was sent before.
+@MainActor
+private final class EngineReadingsLines {
+    private let mac: TestMac
+    private let kinds: [String]
+    private var last: [SessionID: [String: String]] = [:]
+    /// The Mac's state now, as the engine would write it: the last lines `send` was given, in `kinds`' order.
+    private var now: [String]?
+    /// How many resumes were sent their lines again.
+    private(set) var resends = 0
+
+    init(_ mac: TestMac, kinds: [String] = ["needs", "inbox"]) {
+        self.mac = mac
+        self.kinds = kinds
+        mac.rules.withLock {
+            $0.beforeAttachAnswer = { [self] resume in
+                guard resume else { return }
+                let answered = mac.state.withLock { $0.attachedCount } + 1
+                Task { @MainActor in
+                    guard await Wait.until(30, { mac.state.withLock { $0.attachedCount } >= answered }) else { return }
+                    self.resumed()
+                }
+            }
+        }
+    }
+
+    /// Sends each line that differs from the last of its kind the current session was sent, and says how many went.
+    @discardableResult
+    func send(needs: String, inbox: String) -> Int { send([needs, inbox]) }
+
+    /// The same, of one line for each of `kinds`, in their order.
+    @discardableResult
+    func send(_ lines: [String]) -> Int {
+        precondition(lines.count == kinds.count)
+        now = lines
+        guard let session = mac.state.withLock({ $0.current }) else { return 0 }
+        var went = 0
+        for (kind, line) in zip(kinds, lines) where last[session]?[kind] != line {
+            last[session, default: [:]][kind] = line
+            mac.sendEvent(line)
+            went += 1
+        }
+        return went
+    }
+
+    private func resumed() {
+        guard let now, let session = mac.state.withLock({ $0.current }) else { return }
+        last[session] = Dictionary(uniqueKeysWithValues: zip(kinds, now))
+        resends += 1
+        for line in now { mac.sendEvent(line) }
+    }
+}
+
+/// Every line the client reads, by kind, with the transport it was read from (`EngineSession.probe`, told of each line
+/// once read): a reply named by the method it answers, as `reply <method>`.
+@MainActor
+private enum ReadLines: EngineProbe {
+    private static var transport: () -> ObjectIdentifier? = { nil }
+    private static var read: [(kind: String, transport: ObjectIdentifier?)] = []
+    private static var methods: [Int: String] = [:]
+
+    /// From now on, `engine`'s lines, and nothing read before.
+    static func watch<Draft>(_ engine: EngineSession<Draft>) {
+        transport = { [weak engine] in engine?.transport.map { ObjectIdentifier($0) } }
+        read = []
+        methods = [:]
+        engine.probe = ReadLines.self
+    }
+
+    static func kinds(on transport: ObjectIdentifier) -> [String] { read.filter { $0.transport == transport }.map(\.kind) }
+
+    static func now() -> Double { 0 }
+    static func sent(_ id: Int, _ method: String) { methods[id] = method }
+    static func answered(_ id: Int) -> String? { methods[id] }
+    static func event(_ kind: String, bytes: Int, since start: Double) {
+        read.append((kind, transport()))
+    }
+    static func opening(_ id: Int, _ step: String, rest: Bool) {}
+    static func note(_ text: String) {}
 }
 
 /// A stand-in for the Mac's channel that does each thing only when the test says, in its order. It keeps its handler when
