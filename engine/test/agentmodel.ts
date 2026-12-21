@@ -281,7 +281,8 @@ try {
 		const [before, askedBefore] = [c.answers(id).length, asked()];
 		await c.call("submit", { id, text: message });
 		const ended = await c.until(`${message} ended without a model`, () => (c.state(id)?.busy === false && c.state(id)?.failure?.reason === "no_model" ? c.state(id) : undefined));
-		assert.match(ended.failure.detail, /^stand-in ran on this Mac, and is not set up here now\. pi² has not sent this to any other model\. Choose another model/);
+		// True on the Mac and on a paired phone: no sign-in, set-up or toolbar named; nothing sent to another model; Continue.
+		assert.equal(ended.failure.detail, "stand-in ran in an earlier version of pi² on the Mac, and pi² runs no models itself now. pi² has not sent this to any other model. Choose another model in the conversation's model menu, then press Continue.");
 		assert.ok(same(c.model(id), pack), `it still says the pack: ${JSON.stringify(c.model(id))}`);
 		assert.equal(c.answers(id).length, before, "nothing answered it");
 		assert.equal(asked(), askedBefore, "no request reached the endpoint's model of the same id");

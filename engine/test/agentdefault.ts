@@ -300,6 +300,9 @@ try {
 	// ---- A model that ran on this Mac (#1736): never passed by for another
 
 	const pack: Ref = { provider: "local", modelId: "pack-1736" };
+	// What a run on it says: true on the Mac and on a paired phone, with no sign-in, set-up or toolbar named, since no
+	// provider has it now and none can (#1738); nothing sent to another model, and Continue once another is chosen.
+	const packWords = "pack-1736 ran in an earlier version of pi² on the Mac, and pi² runs no models itself now. pi² has not sent this to any other model. Choose another model in the conversation's model menu, then press Continue.";
 	const localModels = join(home, "local-models.json");
 	// That hosting is removed (#1738): no provider runs models here, and the list of them an older version left in the data
 	// folder (kept through the restart below, as an upgrade leaves it) sets none up. One cannot be chosen anew, as any model
@@ -320,6 +323,8 @@ try {
 	// in Models…, and as the model picked last in a conversation and in a chat.
 	client.close();
 	await stop(engine);
+	// The list an older version kept of the models it ran here, left where it was, as the upgrade leaves it: not rewritten.
+	const localModelsBefore = readFileSync(localModels, "utf8");
 	const older = JSON.parse(readFileSync(join(home, "settings.json"), "utf8"));
 	writeFileSync(join(home, "settings.json"), JSON.stringify({ ...older, agentDefault: { model: pack, thinkingLevel: null }, defaultModel: pack, lastChatModel: pack,
 		hiddenModels: { ...older.hiddenModels, local: [pack.modelId] } }, null, "\t"));
@@ -340,10 +345,10 @@ try {
 			return state?.busy === false && state.failure?.reason === "no_model" ? state : undefined;
 		});
 	await client.call("submit", { id: following.id, text: "stays on this Mac" });
-	assert.equal((await endsWithoutModel(following.id)).failure.detail,
-		"pack-1736 ran on this Mac, and is not set up here now. pi² has not sent this to any other model. Choose another model from the toolbar, then press Continue.");
+	assert.equal((await endsWithoutModel(following.id)).failure.detail, packWords);
 	assert.equal(client.items(following.id, "assistant").length, 0, "nothing answered it");
 	assert.equal(readFileSync(join(home, "settings.json"), "utf8"), settingsBefore, "nothing the person chose is rewritten");
+	assert.equal(readFileSync(localModels, "utf8"), localModelsBefore, "nor what an older version kept of the models it ran here");
 	step("after an upgrade with a model that ran on this Mac gone, and switched off, the default for agents and a new chat stay on it; a message ends with no request and asks for another model; settings are not rewritten");
 
 	// Sub-chats started then, by `delegate` from the orchestrator's conversation (given a model of its own, so that it is
@@ -367,8 +372,7 @@ try {
 		const sub = Number(/call delegate again with chat: (\d+)\./.exec(handed.text)?.[1]);
 		assert.ok(Number.isInteger(sub), handed.text);
 		assert.deepEqual((await client.runsOn(sub)).model, pack, `${name}'s sub-chat is on the pack`);
-		assert.equal((await endsWithoutModel(sub)).failure.detail,
-			"pack-1736 ran on this Mac, and is not set up here now. pi² has not sent this to any other model. Choose another model from the toolbar, then press Continue.");
+		assert.equal((await endsWithoutModel(sub)).failure.detail, packWords);
 		assert.equal(client.items(sub, "assistant").length, 0, `nothing answered ${name}'s sub-chat`);
 		return sub;
 	};
@@ -440,8 +444,7 @@ try {
 		assert.deepEqual((await client.runsOn(id)).model, pack, `${which}: a new chat starts on it, not on ${fallback.modelId}`);
 		await client.call("submit", { id, text: `a private chat, ${which}` });
 		const ended = await endsWithoutModel(id);
-		assert.equal(ended.failure.detail,
-			"pack-1736 ran on this Mac, and is not set up here now. pi² has not sent this to any other model. Choose another model from the toolbar, then press Continue.", which);
+		assert.equal(ended.failure.detail, packWords, which);
 		assert.deepEqual(ended.agent.model, pack, `${which}: the chat still says the pack`);
 		assert.equal(client.items(id, "assistant").length, 0, `${which}: nothing answered it, on ${fallback.modelId} or any other model`);
 		assert.equal(readFileSync(settingsFile, "utf8"), settingsBefore, `${which}: nothing the person chose is rewritten`);

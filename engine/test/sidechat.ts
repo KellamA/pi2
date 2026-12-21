@@ -30,7 +30,7 @@ import type { EntryRecord } from "@earendil-works/pi-durable";
 import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
 import { Providers } from "../src/providers.ts";
 import { MODEL_NOT_OFFERED, wireSettingsRequests } from "../src/settingsrequests.ts";
-import { checkSideChatCarryOn, deviceSideChatAllowed, entryLines, reserveSideChat, sideChatNext, sideChatProvidersMoved, sideChatReady, thinkingFor, wireSideChat } from "../src/sidechat.ts";
+import { checkSideChatCarryOn, deviceSideChatAllowed, entryLines, modelNamedIn, reserveSideChat, sideChatNext, sideChatProvidersMoved, sideChatReady, staleModelFailure, thinkingFor, wireSideChat } from "../src/sidechat.ts";
 import { makeScratch, scratchRoot } from "../src/scratch.ts";
 import { variableEngineArgs } from "./fixtures/variable-store.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain, until } from "./patience.ts";
@@ -187,6 +187,24 @@ function step(name: string): void {
 	assert.equal(thinkingFor(["medium"], "high", "low", "medium"), "medium", "else the model's own, if it takes it");
 	assert.equal(thinkingFor(undefined, "high", null, null), "high", "while what it takes is not known, the level chosen");
 	step("a side chat's question is asked at a thinking level its model takes, or none");
+}
+
+// ---- A question that failed on a model an earlier pi² ran on the Mac (#1736, #1738)
+
+{
+	const open = { title: "Side chat", access: "read" as const, createdAt: 0, updatedAt: 0, sideChat: { projectId: "p-local" } };
+	const putAway = { ...open, archivedAt: 1 };
+	const failed = (model: string) => ({ reason: "no_model" as const, detail: `Model ${model} is not available` });
+	assert.deepEqual(modelNamedIn("Model local/org/pack-1738 is not available"), { provider: "local", modelId: "org/pack-1738" }, "a model id may hold slashes");
+	assert.equal(modelNamedIn("Something else"), undefined);
+	// Said of the model the run named, which no provider has now and none can, even before the first availability check:
+	// nothing of a sign-in, set-up or toolbar; another model in the menu below, on the Mac or a paired phone.
+	assert.deepEqual(staleModelFailure(failed("local/pack-1738"), open), { failure: { reason: "no_model",
+		detail: "The side chat's model, pack-1738, ran in an earlier version of pi² on the Mac, and pi² runs no models itself now. pi² has not sent this to any other model: choose another in the menu below, then ask again." } });
+	assert.deepEqual(staleModelFailure(failed("local/pack-1738"), putAway), { failure: { reason: "no_model", detail: "The side chat's model was no longer offered when this was asked." } });
+	assert.deepEqual(staleModelFailure(failed("side-chat/no model offered"), open), {}, "the stand-in is said where any conversation's state is made");
+	assert.deepEqual(staleModelFailure({ reason: "model_error" as const, detail: "Model local/pack-1738 is not available" }, open), {}, "another failure keeps its own words");
+	step("a side chat's question that failed on a model an earlier pi² ran on the Mac says so, with no sign-in, open and put away");
 }
 
 // ---- A catalog published by providers.ask, before that request's separate listing (#1426)
@@ -1398,7 +1416,7 @@ try {
 	const pack = { provider: "local", modelId: "pack-1736" };
 	const noneOffered = "No model is available for the side chat: sign in to its provider again in Settings › Providers, or choose a model that is offered in the menu below, then ask again.";
 	// A held choice is said as held, with nothing of a sign-in, which would not bring it back.
-	const localHeld = (modelId: string) => `The side chat's model, ${modelId}, ran on this Mac, and is not set up here now. pi² has not sent this to any other model: choose another in the menu below, then ask again.`;
+	const localHeld = (modelId: string) => `The side chat's model, ${modelId}, ran in an earlier version of pi² on the Mac, and pi² runs no models itself now. pi² has not sent this to any other model: choose another in the menu below, then ask again.`;
 	/** Asks side chat `id`, which must end without a model: no answer, and no request to any provider. */
 	const heldIn = async (id: number, question: string) => {
 		const before = [c.items(id, "assistant").length, failingRequests, proxied.length];

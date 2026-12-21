@@ -941,8 +941,9 @@ async function askOffered(gateCheck?: () => OfferedGateCheck): Promise<Check> {
  * project; `last`, the one last picked for any side chat; `orchestrator`, the orchestrator's; `none`, when not one of
  * them is offered now. `next` is the model and thinking level its next question runs on: with `none`, `NO_MODEL`, which
  * no provider has, so that the question ends at once, unanswered and without a request; `gone`, the first passed by
- * because it is not offered now, or, with `none`, the held choice that holds it (`heldChoice` in defaultmodel.ts) even
- * after an earlier tier was passed by: what stops the question, and what the apps say to replace (#1736, #1751).
+ * because it is not offered now, or, with `none`, the held choice that holds it (`heldChoice` in defaultmodel.ts: a model
+ * an earlier pi² ran on the Mac, or one added by hand that pi² cannot set up now) even after an earlier tier was passed
+ * by: what stops the question, and what the apps say to replace (#1736, #1751).
  */
 export type SideChatNext = { next: SideChatModel; from: "project" | "last" | "orchestrator" | "none"; gone: ModelRef | null };
 
@@ -960,8 +961,9 @@ export const modelShown = (model: ModelRef | null | undefined): ModelRef | null 
 
 /**
  * A text that names the stand-in model (the words pi durable gives a question ended on it, or a summary that failed on
- * it) as any reader is sent it, from the conversation's state or `submission.get`: one plain sentence for the side chat
- * as it is now. Undefined for any other text, which keeps its own words.
+ * it) as the conversation's state sends it, its failure or a summary's error: one plain sentence for the side chat as it
+ * is now. `submission.get` has no words to say here: its record gives that outcome only its reason, `no_model`.
+ * Undefined for any other text, which keeps its own words.
  */
 export function noModelWords(text: string | null | undefined, meta: Meta | undefined): string | undefined {
 	if (typeof text !== "string" || !text.includes(NO_MODEL_NAMED)) return undefined;
@@ -989,7 +991,8 @@ function uncheckedWords(model: ModelRef): string | undefined {
 /**
  * What an open side chat says of a held choice that is not offered (`heldChoice` in defaultmodel.ts), in this order: one
  * held only because pi² cannot read its provider's added models (`uncheckedWords`), which is never said to be added by
- * hand; one that ran on this Mac (#1736); one added by hand that pi² cannot set up from what is saved of it now (#1751).
+ * hand; one that an earlier pi² ran on the Mac (#1736, #1738); one added by hand that pi² cannot set up from what is
+ * saved of it now (#1751).
  * None of them names a sign-in, which would not bring it back: only another model is asked for. Undefined for any other
  * model, which is passed by and keeps its words.
  */
@@ -997,7 +1000,7 @@ function heldWords(model: ModelRef): string | undefined {
 	const unchecked = uncheckedWords(model);
 	if (unchecked !== undefined) return unchecked;
 	if (model.provider === RETIRED_LOCAL_PROVIDER) {
-		return `The side chat's model, ${model.modelId}, ran on this Mac, and is not set up here now. pi² has not sent this to any other model: choose another in the menu below, then ask again.`;
+		return `The side chat's model, ${model.modelId}, ran in an earlier version of pi² on the Mac, and pi² runs no models itself now. pi² has not sent this to any other model: choose another in the menu below, then ask again.`;
 	}
 	if (heldChoice(model)) {
 		return `The side chat's model, ${model.modelId}, was added by hand, and pi² cannot set it up from what is saved of it now. pi² has not sent this to any other model: choose another in the menu below, then ask again.`;
@@ -1017,12 +1020,14 @@ export function modelNamedIn(detail: string | undefined): ModelRef | undefined {
 
 /**
  * The unavailable model is the one pi durable named, not the agent's model, which can change before another question is
- * taken. A held one is said as held (`heldWords`), with nothing of a sign-in; any other as no longer offered.
+ * taken. A held one is said as held (`heldWords`), with nothing of a sign-in; any other as no longer offered. One that an
+ * earlier pi² ran on the Mac is never offered now, so it is said as held even before the first availability check, while
+ * `isOffered` counts every model as offered. Exported for engine/test/sidechat.ts.
  */
-function staleModelFailure(failure: Pick<RunFailure, "reason" | "detail"> | undefined, meta: Meta) {
+export function staleModelFailure(failure: Pick<RunFailure, "reason" | "detail"> | undefined, meta: Meta) {
 	if (failure?.reason !== "no_model") return {};
 	const model = modelNamedIn(failure.detail);
-	if (model === undefined || isNoModel(model) || isOffered(model)) return {};
+	if (model === undefined || isNoModel(model) || (model.provider !== RETIRED_LOCAL_PROVIDER && isOffered(model))) return {};
 	const detail = isOpenSideChat(meta)
 		? heldWords(model) ?? "The side chat's model is no longer offered: choose another in the menu below, or sign in to its provider again in Settings › Providers, then ask again."
 		: "The side chat's model was no longer offered when this was asked.";
@@ -1048,9 +1053,9 @@ function nextOf(chosen: SideChatChosen | undefined, last: SideChatModel | undefi
 	for (const [tier, from] of tiers) {
 		if (tier === undefined) continue;
 		if (isOffered(tier.model)) return { next: { model: { ...tier.model }, thinkingLevel: thinking(tier.model, tier.thinkingLevel) }, from, gone };
-		// A model that ran on this Mac and is not there now, or one added by hand that cannot be set up now, is held, not
-		// passed by for a later tier's (#1736, #1751, `heldChoice` in defaultmodel.ts): the question ends unanswered, asking
-		// for another model, until one is chosen. `gone` then names the tier held, even after an earlier tier was passed by
+		// A model that an earlier pi² ran on the Mac, or one added by hand that cannot be set up now, is held, not passed by
+		// for a later tier's (#1736, #1751, `heldChoice` in defaultmodel.ts): the question ends unanswered, asking for another
+		// model, until one is chosen. `gone` then names the tier held, even after an earlier tier was passed by
 		// (a project's pick signed out, say), since it is what stops the question; signing in to the earlier one would not.
 		// (After `gone ??=`: `heldChoice` is a type guard, so its false branch would narrow the model away.)
 		gone ??= { ...tier.model };
