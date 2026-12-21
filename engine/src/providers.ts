@@ -1549,6 +1549,14 @@ export class Providers {
 			if (stored?.type === "oauth") secrets.push(stored.access);
 			const check = endpoint === undefined ? await this.models.checkAuth(id, { signal }) : { type: "api_key" as const };
 			if (signal.aborted || check === undefined) return;
+			// A built-in provider whose saved added models pi² cannot read says so before anything else (#1751): before it is
+			// asked or the library refreshes its catalog, so that neither "cannot be asked" (GitHub Copilot) nor "up to date"
+			// (a catalog the library refreshes itself, as Radius's) stands in for it, and nothing is changed for it. The file is
+			// read again first, so a list damaged since is caught and one put right since is refreshed as usual.
+			if (endpoint === undefined && catalog !== undefined) {
+				this.#reloadAdded();
+				if (this.#unreadable(id)) throw new AddedUnreadable(addedUnreadable(catalog.name));
+			}
 			const catalogModels = catalog?.getModels() ?? provider.getModels();
 			const lister = endpoint === undefined ? listerFor(id, name, catalogModels, check.type, undefined) : endpointLister(endpoint.baseUrl, name);
 			if ("cannot" in lister && provider.refreshModels === undefined) return { ...result, outcome: "cannot", why: lister.cannot };

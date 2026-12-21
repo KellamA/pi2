@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -22,12 +23,33 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { credentialStore, KeychainCredentialStore } from "../src/credentials.ts";
-import { nameLike, nearestModel, Providers } from "../src/providers.ts";
+import { nameLike, nearestModel, Providers, type RefreshResult } from "../src/providers.ts";
 import { reportedThinking } from "../src/thinkingretry.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 function step(name: string): void {
 	console.log(`ok  ${name}`);
 }
+
+// Nothing this process runs may leave loopback (#1751): every connection that is not to 127.0.0.1 or a Unix socket is
+// refused at the socket, below fetch, so a redirect is refused too, before any name is looked up, and written down so
+// that the test fails saying where. The engine started further down has a barrier of its own.
+const refusedOffLoopback: string[] = [];
+const connectSocket = Socket.prototype.connect as (this: Socket, ...args: unknown[]) => Socket;
+Socket.prototype.connect = function (this: Socket, ...args: unknown[]): Socket {
+	const first = args[0];
+	const options = (Array.isArray(first) ? first[0]
+		: typeof first === "object" && first !== null ? first
+		: typeof first === "string" && !/^\d+$/.test(first) ? { path: first }
+		: { port: first, host: typeof args[1] === "string" ? args[1] : undefined }) as { path?: unknown; host?: unknown; port?: unknown } | undefined;
+	if (typeof options?.path === "string" && options.path !== "") return connectSocket.apply(this, args);
+	const host = typeof options?.host === "string" && options.host !== "" ? options.host : "localhost";
+	if (host === "127.0.0.1") return connectSocket.apply(this, args);
+	const where = `${host}:${String(options?.port)}`;
+	refusedOffLoopback.push(where);
+	const error = Object.assign(new Error(`addedmodels.ts refused a connection off loopback, to ${where}`), { code: "ECONNREFUSED" });
+	process.nextTick(() => this.destroy(error));
+	return this;
+} as typeof Socket.prototype.connect;
 
 const temporary: string[] = [];
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-addedmodels-${process.pid}`);
@@ -664,6 +686,84 @@ try {
 	assert.equal((await providers.models.completeSimple(after, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] })).stopReason, "stop");
 	assert.deepEqual(asked.map((a) => [a.url, a.authorization, a.model]), [["/moved/v1/responses", "Bearer sk-fetching", "fetch-2"]]);
 	step("a refreshed catalog rebuilds the models added to it, not the ones built from its earlier copy");
+} catch (error) {
+	standIn.close();
+	throw error;
+}
+
+// ---- A provider that cannot be asked (GitHub Copilot), or whose catalog the library refreshes itself (as Radius's), says
+// first that pi² cannot read its added models: not "cannot be asked" or "up to date", in a refresh or the daily round, and
+// nothing is asked or changed for it. Its list put right, it refreshes as before (#1751).
+
+try {
+	const home = mkdtempSync(join(tmpdir(), "pi2-added-unaskable-"));
+	temporary.push(home);
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("github-copilot", async () => ({ type: "api_key", key: "copilot-fixture" }));
+	await credentials.modify("dynamic", async () => ({ type: "api_key", key: "dynamic-fixture" }));
+	let fetches = 0;
+	const dynamicModel = () => ({ ...chat("dyn-1", "Dyn 1", { api: "pi-messages" }), provider: "dynamic" });
+	const builtins = (options?: CreateModelsOptions) => {
+		const models = createModels(options);
+		models.setProvider(createProvider({
+			id: "github-copilot",
+			name: "GitHub Copilot",
+			auth: { apiKey: { name: "Copilot key", resolve: async ({ credential }) => (credential?.key ? { auth: { apiKey: credential.key } } : undefined) } },
+			models: [{ ...chat("copilot-1", "Copilot 1", { api: "openai-completions" }), provider: "github-copilot" }],
+			api: openAICompletionsApi(),
+		}));
+		models.setProvider(createProvider({
+			id: "dynamic",
+			name: "Dynamic",
+			auth: { apiKey: { name: "Dynamic key", resolve: async ({ credential }) => (credential?.key ? { auth: { apiKey: credential.key } } : undefined) } },
+			models: [dynamicModel()],
+			fetchModels: async () => {
+				fetches++;
+				return [dynamicModel()];
+			},
+			api: openAIResponsesApi(),
+		}));
+		return models;
+	};
+	const file = join(home, "added-models.json");
+	const open = () => new Providers(home, credentials, () => "device", { builtins, hideNewModels: () => {} });
+	const outcomes = async (round: Promise<RefreshResult>) => (await round).providers.map((p) => [p.id, p.outcome, p.why]).sort();
+	const copilotCannot = "GitHub Copilot lists its models only to its own apps, so pi² cannot ask it which models you can use.";
+	const healthy = async (providers: Providers) => {
+		const before = fetches;
+		assert.deepEqual(await outcomes(providers.refresh({ id: "github-copilot" })), [["github-copilot", "cannot", copilotCannot]]);
+		assert.deepEqual(await outcomes(providers.refresh({ id: "dynamic" })), [["dynamic", "same", undefined]]);
+		assert.ok(fetches > before, "the library refreshes a healthy provider's catalog");
+		assert.deepEqual(await outcomes(providers.refreshStored()), [["dynamic", "same", undefined], ["github-copilot", "cannot", copilotCannot]]);
+		assert.deepEqual((await providers.listProviders()).filter((p) => p.refreshFailed !== undefined).map((p) => p.id), []);
+	};
+	let providers = open();
+	asked.length = 0;
+	await healthy(providers);
+
+	const unreadable = (name: string) => `pi² cannot read the list it saved of the models added to ${name}, so it has changed nothing and left that list as it was. ${name}'s own models still work. Keep that list: to add or remove models of it here again, correct it, or put back a copy pi² could read from a backup, as Models and providers in pi²'s documentation says.`;
+	const refused = [["dynamic", "failed", unreadable("Dynamic")], ["github-copilot", "failed", unreadable("GitHub Copilot")]];
+	// Damaged after it was read, then at the next start: the whole file, then null under each provider.
+	for (const text of ['{"github-copilot": [', JSON.stringify({ "github-copilot": null, dynamic: null })]) {
+		writeFileSync(file, text);
+		for (const restart of [false, true]) {
+			if (restart) providers = open();
+			const before = fetches;
+			for (const [id, outcome, why] of refused) {
+				assert.deepEqual(await outcomes(providers.refresh({ id: id! })), [[id, outcome, why]], `${text}, ${id}`);
+				assert.equal((await providers.listProviders()).find((p) => p.id === id)?.refreshFailed, why, "its Models… says the same after the refresh");
+			}
+			assert.deepEqual(await outcomes(providers.refreshStored()), refused, "the daily round says the same");
+			assert.equal(fetches, before, "the library does not refresh its catalog meanwhile");
+			assert.equal(readFileSync(file, "utf8"), text, "the list is kept byte for byte");
+		}
+	}
+
+	writeFileSync(file, "{}");
+	await healthy(providers);
+	assert.deepEqual(asked.map((a) => a.url), [], "nothing was sent to the stand-in");
+	assert.deepEqual(refusedOffLoopback.slice(), [], "nothing tried to leave loopback");
+	step("a provider that cannot be asked, or whose catalog the library refreshes, says first that its added models cannot be read");
 } catch (error) {
 	standIn.close();
 	throw error;
