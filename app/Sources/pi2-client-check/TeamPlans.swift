@@ -158,4 +158,71 @@ private func checkTeamCompleteness(_ dec: JSONDecoder, cards: Data) throws {
         ["items": [NSNull()]], ["items": [item.merging(["state": "future"]) { _, new in new }]],
         ["ready": false], ["partHidden": true], ["action": "future"]]
     for edit in incomplete where try ready(edit) { fail("incomplete plan was ready: \(edit)") }
+    try checkAskedInPresence(rows)
+}
+
+/// `askedIn` is read whole, or kept only as the evidence that it was sent (#1405): absent, unreadable (null, the wrong
+/// type, a field missing or mistyped) and whole, on an ordinary card and on a team's, each between two ordinary cards
+/// that must read exactly as they do alone. Nothing of an unreadable value may be kept, and nothing else of its card change.
+private func checkAskedInPresence(_ rows: [String: [String: Any]]) throws {
+    typealias Row = [String: Any]
+    guard var ordinary = rows["decision"], let settings = rows["settings"], settings["askedIn"] == nil else {
+        fail("missing fixture cards for askedIn")
+    }
+    let marker = "Unread askedIn marker"
+    ordinary["id"] = "ordinary"
+    ordinary.removeValue(forKey: "askedIn")
+    var approval = ordinary
+    approval["id"] = "approval"
+    approval["kind"] = "approval"
+    approval["blocking"] = true
+    approval["tool"] = "bash"
+    approval["arguments"] = ["command": "/usr/bin/true"]
+    for key in ["question", "choices", "words", "forPerson"] { approval.removeValue(forKey: key) }
+    let unread: [(String, Any)] = [
+        ("null", NSNull()), ("text", marker), ("number", 7), ("bool", true), ("list", [marker]), ("empty", Row()),
+        ("no team", ["line": marker, "watcher": false]), ("no line", ["team": marker, "watcher": false]),
+        ("no watcher", ["team": marker, "line": marker]), ("team of a number", ["team": 7, "line": marker, "watcher": false]),
+        ("null line", ["team": marker, "line": NSNull(), "watcher": false]),
+        ("watcher of text", ["team": marker, "line": marker, "watcher": "true"])
+    ]
+    let whole: Row = ["team": "web", "line": "Web › Forge", "watcher": true, "extra": marker]
+    for audience in [TeamWireAudience.mac, .device] {
+        func read(_ items: [Row]) throws -> [NeedItem] { try needItems(items, audience) }
+        let alone = try read([ordinary, approval])
+        guard alone.map(\.id) == ["ordinary", "approval"], alone.allSatisfy({ $0.askedIn == nil && !$0.askedInPresent }),
+              alone[0].question == "Choose", alone[1].tool == "bash" else { fail("an ordinary card without askedIn changed") }
+        for base in [ordinary, approval, settings] {
+            let kind = base["kind"] as? String ?? "?"
+            var without = base
+            without["id"] = "asks"
+            let reference = try read([without])
+            guard reference.count == 1 else { fail("\(kind) without askedIn was not read") }
+            func between(_ value: Any) throws -> NeedItem {
+                var asks = without
+                asks["askedIn"] = value
+                let items = try read([ordinary, asks, approval])
+                guard items.map(\.id) == ["ordinary", "asks", "approval"], items[0] == alone[0], items[2] == alone[1] else {
+                    fail("a card's askedIn changed or dropped its neighbours (\(kind))")
+                }
+                return items[1]
+            }
+            for (name, value) in unread {
+                let item = try between(value)
+                // The flag is the only difference from the same card sent with no askedIn: no team, name or path.
+                let same = Dump.text(item).replacingOccurrences(of: "askedInPresent: true", with: "askedInPresent: false")
+                guard item.askedIn == nil, item.askedInPresent, !Dump.text(item).contains(marker),
+                      same == Dump.text(reference[0]) else { fail("unreadable askedIn (\(name)) on \(kind) was kept or lost") }
+            }
+            let asked = try between(whole)
+            guard asked.askedIn?.team == "web", asked.askedIn?.line == "Web › Forge", asked.askedIn?.watcher == true,
+                  asked.askedInPresent, !Dump.text(asked).contains(marker), asked.agentName == reference[0].agentName,
+                  asked.teamPayload == reference[0].teamPayload else { fail("whole askedIn on \(kind) was not read as sent") }
+        }
+    }
+}
+
+private func needItems(_ items: [[String: Any]], _ audience: TeamWireAudience) throws -> [NeedItem] {
+    let data = try JSONSerialization.data(withJSONObject: ["items": items])
+    return try audience.decoder().decode(NeedItemsEvent.self, from: data).items
 }

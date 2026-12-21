@@ -30,6 +30,8 @@ struct HubProjectSections: View {
     var body: some View {
         let needs = engine.hubNeeds(project.id)
         let runs = engine.hubRuns(project.id)
+        // Only the hub's Now tab (the one with the wake switch) groups its working rows.
+        let byTeam = showsWakeSwitch ? TeamsNowReading(project.id, session: session, runs: runs, needs: needs) : nil
         Group {
             Section {
                 if needs.isEmpty {
@@ -47,12 +49,9 @@ struct HubProjectSections: View {
                 if runs.isEmpty {
                     HubQuietLine(text: "Nobody is working right now.")
                 }
-                ForEach(runs) { run in
-                    HubWorkingRow(
-                        engine: engine, run: run, stopping: stopping.contains(run.conversationId),
-                        open: { openRoute(.conversation(run.conversationId)) },
-                        stop: { stop(run) }
-                    )
+                ForEach(byTeam?.projectRuns ?? runs, content: workingRow)
+                if let byTeam {
+                    TeamsNow(reading: byTeam, row: workingRow)
                 }
                 if let stopProblem {
                     HubProblem(text: stopProblem)
@@ -74,7 +73,6 @@ struct HubProjectSections: View {
                 }
             }
 
-            TeamsNow(projectID: project.id)
             finished
         }
         .onChange(of: project.settings?.wakeOnReports) { _, _ in wakeChoice = nil }
@@ -88,6 +86,14 @@ struct HubProjectSections: View {
         #endif
         // A run that has ended is no longer being stopped.
         .onChange(of: runs.map(\.conversationId)) { _, ids in stopping.formIntersection(ids) }
+    }
+
+    private func workingRow(_ run: ActivityRun) -> HubWorkingRow {
+        HubWorkingRow(
+            engine: engine, run: run, stopping: stopping.contains(run.conversationId),
+            open: { openRoute(.conversation(run.conversationId)) },
+            stop: { stop(run) }
+        )
     }
 
     @ViewBuilder

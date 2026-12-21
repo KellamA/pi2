@@ -96,7 +96,6 @@ struct TeamsSeamsTests {
         func empty<V: View>(_ guest: V, source: SourceLocation = #_sourceLocation) {
             #expect(type(of: guest.body) == EmptyView.self, sourceLocation: source)
         }
-        empty(TeamsNow(projectID: "p"))
         empty(LeadConversationHeader(conversationID: 1))
         empty(LeadPageEditing(teamID: "t", projectID: "p"))
         empty(MakeLeadButton(agentID: "a", projectID: "p"))
