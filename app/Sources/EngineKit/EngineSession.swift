@@ -145,8 +145,6 @@ public final class EngineSession<Draft: MessageDraft> {
     public private(set) var wakes: [WakeItem] = []
     public private(set) var wakeHolds: [WakeHold] = []
     public private(set) var leadWakeCounts: [String: LeadWakeCounts]?
-    /// Models running on this Mac (`local.running`).
-    public private(set) var localRunning: [LocalServer] = []
     /// The conversations the window shows in its panes, as the engine was last told (`conversations.shown`).
     private var shown: Set<Int> = []
     public private(set) var schedules: [Schedule] = []
@@ -338,8 +336,8 @@ public final class EngineSession<Draft: MessageDraft> {
         }
     }
 
-    /// Tells the engine which conversations the panes show, when that changes: a model on this Mac stays loaded while a
-    /// conversation using it is shown (docs/local-models-running.md).
+    /// Tells the engine which conversations the panes show, when that changes (`conversations.shown`). The client also
+    /// keeps a shown conversation open past the idle sweep.
     public func setShown(_ ids: Set<Int>) {
         guard ids != shown else { return }
         // What was on screen until now was wanted until now.
@@ -768,8 +766,6 @@ public final class EngineSession<Draft: MessageDraft> {
                 update(\.wakes, event.items)
                 update(\.wakeHolds, event.held)
                 update(\.leadWakeCounts, event.leadCounts)
-            case "local.running":
-                update(\.localRunning, try decoder.decode(LocalRunningEvent.self, from: line).running)
             case "schedules":
                 update(\.schedules, try decoder.decode(SchedulesEvent.self, from: line).schedules)
             case "recovery":
@@ -866,15 +862,10 @@ public final class EngineSession<Draft: MessageDraft> {
                 // The host's alone: sign-in, the Mac's host roles, the paired devices (docs/iphone.md 3.3), and what agents
                 // presented and the pages the Mac draws for them (docs/design/presenting.md).
                 try host?.handle(envelope.event ?? "", line, decoder: decoder)
-            case "limits", "memory", "coauthor", "priority", "local", "chat", "compactionSettings", "work", "github", "reports", "awake", "agentDefault":
+            case "limits", "memory", "coauthor", "priority", "chat", "compactionSettings", "work", "github", "reports", "awake", "agentDefault":
                 // Events that belong to a feature in a file of its own; it reads its latest one from `extras`.
                 extras[envelope.event ?? ""] = try decoder.decode(JSONValue.self, from: line)
                 if envelope.event == "limits" { host?.limitsArrived() }
-            case "local.progress":
-                // One download's progress, kept in the `local` event it belongs to (LocalModelsSettings.swift).
-                if let download = try decoder.decode(JSONValue.self, from: line)["download"], let local = extras["local"] {
-                    extras["local"] = local.replacingDownload(download)
-                }
             default:
                 // A reply is a line with no `event`. An event this app does not know (a newer engine's, or one the phone's
                 // cache kept and replays) may carry a top-level `id`, and must not settle the call that has that number

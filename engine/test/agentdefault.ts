@@ -13,23 +13,93 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
+import { AgentDoc, type ConversationId, createRegistry, Harness, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+// What a submission commits, without the scheduler `Conversation.submit()` also resumes: no task runs in this process.
+import { admitSubmission } from "../node_modules/@earendil-works/pi-durable/dist/harness/submissions.js";
+import type { Transaction } from "../node_modules/@earendil-works/pi-durable/dist/session/transaction.js";
+import { awakeStandIn, EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-agentdefault-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-agentdefault-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-agentdefault-${process.pid}`);
-process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
-process.env.PI2_LOGIN_SHELL ??= "off";
+// The engine's whole environment, named here rather than inherited: no key, token, proxy, Node option or other setting of
+// the shell that ran the test reaches it, so its only sign-ins are the test service's (none) and its only models the
+// scripted demo ones. HOME is the real one, which `homedir()` and the Keychain's `security` take anyway, and through which
+// the test Keychain service is found; PATH the system's own; no login shell.
 // A second demo model to choose; this client stands for the app, whose requests these are (#513).
-const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_DEMO_TEXT_MODEL: "1", PI2_APP_BUNDLE: standInApp() };
+const env: NodeJS.ProcessEnv = {
+	HOME: process.env.HOME,
+	PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+	TMPDIR: process.env.TMPDIR,
+	PI2_HOME: home,
+	PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE,
+	PI2_DEMO_TEXT_MODEL: "1",
+	PI2_DEMO_TOKENS_PER_SECOND: "100000",
+	PI2_LOGIN_SHELL: "off",
+	PI2_AWAKE_PROGRAM: awakeStandIn(),
+	PI2_AWAKE_POWER: "ac",
+	PI2_APP_BUNDLE: standInApp(),
+};
+
+// Nothing here may reach a real provider (#1738, #1751): the models added by hand below are saved for OpenAI, signed out
+// here, and a change to how models are built or routed could send them there. Each engine, at its first start and every
+// restart, refuses in its own process every connection that is not to 127.0.0.1 or a Unix socket: at the socket, below
+// fetch, the HTTP clients and TLS, so a redirect is refused too, and before any name is looked up. Each refusal is written
+// down in a folder of the test's own, so the test fails naming where, even when the engine catches it and carries on.
+const barrierFolder = mkdtempSync(join(tmpdir(), "pi2-agentdefault-barrier-"));
+const refusedLog = join(barrierFolder, "refused.log");
+const barrier = `import fs from "node:fs";
+import net from "node:net";
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+	const first = args[0];
+	const options = Array.isArray(first) ? first[0]
+		: first !== null && typeof first === "object" ? first
+		: typeof first === "string" && !/^\\d+$/.test(first) ? { path: first }
+		: { port: first, host: typeof args[1] === "string" ? args[1] : undefined };
+	if (typeof options?.path === "string" && options.path !== "") return connect.apply(this, args);
+	const host = typeof options?.host === "string" && options.host !== "" ? options.host : "localhost";
+	if (host === "127.0.0.1") return connect.apply(this, args);
+	const where = host + ":" + String(options?.port);
+	fs.appendFileSync(${JSON.stringify(refusedLog)}, where + "\\n");
+	process.stderr.write("agentdefault.ts: refused a connection off loopback, to " + where + "\\n");
+	const error = Object.assign(new Error("agentdefault.ts refused a connection off loopback, to " + where), { code: "ECONNREFUSED" });
+	process.nextTick(() => this.destroy(error));
+	return this;
+};`;
+
+/** Where the barrier refused a connection off loopback, in every engine of this test so far. */
+function refusedOffLoopback(): string[] {
+	try {
+		return readFileSync(refusedLog, "utf8").split("\n").filter((line) => line !== "");
+	} catch {
+		return [];
+	}
+}
+
+function assertStayedOnLoopback(when: string): void {
+	assert.deepEqual(refusedOffLoopback(), [], `${when}, an engine tried to connect off loopback (refused by the test's barrier). Nothing in this test may reach a real provider: check where models are now sent.`);
+}
 
 let engine: ChildProcess | undefined;
+// Before the folders are removed below: a refusal anywhere fails the run, after an assertion failed or a refusal was
+// swallowed on the way to one too.
+process.prependListener("exit", () => {
+	const refused = refusedOffLoopback();
+	if (refused.length === 0) return;
+	process.stderr.write(`agentdefault.ts: refused connections off loopback, to ${refused.join(", ")}. Nothing in this test may reach a real provider: check where models are now sent.\n`);
+	process.exitCode = 1;
+});
 process.on("exit", () => {
 	if (engine !== undefined && engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
 	rmSync(home, { recursive: true, force: true });
 	rmSync(work, { recursive: true, force: true });
+	rmSync(barrierFolder, { recursive: true, force: true });
 	try {
 		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
 	} catch {
@@ -84,7 +154,7 @@ class Client extends EngineClient {
 }
 
 const sameRef = (a: Ref | null | undefined, b: Ref | null | undefined) => a?.provider === b?.provider && a?.modelId === b?.modelId;
-const start = () => spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
+const start = () => spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(barrier)}`, main], { env, stdio: ["ignore", "ignore", "inherit"] });
 engine = start();
 let client = await Client.connect(engine, home);
 try {
@@ -237,29 +307,31 @@ try {
 	// ---- A model that ran on this Mac (#1736): never passed by for another
 
 	const pack: Ref = { provider: "local", modelId: "pack-1736" };
+	// What a run on it says: true on the Mac and on a paired phone, with no sign-in, set-up or toolbar named, since no
+	// provider has it now and none can (#1738); nothing sent to another model, and Continue once another is chosen.
+	const packWords = "pack-1736 ran in an earlier version of pi² on the Mac, and pi² runs no models itself now. pi² has not sent this to any other model. Choose another model in the conversation's model menu, then press Continue.";
 	const localModels = join(home, "local-models.json");
-	// Until that hosting is removed (#1738), one set up here (with no engine to run it, as local-models.json said, and never
-	// sent anything) is the default as before, and stays it when switched off in Models…, rather than passing to the model
-	// picked last.
-	if (client.events.providers.providers.some((provider: any) => provider.id === "local")) {
-		writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack of #1736", pack: "pack-1736", path: join(work, "no-such-pack") }] }));
-		assert.deepEqual(await client.call("settings.setAgentDefault", { model: pack }), { model: pack, thinkingLevel: null, using: pack, fellBack: false });
-		assert.deepEqual((await client.startWith(byHand)).model, pack);
-		await client.call("providers.setHiddenModels", { id: "local", hidden: [pack.modelId] });
-		assert.deepEqual((await client.startWith(byHand)).model, pack, "switched off, it is still the default");
-		await client.call("providers.setHiddenModels", { id: "local", hidden: [] });
-		step("a default set up on this Mac is used while it is, switched off in Models… or not");
-	}
+	// That hosting is removed (#1738): no provider runs models here, and the list of them an older version left in the data
+	// folder (kept through the restart below, as an upgrade leaves it) sets none up. One cannot be chosen anew, as any model
+	// not offered cannot; only a choice stored before is held.
+	writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack of #1736", pack: "pack-1736", path: join(work, "no-such-pack") }] }));
+	assert.ok(!client.events.providers.providers.some((provider: any) => provider.id === "local"), "no provider runs models on this Mac");
+	assert.ok(!client.events.providers.models.some((model: any) => model.provider === "local"), "and none of its models is offered");
+	await assert.rejects(client.call("settings.setAgentDefault", { model: pack }), /Unknown model: local\/pack-1736/);
+	assert.deepEqual({ ...client.agentDefault, event: undefined }, { event: undefined, model: null, thinkingLevel: null, using: demo, fellBack: false });
+	assert.deepEqual((await client.startWith(byHand)).model, demo);
+	step("with that hosting removed, no provider runs models on this Mac, and a model of it cannot be chosen as the default anew");
 	// As an older version stored it: an agent's own model (agents.save takes any model), and a schedule of that agent.
 	const { id: keeper } = await client.call("agents.save", { agent: { name: "Keeper", model: pack } });
 	await client.until("Keeper", () => client.agent(keeper));
 	const { id: round } = await client.call("schedules.save", { schedule: { title: "Keeper's round", agentId: keeper, prompt: "a scheduled round", repeat: { kind: "interval", minutes: 60 } } });
-	// Stopped, and started again with it not set up here: what an engine with no local runtime finds after an upgrade. The
-	// settings an older version wrote: it as the default for agents, switched off in Models…, and as the model picked last
-	// in a conversation and in a chat.
+	// Stopped, and started again with it not set up here, its old list still in the data folder: what an engine with no
+	// local runtime finds after an upgrade. The settings an older version wrote: it as the default for agents, switched off
+	// in Models…, and as the model picked last in a conversation and in a chat.
 	client.close();
 	await stop(engine);
-	rmSync(localModels, { force: true });
+	// The list an older version kept of the models it ran here, left where it was, as the upgrade leaves it: not rewritten.
+	const localModelsBefore = readFileSync(localModels, "utf8");
 	const older = JSON.parse(readFileSync(join(home, "settings.json"), "utf8"));
 	writeFileSync(join(home, "settings.json"), JSON.stringify({ ...older, agentDefault: { model: pack, thinkingLevel: null }, defaultModel: pack, lastChatModel: pack,
 		hiddenModels: { ...older.hiddenModels, local: [pack.modelId] } }, null, "\t"));
@@ -280,15 +352,68 @@ try {
 			return state?.busy === false && state.failure?.reason === "no_model" ? state : undefined;
 		});
 	await client.call("submit", { id: following.id, text: "stays on this Mac" });
-	assert.equal((await endsWithoutModel(following.id)).failure.detail,
-		"pack-1736 ran on this Mac, and is not set up here now. pi² has not sent this to any other model. Choose another model from the toolbar, then press Continue.");
+	assert.equal((await endsWithoutModel(following.id)).failure.detail, packWords);
 	assert.equal(client.items(following.id, "assistant").length, 0, "nothing answered it");
 	assert.equal(readFileSync(join(home, "settings.json"), "utf8"), settingsBefore, "nothing the person chose is rewritten");
+	assert.equal(readFileSync(localModels, "utf8"), localModelsBefore, "nor what an older version kept of the models it ran here");
 	step("after an upgrade with a model that ran on this Mac gone, and switched off, the default for agents and a new chat stay on it; a message ends with no request and asks for another model; settings are not rewritten");
+
+	// A schedule of an agent with no model of its own runs on that default: held, not on the model picked last.
+	const { id: plainRound } = await client.call("schedules.save", { schedule: { title: "Helper's round", agentId: byHand, prompt: "a scheduled round on the default", repeat: { kind: "interval", minutes: 60 } } });
+	await client.call("schedules.runNow", { id: plainRound });
+	const plainRun = await client.until("the model-less schedule's conversation", () => client.events.schedules?.schedules.find((schedule: any) => schedule.id === plainRound)?.lastConversationId ?? undefined) as number;
+	assert.deepEqual((await client.runsOn(plainRun)).model, pack, "a model-less agent's scheduled run starts on the held default");
+	assert.equal((await endsWithoutModel(plainRun)).failure.detail, packWords);
+	assert.equal(client.items(plainRun, "assistant").length, 0, "nothing answered it");
+	assert.equal(readFileSync(join(home, "settings.json"), "utf8"), settingsBefore, "nothing the person chose is rewritten");
+	step("after the upgrade, a schedule of an agent with no model of its own starts on the default that ran on this Mac and ends with no request");
+
+	// Sub-chats started then, by `delegate` from the orchestrator's conversation (given a model of its own, so that it is
+	// answered): one of an agent with no model of its own starts on the default, and one of an agent whose own model the
+	// pack is, as an older version stored it, on that. Each ends before any request with nothing answering it, and
+	// `delegate` says it did not finish.
+	const orchestrator = client.events.agents.agents.find((agent: any) => agent.projectId === project.id && agent.role === "orchestrator");
+	await client.call("agents.save", { agent: { id: orchestrator.id, name: orchestrator.name, model: demo } });
+	await client.until("the orchestrator on the demo model", () => sameRef(client.agent(orchestrator.id)?.model, demo));
+	assert.deepEqual((await client.runsOn(O)).model, demo);
+	await client.call("agents.save", { agent: { id: added, name: client.agent(added).name, model: pack } });
+	await client.until("Builder on the pack", () => sameRef(client.agent(added)?.model, pack));
+	const answered = (id: number, count: number) =>
+		client.until(`conversation ${id} answered`, () => {
+			const state = client.conversations.get(id)?.state;
+			return state?.busy === false && state.failure === null && client.items(id, "assistant").length >= count ? client.items(id, "assistant").at(-1) : undefined;
+		});
+	const heldSubChat = async (name: string, task: string): Promise<number> => {
+		const handed = await client.tool(O, `/delegate ${name}: ${task}`);
+		assert.match(handed.text, new RegExp(`^${name} did not finish the task \\(no_model`), handed.text);
+		const sub = Number(/call delegate again with chat: (\d+)\./.exec(handed.text)?.[1]);
+		assert.ok(Number.isInteger(sub), handed.text);
+		assert.deepEqual((await client.runsOn(sub)).model, pack, `${name}'s sub-chat is on the pack`);
+		assert.equal((await endsWithoutModel(sub)).failure.detail, packWords);
+		assert.equal(client.items(sub, "assistant").length, 0, `nothing answered ${name}'s sub-chat`);
+		return sub;
+	};
+	const onDefault = await heldSubChat("Reviewer", "on the default for agents");
+	const onOwn = await heldSubChat("Builder", "on a model of its own");
+	assert.equal(readFileSync(join(home, "settings.json"), "utf8"), settingsBefore, "nothing the person chose is rewritten");
+	step("after the upgrade, a sub-chat of an agent on the default, or whose own model ran on this Mac and is gone, starts on it and ends with no request; delegate says it did not finish");
 
 	// Another model chosen: agents start on it.
 	assert.deepEqual(await client.call("settings.setAgentDefault", { model: text }), { model: text, thinkingLevel: null, using: text, fellBack: false });
 	assert.deepEqual((await client.startWith(byHand)).model, text);
+	// The held sub-chats carried on: on the default chosen, and on the model the agent is given in place of the pack.
+	const carriedOn = async (sub: number, task: string) => {
+		const handed = await client.tool(O, `/continue ${sub}: ${task}`);
+		assert.equal(handed.isError, false, handed.text);
+		assert.deepEqual((await client.runsOn(sub)).model, text);
+		assert.equal((await answered(sub, 1)).model, text.modelId, `sub-chat ${sub} carried on on the model chosen`);
+		assert.equal(client.items(sub, "assistant").length, 1);
+	};
+	await carriedOn(onDefault, "on the default chosen");
+	await client.call("agents.save", { agent: { id: added, name: client.agent(added).name, model: text } });
+	await client.until("Builder on the text model", () => sameRef(client.agent(added)?.model, text));
+	await carriedOn(onOwn, "on the model it is given");
+	step("another default chosen, or another model given to the agent, the held sub-chat carries on on it");
 	// The schedule of the agent whose own model the pack is: started on the pack, not on the default for agents, and ended.
 	const ranLast = () => client.events.schedules?.schedules.find((schedule: any) => schedule.id === round)?.lastConversationId ?? undefined;
 	await client.call("schedules.runNow", { id: round });
@@ -307,6 +432,153 @@ try {
 	await client.until("the next run answered", () => client.conversations.get(rescheduled)?.state.busy === false && client.items(rescheduled, "assistant").length > 0);
 	step("a schedule of an agent whose own model ran on this Mac and is gone starts on it and ends, not on the default; once another is chosen it runs on that");
 
+	// ---- A chat's own choices of a model that ran on this Mac, each by itself after a cold start (#1736)
+
+	// Stopped, and started again with chat mode's settings as an older version left them, the default for agents and the
+	// model last picked in a conversation an ordinary model a chat could fall back to.
+	const settingsFile = join(home, "settings.json");
+	const coldStart = async (chat: { defaultModel: Ref | null; last?: Ref }, stage?: () => Promise<void>): Promise<string> => {
+		client.close();
+		// Started above, and set again only here.
+		await stop(engine!);
+		// What the stopped engine's store is to hold as it starts again, written while no engine has it open.
+		await stage?.();
+		const stored = JSON.parse(readFileSync(settingsFile, "utf8"));
+		delete stored.lastChatModel;
+		writeFileSync(settingsFile, JSON.stringify({ ...stored, agentDefault: { model: text, thinkingLevel: null }, defaultModel: text, chat: { ...stored.chat, defaultModel: chat.defaultModel },
+			...(chat.last === undefined ? {} : { lastChatModel: chat.last }) }, null, "\t"));
+		const written = readFileSync(settingsFile, "utf8");
+		engine = start();
+		client = await Client.connect(engine, home);
+		await client.until("the greeting after a cold start", () => client.events.providers && client.events.agents && client.events.agentDefault && client.events.chat);
+		assert.ok(!client.events.providers.models.some((model: any) => model.provider === "local"), "the pack is not offered");
+		assert.deepEqual(client.agentDefault.using, text, "the default for agents is an ordinary model, there to fall back to");
+		return written;
+	};
+	// A new chat on the pack: its message ends before any request, with nothing answering it on the model a chat would
+	// otherwise fall back to; it says to choose another model and press Continue, and doing that is answered there. That
+	// choice is the model last picked in a chat from then on, so the next new chat starts on it.
+	const heldChat = async (which: string, fallback: Ref, settingsBefore: string) => {
+		const { id } = await client.call("conversation.create", { chat: true });
+		assert.deepEqual((await client.runsOn(id)).model, pack, `${which}: a new chat starts on it, not on ${fallback.modelId}`);
+		await client.call("submit", { id, text: `a private chat, ${which}` });
+		const ended = await endsWithoutModel(id);
+		assert.equal(ended.failure.detail, packWords, which);
+		assert.deepEqual(ended.agent.model, pack, `${which}: the chat still says the pack`);
+		assert.equal(client.items(id, "assistant").length, 0, `${which}: nothing answered it, on ${fallback.modelId} or any other model`);
+		assert.equal(readFileSync(settingsFile, "utf8"), settingsBefore, `${which}: nothing the person chose is rewritten`);
+		// An ordinary chat, on a model chosen as it is made, is answered meanwhile: the engine answers chats at all.
+		const { id: ordinary } = await client.call("conversation.create", { chat: true, model: fallback });
+		assert.deepEqual((await client.runsOn(ordinary)).model, fallback);
+		await client.call("submit", { id: ordinary, text: `an ordinary chat, ${which}` });
+		assert.equal((await answered(ordinary, 1)).model, fallback.modelId, `${which}: an ordinary chat is answered`);
+		// Another model chosen for the held chat, as its message says: Continue is answered on that one, not the fallback.
+		await client.call("conversation.configure", { id, model: demo });
+		await client.until(`${which}: the chat on the demo model`, () => sameRef(client.conversations.get(id)?.state.agent.model, demo));
+		await client.call("continue", { id });
+		assert.equal((await answered(id, 1)).model, demo.modelId, `${which}: carried on on the model chosen`);
+		assert.equal(client.items(id, "assistant").length, 1);
+		const { id: next } = await client.call("conversation.create", { chat: true });
+		assert.deepEqual((await client.runsOn(next)).model, demo, `${which}: the next new chat starts on the model chosen in its place`);
+	};
+
+	// ---- A wait an older version left to ask its model on this Mac again, after a cold start (#1736)
+
+	// A run on a model pi² ran here that stopped kept, as it waited to ask it again, the line to add as the wait ended:
+	// that the model was started again. Nothing runs one now (#1738), so that line is never added; the run is held at once.
+	// Staged in the stopped engine's own store, as an upgrade finds it: the conversation on the pack started above, with a
+	// line that older version added, an unrelated line, and a message sent to steer during the wait; and the chat on the
+	// pack, whose wait kept a line of another kind. Nothing here runs a task: the store's scheduler is never resumed in
+	// this process, and its models have no provider.
+	const startedAgain = "The model on this Mac stopped and was started again. Carrying on.";
+	const localRetry = { kind: "pi2.localRetry", data: { text: startedAgain } };
+	const unrelated = { kind: "pi2.networkResumed", data: { text: "The network is back. Carried on after waiting 3 seconds." } };
+	const otherKind = { kind: "pi2.networkResumed", data: { text: "The provider answered again. Carried on after waiting 2 seconds." } };
+	const shown = (id: number): string[] => client.conversations.get(id)?.items.flatMap((item: any) => ["user", "assistant", "marker"].includes(item.kind) ? [`${item.kind}: ${item.text}`] : []) ?? [];
+	await client.runsOn(following.id);
+	await client.runsOn(chat);
+	const followingBefore = shown(following.id), chatBefore = shown(chat);
+	const stageWaits = async () => {
+		const store = await Harness.open(await openNodeSqliteStorage(join(home, "session.sqlite")), { registry: createRegistry(), models: createModels() }, BACKGROUND_CONTEXT);
+		try {
+			const modes = { steeringMode: "one-at-a-time", followUpMode: "one-at-a-time" } as const;
+			const waiting = async (id: number, input: string, notice: typeof localRetry, steer?: string) => {
+				const conversation = id as unknown as ConversationId;
+				await store.commit(async (tx) => {
+					await admitSubmission(tx, conversation, { type: "input", content: input }, Date.now(), modes);
+					const staged = tx as Tx & Pick<Transaction, "stagedTasks" | "setTask">;
+					const run = staged.stagedTasks().find((task) => task.kind === "pi.generation");
+					assert.ok(run !== undefined, "the input started a run");
+					// The model the staged run asks as its wait ends is the one stored for the conversation: the pack, as it was
+					// when the older version stopped. Read here, in the store, since what a client is sent of a project's
+					// conversation once no run is under way is the model its next message would take (`followedModel`).
+					const stored = (await tx.doc(AgentDoc, conversation)).model;
+					assert.deepEqual({ provider: stored?.provider, modelId: stored?.modelId }, pack, `conversation ${id}'s staged run is on the pack`);
+					// Its wait over as the engine starts, its first attempt stopped as a local engine's did.
+					const until = Date.now();
+					staged.setTask({ ...run, state: { status: "sleeping", until, checkpoint: { phase: "retry", attempt: 1, until, localRetries: 1, notice } } });
+					(await tx.doc(LiveDoc, conversation)).generation = { attempt: 1, retry: { at: until, error: "connection lost" } };
+				}, BACKGROUND_CONTEXT);
+				if (steer !== undefined) await store.commit((tx) => admitSubmission(tx, conversation, { type: "input", content: steer, whenBusy: "steer" }, Date.now(), modes), BACKGROUND_CONTEXT);
+			};
+			await store.commit(async (tx) => {
+				for (const line of [localRetry, unrelated]) await tx.appendEntry(following.id as unknown as ConversationId, line);
+			}, BACKGROUND_CONTEXT);
+			await waiting(following.id, "carry on after the wait", localRetry, "sent during the wait");
+			await waiting(chat, "a chat that waited", otherKind);
+		} finally {
+			await store.close(BACKGROUND_CONTEXT);
+		}
+	};
+	const resumedSettings = await coldStart({ defaultModel: pack }, stageWaits);
+	// The conversation of a model-less agent in a project follows the default for agents, which the cold start sets to the
+	// text model: what it is sent of the model is the run's while the run goes, and the text model's once the run has
+	// ended, so it is read here only to open it. What its run was on is what pi durable named as it stopped it, the pack.
+	await client.runsOn(following.id);
+	assert.deepEqual((await client.runsOn(chat)).model, pack);
+	const resumed = await endsWithoutModel(following.id);
+	assert.equal(resumed.failure.detail, packWords);
+	assert.deepEqual(resumed.agent.model, text, "its next message takes the default for agents chosen");
+	// What it had is kept, the line the older version added among it; the steer is placed as the wait ends, as before
+	// (#324); and no new line says the model was started again.
+	assert.deepEqual(shown(following.id), [...followingBefore, `marker: ${startedAgain}`, `marker: ${unrelated.data.text}`, "user: carry on after the wait", "user: sent during the wait"]);
+	assert.equal(shown(following.id).filter((line) => line === `marker: ${startedAgain}`).length, 1, "no line says the model was started again");
+	// A line of another kind kept by a wait is added as it ends, as before.
+	assert.equal((await endsWithoutModel(chat)).failure.reason, "no_model");
+	assert.deepEqual(shown(chat), [...chatBefore, "user: a chat that waited", `marker: ${otherKind.data.text}`]);
+	assert.equal(readFileSync(settingsFile, "utf8"), resumedSettings, "nothing the person chose is rewritten");
+	step("after a cold start, a run on a model that ran on this Mac, waiting to ask it again, is held with no line that it was started again; its transcript, other lines and a steer sent meanwhile are kept as before");
+
+	// Chat mode's default model alone: no model last picked in a chat, the default for agents to fall back to.
+	await heldChat("chat mode's default", text, resumedSettings);
+	step("after a cold start, a chat mode default that ran on this Mac starts a new chat on it; its message ends with no request and asks for another model, which is then answered");
+
+	// The model last picked in a chat alone, with an ordinary chat default to fall back to.
+	await heldChat("the model last picked in a chat", text, await coldStart({ defaultModel: text, last: pack }));
+	step("after a cold start, a model last picked in a chat that ran on this Mac starts a new chat on it, not on chat mode's default; its message ends with no request, and another chosen is answered");
+
+	// Both, with the default for agents to fall back to; then another default chosen in Settings › Chat in their place,
+	// which forgets the model last picked in a chat (the demo model, picked above), so the next new chat starts on it.
+	await heldChat("chat mode's default and the model last picked in a chat", text, await coldStart({ defaultModel: pack, last: pack }));
+	await client.call("chat.set", { defaultModel: text });
+	await client.until("chat mode's default chosen", () => sameRef(client.events.chat?.defaultModel, text));
+	const chosen = JSON.parse(readFileSync(settingsFile, "utf8"));
+	assert.equal(chosen.lastChatModel, undefined, "the model last picked in a chat is forgotten");
+	const { id: onChosen } = await client.call("conversation.create", { chat: true });
+	assert.deepEqual((await client.runsOn(onChosen)).model, text, "a new chat starts on the default chosen");
+	await client.call("submit", { id: onChosen, text: "on the chat default chosen" });
+	assert.equal((await answered(onChosen, 1)).model, text.modelId);
+	step("after a cold start with both a chat default and a model last picked in a chat that ran on this Mac, a new chat is held on it; another chat default chosen in Settings is then the one new chats start and are answered on");
+
+	// The same two of an ordinary provider, not offered now: passed by as before, and the chat answered on the default for agents.
+	const retired: Ref = { provider: "demo", modelId: "demo-retired" };
+	await coldStart({ defaultModel: retired, last: { ...retired, modelId: "demo-retired-last" } });
+	const { id: passedBy } = await client.call("conversation.create", { chat: true });
+	assert.deepEqual((await client.runsOn(passedBy)).model, text, "an ordinary model not offered is passed by");
+	await client.call("submit", { id: passedBy, text: "an ordinary chat after a cold start" });
+	assert.equal((await answered(passedBy, 1)).model, text.modelId);
+	step("after a cold start, a chat default and a model last picked in a chat of an ordinary provider, not offered, are passed by and the chat answered as before");
+
 	// ---- A model added by hand that pi² cannot set up now (#1751): held as one that ran on this Mac is
 
 	// Saved for OpenAI, which is signed out here, so nothing could reach it: one in an API no model of OpenAI's list speaks,
@@ -314,7 +586,6 @@ try {
 	const held: Ref = { provider: "openai", modelId: "gpt-held-1751" };
 	const buildable: Ref = { provider: "openai", modelId: "gpt-kept-1751" };
 	const saved = (id: string, more: object) => ({ id, name: id, basedOn: "a-model-the-library-dropped", contextWindow: 100_000, maxTokens: 4096, vision: false, thinkingLevels: [], addedAt: 1, ...more });
-	const settingsFile = join(home, "settings.json");
 	const restart = async (patch: Record<string, unknown>) => {
 		client.close();
 		await stop(engine!);
@@ -334,6 +605,7 @@ try {
 	// Switched off in Models…, it is passed by as any model switched off is; so is the one OpenAI is signed out of.
 	assert.deepEqual({ ...client.agentDefault, event: undefined }, { event: undefined, model: held, thinkingLevel: null, using: demo, fellBack: true });
 	assert.deepEqual((await client.startWith(byHand)).model, demo);
+	assertStayedOnLoopback("With a model added by hand to OpenAI switched off");
 	step("a default added by hand that pi² cannot set up is passed by when switched off, and so is one it can set up whose provider is signed out");
 
 	await restart({ hiddenModels: hiddenBefore });
@@ -359,6 +631,7 @@ try {
 		const seen = await second.until("the other client's state", () => second.conversations.get(onHeld.id)?.state);
 		assert.deepEqual([seen.failure?.reason, seen.failure?.detail, seen.agent.model], ["no_model", words, held], "the other client is told the same");
 		assert.equal(readFileSync(settingsFile, "utf8"), settingsHeld, "nothing the person chose is rewritten");
+		assertStayedOnLoopback("With a model added by hand to OpenAI held");
 		step("a default and a chat's model added by hand that pi² cannot set up are held: a message ends with no request and no other model, and both clients are told so");
 
 		// Another model chosen for the conversation: Continue runs on it.
@@ -378,6 +651,8 @@ try {
 	} finally {
 		second.close();
 	}
+	assertStayedOnLoopback("Through every start and restart");
+	step("no engine, at any start or restart, tried to connect off loopback");
 } finally {
 	client.close();
 	await stop(engine);

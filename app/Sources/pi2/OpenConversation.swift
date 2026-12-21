@@ -1,7 +1,7 @@
 import SwiftUI
 
 // One way to open any conversation where it lives (#644; docs/projects.md, 10.1). Every "Open" in the app — the
-// palette, the Archive, the Branches tab, the menu bar item, Quick Ask, a background command's source, a local model,
+// palette, the Archive, the Branches tab, the menu bar item, Quick Ask, a background command's source,
 // a need's card, Continue with an Agent, a sub-chat's card, a fork, ⌘N — comes through `AppModel.openConversation`, and
 // a window with nothing chosen lands on the Dashboard, the one project's hub, or the page that makes the first.
 

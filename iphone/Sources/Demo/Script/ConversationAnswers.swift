@@ -18,7 +18,7 @@ extension DemoScript {
             world.close(try request.requireInt("id"))
             return [:]
         },
-        // Which conversations are on screen only keeps a model loaded on the Mac: nothing to do here.
+        // The demo does not track which conversations are on screen.
         "conversations.shown": { _, _ in [:] },
         // The recording holds each conversation whole, so nothing is older (`conversationevents.ts`).
         "conversation.older": { request, world in

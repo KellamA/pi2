@@ -27,8 +27,6 @@ import { knowledge } from "./knowledge.ts";
 import { keepAwake } from "./keepawake.ts";
 import { limits, type ProviderLimits } from "./limits.ts";
 import { type CarryOnScope, type EpisodeChange, limitWait, type Remembered, type Wait } from "./limitwait.ts";
-import { localRun } from "./localrun.ts";
-import { localModels } from "./localmodels.ts";
 import { look } from "./look.ts";
 import { order } from "./order.ts";
 import { pictureLook } from "./picturelook.ts";
@@ -189,11 +187,6 @@ export type FeatureParts = {
 	 * any more. Told to every feature by limitwait.ts; limits.ts keeps the Inbox notice.
 	 */
 	limitEpisode?(change: EpisodeChange): void;
-	/**
-	 * Fields of `local.status` and the `local` event, about models on this Mac: what is installed comes from localmodels.ts,
-	 * what is running from the feature that runs them. Call `localChanged()` (localmodels.ts) when they change.
-	 */
-	localStatus?(): Record<string, unknown>;
 	/** Runs once when the harness is open, before the engine listens or runs anything: load what the rest needs at once. */
 	start?(): Promise<void>;
 	/**
@@ -346,9 +339,7 @@ export const FEATURES: Feature[] = [
 	wakes,
 	background,
 	heed,
-	localRun,
 	order,
-	localModels,
 	// What is pushed to paired phones (#689): it follows the `needs` and `limits` events as they are sent, wherever it
 	// stands here, since it listens from when it is made; requests of a device's own, with no greeting.
 	devicePushes,

@@ -23,7 +23,7 @@ import type { Providers } from "./providers.ts";
 import { type Params, repeated, text } from "./requests.ts";
 import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
-import { isLegacySideChat, modelShown, noModelWords, UNKNOWN_DEVICE_CONVERSATION, wireAddedUnchecked } from "./sidechat.ts";
+import { isLegacySideChat, modelNamedIn, modelShown, noModelWords, UNKNOWN_DEVICE_CONVERSATION, wireAddedUnchecked } from "./sidechat.ts";
 import { agentOf, type Meta, type ModelRef } from "./state.ts";
 import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, teamWakeContext, teamWakeItems, textOf, toItem, wakeLabel, withOutsideText, withTeamWake } from "./transcript.ts";
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
@@ -81,21 +81,27 @@ const addedUnchecked = (model: ModelRef): string | undefined => providers.addedU
 /**
  * What a run's failure says, for the model it was asked of. pi durable names a model it cannot find by its key, and a
  * provider's refusal of a model added by hand does not say that pi² only guessed it was there; both are said plainly.
+ * A `no_model` failure is said of the model pi durable named (`modelNamedIn`), the one the run asked for and that stopped
+ * it, rather than of the conversation's model now, which a choice since may have changed; of the conversation's model
+ * when it names none.
  */
-function failureDetail(failure: { reason: string; detail?: string }, model: ModelRef | undefined): string | null {
+function failureDetail(failure: { reason: string; detail?: string }, conversationModel: ModelRef | undefined): string | null {
+	const model = failure.reason === "no_model" ? (modelNamedIn(failure.detail) ?? conversationModel) : conversationModel;
 	const provider = model === undefined ? undefined : providers.models.getProvider(model.provider);
 	if (failure.reason === "no_model" && model !== undefined) {
-		// A model that ran on this Mac is held when it is not there now, never swapped for another (#1736, `localChoice`);
-		// so is one added by hand that is still saved but cannot be set up now (#1751, `heldChoice`), and one that may have
+		// A model that an earlier pi² ran on the Mac is held, never swapped for another (#1736, `localChoice`). No provider
+		// has it now, and none can (#1738): the words name no sign-in, set-up or toolbar, and read as true on a paired phone
+		// too, whose conversation has a model menu and Continue as the Mac's has.
+		if (model.provider === RETIRED_LOCAL_PROVIDER) {
+			return `${model.modelId} ran in an earlier version of pi² on the Mac, and pi² runs no models itself now. pi² has not sent this to any other model. Choose another model in the conversation's model menu, then press Continue.`;
+		}
+		// So is one added by hand that is still saved but cannot be set up now (#1751, `heldChoice`), and one that may have
 		// been added while pi² cannot read its provider's added models, which is not said to be one (`addedUnchecked`).
-		const what =
-			model.provider === RETIRED_LOCAL_PROVIDER
-				? `${model.modelId} ran on this Mac, and is not set up here now. pi² has not sent this to any other model.`
-				: addedUnchecked(model) ?? (providers.heldAdded(model.provider, model.modelId)
-					? `${model.modelId} was added by hand to ${provider?.name ?? model.provider}, and pi² cannot set it up from what is saved of it now. pi² has not sent this to any other model.`
-					: provider === undefined
-					? `${model.modelId}'s provider, ${model.provider}, is no longer connected.`
-					: `${provider.name} has no model ${model.modelId} now. A model added by hand and then removed, or one a provider no longer lists, cannot be used.`);
+		const what = addedUnchecked(model) ?? (providers.heldAdded(model.provider, model.modelId)
+			? `${model.modelId} was added by hand to ${provider?.name ?? model.provider}, and pi² cannot set it up from what is saved of it now. pi² has not sent this to any other model.`
+			: provider === undefined
+				? `${model.modelId}'s provider, ${model.provider}, is no longer connected.`
+				: `${provider.name} has no model ${model.modelId} now. A model added by hand and then removed, or one a provider no longer lists, cannot be used.`);
 		return `${what} Choose another model from the toolbar, then press Continue.`;
 	}
 	if (failure.reason === "model_error" && model !== undefined && providers.isAddedByHand(model.provider, model.modelId)) {

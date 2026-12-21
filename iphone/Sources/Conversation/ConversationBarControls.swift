@@ -558,7 +558,11 @@ struct ConversationModelMenu: View {
             }
         } label: {
             Label("Model: \(reading.modelName)", systemImage: "cpu")
-            if !reading.live { Text(ConversationMenuReading.notLive) }
+            if !reading.live {
+                Text(ConversationMenuReading.notLive)
+            } else if reading.modelHeld {
+                Text(LocalModelGone.phoneMenuNote)
+            }
         }
         .disabled(!reading.live)
         if !reading.thinkingLevels.isEmpty {
