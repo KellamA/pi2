@@ -68,7 +68,7 @@ function png(width: number, height: number, body = true): Buffer {
 	parts.push(chunk("IEND", Buffer.alloc(0)));
 	return Buffer.concat(parts);
 }
-import { forgetOfferedTo, offeredToDevice } from "../src/answers.ts";
+import { folderOfferedTo, forgetOfferedTo, offeredToDevice } from "../src/answers.ts";
 import { SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
 import { deviceRequestsListed, MAX_OTHER_FROM_A_DEVICE } from "../src/answers.ts";
 import { DELETED_TO_A_DEVICE, NO_SVG_TO_A_DEVICE, NOT_PRESENTED, pictureSize, tooLargeForAPhone } from "../src/presented.ts";
@@ -1758,7 +1758,10 @@ async function failedSubmissionLookups(fixture: FailedLookupFixture): Promise<vo
 	await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push(recordOf(live)), context);
 	await wire();
 	const legacyDoorMethods = ["conversation.image", "conversation.older", "submission.get", "withdraw", "presented.list", "presented.picture", "files.preview", "conversations.shown"];
-	const liveHandlers = { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort"), withdraw: ranHandler("withdraw"), "worktree.create": ranHandler("worktree.create"), "worktree.remove": ranHandler("worktree.remove"), "worktree.suggest": ranHandler("worktree.suggest") };
+	// No pi² Remote is connected here, so no answer in this session reaches one: the folders answered are never sent.
+	const unsentFolder = "/synthetic/pi2-offered/unsent";
+	const liveHandlers = { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort"), withdraw: ranHandler("withdraw"), "worktree.create": ranHandler("worktree.create"), "worktree.remove": ranHandler("worktree.remove"), "worktree.suggest": ranHandler("worktree.suggest"),
+		"projects.folders": async () => ({ folders: [{ path: unsentFolder }] }) };
 	Object.assign(liveHandlers, Object.fromEntries(legacyDoorMethods.map((method) => [method, ranHandler(method)])));
 	wireRemote({ log: () => {}, bundle: null, handlers: liveHandlers, greet: () => {}, drop: (client) => { liveClients.delete(client); }, approvalSwitch: () => null, approvalHidden: () => false });
 	const binding = randomBytes(32);
@@ -1774,6 +1777,10 @@ async function failedSubmissionLookups(fixture: FailedLookupFixture): Promise<vo
 			assert.deepEqual(ran, []);
 		});
 	}
+	await checkSideChat("a projects.folders answer no pi² Remote took offers the phone nothing (#1254)", async () => {
+		await deviceLine(liveSession, { id: "unsent", method: "projects.folders", params: {} });
+		assert.equal(folderOfferedTo(live.id, unsentFolder), false);
+	});
 	ran.length = 0;
 	// The lookup uses its own in-memory harness so revocation can commit while the read waits.
 	const storage = new MemoryStorage();
@@ -4973,6 +4980,96 @@ async function failedStopNonces(fixture: FailedLogFixture, failures: string[]): 
 	});
 }
 
+// #1254 (#1506's read, item 2): the folders `projects.folders` answered a phone are what it may name back only once that
+// answer went to pi² Remote, as made, in the session it asked in, still open. Through real live sessions of #1496's
+// fixture below and its pi² Remote, with a stand-in handler held while the session ends, the device is revoked, or the
+// answer cannot be made fit to send: none of those offers anything, and the offer the phone was sent before is kept
+// unless the device was revoked. A function of its own, called from that fixture, for #1638.
+type FoldersOfferedFixture = {
+	/** Pairs a new phone and attaches it live, on the relay path, through the fixture's pi² Remote. */
+	pair: (name: string) => Promise<{ device: string; session: string }>;
+	/** A request in that session, and its answer as pi² Remote carries it. */
+	ask: (session: string, method: string, params?: Record<string, unknown>) => Promise<any>;
+	/** Every line pi² Remote was given for the session. */
+	sent: (session: string) => any[];
+	endSession: (session: string) => Promise<unknown>;
+	revoke: (device: string) => Promise<unknown>;
+	/** What the stand-in handler of projects.folders answers. */
+	serve: (handler: () => Promise<unknown>) => void;
+};
+async function foldersOfferedOnHandOff(fixture: FoldersOfferedFixture, failures: string[]): Promise<void> {
+	const { pair, ask, sent, endSession, revoke, serve } = fixture;
+	const root = "/synthetic/pi2-offered";
+	const kept = `${root}/kept`;
+	const later = `${root}/later`;
+	const keyShaped = `${root}/sk-ant-api03-aKeyShapedFolderName0123456789abcdefgh`;
+	assert.notEqual(maskKeys(keyShaped), keyShaped, "the fixture's folder is one a mask changes");
+	const folders = (...paths: string[]) => ({ folders: paths.map((path) => ({ path, name: path.split("/").at(-1) })) });
+	const offered = (device: string) => [kept, later, keyShaped, maskKeys(keyShaped)].filter((path) => folderOfferedTo(device, path));
+	// A phone sent `kept` in an answer it was given: what each case starts from.
+	const offeredKept = async (name: string) => {
+		const phone = await pair(name);
+		serve(async () => folders(kept));
+		assert.deepEqual((await ask(phone.session, "projects.folders")).result, folders(kept));
+		assert.deepEqual(offered(phone.device), [kept], "offered what it was sent");
+		return phone;
+	};
+	// The handler held until `meanwhile` is done, then answering `later`; straight to `deviceLine`, whose answer may never go.
+	const heldWhile = async (session: string, id: string, meanwhile: () => Promise<unknown>) => {
+		let release!: () => void;
+		const gate = new Promise<void>((done) => { release = done; });
+		let reached = false;
+		serve(async () => {
+			reached = true;
+			await gate;
+			return folders(later);
+		});
+		const request = deviceLine(session, { id, method: "projects.folders", params: {} });
+		try {
+			await until("the folders' handler waits", () => reached);
+			await meanwhile();
+		} finally {
+			release();
+			await request;
+		}
+		return sent(session).filter((message) => message.id === id);
+	};
+	await checkDeviceCase(failures, "a projects.folders answer handed to pi² Remote in the open session is what the phone may name back, masked as it was sent it", async () => {
+		const phone = await offeredKept("Offered folders iPhone");
+		serve(async () => folders(kept, keyShaped));
+		const answer = await ask(phone.session, "projects.folders");
+		assert.deepEqual(answer.result.folders.map((folder: any) => folder.path), [kept, maskKeys(keyShaped)], "masked on its way");
+		assert.deepEqual(offered(phone.device), [kept, maskKeys(keyShaped)]);
+	});
+	await checkDeviceCase(failures, "a projects.folders answer whose session ended while it was made is not sent, offers nothing, and leaves the offer the phone was sent before", async () => {
+		const phone = await offeredKept("Ended session iPhone");
+		const answers = await heldWhile(phone.session, "ended meanwhile", () => endSession(phone.session));
+		assert.deepEqual({ answers, offered: offered(phone.device) }, { answers: [], offered: [kept] });
+	});
+	await checkDeviceCase(failures, "a projects.folders answer whose device was revoked while it was made is not sent, and offers the revoked device nothing again", async () => {
+		const phone = await offeredKept("Revoked meanwhile iPhone");
+		const answers = await heldWhile(phone.session, "revoked meanwhile", () => revoke(phone.device));
+		assert.deepEqual({ answers, offered: offered(phone.device) }, { answers: [], offered: [] });
+	});
+	await checkDeviceCase(failures, "a projects.folders answer that could not be made fit to send is refused in its place, offers nothing, and leaves the offer the phone was sent before", async () => {
+		const phone = await offeredKept("Unfit answer iPhone");
+		// An approval deeper than APPROVAL_DEPTH, under test, makes the answer unfit for a phone (`forDevice`).
+		let sunk: unknown = { id: "z", kind: "approval", arguments: { command: "ls" } };
+		for (let level = 0; level < APPROVAL_DEPTH; level++) sunk = { down: sunk };
+		serve(async () => ({ ...folders(later), sunk }));
+		const was = process.env.PI2_APPROVAL_DEPTH_THROWS;
+		process.env.PI2_APPROVAL_DEPTH_THROWS = "1";
+		let answer: any;
+		try {
+			answer = await ask(phone.session, "projects.folders");
+		} finally {
+			if (was === undefined) delete process.env.PI2_APPROVAL_DEPTH_THROWS;
+			else process.env.PI2_APPROVAL_DEPTH_THROWS = was;
+		}
+		assert.deepEqual({ answer, offered: offered(phone.device) }, { answer: { id: answer.id, error: ANSWER_NOT_SENT }, offered: [kept] });
+	});
+}
+
 // #1496: the request's SQLite commit fails, not the nonce or log commit. Durable latches a failed store, so the
 // stand-in handlers write to a second real SQLite store and leave the devices' harness able to write and read the log.
 const storageRefusalFailures: string[] = [];
@@ -5038,6 +5135,7 @@ const storageRefusalFailures: string[] = [];
 	const cannotWrite = async () => { throw new Error("fixture: the devices log write failed"); };
 	let storeRead: (client?: Client) => Promise<unknown> = async () => assert.fail("no phone request reaches the read fixture's stores yet");
 	let selfRead: (() => Promise<unknown>) | undefined;
+	let foldersRead: () => Promise<unknown> = async () => assert.fail("no phone asks for the folders here yet");
 	const starts: string[] = [];
 	const lookedUp: string[] = [];
 	const latch = () => {
@@ -5084,6 +5182,7 @@ const storageRefusalFailures: string[] = [];
 			"files.preview": () => storeRead(),
 			"work.list": (_params, client) => storeRead(client),
 			"devices.self": (params, client) => selfRead?.() ?? deviceRequests["devices.self"]!(params, client),
+			"projects.folders": () => foldersRead(),
 			"submission.get": async () => { lookedUp.push("submission.get"); return {}; },
 			withdraw: async () => { lookedUp.push("withdraw"); return {}; },
 			abort: async (params) => {
@@ -5160,18 +5259,19 @@ const storageRefusalFailures: string[] = [];
 		}, storageRefusalFailures);
 		// #1254's submission lookups, each from a phone of its own, removed after.
 		const lookupPhones: string[] = [];
+		const pairLive = async (name: string) => {
+			const device = new Phone(name);
+			device.id = `dev_${b64url(randomBytes(16))}`;
+			lookupPhones.push(device.id);
+			await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push({ id: device.id, ...device.description(), pendingPresenceKey: null, attestKeyId: device.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null }), context);
+			await wire();
+			const challenge = (await remote.call("remote.attachBegin")).result.challenge;
+			const bound = randomBytes(32);
+			const { session } = (await remote.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: bound }), binding: b64url(bound), path: "relay" })).result;
+			return { device: device.id, session: session as string };
+		};
 		await failedSubmissionLookups({
-			pair: async (name) => {
-				const device = new Phone(name);
-				device.id = `dev_${b64url(randomBytes(16))}`;
-				lookupPhones.push(device.id);
-				await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push({ id: device.id, ...device.description(), pendingPresenceKey: null, attestKeyId: device.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null }), context);
-				await wire();
-				const challenge = (await remote.call("remote.attachBegin")).result.challenge;
-				const bound = randomBytes(32);
-				const { session } = (await remote.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: bound }), binding: b64url(bound), path: "relay" })).result;
-				return { device: device.id, session };
-			},
+			pair: pairLive,
 			ask: (session, method, params) => remote.inSession(session, method, params),
 			revoke: (device) => deviceRequests["devices.revoke"]!({ device }, mac),
 			beforeNextCommit: (step) => { beforeCommit = step; },
@@ -5181,6 +5281,14 @@ const storageRefusalFailures: string[] = [];
 			},
 			ran: lookedUp, engineLog: path, log,
 		});
+		await foldersOfferedOnHandOff({
+			pair: pairLive,
+			ask: (session, method, params) => remote.inSession(session, method, params),
+			sent: (session) => remote.sessionLines.get(session) ?? [],
+			endSession: (session) => remote.call("remote.sessionEnd", { session }),
+			revoke: (device) => deviceRequests["devices.revoke"]!({ device }, mac),
+			serve: (handler) => { foldersRead = handler; },
+		}, storageRefusalFailures);
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Devices);
 			doc.devices = doc.devices.filter((device) => !lookupPhones.includes(device.id));
