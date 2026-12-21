@@ -10,9 +10,12 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { McpServers } from "../src/mcp.ts";
+import { restoreBackup } from "../src/backup.ts";
+import { guardRestoredMcp, McpServers } from "../src/mcp.ts";
 import { socketPathFor } from "../src/socket.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
@@ -91,6 +94,905 @@ function hold(): { held: string; gate: string } {
 const holding = (held: string) => until("the server to hold the call", () => existsSync(held) && readFileSync(held, "utf8") !== "" && Number(readFileSync(held, "utf8")));
 
 try {
+	// ---- A restored backup's servers, and the tokens the Keychain keeps under their ids (#1747)
+	//
+	// Settings made up here, a credential store kept in memory, and an address nothing answers on (port 1): what is checked
+	// is which tokens are read, and so could be sent, not what a server does with one.
+
+	{
+		const url = (path: string) => `http://127.0.0.1:1/${path}`;
+		const http = (id: string, path: string, more: object = {}) => ({ id, name: id.toUpperCase(), transport: "http", url: url(path), enabled: true, ...more });
+		const program = (id: string) => ({ id, name: id.toUpperCase(), transport: "stdio", command: "/usr/bin/false", args: [], enabled: false });
+		const text = (entries: unknown) => JSON.stringify(entries, null, "\t");
+		const marks = (written: string | undefined) => (JSON.parse(written!) as { id?: unknown; tokenUnconfirmed?: true }[]).map((entry) => `${String(entry.id)}${entry.tokenUnconfirmed === true ? " marked" : ""}`);
+
+		const current = [
+			http("same", "same"),
+			http("moved", "now"),
+			http("twice", "twice"),
+			http("twice", "other"),
+			program("kind"),
+			program("prog"),
+			http("held", "held", { tokenUnconfirmed: true }),
+			// In each other's places in the backup, with each other's addresses: matching by place would pass them.
+			http("left", "left"),
+			http("right", "right"),
+			http("keyless", "keyless"),
+		];
+		const backup = [
+			http("keyless", "keyless"),
+			http("left", "right"),
+			http("right", "left"),
+			http("moved", "before"),
+			http("gone", "gone"),
+			http("twice", "twice"),
+			http("pair", "pair"),
+			http("pair", "pair"),
+			http("kind", "kind"),
+			program("prog"),
+			http("held", "held"),
+			http("same", "same"),
+			{ name: "No id", transport: "http", url: url("none"), enabled: false },
+			"not a server",
+		];
+		const guarded = guardRestoredMcp(text(current), text(backup));
+		assert.deepEqual(marks(guarded), [
+			"keyless",
+			"left marked",
+			"right marked",
+			"moved marked",
+			"gone marked",
+			"twice marked",
+			"pair marked",
+			"pair marked",
+			"kind marked",
+			"prog",
+			"held marked",
+			"same",
+			"undefined marked",
+			"undefined",
+		]);
+		const restoredEntries = JSON.parse(guarded!) as object[];
+		assert.deepEqual(restoredEntries.map((entry) => typeof entry === "object" ? { ...entry, tokenUnconfirmed: undefined } : entry), backup.map((entry) => typeof entry === "object" ? { ...entry, tokenUnconfirmed: undefined } : entry), "nothing but the mark changes");
+		assert.equal(guardRestoredMcp(text(current), undefined), undefined, "a backup with no servers has none to write");
+		for (const missing of [undefined, "not json", "{}"]) {
+			assert.ok(marks(guardRestoredMcp(missing, text([http("same", "same"), program("prog")]))).every((mark) => mark.endsWith(" marked")), `a data folder whose mcp.json is ${String(missing)} vouches for nothing`);
+		}
+		const unchanged = text([http("same", "same"), program("prog")]);
+		assert.equal(guardRestoredMcp(text(current), unchanged), unchanged, "a backup with nothing to mark is written as it is");
+		for (const odd of ["not json", "{}"]) assert.equal(guardRestoredMcp(text(current), odd), odd);
+		// Restored again, over what the first restore wrote, from the same backup or a later one with the old address: the marks stay.
+		assert.deepEqual(marks(guardRestoredMcp(guarded, text(backup))), marks(guarded));
+		assert.deepEqual(marks(guardRestoredMcp(guarded, text([http("moved", "before"), http("same", "same")]))), ["moved marked", "same"]);
+		assert.deepEqual(marks(guardRestoredMcp(guarded, text([http("moved", "now")]))), ["moved marked"], "even back at the address the token was saved for");
+		step("a restored backup's servers are marked unless the data folder had each one's id once, at the same address, unmarked");
+
+		const home = join(scratch, "restored");
+		mkdirSync(home);
+		// The same restore, less the entries that are not servers, which the engine does not read as any.
+		writeFileSync(join(home, "mcp.json"), guardRestoredMcp(text(current), text(backup.filter((entry) => typeof entry === "object" && "id" in entry)))!);
+		// Tokens listed for every id but the keyless one, and one for an id no server has, left by a server removed.
+		const listed = new Set(["same", "left", "right", "moved", "gone", "twice", "pair", "kind", "held", "fresh"]);
+		const reads: string[] = [];
+		const written: string[] = [];
+		let refuseWrite = false;
+		const credentials = {
+			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
+			read: async (id: string) => (reads.push(id), { type: "api_key", key: `token of ${id}` }),
+			modify: async (id: string, change: (current: unknown) => Promise<unknown>) => {
+				if (refuseWrite) throw new Error("The Keychain refused the write.");
+				written.push(id);
+				return change(undefined);
+			},
+			delete: async () => {},
+		};
+		const stored = () => marks(readFileSync(join(home, "mcp.json"), "utf8"));
+		const started = async () => {
+			const servers = new McpServers(home, credentials as never);
+			await servers.start();
+			return servers;
+		};
+		let servers = await started();
+		try {
+			const server = (id: string) => servers.list().find((s) => s.id === id)!;
+			assert.deepEqual(reads, ["mcp-same"], "only the token of the server restored unchanged is read");
+			assert.equal(server("same").hasToken, true);
+			for (const id of ["moved", "gone", "held", "left"]) {
+				assert.equal(server(id).hasToken, false);
+				assert.equal(server(id).status, "error", "a marked server is still connected, without a token");
+				assert.match(server(id).error!, /Its access token was not sent, since pi² cannot tell it was given for this address: save the server with its token again\.$/);
+			}
+			assert.equal(server("keyless").status, "error", "one with no token is connected as before");
+			assert.doesNotMatch(server("keyless").error!, /access token/);
+			// The app is told which need their token again: those with one listed, and the marks themselves are not shown.
+			for (const id of ["moved", "gone", "held", "left"]) assert.deepEqual([server(id).tokenNeedsEntry, server(id).tokenMayNeedEntry], [true, undefined], id);
+			for (const id of ["same", "keyless"]) assert.deepEqual([server(id).tokenNeedsEntry, server(id).tokenMayNeedEntry], [undefined, undefined], id);
+			assert.ok(servers.list().every((s) => !["tokenUnconfirmed", "variablesUnconfirmed", "addedWithoutToken"].some((mark) => mark in s)));
+
+			await servers.stop();
+			reads.length = 0;
+			servers = await started();
+			assert.deepEqual(reads, ["mcp-same"], "after a restart too");
+
+			// Saved again without its token, at another address or the same: still marked.
+			reads.length = 0;
+			await servers.save({ id: "moved", name: "Moved", transport: "http", url: url("now") });
+			await servers.reconnect("gone");
+			assert.deepEqual(reads, []);
+			assert.ok(stored().includes("moved marked"));
+			// With its token: the mark goes, and the token is used.
+			await servers.save({ id: "moved", name: "Moved", transport: "http", url: url("now"), token: "new" });
+			assert.deepEqual([written, reads], [["mcp-moved"], ["mcp-moved"]]);
+			assert.ok(stored().includes("moved"));
+			assert.equal(server("moved").hasToken, true);
+			step("a marked server is sent no token, after a restart too, until it is saved with its token again");
+
+			// A token that could not be saved: the server it was for is marked before the write, and stays so.
+			refuseWrite = true;
+			reads.length = 0;
+			await assert.rejects(servers.save({ id: "same", name: "SAME", transport: "http", url: url("elsewhere"), token: "lost" }), /The Keychain refused the write\./);
+			refuseWrite = false;
+			assert.ok(stored().includes("same marked"));
+			await servers.reconnect("same");
+			assert.deepEqual(reads, []);
+			// A new server under an id a token is listed for: that token is not its own.
+			const fresh = await servers.save({ name: "Fresh", transport: "http", url: url("fresh") });
+			assert.deepEqual([fresh.id, fresh.tokenUnconfirmed, reads], ["fresh", true, []]);
+			step("a token not saved, or listed for a new server's id, marks the server too");
+		} finally {
+			await servers.stop();
+		}
+
+		// Written by hand, an id stored twice and unmarked: neither address is sent the token.
+		writeFileSync(join(home, "mcp.json"), text([http("twice", "twice"), http("twice", "other"), http("same", "same")]));
+		reads.length = 0;
+		servers = await started();
+		await servers.stop();
+		assert.deepEqual(reads, ["mcp-same"]);
+		step("an id stored twice is sent no token");
+	}
+
+	// ---- A restored backup's programs, and the variables' values the Keychain keeps under their ids (#1747)
+	//
+	// Settings and values made up here and kept in memory, and programs that are not there: what is checked is whose values
+	// are read, and so could be given to a program, and nothing is started.
+
+	{
+		const missing = join(scratch, "no-such-program");
+		const set = (...names: string[]) => names.map((name) => ({ name, set: true }));
+		const program = (id: string, more: object = {}) => ({ id, name: id.toUpperCase(), transport: "stdio", command: missing, args: ["--serve", id], enabled: true, variables: set("TOKEN"), ...more });
+		const text = (entries: unknown) => JSON.stringify(entries, null, "\t");
+		type Entry = { id?: unknown; tokenUnconfirmed?: true; variablesUnconfirmed?: true };
+		const marks = (written: string | undefined) =>
+			(JSON.parse(written!) as Entry[]).map((entry) => `${String(entry.id)}${entry.variablesUnconfirmed === true ? " variables" : ""}${entry.tokenUnconfirmed === true ? " token" : ""}`);
+
+		const current = [
+			program("same"),
+			program("argv"),
+			program("older"),
+			program("names"),
+			program("unset"),
+			program("plain"),
+			program("web"),
+			program("twice"),
+			program("held", { variablesUnconfirmed: true }),
+			program("odd"),
+			program("reordered", { variables: set("A", "B") }),
+			// Made since, under an id a server of the backup had: the values kept under it may be the older one's.
+			program("reused", { variables: undefined }),
+		];
+		const backup = [
+			program("argv", { args: ["--serve", "argv", "--other"] }),
+			program("older", { command: join(scratch, "no-such-older-program") }),
+			program("names", { variables: set("TOKEN", "EXTRA") }),
+			program("unset", { variables: [{ name: "TOKEN", set: false }] }),
+			program("plain", { variables: undefined }),
+			{ id: "web", name: "WEB", transport: "http", url: "http://127.0.0.1:1/web", enabled: true, variables: set("TOKEN") },
+			program("twice"),
+			program("twice"),
+			program("held"),
+			program("new"),
+			program("odd", { variables: [{ name: "TOKEN", set: 1 }] }),
+			program("reordered", { variables: set("B", "A") }),
+			program("reused"),
+			program("same"),
+		];
+		const guarded = guardRestoredMcp(text(current), text(backup));
+		assert.deepEqual(marks(guarded), [
+			"argv variables",
+			"older variables",
+			"names variables",
+			"unset",
+			"plain",
+			"web variables token",
+			"twice variables token",
+			"twice variables token",
+			"held variables",
+			"new variables token",
+			"odd variables",
+			"reordered",
+			"reused variables",
+			"same",
+		]);
+		const strip = (entry: object) => ({ ...entry, tokenUnconfirmed: undefined, variablesUnconfirmed: undefined });
+		assert.deepEqual((JSON.parse(guarded!) as object[]).map(strip), JSON.parse(text(backup)).map(strip), "nothing but the marks changes");
+		const unchanged = text([program("same"), program("plain", { variables: undefined }), program("reordered", { variables: set("B", "A") })]);
+		assert.equal(guardRestoredMcp(text(current), unchanged), unchanged, "the same programs, arguments and variables are restored as they are");
+		assert.deepEqual(marks(guardRestoredMcp(undefined, text([program("same"), program("plain", { variables: undefined })]))), ["same variables token", "plain token"]);
+		// Restored again, from the same backup or the data folder's own settings from before: the marks stay.
+		assert.deepEqual(marks(guardRestoredMcp(guarded, text(backup))), marks(guarded));
+		assert.deepEqual(marks(guardRestoredMcp(guarded, text([program("older"), program("same")]))), ["older variables", "same"], "even back at the program the values were set for");
+		step("a restored backup's programs are marked unless the data folder had each one's id once, with the same program, arguments and variables");
+
+		const home = join(scratch, "restored-variables");
+		mkdirSync(home);
+		writeFileSync(join(home, "mcp.json"), guarded!);
+		const account = (id: string) => `mcp-variables/${id}`;
+		const kept = new Map(current.map(({ id }) => [account(id), { TOKEN: `value of ${id}`, A: "a", B: "b" }] as [string, Record<string, string>]));
+		const reads: string[] = [];
+		let refuseSet = false;
+		const values = {
+			read: async (name: string) => (reads.push(name), { ...kept.get(name) }),
+			set: async (name: string, variable: string, value: string) => {
+				if (refuseSet) throw new Error("The Keychain refused the value.");
+				kept.set(name, { ...kept.get(name), [variable]: value });
+			},
+			forget: async (name: string) => void kept.delete(name),
+			remove: async () => {},
+		};
+		// An index of the Keychain's tokens that lists none now, as a stale one would.
+		const listed = new Set<string>();
+		const tokenReads: string[] = [];
+		const credentials = {
+			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
+			read: async (id: string) => (tokenReads.push(id), { type: "api_key", key: `token of ${id}` }),
+			modify: async () => {},
+			delete: async () => {},
+		};
+		const stored = () => marks(readFileSync(join(home, "mcp.json"), "utf8"));
+		const readOnce = () => [...new Set(reads)].sort();
+		const started = async () => {
+			const servers = new McpServers(home, credentials as never, values as never);
+			await servers.start();
+			return servers;
+		};
+		const withheld = /It was not started, since pi² cannot tell its variables' values were set for this program and arguments: in Variables…, set again only the ones it needs and remove the ones it does not\.$/;
+		let servers = await started();
+		try {
+			const server = (id: string) => servers.list().find((s) => s.id === id)!;
+			assert.deepEqual(readOnce(), [account("reordered"), account("same")], "only the values of programs restored unchanged are read");
+			for (const id of ["argv", "older", "names", "twice", "held", "new", "odd", "reused"]) {
+				assert.equal(server(id).status, "error");
+				assert.match(server(id).error!, withheld, `${id} is not started`);
+			}
+			for (const id of ["same", "reordered", "unset", "plain"]) assert.doesNotMatch(server(id).error!, withheld, `${id} is started as before`);
+			// The app is told which are withheld, and none of their variables is shown as having a value.
+			for (const id of ["argv", "older", "twice", "held"]) assert.deepEqual([server(id).variablesUnconfirmed, server(id).variables], [true, [{ name: "TOKEN", set: false }]], id);
+			for (const id of ["same", "unset", "plain", "web"]) assert.equal(server(id).variablesUnconfirmed, undefined, id);
+
+			await servers.stop();
+			reads.length = 0;
+			servers = await started();
+			assert.deepEqual(readOnce(), [account("reordered"), account("same")], "after a restart too");
+			step("a marked program is not started with the values kept under its id, after a restart too");
+
+			// Saved without values, back at the program the values were set for, and reached at a URL and run as a program again.
+			reads.length = 0;
+			const older = { id: "older", name: "OLDER", transport: "stdio", command: missing, args: ["--serve", "older"] };
+			await servers.save(older);
+			await servers.save({ id: "older", name: "OLDER", transport: "http", url: "http://127.0.0.1:1/older" });
+			await servers.save(older);
+			await servers.reconnect("twice");
+			assert.deepEqual(reads, []);
+			assert.match(server("older").error!, withheld);
+			assert.ok(stored().some((mark) => mark.startsWith("older variables")));
+
+			// A value set again: every value kept under its id goes first, and the mark only once it is set.
+			refuseSet = true;
+			await assert.rejects(servers.setVariable("older", "TOKEN", "lost"), /The Keychain refused the value\./);
+			refuseSet = false;
+			assert.ok(stored().some((mark) => mark.startsWith("older variables")), "a value not set leaves the mark");
+			await servers.reconnect("older");
+			assert.deepEqual(reads, []);
+			assert.deepEqual([server("older").variablesUnconfirmed, server("older").variables], [true, [{ name: "TOKEN", set: false }]]);
+			await servers.setVariable("names", "EXTRA", "set again");
+			assert.deepEqual(kept.get(account("names")), { TOKEN: "value of names", A: "a", B: "b", EXTRA: "set again" }, "only the value given is written: the others stay kept");
+			assert.deepEqual(server("names").variables, [{ name: "TOKEN", set: false }, { name: "EXTRA", set: true }], "and the rest are shown as not set, and not given");
+			assert.equal(server("names").variablesUnconfirmed, undefined);
+			assert.ok(stored().includes("names"));
+			assert.deepEqual(readOnce(), [account("names")]);
+			assert.doesNotMatch(server("names").error!, withheld, "it is started with the value set again");
+			step("a marked program stays so through edits until a value is set again, which then alone is given");
+
+			// A new server reached at a URL, and one that was run as a program: the Keychain may hold a token for the id that
+			// the index does not list now, and a later index, restored, would.
+			const hidden = await servers.save({ name: "Hidden", transport: "http", url: "http://127.0.0.1:1/hidden" });
+			const plain = await servers.save({ id: "plain", name: "PLAIN", transport: "http", url: "http://127.0.0.1:1/plain" });
+			assert.deepEqual([hidden.id, hidden.tokenUnconfirmed, plain.tokenUnconfirmed], ["hidden", true, true]);
+			assert.deepEqual([server("hidden").tokenNeedsEntry, server("hidden").tokenMayNeedEntry], [undefined, undefined], "a new server with no token listed, most likely keyless, is not said to need one");
+			assert.deepEqual([server("plain").tokenMayNeedEntry, server("web").tokenMayNeedEntry], [undefined, true], "a restored one with none listed may need its token");
+			await servers.stop();
+			listed.add("hidden").add("plain");
+			servers = await started();
+			assert.deepEqual(tokenReads, [], "no token is read for them once the index lists one");
+			step("a new server at a URL, or one that was a program, is sent no token it was not saved with, whatever the index lists");
+		} finally {
+			await servers.stop();
+		}
+	}
+
+	// ---- A restored server at a URL whose token the restored index does not list (#1747)
+	//
+	// The Keychain stand-in still holds a token under every id, which the index lists none of, and a local stand-in server
+	// writes down the authorization each request came with: what is checked is what a server is sent, and what the app is
+	// offered to put it right without removing the server.
+
+	{
+		const requests: { path: string; authorization: string | undefined }[] = [];
+		const site = createServer((request, response) => {
+			requests.push({ path: request.url ?? "", authorization: request.headers.authorization });
+			request.resume();
+			response.writeHead(400).end("not a server");
+		});
+		await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+		const url = (path: string) => `http://127.0.0.1:${(site.address() as AddressInfo).port}/${path}`;
+		const http = (id: string, more: object = {}) => ({ id, name: id.toUpperCase(), transport: "http", url: url(id), enabled: true, ...more });
+		const text = (entries: unknown) => JSON.stringify(entries, null, "\t");
+		const sent = (id: string) => requests.filter((request) => request.path === `/${id}`).map((request) => request.authorization ?? "none");
+		/** Whether server `id` was asked, and only ever with `authorization` ("none" for none). */
+		const only = (id: string, authorization: string) => sent(id).length > 0 && sent(id).every((given) => given === authorization);
+		const current = [http("moved", { url: url("before") }), http("off", { url: url("before-off") }), http("same")];
+		const backup = [http("moved"), http("off", { enabled: false }), http("same"), http("new")];
+		const guarded = guardRestoredMcp(text(current), text(backup))!;
+		type Entry = { id: string; tokenUnconfirmed?: true; addedWithoutToken?: true };
+		assert.deepEqual((JSON.parse(guarded) as Entry[]).map((entry) => [entry.id, entry.tokenUnconfirmed]), [["moved", true], ["off", true], ["same", undefined], ["new", true]]);
+		const home = join(scratch, "restored-unlisted");
+		mkdirSync(home);
+		writeFileSync(join(home, "mcp.json"), guarded);
+		const kept = new Map(["moved", "off", "same", "new"].map((id) => [`mcp-${id}`, `kept for ${id}`]));
+		const listed = new Set<string>();
+		const reads: string[] = [];
+		const credentials = {
+			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
+			read: async (id: string) => (reads.push(id), { type: "api_key", key: kept.get(id)! }),
+			// As the real store does, a token written is listed in the index from then on.
+			modify: async (id: string, change: (current: unknown) => Promise<{ key: string }>) => {
+				const token = await change(undefined);
+				kept.set(id, token.key);
+				listed.add(id.slice(4));
+				return token;
+			},
+			delete: async () => {},
+		};
+		const stored = (id: string) => (JSON.parse(readFileSync(join(home, "mcp.json"), "utf8")) as Entry[]).find((entry) => entry.id === id)!;
+		const started = async () => {
+			const servers = new McpServers(home, credentials as never);
+			await servers.start();
+			return servers;
+		};
+		let servers = await started();
+		try {
+			const server = (id: string) => servers.list().find((s) => s.id === id)!;
+			const offered = () => ["moved", "off", "same", "new"].map((id) => [id, server(id).tokenNeedsEntry, server(id).tokenMayNeedEntry, server(id).hasToken]);
+			assert.deepEqual(offered(), [
+				["moved", undefined, true, false],
+				["off", undefined, true, false],
+				["same", undefined, undefined, false],
+				["new", undefined, true, false],
+			]);
+			assert.deepEqual([reads, only("moved", "none"), only("same", "none"), only("new", "none"), sent("off")], [[], true, true, true, []], "the token kept is neither read nor sent");
+			const before = sent("moved").length;
+			assert.ok(servers.list().every((s) => !["tokenUnconfirmed", "addedWithoutToken"].some((mark) => mark in s)));
+			await servers.stop();
+			servers = await started();
+			assert.deepEqual([offered(), reads, only("moved", "none"), sent("moved").length > before], [[
+				["moved", undefined, true, false],
+				["off", undefined, true, false],
+				["same", undefined, undefined, false],
+				["new", undefined, true, false],
+			], [], true, true], "after a restart too");
+			// Saved again without a token: still offered. One the person adds without a token is not, nor once restored.
+			await servers.save({ id: "new", name: "NEW", transport: "http", url: url("new") });
+			await servers.save({ name: "Added", transport: "http", url: url("added") });
+			await servers.save({ id: "added", name: "ADDED", transport: "http", url: url("added") });
+			assert.deepEqual([server("new").tokenMayNeedEntry, server("added").tokenMayNeedEntry, reads, only("added", "none")], [true, undefined, [], true]);
+			assert.deepEqual([stored("new").addedWithoutToken, stored("added").tokenUnconfirmed, stored("added").addedWithoutToken], [undefined, true, true]);
+			const again = readFileSync(join(home, "mcp.json"), "utf8");
+			assert.equal(guardRestoredMcp(again, again), again, "restored as it is");
+			step("a restored server at a URL with no token listed is sent none, and offered its token in case it needs one");
+
+			// Entered again as Enter Token… sends it, the server on and off: its other settings as they were.
+			await servers.save({ id: "moved", name: "MOVED", transport: "http", url: url("moved"), enabled: true, token: "entered" });
+			await servers.save({ id: "off", name: "OFF", transport: "http", url: url("off"), enabled: false, token: "entered off" });
+			assert.deepEqual([stored("moved"), stored("off")], [
+				{ id: "moved", name: "MOVED", transport: "http", url: url("moved"), enabled: true },
+				{ id: "off", name: "OFF", transport: "http", url: url("off"), enabled: false },
+			]);
+			assert.deepEqual([sent("moved").at(-1), sent("off"), server("off").status], ["Bearer entered", [], "off"]);
+			await servers.stop();
+			servers = await started();
+			assert.deepEqual([...offered(), ["added", server("added").tokenNeedsEntry, server("added").tokenMayNeedEntry, server("added").hasToken]], [
+				["moved", undefined, undefined, true],
+				["off", undefined, undefined, true],
+				["same", undefined, undefined, false],
+				["new", undefined, true, false],
+				["added", undefined, undefined, false],
+			]);
+			assert.deepEqual([sent("moved").at(-1), sent("off"), only("new", "none")], ["Bearer entered", [], true]);
+			await servers.save({ id: "off", name: "OFF", transport: "http", url: url("off"), enabled: true });
+			assert.ok(only("off", "Bearer entered off"), String(sent("off")));
+			assert.ok(requests.every((request) => !request.authorization?.includes("kept for")), "no token kept before the restore is ever sent");
+			step("a token entered again for a restored server, on or off, is sent to it alone, after a restart too");
+		} finally {
+			await servers.stop();
+			site.closeAllConnections();
+			await new Promise((resolve) => site.close(resolve));
+		}
+	}
+
+	// ---- A server added at a URL without a token, saved with one after a backup, then that backup restored (#1747)
+	//
+	// Where its row says it was added without a token is the backup's word alone: the data folder has since saved a token
+	// under its id, which the Keychain stand-in still holds and the restored index does not list. A local stand-in server
+	// writes down the authorization each request came with: what is checked is what the app is offered, what is read of the
+	// Keychain, and what is sent.
+
+	{
+		const requests: { path: string; authorization: string | undefined }[] = [];
+		const site = createServer((request, response) => {
+			requests.push({ path: request.url ?? "", authorization: request.headers.authorization });
+			request.resume();
+			response.writeHead(400).end("not a server");
+		});
+		await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+		const url = (path: string) => `http://127.0.0.1:${(site.address() as AddressInfo).port}/${path}`;
+		const text = (entries: unknown) => JSON.stringify(entries, null, "\t");
+		type Entry = { id: string; tokenUnconfirmed?: true; addedWithoutToken?: unknown };
+		const flags = (written: string) => (JSON.parse(written) as Entry[]).map((entry) => [entry.id, entry.tokenUnconfirmed, entry.addedWithoutToken]);
+
+		// The guard alone: kept only for the same row on both sides, added without a token, with none saved since.
+		const flagged = (id: string, more: object = {}) => ({ id, name: id, transport: "http", url: url(id), enabled: true, tokenUnconfirmed: true, addedWithoutToken: true, ...more });
+		const guard = (current: unknown[] | undefined, restored: unknown[]) => flags(guardRestoredMcp(current === undefined ? undefined : text(current), text(restored))!);
+		const same = text([flagged("a"), flagged("b", { enabled: false })]);
+		assert.equal(guardRestoredMcp(same, same), same, "the same keyless rows on both sides are restored as they are");
+		const dropped = (id: string) => [[id, true, undefined]];
+		assert.deepEqual(guard(undefined, [flagged("a")]), dropped("a"), "unknown to the data folder");
+		assert.deepEqual(guard([{ ...flagged("a"), tokenUnconfirmed: undefined, addedWithoutToken: undefined }], [flagged("a")]), dropped("a"), "saved with a token since");
+		assert.deepEqual(guard([flagged("a", { addedWithoutToken: undefined })], [flagged("a")]), dropped("a"), "marked otherwise in the data folder");
+		assert.deepEqual(guard([flagged("a", { url: url("elsewhere") })], [flagged("a")]), dropped("a"), "at another address now");
+		assert.deepEqual(guard([flagged("other", { url: url("a") })], [flagged("a")]), dropped("a"), "its address under another id now");
+		assert.deepEqual(guard([flagged("a"), flagged("a")], [flagged("a")]), dropped("a"), "its id stored twice now");
+		assert.deepEqual(guard([flagged("a")], [flagged("a"), flagged("a")]), [...dropped("a"), ...dropped("a")], "its id stored twice in the backup");
+		assert.deepEqual(guard([flagged("a", { addedWithoutToken: "yes" })], [flagged("a")]), dropped("a"), "not plainly true in the data folder");
+		assert.deepEqual(guard([flagged("a")], [flagged("a", { addedWithoutToken: false })]), dropped("a"), "not plainly true in the backup");
+		assert.deepEqual(guard([flagged("a")], [flagged("a", { tokenUnconfirmed: undefined })]), dropped("a"), "not marked in the backup");
+		step("a restore keeps where a server's lack of a token came from only for the same keyless row on both sides");
+
+		const home = join(scratch, "keyless-then-keyed");
+		mkdirSync(home);
+		const file = join(home, "mcp.json");
+		const kept = new Map<string, string>();
+		const listed = new Set<string>();
+		const reads: string[] = [];
+		const credentials = {
+			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
+			read: async (id: string) => (reads.push(id), kept.has(id) ? { type: "api_key", key: kept.get(id)! } : undefined),
+			modify: async (id: string, change: (current: unknown) => Promise<{ key: string }>) => {
+				const token = await change(undefined);
+				kept.set(id, token.key);
+				listed.add(id.slice(4));
+				return token;
+			},
+			delete: async () => {},
+		};
+		const started = async () => {
+			const servers = new McpServers(home, credentials as never);
+			await servers.start();
+			return servers;
+		};
+		const sent = (id: string, from = 0) => requests.slice(from).filter((request) => request.path === `/${id}`).map((request) => request.authorization ?? "none");
+		/** Whether server `id` was asked since request `from`, and only ever with `authorization` ("none" for none). */
+		const only = (id: string, authorization: string, from = 0) => sent(id, from).length > 0 && sent(id, from).every((given) => given === authorization);
+		let servers = await started();
+		try {
+			const server = (id: string) => servers.list().find((s) => s.id === id)!;
+			const offered = () => ["keyed", "off", "quiet"].map((id) => [id, server(id).tokenNeedsEntry, server(id).tokenMayNeedEntry, server(id).hasToken]);
+			await servers.save({ name: "Keyed", transport: "http", url: url("keyed") });
+			await servers.save({ name: "Off", transport: "http", url: url("off"), enabled: false });
+			await servers.save({ name: "Quiet", transport: "http", url: url("quiet") });
+			const quiet = [["keyed", undefined, undefined, false], ["off", undefined, undefined, false], ["quiet", undefined, undefined, false]];
+			assert.deepEqual([offered(), reads, only("keyed", "none"), only("quiet", "none"), sent("off")], [quiet, [], true, true, []], "new keyless servers are not offered a token");
+			// The backup, taken now: its servers, and its index, which lists no token.
+			const backup = readFileSync(file, "utf8");
+			assert.deepEqual(flags(backup), [["keyed", true, true], ["off", true, true], ["quiet", true, true]]);
+
+			// A token saved for two of them since, one of them off.
+			await servers.save({ id: "keyed", name: "Keyed", transport: "http", url: url("keyed"), token: "saved since" });
+			await servers.save({ id: "off", name: "Off", transport: "http", url: url("off"), enabled: false, token: "saved off" });
+			assert.deepEqual([flags(readFileSync(file, "utf8")), sent("keyed").at(-1), sent("off")], [[["quiet", true, true], ["keyed", undefined, undefined], ["off", undefined, undefined]], "Bearer saved since", []]);
+			await servers.stop();
+
+			// The backup restored: its mcp.json guarded against the data folder's, its index in place, the Keychain as it was.
+			const guarded = guardRestoredMcp(readFileSync(file, "utf8"), backup)!;
+			assert.deepEqual(flags(guarded), [["keyed", true, undefined], ["off", true, undefined], ["quiet", true, true]]);
+			writeFileSync(file, guarded);
+			listed.clear();
+			reads.length = 0;
+			const restored = requests.length;
+			const offeredAgain = [["keyed", undefined, true, false], ["off", undefined, true, false], ["quiet", undefined, undefined, false]];
+			servers = await started();
+			assert.deepEqual([offered(), server("off").status, reads, only("keyed", "none", restored), only("quiet", "none", restored), sent("off", restored)], [offeredAgain, "off", [], true, true, []], "the one saved with a token since is offered it, on or off, and the hidden token is neither read nor sent");
+			assert.ok(servers.list().every((s) => !("addedWithoutToken" in s)));
+			const firstStart = requests.length;
+			await servers.stop();
+			servers = await started();
+			assert.deepEqual([offered(), reads, only("keyed", "none", firstStart), sent("off", restored)], [offeredAgain, [], true, []], "after a restart too");
+			// Restored again from the same backup, or a backup of the restored folder: still offered.
+			assert.deepEqual(flags(guardRestoredMcp(readFileSync(file, "utf8"), backup)!), flags(guarded));
+			assert.equal(guardRestoredMcp(guarded, guarded), guarded);
+			// Saved again without a token: still offered, and the keyless one still not.
+			await servers.save({ id: "keyed", name: "Keyed again", transport: "http", url: url("keyed") });
+			await servers.save({ id: "quiet", name: "Quiet again", transport: "http", url: url("quiet") });
+			assert.deepEqual([offered(), reads], [offeredAgain, []]);
+			step("a server added without a token and saved with one after a backup is offered it again once that backup is restored, after a restart too");
+
+			// Entered again: sent to it alone; the one off is sent nothing until it is switched on.
+			await servers.save({ id: "keyed", name: "Keyed", transport: "http", url: url("keyed"), token: "entered" });
+			await servers.save({ id: "off", name: "Off", transport: "http", url: url("off"), enabled: false, token: "entered off" });
+			assert.deepEqual([offered(), sent("keyed").at(-1), sent("off", restored)], [[["keyed", undefined, undefined, true], ["off", undefined, undefined, true], ["quiet", undefined, undefined, false]], "Bearer entered", []]);
+			await servers.save({ id: "off", name: "Off", transport: "http", url: url("off"), enabled: true });
+			assert.ok(only("off", "Bearer entered off", restored), String(sent("off", restored)));
+			assert.ok(requests.slice(restored).every((request) => !request.authorization?.includes("saved")), "no token kept before the restore is sent after it");
+			step("a token entered again after that restore, on or off, is sent to its server alone");
+		} finally {
+			await servers.stop();
+			site.closeAllConnections();
+			await new Promise((resolve) => site.close(resolve));
+		}
+	}
+
+	// ---- One change to the servers at a time, values set again one by one, and marks that are not plainly `true` (#1747)
+	//
+	// Stand-ins kept in memory whose writes can be held or refused, and a program that writes down which of its variables it
+	// was started with: what is checked is which token and values a server could be given, and in what order the changes
+	// reach the Keychain and mcp.json.
+
+	{
+		const url = (path: string) => `http://127.0.0.1:1/${path}`;
+		const http = (id: string, more: object = {}) => ({ id, name: id.toUpperCase(), transport: "http", url: url(id), enabled: true, ...more });
+		const set = (...names: string[]) => names.map((name) => ({ name, set: true }));
+		const program = (id: string, more: object = {}) => ({ id, name: id.toUpperCase(), transport: "stdio", command: "/usr/bin/false", args: [], enabled: true, variables: set("TOKEN"), ...more });
+		const text = (entries: unknown) => JSON.stringify(entries, null, "\t");
+		type Entry = { id?: unknown; tokenUnconfirmed?: unknown; variablesUnconfirmed?: unknown };
+		const marksOf = (written: string | undefined) => (JSON.parse(written!) as Entry[]).map((entry) => [entry.id, entry.tokenUnconfirmed, entry.variablesUnconfirmed]);
+
+		// Restored: a mark there with any value but `true` is one, written `true`, and one on the data folder's side vouches for nothing.
+		const current = [http("a"), http("b", { tokenUnconfirmed: false }), http("c"), http("keyless"), program("p"), program("q", { variablesUnconfirmed: "no" }), program("plain", { variables: undefined })];
+		const backup = [http("a", { tokenUnconfirmed: false }), http("b"), http("c", { tokenUnconfirmed: null }), http("keyless"), program("p", { variablesUnconfirmed: 0 }), program("q"), program("plain", { variables: undefined, variablesUnconfirmed: false })];
+		const guarded = guardRestoredMcp(text(current), text(backup));
+		assert.deepEqual(marksOf(guarded), [
+			["a", true, undefined],
+			["b", true, undefined],
+			["c", true, undefined],
+			["keyless", undefined, undefined],
+			["p", undefined, true],
+			["q", undefined, true],
+			["plain", undefined, true],
+		]);
+		assert.deepEqual((JSON.parse(guarded!) as object[])[3], backup[3], "a keyless server restored as it was is left as it is");
+		step("a restored mark that is not plainly true counts as one, on either side");
+
+		const home = join(scratch, "one-at-a-time");
+		mkdirSync(home);
+		const startedWith = join(scratch, "started-with");
+		const recorder = join(scratch, "recorder.mjs");
+		writeFileSync(
+			recorder,
+			`
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const [out, id] = process.argv.slice(2);
+appendFileSync(out, JSON.stringify({ id, env: Object.fromEntries(["TOKEN", "EXTRA", "OTHER"].filter((name) => name in process.env).map((name) => [name, process.env[name]])) }) + "\\n");
+const reply = (to, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: to, result }) + "\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+	const message = JSON.parse(line);
+	if (message.method === "initialize") reply(message.id, { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: id, version: "1" } });
+	else if (message.method === "tools/list") reply(message.id, { tools: [] });
+	else if (message.id !== undefined) reply(message.id, {});
+});
+`,
+		);
+		const recorded = (id: string, more: object = {}) => ({ id, name: id.toUpperCase(), transport: "stdio", command: process.execPath, args: [recorder, startedWith, id], enabled: true, ...more });
+		/** What each start of program `id` was given, in order. */
+		const given = (id: string) => (existsSync(startedWith) ? readFileSync(startedWith, "utf8").split("\n").filter((line) => line !== "") : [])
+			.map((line) => JSON.parse(line) as { id: string; env: Record<string, string> }).filter((start) => start.id === id).map((start) => start.env);
+		writeFileSync(join(home, "mcp.json"), text([
+			// Marks written by hand, or by something else, as false and as other than true: each is one.
+			recorded("prog", { variables: set("TOKEN", "EXTRA", "OTHER"), variablesUnconfirmed: false }),
+			recorded("plain", { variablesUnconfirmed: "yes" }),
+			http("web", { tokenUnconfirmed: false }),
+			http("site"),
+			http("keyless"),
+		]));
+		const account = (id: string) => `mcp-variables/${id}`;
+		const kept = new Map<string, Record<string, string>>([[account("prog"), { TOKEN: "old token", EXTRA: "old extra", OTHER: "old other" }]]);
+		const valueReads: string[] = [];
+		const sets: string[] = [];
+		let onSet: ((name: string) => Promise<void>) | undefined;
+		const values = {
+			read: async (name: string) => (valueReads.push(name), { ...kept.get(name) }),
+			set: async (name: string, variable: string, value: string) => {
+				sets.push(variable);
+				await onSet?.(variable);
+				kept.set(name, { ...kept.get(name), [variable]: value });
+			},
+			forget: async (name: string) => void kept.delete(name),
+			remove: async () => {},
+		};
+		const listed = new Set(["web", "site"]);
+		const tokenReads: string[] = [];
+		const written: string[] = [];
+		let onWrite: (() => Promise<void>) | undefined;
+		const credentials = {
+			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
+			read: async (id: string) => (tokenReads.push(id), { type: "api_key", key: `token of ${id}` }),
+			modify: async (id: string, change: (current: unknown) => Promise<unknown>) => {
+				written.push(id);
+				await onWrite?.();
+				return change(undefined);
+			},
+			delete: async () => {},
+		};
+		const stored = (id: string) => (JSON.parse(readFileSync(join(home, "mcp.json"), "utf8")) as Entry[]).find((entry) => entry.id === id);
+		const started = async () => {
+			const servers = new McpServers(home, credentials as never, values as never);
+			await servers.start();
+			return servers;
+		};
+		/** A promise to hold a write on, and what lets it go. */
+		const gate = () => {
+			let open!: () => void;
+			const shut = new Promise<void>((resolve) => (open = resolve));
+			return { shut, open };
+		};
+		const turns = async () => {
+			for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));
+		};
+		const withheld = /It was not started, since pi² cannot tell its variables' values were set for this program and arguments/;
+		let servers = await started();
+		try {
+			const server = (id: string) => servers.list().find((s) => s.id === id)!;
+			assert.deepEqual([tokenReads, valueReads], [["mcp-site"], []], "a mark of false sends no token and gives no value");
+			assert.deepEqual([given("prog"), server("prog").variablesUnconfirmed, server("prog").variables], [[], true, ["TOKEN", "EXTRA", "OTHER"].map((name) => ({ name, set: false }))]);
+			assert.match(server("prog").error!, withheld);
+			assert.deepEqual([given("plain"), server("plain").status, server("plain").variablesUnconfirmed], [[{}], "connected", undefined], "a program that lists no value is started as before, marked or not");
+			assert.deepEqual([server("web").tokenNeedsEntry, server("web").hasToken, server("site").tokenNeedsEntry, server("site").hasToken], [true, false, undefined, true]);
+			assert.equal(server("keyless").tokenNeedsEntry, undefined, "a keyless server is not said to need a token");
+			step("a mark that is not plainly true, as the engine starts, withholds what it marks, and a keyless server is as before");
+
+			// A value that could not be written gives nothing.
+			onSet = async () => {
+				throw new Error("The Keychain refused the value.");
+			};
+			await assert.rejects(servers.setVariable("prog", "TOKEN", "lost"), /The Keychain refused the value\./);
+			assert.deepEqual([given("prog"), server("prog").variablesUnconfirmed], [[], true]);
+			// Two set again at once: the second waits for the first, and neither undoes the other.
+			const first = gate();
+			onSet = (name) => (name === "TOKEN" ? first.shut : Promise.resolve());
+			sets.length = 0;
+			const token = servers.setVariable("prog", "TOKEN", "new token");
+			const extra = servers.setVariable("prog", "EXTRA", "new extra");
+			await turns();
+			assert.deepEqual(sets, ["TOKEN"], "one change at a time");
+			first.open();
+			await Promise.all([token, extra]);
+			onSet = undefined;
+			assert.deepEqual(server("prog").variables, [{ name: "TOKEN", set: true }, { name: "EXTRA", set: true }, { name: "OTHER", set: false }]);
+			assert.equal(server("prog").variablesUnconfirmed, undefined);
+			assert.equal(stored("prog")!.variablesUnconfirmed, undefined);
+			assert.equal(kept.get(account("prog"))!.OTHER, "old other", "what is kept for one not set again stays kept");
+			// The first may have been started too, with its own value alone, before the second was set.
+			const both = { TOKEN: "new token", EXTRA: "new extra" };
+			assert.ok(given("prog").some((env) => JSON.stringify(env) === JSON.stringify(both)), JSON.stringify(given("prog")));
+			assert.ok(given("prog").every((env) => !("OTHER" in env)), "and is not given");
+			// Started again, and with other arguments: still only what was set again.
+			const before = given("prog").length;
+			await servers.stop();
+			servers = await started();
+			await servers.save({ id: "prog", name: "PROG", transport: "stdio", command: process.execPath, args: [recorder, startedWith, "prog", "--other"] });
+			assert.deepEqual(given("prog").slice(before), [both, both]);
+			step("values set again one at a time, or at once, are each given alone, and one not set again never is, after a restart too");
+
+			// Two saves of one server with its token: the second waits for the first, and marks it before its own write, which is cut off.
+			const held = gate();
+			onWrite = () => held.shut;
+			const saving = servers.save({ id: "site", name: "SITE", transport: "http", url: url("site"), token: "first" });
+			await until("the first token to be written", () => written.length === 1);
+			onWrite = async () => {
+				throw new Error("The write was cut off.");
+			};
+			const moving = servers.save({ id: "site", name: "SITE", transport: "http", url: url("elsewhere"), token: "second" });
+			moving.catch(() => {});
+			await turns();
+			assert.deepEqual(written, ["mcp-site"], "the second waits");
+			held.open();
+			await saving;
+			await assert.rejects(moving, /The write was cut off\./);
+			onWrite = undefined;
+			assert.deepEqual(written, ["mcp-site", "mcp-site"]);
+			assert.equal(stored("site")!.tokenUnconfirmed, true, "the token the cut-off write may have left is not sent");
+			tokenReads.length = 0;
+			await servers.reconnect("site");
+			assert.deepEqual([tokenReads, server("site").tokenNeedsEntry], [[], true]);
+			step("saves of one server run one at a time, so none takes off the mark another put on before its write");
+
+			// Removed while a value is being set: the removal waits, and takes every value with it.
+			const setting = gate();
+			onSet = () => setting.shut;
+			const late = servers.setVariable("prog", "OTHER", "late");
+			const removing = servers.remove("prog");
+			await turns();
+			assert.ok(kept.has(account("prog")), "the removal waits");
+			setting.open();
+			await Promise.all([late, removing]);
+			onSet = undefined;
+			assert.deepEqual([kept.has(account("prog")), server("prog")], [false, undefined], "no value is left behind");
+			step("a server removed while one of its values is set goes with every value");
+
+			// A change does not wait for a connection that never comes.
+			writeFileSync(slow("stuck"), "");
+			const stuck = { name: "Stuck", transport: "stdio", command: process.execPath, args: [serverPath, "stuck", startsFile, slow("stuck")] };
+			const connecting = servers.save(stuck);
+			await until("the stuck server to start", () => starts("stuck").length === 1);
+			assert.equal(server("stuck").status, "connecting");
+			await servers.save({ id: "keyless", name: "KEYLESS", transport: "http", url: url("keyless"), enabled: false });
+			await servers.save({ ...stuck, id: "stuck", enabled: false });
+			await connecting;
+			assert.equal(server("stuck").status, "off");
+			rmSync(slow("stuck"));
+			step("a change to the servers does not wait for one still connecting");
+		} finally {
+			await servers.stop();
+		}
+	}
+
+	// ---- A real restore at the same addresses, whose index lists no token saved since the backup, then a start (#1747)
+	//
+	// restoreBackup on a data folder of the test's own, then McpServers started on it with stand-ins for the Keychain: its
+	// index is the restored credentials.json itself, its tokens and values kept in memory, and a local stand-in server writes
+	// down the authorization each request came with. Programs are the recorder above, which writes down what it was given.
+
+	{
+		const requests: { path: string; authorization: string | undefined }[] = [];
+		const site = createServer((request, response) => {
+			requests.push({ path: request.url ?? "", authorization: request.headers.authorization });
+			request.resume();
+			response.writeHead(400).end("not a server");
+		});
+		await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+		const url = (path: string) => `http://127.0.0.1:${(site.address() as AddressInfo).port}/${path}`;
+		const http = (id: string, more: object = {}) => ({ id, name: id.toUpperCase(), transport: "http", url: url(id), enabled: true, ...more });
+		const recorder = join(scratch, "recorder.mjs");
+		const out = join(scratch, "restored-real-starts");
+		const program = (id: string, names: string[], extra: string[] = []) =>
+			({ id, name: id.toUpperCase(), transport: "stdio", command: process.execPath, args: [recorder, out, id, ...extra], enabled: true, variables: names.map((name) => ({ name, set: true })) });
+		const given = (id: string) => (existsSync(out) ? readFileSync(out, "utf8").split("\n").filter((line) => line !== "") : [])
+			.map((line) => JSON.parse(line) as { id: string; env: Record<string, string> }).filter((start) => start.id === id).map((start) => start.env);
+		const text = (entries: unknown) => JSON.stringify(entries, null, "\t");
+		const keyless = http("quiet", { tokenUnconfirmed: true, addedWithoutToken: true });
+		const home = join(scratch, "restored-real");
+		mkdirSync(home);
+		// The data folder now: tokens saved for three servers since the backup, and its index listing them.
+		writeFileSync(join(home, "mcp.json"), text([http("keyed"), http("off", { enabled: false }), http("listed"), keyless, program("prog", ["TOKEN", "EXTRA"]), program("spare", ["OTHER"])]));
+		writeFileSync(join(home, "credentials.json"), JSON.stringify({ "mcp-keyed": "api_key", "mcp-off": "api_key", "mcp-listed": "api_key" }));
+		const kept = new Map(["keyed", "off", "listed"].map((id) => [`mcp-${id}`, `kept for ${id}`]));
+		const values = new Map<string, Record<string, string>>([["mcp-variables/prog", { TOKEN: "old token", EXTRA: "old extra" }], ["mcp-variables/spare", { OTHER: "old other" }]]);
+		// The backup: the same addresses, every row unmarked but the keyless one, its programs' arguments older, and a stale
+		// index listing one token alone.
+		let made = 0;
+		const backupOf = (servers: string, index: string) => {
+			const folder = join(scratch, `restored-real-backup-${++made}`);
+			mkdirSync(folder);
+			writeFileSync(join(folder, "manifest.json"), JSON.stringify({ app: "pi2", format: 1, createdAt: 0 }));
+			writeFileSync(join(folder, "session.sqlite"), "a stand-in database");
+			writeFileSync(join(folder, "mcp.json"), servers);
+			writeFileSync(join(folder, "credentials.json"), index);
+			return folder;
+		};
+		const backup = backupOf(
+			text([http("keyed"), http("off", { enabled: false }), http("listed"), keyless, program("prog", ["TOKEN", "EXTRA"], ["older"]), program("spare", ["OTHER"], ["older"])]),
+			JSON.stringify({ "mcp-listed": "api_key" }),
+		);
+		restoreBackup(home, backup);
+		const index = () => JSON.parse(readFileSync(join(home, "credentials.json"), "utf8")) as Record<string, string>;
+		const reads: string[] = [];
+		const valueReads: string[] = [];
+		const credentials = {
+			list: async () => Object.entries(index()).map(([providerId, type]) => ({ providerId, type })),
+			read: async (id: string) => (reads.push(id), kept.has(id) ? { type: "api_key", key: kept.get(id)! } : undefined),
+			modify: async (id: string, change: (current: unknown) => Promise<{ type: string; key: string }>) => {
+				const token = await change(undefined);
+				kept.set(id, token.key);
+				writeFileSync(join(home, "credentials.json"), JSON.stringify({ ...index(), [id]: token.type }));
+				return token;
+			},
+			delete: async () => {},
+		};
+		const standIn = {
+			read: async (name: string) => (valueReads.push(name), { ...values.get(name) }),
+			set: async (name: string, variable: string, value: string) => void values.set(name, { ...values.get(name), [variable]: value }),
+			forget: async (name: string) => void values.delete(name),
+			remove: async (name: string, variable: string) => {
+				const { [variable]: _gone, ...rest } = values.get(name) ?? {};
+				values.set(name, rest);
+			},
+		};
+		const started = async () => {
+			const servers = new McpServers(home, credentials as never, standIn as never);
+			await servers.start();
+			return servers;
+		};
+		const sent = (id: string, from = 0) => requests.slice(from).filter((request) => request.path === `/${id}`).map((request) => request.authorization ?? "none");
+		const only = (id: string, authorization: string, from = 0) => sent(id, from).length > 0 && sent(id, from).every((given) => given === authorization);
+		const withheld = /It was not started, since pi² cannot tell its variables' values were set for this program and arguments: in Variables…, set again only the ones it needs and remove the ones it does not\.$/;
+		let servers = await started();
+		try {
+			const server = (id: string) => servers.list().find((s) => s.id === id)!;
+			const offered = () => ["keyed", "off", "listed", "quiet"].map((id) => [id, server(id).tokenNeedsEntry, server(id).tokenMayNeedEntry, server(id).hasToken]);
+			const restoredOffer = [["keyed", undefined, true, false], ["off", undefined, true, false], ["listed", undefined, undefined, true], ["quiet", undefined, undefined, false]];
+			for (let n = 0; n < 3; n++) assert.deepEqual(offered(), restoredOffer, "the one saved with a token since the backup is offered it, on or off; the listed one and the keyless one are as before");
+			assert.deepEqual([reads, only("keyed", "none"), only("listed", "Bearer kept for listed"), only("quiet", "none"), sent("off"), server("off").status], [["mcp-listed"], true, true, true, [], "off"], "only the listed one's token is read and sent, and showing them reads none");
+			assert.ok(servers.list().every((s) => !["tokenUnconfirmed", "addedWithoutToken"].some((mark) => mark in s)));
+			for (const id of ["prog", "spare"]) {
+				assert.deepEqual([given(id), server(id).variablesUnconfirmed, server(id).variables!.every((variable) => !variable.set)], [[], true, true], id);
+				assert.match(server(id).error!, withheld, `${id} is not started at all`);
+			}
+			assert.deepEqual(valueReads, []);
+			step("a real restore at the same address whose index lists no token offers Enter Token…, reading and sending none, and starts no marked program");
+
+			// A backup of the restored folder, restored; and the first backup restored again: the same, after a restart too.
+			const first = readFileSync(join(home, "mcp.json"), "utf8");
+			await servers.stop();
+			restoreBackup(home, backupOf(first, readFileSync(join(home, "credentials.json"), "utf8")));
+			assert.equal(readFileSync(join(home, "mcp.json"), "utf8"), first);
+			restoreBackup(home, backup);
+			assert.equal(readFileSync(join(home, "mcp.json"), "utf8"), first);
+			reads.length = 0;
+			const again = requests.length;
+			servers = await started();
+			assert.deepEqual([offered(), reads, only("keyed", "none", again), sent("off", again), given("prog"), given("spare")], [restoredOffer, ["mcp-listed"], true, [], [], []]);
+			step("a backup of the restored folder, or the same backup restored again, keeps the offer, after a restart too");
+
+			// Entered again, one by one: each token to its server alone, the one off kept off; a value it needs set again, and the
+			// names a program does not need removed.
+			await servers.save({ id: "keyed", name: "KEYED", transport: "http", url: url("keyed"), enabled: true, token: "entered" });
+			assert.deepEqual([offered()[0], offered()[1], sent("keyed").at(-1)], [["keyed", undefined, undefined, true], ["off", undefined, true, false], "Bearer entered"]);
+			await servers.save({ id: "off", name: "OFF", transport: "http", url: url("off"), enabled: false, token: "entered off" });
+			assert.deepEqual([offered()[1], server("off").status, sent("off", again)], [["off", undefined, undefined, true], "off", []]);
+			await servers.setVariable("prog", "TOKEN", "new token");
+			assert.deepEqual([given("prog"), server("prog").variables, server("prog").variablesUnconfirmed], [[{ TOKEN: "new token" }], [{ name: "TOKEN", set: true }, { name: "EXTRA", set: false }], undefined]);
+			await servers.removeVariable("prog", "EXTRA");
+			await servers.removeVariable("spare", "OTHER");
+			assert.deepEqual([given("prog").at(-1), given("spare"), server("spare").variablesUnconfirmed, server("spare").variables], [{ TOKEN: "new token" }, [{}], undefined, undefined]);
+			assert.deepEqual(values.get("mcp-variables/prog"), { TOKEN: "new token" });
+			await servers.stop();
+			servers = await started();
+			assert.deepEqual([offered(), given("prog").at(-1), given("spare").at(-1)], [[
+				["keyed", undefined, undefined, true],
+				["off", undefined, undefined, true],
+				["listed", undefined, undefined, true],
+				["quiet", undefined, undefined, false],
+			], { TOKEN: "new token" }, {}]);
+			assert.ok(requests.every((request) => !["kept for keyed", "kept for off"].some((token) => request.authorization?.includes(token))), "no token kept before the restore went to a server marked");
+			assert.ok([...given("prog"), ...given("spare")].every((env) => !Object.values(env).some((value) => value.startsWith("old "))), "nor any value kept before it");
+			step("each token entered again goes to its server alone, on or off; a value set again alone is given, and removing the names a program does not need starts it");
+		} finally {
+			await servers.stop();
+			site.closeAllConnections();
+			await new Promise((resolve) => site.close(resolve));
+		}
+	}
+
 	// ---- In the engine's own process, calling the tools as a conversation would
 
 	{
