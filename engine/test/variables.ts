@@ -16,7 +16,7 @@ import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { agents, setAgents } from "../src/indexes.ts";
 import { Agents, type AgentVariable } from "../src/state.ts";
-import { agentVariables, copyAgentValues, prepareVariableValues, refusal, VariableValues, type VariableObjects, variableRevisionsIn, variableRevisionsNow, variables, variablesAccount } from "../src/variables.ts";
+import { agentVariables, bindCopySource, copyAgentValues, forgetCopySources, prepareVariableValues, refusal, VariableValues, type VariableObjects, variableRevisionsIn, variableRevisionsNow, variables, variablesAccount } from "../src/variables.ts";
 
 // The lead's own item, as an engine since #1756 keeps it; `legacy` the item named by its id alone, as engines before kept.
 const lead = "lead", copy = "copy", leadOwner = "0f0e0d0c-0b0a-4908-8706-050403020100", account = `variables/owner/${leadOwner}`;
@@ -99,6 +99,9 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 	const prepare = (names: string[], id = lead) => prepareVariableValues(id, names);
 	const now = (names: string[], id = lead) => variableRevisionsNow(id, names);
 	return { home, restart, refresh, request, read, prepare, now, items, calls, objects, store, logs,
+		/** As carrying over queues a copy of `from`'s values (carryover.ts), in a commit of its own; `unbind`, as an engine before #1756 queued it. */
+		bind: (names: string[], to = copy, from = lead) => commit((tx) => bindCopySource(tx, from, to, names)),
+		unbind: (to = copy) => commit((tx) => forgetCopySources(tx, [to])),
 		/** As agents.delete's commit with `undefined`; else a new profile, as agents.save gives a new agent of that id. */
 		setProfile: async (id: string, variables: AgentVariable[] | undefined) => {
 			await commit(async (tx) => {
@@ -138,6 +141,7 @@ test("never-stamped set, remove and copy keep the stored bytes of each agent's o
 	await f.dup();
 	assert.equal(await f.profileBytes(copy), copyHead + '[{"name":"SECOND","set":false}]}');
 	assert.equal(await raw(copy), undefined);
+	await f.bind([B]);
 	await copyAgentValues(lead, copy, [B]);
 	assert.equal(await f.profileBytes(copy), copyHead + '[{"name":"SECOND","set":true}]}');
 	assert.equal(await raw(copy), '{"SECOND":"stand-in-second-secret"}', "the first copy gives the copy an item of its own");
@@ -159,6 +163,7 @@ for (const stamped of [false, true]) test(`__proto__ is an own value on ${stampe
 	assert.deepEqual(await agentVariables(1), { [name]: a });
 	await f.dup(); await f.refresh();
 	if (stamped) await f.prepare([name], copy);
+	await f.bind([name]);
 	await copyAgentValues(lead, copy, [name]);
 	assert.equal((await values().read((await f.accountOf(copy))!))[name], a);
 	if (!stamped) {
@@ -419,6 +424,7 @@ test("the reserved spelling is refused by the handler and a string marker never 
 	await f.refresh();
 	assert.deepEqual(await agentVariables(1), {});
 	await f.dup();
+	await f.bind([markerKey]);
 	await copyAgentValues(lead, copy, [markerKey]);
 	assert.equal(f.items.has(variablesAccount(copy)), false);
 	assert.match((await f.profileBytes(copy))!, /"variables":\[\{"name":"!pi2-variable-generation","set":false\}\]\}$/);
@@ -435,6 +441,7 @@ test("copy has its own marker, forget removes it, and MCP writes stay unchanged"
 	assert.ok(generation(copy));
 	assert.notEqual(generation(copy), generation(lead));
 	assert.equal((await f.prepare([A], copy))?.get(A)?.value, undefined);
+	await f.bind([A]);
 	await copyAgentValues(lead, copy, [A]); await f.refresh();
 	assert.deepEqual(Object.keys(f.items.get(copyAccount)!), [A, markerKey]);
 	assert.ok(generation(copy));
@@ -491,6 +498,7 @@ for (const kind of kinds) for (const variant of ["never stamped", "stamped", "de
 		await f.prepare([A]); // A first preparation may repair; the second is what a check launches with.
 		const launch = (await f.prepare([A]))?.get(A)?.value;
 		await f.dup(); await f.refresh();
+		await f.bind([A]);
 		await copyAgentValues(lead, copy, [A]);
 		const copied = f.items.get((await f.accountOf(copy)) ?? "")?.[A];
 		const kept = [...f.items.values()].some((item) => item[A] === newer);
@@ -517,6 +525,7 @@ test("a new agent of a deleted agent's id keeps an item of its own; what a faile
 	assert.deepEqual(await agentVariables(1), {});
 	assert.equal(await f.prepare([A]), undefined);
 	await f.dup(); await f.refresh();
+	await f.bind([A]);
 	await copyAgentValues(lead, copy, [A]);
 	assert.equal(f.items.has(variablesAccount(copy)), false);
 	await f.restart();
@@ -586,6 +595,7 @@ for (const [snapshot, make] of Object.entries(unproven)) test(`an item named by 
 	assert.deepEqual(await agentVariables(1), { [A]: replacement });
 	assert.equal((await f.prepare([A]))?.get(A)?.value, replacement);
 	await f.dup(); await f.refresh();
+	await f.bind([A, B]);
 	await copyAgentValues(lead, copy, [A, B]);
 	assert.deepEqual(f.items.get((await f.accountOf(copy))!), { [A]: replacement }, "a copy takes only what its source may be given");
 	await f.restart();
@@ -656,6 +666,7 @@ test("a copy cut off after its item is written leaves the source's values, and a
 		return (await f.accountOf(copy))!;
 	};
 	await f.dup(); await f.refresh();
+	await f.bind([A]);
 	const cut = await cutOff();
 	assert.equal(f.items.get(cut)?.[A], a);
 	await f.setProfile(copy, undefined); await f.forget(copy);
@@ -671,4 +682,104 @@ test("a copy cut off after its item is written leaves the source's values, and a
 	assert.deepEqual(f.items.get(again), { [A]: a });
 	assert.equal(agents[copy]!.variables![0]!.set, true);
 	assert.deepEqual(f.items.get(legacy), proven.item);
+});
+
+// #1756: a template's id is its name's slug, so the agent a copy carrying over made was made from can be deleted, and
+// another given its id, before the queue copies the values. The commit that queues the copy binds it to the agent it was
+// made from (`bindCopySource`): its identity, or the revisions its stamp proves of an item named by its id.
+const sources = ["own item", "proven item named by the id"] as const;
+const marks = () => agents[copy]!.variables!.map(({ set }) => set);
+
+for (const kind of sources) test(`a queued copy takes the values of the agent it was made from, again after a failed try (${kind})`, async (t) => {
+	const f = await older(t, kind);
+	await f.dup(); await f.refresh();
+	f.calls.length = 0;
+	await f.bind([A, B]);
+	assert.deepEqual(f.calls, [], "binding reads no item");
+	const write = f.objects.write;
+	f.objects.write = async (key) => { throw new Error(`stand-in refused ${key}`); };
+	try {
+		await assert.rejects(copyAgentValues(lead, copy, [A, B]), (error: Error) => /stand-in refused its Keychain item/.test(error.message) && !error.message.includes("variables/owner/"));
+	} finally { f.objects.write = write; }
+	await f.refresh();
+	assert.deepEqual(marks(), [false, false, false]);
+	assert.equal(await copyAgentValues(lead, copy, [A, B]), true, "an ordinary retry");
+	await f.refresh();
+	assert.deepEqual(marks(), [true, true, false]);
+	assert.deepEqual(f.items.get((await f.accountOf(copy))!), { [A]: a, [B]: b });
+	assert.equal(await f.accountOf(lead), kind === "own item" ? account : undefined);
+	const event = JSON.stringify(agentsEvent());
+	assert.ok(!event.includes(leadOwner) && f.owned().every((key) => !event.includes(key.slice("variables/owner/".length))), "no identity is sent");
+	// Another copy queued as an engine before #1756 queued it takes nothing, and changes nothing of this one.
+	await f.setProfile("other", [{ name: A, set: false }]);
+	assert.equal(await copyAgentValues(lead, "other", [A]), false);
+	assert.equal(await f.accountOf("other"), undefined);
+	await f.unbind(); // As the commit that takes it off the queue.
+	assert.equal(await copyAgentValues(lead, copy, [A, B]), false);
+	await f.refresh();
+	assert.deepEqual(marks(), [true, true, false]);
+});
+
+for (const kind of sources) for (const when of ["before its first try", "after a failed try", "across a restart"] as const) {
+	test(`a queued copy takes nothing once another agent is given its source's id (${kind}, ${when})`, async (t) => {
+		const f = await older(t, kind), newer = "stand-in-newer-agent-secret";
+		await f.dup(); await f.refresh();
+		await f.bind([A, B]);
+		if (when === "after a failed try") {
+			f.store.beforeWrite = async () => { throw new Error("stand-in refused the write"); };
+			try { await assert.rejects(copyAgentValues(lead, copy, [A, B]), /refused the write/); } finally { f.store.beforeWrite = async () => {}; }
+		}
+		await f.setProfile(lead, undefined); await f.forget(lead);
+		await f.setProfile(lead, [{ name: A, set: false }, { name: B, set: false }]);
+		await f.request("set", A, newer); await f.request("set", B, newer);
+		const theirs = (await f.accountOf(lead))!;
+		assert.ok(theirs && theirs !== account);
+		if (when === "across a restart") await f.restart();
+		const copyBefore = JSON.stringify(f.items.get((await f.accountOf(copy)) ?? ""));
+		f.calls.length = 0;
+		assert.equal(await copyAgentValues(lead, copy, [A, B]), false);
+		assert.deepEqual(f.calls, [], "nothing of either agent read, and nothing written");
+		await f.refresh();
+		assert.deepEqual(marks(), [false, false, false], "left for the person to set");
+		assert.equal(JSON.stringify(f.items.get((await f.accountOf(copy)) ?? "")), copyBefore);
+		assert.deepEqual(f.items.get(theirs), { [A]: newer, [B]: newer }, "the newer agent's values are kept");
+		assert.equal([...f.items.values()].filter((item) => item[A] === newer).length, 1, "and are nowhere else");
+		assert.equal(await copyAgentValues(lead, copy, [A, B]), false, "final: the same answer again");
+		assert.deepEqual(f.logs, []);
+	});
+}
+
+test("a copy queued with its source's proven revisions takes only the names whose revision is still that", async (t) => {
+	const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [B]: true, [U]: false });
+	const f = await fixture(t, profile, structuredClone(proven.item), { stamp: proven.stamp });
+	await f.dup(); await f.refresh();
+	await f.bind([A, B]);
+	await f.request("set", B, replacement); // Set again since: not the value queued.
+	assert.equal(await copyAgentValues(lead, copy, [A, B]), true);
+	await f.refresh();
+	assert.deepEqual(marks(), [true, false, false]);
+	assert.deepEqual(f.items.get((await f.accountOf(copy))!), { [A]: a });
+});
+
+test("a copy queued by an engine before #1756 takes nothing; its names are set by hand without unlocking another", async (t) => {
+	const f = await fixture(t);
+	await f.dup(); await f.refresh();
+	// Cut off once after the copy's own item was written: a value in its item, its name not set.
+	await f.bind([A]);
+	f.store.afterWrite = async () => { throw new Error("stand-in lost completion after storing the item"); };
+	try { await assert.rejects(copyAgentValues(lead, copy, [A]), /lost completion/); } finally { f.store.afterWrite = async () => {}; }
+	await f.unbind();
+	const mine = (await f.accountOf(copy))!;
+	assert.equal(f.items.get(mine)?.[A], a);
+	f.calls.length = 0;
+	assert.equal(await copyAgentValues(lead, copy, [A, B]), false);
+	assert.deepEqual(f.calls, [], "no item read");
+	await f.refresh();
+	assert.deepEqual(marks(), [false, false, false]);
+	await f.request("set", B, replacement, copy);
+	assert.deepEqual(marks(), [false, true, false], "only the name set again");
+	await f.prepare([A, B], copy); // A first preparation stamps the copy's item.
+	const prepared = await f.prepare([A, B], copy);
+	assert.deepEqual([prepared?.get(A)?.value, prepared?.get(B)?.value], [undefined, replacement]);
+	assert.deepEqual(f.items.get(account), { [A]: a, [B]: b }, "its source's values as they were");
 });

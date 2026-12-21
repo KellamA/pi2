@@ -96,6 +96,44 @@ const VariableOwners = defineDoc<{ agents: Record<string, string> }>({
 });
 const ownerAccount = (owner: string): string => `variables/owner/${owner}`;
 
+// What a copy carrying over queued (carryover.ts, `carry.secrets`) must still be copying from when its values are copied
+// (#1756). A template's id is the one its name makes, so the agent a copy was made from can be deleted, and another given
+// its id, before the queue runs. Recorded by the copy's id (a copy's own, never reused) in the commit that queues it: the
+// source's identity, or, for values in an item named by its id that its stamp proves, each name's revision then. Private
+// as the identities are: never sent, logged, reported or put in a profile. A copy queued without one (by an engine
+// before this) takes nothing: its names stay unset, for the person to set.
+type CopySource = { from: string; owner: string } | { from: string; revisions: Record<string, string> };
+const CopySources = defineDoc<{ copies: Record<string, CopySource> }>({
+	kind: "pi2.variableCopySources", scope: "session", version: 1, initial: () => ({ copies: {} }), checkpointWhen: () => true,
+});
+
+/**
+ * In the commit that queues a copy of `names` from agent `from` to agent `to`: what `copyAgentValues` checks `from` still
+ * is when it reads them. Reads no value and no Keychain item. A name the source cannot be shown to have a value for, by
+ * its identity or its stamp, is never copied.
+ */
+export async function bindCopySource(tx: Tx, from: string, to: string, names: readonly string[]): Promise<void> {
+	const owner = own((await tx.doc(VariableOwners)).agents, from);
+	let source: CopySource = { from, revisions: {} };
+	if (uuid(owner)) source = { from, owner };
+	else if (running?.hasRevisionDocument()) {
+		const list = own((await tx.doc(Agents)).agents, from)?.variables ?? [];
+		const stamp = own((await tx.doc(VariableRevisions)).agents, from);
+		if (uuid(stamp?.generation)) source = { from, revisions: Object.fromEntries(names.flatMap((name) => {
+			const entry = own(stamp?.names, name);
+			return entry?.set === true && uuid(entry.revision) && list.some((each) => each.name === name && each.set) ? [[name, entry.revision]] : [];
+		})) };
+	}
+	(await tx.doc(CopySources)).copies[to] = source;
+}
+
+/** In the commit that takes queued copies off the list, done or given up: what each was bound to goes with it. */
+export async function forgetCopySources(tx: Tx, copies: readonly string[]): Promise<void> {
+	if (copies.length === 0) return;
+	const doc = await tx.doc(CopySources);
+	for (const id of copies) if (Object.hasOwn(doc.copies, id)) delete doc.copies[id];
+}
+
 type Item = { values: Record<string, string>; generation: string | undefined };
 
 /**
@@ -254,7 +292,7 @@ let running:
 			values(agent: AgentProfile): Promise<Record<string, string>>;
 			meta(id: number): Meta | undefined;
 			agents(): Record<string, AgentProfile>;
-			copy(from: string, to: string, names: readonly string[]): Promise<void>;
+			copy(from: string, to: string, names: readonly string[]): Promise<boolean>;
 			prepare(agentId: string, names: readonly string[]): Promise<ReadonlyMap<string, SelectedValue> | undefined>;
 			revisionsNow(agentId: string, names: readonly string[]): ReadonlyMap<string, string> | undefined;
 			hasRevisionDocument(): boolean;
@@ -267,10 +305,19 @@ let running:
  * never overwritten and a variable they removed is not brought back; one `from` no longer has a value for is left. The
  * value goes into the Keychain before the profile says there is one, as `variables.set` does. Throws when the Keychain
  * cannot be read or written, having copied what it could.
+ *
+ * Only from the agent the copy was made from (#1756), as `bindCopySource` recorded it when the copy was queued, checked on
+ * the source's gate with the read of its values: false, with nothing read or copied, when none was recorded or `from` is
+ * not that agent now (deleted, and another given its id). That is final: the copy's names stay unset, for the person.
  */
-export async function copyAgentValues(from: string, to: string, names: readonly string[]): Promise<void> {
+export async function copyAgentValues(from: string, to: string, names: readonly string[]): Promise<boolean> {
 	if (running === undefined) throw new Error("The variables feature is not running");
-	return running.copy(from, to, names);
+	try {
+		return await running.copy(from, to, names);
+	} catch (error) {
+		// Its message is kept on the queue and shown: never with the name of an item, which holds an identity.
+		throw new Error((error instanceof Error ? error.message : String(error)).replace(/variables\/owner\/[0-9a-f-]+/g, "its Keychain item"));
+	}
 }
 
 /**
@@ -551,13 +598,30 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 			// the same id left there (its clean-up failed), which are no one's to copy (#1462).
 			// On the source's gate, so that where its values are is read with its profile; and only what it may be given.
 			const source = await gated(from, async () => {
-				const list = ((await stored(from))?.variables ?? []).filter((each) => each.set && names.includes(each.name));
+				// The agent the copy was made from, checked before anything of it is read, on the gate a deletion's clean-up takes.
+				const bound = own((await engine.harness().snapshot(CopySources, context()))?.copies, to);
+				if (bound === undefined || bound.from !== from) return undefined;
+				const owner = await ownerOf(from);
+				let list = ((await stored(from))?.variables ?? []).filter((each) => each.set && names.includes(each.name));
+				if ("owner" in bound) {
+					if (!uuid(bound.owner) || owner !== bound.owner) return undefined;
+				} else {
+					// An identity since is another agent's, or values set again: none of them is what was queued.
+					if (uuid(owner)) return undefined;
+					const stamp = await stampOf(from);
+					list = list.filter(({ name }) => {
+						const entry = own(stamp?.names, name), revision = own(bound.revisions, name);
+						return uuid(revision) && entry?.set === true && entry.revision === revision;
+					});
+				}
 				return usable(from, list);
 			});
+			if (source === undefined) return false;
 			for (const name of names) {
 				const value = own(source, name);
 				if (value !== undefined) await changeValue(to, name, value, true);
 			}
+			return true;
 		},
 	};
 
