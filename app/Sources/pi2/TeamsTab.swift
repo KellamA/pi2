@@ -36,6 +36,9 @@ struct TeamsTab: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
+            if let projectID = model.shownProject, let handoffs = project.handoffs {
+                TeamsHandOffs(handoffs, projectID: projectID, leads: rows)
+            }
             TeamLifecycle.allControls(model: model, project: project)
             TeamLoops.notices(model: model, project: project)
             LookOverViews.section(model: model, project: project)
@@ -51,6 +54,104 @@ struct TeamsTab: View {
         if list == "pi2:\(row.id)" { return "Kept by pi²" }
         if let owner = rows.first(where: { "pi2:\($0.id)" == list }) { return "\(owner.name) · kept by pi²" }
         return list
+    }
+}
+
+/// The bounded reading already on the board. A lead's report is not a listing of the work.
+private struct TeamsHandOffs: View {
+    private let rows: [Row]
+    private let omitted: Int
+
+    init(_ part: TeamEventRows<HandoffRow>, projectID: String, leads: [TeamOverview], now: Date = .now) {
+        var names = [projectID: TeamWords.orchestrator]
+        for lead in leads where lead.team.projectId == projectID { names[lead.id] = lead.name }
+        func listName(_ list: String) -> String {
+            if list.hasPrefix("gh:") { return String(list.dropFirst(3)) }
+            if list == "pi2:\(projectID)" { return "Project list" }
+            if list.hasPrefix("pi2:"), let owner = names[String(list.dropFirst(4))] { return owner }
+            return list
+        }
+        rows = part.rows.sorted { $0.createdAt > $1.createdAt }.compactMap { handoff in
+            guard handoff.projectId == projectID, handoff.state == "open" || handoff.state == "blocked",
+                  let from = names[handoff.from], let to = names[handoff.to] else { return nil }
+            let evidence = handoff.evidence?.map { Self.observation($0, now: now, list: listName($0.ref.list)) } ?? []
+            return Row(handoff: handoff, from: from, to: to, evidence: evidence)
+        }
+        // The bounded part includes recent closures, so this is not an open hand-off count.
+        omitted = part.omitted
+    }
+
+    var body: some View {
+        if !rows.isEmpty || omitted > 0 {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Hand-offs open").font(.headline).accessibilityAddTraits(.isHeader)
+                ForEach(rows) { row in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: row.heading).fontWeight(.semibold)
+                        if !row.handoff.title.isEmpty {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("in \(row.from)'s words").font(.caption).foregroundStyle(Theme.tx2)
+                                Text(verbatim: "“\(row.handoff.title)”").italic()
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                        Text("open \(Text(Self.date(row.handoff.createdAt), style: .relative))").foregroundStyle(Theme.tx2)
+                        if row.handoff.state == "blocked" { Text("blocked").foregroundStyle(Theme.warn) }
+                        if let report = row.report { Text(verbatim: report) }
+                        let earlier = row.handoff.earlierMessages
+                        if earlier == 1 { Text("1 earlier message").foregroundStyle(Theme.tx2) }
+                        if earlier > 1 { Text("\(earlier) earlier messages").foregroundStyle(Theme.tx2) }
+                        ForEach(row.evidence.indices, id: \.self) { index in
+                            Text(verbatim: row.evidence[index]).foregroundStyle(Theme.tx2)
+                        }
+                    }
+                }
+                if omitted > 0 { Text("and \(omitted) more").foregroundStyle(Theme.tx2) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+        }
+    }
+
+    private struct Row: Identifiable {
+        let handoff: HandoffRow
+        let from, to: String
+        let evidence: [String]
+        var id: String { handoff.id }
+        var heading: String { "\(id) · \(from) → \(to)" }
+
+        var report: String? {
+            if let last = handoff.messages.last(where: { $0.kind == "report" }) {
+                return last.outcome.map { "\(to) reports \($0) at \(TeamsHandOffs.time(last.at))" }
+            }
+            // With an incomplete thread, absence of a report in this window proves nothing about the rest.
+            return handoff.earlierMessages == 0 ? "no report yet" : nil
+        }
+    }
+
+    private static func observation(_ seen: HandOffEvidence, now: Date, list: String) -> String {
+        guard ["open", "in_progress", "waiting", "blocked", "done", "dropped"].contains(seen.state) else {
+            return "pi² has no verified listing for this item."
+        }
+        guard let at = seen.at, now.timeIntervalSince(date(at)) <= 24 * 60 * 60 else {
+            return "pi² saw this when it was last listed"
+        }
+        let state = seen.state.replacingOccurrences(of: "_", with: " ")
+        let pulls = seen.pulls.map { pull in
+            let merge = pull.merged.map { $0 ? "merged" : "not merged" } ?? "merge unknown"
+            let checks = ["passed", "failed", "pending"].contains(pull.checks) ? pull.checks : "unknown"
+            return "PR #\(pull.number) \(merge); checks \(checks)"
+        }
+        return (["pi² saw at \(time(at)): \(list) #\(seen.ref.number) \(state)"] + pulls).joined(separator: "; ")
+    }
+
+    nonisolated private static func date(_ milliseconds: Double) -> Date {
+        Date(timeIntervalSince1970: milliseconds / 1000)
+    }
+
+    nonisolated private static func time(_ milliseconds: Double) -> String {
+        date(milliseconds).formatted(.dateTime.hour().minute())
     }
 }
 
