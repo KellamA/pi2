@@ -81,7 +81,7 @@ func checkEndpointEditor() {
     let readings: [(String, EndpointContextWindow.Reading)] = [
         ("", .blank), ("   ", .blank), (",", .blank),
         ("1", .tokens(1)), ("0032768", .tokens(32_768)), ("131 072", .tokens(131_072)), ("1_000_000", .tokens(1_000_000)),
-        ("9007199254740991", .tokens(9_007_199_254_740_991)),
+        ("9007199254740991", .tokens(9_007_199_254_740_991)), ("131\u{A0}072", .tokens(131_072)), ("\u{3000}", .blank),
     ]
     for (typed, reading) in readings where EndpointContextWindow.read(typed) != reading {
         fail("endpoint editor: \"\(typed)\" was read as \(EndpointContextWindow.read(typed)), not \(reading)")
@@ -91,6 +91,10 @@ func checkEndpointEditor() {
         ("9007199254740992", "at most"), ("99999999999999999999999999999", "at most"),
         ("-5", "whole number"), ("+5", "whole number"), ("32k", "whole number"), ("1.5", "whole number"),
         ("32.768", "whole number"), ("1e6", "whole number"), ("١٢٨", "whole number"), ("abc", "whole number"),
+        // A digit with a combining mark on it is one character that sorts among the digits: it is not one, and is not
+        // too large either. A mark on a space or a comma is no grouping.
+        ("1\u{301}", "whole number"), ("32768\u{301}", "whole number"), ("5\u{20E3}", "whole number"),
+        ("1 \u{301}2", "whole number"), ("1,\u{301}000", "whole number"), ("\u{301}", "whole number"),
     ]
     for (typed, why) in refused {
         guard case .invalid(let said) = EndpointContextWindow.read(typed), said.contains(why) else {
@@ -119,6 +123,18 @@ private func checkEndpointEditorChoices(_ saved: EndpointConfig) {
     let opened = saved.models.map(\.id)
     var choices = EndpointModelChoices(saved: opened)
     func on(_ address: String) -> [String] { choices.on(at: address, savedAt: home) }
+    func json(_ model: EndpointModel) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: model.payload, options: [.sortedKeys]) else {
+            fail("endpoint editor: the payload of \(model.id) is not JSON")
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+    func save(_ ids: [String], from models: [EndpointModel], _ edits: [String: EndpointModelEdit]) -> [EndpointModel] {
+        switch EndpointModelEdit.models(ids, saved: models, edits: edits) {
+        case .success(let models): return models
+        case .failure(let problem): fail("endpoint editor: \(problem.message)")
+        }
+    }
     guard choices.listed == opened, on(home) == opened, on(other) == opened else {
         fail("endpoint editor: an endpoint opened with \(opened) lists \(choices.listed), on \(on(home)) and \(on(other))")
     }
@@ -172,6 +188,44 @@ private func checkEndpointEditorChoices(_ saved: EndpointConfig) {
           adding.listed == ["kept-off", "a", "b", "c"] else {
         fail("endpoint editor: a second list gave \(adding.listed), on \(adding.on(at: home, savedAt: nil))")
     }
+    // A fetched list is read as typed IDs are: white space around an ID is cut, an ID of nothing but white space is left
+    // out, and an ID given twice, however it is spaced, is listed once. With nothing on, each is switched on once.
+    var spaced = EndpointModelChoices()
+    guard spaced.fetched([" ", "", "\n\t", "\u{FEFF}\u{3000}"], askedAt: home, at: home, savedAt: nil),
+          spaced.listed.isEmpty, spaced.on(at: home, savedAt: nil).isEmpty else {
+        fail("endpoint editor: a list of blank IDs gave \(spaced.listed), on \(spaced.on(at: home, savedAt: nil))")
+    }
+    guard spaced.fetched(["a", " a\n", "\u{FEFF}b\u{3000}", "b", "\r\na", "\u{85}c"], askedAt: home, at: home, savedAt: nil),
+          spaced.listed == ["a", "b", "\u{85}c"], spaced.on(at: home, savedAt: nil) == ["a", "b", "\u{85}c"] else {
+        fail("endpoint editor: a list with spaced and repeated IDs gave \(spaced.listed), on \(spaced.on(at: home, savedAt: nil))")
+    }
+    // A model the person switched off stays off when the list gives its ID with white space, and is not listed again; one
+    // added by hand with its settings, then switched off, keeps them when switched on again after the fetch.
+    var typedFirst = EndpointModelChoices()
+    let typedEdits = ["kept-off": EndpointModelEdit(contextWindow: "4096", vision: true)]
+    typedFirst.add(typed: " kept-off\n")
+    typedFirst.set("kept-off", on: false)
+    guard typedFirst.fetched([" kept-off\r\n", "\u{FEFF}kept-off", "y "], askedAt: home, at: home, savedAt: nil),
+          typedFirst.listed == ["kept-off", "y"], typedFirst.on(at: home, savedAt: nil) == ["y"] else {
+        fail("endpoint editor: a spaced ID switched on a model switched off: \(typedFirst.listed), on \(typedFirst.on(at: home, savedAt: nil))")
+    }
+    typedFirst.set("kept-off", on: true)
+    guard save(typedFirst.on(at: home, savedAt: nil), from: [], typedEdits).map(json) == [#"{"contextWindow":4096,"id":"kept-off","vision":true}"#, #"{"id":"y"}"#] else {
+        fail("endpoint editor: a model added by hand lost its settings through a fetch")
+    }
+    // An endpoint's saved models, fetched again with white space, are the same rows: nothing new is listed or switched,
+    // and each is saved with what it was saved with and the person's edits.
+    var again = EndpointModelChoices(saved: opened)
+    again.set("plain", on: false)
+    guard again.fetched(["\tsaid\n", " found", "plain ", "said", " "], askedAt: home, at: "\(home)/", savedAt: home),
+          again.listed == opened, again.on(at: home, savedAt: home) == ["said", "found"] else {
+        fail("endpoint editor: saved models fetched with white space gave \(again.listed), on \(again.on(at: home, savedAt: home))")
+    }
+    guard save(again.on(at: home, savedAt: home), from: saved.models, ["said": EndpointModelEdit(vision: true)]).map(json) == [
+        #"{"contextWindow":32768,"id":"said","reasoning":false,"vision":true}"#,
+        #"{"contextWindow":65536,"id":"found","name":"Found Model","reasoning":true,"vision":true}"#,
+    ] else { fail("endpoint editor: saved models fetched with white space lost their settings") }
+
     // The previous server's list never reaches an endpoint being edited at another address either.
     choices = EndpointModelChoices(saved: opened)
     guard !choices.fetched(["elsewhere"], askedAt: home, at: other, savedAt: home), choices.listed == opened else {

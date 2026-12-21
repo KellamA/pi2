@@ -1534,12 +1534,19 @@ public struct EndpointModelChoices: Equatable, Sendable {
     /// The server's list, asked of `asked`, arrived while the editor's address is `address`. It is the list of that
     /// address alone, so it is dropped if the address was changed meanwhile, and taken if it was put back. When no model
     /// is on, those the person has not said otherwise of are switched on. Says whether it was taken.
+    ///
+    /// The engine passes the server's IDs on as they came (`endpoints.probe`), and trims each as it saves it, so each is
+    /// read here as a typed one is: cut, left out when nothing is left, and listed once. A switch or setting kept under
+    /// the saved or typed ID is then that model's, and a list giving one ID twice, or with white space, never lists a
+    /// model the save would refuse as listed twice or drop.
     @discardableResult
     public mutating func fetched(_ ids: [String], askedAt asked: String, at address: String, savedAt savedAddress: String?) -> Bool {
         guard EndpointAddress.same(asked, address) else { return false }
         let noneOn = on(at: address, savedAt: savedAddress).isEmpty
-        for id in ids where !listed.contains(id) { listed.append(id) }
-        if noneOn { for id in ids where said[id] == nil { said[id] = true } }
+        var models: [String] = []
+        for id in ids.compactMap(Self.modelID) where !models.contains(id) { models.append(id) }
+        for id in models where !listed.contains(id) { listed.append(id) }
+        if noneOn { for id in models where said[id] == nil { said[id] = true } }
         return true
     }
 
@@ -1605,13 +1612,18 @@ public enum EndpointContextWindow {
     }
 
     /// Reads what was typed. Commas, spaces and underscores between digits are taken as grouping, as in 131,072.
+    /// Read by Unicode scalar, not by character: a digit with a combining mark on it ("1\u{301}") is a character that
+    /// sorts between "0" and "9" without being a digit, and a space with one on it is not grouping.
     public static func read(_ text: String) -> Reading {
-        let digits = String(text.filter { !$0.isWhitespace && $0 != "," && $0 != "_" })
+        var digits = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars where !scalar.properties.isWhitespace && scalar != "," && scalar != "_" {
+            digits.append(scalar)
+        }
         if digits.isEmpty { return .blank }
         guard digits.allSatisfy({ ("0"..."9").contains($0) }) else {
             return .invalid("the context window is a whole number of tokens, such as 32768, or blank for the default.")
         }
-        guard let tokens = Int(digits), tokens <= range.upperBound else {
+        guard let tokens = Int(String(digits)), tokens <= range.upperBound else {
             return .invalid("the context window can be at most 9,007,199,254,740,991 tokens.")
         }
         guard tokens >= range.lowerBound else { return .invalid("the context window must be at least 1 token.") }

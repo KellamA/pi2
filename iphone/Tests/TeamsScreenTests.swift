@@ -71,11 +71,12 @@ struct TeamsScreenTests {
     static let activity = #"{"event":"activity","runs":[{"conversationId":21,"rootConversationId":21,"title":"","status":"working","since":1},{"conversationId":40,"rootConversationId":40,"title":"","status":"waiting","since":2},{"conversationId":51,"rootConversationId":21,"title":"","status":"working","since":3}]}"#
     static let needs = #"{"event":"needs","items":[{"id":"n1","kind":"question","conversationId":21,"rootConversationId":21,"title":"","rootTitle":"","blocking":false,"createdAt":1},{"id":"n2","kind":"decision","conversationId":21,"rootConversationId":21,"title":"","rootTitle":"","blocking":false,"createdAt":2},{"id":"n3","kind":"question","conversationId":40,"rootConversationId":40,"title":"","rootTitle":"","blocking":false,"createdAt":3},{"id":"n4","kind":"question","conversationId":51,"rootConversationId":21,"title":"","rootTitle":"","blocking":true,"createdAt":4}]}"#
 
-    /// A session on the stand-in Mac, connected at home, once `lines` have been taken in.
+    /// A session on the stand-in Mac, connected at home as `PhoneLink` connects the Mac's channel (live), once `lines`
+    /// have been taken in.
     static func session(_ lines: String...) async throws -> (AppSession, TeamsWire) {
         let wire = TeamsWire()
         let session = AppSession()
-        session.start(wire, as: .connected(.home))
+        session.start(wire, as: .connected(.home), live: true)
         #expect(await Wait.until { session.engine.status == .connected })
         for line in lines { wire.play(line) }
         return (session, wire)
@@ -1156,13 +1157,46 @@ struct TeamsScreenTests {
         let expected = [
             "pi² saw at \(time(dayAgo)): Project list #7 done",
             "pi² saw at \(time(fresh)): Web platform #7 in progress",
-            // The Mac's age check has only an upper bound; keep the supplied time even if the phone's clock is behind.
-            "pi² saw at \(time(ahead)): Web platform #8 waiting",
+            // A time ahead of this clock proves no fresh listing, on the Mac as here.
+            "pi² saw this when it was last listed",
             "pi² saw this when it was last listed",
         ]
         #expect(row.evidence == expected)
         session.connection = .outOfReach(lastSeen: nil)
         #expect(Self.handoffReading(session, now: now)?.rows.first?.evidence == expected)
+        #expect(wire.sent("teams.list").isEmpty)
+    }
+
+    @Test func anAgentsOwnNameHeadsARowButNeverNamesAListPiSaw() async throws {
+        let now = Date(timeIntervalSince1970: 90_000)
+        let refs: [[String: Any]] = [["list": "pi2:\(Self.ids[0])", "number": 7], ["list": "pi2:\(Self.ids[3])", "number": 8]]
+        var handoff = Self.handoff("h11", at: 2000)
+        handoff["refs"] = refs
+        handoff["evidence"] = [
+            ["ref": refs[0], "state": "open", "pulls": [], "at": 89_940_000],
+            ["ref": refs[1], "state": "done", "pulls": [], "at": 90_000_000],
+        ] as [[String: Any]]
+        // Web's lead agent calls itself what pi² calls the project's own list; Web has no confirmed name.
+        let spoof = Self.line(["event": "agents", "agents": [
+            ["id": "web", "name": "Project list", "color": "blue", "description": "", "instructions": "", "access": "ask",
+             "delegates": [String](), "createdAt": 1, "projectId": "p1"],
+        ]])
+        let (session, wire) = try await Self.session(Self.projectEvent(9), spoof, Self.handoffEvent([handoff], omitted: 0))
+        let named = try #require(Self.handoffReading(session, now: now)?.rows.first)
+        let at = Date(timeIntervalSince1970: 89_940).formatted(.dateTime.hour().minute())
+        let seenNow = now.formatted(.dateTime.hour().minute())
+        let expected = ["pi² saw at \(at): \(Self.ids[0]) #7 open", "pi² saw at \(seenNow): API #8 done"]
+        #expect(named.heading == "h11 · Orchestrator → Project list", "the heading's fallback is unchanged")
+        #expect(named.evidence == ["pi² saw at \(at): \(Self.ids[0]) #7 open", "pi² saw at \(seenNow): pi2:\(Self.ids[3]) #8 done"],
+                "a lead not on the board keeps the sent ref")
+
+        wire.play(Self.handoffEvent([handoff], omitted: 0, tree: Self.event { index, row in
+            if index == 3 { row["confirmedName"] = "API" }
+        }))
+        wire.play(Self.line(["event": "agents", "agents": [[String: Any]]()]))
+        let unnamed = try #require(Self.handoffReading(session, now: now)?.rows.first)
+        #expect(unnamed.heading == "h11 · Orchestrator → t-b53162")
+        #expect(unnamed.evidence == expected, "a confirmed name, else the id; never a profile name")
         #expect(wire.sent("teams.list").isEmpty)
     }
 
@@ -1371,7 +1405,7 @@ struct TeamsScreenTests {
             #expect(old.ask == (leads.isEmpty ? nil : .turnOff(leads: 1)))
 
             let replacement = TeamsWire()
-            session.start(replacement, as: .connected(.home))
+            session.start(replacement, as: .connected(.home), live: true)
             // EngineKit announces its open conversations on connection; the preview must add nothing to that.
             #expect(await Wait.until { replacement.sent("conversations.shown").count == 1 })
             replacement.play(event)
@@ -1383,6 +1417,89 @@ struct TeamsScreenTests {
             replacement.play(event) // An identical frame does not change the committed reading.
             await control.send(fresh)
             #expect(replacement.requests.map(\.method) == ["conversations.shown", "teams.setPreview"])
+        }
+    }
+
+    /// #1405: a new tap on a replacement connection is offered only once that connection, ready and live, has sent its own
+    /// `teams` event. Until then the switch shows the reading kept from before, a line played before ready or on a
+    /// transport that is not live among them, and offers nothing, though the channel's own gates already pass.
+    @Test func aNewTapOnAReplacementWaitsForThatConnectionsOwnTeamsEvent() async throws {
+        for leads in [[0], []] {
+            let event = Self.event(teams: leads)
+            let (session, original) = try await Self.session(event)
+            let control = TeamsPreviewSwitch(session: session)
+            // Positive control: on the first connection, once its own event came, a tap is offered.
+            #expect(control.available && control.offer(false) != nil)
+
+            // A transport not connected as live (the kept copy's, the demo's, a replay's, a stand-in's) never gives one.
+            let notLive = TeamsWire()
+            session.start(notLive, as: .connected(.home))
+            #expect(await Wait.until { notLive.sent("conversations.shown").count == 1 })
+            notLive.play(event)
+            #expect(ConversationMenuRequests.channel(in: session) === notLive && TeamsShown.reachesTheMac(session))
+            #expect(control.shown && control.isOn && !control.reachable && !control.available && control.offer(false) == nil)
+
+            let replacement = TeamsWire()
+            session.start(replacement, as: .connected(.home), live: true)
+            replacement.play(event) // Before ready: no connection's own line.
+            #expect(await Wait.until { replacement.sent("conversations.shown").count == 1 })
+            // The channel's gates alone would pass, and the switch shows the kept reading.
+            #expect(ConversationMenuRequests.channel(in: session) === replacement && TeamsShown.reachesTheMac(session))
+            #expect(session.engine.teams != nil && session.engine.teamsThisConnection == nil)
+            #expect(control.shown && control.isOn && !control.widens)
+            #expect(!control.reachable && !control.available && control.offer(false) == nil)
+
+            // Positive control: its own event, ready and live, and the same tap is offered and sent there alone.
+            replacement.play(event)
+            let fresh = try #require(control.offer(false))
+            #expect(fresh.ask == (leads.isEmpty ? nil : .turnOff(leads: 1)))
+            #expect(control.reachable && control.available)
+            await control.send(fresh)
+            #expect(original.sent("teams.setPreview").isEmpty && notLive.sent("teams.setPreview").isEmpty)
+            #expect(replacement.requests.map(\.method) == ["conversations.shown", "teams.setPreview"])
+
+            // A Release build offers nothing, on fresh evidence too.
+            replacement.play(Self.event(teams: leads))
+            #expect(TeamsPreviewSwitch(session: session, development: false).offer(false) == nil)
+        }
+    }
+
+    /// #1405: a pending tap, with a confirmation or without, ends when this connection's `teams` stops reading (a
+    /// malformed `teams` event, or a line that is no envelope at all), even if the same valid event comes again before it
+    /// is spent; the switch then shows the kept reading and offers nothing until the event reads again. A malformed event
+    /// of another kind is no `teams` line, and leaves both as they were.
+    @Test func aPendingOfferEndsWhenThisConnectionsTeamsStopsReading() async throws {
+        let unreadable = [#"{"event":"teams","preview":"yes","projects":{}}"#, #"{"event":"teams","#, "not a line of the engine"]
+        for leads in [[0], []] {
+            let event = Self.event(teams: leads)
+            for line in unreadable {
+                let (session, wire) = try await Self.session(event)
+                let control = TeamsPreviewSwitch(session: session)
+                let pending = try #require(control.offer(false))
+                #expect(pending.ask == (leads.isEmpty ? nil : .turnOff(leads: 1)))
+                wire.play(line)
+                #expect(session.engine.teams != nil && session.engine.teamsThisConnection == nil)
+                #expect(control.shown && control.isOn && !control.available && control.offer(false) == nil)
+                wire.play(event) // The same valid value again.
+                #expect(session.engine.teamsThisConnection != nil && session.engine.teamsThisConnection == session.engine.teams)
+                await control.send(pending)
+                #expect(wire.sent("teams.setPreview").isEmpty, "pending across an unreadable line: \(line)")
+
+                // Positive control: a new tap on the event as it reads again is sent, once.
+                let again = try #require(control.offer(false))
+                await control.send(again)
+                #expect(wire.sent("teams.setPreview").count == 1)
+            }
+
+            // Control: a malformed event of another kind the client knows leaves this connection's reading and the tap.
+            let (session, wire) = try await Self.session(event)
+            let control = TeamsPreviewSwitch(session: session)
+            let pending = try #require(control.offer(false))
+            let reading = session.engine.teamsThisConnection
+            wire.play(#"{"event":"wakes","items":"none"}"#)
+            #expect(reading != nil && session.engine.teamsThisConnection == reading && control.available)
+            await control.send(pending)
+            #expect(wire.sent("teams.setPreview").count == 1, "a malformed wakes event is not a teams line")
         }
     }
 
