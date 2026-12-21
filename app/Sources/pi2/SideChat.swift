@@ -236,6 +236,9 @@ struct SideChatPane: View {
             if let gone = state?.sideChatModel?.gone {
                 // The model the next question runs on, not the one an answer being written runs on.
                 goneLine(gone, using: state?.sideChatModel?.next?.ref)
+            } else if let held = LocalModelGone.heldBySideChat(state?.sideChatModel, in: engine.allModels) {
+                // Still named as next before the engine's first check of what is offered, as the phone says it (#1736).
+                goneLine(held, using: nil)
             }
             Group {
                 if let conversation {

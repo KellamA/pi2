@@ -42,11 +42,15 @@ public enum LocalModelGone {
         isGone(using, in: models) ? using : nil
     }
 
-    /// The side chat's model the engine held, trying no other in its place (`from` "none" with it `gone`): one that ran
-    /// on this Mac. Nil for any other side chat, whose words say what to sign in to or choose as before.
+    /// The side chat's model the engine holds, trying no other in its place: one that ran on this Mac and the Mac's list
+    /// does not have. Either `gone` with `from` "none", or `next` itself, which the engine still names before its first
+    /// check of what is offered (after a restart, while it counts every model as offered) and holds once it has checked.
+    /// Nil for any other side chat, whose words say what to sign in to or choose as before, and for a list not sent yet.
     public static func heldBySideChat(_ source: SideChatModelSource?, in models: [ModelInfo]) -> ModelRef? {
-        guard let source, source.from == "none", let gone = source.gone, isGone(gone, in: models) else { return nil }
-        return gone
+        guard let source else { return nil }
+        let held = source.from == "none" ? source.gone : source.next?.ref
+        guard let held, isGone(held, in: models) else { return nil }
+        return held
     }
 
     /// What is said beside the choice: that an earlier pi² ran the model and pi² runs none now, that nothing takes its

@@ -44,7 +44,11 @@ struct SideChatReading {
         case nil: ""
         }
         modelHelp = ["The model for this project’s side chats, from the next question.", origin].filter { !$0.isEmpty }.joined(separator: " ")
-        if let gone = choice?.gone {
+        if let held = LocalModelGone.heldBySideChat(choice, in: models) {
+            // Held, no later choice tried in its place (#1736), whether the Mac has said so or still names it as next
+            // before its first check of what is offered: no sign-in brings it back.
+            goneLine = LocalModelGone.words(held, .sideChat, onPhone: true)
+        } else if let gone = choice?.gone {
             let chosen = name(gone)
             if let next {
                 goneLine = "\(chosen) is not offered now: its provider is signed out or the model was removed. The next question is answered on \(name(next.ref)) instead; choose another model below, or connect it in Settings on your Mac."

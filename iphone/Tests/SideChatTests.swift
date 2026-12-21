@@ -83,6 +83,16 @@ struct SideChatTests {
         // An older Mac that passed it by says what it answers on instead, as before.
         let passedState = try decoded(ConversationState.self, state(["sideChatModel": ["from": "last", "gone": local, "next": next] as [String: Any]]))
         #expect(SideChatReading(id: id, state: passedState, archived: [], models: models).goneLine?.contains("Next model instead") == true)
+        // Before the Mac's first check of what is offered, after a restart, it still names that model as next: held all
+        // the same once asked, so said as held, as the Mac's menu says it; nothing said from a list not sent yet.
+        let localNext = ["provider": "local", "modelId": "qwen3-8b", "thinkingLevel": NSNull()] as [String: Any]
+        let uncheckedState = try decoded(ConversationState.self, state(["sideChatModel": ["from": "project", "gone": NSNull(), "next": localNext] as [String: Any]]))
+        let unchecked = SideChatReading(id: id, state: uncheckedState, archived: [], models: models)
+        #expect(unchecked.goneLine == held.goneLine && unchecked.source == SideChatReading.Source.project)
+        #expect(unchecked.modelHelp == "The model for this project’s side chats, from the next question. It is the one picked for this project’s side chats.")
+        #expect(SideChatReading(id: id, state: uncheckedState, archived: [], models: []).goneLine == nil)
+        let otherNext = try decoded(ConversationState.self, state(["sideChatModel": ["from": "project", "gone": NSNull(), "next": ["provider": "anthropic", "modelId": "qwen3-8b"]] as [String: Any]]))
+        #expect(SideChatReading(id: id, state: otherNext, archived: [], models: models).goneLine == nil)
         let away = try decoded(ConversationState.self, state(["archived": true]))
         #expect(SideChatReading(id: id, state: away, archived: [], models: models).putAway)
         let row = try decoded(ArchivedConversation.self, ["id": id, "title": "Side chat", "archivedAt": 0, "subChats": 0, "sideChat": ["projectId": "p-1"]])

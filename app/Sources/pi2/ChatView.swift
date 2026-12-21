@@ -672,7 +672,8 @@ struct ModelMenu: View {
     var noneOffered = false
     /// A side chat's: the menus show `next` alone, and nothing chosen when it is nil, never the running answer's model.
     var nextOnly = false
-    /// A side chat's model that an earlier pi² ran on this Mac, held with no other tried (#1736): no sign-in brings it back.
+    /// A side chat's model that an earlier pi² ran on this Mac, held with no other tried (#1736), whether the engine has
+    /// said so or still names it as next before its first check: no sign-in brings it back, and a side chat has no Continue.
     var held: ModelRef? = nil
 
     /// The model and thinking level the menus show and change.
@@ -685,7 +686,7 @@ struct ModelMenu: View {
     }
 
     private var menuHelp: String {
-        if noneOffered, let held { return LocalModelGone.words(held, .sideChat) }
+        if let held { return LocalModelGone.words(held, .sideChat) }
         // Held for another reason, a list not sent yet, or nothing offered: said neutrally, as the phone does (#1736).
         if noneOffered { return help ?? LocalModelGone.sideChatNoneOrigin }
         // A model that ran on this Mac is held, not passed by (#1736): connecting a provider brings it back no more.

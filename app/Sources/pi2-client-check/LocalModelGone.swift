@@ -74,6 +74,16 @@ func checkLocalModelGone() {
           LocalModelGone.heldBySideChat(none, in: []) == nil, LocalModelGone.heldBySideChat(nil, in: models) == nil else {
         fail("local model gone: the side chat's held model is not told apart from a model of another provider, an older engine's fallback or a list not sent")
     }
+    // Before the engine's first check of what is offered, after a restart, it still names such a model as next: held once
+    // asked, so both apps say the side chat's words (no Continue), never from a list not sent, a listed or another model.
+    let unchecked = source(#"{"from":"project","gone":null,"next":{"provider":"local","modelId":"qwen3-8b","thinkingLevel":null}}"#)
+    guard LocalModelGone.heldBySideChat(unchecked, in: models) == gone,
+          LocalModelGone.heldBySideChat(source(#"{"from":"last","gone":null,"next":{"provider":"local","modelId":"qwen3-8b","thinkingLevel":null}}"#), in: models) == gone,
+          LocalModelGone.heldBySideChat(unchecked, in: []) == nil,
+          LocalModelGone.heldBySideChat(source(#"{"from":"project","gone":null,"next":{"provider":"local","modelId":"kept-8b","thinkingLevel":null}}"#), in: models) == nil,
+          LocalModelGone.heldBySideChat(source(#"{"from":"orchestrator","gone":null,"next":{"provider":"anthropic","modelId":"qwen3-8b","thinkingLevel":null}}"#), in: models) == nil else {
+        fail("local model gone: a side chat's next model that ran on this Mac, before the engine's first check, is not told apart")
+    }
     guard LocalModelGone.sideChatOrigin() == "The one picked was run on this Mac by an earlier pi², and no other is used in its place.",
           LocalModelGone.sideChatOrigin(onPhone: true) == "The one picked was run on your Mac by an earlier pi², and no other is used in its place.",
           LocalModelGone.phoneMenuNote == "An earlier pi² ran it on your Mac. Choose another model." else {
