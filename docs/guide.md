@@ -220,7 +220,7 @@ Versions of pi² before projects had a list of agents and a list of conversation
 - **Each project's orchestrator** is the agent of its most recent conversation that handed out work, and that conversation is the orchestrator's; a project with none got a new orchestrator, whose conversation starts the first time you open it. Projects made this way have reports waking the orchestrator, and no limits.
 - **An agent's notes** went to each project with a copy of it, for that copy alone, until you share them on the Notes tab.
 
-The copy holds every conversation, agent, project, note, rule and work item, and your settings. It does not hold keys, sign-ins and variables' values (they stay in the Keychain), chat mode's documents, worktrees or downloaded local models. **Settings › Storage › Restore From Backup…** restores it, and replaces everything done since. The move cannot be switched back: the old screens are gone, and only a version from before projects, restored from that copy, has them.
+The copy holds every conversation, agent, project, note, rule and work item, and your settings. It does not hold keys, sign-ins and variables' values (they stay in the Keychain), chat mode's documents, worktrees or downloaded local models. **Settings › Storage › Restore From Backup…** restores it, and replaces everything done since. After a restore, an agent's variable whose value pi² cannot confirm was set for that agent shows “no value” in its settings, and its commands do not get it, until you set it again with **Set Value…** on the Mac. The move cannot be switched back: the old screens are gone, and only a version from before projects, restored from that copy, has them.
 
 ## Devices (preview)
 
