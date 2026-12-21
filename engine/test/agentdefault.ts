@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { type ConversationId, createRegistry, Harness, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, type ConversationId, createRegistry, Harness, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 // What a submission commits, without the scheduler `Conversation.submit()` also resumes: no task runs in this process.
 import { admitSubmission } from "../node_modules/@earendil-works/pi-durable/dist/harness/submissions.js";
@@ -509,6 +509,11 @@ try {
 					const staged = tx as Tx & Pick<Transaction, "stagedTasks" | "setTask">;
 					const run = staged.stagedTasks().find((task) => task.kind === "pi.generation");
 					assert.ok(run !== undefined, "the input started a run");
+					// The model the staged run asks as its wait ends is the one stored for the conversation: the pack, as it was
+					// when the older version stopped. Read here, in the store, since what a client is sent of a project's
+					// conversation once no run is under way is the model its next message would take (`followedModel`).
+					const stored = (await tx.doc(AgentDoc, conversation)).model;
+					assert.deepEqual({ provider: stored?.provider, modelId: stored?.modelId }, pack, `conversation ${id}'s staged run is on the pack`);
 					// Its wait over as the engine starts, its first attempt stopped as a local engine's did.
 					const until = Date.now();
 					staged.setTask({ ...run, state: { status: "sleeping", until, checkpoint: { phase: "retry", attempt: 1, until, localRetries: 1, notice } } });
@@ -526,11 +531,14 @@ try {
 		}
 	};
 	const resumedSettings = await coldStart({ defaultModel: pack }, stageWaits);
-	assert.deepEqual((await client.runsOn(following.id)).model, pack);
+	// The conversation of a model-less agent in a project follows the default for agents, which the cold start sets to the
+	// text model: what it is sent of the model is the run's while the run goes, and the text model's once the run has
+	// ended, so it is read here only to open it. What its run was on is what pi durable named as it stopped it, the pack.
+	await client.runsOn(following.id);
 	assert.deepEqual((await client.runsOn(chat)).model, pack);
 	const resumed = await endsWithoutModel(following.id);
 	assert.equal(resumed.failure.detail, packWords);
-	assert.deepEqual(resumed.agent.model, pack);
+	assert.deepEqual(resumed.agent.model, text, "its next message takes the default for agents chosen");
 	// What it had is kept, the line the older version added among it; the steer is placed as the wait ends, as before
 	// (#324); and no new line says the model was started again.
 	assert.deepEqual(shown(following.id), [...followingBefore, `marker: ${startedAgain}`, `marker: ${unrelated.data.text}`, "user: carry on after the wait", "user: sent during the wait"]);
