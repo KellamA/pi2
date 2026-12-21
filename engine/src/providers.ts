@@ -405,6 +405,16 @@ function addedEntries(added: Record<string, unknown>, providerId: string): Added
 	return entries;
 }
 
+/**
+ * What the person is told when pi² cannot read what it saved of a provider's added models, so leaves it as it is (#1751):
+ * on adding or removing one, on a refresh, and in the provider's Models…. Nothing of the file itself is said.
+ */
+const addedUnreadable = (name: string) =>
+	`pi² cannot read the list it saved of the models added to ${name}, so it has changed nothing and left that list as it was. ${name}'s own models still work. To add or remove models of it here again, put the list back from a backup or remove it, as Models and providers in pi²'s documentation says.`;
+
+/** A refusal to change a list of added models pi² cannot read: said as it is, not as a provider's answer. */
+class AddedUnreadable extends Error {}
+
 /** A copy of the saved added models with no prototype, so that a provider id is only ever one of its own keys. */
 function addedRecord(from: object): Record<string, unknown> {
 	return Object.assign(Object.create(null) as Record<string, unknown>, from);
@@ -925,9 +935,14 @@ export class Providers {
 	readonly #catalogs = new Map<string, Provider>();
 	readonly #addedPath: string;
 	/** `added-models.json` as read: each provider's value as the file holds it, read through `addedEntries`. */
-	#added: Record<string, unknown>;
-	/** Whether the file's top level is one pi² can write a change into without losing what it holds. */
-	#addedWhole: boolean;
+	#added: Record<string, unknown> = addedRecord({});
+	/**
+	 * Whether the file could be read as an object of providers, or is not there: else (not JSON, empty, a top level that is
+	 * not an object, or a file that cannot be read) pi² can write no change into it without losing what it holds (#1751).
+	 */
+	#addedWhole = true;
+	/** The file's text as last read or written; null while there is none, undefined if it could not be read. */
+	#addedSeen: string | null | undefined = null;
 	/**
 	 * The added models as built, by provider, with the catalog's models they were built from: the same objects each time,
 	 * until they or the catalog change (a refreshed catalog has new objects, and may move or drop a template).
@@ -967,14 +982,7 @@ export class Providers {
 			}),
 		));
 		this.#addedPath = join(home, "added-models.json");
-		let saved: unknown = {};
-		try {
-			saved = JSON.parse(readFileSync(this.#addedPath, "utf8"));
-		} catch {}
-		// A restored or hand-edited copy may hold anything (#1751). A top level that is not an object (null holds nothing) is
-		// read as no added models, and nothing pi² does by itself writes over it.
-		this.#addedWhole = saved === null || (typeof saved === "object" && !Array.isArray(saved));
-		this.#added = addedRecord(this.#addedWhole && saved !== null ? saved as object : {});
+		this.#takeAdded(this.#readAdded());
 		for (const provider of this.models.getProviders()) {
 			// Every built-in provider is a plain object of functions; one that is not is left as it is, without added models.
 			if (typeof provider.getModels !== "function" || Object.getPrototypeOf(provider) !== Object.prototype) continue;
@@ -1064,13 +1072,13 @@ export class Providers {
 	 * Whether `id` is a model added to `providerId` that is still stored, that its catalog does not list, and that cannot be
 	 * set up safely now (#1751): no model of the catalog speaks its API, or what is saved of it is not a model addModel would
 	 * have saved, so `#builtModels` leaves it out. A choice of it is held, never passed by for another model (`heldChoice` in
-	 * defaultmodel.ts). Not one removed (no longer stored), nor one the catalog lists or offers now. One saved by itself
-	 * under its provider, not in a list, is never set up, and is held too.
+	 * defaultmodel.ts). Not one removed (no longer stored), nor one the catalog lists or offers now. While pi² cannot read
+	 * what it saved of a built-in provider's added models, any id its catalog does not list may be one of them, and is held.
 	 */
 	heldAdded(providerId: string, id: string): boolean {
-		const saved = savedUnder(this.#added, providerId);
-		const alone = isAddedEntry(saved) && saved.id === id && this.#catalogs.get(providerId)?.getModels().some((model) => model.id === id) !== true;
-		return (alone || this.#addedEntry(providerId, id) !== undefined) && !this.#builtModels(providerId).some((model) => model.id === id);
+		if (this.#catalogs.get(providerId)?.getModels().some((model) => model.id === id) === true) return false;
+		if (this.#unreadable(providerId)) return true;
+		return this.#addedEntry(providerId, id) !== undefined && !this.#builtModels(providerId).some((model) => model.id === id);
 	}
 
 	/** Whether an added model is still in use as added, so its price is not known. */
@@ -1093,7 +1101,9 @@ export class Providers {
 	}
 
 	#giveWay(only?: string): { provider: string; id: string }[] {
+		this.#reloadAdded();
 		const forgotten: { provider: string; id: string }[] = [];
+		// Only lists pi² can read have entries to forget; one it cannot is left as it is.
 		for (const providerId of Object.keys(this.#added)) {
 			if (only !== undefined && providerId !== only) continue;
 			const known = new Set(this.#catalogs.get(providerId)?.getModels().map((model) => model.id) ?? []);
@@ -1143,6 +1153,9 @@ export class Providers {
 		const listed = models.find((model) => model.id === id);
 		if (listed !== undefined) throw new Error(`${catalog.name} already has ${id} (${listed.name}). If it is not in the model menus, tick it in Models….`);
 		if (models.length === 0) throw new Error(`pi² knows no models of ${catalog.name} to take this one's settings from`);
+		// A model cannot be added or changed while its provider's list cannot be read: said before the form, not after it.
+		this.#reloadAdded();
+		if (this.#unreadable(providerId)) throw new AddedUnreadable(addedUnreadable(catalog.name));
 		const apis = [...new Set(models.map((model) => model.api))];
 		const templates = [...models].sort((a, b) => newestFirst(a.id, b.id)).map((model) => ({ id: model.id, name: model.name, api: model.api }));
 		const existing = addedEntries(this.#added, providerId).find((entry) => entry.id === id);
@@ -1412,7 +1425,7 @@ export class Providers {
 		} catch (error) {
 			if (signal.aborted) return;
 			if (!(await stillConnected().catch(() => false)) || signal.aborted) return;
-			const why = listingFailure(error instanceof Error ? error.message : "", scrub);
+			const why = error instanceof AddedUnreadable ? error.message : listingFailure(error instanceof Error ? error.message : "", scrub);
 			return { id, name, asked: result.asked, outcome: "failed", added: [], unplaced: [], why };
 		} finally {
 			this.#refreshCredentials.delete(id);
@@ -1423,8 +1436,10 @@ export class Providers {
 		const { id } = catalog;
 		const models = catalog.getModels();
 		// What the file holds for the provider, null and later copies of an id among it, is written back as it was (#1751).
-		// If that is not a list, nothing is added to it, so that a refresh never writes over it.
+		// If pi² cannot read it, the refresh fails saying so, and nothing is hidden, added or marked.
+		this.#reloadAdded();
 		const before = this.#savedList(id);
+		if (before === undefined) throw new AddedUnreadable(addedUnreadable(catalog.name));
 		const read = new Set<unknown>(addedEntries(this.#added, id));
 		const known = new Set([...models, ...addedEntries(this.#added, id)].map((model) => model.id));
 		const entries: AddedModel[] = [];
@@ -1433,7 +1448,7 @@ export class Providers {
 			let valid = false;
 			try { valid = checkModelId(said.id) === said.id; } catch {}
 			const nearest = valid ? nearestModel(said.id, models) : undefined;
-			if (nearest === undefined || (!subscription && !nearest.sameFamily) || before === undefined) {
+			if (nearest === undefined || (!subscription && !nearest.sameFamily)) {
 				result.unplaced.push({ id: said.id, name: said.name ?? said.id });
 				continue;
 			}
@@ -1445,15 +1460,13 @@ export class Providers {
 			const choices = { id: said.id, ...settings, name: said.name ?? (listingLabel(settings.name, scrub) || said.id) };
 			entries.push({ ...choices, addedAt: Date.now(), model: buildAdded(nearest.model, choices, id), found: "refresh", new: true });
 		}
-		const updated = complete && before !== undefined
+		const updated = complete
 			? before.map((entry) => isAddedEntry(entry) && read.has(entry) ? this.#withListingMark(entry, listed.has(entry.id)) : entry)
 			: before;
 		if (signal.aborted) return;
 		if (entries.length > 0 && !subscription) this.#hideRefreshAdditions(id, entries);
 		if (signal.aborted) return;
-		if (before !== undefined && updated !== undefined && (entries.length > 0 || updated.some((entry, index) => entry !== before[index]))) {
-			this.#saveAdded(id, [...updated, ...entries], entries.length > 0);
-		}
+		if (entries.length > 0 || updated.some((entry, index) => entry !== before[index])) this.#saveAdded(id, [...updated, ...entries], entries.length > 0);
 		this.#listed.set(id, listed);
 		result.added = entries.map(({ id, name }) => ({ id, name }));
 	}
@@ -1499,7 +1512,9 @@ export class Providers {
 			delete seen.new;
 			return seen;
 		};
-		// Only the entries read are changed; anything else the file holds for the provider is written back as it was (#1751).
+		// Only the entries read are changed; anything else the file holds for the provider is written back as it was, and a
+		// list pi² cannot read is left alone (#1751).
+		this.#reloadAdded();
 		const entries = this.#savedList(providerId);
 		const read = new Set<unknown>(addedEntries(this.#added, providerId));
 		const marked = (entry: unknown): entry is AddedModel => isAddedEntry(entry) && read.has(entry);
@@ -1550,12 +1565,11 @@ export class Providers {
 			// In pi-ai's order, and "off" alone is no thinking at all.
 			thinkingLevels: thinks ? THINKING_LEVELS.filter((level) => input.thinkingLevels.includes(level)) : [],
 		};
-		// What the file holds for the provider is written back with this model in it; if that is not a list, it is not written
+		// What the file holds for the provider is written back with this model in it; what pi² cannot read is not written
 		// over (#1751).
+		this.#reloadAdded();
 		const saved = this.#savedList(input.provider);
-		if (saved === undefined) {
-			throw new Error(`pi² cannot read what added-models.json, in its data folder, holds for ${catalog.name}'s models added by hand, so it leaves the file as it is. Remove that part of the file, then add the model again.`);
-		}
+		if (saved === undefined) throw new AddedUnreadable(addedUnreadable(catalog.name));
 		const model = buildAdded(template, choices, input.provider);
 		const earlier = addedEntries(this.#added, input.provider).find((entry) => entry.id === id);
 		const entry: AddedModel = { ...choices, basedOn: template.id, addedAt: typeof earlier?.addedAt === "number" ? earlier.addedAt : Date.now(), model };
@@ -1567,12 +1581,13 @@ export class Providers {
 
 	learnThinking(model: Model<Api>, levels: string[], map: ThinkingLevelMap): boolean {
 		if (this.models.getModel(model.provider, model.id) !== model) return false;
-		if (this.#addedEntry(model.provider, model.id) === undefined) {
+		this.#reloadAdded();
+		const found = this.#addedEntry(model.provider, model.id);
+		if (found === undefined) {
 			this.#learned.set(model, map);
 			return true;
 		}
 		// The entry read for it, and nothing else the file holds, takes what the provider reported.
-		const found = this.#addedEntry(model.provider, model.id);
 		const saved = this.#savedList(model.provider);
 		try {
 			if (saved === undefined) throw new Error("not a list");
@@ -1597,26 +1612,74 @@ export class Providers {
 			this.#updateEndpointModels(endpoint, endpoint.models.filter((model) => model.id !== id));
 			return;
 		}
-		const entry = addedEntries(this.#added, providerId).find((model) => model.id === id);
+		this.#reloadAdded();
+		const name = this.models.getProvider(providerId)?.name ?? providerId;
 		const saved = this.#savedList(providerId);
-		if (entry === undefined || saved === undefined) throw new Error(`${id} was not added by hand to ${this.models.getProvider(providerId)?.name ?? providerId}`);
+		if (saved === undefined) throw new AddedUnreadable(addedUnreadable(name));
+		const entry = addedEntries(this.#added, providerId).find((model) => model.id === id);
+		if (entry === undefined) throw new Error(`${id} was not added by hand to ${name}`);
 		// A later copy of its id goes too, so that it never stands in for the one removed (#1751); nothing else does.
 		this.#saveAdded(providerId, saved.filter((model) => !isAddedEntry(model) || model.id !== id), true);
 		if (entry.found !== "refresh") this.#log(`removed ${providerId}/${id}, which was added by hand`);
 	}
 
 	/**
-	 * What the file holds for a provider, to write a change into: none for nothing or null, and undefined when it is not a
-	 * list, or the file's top level is not an object, so that a change would write over what pi² cannot read (#1751).
+	 * What the file holds for a provider, to write a change into: none while it holds nothing for it, and undefined when
+	 * what it holds is not a list (null among them), or the file could not be read as a whole, so that a change would
+	 * write over what pi² cannot read (#1751).
 	 */
 	#savedList(providerId: string): unknown[] | undefined {
 		if (!this.#addedWhole) return undefined;
 		const saved = savedUnder(this.#added, providerId);
-		if (saved === undefined || saved === null) return [];
+		if (saved === undefined) return [];
 		return Array.isArray(saved) ? saved : undefined;
 	}
 
+	/** Whether pi² cannot read what it saved of a built-in provider's added models, so cannot tell which they are (#1751). */
+	#unreadable(providerId: string): boolean {
+		return this.#catalogs.has(providerId) && this.#savedList(providerId) === undefined;
+	}
+
+	/** The file's text: null when there is none, undefined when it is there but cannot be read. */
+	#readAdded(): string | null | undefined {
+		try {
+			return readFileSync(this.#addedPath, "utf8");
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+		}
+	}
+
+	/**
+	 * Reads the file's text into the added models. A file that is not there is none. One that cannot be read, is not JSON
+	 * (an empty file among them), or whose top level is not an object, is read as none and kept as it is: nothing is
+	 * written over it (#1751).
+	 */
+	#takeAdded(text: string | null | undefined): void {
+		let saved: unknown = text === null ? {} : undefined;
+		if (typeof text === "string") {
+			try {
+				saved = JSON.parse(text);
+			} catch {}
+		}
+		this.#addedSeen = text;
+		this.#addedWhole = typeof saved === "object" && saved !== null && !Array.isArray(saved);
+		this.#added = addedRecord(this.#addedWhole ? saved as object : {});
+		this.#built.clear();
+		if (!this.#addedWhole) this.#log("the saved list of models added by hand could not be read; it is kept as it is, and nothing is written over it");
+	}
+
+	/**
+	 * Before a change is written, the file as it is now: if it changed since pi² read or wrote it (put back from a backup,
+	 * repaired or damaged by hand), it is read again, so that the change is made to what it holds now, or refused.
+	 */
+	#reloadAdded(): void {
+		const text = this.#readAdded();
+		if (text !== this.#addedSeen) this.#takeAdded(text);
+	}
+
 	#saveAdded(providerId: string, entries: unknown[], rebuild: boolean): void {
+		// Every caller has checked; this is the last guard against writing over what pi² cannot read (#1751).
+		if (this.#savedList(providerId) === undefined) throw new AddedUnreadable(addedUnreadable(this.models.getProvider(providerId)?.name ?? providerId));
 		const before = this.#added;
 		this.#added = addedRecord(before);
 		if (entries.length === 0) delete this.#added[providerId];
@@ -1631,7 +1694,9 @@ export class Providers {
 	}
 
 	#persistAdded(): void {
+		if (!this.#addedWhole) throw new Error("pi² does not write over a list of added models it cannot read");
 		saveModelsFile(this.#addedPath, this.#added);
+		this.#addedSeen = JSON.stringify(this.#added, null, "\t");
 	}
 
 	/** Whether absence from the provider's list keeps this model out of new picks, regardless of the person's setting. */
@@ -1681,6 +1746,8 @@ export class Providers {
 					endpoint: endpoint === null ? null : endpointWithoutKeyMark(endpoint),
 					ask: kind === "builtin" && check !== undefined ? this.#askable(provider, check.type) : null,
 					...this.#refreshed.get(provider.id),
+					// Said in its Models… as a refresh's failure is, from the start, not only after a refresh (#1751).
+					...(this.#unreadable(provider.id) ? { refreshFailed: addedUnreadable(provider.name) } : {}),
 				};
 			}),
 		);

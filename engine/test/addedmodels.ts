@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -472,7 +472,7 @@ try {
 }
 
 // ---- A malformed added-models.json, as a restore may bring: nothing throws, an entry's neighbours are kept, and what pi²
-// cannot read is never written over or read for another model (#1751).
+// cannot read is never written over, read for another model, or let a saved choice pass to another (#1751).
 
 try {
 	const home = mkdtempSync(join(tmpdir(), "pi2-added-malformed-"));
@@ -483,6 +483,20 @@ try {
 	const file = join(home, "added-models.json");
 	const open = () => new Providers(home, credentials, () => "device", { builtins: standIns(SUB, KEYED), hideNewModels: () => {} });
 	const saved = () => JSON.parse(readFileSync(file, "utf8"));
+	const unreadable = "pi² cannot read the list it saved of the models added to Keyed, so it has changed nothing and left that list as it was. Keyed's own models still work. To add or remove models of it here again, put the list back from a backup or remove it, as Models and providers in pi²'s documentation says.";
+	const said = { message: unreadable };
+	/** Every way to change Keyed's added models is refused in the same plain words, which name no file and show none of it. */
+	const refusesKeyed = async (providers: Providers) => {
+		assert.doesNotMatch(unreadable, /added-models|json|[{}\[\]\/\\]/i);
+		providers.seen("keyed");
+		assert.equal((await providers.listProviders()).find((p) => p.id === "keyed")?.refreshFailed, unreadable, "said in its Models… from the start");
+		const refreshed = (await providers.refresh({ id: "keyed" })).providers.find((p) => p.id === "keyed");
+		assert.deepEqual([refreshed?.outcome, refreshed?.why, refreshed?.added], ["failed", unreadable, []]);
+		assert.equal((await providers.listProviders()).find((p) => p.id === "keyed")?.refreshFailed, unreadable);
+		assert.throws(() => providers.draftModel("keyed", "keyed-9"), said);
+		await assert.rejects(providers.addModel({ provider: "keyed", id: "keyed-9", basedOn: "keyed-1", contextWindow: 1000, maxTokens: 500, vision: false, thinkingLevels: [] }), said);
+		assert.throws(() => providers.removeModel("keyed", "keyed-2"), said);
+	};
 	const one = (id: string, more: Record<string, unknown> = {}) => ({
 		id, name: id, basedOn: "gpt-6.1-sol", contextWindow: 9000, maxTokens: 900, vision: false, thinkingLevels: [], addedAt: 1, ...more,
 	});
@@ -501,8 +515,12 @@ try {
 	assert.equal(providers.models.getModel("sub", "gpt-6.2-sol")?.contextWindow, 9000);
 	assert.equal(providers.models.getModel("sub", "gpt-7-held"), undefined, "a later copy of a held model's id does not stand in for it");
 	assert.deepEqual((await providers.listModels()).filter((m) => m.addedByHand).map((m) => [m.provider, m.id, m.name]), [["sub", "gpt-6.2-sol", "First"]]);
-	const ids: [string, string][] = [["sub", "gpt-7-held"], ["keyed", "keyed-alone"], ["sub", "gpt-6.2-sol"], ["constructor", "x"], ["toString", "x"], ["__proto__", "x"], ["hasOwnProperty", "x"]];
-	assert.deepEqual(ids.map(([provider, id]) => providers.heldAdded(provider, id)), [true, true, false, false, false, false, false]);
+	// Keyed's list cannot be read, so any id its catalog does not list may be one of its added models, and is held.
+	const ids: [string, string][] = [
+		["sub", "gpt-7-held"], ["keyed", "keyed-alone"], ["keyed", "never-seen"], ["keyed", "keyed-1"], ["sub", "gpt-6.2-sol"], ["sub", "never-seen"],
+		["constructor", "x"], ["toString", "x"], ["__proto__", "x"], ["hasOwnProperty", "x"],
+	];
+	assert.deepEqual(ids.map(([provider, id]) => providers.heldAdded(provider, id)), [true, true, true, false, false, false, false, false, false, false]);
 	for (const provider of ["constructor", "toString", "valueOf"]) {
 		assert.deepEqual([providers.isAddedModel(provider, "x"), providers.isAddedByHand(provider, "x"), providers.isUnlisted(provider, "x")], [false, false, false]);
 		assert.throws(() => providers.removeModel(provider, "x"), /x was not added by hand/);
@@ -514,13 +532,10 @@ try {
 	providers.seen("sub");
 	assert.deepEqual(saved().sub, [null, 7, "text", { name: "no id" }, { ...first, new: undefined }, second, ...held].map((entry) => JSON.parse(JSON.stringify(entry))), "only the New mark of the entry read is cleared");
 	const seenFile = readFileSync(file, "utf8");
-	providers.seen("keyed");
-	const refreshed = (await providers.refresh({ id: "keyed" })).providers.find((p) => p.id === "keyed");
-	assert.deepEqual([refreshed?.added, refreshed?.unplaced], [[], [{ id: "keyed-3", name: "Keyed Three" }]]);
-	await assert.rejects(providers.addModel({ provider: "keyed", id: "keyed-4", basedOn: "keyed-1", contextWindow: 1000, maxTokens: 500, vision: false, thinkingLevels: [] }), /cannot read what added-models\.json/);
+	await refusesKeyed(providers);
 	assert.equal(readFileSync(file, "utf8"), seenFile);
 	assert.deepEqual([saved()["__proto__"], saved().other, saved().keyed], [[one("kept-as-is")], null, keyed]);
-	step("a refresh, seen or addition never writes over what pi² cannot read of a provider's added models");
+	step("a refresh, seen, addition or removal never writes over what pi² cannot read of a provider's added models, and says so");
 
 	providers.removeModel("sub", "gpt-7-held");
 	assert.deepEqual([providers.heldAdded("sub", "gpt-7-held"), providers.models.getModel("sub", "gpt-7-held")], [false, undefined], "its later copy went with it");
@@ -546,19 +561,63 @@ try {
 	assert.deepEqual([saved().keyed[0], saved().keyed[1].thinkingLevels, saved().keyed[2]], [null, ["low", "high"], keyedSecond]);
 	step("a refresh and a reported thinking level keep null and a later copy of an id where they are");
 
-	// A top level that is not an object is read as no added models, and only replaced where it holds nothing (null).
-	const list = JSON.stringify([{ keyed: [keyedFirst] }]);
-	writeFileSync(file, list);
+	// A file that cannot be read as a whole (not JSON, empty, a top level other than an object, or refused to pi²) is kept
+	// byte for byte, through a restart: every built-in provider's unknown ids are held, and its own models still work.
+	const damaged: [string, string, number?][] = [
+		["not JSON", '{"keyed": [{"id": "keyed-2"'], ["empty", ""], ["null", "null"], ["a list", JSON.stringify([{ keyed: [keyedFirst] }])],
+		["a number", "7"], ["text", '"keyed"'], ["unreadable", JSON.stringify({ keyed: [keyedFirst] }), 0o000],
+	];
+	for (const [what, text, mode] of damaged) {
+		writeFileSync(file, text);
+		if (mode !== undefined) chmodSync(file, mode);
+		for (let restart = 0; restart < 2; restart++) {
+			providers = open();
+			assert.deepEqual(["keyed-2", "never-seen"].map((id) => providers.heldAdded("keyed", id)), [true, true], what);
+			assert.deepEqual([providers.heldAdded("sub", "never-seen"), providers.heldAdded("keyed", "keyed-1"), providers.heldAdded("demo", "never-seen")], [true, false, false], what);
+			assert.equal(providers.models.getModel("keyed", "keyed-2"), undefined, what);
+			assert.ok((await providers.listModels()).some((m) => m.provider === "keyed" && m.id === "keyed-1"), what);
+			await refusesKeyed(providers);
+		}
+		if (mode !== undefined) chmodSync(file, 0o600);
+		assert.equal(readFileSync(file, "utf8"), text, `${what}: left byte for byte`);
+	}
+	step("a file pi² cannot read as a whole is kept byte for byte through refusals and a restart, and holds unknown choices");
+
+	// null under a provider is not a list pi² can read: kept, while a readable neighbour is used and changed.
+	writeFileSync(file, JSON.stringify({ keyed: null, sub: [first] }));
+	const nullBytes = readFileSync(file, "utf8");
 	providers = open();
-	assert.deepEqual([providers.heldAdded("keyed", "keyed-2"), providers.models.getModel("keyed", "keyed-2")], [false, undefined]);
-	assert.deepEqual((await providers.refresh({ id: "keyed" })).providers.find((p) => p.id === "keyed")?.added, []);
-	await assert.rejects(providers.addModel({ provider: "keyed", id: "keyed-4", basedOn: "keyed-1", contextWindow: 1000, maxTokens: 500, vision: false, thinkingLevels: [] }), /cannot read/);
-	assert.equal(readFileSync(file, "utf8"), list);
-	writeFileSync(file, "null");
+	await refusesKeyed(providers);
+	assert.equal(readFileSync(file, "utf8"), nullBytes);
+	assert.deepEqual([providers.models.getModel("sub", "gpt-6.2-sol")?.name, providers.heldAdded("keyed", "never-seen"), providers.heldAdded("sub", "never-seen")], ["First", true, false]);
+	await providers.addModel({ provider: "sub", id: "gpt-6.3-sol", basedOn: "gpt-6.1-sol", contextWindow: 2000, maxTokens: 500, vision: false, thinkingLevels: [] });
 	providers = open();
+	assert.deepEqual([saved().keyed, saved().sub.map((entry: { id: string }) => entry.id)], [null, ["gpt-6.2-sol", "gpt-6.3-sol"]]);
+	assert.equal(providers.models.getModel("sub", "gpt-6.3-sol")?.contextWindow, 2000);
+	step("null under a provider is kept and its unknown choices held, while a readable neighbour is used and changed");
+
+	// Not there at all: nothing to keep, so a refresh or an addition makes the file.
+	rmSync(file);
+	providers = open();
+	providers.seen("keyed");
+	assert.deepEqual([existsSync(file), providers.heldAdded("keyed", "never-seen")], [false, false]);
+	assert.equal((await providers.listProviders()).find((p) => p.id === "keyed")?.refreshFailed, undefined);
+	assert.deepEqual((await providers.refresh({ id: "keyed" })).providers.find((p) => p.id === "keyed")?.added, [{ id: "keyed-3", name: "Keyed Three" }]);
 	await providers.addModel({ provider: "keyed", id: "keyed-4", basedOn: "keyed-1", contextWindow: 1000, maxTokens: 500, vision: false, thinkingLevels: [] });
-	assert.deepEqual(saved().keyed.map((entry: { id: string }) => entry.id), ["keyed-4"]);
-	step("a top level other than an object is read as none, and written over only when it is null");
+	providers = open();
+	assert.deepEqual([saved().keyed.map((entry: { id: string }) => entry.id), providers.models.getModel("keyed", "keyed-4")?.maxTokens], [["keyed-3", "keyed-4"], 500]);
+	step("a file that is not there is made by the first refresh or addition, and read again after a restart");
+
+	// Changed on disk after it was read: damaged, the next change is refused and the file kept; repaired, the next change is
+	// made to it as it is now, with no restart.
+	writeFileSync(file, "{ damaged after loading");
+	await refusesKeyed(providers);
+	assert.deepEqual([readFileSync(file, "utf8"), providers.heldAdded("keyed", "never-seen")], ["{ damaged after loading", true]);
+	writeFileSync(file, JSON.stringify({ keyed: [keyedFirst] }));
+	await providers.addModel({ provider: "keyed", id: "keyed-5", basedOn: "keyed-1", contextWindow: 1000, maxTokens: 500, vision: false, thinkingLevels: [] });
+	assert.deepEqual(saved().keyed.map((entry: { name: string }) => entry.name), ["First", "keyed-5"]);
+	assert.deepEqual([providers.models.getModel("keyed", "keyed-2")?.name, providers.heldAdded("keyed", "never-seen")], ["First", false]);
+	step("a file changed after it was read is read again before a change: kept when damaged, changed when repaired");
 } catch (error) {
 	standIn.close();
 	throw error;
@@ -608,7 +667,7 @@ try {
 const home = mkdtempSync(join(tmpdir(), "pi2-added-engine-"));
 temporary.push(home);
 const notApp = join(home, "not-app");
-process.env.PI2_APP_BUNDLE = standInApp(`#!/bin/sh
+const appBundle = standInApp(`#!/bin/sh
 if [ -f ${JSON.stringify(notApp)} ]; then
 	echo '{"app":false,"why":"a test agent socket"}'
 else
@@ -627,8 +686,11 @@ writeFileSync(join(home, "added-models.json"), JSON.stringify({ openai: [storedE
 	...thinking, thinkingLevels: ["off", "low", "medium", "high"], model: { ...thinking.model, reasoning: true, thinkingLevelMap: { off: "none" } },
 }] }));
 
-// Keys for real providers in the test's own environment are not passed on: nothing here may reach one.
-const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/(API_KEY|TOKEN|SECRET)/.test(name)));
+// The engine is given only these of this process's variables, by name: no provider's key, sign-in, proxy, Node option or
+// other way to reach a provider comes with them (#1751). HOME stays this Mac's: the test Keychain service is found through
+// it, and a test engine with another HOME hangs at its Keychain step (#1347, as sidechat.ts says).
+const KEPT = ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "PI2_RUN"];
+const environment = Object.fromEntries(KEPT.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
 let log = "";
 function startEngine(modelRefresh = false): ChildProcess {
 	const loopbackOnly = `import fs from "node:fs";
@@ -660,7 +722,7 @@ function startEngine(modelRefresh = false): ChildProcess {
 		return original(input, init);
 	};`;
 	const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(loopbackOnly)}`, join(import.meta.dirname, "..", "src", "main.ts")], {
-		env: { ...environment, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "2000", PI2_MODEL_REFRESH: modelRefresh ? "1" : undefined },
+		env: { ...environment, PI2_APP_BUNDLE: appBundle, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "2000", PI2_MODEL_REFRESH: modelRefresh ? "1" : undefined },
 		stdio: ["ignore", "ignore", "pipe"],
 	});
 	child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {

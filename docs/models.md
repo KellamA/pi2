@@ -56,6 +56,16 @@ A model that ran **On this Mac** is the exception (#1736). While it is set up, i
 
 A model you added by hand is held the same way when pi² can no longer set it up from what is saved of it (#1751): it is still in your added models, the provider's own list does not have it, and none of the provider's models now speaks its API. Wherever it was chosen, pi² does not put the model used last, the demo model, a later side-chat choice or any other model in its place; a conversation on it stops before anything is sent, says it was added by hand, and asks you to choose another model, as above. One you removed is passed by, and so, where they were before, are one switched off in **Models…** and one pi² can still set up whose provider is signed out.
 
+### If pi² cannot read the models you added
+
+pi² keeps the models added by ID, and those a refresh added, in `added-models.json` in its data folder (`~/Library/Application Support/pi2`). A copy put back from an old backup, or edited by hand, may not be one pi² can read: not JSON at all, empty, or with something other than a list where a provider's models should be. pi² then changes nothing in it. It never writes over that part, or over the whole file if it cannot read any of it, and the file stays byte for byte as it was, after a restart too.
+
+- The provider's own models still work, and so do the models you added to any other provider whose list pi² can read. A model of that list that pi² can read is used, and anything beside it that it cannot read is kept as it is.
+- **Add a Model by ID…**, **Remove** and **Refresh Models**, the daily refresh among them, change nothing for that provider, and its **Models…** says why: pi² cannot read the list it saved of the models added to it.
+- A model of that provider that pi² cannot find in its own list might be one you added, so pi² holds wherever it was chosen, as above. Nothing is sent to another model in its place, on the Mac or on a paired iPhone, until you choose another.
+
+To set it right, quit pi², then put the file back from a backup, or move it out of the data folder to remove every model you added, and start pi² again. pi² also reads the file again before it changes it, so a list put right while it runs is used from the next change, such as adding a model.
+
 The orchestrator's model and thinking level are also in its project's bar, and on the project's Settings tab. Chat mode has its own default, in **Settings › Chat** ([chat.md](chat.md)).
 
 ## Without a model
