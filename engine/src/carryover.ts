@@ -191,6 +191,9 @@ export async function applyProject(tx: Tx, entry: PlannedProject, made: Made, gr
 		}
 		// Documents in a commit are not plain objects: copied through JSON, as every commit here copies them.
 		const copy: AgentProfile = JSON.parse(JSON.stringify(template));
+		// The template's own (variables.ts, #1756): a copy is another agent, given an incarnation of its own as anything of
+		// its variables is first recorded, bound under its own identity, never under its template's.
+		delete copy.incarnation;
 		delete copy.allowEverything;
 		delete copy.readFolders;
 		delete copy.madeBy;
