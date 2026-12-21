@@ -154,6 +154,8 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 			await refresh();
 		},
 		owners: async () => (await db.snapshot(OwnerDoc, context))?.agents ?? {},
+		/** The incarnation each id's records are bound to. */
+		bindings: async () => (await db.snapshot(OwnerDoc, context))?.bound ?? {},
 		/** A record of an item to remove, under a token of its own, as the engine keeps them. */
 		retire: (record: { id: string; owner: string }) => commit(async (tx) => {
 			const doc = await tx.doc(OwnerDoc) as unknown as { retired?: Record<string, unknown> };
@@ -1210,4 +1212,103 @@ test("a copy queued by an engine before #1756 takes nothing; its names are set b
 	const prepared = await f.prepare([A, B], copy);
 	assert.deepEqual([prepared?.get(A)?.value, prepared?.get(B)?.value], [undefined, replacement]);
 	assert.deepEqual(f.items.get(account), { [A]: a, [B]: b }, "its source's values as they were");
+});
+
+// #1756: a change asked for an agent that is deleted, and its id given to another, before or while it is made. The other is
+// made with the same name and at the very same time (its `createdAt` the first's): only its incarnation tells it apart.
+const theirMarks = () => [{ name: A, set: false }, { name: B, set: false }];
+async function replaceLead(f: Awaited<ReturnType<typeof fixture>>): Promise<string> {
+	await f.setProfile(lead, undefined); // agents.delete's commit; its clean-up not yet run.
+	const theirs = randomUUID();
+	await f.setProfile(lead, theirMarks(), theirs, 1);
+	return theirs;
+}
+/** The other agent of the id as it was made: no name of it set or cleared, nothing bound, minted or stamped for it. */
+async function untouched(f: Awaited<ReturnType<typeof fixture>>, theirs: string) {
+	await f.refresh();
+	assert.deepEqual(agents[lead]!.variables, theirMarks());
+	assert.equal(agents[lead]!.incarnation, theirs);
+	assert.equal(agents[lead]!.createdAt, 1);
+	assert.equal((await f.bindings())[lead], undefined, "nothing bound to it");
+	assert.equal((await f.owners())[lead], undefined, "no identity minted for it");
+	assert.equal((await f.stamp())?.agents[lead], undefined, "no stamp for it");
+	assert.deepEqual(await agentVariables(1), {});
+}
+
+test("a set or remove asked for an agent replaced by another of its id before it reaches the gate changes nothing of the other's", async (t) => {
+	const f = await fixture(t), newer = "stand-in-newer-agent-secret";
+	const entered = latch(), release = latch();
+	// A change ahead of them on the gate, held as it writes the first agent's own item.
+	f.store.beforeWrite = async () => { entered.resolve(); await release.promise; };
+	const ahead = f.request("set", U, newer);
+	await entered.promise;
+	const set = f.request("set", B, replacement), removal = f.request("remove", A);
+	let theirs: string;
+	try {
+		await setImmediate();
+		theirs = await replaceLead(f);
+	} finally { f.store.beforeWrite = async () => {}; release.resolve(); }
+	// The one ahead wrote to the first agent's own item before it was replaced, and is refused as it marks the profile.
+	for (const change of [ahead, set, removal]) await assert.rejects(change, /Unknown agent: lead/);
+	await untouched(f, theirs);
+	assert.deepEqual(f.owned(), [account], "no item but the first agent's");
+	assert.equal(f.items.get(account)?.[B], b, "the set never reached it");
+	assert.equal(f.items.get(account)?.[A], a, "nor the removal");
+	await f.forget(lead);
+	assert.deepEqual(f.owned(), [], "the first agent's item goes with its clean-up, what was written for it too");
+	// The other's own change is made as asked, into an item of its own.
+	assert.equal(await f.request("set", A, replacement), "{}");
+	assert.deepEqual(await agentVariables(1), { [A]: replacement });
+	assert.notEqual(await f.accountOf(lead), account);
+	assert.equal((await f.bindings())[lead], theirs);
+});
+
+for (const step of ["a stamped set", "a stamped removal", "a first preparation", "a move's removal"] as const) {
+	test(`an agent replaced by another of its id between the reads and commits of ${step} leaves the other's alone`, async (t) => {
+		const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [B]: true, [U]: false });
+		const moving = step === "a move's removal";
+		const f = moving ? await fixture(t, profile, structuredClone(proven.item), { stamp: proven.stamp }) : await fixture(t);
+		if (step.startsWith("a stamped")) { await f.prepare([A]); assert.ok(await f.prepare([A])); }
+		const before = structuredClone(f.items.get(moving ? legacy : account));
+		const entered = latch(), release = latch();
+		// Held once its agent's records are read: as it reads the item (a set, a preparation) or writes a new one (a move).
+		const hold = async () => { entered.resolve(); await release.promise; };
+		if (moving) f.store.beforeWrite = hold; else f.store.beforeRead = hold;
+		const change = step === "a first preparation" ? f.prepare([A]) : f.request(step.endsWith("set") ? "set" : "remove", A, step.endsWith("set") ? replacement : undefined);
+		await entered.promise;
+		let theirs: string;
+		try { theirs = await replaceLead(f); } finally { f.store.beforeWrite = f.store.beforeRead = async () => {}; release.resolve(); }
+		if (step === "a first preparation") assert.equal(await change, undefined);
+		else await assert.rejects(change, /Unknown agent: lead/);
+		await untouched(f, theirs);
+		assert.deepEqual(f.items.get(moving ? legacy : account), before, "the first agent's item as it was");
+		assert.deepEqual(f.owned(), moving ? [] : [account], "the item a move wrote goes as it is refused");
+		await f.forget(lead);
+		await untouched(f, theirs);
+	});
+}
+
+test("a change asked for an agent with no incarnation still holds once a change ahead of it gives the agent one", async (t) => {
+	const f = await fixture(t), third = "third";
+	await f.setProfile(third, [], null); // As an engine before #1756 made it.
+	assert.equal(agents[third]!.incarnation, undefined);
+	const entered = latch(), release = latch();
+	f.store.beforeWrite = async () => { entered.resolve(); await release.promise; };
+	const first = f.request("set", A, a, third); // Mints its identity, giving it an incarnation, then holds.
+	await entered.promise;
+	const second = f.request("set", B, b, third), removal = f.request("remove", A, undefined, third); // Asked of it with none.
+	try { await setImmediate(); } finally { f.store.beforeWrite = async () => {}; release.resolve(); }
+	assert.deepEqual([await first, await second, await removal], ["{}", "{}", "{}"]);
+	await f.refresh();
+	const incarnation = agents[third]!.incarnation;
+	assert.ok(uuid.test(incarnation!));
+	assert.equal((await f.bindings())[third], incarnation);
+	assert.deepEqual(agents[third]!.variables, [{ name: B, set: true }]);
+	assert.deepEqual(f.items.get((await f.accountOf(third))!), { [B]: b });
+	// Stamped, as a first preparation does, and changed again: the same agent all through.
+	await f.prepare([B], third);
+	assert.equal(await f.request("set", B, replacement, third), "{}");
+	assert.equal((await f.prepare([B], third))?.get(B)?.value, replacement);
+	await f.refresh();
+	assert.equal(agents[third]!.incarnation, incarnation);
 });
