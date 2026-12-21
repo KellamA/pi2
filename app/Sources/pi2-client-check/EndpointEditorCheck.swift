@@ -113,6 +113,190 @@ func checkEndpointEditor() {
     }
     print("pi2-client-check: endpoint models keep unset and false through the editor; context windows from 1 to 9,007,199,254,740,991 tokens, refused outside it")
     checkEndpointEditorChoices(saved)
+    checkKeyEntryMarks(saved)
+}
+
+/// What Settings says of an endpoint key, a tool server's token and its variables the engine cannot confirm (#1747): only
+/// when the engine marks them, read from its fields alone, and gone once a later event no longer marks them. An engine
+/// from before #1747 sends no marks, and nothing changes for it.
+private func checkKeyEntryMarks(_ old: EndpointConfig) {
+    func endpoint(_ marks: String) -> EndpointConfig {
+        do {
+            return try JSONDecoder().decode(EndpointConfig.self, from: Data(#"{"id":"custom-box","name":"Box","baseUrl":"http://127.0.0.1:9/v1","api":"openai-completions","models":[{"id":"plain"}]\#(marks)}"#.utf8))
+        } catch {
+            fail("key marks: cannot read an endpoint marked \(marks): \(error)")
+        }
+    }
+    let keep = "Leave empty to keep the one saved"
+
+    // An older engine's endpoint: no marks, nothing said, the prompt as it was, and encoded again with no mark added.
+    guard old.keyNeedsEntry == nil, old.keyMayNeedEntry == nil, EndpointKeyEntry(old) == .none, EndpointKeyEntry(old).notice == nil,
+          EndpointKeyEntry(old).editorNotice == nil, EndpointKeyEntry.prompt(editing: old) == keep,
+          EndpointKeyEntry.prompt(editing: nil) == "Optional", EndpointKeyEntry(nil) == .none,
+          let encoded = try? JSONEncoder().encode(old), !String(decoding: encoded, as: UTF8.self).contains("NeedsEntry"),
+          !String(decoding: encoded, as: UTF8.self).contains("MayNeedEntry") else {
+        fail("key marks: an endpoint with no marks reads as \(EndpointKeyEntry(old)), prompt \(EndpointKeyEntry.prompt(editing: old))")
+    }
+
+    // Marked as needing its key: said in the list and the editor, and never that a blank field keeps it.
+    let needed = endpoint(#","keyNeedsEntry":true"#)
+    let neededEntry = EndpointKeyEntry(needed)
+    guard neededEntry == .needed, let list = neededEntry.notice, let editor = neededEntry.editorNotice,
+          list.contains("Edit…"), editor.contains("stays unused"),
+          [list, editor, EndpointKeyEntry.prompt(editing: needed)].allSatisfy({ text in
+              ["keep the", "keeps the key", "remove", "Remove"].allSatisfy { !text.contains($0) }
+          }),
+          EndpointKeyEntry.prompt(editing: needed) != keep else {
+        fail("key marks: an endpoint that needs its key reads as \(neededEntry): \(String(describing: neededEntry.notice))")
+    }
+    // Not known: a hint for a server that needs a key, which neither says a blank keeps one nor that it must go without.
+    let unknown = endpoint(#","keyMayNeedEntry":true"#)
+    let unknownEntry = EndpointKeyEntry(unknown)
+    guard unknownEntry == .mayBeNeeded, let hint = unknownEntry.notice, let editorHint = unknownEntry.editorNotice,
+          hint.hasPrefix("If "), editorHint.hasPrefix("If "), EndpointKeyEntry.prompt(editing: unknown) != keep,
+          [hint, editorHint, EndpointKeyEntry.prompt(editing: unknown)].allSatisfy({ text in
+              ["keep the", "no key", "without", "remove", "Remove"].allSatisfy { !text.contains($0) }
+          }) else {
+        fail("key marks: an endpoint whose key may be needed reads as \(unknownEntry): \(String(describing: unknownEntry.notice))")
+    }
+    // Both marks: the stronger one. Marks the engine took off, or says are false, leave nothing behind.
+    guard EndpointKeyEntry(endpoint(#","keyNeedsEntry":true,"keyMayNeedEntry":true"#)) == .needed,
+          EndpointKeyEntry(endpoint(#","keyNeedsEntry":false,"keyMayNeedEntry":false"#)) == .none,
+          EndpointKeyEntry(endpoint("")) == .none, EndpointKeyEntry.prompt(editing: endpoint("")) == keep else {
+        fail("key marks: marks together or taken off are not read as the engine gives them")
+    }
+
+    func servers(_ json: String) -> [McpServer] {
+        do {
+            return try JSONDecoder().decode(McpEvent.self, from: Data(json.utf8)).servers
+        } catch {
+            fail("key marks: cannot read the servers \(json): \(error)")
+        }
+    }
+    let http = #"{"id":"web","name":"Web","transport":"http","url":"https://mcp.example.invalid/mcp","hasToken":true,"enabled":true,"status":"connected","error":null,"tools":[]"#
+    let stdio = #"{"id":"prog","name":"Prog","transport":"stdio","command":"prog","args":[],"variables":[{"name":"GH_TOKEN","set":true},{"name":"OTHER","set":false}],"enabled":true,"status":"error","error":null,"tools":[]"#
+    func event(_ httpMarks: String, _ stdioMarks: String) -> [McpServer] {
+        servers(#"{"servers":[\#(http)\#(httpMarks)},\#(stdio)\#(stdioMarks)}]}"#)
+    }
+    let listed: [AgentVariable] = servers(#"{"servers":[\#(stdio)}]}"#)[0].variables ?? []
+
+    // An older engine's servers: nothing said, and the variables shown as the engine lists them.
+    let older = event("", "")
+    guard older.allSatisfy({ $0.tokenNeedsEntry == nil && $0.tokenMayNeedEntry == nil && $0.variablesUnconfirmed == nil && $0.entryNotice == nil && $0.variablesNotice == nil }),
+          older[1].variablesAsShown == listed, listed.map(\.set) == [true, false],
+          older[1].unsetVariableText == "no value: the server does not get it" else {
+        fail("key marks: servers with no marks read as \(older)")
+    }
+    // Marked: the token of the one at a URL, the variables of the one run as a program, each not confirmed.
+    let marked = event(#","tokenNeedsEntry":true"#, #","variablesUnconfirmed":true"#)
+    guard let token = marked[0].entryNotice, token.contains("Enter Token…"), marked[0].variablesNotice == nil,
+          let variables = marked[1].entryNotice, variables.contains("Variables…"), variables.contains("only the ones"),
+          // Not started at all while one is listed: said so, with what puts it right, setting again or removing names.
+          variables.contains("not started"), variables.contains("remove the ones it does not"),
+          marked[1].variablesNotice?.contains("only the ones") == true, marked[1].variablesNotice?.contains("not started") == true,
+          marked[1].variablesNotice?.contains("remove the ones it does not") == true,
+          [variables, marked[1].variablesNotice ?? ""].allSatisfy({ !$0.contains("not used") && !$0.contains("none is used") }),
+          marked[1].variablesAsShown.map(\.name) == ["GH_TOKEN", "OTHER"], marked[1].variablesAsShown.allSatisfy({ !$0.set }),
+          marked[1].unsetVariableText.contains("not confirmed"),
+          [token, variables, marked[1].variablesNotice ?? "", marked[1].unsetVariableText].allSatisfy({ text in
+              ["GH_TOKEN", "keep the", "Remove", "each one", "every"].allSatisfy { !text.contains($0) }
+          }) else {
+        fail("key marks: marked servers read as \(marked.map { String(describing: $0.entryNotice) })")
+    }
+    // Each mark goes only with its own transport: a token mark on a program, or a variables mark on a URL, says nothing.
+    let crossed = event(#","variablesUnconfirmed":true"#, #","tokenNeedsEntry":true,"tokenMayNeedEntry":true"#)
+    guard crossed.allSatisfy({ $0.entryNotice == nil && $0.variablesNotice == nil }), crossed[1].variablesAsShown == listed else {
+        fail("key marks: a mark for another transport was shown: \(crossed.map { String(describing: $0.entryNotice) })")
+    }
+    // Set again, the engine's next event takes a mark off, or says false: the warnings go and each variable is as listed.
+    let cleared = event(#","tokenNeedsEntry":false,"tokenMayNeedEntry":false"#, "")
+    guard cleared.allSatisfy({ $0.entryNotice == nil && $0.variablesNotice == nil }), cleared[1].variablesAsShown == listed,
+          cleared[1].unsetVariableText == older[1].unsetVariableText else {
+        fail("key marks: warnings stayed once the marks were taken off: \(cleared.map { String(describing: $0.entryNotice) })")
+    }
+    print("pi2-client-check: endpoint keys, server tokens and server variables pi² cannot confirm are said so only while the engine marks them")
+    checkTokenEntry(event: event, servers: servers, http: http)
+}
+
+/// Enter Token… (#1747): offered only for a server at a URL the engine marked, and it sends one `mcp.save` for that server
+/// with its id, name, address and on or off exactly as listed, and the token; nothing when the token is blank, or when
+/// the engine no longer lists exactly one row under the id as it was when the sheet opened.
+private func checkTokenEntry(event: (String, String) -> [McpServer], servers: (String) -> [McpServer], http: String) {
+    func json(_ request: Result<[String: Any], McpTokenEntry.Refusal>) -> String {
+        switch request {
+        case .failure(let refusal): return "refused: \(refusal)"
+        case .success(let params):
+            guard let data = try? JSONSerialization.data(withJSONObject: params, options: [.sortedKeys]) else { fail("token entry: not JSON") }
+            return String(decoding: data, as: UTF8.self)
+        }
+    }
+    let marked = event(#","tokenNeedsEntry":true"#, #","tokenNeedsEntry":true,"variablesUnconfirmed":true"#)
+    guard McpTokenEntry(event("", "")[0]) == nil, McpTokenEntry(event(#","tokenNeedsEntry":false"#, "")[0]) == nil,
+          McpTokenEntry(marked[1]) == nil, let entry = McpTokenEntry(marked[0]) else {
+        fail("token entry: offered for a server that is not marked, or one run as a program, or not for a marked one")
+    }
+    // The full address, as listed, and the request with nothing but what the save needs.
+    let sent = json(entry.request(token: " tok ", servers: marked))
+    guard entry.url == "https://mcp.example.invalid/mcp",
+          sent == #"{"enabled":true,"id":"web","name":"Web","token":" tok ","transport":"http","url":"https:\/\/mcp.example.invalid\/mcp"}"# else {
+        fail("token entry: sent \(sent) for \(entry)")
+    }
+    // A server switched off stays off.
+    let off = http.replacingOccurrences(of: #""enabled":true"#, with: #""enabled":false"#) + #","tokenNeedsEntry":true"#
+    let offServers = servers(#"{"servers":[\#(off)}]}"#)
+    guard let offEntry = McpTokenEntry(offServers[0]), json(offEntry.request(token: "tok", servers: offServers)).contains(#""enabled":false"#) else {
+        fail("token entry: a server switched off was not kept off")
+    }
+    // Nothing goes for a blank token, a row gone, twice, renamed, moved, switched, or no longer marked; or with no
+    // word of whether it is on, which an engine that marks always sends.
+    let other = event(#","tokenNeedsEntry":true"#, "")
+    let changed: [(String, [McpServer])] = [
+        ("gone", [other[1]]),
+        ("twice", marked + [marked[0]]),
+        ("renamed", servers(#"{"servers":[\#(http.replacingOccurrences(of: #""name":"Web""#, with: #""name":"Web 2""#)),"tokenNeedsEntry":true}]}"#)),
+        ("moved", servers(#"{"servers":[\#(http.replacingOccurrences(of: "/mcp\"", with: "/mcp/\"")),"tokenNeedsEntry":true}]}"#)),
+        ("switched off", offServers),
+        ("unmarked", event("", "")),
+        ("no word of on", servers(#"{"servers":[\#(http.replacingOccurrences(of: #""enabled":true,"#, with: "")),"tokenNeedsEntry":true}]}"#)),
+    ]
+    for blank in ["", "  ", "\n\t"] where entry.request(token: blank, servers: marked).failureValue != .blank {
+        fail("token entry: a blank token \(blank.debugDescription) gave \(json(entry.request(token: blank, servers: marked)))")
+    }
+    for (why, now) in changed where entry.request(token: "tok", servers: now).failureValue != .changed {
+        fail("token entry: a server \(why) gave \(json(entry.request(token: "tok", servers: now)))")
+    }
+    guard McpTokenEntry.Refusal.changed.message.contains("nothing was sent"), !McpTokenEntry.isGiven(" \n"), McpTokenEntry.isGiven("x") else {
+        fail("token entry: refusals are not said as they should be")
+    }
+    // Restored with no token listed (tokenMayNeedEntry): offered too, the same save for the same server, said as not
+    // known, never as a token kept; on a program, or said false, nothing. Both marks: said as the one listed.
+    let unknown = event(#","tokenMayNeedEntry":true"#, #","tokenMayNeedEntry":true"#)
+    guard let maybe = McpTokenEntry(unknown[0]), maybe == entry, McpTokenEntry(unknown[1]) == nil, unknown[1].entryNotice == nil,
+          let said = unknown[0].entryNotice, said.contains("If the server needs one"), said.contains("Enter Token…"), said.contains("cannot tell whether"),
+          // Also a restore at the same address whose index lists none: whether one is kept at all is not known.
+          said.contains("whether one is kept for it"),
+          !said.contains("Its token is not sent"), unknown[0].variablesNotice == nil,
+          json(maybe.request(token: " tok ", servers: unknown)) == sent,
+          McpTokenEntry(event(#","tokenMayNeedEntry":false"#, "")[0]) == nil,
+          event(#","tokenNeedsEntry":true,"tokenMayNeedEntry":true"#, "")[0].entryNotice == marked[0].entryNotice else {
+        fail("token entry: a restored server with no token listed reads as \(String(describing: unknown[0].entryNotice))")
+    }
+    // Switched off, it stays off; and nothing goes once the engine no longer says it, or for a blank token.
+    let offUnknown = servers(#"{"servers":[\#(http.replacingOccurrences(of: #""enabled":true"#, with: #""enabled":false"#)),"tokenMayNeedEntry":true}]}"#)
+    guard let offMaybe = McpTokenEntry(offUnknown[0]), json(offMaybe.request(token: "tok", servers: offUnknown)).contains(#""enabled":false"#),
+          maybe.request(token: "tok", servers: event("", "")).failureValue == .changed,
+          maybe.request(token: " ", servers: unknown).failureValue == .blank else {
+        fail("token entry: a restored server switched off, no longer said, or given a blank token was not refused or kept off")
+    }
+    print("pi2-client-check: Enter Token… sends one save for the marked server as listed, never for a blank token or a server changed meanwhile")
+    print("pi2-client-check: a restored server at a URL with no token listed is offered Enter Token… in case it needs one, said as not known")
+}
+
+private extension Result {
+    var failureValue: Failure? {
+        if case .failure(let failure) = self { return failure }
+        return nil
+    }
 }
 
 /// Which models the endpoint editor switches on (#1735): a model a refresh of the saved address adds, or a list fetched

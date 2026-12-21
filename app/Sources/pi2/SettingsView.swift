@@ -478,6 +478,11 @@ private struct ProvidersSettings: View {
                             Text(provider.name)
                             Text("\(provider.endpoint?.baseUrl ?? "") · \(provider.modelCount) model\(provider.modelCount == 1 ? "" : "s")")
                                 .font(.caption).foregroundStyle(.secondary)
+                            if let notice = EndpointKeyEntry(provider.endpoint).notice {
+                                Text(notice)
+                                    .font(.caption).foregroundStyle(Theme.warn)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         Spacer()
                         modelsButton(provider)
@@ -1109,7 +1114,12 @@ struct EndpointSheet: View {
                         Text("OpenAI responses").tag("openai-responses")
                         Text("Anthropic messages").tag("anthropic-messages")
                     }
-                    SecureField("API key", text: $key, prompt: Text(existing == nil ? "Optional" : "Leave empty to keep the one saved"))
+                    SecureField("API key", text: $key, prompt: Text(EndpointKeyEntry.prompt(editing: current)))
+                    if let notice = EndpointKeyEntry(current).editorNotice {
+                        Text(notice)
+                            .font(.caption).foregroundStyle(Theme.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Section {
                     ForEach(choices.listed, id: \.self) { model in
@@ -1163,6 +1173,13 @@ struct EndpointSheet: View {
             // while the address is still the one that refresh asked.
             choices.saved(ids)
         }
+    }
+
+    /// The endpoint as the engine has it now, whose marks a save while the editor is open may have taken off; nil when
+    /// adding one.
+    private var current: EndpointConfig? {
+        guard let existing else { return nil }
+        return engine.providers.first { $0.id == existing.id }?.endpoint ?? existing
     }
 
     /// Where the endpoint is saved now, and so the server a refresh while the editor is open asks; nil when adding one.
