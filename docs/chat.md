@@ -33,7 +33,7 @@ Each chat has a switch that turns the web off for it (#287). A new chat starts a
 
 ## The model
 
-Each chat has its own model and thinking level, chosen with `conversation.configure` as for any conversation, also in the middle of a chat. A new chat starts with the model chosen last in a chat (by `configure`, or passed to `conversation.create`), else chat mode's default model, else the default model for agents (Settings › General, #617): choosing a default model in Settings forgets the last one, so it counts from the next chat. A model that ran on this Mac and is not set up there now is not passed by for the next one: the chat starts on it, and its first message ends before any request and asks for another model (#1736, [models.md](models.md#the-model-new-agents-start-on)). Agents keep their own last model apart; choosing one in a chat does not change it.
+Each chat has its own model and thinking level, chosen with `conversation.configure` as for any conversation, also in the middle of a chat. A new chat starts with the model chosen last in a chat (by `configure`, or passed to `conversation.create`), else chat mode's default model, else the default model for agents (Settings › General, #617): choosing a default model in Settings forgets the last one, so it counts from the next chat. A model that an earlier pi² ran on this Mac is no longer offered but is not passed by: a chat that starts on it stops at its first message, before anything is sent to a model. Choose a new model in the chat and press **Continue** (#1736, [models.md](models.md#the-model-new-agents-start-on)). Agents keep their own last model apart; choosing one in a chat does not change it.
 
 ## Settings
 

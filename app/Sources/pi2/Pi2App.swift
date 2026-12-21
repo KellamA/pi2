@@ -160,7 +160,7 @@ final class AppModel {
     var showMainWindow: () -> Void = {}
 
     /// The conversations the window has on screen: chat mode's chat, the hub's and the Archive reader's, and the ends
-    /// of the Dashboard's orchestrators. The engine is told (docs/local-models-running.md).
+    /// of the Dashboard's orchestrators. The engine is told (`conversations.shown`).
     var shownConversations: Set<Int> {
         Set(chats.selection.map { [$0] } ?? [])
             .union(hubConversation.map { [$0] } ?? []).union(hubPaneConversations)

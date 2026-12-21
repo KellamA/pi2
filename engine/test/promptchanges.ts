@@ -85,7 +85,7 @@ const running = "<background_commands>\n- bg-1: `npm test`, running since 10:00.
 	assert.equal(foldsPromptChanges({ api: "openai-completions" }), true, "an endpoint of one's own, DeepSeek or GLM");
 	assert.equal(foldsPromptChanges({ api: "openai-completions", compat: { supportsMidConvoSystemMessages: false } }), true);
 	assert.equal(foldsPromptChanges({ api: "anthropic-messages", compat: {} }), true);
-	assert.equal(foldsPromptChanges({ api: "openai-completions", compat: { supportsMidConvoSystemMessages: true } }), false, "a model on this Mac, Anthropic's, Codex: untouched");
+	assert.equal(foldsPromptChanges({ api: "openai-completions", compat: { supportsMidConvoSystemMessages: true } }), false, "a model that says so, Anthropic's, Codex: untouched");
 	assert.equal(foldsPromptChanges({ api: "anthropic-messages", compat: { supportsMidConvoSystemMessages: true } }), false);
 	assert.equal(foldsPromptChanges({ api: "google-generative-ai", compat: { supportsMidConvoSystemMessages: true } }), true, "Google's API folds them whatever the model says");
 	assert.equal(foldsPromptChanges({ api: "bedrock-converse-stream" }), true);
@@ -141,7 +141,17 @@ const data = mkdtempSync(join(tmpdir(), "pi2-promptchanges-"));
 try {
 	const models = (api: string, id: string) => ({ id, name: api, baseUrl: api === "anthropic-messages" ? url : `${url}/v1`, api, models: [{ id: "m" }] });
 	writeFileSync(join(data, "endpoints.json"), JSON.stringify([models("openai-completions", "custom-openai"), models("anthropic-messages", "custom-anthropic")]));
+	// What an engine that ran models on this Mac left (#1738): no provider reads it, and an endpoint is listed as before.
+	const leftByStrata = JSON.stringify({ engine: { version: "0.1.63", path: join(data, "no-such-strata") }, models: [{ id: "old-pack", name: "An old pack", pack: "IQ3_S", path: join(data, "no-such-pack"), contextSize: 32768, options: {} }] });
+	writeFileSync(join(data, "local-models.json"), leftByStrata);
 	const providers = new Providers(data, new InMemoryCredentialStore(), () => "device", { builtins: (options) => createModels(options) });
+	assert.equal(providers.models.getProvider("local"), undefined, "no provider of models on this Mac");
+	assert.equal(providers.models.getModel("local", "old-pack"), undefined, "and none of its models");
+	const listed = await providers.listProviders();
+	assert.deepEqual(listed.filter((one) => one.id.startsWith("custom-")).map((one) => [one.id, one.kind, one.modelCount]), [["custom-openai", "custom", 1], ["custom-anthropic", "custom", 1]], "the endpoints, listed as before");
+	assert.ok(!listed.some((one) => one.id === "local"), "no provider listed for them");
+	assert.equal(readFileSync(join(data, "local-models.json"), "utf8"), leftByStrata, "what was left stays as it was");
+	step("with what models on this Mac left: no provider or model for them, the endpoints as before, and the file left as it was");
 	for (const [api, provider, raw] of [
 		["openai-completions", "custom-openai", openAICompletionsApi()],
 		["anthropic-messages", "custom-anthropic", anthropicMessagesApi()],
@@ -208,7 +218,7 @@ try {
 		assert.equal(JSON.stringify((await send(removeAll, "pi²")).tools), JSON.stringify(addition.tools), `${api}: even the last tool stays cached until a refresh`);
 	}
 
-	// A model that says it takes a later system message is sent it as before (a model on this Mac: localrun.ts).
+	// A model that says it takes a later system message is sent it as before.
 	const flagged = { ...providers.models.getModel("custom-openai", "m")!, compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolAdditions: true } };
 	const native = { messages: [base, user("Go"), { ...change({ background_commands: running }), toolsRemoved: [{ name: "bash" }] }] };
 	await providers.models.stream(flagged as never, native, {}).result();

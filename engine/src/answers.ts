@@ -160,15 +160,6 @@ const FOR_THE_PERSON_SETTINGS: Record<string, (params: Record<string, unknown>) 
 	"mcp.delete": () => true, // as above
 	"mcp.setVariable": () => true, // a server's own variables
 	"mcp.removeVariable": () => true, // as above
-	"local.engine.install": () => true, // installing software on the Mac
-	"local.engine.remove": () => true, // as above
-	"local.model.install": () => true, // as above
-	"local.model.remove": () => true, // as above
-	"local.model.configure": () => true, // the model's settings
-	"local.model.folder": () => true, // where models live
-	"local.download.pause": () => true, // controls a persistent software installation
-	"local.download.resume": () => true, // as above
-	"local.download.cancel": () => true, // as above
 	"test-copy.fillProject": () => true, // invokes several of these handlers to build a demo project
 	// Paired devices (iphone.md 3, 4.1): every devices.* request but a device's own (devices.self, devices.selfLog,
 	// devices.forgetSelf). A command that could call devices.pairStart would be given the pairing's secret, and one that
@@ -262,10 +253,6 @@ const OPEN_TO_ANY = new Set([
 	"worktree.suggest",
 	"branches.refresh",
 	"limits.refresh",
-	"local.status",
-	"local.start",
-	"local.stop",
-	"local.model.try",
 	"test-copy.answerer",
 	"test-copy.fill",
 	"devices.self", // a device's own record and log; refused outside a device session
@@ -571,7 +558,6 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	"branches.refresh": { why: "reading", reading: true },
 	"limits.refresh": { why: "reading", reading: true },
 	"settings.getCompaction": { why: "reading", reading: true },
-	"local.status": { why: "reading", reading: true },
 	"projects.folders": { why: "reading: the folders the Mac offers for a new project, those already used with pi², never a listing of the disk (folders.ts)", reading: true },
 	"files.preview": { why: "reading a text file the conversation links to, under its folder, not ignored by git, at most 256 KB; logged, since it copies a file out (4.4, 5.7)" },
 	"presented.picture": { why: "reading: a picture an agent presented, or a page's snapshot, as conversation.image is (#946); a phone is given a copy the Mac makes at its size, never the file (#1213)", reading: true },
@@ -900,7 +886,6 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"inbox.decide": [],
 	"limits.dismiss": [],
 	"limits.refresh": [],
-	"local.status": [],
 	"memory.add": [],
 	"memory.delete": [],
 	"memory.edit": [],
@@ -1001,18 +986,6 @@ const MAC_ONLY: Record<string, string> = {
 	"mcp.delete": "a program started on the Mac",
 	"mcp.setVariable": "a program started on the Mac",
 	"mcp.removeVariable": "a program started on the Mac",
-	"local.start": "a program started on the Mac",
-	"local.stop": "a program started on the Mac",
-	"local.model.try": "a program started on the Mac",
-	"local.engine.install": "a program installed on the Mac",
-	"local.engine.remove": "a program installed on the Mac",
-	"local.model.install": "a program installed on the Mac",
-	"local.model.remove": "a program installed on the Mac",
-	"local.model.configure": "a program started on the Mac",
-	"local.model.folder": "a program started on the Mac",
-	"local.download.pause": "a program installed on the Mac",
-	"local.download.resume": "a program installed on the Mac",
-	"local.download.cancel": "a program installed on the Mac",
 	// The app's host roles.
 	"computer.register": "the app's host role",
 	"computer.result": "the app's host role",

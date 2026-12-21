@@ -2471,9 +2471,7 @@ async function greeting(): Promise<any[]> {
 function sameBesidesTeams(actual: any[], expected: any[], what: string): void {
 	const names = (events: any[]) => events.map((one) => one.event).filter((name) => name !== "teams");
 	assert.deepEqual(names(actual), names(expected), what);
-	// The disk's free space, in the `local` event, is what other programs on the Mac make it: left out of the comparison.
-	const steady = (one: any) => (one.event === "local" && one.folder !== undefined ? { ...one, folder: { ...one.folder, free: null } } : one);
-	const others = (events: any[]) => events.filter((one) => one.event !== "teams").map(steady);
+	const others = (events: any[]) => events.filter((one) => one.event !== "teams");
 	const [a, b] = [others(actual), others(expected)];
 	for (let n = 0; n < a.length; n++) assert.equal(JSON.stringify(a[n]), JSON.stringify(b[n]), `${what}: the ${a[n].event} event`);
 }

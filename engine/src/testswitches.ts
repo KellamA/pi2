@@ -8,15 +8,14 @@
 //
 // The stand-ins that redirect what the engine reaches or runs (#743) are test switches too: an address on this Mac
 // `web_fetch` may reach, the usage addresses of the plan limits, the program that keeps the Mac awake and the power
-// source it is told, the local models' catalog. So are the tunings of a wait or a limit that only tests change, each
+// source it is told. So are the tunings of a wait or a limit that only tests change, each
 // described where it is read: a stray one could make the engine give up on a command, a limit or a download early, or
-// look as if it had stalled.
+// look as if it had stalled. The switches of the models pi² once ran on this Mac went with that hosting (#1738).
 //
 // Every read of one of these goes through `testSwitch`; engine/test/testswitches.ts fails on a direct read in src.
 // The other variables the engine reads are not listed: those a person, the app or a script sets (the data folder, the
 // Keychain service, the login shell and how long start-up waits for it, `PI2_GH`), and the few tunings that are not
-// only for tests (`PI2_NETWORK_WAIT_SCALE`, `PI2_CACHE_PAUSE_MS`, `PI2_LOCAL_GRACE_SECONDS`), are read where they are
-// used.
+// only for tests (`PI2_NETWORK_WAIT_SCALE`, `PI2_CACHE_PAUSE_MS`), are read where they are used.
 
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -39,8 +38,8 @@ import { fileURLToPath } from "node:url";
  * `testCopySuffix` checks further against the copy's own folders. `PI2_MODEL_REFRESH=1` starts the daily model refresh in a development fixture (main.ts).
  *
  * The stand-ins (#743): `PI2_TEST_ALLOW_ADDRESS` (look.ts), `PI2_LIMITS_ANTHROPIC_URL`, `PI2_LIMITS_CODEX_URL` and
- * `PI2_LIMITS_KIMI_URL` (limits.ts), `PI2_AWAKE_PROGRAM` and `PI2_AWAKE_POWER` (keepawake.ts), `PI2_LOCAL_CATALOG`
- * (localmodels.ts), and for paired devices (#673): `PI2_REMOTE_STAND_IN`, a program run with the engine's own Node in place
+ * `PI2_LIMITS_KIMI_URL` (limits.ts), `PI2_AWAKE_PROGRAM` and `PI2_AWAKE_POWER` (keepawake.ts), and for paired
+ * devices (#673): `PI2_REMOTE_STAND_IN`, a program run with the engine's own Node in place
  * of pi² Remote (remote.ts); `PI2_APP_ATTEST_STAND_IN`, which takes a test's own attestations in place of App Attest's,
  * and `PI2_APP_ATTEST_TEAM`, the team id a pairing claim's attestation is checked against (devices.ts);
  * `PI2_PAIR_UNATTESTED`, which with `PI2_TEST_COPY` takes a claim with no attestation, from the simulator (devices.ts,
@@ -55,9 +54,7 @@ import { fileURLToPath } from "node:url";
  * and whose step after it throws, which must not answer the same id twice (devices.ts, remote.ts, #905). The tunings
  * only tests change: `PI2_AWAKE_GRACE_MS`, `PI2_AWAKE_POLL_MS` (keepawake.ts),
  * `PI2_COMMAND_TIMEOUT_SECONDS` (commands.ts), `PI2_OUTPUT_WAIT_SECONDS` and `PI2_STOP_LOOK_MS` (background.ts), `PI2_LIMITS_MIN_INTERVAL_MS`
- * (limits.ts), the `PI2_LIMIT_*_MS` (limitwait.ts), `PI2_LOCAL_STALL_MS`, `PI2_LOCAL_RETRY_MS`, `PI2_LOCAL_RETRIES`,
- * `PI2_LOCAL_KEEP_FREE`, `PI2_LOCAL_MEMORY_GB` (localmodels.ts), `PI2_LOCAL_RUN_RETRY_MS` (localrun.ts),
- * `PI2_PRESENT_DRAW_MS` (how long `present` waits for the app to draw a page, presented.ts) and `PI2_WAKES_PER_HOUR`
+ * (limits.ts), the `PI2_LIMIT_*_MS` (limitwait.ts), `PI2_PRESENT_DRAW_MS` (how long `present` waits for the app to draw a page, presented.ts) and `PI2_WAKES_PER_HOUR`
  * (wakes.ts).
  */
 export const TEST_SWITCHES = [
@@ -90,13 +87,6 @@ export const TEST_SWITCHES = [
 	"PI2_LIMIT_REACHED_MS",
 	"PI2_LIMIT_REMEMBER_MS",
 	"PI2_LIMIT_WAIT_MAX_MS",
-	"PI2_LOCAL_CATALOG",
-	"PI2_LOCAL_KEEP_FREE",
-	"PI2_LOCAL_MEMORY_GB",
-	"PI2_LOCAL_RETRIES",
-	"PI2_LOCAL_RETRY_MS",
-	"PI2_LOCAL_RUN_RETRY_MS",
-	"PI2_LOCAL_STALL_MS",
 	"PI2_MODEL_REFRESH",
 	"PI2_OUTPUT_WAIT_SECONDS",
 	"PI2_PAIR_UNATTESTED",
