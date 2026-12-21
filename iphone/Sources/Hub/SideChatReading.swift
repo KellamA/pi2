@@ -45,6 +45,9 @@ struct SideChatReading {
             let chosen = name(gone)
             if let next {
                 goneLine = "\(chosen) is not offered now: its provider is signed out or the model was removed. The next question is answered on \(name(next.ref)) instead; choose another model below, or connect it in Settings on your Mac."
+            } else if LocalModelGone.isGone(gone, in: models) {
+                // Held, no later choice tried in its place (#1736): no sign-in brings it back.
+                goneLine = LocalModelGone.words(gone, .sideChat, onPhone: true)
             } else {
                 goneLine = "\(chosen) is not offered now, and no other model the side chat could use is: sign in to its provider again in Settings › Providers on your Mac, or choose a model that is offered below."
             }

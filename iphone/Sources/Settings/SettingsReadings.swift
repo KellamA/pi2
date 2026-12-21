@@ -67,6 +67,12 @@ struct SettingsChat: Equatable {
         web = event["web"].flag ?? true
         memory = event["memory"].flag ?? true
     }
+
+    /// What is said under the model for new chats when it ran on the Mac and is not set up there now (#1736).
+    func heldWords(_ models: [ModelInfo]) -> String? {
+        guard let held = defaultModel, LocalModelGone.isGone(held, in: models) else { return nil }
+        return LocalModelGone.words(held, .chatDefault, onPhone: true)
+    }
 }
 
 /// The default size at which a conversation's earlier messages are summarised: the `compactionSettings` event
@@ -144,6 +150,14 @@ struct SettingsAgentDefault: Equatable {
         let name = chosen.map { "\($0.providerName) · \($0.name)" } ?? model.modelId
         let why = chosen?.hidden == true ? "switched off" : "not available, as its provider is signed out or no longer offers it"
         return "\(name) is \(why), so agents start on \(source.modelName(state.using) ?? "the demo model") instead until it is back."
+    }
+
+    /// What Settings says when agents start on a model that ran on the Mac and is not set up there now, chosen or the
+    /// model used last: the Mac holds it rather than putting another in its place (#1736), so nothing fell back.
+    @MainActor
+    static func heldWords(_ state: SettingsAgentDefault, _ source: SettingsSource) -> String? {
+        guard !state.fellBack, let held = state.using, LocalModelGone.isGone(held, in: source.allModels) else { return nil }
+        return LocalModelGone.words(held, .agentDefault, onPhone: true)
     }
 }
 

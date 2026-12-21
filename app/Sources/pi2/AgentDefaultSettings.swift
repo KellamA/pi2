@@ -61,6 +61,10 @@ struct AgentDefaultSettings: View {
                     systemImage: "exclamationmark.triangle"
                 )
                 .foregroundStyle(.orange)
+            } else if let held = state.using, LocalModelGone.isGone(held, in: engine.allModels) {
+                // Held rather than passed by (#1736): chosen here, or the model used last.
+                Label(LocalModelGone.words(held, .agentDefault), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
             }
             if let problem {
                 Text(problem).foregroundStyle(Theme.bad).font(.callout)

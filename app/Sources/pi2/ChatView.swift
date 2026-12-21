@@ -682,6 +682,14 @@ struct ModelMenu: View {
         return engine.allModels.first { $0.ref == ref }
     }
 
+    private var menuHelp: String {
+        if noneOffered { return "No model the side chat could use is offered now. Choose one that is, or sign in again in Settings › Providers." }
+        // A model that ran on this Mac is held, not passed by (#1736): connecting a provider brings it back no more.
+        if let held = model, LocalModelGone.isGone(held, in: engine.allModels) { return LocalModelGone.words(held, .conversation) }
+        if current == nil && model != nil { return "This model's provider is not connected. Pick another model or connect it in Settings." }
+        return help ?? "Model for this conversation"
+    }
+
     var body: some View {
         Menu {
             ModelChoices(engine: engine, selected: model) { model in
@@ -693,7 +701,7 @@ struct ModelMenu: View {
             Label(noneOffered ? "No model available" : current?.name ?? model?.modelId ?? "Model", systemImage: "cpu")
                 .labelStyle(.titleAndIcon)
         }
-        .help(noneOffered ? "No model the side chat could use is offered now. Choose one that is, or sign in again in Settings › Providers." : current == nil && model != nil ? "This model's provider is not connected. Pick another model or connect it in Settings." : help ?? "Model for this conversation")
+        .help(menuHelp)
 
         if let current, !current.thinkingLevels.isEmpty {
             Menu {

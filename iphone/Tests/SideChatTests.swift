@@ -59,6 +59,15 @@ struct SideChatTests {
         #expect(none.source == SideChatReading.Source.none && none.modelLabel == "No model available")
         #expect(none.thinkingLabel == nil && none.selectedModel == nil && none.modelGroups.count == 2)
         #expect(none.goneLine?.contains("no other model") == true)
+        // A model that ran on the Mac and is gone is held, no later choice tried (#1736): no sign-in is suggested.
+        let local = ["provider": "local", "modelId": "qwen3-8b"]
+        let heldState = try decoded(ConversationState.self, state(["sideChatModel": ["from": "none", "gone": local, "next": NSNull()] as [String: Any]]))
+        let held = SideChatReading(id: id, state: heldState, archived: [], models: models)
+        #expect(held.modelLabel == "No model available" && held.selectedModel == nil)
+        #expect(held.goneLine == "qwen3-8b ran on your Mac and is not set up there now. pi² puts no other model in its place, so the side chat answers nothing until you choose another model below, then ask again. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers.")
+        // An older Mac that passed it by says what it answers on instead, as before.
+        let passedState = try decoded(ConversationState.self, state(["sideChatModel": ["from": "last", "gone": local, "next": next] as [String: Any]]))
+        #expect(SideChatReading(id: id, state: passedState, archived: [], models: models).goneLine?.contains("Next model instead") == true)
         let away = try decoded(ConversationState.self, state(["archived": true]))
         #expect(SideChatReading(id: id, state: away, archived: [], models: models).putAway)
         let row = try decoded(ArchivedConversation.self, ["id": id, "title": "Side chat", "archivedAt": 0, "subChats": 0, "sideChat": ["projectId": "p-1"]])

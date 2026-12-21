@@ -313,7 +313,10 @@ struct SideChatPane: View {
         let name = { (ref: ModelRef) in engine.allModels.first { $0.ref == ref }?.name ?? ref.modelId }
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warn)
-            Text(SideChatWords.gone(name(gone), using: using.map(name)))
+            // A model that ran on this Mac is held, no later choice tried in its place (#1736): no sign-in brings it back.
+            Text(using == nil && LocalModelGone.isGone(gone, in: engine.allModels)
+                ? LocalModelGone.words(gone, .sideChat)
+                : SideChatWords.gone(name(gone), using: using.map(name)))
                 .foregroundStyle(Theme.tx2)
                 .fixedSize(horizontal: false, vertical: true)
         }

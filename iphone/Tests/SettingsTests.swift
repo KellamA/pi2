@@ -265,6 +265,36 @@ struct SettingsTests {
         #expect(SettingsAgentDefault.usedLast(SettingsSource(connected: true, projects: [], agents: [])) == "The model used last")
     }
 
+    /// A default that ran on the Mac and is not set up there now is held, not fallen back from (#1736): the picker keeps
+    /// its row and label, nothing says another model is used, and Settings says to choose one, here or on the Mac.
+    @Test func aDefaultThatRanOnTheMacAndIsGoneIsHeldNotFallenBack() throws {
+        let models = try decode([ModelInfo].self, #"[{"provider":"demo","providerName":"Demo","id":"demo-1","name":"Demo model","thinkingLevels":[]}]"#)
+        let held = ModelRef(provider: "local", modelId: "qwen3-8b")
+        let event = try decode(JSONValue.self, #"{"event":"agentDefault","model":{"provider":"local","modelId":"qwen3-8b"},"thinkingLevel":null,"using":{"provider":"local","modelId":"qwen3-8b"},"fellBack":false}"#)
+        let state = try #require(SettingsAgentDefault(event))
+        let source = SettingsSource(connected: true, projects: [], agents: [], agentDefault: state, allModels: models)
+        let words = "qwen3-8b ran on your Mac and is not set up there now. pi² puts no other model in its place, so agents with no model of their own stop before anything is sent until you choose another model above. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers."
+        #expect(SettingsAgentDefault.fellBackWords(state, source) == nil)
+        #expect(SettingsAgentDefault.heldWords(state, source) == words)
+        #expect(SettingsAgentDefault.notOfferedRow(state, source)?.label == "qwen3-8b (not connected)", "its row and label are kept")
+        // The model used last, held: the same words, and the picker still on The model used last.
+        let usedLast = SettingsAgentDefault(model: nil, using: held)
+        #expect(SettingsAgentDefault.heldWords(usedLast, source) == words)
+        #expect(SettingsAgentDefault.notOfferedRow(usedLast, source) == nil)
+        // An older Mac that fell back says so in its own words, and nothing is said twice.
+        let fellBack = SettingsAgentDefault(model: held, using: ModelRef(provider: "demo", modelId: "demo-1"), fellBack: true)
+        #expect(SettingsAgentDefault.heldWords(fellBack, source) == nil)
+        #expect(SettingsAgentDefault.fellBackWords(fellBack, source)?.hasSuffix("instead until it is back.") == true)
+        // Nothing is said before the Mac's models have come, nor of a model the Mac lists.
+        #expect(SettingsAgentDefault.heldWords(state, SettingsSource(connected: true, projects: [], agents: [], agentDefault: state)) == nil)
+        #expect(SettingsAgentDefault.heldWords(SettingsAgentDefault(model: nil, using: ModelRef(provider: "demo", modelId: "demo-1")), source) == nil)
+        // The model for new chats.
+        let chat = SettingsChat(defaultModel: held)
+        #expect(chat.heldWords(models)?.contains("so a chat that starts on it stops before anything is sent until you choose another model above or in the chat.") == true)
+        #expect(SettingsChat(defaultModel: ModelRef(provider: "demo", modelId: "demo-1")).heldWords(models) == nil)
+        #expect(SettingsChat().heldWords(models) == nil)
+    }
+
     // MARK: - Limits typed in
 
     @Test func aPlanLimitIsAWholePercentOrNone() {
