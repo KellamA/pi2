@@ -779,6 +779,15 @@ export class Providers {
 			this.#endpoints = [];
 		}
 		for (const endpoint of this.#endpoints) {
+			// `local` is the id of the models pi² ran on this Mac (#173; RETIRED_LOCAL_PROVIDER in defaultmodel.ts), kept
+			// after that hosting goes (#1736): an endpoint stored under it, by hand or by anything else, is never offered,
+			// asked or sent its key, so that it never answers a choice of one of those models. It is left out, and leaves the
+			// file at the next save; a key stored under its id is neither used nor removed.
+			if (endpoint.id === "local") {
+				this.#endpoints = this.#endpoints.filter((one) => one !== endpoint);
+				this.#log("a saved endpoint under the id local, which is kept for the models pi² ran on this Mac, was left out");
+				continue;
+			}
 			if (endpoint.keyUnconfirmed === true) this.#unconfirmedEndpointKeys.add(endpoint.id);
 			this.models.setProvider(endpointProvider(endpoint));
 		}

@@ -12,6 +12,7 @@ import { linesOf } from "./changes.ts";
 import { isChat } from "./chat.ts";
 import { type Client, send, type Subscription } from "./clients.ts";
 import { compactionErrorText } from "./compaction.ts";
+import { RETIRED_LOCAL_PROVIDER } from "./defaultmodel.ts";
 import { KEY_HIDDEN, maskKeys } from "./devices.ts";
 import type { Host } from "./extensions.ts";
 import { agents, chatOf, library, versions } from "./indexes.ts";
@@ -80,10 +81,13 @@ function contextOf(view: ConversationView, model: ModelRef | undefined) {
 function failureDetail(failure: { reason: string; detail?: string }, model: ModelRef | undefined): string | null {
 	const provider = model === undefined ? undefined : providers.models.getProvider(model.provider);
 	if (failure.reason === "no_model" && model !== undefined) {
+		// A model that ran on this Mac is held when it is not there now, never swapped for another (#1736, `localChoice`).
 		const what =
-			provider === undefined
-				? `${model.modelId}'s provider, ${model.provider}, is no longer connected.`
-				: `${provider.name} has no model ${model.modelId} now. A model added by hand and then removed, or one a provider no longer lists, cannot be used.`;
+			model.provider === RETIRED_LOCAL_PROVIDER
+				? `${model.modelId} ran on this Mac, and is not set up here now. pi² has not sent this to any other model.`
+				: provider === undefined
+					? `${model.modelId}'s provider, ${model.provider}, is no longer connected.`
+					: `${provider.name} has no model ${model.modelId} now. A model added by hand and then removed, or one a provider no longer lists, cannot be used.`;
 		return `${what} Choose another model from the toolbar, then press Continue.`;
 	}
 	if (failure.reason === "model_error" && model !== undefined && providers.isAddedByHand(model.provider, model.modelId)) {
