@@ -307,8 +307,12 @@ async function saveAgentAsWas(
 		);
 		// When it was last saved, for Update from template (3.3).
 		marks.updatedAt = Date.now();
+		// Its incarnation (#1756, variables.ts): kept as stored, never taken from what is sent or from the agent copied; made
+		// here for a new agent of no project whose id its name alone makes, which another agent may be given after it.
+		const incarnation = stored !== undefined ? stored.incarnation : copiedRules === undefined && project === undefined ? randomUUID() : undefined;
 		doc.agents[id] = {
 			...agent,
+			...(incarnation === undefined ? {} : { incarnation }),
 			commandRules: rules,
 			...(variables === undefined ? {} : { variables: JSON.parse(JSON.stringify(variables)) }),
 			...(everything ? { allowEverything: true as const } : {}),

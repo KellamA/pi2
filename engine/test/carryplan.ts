@@ -613,12 +613,22 @@ step("only memory's and variables' agentDuplicated hooks exist, whose part carry
 // It copies only templates, which belong to no team, into projects it makes, which have none, so teams' checks (a copy
 // put in its source's team, a lead's delete refused) have nothing to do there. Watchers' check of a save (piece 11,
 // #1381; 15.9, "Adding a source") refuses a new tool server only for the orchestrator or a lead of a project that has
-// live teams: a project carrying over makes has none, so it answers nothing there either. A new one fails here until its
-// reason is written beside these.
+// live teams: a project carrying over makes has none, so it answers nothing there either. Variables' check of a delete
+// (#1756) retires the deleted agent's identity and stamp in its commit: carrying over deletes no agent. A new one fails
+// here until its reason is written beside these.
 for (const hook of ["agentSavingIn", "agentDuplicatingIn", "agentDeletingIn"]) {
 	const defined = readdirSync(sources)
 		.filter((name) => name.endsWith(".ts") && new RegExp(`^\\s*${hook}[,:(]`, "m").test(readFileSync(new URL(name, sources), "utf8")))
 		.sort();
-	assert.deepEqual(defined, hook === "agentSavingIn" ? ["watchers.ts"] : ["teams.ts"], `a new ${hook} check: say why carrying over has nothing to do for it, or do it there`);
+	assert.deepEqual(defined, hook === "agentSavingIn" ? ["watchers.ts"] : hook === "agentDeletingIn" ? ["teams.ts", "variables.ts"] : ["teams.ts"], `a new ${hook} check: say why carrying over has nothing to do for it, or do it there`);
 }
-step("the checks in an agent's commits are teams' and watchers' alone, which have nothing to do for the templates carrying over copies");
+step("the checks in an agent's commits are teams', watchers' and variables' alone, which have nothing to do for the templates carrying over copies");
+
+// #1756: a template's id is its name's slug, so each copy queued for its variables' values is bound, in the commit that
+// queues it, to the agent it was made from (variables.ts, `bindCopySource`; its behaviour is test/variables.ts's), and
+// what each was bound to goes in the commit that takes it off the queue.
+const run = readFileSync(new URL("carryover.ts", sources), "utf8");
+assert.equal(run.match(/carry\.secrets\.push\(/g)?.length, 1, "one place queues a copy's values");
+assert.match(run, /doc\.carry\.secrets\.push\(\{ copyId: copy\.id, templateId: template\.id, names,[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*await bindCopySource\(tx, template\.id, copy\.id, names\);/);
+assert.match(run, /doc\.carry\.secrets = doc\.carry\.secrets\.flatMap\([\s\S]{0,400}?\n\s*await forgetCopySources\(tx, /);
+step("each copy queued for its variables' values is bound to its source in the same commit, and unbound as it leaves the queue");
