@@ -903,7 +903,10 @@ function openSession(device: Device, path: Session["path"]): Session {
  * the device views published (`wakeView`), as each change sends them, or else from `teams.list`'s read for this session.
  * Sent only while the session is still this resume's: not ended or resumed again, its device still paired, not suspended
  * and remote access on, on the same pi² Remote; and after a read, only if no teams line reached it meanwhile, which
- * would be newer than the read.
+ * would be newer than the read. With the device views published, the session is sent their `wakes` event too, as
+ * `wakesForDevice` makes it of them: the phone forgets its lead wake counts at every connection as it forgets teams
+ * (`EngineSession.connect`), and a `wakes` line is sent only when it changes. Without the views a device has no lead
+ * wake counts to be sent (`wakesForDevice`), so nothing of wakes is owed.
  */
 function teamsAgain(session: Session, current: Helper): void {
 	const resume = session.resumes = (session.resumes ?? 0) + 1;
@@ -915,6 +918,7 @@ function teamsAgain(session: Session, current: Helper): void {
 		session.teamsLine = undefined;
 		if (wakeView !== undefined) {
 			send(session.client, wakeView.socket);
+			send(session.client, wakeView.wakes);
 			return;
 		}
 		const read = handlers["teams.list"];

@@ -6281,22 +6281,30 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			const teamsEvent = (preview: boolean) => until("the teams event on the phone", () => via.sessionLines.get(session)?.findLast((line) => line.event === "teams" && line.preview === preview), { over: ended });
 			return { session, ask: (method: string, params: Record<string, unknown> = {}) => via.inSession(session, method, params), teamsEvent };
 		};
-		/**
-		 * A resume of `session` on a new channel, as pi² Remote passes the phone's (5.8, #1730): the engine's answer, and the
-		 * session's teams lines this pi² Remote was sent after that answer, in order.
-		 */
-		const resumeVia = async (via: Remote, session: string, device = itsPhone) => {
+		/** The events named `event` that `via` was sent in `session` after its line `at`, in order. */
+		const sentAfter = (via: Remote, at: number, session: string, event: string): any[] =>
+			via.lines.slice(at + 1).map((line) => JSON.parse(line)).filter((one) => one.session === session && one.message?.event === event).map((one) => one.message);
+		/** An attach that resumes `session`, signed over a challenge asked for it before (`remote.attachBegin`). */
+		const resumeWith = (via: Remote, session: string, challenge: string, device = itsPhone) => {
 			const channel = randomBytes(32);
-			const challenge = (await via.call("remote.attachBegin", { session })).result.challenge;
-			const reply = await via.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: channel, session }), binding: b64url(channel), path: "relay" });
+			return via.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: channel, session }), binding: b64url(channel), path: "relay" });
+		};
+		const resumeChallenge = async (via: Remote, session: string): Promise<string> => (await via.call("remote.attachBegin", { session })).result.challenge;
+		/**
+		 * A resume of `session` on a new channel, as pi² Remote passes the phone's (5.8, #1730), with `meanwhile` started as
+		 * the attach is written, to race it: the engine's answer, and the session's teams and wakes lines this pi² Remote was
+		 * sent after that answer, in order.
+		 */
+		const resumeVia = async (via: Remote, session: string, device = itsPhone, meanwhile?: () => Promise<unknown>) => {
+			const challenge = await resumeChallenge(via, session);
+			const [reply] = await Promise.all([resumeWith(via, session, challenge, device), meanwhile?.()]);
 			const answer = JSON.stringify("result" in reply ? reply.result : reply.error);
 			const at = via.lines.findLastIndex((line) => {
 				const one = JSON.parse(line);
 				return one.session === undefined && one.event === undefined && JSON.stringify("result" in one ? one.result : one.error) === answer;
 			});
 			assert.ok(at !== -1, "the answer is among the lines");
-			const teams = () => via.lines.slice(at + 1).map((line) => JSON.parse(line)).filter((one) => one.session === session && one.message?.event === "teams").map((one) => one.message);
-			return { reply, teams };
+			return { reply, teams: () => sentAfter(via, at, session, "teams"), wakes: () => sentAfter(via, at, session, "wakes") };
 		};
 		const mailbox = async (via: Remote, method: string, params: Record<string, unknown>) => {
 			const item = itsPhone.item(pairing, method, params);
@@ -6385,14 +6393,23 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			assert.deepEqual(await until("the teams line after the resume", () => back.teams()[0], { over: ended }), on, "after the answer, the line it had");
 			await phone.ask("engine.info");
 			assert.equal(back.teams().length, 1, "once");
+			assert.deepEqual(back.wakes(), [], "no wakes line: with no device views a device has no lead wake counts to be sent again");
 			// A revoked device's session is gone, and a resume of it refused: nothing is sent for it.
 			const refused = await resumeVia(helper, peer.session, peerDevice);
 			assert.equal(refused.reply.result, undefined, JSON.stringify(refused.reply));
 			await phone.ask("engine.info");
 			assert.deepEqual(refused.teams(), [], "nothing for a revoked device's session");
-			await itsMac.call("teams.setPreview", { on: false });
-			await until("the preview off again, on the phone", () => back.teams().at(-1)?.preview === false, { over: ended });
-			step("teams from a phone: a resumed session with no wake view is sent its teams line again after the answer, read again; a revoked device's resume refused, nothing sent (#1730)");
+			// A newer teams line racing the read: the preview turned off as the resume is written. Whichever comes first, the
+			// session's last teams line is the newest, never the read's older one after it.
+			const sessionTeams = () => helper.sessionLines.get(phone.session)!.filter((line) => line.event === "teams");
+			const raced = await resumeVia(helper, phone.session, itsPhone, () => itsMac.call("teams.setPreview", { on: false }));
+			assert.deepEqual(raced.reply.result, { session: phone.session, resume: true });
+			await until("the preview off again, on the phone", () => sessionTeams().at(-1)?.preview === false, { over: ended });
+			assert.equal((await phone.ask("teams.list")).result.preview, false);
+			await phone.ask("engine.info");
+			assert.deepEqual(sessionTeams().at(-1), { event: "teams", preview: false, projects: {} }, "the newest line last");
+			assert.ok(raced.teams().length <= 2, JSON.stringify(raced.teams()));
+			step("teams from a phone: a resumed session with no wake view is sent its teams line again after the answer, read again, and no wakes line; a revoked device's resume refused, nothing sent; a newer line racing the read stays last (#1730)");
 		}
 
 		// A lead, a member, a removed team and its member, and a property no projection names, stored with the engine stopped.
@@ -7750,32 +7767,62 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			assert.ok(!existsSync(answeredMode), "the mask learnt");
 			await phone.ask("engine.info");
 			assert.deepEqual(teamsLines().at(-1), last, "no line for the mask alone");
+			const counted = await until("the phone's lead wake counts", () => lines().findLast((line: any) => line.event === "wakes" && line.leadCounts !== undefined), { over: ended });
+			assert.ok(Object.keys(counted.leadCounts).length > 0, JSON.stringify(counted.leadCounts));
 			const back = await resumeVia(fifth, phone.session);
 			assert.deepEqual(back.reply.result, { session: phone.session, resume: true });
 			const again = await until("the teams line after the resume", () => back.teams()[0], { over: ended });
 			assert.ok(!JSON.stringify(again).includes(web), "masked now");
 			assert.deepEqual(again, JSON.parse(JSON.stringify(last).replaceAll(web, SECRET_HIDDEN)), "the line made now: the same views, today's masks");
+			// The lead wake counts too, which the phone forgets as it connects: the device views' wakes, as wakesForDevice
+			// makes them now, the counts a new session's greeting has, never the common event's.
+			const wakesAgain = await until("the wakes line after the resume", () => back.wakes()[0], { over: ended });
+			assert.deepEqual(wakesAgain.leadCounts, counted.leadCounts, "the lead wake counts it may see, again");
+			assert.ok(!JSON.stringify(wakesAgain).includes(web), "masked now");
+			const greeted = await attachVia(fifth);
+			const greetedWakes = await until("a new session's greeting wakes", () => fifth.sessionLines.get(greeted.session)?.findLast((line: any) => line.event === "wakes" && line.leadCounts !== undefined), { over: ended });
+			assert.deepEqual(wakesAgain.leadCounts, greetedWakes.leadCounts, "as a new session is greeted");
+			assert.deepEqual(await greeted.teamsEvent(true), again, "and its teams, as a new session is greeted");
 			await phone.ask("engine.info");
 			assert.equal(back.teams().length, 1, "once");
+			assert.equal(back.wakes().length, 1, "once");
 			// Resumed again: the same line again, as that resume's own.
 			const twice = await resumeVia(fifth, phone.session);
 			assert.deepEqual(twice.reply.result, { session: phone.session, resume: true });
 			assert.deepEqual(await until("the teams line after the second resume", () => twice.teams()[0], { over: ended }), again);
 			// A refused resume (a challenge used already) sends nothing; nor does a resume once the device is revoked.
-			const { challenge: used } = (await fifth.call("remote.attachBegin", { session: phone.session })).result;
-			const resumeWith = (binding: Buffer) => fifth.call("remote.attach", { attach: itsPhone.attach({ pairing, challenge: used, binding, session: phone.session }), binding: b64url(binding), path: "relay" });
+			const used = await resumeChallenge(fifth, phone.session);
 			const sentBefore = teamsLines().length;
-			assert.deepEqual((await resumeWith(randomBytes(32))).result, { session: phone.session, resume: true });
+			assert.deepEqual((await resumeWith(fifth, phone.session, used)).result, { session: phone.session, resume: true });
 			await until("that resume's line", () => teamsLines().length === sentBefore + 1, { over: ended });
-			assert.match((await resumeWith(randomBytes(32))).error, /not one this Mac issued, or was used/);
+			assert.match((await resumeWith(fifth, phone.session, used)).error, /not one this Mac issued, or was used/);
 			await phone.ask("engine.info");
 			assert.equal(teamsLines().length, sentBefore + 1, "nothing for a refused resume");
-			await itsMac.call("devices.revoke", { device: itsPhone.id });
+			// Two resumes of the session at once, the first superseded by the second: whichever order, nothing but the line
+			// and counts made now, at most once each.
+			const [first, second] = [await resumeChallenge(fifth, phone.session), await resumeChallenge(fifth, phone.session)];
+			const both = fifth.lines.length - 1;
+			assert.deepEqual((await Promise.all([resumeWith(fifth, phone.session, first), resumeWith(fifth, phone.session, second)])).map((reply) => reply.result),
+				[{ session: phone.session, resume: true }, { session: phone.session, resume: true }]);
+			await until("a line after the two resumes", () => sentAfter(fifth, both, phone.session, "teams").length > 0, { over: ended });
+			await phone.ask("engine.info");
+			const [bothTeams, bothWakes] = [sentAfter(fifth, both, phone.session, "teams"), sentAfter(fifth, both, phone.session, "wakes")];
+			assert.ok(bothTeams.length <= 2 && bothTeams.every((line) => isDeepStrictEqual(line, again)), JSON.stringify(bothTeams));
+			assert.ok(bothWakes.length === bothTeams.length && bothWakes.every((line) => isDeepStrictEqual(line.leadCounts, counted.leadCounts)), JSON.stringify(bothWakes));
+			// A resume racing the device's revocation: whichever comes first, nothing of teams or wakes after the revocation.
+			const racing = await resumeChallenge(fifth, phone.session);
+			const before = fifth.lines.length - 1;
+			await Promise.all([resumeWith(fifth, phone.session, racing), itsMac.call("devices.revoke", { device: itsPhone.id })]);
+			await itsMac.call("engine.info");
+			const afterRevoked = fifth.lines.slice(before + 1).map((line) => JSON.parse(line)).filter((one) => one.session === phone.session && one.message !== undefined).map((one) => one.message);
+			const revokedAt = afterRevoked.findIndex((line) => line.event === "device" && line.revoked === true);
+			assert.ok(revokedAt !== -1, "the session told of its revocation");
+			assert.deepEqual(afterRevoked.slice(revokedAt + 1).filter((line) => line.event === "teams" || line.event === "wakes"), [], "nothing after the revocation");
 			const revoked = await resumeVia(fifth, phone.session);
 			assert.equal(revoked.reply.result, undefined, JSON.stringify(revoked.reply));
 			await itsMac.call("engine.info");
-			assert.deepEqual(revoked.teams(), [], "nothing once revoked");
-			step("teams from a phone: a resumed session with the device views published is sent the line made now, masked now, after the answer, each resume; a refused resume and a revoked device's sent nothing (#1730)");
+			assert.deepEqual([revoked.teams(), revoked.wakes()], [[], []], "nothing once revoked");
+			step("teams from a phone: a resumed session with the device views published is sent the teams line and the lead wake counts made now, masked now, after the answer, as a new session's greeting has them, each resume; two resumes at once send nothing older; a refused resume, one racing the revocation and a revoked device's send nothing after it (#1730)");
 		}
 	} finally {
 		await stopIt();
