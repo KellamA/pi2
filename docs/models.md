@@ -1,22 +1,77 @@
 
 # Models and providers
 
-This page is for the person using pi². It says how to connect the models you already have, choose which of them show in the menus, add one pi² does not know yet, and choose the model new agents start on. Models that run on this Mac, with nothing sent anywhere, have pages of their own: [getting one](local-models.md) and [running it](local-models-running.md).
+This page is for the person using pi². It says how to connect the models you already have, including a model server you run yourself, choose which of them show in the menus, add one pi² does not know yet, and choose the model new agents start on.
+
+pi² is a client of model servers: it sends requests to providers and servers, and does not download, install or run models itself. To use a model on this Mac, run a model server on it (Ollama, LM Studio and llama.cpp are common ones) and connect it as an endpoint ([below](#a-server-you-run)). If you used a model that an earlier pi² downloaded and ran under **On this Mac**, [Moving from models on this Mac](local-models.md) says what has changed and how to choose a replacement.
 
 ## Connecting a model
 
-Everything here is in **Settings › Providers**, in four sections:
+Set up providers on the Mac, in **Settings › Providers**, in three sections:
 
 - **Subscriptions**: sign in with a plan you already pay for (**Sign In…**), such as Claude Pro or Max, a ChatGPT subscription, GitHub Copilot or xAI. Each provider decides whether its subscription may be used from another app; check their terms.
-- **Hosted and local endpoints**: **Add Endpoint…** for any server that speaks the OpenAI or Anthropic API: Ollama, LM Studio, vLLM, llama.cpp, or a gateway you run. **Edit…** and **Remove** change it later.
-- **On this Mac**: get the Strata engine and a model, and run it locally ([local-models.md](local-models.md)).
+- **Hosted and local endpoints**: **Add Endpoint…** for any server that speaks the OpenAI or Anthropic API: Ollama, LM Studio, vLLM, llama.cpp, or a gateway you run, on this Mac, elsewhere on your network or hosted ([A server you run](#a-server-you-run)). **Edit…** and **Remove** change it later.
 - **API keys**: **Add Key…** for any of 40 or so providers, with a search field to find one.
 
 Keys and sign-ins are kept in the macOS Keychain, never in pi²'s files. A new installation's welcome offers the common sign-ins, and an Ollama or LM Studio server it finds running on this Mac, so you can connect one before anything else.
 
-<p align="center"><img src="images/providers.png" alt="Settings › Providers: a local endpoint, the section for models on this Mac, and two saved API keys" width="400"></p>
-
 Each agent can use a different model, and so can each chat.
+
+## A server you run
+
+An endpoint is a model server that you, or someone you pay, keeps running: pi² sends it requests while a conversation uses one of its models, and does nothing else with it. pi² does not install, start, stop or update the server, and does not download models for it. Start it, load its models and keep it running with its own app or commands, as its own documentation says.
+
+### Adding one
+
+In **Settings › Providers**, under **Hosted and local endpoints**, choose **Add Endpoint…**:
+
+- **Start from**: Ollama, LM Studio, llama.cpp or vLLM fills in the name and the address that server usually has on this Mac. **Custom** is for anything else.
+- **Name**: what the menus call it.
+- **Base URL**: the address requests go to, usually ending in `/v1`, such as `http://localhost:11434/v1` for Ollama. The server's documentation gives it.
+- **API style**: the API the server speaks: **OpenAI chat completions** (what most servers on a Mac speak), **OpenAI responses** or **Anthropic messages**. Choose the one the server's documentation names; with the wrong one, requests fail.
+- **API key**: leave it blank for a new endpoint that needs no key or sign-in. A hosted server may need the key it gave you; pi² keeps it in the macOS Keychain. When you edit an endpoint, leaving the field empty keeps the saved key.
+- **Models**: **Fetch Models From Server** asks for the list at the base URL plus `/models`. It uses only the key typed in the sheet, not a saved key, and asks without credentials if the field is blank. With no models selected, it ticks the models it finds, except ones you already unticked. If the server does not list a model or cannot answer the list request, type the exact ID it accepts in **Add a model by ID** and choose **Add**. That ticks the model without asking the server.
+
+**Add Endpoint** saves it once it has a name, an address and at least one ticked model. Only the ticked models are saved. **Edit…** on its row changes any of this later, and **Remove** removes the endpoint. **Models…** on its row chooses which of its models show in the menus, as for any provider ([below](#choosing-which-models-show)).
+
+### What pi² needs to know about each model
+
+A server seldom says how its models should be used, so each model you tick has a section of its own in the sheet, named after it, where you tell pi²:
+
+- **Context window, in tokens**: how much the model can read at once as your server runs it, which may be less than the model's own maximum (many servers set it when they load a model). pi² goes by it to decide when to summarise a long conversation ([compaction.md](compaction.md)). Too large, and the server refuses or cuts off long conversations; too small, and pi² summarises sooner than it needs to. Leave it blank for pi²'s default, 128,000 tokens. If you enter a value, it must be a positive whole number; the sheet explains invalid values before you save.
+- **Can see pictures**: pictures you attach and screenshots from computer use are sent only to the models with this on, such as LLaVA, Llama Vision or Qwen-VL.
+- **Thinks before answering**: only the models with this on, such as Qwen3 or DeepSeek-R1, offer thinking levels in the conversation's menu, and pi² asks for the level chosen in the form the API style takes.
+
+A model with none of these set, by you or by the server when the lists were refreshed, takes a context window of 128,000 tokens, no pictures and no thinking. pi² cannot ask the server about pictures or thinking: a model with either turned on that cannot do it answers with an error or ignores it. What you set here stays as you set it when the model lists are refreshed ([below](#refreshing-the-lists)).
+
+### On this Mac, or hosted
+
+Every request to an endpoint is sent by pi² on the Mac, never by your iPhone.
+
+- **`localhost` and `127.0.0.1` mean this Mac**, the one pi² runs on. A server there is reached only while it is running and pi²'s Mac is on; nothing leaves the Mac for it.
+- **Another computer on your network**: use its name or address, such as `http://192.168.1.20:8080/v1`, and make sure its server listens on the network, not only on that computer (many listen only on their own computer until told otherwise). An `http://` address sends your conversations unencrypted across the network.
+- **A hosted server or gateway**: use its `https://` address and a key if the service requires one. Your conversations then go to that service, under its terms and prices.
+
+A keyless endpoint needs no stored credential. Fetching or manually refreshing its list sends no key; model requests use the placeholder `no-key` for API clients that require a key field. A server that ignores that placeholder needs no key from you.
+
+pi² knows no price for an endpoint's models, so Usage counts their tokens without a cost, and they do not count towards the daily budget. If the server is not running or cannot be reached, a conversation using it waits and tries again for some minutes, as when the network drops ([limits.md](limits.md#when-the-network-drops)): start the server and it carries on, or stop the conversation.
+
+### From a paired iPhone
+
+Sign-ins, keys, endpoint setup and which models are offered are managed only on the Mac. Endpoint addresses and keys are not sent to the phone. The phone can pick from the models the Mac offers, including an endpoint's models:
+
+- In Settings: **Default model for new agents** and **Model for new chats**.
+- In an agent's settings, the orchestrator's project settings, or a project conversation's model menu: the agent's model, which its conversations follow.
+- In a chat or a conversation outside a project: that conversation's model.
+- In a side chat's model menu, or with **Carry on with…** while a provider makes a run wait.
+
+The Mac sends the requests, so `localhost` still means the Mac. The phone never connects to the model server itself.
+
+### If an endpoint or its key cannot be used
+
+Add an endpoint through **Add Endpoint…**, which gives it an ID of its own. pi² leaves out entries in `endpoints.json` with unreadable settings or IDs it cannot use, including duplicates and the reserved `local` ID. It does not ask those entries for models or use their keys. A server saved by hand as `local` must be added as a new endpoint; it cannot answer for a model an earlier pi² ran.
+
+If pi² says it could not save an endpoint's key, its models may still be listed, but it does not send requests with the unconfirmed key. Use **Edit…** on the Mac and save the endpoint with its key again. If a fetch in the editor needs authentication, enter the key before fetching; for a saved endpoint, **Refresh Models** can use the confirmed key already stored.
 
 ## Choosing which models show
 
@@ -52,19 +107,23 @@ A new agent has no model of its own until you choose one in its settings: it sho
 
 If the chosen model is switched off or its provider signed out, agents start on the model used last (else the demo model) until it is back, and Settings says so.
 
-A model that ran **On this Mac** is the exception (#1736). While it is set up, it stays the default even when switched off in **Models…**. If it is no longer set up there, pi² does not put another model in its place, since you may have chosen it so that nothing leaves the Mac. An endpoint of your own never stands in for it either: none can have the id `local`, and one saved under that id by hand in `endpoints.json` is left out, never asked, and never sent its key. That holds wherever it was chosen: the default for agents, an agent's own model, the model used last in a conversation or a chat, a project's side chat, and the work of a schedule. A conversation on it stops before anything is sent, keeps what it already has, and says to choose another model. Choose one in Settings › General, in the agent's settings, in the conversation's toolbar or in the side chat's menu, then press Continue (in a side chat, ask again). A paired iPhone can choose the default for agents and the side chat's model. Nothing you chose is changed until you choose again.
+A model an earlier pi² ran **On this Mac** is the exception (#1736). It is no longer offered, but the choice stays where it was made. pi² does not use the model picked last, the demo model, the orchestrator's model for a side chat, or even an endpoint model with the same ID in its place. You may have chosen it so nothing would leave the Mac. This applies to the default for agents, an agent's own model, a conversation's model, the last model used in a conversation or chat, the default for new chats, a project's side chat, and scheduled runs. A run on the retired choice stops before sending anything to a model and keeps its history.
 
-A model you added by hand is held the same way when pi² can no longer set it up from what is saved of it (#1751): it is still in your added models, the provider's own list does not have it, and none of the provider's models now speaks its API. Wherever it was chosen, pi² does not put the model used last, the demo model, a later side-chat choice or any other model in its place; a conversation on it stops before anything is sent, says it was added by hand, and asks you to choose another model, as above. One you removed is passed by, and so, where they were before, are one switched off in **Models…** and one pi² can still set up whose provider is signed out.
+On the Mac or a paired iPhone, pi² tells you where to choose a replacement. Change only the choices you want to replace: the agent default in **Settings › General** on the Mac, the new-chat default in **Settings › Chat**, an agent's own model in its settings (or its project settings for the orchestrator), a chat or conversation's model and then **Continue**, or a side chat's model and then ask again. A project conversation's model menu changes its agent's model. A choice in a chat or a conversation outside a project also updates its respective last-used model; a side chat's new pick also becomes the last pick for side chats. [Moving from models on this Mac](local-models.md) has the steps and explains which files are left in place.
+
+A model added to a built-in provider is also held when it is still saved, the provider's own catalog does not list it, and pi² cannot set it up safely from what was saved (#1751). For example, none of the provider's models may still speak its API. A run on that choice stops before sending anything and asks you to choose another model. Removing the entry in **Models…** stops it from being held. The usual fallback rules still apply to a working model whose provider is signed out, and to a model switched off where the setting goes by what is shown, such as an explicit agent default.
 
 ### If pi² cannot read the models you added
 
-pi² keeps the models added by ID, and those a refresh added, in `added-models.json` in its data folder (`~/Library/Application Support/pi2`). A copy put back from an old backup, or edited by hand, may not be one pi² can read: not JSON at all, empty, or with something other than a list where a provider's models should be. pi² then changes nothing in it. It never writes over that part, or over the whole file if it cannot read any of it, and the file stays byte for byte as it was, after a restart too.
+For built-in providers, pi² keeps models added by ID or by a refresh in `added-models.json` in its data folder (`~/Library/Application Support/pi2`). If pi² cannot read the file as a whole—for example, it is empty or does not contain a JSON object—it does not write to it. The file stays byte for byte as it was, even after a restart.
 
-- The provider's own models still work, and so do the models you added to any other provider whose list pi² can read. A model of that list that pi² can read is used, and anything beside it that it cannot read is kept as it is.
+If a provider's saved value is not a list, pi² leaves that value alone. It can still save changes to other providers' lists. Such a save rewrites the JSON file, so formatting can change.
+
+- The provider's own models still work. In lists pi² can read, it can still use the entries it understands.
 - **Add a Model by ID…**, **Remove** and **Refresh Models**, the daily refresh among them, change nothing for that provider, and its **Models…** says why: pi² cannot read the list it saved of the models added to it.
 - A model of that provider that pi² cannot find in its own list might be one you added, or might not: pi² cannot tell, so it holds it wherever it was chosen, as above, without saying it was added by hand. A conversation or side chat on it stops before anything is sent, says that pi² cannot read that list and so cannot check the model, and that nothing was sent to another model, and asks you to choose another. Nothing is sent to another model in its place, on the Mac or on a paired iPhone, until you choose another.
 
-Keep the file: it may still hold the models you added. To set it right, quit pi² and make a copy of the file as it is, somewhere outside the data folder. Then put back a copy pi² can read from a backup, or correct the copy in the data folder by hand, and start pi² again. pi² also reads the file again before it changes it, so a list put right while it runs is used from the next change, such as adding a model.
+Don't delete the file. Quit pi² and make a copy of the file as it is, somewhere outside the data folder. Then repair the file in the data folder or restore a readable copy from a backup before starting pi² again. pi² also rereads the file before changing it, so if it is repaired while pi² is running, the next change, such as adding a model, uses the repaired list.
 
 The orchestrator's model and thinking level are also in its project's bar, and on the project's Settings tab. Chat mode has its own default, in **Settings › Chat** ([chat.md](chat.md)).
 
