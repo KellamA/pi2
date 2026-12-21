@@ -1073,7 +1073,8 @@ struct EndpointSheet: View {
     @State private var name = ""
     @State private var baseUrl = ""
     @State private var api = "openai-completions"
-    @State private var key = ""
+    /// The key typed, for the address and API style shown as it was typed and no other (#1747).
+    @State private var key = EndpointTypedKey()
     /// The models listed and which are on; see `EndpointModelChoices` for why one a refresh adds follows the address.
     @State private var choices = EndpointModelChoices()
     /// What the person changed of each model, by its id: its context window, whether it sees pictures and whether it
@@ -1114,7 +1115,12 @@ struct EndpointSheet: View {
                         Text("OpenAI responses").tag("openai-responses")
                         Text("Anthropic messages").tag("anthropic-messages")
                     }
-                    SecureField("API key", text: $key, prompt: Text(keyField.prompt))
+                    SecureField("API key", text: Binding(get: { key.text }, set: { key.type($0, for: destination) }), prompt: Text(keyField.prompt))
+                    if key.cleared {
+                        Text(EndpointKeyField.clearedNote)
+                            .font(.caption).foregroundStyle(Theme.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if let notice = keyField.notice {
                         Text(notice)
                             .font(.caption).foregroundStyle(Theme.warn)
@@ -1178,6 +1184,13 @@ struct EndpointSheet: View {
             // while the address is still the one that refresh asked.
             choices.saved(ids)
         }
+        // Typed, picked or filled in by Start from alike. Opening the editor fills the fields in too, with no key typed yet.
+        .onChange(of: destination) { _, now in key.moved(to: now) }
+    }
+
+    /// The address and API style shown, which a typed key is for.
+    private var destination: EndpointDestination {
+        EndpointDestination(baseUrl: baseUrl, api: api)
     }
 
     /// The endpoint as the engine has it now, whose marks a save while the editor is open may have taken off; nil when
@@ -1190,7 +1203,7 @@ struct EndpointSheet: View {
     /// What the key field asks for, by the address and API style typed against those the engine has now: an endpoint
     /// moved while the editor is open needs its key for the address still shown here, as one the person moves does.
     private var keyField: EndpointKeyField {
-        EndpointKeyField(saved: current, baseUrl: baseUrl, api: api, key: key)
+        EndpointKeyField(saved: current, baseUrl: baseUrl, api: api, key: key.given(for: destination))
     }
 
     /// Where the endpoint is saved now, and so the server a refresh while the editor is open asks; nil when adding one.
@@ -1268,7 +1281,7 @@ struct EndpointSheet: View {
         // The address and the key as they are at the click, read together: the fields stay editable while the server is
         // asked, and a key typed meanwhile must never go to the address asked, nor this one's to an address typed since.
         let asked = baseUrl
-        let askedKey = key
+        let askedKey = key.given(for: destination)
         Task {
             defer {
                 working = false
@@ -1309,7 +1322,8 @@ struct EndpointSheet: View {
         // when it saves; it refuses the rest, whatever changed since this sheet last heard from it.
         var params: [String: Any] = ["name": name, "baseUrl": baseUrl, "api": api, "models": models.map(\.payload)]
         if let existing { params["id"] = existing.id }
-        if EndpointKeyField.isGiven(key) { params["key"] = key }
+        let typedKey = key.given(for: destination)
+        if EndpointKeyField.isGiven(typedKey) { params["key"] = typedKey }
         Task {
             defer { working = false }
             do {

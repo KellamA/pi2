@@ -1681,11 +1681,12 @@ public enum EndpointAddress {
         return String(scalars)
     }
 
-    /// The address as the engine asks it: trimmed, without slashes at its end.
+    /// The address as the engine asks it: trimmed, without slashes at its end. Cut by Unicode scalar, as the engine cuts
+    /// them: a slash that Swift takes as one character with the scalar before it is still a slash.
     public static func normalized(_ address: String) -> String {
-        var address = Substring(trimmed(address))
-        while address.hasSuffix("/") { address = address.dropLast() }
-        return String(address)
+        var scalars = Substring(trimmed(address)).unicodeScalars
+        while scalars.last == "/" { scalars.removeLast() }
+        return String(scalars)
     }
 
     /// Whether the engine would ask the same server at both addresses. Compared byte by byte, as the engine compares them:
@@ -1835,6 +1836,57 @@ public struct EndpointKeyField: Equatable, Sendable {
 
     /// What the editor says under Fetch Models From Server for an endpoint already saved.
     public static let fetchNote = "Fetching uses only a key typed above, never the saved one. With the key field empty, the server is asked without a key."
+
+    /// What the editor says under the key field once a typed key was cleared (`EndpointTypedKey`).
+    public static let clearedNote = "The key typed here was cleared because the address or API style changed: a typed key goes only to the server it was typed for. If this server needs one, enter it again."
+}
+
+/// The address and API style a key is for, told apart as the engine tells them: white space around the address and
+/// slashes at its end make no difference.
+public struct EndpointDestination: Equatable, Sendable {
+    public let baseUrl: String
+    public let api: String
+
+    public init(baseUrl: String, api: String) {
+        self.baseUrl = baseUrl
+        self.api = api
+    }
+
+    public static func == (one: EndpointDestination, other: EndpointDestination) -> Bool {
+        EndpointAddress.same(one.baseUrl, other.baseUrl) && one.api == other.api
+    }
+}
+
+/// The key typed in the endpoint editor, with the address and API style shown as it was typed (#1747). It is saved with,
+/// and sent in a fetch to, those alone: a change of either clears it, and putting them back does not bring it back.
+public struct EndpointTypedKey: Sendable {
+    public private(set) var text = ""
+    /// Whether a key was cleared and none typed since, for the editor to say so.
+    public private(set) var cleared = false
+    private var typedFor: EndpointDestination?
+
+    public init() {}
+
+    /// The field's text changed. A field that only gives its text again leaves what it was typed for as it was.
+    public mutating func type(_ typed: String, for destination: EndpointDestination) {
+        guard !typed.utf8.elementsEqual(text.utf8) else { return }
+        text = typed
+        typedFor = destination
+        if !typed.isEmpty { cleared = false }
+    }
+
+    /// The editor shows another address or API style. With nothing typed, as when it opens, there is nothing to clear or say.
+    public mutating func moved(to destination: EndpointDestination) {
+        guard !text.isEmpty, typedFor != destination else { return }
+        cleared = EndpointKeyField.isGiven(text)
+        text = ""
+        typedFor = nil
+    }
+
+    /// The key to use at `destination`: what was typed for it, or nothing.
+    public func given(for destination: EndpointDestination) -> String {
+        typedFor == destination ? text : ""
+    }
 }
 
 public struct ProviderInfo: Codable, Identifiable, Equatable, Sendable {

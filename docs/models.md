@@ -38,6 +38,7 @@ In **Settings › Providers**, under **Hosted and local endpoints**, choose **Ad
 
 A saved key belongs to the base URL and API style it was saved with. If an endpoint has a key and you change either in **Edit…**, enter the key for the new server, even if it takes the same key: pi² refuses to save the change with the field empty, and leaves the endpoint and its key as they were. White space around the address and slashes at its end are not a change.
 
+- **A key already typed in the sheet**, for a new endpoint too, is cleared when you then change the address or API style, by hand or with **Start from**, and the sheet says so. It is never saved with, or sent by **Fetch Models From Server** to, an address or API style it was not typed for, so enter the key last.
 - **An endpoint with no key** needs none for the change: leave the field empty.
 - **The sheet cannot always tell** whether a key is saved, so it says what is needed under the key field, and pi² checks when you save. Where it already knows the key must be entered again, **Save** stays off until you enter one.
 - **If the endpoint changed while the sheet was open**, the sheet and pi² go by the address and API style saved now, not those it opened with.

@@ -282,6 +282,55 @@ private func checkEndpointKeyField(_ endpoint: (String) -> EndpointConfig) {
         fail("key field: fetching says \(EndpointKeyField.fetchNote)")
     }
     print("pi2-client-check: a blank key field keeps the saved key only at the saved address and API style, and is refused for a move known to need the key")
+    checkEndpointTypedKey(home: home, other: other, chat: chat)
+}
+
+/// A key typed in the editor goes only to the address and API style shown as it was typed (#1747): a change of either
+/// clears it and says so, the same address written otherwise does not, and opening the editor clears and says nothing.
+private func checkEndpointTypedKey(home: String, other: String, chat: String) {
+    func at(_ address: String, _ api: String = "openai-completions") -> EndpointDestination { EndpointDestination(baseUrl: address, api: api) }
+
+    // The editor opens with empty fields, then fills in the endpoint's.
+    var opened = EndpointTypedKey()
+    opened.moved(to: at(home))
+    guard opened.text.isEmpty, !opened.cleared, opened.given(for: at(home)).isEmpty else {
+        fail("typed key: opening the editor cleared a key or said so: \(opened)")
+    }
+
+    var typed = EndpointTypedKey()
+    typed.type("fixture", for: at(home))
+    for same in [home, " \(home)//\n", "\u{FEFF}\(home)/"] {
+        typed.moved(to: at(same))
+        guard typed.text == "fixture", !typed.cleared, typed.given(for: at(same)) == "fixture" else {
+            fail("typed key: the same address written \(same.debugDescription) cleared it")
+        }
+    }
+
+    // Another address or API style: not given for it even before it is cleared, then cleared, and not brought back.
+    for elsewhere in [at(other), at("\(home)/x"), at(""), at(home, "openai-responses"), at(home, "anthropic-messages")] {
+        var key = typed
+        key.type("fixture", for: elsewhere)
+        guard key.given(for: elsewhere).isEmpty else { fail("typed key: given for \(elsewhere), which it was not typed for") }
+        key.moved(to: elsewhere)
+        guard key.text.isEmpty, key.cleared, key.given(for: elsewhere).isEmpty else { fail("typed key: not cleared for \(elsewhere)") }
+        key.type("", for: elsewhere)
+        key.moved(to: at(home))
+        guard key.cleared, key.given(for: at(home)).isEmpty else { fail("typed key: brought back, or no longer said to be cleared, after \(elsewhere)") }
+        key.type("again", for: at(home))
+        guard !key.cleared, key.given(for: at(home)) == "again", key.given(for: elsewhere).isEmpty else {
+            fail("typed key: one entered again after \(elsewhere) is not used, or is still said to be cleared")
+        }
+    }
+
+    // White space is no key, so nothing is said of it.
+    var blank = EndpointTypedKey()
+    blank.type(" ", for: at(home))
+    blank.moved(to: at(other))
+    guard blank.text.isEmpty, !blank.cleared, EndpointKeyField.clearedNote.contains("enter it again"),
+          EndpointAddress.same("\(home)/\u{600}", "\(home)/\u{600}/") else {
+        fail("typed key: white space was said to be a key, or a slash at the end is not cut as the engine cuts it")
+    }
+    print("pi2-client-check: a typed endpoint key is cleared, and said to be, when the address or API style changes, and never when the editor opens")
 }
 
 /// Enter Token… (#1747): offered only for a server at a URL the engine marked, and it sends one `mcp.save` for that server
