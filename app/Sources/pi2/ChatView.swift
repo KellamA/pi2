@@ -210,7 +210,6 @@ struct ChatView: View {
                 .padding(.horizontal, inset).padding(.top, 8)
             }
             ContinuedLinks(engine: engine, id: id, inset: inset)
-            LocalModelStrip(state: state?.local, inset: inset)
             BackgroundStrip(engine: engine, id: id, inset: inset)
             WakeStrip(engine: engine, id: id, inset: inset)
             PlanStrip(state: state)

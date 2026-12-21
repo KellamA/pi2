@@ -1025,9 +1025,6 @@ public struct ConversationState: Codable, Equatable, Sendable {
     /// The agent's set-up command running in the conversation's new worktree, with what it has printed so far. Nil when
     /// none is running, and from an engine older than this field.
     public let setup: LiveSetup?
-    /// Its model runs on this Mac: whether it is loading, loaded, stopped or could not start. Nil for any other model,
-    /// and from an engine older than this field.
-    public let local: LocalModelState?
     /// A chat with pi²'s own assistant (docs/chat.md). Nil from an engine older than chat mode.
     public var chat: Bool? = nil
     /// A chat's web switch (#287): whether its next message may search the web and read pages. Nil for any other
