@@ -471,6 +471,99 @@ try {
 	throw error;
 }
 
+// ---- A malformed added-models.json, as a restore may bring: nothing throws, an entry's neighbours are kept, and what pi²
+// cannot read is never written over or read for another model (#1751).
+
+try {
+	const home = mkdtempSync(join(tmpdir(), "pi2-added-malformed-"));
+	temporary.push(home);
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("sub", async () => ({ type: "oauth", access: "sub-fixture", refresh: "r", expires: Date.now() + 3_600_000 }));
+	await credentials.modify("keyed", async () => ({ type: "api_key", key: "keyed-fixture" }));
+	const file = join(home, "added-models.json");
+	const open = () => new Providers(home, credentials, () => "device", { builtins: standIns(SUB, KEYED), hideNewModels: () => {} });
+	const saved = () => JSON.parse(readFileSync(file, "utf8"));
+	const one = (id: string, more: Record<string, unknown> = {}) => ({
+		id, name: id, basedOn: "gpt-6.1-sol", contextWindow: 9000, maxTokens: 900, vision: false, thinkingLevels: [], addedAt: 1, ...more,
+	});
+	const keyed = { ...one("keyed-alone"), basedOn: "keyed-1" };
+	const first = one("gpt-6.2-sol", { name: "First", new: true });
+	const second = one("gpt-6.2-sol", { name: "Second", new: true, contextWindow: 1000 });
+	// Its template is gone and no model of the catalog speaks its stored API; a later copy that could be set up is not it.
+	const held = [one("gpt-7-held", { basedOn: "gone", model: { api: "anthropic-messages" } }), one("gpt-7-held", { name: "Not this one" })];
+	const sub = [null, 7, "text", { name: "no id" }, first, second, ...held];
+	writeFileSync(file, `{"__proto__": [${JSON.stringify(one("kept-as-is"))}], "other": null, "keyed": ${JSON.stringify(keyed)}, "sub": ${JSON.stringify([...sub, one("gpt-6.1-terra")])}}`);
+	let providers = open();
+	// The catalog's own gpt-6.1-terra takes its entry's place, and only that entry leaves the file.
+	assert.deepEqual(Object.keys(saved()), ["__proto__", "other", "keyed", "sub"]);
+	assert.deepEqual([saved()["__proto__"], saved().other, saved().keyed, saved().sub], [[one("kept-as-is")], null, keyed, sub]);
+	assert.equal(providers.models.getModel("sub", "gpt-6.2-sol")?.name, "First");
+	assert.equal(providers.models.getModel("sub", "gpt-6.2-sol")?.contextWindow, 9000);
+	assert.equal(providers.models.getModel("sub", "gpt-7-held"), undefined, "a later copy of a held model's id does not stand in for it");
+	assert.deepEqual((await providers.listModels()).filter((m) => m.addedByHand).map((m) => [m.provider, m.id, m.name]), [["sub", "gpt-6.2-sol", "First"]]);
+	const ids: [string, string][] = [["sub", "gpt-7-held"], ["keyed", "keyed-alone"], ["sub", "gpt-6.2-sol"], ["constructor", "x"], ["toString", "x"], ["__proto__", "x"], ["hasOwnProperty", "x"]];
+	assert.deepEqual(ids.map(([provider, id]) => providers.heldAdded(provider, id)), [true, true, false, false, false, false, false]);
+	for (const provider of ["constructor", "toString", "valueOf"]) {
+		assert.deepEqual([providers.isAddedModel(provider, "x"), providers.isAddedByHand(provider, "x"), providers.isUnlisted(provider, "x")], [false, false, false]);
+		assert.throws(() => providers.removeModel(provider, "x"), /x was not added by hand/);
+	}
+	assert.deepEqual(Object.entries(providers.draftModel("sub", "gpt-6.2-sol")).filter(([key]) => ["name", "contextWindow", "editing"].includes(key)), [["name", "First"], ["contextWindow", 9000], ["editing", true]]);
+	assert.equal(providers.draftModel("sub", "gpt-7-held").editing, true);
+	step("a malformed added-models.json is read without throwing: the first entry of an id is the one, inherited keys are none");
+
+	providers.seen("sub");
+	assert.deepEqual(saved().sub, [null, 7, "text", { name: "no id" }, { ...first, new: undefined }, second, ...held].map((entry) => JSON.parse(JSON.stringify(entry))), "only the New mark of the entry read is cleared");
+	const seenFile = readFileSync(file, "utf8");
+	providers.seen("keyed");
+	const refreshed = (await providers.refresh({ id: "keyed" })).providers.find((p) => p.id === "keyed");
+	assert.deepEqual([refreshed?.added, refreshed?.unplaced], [[], [{ id: "keyed-3", name: "Keyed Three" }]]);
+	await assert.rejects(providers.addModel({ provider: "keyed", id: "keyed-4", basedOn: "keyed-1", contextWindow: 1000, maxTokens: 500, vision: false, thinkingLevels: [] }), /cannot read what added-models\.json/);
+	assert.equal(readFileSync(file, "utf8"), seenFile);
+	assert.deepEqual([saved()["__proto__"], saved().other, saved().keyed], [[one("kept-as-is")], null, keyed]);
+	step("a refresh, seen or addition never writes over what pi² cannot read of a provider's added models");
+
+	providers.removeModel("sub", "gpt-7-held");
+	assert.deepEqual([providers.heldAdded("sub", "gpt-7-held"), providers.models.getModel("sub", "gpt-7-held")], [false, undefined], "its later copy went with it");
+	await providers.addModel({ provider: "sub", id: "gpt-6.2-sol", name: "Changed", basedOn: "gpt-6.1-sol", contextWindow: 2000, maxTokens: 500, vision: false, thinkingLevels: [] });
+	assert.deepEqual(saved().sub.map((entry: { name?: string } | null) => typeof entry === "object" && entry !== null ? entry.name : entry), [null, 7, "text", "no id", "Changed"]);
+	assert.equal(saved().sub[4].addedAt, 1, "changed, it keeps when it was added");
+	providers = open();
+	assert.deepEqual([providers.models.getModel("sub", "gpt-6.2-sol")?.name, providers.models.getModel("sub", "gpt-6.2-sol")?.contextWindow], ["Changed", 2000]);
+	assert.deepEqual([saved()["__proto__"], saved().other, saved().keyed], [[one("kept-as-is")], null, keyed]);
+	step("removing or changing an added model takes every entry of its id and leaves what is beside it as it was");
+
+	// A list with null in it and a later copy of an id: a refresh adds after them, and a reported thinking level changes the
+	// entry read alone.
+	const keyedFirst = { ...one("keyed-2", { name: "First" }), basedOn: "keyed-1" };
+	const keyedSecond = { ...one("keyed-2", { name: "Second" }), basedOn: "keyed-1" };
+	writeFileSync(file, JSON.stringify({ keyed: [null, keyedFirst, keyedSecond] }));
+	providers = open();
+	const listing = (await providers.refresh({ id: "keyed" })).providers.find((p) => p.id === "keyed");
+	assert.deepEqual(listing?.added, [{ id: "keyed-3", name: "Keyed Three" }]);
+	assert.deepEqual(saved().keyed.slice(0, 3), [null, keyedFirst, keyedSecond]);
+	assert.deepEqual([saved().keyed[3].id, saved().keyed[3].found], ["keyed-3", "refresh"]);
+	assert.equal(providers.learnThinking(providers.models.getModel("keyed", "keyed-2")!, ["low", "high"], { low: "low", high: "high" }), true);
+	assert.deepEqual([saved().keyed[0], saved().keyed[1].thinkingLevels, saved().keyed[2]], [null, ["low", "high"], keyedSecond]);
+	step("a refresh and a reported thinking level keep null and a later copy of an id where they are");
+
+	// A top level that is not an object is read as no added models, and only replaced where it holds nothing (null).
+	const list = JSON.stringify([{ keyed: [keyedFirst] }]);
+	writeFileSync(file, list);
+	providers = open();
+	assert.deepEqual([providers.heldAdded("keyed", "keyed-2"), providers.models.getModel("keyed", "keyed-2")], [false, undefined]);
+	assert.deepEqual((await providers.refresh({ id: "keyed" })).providers.find((p) => p.id === "keyed")?.added, []);
+	await assert.rejects(providers.addModel({ provider: "keyed", id: "keyed-4", basedOn: "keyed-1", contextWindow: 1000, maxTokens: 500, vision: false, thinkingLevels: [] }), /cannot read/);
+	assert.equal(readFileSync(file, "utf8"), list);
+	writeFileSync(file, "null");
+	providers = open();
+	await providers.addModel({ provider: "keyed", id: "keyed-4", basedOn: "keyed-1", contextWindow: 1000, maxTokens: 500, vision: false, thinkingLevels: [] });
+	assert.deepEqual(saved().keyed.map((entry: { id: string }) => entry.id), ["keyed-4"]);
+	step("a top level other than an object is read as none, and written over only when it is null");
+} catch (error) {
+	standIn.close();
+	throw error;
+}
+
 // ---- A refreshed catalog rebuilds the models added to it, on the template as it is now (#1751).
 
 try {

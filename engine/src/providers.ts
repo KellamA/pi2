@@ -374,6 +374,42 @@ function savedChoices(entry: AddedModel, template: Model<Api>): Omit<AddedModel,
 	};
 }
 
+/**
+ * An entry of `added-models.json` pi² can tell by its id: an object with a text id. A restored or hand-edited copy may hold
+ * anything else in a provider's list (null, a number, an object with no id); that is kept in the file as it is, and never
+ * read (#1751).
+ */
+function isAddedEntry(value: unknown): value is AddedModel {
+	return typeof value === "object" && value !== null && !Array.isArray(value) && typeof (value as { id?: unknown }).id === "string";
+}
+
+/** What `added-models.json` holds under a provider: its own key only, never what every object inherits ("constructor"). */
+function savedUnder(added: Record<string, unknown>, providerId: string): unknown {
+	return Object.hasOwn(added, providerId) ? added[providerId] : undefined;
+}
+
+/**
+ * A provider's added models as saved: of each id, the first entry, as every lookup and the model built for it take it. A
+ * later entry with the same id is kept in the file but never read, so it never stands in for the first (#1751).
+ */
+function addedEntries(added: Record<string, unknown>, providerId: string): AddedModel[] {
+	const saved = savedUnder(added, providerId);
+	if (!Array.isArray(saved)) return [];
+	const ids = new Set<string>();
+	const entries: AddedModel[] = [];
+	for (const entry of saved) {
+		if (!isAddedEntry(entry) || ids.has(entry.id)) continue;
+		ids.add(entry.id);
+		entries.push(entry);
+	}
+	return entries;
+}
+
+/** A copy of the saved added models with no prototype, so that a provider id is only ever one of its own keys. */
+function addedRecord(from: object): Record<string, unknown> {
+	return Object.assign(Object.create(null) as Record<string, unknown>, from);
+}
+
 /** A compat switch for what the model accepts (`supportsStore`, `requiresThinkingAsText`), not where or how it is routed. */
 const MODEL_FEATURE = /^(?:supports|requires)[A-Z]/;
 
@@ -888,7 +924,10 @@ export class Providers {
 	/** Each built-in provider as the library made it, without the models added by hand: its catalog. */
 	readonly #catalogs = new Map<string, Provider>();
 	readonly #addedPath: string;
-	#added: Record<string, AddedModel[]>;
+	/** `added-models.json` as read: each provider's value as the file holds it, read through `addedEntries`. */
+	#added: Record<string, unknown>;
+	/** Whether the file's top level is one pi² can write a change into without losing what it holds. */
+	#addedWhole: boolean;
 	/**
 	 * The added models as built, by provider, with the catalog's models they were built from: the same objects each time,
 	 * until they or the catalog change (a refreshed catalog has new objects, and may move or drop a template).
@@ -928,11 +967,14 @@ export class Providers {
 			}),
 		));
 		this.#addedPath = join(home, "added-models.json");
+		let saved: unknown = {};
 		try {
-			this.#added = JSON.parse(readFileSync(this.#addedPath, "utf8"));
-		} catch {
-			this.#added = {};
-		}
+			saved = JSON.parse(readFileSync(this.#addedPath, "utf8"));
+		} catch {}
+		// A restored or hand-edited copy may hold anything (#1751). A top level that is not an object (null holds nothing) is
+		// read as no added models, and nothing pi² does by itself writes over it.
+		this.#addedWhole = saved === null || (typeof saved === "object" && !Array.isArray(saved));
+		this.#added = addedRecord(this.#addedWhole && saved !== null ? saved as object : {});
 		for (const provider of this.models.getProviders()) {
 			// Every built-in provider is a plain object of functions; one that is not is left as it is, without added models.
 			if (typeof provider.getModels !== "function" || Object.getPrototypeOf(provider) !== Object.prototype) continue;
@@ -995,8 +1037,7 @@ export class Providers {
 		const cached = this.#built.get(providerId);
 		if (cached !== undefined && cached.from.length === models.length && cached.from.every((model, index) => model === models[index])) return cached.models;
 		const built: Model<Api>[] = [];
-		for (const entry of this.#added[providerId] ?? []) {
-			if (typeof entry !== "object" || entry === null) continue;
+		for (const entry of addedEntries(this.#added, providerId)) {
 			// From the catalog's model as it is now, so a library update's fixes reach it. If it is gone, from the stored one,
 			// on the address of a model of the catalog that speaks its API; with none, it is not offered, and stays stored.
 			let template = models.find((model) => model.id === entry.basedOn);
@@ -1015,7 +1056,7 @@ export class Providers {
 	}
 
 	#addedEntry(providerId: string, id: string): AddedModel | undefined {
-		const entry = this.#added[providerId]?.find((model) => typeof model === "object" && model !== null && model.id === id);
+		const entry = addedEntries(this.#added, providerId).find((model) => model.id === id);
 		return entry !== undefined && this.#catalogs.get(providerId)?.getModels().some((model) => model.id === id) !== true ? entry : undefined;
 	}
 
@@ -1023,10 +1064,13 @@ export class Providers {
 	 * Whether `id` is a model added to `providerId` that is still stored, that its catalog does not list, and that cannot be
 	 * set up safely now (#1751): no model of the catalog speaks its API, or what is saved of it is not a model addModel would
 	 * have saved, so `#builtModels` leaves it out. A choice of it is held, never passed by for another model (`heldChoice` in
-	 * defaultmodel.ts). Not one removed (no longer stored), nor one the catalog lists or offers now.
+	 * defaultmodel.ts). Not one removed (no longer stored), nor one the catalog lists or offers now. One saved by itself
+	 * under its provider, not in a list, is never set up, and is held too.
 	 */
 	heldAdded(providerId: string, id: string): boolean {
-		return this.#addedEntry(providerId, id) !== undefined && !this.#builtModels(providerId).some((model) => model.id === id);
+		const saved = savedUnder(this.#added, providerId);
+		const alone = isAddedEntry(saved) && saved.id === id && this.#catalogs.get(providerId)?.getModels().some((model) => model.id === id) !== true;
+		return (alone || this.#addedEntry(providerId, id) !== undefined) && !this.#builtModels(providerId).some((model) => model.id === id);
 	}
 
 	/** Whether an added model is still in use as added, so its price is not known. */
@@ -1050,17 +1094,19 @@ export class Providers {
 
 	#giveWay(only?: string): { provider: string; id: string }[] {
 		const forgotten: { provider: string; id: string }[] = [];
-		for (const [providerId, entries] of Object.entries(this.#added)) {
+		for (const providerId of Object.keys(this.#added)) {
 			if (only !== undefined && providerId !== only) continue;
 			const known = new Set(this.#catalogs.get(providerId)?.getModels().map((model) => model.id) ?? []);
-			for (const entry of entries) if (known.has(entry.id)) forgotten.push({ provider: providerId, id: entry.id });
+			for (const entry of addedEntries(this.#added, providerId)) if (known.has(entry.id)) forgotten.push({ provider: providerId, id: entry.id });
 		}
 		if (forgotten.length > 0) {
 			const before = this.#added;
-			this.#added = { ...before };
+			this.#added = addedRecord(before);
 			for (const { provider, id } of forgotten) {
-				this.#added[provider] = this.#added[provider]!.filter((entry) => entry.id !== id);
-				if (this.#added[provider]!.length === 0) delete this.#added[provider];
+				// Every entry with that id goes, a later copy too; what pi² cannot tell by an id stays where it is.
+				const kept = (this.#added[provider] as unknown[]).filter((entry) => !isAddedEntry(entry) || entry.id !== id);
+				if (kept.length === 0) delete this.#added[provider];
+				else this.#added[provider] = kept;
 			}
 			try {
 				this.#persistAdded();
@@ -1070,7 +1116,7 @@ export class Providers {
 			}
 			for (const { provider, id } of forgotten) {
 				this.#built.delete(provider);
-				const fromRefresh = before[provider]!.find((entry) => entry.id === id)?.found === "refresh";
+				const fromRefresh = addedEntries(before, provider).find((entry) => entry.id === id)?.found === "refresh";
 				if (only === undefined) this.#log(`${provider}/${id} was ${fromRefresh ? "added by a refresh" : "added by hand"} and is now in the provider's own list, which takes its place`);
 			}
 		}
@@ -1099,30 +1145,33 @@ export class Providers {
 		if (models.length === 0) throw new Error(`pi² knows no models of ${catalog.name} to take this one's settings from`);
 		const apis = [...new Set(models.map((model) => model.api))];
 		const templates = [...models].sort((a, b) => newestFirst(a.id, b.id)).map((model) => ({ id: model.id, name: model.name, api: model.api }));
-		const existing = this.#added[providerId]?.find((entry) => entry.id === id);
+		const existing = addedEntries(this.#added, providerId).find((entry) => entry.id === id);
+		const built = existing === undefined ? undefined : this.#builtModels(providerId).find((model) => model.id === id);
+		// What it has now, as its model was built from what is saved (#1751): not a saved value addModel would refuse.
+		const saved = existing === undefined || built === undefined ? undefined : savedChoices(existing, built);
 		let template: Model<Api> | undefined;
 		let match: ModelDraft["match"] = "chosen";
 		if (choice.basedOn !== undefined) {
 			template = models.find((model) => model.id === choice.basedOn);
 			if (template === undefined) throw new Error(`${catalog.name} has no model ${choice.basedOn} to take settings from`);
-		} else if (existing !== undefined && choice.api === undefined && this.#builtModels(providerId).some((model) => model.id === id)) {
+		} else if (existing !== undefined && built !== undefined && saved !== undefined && choice.api === undefined) {
 			// One that cannot be offered now (no model of the catalog speaks its API) is drafted afresh below.
-			const built = this.#builtModels(providerId).find((model) => model.id === id)!;
-			const base = models.find((model) => model.id === existing.basedOn);
+			const basedOn = String(existing.basedOn);
+			const base = models.find((model) => model.id === basedOn);
 			return {
 				provider: providerId,
 				providerName: catalog.name,
 				id,
-				name: existing.name,
-				basedOn: existing.basedOn,
-				basedOnName: base?.name ?? existing.basedOn,
+				name: saved.name,
+				basedOn,
+				basedOnName: base?.name ?? basedOn,
 				match,
 				api: built.api,
 				apis,
-				contextWindow: existing.contextWindow,
-				maxTokens: existing.maxTokens,
-				vision: existing.vision,
-				thinkingLevels: existing.thinkingLevels,
+				contextWindow: saved.contextWindow,
+				maxTokens: saved.maxTokens,
+				vision: saved.vision,
+				thinkingLevels: saved.thinkingLevels,
 				templates,
 				editing: true,
 			};
@@ -1138,7 +1187,7 @@ export class Providers {
 			provider: providerId,
 			providerName: catalog.name,
 			id,
-			...this.#modelSettings(id, template, this.#listed.get(providerId)?.get(id), existing?.name),
+			...this.#modelSettings(id, template, this.#listed.get(providerId)?.get(id), typeof existing?.name === "string" && existing.name.trim() !== "" ? existing.name : undefined),
 			basedOnName: template.name,
 			match,
 			apis,
@@ -1373,15 +1422,18 @@ export class Providers {
 	#refreshAdded(catalog: Provider, listed: Map<string, ListedModel>, result: ProviderRefresh, complete: boolean, subscription: boolean, signal: AbortSignal, scrub: ListingScrub): void {
 		const { id } = catalog;
 		const models = catalog.getModels();
-		const before = this.#added[id] ?? [];
-		const known = new Set([...models, ...before].map((model) => model.id));
+		// What the file holds for the provider, null and later copies of an id among it, is written back as it was (#1751).
+		// If that is not a list, nothing is added to it, so that a refresh never writes over it.
+		const before = this.#savedList(id);
+		const read = new Set<unknown>(addedEntries(this.#added, id));
+		const known = new Set([...models, ...addedEntries(this.#added, id)].map((model) => model.id));
 		const entries: AddedModel[] = [];
 		for (const said of listed.values()) {
 			if (known.has(said.id)) continue;
 			let valid = false;
 			try { valid = checkModelId(said.id) === said.id; } catch {}
 			const nearest = valid ? nearestModel(said.id, models) : undefined;
-			if (nearest === undefined || (!subscription && !nearest.sameFamily)) {
+			if (nearest === undefined || (!subscription && !nearest.sameFamily) || before === undefined) {
 				result.unplaced.push({ id: said.id, name: said.name ?? said.id });
 				continue;
 			}
@@ -1393,11 +1445,15 @@ export class Providers {
 			const choices = { id: said.id, ...settings, name: said.name ?? (listingLabel(settings.name, scrub) || said.id) };
 			entries.push({ ...choices, addedAt: Date.now(), model: buildAdded(nearest.model, choices, id), found: "refresh", new: true });
 		}
-		const updated = complete ? before.map((entry) => this.#withListingMark(entry, listed.has(entry.id))) : before;
+		const updated = complete && before !== undefined
+			? before.map((entry) => isAddedEntry(entry) && read.has(entry) ? this.#withListingMark(entry, listed.has(entry.id)) : entry)
+			: before;
 		if (signal.aborted) return;
 		if (entries.length > 0 && !subscription) this.#hideRefreshAdditions(id, entries);
 		if (signal.aborted) return;
-		if (entries.length > 0 || updated.some((entry, index) => entry !== before[index])) this.#saveAdded(id, [...updated, ...entries], entries.length > 0);
+		if (before !== undefined && updated !== undefined && (entries.length > 0 || updated.some((entry, index) => entry !== before[index]))) {
+			this.#saveAdded(id, [...updated, ...entries], entries.length > 0);
+		}
 		this.#listed.set(id, listed);
 		result.added = entries.map(({ id, name }) => ({ id, name }));
 	}
@@ -1443,8 +1499,11 @@ export class Providers {
 			delete seen.new;
 			return seen;
 		};
-		const entries = this.#added[providerId];
-		if (entries?.some((entry) => entry.new === true)) this.#saveAdded(providerId, entries.map(clear), false);
+		// Only the entries read are changed; anything else the file holds for the provider is written back as it was (#1751).
+		const entries = this.#savedList(providerId);
+		const read = new Set<unknown>(addedEntries(this.#added, providerId));
+		const marked = (entry: unknown): entry is AddedModel => isAddedEntry(entry) && read.has(entry);
+		if (entries?.some((entry) => marked(entry) && entry.new === true)) this.#saveAdded(providerId, entries.map((entry) => marked(entry) ? clear(entry) : entry), false);
 		const endpoint = this.#endpoints.find((e) => e.id === providerId);
 		if (endpoint?.models.some((model) => model.new === true)) this.#updateEndpointModels(endpoint, endpoint.models.map(clear));
 	}
@@ -1491,10 +1550,17 @@ export class Providers {
 			// In pi-ai's order, and "off" alone is no thinking at all.
 			thinkingLevels: thinks ? THINKING_LEVELS.filter((level) => input.thinkingLevels.includes(level)) : [],
 		};
+		// What the file holds for the provider is written back with this model in it; if that is not a list, it is not written
+		// over (#1751).
+		const saved = this.#savedList(input.provider);
+		if (saved === undefined) {
+			throw new Error(`pi² cannot read what added-models.json, in its data folder, holds for ${catalog.name}'s models added by hand, so it leaves the file as it is. Remove that part of the file, then add the model again.`);
+		}
 		const model = buildAdded(template, choices, input.provider);
-		const earlier = this.#added[input.provider]?.find((entry) => entry.id === id);
-		const entry: AddedModel = { ...choices, basedOn: template.id, addedAt: earlier?.addedAt ?? Date.now(), model };
-		this.#saveAdded(input.provider, [...(this.#added[input.provider] ?? []).filter((e) => e.id !== id), entry], true);
+		const earlier = addedEntries(this.#added, input.provider).find((entry) => entry.id === id);
+		const entry: AddedModel = { ...choices, basedOn: template.id, addedAt: typeof earlier?.addedAt === "number" ? earlier.addedAt : Date.now(), model };
+		// Every earlier entry with its id gives way to this one, a later copy too.
+		this.#saveAdded(input.provider, [...saved.filter((e) => !isAddedEntry(e) || e.id !== id), entry], true);
 		this.#log(`${earlier === undefined ? "added" : "changed"} ${input.provider}/${id} by hand, based on ${template.id}`);
 		return this.#info(this.#builtModels(input.provider).find((m) => m.id === id)!);
 	}
@@ -1505,19 +1571,18 @@ export class Providers {
 			this.#learned.set(model, map);
 			return true;
 		}
-		const before = this.#added[model.provider]!;
-		this.#added[model.provider] = before.map((entry) => entry.id !== model.id ? entry : {
-			...entry, thinkingLevels: levels, reportedThinking: map, model: { ...model, thinkingLevelMap: map },
-		});
+		// The entry read for it, and nothing else the file holds, takes what the provider reported.
+		const found = this.#addedEntry(model.provider, model.id);
+		const saved = this.#savedList(model.provider);
 		try {
-			this.#persistAdded();
+			if (saved === undefined) throw new Error("not a list");
+			this.#saveAdded(model.provider, saved.map((entry) => entry !== found ? entry : {
+				...found, thinkingLevels: levels, reportedThinking: map, model: { ...model, thinkingLevelMap: map },
+			}), true);
 		} catch {
-			this.#added[model.provider] = before;
 			this.#learned.set(model, map);
 			this.#log(`could not save reported thinking levels for ${model.provider}/${model.id}; using them until the engine restarts`);
-			return true;
 		}
-		this.#built.delete(model.provider);
 		return true;
 	}
 
@@ -1532,16 +1597,30 @@ export class Providers {
 			this.#updateEndpointModels(endpoint, endpoint.models.filter((model) => model.id !== id));
 			return;
 		}
-		const entry = this.#added[providerId]?.find((model) => model.id === id);
-		if (entry === undefined) throw new Error(`${id} was not added by hand to ${this.models.getProvider(providerId)?.name ?? providerId}`);
-		this.#saveAdded(providerId, this.#added[providerId]!.filter((model) => model.id !== id), true);
+		const entry = addedEntries(this.#added, providerId).find((model) => model.id === id);
+		const saved = this.#savedList(providerId);
+		if (entry === undefined || saved === undefined) throw new Error(`${id} was not added by hand to ${this.models.getProvider(providerId)?.name ?? providerId}`);
+		// A later copy of its id goes too, so that it never stands in for the one removed (#1751); nothing else does.
+		this.#saveAdded(providerId, saved.filter((model) => !isAddedEntry(model) || model.id !== id), true);
 		if (entry.found !== "refresh") this.#log(`removed ${providerId}/${id}, which was added by hand`);
 	}
 
-	#saveAdded(providerId: string, entries: AddedModel[], rebuild: boolean): void {
+	/**
+	 * What the file holds for a provider, to write a change into: none for nothing or null, and undefined when it is not a
+	 * list, or the file's top level is not an object, so that a change would write over what pi² cannot read (#1751).
+	 */
+	#savedList(providerId: string): unknown[] | undefined {
+		if (!this.#addedWhole) return undefined;
+		const saved = savedUnder(this.#added, providerId);
+		if (saved === undefined || saved === null) return [];
+		return Array.isArray(saved) ? saved : undefined;
+	}
+
+	#saveAdded(providerId: string, entries: unknown[], rebuild: boolean): void {
 		const before = this.#added;
-		this.#added = { ...before, [providerId]: entries };
+		this.#added = addedRecord(before);
 		if (entries.length === 0) delete this.#added[providerId];
+		else this.#added[providerId] = entries;
 		try {
 			this.#persistAdded();
 		} catch (error) {
