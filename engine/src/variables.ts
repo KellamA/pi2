@@ -24,7 +24,9 @@
 // is given or copied, never by its id. An item named by the id alone, as engines before kept, is the agent's only as
 // far as this database proves it (`legacyProof`); the rest is left as it is, and the person sets those values again.
 // The identity, and the stamp that proves such an item, go in the commit that deletes the agent (`agentDeletingIn`); the
-// items they named are removed after (`retired`).
+// items they named are removed after (`retired`). Both are bound to the incarnation of the agent they were recorded for
+// (`bound`, `AgentProfile.incarnation`), so that an agent given the id by any other path (an engine before this, the
+// starters made again once the list of agents is lost) takes neither, whatever its name or the time it was made.
 
 import { createHash, randomUUID } from "node:crypto";
 import { defineDoc, type Tx } from "@earendil-works/pi-durable";
@@ -98,11 +100,38 @@ const uuid = (value: unknown): value is string => typeof value === "string" && /
 // never took up (`owner`); or the stamp that proved the item named by the id (`stamp`), which is removed only if it
 // proves all of it (`provenWhole`). A record goes only once its item has: one a failure or a stop leaves, the next start
 // removes. Private as the identities are.
+// `bound`: by id, the incarnation (`AgentProfile.incarnation`) the identity and the stamp of the id were recorded for. They
+// are the agent's only while its profile holds that incarnation (`ofIncarnation`): another agent given the id (after a
+// delete by an engine before this, or a list of agents lost and its starters made again) holds another, or none, and is
+// given nothing of them, whatever its name or the time it was made. `left`: what was recorded for an incarnation that
+// cannot be shown to be gone, or for none, set aside as another agent of the id took it: used by no agent, never removed.
 type Retired = { id: string; owner?: string; stamp?: Stamp };
-const VariableOwners = defineDoc<{ agents: Record<string, string>; retired?: Record<string, Retired> }>({
+type Owners = { agents: Record<string, string>; retired?: Record<string, Retired>; bound?: Record<string, string>; left?: Record<string, Retired> };
+const VariableOwners = defineDoc<Owners>({
 	kind: "pi2.variableOwners", scope: "session", version: 1, initial: () => ({ agents: {} }), checkpointWhen: () => true,
 });
 const ownerAccount = (owner: string): string => `variables/owner/${owner}`;
+
+/**
+ * Whether what is recorded of an id for incarnation `bound` is `agent`'s: the incarnation its profile holds. A profile with
+ * none, as an engine before this made it, takes only a stamp recorded for none; an identity is always recorded for one.
+ */
+const ofIncarnation = (agent: AgentProfile | undefined, bound: string | undefined): boolean =>
+	agent !== undefined && (agent.incarnation === undefined ? bound === undefined : uuid(agent.incarnation) && bound === agent.incarnation);
+
+/** What of the id's identity and stamp is `agent`'s, from documents read together. */
+function recorded(agent: AgentProfile | undefined, owners: Owners | undefined, stamps: Record<string, Stamp> | undefined, id: string) {
+	const bound = own(owners?.bound, id);
+	if (!ofIncarnation(agent, bound)) return { agent };
+	const owner = own(owners?.agents, id);
+	return { agent, owner: uuid(bound) && uuid(owner) ? owner : undefined, stamp: own(stamps, id) };
+}
+
+/** In `tx`, reading no document that is not there: what of the id is its agent's. */
+async function recordedIn(tx: Tx, id: string, stamps = true) {
+	const agent = own((await tx.existingDoc(Agents))?.agents, id);
+	return recorded(agent, await tx.existingDoc(VariableOwners), stamps ? (await tx.existingDoc(VariableRevisions))?.agents : undefined, id);
+}
 
 // What a copy carrying over queued (carryover.ts, `carry.secrets`) must still be copying from when its values are copied
 // (#1756). A template's id is the one its name makes, so the agent a copy was made from can be deleted, and another given
@@ -121,12 +150,11 @@ const CopySources = defineDoc<{ copies: Record<string, CopySource> }>({
  * its identity or its stamp, is never copied.
  */
 export async function bindCopySource(tx: Tx, from: string, to: string, names: readonly string[]): Promise<void> {
-	const owner = own((await tx.doc(VariableOwners)).agents, from);
+	const { agent, owner, stamp } = await recordedIn(tx, from, running?.hasRevisionDocument() === true);
 	let source: CopySource = { from, revisions: {} };
-	if (uuid(owner)) source = { from, owner };
-	else if (running?.hasRevisionDocument()) {
-		const list = own((await tx.doc(Agents)).agents, from)?.variables ?? [];
-		const stamp = own((await tx.doc(VariableRevisions)).agents, from);
+	if (owner !== undefined) source = { from, owner };
+	else {
+		const list = agent?.variables ?? [];
 		if (uuid(stamp?.generation)) source = { from, revisions: Object.fromEntries(names.flatMap((name) => {
 			const entry = own(stamp?.names, name);
 			return entry?.set === true && uuid(entry.revision) && list.some((each) => each.name === name && each.set) ? [[name, entry.revision]] : [];
@@ -196,8 +224,7 @@ function revisions(stamp: Stamp | undefined, list: readonly AgentVariable[] | un
 
 /** Private transaction read for binding. This never consults the Keychain or reads any value. */
 export async function variableRevisionsIn(tx: Tx, agentId: string, names: readonly string[]): Promise<ReadonlyMap<string, string> | undefined> {
-	const agent = own((await tx.doc(Agents)).agents, agentId);
-	const stamp = names.length === 0 || !running?.hasRevisionDocument() ? undefined : own((await tx.doc(VariableRevisions)).agents, agentId);
+	const { agent, stamp } = await recordedIn(tx, agentId, names.length > 0 && running?.hasRevisionDocument() === true);
 	return revisions(stamp, agent && (agent.variables ?? []), names);
 }
 
@@ -364,9 +391,14 @@ export async function agentVariables(id: number): Promise<Record<string, string>
 /** `values`: where the values are kept, the Keychain but in a test's stand-in. */
 export const variables = (host: Parameters<Feature>[0], engine: Engine, values = new VariableValues()): ReturnType<Feature> => {
 	const context = () => engine.context();
-	// A snapshot, not tx.doc, which would make the document only to read it.
-	const ownerOf = async (id: string): Promise<unknown> => own((await engine.harness().snapshot(VariableOwners, context()))?.agents, id);
-	const proof = new Map<string, Stamp>();
+	const stored = async (id: string) => own((await engine.harness().snapshot(Agents, context()))?.agents, id);
+	// Snapshots, not tx.doc, which would make a document only to read it. What of the id is the agent's now (`recorded`).
+	const records = async (id: string) => recorded(await stored(id), await engine.harness().snapshot(VariableOwners, context()),
+		(await engine.harness().snapshot(VariableRevisions, context()))?.agents, id);
+	const ownerOf = async (id: string) => (await records(id)).owner;
+	const stampOf = async (id: string) => (await records(id)).stamp;
+	// The stamp launch may use, with the incarnation of the profile it was proven for, as this engine holds it.
+	const proof = new Map<string, { stamp: Stamp; incarnation: string | undefined }>();
 	const locks = new Map<string, Promise<unknown>>();
 	// Hold across both stores, not just the item write. Launch consults only the last verified, uninvalidated proof.
 	async function gated<T>(id: string, fn: () => Promise<T>): Promise<T> {
@@ -374,8 +406,6 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		locks.set(id, next);
 		try { return await next; } finally { if (locks.get(id) === next) locks.delete(id); }
 	}
-	const stored = async (id: string) => own((await engine.harness().snapshot(Agents, context()))?.agents, id);
-	const stampOf = async (id: string) => own((await engine.harness().snapshot(VariableRevisions, context()))?.agents, id);
 	/**
 	 * Where the agent's values are: its own item, or the item named by its id as far as `legacyProof` proves it, read fresh
 	 * with its marker; undefined when it has neither. The item named by the id is read only when a stamp could prove it.
@@ -383,9 +413,8 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 	const where = async (id: string, list: readonly AgentVariable[]):
 		Promise<{ account: string; legacy?: undefined } | { account: string; legacy: { item: Item; proven: ReadonlySet<string> } } | undefined> => {
 		await settle(id);
-		const owner = await ownerOf(id);
-		if (uuid(owner)) return { account: ownerAccount(owner) };
-		const stamp = await stampOf(id);
+		const { owner, stamp } = await records(id);
+		if (owner !== undefined) return { account: ownerAccount(owner) };
 		if (!uuid(stamp?.generation)) return undefined;
 		const account = variablesAccount(id), item = await values.readItem(account), proven = legacyProof(stamp, item, list);
 		return proven && { account, legacy: { item, proven } };
@@ -403,10 +432,34 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 	};
 	// tx.doc would create a document that did not exist. Cold startup reads metadata only.
 	let hasRevisionDocument = false;
-	// Only for an agent that exists now: a stamp put for one deleted meanwhile would outlive it.
+	/**
+	 * In a commit that records an identity or a stamp for agent `id`, first: what is recorded of the id becomes this
+	 * profile's. Recorded for another incarnation, or an identity for none, it is set aside in `left`, used by no agent and
+	 * never removed; a stamp recorded for none, of a profile that has never had an incarnation, is the one an engine before
+	 * this kept for it, and stays. A profile with none is given one, as is a copy that carries another agent's. Only for an
+	 * agent that exists now: anything put for one deleted meanwhile would outlive it.
+	 */
+	const bindIn = async (tx: Tx, id: string): Promise<void> => {
+		const agents = (await tx.doc(Agents)).agents, agent = own(agents, id);
+		if (agent === undefined) throw new Error(`Unknown agent: ${id}`);
+		const owners = await tx.doc(VariableOwners), bound = own(owners.bound, id);
+		if (uuid(bound) && ofIncarnation(agent, bound)) return;
+		const owner = own(owners.agents, id), stamps = await tx.existingDoc(VariableRevisions);
+		const stamp = agent.incarnation === undefined && bound === undefined ? undefined : own(stamps?.agents, id);
+		if (owner !== undefined || stamp !== undefined) {
+			owners.left ??= {};
+			owners.left[randomUUID()] = { id, ...(owner === undefined ? {} : { owner }), ...(stamp === undefined ? {} : { stamp: JSON.parse(JSON.stringify(stamp)) as Stamp }) };
+			if (owner !== undefined) delete owners.agents[id];
+			if (stamp !== undefined) delete stamps!.agents[id];
+		}
+		const shared = Object.values(agents).some((other) => other.id !== id && other.incarnation === agent.incarnation);
+		if (!uuid(agent.incarnation) || shared) agent.incarnation = randomUUID();
+		owners.bound ??= {};
+		owners.bound[id] = agent.incarnation!;
+	};
 	const putStamp = async (id: string, stamp: Stamp) => {
 		await engine.harness().commit(async (tx) => {
-			if (own((await tx.doc(Agents)).agents, id) === undefined) throw new Error(`Unknown agent: ${id}`);
+			await bindIn(tx, id);
 			(await tx.doc(VariableRevisions)).agents[id] = stamp;
 		}, context());
 		hasRevisionDocument = true;
@@ -418,7 +471,10 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 			const agent = (await tx.doc(Agents)).agents[agentId];
 			if (agent === undefined) throw new Error(`Unknown agent: ${agentId}`);
 			const list = change(JSON.parse(JSON.stringify(agent.variables ?? [])));
-			if (stamp) (await tx.doc(VariableRevisions)).agents[agentId] = stamp(list);
+			if (stamp) {
+				await bindIn(tx, agentId);
+				(await tx.doc(VariableRevisions)).agents[agentId] = stamp(list);
+			}
 			agent.variables = list;
 		}, context());
 	};
@@ -429,7 +485,7 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 	const mint = async (id: string, pending: boolean): Promise<string> => {
 		const owner = randomUUID();
 		await engine.harness().commit(async (tx) => {
-			if (own((await tx.doc(Agents)).agents, id) === undefined) throw new Error(`Unknown agent: ${id}`);
+			await bindIn(tx, id);
 			(await tx.doc(VariableOwners)).agents[id] = owner;
 			if (pending) (await tx.doc(VariableRevisions)).agents[id] = { generation: null, names: {} };
 		}, context());
@@ -437,43 +493,58 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		return ownerAccount(owner);
 	};
 	/**
-	 * In commit `tx`, for an agent of `id` that is gone: its identity and its stamp are taken off it, so that no later
-	 * agent of the id uses, copies, changes or removes what they named, and recorded in `retired`, for their items to go
-	 * after. Reads and writes through `tx` alone, creating no document that is not there.
+	 * In commit `tx`: the identity, the stamp and the incarnation recorded for `id` are taken off it, so that no later agent
+	 * of the id uses, copies, changes or removes what they named. What is `agent`'s, the agent of the id this commit deletes,
+	 * is recorded in `retired`, for its items to go after. Anything else (with no `agent`, all of it: a list of agents may
+	 * have been lost, so nothing proves its agent gone) is set aside in `left`, never removed. Reads and writes through `tx`
+	 * alone, creating no document that is not there unless it records something.
 	 */
-	const retireIn = async (tx: Tx, id: string): Promise<void> => {
+	const retireIn = async (tx: Tx, id: string, agent?: AgentProfile): Promise<void> => {
 		const owners = await tx.existingDoc(VariableOwners), stamps = await tx.existingDoc(VariableRevisions);
-		const owner = own(owners?.agents, id), stamp = own(stamps?.agents, id);
+		const bound = own(owners?.bound, id), owner = own(owners?.agents, id), stamp = own(stamps?.agents, id);
+		if (bound !== undefined) delete owners!.bound![id];
 		if (owner !== undefined) delete owners!.agents[id];
 		if (stamp !== undefined) delete stamps!.agents[id];
-		// A stamp proves the item named by the id only while the agent has no item of its own.
-		const item: Retired = uuid(owner) ? { id, owner } : uuid(stamp?.generation) ? { id, stamp: JSON.parse(JSON.stringify(stamp)) as Stamp } : { id };
-		if (item.owner === undefined && item.stamp === undefined) return;
-		const doc = owners ?? await tx.doc(VariableOwners);
-		// Through the draft: what `??=` answers is the object given, which the draft has copied.
-		doc.retired ??= {};
-		doc.retired[randomUUID()] = item;
+		const its = ofIncarnation(agent, bound), ownerIts = its && uuid(bound) && uuid(owner);
+		const retire: Retired = { id }, left: Retired = { id };
+		if (ownerIts) retire.owner = owner;
+		else if (owner !== undefined) left.owner = owner;
+		if (stamp !== undefined) {
+			const copy = JSON.parse(JSON.stringify(stamp)) as Stamp;
+			// A stamp proves the item named by the id only while the agent has no item of its own.
+			if (!its) left.stamp = copy;
+			else if (!ownerIts && uuid(stamp.generation)) retire.stamp = copy;
+		}
+		for (const [into, item] of [["retired", retire], ["left", left]] as const) {
+			if (item.owner === undefined && item.stamp === undefined) continue;
+			const doc = owners ?? await tx.doc(VariableOwners);
+			// Through the draft: what `??=` answers is the object given, which the draft has copied.
+			doc[into] ??= {};
+			doc[into]![randomUUID()] = item;
+		}
 	};
 	/**
-	 * Retire what is kept for each agent that is gone (`only`, or every one), its delete's commit having missed it: an
-	 * engine before this, or one that stopped part way. A list of agents that is missing or empty proves no agent gone.
+	 * Set aside what is kept for each agent that is not there (`only`, or every one), its delete's commit having missed it:
+	 * an engine before this, or a list of agents lost and its starters made again. Never removed: nothing shows which. A list
+	 * of agents that is missing or empty is left as it is.
 	 */
 	const retireGone = (only?: string) => engine.harness().commit(async (tx) => {
 		const agents = (await tx.existingDoc(Agents))?.agents;
 		if (agents === undefined || Object.keys(agents).length === 0) return;
-		const ids = new Set([...Object.keys((await tx.existingDoc(VariableOwners))?.agents ?? {}), ...Object.keys((await tx.existingDoc(VariableRevisions))?.agents ?? {})]);
+		const owners = await tx.existingDoc(VariableOwners);
+		const ids = new Set([...Object.keys(owners?.agents ?? {}), ...Object.keys(owners?.bound ?? {}), ...Object.keys((await tx.existingDoc(VariableRevisions))?.agents ?? {})]);
 		for (const id of ids) if ((only === undefined || id === only) && own(agents, id) === undefined) await retireIn(tx, id);
 	}, context());
 	// Ids whose agent was gone at start with an identity or a stamp left that the start could not retire, by what each held
 	// then. Neither is used, for any agent given the id since (a copy carrying over made too, which asks no hook), until a
 	// later try retires them: `where` and a copy try first, and fail closed.
 	const unretired = new Map<string, string>();
-	const leftOf = (owners: Record<string, unknown> | undefined, stamps: Record<string, unknown> | undefined, id: string) =>
-		JSON.stringify([own(owners, id) ?? null, own(stamps, id) ?? null]);
+	const leftOf = (owners: Owners | undefined, stamps: Record<string, unknown> | undefined, id: string) =>
+		JSON.stringify([own(owners?.agents, id) ?? null, own(stamps, id) ?? null, own(owners?.bound, id) ?? null]);
 	const settle = async (only?: string): Promise<void> => {
 		if (only === undefined ? unretired.size === 0 : !unretired.has(only)) return;
 		await engine.harness().commit(async (tx) => {
-			const owners = (await tx.existingDoc(VariableOwners))?.agents, stamps = (await tx.existingDoc(VariableRevisions))?.agents;
+			const owners = await tx.existingDoc(VariableOwners), stamps = (await tx.existingDoc(VariableRevisions))?.agents;
 			// Only what was left then: anything else there now was retired, or written, by what came since.
 			for (const [id, left] of unretired) if ((only === undefined || id === only) && leftOf(owners, stamps, id) === left) await retireIn(tx, id);
 		}, context());
@@ -593,9 +664,11 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		try {
 			await values.writeStamped(account, next, generation, value === undefined ? "the change" : "the value");
 			await engine.harness().commit(async (tx) => {
-				const agent = own((await tx.doc(Agents)).agents, id), owners = await tx.doc(VariableOwners), stamps = (await tx.doc(VariableRevisions)).agents;
-				// Still the agent the move began with: on the item named by its id, with the stamp that proved it.
-				if (agent === undefined || own(owners.agents, id) !== undefined || JSON.stringify(own(stamps, id)) !== JSON.stringify(stamp)) throw new Error(`Unknown agent: ${id}`);
+				// Still the agent the move began with: on the item named by its id, with the stamp that proved it, of its incarnation.
+				const now = await recordedIn(tx, id);
+				if (now.agent === undefined || now.owner !== undefined || JSON.stringify(now.stamp) !== JSON.stringify(stamp)) throw new Error(`Unknown agent: ${id}`);
+				await bindIn(tx, id);
+				const agent = own((await tx.doc(Agents)).agents, id)!, owners = await tx.doc(VariableOwners), stamps = (await tx.doc(VariableRevisions)).agents;
 				owners.agents[id] = owner;
 				// The item moved from goes in its place, as a deletion would take it: only if its stamp proves all of it.
 				owners.retired ??= {};
@@ -625,6 +698,8 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		proof.delete(id);
 		try {
 			const list = (await stored(id))?.variables;
+			// As this engine holds the profile, as `revisionsNow` reads it: a profile given another incarnation since takes nothing.
+			const prove = (stamp: Stamp) => proof.set(id, { stamp, incarnation: own(engine.agents(), id)?.incarnation });
 			if (!list || names.some((name) => !list.some((each) => each.name === name && refusal(name) === undefined))) return undefined;
 			const stamp = await stampOf(id), at = await where(id, list);
 			if (at?.legacy) {
@@ -633,7 +708,7 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 				if (list.some(({ name, set }) => set && !proven.has(name)) || names.some((name) => !proven.has(name))) return undefined;
 				const selected = revisions(stamp, list, names);
 				if (!selected) return undefined;
-				proof.set(id, stamp!);
+				prove(stamp!);
 				return new Map([...selected].map(([name, revision]) => [name, { revision, value: list.find((each) => each.name === name)!.set ? item.values[name] : undefined }]));
 			}
 			let account = at?.account;
@@ -649,7 +724,7 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 				await putStamp(id, next);
 				return undefined; // Repair is not verification of the previously allowed binding.
 			}
-			proof.set(id, stamp!);
+			prove(stamp!);
 			return new Map([...selected].map(([name, revision]) => [name, { revision, value: list.find((each) => each.name === name)!.set ? item.values[name] : undefined }]));
 		} catch { return undefined; }
 	});
@@ -709,9 +784,11 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 	const retireOrphans = async () => {
 		const agents = (await engine.harness().snapshot(Agents, context()))?.agents;
 		if (agents !== undefined && Object.keys(agents).length > 0) {
-			const owners = (await engine.harness().snapshot(VariableOwners, context()))?.agents ?? {};
+			const owners = await engine.harness().snapshot(VariableOwners, context());
 			const stamps = (await engine.harness().snapshot(VariableRevisions, context()))?.agents ?? {};
-			for (const id of new Set([...Object.keys(owners), ...Object.keys(stamps)])) if (own(agents, id) === undefined) unretired.set(id, leftOf(owners, stamps, id));
+			for (const id of new Set([...Object.keys(owners?.agents ?? {}), ...Object.keys(owners?.bound ?? {}), ...Object.keys(stamps)])) {
+				if (own(agents, id) === undefined) unretired.set(id, leftOf(owners, stamps, id));
+			}
 		}
 		await settle();
 		for (const [token, item] of await retiredNow()) {
@@ -729,8 +806,9 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		hasRevisionDocument: () => hasRevisionDocument,
 		revisionsNow: (id, names) => {
 			if (names.length > 0 && (locks.has(id) || unretired.has(id))) return undefined;
-			const agent = own(engine.agents(), id);
-			return revisions(proof.get(id), agent && (agent.variables ?? []), names);
+			// Only for the incarnation it was proven for: another agent given the id since takes nothing of it.
+			const agent = own(engine.agents(), id), proven = proof.get(id);
+			return revisions(proven && agent?.incarnation === proven.incarnation ? proven.stamp : undefined, agent && (agent.variables ?? []), names);
 		},
 		copy: async (from, to, names) => {
 			// Only what the source's profile, as stored now, says has a value: its account may hold values a deleted agent of
@@ -813,7 +891,7 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		// so no later agent of the id can take them whatever happens after. Through `tx` alone: a commit may run this again or
 		// be refused, so the proof launch holds is forgotten once the delete is stored (`deletingAgent`), never here.
 		agentDeletingIn: async (tx, agentId) => {
-			await retireIn(tx, agentId);
+			await retireIn(tx, agentId, own((await tx.existingDoc(Agents))?.agents, agentId));
 			return undefined;
 		},
 		// Once the agent is deleted (agents.delete asks it after its commit): the items retired with it are removed. An item

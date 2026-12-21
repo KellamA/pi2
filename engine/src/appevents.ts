@@ -11,7 +11,7 @@ import type { Host } from "./extensions.ts";
 import { agents, busyConversations, chatOf, library, rootOf, since, working } from "./indexes.ts";
 import { leadFields, orchestratorRole } from "./orchestrator.ts";
 import { runningCommands } from "./running.ts";
-import { agentOf, type Inbox, runsAs } from "./state.ts";
+import { agentOf, type Inbox, runsAs, shownAgent } from "./state.ts";
 
 // What this file uses of the running engine, handed over by main.ts once it has them (`wireAppEvents`).
 let settings: { autoArchiveDays?: number | null };
@@ -89,7 +89,8 @@ export function libraryEvent() {
 
 export function agentsEvent() {
 	// The list of built-in tools goes with them, so the settings show what the engine offers without a copy of their own.
-	return { event: "agents", agents: Object.values(agents).sort((a, b) => a.createdAt - b.createdAt), builtInTools: BUILT_IN_TOOLS };
+	// Each without what is the engine's own (its incarnation, variables.ts): the same event goes to paired phones.
+	return { event: "agents", agents: Object.values(agents).sort((a, b) => a.createdAt - b.createdAt).map(shownAgent), builtInTools: BUILT_IN_TOOLS };
 }
 
 /** Everything waiting on the person, with enough context to answer from anywhere in the app. */

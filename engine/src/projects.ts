@@ -853,6 +853,7 @@ export const projects: Feature = (host, engine) => {
 					// copies to map them to yet), every allowed command, and neither Allow everything nor the variables' values. The
 					// variables' names and the memory switch are copied below, by the features that keep them.
 					agent = structuredClone(template);
+					delete agent.incarnation; // The template's own (variables.ts): a copy is another agent.
 					delete agent.allowEverything;
 					delete agent.readFolders;
 					delete agent.variables;
