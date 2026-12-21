@@ -3,12 +3,12 @@
 // 127.0.0.1, answering as ChatGPT's Codex service, Anthropic, OpenAI and Google answer. No real provider is called.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type Api, createModels, type CreateModelsOptions, createProvider, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
+import { type Api, createModels, type CreateModelsOptions, createProvider, getSupportedThinkingLevels, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { providersEvent, wireDefaultModel } from "../src/defaultmodel.ts";
 import { CODEX_CLIENT_VERSION, listerFor, listingFailure } from "../src/modellists.ts";
@@ -54,6 +54,7 @@ let failBeforeReplacingKey = false;
 let endpointRefusal: string | undefined;
 let held: (ReturnType<typeof gate> & { path: string }) | undefined;
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+let optionsModels: unknown[] = [];
 let endpointModels: unknown[] = [{ id: "already" }, { id: "endpoint-fresh", name: "Fresh Endpoint", context_length: 4000, max_tokens: 500, vision: true, thinking_levels: ["off", "high"] }];
 let opusReply: "list" | "gone" | "partial" = "list";
 const pageSecret = "opaque-page-witness+cursor";
@@ -165,6 +166,7 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 		return json(response, 200, { models: endpointModels, has_more: endpointMore });
 	}
 	if (path === "/keyless/v1/models") return json(response, 200, { data: [] });
+	if (path === "/options/v1/models") return json(response, 200, { data: optionsModels });
 	if (path === "/refuse/v1/models") return json(response, 401, { error: { message: "Incorrect API key provided: sk-abcdefghijklmnopqrstuvwxyz123456.", type: "invalid_request_error" } });
 	if (path === "/redirect/v1/models") return response.writeHead(302, { location: "http://elsewhere.invalid/v1/models" }).end();
 	json(response, 404, { error: { message: `No route ${path}` } });
@@ -852,6 +854,215 @@ try {
 		await providers.removeEndpoint(reusedId);
 	}
 	step("a new keyless endpoint never refreshes with the key left under a reused id");
+
+	// An endpoint's own settings for each model: context size, pictures and thinking, from the person or its server.
+	{
+		const optionsHome = mkdtempSync(join(tmpdir(), "pi2-lists-options-"));
+		const touched: string[] = [];
+		const store = new class extends InMemoryCredentialStore {
+			override async delete(...args: Parameters<InMemoryCredentialStore["delete"]>) {
+				touched.push(`delete ${args[0]}`);
+				return super.delete(...args);
+			}
+
+			override async modify(...args: Parameters<InMemoryCredentialStore["modify"]>) {
+				touched.push(`modify ${args[0]}`);
+				return super.modify(...args);
+			}
+		}();
+		const hiddenOptions: Record<string, string[]> = {};
+		const openOptions = () => new Providers(optionsHome, store, () => "device", {
+			builtins: standIns,
+			hideNewModels: (id, ids) => { hiddenOptions[id] = [...hiddenOptions[id] ?? [], ...ids]; },
+		});
+		let local = openOptions();
+		const file = join(optionsHome, "endpoints.json");
+		const storedModels = (id: string) => JSON.parse(readFileSync(file, "utf8")).find((e: { id: string }) => e.id === id).models as Record<string, unknown>[];
+		// What a request is built with, and what both clients are told of the model.
+		const shape = (provider: string, id: string) => {
+			const model = local.models.getModel(provider, id);
+			if (model === undefined) return undefined;
+			const { compat } = model as { compat?: { supportsReasoningEffort?: boolean } };
+			return {
+				api: model.api, contextWindow: model.contextWindow, maxTokens: model.maxTokens, input: model.input, reasoning: model.reasoning,
+				effort: compat?.supportsReasoningEffort, levels: model.reasoning ? getSupportedThinkingLevels(model) : [],
+			};
+		};
+		const offered = async (provider: string, id: string) => {
+			const row = (await local.listModels()).find((model) => model.provider === provider && model.id === id);
+			return row && { contextWindow: row.contextWindow, vision: row.vision, thinkingLevels: row.thinkingLevels };
+		};
+		const customIds = async () => (await local.listProviders()).filter((p) => p.kind === "custom").map((p) => p.id);
+		const api = "openai-completions";
+		const off = { api, contextWindow: 128_000, maxTokens: 16_384, input: ["text"], reasoning: false, effort: false, levels: [] };
+		try {
+			const base = { name: "Options", baseUrl: `${origin}/options/v1`, api };
+			const { id } = await local.saveEndpoint({ ...base, key: "options-fixture-key", models: [
+				{ id: " manual-wide ", name: " Wide ", contextWindow: 262_144, vision: true, reasoning: true },
+				{ id: "manual-off", vision: false, reasoning: false },
+				{ id: "manual-default", name: null, contextWindow: null, vision: null, reasoning: null } as never,
+				{ id: "manual-tiny", contextWindow: 1 },
+				{ id: "   " },
+			] });
+			assert.deepEqual(storedModels(id), [
+				{ id: "manual-wide", name: "Wide", contextWindow: 262_144, reasoning: true, vision: true },
+				{ id: "manual-off", reasoning: false, vision: false },
+				{ id: "manual-default" },
+				{ id: "manual-tiny", contextWindow: 1 },
+			]);
+			const thinks = shape(id, "manual-wide")!.levels;
+			assert.ok(thinks.includes("off") && thinks.includes("high"), thinks.join());
+			assert.deepEqual(shape(id, "manual-wide"), { api, contextWindow: 262_144, maxTokens: 16_384, input: ["text", "image"], reasoning: true, effort: true, levels: thinks });
+			assert.deepEqual(shape(id, "manual-off"), off);
+			assert.deepEqual(shape(id, "manual-default"), off);
+			assert.deepEqual(shape(id, "manual-tiny"), { ...off, contextWindow: 1, maxTokens: 1 });
+			assert.equal(local.models.getModel(id, "manual-wide")?.name, "Wide");
+			assert.deepEqual(await offered(id, "manual-wide"), { contextWindow: 262_144, vision: true, thinkingLevels: thinks });
+			assert.deepEqual(await offered(id, "manual-off"), { contextWindow: 128_000, vision: false, thinkingLevels: [] });
+			assert.deepEqual(await offered(id, "manual-tiny"), { contextWindow: 1, vision: false, thinkingLevels: [] });
+			assert.deepEqual(touched, [`modify ${id}`]);
+			step("manual ids keep the context size, pictures and thinking given, an explicit Off included; a model given none takes the defaults");
+
+			const savedFile = readFileSync(file, "utf8");
+			const before = JSON.stringify(["manual-wide", "manual-off", "manual-tiny"].map((model) => shape(id, model)));
+			const tokens = /^The context size of bad must be a whole number of tokens, from 1 to 9,007,199,254,740,991$/;
+			const refusals: [Record<string, unknown>, RegExp][] = [
+				...[0, -5, 1.5, "4096", true, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, 1e300].map((contextWindow): [Record<string, unknown>, RegExp] => [{ models: [{ id: "bad", contextWindow }] }, tokens]),
+				[{ models: [{ id: "bad", vision: "yes" }] }, /^Seeing pictures for bad must be on or off \(true or false\)$/],
+				[{ models: [{ id: "bad", vision: 0 }] }, /^Seeing pictures for bad must be on or off/],
+				[{ models: [{ id: "bad", reasoning: 1 }] }, /^Thinking for bad must be on or off \(true or false\)$/],
+				[{ models: [{ id: "bad", name: 5 }] }, /^The name of bad must be text$/],
+				[{ models: [{ id: "bad" }, { id: " bad" }] }, /^The model bad is listed twice$/],
+				[{ models: [{ id: "fine" }, null] }, /^Each of the endpoint's models needs its id, as the server names it$/],
+				[{ models: [{ id: 5 }] }, /^Each of the endpoint's models needs its id/],
+				[{ models: [["bad"]] }, /^Each of the endpoint's models needs its id/],
+				[{ models: [{ id: " " }] }, /^Add at least one model$/],
+				[{ models: "manual-wide" }, /^Add at least one model$/],
+				[{ models: undefined }, /^Add at least one model$/],
+				[{ name: 5 }, /^Give the endpoint a name$/],
+				[{ name: " " }, /^Give the endpoint a name$/],
+				[{ baseUrl: 5 }, /^The base URL must start with http:\/\/ or https:\/\/$/],
+				[{ baseUrl: "ftp://127.0.0.1/v1" }, /^The base URL must start/],
+				[{ api: "google-generative-ai" }, /^Unknown API style: google-generative-ai$/],
+				[{ key: 42 }, /^The endpoint's key must be text$/],
+				[{ id: 7 }, /^Unknown endpoint: 7$/],
+				[{ id: "custom-not-there" }, /^Unknown endpoint: custom-not-there$/],
+			];
+			for (const [change, refusal] of refusals) {
+				// As a new endpoint with a key and without one, and as an edit with a key and without one.
+				for (const form of [{ key: "options-other-key" }, {}, { id, key: "options-other-key" }, { id }]) {
+					await assert.rejects(local.saveEndpoint({ ...base, models: [{ id: "fine" }], ...form, ...change } as never), (error: Error) => {
+						assert.match(error.message, refusal, JSON.stringify([form, change]));
+						return true;
+					});
+				}
+			}
+			await assert.rejects(local.saveEndpoint(null as never), { message: "Give the endpoint a name" });
+			assert.equal(readFileSync(file, "utf8"), savedFile);
+			assert.deepEqual(touched, [`modify ${id}`], "no key was written or cleared");
+			assert.deepEqual(await store.read(id), { type: "api_key", key: "options-fixture-key" });
+			assert.equal(JSON.stringify(["manual-wide", "manual-off", "manual-tiny"].map((model) => shape(id, model))), before);
+			assert.deepEqual(await customIds(), [id]);
+			step("a malformed save is refused before anything is written or any key is written or cleared");
+
+			optionsModels = [
+				{ id: "manual-off", vision: true, thinking_levels: ["off", "high"], context_length: 999 },
+				{ id: "fetched-hints", name: "Fetched Hints", context_length: 32_768, max_tokens: 2048, vision: true, thinking_levels: ["off", "low", "high"] },
+				{ id: "fetched-bare" },
+				{ id: "fetched-odd", context_length: 1e300, max_tokens: 2 ** 53, vision: "yes", thinking_levels: ["lots"] },
+				{ id: " fetched-padded " },
+			];
+			const refreshed = (await local.refresh({ id })).providers.find((p) => p.id === id)!;
+			assert.deepEqual(refreshed.added.map((model) => model.id), ["fetched-hints", "fetched-bare", "fetched-odd"]);
+			assert.deepEqual(hiddenOptions[id], ["fetched-hints", "fetched-bare", "fetched-odd"]);
+			const fetched = storedModels(id);
+			assert.deepEqual(fetched.find((model) => model.id === "manual-off"), { id: "manual-off", reasoning: false, vision: false });
+			assert.deepEqual(fetched.find((model) => model.id === "fetched-hints"), {
+				id: "fetched-hints", name: "Fetched Hints", contextWindow: 32_768, maxTokens: 2048, vision: true, thinkingLevels: ["off", "low", "high"], reasoning: true, found: "refresh", new: true,
+			});
+			assert.deepEqual(fetched.find((model) => model.id === "fetched-bare"), { id: "fetched-bare", found: "refresh", new: true });
+			assert.deepEqual(fetched.find((model) => model.id === "fetched-odd"), { id: "fetched-odd", found: "refresh", new: true });
+			assert.deepEqual(shape(id, "manual-off"), off);
+			assert.deepEqual(shape(id, "fetched-hints"), { api, contextWindow: 32_768, maxTokens: 2048, input: ["text", "image"], reasoning: true, effort: true, levels: ["off", "low", "high"] });
+			assert.deepEqual(shape(id, "fetched-bare"), off);
+			assert.deepEqual(shape(id, "fetched-odd"), off);
+			assert.deepEqual(await offered(id, "fetched-hints"), { contextWindow: 32_768, vision: true, thinkingLevels: ["off", "low", "high"] });
+			step("a refresh adds fetched ids with the hints a model can use, and leaves a model the person set alone");
+
+			// As the Mac app saves an edit: what the endpoint has, with pictures sent only when ticked, and no key.
+			touched.length = 0;
+			await local.saveEndpoint({ ...base, id, models: [
+				{ id: "manual-wide", name: "Wide", contextWindow: 262_144, reasoning: true, vision: true },
+				{ id: "manual-off", reasoning: false },
+				{ id: "manual-tiny", contextWindow: Number.MAX_SAFE_INTEGER },
+				{ id: "fetched-hints", name: "Fetched Hints", contextWindow: 32_768, reasoning: false, vision: false },
+				{ id: "fetched-bare", contextWindow: 8192, reasoning: true, vision: true },
+				{ id: "fetched-odd" },
+				{ id: "manual-new", contextWindow: 4096 },
+			] });
+			assert.deepEqual(touched, [], "an edit without a key keeps the key as it was");
+			assert.deepEqual(await store.read(id), { type: "api_key", key: "options-fixture-key" });
+			const edited = storedModels(id);
+			assert.deepEqual(edited.map((model) => model.id), ["manual-wide", "manual-off", "manual-tiny", "fetched-hints", "fetched-bare", "fetched-odd", "manual-new"]);
+			assert.deepEqual(edited[1], { id: "manual-off", reasoning: false });
+			assert.deepEqual(edited[3], {
+				id: "fetched-hints", name: "Fetched Hints", contextWindow: 32_768, reasoning: false, vision: false, found: "refresh", new: true, maxTokens: 2048, thinkingLevels: ["off", "low", "high"],
+			});
+			assert.equal(local.models.getModel(id, "manual-default"), undefined);
+			assert.deepEqual(shape(id, "manual-off"), off);
+			assert.deepEqual(shape(id, "manual-tiny"), { ...off, contextWindow: Number.MAX_SAFE_INTEGER });
+			assert.deepEqual(shape(id, "fetched-hints"), { ...off, contextWindow: 32_768, maxTokens: 2048 });
+			assert.deepEqual(shape(id, "fetched-bare"), { api, contextWindow: 8192, maxTokens: 2048, input: ["text", "image"], reasoning: true, effort: true, levels: thinks });
+			assert.deepEqual(shape(id, "manual-new"), { ...off, contextWindow: 4096, maxTokens: 1024 });
+			assert.deepEqual(await offered(id, "fetched-hints"), { contextWindow: 32_768, vision: false, thinkingLevels: [] });
+			assert.deepEqual((await local.refresh({ id })).providers.find((p) => p.id === id)?.added, []);
+			assert.deepEqual(storedModels(id), edited, "the server's hints do not undo the person's Off for pictures or thinking");
+			const snapshot = async () => JSON.stringify(await Promise.all(edited.map(async (model) => [shape(id, model.id as string), await offered(id, model.id as string)])));
+			const beforeRestart = await snapshot();
+			local = openOptions();
+			assert.equal(await snapshot(), beforeRestart);
+			step("an edit keeps what a refresh learnt and the key; Off survives a refresh, and a restart builds the same models");
+
+			for (const other of ["openai-responses", "anthropic-messages"] as const) {
+				const { id: otherId } = await local.saveEndpoint({ name: `Options ${other}`, baseUrl: `${origin}/options/v1`, api: other, models: [
+					{ id: "other", contextWindow: 50_000, vision: true, reasoning: true },
+					{ id: "other-off", vision: false, reasoning: false },
+				] });
+				const model = local.models.getModel(otherId, "other")!;
+				assert.deepEqual([model.api, model.contextWindow, model.maxTokens, model.input, model.reasoning, "compat" in model], [other, 50_000, 12_500, ["text", "image"], true, false]);
+				assert.ok(getSupportedThinkingLevels(model).includes("high"));
+				assert.deepEqual(shape(otherId, "other-off"), { ...off, api: other, effort: undefined });
+				await local.removeEndpoint(otherId);
+			}
+			step("Responses and Anthropic Messages endpoints take the same settings, without Chat Completions' compatibility fields");
+
+			const stored = JSON.parse(readFileSync(file, "utf8"));
+			stored[0].models.push(
+				{ id: "stored-odd", name: 7, contextWindow: "big", maxTokens: -1, vision: "yes", reasoning: 1, thinkingLevels: "high", found: "elsewhere", new: "yes" },
+				{ id: "stored-thinks", reasoning: true, thinkingLevels: ["off", "lots"] },
+				{ name: "No id" },
+				null,
+				{ id: "manual-wide", contextWindow: 5 },
+			);
+			writeFileSync(file, JSON.stringify([...stored, { id: "broken", name: "Broken", baseUrl: `${origin}/options/v1`, api: "carrier-pigeon", models: [] }, null, "endpoint"]));
+			local = openOptions();
+			assert.deepEqual(await customIds(), [id]);
+			const shown = (await local.listProviders()).find((p) => p.id === id)!.endpoint!.models;
+			assert.deepEqual(shown.slice(-2), [{ id: "stored-odd" }, { id: "stored-thinks", reasoning: true, thinkingLevels: ["off"] }]);
+			assert.deepEqual(shape(id, "stored-odd"), off);
+			assert.equal(local.models.getModel(id, "stored-odd")?.name, "stored-odd");
+			assert.deepEqual(shape(id, "stored-thinks"), { ...off, reasoning: true, effort: true, levels: thinks }, "levels that leave only Off give way to the API's own");
+			assert.equal(shape(id, "manual-wide")?.contextWindow, 262_144, "the first stored entry for an id is the one used");
+			assert.equal(local.models.getModels(id).length, edited.length + 2);
+			writeFileSync(file, JSON.stringify({ not: "a list" }));
+			local = openOptions();
+			assert.deepEqual(await customIds(), []);
+			step("a stored endpoint or setting that cannot be used is left out or takes the default, without stopping the engine");
+		} finally {
+			optionsModels = [];
+			rmSync(optionsHome, { recursive: true, force: true });
+		}
+	}
 
 	const day = 86_400_000;
 	let now = 0;

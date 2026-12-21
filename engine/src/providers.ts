@@ -673,28 +673,118 @@ function demoPictureServer(): string | undefined {
 /** Sent as the key to an endpoint that was saved without one. */
 const KEYLESS = "no-key";
 
+/** The context size of an endpoint's model that neither the person nor its server gave. */
+const ENDPOINT_CONTEXT = 128_000;
+
+/**
+ * A token count an endpoint's model can be given, by the person or its server: a whole number from 1, as a model added
+ * by hand takes (`addModel`), up to the largest whole number JavaScript holds exactly, so that it stays the same number
+ * through JSON and every sum made of it.
+ */
+function endpointTokens(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+}
+
+const ENDPOINT_TOKENS_RANGE = `from 1 to ${Number.MAX_SAFE_INTEGER.toLocaleString("en-US")}`;
+
+type EndpointChoice = Pick<EndpointModel, "id" | "name" | "contextWindow" | "reasoning" | "vision">;
+
+/**
+ * The settings of an endpoint's model as `endpoints.save` was given them, or why they cannot be saved. A setting left
+ * out (or null) is left out, so the model takes the default: 128,000 tokens of context, no pictures and no thinking.
+ * An explicit `false` is kept as it was given. Pictures in particular are off unless turned on, since the Mac app sends
+ * `vision` only when the box is ticked. A blank id is skipped, as before; anything else malformed is refused.
+ */
+function endpointChoices(raw: unknown): EndpointChoice[] {
+	if (!Array.isArray(raw)) throw new Error("Add at least one model");
+	const chosen: EndpointChoice[] = [];
+	for (const entry of raw) {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new Error("Each of the endpoint's models needs its id, as the server names it");
+		const given = entry as Record<string, unknown>;
+		if (typeof given.id !== "string") throw new Error("Each of the endpoint's models needs its id, as the server names it");
+		const id = given.id.trim();
+		if (id === "") continue;
+		if (chosen.some((model) => model.id === id)) throw new Error(`The model ${id} is listed twice`);
+		const model: EndpointChoice = { id };
+		if (given.name != null) {
+			if (typeof given.name !== "string") throw new Error(`The name of ${id} must be text`);
+			if (given.name.trim() !== "") model.name = given.name.trim();
+		}
+		if (given.contextWindow != null) {
+			const contextWindow = endpointTokens(given.contextWindow);
+			if (contextWindow === undefined) throw new Error(`The context size of ${id} must be a whole number of tokens, ${ENDPOINT_TOKENS_RANGE}`);
+			model.contextWindow = contextWindow;
+		}
+		for (const [setting, what] of [["reasoning", "Thinking"], ["vision", "Seeing pictures"]] as const) {
+			const value = given[setting];
+			if (value == null) continue;
+			if (typeof value !== "boolean") throw new Error(`${what} for ${id} must be on or off (true or false)`);
+			model[setting] = value;
+		}
+		chosen.push(model);
+	}
+	if (chosen.length === 0) throw new Error("Add at least one model");
+	return chosen;
+}
+
+/**
+ * A stored endpoint as it can be used, or undefined for one that cannot be offered at all. The file may have been edited
+ * by hand or written by an older version: a setting that cannot be used is dropped, so the model takes the default, and
+ * a model without an id, or a second entry for one id, is left out. The Mac app and the phone then read only these.
+ */
+function storedEndpoint(value: unknown): EndpointConfig | undefined {
+	const config = value as Partial<Record<keyof EndpointConfig, unknown>> | null;
+	if (typeof config !== "object" || config === null || typeof config.id !== "string" || config.id === "" || typeof config.name !== "string"
+		|| typeof config.baseUrl !== "string" || !ENDPOINT_APIS.includes(config.api as EndpointApi) || !Array.isArray(config.models)) return undefined;
+	const models: EndpointModel[] = [];
+	for (const entry of config.models as unknown[]) {
+		const m = entry as Partial<Record<keyof EndpointModel, unknown>> | null;
+		if (typeof m !== "object" || m === null || typeof m.id !== "string" || m.id === "" || models.some((model) => model.id === m.id)) continue;
+		const contextWindow = endpointTokens(m.contextWindow), maxTokens = endpointTokens(m.maxTokens);
+		models.push({
+			id: m.id,
+			...(typeof m.name === "string" && m.name !== "" ? { name: m.name } : {}),
+			...(contextWindow !== undefined ? { contextWindow } : {}),
+			...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+			...(typeof m.vision === "boolean" ? { vision: m.vision } : {}),
+			...(maxTokens !== undefined ? { maxTokens } : {}),
+			...(Array.isArray(m.thinkingLevels) ? { thinkingLevels: m.thinkingLevels.filter((level): level is string => (THINKING_LEVELS as readonly unknown[]).includes(level)) } : {}),
+			...(m.found === "refresh" ? { found: "refresh" as const } : {}),
+			...(m.new === true ? { new: true as const } : {}),
+			...(m.unlisted === true ? { unlisted: true as const } : {}),
+		});
+	}
+	return {
+		id: config.id, name: config.name, baseUrl: config.baseUrl, api: config.api as EndpointApi, models,
+		...(config.keyUnconfirmed === true ? { keyUnconfirmed: true as const } : {}),
+	};
+}
+
 function endpointProvider(config: EndpointConfig): Provider {
 	const api = { "openai-completions": openAICompletionsApi, "openai-responses": openAIResponsesApi, "anthropic-messages": anthropicMessagesApi }[config.api]();
 	const models = config.models.map((m) => {
-		const contextWindow = m.contextWindow ?? 128_000;
-		const reasoning = m.reasoning ?? false;
+		const contextWindow = endpointTokens(m.contextWindow) ?? ENDPOINT_CONTEXT;
+		const reasoning = m.reasoning === true;
+		// Levels that leave nothing but Off say nothing a model marked as thinking can use, so the API's own default stands.
+		const levels = reasoning && Array.isArray(m.thinkingLevels) && m.thinkingLevels.some((level) => level !== "off") ? m.thinkingLevels : undefined;
 		return {
 			id: m.id,
-			name: m.name ?? m.id,
+			name: typeof m.name === "string" && m.name !== "" ? m.name : m.id,
 			api: config.api,
 			provider: config.id,
 			baseUrl: config.baseUrl,
 			reasoning,
-			...(reasoning && m.thinkingLevels !== undefined ? { thinkingLevelMap: thinkingMap(undefined, m.thinkingLevels) } : {}),
+			...(levels !== undefined ? { thinkingLevelMap: thinkingMap(undefined, levels) } : {}),
 			// Pictures are only sent to a model the person or the server marked as seeing them.
 			input: m.vision === true ? ["text", "image"] : ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow,
-			maxTokens: Math.min(contextWindow, m.maxTokens ?? Math.min(16_384, Math.floor(contextWindow / 4))),
+			// At least one token of answer, even in the smallest context a person can give.
+			maxTokens: Math.min(contextWindow, endpointTokens(m.maxTokens) ?? Math.max(1, Math.min(16_384, Math.floor(contextWindow / 4)))),
 			// Local and self-hosted servers rarely know the newer OpenAI request fields, such as the long prompt cache's. Nor
 			// do many chat templates take a system message after the first, so a changed section of the prompt is sent them
 			// as a user message in place, by pi² (promptchanges.ts, #629).
-			...(config.api === "openai-completions" ? { compat: { supportsDeveloperRole: false, supportsReasoningEffort: m.reasoning ?? false, supportsLongCacheRetention: false } } : {}),
+			...(config.api === "openai-completions" ? { compat: { supportsDeveloperRole: false, supportsReasoningEffort: reasoning, supportsLongCacheRetention: false } } : {}),
 		} as Model<EndpointApi>;
 	});
 	return createProvider({
@@ -857,11 +947,15 @@ export class Providers {
 		this.giveWay();
 		this.models.setProvider(demoProvider());
 		this.#endpointsPath = join(home, "endpoints.json");
+		let stored: unknown;
 		try {
-			this.#endpoints = JSON.parse(readFileSync(this.#endpointsPath, "utf8"));
+			stored = JSON.parse(readFileSync(this.#endpointsPath, "utf8"));
 		} catch {
-			this.#endpoints = [];
+			stored = [];
 		}
+		// One that could not be offered would stop the engine from starting; it is left out, and goes at the next save.
+		this.#endpoints = Array.isArray(stored) ? stored.map(storedEndpoint).filter((endpoint) => endpoint !== undefined) : [];
+		if (Array.isArray(stored) && this.#endpoints.length < stored.length) this.#log(`${stored.length - this.#endpoints.length} saved endpoint(s) could not be read and were left out`);
 		for (const endpoint of this.#endpoints) {
 			if (endpoint.keyUnconfirmed === true) this.#unconfirmedEndpointKeys.add(endpoint.id);
 			this.models.setProvider(endpointProvider(endpoint));
@@ -1286,13 +1380,21 @@ export class Providers {
 	#refreshEndpoint(endpoint: EndpointConfig, listed: Map<string, ListedModel>, result: ProviderRefresh, complete: boolean, signal: AbortSignal): void {
 		const known = new Set(endpoint.models.map((model) => model.id));
 		const models = endpoint.models.map((model) => complete ? this.#withListingMark(model, listed.has(model.id)) : model);
+		// A model already there keeps every setting it has, the person's Off for pictures or thinking among them: what the
+		// server says of it now is only whether it is still listed.
 		for (const model of listed.values()) {
-			if (known.has(model.id)) continue;
+			// An id that saving would change (by trimming it) could never be edited as listed.
+			if (known.has(model.id) || model.id.trim() !== model.id || model.id === "") continue;
 			if (result.added.length >= MAX_REFRESH_ADDITIONS) {
 				result.leftOut = (result.leftOut ?? 0) + 1;
 				continue;
 			}
-			const { id, name, contextWindow, maxTokens, vision, thinkingLevels } = model;
+			const { id, name } = model;
+			// Only the hints a model can use are kept; the rest take the defaults, as when the server says nothing.
+			const contextWindow = endpointTokens(model.contextWindow);
+			const maxTokens = endpointTokens(model.maxTokens);
+			const vision = typeof model.vision === "boolean" ? model.vision : undefined;
+			const thinkingLevels = Array.isArray(model.thinkingLevels) ? model.thinkingLevels.filter((level) => (THINKING_LEVELS as readonly string[]).includes(level)) : undefined;
 			models.push({ id, name, contextWindow, maxTokens, vision, thinkingLevels, reasoning: thinkingLevels?.some((level) => level !== "off"), found: "refresh", new: true });
 			result.added.push({ id, name: name ?? id });
 		}
@@ -1527,15 +1629,22 @@ export class Providers {
 
 	// ---- The user's own endpoints
 
+	/**
+	 * Saves a new endpoint, or changes one. Everything given is checked before anything is written or any key touched, so
+	 * a refused save leaves the endpoint, its models and its key as they were.
+	 */
 	async saveEndpoint(input: { id?: string; name: string; baseUrl: string; api: string; models: EndpointModel[]; key?: string }): Promise<EndpointConfig> {
+		if (typeof input !== "object" || input === null) throw new Error("Give the endpoint a name");
+		if (typeof input.name !== "string" || input.name.trim() === "") throw new Error("Give the endpoint a name");
 		const name = input.name.trim();
+		if (typeof input.baseUrl !== "string") throw new Error("The base URL must start with http:// or https://");
 		const baseUrl = input.baseUrl.trim().replace(/\/+$/, "");
-		if (name === "") throw new Error("Give the endpoint a name");
 		if (!/^https?:\/\/\S+$/.test(baseUrl)) throw new Error("The base URL must start with http:// or https://");
-		if (!ENDPOINT_APIS.includes(input.api as EndpointApi)) throw new Error(`Unknown API style: ${input.api}`);
-		const askedModels = input.models.filter((m) => typeof m.id === "string" && m.id.trim() !== "");
-		if (askedModels.length === 0) throw new Error("Add at least one model");
-		let id = input.id;
+		if (!ENDPOINT_APIS.includes(input.api as EndpointApi)) throw new Error(`Unknown API style: ${String(input.api)}`);
+		if (input.id != null && typeof input.id !== "string") throw new Error(`Unknown endpoint: ${String(input.id)}`);
+		if (input.key != null && typeof input.key !== "string") throw new Error("The endpoint's key must be text");
+		const askedModels = endpointChoices(input.models);
+		let id = input.id ?? undefined;
 		if (id === undefined) {
 			const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "endpoint";
 			id = `custom-${slug}`;
@@ -1548,16 +1657,17 @@ export class Providers {
 		const saving = Promise.resolve().then(async () => {
 			await prior?.catch(() => {});
 			const previous = this.#endpoints.find((e) => e.id === endpointId);
-			const models = askedModels.map(({ id, name, contextWindow, reasoning, vision }) => {
-				const known = previous?.models.find((m) => m.id === id);
+			const models = askedModels.map((chosen) => {
+				const known = previous?.models.find((m) => m.id === chosen.id);
+				// What a refresh learnt of a model and the person cannot change here (its longest answer, its levels) stays.
 				const kept = known?.found === "refresh"
 					? { found: known.found, new: known.new, unlisted: known.unlisted, maxTokens: known.maxTokens, thinkingLevels: known.thinkingLevels }
 					: {};
-				return { id, name, contextWindow, reasoning, vision, ...kept };
+				return { ...chosen, ...kept };
 			});
-			const key = input.key !== undefined && input.key.trim() !== "" ? input.key : undefined;
+			const key = typeof input.key === "string" && input.key.trim() !== "" ? input.key : undefined;
 			let cleanupFailed = false;
-			if (input.id === undefined && key === undefined) {
+			if (input.id == null && key === undefined) {
 				// A removed endpoint may have left a credential under this id. Never use it to refresh the new address.
 				this.#credentialChanged(endpointId);
 				try {

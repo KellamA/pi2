@@ -442,7 +442,7 @@ function startEngine(modelRefresh = false): ChildProcess {
 
 type Item = { kind: string; text: string; stop?: string; error?: string | null };
 type State = { busy: boolean; agent: { model: { provider: string; modelId: string }; thinkingLevel: string }; failure: { reason: string; detail: string | null } | null };
-type Shown = { provider: string; id: string; name: string; thinkingLevels: string[]; addedByHand?: boolean; hidden?: boolean; found?: string; new?: boolean; unlisted?: boolean };
+type Shown = { provider: string; id: string; name: string; thinkingLevels: string[]; contextWindow?: number; vision?: boolean; addedByHand?: boolean; hidden?: boolean; found?: string; new?: boolean; unlisted?: boolean };
 class Client extends EngineClient {
 	override conversations = new Map<number, { items: Item[]; state: State }>();
 	models: Shown[] = [];
@@ -550,6 +550,43 @@ try {
 	});
 	assert.deepEqual(client.models.find((m) => m.id === thinking.id)?.thinkingLevels, levels);
 	step("models added in settings and their corrected thinking levels are kept across a restart");
+
+	// An endpoint's own settings for each model, through the engine's door, as the Mac app and the phone are told them.
+	const optionsSave = { name: "Options", baseUrl: new URL("/options", standInUrl).href, api: "openai-completions", key: "options-fixture-key" };
+	const range = "from 1 to 9,007,199,254,740,991";
+	for (const [models, refusal] of [
+		[[{ id: "wide", contextWindow: 0 }], `The context size of wide must be a whole number of tokens, ${range}`],
+		[[{ id: "wide", contextWindow: "65536" }], `The context size of wide must be a whole number of tokens, ${range}`],
+		[[{ id: "wide", contextWindow: 2 ** 53 }], `The context size of wide must be a whole number of tokens, ${range}`],
+		[[{ id: "wide", vision: "yes" }], "Seeing pictures for wide must be on or off (true or false)"],
+		[[{ id: "wide", reasoning: 1 }], "Thinking for wide must be on or off (true or false)"],
+		[[{ id: "wide" }, { id: " wide " }], "The model wide is listed twice"],
+		[[{ id: 7 }], "Each of the endpoint's models needs its id, as the server names it"],
+	] as const) {
+		await assert.rejects(client.call("endpoints.save", { ...optionsSave, models }), { message: refusal });
+	}
+	assert.ok(!client.events.providers.providers.some((p: any) => p.name === "Options"));
+	const { id: options } = await client.call("endpoints.save", { ...optionsSave, models: [
+		{ id: "wide", contextWindow: 262_144, vision: true, reasoning: true },
+		{ id: "plain", vision: false, reasoning: false },
+		{ id: "bare" },
+	] });
+	const option = (id: string) => client.models.find((m) => m.provider === options && m.id === id);
+	await client.until("the endpoint's models offered", () => option("bare"));
+	assert.deepEqual([option("wide")?.contextWindow, option("wide")?.vision, option("wide")?.thinkingLevels.includes("high")], [262_144, true, true]);
+	assert.deepEqual([option("plain")?.contextWindow, option("plain")?.vision, option("plain")?.thinkingLevels], [128_000, false, []]);
+	assert.deepEqual([option("bare")?.contextWindow, option("bare")?.vision, option("bare")?.thinkingLevels], [128_000, false, []]);
+	const shownEndpoint = () => client.events.providers.providers.find((p: any) => p.id === options).endpoint;
+	assert.deepEqual(shownEndpoint().models, [{ id: "wide", contextWindow: 262_144, reasoning: true, vision: true }, { id: "plain", reasoning: false, vision: false }, { id: "bare" }]);
+	assert.ok(!JSON.stringify(client.events.providers).includes("options-fixture-key"));
+	await assert.rejects(client.call("endpoints.save", { ...optionsSave, id: options, models: [{ id: "wide", contextWindow: -1 }] }), { message: `The context size of wide must be a whole number of tokens, ${range}` });
+	assert.equal(option("plain")?.contextWindow, 128_000, "a refused edit changes nothing");
+	await client.call("endpoints.save", { name: "Options", baseUrl: optionsSave.baseUrl, api: "openai-completions", id: options, models: [{ id: "wide", contextWindow: 262_144, reasoning: true }, { id: "plain", contextWindow: 8192, vision: true, reasoning: false }] });
+	await client.until("the edited endpoint's models offered", () => option("plain")?.contextWindow === 8192 && option("bare") === undefined);
+	assert.deepEqual([option("wide")?.vision, option("plain")?.vision, option("plain")?.thinkingLevels], [false, true, []]);
+	await client.call("endpoints.remove", { id: options });
+	await client.until("the endpoint removed", () => option("wide") === undefined);
+	step("endpoint models keep their context size, pictures and thinking through the engine; malformed ones are refused");
 
 	await client.call("providers.logout", { id: "openai" });
 	const endpoint = async (path: string) => (await client.call("endpoints.save", {
