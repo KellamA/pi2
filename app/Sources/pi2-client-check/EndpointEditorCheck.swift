@@ -166,6 +166,8 @@ private func checkKeyEntryMarks(_ old: EndpointConfig) {
         fail("key marks: marks together or taken off are not read as the engine gives them")
     }
 
+    checkEndpointKeyField(endpoint)
+
     func servers(_ json: String) -> [McpServer] {
         do {
             return try JSONDecoder().decode(McpEvent.self, from: Data(json.utf8)).servers
@@ -216,6 +218,70 @@ private func checkKeyEntryMarks(_ old: EndpointConfig) {
     }
     print("pi2-client-check: endpoint keys, server tokens and server variables pi² cannot confirm are said so only while the engine marks them")
     checkTokenEntry(event: event, servers: servers, http: http)
+}
+
+/// The editor's key field against the address and API style typed (#1747): at the saved ones a blank field keeps the key;
+/// at others it is never said to, and is refused here only where the engine says the endpoint needs its key.
+private func checkEndpointKeyField(_ endpoint: (String) -> EndpointConfig) {
+    let home = "http://127.0.0.1:9/v1", other = "http://127.0.0.1:10/v1", chat = "openai-completions"
+    let plain = endpoint(""), needed = endpoint(#","keyNeedsEntry":true"#), unknown = endpoint(#","keyMayNeedEntry":true"#)
+    func field(_ saved: EndpointConfig?, _ address: String, _ api: String = "openai-completions", key: String = "") -> EndpointKeyField {
+        EndpointKeyField(saved: saved, baseUrl: address, api: api, key: key)
+    }
+
+    // A new endpoint, and one at its saved address however it is written, read as their marks say, and may be saved.
+    guard field(nil, other).prompt == "Optional", field(nil, other).notice == nil, field(nil, other).problem == nil else {
+        fail("key field: a new endpoint reads as \(field(nil, other))")
+    }
+    for saved in [plain, needed, unknown] {
+        for address in [home, " \(home)//\n"] {
+            let shown = field(saved, address)
+            guard shown.prompt == EndpointKeyEntry.prompt(editing: saved), shown.notice == EndpointKeyEntry(saved).editorNotice, shown.problem == nil else {
+                fail("key field: an endpoint at its saved address \(address.debugDescription) reads as \(shown)")
+            }
+        }
+    }
+
+    // Another address, or another API style at the same one: never said to keep the key, and how to go without one said.
+    // An endpoint not known to have a key may be saved with the field empty, for the engine to take or refuse.
+    let moves = [(other, chat), (home, "openai-responses"), (home, "anthropic-messages"), ("\(home)/x", chat)]
+    for (address, api) in moves {
+        for saved in [plain, unknown] {
+            let shown = field(saved, address, api)
+            guard let notice = shown.notice, notice.contains("not carried over"), notice.contains("if it has none, leave this empty"),
+                  notice.contains("remove this endpoint and add it again"), !shown.prompt.contains("keep"), shown.problem == nil else {
+                fail("key field: an endpoint moved to \(address), \(api) reads as \(shown)")
+            }
+        }
+        // One the engine says needs its key is not saved elsewhere without one; white space is no key.
+        for blank in ["", "  ", "\n\t\u{FEFF}"] where field(needed, address, api, key: blank).problem == nil {
+            fail("key field: an endpoint that needs its key could be moved with the key \(blank.debugDescription)")
+        }
+        let given = field(needed, address, api, key: "fixture")
+        guard given.problem == nil, let notice = given.notice, !notice.contains("leave this empty"), !given.prompt.contains("keep") else {
+            fail("key field: an endpoint that needs its key, moved with one, reads as \(given)")
+        }
+    }
+
+    // The endpoint was moved while the editor was open: the address the editor opened with is now another one, and the
+    // one it moved to is the saved one. Put back as it was, a blank field keeps the key again.
+    guard let moved = try? JSONDecoder().decode(EndpointConfig.self, from: Data(#"{"id":"custom-box","name":"Box","baseUrl":"\#(other)","api":"\#(chat)","models":[{"id":"plain"}]}"#.utf8)) else {
+        fail("key field: cannot read an endpoint moved while the editor was open")
+    }
+    guard field(moved, home).notice?.contains("not carried over") == true, field(moved, other).notice == nil,
+          field(moved, other).prompt == field(plain, home).prompt else {
+        fail("key field: an endpoint moved while the editor was open reads as \(field(moved, home)) and \(field(moved, other))")
+    }
+
+    // Addresses are told apart as the engine tells them, byte by byte: an accented letter is not a letter and its accent.
+    guard !EndpointAddress.same("http://host.invalid/\u{E9}", "http://host.invalid/e\u{301}"),
+          !EndpointKeyField.isGiven(" \n"), EndpointKeyField.isGiven(" x ") else {
+        fail("key field: an address or a key is not read as the engine reads it")
+    }
+    guard EndpointKeyField.fetchNote.contains("never the saved one"), EndpointKeyField.fetchNote.contains("without a key") else {
+        fail("key field: fetching says \(EndpointKeyField.fetchNote)")
+    }
+    print("pi2-client-check: a blank key field keeps the saved key only at the saved address and API style, and is refused for a move known to need the key")
 }
 
 /// Enter Token… (#1747): offered only for a server at a URL the engine marked, and it sends one `mcp.save` for that server

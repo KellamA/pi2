@@ -29,10 +29,19 @@ In **Settings › Providers**, under **Hosted and local endpoints**, choose **Ad
 - **Name**: what the menus call it.
 - **Base URL**: the address requests go to, usually ending in `/v1`, such as `http://localhost:11434/v1` for Ollama. The server's documentation gives it.
 - **API style**: the API the server speaks: **OpenAI chat completions** (what most servers on a Mac speak), **OpenAI responses** or **Anthropic messages**. Choose the one the server's documentation names; with the wrong one, requests fail.
-- **API key**: leave it blank for a new endpoint that needs no key or sign-in. A hosted server may need the key it gave you; pi² keeps it in the macOS Keychain. When you edit an endpoint, leaving the field empty keeps the saved key.
+- **API key**: leave it blank for a new endpoint that needs no key or sign-in. A hosted server may need the key it gave you; pi² keeps it in the macOS Keychain. When you edit an endpoint without changing its base URL or API style, leaving the field empty keeps the saved key. Changing either needs the key entered again, if the endpoint has one ([below](#changing-its-address-or-api-style)).
 - **Models**: **Fetch Models From Server** asks for the list at the base URL plus `/models`. It uses only the key typed in the sheet, not a saved key, and asks without credentials if the field is blank. With no models selected, it ticks the models it finds, except ones you already unticked. If the server does not list a model or cannot answer the list request, type the exact ID it accepts in **Add a model by ID** and choose **Add**. That ticks the model without asking the server.
 
 **Add Endpoint** saves it once it has a name, an address and at least one ticked model. Only the ticked models are saved. **Edit…** on its row changes any of this later, and **Remove** removes the endpoint. **Models…** on its row chooses which of its models show in the menus, as for any provider ([below](#choosing-which-models-show)).
+
+### Changing its address or API style
+
+A saved key belongs to the base URL and API style it was saved with. If an endpoint has a key and you change either in **Edit…**, enter the key for the new server, even if it takes the same key: pi² refuses to save the change with the field empty, and leaves the endpoint and its key as they were. White space around the address and slashes at its end are not a change.
+
+- **An endpoint with no key** needs none for the change: leave the field empty.
+- **The sheet cannot always tell** whether a key is saved, so it says what is needed under the key field, and pi² checks when you save. Where it already knows the key must be entered again, **Save** stays off until you enter one.
+- **If the endpoint changed while the sheet was open**, the sheet and pi² go by the address and API style saved now, not those it opened with.
+- **To stop using a key**, choose **Remove** on the endpoint's row, which removes its saved key too, then add the endpoint again with the field empty. An empty field in **Edit…** never removes a key.
 
 ### What pi² needs to know about each model
 

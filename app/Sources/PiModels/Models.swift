@@ -1688,9 +1688,10 @@ public enum EndpointAddress {
         return String(address)
     }
 
-    /// Whether the engine would ask the same server at both addresses.
+    /// Whether the engine would ask the same server at both addresses. Compared byte by byte, as the engine compares them:
+    /// Swift's own comparison takes a letter and its accent as equal to the accented letter, which are two addresses.
     public static func same(_ one: String, _ other: String) -> Bool {
-        normalized(one) == normalized(other)
+        normalized(one).utf8.elementsEqual(normalized(other).utf8)
     }
 
     private static func cut(_ scalar: Unicode.Scalar) -> Bool {
@@ -1793,6 +1794,47 @@ public enum EndpointKeyEntry: Equatable, Sendable {
         case .mayBeNeeded: return "Its key, if the server needs one"
         }
     }
+}
+
+/// The key field of the endpoint editor for the address and API style typed (#1747). A saved key belongs to the address
+/// and API style it was saved with: at the same ones a blank field keeps it, and at others the engine refuses a save of
+/// an endpoint with a key unless a key is given. The app is not told whether an unmarked endpoint has a key, so there it
+/// says what is needed and leaves the refusal to the engine: one with none is saved with the field empty.
+public struct EndpointKeyField: Equatable, Sendable {
+    public let prompt: String
+    /// What is said under the field, or nil when nothing needs saying.
+    public let notice: String?
+    /// Why the endpoint cannot be saved with the field as it is, or nil when the engine may be asked.
+    public let problem: String?
+
+    /// `saved` is the endpoint as the engine has it now, not as it was when the editor opened; nil when adding one.
+    public init(saved: EndpointConfig?, baseUrl: String, api: String, key: String) {
+        let entry = EndpointKeyEntry(saved)
+        guard let saved, !(EndpointAddress.same(saved.baseUrl, baseUrl) && saved.api == api) else {
+            prompt = EndpointKeyEntry.prompt(editing: saved)
+            notice = entry.editorNotice
+            problem = nil
+            return
+        }
+        let keyless = "To stop using a key, cancel, then remove this endpoint and add it again."
+        if entry == .needed {
+            prompt = "Enter the key for this server"
+            notice = "This is not the address and API style the endpoint is saved with. Enter the key for this server to save the change. \(keyless)"
+            problem = Self.isGiven(key) ? nil : "Enter the key for this server to save the changed address or API style."
+        } else {
+            prompt = "Needed if this endpoint has a key"
+            notice = "This is not the address and API style the endpoint is saved with, and a saved key is not carried over. If this endpoint has a key, enter the key for this server to save the change; if it has none, leave this empty. \(keyless)"
+            problem = nil
+        }
+    }
+
+    /// Whether the engine takes what was typed as a key: white space alone is a blank field.
+    public static func isGiven(_ key: String) -> Bool {
+        !EndpointAddress.trimmed(key).isEmpty
+    }
+
+    /// What the editor says under Fetch Models From Server for an endpoint already saved.
+    public static let fetchNote = "Fetching uses only a key typed above, never the saved one. With the key field empty, the server is asked without a key."
 }
 
 public struct ProviderInfo: Codable, Identifiable, Equatable, Sendable {
