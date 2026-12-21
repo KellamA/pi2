@@ -1,5 +1,6 @@
 // Real document commits, stand-in Keychain. No engine process, socket, or platform credential store.
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,7 +18,9 @@ import { agents, setAgents } from "../src/indexes.ts";
 import { Agents, type AgentVariable } from "../src/state.ts";
 import { agentVariables, copyAgentValues, prepareVariableValues, refusal, VariableValues, type VariableObjects, variableRevisionsIn, variableRevisionsNow, variables, variablesAccount } from "../src/variables.ts";
 
-const lead = "lead", copy = "copy", account = variablesAccount(lead);
+// The lead's own item, as an engine since #1756 keeps it; `legacy` the item named by its id alone, as engines before kept.
+const lead = "lead", copy = "copy", leadOwner = "0f0e0d0c-0b0a-4908-8706-050403020100", account = `variables/owner/${leadOwner}`;
+const legacy = variablesAccount(lead);
 const A = "FIRST", B = "SECOND", U = "UNSET";
 const markerKey = "!pi2-variable-generation";
 const a = "stand-in-first-secret", b = "stand-in-second-secret", replacement = "stand-in-replacement";
@@ -26,6 +29,17 @@ const profile = [{ name: A, set: true }, { name: B, set: true }, { name: U, set:
 const StampDoc = defineDoc<{ agents: Record<string, { generation: string | null; names: Record<string, { set: boolean; revision: string }> }> }>({
 	kind: "pi2.variableRevisions", scope: "session", version: 1, initial: () => ({ agents: {} }), checkpointWhen: () => true,
 });
+const OwnerDoc = defineDoc<{ agents: Record<string, string> }>({
+	kind: "pi2.variableOwners", scope: "session", version: 1, initial: () => ({ agents: {} }), checkpointWhen: () => true,
+});
+type StampEntry = { generation: string | null; names: Record<string, { set: boolean; revision: string }> };
+
+/** An item as an engine of #1387 stamped it, its generation sealed with its values, and the stamp that proves it. */
+function stamped(values: Record<string, string>, marks: Record<string, boolean>, generation = randomUUID()) {
+	const seal = createHash("sha256").update(JSON.stringify([generation, Object.keys(values).sort().map((name) => [name, values[name]])])).digest("hex");
+	const names = Object.fromEntries(Object.entries(marks).map(([name, set]) => [name, { set, revision: randomUUID() }]));
+	return { item: { ...values, [markerKey]: [generation, seal] } as Record<string, unknown>, stamp: { generation, names } as StampEntry };
+}
 
 function latch() {
 	let resolve!: () => void;
@@ -33,11 +47,15 @@ function latch() {
 	return { promise, resolve };
 }
 
-async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Record<string, unknown> = { [A]: a, [B]: b }) {
+/**
+ * By default the lead's values are in an item of its own. `legacy`: a snapshot of an engine before #1756, its values in
+ * the item named by its id, with no identity, and the stamp the database held for it, if any.
+ */
+async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Record<string, unknown> = { [A]: a, [B]: b }, old?: { stamp?: StampEntry }) {
 	const home = mkdtempSync(join(process.env.PI2_SCRATCH ?? tmpdir(), "pi2-variable-revisions-"));
 	let db: Harness, feature: ReturnType<typeof variables>;
 	const items = new Map<string, Record<string, unknown>>();
-	items.set(account, raw);
+	items.set(old ? legacy : account, raw);
 	const logs: unknown[][] = [], calls: string[] = [];
 	const store = { beforeWrite: async () => {}, afterWrite: async () => {}, beforeRead: async () => {} };
 	const objects: VariableObjects = {
@@ -57,6 +75,10 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 		db = await Harness.open(await openNodeSqliteStorage(join(home, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 		await commit(async (tx) => {
 			const { agents } = await tx.doc(Agents);
+			if (agents[lead] === undefined) {
+				if (!old) (await tx.doc(OwnerDoc)).agents[lead] = leadOwner;
+				else if (old.stamp) (await tx.doc(StampDoc)).agents[lead] = structuredClone(old.stamp);
+			}
 			for (const id of [lead, copy]) agents[id] ??= blank(id, id === lead ? structuredClone(names) : [], id === lead ? 1 : 2);
 		});
 		await refresh();
@@ -87,6 +109,9 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 			await refresh();
 		},
 		dup: () => feature.agentDuplicated!(lead, copy), forget: (id: string) => feature.deletingAgent!(id), stamp: () => db.snapshot(StampDoc, context),
+		/** The agent's own item, if it has one. */
+		accountOf: async (id: string) => { const owner = (await db.snapshot(OwnerDoc, context))?.agents[id]; return owner === undefined ? undefined : `variables/owner/${owner}`; },
+		owned: () => [...items.keys()].filter((key) => key.startsWith("variables/owner/")),
 		profileBytes: async (id: string) => JSON.stringify((await db.snapshot(Agents, context))?.agents[id]),
 		dropStamp: () => commit((tx) => tx.retireDoc(StampDoc)),
 		legacyList: (change: (list: AgentVariable[]) => AgentVariable[]) => commit(async (tx) => {
@@ -96,28 +121,30 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 	};
 }
 
-test("never-stamped set, remove and copy keep legacy stored bytes", async (t) => {
+test("never-stamped set, remove and copy keep the stored bytes of each agent's own item", async (t) => {
 	const f = await fixture(t, [{ name: A, set: true }], { FIRST: a });
 	const leadHead = '{"id":"lead","name":"lead","description":"","color":"blue","model":null,"thinkingLevel":null,"instructions":"","access":"ask","cwd":null,"delegates":[],"maxTurns":null,"createdAt":1,"variables":';
 	const copyHead = '{"id":"copy","name":"copy","description":"","color":"blue","model":null,"thinkingLevel":null,"instructions":"","access":"ask","cwd":null,"delegates":[],"maxTurns":null,"createdAt":2,"variables":';
-	const raw = (id: string) => JSON.stringify(f.items.get(variablesAccount(id)));
+	const raw = async (id: string) => JSON.stringify(f.items.get((await f.accountOf(id)) ?? ""));
 	assert.equal(await f.profileBytes(lead), leadHead + '[{"name":"FIRST","set":true}]}');
-	assert.equal(raw(lead), '{"FIRST":"stand-in-first-secret"}');
+	assert.equal(await raw(lead), '{"FIRST":"stand-in-first-secret"}');
 	assert.equal(await f.request("set", B, b), "{}");
 	assert.equal(await f.profileBytes(lead), leadHead + '[{"name":"FIRST","set":true},{"name":"SECOND","set":true}]}');
-	assert.equal(raw(lead), '{"FIRST":"stand-in-first-secret","SECOND":"stand-in-second-secret"}');
+	assert.equal(await raw(lead), '{"FIRST":"stand-in-first-secret","SECOND":"stand-in-second-secret"}');
 	assert.equal(await f.request("remove", A), "{}");
 	assert.equal(await f.profileBytes(lead), leadHead + '[{"name":"SECOND","set":true}]}');
-	assert.equal(raw(lead), '{"SECOND":"stand-in-second-secret"}');
+	assert.equal(await raw(lead), '{"SECOND":"stand-in-second-secret"}');
 	assert.equal(await f.profileBytes(copy), copyHead + '[]}');
 	await f.dup();
 	assert.equal(await f.profileBytes(copy), copyHead + '[{"name":"SECOND","set":false}]}');
-	assert.equal(raw(copy), undefined);
+	assert.equal(await raw(copy), undefined);
 	await copyAgentValues(lead, copy, [B]);
 	assert.equal(await f.profileBytes(copy), copyHead + '[{"name":"SECOND","set":true}]}');
-	assert.equal(raw(copy), '{"SECOND":"stand-in-second-secret"}');
+	assert.equal(await raw(copy), '{"SECOND":"stand-in-second-secret"}', "the first copy gives the copy an item of its own");
+	assert.notEqual(await f.accountOf(copy), account);
 	assert.equal(await f.profileBytes(lead), leadHead + '[{"name":"SECOND","set":true}]}');
-	assert.equal(raw(lead), '{"SECOND":"stand-in-second-secret"}');
+	assert.equal(await raw(lead), '{"SECOND":"stand-in-second-secret"}');
+	assert.equal(f.items.has(legacy) || f.items.has(variablesAccount(copy)), false, "nothing is named by an id alone");
 	assert.equal(await f.stamp(), undefined);
 });
 
@@ -133,7 +160,7 @@ for (const stamped of [false, true]) test(`__proto__ is an own value on ${stampe
 	await f.dup(); await f.refresh();
 	if (stamped) await f.prepare([name], copy);
 	await copyAgentValues(lead, copy, [name]);
-	assert.equal((await values().read(variablesAccount(copy)))[name], a);
+	assert.equal((await values().read((await f.accountOf(copy))!))[name], a);
 	if (!stamped) {
 		assert.equal(await f.request("remove", name), "{}");
 		assert.equal(f.items.has(account), false, "legacy removal deletes the last value and item");
@@ -152,7 +179,7 @@ for (const stamped of [false, true]) test(`__proto__ is an own value on ${stampe
 	assert.deepEqual(Object.getOwnPropertyDescriptors(Object.prototype), prototype);
 });
 
-test("legacy refuses; selected values and unset revisions; restart and read-only binding; unchanged wire bytes", async (t) => {
+test("an unstamped item refuses; selected values and unset revisions; restart and read-only binding; unchanged wire bytes", async (t) => {
 	const f = await fixture(t);
 	const golden = JSON.stringify(agentsEvent());
 	const unstampedAnswer = await f.request("set", A, a);
@@ -401,13 +428,15 @@ test("copy has its own marker, forget removes it, and MCP writes stay unchanged"
 	const f = await fixture(t);
 	await f.prepare([A]);
 	await f.dup(); await f.refresh();
-	assert.equal(await f.prepare([A], copy), undefined);
-	const generation = (id: string) => (f.items.get(variablesAccount(id))?.[markerKey] as string[] | undefined)?.[0];
+	assert.equal(await f.prepare([A], copy), undefined, "a first preparation gives the copy an item of its own");
+	const copyAccount = (await f.accountOf(copy))!, accounts: Record<string, string> = { [lead]: account, [copy]: copyAccount };
+	assert.notEqual(copyAccount, account);
+	const generation = (id: string) => (f.items.get(accounts[id]!)?.[markerKey] as string[] | undefined)?.[0];
 	assert.ok(generation(copy));
 	assert.notEqual(generation(copy), generation(lead));
 	assert.equal((await f.prepare([A], copy))?.get(A)?.value, undefined);
 	await copyAgentValues(lead, copy, [A]); await f.refresh();
-	assert.deepEqual(Object.keys(f.items.get(variablesAccount(copy))!), [A, markerKey]);
+	assert.deepEqual(Object.keys(f.items.get(copyAccount)!), [A, markerKey]);
 	assert.ok(generation(copy));
 	assert.equal(generation(copy), (await f.stamp())?.agents[copy]?.generation);
 	assert.notEqual(generation(copy), generation(lead));
@@ -415,6 +444,8 @@ test("copy has its own marker, forget removes it, and MCP writes stay unchanged"
 	assert.equal(copied?.value, a);
 	assert.notEqual(copied?.revision, (await f.read([A]))?.get(A));
 	await f.forget(copy);
+	assert.equal(f.items.has(copyAccount), false);
+	assert.equal(await f.accountOf(copy), undefined, "its identity goes with it");
 	assert.equal(f.items.has(variablesAccount(copy)), false);
 	assert.equal(await f.read([A], copy), undefined);
 	const mcp = new VariableValues(f.objects);
@@ -425,10 +456,19 @@ test("copy has its own marker, forget removes it, and MCP writes stay unchanged"
 // #1756: an agent of no project takes the id its name makes, so an agent made after one was deleted can be given its id,
 // and with it its Keychain item. A database restored from before the deletion brings the older profile back, its names
 // marked set, while the item holds the newer agent's values. Commands, a check's launch and a copy must not be given
-// them, and the newer agent's value must stay kept.
-for (const variant of ["never stamped", "stamped", "deletion clean-up failed"] as const) {
-	test(`a restored older profile does not take the values of a newer agent given its id (${variant})`, async (t) => {
-		const f = await fixture(t), newer = "stand-in-newer-agent-secret";
+// them, and the newer agent's value must stay kept. The older agent's values are in its own item, or, from an engine
+// before #1756, in the item named by its id, which its stamp proves or not.
+const kinds = ["own item", "proven item named by the id", "unproven item named by the id"] as const;
+function older(t: TestContext, kind: (typeof kinds)[number]) {
+	if (kind === "own item") return fixture(t);
+	if (kind === "unproven item named by the id") return fixture(t, profile, { [A]: a, [B]: b }, {});
+	const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [B]: true, [U]: false });
+	return fixture(t, profile, proven.item, { stamp: proven.stamp });
+}
+for (const kind of kinds) for (const variant of ["never stamped", "stamped", "deletion clean-up failed"] as const) {
+	test(`a restored older profile does not take the values of a newer agent given its id (${kind}, ${variant})`, async (t) => {
+		const f = await older(t, kind), newer = "stand-in-newer-agent-secret";
+		const before = structuredClone(f.items.get(legacy));
 		if (variant === "stamped") { await f.prepare([A]); assert.ok(await f.prepare([A])); }
 		const folder = join(f.home, "backups");
 		mkdirSync(folder);
@@ -437,7 +477,11 @@ for (const variant of ["never stamped", "stamped", "deletion clean-up failed"] a
 		if (variant === "deletion clean-up failed") {
 			const remove = f.objects.delete;
 			f.objects.delete = async () => { throw new Error("stand-in removal refused"); };
-			try { await assert.rejects(f.forget(lead), /could not be removed/); } finally { f.objects.delete = remove; }
+			// An item named by the id that is not proven is the agent's to remove no more than to use.
+			try {
+				if (kind === "unproven item named by the id") await f.forget(lead);
+				else await assert.rejects(f.forget(lead), /could not be removed/);
+			} finally { f.objects.delete = remove; }
 		} else await f.forget(lead);
 		await f.setProfile(lead, []);
 		await f.request("set", A, newer);
@@ -448,16 +492,18 @@ for (const variant of ["never stamped", "stamped", "deletion clean-up failed"] a
 		const launch = (await f.prepare([A]))?.get(A)?.value;
 		await f.dup(); await f.refresh();
 		await copyAgentValues(lead, copy, [A]);
-		const copied = f.items.get(variablesAccount(copy))?.[A];
+		const copied = f.items.get((await f.accountOf(copy)) ?? "")?.[A];
 		const kept = [...f.items.values()].some((item) => item[A] === newer);
 		assert.deepEqual({ commands: commands === newer, launch: launch === newer, copied: copied === newer, kept },
 			{ commands: false, launch: false, copied: false, kept: true });
+		if (kind === "unproven item named by the id") assert.deepEqual(f.items.get(legacy), before, "left exactly as it was");
+		assert.equal(f.items.has(variablesAccount(copy)), false);
 	});
 }
 
-const owners = (f: Awaited<ReturnType<typeof fixture>>) => [...f.items.keys()].filter((key) => key.startsWith("variables/owner/"));
+const owners = (f: Awaited<ReturnType<typeof fixture>>) => f.owned().filter((key) => key !== account);
 
-test("an agent given a retired id keeps an item of its own; what a failed clean-up left is never read, copied or changed", async (t) => {
+test("a new agent of a deleted agent's id keeps an item of its own; what a failed clean-up left is never read, copied or changed", async (t) => {
 	const f = await fixture(t), newer = "stand-in-newer-agent-secret";
 	await f.prepare([A]); assert.ok(await f.prepare([A]));
 	await f.setProfile(lead, undefined);
@@ -496,9 +542,8 @@ test("an agent given a retired id keeps an item of its own; what a failed clean-
 	assert.deepEqual(f.calls.filter((call) => call.endsWith(` ${account}`)), [], "and never read");
 });
 
-test("an identity whose agent was deleted without its clean-up is retired at startup, and never given to the next agent of the id", async (t) => {
+test("an identity whose agent was deleted without its clean-up is removed at startup, and never given to the next agent of the id", async (t) => {
 	const f = await fixture(t), third = "third", value = "stand-in-third-secret";
-	await f.forget(third); // Its id retired once, so that its next agent keeps its values under an identity.
 	await f.setProfile(third, []);
 	await f.request("set", A, value, third);
 	const [old] = owners(f);
@@ -514,4 +559,116 @@ test("an identity whose agent was deleted without its clean-up is retired at sta
 	assert.notEqual(owners(f)[0], old);
 	assert.equal((await f.prepare([A], third))?.get(A)?.value, undefined, "a first preparation repairs");
 	assert.equal((await f.prepare([A], third))?.get(A)?.value, replacement);
+});
+
+// #1756, the owner's decision: an item named by the id alone that this database does not prove is left exactly as it is,
+// and the names it held are shown as not set, for the person to set again: on an upgrade with no restore too.
+const unproven: Record<string, () => { item: Record<string, unknown>; stamp?: StampEntry }> = {
+	"no stamp": () => ({ item: { [A]: a, [B]: b } }),
+	"a marker but no stamp": () => ({ item: stamped({ [A]: a, [B]: b }, {}).item }),
+	"another history's stamp": () => ({ item: stamped({ [A]: a, [B]: b }, {}).item, stamp: stamped({ [A]: a, [B]: b }, { [A]: true, [B]: true, [U]: false }).stamp }),
+	"a seal its values no longer match": () => {
+		const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [B]: true, [U]: false });
+		return { item: { ...proven.item, [A]: replacement }, stamp: proven.stamp };
+	},
+};
+for (const [snapshot, make] of Object.entries(unproven)) test(`an item named by the id with ${snapshot} is never given, stamped, moved or removed; its names are set again`, async (t) => {
+	const { item, stamp } = make();
+	const f = await fixture(t, profile, structuredClone(item), stamp ? { stamp } : {});
+	assert.deepEqual(agents[lead]!.variables, [{ name: A, set: false }, { name: B, set: false }, { name: U, set: false }], "shown as not set at startup");
+	assert.deepEqual(await agentVariables(1), {});
+	assert.equal(await f.prepare([A]), undefined, "a first preparation stamps an item of its own, never this one");
+	assert.equal(f.owned().length, 1);
+	const fresh = await f.prepare([A, U]);
+	assert.ok(fresh?.get(A) && fresh.get(A)!.value === undefined, "and is given none of its values");
+	await f.request("set", A, replacement);
+	assert.deepEqual(agents[lead]!.variables!.map(({ set }) => set), [true, false, false], "only what was set again");
+	assert.deepEqual(await agentVariables(1), { [A]: replacement });
+	assert.equal((await f.prepare([A]))?.get(A)?.value, replacement);
+	await f.dup(); await f.refresh();
+	await copyAgentValues(lead, copy, [A, B]);
+	assert.deepEqual(f.items.get((await f.accountOf(copy))!), { [A]: replacement }, "a copy takes only what its source may be given");
+	await f.restart();
+	assert.deepEqual(await agentVariables(1), { [A]: replacement });
+	await f.setProfile(lead, undefined); await f.forget(lead);
+	assert.equal(await f.accountOf(lead), undefined);
+	assert.deepEqual(f.items.get(legacy), item, "left exactly as it was, its agent deleted too");
+	assert.deepEqual(f.calls.filter((call) => call.endsWith(` ${legacy}`) && (call !== `read ${legacy}` || !stamp)), [], "never written or removed, and with no stamp never read");
+});
+
+test("a proven item named by the id stays usable with its revisions and is written where it is; a name it does not prove is set again", async (t) => {
+	const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [U]: false }); // B's mark is not in the stamp.
+	const f = await fixture(t, profile, structuredClone(proven.item), { stamp: proven.stamp });
+	const rA = proven.stamp.names[A]!.revision, rU = proven.stamp.names[U]!.revision;
+	assert.deepEqual(agents[lead]!.variables!.map(({ set }) => set), [true, false, false], "only the name it does not prove is set again");
+	assert.deepEqual(await f.read([A, U]), new Map([[A, rA], [U, rU]]), "a binding made before keeps its revisions");
+	assert.deepEqual(await f.prepare([A, U]), new Map([[A, { revision: rA, value: a }], [U, { revision: rU, value: undefined }]]), "proven at once, with no repair");
+	assert.deepEqual(f.now([A, U]), new Map([[A, rA], [U, rU]]));
+	assert.deepEqual(await agentVariables(1), { [A]: a });
+	const marks = await f.stamp();
+	f.calls.length = 0;
+	assert.equal(await f.prepare([B]), undefined, "never made proven by a repair");
+	assert.deepEqual(await f.stamp(), marks);
+	assert.deepEqual(f.calls, [`read ${legacy}`]);
+	await f.request("set", B, replacement);
+	assert.deepEqual(f.owned(), [], "set again where it is proven");
+	assert.equal(f.items.get(legacy)![B], replacement);
+	const both = await f.prepare([A, B]);
+	assert.deepEqual(both?.get(A), { revision: rA, value: a });
+	assert.equal(both?.get(B)?.value, replacement);
+	await f.restart();
+	assert.deepEqual(await agentVariables(1), { [A]: a, [B]: replacement });
+	await f.setProfile(lead, undefined); await f.forget(lead);
+	assert.equal(f.items.has(legacy), false, "removed with its agent, being proven its own");
+});
+
+test("an agent of the same id in another history keeps its own item, and neither history is given the other's values", async (t) => {
+	const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [B]: true, [U]: false }), other = "stand-in-other-history-secret";
+	const f = await fixture(t, profile, structuredClone(proven.item), { stamp: proven.stamp });
+	const folder = join(f.home, "backups");
+	mkdirSync(folder);
+	const first = await createBackup(f.home, folder);
+	// A database that never knew that agent, with one of the same id, its profile marked set.
+	await f.dropStamp(); await f.setProfile(lead, [{ name: A, set: true }]);
+	await f.restart();
+	assert.deepEqual(await agentVariables(1), {}, "a mark in a profile proves nothing");
+	assert.deepEqual(agents[lead]!.variables, [{ name: A, set: false }]);
+	await f.request("set", A, other);
+	const [theirs, ...more] = f.owned();
+	assert.ok(theirs && more.length === 0);
+	assert.deepEqual(await agentVariables(1), { [A]: other });
+	assert.deepEqual(f.items.get(legacy), proven.item);
+	await f.restart(() => restoreBackup(f.home, first));
+	assert.deepEqual(await agentVariables(1), { [A]: a, [B]: b }, "the first history's own, proven");
+	await f.setProfile(lead, undefined); await f.forget(lead);
+	assert.equal(f.items.has(legacy), false);
+	assert.equal(f.items.get(theirs)?.[A], other, "the other history's value is kept");
+});
+
+test("a copy cut off after its item is written leaves the source's values, and a queued copy taken again ends in the copy's own item", async (t) => {
+	const names = [{ name: A, set: true }, { name: U, set: false }], proven = stamped({ [A]: a }, { [A]: true, [U]: false });
+	const f = await fixture(t, names, structuredClone(proven.item), { stamp: proven.stamp });
+	const cutOff = async () => {
+		f.store.afterWrite = async () => { throw new Error("stand-in lost completion after storing the item"); };
+		try { await assert.rejects(copyAgentValues(lead, copy, [A]), /lost completion/); } finally { f.store.afterWrite = async () => {}; }
+		await f.refresh();
+		assert.equal(agents[copy]!.variables![0]!.set, false);
+		return (await f.accountOf(copy))!;
+	};
+	await f.dup(); await f.refresh();
+	const cut = await cutOff();
+	assert.equal(f.items.get(cut)?.[A], a);
+	await f.setProfile(copy, undefined); await f.forget(copy);
+	assert.equal(f.items.has(cut), false, "deleting the copy removes its own item alone");
+	assert.deepEqual(f.items.get(legacy), proven.item);
+	assert.deepEqual(await agentVariables(1), { [A]: a });
+	await f.setProfile(copy, [{ name: A, set: false }]);
+	const again = await cutOff();
+	assert.notEqual(again, cut);
+	await f.restart();
+	await copyAgentValues(lead, copy, [A]); await f.refresh(); // As carrying over takes a queued copy again at a start.
+	assert.equal(await f.accountOf(copy), again);
+	assert.deepEqual(f.items.get(again), { [A]: a });
+	assert.equal(agents[copy]!.variables![0]!.set, true);
+	assert.deepEqual(f.items.get(legacy), proven.item);
 });
