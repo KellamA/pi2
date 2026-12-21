@@ -1,6 +1,8 @@
+import CryptoKit
 import EngineKit
 import Foundation
 import PiModels
+import RemoteKit
 import SwiftUI
 import Testing
 @testable import pi2
@@ -374,6 +376,56 @@ struct TeamsSeamsTests {
         #expect(await Wait.until { engine.teamsThisConnection == shown }, "the next transport is connected as live")
     }
 
+    /// #1730's T1, on the app's own path with the test Mac: live, then the kept copy while the Mac is out of reach, then
+    /// live again on the same session, resumed. Connecting the client clears this connection's `teams` each time
+    /// (`EngineSession.connect`), and a resumed session has no greeting; the engine sends a session a `teams` line only when
+    /// it differs from the last one that session was sent, but once it has answered a resume it sends that session the
+    /// line made now (`EngineTeamsLines`, which plays remote.ts's rule). So once back on the channel, the switch has this
+    /// connection's teams again before the Mac's change, and nothing kept is taken for this connection's.
+    @Test func aSessionResumedAfterTheKeptCopyHearsTeamsAgainBeforeTheyChange() async throws {
+        let phone = try await AppStartTests.pairedPhone()
+        defer { phone.stop() }
+        let engine = phone.session.engine
+        let shown = try Self.read(Self.shown), hidden = try Self.read(Self.hidden)
+        let teamsLines = EngineTeamsLines(phone.mac)
+        phone.link.didPair(phone.record)
+        #expect(await Wait.until { phone.link.steps.contains(.outboxSent) && engine.projects.count == 2 })
+        let connection = try #require(phone.link.connection)
+        connection.backoff = RelayBackoff(first: 100, longest: 200)
+        try #require(phone.link.carrier == .live && engine.status == .connected)
+        #expect(teamsLines.send(Self.shown))
+        #expect(await Wait.until { engine.teamsThisConnection == shown })
+        let channel = connection.transport()
+        let session = try #require(phone.mac.state.withLock { $0.current })
+        let attached = phone.mac.state.withLock { $0.attachedCount }
+
+        // Out of reach: the channel drops, and every attempt meets a Mac that does not prove itself, so nothing attaches
+        // and the session waits at the Mac; the phone shows its kept copy.
+        phone.mac.rules.withLock { $0.proofKey = P256.Signing.PrivateKey() }
+        phone.mac.dropChannels()
+        #expect(await Wait.until(30) { phone.link.carrier == .cached })
+        #expect(engine.teamsThisConnection == nil && engine.teams == shown, "the kept copy is never this connection's")
+
+        // Reached again: the same session, resumed on the same transport, connected as live.
+        phone.mac.rules.withLock { $0.proofKey = nil }
+        #expect(await Wait.until(30) {
+            phone.link.carrier == .live && engine.status == .connected && phone.mac.state.withLock { $0.attachedCount } == attached + 1
+        })
+        try #require(phone.mac.state.withLock { $0.current } == session, "resumed, not a new session")
+        try #require(connection.transport() === channel, "the same transport: the Mac resumed the session")
+
+        // The Mac's teams have not changed, and the engine sent the resumed session the line made now, after its answer: the
+        // line the phone had before is not served again (it had it), so this connection's teams are that line's.
+        #expect(await Wait.until { teamsLines.resends == 1 })
+        #expect(await Wait.until { channel.received == UInt64(phone.mac.sentInSession) }, "every line the session sent has reached the client")
+        #expect(engine.teamsThisConnection == shown, "T1: after the kept copy, a resumed session hears teams again before they change")
+        #expect(!teamsLines.send(Self.shown), "the engine's rule: an equal line is not sent to this session again")
+
+        // A change is sent, and read as this connection's.
+        #expect(teamsLines.send(Self.hidden))
+        #expect(await Wait.until { engine.teamsThisConnection == hidden })
+    }
+
     private func pixels(_ view: some View, in session: AppSession) -> Data? {
         let renderer = ImageRenderer(content: view.environment(session).environment(\.placement, .inline))
         renderer.proposedSize = ProposedViewSize(width: 320, height: nil)
@@ -393,6 +445,54 @@ private final class SeamsTransport: EngineTransport {
     func send(_ data: Data) { sent.append(data) }
     func cancel() { handler = nil }
     func emit(_ line: String) { handler?(.received(Data((line + "\n").utf8))) }
+}
+
+/// The engine's rule for a phone's `teams` lines, played over the test Mac, which sends every line it is given
+/// (engine/src/remote.ts, `deviceWire` and `teamsAgain`): a session is not sent a `teams` line equal, byte for byte, to the
+/// last one it was sent; a resumed session is the same session (`remote.attach`), and once the Mac has answered its resume
+/// it is sent the line made now, whatever it was sent before (#1730). The engine writes the same state in the same bytes,
+/// so an unchanged state is the same line, and the line made now is the last one the Mac's teams were given as.
+@MainActor
+private final class EngineTeamsLines {
+    private let mac: TestMac
+    private var last: [SessionID: String] = [:]
+    /// The Mac's teams now, as the engine would write them: the last line `send` was given.
+    private var now: String?
+    /// How many resumes were sent their line again.
+    private(set) var resends = 0
+
+    init(_ mac: TestMac) {
+        self.mac = mac
+        // As the engine does, once the attach that resumes is answered: the Mac counts it as attached before it answers.
+        mac.rules.withLock {
+            $0.beforeAttachAnswer = { [self] resume in
+                guard resume else { return }
+                let answered = mac.state.withLock { $0.attachedCount } + 1
+                Task { @MainActor in
+                    guard await Wait.until(30, { mac.state.withLock { $0.attachedCount } >= answered }) else { return }
+                    self.resumed()
+                }
+            }
+        }
+    }
+
+    /// Sends `line` in the Mac's current session as the engine would, and says whether it went.
+    @discardableResult
+    func send(_ line: String) -> Bool {
+        now = line
+        guard let session = mac.state.withLock({ $0.current }), last[session] != line else { return false }
+        last[session] = line
+        mac.sendEvent(line)
+        return true
+    }
+
+    /// The current session, just resumed, sent the line made now, though it may equal the last one it was sent.
+    private func resumed() {
+        guard let now, let session = mac.state.withLock({ $0.current }) else { return }
+        last[session] = now
+        resends += 1
+        mac.sendEvent(now)
+    }
 }
 
 /// A stand-in for the Mac's channel that does each thing only when the test says, in its order. It keeps its handler when
