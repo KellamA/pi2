@@ -1254,14 +1254,17 @@ struct EndpointSheet: View {
         working = true
         fetching = true
         error = nil
+        // The address and the key as they are at the click, read together: the fields stay editable while the server is
+        // asked, and a key typed meanwhile must never go to the address asked, nor this one's to an address typed since.
         let asked = baseUrl
+        let askedKey = key
         Task {
             defer {
                 working = false
                 fetching = false
             }
             do {
-                let result = try await engine.call("endpoints.probe", ["baseUrl": asked, "key": key])
+                let result = try await engine.call("endpoints.probe", ["baseUrl": asked, "key": askedKey])
                 let models = (result["models"]?.arrayValue ?? []).compactMap(\.stringValue)
                 // The list of the address asked; dropped if the address was changed while it was asked.
                 choices.fetched(models, askedAt: asked, at: baseUrl, savedAt: savedAddress)
@@ -1274,21 +1277,24 @@ struct EndpointSheet: View {
     private func save() {
         working = true
         error = nil
+        // Everything saved is read here, at the click, together: the fields stay editable until the engine answers, and
+        // a key typed meanwhile must never be saved with an address it was not typed for, nor this one's with another.
+        // What an endpoint already says about a model (its name, its context window, whether it sees pictures or
+        // thinks, unset included) is kept when it is saved again, unless the person changed it here.
+        let models: [EndpointModel]
+        switch toSave {
+        case .success(let all): models = all
+        case .failure(let problem):
+            self.error = problem.message
+            working = false
+            return
+        }
+        var params: [String: Any] = ["name": name, "baseUrl": baseUrl, "api": api, "models": models.map(\.payload)]
+        if let existing { params["id"] = existing.id }
+        if !key.isEmpty { params["key"] = key }
         Task {
             defer { working = false }
             do {
-                // What an endpoint already says about a model (its name, its context window, whether it sees pictures or
-                // thinks, unset included) is kept when it is saved again, unless the person changed it here.
-                let models: [EndpointModel]
-                switch toSave {
-                case .success(let all): models = all
-                case .failure(let problem):
-                    self.error = problem.message
-                    return
-                }
-                var params: [String: Any] = ["name": name, "baseUrl": baseUrl, "api": api, "models": models.map(\.payload)]
-                if let existing { params["id"] = existing.id }
-                if !key.isEmpty { params["key"] = key }
                 try await engine.call("endpoints.save", params)
                 dismiss()
             } catch {
