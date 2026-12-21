@@ -104,6 +104,8 @@ const ENDPOINT_KEY_UNCONFIRMED = "pi² could not save this endpoint's key. Save 
 const ENDPOINT_KEY_CHANGING = "This endpoint's key is being changed. Try again once it is saved.";
 const ENDPOINT_GONE = "This endpoint is no longer in Settings › Providers. Choose another model.";
 const ENDPOINT_SAVE_WAIT_MS = 20_000;
+/** Every id pi² has given an endpoint, since the first version: `custom-` and the slug of its name, with `-2` and on. */
+const ENDPOINT_ID = /^custom-[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 function saveModelsFile(path: string, value: unknown): void {
 	const temporary = `${path}.new`;
@@ -976,13 +978,15 @@ export class Providers {
 		} catch {
 			stored = [];
 		}
-		// An endpoint is offered, asked and sent its key under its id alone, and the key is stored under that id. So one that
-		// could not be offered, which would stop the engine from starting, is left out, and so is every entry of an id that
-		// is not the endpoint's own to have: an id stored more than once, even where only one of them can be read, since
-		// which address its key was given for cannot be told, and the id of a provider pi² has, a built-in one's or the
-		// demo's, whose key is not an endpoint's (#1745). None of them is offered, asked or sent a key, and a key under its id
-		// is neither used nor removed. `local` is the id of the models pi² ran on this Mac (#173; RETIRED_LOCAL_PROVIDER in
-		// defaultmodel.ts), kept after that hosting goes (#1736), so that an endpoint never answers a choice of one of them.
+		// An endpoint is offered, asked and sent its key under its id alone, and the key is stored under that id, in the same
+		// store as every provider's key and MCP server's token (`mcp-…`). So one that could not be offered, which would stop
+		// the engine from starting, is left out, and so is every entry of an id that is not the endpoint's own to have (#1745):
+		// one pi² does not give endpoints (`ENDPOINT_ID`), such as a provider's, a former provider's or an MCP server's, whose
+		// key is not an endpoint's; one stored more than once, even where only one of them can be read, since which address
+		// its key was given for cannot be told; and, should a provider ever take one, a provider's. None of them is offered,
+		// asked or sent a key, a key under its id is neither used nor removed, and the log does not repeat the id. `local` is
+		// the id of the models pi² ran on this Mac (#173; RETIRED_LOCAL_PROVIDER in defaultmodel.ts), kept after that hosting
+		// goes (#1736), so that an endpoint never answers a choice of one of them; it is named in the log, being pi²'s own.
 		// What was left out stays in the file as it was, and its id is given to no new endpoint.
 		const entries: unknown[] = Array.isArray(stored) ? stored : [];
 		const stores = new Map<string, number>();
@@ -1004,12 +1008,13 @@ export class Providers {
 				withheld(entry, typeof id === "string" ? id : undefined);
 				continue;
 			}
-			const why = endpoint.id === LOCAL_PROVIDER ? "which is kept for the models pi² ran on this Mac"
-				: stores.get(endpoint.id)! > 1 ? "which is stored for more than one endpoint"
-				: this.models.getProvider(endpoint.id) !== undefined ? "which is a provider pi² has" : undefined;
+			const why = endpoint.id === "local" ? "under the id local, which is kept for the models pi² ran on this Mac,"
+				: !ENDPOINT_ID.test(endpoint.id) ? "under an id pi² does not give endpoints"
+				: stores.get(endpoint.id)! > 1 ? "under an id stored for more than one endpoint"
+				: this.models.getProvider(endpoint.id) !== undefined ? "under the id of a provider pi² has" : undefined;
 			if (why !== undefined) {
 				withheld(entry, endpoint.id);
-				this.#log(`a saved endpoint under the id ${endpoint.id}, ${why}, was left out`);
+				this.#log(`a saved endpoint ${why} was left out`);
 				continue;
 			}
 			this.#endpoints.push(endpoint);

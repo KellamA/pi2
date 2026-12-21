@@ -1246,9 +1246,16 @@ try {
 	}
 
 	// Endpoints stored, by hand or restored from elsewhere, under an id that is not theirs to have (#1745): one id twice,
-	// with a malformed twin and with two readable ones, and a built-in provider's and the demo's ids. A key is stored under
-	// the id alone, so none of them may be offered, asked or sent one; the person's own endpoint goes on as it was.
+	// with a malformed twin and with two readable ones; a built-in provider's, the demo's, an MCP server token's, a former
+	// provider's and ids pi² never gives endpoints; and a provider's that has pi²'s own form. A key is stored under the id
+	// alone, so none of them may be offered, asked or sent one; the person's own endpoint goes on as it was.
 	const twinsHome = mkdtempSync(join(tmpdir(), "pi2-lists-twins-"));
+	const unregistered = ["custom-twin", "custom-pair", "mcp-github", "palm", "Custom-shout", "custom-", "custom-dot.dot"];
+	const withSharedId = (options?: CreateModelsOptions) => {
+		const models = standIns(options);
+		models.setProvider(createProvider({ id: "custom-shared", name: "Shared", auth: { apiKey: keyAuth("Shared API key") } as never, models: [{ ...chat("shared-1", "openai-completions", `${origin}/shared/v1`), provider: "custom-shared" }], api: openAIResponsesApi() }));
+		return models;
+	};
 	try {
 		const file = join(twinsHome, "endpoints.json");
 		const stored = [
@@ -1259,6 +1266,12 @@ try {
 			{ id: "custom-pair", name: "Pair B", baseUrl: `${origin}/pair-b/v1`, api: "openai-completions", models: [{ id: "pair-1" }], keyUnconfirmed: true },
 			{ id: "anthropic", name: "Not Anthropic", baseUrl: `${origin}/not-anthropic/v1`, api: "anthropic-messages", models: [{ id: "claude-opus-5-5" }] },
 			{ id: "demo", name: "Not the demo", baseUrl: `${origin}/not-demo/v1`, api: "openai-completions", models: [{ id: "demo-1" }] },
+			{ id: "mcp-github", name: "Not a server's", baseUrl: `${origin}/not-mcp/v1`, api: "openai-completions", models: [{ id: "mcp-1" }] },
+			{ id: "palm", name: "Not a former provider's", baseUrl: `${origin}/not-former/v1`, api: "openai-completions", models: [{ id: "former-1" }] },
+			{ id: "Custom-shout", name: "Not pi²'s", baseUrl: `${origin}/not-upper/v1`, api: "openai-completions", models: [{ id: "upper-1" }] },
+			{ id: "custom-", name: "Not pi²'s", baseUrl: `${origin}/not-empty/v1`, api: "openai-completions", models: [{ id: "empty-1" }] },
+			{ id: "custom-dot.dot", name: "Not pi²'s", baseUrl: `${origin}/not-dot/v1`, api: "openai-completions", models: [{ id: "dot-1" }] },
+			{ id: "custom-shared", name: "Not Shared", baseUrl: `${origin}/not-shared/v1`, api: "openai-completions", models: [{ id: "shared-1" }] },
 		];
 		writeFileSync(file, JSON.stringify(stored));
 		const written = readFileSync(file, "utf8");
@@ -1274,26 +1287,35 @@ try {
 				return super.modify(...args);
 			}
 		}();
-		const fixtureKeys: Record<string, string> = { "custom-twin": "twin-fixture-key", "custom-pair": "pair-fixture-key", "custom-kept": "kept-fixture-key", anthropic: "anthropic-own-fixture-key" };
+		const fixtureKeys: Record<string, string> = {
+			"custom-twin": "twin-fixture-key", "custom-pair": "pair-fixture-key", "custom-kept": "kept-fixture-key", anthropic: "anthropic-own-fixture-key",
+			"mcp-github": "mcp-fixture-token", palm: "former-fixture-key", "Custom-shout": "shout-fixture-key", "custom-shared": "shared-own-fixture-key",
+		};
 		for (const [id, key] of Object.entries(fixtureKeys)) await keys.modify(id, async () => ({ type: "api_key", key }));
 		touched.length = 0;
 		const logged: string[] = [];
-		const openTwins = () => new Providers(twinsHome, keys, () => "device", { builtins: standIns, log: (...parts) => logged.push(parts.join(" ")), hideNewModels: () => {} });
+		let loaded: string[] = [];
+		const openTwins = () => {
+			logged.length = 0;
+			const opened = new Providers(twinsHome, keys, () => "device", { builtins: withSharedId, log: (...parts) => logged.push(parts.join(" ")), hideNewModels: () => {} });
+			loaded = [...logged];
+			return opened;
+		};
 		let twins = openTwins();
 		const extra: string[] = [];
 		const guarded = async () => {
-			assert.equal(twins.models.getModel("custom-twin", "twin-1"), undefined);
-			assert.equal(twins.models.getModel("custom-pair", "pair-1"), undefined);
+			for (const id of unregistered) assert.equal(twins.models.getProvider(id), undefined, `${id} is not registered`);
 			assert.equal(twins.models.getModel("demo", "demo-1")?.baseUrl.startsWith(origin), false, "the demo model is its own");
 			assert.equal(twins.models.getModel("anthropic", "claude-opus-5-5")?.baseUrl, `${origin}/anthropic`, "the built-in provider is its own");
+			assert.equal(twins.models.getModel("custom-shared", "shared-1")?.baseUrl, `${origin}/shared/v1`, "so is a provider with an id of pi²'s form");
 			const rows = await twins.listProviders();
 			assert.deepEqual(rows.filter((row) => row.kind === "custom").map((row) => [row.id, row.endpoint?.baseUrl]).sort(), [["custom-kept", `${origin}/keyless/v1`], ...extra.map((id) => [id, `${origin}/keyless/v1`])].sort());
-			assert.equal(rows.find((row) => row.id === "anthropic")?.kind, "builtin");
+			for (const id of ["anthropic", "custom-shared"]) assert.equal(rows.find((row) => row.id === id)?.kind, "builtin");
 			asked.length = 0;
-			for (const id of ["custom-twin", "custom-pair"]) assert.deepEqual((await twins.refresh({ id })).providers, []);
+			for (const id of unregistered) assert.deepEqual((await twins.refresh({ id })).providers, []);
 			await twins.refresh();
 			await twins.refreshStored();
-			for (const id of ["custom-twin", "custom-pair"]) {
+			for (const id of unregistered) {
 				const twin = { ...twins.models.getModel("custom-kept", "kept-1")!, provider: id, baseUrl: `${origin}/twin-a/v1` };
 				const answer = await twins.models.complete(twin, { messages: [{ role: "user", content: "fixture", timestamp: 0 }] });
 				assert.match(answer.errorMessage ?? "", new RegExp(`Unknown provider: ${id}`));
@@ -1301,20 +1323,22 @@ try {
 			const kept = await run(twins, "custom-kept", "kept-1");
 			assert.deepEqual(kept.sent, [["/keyless/v1/chat/completions", "Bearer kept-fixture-key"]], "the person's own endpoint is asked with its own key");
 			const sentWith = asked.map((request) => [request.path, request.headers.authorization ?? request.headers["x-api-key"]]);
-			assert.ok(!sentWith.some(([path]) => /^\/(twin|pair|not-anthropic|not-demo)-?/.test(String(path))), `nothing is sent to a stored address under a guarded id: ${JSON.stringify(sentWith)}`);
-			assert.ok(!sentWith.some(([, key]) => /twin-fixture-key|pair-fixture-key/.test(String(key))), "nor any key stored under a guarded id");
+			assert.ok(!sentWith.some(([path]) => /^\/(twin|pair|not-)/.test(String(path))), `nothing is sent to a stored address under a guarded id: ${JSON.stringify(sentWith)}`);
+			assert.ok(!sentWith.some(([, key]) => /twin-fixture|pair-fixture|mcp-fixture|former-fixture|shout-fixture/.test(String(key))), "nor any key stored under a guarded id");
 			assert.ok(sentWith.filter(([, key]) => String(key).includes("anthropic-own-fixture-key")).every(([path]) => String(path).startsWith("/anthropic/")), "the built-in key goes to its own provider alone");
+			assert.ok(sentWith.filter(([, key]) => String(key).includes("shared-own-fixture-key")).every(([path]) => String(path).startsWith("/shared/")));
 			assert.deepEqual(touched, [], "no key under any id was written or cleared");
 			for (const [id, key] of Object.entries(fixtureKeys)) assert.deepEqual(await keys.read(id), { type: "api_key", key });
 		};
 		await guarded();
 		assert.equal(readFileSync(file, "utf8"), written, "the file is not rewritten as it loads");
-		for (const line of ["custom-twin, which is stored for more than one endpoint", "custom-pair, which is stored for more than one endpoint", "anthropic, which is a provider pi² has", "demo, which is a provider pi² has"]) {
-			assert.ok(logged.some((entry) => entry.includes(line)), `said in the log: ${line}`);
-		}
-		step("a stored endpoint under an id stored twice, a malformed twin's too, or a provider's own id is not offered, asked or sent a key");
+		const twice = "a saved endpoint under an id stored for more than one endpoint was left out";
+		const notGiven = "a saved endpoint under an id pi² does not give endpoints was left out";
+		// Said, without repeating an id the file gave, in the file's order; the malformed twin is counted.
+		assert.deepEqual(loaded, [twice, twice, twice, ...Array(7).fill(notGiven), "a saved endpoint under the id of a provider pi² has was left out", "1 saved endpoint(s) could not be read and were left out"]);
+		step("a stored endpoint under an id stored twice, a malformed twin's too, or not one pi² gives endpoints is not registered, asked or sent a key");
 
-		for (const id of ["custom-twin", "custom-pair", "anthropic", "demo"]) {
+		for (const id of [...unregistered, "anthropic", "demo", "custom-shared"]) {
 			await assert.rejects(twins.saveEndpoint({ id, name: "Edited", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "m" }], key: "edit-fixture-key" }), new RegExp(`Unknown endpoint: ${id}`));
 			await assert.rejects(twins.removeEndpoint(id), new RegExp(`Unknown endpoint: ${id}`));
 		}
@@ -1325,7 +1349,7 @@ try {
 		assert.deepEqual(touched.filter((entry) => !entry.endsWith("-2")), []);
 		touched.length = 0;
 		const saved = JSON.parse(readFileSync(file, "utf8")) as unknown[];
-		assert.deepEqual(saved.slice(-6), [stored[0], stored[1], stored[2], stored[4], stored[5], stored[6]], "what was left out stays in the file as it was");
+		assert.deepEqual(saved.slice(3), stored.filter((_, index) => index !== 3), "what was left out stays in the file as it was");
 		twins = openTwins();
 		await guarded();
 		assert.deepEqual((await run(twins, added.id, "kept-1")).sent, [["/keyless/v1/chat/completions", "Bearer no-key"]]);
