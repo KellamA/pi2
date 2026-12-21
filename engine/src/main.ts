@@ -71,7 +71,7 @@ import { addCommandRule, agentRequests, saveAgent, wireAgentRequests } from "./a
 import { conversationRequests, wireConversationEvents } from "./conversationevents.ts";
 import { activityEvent, agentsEvent, announceActivity, announceInbox, inboxEvent, libraryEvent, wireAppEvents } from "./appevents.ts";
 import { compactionSettingsEvent, settingsRequests, wireSettingsRequests } from "./settingsrequests.ts";
-import { agentDefaultEvent, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, localChoice, providersEvent, rememberModel, sameModel, usable, wireDefaultModel } from "./defaultmodel.ts";
+import { agentDefaultEvent, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, heldChoice, providersEvent, rememberModel, sameModel, usable, wireDefaultModel } from "./defaultmodel.ts";
 import { followAgent, followedModel } from "./followmodel.ts";
 import { armSchedules, runScheduleNow, scheduleRequests, schedulesEvent, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "./scheduleruns.ts";
 import { agents, busyConversations, chatOf, conversationsWithWork, isSubChat, library, refreshBusy, rootOf, setAgents, setLibrary, setVersions, setWorking, versions, working } from "./indexes.ts";
@@ -473,8 +473,9 @@ function keepingOrder<T extends { name: string } | undefined>(current: unknown, 
 async function agentChange(agent: AgentProfile, options: { subChat: boolean; projectId?: string | null; model?: ModelRef }): Promise<AgentChange> {
 	// The model the conversation starts with: the person's choice where `conversation.create` was given one, else the
 	// agent's own, else the default for agents as it is now (#617): an agent with no model of its own follows it. An own
-	// model that ran on this Mac is kept when it is not there now, and the run ends asking for another (#1736).
-	const own = agent.model !== null && (providers.models.getModel(agent.model.provider, agent.model.modelId) !== undefined || localChoice(agent.model));
+	// model that ran on this Mac, or was added by hand and cannot be set up now, is kept, and the run ends asking for
+	// another (#1736, #1751).
+	const own = agent.model !== null && (providers.models.getModel(agent.model.provider, agent.model.modelId) !== undefined || heldChoice(agent.model));
 	const model = options.model ?? (own ? agent.model! : await defaultModel());
 	const onDefault = options.model === undefined && !own;
 	return {
@@ -827,8 +828,8 @@ function sideChatOrchestrator(projectId: string): { model: ModelRef; thinkingLev
 	const orchestrating = current === null ? undefined : followedModel(current, library.conversations[String(current)]);
 	if (orchestrating !== undefined) return orchestrating;
 	const agent = project === undefined ? undefined : agents[project.orchestratorId];
-	// An own model that ran on this Mac is kept when it is not there now, as `followedModel` keeps it (#1736).
-	const own = agent?.model != null && (providers.models.getModel(agent.model.provider, agent.model.modelId) !== undefined || localChoice(agent.model));
+	// A held own model (`heldChoice`) is kept, as `followedModel` keeps it (#1736, #1751).
+	const own = agent?.model != null && (providers.models.getModel(agent.model.provider, agent.model.modelId) !== undefined || heldChoice(agent.model));
 	const model = own ? agent!.model! : defaultNow;
 	return { model, thinkingLevel: agent?.thinkingLevel ?? (own ? defaultThinking(model) : defaultModelThinking(model)) };
 }

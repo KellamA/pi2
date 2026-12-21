@@ -1562,6 +1562,17 @@ public struct ModelsRefresh: Decodable, Sendable {
 
     public let at: Double
     public let providers: [Provider]
+
+    /// What this round found for `provider`, while it still says the most about it (#1751): nil once a later round has
+    /// run, and nil once the provider reports a failure this round did not, such as added models pi² can no longer read,
+    /// which its Models… then says instead. A providers event from before this round (an older `refreshedAt`) does not
+    /// stand in for it, so a new round that went well is never hidden behind a failure it has outlived.
+    public func shown(for provider: ProviderInfo) -> Provider? {
+        guard at >= (provider.refreshedAt ?? 0), let found = providers.first(where: { $0.id == provider.id }) else { return nil }
+        if let failed = provider.refreshFailed, (provider.refreshedAt ?? at) >= at,
+           found.outcome != .failed || found.why != failed { return nil }
+        return found
+    }
 }
 
 /// What the engine's `providers.draftModel` proposes for a model added by its id: settings taken from a model it knows.

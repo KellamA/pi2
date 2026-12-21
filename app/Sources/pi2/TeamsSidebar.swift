@@ -15,6 +15,15 @@ extension EngineClient {
     func teamOverviews(_ project: TeamsRow) -> [TeamOverview] {
         TeamOverview.rows(project, agentName: { agent($0)?.name }, activity: activity, needs: needs)
     }
+
+    /// The one placement of a project's live rows (28.3): `TeamsSidebarRows` draws its `byTeam` under each lead, and
+    /// the projects sidebar its `atProject`. Both read it here, from the same `ProjectLive.runs` the host is given and
+    /// the same `activity`, so a run is drawn once. With no visible tree (preview off, a release build) it is every run
+    /// at the project, as before teams.
+    func sidebarPlacement(in project: String, teams: TeamsRow?) -> TeamsSidebarPlacement {
+        TeamsSidebarPlacement(project: project, teams: teams, runs: projectStore.live(project).runs,
+                              activity: teams == nil ? [] : activity)
+    }
 }
 
 #if PI2_DEVELOPMENT
@@ -49,40 +58,49 @@ struct TeamsSidebarRows: View {
     let teams: TeamsRow
 
     var body: some View {
+        // The runs pinned to a team, under its lead; the host draws the rest from the same placement.
+        let placement = model.engine.sidebarPlacement(in: project, teams: teams)
+        ForEach(model.engine.teamOverviews(teams)) { row in
+            leadRow(row)
+            ProjectWorkingRows(model: model, project: project, ids: placement.byTeam[row.id, default: []],
+                               indent: 14 + CGFloat(row.indentLevel) * 12)
+        }
+    }
+
+    @ViewBuilder
+    private func leadRow(_ row: TeamOverview) -> some View {
         #if PI2_DEVELOPMENT
         let textScale = TeamsPicture.textScale
         #else
         let textScale: CGFloat = 1
         #endif
-        ForEach(model.engine.teamOverviews(teams)) { row in
-            let color = model.engine.agent(row.team.lead)?.color
-            let label = TeamsSidebarLabel(row: row, color: color, textScale: textScale)
-            #if PI2_DEVELOPMENT
-            let route = LeadPageRoute(projectID: project, teamID: row.id)
-            Group {
-                if let conversation = row.team.conversation {
-                    Button { LeadPage.follow(.row, model: model, route: route) } label: { label.contentShape(.rect) }
-                        .buttonStyle(.plain)
-                        .tag(Selection.projectAgent(project: project, conversation: conversation))
-                } else {
-                    label.selectionDisabled()
-                }
-            }
-            .contextMenu(previewAs: row.name, row.id) {
-                Button("Open \(row.name)'s Page") { LeadPage.follow(.menu, model: model, route: route) }
-            }
-            #else
+        let color = model.engine.agent(row.team.lead)?.color
+        let label = TeamsSidebarLabel(row: row, color: color, textScale: textScale)
+        #if PI2_DEVELOPMENT
+        let route = LeadPageRoute(projectID: project, teamID: row.id)
+        Group {
             if let conversation = row.team.conversation {
-                Button { model.openAgent(conversation, in: project) } label: {
-                    label.contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .tag(Selection.projectAgent(project: project, conversation: conversation))
+                Button { LeadPage.follow(.row, model: model, route: route) } label: { label.contentShape(.rect) }
+                    .buttonStyle(.plain)
+                    .tag(Selection.projectAgent(project: project, conversation: conversation))
             } else {
                 label.selectionDisabled()
             }
-            #endif
         }
+        .contextMenu(previewAs: row.name, row.id) {
+            Button("Open \(row.name)'s Page") { LeadPage.follow(.menu, model: model, route: route) }
+        }
+        #else
+        if let conversation = row.team.conversation {
+            Button { model.openAgent(conversation, in: project) } label: {
+                label.contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .tag(Selection.projectAgent(project: project, conversation: conversation))
+        } else {
+            label.selectionDisabled()
+        }
+        #endif
     }
 }
 

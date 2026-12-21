@@ -1458,6 +1458,69 @@ try {
 	assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text");
 	step("a side chat's pick that ran on this Mac, stored before that hosting was removed, is held, not passed by for a later tier, until another is chosen");
 
+	// ---- A model added by hand that pi² can no longer set up (#1751): held, not passed by for a later tier
+
+	// Added to a provider signed in here (whatever would leave this Mac goes to the proxy above) and picked for this
+	// project's side chat; the model last picked for any side chat is then another, offered.
+	await c.call("providers.setKey", { id: "groq", key: "gsk_test_not_a_real_key" });
+	const groqBase = (await c.until("a model of groq", () => c.events.providers?.models?.find((model: Event) => model.provider === "groq")))!.id as string;
+	const added = { provider: "groq", modelId: "held-1751" };
+	await c.call("providers.addModel", { provider: "groq", id: added.modelId, basedOn: groqBase, contextWindow: 100_000, maxTokens: 4096, vision: false, thinkingLevels: [] });
+	await c.call("conversation.configure", { id: ns, model: added });
+	await c.call("conversation.configure", { id: anew.id, model: demoText });
+	assert.deepEqual([chosenFor(N)?.model, lastPicked()?.model], [added, demoText]);
+	// Then saved as an old or restored added-models.json can have it: based on a model groq's list no longer has, in an
+	// API none of its models speaks. pi² cannot set it up, and keeps it saved.
+	c.close();
+	await stop(engine);
+	const addedFile = join(home, "added-models.json");
+	const addedSaved = JSON.parse(readFileSync(addedFile, "utf8"));
+	addedSaved.groq = addedSaved.groq.map((entry: Event) => entry.id !== added.modelId ? entry : { ...entry, basedOn: "a-model-the-library-dropped", model: { ...entry.model, api: "an-api-no-model-of-groq-speaks" } });
+	writeFileSync(addedFile, JSON.stringify(addedSaved));
+	engine = boot();
+	c = client = await Client.connect(engine, home);
+	await c.until("first events after the restart", () => c.events.agents && c.events.projects && c.events.library && c.events.providers);
+	await c.open(ns);
+	await c.open(anew.id);
+	await c.until("the pick held, once what is offered is known", () => c.state(ns)?.sideChatModel?.from === "none");
+	const pickedAdded = await heldIn(ns, "Only on the model picked.");
+	assert.deepEqual([pickedAdded.sideChatModel, pickedAdded.failure.detail], [{ from: "none", gone: added, next: null }, noneOffered], "the model last picked, offered, is not taken in its place");
+	assert.deepEqual([chosenFor(N)?.model, lastPicked()?.model], [added, demoText], "the choices are kept as they were");
+	// Then groq's added models saved as something pi² cannot read: the pick is still held, and said as one pi² cannot
+	// check, not as one added by hand nor as a sign-in; the file is kept byte for byte, and put back after (#1751).
+	const restart = async () => {
+		c.close();
+		await stop(engine);
+	};
+	const reopen = async () => {
+		engine = boot();
+		c = client = await Client.connect(engine, home);
+		await c.until("first events after the restart", () => c.events.agents && c.events.projects && c.events.library && c.events.providers);
+		await c.open(ns);
+		await c.open(anew.id);
+		await c.until("the pick held, once what is offered is known", () => c.state(ns)?.sideChatModel?.from === "none");
+	};
+	await restart();
+	const readableAdded = readFileSync(addedFile, "utf8");
+	const unreadableAdded = JSON.stringify({ ...addedSaved, groq: null });
+	writeFileSync(addedFile, unreadableAdded);
+	await reopen();
+	const groqName = c.events.providers.providers.find((provider: Event) => provider.id === "groq").name as string;
+	const unchecked = `pi² cannot read the list it saved of the models added to ${groqName}, so it cannot check ${added.modelId}, which ${groqName}'s own list does not have. pi² has not sent this to any other model. Choose another model in the menu below, then ask again.`;
+	const pickedUnchecked = await heldIn(ns, "Only on the model pi² cannot check.");
+	assert.deepEqual([pickedUnchecked.sideChatModel, pickedUnchecked.failure.detail], [{ from: "none", gone: added, next: null }, unchecked], "the model last picked, offered, is not taken in its place");
+	assert.deepEqual([chosenFor(N)?.model, lastPicked()?.model], [added, demoText], "the choices are kept as they were");
+	await restart();
+	assert.equal(readFileSync(addedFile, "utf8"), unreadableAdded, "the list pi² cannot read is kept as it was");
+	writeFileSync(addedFile, readableAdded);
+	await reopen();
+	await c.call("conversation.configure", { id: ns, model: demoText });
+	await c.answer(ns, "And on the model chosen now?");
+	assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text");
+	await c.call("providers.removeModel", { provider: "groq", id: added.modelId });
+	await c.call("providers.logout", { id: "groq" });
+	step("a side chat's pick added by hand that pi² can no longer set up is held, not passed by for the model last picked, until another is chosen");
+
 	// ---- A provider signed out, checked by the question itself; and not one model offered (#1347)
 
 	const GROQ_KEY = "gsk_test_not_a_real_key";

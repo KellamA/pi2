@@ -60,6 +60,39 @@ func checkModelsRefresh() {
         let providers = session.providers
         guard providers.count == 2, providers[0].refreshedAt == reply.at, providers[0].refreshFailed == "Could not connect.",
               providers[1].refreshedAt == nil, providers[1].refreshFailed == nil else { fail("model refresh provider event fields") }
+
+        // Which round's words a provider's Models… shows (#1751): a failure the provider reports now, such as added models
+        // that can no longer be read, comes before an older success or other failure; never before a newer round.
+        let unread = "pi² cannot read the list it saved of the models added to Anthropic, so it has changed nothing."
+        let round = try decoder.decode(ModelsRefresh.self, from: Data(#"""
+        {"at":1796995200000,"providers":[
+          {"id":"anthropic","name":"Anthropic","asked":"https://api.anthropic.com","outcome":"same","added":[],"unplaced":[]},
+          {"id":"mistral","name":"Mistral","asked":"https://api.mistral.ai","outcome":"failed","added":[],"unplaced":[],"why":"HTTP 403"},
+          {"id":"radius","name":"Radius","asked":null,"outcome":"failed","added":[],"unplaced":[],"why":"\#(unread)"}
+        ]}
+        """#.utf8))
+        func row(_ id: String, at: Double?, failed: String?) throws -> ProviderInfo {
+            var fields: [String: Any] = ["id": id, "name": id, "kind": "builtin", "keyAuth": true, "modelCount": 1]
+            if let at { fields["refreshedAt"] = at }
+            if let failed { fields["refreshFailed"] = failed }
+            return try decoder.decode(ProviderInfo.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let at = round.at
+        let cases: [(String, ProviderInfo, ModelsRefresh.Provider.Outcome?)] = [
+            ("a round that went well", try row("anthropic", at: at, failed: nil), .same),
+            ("added models unreadable after a round that went well", try row("anthropic", at: at, failed: unread), nil),
+            ("added models unreadable, said by an engine started since", try row("anthropic", at: nil, failed: unread), nil),
+            ("a failure from before a round that went well", try row("anthropic", at: at - 1, failed: "Could not connect."), .same),
+            ("a later round", try row("anthropic", at: at + 1, failed: nil), nil),
+            ("the round's own failure", try row("mistral", at: at, failed: "HTTP 403"), .failed),
+            ("added models unreadable after another failure", try row("mistral", at: at, failed: unread), nil),
+            ("added models unreadable during the round", try row("radius", at: at, failed: unread), .failed),
+            ("a provider the round did not ask", try row("codex", at: at, failed: nil), nil),
+        ]
+        for (name, provider, outcome) in cases {
+            let shown = round.shown(for: provider)
+            guard shown?.outcome == outcome, shown.map({ $0.id == provider.id }) ?? true else { fail("model refresh shown: \(name)") }
+        }
         let models = session.allModels
         guard models.count == 4, models[0].found == "refresh", models[0].new == true, models[0].unlisted == true,
               models[0].hidden == true, models[0].listName == "A", models[1].listName == "B (added by hand)",

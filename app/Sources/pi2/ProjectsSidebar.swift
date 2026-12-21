@@ -251,27 +251,42 @@ private struct ProjectBlock: View {
             let teams = engine.visibleTeams(in: project.id)
             let leads = teams?.currentConversations ?? []
             if let teams { TeamsSidebarRows(model: model, project: project.id, teams: teams) }
-            ForEach(live.runs.filter { !leads.contains($0) }, id: \.self) { id in
-                if let run = engine.projectStore.run(id) {
-                    RunRow(engine: engine, id: id, run: run) { model.openAgent(id, in: project.id) }
-                        .contextMenu(previewAs: run.title.isEmpty ? engine.agent(run.agentId)?.name ?? "New conversation" : run.title, String(id)) {
-                            OpenInNewPane(model: model, id: id, project: project.id)
-                            // Another conversation with the same agent, in place of the board (#643).
-                            if let agent = engine.agent(run.agentId), let row = engine.project(project.id) {
-                                Button("New Conversation with \(agent.name)", systemImage: "plus.bubble") { model.startWith(agent, in: row) }
-                                Divider()
-                            }
-                            ConversationActions(model: model, id: id)
-                        }
-                        .padding(.leading, 14)
-                        .tag(Selection.projectAgent(project: project.id, conversation: id))
-                        // Dropped on one of the hub's panes, it shows there; on a pane's edge, beside it (#657).
-                        .draggable(ConversationDrag(id: id)) {
-                            Label(run.title.isEmpty ? "New conversation" : run.title, systemImage: "bubble.left").padding(6)
-                        }
-                }
-            }
+            // The rows a lead's row does not hold: every run with no tree, else what the one placement leaves at the
+            // project (docs/projects.md, 28.3), so that no run is drawn twice or lost.
+            ProjectWorkingRows(model: model, project: project.id, ids: engine.sidebarPlacement(in: project.id, teams: teams).atProject)
             OtherConversations(model: model, project: project, live: live, agent: agent, leads: leads)
+        }
+    }
+}
+
+/// The same live rows and actions, whether they appear under the project or under a lead.
+struct ProjectWorkingRows: View {
+    let model: AppModel
+    let project: String
+    let ids: [Int]
+    var indent: CGFloat = 14
+    private var engine: EngineClient { model.engine }
+
+    var body: some View {
+        ForEach(ids, id: \.self) { id in
+            if let run = engine.projectStore.run(id) {
+                RunRow(engine: engine, id: id, run: run) { model.openAgent(id, in: project) }
+                    .contextMenu(previewAs: run.title.isEmpty ? engine.agent(run.agentId)?.name ?? "New conversation" : run.title, String(id)) {
+                        OpenInNewPane(model: model, id: id, project: project)
+                        // Another conversation with the same agent, in place of the board (#643).
+                        if let agent = engine.agent(run.agentId), let row = engine.project(project) {
+                            Button("New Conversation with \(agent.name)", systemImage: "plus.bubble") { model.startWith(agent, in: row) }
+                            Divider()
+                        }
+                        ConversationActions(model: model, id: id)
+                    }
+                    .padding(.leading, indent)
+                    .tag(Selection.projectAgent(project: project, conversation: id))
+                    // Dropped on one of the hub's panes, it shows there; on a pane's edge, beside it (#657).
+                    .draggable(ConversationDrag(id: id)) {
+                        Label(run.title.isEmpty ? "New conversation" : run.title, systemImage: "bubble.left").padding(6)
+                    }
+            }
         }
     }
 }
