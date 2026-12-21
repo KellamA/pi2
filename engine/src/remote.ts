@@ -952,7 +952,9 @@ function teamsAgain(session: Session, current: Helper): () => boolean {
  * of #1408. Its client half, made and merged apart from this, is to take the cards under Needs you and the Inbox's items
  * as this connection's only from a line of the connection it is on (`EngineSession.needsThisConnection`,
  * `inboxThisConnection`; iphone-app.md 38.1), and a resume has no greeting: without these, a session resumed after its
- * phone acknowledged the last of them would have none on its new channel until either changed. Fresh, as #1408 intends:
+ * phone acknowledged the last of them would have no needs line on its new channel until the cards changed, and an Inbox
+ * line only when one went to every session, as it does again unchanged whenever the Library or the agents change
+ * (`announceInbox`, main.ts), if at all. Fresh, as #1408 intends:
  * each is made now, as a new session's greeting makes it (`needItems`, `inboxEvent`), and passes the session's own wire
  * as every line for a device does (`forDevice`: a card on a list the device may no longer see left out, today's masks):
  * never a copy of a line sent before. Written to this session alone (`send`, not `broadcast`), so nothing that watches what every app is

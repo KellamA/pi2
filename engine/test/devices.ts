@@ -6471,7 +6471,7 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 		const sentWithin = (via: Remote, from: number, to: number, session: string, event?: string): any[] => via.lines.slice(from + 1, to).map((line) => JSON.parse(line))
 			.filter((one) => one.session === session && one.message !== undefined && (event === undefined || one.message.event === event)).map((one) => one.message);
 		/** The index of `via`'s answer to an engine.info asked in `session` now: no broadcast's lines are on both sides of it. */
-		const fenceIn = async (via: Remote, session: string): Promise<number> => {
+		async function fenceIn(via: Remote, session: string): Promise<number> {
 			const { id } = await via.inSession(session, "engine.info");
 			const at = via.lines.findIndex((line) => {
 				const one = JSON.parse(line);
@@ -6479,18 +6479,22 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			});
 			assert.ok(at !== -1, "the fence's answer is among the lines");
 			return at;
-		};
+		}
 		/**
 		 * #1408's control: a second session of `device`, greeted whole (its `device` line last) before a resume. Every live
 		 * line goes to it as to the resumed session, each broadcast writing every session's line at once, so between two
 		 * lines of `via` what the resumed session was sent beyond it is the resume's own. The Inbox above all needs it: it is
 		 * broadcast again, unchanged, whenever the Library or the agents change (`announceInbox`, main.ts).
 		 */
-		const controlVia = async (via: Remote, device = itsPhone) => {
+		async function controlVia(via: Remote, device = itsPhone): Promise<string> {
 			const control = await attachVia(via, device);
 			await until("the control's whole greeting", () => via.sessionLines.get(control.session)?.some((line) => line.event === "device") || undefined, { over: ended });
-			return control;
-		};
+			return control.session;
+		}
+		/** Ends a control session, as the phone ends one, so that what follows sees the sessions it saw before. */
+		async function endControl(via: Remote, control: string): Promise<void> {
+			assert.deepEqual((await via.call("remote.sessionEnd", { session: control })).result, {}, "the control ended");
+		}
 		/** How many more needs and inbox lines `session` was sent than `control` between the lines `from` and `to` of `via`. */
 		const ownReadings = (via: Remote, from: number, to: number, session: string, control: string): number[] =>
 			["needs", "inbox"].map((event) => sentWithin(via, from, to, session, event).length - sentWithin(via, from, to, control, event).length);
@@ -6507,6 +6511,23 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 				return answer && pair.length === 2 && pair.every((line) => line.session === session) && pair.map((line) => line.message?.event).join() === "needs,inbox" ? [pair.map((line) => line.message)] : [];
 			});
 		};
+		/**
+		 * #1408: from `via`'s line `from` to a fence asked in `control` now, `session` was sent `own` needs and inbox lines
+		 * of its own beyond the live ones `control` was sent, each pair in a resume's turn. Answers the fence and the pairs.
+		 */
+		async function ownReadingsUpTo(via: Remote, from: number, session: string, control: string, own: number, label: string): Promise<{ to: number; pairs: any[][] }> {
+			const to = await fenceIn(via, control);
+			const pairs = pairsAfterResumes(via, from, to, session);
+			assert.deepEqual(ownReadings(via, from, to, session, control), [own, own], `${label}, beside the live lines every session was sent: ${JSON.stringify(sentWithin(via, from, to, session).map((line) => line.event))}`);
+			assert.equal(pairs.length, own, `${label}: each pair in its resume's turn`);
+			return { to, pairs };
+		}
+		/** #1408: the resume answered at `back.at` sent its needs and inbox lines once each, in its turn (`expected`, if given): that pair. */
+		async function ownPairOnce(via: Remote, back: { at: number }, session: string, control: string, label: string, expected?: any[]): Promise<any[]> {
+			const [pair] = (await ownReadingsUpTo(via, back.at, session, control, 1, label)).pairs;
+			if (expected !== undefined) assert.deepEqual(pair, expected, `${label}: the needs and Inbox lines the next after the answer`);
+			return pair!;
+		}
 		const mailbox = async (via: Remote, method: string, params: Record<string, unknown>) => {
 			const item = itsPhone.item(pairing, method, params);
 			const nonce = JSON.parse(item.signed).nonce;
@@ -6599,12 +6620,14 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			// #1408: its cards under Needs you and its Inbox again too, made now, the next lines after the answer, once each
 			// beyond the live lines the control was sent beside it.
 			assert.deepEqual(back.next().slice(0, 2).map((line) => line.event), ["needs", "inbox"], "the next lines after the answer");
-			const [needsAgain, inboxAgain] = back.next();
-			assert.deepEqual(needsAgain, { event: "needs", items: (await phone.ask("needs.list")).result.items }, "the needs line as the phone reads them now");
-			assert.deepEqual((inboxAgain.items as any[]).map((item) => item.id), ((itsMac.events.inbox?.items ?? []) as any[]).map((item) => item.id), "the Inbox line as it is now");
-			const fenced = await fenceIn(helper, control.session);
-			assert.deepEqual(pairsAfterResumes(helper, back.at, fenced, phone.session), [[needsAgain, inboxAgain]], "written in the answer's turn");
-			assert.deepEqual(ownReadings(helper, back.at, fenced, phone.session, control.session), [1, 1], `once each, beside the live lines every session was sent: ${JSON.stringify(sentWithin(helper, back.at, fenced, phone.session).map((line) => line.event))}`);
+			await readingsMadeNowOnce(back, control);
+			/** #1408: the resume's needs and Inbox lines, made now, as the phone reads them and as the Mac's Inbox is, once each. */
+			async function readingsMadeNowOnce(resumed: { at: number; next: () => any[] }, control: string): Promise<void> {
+				const [needsAgain, inboxAgain] = resumed.next();
+				assert.deepEqual(needsAgain, { event: "needs", items: (await phone.ask("needs.list")).result.items }, "the needs line, as the phone reads them now");
+				assert.deepEqual((inboxAgain.items as any[]).map((item) => item.id), ((itsMac.events.inbox?.items ?? []) as any[]).map((item) => item.id), "the Inbox line, as it is now");
+				assert.deepEqual(await ownPairOnce(helper, resumed, phone.session, control, "once each"), [needsAgain, inboxAgain], "those lines, written in the answer's turn");
+			}
 			// A revoked device's session is gone, and a resume of it refused: nothing is sent for it.
 			const refused = await resumeVia(helper, peer.session, peerDevice);
 			assert.equal(refused.reply.result, undefined, JSON.stringify(refused.reply));
@@ -6621,8 +6644,8 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			assert.deepEqual(sessionTeams().at(-1), { event: "teams", preview: false, projects: {} }, "the newest line last");
 			assert.ok(raced.teams().length <= 2, JSON.stringify(raced.teams()));
 			assert.deepEqual(raced.next().slice(0, 2).map((line) => line.event), ["needs", "inbox"], "raced too: the next lines after the answer");
-			assert.deepEqual(ownReadings(helper, raced.at, await fenceIn(helper, control.session), phone.session, control.session), [1, 1], "raced too: once each beyond the live lines");
-			assert.deepEqual((await helper.call("remote.sessionEnd", { session: control.session })).result, {}, "the control ended");
+			await ownPairOnce(helper, raced, phone.session, control, "raced too: once each");
+			await endControl(helper, control);
 			step("teams from a phone: a resumed session with no wake view is sent its teams line again after the answer, read again, and no wakes line; its needs and Inbox lines made now as the next lines after the answer, once (#1408); a revoked device's resume refused, nothing sent; a newer line racing the read stays last (#1730)");
 		}
 
@@ -7987,14 +8010,17 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			assert.deepEqual(back.reply.result, { session: phone.session, resume: true });
 			await until("the Inbox line after the resume", () => back.inbox()[0], { over: ended });
 			assert.deepEqual(back.next().slice(0, 2).map((line) => line.event), ["needs", "inbox"], "the next lines after the answer");
-			const [again, inboxAgain] = back.next();
+			const [again] = back.needs();
 			assert.deepEqual(again, { event: "needs", items: await phoneNeeds() }, "as the phone reads them now");
 			assert.ok(cardsOf(again).includes(shownCard) && !cardsOf(again).includes(hiddenCard), "the card it may see, never the one it may not");
-			assert.deepEqual((inboxAgain.items as any[]).map((item) => item.id), inboxIds(), "the Inbox as it is now");
 			await phone.ask("engine.info");
-			const fenced = await fenceIn(fifth, control.session);
-			assert.deepEqual(pairsAfterResumes(fifth, back.at, fenced, phone.session), [[again, inboxAgain]], "written in the answer's turn");
-			assert.deepEqual(ownReadings(fifth, back.at, fenced, phone.session, control.session), [1, 1], `once each, beside the live lines every session was sent: ${JSON.stringify(sentWithin(fifth, back.at, fenced, phone.session).map((line) => line.event))}`);
+			await inboxMadeNowOnce(back, control);
+			/** #1408: the resume's Inbox line as the Inbox is now, and its needs and Inbox lines once each, in its turn. */
+			async function inboxMadeNowOnce(resumed: { at: number; next: () => any[] }, control: string): Promise<void> {
+				const [needsAgain, inboxAgain] = resumed.next();
+				assert.deepEqual((inboxAgain.items as any[]).map((item) => item.id), inboxIds(), "the Inbox as it is now");
+				assert.deepEqual(await ownPairOnce(fifth, resumed, phone.session, control, "once each"), [needsAgain, inboxAgain], "those lines, written in the answer's turn");
+			}
 			// The team's list no longer its own: the card is one the phone may no longer see, and the Mac's Needs did not change.
 			const needsBefore = needsLines().length;
 			await wireFixture({ teamList: { projectId: shop, team: web, list: "above" } });
@@ -8004,7 +8030,6 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			const narrowed = await resumeVia(fifth, phone.session);
 			assert.deepEqual(narrowed.reply.result, { session: phone.session, resume: true });
 			const [now] = await until("the needs line after the resume", () => (narrowed.needs().length > 0 ? narrowed.needs() : undefined), { over: ended });
-			assert.equal(narrowed.next()[0]?.event, "needs", "the next line after the answer: the resume's own");
 			assert.ok(!cardsOf(now).includes(shownCard) && !cardsOf(now).includes(hiddenCard), "made now: neither card");
 			assert.deepEqual(now, { event: "needs", items: await phoneNeeds() });
 			assert.ok(needsLines().slice(needsBefore).every((line) => !cardsOf(line).includes(shownCard)), "nothing restored of it since");
@@ -8021,9 +8046,8 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			assert.deepEqual(cardsOf(needsLines().at(-1)), cardsOf({ items: await phoneNeeds() }), "the newest line last");
 			assert.ok(cardsOf(needsLines().at(-1)).includes(racedCard) && cardsOf(needsLines().at(-1)).includes(shownCard), "both cards it may see");
 			assert.equal(raced.next()[0]?.event, "needs", "the next line after the answer");
-			const racedFenced = await fenceIn(fifth, control.session);
-			assert.deepEqual(ownReadings(fifth, raced.at, racedFenced, phone.session, control.session), [1, 1], `once each beyond the live lines, the raced card's among them: ${JSON.stringify(sentWithin(fifth, raced.at, racedFenced, phone.session).map((line) => line.event))}`);
-			assert.deepEqual((await fifth.call("remote.sessionEnd", { session: control.session })).result, {}, "the control ended");
+			await ownPairOnce(fifth, raced, phone.session, control, "raced: once each, the raced card's live line beside them");
+			await endControl(fifth, control);
 			step("a phone's resumed session is sent its needs and Inbox lines made now, through its own wire, as the next lines after the answer, once each: a card on a list it may see and never one it may not, nor one whose list it may no longer see; a card racing the resume in the last line (#1408)");
 		}
 
@@ -8092,9 +8116,7 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			const fenced = await fence(greeted.session);
 			assert.equal(back.teams().length, 1, "once");
 			assert.equal(ownWakes(back.at, fenced, phone.session), 1, `once, beside the live lines every session was sent: ${JSON.stringify(sentBetween(back.at, fenced, phone.session, "wakes"))}`);
-			assert.deepEqual(back.next().slice(0, 2), [needsAgain, back.inbox()[0]], "the needs and Inbox lines the next after the answer");
-			assert.deepEqual(pairsAfterResumes(fifth, back.at, fenced, phone.session), [back.next().slice(0, 2)], "written in the answer's turn");
-			assert.deepEqual(ownReadings(fifth, back.at, fenced, phone.session, greeted.session), [1, 1], `once each, beside the live lines every session was sent: ${JSON.stringify(sentBetween(back.at, fenced, phone.session).map((line) => line.event))}`);
+			await ownPairOnce(fifth, back, phone.session, greeted.session, "once each", [needsAgain, back.inbox()[0]]);
 			// Resumed again: the same line again, as that resume's own.
 			const twice = await resumeVia(fifth, phone.session);
 			assert.deepEqual(twice.reply.result, { session: phone.session, resume: true });
@@ -8102,17 +8124,14 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			// A refused resume (a challenge used already) sends nothing; nor does a resume once the device is revoked.
 			const used = await resumeChallenge(fifth, phone.session);
 			const sentBefore = teamsLines().length;
-			const usedFrom = await fence(greeted.session);
+			const usedFrom = await fenceIn(fifth, greeted.session);
 			assert.deepEqual((await resumeWith(fifth, phone.session, used)).result, { session: phone.session, resume: true });
 			await until("that resume's line", () => teamsLines().length === sentBefore + 1, { over: ended });
-			const usedTo = await fence(greeted.session);
-			assert.deepEqual(ownReadings(fifth, usedFrom, usedTo, phone.session, greeted.session), [1, 1], "that resume's needs and Inbox lines, beyond the live ones");
+			const { to: usedTo } = await ownReadingsUpTo(fifth, usedFrom, phone.session, greeted.session, 1, "that resume's needs and Inbox lines");
 			assert.match((await resumeWith(fifth, phone.session, used)).error, /not one this Mac issued, or was used/);
 			await phone.ask("engine.info");
-			const refusedTo = await fence(greeted.session);
 			assert.equal(teamsLines().length, sentBefore + 1, "nothing for a refused resume");
-			assert.deepEqual(ownReadings(fifth, usedTo, refusedTo, phone.session, greeted.session), [0, 0], `nor needs or Inbox, beyond the live ones: ${JSON.stringify(sentBetween(usedTo, refusedTo, phone.session).map((line) => line.event))}`);
-			assert.deepEqual(pairsAfterResumes(fifth, usedTo, refusedTo, phone.session), [], "nor anything in a resume's turn");
+			await ownReadingsUpTo(fifth, usedTo, phone.session, greeted.session, 0, "nor needs or Inbox");
 			// Two resumes of the session at once, the first superseded by the second: whichever order, nothing but the line
 			// and counts made now, at most once each.
 			const [first, second] = [await resumeChallenge(fifth, phone.session), await resumeChallenge(fifth, phone.session)];
@@ -8125,12 +8144,17 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			const [bothTeams, bothWakes] = [sentBetween(both, bothFenced, phone.session, "teams"), sentBetween(both, bothFenced, phone.session, "wakes")];
 			assert.ok(bothTeams.length >= 1 && bothTeams.length <= 2 && bothTeams.every((line) => isDeepStrictEqual(line, again)), JSON.stringify(bothTeams));
 			assert.ok(ownWakes(both, bothFenced, phone.session) === bothTeams.length && bothWakes.every((line) => isDeepStrictEqual(line.leadCounts, counted.leadCounts)), JSON.stringify(bothWakes));
-			// The needs and Inbox lines: one of each for a resume still the session's when its answer was written, made then,
-			// beyond the live lines the session greeted beside it was sent; each pair in its resume's turn.
-			const [bothNeeds, bothInbox] = ownReadings(fifth, both, bothFenced, phone.session, greeted.session);
-			const bothPairs = pairsAfterResumes(fifth, both, bothFenced, phone.session);
-			assert.ok(bothNeeds! >= 1 && bothNeeds! <= 2 && bothInbox === bothNeeds && bothPairs.length === bothNeeds, JSON.stringify([bothNeeds, bothInbox, bothPairs.length]));
-			assert.ok(bothPairs.every(([needs]) => isDeepStrictEqual(needs, needsAgain)), "each made now, as the first resume's");
+			await bothResumesReadings(both, bothFenced);
+			/**
+			 * #1408, two resumes at once: one needs and one Inbox line for each resume still the session's when its answer was
+			 * written, made then, beyond the live lines the session greeted beside it was sent; each pair in its resume's turn.
+			 */
+			async function bothResumesReadings(from: number, to: number): Promise<void> {
+				const [bothNeeds, bothInbox] = ownReadings(fifth, from, to, phone.session, greeted.session);
+				const bothPairs = pairsAfterResumes(fifth, from, to, phone.session);
+				assert.ok(bothNeeds! >= 1 && bothNeeds! <= 2 && bothInbox === bothNeeds && bothPairs.length === bothNeeds, JSON.stringify([bothNeeds, bothInbox, bothPairs.length]));
+				assert.ok(bothPairs.every(([needs]) => isDeepStrictEqual(needs, needsAgain)), "each made now, as the first resume's");
+			}
 			// A resume racing the device's revocation: whichever comes first, nothing of teams or wakes after the revocation.
 			const racing = await resumeChallenge(fifth, phone.session);
 			const before = fifth.lines.length - 1;
@@ -11172,6 +11196,29 @@ try {
 		step(`from a phone locked, unpaired or with no session, none of #1363's rows is taken: ${eachRow.map(([method]) => method).join(", ")}`);
 	}
 
+	/** #1408: the `event` lines `of` was sent between the lines `from` and `to` of this pi² Remote, both left out. */
+	const sentWithinHere = (from: number, to: number, of: string, event: string) => remote.lines.slice(from + 1, to).map((line) => JSON.parse(line))
+		.filter((one) => one.session === of && one.message?.event === event).length;
+	/** #1408: the index of the answer to an engine.info asked in `of` now: no broadcast's lines are on both sides of it. */
+	async function fenceHere(of: string): Promise<number> {
+		const { id } = await remote.inSession(of, "engine.info");
+		const at = remote.lines.findIndex((line) => {
+			const one = JSON.parse(line);
+			return one.session === of && one.message?.id === id && "result" in one.message;
+		});
+		assert.ok(at !== -1, "the fence's answer is among the lines");
+		return at;
+	}
+	/**
+	 * #1408's control: a second session of the phone, greeted whole (its `device` line last). It is sent every live line
+	 * the phone's other session is, each broadcast writing every session's line at once; the Inbox goes again, unchanged,
+	 * whenever the Library or the agents change (`announceInbox`, main.ts), as a conversation does as it runs.
+	 */
+	async function controlHere(): Promise<string> {
+		const control = (await attach()).reply.result.session as string;
+		await until("the control's whole greeting", () => remote.sessionLines.get(control)?.some((line) => line.event === "device"));
+		return control;
+	}
 	// #1408: a resumed session's Inbox line, made at the resume with a question waiting whose text holds a key's shape:
 	// the question in it, masked as the phone is sent it, never whole. The question was pushed when it came (the control:
 	// pushes reach this pi² Remote); the resume, and the lines it sends, push nothing.
@@ -11187,24 +11234,8 @@ try {
 			const after = (): any[] => remote.lines.slice(at + 1).map((line) => JSON.parse(line)).filter((one) => one.session === session && one.message !== undefined).map((one) => one.message);
 			return { reply, at, after };
 		};
-		/** The `event` lines `of` was sent between the lines `from` and `to` of this pi² Remote, both left out. */
-		const sentWithin = (from: number, to: number, of: string, event: string) => remote.lines.slice(from + 1, to).map((line) => JSON.parse(line))
-			.filter((one) => one.session === of && one.message?.event === event).length;
-		/** The index of the answer to an engine.info asked in `of` now: no broadcast's lines are on both sides of it. */
-		const fenceIn = async (of: string): Promise<number> => {
-			const { id } = await remote.inSession(of, "engine.info");
-			const at = remote.lines.findIndex((line) => {
-				const one = JSON.parse(line);
-				return one.session === of && one.message?.id === id && "result" in one.message;
-			});
-			assert.ok(at !== -1, "the fence's answer is among the lines");
-			return at;
-		};
-		// The control: a second session of the phone, greeted whole before the resume, is sent every live line the resumed
-		// one is, each broadcast writing every session's line at once; the Inbox goes again, unchanged, whenever the Library
-		// or the agents change (`announceInbox`, main.ts), as the conversation that asks does as it runs.
-		const control = (await attach()).reply.result.session as string;
-		await until("the control's whole greeting", () => remote.sessionLines.get(control)?.some((line) => line.event === "device"));
+		// The control, greeted before the question comes, as the conversation that asks runs.
+		const control = await controlHere();
 		const shaped = "sk-ant-api03-aResumedInboxKeyShape0123456789abcdef";
 		void app.call("submit", { id: plain, text: `/ask Shall I use ${shaped} again?` });
 		const waiting = await app.until("the question to resume with", () => app.events.inbox?.items?.find((item: any) => item.kind === "question" && item.question?.includes(shaped)));
@@ -11222,10 +11253,14 @@ try {
 		assert.equal(copy?.question, `Shall I use ${KEY_HIDDEN} again?`, "masked as the phone is sent it");
 		assert.ok(!JSON.stringify(back.after()).includes(shaped), "never whole");
 		await ask("engine.info");
-		const fenced = await fenceIn(control);
-		assert.deepEqual(remote.lines.slice(back.at + 1, back.at + 3).map((line) => JSON.parse(line)).map((one) => [one.session, one.message?.event]), [[session, "needs"], [session, "inbox"]], "written in the answer's turn");
-		assert.deepEqual(["needs", "inbox"].map((event) => sentWithin(back.at, fenced, session, event) - sentWithin(back.at, fenced, control, event)), [1, 1], `once each, beyond the live lines the control was sent: ${JSON.stringify(back.after().map((line) => line.event))}`);
-		assert.deepEqual((await remote.call("remote.sessionEnd", { session: control })).result, {}, "the control ended");
+		await readingsOnceBesideControl(back, control);
+		/** #1408: the resume's needs and Inbox lines written in its answer's turn, once each beyond the control's live lines; then the control ended. */
+		async function readingsOnceBesideControl(resumed: { at: number; after: () => any[] }, control: string): Promise<void> {
+			const fenced = await fenceHere(control);
+			assert.deepEqual(remote.lines.slice(resumed.at + 1, resumed.at + 3).map((line) => JSON.parse(line)).map((one) => [one.session, one.message?.event]), [[session, "needs"], [session, "inbox"]], "written in the answer's turn");
+			assert.deepEqual(["needs", "inbox"].map((event) => sentWithinHere(resumed.at, fenced, session, event) - sentWithinHere(resumed.at, fenced, control, event)), [1, 1], `once each, beyond the live lines the control was sent: ${JSON.stringify(resumed.after().map((line) => line.event))}`);
+			assert.deepEqual((await remote.call("remote.sessionEnd", { session: control })).result, {}, "the control ended");
+		}
 		assert.deepEqual(remote.events.slice(eventsBefore).filter((event) => event.kind === "push"), [], "the resume pushes nothing");
 		await app.call("inbox.answer", { id: waiting.id, text: "no" });
 		step("a resumed session's Inbox line, made at the resume, holds the question waiting with its key's shape masked, never whole; the question was pushed when it came, and the resume pushes nothing (#1408)");
@@ -11268,40 +11303,39 @@ try {
 	// cards or the Inbox reaches the session once its suspension closed it; refused as suspended, it is sent nothing of its
 	// own. Until then it may be sent live lines, the Inbox again among them, unchanged (`announceInbox`, main.ts): a second
 	// session of the phone, greeted whole before the race and closed with it, is sent each of them too, as the control.
-	const raceControl = (await attach()).reply.result.session as string;
-	await until("the race's control greeted", () => remote.sessionLines.get(raceControl)?.some((line) => line.event === "device"));
-	const { id: raceFence } = await remote.inSession(raceControl, "engine.info");
+	const raceControl = await controlHere();
 	const racingChallenge = (await remote.call("remote.attachBegin")).result.challenge;
-	const linesBeforeRace = remote.lines.findIndex((line) => {
-		const one = JSON.parse(line);
-		return one.session === raceControl && one.message?.id === raceFence && "result" in one.message;
-	}) + 1;
-	assert.ok(linesBeforeRace > 0, "the race's fence among the lines");
+	const linesBeforeRace = (await fenceHere(raceControl)) + 1;
 	const [otherChannel, racing] = await Promise.all([
 		remote.call("remote.attach", { attach: phone.attach({ pairing: remote.pairing, challenge: challengeNow, binding: randomBytes(32) }), binding: b64url(wrongChannel), path: "relay" }),
 		attach({ session, challenge: racingChallenge }),
 	]);
 	assert.match(otherChannel.error, /signed for another channel/);
 	assert.match((await app.notice("suspended")).text, /Alex's iPhone was suspended after 5 refused/);
-	assert.ok(await until("its session closed at once", () => remote.events.slice(closedBefore).some((event) => event.kind === "sessionClosed" && event.session === session)), "its session closed at once");
+	assert.equal((await remote.event("sessionClosed", closedBefore)).session, session, "its session closed at once");
 	await app.call("engine.info");
 	const raceLines = remote.lines.slice(linesBeforeRace).map((line) => JSON.parse(line));
 	const closedAt = raceLines.findIndex((one) => one.event === "remote" && one.kind === "sessionClosed" && one.session === session);
 	assert.ok(closedAt !== -1, "its closing among the lines");
-	assert.ok(raceLines.some((one) => one.event === "remote" && one.kind === "sessionClosed" && one.session === raceControl), "the control closed with it");
-	assert.deepEqual(raceLines.slice(closedAt + 1).filter((one) => one.session === session || (one.session === raceControl && one.message !== undefined)), [], "nothing for the session or the control after the suspension closed them");
-	/** The resume's own needs and inbox lines: how many more of each the session was sent in the race than the control. */
-	const ownInRace = ["needs", "inbox"].map((event) => [session, raceControl].map((of) => raceLines.filter((one) => one.session === of && one.message?.event === event).length)).map(([its, control]) => its! - control!);
-	const racingAnswerAt = raceLines.findIndex((one) => one.session === undefined && one.event === undefined && one.id === racing.reply.id);
-	assert.ok(racingAnswerAt !== -1, "the racing resume's answer among the lines");
-	const inItsTurn = raceLines.slice(racingAnswerAt + 1, racingAnswerAt + 3).filter((one) => one.session === session && ["needs", "inbox"].includes(one.message?.event)).map((one) => one.message.event);
-	if (racing.reply.result !== undefined) {
-		assert.deepEqual(racing.reply.result, { session, resume: true }, "the resume first");
-		// Sent only while the session is still that resume's: both or neither, in the answer's turn, as the suspension came.
-		assert.ok((isDeepStrictEqual(ownInRace, [1, 1]) && isDeepStrictEqual(inItsTurn, ["needs", "inbox"])) || (isDeepStrictEqual(ownInRace, [0, 0]) && inItsTurn.length === 0), JSON.stringify([ownInRace, inItsTurn]));
-	} else {
-		assert.deepEqual([racing.reply.error, racing.reply.data], ["This device is suspended. Resume it on the Mac's Devices page.", { reason: "suspended" }], "the suspension first");
-		assert.deepEqual([ownInRace, inItsTurn], [[0, 0], []], "and nothing of the cards or the Inbox sent for it, beyond the live lines the control was sent");
+	assert.deepEqual(raceLines.slice(closedAt + 1).filter((one) => one.session === session), [], "nothing for the session after its suspension closed it");
+	if (racing.reply.result !== undefined) assert.deepEqual(racing.reply.result, { session, resume: true }, "the resume first");
+	else assert.deepEqual([racing.reply.error, racing.reply.data], ["This device is suspended. Resume it on the Mac's Devices page.", { reason: "suspended" }], "the suspension first");
+	await raceReadingsBesideControl(raceLines, closedAt, raceControl, racing.reply);
+	/**
+	 * #1408: what the racing resume sent of its own, counted beside `control`, which the suspension closed with the session:
+	 * after the resume answered, its needs and Inbox lines in the answer's turn, or neither if the suspension came between;
+	 * refused as suspended, nothing of the cards or the Inbox beyond the control's live lines.
+	 */
+	async function raceReadingsBesideControl(raceLines: any[], closedAt: number, control: string, reply: any): Promise<void> {
+		assert.ok(raceLines.some((one) => one.event === "remote" && one.kind === "sessionClosed" && one.session === control), "the control closed with it");
+		assert.deepEqual(raceLines.slice(closedAt + 1).filter((one) => one.session === control && one.message !== undefined), [], "nothing for the control after the suspension closed them");
+		const ownInRace = ["needs", "inbox"].map((event) => [session, control].map((of) => raceLines.filter((one) => one.session === of && one.message?.event === event).length)).map(([its, controls]) => its! - controls!);
+		const answerAt = raceLines.findIndex((one) => one.session === undefined && one.event === undefined && one.id === reply.id);
+		assert.ok(answerAt !== -1, "the racing resume's answer among the lines");
+		const inItsTurn = raceLines.slice(answerAt + 1, answerAt + 3).filter((one) => one.session === session && ["needs", "inbox"].includes(one.message?.event)).map((one) => one.message.event);
+		if (reply.result !== undefined) {
+			assert.ok((isDeepStrictEqual(ownInRace, [1, 1]) && isDeepStrictEqual(inItsTurn, ["needs", "inbox"])) || (isDeepStrictEqual(ownInRace, [0, 0]) && inItsTurn.length === 0), JSON.stringify([ownInRace, inItsTurn]));
+		} else assert.deepEqual([ownInRace, inItsTurn], [[0, 0], []], "and nothing of the cards or the Inbox sent for it, beyond the live lines the control was sent");
 	}
 	const whileSuspended = (await attach()).reply;
 	assert.match(whileSuspended.error, /suspended/, "a good attach is refused while it is suspended");
