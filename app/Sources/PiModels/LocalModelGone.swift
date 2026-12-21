@@ -20,6 +20,8 @@ public enum LocalModelGone {
         case agent
         /// A conversation's model, in its model menu.
         case conversation
+        /// A project's orchestrator's model, in the menu in its hub's bar and on its Settings tab, which has no Continue.
+        case orchestrator
         /// A project's side chat's model, in its model menu.
         case sideChat
     }
@@ -49,6 +51,7 @@ public enum LocalModelGone {
         case .chatDefault: ", so a chat that starts on it stops before anything is sent until you choose another model above or in the chat."
         case .agent: ", so this agent stops before anything is sent until you choose another model above."
         case .conversation: ": choose another model here, then press Continue."
+        case .orchestrator: ", so the orchestrator stops before anything is sent until you choose another model in this menu."
         case .sideChat: ", so the side chat answers nothing until you choose another model below, then ask again."
         }
         return held + then + (onPhone ? " " + connectOnTheMac : "")

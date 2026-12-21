@@ -283,7 +283,7 @@ struct OrchestratorModelMenu: View {
 
     private var help: String {
         // Held rather than passed by for another model (#1736).
-        if let ref, LocalModelGone.isGone(ref, in: engine.allModels) { return LocalModelGone.words(ref, .conversation) }
+        if let ref, LocalModelGone.isGone(ref, in: engine.allModels) { return LocalModelGone.words(ref, .orchestrator) }
         return "The orchestrator’s model, for all of \(agent?.name ?? "the orchestrator")’s conversations, from its next message"
     }
 

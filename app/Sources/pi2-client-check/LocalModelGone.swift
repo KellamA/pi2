@@ -30,6 +30,7 @@ func checkLocalModelGone() {
         (.chatDefault, ", so a chat that starts on it stops before anything is sent until you choose another model above or in the chat."),
         (.agent, ", so this agent stops before anything is sent until you choose another model above."),
         (.conversation, ": choose another model here, then press Continue."),
+        (.orchestrator, ", so the orchestrator stops before anything is sent until you choose another model in this menu."),
         (.sideChat, ", so the side chat answers nothing until you choose another model below, then ask again."),
     ]
     for (place, then) in expected {
@@ -43,6 +44,10 @@ func checkLocalModelGone() {
         guard !words.contains("instead"), !words.contains("sign in"), !words.contains("demo") else { fail("local model gone: \(words) names a fallback") }
         // pi² runs no models itself now (#1738): nothing may suggest setting one up again, or that it may come back.
         guard !words.contains("set up"), !words.contains("until it is back"), !words.contains("is back") else { fail("local model gone: \(words) offers a retired way back") }
+    }
+    // Only a conversation has a Continue to press: the orchestrator's menu, in a project's bar, has none.
+    for (place, _) in expected where place != .conversation {
+        guard !LocalModelGone.words(gone, place).contains("Continue") else { fail("local model gone: the words for \(place) name a Continue there is not") }
     }
     // The side chat: held only where the engine tried no other model in its place, and then its help says so, not "sign in".
     let source = { (json: String) -> SideChatModelSource in
