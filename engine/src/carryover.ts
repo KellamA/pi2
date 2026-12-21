@@ -191,8 +191,9 @@ export async function applyProject(tx: Tx, entry: PlannedProject, made: Made, gr
 		}
 		// Documents in a commit are not plain objects: copied through JSON, as every commit here copies them.
 		const copy: AgentProfile = JSON.parse(JSON.stringify(template));
-		// The template's own (variables.ts, #1756): a copy is another agent, given an incarnation of its own as anything of
-		// its variables is first recorded, bound under its own identity, never under its template's.
+		// The template's own (variables.ts, #1756): a copy is another agent, given an incarnation of its own, never its
+		// template's: below, in this commit, when its values are queued (`bindCopySource`), else as anything of its variables
+		// is first recorded.
 		delete copy.incarnation;
 		delete copy.allowEverything;
 		delete copy.readFolders;
@@ -448,10 +449,11 @@ export const carryOver: Feature = (host, engine) => {
 					continue;
 				}
 				try {
-					// Given up for good, not tried again, when the agent of the template's id is not the one the copy was made from
-					// (#1756), or the copy was queued by an engine that did not record which that was: its names stay unset.
+					// Given up for good, not tried again, when the agent of the template's id is not the one the copy was made from,
+					// or the agent of the copy's id is not the copy it was queued for (#1756), or the copy was queued by an engine that
+					// did not record which they were: its names stay unset.
 					if (!(await copyAgentValues(item.templateId, item.copyId, item.names))) {
-						engine.log("carrying over: the variables' values of", item.copyId, "were not copied, since the agent", item.templateId, "could not be shown to be the one it was made from; they are left for the person to set");
+						engine.log("carrying over: the variables' values of", item.copyId, "were not copied, since the agents", item.templateId, "and", item.copyId, "could not be shown to be the ones it was queued from and for; they are left for the person to set");
 					}
 					outcome.set(item.copyId, null);
 				} catch (error) {

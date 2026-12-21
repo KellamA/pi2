@@ -37,6 +37,12 @@ const OwnerDoc = defineDoc<{ agents: Record<string, string>; bound?: Record<stri
 	kind: "pi2.variableOwners", scope: "session", version: 1, initial: () => ({ agents: {} }), checkpointWhen: () => true,
 });
 type StampEntry = { generation: string | null; names: Record<string, { set: boolean; revision: string }> };
+// What carrying over's commit records of a queued copy (`bindCopySource`), private as the rest, for a record as an engine
+// before this kept it, or damaged.
+type CopyEntry = { from: string; owner?: string; revisions?: Record<string, string>; recipient?: string };
+const CopyDoc = defineDoc<{ copies: Record<string, CopyEntry> }>({
+	kind: "pi2.variableCopySources", scope: "session", version: 1, initial: () => ({ copies: {} }), checkpointWhen: () => true,
+});
 
 /** An item as an engine of #1387 stamped it, its generation sealed with its values, and the stamp that proves it. */
 function stamped(values: Record<string, string>, marks: Record<string, boolean>, generation = randomUUID()) {
@@ -122,9 +128,19 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 	const prepare = (names: string[], id = lead) => prepareVariableValues(id, names);
 	const now = (names: string[], id = lead) => variableRevisionsNow(id, names);
 	return { home, restart, refresh, request, read, prepare, now, items, calls, objects, store, logs,
-		/** As carrying over queues a copy of `from`'s values (carryover.ts), in a commit of its own; `unbind`, as an engine before #1756 queued it. */
-		bind: (names: string[], to = copy, from = lead) => commit((tx) => bindCopySource(tx, from, to, names)),
+		/**
+		 * As carrying over queues a copy of `from`'s values (carryover.ts), in a commit of its own, which gives the copy its own
+		 * incarnation; then the engine's profiles follow it, as its watch of the agents does. `unbind`, as an engine before #1756 queued it.
+		 */
+		bind: async (names: string[], to = copy, from = lead) => { await commit((tx) => bindCopySource(tx, from, to, names)); await refresh(); },
 		unbind: (to = copy) => commit((tx) => forgetCopySources(tx, [to])),
+		/** As carrying over's commit that queues a copy, refused after it has bound it: nothing of it is stored. */
+		bindRefused: (names: string[], to = copy, from = lead) => commit(async (tx) => {
+			await bindCopySource(tx, from, to, names);
+			throw new Error("stand-in refused the queue");
+		}),
+		/** Change what is recorded of a queued copy, as an engine before this recorded it, or as damaged. */
+		copySource: (change: (source: CopyEntry) => void, to = copy) => commit(async (tx) => { change((await tx.doc(CopyDoc)).copies[to]!); }),
 		/** The stamp an engine before #1756 kept for `id`, as a database restored or upgraded holds it. */
 		putStamp: (id: string, entry: StampEntry) => commit(async (tx) => { (await tx.doc(StampDoc)).agents[id] = structuredClone(entry); }),
 		/**
@@ -493,7 +509,8 @@ test("the reserved spelling is refused by the handler and a string marker never 
 	await f.bind([markerKey]);
 	await copyAgentValues(lead, copy, [markerKey]);
 	assert.equal(f.items.has(variablesAccount(copy)), false);
-	assert.match((await f.profileBytes(copy))!, /"variables":\[\{"name":"!pi2-variable-generation","set":false\}\]\}$/);
+	// With the private incarnation the queue gave it, which is never sent.
+	assert.match((await f.profileBytes(copy))!, /"variables":\[\{"name":"!pi2-variable-generation","set":false\}\],"incarnation":"[0-9a-f-]{36}"\}$/);
 });
 
 test("copy has its own marker, forget removes it, and MCP writes stay unchanged", async (t) => {
@@ -1090,7 +1107,12 @@ test("a copy cut off after its item is written leaves the source's values, and a
 	assert.equal(f.items.has(cut), false, "deleting the copy removes its own item alone");
 	assert.deepEqual(f.items.get(legacy), proven.item);
 	assert.deepEqual(await agentVariables(1), { [A]: a });
-	await f.setProfile(copy, [{ name: A, set: false }]);
+	// Another agent of the copy's id, as carrying over makes a copy: the queue was the deleted copy's, and went with it.
+	await f.setProfile(copy, [{ name: A, set: false }], null);
+	f.calls.length = 0;
+	assert.equal(await copyAgentValues(lead, copy, [A]), false, "the deleted copy's queue gives the next agent of its id nothing");
+	assert.deepEqual(f.calls, [], "and reads nothing");
+	await f.bind([A]); // Queued for this one, in a commit of its own.
 	const again = await cutOff();
 	assert.notEqual(again, cut);
 	await f.restart();
@@ -1214,6 +1236,135 @@ test("a copy queued by an engine before #1756 takes nothing; its names are set b
 	assert.deepEqual([prepared?.get(A)?.value, prepared?.get(B)?.value], [undefined, replacement]);
 	assert.deepEqual(f.items.get(account), { [A]: a, [B]: b }, "its source's values as they were");
 });
+
+// #1756: the copy's own id is a slug a new agent's name can make too, so the copy can be deleted, and another agent given
+// its id, before the queue copies its values. The commit that queues it gives the copy a private incarnation of its own and
+// binds the queue to it; the copy's delete takes the queue with it. The other agent is as alike the copy as can be: its id,
+// name, time of making and names, with an incarnation of its own or none, as carrying over makes a copy.
+const copyMarks = () => [{ name: A, set: false }, { name: B, set: false }, { name: U, set: false }];
+const copyIncarnation = (f: Awaited<ReturnType<typeof fixture>>) => f.refresh().then(() => agents[copy]!.incarnation);
+/** Nothing of the source written or bound for the agent that holds the copy's id now: its names left for the person. */
+async function copiedNothing(f: Awaited<ReturnType<typeof fixture>>) {
+	await f.refresh();
+	assert.deepEqual(marks(), [false, false, false], "its names left for the person to set");
+	assert.equal(await f.accountOf(copy), undefined, "no item minted for it");
+	assert.equal((await f.bindings())[copy], undefined, "nothing bound to it");
+	assert.ok([...f.items.values()].every((item) => item === f.items.get(account) || (item[A] !== a && item[B] !== b)), "the source's values nowhere but its own item");
+}
+
+for (const how of ["its delete", "a delete that asked no hook"] as const) for (const made of ["an incarnation of its own", "none"] as const) {
+	test(`a queued copy deleted, and its id given to another agent with ${made} (${how}), takes nothing, and reads nothing of its source`, async (t) => {
+		const f = await fixture(t);
+		await f.dup(); await f.refresh();
+		assert.equal(agents[copy]!.incarnation, undefined, "as carrying over makes a copy");
+		await f.bind([A, B]);
+		const queuedFor = await copyIncarnation(f);
+		assert.ok(uuid.test(queuedFor!) && queuedFor !== leadIncarnation, "given a private incarnation of its own as it is queued");
+		assert.ok(!JSON.stringify(agentsEvent()).includes("incarnation"), "never sent");
+		if (how === "its delete") { await f.remove(copy); await f.forget(copy); } else await f.lose(copy);
+		await f.setProfile(copy, copyMarks(), made === "none" ? null : randomUUID(), 2);
+		f.calls.length = 0;
+		assert.equal(await copyAgentValues(lead, copy, [A, B]), false, "nothing taken");
+		assert.equal(await copyAgentValues(lead, copy, [A, B]), false, "final: the same answer again");
+		assert.deepEqual(f.calls, [], "nothing of either agent read, and nothing written");
+		await copiedNothing(f);
+		assert.deepEqual(f.logs, []);
+	});
+}
+
+for (const when of ["waits for its source's gate", "reads its source's values"] as const) for (const meanwhile of ["nothing changes", "the copy is deleted and its id given to another agent"] as const) {
+	test(`a queued copy that ${when} as ${meanwhile} writes only to the copy it was queued for`, async (t) => {
+		const f = await fixture(t);
+		const reading = when === "reads its source's values";
+		// Started on a Keychain that answered nothing, so the source's item is read for the copy, not taken from what is kept.
+		if (reading) {
+			f.store.beforeRead = async () => { throw new Error("stand-in read refused"); };
+			try { await f.restart(); } finally { f.store.beforeRead = async () => {}; }
+		}
+		await f.dup(); await f.refresh();
+		await f.bind([A, B]);
+		const queuedFor = await copyIncarnation(f);
+		const entered = latch(), release = latch();
+		const hold = async () => { f.store.beforeWrite = f.store.beforeRead = async () => {}; entered.resolve(); await release.promise; };
+		let ahead: Promise<string> | undefined, copying: Promise<boolean>;
+		if (reading) {
+			f.store.beforeRead = hold;
+			copying = copyAgentValues(lead, copy, [A, B]);
+			await entered.promise;
+		} else {
+			// A change of the source's own ahead of it on the source's gate, held as it writes.
+			f.store.beforeWrite = hold;
+			ahead = f.request("set", U, replacement);
+			await entered.promise;
+			copying = copyAgentValues(lead, copy, [A, B]);
+			await setImmediate();
+		}
+		try {
+			if (meanwhile !== "nothing changes") {
+				await f.remove(copy); await f.forget(copy);
+				await f.setProfile(copy, copyMarks(), randomUUID(), 2);
+			}
+		} finally { release.resolve(); }
+		if (ahead) assert.equal(await ahead, "{}");
+		if (meanwhile === "nothing changes") {
+			assert.equal(await copying, true);
+			await f.refresh();
+			assert.deepEqual(marks(), [true, true, false]);
+			assert.deepEqual(f.items.get((await f.accountOf(copy))!), { [A]: a, [B]: b });
+			assert.equal(agents[copy]!.incarnation, queuedFor, "the copy it was queued for");
+			assert.equal((await f.bindings())[copy], queuedFor);
+		} else {
+			assert.equal(await copying, false, "nothing taken");
+			await copiedNothing(f);
+		}
+		assert.ok(!JSON.stringify(f.logs).includes(queuedFor!) && !JSON.stringify(agentsEvent()).includes(queuedFor!), "its incarnation never said");
+	});
+}
+
+test("a refused queue binds nothing; a refused delete keeps the queue; a try that fails as it writes is taken again, across a restart, to that copy alone", async (t) => {
+	const f = await fixture(t);
+	await f.dup(); await f.refresh();
+	await assert.rejects(f.bindRefused([A, B]), /refused the queue/);
+	assert.equal(await copyIncarnation(f), undefined, "no incarnation given by a commit refused");
+	f.calls.length = 0;
+	assert.equal(await copyAgentValues(lead, copy, [A, B]), false, "nor anything recorded");
+	assert.deepEqual(f.calls, []);
+	await f.bind([A, B]);
+	const queuedFor = await copyIncarnation(f);
+	assert.ok(uuid.test(queuedFor!));
+	await assert.rejects(f.remove(copy, true), /refused the delete/);
+	assert.equal(await copyIncarnation(f), queuedFor, "a refused delete changes nothing of it");
+	f.store.beforeWrite = async () => { throw new Error("stand-in refused the write"); };
+	try { await assert.rejects(copyAgentValues(lead, copy, [A, B]), /refused the write/); } finally { f.store.beforeWrite = async () => {}; }
+	await f.refresh();
+	assert.deepEqual(marks(), [false, false, false]);
+	await f.restart();
+	assert.equal(await copyAgentValues(lead, copy, [A, B]), true, "the same copy, taken again");
+	await f.refresh();
+	assert.deepEqual(marks(), [true, true, false]);
+	const { [markerKey]: _, ...values } = f.items.get((await f.accountOf(copy))!)!;
+	assert.deepEqual(values, { [A]: a, [B]: b });
+	assert.equal(agents[copy]!.incarnation, queuedFor);
+	assert.equal((await f.bindings())[copy], queuedFor);
+	assert.ok(!JSON.stringify(f.logs).includes(queuedFor!) && !JSON.stringify(agentsEvent()).includes(queuedFor!), "its incarnation never said");
+});
+
+for (const record of ["no recipient, as an engine before this recorded it", "a recipient that is not an incarnation", "another agent's incarnation for its recipient"] as const) {
+	test(`a queued copy recorded with ${record} takes nothing, and reads nothing`, async (t) => {
+		const f = await fixture(t);
+		await f.dup(); await f.refresh();
+		await f.bind([A, B]);
+		await f.copySource((source) => {
+			if (record.startsWith("no recipient")) delete source.recipient;
+			else source.recipient = record.startsWith("a recipient") ? "damaged" : leadIncarnation;
+		});
+		f.calls.length = 0;
+		assert.equal(await copyAgentValues(lead, copy, [A, B]), false);
+		assert.equal(await copyAgentValues(lead, copy, [A, B]), false, "final: the same answer again");
+		assert.deepEqual(f.calls, [], "nothing read or written");
+		await copiedNothing(f);
+	});
+}
 
 // #1756: a change asked for an agent that is deleted, and its id given to another, before or while it is made. The other is
 // made with the same name and at the very same time (its `createdAt` the first's): only its incarnation tells it apart.

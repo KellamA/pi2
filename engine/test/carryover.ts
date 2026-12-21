@@ -83,7 +83,8 @@ const uuid = (value: unknown): value is string => typeof value === "string" && /
 // own does, and test/variables.ts's `bind`. No real Keychain here: the variables feature is given a stand-in that keeps
 // items in memory, and its own requests and deletion set, copy and remove them. The profiles are as engines since #1756
 // make them: the template with an incarnation of its own (agents.save), the copy with none (carrying over, carryover.ts),
-// given its own, and its identity bound to it, only as its values are first recorded. A delete is agents.delete's: the
+// given its own by the commit that queues it, which binds the queue to it, and its identity bound to it as its values are
+// first recorded. A delete is agents.delete's: the
 // feature asked in its commit (`agentDeletingIn`), then once it is stored (`deletingAgent`).
 
 {
@@ -204,7 +205,7 @@ const uuid = (value: unknown): value is string => typeof value === "string" && /
 	assert.equal(await copyAgentValues("forge", "copy", ["TOKEN"]), false, "a copy bound before its source had an identity takes nothing");
 	assert.equal(keychain.reads.length, 0, "and reads nothing");
 	assert.ok(ownItem("copy") === undefined, "nor is given an item");
-	assert.ok(agentsNow().copy.incarnation === undefined && boundOf("copy") === undefined, "nor an incarnation, nor anything bound: nothing is recorded for it yet");
+	assert.ok(uuid(agentsNow().copy.incarnation) && agentsNow().copy.incarnation !== forgeIncarnation && boundOf("copy") === undefined, "its own incarnation, given as it was queued, and nothing bound: nothing is recorded for it yet");
 	// Queued again, bound to the template's own identity; carrying over copies at an engine's start, with nothing read yet:
 	// a new feature on the same documents and items.
 	await queue();
@@ -246,10 +247,10 @@ const uuid = (value: unknown): value is string => typeof value === "string" && /
 	keychain.reads.length = 0;
 	assert.equal(await copyAgentValues("forge", "later", ["TOKEN"]), false, "a copy bound to the deleted Forge takes nothing from the new one");
 	assert.equal(keychain.reads.length, 0, "and reads nothing");
-	assert.ok(ownItem("later") === undefined && agentsNow().later.incarnation === undefined && boundOf("later") === undefined, "nor is given an item, an incarnation or a binding");
+	assert.ok(ownItem("later") === undefined && uuid(agentsNow().later.incarnation) && agentsNow().later.incarnation !== rebornIncarnation && boundOf("later") === undefined, "nor is given an item or a binding, nor the new Forge's incarnation");
 	assert.deepEqual(agentsNow().later.variables, [{ name: "TOKEN", set: false }], "its name left unset, for the person");
 	assert.deepEqual(keychain.items.get(rebornItem), { TOKEN: "the new Forge's own" }, "the new Forge's value as it was");
-	step("a pending copy of an agent's values takes only those its source's profile says it has, from its own item: none left by a deleted agent of the same id, nor a new one's; a copy is made with no incarnation and bound under its own as its values are first recorded");
+	step("a pending copy of an agent's values takes only those its source's profile says it has, from its own item: none left by a deleted agent of the same id, nor a new one's; a copy is made with no incarnation, given its own as it is queued, and bound under it as its values are first recorded");
 }
 
 // ---- Folders: a real repository (pi² makes a worktree of it), a second one, a plain folder, one whose conversations

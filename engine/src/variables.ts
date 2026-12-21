@@ -137,23 +137,36 @@ async function recordedIn(tx: Tx, id: string, stamps = true) {
 	return recorded(agent, await tx.existingDoc(VariableOwners), stamps ? (await tx.existingDoc(VariableRevisions))?.agents : undefined, id);
 }
 
-// What a copy carrying over queued (carryover.ts, `carry.secrets`) must still be copying from when its values are copied
-// (#1756). A template's id is the one its name makes, so the agent a copy was made from can be deleted, and another given
-// its id, before the queue runs. Recorded by the copy's id (a copy's own, never reused) in the commit that queues it: the
-// source's identity, or, for values in an item named by its id that its stamp proves, each name's revision then. Private
-// as the identities are: never sent, logged, reported or put in a profile. A copy queued without one (by an engine
-// before this) takes nothing: its names stay unset, for the person to set.
-type CopySource = { from: string; owner: string } | { from: string; revisions: Record<string, string> };
+// What a copy carrying over queued (carryover.ts, `carry.secrets`) must still be copying from, and to, when its values are
+// copied (#1756). A template's id is the one its name makes, so the agent a copy was made from can be deleted, and another
+// given its id, before the queue runs; and the copy's own id is a slug a new agent's name can make too, so the copy can be
+// deleted and another agent given its id. Recorded by the copy's id in the commit that queues it: the source's identity,
+// or, for values in an item named by its id that its stamp proves, each name's revision then; and `recipient`, the private
+// incarnation the copy is given in that same commit, which no other agent holds. The copy is taken only by the agent that
+// still holds it, checked before anything of the source is read and in every commit that writes for it, and the record
+// goes in the commit that deletes the copy (`agentDeletingIn`). Private as the identities are: never sent, logged,
+// reported or put in a profile but the copy's own incarnation. A copy queued without one, or with a recipient that is
+// missing, damaged or another's (by an engine before this), takes nothing: its names stay unset, for the person to set.
+type CopySource = ({ from: string; owner: string } | { from: string; revisions: Record<string, string> }) & { recipient?: string };
 const CopySources = defineDoc<{ copies: Record<string, CopySource> }>({
 	kind: "pi2.variableCopySources", scope: "session", version: 1, initial: () => ({ copies: {} }), checkpointWhen: () => true,
 });
 
 /**
  * In the commit that queues a copy of `names` from agent `from` to agent `to`: what `copyAgentValues` checks `from` still
- * is when it reads them. Reads no value and no Keychain item. A name the source cannot be shown to have a value for, by
- * its identity or its stamp, is never copied.
+ * is when it reads them, and `to` when it writes them. Reads no value and no Keychain item. A name the source cannot be
+ * shown to have a value for, by its identity or its stamp, is never copied. `to` is given a private incarnation of its own
+ * here, unless it holds one already that no other agent does, and the copy is bound to it: never to an id, a name or a time.
  */
 export async function bindCopySource(tx: Tx, from: string, to: string, names: readonly string[]): Promise<void> {
+	const copies = (await tx.doc(CopySources)).copies;
+	if (Object.hasOwn(copies, to)) delete copies[to];
+	const agents = (await tx.doc(Agents)).agents, recipient = own(agents, to);
+	// No copy to bind, or one of itself: nothing is recorded, so the queue takes nothing.
+	if (recipient === undefined || to === from) return;
+	if (!uuid(recipient.incarnation) || Object.values(agents).some((other) => other.id !== to && other.incarnation === recipient.incarnation)) {
+		recipient.incarnation = randomUUID();
+	}
 	const { agent, owner, stamp } = await recordedIn(tx, from, running?.hasRevisionDocument() === true);
 	let source: CopySource = { from, revisions: {} };
 	if (owner !== undefined) source = { from, owner };
@@ -164,7 +177,7 @@ export async function bindCopySource(tx: Tx, from: string, to: string, names: re
 			return entry?.set === true && uuid(entry.revision) && list.some((each) => each.name === name && each.set) ? [[name, entry.revision]] : [];
 		})) };
 	}
-	(await tx.doc(CopySources)).copies[to] = source;
+	copies[to] = { ...source, recipient: recipient.incarnation! };
 }
 
 /** In the commit that takes queued copies off the list, done or given up: what each was bound to goes with it. */
@@ -368,9 +381,11 @@ let running:
  * value goes into the Keychain before the profile says there is one, as `variables.set` does. Throws when the Keychain
  * cannot be read or written, having copied what it could.
  *
- * Only from the agent the copy was made from (#1756), as `bindCopySource` recorded it when the copy was queued, checked on
- * the source's gate with the read of its values: false, with nothing read or copied, when none was recorded or `from` is
- * not that agent now (deleted, and another given its id). That is final: the copy's names stay unset, for the person.
+ * Only from the agent the copy was made from, and only to the copy it was queued for (#1756), as `bindCopySource` recorded
+ * them when the copy was queued, checked on the source's gate with the read of its values: false, with nothing read or
+ * copied, when none was recorded, or `from` or `to` is not that agent now (deleted, and another given its id), or the copy
+ * is deleted or replaced while the values are read. That is final: the copy's names stay unset, for the person. A try that
+ * fails as it writes keeps the record, and a later one copies to that same copy alone.
  */
 export async function copyAgentValues(from: string, to: string, names: readonly string[]): Promise<boolean> {
 	if (running === undefined) throw new Error("The variables feature is not running");
@@ -942,14 +957,25 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 			return revisions(proven && agent?.incarnation === proven.incarnation ? proven.stamp : undefined, agent && (agent.variables ?? []), names);
 		},
 		copy: async (from, to, names) => {
+			// The copy as it was queued, by the incarnation recorded for it then (#1756): never another agent given its id since.
+			const target: Expected = { incarnation: undefined };
+			let queued = "";
+			const stillQueued = async () => {
+				const bound = own((await engine.harness().snapshot(CopySources, context()))?.copies, to);
+				return queued !== "" && bound !== undefined && JSON.stringify(bound) === queued && sameAgent(to, target, await stored(to));
+			};
 			// Only what the source's profile, as stored now, says has a value: its account may hold values a deleted agent of
 			// the same id left there (its clean-up failed), which are no one's to copy (#1462).
 			// On the source's gate, so that where its values are is read with its profile; and only what it may be given.
 			const source = await gated(from, async () => {
 				await settle(from);
-				// The agent the copy was made from, checked before anything of it is read, on the gate a deletion's clean-up takes.
+				// The agent the copy was made from, and the copy it was queued for, checked before anything of the source is read,
+				// on the gate a deletion's clean-up takes. A record with no recipient, or one that is not an incarnation, is final.
 				const bound = own((await engine.harness().snapshot(CopySources, context()))?.copies, to);
-				if (bound === undefined || bound.from !== from) return undefined;
+				if (bound === undefined || bound.from !== from || !uuid(bound.recipient)) return undefined;
+				target.incarnation = bound.recipient;
+				queued = JSON.stringify(bound);
+				if (!(await stillQueued())) return undefined;
 				// Its identity, profile and stamp as one agent's, read together (#1756).
 				const expected: Expected = { incarnation: (await stored(from))?.incarnation }, now = await mine(from, expected);
 				if (now === undefined) return undefined;
@@ -974,9 +1000,9 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 				}
 				return usable(from, list, expected);
 			});
-			if (source === undefined) return false;
-			// The copy as it is now: its id is never another's, but nothing of it goes to any other agent of the id all the same.
-			const target: Expected = { incarnation: (await stored(to))?.incarnation };
+			// Again once the source is read: the copy deleted meanwhile, its record with it, or another given its id, takes nothing.
+			if (source === undefined || !(await stillQueued())) return false;
+			// Each write is for that agent alone: `changeValue` checks it on the copy's gate and in each of its commits.
 			for (const name of names) {
 				const value = own(source, name);
 				if (value !== undefined) await changeValue(to, name, value, target, true);
@@ -1028,6 +1054,9 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		// be refused, so the proof launch holds is forgotten once the delete is stored (`deletingAgent`), never here.
 		agentDeletingIn: async (tx, agentId) => {
 			await retireIn(tx, agentId, own((await tx.existingDoc(Agents))?.agents, agentId));
+			// A copy queued for it is no one's to take once it is gone: not another agent's given its id after.
+			const copies = (await tx.existingDoc(CopySources))?.copies;
+			if (copies !== undefined && Object.hasOwn(copies, agentId)) delete copies[agentId];
 			return undefined;
 		},
 		// Once the agent is deleted (agents.delete asks it after its commit): the items retired with it are removed. An item
