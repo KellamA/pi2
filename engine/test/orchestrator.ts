@@ -1586,7 +1586,8 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 			delete agents[lead]!.mcpServers;
 			const observed = await identity();
 			assert.deepEqual(observed, expected);
-			assert.deepEqual(exists.splice(0), [id, ...accepted, cid(missingChat)], "reject conflicting placement before probing a worker");
+			assert.deepEqual(exists.splice(0), [id, linked, cid(earlier), ...accepted.slice(1), cid(missingChat)],
+				"reject conflicting placement before probing a worker; prove each parent once, the earlier lead too");
 			assert.deepEqual(runs.splice(0), accepted, "never inspect the receiver or a worker without a conversation row");
 			assert.deepEqual(tasks.splice(0), links, "look up only the exact run's task, not any task of the worker");
 			await tx.appendEntry(id, { kind: resultKind, data: observed! });
@@ -1694,6 +1695,67 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 				assert.deepEqual([exists, runs, tasks], [[], [], []], `${label}: refused before any existence probe`);
 				for (const key of Object.keys(kind) as (keyof Meta)[]) delete receiverMeta[key];
 				await proved(`after ${label}`);
+			}
+
+			{
+				// A parent's metadata names it, but only its table row proves it: a worker parent or a permitted earlier
+				// lead that is missing hides its children, and one written in this commit makes the whole read unknown.
+				// Neither the child's run nor its task is read before its whole chain is proved.
+				const { conversations } = await tx.doc(Library);
+				const pins = (await tx.doc(Teams)).projects[projectId]!;
+				const leadRow = pins.teams[team]!;
+				const linkedMeta = conversations[Number(linked)]!, lookalikeMeta = conversations[Number(lookalike)]!;
+				const without = (...gone: ConversationId[]) =>
+					({ kind: "lead", workers: expected.workers.filter((row) => !gone.map(Number).includes(row.conversation)) });
+				const rest = accepted.slice(3); // After linked, lookalike and wrong, every accepted worker is rootless or the receiver's.
+
+				lookalikeMeta.parent = missingChat;
+				assert.equal(await placement.conversationExists(cid(missingChat)), false);
+				forget();
+				assert.deepEqual(await identity(), without(lookalike), "a worker parent without a table row authorizes no child");
+				assert.deepEqual(exists, [id, linked, cid(earlier), lookalike, cid(missingChat), wrong, ...rest], "the missing parent is asked once");
+				assert.deepEqual(runs, [linked, wrong, ...rest], "no run of a child whose parent is missing");
+				lookalikeMeta.parent = Number(linked);
+
+				const ghost = Number.MAX_SAFE_INTEGER - 2;
+				conversations[ghost] = { ...conversations[earlier]! };
+				leadRow.earlier.push(ghost);
+				linkedMeta.parent = ghost;
+				assert.equal(await placement.conversationExists(cid(ghost)), false);
+				forget();
+				assert.deepEqual(await identity(), without(linked, lookalike, wrong), "an earlier lead without a table row authorizes no descendant");
+				assert.deepEqual(exists, [id, linked, cid(ghost), lookalike, wrong, ...rest, cid(missingChat)]);
+				assert.deepEqual(runs, rest, "no run under a missing earlier lead");
+				leadRow.earlier.pop();
+				delete conversations[ghost];
+				linkedMeta.parent = earlier;
+
+				const staged = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+				assert.equal(await placement.conversationExists(cid(staged)), undefined);
+				conversations[staged] = { ...conversations[earlier]! };
+				leadRow.earlier.push(staged);
+				linkedMeta.parent = staged;
+				forget();
+				assert.equal(await identity(), undefined, "an earlier lead written in this commit is unknown, not an empty or partial list");
+				assert.deepEqual([exists, runs, tasks], [[id, linked, cid(staged)], [], []]);
+				leadRow.earlier.pop();
+				linkedMeta.parent = earlier;
+
+				const stagedMeta: Meta = { ...linkedMeta };
+				delete stagedMeta.parent;
+				conversations[staged] = stagedMeta;
+				pins.conversationTeams![staged] = team;
+				lookalikeMeta.parent = staged;
+				forget();
+				assert.equal(await identity(), undefined, "a worker parent written in this commit is unknown");
+				assert.deepEqual(exists, [id, linked, cid(earlier), lookalike, cid(staged)]);
+				assert.deepEqual(runs, [linked], "the child's run is not read before its parent is proved");
+				lookalikeMeta.parent = Number(linked);
+				delete pins.conversationTeams![staged];
+				delete conversations[staged];
+				forget();
+				assert.deepEqual(await identity(), expected, "restored and unused, the staged conversation changes nothing");
+				forget();
 			}
 
 			replace(tx, { ...task!, abortRequested: true });

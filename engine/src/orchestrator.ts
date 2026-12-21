@@ -977,10 +977,15 @@ async function ordinaryNeedScopeIn(
 		const pin = pins.get(String(chat));
 		return pin === undefined ? !required : pin?.projectId === projectId && pin.teamId === teamId;
 	};
-	// After a placement's table write only its own existence proof may answer; never a Session table read.
+	// After a placement's table write only its own existence proof may answer; never a Session table read. One probe
+	// per conversation and read: a parent shared by several workers is asked once.
+	const existence = new Map<number, boolean | undefined>();
 	const exists = async (chat: number) => {
-		const id = chat as unknown as ConversationId;
-		return placement === undefined ? (await tx.conversation(id))?.id === chat : placement.conversationExists(id);
+		if (!existence.has(chat)) {
+			const id = chat as unknown as ConversationId;
+			existence.set(chat, placement === undefined ? (await tx.conversation(id))?.id === chat : await placement.conversationExists(id));
+		}
+		return existence.get(chat);
 	};
 	const currentLead = (id: string, chat: number) => {
 		if (!teamStateId.test(id) || claims.get(chat) !== id || !pinFits(chat, id, false)) return;
@@ -1137,7 +1142,9 @@ type PlacedWorkerEvidence = {
 };
 
 /** Identity evidence only, deliberately not a TeamWorkingRow[]. A match identifies an admitted generation, not
- * whether it is executing, idle or held. Scope must agree before probing any worker, and a watcher must not probe at all. */
+ * whether it is executing, idle or held. Scope must agree before probing any worker, and a watcher must not probe at all.
+ * A worker's placement evidence covers its parents too, each parent worker and a permitted earlier lead: a parent's
+ * proved table miss hides the child, and a parent's overlapping write makes the whole read unknown. */
 export async function teamWorkingPlacementIdentityIn(
 	tx: Tx, conversationId: number, placement: TeamPlacementEvidence, watcherProofIn: TeamWatcherProofIn,
 ): Promise<{ kind: "watcher" } | { kind: "lead"; workers: PlacedWorkerEvidence[] } | undefined> {
@@ -1165,28 +1172,49 @@ export async function teamWorkingPlacementIdentityIn(
 			const profile = agents[agent];
 			if (profile?.id === agent && profile.projectId === projectId && profile.removedAt === undefined) workers.set(id, agent);
 		}
-		const ownsLineage = (chat: number) => {
-			const seen = new Set([chat]);
+		// The worker first, then each parent up to the receiver: a parent worker or a permitted earlier lead. Metadata
+		// only names the chain; undefined is a chain the documents already rule out, before any probe.
+		const lineageOf = (chat: number) => {
+			const chain = [chat];
 			for (let parent: unknown = metaOf(chat)!.parent; parent !== undefined && parent !== conversationId;) {
-				if (!stateChatId(parent) || seen.has(parent)) return false;
+				if (!stateChatId(parent) || chain.includes(parent)) return;
 				const meta = metaOf(parent);
 				if (earlier.has(parent)) {
-					return meta?.projectId === projectId && meta.parent === undefined && !isPutAway(meta) &&
-						scope.includes(parent, meta, true) && agentOf(parent) === lead;
+					if (meta?.projectId !== projectId || meta.parent !== undefined || isPutAway(meta) ||
+						!scope.includes(parent, meta, true) || agentOf(parent) !== lead) return;
+					chain.push(parent);
+					return chain;
 				}
-				if (!workers.has(parent)) return false;
-				seen.add(parent);
+				if (!workers.has(parent)) return;
+				chain.push(parent);
 				parent = meta!.parent;
+			}
+			return chain;
+		};
+		// One probe per conversation, however many children it parents. The receiver was proved by its standing.
+		const existence = new Map<number, boolean | undefined>([[conversationId, true]]);
+		const exists = async (id: number) => {
+			if (!existence.has(id)) existence.set(id, await placement.conversationExists(id as unknown as ConversationId));
+			return existence.get(id);
+		};
+		// Each table row must be proved, not only the worker's: a missing parent never authorizes its child by its
+		// metadata, and a parent's overlapping write is unknown, never an empty or partial list.
+		const chainExists = async (chain: readonly number[]) => {
+			for (const member of chain) {
+				const found = await exists(member);
+				if (found !== true) return found;
 			}
 			return true;
 		};
 		const evidence: PlacedWorkerEvidence[] = [];
 		for (const [conversation, agent] of workers) {
-			if (!ownsLineage(conversation)) continue;
+			const chain = lineageOf(conversation);
+			if (chain === undefined) continue;
+			const found = await chainExists(chain);
+			if (found === undefined) return; // Do not name an unproved conversation or claim the scan was complete.
+			// No run or task of the worker is read until its whole chain is proved.
+			if (found !== true) continue;
 			const chat = conversation as unknown as ConversationId;
-			const exists = await placement.conversationExists(chat);
-			if (exists === undefined) return; // Do not name an unproved conversation or claim the scan was complete.
-			if (exists !== true) continue;
 			evidence.push({ conversation, agent, evidence: await placedRunIdentityIn(chat, placement) });
 		}
 		return { kind: "lead", workers: evidence };
