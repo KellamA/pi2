@@ -1627,6 +1627,75 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 			assert.deepEqual(await readers.identity(), expected, "the restored lead reads as before");
 			forget();
 
+			// The same receiver against the real classifier alone, no injected answer anywhere. A frozen, pinned or marked
+			// receiver, in its own project or another, and a chat, version or side chat marker, damaged too, are refused by
+			// every placed reader and by the classifier itself. Controls beside each prove the change, not the fixture, refuses.
+			const receiver = Number(id);
+			const site = { projectId, teamId: team, lead, conversationId: receiver };
+			const realEvidence = { conversationExists: proof.conversationExists, watcherProofIn: teamWatcherProofIn };
+			const real = {
+				identity: () => teamWorkingPlacementIdentityIn(tx, receiver, proof, teamWatcherProofIn),
+				reports: () => teamReportsIn(tx, receiver, realEvidence),
+				work: () => teamWorkIn(tx, receiver, realEvidence),
+				handoffs: () => teamHandoffsIn(tx, receiver, undefined, realEvidence),
+				under: () => teamUnderIn(tx, receiver, { watcherProofIn: teamWatcherProofIn }, { conversationExists: proof.conversationExists }),
+			};
+			const proved = async (label: string) => {
+				assert.equal(await teamWatcherProofIn(tx, site), "non-watcher", `${label}: the real classifier proves the lead`);
+				for (const [name, reader] of Object.entries(real)) assert.notEqual(await reader(), undefined, `${name}: ${label} reads the lead`);
+				assert.deepEqual(await real.identity(), expected, `${label}: the exact worker evidence`);
+				forget();
+			};
+			await proved("positive control");
+			const set = (target: object, key: string, value: unknown) => {
+				const row = target as Record<string, unknown>;
+				const had = Object.hasOwn(row, key), was = row[key];
+				row[key] = value;
+				return () => { if (had) row[key] = was; else delete row[key]; };
+			};
+			type Tree = { teams: Record<string, unknown>; conversationTeams?: Record<string, string>; frozenConversations?: Record<string, true> };
+			const trees = (await tx.doc(Teams)).projects as unknown as Record<string, Tree>;
+			const ownTree = trees[projectId]!, foreignTree = trees[foreign]!;
+			const ownSibling = ownTree.teams[otherTeam] as { outsideTextIn?: number[] };
+			const foreignTeam = "t-00000000-0000-0000-0000-0000000000f1";
+			const foreignRow = teamFixture(ids, { id: foreignTeam, projectId: foreign, above: foreign, lead: otherLead, conversation: null, earlier: [] });
+			const controls: [string, () => () => void][] = [
+				["another project's live team, marking nothing here", () => set(foreignTree.teams, foreignTeam, foreignRow)],
+				["another project's empty freeze map", () => set(foreignTree, "frozenConversations", {})],
+				["its own team's pin restated", () => set(ownTree.conversationTeams!, String(receiver), team)],
+			];
+			const refusals: [string, () => () => void][] = [
+				["frozen in its own project", () => set(ownTree, "frozenConversations", { ...ownTree.frozenConversations, [receiver]: true })],
+				["frozen in another project", () => set(foreignTree, "frozenConversations", { [receiver]: true })],
+				["pinned to another team of its project", () => set(ownTree.conversationTeams!, String(receiver), otherTeam)],
+				["pinned in another project", () => set(foreignTree.conversationTeams!, String(receiver), team)],
+				["marked by another team of its project", () => set(ownSibling, "outsideTextIn", [...ownSibling.outsideTextIn ?? [], receiver])],
+				["marked by another project's team", () => set(foreignTree.teams, foreignTeam, { ...foreignRow, outsideTextIn: [receiver] })],
+			];
+			for (const [label, change] of controls) {
+				const undo = change();
+				await proved(label);
+				undo();
+			}
+			for (const [label, change] of refusals) {
+				const undo = change();
+				assert.equal(await teamWatcherProofIn(tx, site), undefined, `the real classifier refuses a receiver ${label}`);
+				for (const [name, reader] of Object.entries(real)) assert.equal(await reader(), undefined, `${name}: a receiver ${label}`);
+				assert.deepEqual([runs, tasks], [[], []], `${label}: no worker probed`);
+				forget();
+				undo();
+				await proved(`after ${label}`);
+			}
+			for (const kind of kinds) {
+				Object.assign(receiverMeta, kind);
+				const label = JSON.stringify(kind);
+				assert.equal(await teamWatcherProofIn(tx, site), undefined, `the real classifier refuses a receiver ${label}`);
+				for (const [name, reader] of Object.entries(real)) assert.equal(await reader(), undefined, `${name}: a receiver ${label}`);
+				assert.deepEqual([exists, runs, tasks], [[], [], []], `${label}: refused before any existence probe`);
+				for (const key of Object.keys(kind) as (keyof Meta)[]) delete receiverMeta[key];
+				await proved(`after ${label}`);
+			}
+
 			replace(tx, { ...task!, abortRequested: true });
 			const overlap = expected.workers.map((row) => row.conversation === Number(linked) || row.conversation === Number(wrong)
 				? { ...row, evidence: "unknown" } : row);
