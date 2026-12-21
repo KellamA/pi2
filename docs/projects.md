@@ -3915,6 +3915,8 @@ The top team reads Pause from `TeamsRow.topPaused` alone (no mark until 21 sends
 
 After the seams, each piece below changes only the files it owns, and two pieces never own one file; a piece whose file another piece's code calls does not change that call's signature.
 
+**The sidebar's host** (28.3). `ProjectsSidebar.swift` keeps the seam's call as it was, `if let teams { TeamsSidebarRows(model:project:teams:) }` with a non-optional `TeamsRow`, and draws the project's own working rows itself. 28's finish changes the host in one narrow way, since only the host can stop drawing a run that moved under a lead: its working rows are one view, `ProjectWorkingRows(model:project:ids:indent:)`, today's rows and menu unchanged, which `TeamsSidebar.swift` draws too; and the host takes their ids from `EngineClient.sidebarPlacement(in:teams:)` (in `TeamsSidebar.swift`), the same `TeamRunPlacement` (PiModels, shared with the phone's 35.6) from which `TeamsSidebarRows` draws its `byTeam` under each lead. The host draws its `atProject`, so every live run is drawn once. With no visible tree (preview off, a release build) `atProject` is every run, as before teams.
+
 | Piece | Wave | To compile (merged first) | To merge: the requests and cards it sends work | Until a part it reads is sent, it shows | Files it owns |
 |---|---|---|---|---|---|
 | 28, finish | 3, finished last | its scaffold; 35's seams; 28's seams | 2b (`teams.setPreview`) | each column or line whose part is absent shows "—" or is left out (Today before 22, the evidence before 22, Its work's team lists before 6) | `TeamsTab.swift`, `TeamsSidebar.swift`, `TeamsPreviewSetting.swift`, `TeamsPaletteEntries.swift`; `Teams28.swift` and its fixture |

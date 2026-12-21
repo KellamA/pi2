@@ -15,6 +15,15 @@ extension EngineClient {
     func teamOverviews(_ project: TeamsRow) -> [TeamOverview] {
         TeamOverview.rows(project, agentName: { agent($0)?.name }, activity: activity, needs: needs)
     }
+
+    /// The one placement of a project's live rows (28.3): `TeamsSidebarRows` draws its `byTeam` under each lead, and
+    /// the projects sidebar its `atProject`. Both read it here, from the same `ProjectLive.runs` the host is given and
+    /// the same `activity`, so a run is drawn once. With no visible tree (preview off, a release build) it is every run
+    /// at the project, as before teams.
+    func sidebarPlacement(in project: String, teams: TeamsRow?) -> TeamsSidebarPlacement {
+        TeamsSidebarPlacement(project: project, teams: teams, runs: projectStore.live(project).runs,
+                              activity: teams == nil ? [] : activity)
+    }
 }
 
 #if PI2_DEVELOPMENT
@@ -46,20 +55,16 @@ private enum TeamsPicture {
 struct TeamsSidebarRows: View {
     let model: AppModel
     let project: String
-    let teams: TeamsRow?
-    let runs: [Int]
+    let teams: TeamsRow
 
     var body: some View {
-        let placement = TeamsSidebarPlacement(project: project, teams: teams, runs: runs,
-                                              activity: teams == nil ? [] : model.engine.activity)
-        if let teams {
-            ForEach(model.engine.teamOverviews(teams)) { row in
-                leadRow(row)
-                ProjectWorkingRows(model: model, project: project, ids: placement.byTeam[row.id, default: []],
-                                   indent: 14 + CGFloat(row.indentLevel) * 12)
-            }
+        // The runs pinned to a team, under its lead; the host draws the rest from the same placement.
+        let placement = model.engine.sidebarPlacement(in: project, teams: teams)
+        ForEach(model.engine.teamOverviews(teams)) { row in
+            leadRow(row)
+            ProjectWorkingRows(model: model, project: project, ids: placement.byTeam[row.id, default: []],
+                               indent: 14 + CGFloat(row.indentLevel) * 12)
         }
-        ProjectWorkingRows(model: model, project: project, ids: placement.atProject)
     }
 
     @ViewBuilder

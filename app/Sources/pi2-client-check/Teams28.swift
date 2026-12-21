@@ -179,6 +179,12 @@ func checkTeams28() async {
            "pins, including the lead's sub-chat and a waiting worker, place each live row once and in order")
     expect(pinned.atProject == [32, 33, 40, 34],
            "unresolved, removed and top-team pins stay at the project in order; the current lead isn't duplicated")
+    // The host draws `atProject` and TeamsSidebarRows draws `byTeam` from one placement, beside the leads' own rows.
+    let leadRuns = (session.teams?.visibleProject("p1")?.currentConversations ?? []).intersection(runIDs)
+    let drawn = pinned.atProject + pinned.byTeam.values.joined()
+    expect(drawn.count == Set(drawn).count && Set(drawn).isDisjoint(with: leadRuns)
+           && Set(drawn).union(leadRuns) == Set(runIDs) && !leadRuns.isEmpty,
+           "host and lead rows together draw every live run once: none lost, none twice")
     expect(placement("flat").byTeam.isEmpty && placement("flat").atProject == runIDs,
            "no visible tree leaves the ordinary rows unchanged")
 

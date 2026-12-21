@@ -250,7 +250,10 @@ private struct ProjectBlock: View {
             let agent = model.hubs.agent(project.id).flatMap { model.sidebarRow(for: $0, in: project.id) }
             let teams = engine.visibleTeams(in: project.id)
             let leads = teams?.currentConversations ?? []
-            TeamsSidebarRows(model: model, project: project.id, teams: teams, runs: live.runs)
+            if let teams { TeamsSidebarRows(model: model, project: project.id, teams: teams) }
+            // The rows a lead's row does not hold: every run with no tree, else what the one placement leaves at the
+            // project (docs/projects.md, 28.3), so that no run is drawn twice or lost.
+            ProjectWorkingRows(model: model, project: project.id, ids: engine.sidebarPlacement(in: project.id, teams: teams).atProject)
             OtherConversations(model: model, project: project, live: live, agent: agent, leads: leads)
         }
     }
