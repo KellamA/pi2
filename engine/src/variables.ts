@@ -436,8 +436,9 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 	 * In a commit that records an identity or a stamp for agent `id`, first: what is recorded of the id becomes this
 	 * profile's. Recorded for another incarnation, or an identity for none, it is set aside in `left`, used by no agent and
 	 * never removed; a stamp recorded for none, of a profile that has never had an incarnation, is the one an engine before
-	 * this kept for it, and stays. A profile with none is given one, as is a copy that carries another agent's. Only for an
-	 * agent that exists now: anything put for one deleted meanwhile would outlive it.
+	 * this kept for it, and stays. A profile with none is given one, as is one that carries another agent's (which no copy
+	 * takes since carrying over leaves its template's out, carryover.ts). Only for an agent that exists now: anything put
+	 * for one deleted meanwhile would outlive it.
 	 */
 	const bindIn = async (tx: Tx, id: string): Promise<void> => {
 		const agents = (await tx.doc(Agents)).agents, agent = own(agents, id);

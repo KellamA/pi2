@@ -769,7 +769,7 @@ test("agents.save gives a template its name's id names an incarnation of its own
 	assert.ok(one.every((agent, at) => uuid.test(agent.incarnation!) && agent.incarnation !== two[at]!.incarnation));
 });
 
-test("a copy that carries another agent's incarnation, as carrying over makes one, is given its own as it first records anything", async (t) => {
+test("a profile that carries another agent's incarnation, which carrying over no longer makes, is given its own as it first records anything", async (t) => {
 	const f = await fixture(t);
 	await f.setProfile(copy, [{ name: A, set: false }], leadIncarnation, 2);
 	await f.bind([A]);
