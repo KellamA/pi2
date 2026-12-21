@@ -313,8 +313,67 @@ function buildAdded(template: Model<Api>, entry: Omit<AddedModel, "addedAt" | "m
 	} as Model<Api>;
 }
 
-/** What a stored model says of the model itself, kept when its template is gone. Nothing here says where requests go. */
-const STORED_OWN = ["reasoning", "thinkingLevelMap", "inputLimits", "promptCache", "samplingParams", "samplingParamsByThinkingLevel"] as const;
+/**
+ * A thinking-level map as saved in `added-models.json`: pi-ai's levels only, each a short wire word or null. A value is
+ * sent as the request's effort, so anything else (an object, a long text) is left out, and the level takes the
+ * provider's default (#1751).
+ */
+function savedThinkingMap(value: unknown): ThinkingLevelMap | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const map: Record<string, string | null> = {};
+	for (const level of THINKING_LEVELS) {
+		const wire = (value as Record<string, unknown>)[level];
+		if (wire === null || (typeof wire === "string" && /^[\w.-]{1,32}$/.test(wire))) map[level] = wire;
+	}
+	return map as ThinkingLevelMap;
+}
+
+type NumberShape = { readonly [key: string]: true | NumberShape };
+const INPUT_LIMITS: NumberShape = { maxRequestBytes: true, images: { maxPerMessage: true, maxPerRequest: true, resize: { maxWidth: true, maxHeight: true, maxBytes: true, jpegQuality: true } } };
+const PROMPT_CACHE: NumberShape = { short: true, long: true };
+
+/** Of a saved object, only the fields `shape` names that are numbers, as nested there; undefined if none is. */
+function savedNumbers(value: unknown, shape: NumberShape): Record<string, unknown> | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const kept: Record<string, unknown> = {};
+	for (const [key, inner] of Object.entries(shape)) {
+		const field = (value as Record<string, unknown>)[key];
+		const one = inner === true ? (typeof field === "number" && Number.isFinite(field) && field >= 0 ? field : undefined) : savedNumbers(field, inner);
+		if (one !== undefined) kept[key] = one;
+	}
+	return Object.keys(kept).length === 0 ? undefined : kept;
+}
+
+/**
+ * An entry of `added-models.json` as addModel or a refresh would have saved it, whatever the file holds now: an old or
+ * restored copy, or one edited by hand. Only the person's choices of name, limits, pictures and thinking levels are read,
+ * each checked as addModel checks it (else the template's), with the provider's reported thinking words; nothing else of
+ * the entry reaches the model or its requests (#1751). Undefined for one whose id is not a model id.
+ */
+function savedChoices(entry: AddedModel, template: Model<Api>): Omit<AddedModel, "addedAt" | "model" | "basedOn"> | undefined {
+	let id: string;
+	try {
+		id = checkModelId(entry.id);
+	} catch {
+		return undefined;
+	}
+	if (id !== entry.id) return undefined;
+	const whole = (value: unknown, otherwise: number) => typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : otherwise;
+	const contextWindow = whole(entry.contextWindow, template.contextWindow);
+	const chosen: unknown[] = Array.isArray(entry.thinkingLevels) ? entry.thinkingLevels : [];
+	const levels = THINKING_LEVELS.filter((level) => chosen.includes(level));
+	const reported = entry.reportedThinking === undefined ? undefined : savedThinkingMap(entry.reportedThinking);
+	return {
+		id,
+		name: typeof entry.name === "string" && entry.name.trim() !== "" ? entry.name : id,
+		contextWindow,
+		maxTokens: Math.min(whole(entry.maxTokens, template.maxTokens), contextWindow),
+		vision: entry.vision === true,
+		thinkingLevels: levels.some((level) => level !== "off") ? levels : [],
+		...(reported === undefined ? {} : { reportedThinking: reported }),
+	};
+}
+
 /** A compat switch for what the model accepts (`supportsStore`, `requiresThinkingAsText`), not where or how it is routed. */
 const MODEL_FEATURE = /^(?:supports|requires)[A-Z]/;
 
@@ -322,14 +381,21 @@ const MODEL_FEATURE = /^(?:supports|requires)[A-Z]/;
  * The template for an added model whose own template the catalog no longer has (#1751). Where its requests go, with which
  * headers, and how they are routed (`baseUrl`, `headers`, compat's routing and header settings, and any field pi² does not
  * know) come from `current`, a model the provider's catalog has now that speaks the same API: `added-models.json` may be an
- * old or restored copy, and its address must not decide where the provider's credential is sent. Only what describes the
- * model itself is kept, compat's yes-or-no feature switches among it.
+ * old or restored copy, and its address must not decide where the provider's credential is sent. So do its sampling
+ * settings: pi-ai merges `samplingParams` into the request's body, where a saved one could name another model or service
+ * tier. Only what describes the model itself is kept, checked as pi-ai reads it: whether it thinks, its thinking words,
+ * its input limits and cache lifetimes, and compat's yes-or-no feature switches.
  */
 function storedOnCurrent(stored: Model<Api>, current: Model<Api>): Model<Api> {
-	const template: Record<string, unknown> = { ...current };
-	for (const key of STORED_OWN) {
-		if (stored[key] === undefined) delete template[key];
-		else template[key] = stored[key];
+	const template: Record<string, unknown> = { ...current, reasoning: stored.reasoning === true };
+	const own = {
+		thinkingLevelMap: savedThinkingMap(stored.thinkingLevelMap),
+		inputLimits: savedNumbers(stored.inputLimits, INPUT_LIMITS),
+		promptCache: savedNumbers(stored.promptCache, PROMPT_CACHE),
+	};
+	for (const [key, value] of Object.entries(own)) {
+		if (value === undefined) delete template[key];
+		else template[key] = value;
 	}
 	const entries = (compat: unknown) => typeof compat === "object" && compat !== null ? Object.entries(compat) : [];
 	const compat = Object.fromEntries([
@@ -823,8 +889,11 @@ export class Providers {
 	readonly #catalogs = new Map<string, Provider>();
 	readonly #addedPath: string;
 	#added: Record<string, AddedModel[]>;
-	/** The added models as built, by provider: the same objects each time, until they change. */
-	#built = new Map<string, Model<Api>[]>();
+	/**
+	 * The added models as built, by provider, with the catalog's models they were built from: the same objects each time,
+	 * until they or the catalog change (a refreshed catalog has new objects, and may move or drop a template).
+	 */
+	#built = new Map<string, { from: readonly Model<Api>[]; models: Model<Api>[] }>();
 	/** Catalog corrections last only until the library replaces that model, or the engine restarts. */
 	#learned = new WeakMap<Model<Api>, ThinkingLevelMap>();
 	/** What each provider said of its models when last asked, by id: for adding one of them. */
@@ -913,26 +982,26 @@ export class Providers {
 	// ---- Models added by hand to built-in providers
 
 	#builtModels(providerId: string): Model<Api>[] {
-		let built = this.#built.get(providerId);
-		if (built === undefined) {
-			const catalog = this.#catalogs.get(providerId);
-			const models = catalog?.getModels() ?? [];
-			built = [];
-			for (const entry of this.#added[providerId] ?? []) {
-				// From the catalog's model as it is now, so a library update's fixes reach it. If it is gone, from the stored one,
-				// on the address of a model of the catalog that speaks its API; with none, it is not offered, and stays stored.
-				let template = models.find((model) => model.id === entry.basedOn);
-				if (template === undefined) {
-					const stored = entry.model as Partial<Model<Api>> | undefined;
-					const api = typeof stored === "object" && stored !== null && typeof stored.api === "string" ? stored.api : undefined;
-					const current = api === undefined ? undefined : nearestModel(String(entry.basedOn), models.filter((model) => model.api === api))?.model;
-					if (current === undefined) continue;
-					template = storedOnCurrent(stored as Model<Api>, current);
-				}
-				built.push(buildAdded(template, entry, providerId));
+		const models = this.#catalogs.get(providerId)?.getModels() ?? [];
+		const cached = this.#built.get(providerId);
+		if (cached !== undefined && cached.from.length === models.length && cached.from.every((model, index) => model === models[index])) return cached.models;
+		const built: Model<Api>[] = [];
+		for (const entry of this.#added[providerId] ?? []) {
+			if (typeof entry !== "object" || entry === null) continue;
+			// From the catalog's model as it is now, so a library update's fixes reach it. If it is gone, from the stored one,
+			// on the address of a model of the catalog that speaks its API; with none, it is not offered, and stays stored.
+			let template = models.find((model) => model.id === entry.basedOn);
+			if (template === undefined) {
+				const stored = entry.model as Partial<Model<Api>> | undefined;
+				const api = typeof stored === "object" && stored !== null && typeof stored.api === "string" ? stored.api : undefined;
+				const current = api === undefined ? undefined : nearestModel(String(entry.basedOn), models.filter((model) => model.api === api))?.model;
+				if (current === undefined) continue;
+				template = storedOnCurrent(stored as Model<Api>, current);
 			}
-			this.#built.set(providerId, built);
+			const choices = savedChoices(entry, template);
+			if (choices !== undefined) built.push(buildAdded(template, choices, providerId));
 		}
+		this.#built.set(providerId, { from: models, models: built });
 		return built;
 	}
 
@@ -1434,7 +1503,8 @@ export class Providers {
 	}
 
 	reportedThinking(model: Model<Api>): ThinkingLevelMap | undefined {
-		return this.#learned.get(model) ?? this.#addedEntry(model.provider, model.id)?.reportedThinking;
+		const saved = this.#addedEntry(model.provider, model.id)?.reportedThinking;
+		return this.#learned.get(model) ?? (saved === undefined ? undefined : savedThinkingMap(saved));
 	}
 
 	removeModel(providerId: string, id: string): void {

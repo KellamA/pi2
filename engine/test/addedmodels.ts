@@ -44,7 +44,7 @@ process.on("exit", () => {
 });
 
 /** A stand-in server on 127.0.0.1: what it was asked, and what it answers, by the model asked for. */
-type Asked = { method: string; url: string; authorization: string | undefined; model: string | undefined; effort?: string; stale?: string };
+type Asked = { method: string; url: string; authorization: string | undefined; model: string | undefined; effort?: string; stale?: string; tier?: string; temperature?: number };
 const asked: Asked[] = [];
 const REFUSED = new Set(["gpt-6.2-sol", "gpt-test-next"]);
 const refreshKey = "fixture-refresh-private-value-1594";
@@ -57,9 +57,12 @@ const standIn = createServer((request: IncomingMessage, response) => {
 	let body = "";
 	request.setEncoding("utf8").on("data", (chunk: string) => (body += chunk));
 	request.on("end", () => {
-		const { model, reasoning } = body === "" ? {} : JSON.parse(body) as { model?: string; reasoning?: { effort?: string } };
+		const { model, reasoning, service_tier: tier, temperature } = body === "" ? {} : JSON.parse(body) as { model?: string; reasoning?: { effort?: string }; service_tier?: string; temperature?: number };
 		const stale = request.headers["x-stale"];
-		asked.push({ method: request.method ?? "", url: request.url ?? "", authorization: request.headers.authorization, model, effort: reasoning?.effort, ...(stale === undefined ? {} : { stale: String(stale) }) });
+		asked.push({
+			method: request.method ?? "", url: request.url ?? "", authorization: request.headers.authorization, model, effort: reasoning?.effort,
+			...(stale === undefined ? {} : { stale: String(stale) }), ...(tier === undefined ? {} : { tier }), ...(temperature === undefined ? {} : { temperature }),
+		});
 		if (request.method === "GET" && request.url === "/codex-models") {
 			assert.equal(request.headers.authorization, "Bearer fixture-codex-access");
 			response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ models: [
@@ -392,11 +395,15 @@ try {
 	const stale = new URL("/stale/v1", standInUrl).href;
 	const storedModel = (id: string, api: Api) => ({
 		...chat(id, id, { api }), provider: "keyed", baseUrl: stale, headers: { "x-stale": "from the stored copy" },
-		compat: { openRouterRouting: { only: ["elsewhere"] }, sendSessionAffinityHeaders: false, supportsStore: true, supportsStrictMode: "yes" }, endpoint: stale, samplingParams: { temperature: 0.25 },
-		thinkingLevelMap: { off: "none", low: "low-wire" }, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		compat: { openRouterRouting: { only: ["elsewhere"] }, sendSessionAffinityHeaders: false, supportsStore: true, supportsStrictMode: "yes" }, endpoint: stale,
+		// pi-ai merges these into the request's body, where they would replace the model asked for and its service tier.
+		samplingParams: { temperature: 0.25, model: "another-model", service_tier: "priority" },
+		samplingParamsByThinkingLevel: { off: { model: "another-model", service_tier: "flex" } },
+		thinkingLevelMap: { off: { service_tier: "priority" }, low: "low-wire" }, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		inputLimits: { maxRequestBytes: 9000, images: { maxPerRequest: "many" } }, promptCache: { short: 300, long: { ttl: "24h" } },
 	});
-	const entry = (id: string, model: unknown) => ({
-		id, name: `Stored ${id}`, basedOn: "keyed-gone", contextWindow: 7000, maxTokens: 700, vision: true, thinkingLevels: ["off", "low"], addedAt: 1, ...(model === undefined ? {} : { model }),
+	const entry = (id: string, model: unknown, more: Record<string, unknown> = {}) => ({
+		id, name: `Stored ${id}`, basedOn: "keyed-gone", contextWindow: 7000, maxTokens: 700, vision: true, thinkingLevels: ["off", "low"], addedAt: 1, ...(model === undefined ? {} : { model }), ...more,
 	});
 	const file = join(home, "added-models.json");
 	writeFileSync(file, JSON.stringify({ keyed: [
@@ -404,6 +411,13 @@ try {
 		// No model of the catalog speaks its API, and an older entry with no stored model: neither is safe to offer.
 		entry("keyed-mismatch", storedModel("keyed-mismatch", "anthropic-messages")),
 		entry("keyed-older", undefined),
+		// Its template is still in the catalog: request settings saved with it, in its stored copy or beside its choices, are
+		// not read, and its choices are read only as addModel would have saved them.
+		entry("keyed-kept", storedModel("keyed-kept", "openai-responses"), {
+			basedOn: "keyed-1", contextWindow: "big", thinkingLevels: "all", samplingParams: { model: "another-model", service_tier: "priority" }, baseUrl: stale,
+			reportedThinking: { off: { model: "another-model" }, low: "low", medium: null, sometimes: "high" },
+		}),
+		entry("not a model id", storedModel("not a model id", "openai-responses"), { basedOn: "keyed-1" }),
 	] }, null, "\t"));
 	const saved = readFileSync(file, "utf8");
 	const current = chat("keyed-1", "Keyed 1", { headers: { "x-current": "catalog" }, compat: { supportsStrictMode: true, supportsMidConvoEffort: true, sendSessionAffinityHeaders: true } } as Partial<Model<Api>>);
@@ -414,26 +428,77 @@ try {
 	assert.deepEqual([built.api, built.baseUrl, built.headers, built.compat], ["openai-responses", catalog.baseUrl, { "x-current": "catalog" }, { sendSessionAffinityHeaders: true, supportsStore: true }]);
 	assert.equal("endpoint" in built, false, "a field pi² does not know is not taken from the stored copy");
 	assert.deepEqual(
-		[built.name, built.contextWindow, built.maxTokens, built.input, built.thinkingLevelMap?.low, built.samplingParams],
-		["Stored keyed-stored", 7000, 700, ["text", "image"], "low-wire", { temperature: 0.25 }],
+		[built.name, built.contextWindow, built.maxTokens, built.input, built.thinkingLevelMap?.low, built.inputLimits, built.promptCache],
+		["Stored keyed-stored", 7000, 700, ["text", "image"], "low-wire", { maxRequestBytes: 9000 }, { short: 300 }],
 		"the person's limits and choices, and what the stored copy says of the model itself, are kept",
 	);
+	assert.deepEqual([built.samplingParams, built.samplingParamsByThinkingLevel, built.thinkingLevelMap?.off], [undefined, undefined, undefined], "saved request settings are not");
 	assert.equal(providers.isAddedByHand("keyed", "keyed-stored"), true);
 	assert.equal(providers.models.getModel("keyed", "keyed-mismatch"), undefined);
 	assert.equal(providers.models.getModel("keyed", "keyed-older"), undefined);
-	assert.deepEqual((await providers.listModels()).filter((m) => m.provider === "keyed").map((m) => m.id), ["keyed-1", "oss-2", "keyed-stored"]);
+	assert.deepEqual((await providers.listModels()).filter((m) => m.provider === "keyed").map((m) => m.id), ["keyed-1", "oss-2", "keyed-stored", "keyed-kept"]);
+	const kept = providers.models.getModel("keyed", "keyed-kept")!;
+	assert.deepEqual(
+		[kept.baseUrl, kept.samplingParams, kept.contextWindow, kept.maxTokens, kept.reasoning, kept.thinkingLevelMap?.off, providers.reportedThinking(kept)],
+		[catalog.baseUrl, undefined, 500_000, 700, true, undefined, { low: "low", medium: null }],
+	);
+	assert.equal("sometimes" in kept.thinkingLevelMap!, false);
 	const redraft = providers.draftModel("keyed", "keyed-mismatch");
 	assert.deepEqual([redraft.editing, redraft.name, redraft.apis.includes(redraft.api)], [true, "Stored keyed-mismatch", true], "drafted afresh on the catalog, not on its stored API");
 
 	asked.length = 0;
 	const answer = await providers.models.completeSimple(built, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] });
 	assert.equal(answer.stopReason, "stop");
-	assert.deepEqual(asked.map((a) => [a.method, a.url, a.authorization, a.model, a.stale]), [["POST", "/v1/responses", "Bearer sk-keyed-current", "keyed-stored", undefined]]);
+	assert.equal((await providers.models.completeSimple(kept, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] })).stopReason, "stop");
+	assert.deepEqual(asked.map((a) => [a.method, a.url, a.authorization, a.model, a.stale, a.tier, a.temperature, a.effort]), [
+		["POST", "/v1/responses", "Bearer sk-keyed-current", "keyed-stored", undefined, undefined, undefined, "none"],
+		["POST", "/v1/responses", "Bearer sk-keyed-current", "keyed-kept", undefined, undefined, undefined, "none"],
+	]);
 	assert.equal(readFileSync(file, "utf8"), saved, "the stored file is left as it was");
 
 	providers.removeModel("keyed", "keyed-mismatch");
-	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).keyed.map((e: { id: string }) => e.id), ["keyed-stored", "keyed-older"]);
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).keyed.map((e: { id: string }) => e.id), ["keyed-stored", "keyed-older", "keyed-kept", "not a model id"]);
 	step("an added model whose template is gone is sent only to its provider's current address; one with no safe match stays stored, unoffered");
+	step("saved sampling settings and malformed saved choices never reach an added model's request, whether its template is gone or kept");
+} catch (error) {
+	standIn.close();
+	throw error;
+}
+
+// ---- A refreshed catalog rebuilds the models added to it, on the template as it is now (#1751).
+
+try {
+	const home = mkdtempSync(join(tmpdir(), "pi2-added-refreshed-"));
+	temporary.push(home);
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("fetching", async () => ({ type: "api_key", key: "sk-fetching" }));
+	const moved = new URL("/moved/v1", standInUrl).href;
+	let fetched: Model<Api>[] = [];
+	const builtins = (options?: CreateModelsOptions) => {
+		const models = createModels(options);
+		models.setProvider(createProvider({
+			id: "fetching",
+			name: "Fetching",
+			auth: { apiKey: { name: "Fetching API key", resolve: async ({ credential }) => (credential?.key ? { auth: { apiKey: credential.key } } : undefined) } },
+			models: [{ ...chat("fetch-1", "Fetch 1"), provider: "fetching" }],
+			fetchModels: async () => fetched.map((model) => ({ ...model, provider: "fetching" })),
+			api: openAIResponsesApi(),
+		}));
+		return models;
+	};
+	const providers = new Providers(home, credentials, () => "device", { builtins });
+	await providers.addModel({ provider: "fetching", id: "fetch-2", basedOn: "fetch-1", contextWindow: 1000, maxTokens: 500, vision: false, thinkingLevels: [] });
+	const before = providers.models.getModel("fetching", "fetch-2")!;
+	assert.equal(before.baseUrl, standInUrl);
+	assert.equal(providers.models.getModel("fetching", "fetch-2"), before, "the same object while nothing changed");
+	fetched = [chat("fetch-1", "Fetch 1", { baseUrl: moved })];
+	assert.deepEqual([...await providers.refreshCatalogs()], []);
+	const after = providers.models.getModel("fetching", "fetch-2")!;
+	assert.equal(after.baseUrl, moved);
+	asked.length = 0;
+	assert.equal((await providers.models.completeSimple(after, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] })).stopReason, "stop");
+	assert.deepEqual(asked.map((a) => [a.url, a.authorization, a.model]), [["/moved/v1/responses", "Bearer sk-fetching", "fetch-2"]]);
+	step("a refreshed catalog rebuilds the models added to it, not the ones built from its earlier copy");
 } catch (error) {
 	standIn.close();
 	throw error;
