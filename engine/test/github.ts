@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { inspect } from "node:util";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineTask, Harness, ToolTask, type Tx } from "@earendil-works/pi-durable";
@@ -276,8 +277,65 @@ const offline = async (edit: (harness: Harness) => Promise<void>) => {
 	client = await Client.connect(engine, home);
 };
 
+/** An error's first line, or a thrown value that is not an error, said. */
+const firstLine = (error: unknown) => (error instanceof Error ? error.message : String(error)).split("\n")[0];
+/**
+ * Runs `cleanup` after the test's body, which threw `failure.error` or, with no `failure`, passed; then throws what
+ * failed. A cleanup that failed after the body had failed used to be thrown in its place, hiding the body's error and its
+ * stack (#1726): then both are thrown together, the body's first, each the object that was thrown, with its own stack. A
+ * failure of only one of them is thrown as it was, the very object, and nothing is thrown when neither failed.
+ */
+async function settle(failure: { error: unknown } | undefined, cleanup: () => Promise<void>): Promise<void> {
+	try {
+		await cleanup();
+	} catch (cleanupError) {
+		if (failure === undefined) throw cleanupError;
+		throw new AggregateError([failure.error, cleanupError], `The test failed (${firstLine(failure.error)}), and then its cleanup failed too (${firstLine(cleanupError)}). Both errors follow, the test's first (#1726).`);
+	}
+	if (failure !== undefined) throw failure.error;
+}
+
 let passed = false;
+/** What the test's body threw, kept for `settle`, so that a cleanup failing after it cannot hide it (#1726). */
+let failure: { error: unknown } | undefined;
 try {
+	// ---- The test's body failing, its cleanup failing, both or neither (#1726): each failure is thrown, and with its stack,
+	// never one in place of the other. Neither starts anything or waits for anything.
+	{
+		const body = new Error("the body's check\nwith a second line"), cleanup = new Error("the cleanup's wait");
+		const stacks = [body.stack!, cleanup.stack!];
+		let cleanups = 0;
+		const fine = async () => { cleanups++; };
+		const fails = async () => { cleanups++; throw cleanup; };
+		const thrown = async (run: Promise<void>) => {
+			try {
+				await run;
+			} catch (error) {
+				return { error };
+			}
+			return undefined;
+		};
+		assert.equal(await thrown(settle(undefined, fine)), undefined, "neither failed: nothing thrown");
+		assert.equal((await thrown(settle({ error: body }, fine)))?.error, body, "the body alone failed: its own error");
+		assert.equal((await thrown(settle(undefined, fails)))?.error, cleanup, "the cleanup alone failed: its own error");
+		const both = (await thrown(settle({ error: body }, fails)))?.error;
+		assert.ok(both instanceof AggregateError, "both failed: both thrown");
+		assert.equal(both.errors.length, 2);
+		assert.equal(both.errors[0], body, "the body's error first");
+		assert.equal(both.errors[1], cleanup, "then the cleanup's");
+		assert.equal(both.message, "The test failed (the body's check), and then its cleanup failed too (the cleanup's wait). Both errors follow, the test's first (#1726).");
+		assert.deepEqual([body.stack, cleanup.stack], stacks, "each stack as it was");
+		// As Node shows a failure that ends the test: every line of both stacks, the body's before the cleanup's.
+		const shown = inspect(both);
+		for (const stack of stacks) for (const line of stack.split("\n")) assert.ok(shown.includes(line.trim()), `shown: ${line}`);
+		assert.ok(shown.indexOf("Error: the body's check") < shown.indexOf("Error: the cleanup's wait"), shown);
+		const plain = (await thrown(settle({ error: "not an error" }, fails)))?.error;
+		assert.ok(plain instanceof AggregateError);
+		assert.deepEqual([plain.errors[0], plain.errors[1] === cleanup], ["not an error", true], "a thrown value that is no error is kept too");
+		assert.equal(cleanups, 5, "the cleanup ran each time");
+	}
+	step("a cleanup that fails after the test failed hides neither failure, each kept whole with its stack; one failure alone is thrown as it was, and none when neither failed (#1726)");
+
 	// ---- A run of the stand-in ends by a file of its own, never by a process id (#1701): a stand-in of its own, run by
 	// this test as the engine runs gh, through its own child handles, which are never signalled.
 	{
@@ -8958,18 +9016,22 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		else process.env.PI2_GH = previousGh;
 	}
 	passed = true;
+} catch (error) {
+	failure = { error };
 } finally {
-	client.close();
-	await stop(engine);
-	// A `gh` the engine started a moment before it stopped outlives it, as the real one would, and writes its line to
-	// the stand-in's log as it ends: into the folder the exit removes, which failed once in CI with "directory not empty"
-	// (#707). So the test ends once every run has said it ended, by its own file: a process id may be another process's
-	// by then, and a wait on one once never ended (#1694, #1701). A run still held ends where it is; in a test that
-	// passed none should be, and one that was fails it.
-	writeFileSync(join(runs, "closing"), "");
-	const unfinished = () => [...runsIn(runs)].filter(([, how]) => how === undefined).map(([name]) => name);
-	await until("every gh the engines started to have ended", () => unfinished().length === 0).catch((error: Error) => {
-		throw new Error(`${error.message} (still running: ${unfinished().join(", ")})`);
+	await settle(failure, async () => {
+		client.close();
+		await stop(engine);
+		// A `gh` the engine started a moment before it stopped outlives it, as the real one would, and writes its line to
+		// the stand-in's log as it ends: into the folder the exit removes, which failed once in CI with "directory not empty"
+		// (#707). So the test ends once every run has said it ended, by its own file: a process id may be another process's
+		// by then, and a wait on one once never ended (#1694, #1701). A run still held ends where it is; in a test that
+		// passed none should be, and one that was fails it.
+		writeFileSync(join(runs, "closing"), "");
+		const unfinished = () => [...runsIn(runs)].filter(([, how]) => how === undefined).map(([name]) => name);
+		await until("every gh the engines started to have ended", () => unfinished().length === 0).catch((error: Error) => {
+			throw new Error(`${error.message} (still running: ${unfinished().join(", ")})`);
+		});
+		if (passed) assert.deepEqual([...runsIn(runs)].filter(([, how]) => how === "closing").map(([name]) => name), [], "runs of gh still held when the test ended");
 	});
-	if (passed) assert.deepEqual([...runsIn(runs)].filter(([, how]) => how === "closing").map(([name]) => name), [], "runs of gh still held when the test ended");
 }
