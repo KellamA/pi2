@@ -309,7 +309,14 @@ struct SettingsTests {
         #expect(SettingsAgentDefault.heldWords(SettingsAgentDefault(model: nil, using: ModelRef(provider: "demo", modelId: "demo-1")), source) == nil)
         // The model for new chats.
         let chat = SettingsChat(defaultModel: held)
-        #expect(chat.heldWords(models)?.contains("so a chat that starts on it stops before anything is sent until you choose another model above or in the chat.") == true)
+        let chatWords = """
+            qwen3-8b was run on your Mac by an earlier pi², and pi² runs no models itself now. \
+            With pi² up to date on your Mac, a chat that starts on it stops before anything is sent, \
+            and no other model is used in its place; an older pi² there may use another model. \
+            Update pi² on your Mac before relying on this, and choose a model your Mac offers before you send anything: \
+            choose it above or in the chat. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers.
+            """
+        #expect(chat.heldWords(models) == chatWords)
         #expect(SettingsChat(defaultModel: ModelRef(provider: "demo", modelId: "demo-1")).heldWords(models) == nil)
         #expect(SettingsChat().heldWords(models) == nil)
     }
