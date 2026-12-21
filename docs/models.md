@@ -15,8 +15,6 @@ Everything here is in **Settings › Providers**, in three sections:
 
 Keys and sign-ins are kept in the macOS Keychain, never in pi²'s files. A new installation's welcome offers the common sign-ins, and an Ollama or LM Studio server it finds running on this Mac, so you can connect one before anything else.
 
-<p align="center"><img src="images/providers.png" alt="Settings › Providers: a local endpoint, the section for models on this Mac, and two saved API keys" width="400"></p>
-
 Each agent can use a different model, and so can each chat.
 
 ## A server you run
@@ -38,11 +36,13 @@ In **Settings › Providers**, under **Hosted and local endpoints**, choose **Ad
 
 ### What pi² needs to know about each model
 
-A server seldom says how its models should be used, so for each model you tick, you tell pi²:
+A server seldom says how its models should be used, so each model you tick has a section of its own in the sheet, named after it, where you tell pi²:
 
-- **Its context size, in tokens**: how much the model can read at once as your server runs it, which may be less than the model's own maximum (many servers set it when they load a model). pi² goes by it to decide when to summarise a long conversation ([compaction.md](compaction.md)). Too large, and the server refuses or cuts off long conversations; too small, and pi² summarises sooner than it needs to. It is optional: left out, pi² assumes a size of its own.
-- **Whether it can see pictures**: pictures you attach and screenshots from computer use are sent only to the models marked so. A model marked that cannot see them answers with an error or ignores them.
-- **Whether it reasons**: a model marked so is offered thinking levels in the conversation's menu, and pi² asks for the level chosen in the form the API style takes. Leave it off for a model that does not think before answering.
+- **Context window, in tokens**: how much the model can read at once as your server runs it, which may be less than the model's own maximum (many servers set it when they load a model). pi² goes by it to decide when to summarise a long conversation ([compaction.md](compaction.md)). Too large, and the server refuses or cuts off long conversations; too small, and pi² summarises sooner than it needs to. It is optional: left blank, it shows **Default**. Anything but a whole number of tokens is refused, and the sheet says why.
+- **Can see pictures**: pictures you attach and screenshots from computer use are sent only to the models with this on, such as LLaVA, Llama Vision or Qwen-VL.
+- **Thinks before answering**: only the models with this on, such as Qwen3 or DeepSeek-R1, offer thinking levels in the conversation's menu, and pi² asks for the level chosen in the form the API style takes.
+
+A model with none of these set, by you or by the server when the lists were refreshed, takes a context window of 128,000 tokens, no pictures and no thinking. pi² cannot ask the server about pictures or thinking: a model with either turned on that cannot do it answers with an error or ignores it. What you set here stays as you set it when the model lists are refreshed ([below](#refreshing-the-lists)).
 
 ### On this Mac, or hosted
 

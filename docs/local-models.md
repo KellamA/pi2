@@ -6,14 +6,14 @@ Earlier versions of pi² could download the Strata engine and a model, prepare t
 ## What changes
 
 - **No models are downloaded, prepared, started or stopped by pi².** The **On this Mac** section is gone from Settings › Providers, and Activity and the menu bar no longer list models running on this Mac. A server you run is started and stopped by you, with its own app or commands.
-- **Nothing is switched for you.** A conversation, agent, side chat or default that was set to a model on this Mac keeps that setting. pi² does not quietly send its next message to another model: the message is not answered, and you are told to choose another model. Everything said before stays in the conversation.
+- **A model on this Mac is no longer offered.** A conversation, agent, side chat or default that was set to one needs another model, and the choice of which is yours ([below](#choosing-a-replacement)). Everything said before stays in the conversation.
 - **What was downloaded stays where it was** ([below](#what-was-downloaded)).
 
 ## Choosing a replacement
 
 1. **Run a model server.** Ollama, LM Studio, llama.cpp and vLLM are common choices on a Mac; Strata, which pi² used before, has an app and a server of its own too. Install it, get a model with it and start it, by its own instructions. pi² does not do any of these for you. A hosted server, or a provider you sign in to or have a key for, works as well.
 2. **Connect it.** In **Settings › Providers**, under **Hosted and local endpoints**, choose **Add Endpoint…**, give its address, API style and key if it needs one, and tick its models ([Adding one](models.md#adding-one)).
-3. **Say what each model can do**: its context size in tokens, whether it can see pictures and whether it reasons ([What pi² needs to know about each model](models.md#what-pi-needs-to-know-about-each-model)). The settings you chose for the old model (its context size, pictures, requests at once, thinking level) are not carried over.
+3. **Say what each model can do**, in the section the sheet gives each ticked model: **Context window, in tokens**, **Can see pictures** and **Thinks before answering** ([What pi² needs to know about each model](models.md#what-pi-needs-to-know-about-each-model)). The settings you chose for the old model (its context size, pictures, requests at once, thinking level) are not carried over.
 4. **Choose it wherever the old model was chosen.** In the conversation's model menu for a conversation; in the agent's settings for an agent with a model of its own, and in its project's bar or Settings tab for an orchestrator; in a side chat's model menu; **Default model for new agents** in **Settings › General**; and chat mode's default in **Settings › Chat**. Each is a choice of yours: choosing a model in one place does not change the others.
 
 On a paired iPhone, where it offers a choice of model, the new model is offered too once the Mac has it, and choosing it there runs it from the Mac ([From a paired iPhone](models.md#from-a-paired-iphone)). The endpoint itself is added on the Mac.
