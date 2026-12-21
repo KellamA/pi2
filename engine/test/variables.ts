@@ -866,6 +866,58 @@ test("a new template never takes an id deleted or still named; an edit keeps its
 	assert.deepEqual(await retired(), [helper, replacement, copies[0], "helper-3"]);
 });
 
+// #1765: ids named only by another agent's delegates or maker, or only as the copy in carrying over's records, synthetic.
+test("a new template passes by an id only an agent's delegates or madeBy, or carrying over's copy side, names", async (t) => {
+	const f = await fixture(t);
+	f.wire();
+	const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+	const save = async (agent: Record<string, unknown>) => {
+		const { id } = await agentRequests["agents.save"]!({ agent }) as { id: string };
+		await f.refresh();
+		return id;
+	};
+	const records = () => f.commit(async (tx) => {
+		const stored = (await tx.doc(Agents)).agents[copy]!;
+		const { carry } = await tx.doc(Projects);
+		return plain([stored.delegates, stored.madeBy, carry.copies, carry.secrets, (await tx.doc(Agents)).retired ?? []] as const);
+	});
+	// Nothing retired them and no conversation, schedule or notes name them: each is reserved by one record alone.
+	await f.commit(async (tx) => {
+		const stored = (await tx.doc(Agents)).agents[copy]!;
+		stored.delegates = ["runner"];
+		stored.madeBy = { agentId: "smith", conversationId: 4 };
+		const { carry } = await tx.doc(Projects);
+		carry.copies["p-1 mason"] = "cooper";
+		carry.secrets.push({ copyId: "fletcher", templateId: "glazier", names: [], tries: 0, lastError: null });
+	});
+	await f.refresh();
+	const before = await records();
+	assert.deepEqual(before[4], [], "nothing retired");
+	for (const name of ["Runner", "Smith", "Cooper", "Fletcher", "Mason", "Glazier"]) {
+		assert.equal(await save({ name }), `${name.toLowerCase()}-2`, name);
+	}
+	assert.equal(await save({ name: "Carter" }), "carter", "a name nothing names keeps its slug");
+	assert.deepEqual(await records(), before, "no record that reserves an id is changed or moved");
+
+	// The reference gone, as a delegate taken off or a record settled: reserved no longer, its id is given to the next
+	// agent of that name, once the one that passed it by is deleted (and retired itself).
+	await f.commit(async (tx) => {
+		const stored = (await tx.doc(Agents)).agents[copy]!;
+		stored.delegates = [];
+		delete stored.madeBy;
+		const { carry } = await tx.doc(Projects);
+		delete carry.copies["p-1 mason"];
+		carry.secrets.length = 0;
+	});
+	await f.refresh();
+	for (const name of ["Runner", "Smith", "Cooper", "Fletcher"]) {
+		await agentRequests["agents.delete"]!({ id: `${name.toLowerCase()}-2` });
+		await f.refresh();
+		assert.equal(await save({ name }), name.toLowerCase(), name);
+	}
+	assert.deepEqual((await records())[4], ["runner-2", "smith-2", "cooper-2", "fletcher-2"]);
+});
+
 // #1765: the starters as the engine makes them while no agent is there (`makeStarters`), on a real database.
 test("starters made again once every agent is deleted or the list lost never take an id retired or still named; a first launch's keep theirs", async (t) => {
 	const f = await fixture(t);
