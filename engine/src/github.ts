@@ -3591,7 +3591,7 @@ function checkedRun(call: Call | undefined, authority: (tx: Tx) => Promise<void>
 
 // The future checked actions share the same admission, replay, receipt, step, issue read and refresh seams, and the
 // checked backend's read side (P4b1), which P4b2 completes with its writes.
-const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels, closingState: checkedClosingState, claimEvidence: checkedClaimEvidence, claimRace: checkedClaimRace };
+const checkedWrites = { write: writeChecked, admitCreateIn: admitGithubCreateIn, admitWriteIn: admitGithubWriteIn, receiptIn: checkedWorkReceiptIn, run: checkedRun, issue: checkedIssue, refresh: readCheckedSoon, lists: githubListBackend, transitionIn: checkedTransitionIn, appliedIn: checkedAppliedIn, labels: checkedLabels, makeLabel: checkedLabelMade, changeLabels: checkedLabelsChanged, issueState: checkedIssueState, closing: closingEvidence, closingOwn: closingOwnOf, closingRead: checkedClosingRead, closingComment: checkedClosingComment, closingLabels: checkedClosingLabels, closingState: checkedClosingState, claimEvidence: checkedClaimEvidence, claimRace: checkedClaimRace, claimRaceRead: decodeClaimRaceRead };
 
 type ReconcileMode = "active" | "observation";
 
@@ -4453,11 +4453,23 @@ function checkedClaimEvidence(issue: ClaimIssue, ledger: ListingLedger, expected
 	return typeof url === "string" && url !== "" ? { kind: "own", index, url } : { kind: "unproven", why: "comment" };
 }
 
-// ---- A checked claim's race (P4e2 of #1377): pure, no reader or sender
+// ---- A checked claim's race (P4e2 and P4e4 of #1377): pure, a decoder and no reader or sender
 
 // Neither `checkedIssue` nor a `gh issue view` array that happens to pass the race's shape checks attests completeness
-// or order. Only a future reader may attest them, and only the strictly ordered case, not order within a timestamp.
+// or order. The bounded GraphQL decoder below attests only the strictly ordered case, not order within a timestamp.
 type ClaimRaceRead = Readonly<{ kind: "complete-ordered"; issue: ClaimIssue & Readonly<{ state: string; comments: readonly Readonly<GhComment>[] }> }>;
+type ClaimRacePins = Readonly<{ repositoryNodeId: string; issueNodeId: string }>;
+type ClaimRaceLocation = Readonly<{ repository: Readonly<Repository>; number: number }>;
+type ClaimRaceReadTarget = ClaimRaceLocation & Partial<ClaimRacePins>;
+// The decoder carries the IDs it verified. A plain copy of the shape is not proof of completeness or of those IDs.
+declare const claimProof: unique symbol;
+type ClaimProof = Readonly<{ [claimProof]: true }>;
+const provedClaims = new WeakSet<object>();
+function provedClaimValue<T extends object>(value: T): Readonly<T> & ClaimProof {
+	provedClaims.add(value);
+	return Object.freeze(value) as Readonly<T> & ClaimProof;
+}
+type PinnedClaimRaceRead = ClaimRaceRead & Readonly<{ pins: ClaimRacePins }> & ClaimProof;
 type ClaimHolder = Readonly<NonNullable<Parsed["holder"]>>;
 // Both fields are pinned outside the ledger: the assigned agent and its exact holder (null before start), and the
 // URLs this invocation originally saw. Neither can be reconstructed from the new read or inferred from a parent chat.
@@ -4483,6 +4495,27 @@ function claimCommentAddress(url: unknown) {
 	return match !== null && item?.kind === "issue" ? { ...item, id: match[1]! } : undefined;
 }
 
+function claimWireRecord(value: unknown): Record<string, unknown> | undefined {
+	if (value === null || typeof value !== "object") return undefined;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null ? value as Record<string, unknown> : undefined;
+}
+
+function claimNodeId(value: unknown): value is string {
+	// IDs are opaque: require a nonempty token, not a prefix, encoding or numeric conversion.
+	return typeof value === "string" && /^[^\s\x00-\x1f\x7f]+$/.test(value);
+}
+
+function validClaimRaceLocation({ repository, number }: ClaimRaceLocation): boolean {
+	return Number.isInteger(number) && number > 0 && number <= 0x7fff_ffff // GraphQL Int, not any safe JS integer.
+		&& /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(repoName(repository)) && repository.name !== "." && repository.name !== "..";
+}
+
+function validClaimRaceTarget(target: ClaimRaceReadTarget): target is ClaimRaceReadTarget & ClaimRacePins {
+	const { repositoryNodeId, issueNodeId } = target;
+	return validClaimRaceLocation(target) && claimNodeId(repositoryNodeId) && claimNodeId(issueNodeId) && repositoryNodeId !== issueNodeId;
+}
+
 const claimRaceIssueUrl = (repository: Repository, number: number) => `https://github.com/${repoName(repository)}/issues/${number}`;
 
 function claimCreationTime(value: unknown): number {
@@ -4492,6 +4525,51 @@ function claimCreationTime(value: unknown): number {
 	const at = Date.parse(value);
 	// Date.parse can roll an impossible calendar date into the next month. Reject rather than normalize it.
 	return Number.isFinite(at) && new Date(at).toISOString() === `${fields[1]}.${(fields[2] ?? "").padEnd(3, "0")}Z` ? at : NaN;
+}
+
+/**
+ * P4e4: decode one parsed GraphQL response, with no aliases. `repository` selects `__typename id nameWithOwner`
+ * and `issue(number:)` selects `__typename id number url state` and `comments(first:100) { totalCount
+ * pageInfo { hasNextPage hasPreviousPage } nodes { id url body createdAt } }`. Both target IDs must already be pinned.
+ * A full page can count if the connection explicitly ends there. Missing pages, equal times, or times outside
+ * UTC seconds/millisecond precision prove nothing: never fill in rows, sort or break ties with IDs or URLs.
+ * This only describes the visible connection in this response, not hidden/deleted comments, later continuity of
+ * identity or visibility, or whether any write is safe. Nothing sends that query yet.
+ */
+function decodeClaimRaceRead(wire: unknown, target: ClaimRaceReadTarget): PinnedClaimRaceRead | undefined {
+	if (!validClaimRaceTarget(target)) return undefined;
+	const { repository, number, repositoryNodeId, issueNodeId } = target;
+	const nameWithOwner = repoName(repository);
+
+	const reply = claimWireRecord(wire);
+	if (reply === undefined || (Object.hasOwn(reply, "errors") && (!Array.isArray(reply.errors) || reply.errors.length !== 0))) return undefined;
+	const repo = claimWireRecord(claimWireRecord(reply.data)?.repository);
+	if (repo?.__typename !== "Repository" || repo.nameWithOwner !== nameWithOwner || repo.id !== repositoryNodeId) return undefined;
+	const issue = claimWireRecord(repo.issue), issueUrl = claimRaceIssueUrl(repository, number);
+	if (issue?.__typename !== "Issue" || issue.number !== number || issue.url !== issueUrl || issue.state !== "OPEN"
+		|| issue.id !== issueNodeId) return undefined;
+
+	const connection = claimWireRecord(issue.comments), page = claimWireRecord(connection?.pageInfo), nodes = connection?.nodes;
+	if (page?.hasNextPage !== false || page.hasPreviousPage !== false || !Array.isArray(nodes)
+		|| nodes.length > 100 || connection?.totalCount !== nodes.length) return undefined;
+
+	const urls = new Set<string>(), ids = new Set([repositoryNodeId, issueNodeId]);
+	const comments: Readonly<GhComment>[] = [];
+	let last = -Infinity;
+	for (const node of nodes as unknown[]) {
+		const { id, url, body, createdAt } = claimWireRecord(node) ?? {};
+		const address = claimCommentAddress(url);
+		if (!claimNodeId(id) || ids.has(id) || typeof url !== "string" || address === undefined
+			|| url !== `${issueUrl}#issuecomment-${address.id}` || urls.has(url) || typeof body !== "string" || typeof createdAt !== "string") return undefined;
+		const at = claimCreationTime(createdAt);
+		if (!Number.isFinite(at) || at <= last) return undefined;
+		ids.add(id);
+		urls.add(url);
+		last = at;
+		comments.push(Object.freeze({ url, body, createdAt }));
+	}
+	return provedClaimValue({ kind: "complete-ordered" as const, pins: Object.freeze({ repositoryNodeId, issueNodeId }),
+		issue: Object.freeze({ number, url: issueUrl, state: "OPEN", comments: Object.freeze(comments) }) });
 }
 
 function claimSeen(value: unknown, number: number): value is readonly string[] {
