@@ -425,9 +425,9 @@ test("copy has its own marker, forget removes it, and MCP writes stay unchanged"
 // #1756: an agent of no project takes the id its name makes, so an agent made after one was deleted can be given its id,
 // and with it its Keychain item. A database restored from before the deletion brings the older profile back, its names
 // marked set, while the item holds the newer agent's values. Commands, a check's launch and a copy must not be given
-// them, and the newer agent's value must stay kept. A todo until values are bound to more than a reusable id.
+// them, and the newer agent's value must stay kept.
 for (const variant of ["never stamped", "stamped", "deletion clean-up failed"] as const) {
-	test(`a restored older profile does not take the values of a newer agent given its id (${variant})`, { todo: "#1756: values are found by the agent's id alone" }, async (t) => {
+	test(`a restored older profile does not take the values of a newer agent given its id (${variant})`, async (t) => {
 		const f = await fixture(t), newer = "stand-in-newer-agent-secret";
 		if (variant === "stamped") { await f.prepare([A]); assert.ok(await f.prepare([A])); }
 		const folder = join(f.home, "backups");
@@ -454,3 +454,64 @@ for (const variant of ["never stamped", "stamped", "deletion clean-up failed"] a
 			{ commands: false, launch: false, copied: false, kept: true });
 	});
 }
+
+const owners = (f: Awaited<ReturnType<typeof fixture>>) => [...f.items.keys()].filter((key) => key.startsWith("variables/owner/"));
+
+test("an agent given a retired id keeps an item of its own; what a failed clean-up left is never read, copied or changed", async (t) => {
+	const f = await fixture(t), newer = "stand-in-newer-agent-secret";
+	await f.prepare([A]); assert.ok(await f.prepare([A]));
+	await f.setProfile(lead, undefined);
+	const remove = f.objects.delete;
+	f.objects.delete = async () => { throw new Error("stand-in removal refused"); };
+	try { await assert.rejects(f.forget(lead), /could not be removed/); } finally { f.objects.delete = remove; }
+	const left = JSON.stringify(f.items.get(account));
+	f.calls.length = 0;
+	// A new profile of the id that says, wrongly, that it has a value: it is given none of what was left.
+	await f.setProfile(lead, [{ name: A, set: true }, { name: U, set: false }]);
+	assert.deepEqual(await agentVariables(1), {});
+	assert.equal(await f.prepare([A]), undefined);
+	await f.dup(); await f.refresh();
+	await copyAgentValues(lead, copy, [A]);
+	assert.equal(f.items.has(variablesAccount(copy)), false);
+	await f.restart();
+	assert.equal(agents[lead]!.variables!.find(({ name }) => name === A)?.set, false, "startup shows it as not set");
+	assert.equal(await f.prepare([U]), undefined, "a first preparation stamps an item of its own");
+	assert.deepEqual((await f.prepare([U]))?.get(U)?.value, undefined);
+	assert.ok(await f.prepare([U]));
+	await f.request("set", A, newer);
+	const [mine, ...more] = owners(f);
+	assert.ok(mine && more.length === 0);
+	assert.equal(f.items.get(mine)![A], newer);
+	assert.equal((await f.prepare([A]))?.get(A)?.value, newer);
+	assert.deepEqual(await agentVariables(1), { [A]: newer });
+	assert.ok(!JSON.stringify(agentsEvent()).includes(mine.slice("variables/owner/".length)), "the identity is never sent");
+	await f.setProfile(lead, undefined);
+	await f.forget(lead);
+	assert.deepEqual(owners(f), [], "deleting it removes its own item");
+	await f.setProfile(lead, []);
+	await f.request("set", A, replacement);
+	assert.equal(owners(f).length, 1);
+	assert.notEqual(owners(f)[0], mine, "the next agent of the id is never given the identity before");
+	assert.equal(JSON.stringify(f.items.get(account)), left, "the item the id names is untouched");
+	assert.deepEqual(f.calls.filter((call) => call.endsWith(` ${account}`)), [], "and never read");
+});
+
+test("an identity whose agent was deleted without its clean-up is retired at startup, and never given to the next agent of the id", async (t) => {
+	const f = await fixture(t), third = "third", value = "stand-in-third-secret";
+	await f.forget(third); // Its id retired once, so that its next agent keeps its values under an identity.
+	await f.setProfile(third, []);
+	await f.request("set", A, value, third);
+	const [old] = owners(f);
+	assert.equal(f.items.get(old!)?.[A], value);
+	await f.setProfile(third, undefined); // The delete's commit; the engine stopped before its clean-up.
+	await f.restart();
+	await f.prepare([], third); // After the clean-up startup queued on its gate.
+	assert.deepEqual(owners(f), []);
+	await f.setProfile(third, [{ name: A, set: true }]);
+	assert.equal(await f.prepare([A], third), undefined);
+	await f.request("set", A, replacement, third);
+	assert.equal(owners(f).length, 1);
+	assert.notEqual(owners(f)[0], old);
+	assert.equal((await f.prepare([A], third))?.get(A)?.value, undefined, "a first preparation repairs");
+	assert.equal((await f.prepare([A], third))?.get(A)?.value, replacement);
+});

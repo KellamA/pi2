@@ -17,6 +17,11 @@
 //
 // The engine sets some variables of commands itself, and a name that would undo or weaken one of them is refused,
 // saying why (`refusal`).
+//
+// An agent of no project takes the id its name makes, so a new agent can be given a deleted one's id (#1756). Deleting
+// an agent retires its id (`VariableOwners`), and an agent given a retired id keeps its values in an item of its own,
+// named by a random identity minted for it alone, never by the id: a database restored from before the deletion brings
+// back the older profile with this record as it was then, and neither names the newer agent's item.
 
 import { createHash, randomUUID } from "node:crypto";
 import { defineDoc, type Tx } from "@earendil-works/pi-durable";
@@ -82,6 +87,28 @@ type SelectedValue = Readonly<{ revision: string; value: string | undefined }>;
 const own = <T>(record: Record<string, T> | undefined, key: string): T | undefined =>
 	record && Object.hasOwn(record, key) ? record[key] : undefined;
 const uuid = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+
+// Who holds an agent id's values, by id: a random identity of the agent's own (its item `ownerAccount`), null once the id
+// is retired and no agent of it has kept a value since, absent for an id never retired here. Never sent, logged or put in
+// a profile: the profile's wire shape stays names and `set` alone.
+const VariableOwners = defineDoc<{ agents: Record<string, string | null> }>({
+	kind: "pi2.variableOwners", scope: "session", version: 1, initial: () => ({ agents: {} }), checkpointWhen: () => true,
+});
+const ownerAccount = (owner: string): string => `variables/owner/${owner}`;
+
+/**
+ * The item named by the id alone, where an id never retired keeps its values as before, or undefined when it may not be
+ * read. The owner's decision on such items is pending (#1756), so this is the one place that decides. Once the id is
+ * retired, what that item holds may be a deleted agent's (a clean-up that failed) or, from an engine before this one,
+ * another agent's given the same id, and nothing tells which: it is left untouched, and no agent reads, copies or
+ * stamps it. An entry that is neither an identity nor null is damaged, and refused alike.
+ */
+function legacyAccount(agentId: string, entry: unknown): string | undefined {
+	return entry === undefined ? variablesAccount(agentId) : undefined;
+}
+
+/** The item the agent's values are read from, or undefined when it has none it may read. */
+const accountOf = (agentId: string, entry: unknown): string | undefined => (uuid(entry) ? ownerAccount(entry) : legacyAccount(agentId, entry));
 
 // This seal stays in the item, not in the revision document or binding. It detects edits leaving the generation intact.
 const seal = (generation: string, values: Record<string, string>) =>
@@ -260,9 +287,13 @@ export async function agentVariables(id: number): Promise<Record<string, string>
 
 /** `values`: where the values are kept, the Keychain but in a test's stand-in. */
 export const variables = (host: Parameters<Feature>[0], engine: Engine, values = new VariableValues()): ReturnType<Feature> => {
-	const read = (agentId: string): Promise<Record<string, string>> => values.read(variablesAccount(agentId));
-
 	const context = () => engine.context();
+	// A snapshot, not tx.doc, which would make the document for an id never retired.
+	const ownerOf = async (id: string): Promise<unknown> => own((await engine.harness().snapshot(VariableOwners, context()))?.agents, id);
+	const read = async (agentId: string): Promise<Record<string, string>> => {
+		const account = accountOf(agentId, await ownerOf(agentId));
+		return account === undefined ? {} : values.read(account);
+	};
 	const proof = new Map<string, Stamp>();
 	const locks = new Map<string, Promise<unknown>>();
 	// Hold across both stores, not just the item write. Launch consults only the last verified, uninvalidated proof.
@@ -294,6 +325,36 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 			agent.variables = list;
 		}, context());
 	};
+	/**
+	 * A new identity for an agent given a retired id, recorded before its item is written, with the pending mark when the
+	 * id is stamped. Only for an agent that exists now: one deleted meanwhile is retired again by its own clean-up.
+	 */
+	const mint = async (id: string, pending: boolean): Promise<string> => {
+		const owner = randomUUID();
+		await engine.harness().commit(async (tx) => {
+			if (own((await tx.doc(Agents)).agents, id) === undefined) throw new Error(`Unknown agent: ${id}`);
+			(await tx.doc(VariableOwners)).agents[id] = owner;
+			if (pending) (await tx.doc(VariableRevisions)).agents[id] = { generation: null, names: {} };
+		}, context());
+		if (pending) hasRevisionDocument = true;
+		return ownerAccount(owner);
+	};
+	/** Retire the id before removing anything, so that values a failed removal leaves are given to no later agent of it. */
+	const retire = async (id: string, account: string | undefined, stamped: boolean): Promise<void> => {
+		proof.delete(id);
+		await engine.harness().commit(async (tx) => {
+			(await tx.doc(VariableOwners)).agents[id] = null;
+			if (stamped) (await tx.doc(VariableRevisions)).agents[id] = { generation: null, names: {} };
+		}, context());
+		if (stamped) hasRevisionDocument = true;
+		try {
+			if (account !== undefined) await values.forget(account);
+		} catch (error) {
+			throw new Error(`Its variables could not be removed from the Keychain, and are left under its account, which no agent reads (${error instanceof Error ? error.message : String(error)}).`);
+		}
+		if (stamped) await putStamp(id, undefined);
+	};
+
 	const minted = (generation: string, list: readonly AgentVariable[], before?: Stamp, changed?: string): Stamp => ({
 		generation, names: Object.fromEntries(list.map(({ name, set }) => {
 			const old = own(before?.names, name);
@@ -303,7 +364,6 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 
 	// No item access is added for unstamped accounts. Owners of MCP variables never go through this path.
 	const changeValue = (id: string, name: string, value: string | undefined, copy = false): Promise<void> => gated(id, async () => {
-		const account = variablesAccount(id);
 		const change = (list: AgentVariable[]) => value === undefined ? list.filter((each) => each.name !== name)
 			: copy ? list.map((each) => each.name === name ? { name, set: true } : each) : withValue(list, name);
 		if (copy) {
@@ -311,6 +371,13 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 			if (!variable || variable.set) return;
 		}
 		const stamp = await stampOf(id);
+		let account = accountOf(id, await ownerOf(id));
+		if (account === undefined) {
+			proof.delete(id);
+			// It has no item of its own to remove from; the one its id names stays untouched.
+			if (value === undefined) return edit(id, change, stamp ? () => ({ generation: null, names: {} }) : undefined);
+			account = await mint(id, stamp !== undefined);
+		}
 		if (!stamp) {
 			if (value === undefined) { await edit(id, change); await values.remove(account, name); }
 			else if (!copy) { await values.set(account, name, value); await edit(id, change); }
@@ -342,14 +409,16 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		try {
 			const list = (await stored(id))?.variables;
 			if (!list || names.some((name) => !list.some((each) => each.name === name && refusal(name) === undefined))) return undefined;
-			const account = variablesAccount(id), stamp = await stampOf(id);
-			const item = await values.readItem(account);
+			const stamp = await stampOf(id);
+			let account = accountOf(id, await ownerOf(id));
+			const item = account === undefined ? { values: {} as Record<string, string>, generation: undefined } : await values.readItem(account);
 			// An absent or damaged item can be stamped empty only when the profile expects no set values.
 			if (list.some(({ name, set }) => set && !Object.hasOwn(item.values, name))) return undefined;
 			const selected = stamp && item.generation === stamp.generation ? revisions(stamp, list, names) : undefined;
 			if (!selected) {
 				const next = minted(randomUUID(), list);
-				await putStamp(id, { generation: null, names: {} });
+				if (account === undefined) account = await mint(id, true);
+				else await putStamp(id, { generation: null, names: {} });
 				await values.writeStamped(account, item.values, next.generation!, "the change");
 				await putStamp(id, next);
 				return undefined; // Repair is not verification of the previously allowed binding.
@@ -391,6 +460,26 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		}
 	};
 
+	/**
+	 * An identity whose agent is gone, its clean-up never run (the engine stopped between the delete's commit and it):
+	 * retired here, before any request, so that a later agent given the id never takes it. Its item goes after, on its gate.
+	 */
+	const retireOrphans = async () => {
+		const owners = (await engine.harness().snapshot(VariableOwners, context()))?.agents ?? {};
+		const agents = (await engine.harness().snapshot(Agents, context()))?.agents;
+		const orphans = Object.entries(owners).filter((entry): entry is [string, string] => uuid(entry[1]) && own(agents, entry[0]) === undefined);
+		if (orphans.length === 0) return;
+		await engine.harness().commit(async (tx) => {
+			const doc = await tx.doc(VariableOwners), now = (await tx.doc(Agents)).agents;
+			for (const [id, owner] of orphans) if (own(now, id) === undefined && own(doc.agents, id) === owner) doc.agents[id] = null;
+		}, context());
+		for (const [id, owner] of orphans) {
+			gated(id, () => values.forget(ownerAccount(owner))).catch((error) => {
+				engine.log(`variables of deleted agent ${id} could not be removed from the Keychain:`, error instanceof Error ? error.message : error);
+			});
+		}
+	};
+
 	running = {
 		values: async (agent) => {
 			const kept = await read(agent.id);
@@ -411,9 +500,12 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		copy: async (from, to, names) => {
 			// Only what the source's profile, as stored now, says has a value: its account may hold values a deleted agent of
 			// the same id left there (its clean-up failed), which are no one's to copy (#1462).
-			const marked = new Set(((await engine.harness().snapshot(Agents, engine.context()))?.agents[from]?.variables ?? []).filter((each) => each.set).map((each) => each.name));
+			// On the source's gate, so that its owner is the one its profile is read with.
+			const { marked, source } = await gated(from, async () => {
+				const marked = new Set(((await stored(from))?.variables ?? []).filter((each) => each.set).map((each) => each.name));
+				return { marked, source: names.some((name) => marked.has(name)) ? await read(from) : {} };
+			});
 			if (!names.some((name) => marked.has(name))) return;
-			const source = await read(from);
 			for (const name of names) {
 				const value = marked.has(name) ? own(source, name) : undefined;
 				if (value !== undefined) await changeValue(to, name, value, true);
@@ -425,6 +517,9 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		// Not waited for: the engine need not wait for the Keychain to start, and a command reads what it needs anyway.
 		start: async () => {
 			hasRevisionDocument = (await engine.harness().snapshot(VariableRevisions, context())) !== undefined;
+			try { await retireOrphans(); } catch (error) {
+				engine.log("variables: deleted agents' identities could not be retired:", error instanceof Error ? error.message : error);
+			}
 			void check();
 		},
 		handlers: {
@@ -457,15 +552,7 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		},
 		// Once the agent is deleted (agents.delete asks it after its commit): what it throws is said in engine.log.
 		deletingAgent: (agentId) => gated(agentId, async () => {
-			proof.delete(agentId);
-			const stamp = await stampOf(agentId);
-			if (stamp) await putStamp(agentId, { generation: null, names: {} });
-			try {
-				await values.forget(variablesAccount(agentId));
-			} catch (error) {
-				throw new Error(`Its variables could not be removed from the Keychain, and are left under its account, which no agent reads (${error instanceof Error ? error.message : String(error)}).`);
-			}
-			if (stamp) await putStamp(agentId, undefined);
+			await retire(agentId, accountOf(agentId, await ownerOf(agentId)), (await stampOf(agentId)) !== undefined);
 		}),
 	};
 };
