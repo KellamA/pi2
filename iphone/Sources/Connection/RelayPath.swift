@@ -36,7 +36,9 @@ import Synchronization
 /// connected again when the relay drops its socket: what it was kept for went with that socket, and a new one would only
 /// sign a hello for nothing. It is stopped instead. Whether such a path ends at a drop or is taken back for the next
 /// session (`takeBack`) is decided under one lock (#1254): a drop and a take-back at the same moment never both win, so
-/// the next session is never handed a path that is being stopped.
+/// the next session is never handed a path that is being stopped. The client asks that same lock before it dials again
+/// (`DialAgainGate`, #1254): a reader slow to hear of the drop, or a stop slow to land, past the client's wait before it
+/// dials again, no longer lets it dial (GitHub's job 156571688063).
 ///
 /// A drop the client could not report, its events past `RelayOptions.eventBuffer` dropped unread (remotekit.md), is taken
 /// for one as soon as the client says it opens the next socket or has it ready (#1273): the channel on the socket that
@@ -201,12 +203,14 @@ final class RelayPath: Sendable {
         changed: @escaping @Sendable (Status) -> Void, dropped: @escaping @Sendable (ItemID) -> Void = { _ in },
         tokenDropped: @escaping @Sendable () -> Void = {}
     ) throws {
+        let gate = DialAgainGate(connector)
         client = try RelayClient(
             relay: mac.relay, role: .device(mac.pairing, mac.device), build: build,
-            signer: try DeviceStatementSigner(keys.device).relaySigner, connector: connector, options: options, itemMemory: itemMemory)
+            signer: try DeviceStatementSigner(keys.device).relaySigner, connector: gate, options: options, itemMemory: itemMemory)
         changes = changed
         self.dropped = dropped
         self.tokenDropped = tokenDropped
+        gate.again.withLock { $0 = { [weak self] in await self?.dialsAgain() ?? false } }
     }
 
     var status: Status { state.withLock { $0.status } }
@@ -252,6 +256,50 @@ final class RelayPath: Sendable {
             ending.socketOnly = false
             return true
         }
+    }
+
+    /// Whether the socket that went ends this path, kept for it alone: decided and marked stopped at once, under the lock
+    /// `takeBack` takes, so that a `takeBack` from now on answers false (#1254). True once, to whichever asks first: the
+    /// reader at the drop, or the client about to dial again.
+    private func dropEndsIt() -> Bool {
+        ending.withLock { ending in
+            guard ending.socketOnly, !ending.stopped else { return false }
+            ending.stopped = true
+            return true
+        }
+    }
+
+    /// A drop ended this path (`dropEndsIt`): said, and a check's hook called, before it is stopped.
+    private func droppedKeptSocket() async {
+        Self.log.notice("a relay connection kept for a stop's last words dropped: not connected again")
+        #if DEBUG
+        if let hook = whenDropEnds.withLock({ $0 }) { await hook() }
+        #endif
+    }
+
+    /// Asked by the client before each dial after its first (`DialAgainGate`, #1254): not once the path is stopped, nor
+    /// when the socket that went was the one it was kept for alone, which this decides as the reader does at the drop.
+    /// Only the client's wait before it dials again (half a second at least by default) stood between the drop's decision
+    /// and the stop it called, so a reader or a stop that a busy runner held longer let it dial and sign a hello for
+    /// nothing. A path taken back (`takeBack`) dials again as any other does.
+    private func dialsAgain() async -> Bool {
+        if dropEndsIt() {
+            // The drop not heard yet: the reader is behind, or the client dropped its word with the events past its
+            // buffer (#1273). Taken down here as the reader takes down a dropped socket, so that no channel stays on it and
+            // it does not stay ready with its client stopped.
+            let (status, closing) = state.withLock { state in
+                state.status.ready = false
+                defer { state.link = nil }
+                return (state.status, state.link)
+            }
+            closing?.close()
+            await droppedKeptSocket()
+            changes(status)
+        }
+        guard isStopped else { return true }
+        // Its stop may not have landed: it lands now, before the dial it ends, so nothing is dialled or signed.
+        await client.stop()
+        return false
     }
 
     /// `reasonUnknown`: a drop the client never reported, whose reason no one here knows (#1254).
@@ -302,12 +350,7 @@ final class RelayPath: Sendable {
                 closing = state.link
                 state.link = nil
                 status = state.status
-                // Decided and marked stopped at once, so that a `takeBack` from now on answers false (#1254).
-                endsHere = ending.withLock { ending in
-                    guard ending.socketOnly, !ending.stopped else { return false }
-                    ending.stopped = true
-                    return true
-                }
+                endsHere = dropEndsIt()
             case let .stopped(reason):
                 state.status.ready = false
                 // The user's own stop says nothing of the relay.
@@ -322,10 +365,7 @@ final class RelayPath: Sendable {
         }
         closing?.close()
         if endsHere {
-            Self.log.notice("a relay connection kept for a stop's last words dropped: not connected again")
-            #if DEBUG
-            if let hook = whenDropEnds.withLock({ $0 }) { await hook() }
-            #endif
+            await droppedKeptSocket()
             stop()
         }
         if let status { changes(status) }
@@ -628,6 +668,28 @@ final class RelayPath: Sendable {
 /// Whether a take kept something genuine, as its closure says.
 private final class TakeKept: Sendable {
     let value = Mutex(false)
+}
+
+/// The relay path's connector (#1254): the client's first dial goes straight through; each after it, once a socket went,
+/// asks the path first (`again`), and is refused (the client then stopped) when the path says no.
+private final class DialAgainGate: RelayConnector {
+    private let connector: any RelayConnector
+    private let dialled = Mutex(false)
+    /// Set once the path is made; nil (never, after that) refuses nothing.
+    let again = Mutex<(@Sendable () async -> Bool)?>(nil)
+
+    init(_ connector: any RelayConnector) {
+        self.connector = connector
+    }
+
+    func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
+        let first = dialled.withLock { dialled in
+            defer { dialled = true }
+            return !dialled
+        }
+        if !first, let again = again.withLock({ $0 }), !(await again()) { throw CancellationError() }
+        return try await connector.connect(to: url, pairing: pairing)
+    }
 }
 
 /// One channel's link over the phone's relay connection.

@@ -1413,14 +1413,31 @@ public struct EndpointModel: Codable, Equatable, Hashable, Sendable {
     /// Whether the person marked the model as able to see pictures.
     public var vision: Bool? = nil
 
-    /// What the engine's `endpoints.save` takes; fields that are not set are left out.
+    /// What the engine's `endpoints.save` takes; fields that are not set are left out, so the engine's default stays
+    /// theirs, and one said to be false is sent as false (#1735).
     public var payload: [String: Any] {
         var result: [String: Any] = ["id": id]
         if let name { result["name"] = name }
         if let contextWindow { result["contextWindow"] = contextWindow }
         if let reasoning { result["reasoning"] = reasoning }
-        if vision == true { result["vision"] = true }
+        if let vision { result["vision"] = vision }
         return result
+    }
+
+    /// The model with what the person changed of it in the endpoint editor; a field they left alone keeps its value,
+    /// unset included. Fails with what to put right when the context window typed is not one.
+    public func applying(_ edit: EndpointModelEdit) -> Result<EndpointModel, EndpointModelProblem> {
+        var model = self
+        if let typed = edit.contextWindow {
+            switch EndpointContextWindow.read(typed) {
+            case .blank: model.contextWindow = nil
+            case .tokens(let tokens): model.contextWindow = tokens
+            case .invalid(let why): return .failure(EndpointModelProblem(model: id, message: "\(id): \(why)"))
+            }
+        }
+        if let reasoning = edit.reasoning { model.reasoning = reasoning }
+        if let vision = edit.vision { model.vision = vision }
+        return .success(model)
     }
 
     public init(id: String, name: String? = nil, contextWindow: Int? = nil, reasoning: Bool? = nil, vision: Bool? = nil) {
@@ -1429,6 +1446,191 @@ public struct EndpointModel: Codable, Equatable, Hashable, Sendable {
         self.contextWindow = contextWindow
         self.reasoning = reasoning
         self.vision = vision
+    }
+}
+
+/// What the person changed of one of an endpoint's models in Settings' endpoint editor (#1735), kept by the model's id
+/// while the editor is open, through its being unticked and ticked again and the server's list being fetched again.
+/// A field left nil was not touched: the value saved before stays, or the engine's default where none was.
+public struct EndpointModelEdit: Equatable, Sendable {
+    /// The context window as typed, in tokens; blank for the engine's default.
+    public var contextWindow: String?
+    /// Whether the model thinks before answering, and so takes the thinking choices.
+    public var reasoning: Bool?
+    /// Whether the model takes pictures, and so is sent the ones attached and computer use's screenshots.
+    public var vision: Bool?
+
+    public init(contextWindow: String? = nil, reasoning: Bool? = nil, vision: Bool? = nil) {
+        self.contextWindow = contextWindow
+        self.reasoning = reasoning
+        self.vision = vision
+    }
+
+    /// The models an endpoint is saved with: those with the ids given, in that order, each as it was saved before (what
+    /// the server or the person said of it, its name and context window among them) or new, with the person's edits.
+    /// Fails at the first whose edit cannot be saved.
+    public static func models(_ ids: [String], saved: [EndpointModel], edits: [String: EndpointModelEdit]) -> Result<[EndpointModel], EndpointModelProblem> {
+        var models: [EndpointModel] = []
+        for id in ids {
+            let model = saved.first { $0.id == id } ?? EndpointModel(id: id)
+            switch model.applying(edits[id] ?? EndpointModelEdit()) {
+            case .success(let edited): models.append(edited)
+            case .failure(let problem): return .failure(problem)
+            }
+        }
+        return .success(models)
+    }
+}
+
+public struct EndpointModelProblem: LocalizedError, Equatable, Sendable {
+    public let model: String
+    public let message: String
+    public var errorDescription: String? { message }
+}
+
+/// Which of an endpoint's models are switched on in Settings' endpoint editor (#1735), and what it lists. A model is on
+/// when the person said so (ticked it, added it by its ID, or fetched the list with nothing on); otherwise when it was
+/// saved with the endpoint as the editor opened; and a model a refresh added to the saved endpoint meanwhile only while
+/// the editor's address is the one saved, since that refresh asked the server there. So a new address never takes the
+/// previous server's models unless the person ticks them, and putting the address back brings them back.
+public struct EndpointModelChoices: Equatable, Sendable {
+    /// Every model the editor lists, in order: those saved as it opened, then each as it came.
+    public private(set) var listed: [String]
+    /// The person's own choice for a model, which nothing else changes.
+    private var said: [String: Bool] = [:]
+    private let opened: Set<String>
+    private var refreshed: Set<String> = []
+
+    /// The editor of an endpoint saved with these models, all on, or of a new one with none.
+    public init(saved ids: [String] = []) {
+        listed = []
+        for id in ids where !listed.contains(id) { listed.append(id) }
+        opened = Set(ids)
+    }
+
+    /// Whether a model is on, with the editor's address as typed and the address the endpoint is saved with now.
+    public func isOn(_ id: String, at address: String, savedAt savedAddress: String?) -> Bool {
+        if let choice = said[id] { return choice }
+        if opened.contains(id) { return true }
+        return refreshed.contains(id) && savedAddress.map { EndpointAddress.same($0, address) } == true
+    }
+
+    /// The models switched on, in the order listed.
+    public func on(at address: String, savedAt savedAddress: String?) -> [String] {
+        listed.filter { isOn($0, at: address, savedAt: savedAddress) }
+    }
+
+    public mutating func set(_ id: String, on: Bool) {
+        if !listed.contains(id) { listed.append(id) }
+        said[id] = on
+    }
+
+    /// The saved endpoint's models now: those a refresh added since the editor opened are listed, and taken as the
+    /// endpoint's own where the person has not said otherwise.
+    public mutating func saved(_ ids: [String]) {
+        for id in ids where !opened.contains(id) {
+            refreshed.insert(id)
+            if !listed.contains(id) { listed.append(id) }
+        }
+    }
+
+    /// The server's list, asked of `asked`, arrived while the editor's address is `address`. It is the list of that
+    /// address alone, so it is dropped if the address was changed meanwhile, and taken if it was put back. When no model
+    /// is on, those the person has not said otherwise of are switched on. Says whether it was taken.
+    ///
+    /// The engine passes the server's IDs on as they came (`endpoints.probe`), and trims each as it saves it, so each is
+    /// read here as a typed one is: cut, left out when nothing is left, and listed once. A switch or setting kept under
+    /// the saved or typed ID is then that model's, and a list giving one ID twice, or with white space, never lists a
+    /// model the save would refuse as listed twice or drop.
+    @discardableResult
+    public mutating func fetched(_ ids: [String], askedAt asked: String, at address: String, savedAt savedAddress: String?) -> Bool {
+        guard EndpointAddress.same(asked, address) else { return false }
+        let noneOn = on(at: address, savedAt: savedAddress).isEmpty
+        var models: [String] = []
+        for id in ids.compactMap(Self.modelID) where !models.contains(id) { models.append(id) }
+        for id in models where !listed.contains(id) { listed.append(id) }
+        if noneOn { for id in models where said[id] == nil { said[id] = true } }
+        return true
+    }
+
+    /// A model added by its ID as typed or pasted, switched on, and listed once. Says whether there was an ID to add.
+    @discardableResult
+    public mutating func add(typed: String) -> Bool {
+        guard let id = Self.modelID(typed) else { return false }
+        set(id, on: true)
+        return true
+    }
+
+    /// A model ID as typed or pasted, with what is around it cut as the engine cuts it (JavaScript's `trim`), or nil
+    /// when nothing is left.
+    public static func modelID(_ typed: String) -> String? {
+        let id = EndpointAddress.trimmed(typed)
+        return id.isEmpty ? nil : id
+    }
+}
+
+/// An endpoint's base URL as the engine reads it to save it or ask it for models.
+public enum EndpointAddress {
+    /// The text without the white space and line ends JavaScript's `trim` takes off either end: tab, line feed, line and
+    /// form feeds, carriage return, U+2028, U+2029, U+FEFF and every space separator, but not U+0085.
+    public static func trimmed(_ text: String) -> String {
+        var scalars = Substring(text).unicodeScalars
+        while let first = scalars.first, cut(first) { scalars.removeFirst() }
+        while let last = scalars.last, cut(last) { scalars.removeLast() }
+        return String(scalars)
+    }
+
+    /// The address as the engine asks it: trimmed, without slashes at its end.
+    public static func normalized(_ address: String) -> String {
+        var address = Substring(trimmed(address))
+        while address.hasSuffix("/") { address = address.dropLast() }
+        return String(address)
+    }
+
+    /// Whether the engine would ask the same server at both addresses.
+    public static func same(_ one: String, _ other: String) -> Bool {
+        normalized(one) == normalized(other)
+    }
+
+    private static func cut(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x09...0x0D, 0x2028, 0x2029, 0xFEFF: return true
+        default: return scalar.properties.generalCategory == .spaceSeparator
+        }
+    }
+}
+
+/// An endpoint model's context window as the person types it in the endpoint editor.
+public enum EndpointContextWindow {
+    /// From 1 token, as for a model added by hand by its ID (`providers.addModel`), up to the largest whole number the
+    /// engine's JSON reads exactly. A number outside it is refused, never cut to fit.
+    public static let range: ClosedRange<Int> = 1...9_007_199_254_740_991
+
+    public enum Reading: Equatable, Sendable {
+        /// Nothing typed: the engine's default.
+        case blank
+        case tokens(Int)
+        /// Not a context window, and why, as the person reads it.
+        case invalid(String)
+    }
+
+    /// Reads what was typed. Commas, spaces and underscores between digits are taken as grouping, as in 131,072.
+    /// Read by Unicode scalar, not by character: a digit with a combining mark on it ("1\u{301}") is a character that
+    /// sorts between "0" and "9" without being a digit, and a space with one on it is not grouping.
+    public static func read(_ text: String) -> Reading {
+        var digits = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars where !scalar.properties.isWhitespace && scalar != "," && scalar != "_" {
+            digits.append(scalar)
+        }
+        if digits.isEmpty { return .blank }
+        guard digits.allSatisfy({ ("0"..."9").contains($0) }) else {
+            return .invalid("the context window is a whole number of tokens, such as 32768, or blank for the default.")
+        }
+        guard let tokens = Int(String(digits)), tokens <= range.upperBound else {
+            return .invalid("the context window can be at most 9,007,199,254,740,991 tokens.")
+        }
+        guard tokens >= range.lowerBound else { return .invalid("the context window must be at least 1 token.") }
+        return .tokens(tokens)
     }
 }
 
@@ -1562,6 +1764,17 @@ public struct ModelsRefresh: Decodable, Sendable {
 
     public let at: Double
     public let providers: [Provider]
+
+    /// What this round found for `provider`, while it still says the most about it (#1751): nil once a later round has
+    /// run, and nil once the provider reports a failure this round did not, such as added models pi² can no longer read,
+    /// which its Models… then says instead. A providers event from before this round (an older `refreshedAt`) does not
+    /// stand in for it, so a new round that went well is never hidden behind a failure it has outlived.
+    public func shown(for provider: ProviderInfo) -> Provider? {
+        guard at >= (provider.refreshedAt ?? 0), let found = providers.first(where: { $0.id == provider.id }) else { return nil }
+        if let failed = provider.refreshFailed, (provider.refreshedAt ?? at) >= at,
+           found.outcome != .failed || found.why != failed { return nil }
+        return found
+    }
 }
 
 /// What the engine's `providers.draftModel` proposes for a model added by its id: settings taken from a model it knows.

@@ -100,7 +100,8 @@ import { chooseSideChatModel, deviceSideChatRefusal, sideChat as sideChatFeature
 import { defaultProjectSettings, PERMISSION_CHANGED, Projects, projects as projectsFeature, reloadProjects } from "../src/projects.ts";
 import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
 import * as answers from "../src/answers.ts";
-import type { Engine } from "../src/features.ts";
+import type { Engine, FeatureParts } from "../src/features.ts";
+import { devicePushes, DevicePushes, type PushSettings } from "../src/pushes.ts";
 import { Library, type Meta } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
 import { Handoffs, type HandoffsDoc } from "../src/teamtool.ts";
@@ -4197,6 +4198,8 @@ await pairingTheRelayDoesNotKnow();
 		listModels: () => (hold ? new Promise<ModelInfo[]>((resolve) => (release = () => ((hold = false), resolve(listed)))) : Promise.resolve(listed)),
 		listProviders: async () => [],
 		isUnlisted: () => false,
+		// Nothing is added by hand here, and the list of added models reads, so no choice is held (#1751).
+		heldAdded: () => false,
 	} as unknown as Providers;
 	const settings: { agentDefault?: unknown; hiddenModels?: Record<string, string[]> } = {};
 	let saves = 0;
@@ -4973,6 +4976,144 @@ async function failedStopNonces(fixture: FailedLogFixture, failures: string[]): 
 	});
 }
 
+// #1254: a phone's own push settings when the Mac's store fails, end to end. pushes.ts checks that the feature's handlers
+// reject with the store's own error, but not deviceRequest's reply and log for that rejection, since its stand-ins have no
+// session. Here the feature itself (`devicePushes`), on a real SQLite store of its own, is what #1496's fixture's remote
+// dispatches `pushes.set` and `pushes.follow` to, from a live paired session through pi² Remote's stand-in. On a healthy
+// store, a switch and a stop are answered with the settings, stored and logged done, and a stop of an activity never
+// followed writes nothing. Once a SQLite trigger fails the store's commit, a switch is refused at its commit; then a stop
+// of an activity never followed, written because the refused write may have been stored (iphone.md 7.1), and a stop of
+// one followed meet the failed Session. Each is answered "Your Mac could not save this. Look on the Mac for why.", never
+// the settings, and logged failed in those words in all three views, with nothing of SQLite's or the store's path; the
+// store keeps what it had, while memory is silenced at once all the same (the owner's decision, #1254: what a phone turns
+// off or stops is made on this Mac before its write, and stays when the write fails), and engine.log has the store's own
+// line, with its words, once. Started again on the store once it takes writes, the engine reads what was stored, and the
+// same changes asked again are written and kept. A function of its own, called from #1496's fixture, for #1638.
+type FailedPushFixture = {
+	folder: string;
+	engineLog: string;
+	log: (...parts: unknown[]) => void;
+	/** Pairs a new phone and attaches it live, on the relay path, through the fixture's pi² Remote. */
+	pair: (name: string) => Promise<{ device: string; session: string }>;
+	/** A request in that session, and its answer as pi² Remote carries it. */
+	ask: (session: string, method: string, params?: Record<string, unknown>) => Promise<any>;
+	/** The handlers the fixture's remote dispatches pushes.set and pushes.follow to, until given none again. */
+	serve: (handlers: FeatureParts["handlers"]) => void;
+	/** The device's rows of the devices' log, as the Mac reads them. */
+	rows: (device: string) => Promise<DeviceLogEntry[]>;
+};
+async function failedPushSettings(fixture: FailedPushFixture, failures: string[]): Promise<void> {
+	const { folder, engineLog, log, pair, ask, serve, rows } = fixture;
+	const file = join(folder, "pushes.sqlite");
+	const words = `synthetic push settings failure of ${file}`;
+	const { device, session } = await pair("Push settings iPhone");
+	const [kept, stopped, unfollowed] = [61, 62, 63].map((byte) => Buffer.alloc(16, byte).toString("base64url"));
+	const since = Date.now();
+	const follows = [{ projectId: "p-push-kept", activity: kept, since }, { projectId: "p-push-stopped", activity: stopped, since }];
+	const openHarness = async () => Harness.open(markStorageCommits(await openNodeSqliteStorage(file), log), { registry: createRegistry(), models: createModels() }, context);
+	let harness = await openHarness();
+	await harness.commit(async (tx) => {
+		(await tx.doc(DevicePushes)).devices = { [device]: { needs: true, limits: true, answers: true, quiet: [], follows: structuredClone(follows) } };
+	}, context);
+	const engine = {
+		harness: () => harness, context: () => context, log, broadcast: () => {}, agents: () => ({}), library: () => ({ conversations: {} }),
+	} as unknown as Engine;
+	const host = { inbox: { get: () => undefined, list: () => [] } } as never;
+	let feature = devicePushes(host, engine);
+	/** What the store holds for the device now, read from the file beside the running harness. */
+	const stored = (): PushSettings | undefined => {
+		using db = new DatabaseSync(file, { readOnly: true });
+		const row = db.prepare(`SELECT r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id
+			WHERE d.kind = ? ORDER BY r.seq DESC LIMIT 1`).get(JSON.stringify("pi2.devicePushes")) as { content: string };
+		return JSON.parse(row.content).devices[device];
+	};
+	/** The device's rows for `method` with `outcome`, as the Mac, devices.self and devices.selfLog show them. */
+	const views = async (method: string, outcome: DeviceLogEntry["outcome"]) => {
+		await flushDeviceLog();
+		const all = [await rows(device), (await ask(session, "devices.self")).result.log, (await ask(session, "devices.selfLog")).result.entries] as DeviceLogEntry[][];
+		return all.map((entries) => entries.filter((entry) => entry.method === method && entry.outcome === outcome));
+	};
+	const shown = (follow: { projectId: string; activity: string }) => ({ projectId: follow.projectId, activity: follow.activity });
+	try {
+		await feature.start!();
+		serve(feature.handlers);
+		await checkDeviceCase(failures, "a phone's push settings on a healthy store, through its live session: a switch and a stop answered with the settings, stored and logged done, and a stop of an activity never followed answered and written nowhere", async () => {
+			const off = await ask(session, "pushes.set", { needs: false });
+			assert.deepEqual([off.error, off.result?.needs, off.result?.follows], [undefined, false, follows.map(shown)], "the switch is answered with the settings");
+			const stop = await ask(session, "pushes.follow", { activity: stopped, on: false });
+			assert.deepEqual([stop.error, stop.result?.follows], [undefined, [shown(follows[0]!)]], "the stop is answered with what is still followed");
+			assert.deepEqual([stored()?.needs, stored()?.follows], [false, [follows[0]]], "and both are stored");
+			using db = new DatabaseSync(file, { readOnly: true });
+			const revisions = () => (db.prepare("SELECT count(*) AS n FROM document_revisions").get() as { n: number }).n;
+			const before = revisions();
+			const nothing = await ask(session, "pushes.follow", { activity: unfollowed, on: false });
+			assert.deepEqual([nothing.error, nothing.result?.follows], [undefined, [shown(follows[0]!)]], "a stop of one never followed is answered");
+			assert.equal(revisions(), before, "and writes nothing on a healthy store");
+			for (const method of ["pushes.set", "pushes.follow"]) {
+				const done = await views(method, "done");
+				assert.ok(done.every((entries) => entries.length > 0), `${method} logged done in every view`);
+				assert.deepEqual(await views(method, "failed"), [[], [], []], `${method} logged failed in none`);
+			}
+		});
+		await checkDeviceCase(failures, "a phone's push settings the Mac's SQLite store fails to keep, through its live session: a switch refused at its commit, then a stop of an activity never followed and one followed on the failed Session, each answered and logged in the save sentence in every view, never as saved and never in SQLite's words or the store's path; memory silenced at once, the store as it was, and the store's own line once in engine.log", async () => {
+			const before = readFileSync(engineLog, "utf8").length;
+			{
+				using db = new DatabaseSync(file);
+				db.exec(`CREATE TRIGGER fail_pushes BEFORE INSERT ON document_revisions BEGIN SELECT RAISE(ABORT, '${words.replaceAll("'", "''")}'); END`);
+			}
+			const answers = [
+				await ask(session, "pushes.set", { limits: false }),
+				// Followed nowhere, but the refused write may have been stored: written, on the failed Session.
+				await ask(session, "pushes.follow", { activity: unfollowed, on: false }),
+				await ask(session, "pushes.follow", { activity: kept, on: false }),
+			];
+			assert.deepEqual(answers.map((answer) => [answer.error, answer.result]), Array(3).fill([STORAGE_COMMIT_FAILED, undefined]), "each answered the save sentence, never the settings");
+			assert.equal(STORAGE_COMMIT_FAILED, "Your Mac could not save this. Look on the Mac for why.");
+			// Owner's decision (#1254): what a phone turns off or stops is silenced on this Mac at once, its write refused or not.
+			const read = await ask(session, "pushes.set", {});
+			assert.deepEqual([read.error, read.result?.needs, read.result?.limits, read.result?.follows], [undefined, false, false, []], "memory is silenced all the same: limits off, the kept follow stopped");
+			assert.deepEqual([stored()?.needs, stored()?.limits, stored()?.follows], [false, true, [follows[0]]], "while the store keeps what it had");
+			const setRows = await views("pushes.set", "failed");
+			const followRows = await views("pushes.follow", "failed");
+			const counted = (entries: DeviceLogEntry[]) => entries.reduce((sum, entry) => sum + (entry.count ?? 1), 0);
+			assert.deepEqual([setRows.map(counted), followRows.map(counted)], [[1, 1, 1], [2, 2, 2]], "each logged failed in every view");
+			assert.ok([...setRows, ...followRows].flat().every((entry) => entry.why === STORAGE_COMMIT_FAILED), "in the save sentence");
+			const exposed = JSON.stringify([answers, setRows, followRows]);
+			for (const leak of [folder, words, "synthetic", "SQLITE", "SessionFailed", "Session failed"]) assert.ok(!exposed.includes(leak), `nothing told the phone or logged holds ${leak}`);
+			const added = readFileSync(engineLog, "utf8").slice(before).split("\n");
+			assert.deepEqual(added.filter((line) => line.startsWith("storage: ")).map((line) => line.includes(words)), [true], "the store's own line, with its words, once");
+			assert.deepEqual(added.filter((line) => line.includes("failed store")), [], "no request said again as meeting the failed store: the store's line said that commit");
+		});
+		await checkDeviceCase(failures, "a phone's push settings the failed store did not keep, the engine started again on the store once it takes writes: what was stored read back, and the same changes asked again written, kept and logged done", async () => {
+			{
+				using db = new DatabaseSync(file);
+				db.exec("DROP TRIGGER fail_pushes");
+			}
+			serve(undefined);
+			await feature.stopping!();
+			await harness.close(context).catch(() => {});
+			harness = await openHarness();
+			feature = devicePushes(host, engine);
+			await feature.start!();
+			serve(feature.handlers);
+			const read = await ask(session, "pushes.set", {});
+			assert.deepEqual([read.error, read.result?.needs, read.result?.limits, read.result?.follows], [undefined, false, true, [shown(follows[0]!)]], "started again, the engine reads the store as it was, the refused changes not in it");
+			const again = [await ask(session, "pushes.set", { limits: false }), await ask(session, "pushes.follow", { activity: kept, on: false })];
+			assert.deepEqual(again.map((answer) => answer.error), [undefined, undefined], "asked again, each is written and answered");
+			assert.deepEqual([again[0]!.result?.limits, again[1]!.result?.follows], [false, []]);
+			assert.deepEqual([stored()?.needs, stored()?.limits, stored()?.follows], [false, false, []], "and kept in the store");
+			for (const method of ["pushes.set", "pushes.follow"]) {
+				const done = await views(method, "done");
+				assert.ok(done.every((entries) => entries.length > 1), `${method} logged done again in every view`);
+			}
+		});
+	} finally {
+		serve(undefined);
+		await feature.stopping!();
+		await harness.close(context).catch(() => {});
+	}
+}
+
 // #1496: the request's SQLite commit fails, not the nonce or log commit. Durable latches a failed store, so the
 // stand-in handlers write to a second real SQLite store and leave the devices' harness able to write and read the log.
 const storageRefusalFailures: string[] = [];
@@ -5038,6 +5179,10 @@ const storageRefusalFailures: string[] = [];
 	const cannotWrite = async () => { throw new Error("fixture: the devices log write failed"); };
 	let storeRead: (client?: Client) => Promise<unknown> = async () => assert.fail("no phone request reaches the read fixture's stores yet");
 	let selfRead: (() => Promise<unknown>) | undefined;
+	// The push settings feature's own handlers, while failedPushSettings serves them (#1254).
+	let pushHandlers: FeatureParts["handlers"];
+	const pushRequest = (method: string) => (params: Record<string, unknown>, client: Client) =>
+		(pushHandlers?.[method] ?? (async () => assert.fail(`no ${method} is served yet`)))(params, client);
 	const starts: string[] = [];
 	const lookedUp: string[] = [];
 	const latch = () => {
@@ -5084,6 +5229,8 @@ const storageRefusalFailures: string[] = [];
 			"files.preview": () => storeRead(),
 			"work.list": (_params, client) => storeRead(client),
 			"devices.self": (params, client) => selfRead?.() ?? deviceRequests["devices.self"]!(params, client),
+			"pushes.set": pushRequest("pushes.set"),
+			"pushes.follow": pushRequest("pushes.follow"),
 			"submission.get": async () => { lookedUp.push("submission.get"); return {}; },
 			withdraw: async () => { lookedUp.push("withdraw"); return {}; },
 			abort: async (params) => {
@@ -5160,27 +5307,35 @@ const storageRefusalFailures: string[] = [];
 		}, storageRefusalFailures);
 		// #1254's submission lookups, each from a phone of its own, removed after.
 		const lookupPhones: string[] = [];
+		const pairLive = async (name: string) => {
+			const device = new Phone(name);
+			device.id = `dev_${b64url(randomBytes(16))}`;
+			lookupPhones.push(device.id);
+			await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push({ id: device.id, ...device.description(), pendingPresenceKey: null, attestKeyId: device.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null }), context);
+			await wire();
+			const challenge = (await remote.call("remote.attachBegin")).result.challenge;
+			const bound = randomBytes(32);
+			const { session } = (await remote.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: bound }), binding: b64url(bound), path: "relay" })).result;
+			return { device: device.id, session };
+		};
+		const macRows = async (device: string) => {
+			await flushDeviceLog();
+			return (await deviceRequests["devices.log"]!({ device }, mac) as { entries: DeviceLogEntry[] }).entries;
+		};
 		await failedSubmissionLookups({
-			pair: async (name) => {
-				const device = new Phone(name);
-				device.id = `dev_${b64url(randomBytes(16))}`;
-				lookupPhones.push(device.id);
-				await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push({ id: device.id, ...device.description(), pendingPresenceKey: null, attestKeyId: device.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null }), context);
-				await wire();
-				const challenge = (await remote.call("remote.attachBegin")).result.challenge;
-				const bound = randomBytes(32);
-				const { session } = (await remote.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: bound }), binding: b64url(bound), path: "relay" })).result;
-				return { device: device.id, session };
-			},
+			pair: pairLive,
 			ask: (session, method, params) => remote.inSession(session, method, params),
 			revoke: (device) => deviceRequests["devices.revoke"]!({ device }, mac),
 			beforeNextCommit: (step) => { beforeCommit = step; },
-			rows: async (device) => {
-				await flushDeviceLog();
-				return (await deviceRequests["devices.log"]!({ device }, mac) as { entries: DeviceLogEntry[] }).entries;
-			},
+			rows: macRows,
 			ran: lookedUp, engineLog: path, log,
 		});
+		// #1254's push settings, from a phone of its own, removed with the lookups' phones.
+		await failedPushSettings({
+			folder, engineLog: path, log, pair: pairLive, rows: macRows,
+			ask: (session, method, params) => remote.inSession(session, method, params),
+			serve: (handlers) => { pushHandlers = handlers; },
+		}, storageRefusalFailures);
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Devices);
 			doc.devices = doc.devices.filter((device) => !lookupPhones.includes(device.id));
@@ -6281,6 +6436,31 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 			const teamsEvent = (preview: boolean) => until("the teams event on the phone", () => via.sessionLines.get(session)?.findLast((line) => line.event === "teams" && line.preview === preview), { over: ended });
 			return { session, ask: (method: string, params: Record<string, unknown> = {}) => via.inSession(session, method, params), teamsEvent };
 		};
+		/** The events named `event` that `via` was sent in `session` after its line `at`, in order. */
+		const sentAfter = (via: Remote, at: number, session: string, event: string): any[] =>
+			via.lines.slice(at + 1).map((line) => JSON.parse(line)).filter((one) => one.session === session && one.message?.event === event).map((one) => one.message);
+		/** An attach that resumes `session`, signed over a challenge asked for it before (`remote.attachBegin`). */
+		const resumeWith = (via: Remote, session: string, challenge: string, device = itsPhone) => {
+			const channel = randomBytes(32);
+			return via.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: channel, session }), binding: b64url(channel), path: "relay" });
+		};
+		const resumeChallenge = async (via: Remote, session: string): Promise<string> => (await via.call("remote.attachBegin", { session })).result.challenge;
+		/**
+		 * A resume of `session` on a new channel, as pi² Remote passes the phone's (5.8, #1730), with `meanwhile` started as
+		 * the attach is written, to race it: the engine's answer, and the session's teams and wakes lines this pi² Remote was
+		 * sent after that answer, in order; `at`, the answer's index among this pi² Remote's lines.
+		 */
+		const resumeVia = async (via: Remote, session: string, device = itsPhone, meanwhile?: () => Promise<unknown>) => {
+			const challenge = await resumeChallenge(via, session);
+			const [reply] = await Promise.all([resumeWith(via, session, challenge, device), meanwhile?.()]);
+			const answer = JSON.stringify("result" in reply ? reply.result : reply.error);
+			const at = via.lines.findLastIndex((line) => {
+				const one = JSON.parse(line);
+				return one.session === undefined && one.event === undefined && JSON.stringify("result" in one ? one.result : one.error) === answer;
+			});
+			assert.ok(at !== -1, "the answer is among the lines");
+			return { reply, at, teams: () => sentAfter(via, at, session, "teams"), wakes: () => sentAfter(via, at, session, "wakes") };
+		};
 		const mailbox = async (via: Remote, method: string, params: Record<string, unknown>) => {
 			const item = itsPhone.item(pairing, method, params);
 			const nonce = JSON.parse(item.signed).nonce;
@@ -6355,6 +6535,37 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 		for (const on of [true, false]) assert.deepEqual(await mailbox(helper, "teams.setPreview", { on }), { outcome: "refused", why: ONLY_ON_THE_MAC }, `the preview ${on ? "on" : "off"} by the mailbox`);
 		assert.deepEqual(await logOf("teams.list"), [], "reading is not logged");
 		step("teams from a phone: the preview turned on widens, the Mac told and the log line kept apart, and off narrows; neither taken by the mailbox; the list unlogged");
+
+		// #1730, with no wake view (this engine's wake-ups never started): a resumed session is sent its teams line again
+		// after the answer, read again through teams.list, though it equals the last one it was sent.
+		{
+			const had = teamsCount(helper, phone.session)!;
+			await itsMac.call("teams.setPreview", { on: true });
+			const on = await until("the preview on, on the phone", () => helper.sessionLines.get(phone.session)!.filter((line) => line.event === "teams")[had], { over: ended });
+			assert.deepEqual(on, { event: "teams", preview: true, projects: {} });
+			const back = await resumeVia(helper, phone.session);
+			assert.deepEqual(back.reply.result, { session: phone.session, resume: true });
+			assert.deepEqual(await until("the teams line after the resume", () => back.teams()[0], { over: ended }), on, "after the answer, the line it had");
+			await phone.ask("engine.info");
+			assert.equal(back.teams().length, 1, "once");
+			assert.deepEqual(back.wakes(), [], "no wakes line: with no device views a device has no lead wake counts to be sent again");
+			// A revoked device's session is gone, and a resume of it refused: nothing is sent for it.
+			const refused = await resumeVia(helper, peer.session, peerDevice);
+			assert.equal(refused.reply.result, undefined, JSON.stringify(refused.reply));
+			await phone.ask("engine.info");
+			assert.deepEqual(refused.teams(), [], "nothing for a revoked device's session");
+			// A newer teams line racing the read: the preview turned off as the resume is written. Whichever comes first, the
+			// session's last teams line is the newest, never the read's older one after it.
+			const sessionTeams = () => helper.sessionLines.get(phone.session)!.filter((line) => line.event === "teams");
+			const raced = await resumeVia(helper, phone.session, itsPhone, () => itsMac.call("teams.setPreview", { on: false }));
+			assert.deepEqual(raced.reply.result, { session: phone.session, resume: true });
+			await until("the preview off again, on the phone", () => sessionTeams().at(-1)?.preview === false, { over: ended });
+			assert.equal((await phone.ask("teams.list")).result.preview, false);
+			await phone.ask("engine.info");
+			assert.deepEqual(sessionTeams().at(-1), { event: "teams", preview: false, projects: {} }, "the newest line last");
+			assert.ok(raced.teams().length <= 2, JSON.stringify(raced.teams()));
+			step("teams from a phone: a resumed session with no wake view is sent its teams line again after the answer, read again, and no wakes line; a revoked device's resume refused, nothing sent; a newer line racing the read stays last (#1730)");
+		}
 
 		// A lead, a member, a removed team and its member, and a property no projection names, stored with the engine stopped.
 		const { id: shop, conversation: teamChat } = await itsMac.call("projects.create", { folder: null });
@@ -7698,6 +7909,105 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 		}
 		assert.deepEqual([started.at(-1)!.summary, started.at(-1)!.outcome, started.at(-1)!.widens], [seenLine, "done", undefined], `last, taken, and it does not widen: ${said}`);
 		step("teams from a phone: a lead's Start fresh with both of what its confirmation showed, refused when either changed; a removed team's answered and logged as one not there; lead and team on the rows and state it sees");
+
+		// #1730, with the device views published: the team's id becomes a value the engine masks (the gate's fixture, through
+		// a phone's teams.list), which changes nothing it sends by itself. The line the session was last sent still holds it;
+		// once resumed, the session is sent the line made now, masked now, after the answer, never the one it was sent.
+		{
+			const teamsLines = () => lines().filter((line: any) => line.event === "teams");
+			const last = teamsLines().at(-1);
+			assert.ok(JSON.stringify(last).includes(web), "the last line names the team");
+			writeFileSync(answeredMode, `mask:${web}`);
+			assert.ok("result" in (await phone.ask("teams.list")));
+			assert.ok(!existsSync(answeredMode), "the mask learnt");
+			await phone.ask("engine.info");
+			assert.deepEqual(teamsLines().at(-1), last, "no line for the mask alone");
+			const counted = await until("the phone's lead wake counts", () => lines().findLast((line: any) => line.event === "wakes" && line.leadCounts !== undefined), { over: ended });
+			assert.ok(Object.keys(counted.leadCounts).length > 0, JSON.stringify(counted.leadCounts));
+			// A second session of the same device, greeted whole before the resume. A wakes event is sent to every session
+			// whenever it is announced (wakes.ts) or the views are published again (wakeups.ts), changed or not, so the
+			// resumed session may be sent live wakes lines too; each broadcast writes every session's line at once, so
+			// between two lines of this pi² Remote the resumed session's wakes lines beyond this session's are the resume's own.
+			const greeted = await attachVia(fifth);
+			const greetedWakes = await until("a new session's greeting wakes", () => fifth.sessionLines.get(greeted.session)?.findLast((line: any) => line.event === "wakes" && line.leadCounts !== undefined), { over: ended });
+			await until("the new session's whole greeting", () => fifth.sessionLines.get(greeted.session)?.some((line: any) => line.event === "device"), { over: ended });
+			/** The lines `session` was sent between the lines `from` and `to` of this pi² Remote, both left out. */
+			const sentBetween = (from: number, to: number, session: string, event?: string): any[] => fifth.lines.slice(from + 1, to).map((line) => JSON.parse(line))
+				.filter((one) => one.session === session && one.message !== undefined && (event === undefined || one.message.event === event)).map((one) => one.message);
+			/** The index of the answer to an engine.info asked in `session` now: no broadcast's lines are on both sides of it. */
+			const fence = async (session: string): Promise<number> => {
+				const { id } = await fifth.inSession(session, "engine.info");
+				const at = fifth.lines.findIndex((line) => {
+					const one = JSON.parse(line);
+					return one.session === session && one.message?.id === id && "result" in one.message;
+				});
+				assert.ok(at !== -1, "the fence's answer is among the lines");
+				return at;
+			};
+			/** How many more wakes lines `session` was sent than the session greeted beside it, between `from` and `to`. */
+			const ownWakes = (from: number, to: number, session: string) =>
+				sentBetween(from, to, session, "wakes").length - sentBetween(from, to, greeted.session, "wakes").length;
+			const back = await resumeVia(fifth, phone.session);
+			assert.deepEqual(back.reply.result, { session: phone.session, resume: true });
+			const again = await until("the teams line after the resume", () => back.teams()[0], { over: ended });
+			assert.ok(!JSON.stringify(again).includes(web), "masked now");
+			assert.deepEqual(again, JSON.parse(JSON.stringify(last).replaceAll(web, SECRET_HIDDEN)), "the line made now: the same views, today's masks");
+			// The lead wake counts too, which the phone forgets as it connects: the device views' wakes, as wakesForDevice
+			// makes them now, the counts a new session's greeting has, never the common event's. The resume writes them
+			// right after its teams line, so the line after that one is the resume's, never a live one.
+			const wakesAgain = await until("the wakes line after the resume's teams line", () => {
+				const sent = sentBetween(back.at, fifth.lines.length, phone.session);
+				const teamsAt = sent.findIndex((line) => line.event === "teams");
+				return teamsAt === -1 ? undefined : sent[teamsAt + 1];
+			}, { over: ended });
+			assert.equal(wakesAgain.event, "wakes", "the lead wake counts right after the teams line, as the resume sends them");
+			assert.deepEqual(wakesAgain.leadCounts, counted.leadCounts, "the lead wake counts it may see, again");
+			assert.ok(!JSON.stringify(wakesAgain).includes(web), "masked now");
+			assert.deepEqual(wakesAgain.leadCounts, greetedWakes.leadCounts, "as a new session is greeted");
+			assert.deepEqual(await greeted.teamsEvent(true), again, "and its teams, as a new session is greeted");
+			await phone.ask("engine.info");
+			const fenced = await fence(greeted.session);
+			assert.equal(back.teams().length, 1, "once");
+			assert.equal(ownWakes(back.at, fenced, phone.session), 1, `once, beside the live lines every session was sent: ${JSON.stringify(sentBetween(back.at, fenced, phone.session, "wakes"))}`);
+			// Resumed again: the same line again, as that resume's own.
+			const twice = await resumeVia(fifth, phone.session);
+			assert.deepEqual(twice.reply.result, { session: phone.session, resume: true });
+			assert.deepEqual(await until("the teams line after the second resume", () => twice.teams()[0], { over: ended }), again);
+			// A refused resume (a challenge used already) sends nothing; nor does a resume once the device is revoked.
+			const used = await resumeChallenge(fifth, phone.session);
+			const sentBefore = teamsLines().length;
+			assert.deepEqual((await resumeWith(fifth, phone.session, used)).result, { session: phone.session, resume: true });
+			await until("that resume's line", () => teamsLines().length === sentBefore + 1, { over: ended });
+			assert.match((await resumeWith(fifth, phone.session, used)).error, /not one this Mac issued, or was used/);
+			await phone.ask("engine.info");
+			assert.equal(teamsLines().length, sentBefore + 1, "nothing for a refused resume");
+			// Two resumes of the session at once, the first superseded by the second: whichever order, nothing but the line
+			// and counts made now, at most once each.
+			const [first, second] = [await resumeChallenge(fifth, phone.session), await resumeChallenge(fifth, phone.session)];
+			const both = fifth.lines.length - 1;
+			assert.deepEqual((await Promise.all([resumeWith(fifth, phone.session, first), resumeWith(fifth, phone.session, second)])).map((reply) => reply.result),
+				[{ session: phone.session, resume: true }, { session: phone.session, resume: true }]);
+			await until("a line after the two resumes", () => sentAfter(fifth, both, phone.session, "teams").length > 0, { over: ended });
+			await phone.ask("engine.info");
+			const bothFenced = await fence(greeted.session);
+			const [bothTeams, bothWakes] = [sentBetween(both, bothFenced, phone.session, "teams"), sentBetween(both, bothFenced, phone.session, "wakes")];
+			assert.ok(bothTeams.length >= 1 && bothTeams.length <= 2 && bothTeams.every((line) => isDeepStrictEqual(line, again)), JSON.stringify(bothTeams));
+			assert.ok(ownWakes(both, bothFenced, phone.session) === bothTeams.length && bothWakes.every((line) => isDeepStrictEqual(line.leadCounts, counted.leadCounts)), JSON.stringify(bothWakes));
+			// A resume racing the device's revocation: whichever comes first, nothing of teams or wakes after the revocation.
+			const racing = await resumeChallenge(fifth, phone.session);
+			const before = fifth.lines.length - 1;
+			await Promise.all([resumeWith(fifth, phone.session, racing), itsMac.call("devices.revoke", { device: itsPhone.id })]);
+			await itsMac.call("engine.info");
+			const afterRevoked = fifth.lines.slice(before + 1).map((line) => JSON.parse(line)).filter((one) => one.session === phone.session && one.message !== undefined).map((one) => one.message);
+			const revokedAt = afterRevoked.findIndex((line) => line.event === "device" && line.revoked === true);
+			assert.ok(revokedAt !== -1, "the session told of its revocation");
+			assert.deepEqual(afterRevoked.slice(revokedAt + 1).filter((line) => line.event === "teams" || line.event === "wakes"), [], "nothing after the revocation");
+			const revoked = await resumeVia(fifth, phone.session);
+			assert.equal(revoked.reply.result, undefined, JSON.stringify(revoked.reply));
+			await itsMac.call("engine.info");
+			assert.deepEqual([revoked.teams(), revoked.wakes()], [[], []], "nothing once revoked");
+			step("teams from a phone: a resumed session with the device views published is sent the teams line and the lead wake counts made now, masked now, after the answer, as a new session's greeting has them, each resume; two resumes at once send nothing older; a refused resume, one racing the revocation and a revoked device's send nothing after it (#1730)");
+		}
 	} finally {
 		await stopIt();
 		itsServer.close();

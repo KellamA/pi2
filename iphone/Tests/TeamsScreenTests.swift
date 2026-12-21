@@ -1157,13 +1157,46 @@ struct TeamsScreenTests {
         let expected = [
             "pi² saw at \(time(dayAgo)): Project list #7 done",
             "pi² saw at \(time(fresh)): Web platform #7 in progress",
-            // The Mac's age check has only an upper bound; keep the supplied time even if the phone's clock is behind.
-            "pi² saw at \(time(ahead)): Web platform #8 waiting",
+            // A time ahead of this clock proves no fresh listing, on the Mac as here.
+            "pi² saw this when it was last listed",
             "pi² saw this when it was last listed",
         ]
         #expect(row.evidence == expected)
         session.connection = .outOfReach(lastSeen: nil)
         #expect(Self.handoffReading(session, now: now)?.rows.first?.evidence == expected)
+        #expect(wire.sent("teams.list").isEmpty)
+    }
+
+    @Test func anAgentsOwnNameHeadsARowButNeverNamesAListPiSaw() async throws {
+        let now = Date(timeIntervalSince1970: 90_000)
+        let refs: [[String: Any]] = [["list": "pi2:\(Self.ids[0])", "number": 7], ["list": "pi2:\(Self.ids[3])", "number": 8]]
+        var handoff = Self.handoff("h11", at: 2000)
+        handoff["refs"] = refs
+        handoff["evidence"] = [
+            ["ref": refs[0], "state": "open", "pulls": [], "at": 89_940_000],
+            ["ref": refs[1], "state": "done", "pulls": [], "at": 90_000_000],
+        ] as [[String: Any]]
+        // Web's lead agent calls itself what pi² calls the project's own list; Web has no confirmed name.
+        let spoof = Self.line(["event": "agents", "agents": [
+            ["id": "web", "name": "Project list", "color": "blue", "description": "", "instructions": "", "access": "ask",
+             "delegates": [String](), "createdAt": 1, "projectId": "p1"],
+        ]])
+        let (session, wire) = try await Self.session(Self.projectEvent(9), spoof, Self.handoffEvent([handoff], omitted: 0))
+        let named = try #require(Self.handoffReading(session, now: now)?.rows.first)
+        let at = Date(timeIntervalSince1970: 89_940).formatted(.dateTime.hour().minute())
+        let seenNow = now.formatted(.dateTime.hour().minute())
+        let expected = ["pi² saw at \(at): \(Self.ids[0]) #7 open", "pi² saw at \(seenNow): API #8 done"]
+        #expect(named.heading == "h11 · Orchestrator → Project list", "the heading's fallback is unchanged")
+        #expect(named.evidence == ["pi² saw at \(at): \(Self.ids[0]) #7 open", "pi² saw at \(seenNow): pi2:\(Self.ids[3]) #8 done"],
+                "a lead not on the board keeps the sent ref")
+
+        wire.play(Self.handoffEvent([handoff], omitted: 0, tree: Self.event { index, row in
+            if index == 3 { row["confirmedName"] = "API" }
+        }))
+        wire.play(Self.line(["event": "agents", "agents": [[String: Any]]()]))
+        let unnamed = try #require(Self.handoffReading(session, now: now)?.rows.first)
+        #expect(unnamed.heading == "h11 · Orchestrator → t-b53162")
+        #expect(unnamed.evidence == expected, "a confirmed name, else the id; never a profile name")
         #expect(wire.sent("teams.list").isEmpty)
     }
 
