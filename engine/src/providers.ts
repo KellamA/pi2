@@ -1,5 +1,6 @@
 // Model access: every built-in pi-ai provider, the user's own endpoints, and a scripted demo model.
 
+import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -53,18 +54,30 @@ export type EndpointModel = { id: string; name?: string; contextWindow?: number;
  * with a key or without. `keyRestored`: restored from a backup whose address and API pi² could not match to the key kept
  * under its id (#1747); no request goes with a key, one goes without when none is kept. Saving with its key clears both,
  * and so does removing the key (`Providers.logout`), after which none is kept.
+ *
+ * `keyBinding`: a random id, new each time the endpoint is made, moved, saved with a key or has its key removed, and in the
+ * file before that key is written. Only a key saved with the same id, address and API is used (`keyIsFor`), so a write an
+ * earlier engine began, landing after a restart, is never taken for this endpoint's. A row from before it has none.
  */
-export type EndpointConfig = { id: string; name: string; baseUrl: string; api: EndpointApi; models: EndpointModel[]; keyUnconfirmed?: true; keyRestored?: true };
+export type EndpointConfig = { id: string; name: string; baseUrl: string; api: EndpointApi; models: EndpointModel[]; keyUnconfirmed?: true; keyRestored?: true; keyBinding?: string };
 /**
  * An endpoint as settings show it on the Mac, without the stored marks. `keyNeedsEntry`: no request goes with a key until
- * its key is entered again (saved with the endpoint): a key write that failed, or a restore (#1747) whose endpoint has a
- * key kept under its id, as a request or refresh last read it. `keyMayNeedEntry`: restored, and whether a key is kept is
- * not known yet, since nothing has read it since pi² started or its key changed; with none kept it works as it is.
- * Neither is given while its key is being saved, nor reads a key to be given. A paired phone is sent neither (remote.ts).
+ * its key is entered again (saved with the endpoint): a key write that failed, or, as a request or refresh last read it,
+ * a key kept under its id that was not saved for it as it is, or that a restore holds back (#1747). `keyMayNeedEntry`:
+ * restored, and whether a key is kept is not known yet, since nothing has read it since pi² started or its key changed;
+ * with none kept it works as it is. Neither is given while its key is being saved, nor reads a key to be given. A paired
+ * phone is sent neither (remote.ts).
  */
-type EndpointShown = Omit<EndpointConfig, "keyUnconfirmed" | "keyRestored"> & { keyNeedsEntry?: true; keyMayNeedEntry?: true };
+type EndpointShown = Omit<EndpointConfig, "keyUnconfirmed" | "keyRestored" | "keyBinding"> & { keyNeedsEntry?: true; keyMayNeedEntry?: true };
 
-function endpointWithoutKeyMark({ keyUnconfirmed: _keyUnconfirmed, keyRestored: _keyRestored, ...endpoint }: EndpointConfig): EndpointShown {
+/** The row, for the file, without the marks that hold its key back. What its key must be saved with (`keyBinding`) stays. */
+function endpointKeyConfirmed({ keyUnconfirmed: _keyUnconfirmed, keyRestored: _keyRestored, ...endpoint }: EndpointConfig): EndpointConfig {
+	return endpoint;
+}
+
+/** The endpoint as anything outside this file is given it: with nothing pi² keeps about its key. */
+function endpointWithoutKeyMark(config: EndpointConfig): EndpointShown {
+	const { keyBinding: _keyBinding, ...endpoint } = endpointKeyConfirmed(config);
 	return endpoint;
 }
 
@@ -108,6 +121,7 @@ const MAX_REFRESH_ADDITIONS = 500;
 const ENDPOINT_CHANGED = "The endpoint changed while pi² was asking for its models.";
 const ENDPOINT_KEY_UNCONFIRMED = "pi² could not save this endpoint's key. Save the endpoint with its key again.";
 const ENDPOINT_KEY_RESTORED = "This endpoint was restored from a backup, so pi² holds back the key kept for it. Enter its key again on the Mac, in Settings › Providers.";
+const ENDPOINT_KEY_UNMATCHED = "The key pi² keeps for this endpoint was not saved with the endpoint as it is now, so nothing was sent. Enter its key again on the Mac, in Settings › Providers. If the server needs no key, remove this endpoint and add it again without one.";
 const ENDPOINT_KEY_CHANGING = "This endpoint's key is being changed. Try again once it is saved.";
 const ENDPOINT_KEY_ALONE = "An endpoint's key is saved together with its address and API style. Enter it on the Mac with Edit… on the endpoint's row, in Settings › Providers.";
 const ENDPOINT_MOVE_NEEDS_KEY = "Enter this endpoint's key again: its address or API style would change, and pi² sends a key only to the address and API style it was saved with. Nothing was saved. If the server needs no key, remove this endpoint and add it again without one.";
@@ -914,6 +928,8 @@ function storedEndpoint(value: unknown): EndpointConfig | undefined {
 		// A damaged mark counts as the strictest: whether it was a failed save's cannot be told.
 		...(config.keyUnconfirmed === true || damagedKeyMark(config) ? { keyUnconfirmed: true as const } : {}),
 		...(config.keyRestored === true ? { keyRestored: true as const } : {}),
+		// A damaged one is kept as one no key matches, never read as a row from before there was one.
+		...(Object.hasOwn(config, "keyBinding") ? { keyBinding: isKeyBinding(config.keyBinding) ? config.keyBinding : "" } : {}),
 	};
 }
 
@@ -934,13 +950,50 @@ const destination = (endpoint: Pick<EndpointConfig, "api" | "baseUrl">) => `${en
 const savedAddress = (baseUrl: string) => baseUrl.trim().replace(/\/+$/, "");
 
 /**
- * What the data folder's `endpoints.json` says before a restore: the destination of each endpoint whose key pi² vouches
- * for there, by its id (stored once, readable, under an id pi² gives endpoints, and with no mark, so loaded and sent its
- * key as it is), and the ids any row of which holds a failed save's mark or a damaged one. Text that cannot be read as a
- * list vouches for none and carries no mark.
+ * What an endpoint's key was saved for, kept in the credential beside the key, so that both land in the one write (#1747).
+ * It never leaves the engine: requests are given the key alone, and no log, list or index says any of it.
  */
-function endpointsBefore(text: string | undefined): { vouched: Map<string, string>; unconfirmed: Set<string> } {
-	const vouched = new Map<string, string>(), unconfirmed = new Set<string>();
+type KeyBoundTo = { v: 1; api: EndpointApi; baseUrl: string; binding: string };
+type KeyedEndpoint = Pick<EndpointConfig, "api" | "baseUrl" | "keyBinding">;
+
+const isKeyBinding = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+
+const keyBoundTo = (endpoint: KeyedEndpoint, binding: string): KeyBoundTo => ({ v: 1, api: endpoint.api, baseUrl: savedAddress(endpoint.baseUrl), binding });
+
+/** An endpoint's key as it is stored: with what it is for. */
+function endpointCredential(endpoint: KeyedEndpoint, key: string): Credential {
+	if (!isKeyBinding(endpoint.keyBinding)) throw new Error("An endpoint's key needs the endpoint it is for");
+	const credential: Credential & { boundTo: KeyBoundTo } = { type: "api_key", key, boundTo: keyBoundTo(endpoint, endpoint.keyBinding) };
+	return credential;
+}
+
+/**
+ * Whether what is stored under an endpoint's id may be used for it as it is now; nothing stored may. The id alone never
+ * says so: a write begun by an engine since killed can land after a restart, once the id is another endpoint's (#1747).
+ *
+ * A key that says what it is for must say exactly this endpoint, whole and well formed. One that does not say, as an
+ * earlier pi² saved it, is used only for a row such a pi² saved too (no `keyBinding`), at the address and API it has had
+ * since, and only if it holds nothing but a key. Where an earlier pi² rewrote the file and so dropped the row's id, a key
+ * that says what it is for still has to match the address and API.
+ */
+function keyIsFor(endpoint: KeyedEndpoint, stored: Credential | undefined): boolean {
+	if (stored === undefined) return true;
+	if (stored.type !== "api_key") return false;
+	if (!Object.hasOwn(stored, "boundTo")) return endpoint.keyBinding === undefined && Object.keys(stored).every((field) => field === "type" || field === "key");
+	if (typeof stored.key !== "string" || stored.key === "") return false;
+	const { boundTo } = stored as { boundTo?: Partial<Record<keyof KeyBoundTo, unknown>> | null };
+	const binding = endpoint.keyBinding ?? boundTo?.binding;
+	return isKeyBinding(binding) && isDeepStrictEqual(boundTo, keyBoundTo(endpoint, binding));
+}
+
+/**
+ * What the data folder's `endpoints.json` says before a restore: each endpoint whose key pi² vouches for there, by its id
+ * (stored once, readable, under an id pi² gives endpoints, and with no mark, so loaded and sent its key as it is), and the
+ * ids any row of which holds a failed save's mark or a damaged one. Text that cannot be read as a list vouches for none
+ * and carries no mark.
+ */
+function endpointsBefore(text: string | undefined): { vouched: Map<string, EndpointConfig>; unconfirmed: Set<string> } {
+	const vouched = new Map<string, EndpointConfig>(), unconfirmed = new Set<string>();
 	let rows: unknown;
 	try {
 		rows = text === undefined ? [] : JSON.parse(text);
@@ -955,7 +1008,7 @@ function endpointsBefore(text: string | undefined): { vouched: Map<string, strin
 		if (typeof id === "string" && ((row as { keyUnconfirmed?: unknown }).keyUnconfirmed === true || damagedKeyMark(row))) unconfirmed.add(id);
 		const endpoint = storedEndpoint(row);
 		if (endpoint === undefined || endpoint.keyUnconfirmed === true || endpoint.keyRestored === true || !ENDPOINT_ID.test(endpoint.id) || ids.get(endpoint.id) !== 1) continue;
-		vouched.set(endpoint.id, destination(endpoint));
+		vouched.set(endpoint.id, endpoint);
 	}
 	return { vouched, unconfirmed };
 }
@@ -972,10 +1025,11 @@ function endpointsBefore(text: string | undefined): { vouched: Map<string, strin
  * under its id until it is saved with its key, and goes on without one where none is kept (`Providers.#endpointKeyRefusal`).
  * A failed save's mark, `keyUnconfirmed` (#1745), on either side, or a damaged mark, makes the row `keyUnconfirmed`,
  * which sends nothing at all. No mark is taken off, through any number of restores, and none is put on a row the data
- * folder vouches for: a restore is no reset of every key. A backup whose rows need no mark is answered as it was. Text
- * that is not a list is answered as it was too, but a restore never puts it in place: it refuses such a file before
- * anything moves (backup.ts), unless it holds only blanks, which load no endpoint. Reads no key, writes none and removes
- * none: the Keychain keeps what it holds under each id.
+ * folder vouches for: a restore is no reset of every key. Such a row takes the data folder's `keyBinding`, or its lack of
+ * one, in place of the backup's, since the key kept is the one saved with that. A backup whose rows need no mark and hold
+ * the same is answered as it was. Text that is not a list is answered as it was too, but a restore never puts it in
+ * place: it refuses such a file before anything moves (backup.ts), unless it holds only blanks, which load no endpoint.
+ * Reads no key, writes none and removes none: the Keychain keeps what it holds under each id.
  */
 export function restoredEndpoints(incoming: string, current: string | undefined): string {
 	let rows: unknown;
@@ -987,22 +1041,28 @@ export function restoredEndpoints(incoming: string, current: string | undefined)
 	if (!Array.isArray(rows)) return incoming;
 	const { vouched, unconfirmed } = endpointsBefore(current);
 	const ids = storedIds(rows);
-	let marked = false;
+	let changed = false;
 	const guarded = rows.map((row: unknown) => {
 		if (typeof row !== "object" || row === null || Array.isArray(row)) return row;
 		const stored = row as Record<string, unknown>;
 		if (stored.keyUnconfirmed === true) return row;
 		if (damagedKeyMark(stored) || (typeof stored.id === "string" && unconfirmed.has(stored.id))) {
-			marked = true;
+			changed = true;
 			return { ...stored, keyUnconfirmed: true };
 		}
 		if (stored.keyRestored === true) return row;
 		const endpoint = storedEndpoint(row);
-		if (endpoint !== undefined && ids.get(endpoint.id) === 1 && vouched.get(endpoint.id) === destination(endpoint)) return row;
-		marked = true;
+		const before = endpoint !== undefined && ids.get(endpoint.id) === 1 ? vouched.get(endpoint.id) : undefined;
+		if (endpoint !== undefined && before !== undefined && destination(before) === destination(endpoint)) {
+			if (before.keyBinding === endpoint.keyBinding) return row;
+			changed = true;
+			const { keyBinding: _keyBinding, ...rest } = stored;
+			return before.keyBinding === undefined ? rest : { ...rest, keyBinding: before.keyBinding };
+		}
+		changed = true;
 		return { ...stored, keyRestored: true };
 	});
-	return marked ? JSON.stringify(guarded, null, "\t") : incoming;
+	return changed ? JSON.stringify(guarded, null, "\t") : incoming;
 }
 
 /**
@@ -1069,10 +1129,11 @@ export class Providers {
 	/** Endpoints restored with a key pi² cannot vouch for (#1747): none goes, but one with no key kept works. */
 	readonly #restoredEndpointKeys = new Set<string>();
 	/**
-	 * For a restored endpoint, whether a key was kept under its id when a request or refresh last read it, with the count
-	 * of credential changes it was read at: what settings show, without a read of their own, until its key changes.
+	 * For a restored endpoint, whether a key was kept under its id when a request or refresh last read it, and for any other,
+	 * that one was kept that is not for it (`keyIsFor`), with the count of credential changes it was read at: what settings
+	 * show, without a read of their own, until its key changes.
 	 */
-	readonly #restoredKeyKept = new Map<string, { kept: boolean; changes: number | undefined }>();
+	readonly #heldKeyKept = new Map<string, { kept: boolean; changes: number | undefined }>();
 	/**
 	 * What `endpoints.json` held that was not loaded (unreadable, under a reserved or provider's id, or an id stored more
 	 * than once), kept as it was at each save, and those ids: no new endpoint is given one, nor its key (#1745).
@@ -1528,7 +1589,7 @@ export class Providers {
 		// A key being written is a change under way, as a save is; one pi² could not vouch for says so.
 		const keyRefused = (credential: Credential | undefined): ProviderRefresh | undefined => {
 			const refusal = this.#endpointKeyRefusal(id, credential);
-			return refusal === undefined ? undefined : endpointFailed(refusal === ENDPOINT_KEY_UNCONFIRMED || refusal === ENDPOINT_KEY_RESTORED ? refusal : ENDPOINT_CHANGED);
+			return refusal === undefined ? undefined : endpointFailed(refusal === ENDPOINT_KEY_CHANGING ? ENDPOINT_CHANGED : refusal);
 		};
 		let deadline: number | undefined;
 		let endpoint: EndpointConfig | undefined, stored: Credential | undefined;
@@ -1553,7 +1614,7 @@ export class Providers {
 			try { stored = await this.#credentials.read(id, { signal }); } catch { return; }
 			// A key read while it was being changed, or as the endpoint changed, is read again.
 			if (this.#savingEndpoints.has(id) || endpointNow() !== endpoint || this.#credentialChanges.get(id) !== changes) continue;
-			this.#noteRestoredKey(id, stored, changes);
+			this.#noteHeldKey(id, stored, changes);
 			const refused = keyRefused(stored);
 			if (refused !== undefined) return refused;
 			break;
@@ -1990,16 +2051,17 @@ export class Providers {
 		if (this.models.getProvider(providerId) === undefined) throw new Error(`Unknown provider: ${providerId}`);
 		if (this.#endpoints.some((e) => e.id === providerId)) throw new Error(ENDPOINT_KEY_ALONE);
 		if (key.trim() === "") throw new Error("The key is empty");
-		await this.#writeKey(providerId, key);
+		await this.#writeKey(providerId, { type: "api_key", key: key.trim() });
 	}
 
-	async #writeKey(providerId: string, key: string): Promise<void> {
-		await this.#changingKey(providerId, () => this.#credentials.modify(providerId, async () => ({ type: "api_key", key: key.trim() })));
+	async #writeKey(providerId: string, credential: Credential): Promise<void> {
+		await this.#changingKey(providerId, () => this.#credentials.modify(providerId, async () => credential));
 	}
 
 	/**
 	 * Removes a provider's key or sign-in. An endpoint whose key is removed has none left to hold back, so its marks go too
-	 * and it works without a key wherever it is (#1747), unless another change of its key passed the removal.
+	 * and it works without a key wherever it is (#1747), unless another change of its key passed the removal. It takes a new
+	 * `keyBinding` in the same write, so the removed key, written late, is not used again.
 	 */
 	async logout(providerId: string): Promise<void> {
 		const changes = this.#credentialChanges.get(providerId) ?? 0;
@@ -2008,17 +2070,16 @@ export class Providers {
 		if (this.#credentialChanges.get(providerId) !== changes + 2 || this.#endpointKeyWrites.has(providerId)) return;
 		const endpoint = this.#endpoints.find((e) => e.id === providerId);
 		if (endpoint === undefined) return;
-		if (endpoint.keyUnconfirmed !== true && endpoint.keyRestored !== true && !this.#unconfirmedEndpointKeys.has(providerId) && !this.#restoredEndpointKeys.has(providerId)) return;
 		try {
-			this.#saveEndpoints(this.#endpoints.map((e) => e === endpoint ? endpointWithoutKeyMark(e) : e));
+			this.#saveEndpoints(this.#endpoints.map((e) => e === endpoint ? { ...endpointKeyConfirmed(e), keyBinding: randomUUID() } : e));
 		} catch {
-			// The marks stay, on disk and here: the endpoint sends nothing it did not send before.
+			// Any marks stay, on disk and here, and the row keeps its `keyBinding`: no key is used that was not before.
 			try { this.#log("pi² removed an endpoint's key but could not clear its marks on disk."); } catch {}
 			return;
 		}
 		this.#unconfirmedEndpointKeys.delete(providerId);
 		this.#restoredEndpointKeys.delete(providerId);
-		this.#restoredKeyKept.delete(providerId);
+		this.#heldKeyKept.delete(providerId);
 	}
 
 	#credentialChanged(providerId: string): void {
@@ -2067,7 +2128,7 @@ export class Providers {
 			}
 			this.#unconfirmedEndpointKeys.delete(id);
 			this.#restoredEndpointKeys.delete(id);
-			this.#restoredKeyKept.delete(id);
+			this.#heldKeyKept.delete(id);
 			return true;
 		}, true);
 	}
@@ -2087,13 +2148,15 @@ export class Providers {
 	 * Why no request may go with an endpoint's key now, given what was read under its id (`stored`), or undefined when one
 	 * may. A key whose save failed refuses every request (#1745). An endpoint restored to an address or API its key was not
 	 * vouched for refuses only where a key is kept: with none, the request goes without one, as a keyless endpoint's does,
-	 * and nothing secret can go anywhere (#1747).
+	 * and nothing secret can go anywhere (#1747). One not saved for the endpoint as it is (`keyIsFor`) refuses too, rather
+	 * than going without a key: what the person saved for it, if anything, has been written over.
 	 */
 	#endpointKeyRefusal(id: string, stored: Credential | undefined): string | undefined {
 		if (this.#unconfirmedEndpointKeys.has(id)) return ENDPOINT_KEY_UNCONFIRMED;
 		if (this.#restoredEndpointKeys.has(id) && stored !== undefined) return ENDPOINT_KEY_RESTORED;
 		if (this.#endpointKeyWrites.has(id)) return ENDPOINT_KEY_CHANGING;
-		return undefined;
+		const endpoint = this.#endpoints.find((e) => e.id === id);
+		return endpoint !== undefined && !keyIsFor(endpoint, stored) ? ENDPOINT_KEY_UNMATCHED : undefined;
 	}
 
 	/**
@@ -2113,7 +2176,7 @@ export class Providers {
 			const changes = this.#credentialChanges.get(id);
 			const credential = await this.#credentials.read(id, { signal });
 			if (this.#credentialChanges.get(id) !== changes) continue;
-			this.#noteRestoredKey(id, credential, changes);
+			this.#noteHeldKey(id, credential, changes);
 			const refusal = this.#endpointKeyRefusal(id, credential);
 			if (refusal !== undefined) throw new Error(refusal);
 			const endpoint = current();
@@ -2122,10 +2185,11 @@ export class Providers {
 		}
 	};
 
-	/** Keeps what a read that no key change passed found under a restored endpoint's id, for settings to show. */
-	#noteRestoredKey(id: string, stored: Credential | undefined, changes: number | undefined): void {
-		if (this.#restoredEndpointKeys.has(id)) this.#restoredKeyKept.set(id, { kept: stored !== undefined, changes });
-		else this.#restoredKeyKept.delete(id);
+	/** Keeps what a read that no key change passed found under an endpoint's id, for settings to show, if it is held back. */
+	#noteHeldKey(id: string, stored: Credential | undefined, changes: number | undefined): void {
+		const endpoint = this.#endpoints.find((e) => e.id === id);
+		if (this.#restoredEndpointKeys.has(id) || (endpoint !== undefined && !keyIsFor(endpoint, stored))) this.#heldKeyKept.set(id, { kept: stored !== undefined, changes });
+		else this.#heldKeyKept.delete(id);
 	}
 
 	/**
@@ -2138,9 +2202,8 @@ export class Providers {
 		// While its key is being saved, which key is kept is not known, and the save says how it ended.
 		if (this.#savingEndpoints.has(id) || this.#endpointKeyWrites.has(id)) return shown;
 		if (this.#unconfirmedEndpointKeys.has(id)) return { ...shown, keyNeedsEntry: true };
-		if (!this.#restoredEndpointKeys.has(id)) return shown;
-		const read = this.#restoredKeyKept.get(id);
-		if (read === undefined || read.changes !== this.#credentialChanges.get(id)) return { ...shown, keyMayNeedEntry: true };
+		const read = this.#heldKeyKept.get(id);
+		if (read === undefined || read.changes !== this.#credentialChanges.get(id)) return this.#restoredEndpointKeys.has(id) ? { ...shown, keyMayNeedEntry: true } : shown;
 		return read.kept ? { ...shown, keyNeedsEntry: true } : shown;
 	}
 
@@ -2221,8 +2284,11 @@ export class Providers {
 					try { this.#log("pi² could not clear a previous key for the new endpoint; refresh will skip it."); } catch {}
 				}
 			}
+			// Made, moved or given a key, it takes a new id for its key, in the file before the key is written, so that no key from
+			// before, however late it lands, is taken for this one's. Any other edit keeps the id it has, or that it has none.
+			const keyBinding = previous === undefined || moves || key !== undefined ? randomUUID() : previous.keyBinding;
 			const config: EndpointConfig = {
-				id: endpointId, name, baseUrl, api: input.api as EndpointApi, models,
+				id: endpointId, name, baseUrl, api: input.api as EndpointApi, models, ...(keyBinding === undefined ? {} : { keyBinding }),
 				...(key !== undefined || cleanupFailed || previous?.keyUnconfirmed === true || this.#unconfirmedEndpointKeys.has(endpointId) ? { keyUnconfirmed: true } : {}),
 				// A restore's mark stays until a key is saved with the endpoint, as the failed save's does.
 				...(previous?.keyRestored === true || this.#restoredEndpointKeys.has(endpointId) ? { keyRestored: true } : {}),
@@ -2232,13 +2298,13 @@ export class Providers {
 			this.models.setProvider(endpointProvider(config, this.#endpointAuth));
 			if (key === undefined) return endpointWithoutKeyMark(config);
 			// A rejected key write leaves the saved row and its mark in place, and propagates main's error.
-			await this.#writeKey(endpointId, key);
+			await this.#writeKey(endpointId, endpointCredential(config, key.trim()));
 			// While another write of its key is under way, which key will be stored is not known yet: the mark stays.
 			if (this.#endpointKeyWrites.has(endpointId)) return endpointWithoutKeyMark(config);
 			this.#unconfirmedEndpointKeys.delete(endpointId);
 			this.#restoredEndpointKeys.delete(endpointId);
 			try {
-				this.#saveEndpoints(this.#endpoints.map((e) => e.id === endpointId ? endpointWithoutKeyMark(e) : e));
+				this.#saveEndpoints(this.#endpoints.map((e) => e.id === endpointId ? endpointKeyConfirmed(e) : e));
 			} catch {
 				// Keep the marked row in the store's in-memory copy as well, so later writes don't clear it on disk.
 				try { this.#log("pi² saved the endpoint's key but could not clear its refresh mark on disk."); } catch {}
