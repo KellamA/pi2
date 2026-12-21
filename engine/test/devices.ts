@@ -6499,12 +6499,14 @@ FEATURES[FEATURES.indexOf(needs)] = (host, engine) => {
 		const ownReadings = (via: Remote, from: number, to: number, session: string, control: string): number[] =>
 			["needs", "inbox"].map((event) => sentWithin(via, from, to, session, event).length - sentWithin(via, from, to, control, event).length);
 		/**
-		 * The needs and inbox lines each resume of `session` answered between the lines `from` and `to` of `via` wrote in its
-		 * answer's turn: the two lines of `via` straight after that answer, with no line of any session between them
-		 * (`readingsAgain`), so never a live line.
+		 * The needs and inbox lines each resume of `session` answered from the line `from` of `via` up to its line `to`, left
+		 * out, wrote in its answer's turn: the two lines of `via` straight after that answer, with no line of any session
+		 * between them (`readingsAgain`), so never a live line. The line `from` is looked at too, since it may be that very
+		 * answer (`ownPairOnce`); a fence's answer there is a session's line, never a resume's. The counts beside the control
+		 * (`ownReadings`) still leave out both ends.
 		 */
 		const pairsAfterResumes = (via: Remote, from: number, to: number, session: string): any[][] => {
-			const raw = via.lines.slice(from + 1, to).map((line) => JSON.parse(line));
+			const raw = via.lines.slice(from, to).map((line) => JSON.parse(line));
 			return raw.flatMap((one, index) => {
 				const answer = one.session === undefined && one.event === undefined && one.result?.session === session && one.result?.resume === true;
 				const pair = raw.slice(index + 1, index + 3);
