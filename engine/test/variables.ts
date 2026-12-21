@@ -57,7 +57,7 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 	const items = new Map<string, Record<string, unknown>>();
 	items.set(old ? legacy : account, raw);
 	const logs: unknown[][] = [], calls: string[] = [];
-	const store = { beforeWrite: async () => {}, afterWrite: async () => {}, beforeRead: async () => {}, failCommits: false };
+	const store = { beforeWrite: async () => {}, afterWrite: async () => {}, beforeRead: async () => {}, failCommits: false, afterCommit: async () => {}, failSnapshots: false };
 	const objects: VariableObjects = {
 		async read(key) { calls.push(`read ${key}`); await store.beforeRead(); return structuredClone(items.get(key)); },
 		async write(key, value) { calls.push(`write ${key}`); await store.beforeWrite(); items.set(key, structuredClone(value) as Record<string, unknown>); await store.afterWrite(); },
@@ -68,9 +68,17 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 	const refresh = async () => setAgents((await db.snapshot(Agents, context))!.agents);
 	const blank = (id: string, variables: AgentVariable[], createdAt: number) =>
 		({ id, name: id, description: "", color: "blue" as const, model: null, thinkingLevel: null, instructions: "", access: "ask" as const, cwd: null, delegates: [], maxTurns: null, createdAt, variables });
-	// The feature's own commits, which `store.failCommits` refuses, as a database that cannot be written would.
-	const harness = { commit: (fn: (tx: Tx) => Promise<unknown>, at: typeof context) => store.failCommits ? Promise.reject(new Error("stand-in refused the commit")) : db.commit(fn, at),
-		snapshot: (...args: Parameters<Harness["snapshot"]>) => db.snapshot(...args) };
+	// The feature's own commits, which `store.failCommits` refuses, as a database that cannot be written would; `afterCommit`
+	// runs once one is stored, and may answer with an error all the same. `failSnapshots`: what is stored cannot be read.
+	const harness = {
+		commit: async (fn: (tx: Tx) => Promise<unknown>, at: typeof context) => {
+			if (store.failCommits) throw new Error("stand-in refused the commit");
+			const result = await db.commit(fn, at);
+			await store.afterCommit();
+			return result;
+		},
+		snapshot: (...args: Parameters<Harness["snapshot"]>) => store.failSnapshots ? Promise.reject(new Error("stand-in could not read")) : db.snapshot(...args),
+	};
 	/** `between` runs while the database is closed, as a restore is made with no engine running. `seed`: false starts on the agents as stored. */
 	async function restart(between?: () => unknown, seed = true) {
 		await db?.close(context);
@@ -127,6 +135,12 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 			await refresh();
 		},
 		owners: async () => (await db.snapshot(OwnerDoc, context))?.agents ?? {},
+		/** A record of an item to remove, under a token of its own, as the engine keeps them. */
+		retire: (record: { id: string; owner: string }) => commit(async (tx) => {
+			const doc = await tx.doc(OwnerDoc) as unknown as { retired?: Record<string, unknown> };
+			doc.retired ??= {};
+			doc.retired[randomUUID()] = record;
+		}),
 		retired: async () => Object.values((await db.snapshot(OwnerDoc, context) as { retired?: Record<string, unknown> } | undefined)?.retired ?? {}),
 		dup: () => feature.agentDuplicated!(lead, copy), forget: (id: string) => feature.deletingAgent!(id), stamp: () => db.snapshot(StampDoc, context),
 		/** The agent's own item, if it has one. */
@@ -596,10 +610,14 @@ test("an agent's identity goes in its delete's own commit; a refused delete keep
 	const f = await fixture(t), newer = "stand-in-newer-agent-secret";
 	await f.dup(); await f.refresh();
 	await f.bind([A, B]); // A copy carrying over queued from this agent.
+	await f.prepare([A]);
+	const held = await f.prepare([A]);
+	assert.ok(held && f.now([A]));
 	await assert.rejects(f.remove(lead, true), /refused the delete/);
 	assert.equal(await f.accountOf(lead), account, "a refused delete keeps its identity");
 	assert.deepEqual(await f.retired(), []);
 	assert.deepEqual(await agentVariables(1), { [A]: a, [B]: b });
+	assert.deepEqual(f.now([A]), new Map([[A, held.get(A)!.revision]]), "and the proof a launch holds: the commit rolled back changed nothing outside it");
 	await f.remove(lead);
 	assert.equal(await f.accountOf(lead), undefined, "gone with the agent, before any clean-up");
 	// Before its clean-up runs, another agent is given its id, and a value of its own.
@@ -616,7 +634,8 @@ test("an agent's identity goes in its delete's own commit; a refused delete keep
 		await assert.rejects(f.forget(lead), (error: Error) => /could not be removed/.test(error.message) && !error.message.includes("variables/owner/"));
 	} finally { f.objects.delete = remove; }
 	assert.deepEqual(f.items.get(theirs), { [A]: newer }, "the new agent's item is not touched");
-	assert.deepEqual(f.items.get(account), { [A]: a, [B]: b }, "left, used by no agent");
+	const { [markerKey]: _, ...left } = f.items.get(account)!; // Stamped by the preparation above.
+	assert.deepEqual(left, { [A]: a, [B]: b }, "left, used by no agent");
 	assert.equal((await f.retired()).length, 1);
 	await f.restart();
 	await f.prepare([], lead); // After the start's clean-up, on its gate.
@@ -823,6 +842,56 @@ test("a change to an item named by the id proven whole moves it too; a failure o
 	assert.equal(f.items.has(legacy), false, "proven whole, the item moved from goes once the move is taken up");
 	assert.deepEqual(await f.retired(), []);
 	assert.deepEqual(f.calls.filter((call) => call === `write ${legacy}` || call === `delete ${legacy}`), [`delete ${legacy}`], "never rewritten");
+});
+
+// The commit that takes a moved item up can be stored and still answer with an error: what is stored decides, and the item
+// an agent holds is never removed; when what is stored cannot be read then, nothing is, until the next start reads it.
+for (const after of ["read", "unreadable"] as const) {
+	test(`a move's commit stored that answers with an error keeps the agent on its new item (what is stored then ${after})`, async (t) => {
+		const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [B]: true, [U]: false });
+		const f = await fixture(t, profile, structuredClone(proven.item), { stamp: proven.stamp });
+		const rA = proven.stamp.names[A]!.revision;
+		f.store.afterCommit = async () => {
+			if ((await f.owners())[lead] === undefined) return;
+			f.store.afterCommit = async () => {};
+			if (after === "unreadable") f.store.failSnapshots = true;
+			throw new Error("stand-in lost the commit's answer");
+		};
+		try {
+			if (after === "read") await f.request("set", U, replacement);
+			else await assert.rejects(f.request("set", U, replacement), /lost the commit's answer/);
+		} finally { f.store.failSnapshots = false; f.store.afterCommit = async () => {}; }
+		await f.refresh();
+		const mine = (await f.accountOf(lead))!;
+		const held = async () => {
+			assert.deepEqual(f.owned(), [mine], "the item it was moved to is kept");
+			const { [markerKey]: _, ...moved } = f.items.get(mine)!;
+			assert.deepEqual(moved, { [A]: a, [B]: b, [U]: replacement });
+			assert.deepEqual(await agentVariables(1), { [A]: a, [B]: b, [U]: replacement });
+			assert.deepEqual((await f.prepare([A, U]))?.get(A), { revision: rA, value: a }, "its revision kept");
+		};
+		await held();
+		if (after === "unreadable") {
+			assert.deepEqual(f.items.get(legacy), proven.item, "nothing removed while it could not tell");
+			assert.equal((await f.retired()).length, 1);
+			await f.restart();
+			await f.prepare([], lead); // After the start's clean-up, on its gate.
+			await held();
+		}
+		assert.equal(f.items.has(legacy), false, "proven whole, the item moved from goes");
+		assert.deepEqual(await f.retired(), []);
+	});
+}
+
+test("a retired record of an identity an agent holds removes only the record", async (t) => {
+	const f = await fixture(t);
+	assert.equal((await f.owners())[lead], leadOwner);
+	await f.retire({ id: lead, owner: leadOwner }); // As a record left beside the identity the agent took up.
+	await f.restart();
+	await f.prepare([], lead);
+	assert.deepEqual(await f.retired(), []);
+	assert.deepEqual(f.items.get(account), { [A]: a, [B]: b }, "never removed");
+	assert.deepEqual(await agentVariables(1), { [A]: a, [B]: b });
 });
 
 test("deleting an agent whose item named by its id is proven in part leaves that item as it is", async (t) => {

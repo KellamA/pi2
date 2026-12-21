@@ -481,10 +481,15 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		else unretired.delete(only);
 	};
 	const retiredNow = async () => Object.entries((await engine.harness().snapshot(VariableOwners, context()))?.retired ?? {});
-	/** Remove a retired record's item, then the record. Call on the gate of its id; what it throws names no item. */
+	/**
+	 * Remove a retired record's item, then the record if it is still that one. Call on the gate of its id; what it throws
+	 * names no item. An identity an agent holds now is never removed, whatever a record says: a commit that took it up can
+	 * be stored and still answer with an error (`move`). Of such an identity, only the record goes.
+	 */
 	const clear = async (token: string, item: Retired): Promise<void> => {
+		const held = uuid(item.owner) && Object.values((await engine.harness().snapshot(VariableOwners, context()))?.agents ?? {}).includes(item.owner);
 		try {
-			if (uuid(item.owner)) await values.forget(ownerAccount(item.owner));
+			if (uuid(item.owner) && !held) await values.forget(ownerAccount(item.owner));
 			if (item.stamp !== undefined) {
 				const account = await provenWhole(item.id, item.stamp);
 				if (account !== undefined) await values.forget(account);
@@ -494,7 +499,8 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		}
 		await engine.harness().commit(async (tx) => {
 			const doc = await tx.existingDoc(VariableOwners);
-			if (doc?.retired && Object.hasOwn(doc.retired, token)) delete doc.retired[token];
+			// A move taken up puts the record of the item it moved from under the same token: that one stays for its own clear.
+			if (doc?.retired && JSON.stringify(own(doc.retired, token)) === JSON.stringify(item)) delete doc.retired[token];
 		}, context());
 	};
 
@@ -566,7 +572,9 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 	 * new item of the agent's own, with the revisions it had, and the item named by the id is left exactly as it is, used by
 	 * no agent from then. The agent stays on the old item, with the stamp that proves it, until the new one is written and
 	 * taken up in one commit, so a failure or a stop at any point loses nothing proven: the new item, recorded as retired
-	 * before it is written, goes. A removal that fails still takes the name off the profile, as below.
+	 * before it is written, goes. A removal that fails still takes the name off the profile, as below. What is stored
+	 * decides, not what the commit answered: one stored that answers with an error has made the change, and the new item
+	 * stays; when what is stored cannot be read, nothing is removed then, and the next start goes by it.
 	 */
 	const move = async (id: string, legacy: { item: Item; proven: ReadonlySet<string> }, stamp: Stamp, list: readonly AgentVariable[], name: string,
 		value: string | undefined, shown: (list: AgentVariable[]) => AgentVariable[]): Promise<void> => {
@@ -596,14 +604,17 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 				stamps[id] = minted(generation, list, stamp, name);
 				agent.variables = list;
 			}, context());
-			hasRevisionDocument = true;
 		} catch (error) {
-			try { await clear(token, { id, owner }); } catch (undo) {
-				engine.log(`variables of agent ${id}: a change that failed left a copy of some values in the Keychain, used by no agent:`, unnamed(undo));
+			const adopted = await ownerOf(id).then((now) => now === owner, () => undefined);
+			if (adopted !== true) {
+				if (adopted === false) try { await clear(token, { id, owner }); } catch (undo) {
+					engine.log(`variables of agent ${id}: a change that failed left a copy of some values in the Keychain, used by no agent:`, unnamed(undo));
+				}
+				if (value === undefined) await edit(id, shown);
+				throw error;
 			}
-			if (value === undefined) await edit(id, shown);
-			throw error;
 		}
+		hasRevisionDocument = true;
 		try { await clear(token, { id, stamp }); } catch (error) {
 			engine.log(`variables of agent ${id}: the item its values moved from could not be removed, and is left, used by no agent:`, unnamed(error));
 		}
@@ -688,8 +699,10 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 	};
 
 	/**
-	 * At start, before any request: what is kept for an agent that is gone is retired (an engine before this left it), and
-	 * every retired item goes, each on the gate of its id; what fails stays retired, used by no agent, for the next start.
+	 * At start, before any request: what is kept for an agent that is gone is retired (an engine before this left it). Then
+	 * the removal of every retired item is queued on the gate of its id, and not waited for: the engine starts without the
+	 * Keychain, and what uses that id waits behind it, gated or refused (`revisionsNow`). What fails stays retired, used by
+	 * no agent, for the next start.
 	 * A list of agents that is missing or empty proves no agent gone. Should the retiring fail, nothing of those ids is used
 	 * until it is done (`unretired`).
 	 */
@@ -797,19 +810,23 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 			});
 		},
 		// In the delete's own commit (#1756): its identity and its stamp go with it, or stay with it if the delete is refused,
-		// so no later agent of the id can take them whatever happens after. The proof launch holds is only forgotten.
+		// so no later agent of the id can take them whatever happens after. Through `tx` alone: a commit may run this again or
+		// be refused, so the proof launch holds is forgotten once the delete is stored (`deletingAgent`), never here.
 		agentDeletingIn: async (tx, agentId) => {
-			proof.delete(agentId);
 			await retireIn(tx, agentId);
 			return undefined;
 		},
 		// Once the agent is deleted (agents.delete asks it after its commit): the items retired with it are removed. An item
 		// named by its id goes only when its stamp proves all of it: one restored from another history, one a copy was cut off
 		// for, or one proven in part, leaves another agent's values as they are. What it throws is said in engine.log.
-		deletingAgent: (agentId) => gated(agentId, async () => {
+		deletingAgent: (agentId) => {
+			// At once, not after a change queued on the gate: nothing launches on a proof of an agent that is gone.
 			proof.delete(agentId);
-			await retireGone(agentId);
-			for (const [token, item] of await retiredNow()) if (item.id === agentId) await clear(token, item);
-		}),
+			return gated(agentId, async () => {
+				proof.delete(agentId);
+				await retireGone(agentId);
+				for (const [token, item] of await retiredNow()) if (item.id === agentId) await clear(token, item);
+			});
+		},
 	};
 };
