@@ -33,7 +33,7 @@
 
 pi² is a home for AI agents on your Mac, built on [pi durable](https://github.com/earendil-works/pi/tree/main/packages/durable). Every model turn, tool call and decision is saved before it is shown, so a crash, a restart or quitting the app does not lose a run: it picks up where it stopped.
 
-It works with the models you already have: sign in with a subscription, paste an API key, point it at a local server such as Ollama or LM Studio, or run a model on the Mac itself. Each agent can use a different one.
+It works with the models you already have: sign in with a subscription, paste an API key, or point it at a model server you run yourself, such as Ollama or LM Studio on the Mac, or one hosted elsewhere. Each agent can use a different one.
 
 ## A day with it
 
@@ -66,7 +66,7 @@ To build it yourself, see [Building from source](#building-from-source).
 ## First run
 
 1. A new installation opens on a short welcome, in three pages: what pi² is, connecting a model, and three things worth knowing. The second page offers the common sign-ins, and any Ollama or LM Studio server running on your Mac. Until you connect a model, pi² uses a scripted demo model, so you can look around first.
-2. Anything else is in **Settings › Providers**: sign in, add a key, add an endpoint, or get a model to run on your Mac. [Models and providers](docs/models.md).
+2. Anything else is in **Settings › Providers**: sign in, add a key, or add an endpoint for a model server you run. [Models and providers](docs/models.md).
 3. Choose the **Default model for new agents** in **Settings › General**, or a model for each agent in its settings.
 4. Make your first project: **New Project…**, then choose the folder it works in. Write to the orchestrator what you want done.
 5. A new project's orchestrator starts with tool access **Ask first**, so it asks before changing a file or running a command. Each agent's access is in its settings.
@@ -105,7 +105,7 @@ pi² has its own browser, with its own sign-ins, apart from Safari and Chrome. A
 
 ### Use any model
 
-Sign in with a subscription, add API keys for any of 40 or so providers, add your own endpoint, or run a model on your Mac. Choose which of a provider's models show in the menus, and add one released after your copy of pi² by its id. [Models and providers](docs/models.md).
+Sign in with a subscription, add API keys for any of 40 or so providers, or add an endpoint for a model server you run, on your Mac or hosted: give its address, the API it speaks, a key if it needs one, and the models to use. pi² connects to the server; starting it and getting its models is up to you. Choose which of a provider's models show in the menus, and add one released after your copy of pi² by its id. [Models and providers](docs/models.md).
 
 <p align="center">
   <img src="docs/images/providers.png" alt="Settings › Providers: a local endpoint, the section for models on this Mac, and two saved API keys" width="400">
@@ -118,7 +118,7 @@ Schedules start conversations on their own: every day, every week, every few min
 
 ### Know what it costs
 
-Usage is counted by model, agent, project and conversation. Models you pay for by use show a cost and count toward an optional daily budget; subscriptions and local models count tokens only, with the plan's own 5-hour and weekly windows where the provider reports them. Each project can have limits of its own: no new agent starts while a window of its plan is too full, or once the project has spent a set amount today. [Limits](docs/guide.md#limits), [where the numbers come from](docs/limits.md).
+Usage is counted by model, agent, project and conversation. Models you pay for by use show a cost and count toward an optional daily budget; subscriptions and models on servers of your own count tokens only, with the plan's own 5-hour and weekly windows where the provider reports them. Each project can have limits of its own: no new agent starts while a window of its plan is too full, or once the project has spent a set amount today. [Limits](docs/guide.md#limits), [where the numbers come from](docs/limits.md).
 
 <p align="center"><img src="docs/images/usage.png" alt="Usage: tokens today and in all, then by model, by agent and by project" width="820"></p>
 
@@ -146,7 +146,6 @@ Chat mode (⌘2) is a plain chat with an assistant, with nothing to set up. It c
 - **Working things out with code** in a sandbox, rather than guessing sums and dates. [What it can and cannot do](docs/code.md).
 - **A shorter tool list**: leave out the built-in tools an agent never uses, so each turn costs less.
 - **Long conversations**: earlier messages are summarised as a conversation nears what its model can read, or sooner if you choose. [Summarising earlier messages](docs/compaction.md).
-- **Models on this Mac**, with nothing sent anywhere. [Getting one](docs/local-models.md).
 - **Archive**: put a conversation away, readable and searchable, and restore it later. [How the Archive works](docs/archive.md).
 - **Worktrees and a branch tracker**: several agents change one repository at once, each on its own branch. [How worktrees work](docs/worktrees.md).
 - **pi² as a co-author**: a switch that asks agents to name pi² in their commit messages. [How it works](docs/commits.md).
@@ -210,8 +209,8 @@ That is a development build, "pi² dev": it runs the engine from the `engine` fo
 **Using pi²**
 
 - [Using pi²](docs/guide.md): every part of the app, in the words the app uses.
-- [Models and providers](docs/models.md): connecting models, choosing which show, adding one by its id, the default model for agents.
-- [Models on this Mac](docs/local-models.md): getting the engine and a model; [running them](docs/local-models-running.md).
+- [Models and providers](docs/models.md): connecting models, a model server you run, choosing which show, adding one by its id, the default model for agents.
+- [Moving from models on this Mac](docs/local-models.md): for a model an earlier pi² downloaded and ran, what changed and how to choose a replacement.
 - [Allowed commands](docs/allowed-commands.md), [Allow everything](docs/allow-everything.md) and [commands left running in the background](docs/background.md): what runs without asking, and what always asks.
 - [Computer use](docs/computer-use.md) and [the browser](docs/browser.md): what agents can do in your apps and on the web, and what they will not do.
 - [Schedules agents set](docs/schedules.md) and [waking an agent](docs/wakes.md).
@@ -225,7 +224,7 @@ That is a development build, "pi² dev": it runs the engine from the `engine` fo
 - [Architecture](docs/architecture.md): how the app and the engine fit together, where data lives, known limits.
 - [Projects](docs/projects.md): the contract for projects, what the engine keeps for them and what it tells agents.
 - [pi² for iPhone](docs/iphone.md): the contract the iPhone app is built against; [its design](docs/design/iphone.md); [the relay](docs/relay.md) between a Mac and its phones.
-- [Strata and Qwen3.8-Flash-Next](docs/strata.md): what running a model on a Mac needs, as found on a real Mac.
+- [Strata and Qwen3.8-Flash-Next](docs/strata.md): what running a model on a Mac needed, as found while pi² ran one, kept as a record.
 - [The design documents](docs/design/PLAN.md), kept as history.
 
 **Contributing**

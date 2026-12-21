@@ -1,15 +1,16 @@
 
 # Models and providers
 
-This page is for the person using pi². It says how to connect the models you already have, choose which of them show in the menus, add one pi² does not know yet, and choose the model new agents start on. Models that run on this Mac, with nothing sent anywhere, have pages of their own: [getting one](local-models.md) and [running it](local-models-running.md).
+This page is for the person using pi². It says how to connect the models you already have, including a model server you run yourself, choose which of them show in the menus, add one pi² does not know yet, and choose the model new agents start on.
+
+pi² is a client of model servers: it sends requests to providers and servers, and does not download, install or run models itself. To use a model on this Mac, run a model server on it (Ollama, LM Studio and llama.cpp are common ones) and connect it as an endpoint ([below](#a-server-you-run)). If you used a model that an earlier pi² downloaded and ran under **On this Mac**, [Moving from models on this Mac](local-models.md) says what has changed and how to choose a replacement.
 
 ## Connecting a model
 
-Everything here is in **Settings › Providers**, in four sections:
+Everything here is in **Settings › Providers**, in three sections:
 
 - **Subscriptions**: sign in with a plan you already pay for (**Sign In…**), such as Claude Pro or Max, a ChatGPT subscription, GitHub Copilot or xAI. Each provider decides whether its subscription may be used from another app; check their terms.
-- **Hosted and local endpoints**: **Add Endpoint…** for any server that speaks the OpenAI or Anthropic API: Ollama, LM Studio, vLLM, llama.cpp, or a gateway you run. **Edit…** and **Remove** change it later.
-- **On this Mac**: get the Strata engine and a model, and run it locally ([local-models.md](local-models.md)).
+- **Hosted and local endpoints**: **Add Endpoint…** for any server that speaks the OpenAI or Anthropic API: Ollama, LM Studio, vLLM, llama.cpp, or a gateway you run, on this Mac, elsewhere on your network or hosted ([A server you run](#a-server-you-run)). **Edit…** and **Remove** change it later.
 - **API keys**: **Add Key…** for any of 40 or so providers, with a search field to find one.
 
 Keys and sign-ins are kept in the macOS Keychain, never in pi²'s files. A new installation's welcome offers the common sign-ins, and an Ollama or LM Studio server it finds running on this Mac, so you can connect one before anything else.
@@ -17,6 +18,45 @@ Keys and sign-ins are kept in the macOS Keychain, never in pi²'s files. A new i
 <p align="center"><img src="images/providers.png" alt="Settings › Providers: a local endpoint, the section for models on this Mac, and two saved API keys" width="400"></p>
 
 Each agent can use a different model, and so can each chat.
+
+## A server you run
+
+An endpoint is a model server that you, or someone you pay, keeps running: pi² sends it requests while a conversation uses one of its models, and does nothing else with it. pi² does not install, start, stop or update the server, and does not download models for it. Start it, load its models and keep it running with its own app or commands, as its own documentation says.
+
+### Adding one
+
+In **Settings › Providers**, under **Hosted and local endpoints**, choose **Add Endpoint…**:
+
+- **Start from**: Ollama, LM Studio, llama.cpp or vLLM fills in the name and the address that server usually has on this Mac. **Custom** is for anything else.
+- **Name**: what the menus call it.
+- **Base URL**: the address requests go to, usually ending in `/v1`, such as `http://localhost:11434/v1` for Ollama. The server's documentation gives it.
+- **API style**: the API the server speaks: **OpenAI chat completions** (what most servers on a Mac speak), **OpenAI responses** or **Anthropic messages**. Choose the one the server's documentation names; with the wrong one, requests fail.
+- **API key**: optional. Many servers on this Mac take none; a hosted one usually needs one. It is kept in the macOS Keychain. When you edit an endpoint, leaving the field empty keeps the key saved before.
+- **Models**: **Fetch Models From Server** asks the server which models it has, with the address and key you gave and nothing else, and lists them. While none is ticked yet, all it found are ticked: untick the ones you do not want. For a model the server does not list, or a server that cannot be asked, type its ID in **Add a model by ID** and choose **Add**. The ID must be exactly the one the server answers to.
+
+**Add Endpoint** saves it once it has a name, an address and at least one ticked model. Only the ticked models are saved. **Edit…** on its row changes any of this later, and **Remove** removes the endpoint. **Models…** on its row chooses which of its models show in the menus, as for any provider ([below](#choosing-which-models-show)).
+
+### What pi² needs to know about each model
+
+A server seldom says how its models should be used, so for each model you tick, you tell pi²:
+
+- **Its context size, in tokens**: how much the model can read at once as your server runs it, which may be less than the model's own maximum (many servers set it when they load a model). pi² goes by it to decide when to summarise a long conversation ([compaction.md](compaction.md)). Too large, and the server refuses or cuts off long conversations; too small, and pi² summarises sooner than it needs to. It is optional: left out, pi² assumes a size of its own.
+- **Whether it can see pictures**: pictures you attach and screenshots from computer use are sent only to the models marked so. A model marked that cannot see them answers with an error or ignores them.
+- **Whether it reasons**: a model marked so is offered thinking levels in the conversation's menu, and pi² asks for the level chosen in the form the API style takes. Leave it off for a model that does not think before answering.
+
+### On this Mac, or hosted
+
+Every request to an endpoint is sent by pi² on the Mac, never by your iPhone.
+
+- **`localhost` and `127.0.0.1` mean this Mac**, the one pi² runs on. A server there is reached only while it is running and pi²'s Mac is on; nothing leaves the Mac for it.
+- **Another computer on your network**: use its name or address, such as `http://192.168.1.20:8080/v1`, and make sure its server listens on the network, not only on that computer (many listen only on their own computer until told otherwise). An `http://` address sends your conversations unencrypted across the network.
+- **A hosted server or gateway**: use its `https://` address and the key it gave you. Your conversations then go to that service, under its terms and prices.
+
+pi² knows no price for an endpoint's models, so Usage counts their tokens without a cost, and they do not count towards the daily budget. If the server is not running or cannot be reached, a conversation using it waits and tries again for some minutes, as when the network drops ([limits.md](limits.md#when-the-network-drops)): start the server and it carries on, or stop the conversation.
+
+### From a paired iPhone
+
+Endpoints are added, changed and removed on the Mac only, and their keys never reach the phone. Where the phone offers a choice of model (a side chat's model menu, **Carry on with…** while a provider makes a run wait, and **Default model for new agents** in its Settings), it offers the models your Mac offers, an endpoint's among them. A model chosen on the phone runs exactly as one chosen on the Mac: the Mac sends the requests, so a server at `localhost` on the Mac works from the phone too, and the phone never connects to the server itself.
 
 ## Choosing which models show
 
