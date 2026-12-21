@@ -4198,6 +4198,8 @@ await pairingTheRelayDoesNotKnow();
 		listModels: () => (hold ? new Promise<ModelInfo[]>((resolve) => (release = () => ((hold = false), resolve(listed)))) : Promise.resolve(listed)),
 		listProviders: async () => [],
 		isUnlisted: () => false,
+		// Nothing is added by hand here, and the list of added models reads, so no choice is held (#1751).
+		heldAdded: () => false,
 	} as unknown as Providers;
 	const settings: { agentDefault?: unknown; hiddenModels?: Record<string, string[]> } = {};
 	let saves = 0;
