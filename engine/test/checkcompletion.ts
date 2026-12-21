@@ -53,14 +53,26 @@ wireFoundSources((tx, teamId) => sourceRefusal(tx, teamId));
 const Slots = defineDoc<{ items: Record<string, { ticket: RunTicket }> }>({
 	kind: "pi2.wakeRunSlots", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true,
 });
-const account = variablesAccount(lead);
+// The item named by the lead's id alone, as engines before #1756 kept it. Nothing here stamps it, so it proves nothing:
+// it holds a decoy for every name of the profile, which no run, preparation or startup may read, take or change.
+const oldAccount = variablesAccount(lead);
+const OWNER = /^variables\/owner\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const privateValue = "only-in-stand-in-variable";
 const nativeError = "private-native-diagnostic (only-in-stand-in-variable)";
-function fixture(t: TestContext, run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>, profile: AgentVariable[] = [], raw: Record<string, unknown> = {}) {
-	return withWakeStore(async (store) => run(await setup(t, store, profile, raw)));
+/**
+ * `profile`: the lead's variables in order, as its profile says before startup. `given`: the values the person gives
+ * through the feature's own `variables.set`, after startup, so that they go to the lead's private item; a name the
+ * profile marks set without one is shown as not set.
+ */
+function fixture(t: TestContext, run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>, profile: AgentVariable[] = [], given: Record<string, string> = {}) {
+	return withWakeStore(async (store) => {
+		const f = await setup(t, store, profile, given);
+		await run(f);
+		f.decoyUntouched();
+	});
 }
 
-async function setup(t: TestContext, store: Parameters<Parameters<typeof withWakeStore>[0]>[0], profile: AgentVariable[], raw: Record<string, unknown>) {
+async function setup(t: TestContext, store: Parameters<Parameters<typeof withWakeStore>[0]>[0], profile: AgentVariable[], given: Record<string, string>) {
 	const home = mkdtempSync(join(process.env.PI2_SCRATCH ?? tmpdir(), "pi2-checkcompletion-"));
 	t.after(() => rmSync(home, { recursive: true, force: true }));
 	const folder = join(home, "folder"), alias = join(home, "effective");
@@ -74,9 +86,11 @@ async function setup(t: TestContext, store: Parameters<Parameters<typeof withWak
 	await store.preview();
 	await commit(async (tx) => {
 		await teamIn(tx, ids, { folder: alias });
-		(await tx.doc(Agents)).agents[lead]!.variables = profile;
+		// A name given below starts without a value, so that only the handler marks it set.
+		(await tx.doc(Agents)).agents[lead]!.variables = profile.map(({ name, set }) => ({ name, set: set && !Object.hasOwn(given, name) }));
 	});
-	const items = new Map<string, Record<string, unknown>>([[account, raw]]);
+	const decoy = Object.fromEntries(profile.map(({ name }) => [name, `old-account decoy for ${name}`]));
+	const items = new Map<string, Record<string, unknown>>([[oldAccount, structuredClone(decoy)]]);
 	const logs: unknown[] = [], reads: string[] = [];
 	let readFails = false;
 	const objects: VariableObjects = {
@@ -96,6 +110,23 @@ async function setup(t: TestContext, store: Parameters<Parameters<typeof withWak
 		agents = await refresh();
 	}
 	await startVariables();
+	for (const [name, value] of Object.entries(given)) await feature!.handlers!["variables.set"]!({ agentId: lead, name, value });
+	agents = await refresh();
+	assert.deepEqual(agents[lead]?.variables, profile.map(({ name, set }) => ({ name, set: set && Object.hasOwn(given, name) })),
+		"the profile keeps its order, and a name marked set with no value given is shown as not set");
+	const owned = [...items.keys()].filter((key) => key !== oldAccount);
+	assert.equal(owned.length, Object.keys(given).length === 0 ? 0 : 1, "given values go to one item of the lead's own");
+	assert(owned.every((key) => OWNER.test(key)), "the lead's item is named by its private identity, never by its id");
+	const ownAccount = () => {
+		const [key, ...others] = [...items.keys()].filter((each) => each !== oldAccount);
+		assert(key !== undefined && others.length === 0 && OWNER.test(key));
+		return key;
+	};
+	const decoyUntouched = () => {
+		assert.deepEqual(items.get(oldAccount), decoy, "the item named by the id alone is never rewritten or removed");
+		assert(!reads.includes(oldAccount), "the item named by the id alone is never read without a stamp that could prove it");
+	};
+	decoyUntouched();
 	let spawn: (child: Pipes, options: SpawnOptions) => void = neverRun;
 	let invocations = 0;
 	const spawnMock = t.mock.method(childProcess, "spawn", (file: string, args: string[], options: SpawnOptions) => {
@@ -164,7 +195,7 @@ async function setup(t: TestContext, store: Parameters<Parameters<typeof withWak
 		assert((await r.dispatch(await reserve(req))).ok);
 		return row(req.id);
 	}
-	return { commit, read, ids, folder, alias, logs, reads, save, reserve, row, edit, plan, finish,
+	return { commit, read, ids, folder, alias, logs, reads, save, reserve, row, edit, plan, finish, ownAccount, decoyUntouched,
 		runner: () => r, completion: () => completion, invocations: () => invocations, rejectCompletion: (value: boolean) => { rejectCompletion = value; },
 		async restart() { await r.stop(); await store.restart(); startUsage(); await startVariables(); r = runner(); await r.recover(); },
 		async set(name: string, value: string) { await feature.handlers!["variables.set"]!({ agentId: lead, name, value }); agents = await refresh(); },
@@ -424,8 +455,11 @@ test("selected values and revisions stay private; final proof is synchronous; se
 	const stored = await f.row(req.id), slots = await f.slots();
 	assert.equal(slots?.items[req.id]?.ticket.binding, ticket.binding);
 	assert.equal(stored.allowed?.binding, ticket.binding);
-	for (const [place, value] of [["ticket", ticket], ["slot", slots], ["wake-up", stored]] as const) {
+	const account = f.ownAccount(), identity = account.slice("variables/owner/".length);
+	const profile = (await f.read().snapshot(Agents, context))?.agents[lead];
+	for (const [place, value] of [["ticket", ticket], ["slot", slots], ["wake-up", stored], ["profile", profile]] as const) {
 		assert(!JSON.stringify(value).includes(rawRevision), `raw revision leaked in ${place}`);
+		assert(!JSON.stringify(value).includes(identity), `private identity leaked in ${place}`);
 	}
 	const readsBeforeDispatch = f.reads.length;
 	f.onSpawn((child, { env }) => {
@@ -443,6 +477,7 @@ test("selected values and revisions stay private; final proof is synchronous; se
 	assert.equal(f.invocations(), n);
 	assert.deepEqual(f.logs, [`Wake-up ${req.id} could not be checked.`]);
 	assert(!JSON.stringify([await f.row(req.id), baseline, blocked, f.logs]).includes(privateValue));
+	assert(!JSON.stringify([await f.row(req.id), baseline, blocked, f.logs]).includes(identity));
 	f.setReadFailure(false);
 	f.atClaim(() => {
 		// The claim has bound the old folder. A last-moment change to its alias must be caught before spawn.

@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Credential } from "@earendil-works/pi-ai";
 import { credentialStore, KeychainCredentialStore, KeychainObjects } from "../src/credentials.ts";
@@ -13,6 +14,25 @@ import { variableEngineArgs, variableObjects, VARIABLE_STORE_FILE } from "./fixt
 import { aProject, EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 const fixture = new URL("./fixtures/variable-store.ts", import.meta.url);
+
+/**
+ * The account of an agent's own item (src/variables.ts, #1756), named by a private identity that this test reads from its
+ * own throwaway data folder alone, where the engine records it. Undefined while the agent has none. Never printed.
+ */
+function ownAccount(folder: string, agentId: string): string | undefined {
+	const db = new DatabaseSync(join(folder, "session.sqlite"), { readOnly: true });
+	try {
+		// Each write of the document is the whole of it (`checkpointWhen`), so its newest base is what it holds now.
+		const row = db
+			.prepare("SELECT r.content AS text FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL AND r.kind = 'base' ORDER BY r.document_id DESC, r.seq DESC LIMIT 1")
+			.get(JSON.stringify("pi2.variableOwners")) as { text: string } | undefined;
+		const agents: Record<string, unknown> = row === undefined ? {} : (JSON.parse(row.text).agents ?? {});
+		const owner = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+		return typeof owner === "string" ? `variables/owner/${owner}` : undefined;
+	} finally {
+		db.close();
+	}
+}
 const home = realpathSync(mkdtempSync(join(tmpdir(), "pi2-credential-platform-")));
 try {
 	const store = credentialStore(home);
@@ -108,7 +128,11 @@ try {
 		assert.equal(statSync(path).mode & 0o777, 0o600);
 	}
 	const objects = process.platform === "linux" ? variableObjects(variableHome) : new KeychainObjects(service);
-	assert.deepEqual(await objects.read(variablesAccount(agentId!)), { [variable]: value });
+	const account = ownAccount(variableHome, agentId!);
+	assert.ok(account !== undefined, "the agent's values have an item of its own");
+	assert.deepEqual(await objects.read(account), { [variable]: value });
+	// The fixture is this test's own file, so it can be asked about the item engines before #1756 used; the Keychain is not.
+	if (process.platform === "linux") assert.equal(await objects.read(variablesAccount(agentId!)), undefined, "none under its id alone");
 	await withEngine(variableEngineArgs(variableHome), async (client) => {
 		const { id } = await client.call("conversation.create", { agentId, model: { provider: "demo", modelId: "demo-1" } });
 		await client.call("conversation.open", { id });
@@ -118,7 +142,8 @@ try {
 		assert.equal(result.text.trim(), value);
 		await client.call("variables.remove", { agentId, name: variable });
 	});
-	assert.equal(await objects.read(variablesAccount(agentId!)), undefined);
+	assert.equal(await objects.read(account), undefined, "the last value removed, its item is gone");
+	if (process.platform === "linux") assert.equal(await objects.read(variablesAccount(agentId!)), undefined, "and none was made under its id alone");
 	if (process.platform === "darwin") assert.equal(readFileSync(path, "utf8"), planted);
 	console.log("ok  agent variable values use their selected store to set, read after an engine restart, and delete");
 	console.log("PASS credentialsplatform");
