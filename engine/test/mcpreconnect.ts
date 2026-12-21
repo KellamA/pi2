@@ -22,6 +22,39 @@ import { guardRestoredMcp, McpServers } from "../src/mcp.ts";
 import { socketPathFor } from "../src/socket.ts";
 import { awakeStandIn, EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
+// This process's whole environment, named here rather than inherited (#1747). The McpServers made below start their
+// programs (the test server, the recorder) with it, as the engine does with its own, so a key, token, proxy, Node
+// option or other setting of the shell that ran the test would otherwise reach them, and a program that records its
+// variables could write one down where a check expects a value withheld. Only names it needs are kept, each named here
+// and none looked for: HOME, the real one, through which patience.ts's cleanup finds the test Keychain service; PATH the
+// system's own; TMPDIR the temporary folder this test uses, as tmpdir() names it, set even when the shell set none;
+// PI2_RUN, when set, so that what started the test can still stop what it leaves; and the stand-ins patience.ts gave.
+const ambient = process.env;
+process.env = Object.fromEntries(
+	Object.entries({
+		HOME: ambient.HOME,
+		PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+		TMPDIR: tmpdir(),
+		PI2_RUN: ambient.PI2_RUN,
+		PI2_AWAKE_PROGRAM: ambient.PI2_AWAKE_PROGRAM,
+		PI2_AWAKE_POWER: ambient.PI2_AWAKE_POWER,
+	}).filter(([, value]) => value !== undefined),
+);
+/**
+ * A synthetic variable put in the environment the test was started with, after this process's own was named: the
+ * recorder below writes down whether a program it stands for was given it, which would be one that inherited that
+ * environment. Its value is made here, so no real variable is read or written for the check.
+ */
+const AMBIENT_CANARY = "MCPRECONNECT_AMBIENT_CANARY";
+ambient[AMBIENT_CANARY] = `ambient ${randomBytes(8).toString("hex")}`;
+assert.ok(ambient[AMBIENT_CANARY] !== undefined && !(AMBIENT_CANARY in process.env), "the canary is in the environment the test was started with alone");
+/** Checks that the recorder below wrote down some start in `file`, and none given the canary. */
+function noAmbient(file: string): void {
+	const recorded = readFileSync(file, "utf8").split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as { env: Record<string, string> });
+	assert.ok(recorded.length > 0, `the recorder wrote down no start in ${file}`);
+	assert.ok(recorded.every((start) => !(AMBIENT_CANARY in start.env)), "a program was given a variable of the environment the test was started with");
+}
+
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-mcpreconnect-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const engines: ChildProcess[] = [];
@@ -760,7 +793,7 @@ try {
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const [out, id] = process.argv.slice(2);
-appendFileSync(out, JSON.stringify({ id, env: Object.fromEntries(["TOKEN", "EXTRA", "OTHER"].filter((name) => name in process.env).map((name) => [name, process.env[name]])) }) + "\\n");
+appendFileSync(out, JSON.stringify({ id, env: Object.fromEntries(["TOKEN", "EXTRA", "OTHER", ${JSON.stringify(AMBIENT_CANARY)}].filter((name) => name in process.env).map((name) => [name, process.env[name]])) }) + "\\n");
 const reply = (to, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: to, result }) + "\\n");
 createInterface({ input: process.stdin }).on("line", (line) => {
 	const message = JSON.parse(line);
@@ -919,6 +952,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			assert.equal(server("stuck").status, "off");
 			rmSync(slow("stuck"));
 			step("a change to the servers does not wait for one still connecting");
+
+			noAmbient(startedWith);
+			step("no program started here was given a variable of the environment the test was started with");
 		} finally {
 			await servers.stop();
 		}
@@ -1054,6 +1090,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			assert.ok(requests.every((request) => !["kept for keyed", "kept for off"].some((token) => request.authorization?.includes(token))), "no token kept before the restore went to a server marked");
 			assert.ok([...given("prog"), ...given("spare")].every((env) => !Object.values(env).some((value) => value.startsWith("old "))), "nor any value kept before it");
 			step("each token entered again goes to its server alone, on or off; a value set again alone is given, and removing the names a program does not need starts it");
+			noAmbient(out);
+			step("nor was any program started after a restore");
 		} finally {
 			await servers.stop();
 			site.closeAllConnections();
@@ -1197,8 +1235,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	const home = join(scratch, "home");
 	mkdirSync(home);
 	writeFileSync(join(home, "mcp.json"), JSON.stringify([serverConfig("e", "E")]));
-	// The engine's whole environment, named here rather than inherited (#1747): no key, token, proxy, Node option or other
-	// setting of the shell that ran the test reaches it, nor the servers it starts. HOME is the real one, through which the
+	// The engine's whole environment, named here as this process's own is above (#1747): no key, token, proxy, Node option
+	// or other setting of the shell that ran the test reaches it, nor the servers it starts. HOME is the real one, through which the
 	// test Keychain service is found; PATH the system's own; TMPDIR the temporary folder this test uses, as tmpdir() names it,
 	// set even when the shell that ran the test set none; PI2_RUN, when set, so that what started the test can still stop what it leaves. The engine takes
 	// changes to what the person set only from its app's connection (#513): this test's connection stands for the app's,
