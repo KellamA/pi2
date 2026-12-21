@@ -343,9 +343,15 @@ export class VariableValues {
 	}
 }
 
+/**
+ * The agent a command's conversation runs as, as the command asked for its values, is not the one they were read for, or
+ * is gone, or its records would not hold still while they were read (#1756). Nothing is given, and the command is not run.
+ */
+class Changed extends Error {}
+
 let running:
 	| {
-			values(agent: AgentProfile): Promise<Record<string, string>>;
+			values(conversation: number, agent: AgentProfile): Promise<Record<string, string>>;
 			meta(id: number): Meta | undefined;
 			agents(): Record<string, AgentProfile>;
 			copy(from: string, to: string, names: readonly string[]): Promise<boolean>;
@@ -379,15 +385,18 @@ export async function copyAgentValues(from: string, to: string, names: readonly 
 /**
  * What a command of conversation `id` adds to its environment: the variables of the conversation's own agent that have
  * a value. Nothing for a conversation with no agent, or outside a running engine. Throws when the values cannot be read
- * from the Keychain, rather than run a command without what the person gave it.
+ * from the Keychain, rather than run a command without what the person gave it, and when the agent the conversation runs
+ * as is replaced by another of its id, gone, or another agent while they are read (#1756), rather than run it with values
+ * that may not be its own.
  */
 export async function agentVariables(id: number): Promise<Record<string, string>> {
 	if (running === undefined) return {};
 	const agent = conversationAgent(running.meta(id), running.agents());
 	if (agent === undefined || !(agent.variables ?? []).some((variable) => variable.set)) return {};
 	try {
-		return await running.values(agent);
+		return await running.values(id, agent);
 	} catch (error) {
+		if (error instanceof Changed) throw new Error(`${agent.name} changed or was replaced while the variables you gave it were read, so the command was not run, rather than run with values that may not be its own. Run it again.`);
 		throw new Error(`The variables you gave ${agent.name} could not be read from the Keychain, so the command was not run: ${unnamed(error)}`);
 	}
 }
@@ -461,22 +470,59 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		await settle(id);
 		const now = expected === undefined ? await records(id) : await mine(id, expected);
 		if (now === undefined) throw new Error(`Unknown agent: ${id}`);
-		const { owner, stamp } = now;
+		return placed(id, list, now);
+	};
+	/** `where`, from the identity and stamp of the id already read as its agent's. */
+	const placed = async (id: string, list: readonly AgentVariable[], { owner, stamp }: { owner?: string; stamp?: Stamp }) => {
 		if (owner !== undefined) return { account: ownerAccount(owner) };
 		if (!uuid(stamp?.generation)) return undefined;
 		const account = variablesAccount(id), item = await values.readItem(account), proven = legacyProof(stamp, item, list);
 		return proven && { account, legacy: { item, proven } };
 	};
-	/** The values of `list`'s set names the agent may be given. */
-	const usable = async (id: string, list: readonly AgentVariable[], expected?: Expected): Promise<Record<string, string>> => {
-		if (!list.some((each) => each.set)) return {};
-		const at = await where(id, list, expected);
+	/** The values of `list`'s set names the agent may be given, from where they are (`where`), read. */
+	const readAt = async (list: readonly AgentVariable[], at: Awaited<ReturnType<typeof where>>): Promise<Record<string, string>> => {
 		if (at === undefined) return {};
 		const kept = at.legacy ? at.legacy.item.values : await values.read(at.account);
 		return Object.fromEntries(list.flatMap(({ name, set }) => {
 			const value = set && (!at.legacy || at.legacy.proven.has(name)) ? own(kept, name) : undefined;
 			return value === undefined ? [] : [[name, value]];
 		}));
+	};
+	/** The values of `list`'s set names the agent may be given. */
+	const usable = async (id: string, list: readonly AgentVariable[], expected?: Expected): Promise<Record<string, string>> => {
+		if (!list.some((each) => each.set)) return {};
+		return readAt(list, await where(id, list, expected));
+	};
+	/**
+	 * What a command of `conversation` is given (#1756): the values of `agent`, the agent it runs as by this engine's profiles
+	 * as the command asked, and of no other. The agent's profile, identity and stamp are read as one agent's before its values
+	 * are, and again after, with the agent the conversation runs as: another agent given the id meanwhile (made with the same
+	 * name at the very same time, with the same names and marks too, and so told apart by its incarnation alone), none, or the
+	 * conversation run as another agent, and nothing is given (`Changed`). The names and marks are the profile's as stored,
+	 * never a copy this engine holds that may be behind it. The same agent's own records changed meanwhile (a value set or
+	 * removed, its values moved to an item of its own, a stamp, an incarnation its binding gave it) are read again, a few times
+	 * at most.
+	 */
+	const forCommand = async (conversation: number, agent: AgentProfile): Promise<Record<string, string>> => {
+		const id = agent.id, expected: Expected = { incarnation: agent.incarnation };
+		// Still the agent the conversation runs as: its id, with the incarnation read, or one this engine's binding gave it.
+		const runsAsIt = () => {
+			const now = conversationAgent(host.meta(conversation as never), engine.agents());
+			return now !== undefined && now.id === id && (carried(id, now.incarnation, expected.incarnation) || carried(id, expected.incarnation, now.incarnation));
+		};
+		const held = (now: NonNullable<Awaited<ReturnType<typeof mine>>>) => JSON.stringify([now.owner ?? null, now.stamp ?? null, now.agent.variables ?? []]);
+		for (let attempt = 0; attempt < 3; attempt++) {
+			if (!runsAsIt()) throw new Changed();
+			await settle(id);
+			const before = await mine(id, expected);
+			if (before === undefined || !runsAsIt()) throw new Changed();
+			const list = before.agent.variables ?? [];
+			const given = list.some((each) => each.set) ? await readAt(list, await placed(id, list, before)) : {};
+			const after = await mine(id, expected);
+			if (after === undefined || !runsAsIt()) throw new Changed();
+			if (held(after) === held(before)) return given;
+		}
+		throw new Changed();
 	};
 	// tx.doc would create a document that did not exist. Cold startup reads metadata only.
 	let hasRevisionDocument = false;
@@ -879,7 +925,7 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 	};
 
 	running = {
-		values: (agent) => usable(agent.id, agent.variables ?? []),
+		values: forCommand,
 		meta: (id) => host.meta(id as never),
 		agents: () => engine.agents(),
 		prepare,

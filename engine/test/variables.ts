@@ -61,7 +61,8 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 	const items = new Map<string, Record<string, unknown>>();
 	items.set(old ? legacy : account, raw);
 	const logs: unknown[][] = [], calls: string[] = [];
-	const store = { beforeWrite: async () => {}, afterWrite: async () => {}, beforeRead: async () => {}, failCommits: false, afterCommit: async () => {}, failSnapshots: false };
+	// `meta`: what the conversation every command asks for (1) is, by the agent it runs as.
+	const store = { beforeWrite: async () => {}, afterWrite: async () => {}, beforeRead: async () => {}, failCommits: false, afterCommit: async () => {}, failSnapshots: false, meta: { agentId: lead } as { agentId: string } };
 	const objects: VariableObjects = {
 		async read(key) { calls.push(`read ${key}`); await store.beforeRead(); return structuredClone(items.get(key)); },
 		async write(key, value) { calls.push(`write ${key}`); await store.beforeWrite(); items.set(key, structuredClone(value) as Record<string, unknown>); await store.afterWrite(); },
@@ -104,7 +105,7 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 		});
 		if (seed) await refresh();
 		else setAgents((await db.snapshot(Agents, context))?.agents ?? {});
-		feature = variables({ meta: () => ({ agentId: lead }) } as unknown as Host, { harness: () => harness, context: () => context, agents: () => agents, log: (...parts: unknown[]) => { logs.push(parts); } } as unknown as Engine, new VariableValues(objects));
+		feature = variables({ meta: () => store.meta } as unknown as Host, { harness: () => harness, context: () => context, agents: () => agents, log: (...parts: unknown[]) => { logs.push(parts); } } as unknown as Engine, new VariableValues(objects));
 		await feature.start!();
 		// Drain existing startup reconciliation's reads, without extra fixture timing or touching another account's store.
 		for (const id of [lead, copy]) await prepareVariableValues(id, []);
@@ -1311,4 +1312,92 @@ test("a change asked for an agent with no incarnation still holds once a change 
 	assert.equal((await f.prepare([B], third))?.get(B)?.value, replacement);
 	await f.refresh();
 	assert.equal(agents[third]!.incarnation, incarnation);
+});
+
+// #1756: a command is given the values of the agent its conversation runs as when it asks, and of no other. The other agent
+// of the id is as alike the first as can be: its name, the very same time, the same names and marks; only its incarnation differs.
+async function twin(f: Awaited<ReturnType<typeof fixture>>): Promise<string> {
+	await f.setProfile(lead, undefined); // agents.delete's commit; its clean-up not yet run.
+	const theirs = randomUUID();
+	await f.setProfile(lead, structuredClone(profile), theirs, 1);
+	return theirs;
+}
+/** Why the command was not run, which says nothing of any value, identity or incarnation. */
+async function refusedFor(f: Awaited<ReturnType<typeof fixture>>, asked: Promise<Record<string, string>>, secrets: string[]): Promise<void> {
+	const why = await asked.then((given) => assert.fail(`given ${Object.keys(given).join(", ")}`), (error: Error) => error.message);
+	assert.match(why, /^lead changed or was replaced while the variables you gave it were read, so the command was not run/);
+	const incarnations = Object.values(await f.bindings());
+	for (const kept of [...secrets, leadIncarnation, ...incarnations, ...f.owned(), "variables/owner"]) {
+		assert.ok(!why.includes(kept) && !JSON.stringify(f.logs).includes(kept), "nothing private said or logged");
+	}
+}
+
+test("a command asked while this engine's profiles are behind what is stored is given nothing of another agent given the id, or of none", async (t) => {
+	const f = await fixture(t), newer = "stand-in-newer-agent-secret";
+	const behind = structuredClone(agents);
+	await twin(f);
+	await f.request("set", A, newer);
+	await f.request("set", B, replacement);
+	const theirs = (await f.accountOf(lead))!;
+	assert.notEqual(theirs, account);
+	setAgents(structuredClone(behind)); // The first agent's profile, as this engine still holds it.
+	await refusedFor(f, agentVariables(1), [newer, replacement, a, b]);
+	await f.refresh();
+	assert.deepEqual(await agentVariables(1), { [A]: newer, [B]: replacement }, "the other's own, once its profile is the one held");
+	// Gone, while this engine still holds its profile.
+	const held = structuredClone(agents);
+	await f.setProfile(lead, undefined);
+	setAgents(held);
+	await refusedFor(f, agentVariables(1), [newer, replacement]);
+	await f.refresh();
+	assert.deepEqual(await agentVariables(1), {});
+	assert.deepEqual(f.items.get(theirs), { [A]: newer, [B]: replacement }, "nothing changed");
+});
+
+for (const kind of ["own item", "proven item named by the id"] as const) for (const change of ["another agent given the id", "the agent gone", "the conversation run as another agent"] as const) {
+	test(`a command whose values are being read when ${change} is not run with them (${kind})`, async (t) => {
+		const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [B]: true, [U]: false });
+		const f = kind === "own item" ? await fixture(t) : await fixture(t, profile, structuredClone(proven.item), { stamp: proven.stamp });
+		const newer = "stand-in-newer-agent-secret", first = kind === "own item" ? account : legacy;
+		if (kind === "own item") {
+			// Started on a Keychain that answered nothing, so the item is read for the command, not taken from what is kept.
+			f.store.beforeRead = async () => { throw new Error("stand-in read refused"); };
+			try { await f.restart(); } finally { f.store.beforeRead = async () => {}; }
+		}
+		const before = structuredClone(f.items.get(first));
+		const entered = latch(), release = latch();
+		// Held once, as the item is read, after the agent and its records were read for it.
+		f.store.beforeRead = async () => { f.store.beforeRead = async () => {}; entered.resolve(); await release.promise; };
+		const asked = agentVariables(1);
+		await entered.promise;
+		try {
+			if (change === "another agent given the id") { await twin(f); await f.request("set", A, newer); }
+			else if (change === "the agent gone") await f.setProfile(lead, undefined);
+			else f.store.meta = { agentId: copy };
+		} finally { release.resolve(); }
+		await refusedFor(f, asked, [a, b, newer]);
+		assert.deepEqual(f.items.get(first), before, "the first agent's item as it was");
+		await f.refresh();
+		assert.deepEqual(await agentVariables(1), change === "another agent given the id" ? { [A]: newer } : {}, "a command asked now: what is the agent's it runs as now");
+	});
+}
+
+test("a command whose values are read as they move to an item of the agent's own, its incarnation given meanwhile, is given them as they are", async (t) => {
+	const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [B]: true, [U]: false });
+	const f = await fixture(t, profile, structuredClone(proven.item), { stamp: proven.stamp });
+	assert.equal(agents[lead]!.incarnation, undefined, "as an engine before #1756 made it");
+	const behind = structuredClone(agents);
+	const entered = latch(), release = latch();
+	f.store.beforeRead = async () => { f.store.beforeRead = async () => {}; entered.resolve(); await release.promise; };
+	const asked = agentVariables(1);
+	await entered.promise;
+	try {
+		// The move gives the profile an incarnation, an identity and a new stamp, and marks U set.
+		assert.equal(await f.request("set", U, replacement), "{}");
+		assert.ok(uuid.test(agents[lead]!.incarnation!) && (await f.accountOf(lead)) !== undefined);
+		setAgents(structuredClone(behind)); // This engine's profiles behind it: no incarnation, U not set.
+	} finally { release.resolve(); }
+	assert.deepEqual(await asked, { [A]: a, [B]: b, [U]: replacement }, "as stored, not as the profile it asked with");
+	await f.refresh();
+	assert.deepEqual(await agentVariables(1), { [A]: a, [B]: b, [U]: replacement });
 });
