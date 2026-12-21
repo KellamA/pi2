@@ -481,8 +481,22 @@ export type PushParts = {
 	send(push: Push): void;
 	/** Look at what waits again at `at` or soon after (`flush`). */
 	wake(at: number): void;
-	/** The settings changed: store them. */
+	/**
+	 * The settings changed: store them. With `commit`, the store's own write, once committed, tells the choice what it
+	 * wrote (`written`), or, refused, that the store may hold it or not (`notWritten`); without it, what is given here
+	 * counts as written.
+	 */
 	saved(settings: Record<string, PushSettings>): void;
+	/**
+	 * Runs `step` in turn with every save `saved` asked for: after those asked before it, before those asked after it, one
+	 * at a time (#1254). Without it, `step` runs at once.
+	 */
+	serial?<T>(step: () => Promise<T>): Promise<T>;
+	/**
+	 * Writes these settings now, inside a `serial` step: resolves once they are committed, rejects with the store's own
+	 * error (#1254). Without it, they are given to `saved`.
+	 */
+	commit?(settings: Record<string, PushSettings>): Promise<unknown>;
 	projectName(id: string): string | undefined;
 	/**
 	 * Whether a paired device is sent this item of Needs you at all: the `needs` event's own projection for a device
@@ -507,11 +521,38 @@ export type PushParts = {
 	log?(text: string): void;
 };
 
+/**
+ * A device's change of its own settings (#1254): `next` makes the settings it leaves from those given, a copy it may
+ * change, and checks it against them unless `again` (kept, once written, on what came meanwhile); `applied` does what
+ * follows in memory once it is kept; `unchanged`, when it changes nothing of these settings and writes nothing.
+ */
+type SettingsChange = {
+	next(settings: PushSettings, again: boolean): PushSettings;
+	applied(device: string, before: PushSettings, after: PushSettings): void;
+	unchanged?(settings: PushSettings): boolean;
+	/**
+	 * What of it silences this Mac (#1254): a switch turned off, a project quieted, a Live Activity stopped. Made in memory
+	 * at once, before its write, and kept there if the write is slow or refused; null when it changes nothing of these
+	 * settings now. Never anything it turns on, and never a new follow.
+	 */
+	silence?(settings: PushSettings): PushSettings | null;
+	/** What follows in memory from the silence, whether or not it changed the settings. */
+	silenced?(device: string, before: PushSettings, after: PushSettings): void;
+};
+
+/** What a device's own request is told when the device is not, or no longer, paired. */
+const NOT_PAIRED = "Only a paired device asks this, of itself.";
+
 type Owed = { collapse: string; need?: string; make: () => AlertBody | null; settingOn: (settings: PushSettings) => boolean };
 type Gone = { needs: Set<string>; due: number };
 type Hold = { until: number | null; since: number };
 type Activity = { sent: Omit<Counts, "at"> | null; sentAt: number; idleSince: number | null; finished: number; held: Hold | null };
-type Asked = { device: string; kind: PushKind; at: number; needs?: string[]; owed?: Owed[]; follow?: Follow };
+/**
+ * A push handed to pi² Remote, kept for its answer. `letGo`: the phone stopped the activity it was about, or followed
+ * another for its project, and that change was kept since, or another push about it was refused for a dead token (#1254):
+ * its refusal puts nothing of the follow back.
+ */
+type Asked = { device: string; kind: PushKind; at: number; needs?: string[]; owed?: Owed[]; follow?: Follow; letGo?: true };
 
 const sameCounts = (a: Omit<Counts, "at"> | null, b: Omit<Counts, "at">) => a !== null && a.working === b.working && a.needs === b.needs && a.finished === b.finished;
 const capped = (count: number) => Math.min(Math.max(0, Math.floor(count)), MAX_COUNT);
@@ -542,6 +583,30 @@ export class Pushes {
 	 */
 	#clockRefusedAt: number | null = null;
 
+	/** The devices revoked since the engine started: a change of theirs still being saved is never put back in memory. */
+	#forgotten = new Set<string>();
+	/** The devices whose own change is being written now (`save`), each with how many: what a revocation must write over. */
+	#writing = new Map<string, number>();
+	/**
+	 * Each device's own changes that silence something, asked and not yet written or refused, in the order asked (#1254):
+	 * made again over whatever a change written before them puts back in memory, so that nothing they silence goes while
+	 * they wait.
+	 */
+	#silencing = new Map<string, SettingsChange[]>();
+	/**
+	 * Each device's follows as last written, read at start or committed since, with when each began (#1254): no more than
+	 * the stored follows themselves, no token, and never put back in memory. A stop of a follow memory let go is written
+	 * when the store may still hold it, as after an idle end whose own save failed.
+	 */
+	#written = new Map<string, { activity: string; since: number }[]>();
+	/**
+	 * Whether the last write of the whole list was refused (#1254): a commit can be stored and still refused (pi-durable
+	 * publishes a part whose Storage call rejected after its receipts, and fails the Session), so the store may hold a
+	 * follow neither memory nor `#written` does. One flag for every device, never which follows: cleared by the next write
+	 * of the whole list confirmed, or by the start's read. While it stands, a stop that would change nothing is written.
+	 */
+	#uncertain = false;
+
 	/** Whether the stored settings are read: until then an event only sets what waits, and nothing is chosen. */
 	#loaded = false;
 	/** The last `limits` event before the settings were read, chosen once they are. */
@@ -557,6 +622,9 @@ export class Pushes {
 	/** The settings as stored, read at start; then what came meanwhile is chosen as it would have been. */
 	load(stored: Record<string, PushSettings>): void {
 		this.#read(stored);
+		this.written(stored);
+		// A device's silence asked before the settings were read stands over what was stored (#1254).
+		for (const device of this.#silencing.keys()) this.#hush(device);
 		this.#loaded = true;
 		const limits = this.#limitsBefore;
 		this.#limitsBefore = null;
@@ -566,11 +634,48 @@ export class Pushes {
 
 	/** A device revoked: its settings, its Live Activities and all that waited for it go, at once. */
 	forget(device: string): void {
-		for (const map of [this.#owed, this.#told, this.#gone, this.#answers] as Map<string, unknown>[]) map.delete(device);
+		this.#forgotten.add(device);
+		for (const map of [this.#owed, this.#told, this.#gone, this.#answers, this.#written, this.#silencing] as Map<string, unknown>[]) map.delete(device);
 		// Its pushes awaiting the relay's answer too: a late refusal would put settings back in memory for it.
 		for (const [id, asked] of this.#asked) if (asked.device === device) this.#asked.delete(id);
 		for (const map of [this.#activities, this.#sent, this.#holds] as Map<string, unknown>[]) for (const key of [...map.keys()]) if (key.startsWith(`${device}:`)) map.delete(key);
-		if (this.#settings.delete(device)) this.#parts.saved(Object.fromEntries(this.#settings));
+		// A change of its own being written now, its first one too, which memory never held, is written over once it is.
+		if (this.#settings.delete(device) || this.#writing.has(device)) this.#save(Object.fromEntries(this.#settings));
+	}
+
+	/**
+	 * What the store now holds, once committed in its turn (#1254): each device's follows as written, a device revoked
+	 * since left out. The store's own write calls it with the settings it committed, never a snapshot older than they.
+	 */
+	written(all: Record<string, PushSettings>): void {
+		this.#uncertain = false;
+		this.#written.clear();
+		for (const [device, settings] of Object.entries(all)) {
+			if (this.#forgotten.has(device) || typeof settings !== "object" || settings === null || !Array.isArray(settings.follows)) continue;
+			const follows = (settings.follows as unknown[]).filter((one): one is Follow => typeof one === "object" && one !== null && typeof (one as Follow).activity === "string");
+			this.#written.set(device, follows.map(({ activity, since }) => ({ activity, since })));
+		}
+	}
+
+	/**
+	 * The store's write of the whole list was refused (#1254), the background save's or a device's own: it may have been
+	 * stored all the same, so until a write is confirmed (`written`), a phone's stop is written even when nothing known
+	 * stored or in memory has it.
+	 */
+	notWritten(): void {
+		this.#uncertain = true;
+	}
+
+	/** Asks for `all` to be stored; without `commit`, `saved` is the store, and it counts as written at once. */
+	#save(all: Record<string, PushSettings>): void {
+		this.#parts.saved(all);
+		if (this.#parts.commit === undefined) this.written(all);
+	}
+
+	/** Whether the store may still hold `activity` followed, live, for `device`, as last written. */
+	#stillWritten(device: string, activity: string): boolean {
+		const now = this.#parts.now();
+		return (this.#written.get(device) ?? []).some((one) => one.activity === activity && this.#liveFollow(one, now));
 	}
 
 	#read(stored: Record<string, PushSettings>): void {
@@ -598,7 +703,12 @@ export class Pushes {
 		return stillLive() ? { projectId: follow.projectId, stillLive } : undefined;
 	}
 
-	#liveFollow(follow: Follow, now: number): boolean { return now - follow.since < FOLLOW_KEPT_MS; }
+	#liveFollow(follow: { since: number }, now: number): boolean { return now - follow.since < FOLLOW_KEPT_MS; }
+
+	/** The Live Activities whose numbers are kept for a device, for the pushes test: only those it follows (#1254). */
+	activitiesKept(device: string): string[] {
+		return [...this.#activities.keys()].filter((key) => key.startsWith(`${device}:`)).map((key) => key.slice(device.length + 1));
+	}
 
 	#own(device: string): PushSettings {
 		return this.#settings.get(device) ?? defaults();
@@ -606,32 +716,13 @@ export class Pushes {
 
 	#store(device: string, settings: PushSettings): void {
 		this.#settings.set(device, settings);
-		this.#parts.saved(Object.fromEntries(this.#settings));
+		this.#save(Object.fromEntries(this.#settings));
 	}
 
 	/** `pushes.set { needs?, limits?, answers?, project?: { id, quiet } }`: the device's switches; with none, they are only read. */
 	set(device: string, params: Record<string, unknown>): ReturnType<Pushes["settings"]> {
-		for (const key of Object.keys(params)) if (!["needs", "limits", "answers", "project"].includes(key)) throw new Error(`Unknown setting: ${key}`);
-		const next = structuredClone(this.#own(device));
-		for (const key of ["needs", "limits", "answers"] as const) {
-			if (params[key] === undefined) continue;
-			if (typeof params[key] !== "boolean") throw new Error(`${key} is on or off`);
-			next[key] = params[key];
-		}
-		if (params.project !== undefined) {
-			const project = params.project as Record<string, unknown> | null;
-			if (typeof project !== "object" || project === null || typeof project.id !== "string" || typeof project.quiet !== "boolean" || Object.keys(project).length !== 2) {
-				throw new Error("project is { id, quiet }");
-			}
-			if (this.#parts.projectName(project.id) === undefined) throw new Error(`Unknown project: ${project.id.slice(0, 64)}`);
-			next.quiet = next.quiet.filter((id) => id !== project.id && this.#parts.projectName(id) !== undefined);
-			if (project.quiet) next.quiet.push(project.id);
-		}
-		if (Object.keys(params).length > 0) {
-			this.#store(device, next);
-			// What is owed for something just turned off goes no more.
-			this.#owed.set(device, (this.#owed.get(device) ?? []).filter((owed) => owed.settingOn(next)));
-		}
+		const change = this.#switches(params);
+		if (change !== null) this.#changeNow(device, change);
 		return this.settings(device);
 	}
 
@@ -640,34 +731,261 @@ export class Pushes {
 	 * does. A project has one at a time on a device: a new one replaces the one before. At most MAX_FOLLOWS.
 	 */
 	follow(device: string, params: Record<string, unknown>): ReturnType<Pushes["settings"]> {
+		this.#changeNow(device, this.#following(device, params));
+		return this.settings(device);
+	}
+
+	/**
+	 * `pushes.set` or `pushes.follow` from a device, answered only once its own change is committed (#1254; iphone.md 4.2):
+	 * a change the store did not keep rejects with the store's own error. What of it silences this Mac (a switch off, a
+	 * project quieted, a Live Activity stopped: `silence`) is made in memory at once, before the write, and stays if the
+	 * write is slow or refused, so nothing it silences is pushed meanwhile or after; the next start may read the settings
+	 * as stored before, until a later write keeps it. What it turns on, a project not quieted and a new follow (which
+	 * replaces its project's) wait for the write, and are left out of memory, what is owed and the Live Activities if the
+	 * store did not keep it. It is worked out and written
+	 * in turn with every other save (`serial`), against the settings as they are then, and put in memory once written, on
+	 * the settings as they are by then, so that neither a change made meanwhile nor a revocation is undone, and no follow
+	 * put back meanwhile takes it past MAX_FOLLOWS (`#withinFollows`). `pushes.set`
+	 * with nothing only reads, and a stop of an activity not followed changes nothing: neither writes. A stop of one memory
+	 * let go that the store may still hold, its follow last written there (`#written`), is written, and refused if it fails;
+	 * so is any stop while the last write of the whole list was refused (`#uncertain`), which may have been stored.
+	 */
+	async save(device: string, method: "pushes.set" | "pushes.follow", params: Record<string, unknown>): Promise<ReturnType<Pushes["settings"]>> {
+		const change = method === "pushes.set" ? this.#switches(params) : this.#following(device, params);
+		if (change === null) return this.settings(device);
+		const silences = change.silence !== undefined && !this.#forgotten.has(device);
+		if (silences) {
+			this.#silencing.set(device, [...(this.#silencing.get(device) ?? []), change]);
+			this.#hush(device);
+		}
+		const step = async () => {
+			try {
+				return await this.#saveStep(device, change);
+			} finally {
+				// Written or refused: its silence stays in memory as it is, and a change written after it may turn it on again.
+				if (silences) {
+					const left = (this.#silencing.get(device) ?? []).filter((one) => one !== change);
+					if (left.length > 0) this.#silencing.set(device, left);
+					else this.#silencing.delete(device);
+				}
+			}
+		};
+		return this.#parts.serial === undefined ? step() : this.#parts.serial(step);
+	}
+
+	/** Makes again, over memory as it is now, what each change of `device` still waiting to be written silences (#1254). */
+	#hush(device: string): void {
+		if (this.#forgotten.has(device)) return;
+		for (const change of this.#silencing.get(device) ?? []) {
+			const before = this.#own(device);
+			const after = change.silence!(structuredClone(before));
+			if (after !== null) this.#settings.set(device, after);
+			change.silenced?.(device, before, after ?? before);
+		}
+	}
+
+	/** A device's change at its turn: worked out on the settings as they are then, written, and kept on what came meanwhile. */
+	async #saveStep(device: string, change: SettingsChange): Promise<ReturnType<Pushes["settings"]>> {
+		if (this.#forgotten.has(device)) throw new Error(NOT_PAIRED);
+		const before = this.#own(device);
+		if (change.unchanged?.(before) === true) {
+			change.applied(device, before, before);
+			return this.settings(device);
+		}
+		const next = change.next(structuredClone(before), false);
+		const all = { ...Object.fromEntries(this.#settings), [device]: next };
+		this.#writing.set(device, (this.#writing.get(device) ?? 0) + 1);
+		try {
+			if (this.#parts.commit === undefined) this.#save(all);
+			else {
+				try {
+					await this.#parts.commit(all);
+				} catch (error) {
+					this.notWritten();
+					throw error;
+				}
+				this.written(all);
+			}
+		} finally {
+			const left = (this.#writing.get(device) ?? 1) - 1;
+			if (left > 0) this.#writing.set(device, left);
+			else this.#writing.delete(device);
+		}
+		// Revoked while it was written: what it was is never put back, and its next save leaves it out.
+		if (this.#forgotten.has(device)) throw new Error(NOT_PAIRED);
+		const now = this.#own(device);
+		const kept = change.next(structuredClone(now), true);
+		this.#withinFollows(device, kept, next);
+		this.#settings.set(device, kept);
+		change.applied(device, now, kept);
+		// What a later change silences, asked while this one was written, stands over what this one turned on.
+		this.#hush(device);
+		return this.settings(device);
+	}
+
+	/**
+	 * A change kept on what came while it was written keeps MAX_FOLLOWS (#1254): a follow put back meanwhile, by a refused
+	 * end (`refused`), gives way to what was written, the latest put back first, and never one written; its Live Activity
+	 * is forgotten with it. Under MAX_FOLLOWS, nothing is taken.
+	 */
+	#withinFollows(device: string, kept: PushSettings, written: PushSettings): void {
+		const wrote = new Set(written.follows.map((one) => one.activity));
+		for (let at = kept.follows.length - 1; at >= 0 && kept.follows.length > MAX_FOLLOWS; at--) {
+			const one = kept.follows[at]!;
+			if (wrote.has(one.activity)) continue;
+			kept.follows.splice(at, 1);
+			this.#activities.delete(`${device}:${one.activity}`);
+		}
+	}
+
+	/** Every device's settings as they are in memory now, for a save made in its turn. */
+	all(): Record<string, PushSettings> {
+		return structuredClone(Object.fromEntries(this.#settings));
+	}
+
+	/** A change made at once, stored as `saved` stores: the choice's own API, for the pushes test's stand-ins. */
+	#changeNow(device: string, change: SettingsChange): void {
+		const before = this.#own(device);
+		if (change.unchanged?.(before) === true) return change.applied(device, before, before);
+		const next = change.next(structuredClone(before), false);
+		this.#store(device, next);
+		change.applied(device, before, next);
+	}
+
+	/** `pushes.set`'s change, its params checked; null for none, a read. */
+	#switches(params: Record<string, unknown>): SettingsChange | null {
+		for (const key of Object.keys(params)) if (!["needs", "limits", "answers", "project"].includes(key)) throw new Error(`Unknown setting: ${key}`);
+		for (const key of ["needs", "limits", "answers"] as const) if (params[key] !== undefined && typeof params[key] !== "boolean") throw new Error(`${key} is on or off`);
+		// What was asked, taken now: the change is made at its turn, perhaps later.
+		const switches = { needs: params.needs, limits: params.limits, answers: params.answers } as Partial<Record<"needs" | "limits" | "answers", boolean>>;
+		let quieted: { id: string; quiet: boolean } | undefined;
+		if (params.project !== undefined) {
+			const project = params.project as Record<string, unknown> | null;
+			if (typeof project !== "object" || project === null || typeof project.id !== "string" || typeof project.quiet !== "boolean" || Object.keys(project).length !== 2) {
+				throw new Error("project is { id, quiet }");
+			}
+			if (this.#parts.projectName(project.id) === undefined) throw new Error(`Unknown project: ${project.id.slice(0, 64)}`);
+			quieted = { id: project.id, quiet: project.quiet };
+		}
+		if (Object.keys(params).length === 0) return null;
+		// What it silences, made at once (#1254): only what it turns off and the project it quiets, never what it turns on.
+		const off = (["needs", "limits", "answers"] as const).filter((key) => switches[key] === false);
+		const quiets = quieted?.quiet === true ? quieted.id : undefined;
+		// What is owed for something just turned off goes no more.
+		const dropOwed = (device: string, _before: PushSettings, settings: PushSettings) => void this.#owed.set(device, (this.#owed.get(device) ?? []).filter((owed) => owed.settingOn(settings)));
+		const silent =
+			off.length === 0 && quiets === undefined
+				? {}
+				: {
+						silence: (settings: PushSettings) => {
+							const changes = off.some((key) => settings[key]) || (quiets !== undefined && !settings.quiet.includes(quiets));
+							if (!changes) return null;
+							for (const key of off) settings[key] = false;
+							if (quiets !== undefined && !settings.quiet.includes(quiets)) settings.quiet.push(quiets);
+							return settings;
+						},
+						silenced: dropOwed,
+					};
+		return {
+			...silent,
+			next: (settings) => {
+				for (const key of ["needs", "limits", "answers"] as const) if (switches[key] !== undefined) settings[key] = switches[key];
+				if (quieted !== undefined) {
+					const { id, quiet } = quieted;
+					settings.quiet = settings.quiet.filter((one) => one !== id && this.#parts.projectName(one) !== undefined);
+					if (quiet) settings.quiet.push(id);
+				}
+				return settings;
+			},
+			applied: dropOwed,
+		};
+	}
+
+	/** `pushes.follow`'s change, its params checked. */
+	#following(device: string, params: Record<string, unknown>): SettingsChange {
 		const { projectId, activity, on } = params;
 		if (Object.keys(params).some((key) => !["projectId", "activity", "on"].includes(key))) throw new Error("pushes.follow takes projectId, activity and on");
 		if (typeof activity !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(activity) || !/[AQgw]$/.test(activity)) throw new Error("activity is the Live Activity's 16-byte id, in base64url");
 		if (typeof on !== "boolean") throw new Error("on is true or false");
-		const settings = structuredClone(this.#own(device));
-		this.#forgetActivity(device, settings);
+		if (on && (typeof projectId !== "string" || this.#parts.projectName(projectId) === undefined)) throw new Error("projectId must be a project's id");
+		let since: number | undefined;
+		// The Live Activities of the follows a change took away, expired ones too, are forgotten with them; only once it is kept.
+		const forgetGone = (before: PushSettings, after: PushSettings) => {
+			const kept = new Set(after.follows.map((one) => one.activity));
+			for (const one of before.follows) if (!kept.has(one.activity)) this.#activities.delete(`${device}:${one.activity}`);
+		};
 		if (!on) {
-			const before = settings.follows.length;
-			settings.follows = settings.follows.filter((one) => one.activity !== activity);
-			if (settings.follows.length !== before) this.#store(device, settings);
-			this.#activities.delete(`${device}:${activity}`);
-			return this.settings(device);
+			// Its activity is let go at once (#1254): nothing more is pushed about it, and no refusal of a push sent about it
+			// before puts it back, whether its write is slow, refused or kept.
+			const stopped = () => {
+				this.#activities.delete(`${device}:${activity}`);
+				this.#letGo(device, (one) => one.activity === activity);
+			};
+			return {
+				silence: (settings) => {
+					if (!settings.follows.some((one) => one.activity === activity)) return null;
+					settings.follows = settings.follows.filter((one) => one.activity !== activity);
+					return settings;
+				},
+				silenced: stopped,
+				// Changes nothing only if the store holds it no more either: an idle end's failed save can have left it there, and a
+				// refused write may have stored it.
+				unchanged: (settings) =>
+					!this.#uncertain &&
+					!settings.follows.some((one) => one.activity === activity && this.#liveFollow(one, this.#parts.now())) &&
+					!this.#stillWritten(device, activity),
+				next: (settings) => {
+					this.#withoutExpired(settings);
+					settings.follows = settings.follows.filter((one) => one.activity !== activity);
+					return settings;
+				},
+				applied: (_device, before, after) => {
+					const live = structuredClone(after);
+					this.#withoutExpired(live);
+					forgetGone(before, live);
+					// An end already sent let it go before the stop: its refusal is no more a reason to put it back.
+					stopped();
+				},
+			};
 		}
-		if (typeof projectId !== "string" || this.#parts.projectName(projectId) === undefined) throw new Error("projectId must be a project's id");
-		const replaced = settings.follows.filter((one) => one.activity === activity || one.projectId === projectId);
-		for (const one of replaced) this.#activities.delete(`${device}:${one.activity}`);
-		settings.follows = settings.follows.filter((one) => !replaced.includes(one));
-		if (settings.follows.length >= MAX_FOLLOWS) throw new Error(`A phone follows at most ${MAX_FOLLOWS} projects in Live Activities. Turn one off first.`);
-		const now = this.#parts.now();
-		settings.follows.push({ projectId, activity, since: now });
-		this.#store(device, settings);
-		// Its numbers as the phone started it with them, as far as the Mac knows: the next change is sent.
-		const { working, needs } = this.#counts(projectId);
-		this.#activities.set(`${device}:${activity}`, { sent: { working, needs, finished: 0 }, sentAt: 0, idleSince: null, finished: 0, held: null });
-		return this.settings(device);
+		return {
+			next: (settings, again) => {
+				this.#withoutExpired(settings);
+				settings.follows = settings.follows.filter((one) => one.activity !== activity && one.projectId !== projectId);
+				// Checked against the settings as they are at its turn; once written, it is kept on what came meanwhile.
+				if (!again && settings.follows.length >= MAX_FOLLOWS) throw new Error(`A phone follows at most ${MAX_FOLLOWS} projects in Live Activities. Turn one off first.`);
+				since ??= this.#parts.now();
+				settings.follows.push({ projectId: projectId as string, activity, since });
+				return settings;
+			},
+			applied: (_device, before, after) => {
+				forgetGone(before, after);
+				// The project's activity before this one is replaced, an ended one too: never put back beside it.
+				this.#letGo(device, (one) => one.projectId === projectId && one.activity !== activity);
+				// Its numbers as the phone started it with them, as far as the Mac knows: the next change is sent.
+				const { working, needs } = this.#counts(projectId as string);
+				this.#activities.set(`${device}:${activity}`, { sent: { working, needs, finished: 0 }, sentAt: 0, idleSince: null, finished: 0, held: null });
+			},
+		};
 	}
 
-	/** Follows past FOLLOW_KEPT_MS are dropped from `settings`. */
+	/**
+	 * The phone let these follows go, by a change now kept: written, or one an end had made already, or a dead token ended
+	 * them (#1254). A push about
+	 * one still awaiting pi² Remote's answer is marked, so that its refusal puts back no follow and keeps no numbers. The
+	 * push itself is kept, for the holds and the clock its refusal still sets.
+	 */
+	#letGo(device: string, gone: (follow: Follow) => boolean): void {
+		for (const asked of this.#asked.values()) if (asked.device === device && asked.follow !== undefined && gone(asked.follow)) asked.letGo = true;
+	}
+
+	/** Follows past FOLLOW_KEPT_MS are dropped from `settings`, and nothing else is touched. */
+	#withoutExpired(settings: PushSettings): void {
+		const now = this.#parts.now();
+		settings.follows = settings.follows.filter((follow) => this.#liveFollow(follow, now));
+	}
+
+	/** Follows past FOLLOW_KEPT_MS are dropped from `settings`, with their Live Activities. */
 	#forgetActivity(device: string, settings: PushSettings): void {
 		const now = this.#parts.now();
 		for (const one of settings.follows.filter((follow) => !this.#liveFollow(follow, now))) this.#activities.delete(`${device}:${one.activity}`);
@@ -827,21 +1145,33 @@ export class Pushes {
 					? ["alert", "background"]
 					: [asked.kind];
 		if (asked.kind === "activity" && asked.follow !== undefined) {
+			const follow = asked.follow;
 			const settings = this.#own(asked.device);
 			if (refusal === "token-dead") {
-				this.#activities.delete(`${asked.device}:${asked.follow.activity}`);
-				const follows = settings.follows.filter((one) => one.activity !== asked.follow!.activity);
+				// The activity has ended, whatever follows it now.
+				this.#activities.delete(`${asked.device}:${follow.activity}`);
+				const follows = settings.follows.filter((one) => one.activity !== follow.activity);
 				if (follows.length !== settings.follows.length) this.#store(asked.device, { ...structuredClone(settings), follows });
-			} else {
-				// An end refused: the activity is still followed, so that it ends when the hold does.
-				if (!settings.follows.some((one) => one.activity === asked.follow!.activity) && settings.follows.length < MAX_FOLLOWS) {
-					this.#store(asked.device, { ...structuredClone(settings), follows: [...settings.follows, asked.follow] });
+				// Other pushes about it on this device, sent before and still awaiting their answers, are about an activity ended:
+				// their refusals put nothing of it back. One about a follow made after this refusal is sent after it, and unmarked.
+				this.#letGo(asked.device, (one) => one.activity === follow.activity);
+			} else if (asked.letGo !== true) {
+				// An end refused: the activity is still followed, so that it ends when the hold does; never a second of its project.
+				let followed = settings.follows.some((one) => one.activity === follow.activity);
+				if (!followed && settings.follows.length < MAX_FOLLOWS && !settings.follows.some((one) => one.projectId === follow.projectId)) {
+					this.#store(asked.device, { ...structuredClone(settings), follows: [...settings.follows, follow] });
+					followed = true;
 				}
-				const state = this.#activity(asked.device, asked.follow);
-				state.sent = null;
-				// No token for this activity is this activity's alone; the others' go on.
-				if (refusal === "no-token") state.held = hold;
+				// Numbers kept only for what is followed: one not put back would keep them for nothing.
+				if (followed) {
+					const state = this.#activity(asked.device, follow);
+					state.sent = null;
+					// No token for this activity is this activity's alone; the others' go on.
+					if (refusal === "no-token") state.held = hold;
+				}
 			}
+			// A follow let go since (`letGo`): nothing of it is put back or held, and a follow of the same activity made since
+			// is not held for a token this push lacked; a hold of the device's kind, below, stands as for any other push.
 			if (refusal === "no-token" || refusal === "token-dead") return this.#settle();
 		}
 		for (const kind of kinds) this.#holds.set(`${asked.device}:${kind}`, hold);
@@ -1208,14 +1538,31 @@ export function keepForTheChoice(
 /** The device a request came from, in its own session: these requests are a device's own, refused anywhere else. */
 function deviceOf(connection: object | undefined): string {
 	const device = pairedDevice((connection as Client | undefined)?.device?.id);
-	if (device === undefined) throw new Error("Only a paired device asks this, of itself.");
+	if (device === undefined) throw new Error(NOT_PAIRED);
 	return device.id;
 }
 
 export const devicePushes: Feature = (host, engine) => {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let timerAt = Number.POSITIVE_INFINITY;
+	/** Every write of the settings, one at a time and in the order asked (#1254): a device's change, or a save. */
 	let saving: Promise<unknown> = Promise.resolve();
+	const serial = <T>(step: () => Promise<T>): Promise<T> => {
+		const run = saving.then(step);
+		saving = run.then(
+			() => {},
+			() => {},
+		);
+		return run;
+	};
+	/** Writes `all`, less the devices revoked by then: resolves once committed, rejects with the store's own error. */
+	const commit = (all: Record<string, PushSettings>) => {
+		const paired = new Set(activeDevices().map((device) => device.id));
+		const devices = Object.fromEntries(Object.entries(all).filter(([id]) => paired.has(id)));
+		return engine.harness().commit(async (tx) => {
+			(await tx.doc(DevicePushes)).devices = structuredClone(devices);
+		}, engine.context());
+	};
 	// What the event says waits until the app's own copy of it has gone out (#905): choosing it there made the Mac's
 	// event, and every app's, wait on work done for the phones, once for each phone.
 	const keeping = keepForTheChoice({
@@ -1242,18 +1589,25 @@ export const devicePushes: Feature = (host, engine) => {
 			);
 			timer.unref();
 		},
-		saved: (all) => {
-			// A device revoked since takes its settings with it.
-			const paired = new Set(activeDevices().map((device) => device.id));
-			const devices = Object.fromEntries(Object.entries(all).filter(([id]) => paired.has(id)));
-			saving = saving
-				.then(() =>
-					engine.harness().commit(async (tx) => {
-						(await tx.doc(DevicePushes)).devices = structuredClone(devices);
-					}, engine.context()),
-				)
-				.catch((error) => engine.log("pushes: the devices' settings could not be saved:", error instanceof Error ? error.message : error));
-		},
+		// The settings as they are at the save's own turn, not as they were when it was asked: a device's change written
+		// before it and kept since is never overwritten by what was asked meanwhile (#1254). A device revoked since takes
+		// its settings with it.
+		// Once committed, the choice is told what the store holds now, in the same turn (#1254); refused, that it may hold it.
+		saved: () =>
+			void serial(async () => {
+				const all = pushes?.all() ?? {};
+				try {
+					await commit(all);
+				} catch (error) {
+					pushes?.notWritten();
+					throw error;
+				}
+				pushes?.written(all);
+			}).catch((error) =>
+				engine.log("pushes: the devices' settings could not be saved:", error instanceof Error ? error.message : error),
+			),
+		serial,
+		commit,
 		needSeen: (item) => deviceSeesNeedItem(item),
 		projectName: (id) => {
 			// Its own key only: `constructor` and `toString` are no projects.
@@ -1316,13 +1670,13 @@ export const devicePushes: Feature = (host, engine) => {
 			"pushes.set": async (params, connection) => {
 				const device = deviceOf(connection);
 				if (pushes === undefined) throw new Error("pi² is still starting.");
-				return pushes.set(device, params);
+				return pushes.save(device, "pushes.set", params);
 			},
 			/** `{ projectId, activity, on }`, a device's own: which project its Live Activity `activity` follows. Answers its settings. */
 			"pushes.follow": async (params, connection) => {
 				const device = deviceOf(connection);
 				if (pushes === undefined) throw new Error("pi² is still starting.");
-				const answer = pushes.follow(device, params);
+				const answer = await pushes.save(device, "pushes.follow", params);
 				pushes.flush();
 				return answer;
 			},
