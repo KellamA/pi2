@@ -3,7 +3,7 @@
 // 127.0.0.1, answering as ChatGPT's Codex service, Anthropic, OpenAI and Google answer. No real provider is called.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -946,6 +946,42 @@ try {
 		assert.deepEqual([reports, logCalls], [2, 4]);
 	} finally { stopThrowing(); }
 	step("stopping a pending daily round suppresses publication and rearm; throwing callbacks cannot stop the next round");
+
+	// An endpoint saved under `local`, the id of the models pi² ran on this Mac (#1736), by hand or by anything else, beside
+	// one of the person's: never offered, asked or sent its key, so that it never answers a choice of one of those models.
+	const reservedHome = mkdtempSync(join(tmpdir(), "pi2-lists-reserved-"));
+	try {
+		const file = join(reservedHome, "endpoints.json");
+		writeFileSync(file, JSON.stringify([
+			{ id: "local", name: "Not this Mac's", baseUrl: `${origin}/reserved-local/v1`, api: "openai-completions", models: [{ id: "pack-1736" }] },
+			{ id: "custom-kept", name: "Kept", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "kept-1" }] },
+		]));
+		const written = readFileSync(file, "utf8");
+		const keys = new InMemoryCredentialStore();
+		await keys.modify("local", async () => ({ type: "api_key", key: "reserved-fixture-key" }));
+		const logged: string[] = [];
+		const reserved = new Providers(reservedHome, keys, () => "device", { builtins: standIns, log: (...parts) => logged.push(parts.join(" ")) });
+		asked.length = 0;
+		assert.equal(reserved.models.getModel("local", "pack-1736"), undefined, "its model is never offered");
+		assert.equal(reserved.models.getModel("custom-kept", "kept-1")?.baseUrl, `${origin}/keyless/v1`, "the person's other endpoint is as it was");
+		const rows = await reserved.listProviders();
+		assert.ok(rows.every((row) => row.endpoint?.id !== "local" && row.endpoint?.baseUrl !== `${origin}/reserved-local/v1`), "no endpoint row for it");
+		assert.ok(rows.some((row) => row.endpoint?.id === "custom-kept"));
+		await reserved.refresh({ id: "local" });
+		await reserved.refresh({ id: "custom-kept" });
+		await reserved.refreshStored();
+		assert.ok(!asked.some((request) => request.path.startsWith("/reserved-local")), `nothing is sent to its address: ${JSON.stringify(asked.map((request) => request.path))}`);
+		assert.ok(asked.some((request) => request.path === "/keyless/v1/models"), "the other endpoint is still asked");
+		assert.equal(readFileSync(file, "utf8"), written, "the file is not rewritten as it loads");
+		await assert.rejects(reserved.saveEndpoint({ id: "local", name: "Not this Mac's", baseUrl: `${origin}/reserved-local/v1`, api: "openai-completions", models: [{ id: "pack-1736" }], key: "another-fixture-key" }),
+			/Unknown endpoint: local/);
+		assert.ok((await reserved.saveEndpoint({ name: "local", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "kept-2" }] })).id.startsWith("custom-"), "a new one named local is given an id of its own");
+		assert.deepEqual(await keys.read("local"), { type: "api_key", key: "reserved-fixture-key" }, "the key under its id is neither used nor removed");
+		assert.ok(logged.some((line) => line.includes("the id local")), `said in the log: ${JSON.stringify(logged)}`);
+		step("an endpoint saved under local is never offered, asked, edited or sent its key; the person's other endpoints are as they were");
+	} finally {
+		rmSync(reservedHome, { recursive: true, force: true });
+	}
 } finally {
 	standIn.close();
 }
