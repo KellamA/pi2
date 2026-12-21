@@ -1,8 +1,7 @@
 
 import SwiftUI
 
-/// The hub's More tab's row "Teams" (35.2), opening the Teams screen: only while the preview is on and the project has a
-/// live team, as the Mac's board shows its Teams tab in the scaffold (`TeamsEvent.visibleProject`).
+/// The hub's More tab's row "Teams" (35.2), for a visible project while the development preview is on (T46).
 struct TeamsMoreRow: View {
     let projectID: String
 
@@ -22,6 +21,6 @@ struct TeamsMoreRow: View {
 
     @MainActor
     static func shows(_ projectID: String, in session: AppSession, development: Bool = TeamsShown.development) -> Bool {
-        TeamsShown.project(projectID, in: session, development: development) != nil
+        TeamsShown.screen(projectID, in: session, development: development) != nil
     }
 }

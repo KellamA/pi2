@@ -37,7 +37,8 @@ struct TeamsHandOffs: View {
         init?(_ project: TeamsRow, projectID: String, now: Date = .now, agentName: (String) -> String?) {
             guard let part = project.handoffs else { return nil }
             var names = [projectID: TeamWords.orchestrator]
-            for team in project.activeTeams {
+            // Like the Mac board, resolve names only from this project's leads and its synthetic top row.
+            for team in project.activeTeams where team.projectId == projectID && team.id != projectID {
                 names[team.id] = TeamWords.name(of: team, leadName: agentName(team.lead))
             }
             rows = part.rows.sorted { $0.createdAt > $1.createdAt }.compactMap { handoff in
