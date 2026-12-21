@@ -483,7 +483,7 @@ try {
 	const file = join(home, "added-models.json");
 	const open = () => new Providers(home, credentials, () => "device", { builtins: standIns(SUB, KEYED), hideNewModels: () => {} });
 	const saved = () => JSON.parse(readFileSync(file, "utf8"));
-	const unreadable = "pi² cannot read the list it saved of the models added to Keyed, so it has changed nothing and left that list as it was. Keyed's own models still work. To add or remove models of it here again, put the list back from a backup or remove it, as Models and providers in pi²'s documentation says.";
+	const unreadable = "pi² cannot read the list it saved of the models added to Keyed, so it has changed nothing and left that list as it was. Keyed's own models still work. Keep that list: to add or remove models of it here again, correct it, or put back a copy pi² could read from a backup, as Models and providers in pi²'s documentation says.";
 	const said = { message: unreadable };
 	/** Every way to change Keyed's added models is refused in the same plain words, which name no file and show none of it. */
 	const refusesKeyed = async (providers: Providers) => {
@@ -1106,7 +1106,7 @@ try {
 	client = await Client.connect(engine, home);
 	await client.call("conversation.open", { id: works });
 	await client.until("the conversation opened", () => client.conversations.get(works));
-	const sentBefore = asked.length;
+	const sentBeforeUnchecked = asked.length;
 	await client.call("submit", { id: works, text: "On a list pi² cannot read" });
 	conv = await client.ended(works, 2);
 	assert.deepEqual([conv.state.failure?.reason, conv.state.agent.model], ["no_model", { provider: "openai", modelId: "gpt-test-works" }]);
@@ -1114,7 +1114,7 @@ try {
 		conv.state.failure?.detail,
 		"pi² cannot read the list it saved of the models added to OpenAI, so it cannot check gpt-test-works, which OpenAI's own list does not have. pi² has not sent this to any other model. Choose another model from the toolbar, then press Continue.",
 	);
-	assert.equal(asked.length, sentBefore, "nothing was sent for a model pi² cannot check");
+	assert.equal(asked.length, sentBeforeUnchecked, "nothing was sent for a model pi² cannot check");
 	client.close();
 	await stop(engine);
 	assert.equal(readFileSync(addedPath, "utf8"), unreadableBytes, "the list it cannot read is kept as it was");

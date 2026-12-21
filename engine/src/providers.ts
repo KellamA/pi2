@@ -414,7 +414,7 @@ function addedEntries(added: Record<string, unknown>, providerId: string): Added
  * on adding or removing one, on a refresh, and in the provider's Models…. Nothing of the file itself is said.
  */
 const addedUnreadable = (name: string) =>
-	`pi² cannot read the list it saved of the models added to ${name}, so it has changed nothing and left that list as it was. ${name}'s own models still work. To add or remove models of it here again, put the list back from a backup or remove it, as Models and providers in pi²'s documentation says.`;
+	`pi² cannot read the list it saved of the models added to ${name}, so it has changed nothing and left that list as it was. ${name}'s own models still work. Keep that list: to add or remove models of it here again, correct it, or put back a copy pi² could read from a backup, as Models and providers in pi²'s documentation says.`;
 
 /** A refusal to change a list of added models pi² cannot read: said as it is, not as a provider's answer. */
 class AddedUnreadable extends Error {}
