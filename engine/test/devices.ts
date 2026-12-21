@@ -10927,6 +10927,44 @@ try {
 		step(`from a phone locked, unpaired or with no session, none of #1363's rows is taken: ${eachRow.map(([method]) => method).join(", ")}`);
 	}
 
+	// #1408: a resumed session's Inbox line, made at the resume with a question waiting whose text holds a key's shape:
+	// the question in it, masked as the phone is sent it, never whole. The question was pushed when it came (the control:
+	// pushes reach this pi² Remote); the resume, and the lines it sends, push nothing.
+	{
+		const resumeHere = async () => {
+			const { reply } = await attach({ session });
+			const answer = JSON.stringify(reply.result);
+			const at = remote.lines.findLastIndex((line) => {
+				const one = JSON.parse(line);
+				return one.session === undefined && one.event === undefined && JSON.stringify(one.result) === answer;
+			});
+			assert.ok(at !== -1, "the answer is among the lines");
+			const after = (): any[] => remote.lines.slice(at + 1).map((line) => JSON.parse(line)).filter((one) => one.session === session && one.message !== undefined).map((one) => one.message);
+			return { reply, after };
+		};
+		const shaped = "sk-ant-api03-aResumedInboxKeyShape0123456789abcdef";
+		void app.call("submit", { id: plain, text: `/ask Shall I use ${shaped} again?` });
+		const waiting = await app.until("the question to resume with", () => app.events.inbox?.items?.find((item: any) => item.kind === "question" && item.question?.includes(shaped)));
+		const pushed = await pushOf(waiting.id);
+		assert.ok(!JSON.stringify(pushed).includes(shaped), "the control: the question pushed, masked");
+		await until("the question on the phone", () => remote.sessionLines.get(session)?.findLast((line) => line.event === "inbox")?.items.some((item: any) => item.id === waiting.id) || undefined);
+		await ask("engine.info");
+		const eventsBefore = remote.events.length;
+		const back = await resumeHere();
+		assert.deepEqual(back.reply.result, { session, resume: true });
+		const inboxLine = await until("the Inbox line after the resume", () => back.after().find((line) => line.event === "inbox"));
+		assert.deepEqual(back.after().slice(0, 2).map((line) => line.event), ["needs", "inbox"], "the next lines after the answer");
+		assert.deepEqual((inboxLine.items as any[]).map((item) => item.id), (app.events.inbox.items as any[]).map((item) => item.id), "the Inbox as it is now, not empty");
+		const copy = (inboxLine.items as any[]).find((item) => item.id === waiting.id);
+		assert.equal(copy?.question, `Shall I use ${KEY_HIDDEN} again?`, "masked as the phone is sent it");
+		assert.ok(!JSON.stringify(back.after()).includes(shaped), "never whole");
+		await ask("engine.info");
+		assert.deepEqual(back.after().filter((line) => line.event === "inbox").length, 1, "once");
+		assert.deepEqual(remote.events.slice(eventsBefore).filter((event) => event.kind === "push"), [], "the resume pushes nothing");
+		await app.call("inbox.answer", { id: waiting.id, text: "no" });
+		step("a resumed session's Inbox line, made at the resume, holds the question waiting with its key's shape masked, never whole; the question was pushed when it came, and the resume pushes nothing (#1408)");
+	}
+
 	// ---- Resume, refusals, suspension (3.4, 3.6, 5.8)
 	const resumed = await attach({ session });
 	assert.deepEqual(resumed.reply.result, { session, resume: true }, "a resume, with a new signature over a new channel");
@@ -10960,10 +10998,27 @@ try {
 	const closedBefore = remote.events.length;
 	const wrongChannel = randomBytes(32);
 	const challengeNow = (await remote.call("remote.attachBegin")).result.challenge;
-	const otherChannel = await remote.call("remote.attach", { attach: phone.attach({ pairing: remote.pairing, challenge: challengeNow, binding: randomBytes(32) }), binding: b64url(wrongChannel), path: "relay" });
+	// #1408: a good resume of the session races the refusal that suspends the device. Whichever comes first, nothing of the
+	// cards or the Inbox reaches the session once its suspension closed it; refused as suspended, it is sent nothing.
+	const racingChallenge = (await remote.call("remote.attachBegin")).result.challenge;
+	const linesBeforeRace = remote.lines.length;
+	const [otherChannel, racing] = await Promise.all([
+		remote.call("remote.attach", { attach: phone.attach({ pairing: remote.pairing, challenge: challengeNow, binding: randomBytes(32) }), binding: b64url(wrongChannel), path: "relay" }),
+		attach({ session, challenge: racingChallenge }),
+	]);
 	assert.match(otherChannel.error, /signed for another channel/);
 	assert.match((await app.notice("suspended")).text, /Alex's iPhone was suspended after 5 refused/);
 	assert.equal((await remote.event("sessionClosed", closedBefore)).session, session, "its session closed at once");
+	await app.call("engine.info");
+	const raceLines = remote.lines.slice(linesBeforeRace).map((line) => JSON.parse(line));
+	const closedAt = raceLines.findIndex((one) => one.event === "remote" && one.kind === "sessionClosed" && one.session === session);
+	assert.ok(closedAt !== -1, "its closing among the lines");
+	assert.deepEqual(raceLines.slice(closedAt + 1).filter((one) => one.session === session), [], "nothing for the session after its suspension closed it");
+	if (racing.reply.result !== undefined) assert.deepEqual(racing.reply.result, { session, resume: true }, "the resume first");
+	else {
+		assert.deepEqual([racing.reply.error, racing.reply.data], ["This device is suspended. Resume it on the Mac's Devices page.", { reason: "suspended" }], "the suspension first");
+		assert.ok(!raceLines.some((one) => one.session === session && ["needs", "inbox"].includes(one.message?.event)), "and nothing of the cards or the Inbox sent for it");
+	}
 	const whileSuspended = (await attach()).reply;
 	assert.match(whileSuspended.error, /suspended/, "a good attach is refused while it is suspended");
 	assert.deepEqual(whileSuspended.data, { reason: "suspended" });

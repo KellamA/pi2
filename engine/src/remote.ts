@@ -948,13 +948,14 @@ function teamsAgain(session: Session, current: Helper): () => boolean {
 }
 
 /**
- * A resumed session's `needs` and `inbox` lines (#1408), as the next lines after the attach's answer. The phone takes the
- * cards under Needs you and the Inbox's items as this connection's only from a line of the connection it is on
- * (`EngineSession.needsThisConnection`, `inboxThisConnection`; iphone-app.md 38.1), and a resume has no greeting: without
- * these, a session resumed after its phone acknowledged the last of them had none until either changed. Each is made now,
- * as a new session's greeting makes it (`needItems`, `inboxEvent`), and passes the session's own wire as every line for a
- * device does (`forDevice`: a card on a list the device may no longer see left out, today's masks): never a copy of a
- * line sent before. Written to this session alone (`send`, not `broadcast`), so nothing that watches what every app is
+ * A resumed session's `needs` and `inbox` lines (#1408), as the next lines after the attach's answer: the engine's half
+ * of #1408. Its client half, made and merged apart from this, is to take the cards under Needs you and the Inbox's items
+ * as this connection's only from a line of the connection it is on (`EngineSession.needsThisConnection`,
+ * `inboxThisConnection`; iphone-app.md 38.1), and a resume has no greeting: without these, a session resumed after its
+ * phone acknowledged the last of them would have none on its new channel until either changed. Fresh, as #1408 intends:
+ * each is made now, as a new session's greeting makes it (`needItems`, `inboxEvent`), and passes the session's own wire
+ * as every line for a device does (`forDevice`: a card on a list the device may no longer see left out, today's masks):
+ * never a copy of a line sent before. Written to this session alone (`send`, not `broadcast`), so nothing that watches what every app is
  * sent, pushes among them, hears of it. Only while the session is still this resume's, as `teamsAgain` checks it; after
  * the answer and in its turn, so no line of either can come between the answer and these, and any later one is newer.
  */
