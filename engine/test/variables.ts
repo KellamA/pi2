@@ -102,6 +102,8 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 		/** As carrying over queues a copy of `from`'s values (carryover.ts), in a commit of its own; `unbind`, as an engine before #1756 queued it. */
 		bind: (names: string[], to = copy, from = lead) => commit((tx) => bindCopySource(tx, from, to, names)),
 		unbind: (to = copy) => commit((tx) => forgetCopySources(tx, [to])),
+		/** The stamp an engine before #1756 kept for `id`, as a database restored or upgraded holds it. */
+		putStamp: (id: string, entry: StampEntry) => commit(async (tx) => { (await tx.doc(StampDoc)).agents[id] = structuredClone(entry); }),
 		/** As agents.delete's commit with `undefined`; else a new profile, as agents.save gives a new agent of that id. */
 		setProfile: async (id: string, variables: AgentVariable[] | undefined) => {
 			await commit(async (tx) => {
@@ -606,7 +608,7 @@ for (const [snapshot, make] of Object.entries(unproven)) test(`an item named by 
 	assert.deepEqual(f.calls.filter((call) => call.endsWith(` ${legacy}`) && (call !== `read ${legacy}` || !stamp)), [], "never written or removed, and with no stamp never read");
 });
 
-test("a proven item named by the id stays usable with its revisions and is written where it is; a name it does not prove is set again", async (t) => {
+test("a proven item named by the id stays usable with its revisions; proven in part, a change moves what it proves to an item of the agent's own and leaves it as it is", async (t) => {
 	const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [U]: false }); // B's mark is not in the stamp.
 	const f = await fixture(t, profile, structuredClone(proven.item), { stamp: proven.stamp });
 	const rA = proven.stamp.names[A]!.revision, rU = proven.stamp.names[U]!.revision;
@@ -621,15 +623,129 @@ test("a proven item named by the id stays usable with its revisions and is writt
 	assert.deepEqual(await f.stamp(), marks);
 	assert.deepEqual(f.calls, [`read ${legacy}`]);
 	await f.request("set", B, replacement);
-	assert.deepEqual(f.owned(), [], "set again where it is proven");
-	assert.equal(f.items.get(legacy)![B], replacement);
+	const [mine, ...more] = f.owned();
+	assert.ok(mine && more.length === 0, "B's value there is not proven: what is, and the change, move to an item of its own");
+	const { [markerKey]: _, ...moved } = f.items.get(mine)!;
+	assert.deepEqual(moved, { [A]: a, [B]: replacement });
+	assert.deepEqual(f.items.get(legacy), proven.item, "the item named by the id is left exactly as it was");
 	const both = await f.prepare([A, B]);
 	assert.deepEqual(both?.get(A), { revision: rA, value: a });
 	assert.equal(both?.get(B)?.value, replacement);
 	await f.restart();
 	assert.deepEqual(await agentVariables(1), { [A]: a, [B]: replacement });
 	await f.setProfile(lead, undefined); await f.forget(lead);
-	assert.equal(f.items.has(legacy), false, "removed with its agent, being proven its own");
+	assert.deepEqual(f.owned(), [], "its own item goes with it");
+	assert.deepEqual(f.items.get(legacy), proven.item, "and the one proven in part stays as it is");
+	assert.deepEqual(f.calls.filter((call) => call === `write ${legacy}` || call === `delete ${legacy}`), []);
+});
+
+// #1756: an item named by the id that its stamp proves in part may hold another history's values beside the agent's. It
+// is never rewritten or removed: a change moves what it proves into an item of the agent's own, and a move that fails
+// puts the agent back on it, as it was.
+const X = "UNVERIFIED", unverified = "stand-in-unverified-secret";
+const mixed = () => stamped({ [A]: a, [B]: b, [X]: unverified }, { [A]: true, [B]: true, [U]: false });
+for (const failure of ["refused before it is stored", "lost after it is stored"] as const) {
+	test(`a change to an item named by the id proven in part moves what it proves; a failed move loses nothing (${failure})`, async (t) => {
+		const proven = mixed(), rA = proven.stamp.names[A]!.revision, rB = proven.stamp.names[B]!.revision;
+		const f = await fixture(t, [...profile, { name: X, set: true }], structuredClone(proven.item), { stamp: proven.stamp });
+		const sets = () => agents[lead]!.variables!.filter(({ set }) => set).map(({ name }) => name);
+		assert.deepEqual(sets(), [A, B], "the name it does not prove is shown as not set");
+		const logged = f.logs.length; // Startup's line for that name.
+		const fail = () => {
+			if (failure === "refused before it is stored") f.store.beforeWrite = async () => { throw new Error("stand-in refused the write"); };
+			else f.store.afterWrite = async () => { throw new Error("stand-in lost completion after storing the item"); };
+		};
+		const heal = () => { f.store.beforeWrite = f.store.afterWrite = async () => {}; };
+		fail();
+		try { await assert.rejects(f.request("set", U, replacement), /stand-in/); } finally { heal(); }
+		await f.refresh();
+		assert.deepEqual(f.items.get(legacy), proven.item, "never rewritten");
+		assert.deepEqual(f.owned(), [], "what the failed move wrote is gone");
+		assert.equal(await f.accountOf(lead), undefined);
+		assert.deepEqual((await f.stamp())?.agents[lead], proven.stamp, "back on the stamp that proves it");
+		assert.deepEqual(await agentVariables(1), { [A]: a, [B]: b }, "nothing proven is hidden");
+		assert.deepEqual(await f.prepare([A, B]), new Map([[A, { revision: rA, value: a }], [B, { revision: rB, value: b }]]));
+		// A removal that fails still takes the name off: its value is given to nothing.
+		fail();
+		try { await assert.rejects(f.request("remove", B), /stand-in/); } finally { heal(); }
+		await f.refresh();
+		assert.deepEqual(sets(), [A]);
+		assert.deepEqual(await agentVariables(1), { [A]: a });
+		assert.deepEqual(f.items.get(legacy), proven.item);
+		assert.equal(f.logs.length, logged, "both undone, with nothing to say");
+		// Tried again, it moves.
+		await f.request("set", U, replacement);
+		const [mine, ...more] = f.owned();
+		assert.ok(mine && more.length === 0);
+		const { [markerKey]: _, ...moved } = f.items.get(mine)!;
+		assert.deepEqual(moved, { [A]: a, [U]: replacement }, "what it proves and the change; nothing unverified");
+		assert.deepEqual(f.items.get(legacy), proven.item);
+		const after = await f.prepare([A, U]);
+		assert.deepEqual(after?.get(A), { revision: rA, value: a }, "its revision kept");
+		assert.equal(after?.get(U)?.value, replacement);
+		await f.restart();
+		assert.deepEqual(await agentVariables(1), { [A]: a, [U]: replacement });
+		assert.deepEqual(sets(), [A, U]);
+		assert.deepEqual(f.items.get(legacy), proven.item);
+		await f.setProfile(lead, undefined); await f.forget(lead);
+		assert.deepEqual(f.owned(), []);
+		assert.deepEqual(f.items.get(legacy), proven.item, "left as it was, its agent deleted too");
+		assert.deepEqual(f.calls.filter((call) => call === `write ${legacy}` || call === `delete ${legacy}`), []);
+	});
+}
+
+test("deleting an agent whose item named by its id is proven in part leaves that item as it is", async (t) => {
+	const proven = mixed();
+	const f = await fixture(t, profile, structuredClone(proven.item), { stamp: proven.stamp });
+	assert.deepEqual(await agentVariables(1), { [A]: a, [B]: b });
+	await f.setProfile(lead, undefined); await f.forget(lead);
+	assert.deepEqual(f.items.get(legacy), proven.item);
+	assert.equal((await f.stamp())?.agents[lead], undefined);
+});
+
+for (const kind of ["proven whole", "proven in part"] as const) {
+	test(`a stamp whose agent was deleted without its clean-up is retired at startup; the next agent of the id never changes or removes the item (${kind})`, async (t) => {
+		const f = await fixture(t), third = "third", item = variablesAccount(third), newer = "stand-in-newer-agent-secret";
+		const proven = stamped(kind === "proven whole" ? { [A]: a } : { [A]: a, [X]: unverified }, { [A]: true, [U]: false });
+		f.items.set(item, structuredClone(proven.item));
+		await f.setProfile(third, [{ name: A, set: true }, { name: U, set: false }]);
+		await f.putStamp(third, proven.stamp);
+		await f.restart();
+		assert.equal((await f.prepare([A], third))?.get(A)?.value, a, "its own, proven");
+		await f.setProfile(third, undefined); // The delete's commit; the engine stopped before its clean-up.
+		await f.restart();
+		await f.prepare([], third); // After what startup queued on its gate.
+		assert.equal((await f.stamp())?.agents[third], undefined, "the stamp is retired");
+		if (kind === "proven whole") assert.equal(f.items.has(item), false, "removed, as its deletion would have");
+		else assert.deepEqual(f.items.get(item), proven.item, "proven in part: left as it is");
+		const left = structuredClone(f.items.get(item));
+		f.calls.length = 0;
+		// A new agent of the id, its profile marking U as the old stamp did.
+		await f.setProfile(third, [{ name: U, set: false }]);
+		await f.request("set", A, newer, third);
+		const mine = (await f.accountOf(third))!;
+		assert.equal(f.items.get(mine)?.[A], newer);
+		assert.equal((await f.prepare([A], third))?.get(A)?.value, undefined, "a first preparation repairs");
+		assert.equal((await f.prepare([A], third))?.get(A)?.value, newer);
+		await f.setProfile(third, undefined); await f.forget(third);
+		assert.equal(f.items.has(mine), false);
+		assert.deepEqual(f.items.get(item), left);
+		assert.deepEqual(f.calls.filter((call) => call.endsWith(` ${item}`)), [], "never read, written or removed");
+	});
+}
+
+test("a queued copy taken again never overwrites a value the person set on the copy meanwhile", async (t) => {
+	const f = await fixture(t);
+	await f.dup(); await f.refresh();
+	await f.bind([A, B]);
+	f.store.beforeWrite = async () => { throw new Error("stand-in refused the write"); };
+	try { await assert.rejects(copyAgentValues(lead, copy, [A, B]), /refused the write/); } finally { f.store.beforeWrite = async () => {}; }
+	await f.request("set", A, replacement, copy);
+	assert.equal(await copyAgentValues(lead, copy, [A, B]), true);
+	await f.refresh();
+	const { [markerKey]: _, ...values } = f.items.get((await f.accountOf(copy))!)!;
+	assert.deepEqual(values, { [A]: replacement, [B]: b });
+	assert.deepEqual(agents[copy]!.variables!.map(({ set }) => set), [true, true, false]);
 });
 
 test("an agent of the same id in another history keeps its own item, and neither history is given the other's values", async (t) => {
