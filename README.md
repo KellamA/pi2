@@ -105,7 +105,7 @@ pi² has its own browser, with its own sign-ins, apart from Safari and Chrome. A
 
 ### Use any model
 
-Sign in with a subscription, add API keys for any of 40 or so providers, or add an endpoint for a model server you run, on your Mac or hosted: give its address, the API it speaks, a key if it needs one, and the models to use. pi² connects to the server; starting it and getting its models is up to you. Choose which of a provider's models show in the menus, and add one released after your copy of pi² by its id. [Models and providers](docs/models.md).
+Sign in with a subscription, add an API key, or connect an endpoint on your Mac, elsewhere on your network or hosted. In **Settings › Providers** on the Mac, give the endpoint's address, API style and a key only if needed. Fetch the model list or enter a model's exact ID. pi² connects to servers; it doesn't start them or download their models. A paired iPhone can pick the models the Mac offers, and the Mac sends the requests. [Models and providers](docs/models.md).
 
 <p align="center">
   <img src="docs/images/models.png" alt="Anthropic's models in Settings › Providers: the newest of each family ticked to show in the menus, with Refresh Models and Add a Model by ID" width="400">
@@ -117,7 +117,7 @@ Schedules start conversations on their own: every day, every week, every few min
 
 ### Know what it costs
 
-Usage is counted by model, agent, project and conversation. Models you pay for by use show a cost and count toward an optional daily budget; subscriptions and models on servers of your own count tokens only, with the plan's own 5-hour and weekly windows where the provider reports them. Each project can have limits of its own: no new agent starts while a window of its plan is too full, or once the project has spent a set amount today. [Limits](docs/guide.md#limits), [where the numbers come from](docs/limits.md).
+Usage is counted by model, agent, project and conversation. Models with known per-use prices show a cost and count toward an optional daily budget. Subscriptions and endpoint models count tokens only, even if the endpoint's host bills you separately. Subscription windows, such as 5-hour and weekly windows, are shown where the provider reports them. Each project can have limits of its own: no new agent starts while a window of its plan is too full, or once the project has spent a set amount today. [Limits](docs/guide.md#limits), [where the numbers come from](docs/limits.md).
 
 <p align="center"><img src="docs/images/usage.png" alt="Usage: tokens today and in all, then by model, by agent and by project" width="820"></p>
 
@@ -223,7 +223,7 @@ That is a development build, "pi² dev": it runs the engine from the `engine` fo
 - [Architecture](docs/architecture.md): how the app and the engine fit together, where data lives, known limits.
 - [Projects](docs/projects.md): the contract for projects, what the engine keeps for them and what it tells agents.
 - [pi² for iPhone](docs/iphone.md): the contract the iPhone app is built against; [its design](docs/design/iphone.md); [the relay](docs/relay.md) between a Mac and its phones.
-- [Strata and Qwen3.8-Flash-Next](docs/strata.md): what running a model on a Mac needed, as found while pi² ran one, kept as a record.
+- [Strata and Qwen3.8-Flash-Next](docs/strata.md): a historical record of pi²'s retired built-in model hosting, not setup instructions.
 - [The design documents](docs/design/PLAN.md), kept as history.
 
 **Contributing**
