@@ -35,6 +35,15 @@
 // followed as `existingDoc()` follows it, with what a token of another version staged a miss too: a draft is never
 // handed out through a token of another version than the one it was opened with. Retirements, replacements, the key's
 // gate, an acquisition's failure and Storage's errors are `existingDoc()`'s. Nothing in the engine calls it yet.
+//
+// `tx.existingDoc(token, conversationId)` (#1384) opens a conversation singleton of exactly that conversation, latest or
+// rewindable, by the same code and on the same terms: one positive safe-integer conversation ID and nothing else, a
+// conversation family refused with a TypeError before anything is read, another stored version refused unmigrated,
+// and what this transaction staged followed, retirements and replacements included. Its answer is presence: the
+// conversation itself is never read, so a document of a conversation that is missing, or created in this transaction
+// and not yet given it, is a miss, where `doc()` would create it. A copy a fork of this transaction staged is opened as
+// `doc()` opens it, from its source, once the source is found at the token's version and semantics, and refused, with
+// nothing staged, otherwise. `hasDoc()` and `sameVersionDoc()` take no conversation document, as before.
 const durable = "node_modules/@earendil-works/pi-durable/dist/";
 const declaration = `    /** Patched by pi2 (#1642, #1377): whether a session singleton, or a task singleton of exactly this task, exists in this transaction, as stored or staged here; stages nothing. */
     hasDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<boolean>;
@@ -42,6 +51,8 @@ const declaration = `    /** Patched by pi2 (#1642, #1377): whether a session si
     /** Patched by pi2 (#1377): the live draft doc() gives for a session singleton, or a task singleton of exactly this task, that exists here; undefined when missing or retired. Creates, retires and migrates nothing. */
     existingDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<Draft<T> | undefined>;
     existingDoc<T extends JsonObject>(token: TaskDocToken<T>, taskId: TaskId): Promise<Draft<T> | undefined>;
+    /** Patched by pi2 (#1384): the live draft doc() gives for a conversation singleton of exactly this conversation that exists here; undefined when missing or retired. Reads no conversation. */
+    existingDoc<T extends JsonObject>(token: ConversationDocToken<T>, conversationId: ConversationId): Promise<Draft<T> | undefined>;
     /** Patched by pi2 (#1383): existingDoc() for a session singleton, but undefined, not a refusal, when it is stored or staged at a version other than the token's, found before anything loads or migrates it. */
     sameVersionDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<Draft<T> | undefined>;
     retireDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<void>;`;
@@ -49,7 +60,7 @@ const anchor = `    retireDoc<T extends JsonObject>(token: SessionDocToken<T>): 
 
 export const DOCUMENT_PATCHES = [
 	{
-		why: "ask whether a session or task singleton exists, or open it only if it does, without creating it, or a session singleton only at its own version (#1642, #1377, #1383)",
+		why: "ask whether a session or task singleton exists, or open it, or a conversation singleton, only if it does, without creating it, or a session singleton only at its own version (#1642, #1377, #1383, #1384)",
 		file: `${durable}session/transaction.js`,
 		find: `    retireDoc(token, ...args) {`,
 		replace: `    /** Patched by pi2 (engine/scripts/patch-documents.ts, #1642, #1377): whether a session singleton, or a task singleton of exactly this task, exists in this transaction, as stored or as staged here. Stages, creates, allocates and retires nothing, and reads no task. */
@@ -99,17 +110,17 @@ export const DOCUMENT_PATCHES = [
                 return true;
         }
     }
-    /** Patched by pi2 (engine/scripts/patch-documents.ts, #1377): a session singleton, or a task singleton of exactly this task, as this transaction would commit it: the live draft doc() gives, or undefined when missing or retired. Creates, allocates, retires and migrates nothing, and reads no task; a draft left unchanged writes and publishes nothing. */
+    /** Patched by pi2 (engine/scripts/patch-documents.ts, #1377, #1384): a session singleton, or a conversation or task singleton of exactly that conversation or task, as this transaction would commit it: the live draft doc() gives, or undefined when missing or retired. Creates, allocates, retires and migrates nothing, and reads no conversation or task; a draft left unchanged writes and publishes nothing. */
     existingDoc(token, ...args) {
         try {
             this.#assertOpen();
             const definition = token.definition;
             const scope = definition.scope;
-            if ((scope !== "session" && scope !== "task") || definition.family === true)
-                throw new TypeError("Tx.existingDoc() takes a session or task singleton, not " + definition.kind);
+            if ((scope !== "session" && scope !== "conversation" && scope !== "task") || definition.family === true)
+                throw new TypeError("Tx.existingDoc() takes a session, conversation or task singleton, not " + definition.kind);
             if (scope === "session" ? args.length !== 0 :
                 args.length !== 1 || !Number.isSafeInteger(args[0]) || args[0] <= 0)
-                throw new TypeError("Tx.existingDoc() takes " + definition.kind + (scope === "session" ? " alone" : " with one positive safe-integer task ID"));
+                throw new TypeError("Tx.existingDoc() takes " + definition.kind + (scope === "session" ? " alone" : " with one positive safe-integer " + scope + " ID"));
             const resolved = resolveAddress(definition, args);
             this.#assertTaskDocumentsOpen(resolved); // the owner check doc() makes first
             return this.#track(this.#existingDoc(definition, resolved, false));
@@ -156,6 +167,30 @@ export const DOCUMENT_PATCHES = [
             if (latest !== undefined) {
                 if (latest.retireOnCommit)
                     return undefined;
+                const copy = latest.draftPromise === undefined && latest.target?.kind === "fork-copy" ? latest.target : undefined;
+                if (copy !== undefined) {
+                    // A fork of this transaction staged a copy of its parent's document, still unopened: open it as
+                    // doc() does, from its source, but only at the token's own version, so that nothing is migrated.
+                    checkRecordScope(definition, copy.record);
+                    const stored = await this.#host.storage.document(copy.source.id, copy.source.at, this.#context);
+                    resumed();
+                    if (this.#latestDocumentByAddress.get(id) !== latest || latest.retireOnCommit || latest.draftPromise !== undefined || latest.target !== copy)
+                        continue; // opened by doc(), retired or replaced meanwhile: follow that
+                    if (stored === undefined)
+                        throw new Error("Fork source document " + copy.source.id + " cannot be read");
+                    if (stored.record.scope.kind !== "conversation" || stored.record.kind !== copy.record.kind || stored.record.key !== copy.record.key ||
+                        stored.record.history !== copy.record.history || stored.record.fork !== copy.record.fork)
+                        throw new Error("Fork source document " + copy.source.id + " does not match the copied record");
+                    if (!sameVersion(stored.record, stored.version))
+                        return undefined;
+                    // As #acquireForkCopy() stages it, with nothing awaited since the last check.
+                    const tracker = track(materializeDocumentValue(definition, copy.record, stored.version, stored.value));
+                    latest.definition = definition;
+                    latest.target = { kind: "created", record: copy.record, version: definition.version, tracker };
+                    latest.change = tracker.beginChange();
+                    latest.draftPromise = Promise.resolve(latest.change.state);
+                    return latest.change.state;
+                }
                 let draft;
                 try {
                     draft = await latest.draftPromise;
@@ -214,6 +249,6 @@ export const DOCUMENT_PATCHES = [
     }
     retireDoc(token, ...args) {`,
 	},
-	{ why: "type Tx.hasDoc, Tx.existingDoc and Tx.sameVersionDoc (#1642, #1377, #1383)", file: `${durable}types.d.ts`, find: anchor, replace: declaration },
-	{ why: "type Transaction.hasDoc, Transaction.existingDoc and Transaction.sameVersionDoc (#1642, #1377, #1383)", file: `${durable}session/transaction.d.ts`, find: anchor, replace: declaration },
+	{ why: "type Tx.hasDoc, Tx.existingDoc and Tx.sameVersionDoc (#1642, #1377, #1383, #1384)", file: `${durable}types.d.ts`, find: anchor, replace: declaration },
+	{ why: "type Transaction.hasDoc, Transaction.existingDoc and Transaction.sameVersionDoc (#1642, #1377, #1383, #1384)", file: `${durable}session/transaction.d.ts`, find: anchor, replace: declaration },
 ];

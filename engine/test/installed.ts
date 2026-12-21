@@ -1,6 +1,6 @@
 // The stamp that says which patches an install carries (#521), without an engine: a temporary folder shaped like an
 // engine folder, with its stamp missing, current, and stale in two ways, then the hash's own rules. It never touches
-// the real node_modules.
+// the real node_modules. Last, read only, that this checkout's own install carries the document patches as they are now (#1384).
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { installHash, installedState, STALE_MESSAGE } from "../scripts/installed.ts";
 import { COMPACTION_PATCHES } from "../scripts/patch-compaction.ts";
+import { DOCUMENT_PATCHES } from "../scripts/patch-documents.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -111,3 +112,23 @@ assert.equal(readFileSync(manifest, "utf8"), manifestText);
 assert.equal(readFileSync(patchTarget, "utf8"), firstPatch.find, "no patch may run before the version check");
 assert.equal(existsSync(join(fresh, "node_modules", ".pi2-installed.json")), false);
 step("a fresh target with an incompatible pi-durable version is refused before patching");
+
+// ---- This checkout's install
+
+// Read, never written: once the stamp says the install is current, each document patch's replacement is in its file
+// exactly once, so the type-check and engine/test/txhasdoc.ts meet Tx.existingDoc() as patch-documents.ts has it, its
+// conversation overload included (#1384).
+const checkout = join(import.meta.dirname, "..");
+assert.equal(installedState(checkout), "current", STALE_MESSAGE);
+for (const patch of DOCUMENT_PATCHES) {
+	const text = readFileSync(join(checkout, patch.file), "utf8");
+	const at = text.indexOf(patch.replace);
+	assert.notEqual(at, -1, `${patch.file} carries: ${patch.why}`);
+	assert.equal(text.indexOf(patch.replace, at + 1), -1, `${patch.file} carries it once: ${patch.why}`);
+}
+const conversationOverload = "existingDoc<T extends JsonObject>(token: ConversationDocToken<T>, conversationId: ConversationId): Promise<Draft<T> | undefined>;";
+for (const file of ["types.d.ts", "session/transaction.d.ts"]) {
+	const text = readFileSync(join(checkout, "node_modules/@earendil-works/pi-durable/dist", file), "utf8");
+	assert.equal(text.split(conversationOverload).length, 2, `${file} declares existingDoc for a conversation singleton once`);
+}
+step("this checkout's install is current and carries each document patch once, existingDoc's conversation overload included");
