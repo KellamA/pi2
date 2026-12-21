@@ -74,6 +74,7 @@ const isObject = (entry: unknown): entry is Record<string, unknown> => typeof en
 const hasMark = (entry: unknown, mark: (typeof MARKS)[number]): boolean => isObject(entry) && Object.hasOwn(entry, mark);
 
 const TOKEN_UNCONFIRMED = "Its access token was not sent, since pi² cannot tell it was given for this address: save the server with its token again.";
+const CHANGED = "The server changed while pi² was starting it. Connect it again.";
 const VARIABLES_UNCONFIRMED = "It was not started, since pi² cannot tell its variables' values were set for this program and arguments: in Variables…, set again only the ones it needs and remove the ones it does not.";
 
 /**
@@ -649,19 +650,25 @@ export class McpServers {
 	}
 
 	/**
+	 * Whether `config` is the very row stored for its id, and the only one (#1747). Every change to a server stores a new
+	 * row for it, its mark before a token is written among them, and keeps the rows of the others as they are, so a row
+	 * still stored after a wait has not changed meanwhile, even to another address or program and back again: what was
+	 * read for it in that wait is its own, never what was kept for the server it was in between.
+	 */
+	#storedAs(config: McpServerConfig): boolean {
+		const stored = this.#configs.filter((c) => c.id === config.id);
+		return stored.length === 1 && stored[0] === config;
+	}
+
+	/**
 	 * The variables a server run as a program is started with. Throws when they cannot be read, rather than start it without
 	 * them, and when pi² cannot tell they were set for this program (#1747): one marked `variablesUnconfirmed`, an id
-	 * stored more than once, or one whose program, arguments or variables changed while they were read.
+	 * stored more than once, or one changed in any way while they were read, back as it was too.
 	 */
 	async #variablesOf(config: McpServerConfig): Promise<Record<string, string>> {
 		const wanted = (config.variables ?? []).filter((variable) => variable.set);
 		if (wanted.length === 0) return {};
-		const same = (c: McpServerConfig) => c.transport === "stdio" && c.command === config.command
-			&& JSON.stringify(c.args ?? []) === JSON.stringify(config.args ?? []) && JSON.stringify(c.variables ?? []) === JSON.stringify(config.variables ?? []);
-		const vouched = () => {
-			const stored = this.#configs.filter((c) => c.id === config.id);
-			return stored.length === 1 && stored[0]!.variablesUnconfirmed !== true && same(stored[0]!);
-		};
+		const vouched = () => config.transport === "stdio" && config.variablesUnconfirmed !== true && this.#storedAs(config);
 		if (config.variablesUnconfirmed === true || !vouched()) throw new Error(VARIABLES_UNCONFIRMED);
 		let kept: Record<string, string>;
 		try {
@@ -816,9 +823,13 @@ export class McpServers {
 		if (config.transport === "stdio") {
 			// The engine's environment as it is now (its PATH may have changed since the last start), less pi²'s own
 			// settings, with the server's own variables, which win over the engine's.
-			transport = new StdioTransport({ command: config.command!, args: config.args ?? [], stderr: "pipe", env: commandEnvironment(await this.#variablesOf(config)), inheritEnv: false });
+			const given = await this.#variablesOf(config);
+			// Checked again where they are handed over (#1747): none goes to a server changed since they were read.
+			if (Object.keys(given).length > 0 && !this.#storedAs(config)) throw new Error(CHANGED);
+			transport = new StdioTransport({ command: config.command!, args: config.args ?? [], stderr: "pipe", env: commandEnvironment(given), inheritEnv: false });
 		} else {
 			const key = await this.#tokenFor(config);
+			if (key !== undefined && !this.#storedAs(config)) throw new Error(CHANGED);
 			transport = new StreamableHttpTransport({ url: config.url!, ...(key ? { headers: { authorization: `Bearer ${key}` } } : {}) });
 		}
 		const client = new McpClient({ name: "pi2", version: "0.1.0", requestTimeoutMs: 60_000 });
@@ -883,13 +894,11 @@ export class McpServers {
 	/**
 	 * The token to send an HTTP server, or undefined for none. Only one pi² can tell was given for this address goes
 	 * (#1747): none to a server marked `tokenUnconfirmed`, nor under an id stored more than once, whose address it was
-	 * given for cannot be told, and none read as the server changed or was marked (its token being saved).
+	 * given for cannot be told, and none read as the server changed in any way or was marked (its token being saved), back
+	 * at the same address with a token saved again too: the read may give the token saved in between, for another address.
 	 */
 	async #tokenFor(config: McpServerConfig): Promise<string | undefined> {
-		const vouched = () => {
-			const stored = this.#configs.filter((c) => c.id === config.id);
-			return stored.length === 1 && stored[0]!.transport === "http" && stored[0]!.url === config.url && stored[0]!.tokenUnconfirmed !== true && this.#tokens.has(config.id);
-		};
+		const vouched = () => config.transport === "http" && config.tokenUnconfirmed !== true && this.#tokens.has(config.id) && this.#storedAs(config);
 		if (config.tokenUnconfirmed === true || !vouched()) return undefined;
 		const token = await this.#credentials.read(`mcp-${config.id}`);
 		if (!vouched()) throw new Error("The server changed while pi² read its access token. Connect it again.");

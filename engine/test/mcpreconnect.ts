@@ -1087,6 +1087,115 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		}
 	}
 
+	// ---- A token or values read while their server is changed and changed back (#1747)
+	//
+	// Stand-ins kept in memory whose reads can be held, each let go with what a store read part way through the changes may
+	// give: the secret saved in between, for another address or program. Each secret writes down when it is taken, so what
+	// is checked is whether a held read's answer is ever used, not where it is sent; the changes in between switch the server
+	// off, so nothing they save is sent. The one read that stands goes, as the other checks here do, to a closed local port.
+
+	{
+		const url = (path: string) => `http://127.0.0.1:1/${path}`;
+		const http = (id: string, more: object = {}) => ({ id, name: id, transport: "http", url: url(id), enabled: true, ...more });
+		const program = (args: string[], more: object = {}) => ({ id: "prog", name: "prog", transport: "stdio", command: "/usr/bin/false", args, ...more });
+		const off = { enabled: false };
+		const home = join(scratch, "changed-back");
+		mkdirSync(home);
+		const ids = ["swap", "failed", "replaced", "steady", "back"];
+		writeFileSync(join(home, "mcp.json"), JSON.stringify([
+			http("swap"), http("failed"), http("replaced"), http("steady"), http("back", off), program([], { ...off, variables: [{ name: "TOKEN", set: true }] }),
+		], null, "\t"));
+		/** Every secret a held read was let go with that was then taken, in order. */
+		const taken: string[] = [];
+		const secret = (value: string) => ({ type: "api_key", get key() { return (taken.push(value), value); } });
+		const holding = new Map<string, { asked: boolean; answer: Promise<unknown>; release: (answer: unknown) => void }>();
+		/** Holds the next read of `account` until it is let go, with what it is to answer. */
+		const holdNext = (account: string) => {
+			let release!: (answer: unknown) => void;
+			const held = { asked: false, answer: new Promise<unknown>((resolve) => (release = resolve)), release: (answer: unknown) => release(answer) };
+			holding.set(account, held);
+			return held;
+		};
+		const answered = async (account: string, now: () => unknown): Promise<unknown> => {
+			const held = holding.get(account);
+			if (held === undefined) return now();
+			holding.delete(account);
+			held.asked = true;
+			return held.answer;
+		};
+		const kept = new Map(ids.map((id) => [`mcp-${id}`, `saved for ${id}`]));
+		const listed = new Set(ids);
+		const refused = new Set<string>();
+		const credentials = {
+			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
+			read: (id: string) => answered(id, () => (kept.has(id) ? { type: "api_key", key: kept.get(id)! } : undefined)),
+			modify: async (id: string, change: (current: unknown) => Promise<{ key: string }>) => {
+				if (refused.has(id)) throw new Error("The Keychain refused the token.");
+				const token = await change(undefined);
+				kept.set(id, token.key);
+				listed.add(id.slice(4));
+				return token;
+			},
+			delete: async (id: string) => void (kept.delete(id), listed.delete(id.slice(4))),
+		};
+		const inMemory = valuesInMemory();
+		await inMemory.set("mcp-variables/prog", "TOKEN", "set for prog");
+		const values = { ...inMemory, read: (account: string) => answered(account, () => inMemory.read(account)) };
+		const servers = new McpServers(home, credentials as never, values as never);
+		try {
+			const swap = holdNext("mcp-swap");
+			const failed = holdNext("mcp-failed");
+			const replaced = holdNext("mcp-replaced");
+			const steady = holdNext("mcp-steady");
+			const starting = servers.start();
+			await until("the tokens to be read as the servers start", () => [swap, failed, replaced, steady].every((held) => held.asked));
+
+			// Saved at B with B's token, then back at A with A's again: the read may give B's.
+			await servers.save({ id: "swap", name: "swap", transport: "http", url: url("swap-b"), token: "B's for swap", ...off });
+			await servers.save({ id: "swap", name: "swap", transport: "http", url: url("swap"), token: "A's again for swap", ...off });
+			// B's token not kept, then A's saved again.
+			refused.add("mcp-failed");
+			await assert.rejects(servers.save({ id: "failed", name: "failed", transport: "http", url: url("failed-b"), token: "B's for failed", ...off }), /refused/);
+			refused.clear();
+			await servers.save({ id: "failed", name: "failed", transport: "http", url: url("failed"), token: "A's again for failed", ...off });
+			// Removed, and another server added under its id at its address, with a token of its own.
+			await servers.remove("replaced");
+			await servers.save({ name: "replaced", transport: "http", url: url("replaced"), token: "the new server's", ...off });
+			// The other way: read for B, saved at A with A's token, then at B again with B's.
+			const back = holdNext("mcp-back");
+			const backAtB = servers.save({ id: "back", name: "back", transport: "http", url: url("back-b"), token: "B's for back" });
+			await until("back's token to be read at B", () => back.asked);
+			await servers.save({ id: "back", name: "back", transport: "http", url: url("back"), token: "A's for back", ...off });
+			await servers.save({ id: "back", name: "back", transport: "http", url: url("back-b"), token: "B's again for back", ...off });
+			// A program read for, given another's arguments and a value for them, then back with its own value set again: its
+			// variables are listed as they were.
+			const prog = holdNext("mcp-variables/prog");
+			const progStarting = servers.save(program([]));
+			await until("prog's values to be read", () => prog.asked);
+			await servers.save(program(["--other"], off));
+			await servers.setVariable("prog", "TOKEN", "set for the other arguments");
+			await servers.save(program([], off));
+			await servers.setVariable("prog", "TOKEN", "set again for prog");
+
+			swap.release(secret("B's for swap"));
+			failed.release(secret("B's for failed"));
+			replaced.release(secret("the old server's"));
+			back.release(secret("A's for back"));
+			prog.release({ get TOKEN() { return (taken.push("the other arguments'"), "the other arguments'"); } });
+			await Promise.all([backAtB, progStarting]);
+			assert.deepEqual(taken, [], "no secret read while its server was changed is used, back as it was too");
+			// One server's read is not undone by changes to the others.
+			steady.release(secret("steady's own"));
+			await starting;
+			assert.deepEqual(taken, ["steady's own"]);
+			const server = (id: string) => servers.list().find((s) => s.id === id)!;
+			assert.deepEqual([...ids.map((id) => server(id).hasToken), server("prog").variablesUnconfirmed], [true, true, true, true, true, undefined], "each as it was saved last");
+			step("a token or values read while their server is changed, back as it was or replaced, after a failed save too, are never used; another's read stands");
+		} finally {
+			await servers.stop();
+		}
+	}
+
 	// ---- A real restore at the same addresses, whose index lists no token saved since the backup, then a start (#1747)
 	//
 	// restoreBackup on a data folder of the test's own, then McpServers started on it with stand-ins for the Keychain: its
