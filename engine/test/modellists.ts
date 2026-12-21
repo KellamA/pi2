@@ -169,6 +169,11 @@ function respond(path: string, request: IncomingMessage, response: ServerRespons
 	if (path === "/keyless/v1/models") return json(response, 200, { data: [] });
 	if (path === "/options/v1/models") return json(response, 200, { data: optionsModels });
 	if (path === "/refuse/v1/models") return json(response, 401, { error: { message: "Incorrect API key provided: sk-abcdefghijklmnopqrstuvwxyz123456.", type: "invalid_request_error" } });
+	const probed = /^\/probe-redirect-(\d{3})\/v1\/models$/.exec(path);
+	// Another origin that is this same server, so that a redirect followed would be seen here.
+	if (probed !== null) return response.writeHead(Number(probed[1]), { location: `${origin.replace("127.0.0.1", "localhost")}/redirect-taken/v1/models?track=${querySecret}` }).end();
+	if (path.startsWith("/redirect-taken/")) return json(response, 200, { data: [{ id: "taken" }] });
+	if (path === "/probe-refuse/v1/models") return response.writeHead(403, `Refused ${request.headers["x-api-key"]}`).end(`Refused ${request.headers["x-api-key"]}`);
 	if (path === "/redirect/v1/models") return response.writeHead(302, { location: "http://elsewhere.invalid/v1/models" }).end();
 	json(response, 404, { error: { message: `No route ${path}` } });
 }
@@ -237,6 +242,7 @@ const run = async (target: Providers, provider: string, id: string) => {
 };
 const unconfirmedKey = /pi² could not save this endpoint's key\. Save the endpoint with its key again\./;
 const moveNeedsKey = "Enter this endpoint's key again: its address or API style would change, and pi² sends a key only to the address and API style it was saved with. Nothing was saved. If the server needs no key, remove this endpoint and add it again without one.";
+const keyAlone = "An endpoint's key is saved together with its address and API style. Enter it on the Mac with Edit… on the endpoint's row, in Settings › Providers.";
 const restoredKeyWhy = "This endpoint was restored from a backup, so pi² holds back the key kept for it. Enter its key again on the Mac, in Settings › Providers.";
 
 // What settings say of each provider.
@@ -768,11 +774,11 @@ try {
 	}
 	const forgedClear = { ...failedPair, key: undefined, keyUnconfirmed: false };
 	await providers.saveEndpoint(forgedClear);
-	await providers.setKey(endpoint.id, changedEndpoint.key);
+	await assert.rejects(providers.setKey(endpoint.id, "endpoint-lone-fixture-key"), { message: keyAlone });
 	asked.length = 0;
 	assert.equal(storedEndpoint().keyUnconfirmed, true);
 	assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
-	assert.match((await run(providers, endpoint.id, "already")).error, unconfirmedKey, "a key written by itself does not vouch for the address");
+	assert.match((await run(providers, endpoint.id, "already")).error, unconfirmedKey, "no key set by itself vouches for the address");
 	assert.equal(asked.length, 0);
 	await providers.saveEndpoint(changedEndpoint);
 	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
@@ -812,34 +818,16 @@ try {
 	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
 	step("endpoint keys stay unconfirmed after a restart until a key save succeeds");
 
-	// A key changed by itself (providers.setKey from either client): no request goes with it while it is written, and one
-	// whose write failed is used for nothing until the endpoint is saved with its key again, after a restart too.
-	const changing = gate();
-	keyWrite = changing;
-	const direct = providers.setKey(endpoint.id, "endpoint-direct-fixture-key");
-	try {
-		await changing.started.promise;
-		const during = await run(providers, endpoint.id, "already");
-		assert.match(during.error, /This endpoint's key is being changed\. Try again once it is saved\./);
-		assert.deepEqual(during.sent, []);
-		assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [waitFailed]);
-	} finally { keyWrite = undefined; changing.release.resolve(); }
-	await direct;
-	assert.deepEqual((await run(providers, endpoint.id, "already")).sent, [["/endpoint-edited/v1/chat/completions", "Bearer endpoint-direct-fixture-key"]]);
-	keyWriteError = new Error("credential fixture write failed");
-	try {
-		await assert.rejects(providers.setKey(endpoint.id, "endpoint-lost-fixture-key"), /credential fixture write failed/);
-	} finally { keyWriteError = undefined; }
-	assert.equal(storedEndpoint().keyUnconfirmed, true);
-	assert.match((await run(providers, endpoint.id, "already")).error, unconfirmedKey);
-	providers = setup();
-	const lost = await run(providers, endpoint.id, "already");
-	assert.match(lost.error, unconfirmedKey);
-	assert.deepEqual(lost.sent, []);
-	assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
-	await providers.saveEndpoint(changedEndpoint);
+	// An endpoint's key is never written by itself (#1747): setKey, which built-in providers' keys are saved with, refuses
+	// its id, and the endpoint goes on with the key it was saved with.
+	const beforeLone = readFileSync(endpointFile, "utf8");
+	for (const lone of ["endpoint-lone-fixture-key", " "]) await assert.rejects(providers.setKey(endpoint.id, lone), { message: keyAlone });
+	assert.equal(readFileSync(endpointFile, "utf8"), beforeLone);
+	assert.deepEqual(await credentials.read(endpoint.id), { type: "api_key", key: changedEndpoint.key });
 	assert.deepEqual((await run(providers, endpoint.id, "already")).sent, [["/endpoint-edited/v1/chat/completions", "Bearer endpoint-new-fixture-key"]]);
-	step("a key written by itself is used by no request while it is written, nor after its write failed, until saved again");
+	await providers.setKey("bulk", ` ${refreshKey} `);
+	assert.deepEqual(await credentials.read("bulk"), { type: "api_key", key: refreshKey }, "a built-in provider's key is saved as before");
+	step("an endpoint's key cannot be written by itself; a built-in provider's can");
 
 	providers = setup(10);
 	const stuck = gate();
@@ -1617,7 +1605,7 @@ try {
 		const file = join(movesHome, "endpoints.json");
 		const touched: string[] = [];
 		let failing: "read" | "modify" | "delete" | undefined;
-		let reading: ReturnType<typeof gate> | undefined, writing: ReturnType<typeof gate> | undefined;
+		let reading: ReturnType<typeof gate> | undefined, writing: ReturnType<typeof gate> | undefined, clearing: ReturnType<typeof gate> | undefined;
 		const keys = new class extends InMemoryCredentialStore {
 			override async read(...args: Parameters<InMemoryCredentialStore["read"]>) {
 				if (failing === "read") throw new Error("credential fixture read failed");
@@ -1631,6 +1619,11 @@ try {
 
 			override async delete(...args: Parameters<InMemoryCredentialStore["delete"]>) {
 				touched.push(`delete ${args[0]}`);
+				const pending = clearing;
+				if (pending !== undefined) {
+					pending.started.resolve();
+					await pending.release.promise;
+				}
 				if (failing === "delete") throw new Error("credential fixture removal failed");
 				return super.delete(...args);
 			}
@@ -1770,28 +1763,34 @@ try {
 		}
 		step("a stale edit beside another save is refused, and a request under way when the endpoint moves mixes no old key, address or API style with a new one");
 
-		// With no key kept, it moves freely, and no key set by itself meanwhile moves with it.
+		// With no key kept, it moves freely; none can be set by itself, and one saved with it stays where it was saved.
 		const free = (await moves.saveEndpoint({ ...at("free-a"), name: "Free" })).id;
 		touched.length = 0;
 		await goesOnlyTo(free, "free-a");
 		await moves.saveEndpoint({ ...at("free-b"), name: "Free", id: free });
 		await goesOnlyTo(free, "free-b");
 		assert.deepEqual(touched, [], "no key is written or removed");
-		const setting = gate();
-		writing = setting;
-		const direct = moves.setKey(free, "key-for-free-b");
-		try {
-			await setting.started.promise;
-			await refusedAsItWas({ ...at("free-c"), name: "Free", id: free }, "This endpoint's key is being changed. Try again once it is saved.");
-		} finally { writing = undefined; setting.release.resolve(); }
-		await direct;
+		await assert.rejects(moves.setKey(free, "key-for-nowhere"), { message: keyAlone });
+		assert.deepEqual(touched, []);
+		await moves.saveEndpoint({ ...at("free-b"), name: "Free", id: free, key: "key-for-free-b" });
 		await refusedAsItWas({ ...at("free-c"), name: "Free", id: free }, moveNeedsKey);
 		await goesOnlyTo(free, "free-b", "key-for-free-b");
 
-		// Removing the key is asked for by itself. One that fails leaves the endpoint used for nothing; once it is done, the
-		// endpoint is keyless where it is and wherever it moves, whatever marks it had.
-		failing = "delete";
-		try { await assert.rejects(moves.logout(free)); } finally { failing = undefined; }
+		// Removing the key is asked for by itself, and nothing goes with it meanwhile. One that fails leaves the endpoint used
+		// for nothing; once it is done, the endpoint is keyless where it is and wherever it moves, whatever marks it had.
+		const leaving = gate();
+		clearing = leaving;
+		const removal = assert.rejects(moves.logout(free));
+		try {
+			await leaving.started.promise;
+			const during = await run(moves, free, "m");
+			assert.match(during.error, /This endpoint's key is being changed\. Try again once it is saved\./);
+			assert.deepEqual(during.sent, []);
+			assert.equal(resultOf(await moves.refresh({ id: free }), free).why, waitFailed.why);
+			await refusedAsItWas({ ...at("free-c"), name: "Free", id: free }, "This endpoint's key is being changed. Try again once it is saved.");
+			failing = "delete";
+		} finally { clearing = undefined; leaving.release.resolve(); }
+		try { await removal; } finally { failing = undefined; }
 		await goesOnlyTo(free, undefined);
 		await refusedAsItWas({ ...at("free-c"), name: "Free", id: free }, moveNeedsKey);
 		mkdirSync(`${file}.new`);
@@ -1803,17 +1802,19 @@ try {
 		await moves.saveEndpoint({ ...at("free-c"), name: "Free", id: free });
 		await goesOnlyTo(free, "free-c");
 
-		// A key set by itself as a keyless endpoint's move reads that none is kept: read again, it refuses the move.
+		// A key removed as a move without one reads that it is kept: read again, none is, and the endpoint moves keyless.
+		await moves.saveEndpoint({ ...at("free-c"), name: "Free", id: free, key: "key-for-free-c" });
+		await goesOnlyTo(free, "free-c", "key-for-free-c");
 		const passing = gate();
 		reading = passing;
-		const moving = assert.rejects(moves.saveEndpoint({ ...at("free-a"), name: "Free", id: free }), { message: moveNeedsKey });
+		const moving = moves.saveEndpoint({ ...at("free-a"), name: "Free", id: free });
 		try {
 			await passing.started.promise;
 			reading = undefined;
-			await moves.setKey(free, "key-for-free-c");
+			await moves.logout(free);
 		} finally { reading = undefined; passing.release.resolve(); }
 		await moving;
-		await goesOnlyTo(free, "free-c", "key-for-free-c");
+		await goesOnlyTo(free, "free-a");
 		step("a keyless endpoint moves freely and stays usable, and only removing a kept key makes an endpoint keyless");
 
 		// Over all of it, each key went only where it was saved for.
@@ -1833,6 +1834,163 @@ try {
 	} finally {
 		rmSync(movesHome, { recursive: true, force: true });
 	}
+
+	// An endpoint removed as its key is written or removed, then added again without a key at another address under the
+	// same id (#1747): whatever lands late, fails or is cut off by a restart, the old key goes nowhere but its own address.
+	const raceHome = mkdtempSync(join(tmpdir(), "pi2-lists-race-"));
+	try {
+		let writing: ReturnType<typeof gate> | undefined, clearing: ReturnType<typeof gate> | undefined;
+		let failing = false;
+		// As the Keychain's, a removal does not wait for a write begun before it.
+		const keys = new class extends InMemoryCredentialStore {
+			override async modify(...args: Parameters<InMemoryCredentialStore["modify"]>) {
+				const pending = writing;
+				if (pending !== undefined) {
+					pending.started.resolve();
+					await pending.release.promise;
+				}
+				return super.modify(...args);
+			}
+
+			override async delete(...args: Parameters<InMemoryCredentialStore["delete"]>) {
+				const pending = clearing;
+				if (pending !== undefined) {
+					pending.started.resolve();
+					await pending.release.promise;
+				}
+				if (failing) throw new Error("credential fixture removal failed");
+				return super.delete(...args);
+			}
+		}();
+		const openRaced = () => new Providers(raceHome, keys, () => "device", { builtins: standIns, hideNewModels: () => {} });
+		let raced = openRaced();
+		const id = "custom-raced", oldKey = "raced-old-fixture-key";
+		const at = (path: string) => ({ name: "Raced", baseUrl: `${origin}/${path}/v1`, api: "openai-completions", models: [{ id: "m" }] });
+		const keylessAtNew = async () => {
+			assert.equal(await keys.read(id), undefined, "no key is left under the id");
+			for (const restart of [false, true]) {
+				if (restart) raced = openRaced();
+				assert.deepEqual((await run(raced, id, "m")).sent, [["/race-new/v1/chat/completions", "Bearer no-key"]]);
+				await raced.refresh({ id });
+			}
+		};
+		const nothingSent = async (target: Providers) => {
+			const before = asked.length;
+			assert.match((await run(target, id, "m")).error, unconfirmedKey);
+			await target.refresh({ id });
+			assert.equal(asked.length, before, "neither a model request nor a refresh is sent");
+		};
+		asked.length = 0;
+
+		// The key's write is held as the endpoint is removed: the removal waits for it, and then removes what it wrote.
+		assert.equal((await raced.saveEndpoint({ ...at("race-old"), key: oldKey })).id, id);
+		const late = gate();
+		writing = late;
+		const saving = raced.saveEndpoint({ ...at("race-old"), id, key: "raced-late-fixture-key" });
+		let removing: Promise<void>;
+		try {
+			await late.started.promise;
+			removing = raced.removeEndpoint(id);
+			await assert.rejects(raced.setKey(id, "raced-lone-fixture-key"), { message: keyAlone });
+			const beside = await raced.saveEndpoint(at("race-new"));
+			assert.equal(beside.id, `${id}-2`, "the id is not free while its key is written");
+			await raced.removeEndpoint(beside.id);
+			await nothingSent(openRaced());
+		} finally { writing = undefined; late.release.resolve(); }
+		await saving;
+		await removing!;
+		await assert.rejects(raced.setKey(id, "raced-lone-fixture-key"), { message: `Unknown provider: ${id}` });
+		assert.equal((await raced.saveEndpoint(at("race-new"))).id, id);
+		await keylessAtNew();
+		step("a key written late, as its endpoint is removed, is removed with it: the id given again without a key sends none, after a restart too");
+
+		// The key's removal is held: the id is not free until it ends, so it never takes a new endpoint's key. An engine that
+		// starts before it ended finds the old key with no endpoint, and clears it before the id is used again.
+		await raced.saveEndpoint({ ...at("race-old"), id, key: oldKey });
+		const slow = gate();
+		clearing = slow;
+		const removal = raced.removeEndpoint(id);
+		try {
+			await slow.started.promise;
+			clearing = undefined;
+			const beside = await raced.saveEndpoint({ ...at("race-new"), key: "raced-new-fixture-key" });
+			assert.equal(beside.id, `${id}-2`, "nor while it is removed");
+			assert.deepEqual((await run(raced, beside.id, "m")).sent, [["/race-new/v1/chat/completions", "Bearer raced-new-fixture-key"]]);
+			await raced.removeEndpoint(beside.id);
+			assert.deepEqual(await keys.read(id), { type: "api_key", key: oldKey });
+			raced = openRaced();
+			assert.equal((await raced.saveEndpoint(at("race-new"))).id, id);
+			await keylessAtNew();
+		} finally { clearing = undefined; slow.release.resolve(); }
+		await removal;
+		await keylessAtNew();
+
+		// The same with the key's own removal (logout) held as the endpoint is removed.
+		await raced.saveEndpoint({ ...at("race-old"), id, key: oldKey });
+		const leaving = gate();
+		clearing = leaving;
+		const logout = raced.logout(id);
+		try {
+			await leaving.started.promise;
+			clearing = undefined;
+			await raced.removeEndpoint(id);
+			const beside = await raced.saveEndpoint(at("race-new"));
+			assert.equal(beside.id, `${id}-2`);
+			await raced.removeEndpoint(beside.id);
+		} finally { clearing = undefined; leaving.release.resolve(); }
+		await logout;
+		assert.equal((await raced.saveEndpoint(at("race-new"))).id, id);
+		await keylessAtNew();
+		step("an id is given to no new endpoint while its key is being removed, and one left by a restart part way is cleared first");
+
+		// Neither removing the endpoint nor adding it again after a restart can remove the key: nothing is sent, until it can.
+		await raced.saveEndpoint({ ...at("race-old"), id, key: oldKey });
+		failing = true;
+		try {
+			await assert.rejects(raced.removeEndpoint(id), /credential fixture removal failed/);
+			raced = openRaced();
+			assert.equal((await raced.saveEndpoint(at("race-new"))).id, id);
+		} finally { failing = false; }
+		assert.deepEqual(await keys.read(id), { type: "api_key", key: oldKey });
+		await nothingSent(raced);
+		raced = openRaced();
+		await nothingSent(raced);
+		await raced.removeEndpoint(id);
+		assert.equal((await raced.saveEndpoint(at("race-new"))).id, id);
+		await keylessAtNew();
+		for (const a of asked) {
+			if (/raced-(old|late|lone)/.test(JSON.stringify(a.headers))) assert.ok(a.path.startsWith("/race-old/"), `an old key went to ${a.path}`);
+		}
+		step("a key that could not be removed with its endpoint goes nowhere under the id given again, after a restart too");
+	} finally {
+		rmSync(raceHome, { recursive: true, force: true });
+	}
+
+	// Fetch Models From Server, with a key typed in the editor (#1747): it goes to the address typed and no further, and no
+	// error repeats the address, where a redirect points, the key, or the server's words.
+	const typedKey = "typed-probe-fixture-key";
+	optionsModels = [{ id: "probed" }];
+	asked.length = 0;
+	assert.deepEqual(await providers.probeEndpoint(` ${origin}/options/v1/ `, ` ${typedKey} `), ["probed"]);
+	assert.deepEqual(await providers.probeEndpoint(`${origin}/options/v1`), ["probed"]);
+	optionsModels = [];
+	assert.deepEqual(asked.map((a) => [a.path, a.headers.authorization, a.headers["x-api-key"]]), [["/options/v1/models", `Bearer ${typedKey}`, typedKey], ["/options/v1/models", undefined, undefined]]);
+	for (const status of [300, 301, 302, 303, 304, 307, 308]) {
+		for (const key of [typedKey, undefined]) {
+			asked.length = 0;
+			await assert.rejects(providers.probeEndpoint(`${origin}/probe-redirect-${status}/v1`, key), { message: "The server sent pi² to another address, which pi² does not follow. Enter the address the server itself answers at." });
+			assert.deepEqual(asked.map((a) => a.path), [`/probe-redirect-${status}/v1/models`], `a ${status} is not followed`);
+		}
+	}
+	await assert.rejects(providers.probeEndpoint(`${origin}/probe-refuse/v1`, typedKey), { message: "The server answered 403 when asked for its models." });
+	await assert.rejects(providers.probeEndpoint(`${origin}/keyless/v1`, typedKey), { message: "The server listed no models." });
+	// fetch itself refuses each of these before anything is sent, quoting the address or the key in its own error.
+	asked.length = 0;
+	for (const [address, key] of [[`${origin.replace("//", `//person:${pathSecret}@`)}/options/v1`, typedKey], [`${origin}/options/v1`, `${typedKey}\nsecond line`]] as const) {
+		await assert.rejects(providers.probeEndpoint(address, key), { message: "Could not reach the server at this base URL. Check the address and the key, and that the server is running." });
+	}
+	assert.deepEqual(asked, []);
+	step("a typed key is sent to the address typed alone: no redirect is followed, and no error repeats the key or an address");
 } finally {
 	standIn.close();
 }
