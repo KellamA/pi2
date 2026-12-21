@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { commandEnvironment, passedOn } from "../src/environment.ts";
 import { describeScratch, scratchFolder, scratchGone, scratchRoot, sweepScratch } from "../src/scratch.ts";
-import { refusal } from "../src/variables.ts";
+import { refusal, variablesAccount } from "../src/variables.ts";
 import { aProject, EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
@@ -311,8 +311,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	const { id: copy } = await client.call("agents.duplicate", { id: agent });
 	await client.until("the copy's variables", () => agentsNow()?.find((each) => each.id === copy)?.variables !== undefined);
 	assert.deepEqual(agentsNow().find((each) => each.id === copy).variables, [{ name: "AGENT_TOKEN", set: false }], "a copy gets the names, with no values");
-	// An item of its own is named only once it is given a value: with none, nothing in the Keychain is its.
-	assert.ok(ownAccount(copy) === undefined, "and nothing in the Keychain");
+	assert.equal(keychain(variablesAccount(copy)).status, 44, "and nothing in the Keychain");
+	// An item of its own is named only once it is given a value: with none, nothing else in the Keychain is its either.
+	assert.ok(ownAccount(copy) === undefined, "nor an item of its own");
 	const { id: copied } = await client.call("conversation.create", { agentId: copy });
 	await client.call("conversation.open", { id: copied });
 	assert.equal((await tool(copied, "/bash echo \"[$AGENT_TOKEN]\"")).text.trim(), "[]", "so its commands do not get the original's value");

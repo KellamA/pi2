@@ -35,7 +35,7 @@ import { CARRIES_ITSELF } from "../src/carryover.ts";
 import { KeychainObjects } from "../src/credentials.ts";
 import { PROJECT_DELETED, Projects } from "../src/projects.ts";
 import { Agents, Library } from "../src/state.ts";
-import { copyAgentValues, variables, VariableValues, variablesAccount } from "../src/variables.ts";
+import { bindCopySource, copyAgentValues, forgetCopySources, variables, VariableValues, variablesAccount } from "../src/variables.ts";
 import { variableEngineArgs, variableObjects, VARIABLE_STORE_FILE } from "./fixtures/variable-store.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -74,8 +74,10 @@ function step(name: string): void {
 // An agent's values are removed once it is deleted, and a removal that fails leaves them under its account; a template
 // made again with the same id must not have them copied by a carrying over still pending. Engines before #1756 kept
 // them in an item named by the id alone: one is planted here as a decoy, which no request of the template's may read,
-// copy, change or remove, its profile restored as saying it has a value too. No real Keychain here: the variables
-// feature is given a stand-in that keeps items in memory, and its own requests and deletion set, copy and remove them.
+// copy, change or remove, its profile restored as saying it has a value too. A copy takes values only from the agent
+// the commit that queued it bound it to (`bindCopySource`), recorded here in a commit of the stand-in's as carrying over's
+// own does, and test/variables.ts's `bind`. No real Keychain here: the variables feature is given a stand-in that keeps
+// items in memory, and its own requests and deletion set, copy and remove them.
 
 {
 	class StandInKeychain extends KeychainObjects {
@@ -98,7 +100,7 @@ function step(name: string): void {
 	// shows. Any other is refused, so that the stand-in stands for no more than these.
 	const kindOf = (token: unknown): string => (token as { definition: { kind: string } }).definition.kind;
 	const AGENTS = kindOf(Agents), OWNERS = "pi2.variableOwners";
-	const kinds = new Set([AGENTS, OWNERS, "pi2.variableRevisions"]);
+	const kinds = new Set([AGENTS, OWNERS, "pi2.variableRevisions", "pi2.variableCopySources"]);
 	const known = (token: unknown): string => {
 		const kind = kindOf(token);
 		assert.ok(kinds.has(kind), `a document the variables feature does not keep: ${kind}`);
@@ -139,15 +141,26 @@ function step(name: string): void {
 	// What an engine before #1756 kept under the id alone, for the deleted Forge: no later Forge's.
 	const decoy = { TOKEN: "left by the deleted Forge" };
 	keychain.items.set(variablesAccount("forge"), structuredClone(decoy));
-	await copyAgentValues("forge", "copy", ["TOKEN"]);
 	// Checked as yes or no, so that a failure prints no identity.
 	const onlyDecoy = () => keychain.items.size === 1 && keychain.items.has(variablesAccount("forge"));
+	/** As carrying over's commit that queues the copy (carryover.ts `applyProject`): bound to the source as it is now. */
+	const queue = () => standIn.harness().commit(async (tx) => {
+		await forgetCopySources(tx as never, ["copy"]);
+		await bindCopySource(tx as never, "forge", "copy", ["TOKEN"]);
+	});
+	// Queued by an engine before #1756, with nothing bound: given up, nothing read.
+	assert.equal(await copyAgentValues("forge", "copy", ["TOKEN"]), false, "a copy bound to no source takes nothing");
+	assert.equal(keychain.reads.length, 0, "and reads nothing");
+	assert.ok(onlyDecoy(), "nor copies anything");
+	await queue();
+	assert.equal(await copyAgentValues("forge", "copy", ["TOKEN"]), true);
 	assert.equal(keychain.reads.length, 0, "no account read where the source's profile marks no value");
 	assert.ok(onlyDecoy(), "nothing copied from an account the source's profile says nothing of");
 	assert.deepEqual(agentsNow().copy.variables, [{ name: "TOKEN", set: false }], "the copy's profile as it was");
 	// A profile that says the template has a value (restored from another history) proves nothing of the item its id names.
 	agentsNow().forge.variables = [{ name: "TOKEN", set: true }];
-	await copyAgentValues("forge", "copy", ["TOKEN"]);
+	await queue();
+	assert.equal(await copyAgentValues("forge", "copy", ["TOKEN"]), true);
 	assert.equal(keychain.reads.length, 0, "the item its id names is not read without a stamp that could prove it");
 	assert.ok(onlyDecoy(), "nor anything copied from it");
 	assert.deepEqual(agentsNow().copy.variables, [{ name: "TOKEN", set: false }], "the copy's profile as it was");
@@ -157,10 +170,17 @@ function step(name: string): void {
 	assert.ok(forgeItem !== undefined, "the template is given an item of its own");
 	assert.deepEqual(keychain.items.get(forgeItem), { TOKEN: "the template's own" });
 	assert.deepEqual(keychain.items.get(variablesAccount("forge")), decoy, "the item its id names left as it was");
-	// Carrying over copies at an engine's start, with nothing read yet: a new feature on the same documents and items.
+	// Still bound as queued before the template had an item of its own: that is not the source queued, so nothing is taken.
+	keychain.reads.length = 0;
+	assert.equal(await copyAgentValues("forge", "copy", ["TOKEN"]), false, "a copy bound before its source had an identity takes nothing");
+	assert.equal(keychain.reads.length, 0, "and reads nothing");
+	assert.ok(ownItem("copy") === undefined, "nor is given an item");
+	// Queued again, bound to the template's own identity; carrying over copies at an engine's start, with nothing read yet:
+	// a new feature on the same documents and items.
+	await queue();
 	feature = variables({} as never, standIn as never, new VariableValues(keychain));
 	keychain.reads.length = 0;
-	await copyAgentValues("forge", "copy", ["TOKEN"]);
+	assert.equal(await copyAgentValues("forge", "copy", ["TOKEN"]), true, "a copy bound to its source's identity takes its values");
 	const copyItem = ownItem("copy");
 	assert.ok(copyItem !== undefined && copyItem !== forgeItem, "the copy is given an item of its own");
 	assert.deepEqual(keychain.items.get(copyItem), { TOKEN: "the template's own" });
