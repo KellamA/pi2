@@ -11,7 +11,7 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { type AddressInfo, createServer as createNetServer, type Socket } from "node:net";
@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { restoreBackup } from "../src/backup.ts";
 import { guardRestoredMcp, McpServers } from "../src/mcp.ts";
 import { socketPathFor } from "../src/socket.ts";
+import { VariableValues } from "../src/variables.ts";
 import { awakeStandIn, EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // This process's whole environment, named here rather than inherited (#1747). The McpServers made below start their
@@ -67,17 +68,25 @@ function step(name: string): void {
 /**
  * The values of MCP servers' variables, kept in memory (#1747). Every McpServers made in this process is given this or a
  * stand-in of its own, even one with no variables to read: the default keeps them in the Keychain service this process
- * names, which with no PI2_KEYCHAIN_SERVICE set is the person's own.
+ * names, which with no PI2_KEYCHAIN_SERVICE set is the person's own. `kept` holds the values alone, by account; the stamp
+ * each write gives them is kept beside it. `onRead` is told of each read, and `onWrite` of each value about to change,
+ * which it can hold or refuse.
  */
-function valuesInMemory() {
-	const kept = new Map<string, Record<string, string>>();
+function valuesInMemory(kept = new Map<string, Record<string, string>>(), onRead?: (account: string) => void, onWrite?: (name: string) => Promise<void> | void) {
+	const stamps = new Map<string, string>();
 	return {
-		read: async (account: string) => ({ ...kept.get(account) }),
-		set: async (account: string, name: string, value: string) => void kept.set(account, { ...kept.get(account), [name]: value }),
-		forget: async (account: string) => void kept.delete(account),
-		remove: async (account: string, name: string) => {
-			const { [name]: _gone, ...rest } = kept.get(account) ?? {};
-			kept.set(account, rest);
+		readItem: async (account: string) => {
+			onRead?.(account);
+			return { values: { ...kept.get(account) }, generation: stamps.get(account) };
+		},
+		writeStamped: async (account: string, values: Record<string, string>, generation: string) => {
+			for (const name of Object.keys(values)) if (values[name] !== kept.get(account)?.[name]) await onWrite?.(name);
+			kept.set(account, { ...values });
+			stamps.set(account, generation);
+		},
+		forget: async (account: string) => {
+			kept.delete(account);
+			stamps.delete(account);
 		},
 	};
 }
@@ -274,13 +283,16 @@ try {
 		const reads: string[] = [];
 		const written: string[] = [];
 		let refuseWrite = false;
+		const saved = new Map<string, unknown>();
 		const credentials = {
 			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
-			read: async (id: string) => (reads.push(id), { type: "api_key", key: `token of ${id}` }),
+			read: async (id: string) => (reads.push(id), saved.get(id) ?? { type: "api_key", key: `token of ${id}` }),
 			modify: async (id: string, change: (current: unknown) => Promise<unknown>) => {
 				if (refuseWrite) throw new Error("The Keychain refused the write.");
 				written.push(id);
-				return change(undefined);
+				const token = await change(undefined);
+				saved.set(id, token);
+				return token;
 			},
 			delete: async () => {},
 		};
@@ -430,15 +442,9 @@ try {
 		const kept = new Map(current.map(({ id }) => [account(id), { TOKEN: `value of ${id}`, A: "a", B: "b" }] as [string, Record<string, string>]));
 		const reads: string[] = [];
 		let refuseSet = false;
-		const values = {
-			read: async (name: string) => (reads.push(name), { ...kept.get(name) }),
-			set: async (name: string, variable: string, value: string) => {
-				if (refuseSet) throw new Error("The Keychain refused the value.");
-				kept.set(name, { ...kept.get(name), [variable]: value });
-			},
-			forget: async (name: string) => void kept.delete(name),
-			remove: async () => {},
-		};
+		const values = valuesInMemory(kept, (name) => void reads.push(name), () => {
+			if (refuseSet) throw new Error("The Keychain refused the value.");
+		});
 		// An index of the Keychain's tokens that lists none now, as a stale one would.
 		const listed = new Set<string>();
 		const tokenReads: string[] = [];
@@ -491,6 +497,9 @@ try {
 			await assert.rejects(servers.setVariable("older", "TOKEN", "lost"), /The Keychain refused the value\./);
 			refuseSet = false;
 			assert.ok(stored().some((mark) => mark.startsWith("older variables")), "a value not set leaves the mark");
+			// Read once, to write the item whole with the others in it; never to give them.
+			assert.deepEqual(reads, [account("older")]);
+			reads.length = 0;
 			await servers.reconnect("older");
 			assert.deepEqual(reads, []);
 			assert.deepEqual([server("older").variablesUnconfirmed, server("older").variables], [true, [{ name: "TOKEN", set: false }]]);
@@ -548,16 +557,16 @@ try {
 		const home = join(scratch, "restored-unlisted");
 		mkdirSync(home);
 		writeFileSync(join(home, "mcp.json"), guarded);
-		const kept = new Map(["moved", "off", "same", "new"].map((id) => [`mcp-${id}`, `kept for ${id}`]));
+		const kept = new Map<string, object>(["moved", "off", "same", "new"].map((id) => [`mcp-${id}`, { type: "api_key", key: `kept for ${id}` }]));
 		const listed = new Set<string>();
 		const reads: string[] = [];
 		const credentials = {
 			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
-			read: async (id: string) => (reads.push(id), { type: "api_key", key: kept.get(id)! }),
+			read: async (id: string) => (reads.push(id), kept.get(id)),
 			// As the real store does, a token written is listed in the index from then on.
-			modify: async (id: string, change: (current: unknown) => Promise<{ key: string }>) => {
+			modify: async (id: string, change: (current: unknown) => Promise<object>) => {
 				const token = await change(undefined);
-				kept.set(id, token.key);
+				kept.set(id, token);
 				listed.add(id.slice(4));
 				return token;
 			},
@@ -604,7 +613,13 @@ try {
 			// Entered again as Enter Token… sends it, the server on and off: its other settings as they were.
 			await servers.save({ id: "moved", name: "MOVED", transport: "http", url: url("moved"), enabled: true, token: "entered" });
 			await servers.save({ id: "off", name: "OFF", transport: "http", url: url("off"), enabled: false, token: "entered off" });
-			assert.deepEqual([stored("moved"), stored("off")], [
+			/** The row as stored, less the id its token was saved with, which it must have. */
+			const unbound = (id: string) => {
+				const { tokenBinding, ...rest } = stored(id) as Entry & { tokenBinding?: string };
+				assert.match(tokenBinding ?? "", /^[0-9a-f-]{36}$/);
+				return rest;
+			};
+			assert.deepEqual([unbound("moved"), unbound("off")], [
 				{ id: "moved", name: "MOVED", transport: "http", url: url("moved"), enabled: true },
 				{ id: "off", name: "OFF", transport: "http", url: url("off"), enabled: false },
 			]);
@@ -671,15 +686,15 @@ try {
 		const home = join(scratch, "keyless-then-keyed");
 		mkdirSync(home);
 		const file = join(home, "mcp.json");
-		const kept = new Map<string, string>();
+		const kept = new Map<string, object>();
 		const listed = new Set<string>();
 		const reads: string[] = [];
 		const credentials = {
 			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
-			read: async (id: string) => (reads.push(id), kept.has(id) ? { type: "api_key", key: kept.get(id)! } : undefined),
-			modify: async (id: string, change: (current: unknown) => Promise<{ key: string }>) => {
+			read: async (id: string) => (reads.push(id), kept.get(id)),
+			modify: async (id: string, change: (current: unknown) => Promise<object>) => {
 				const token = await change(undefined);
-				kept.set(id, token.key);
+				kept.set(id, token);
 				listed.add(id.slice(4));
 				return token;
 			},
@@ -820,27 +835,24 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		const valueReads: string[] = [];
 		const sets: string[] = [];
 		let onSet: ((name: string) => Promise<void>) | undefined;
-		const values = {
-			read: async (name: string) => (valueReads.push(name), { ...kept.get(name) }),
-			set: async (name: string, variable: string, value: string) => {
-				sets.push(variable);
-				await onSet?.(variable);
-				kept.set(name, { ...kept.get(name), [variable]: value });
-			},
-			forget: async (name: string) => void kept.delete(name),
-			remove: async () => {},
-		};
+		const values = valuesInMemory(kept, (name) => void valueReads.push(name), async (variable) => {
+			sets.push(variable);
+			await onSet?.(variable);
+		});
 		const listed = new Set(["web", "site"]);
 		const tokenReads: string[] = [];
 		const written: string[] = [];
+		const saved = new Map<string, unknown>();
 		let onWrite: (() => Promise<void>) | undefined;
 		const credentials = {
 			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
-			read: async (id: string) => (tokenReads.push(id), { type: "api_key", key: `token of ${id}` }),
+			read: async (id: string) => (tokenReads.push(id), saved.get(id) ?? { type: "api_key", key: `token of ${id}` }),
 			modify: async (id: string, change: (current: unknown) => Promise<unknown>) => {
 				written.push(id);
 				await onWrite?.();
-				return change(undefined);
+				const token = await change(undefined);
+				saved.set(id, token);
+				return token;
 			},
 			delete: async () => {},
 		};
@@ -987,23 +999,21 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		const values = new Map(["prog", "swap", "same"].map((id): [string, Record<string, string>] => [`mcp-variables/${id}`, { TOKEN: `old ${id}` }]));
 		const tokenReads: string[] = [];
 		const written: string[] = [];
+		const saved = new Map<string, unknown>();
 		let onWrite: (() => void) | undefined;
 		const credentials = {
 			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
-			read: async (id: string) => (tokenReads.push(id), { type: "api_key", key: `token of ${id}` }),
+			read: async (id: string) => (tokenReads.push(id), saved.get(id) ?? { type: "api_key", key: `token of ${id}` }),
 			modify: async (id: string, change: (current: unknown) => Promise<unknown>) => {
 				written.push(id);
 				onWrite?.();
-				return change(undefined);
+				const token = await change(undefined);
+				saved.set(id, token);
+				return token;
 			},
 			delete: async () => {},
 		};
-		const standIn = {
-			read: async (name: string) => ({ ...values.get(name) }),
-			set: async (name: string, variable: string, value: string) => void values.set(name, { ...values.get(name), [variable]: value }),
-			forget: async (name: string) => void values.delete(name),
-			remove: async () => {},
-		};
+		const standIn = valuesInMemory(values);
 		type Entry = { id: string; url?: string; tokenUnconfirmed?: true; variablesUnconfirmed?: true; addedWithoutToken?: true };
 		const stored = (id: string) => (JSON.parse(readFileSync(file, "utf8")) as Entry[]).filter((entry) => entry.id === id).map((entry) => [entry.url, entry.tokenUnconfirmed]);
 		const servers = new McpServers(home, credentials as never, standIn as never);
@@ -1123,24 +1133,34 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			held.asked = true;
 			return held.answer;
 		};
-		const kept = new Map(ids.map((id) => [`mcp-${id}`, `saved for ${id}`]));
+		const kept = new Map<string, object>(ids.map((id) => [`mcp-${id}`, { type: "api_key", key: `saved for ${id}` }]));
 		const listed = new Set(ids);
 		const refused = new Set<string>();
 		const credentials = {
 			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
-			read: (id: string) => answered(id, () => (kept.has(id) ? { type: "api_key", key: kept.get(id)! } : undefined)),
-			modify: async (id: string, change: (current: unknown) => Promise<{ key: string }>) => {
+			read: (id: string) => answered(id, () => kept.get(id)),
+			modify: async (id: string, change: (current: unknown) => Promise<object>) => {
 				if (refused.has(id)) throw new Error("The Keychain refused the token.");
 				const token = await change(undefined);
-				kept.set(id, token.key);
+				kept.set(id, token);
 				listed.add(id.slice(4));
 				return token;
 			},
 			delete: async (id: string) => void (kept.delete(id), listed.delete(id.slice(4))),
 		};
-		const inMemory = valuesInMemory();
-		await inMemory.set("mcp-variables/prog", "TOKEN", "set for prog");
-		const values = { ...inMemory, read: (account: string) => answered(account, () => inMemory.read(account)) };
+		const inMemory = valuesInMemory(new Map([["mcp-variables/prog", { TOKEN: "set for prog" }]]));
+		// The first read of prog's values, as the servers start, fails, so that none are held and starting it reads them again.
+		let unread = true;
+		const values = {
+			...inMemory,
+			readItem: async (account: string) => {
+				if (unread) {
+					unread = false;
+					throw new Error("The Keychain could not be read.");
+				}
+				return answered(account, () => inMemory.readItem(account));
+			},
+		};
 		const servers = new McpServers(home, credentials as never, values as never);
 		try {
 			const swap = holdNext("mcp-swap");
@@ -1181,7 +1201,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			failed.release(secret("B's for failed"));
 			replaced.release(secret("the old server's"));
 			back.release(secret("A's for back"));
-			prog.release({ get TOKEN() { return (taken.push("the other arguments'"), "the other arguments'"); } });
+			prog.release({ values: { get TOKEN() { return (taken.push("the other arguments'"), "the other arguments'"); } }, generation: undefined });
 			await Promise.all([backAtB, progStarting]);
 			assert.deepEqual(taken, [], "no secret read while its server was changed is used, back as it was too");
 			// One server's read is not undone by changes to the others.
@@ -1225,7 +1245,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		// The data folder now: tokens saved for three servers since the backup, and its index listing them.
 		writeFileSync(join(home, "mcp.json"), text([http("keyed"), http("off", { enabled: false }), http("listed"), keyless, program("prog", ["TOKEN", "EXTRA"]), program("spare", ["OTHER"])]));
 		writeFileSync(join(home, "credentials.json"), JSON.stringify({ "mcp-keyed": "api_key", "mcp-off": "api_key", "mcp-listed": "api_key" }));
-		const kept = new Map(["keyed", "off", "listed"].map((id) => [`mcp-${id}`, `kept for ${id}`]));
+		const kept = new Map<string, { type: string; key: string }>(["keyed", "off", "listed"].map((id) => [`mcp-${id}`, { type: "api_key", key: `kept for ${id}` }]));
 		const values = new Map<string, Record<string, string>>([["mcp-variables/prog", { TOKEN: "old token", EXTRA: "old extra" }], ["mcp-variables/spare", { OTHER: "old other" }]]);
 		// The backup: the same addresses, every row unmarked but the keyless one, its programs' arguments older, and a stale
 		// index listing one token alone.
@@ -1249,24 +1269,16 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		const valueReads: string[] = [];
 		const credentials = {
 			list: async () => Object.entries(index()).map(([providerId, type]) => ({ providerId, type })),
-			read: async (id: string) => (reads.push(id), kept.has(id) ? { type: "api_key", key: kept.get(id)! } : undefined),
+			read: async (id: string) => (reads.push(id), kept.get(id)),
 			modify: async (id: string, change: (current: unknown) => Promise<{ type: string; key: string }>) => {
 				const token = await change(undefined);
-				kept.set(id, token.key);
+				kept.set(id, token);
 				writeFileSync(join(home, "credentials.json"), JSON.stringify({ ...index(), [id]: token.type }));
 				return token;
 			},
 			delete: async () => {},
 		};
-		const standIn = {
-			read: async (name: string) => (valueReads.push(name), { ...values.get(name) }),
-			set: async (name: string, variable: string, value: string) => void values.set(name, { ...values.get(name), [variable]: value }),
-			forget: async (name: string) => void values.delete(name),
-			remove: async (name: string, variable: string) => {
-				const { [variable]: _gone, ...rest } = values.get(name) ?? {};
-				values.set(name, rest);
-			},
-		};
+		const standIn = valuesInMemory(values, (name) => void valueReads.push(name));
 		const started = async () => {
 			const servers = new McpServers(home, credentials as never, standIn as never);
 			await servers.start();
@@ -1329,6 +1341,248 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			noAmbient(out);
 			step("nor was any program started after a restore");
 		} finally {
+			await servers.stop();
+			site.closeAllConnections();
+			await new Promise((resolve) => site.close(resolve));
+		}
+	}
+
+	// ---- A Keychain write that an engine since killed had begun, landing after a restart (#1747)
+	//
+	// The Keychain is a map here, and an engine killed is one whose write neither lands nor ends, left behind as another is
+	// started on its data folder; the write then lands when the check lets it, over whatever was saved meanwhile. The values
+	// go through the real VariableValues, stamps and all. A local stand-in server writes down the authorization each request
+	// came with, and programs are the recorder above: what is checked is what each is sent or given, and that nothing kept is
+	// removed.
+
+	{
+		const requests: { path: string; authorization: string | undefined }[] = [];
+		const site = createServer((request, response) => {
+			requests.push({ path: request.url ?? "", authorization: request.headers.authorization });
+			request.resume();
+			response.writeHead(400).end("not a server");
+		});
+		await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+		const url = (path: string) => `http://127.0.0.1:${(site.address() as AddressInfo).port}/${path}`;
+		const http = (id: string, more: object = {}) => ({ id, name: id, transport: "http", url: url(id), enabled: true, ...more });
+		const out = join(scratch, "late-starts");
+		/** A program as it is saved: its variables are not part of that. */
+		const program = (id: string, ...more: string[]) => ({ id, name: id, transport: "stdio", command: process.execPath, args: [join(scratch, "recorder.mjs"), out, id, ...more], enabled: true });
+		const listing = (id: string, names: string[], more: object = {}) => ({ ...program(id), variables: names.map((name) => ({ name, set: true })), ...more });
+		const given = (id: string) => (existsSync(out) ? readFileSync(out, "utf8").split("\n").filter((line) => line !== "") : [])
+			.map((line) => JSON.parse(line) as { id: string; env: Record<string, string> }).filter((start) => start.id === id).map((start) => start.env);
+		const sent = (path: string, from = 0) => requests.slice(from).filter((request) => request.path === `/${path}`).map((request) => request.authorization ?? "none");
+		/** Whether `path` was asked since request `from`, and only ever with `authorization` ("none" for none). */
+		const only = (path: string, authorization: string, from: number) => sent(path, from).length > 0 && sent(path, from).every((each) => each === authorization);
+
+		const account = (id: string) => `mcp-variables/${id}`;
+		const tokens = new Map<string, { type: string; key: string; boundTo?: object }>();
+		const listed = new Set<string>();
+		const items = new Map<string, Record<string, unknown>>();
+		let mode: "take" | "refuse" | "cut" = "take";
+		const late: (() => void)[] = [];
+		/** One write to the Keychain: it lands, is refused, or is cut off, to land when `late` is called or never. */
+		const put = (land: () => void): Promise<void> => {
+			if (mode === "refuse") return Promise.reject(new Error("The Keychain refused it."));
+			if (mode === "take") return Promise.resolve(land());
+			late.push(land);
+			return new Promise(() => {});
+		};
+		const credentials = {
+			list: async () => [...listed].map((providerId) => ({ providerId, type: "api_key" })),
+			read: async (id: string) => structuredClone(tokens.get(id)),
+			modify: async (id: string, change: (current: unknown) => Promise<{ type: string; key: string }>) => {
+				const token = await change(undefined);
+				await put(() => void tokens.set(id, token));
+				listed.add(id);
+				return token;
+			},
+			delete: async (id: string) => void (tokens.delete(id), listed.delete(id)),
+		};
+		const objects = {
+			read: async (name: string) => structuredClone(items.get(name)),
+			write: (name: string, value: object) => put(() => void items.set(name, structuredClone(value) as Record<string, unknown>)),
+			delete: async (name: string) => void items.delete(name),
+			exclusive: <T>(_name: string, change: () => Promise<T>) => change(),
+		};
+		const logged: string[] = [];
+		const started = async (folder: string) => {
+			const servers = new McpServers(folder, credentials as never, new VariableValues(objects));
+			servers.log = (...parts) => void logged.push(parts.join(" "));
+			await servers.start();
+			return servers;
+		};
+		const home = join(scratch, "late");
+		mkdirSync(home);
+		const file = join(home, "mcp.json");
+		type Row = { id: string; tokenUnconfirmed?: true; variablesUnconfirmed?: true; tokenBinding?: string; variablesBinding?: string };
+		const row = (id: string) => (JSON.parse(readFileSync(file, "utf8")) as Row[]).find((entry) => entry.id === id)!;
+		/** Starts an engine, kills it once the write `change` makes has begun, and answers what lands that write. */
+		const killed = async (change: (servers: McpServers) => Promise<unknown>): Promise<() => void> => {
+			const engine = await started(home);
+			const before = late.length;
+			mode = "cut";
+			change(engine).catch(() => {});
+			await until("the write to begin", () => late.length > before);
+			mode = "take";
+			await engine.stop();
+			return late.at(-1)!;
+		};
+
+		// As an earlier pi² left them: nothing says what any token or value was saved for.
+		const sites = ["moved", "back", "same", "refused"];
+		const programs: [string, string[]][] = [["prog", ["TOKEN"]], ["progback", ["TOKEN"]], ["mixed", ["TOKEN", "EXTRA"]], ["steady", ["TOKEN"]], ["kept", ["TOKEN"]], ["trim", ["TOKEN", "EXTRA"]]];
+		writeFileSync(file, JSON.stringify([...sites.map((id) => http(id)), ...programs.map(([id, names]) => listing(id, names))]));
+		for (const id of sites) {
+			tokens.set(`mcp-${id}`, { type: "api_key", key: `legacy ${id}` });
+			listed.add(`mcp-${id}`);
+		}
+		for (const [id, names] of programs) items.set(account(id), Object.fromEntries(names.map((name) => [name, `legacy ${id}`])));
+		let servers = await started(home);
+		const server = (id: string) => servers.list().find((s) => s.id === id)!;
+		const restart = async (): Promise<number> => {
+			await servers.stop();
+			const from = requests.length;
+			servers = await started(home);
+			return from;
+		};
+		try {
+			for (const id of sites) assert.ok(only(id, `Bearer legacy ${id}`, 0), id);
+			assert.deepEqual([given("prog"), given("mixed")], [[{ TOKEN: "legacy prog" }], [{ TOKEN: "legacy mixed", EXTRA: "legacy mixed" }]]);
+			assert.ok(!readFileSync(file, "utf8").includes("Binding"), "a row and its secret from before are used as they are, and not changed");
+			// One value removed: the rest are still given, and are the row's own from then on.
+			await servers.removeVariable("trim", "EXTRA");
+			assert.deepEqual([given("trim").at(-1), typeof row("trim").variablesBinding], [{ TOKEN: "legacy trim" }, "string"]);
+			await servers.stop();
+			step("a token or values saved before pi² said what they are for go on being used at the same address or program");
+
+			const landings = [
+				await killed((engine) => engine.save({ ...http("moved", { url: url("moved-b") }), token: "late moved" })),
+				await killed((engine) => engine.save({ ...http("back", { url: url("back-b") }), token: "late back" })),
+				await killed((engine) => engine.setVariable("prog", "TOKEN", "late prog")),
+				await killed((engine) => engine.setVariable("progback", "TOKEN", "late progback")),
+			];
+			const landMixed = await killed((engine) => engine.setVariable("mixed", "TOKEN", "late mixed"));
+
+			servers = await started(home);
+			assert.deepEqual(["moved", "back", "same"].map((id) => server(id).tokenNeedsEntry), [true, true, undefined], "marked before the write that was cut off");
+			assert.deepEqual([given("prog").at(-1), given("mixed").at(-1)], [{ TOKEN: "legacy prog" }, { TOKEN: "legacy mixed", EXTRA: "legacy mixed" }], "a value never written changes nothing");
+			// Saved again: elsewhere, and back where it was; other arguments, and back at the ones it had.
+			await servers.save({ ...http("moved", { url: url("moved-c") }), token: "new moved" });
+			await servers.save({ ...http("back"), token: "new back" });
+			await servers.save({ name: "keyed", transport: "http", url: url("keyed"), token: "new keyed" });
+			await servers.save(program("prog", "--other"));
+			await servers.setVariable("prog", "TOKEN", "new prog");
+			await servers.save(program("progback", "--other"));
+			await servers.save(program("progback"));
+			await servers.setVariable("progback", "TOKEN", "new progback");
+			await servers.setVariable("mixed", "EXTRA", "new mixed");
+			await servers.setVariable("steady", "TOKEN", "new steady");
+			await servers.save({ name: "added", transport: "stdio", command: process.execPath, args: program("added").args, variables: [{ name: "TOKEN", value: "new added" }, { name: "EXTRA", value: "new added" }] });
+			const inUse = (from: number) => {
+				assert.deepEqual([sent("moved-c").at(-1), sent("back").at(-1)], ["Bearer new moved", "Bearer new back"]);
+				assert.deepEqual([only("same", "Bearer legacy same", from), sent("keyed").at(-1)], [true, "Bearer new keyed"]);
+				assert.deepEqual(["prog", "progback", "mixed", "steady", "kept", "trim", "added"].map((id) => given(id).at(-1)), [
+					{ TOKEN: "new prog" }, { TOKEN: "new progback" }, { TOKEN: "legacy mixed", EXTRA: "new mixed" }, { TOKEN: "new steady" }, { TOKEN: "legacy kept" }, { TOKEN: "legacy trim" }, { TOKEN: "new added", EXTRA: "new added" },
+				]);
+			};
+			inUse(0);
+			const starts = given("added").length;
+			inUse(await restart());
+			assert.equal(given("added").length, starts + 1, "and after a restart, each is started or asked again with its own");
+			step("a token or value saved again after a write was cut off is the one used, after a restart too");
+
+			// The writes land, over the newer ones, with no engine running.
+			await servers.stop();
+			for (const land of landings) land();
+			const before = ["prog", "progback"].map((id) => given(id).length);
+			for (let n = 0; n < 2; n++) {
+				const from = await restart();
+				assert.deepEqual([only("moved-c", "none", from), only("back", "none", from)], [true, true], "asked, with no token");
+				assert.deepEqual([only("same", "Bearer legacy same", from), only("keyed", "Bearer new keyed", from), given("steady").at(-1), given("added").at(-1)], [true, true, { TOKEN: "new steady" }, { TOKEN: "new added", EXTRA: "new added" }], "the others are as before");
+				assert.deepEqual(["moved", "back"].map((id) => [server(id).tokenNeedsEntry, server(id).hasToken, row(id).tokenUnconfirmed]), [[true, false, true], [true, false, true]]);
+				assert.match(server("moved").error!, /Its access token was not sent/);
+				assert.deepEqual(["prog", "progback"].map((id) => given(id).length), before, "neither program is started");
+				for (const id of ["prog", "progback"]) {
+					assert.deepEqual([server(id).variablesUnconfirmed, server(id).variables, row(id).variablesUnconfirmed], [true, [{ name: "TOKEN", set: false }], true], id);
+					assert.match(server(id).error!, /It was not started, since pi² cannot tell/);
+				}
+			}
+			assert.deepEqual([tokens.get("mcp-moved")!.key, tokens.get("mcp-back")!.key, items.get(account("prog"))!.TOKEN, items.get(account("progback"))!.TOKEN], ["late moved", "late back", "late prog", "late progback"], "nothing kept is removed");
+			step("a write landing after a restart, over a newer token or value, reaches no address and no program, changed or changed back; the others go on");
+
+			// Entered again: used, and after a restart too.
+			await servers.save({ ...http("moved", { url: url("moved-c") }), token: "entered moved" });
+			await servers.setVariable("prog", "TOKEN", "entered prog");
+			await restart();
+			assert.deepEqual([sent("moved-c").at(-1), given("prog").at(-1), server("moved").tokenNeedsEntry, server("prog").variablesUnconfirmed], ["Bearer entered moved", { TOKEN: "entered prog" }, undefined, undefined]);
+			// One landing as the engine runs, then another value set: the late one is not taken in with it.
+			landMixed();
+			await servers.setVariable("mixed", "EXTRA", "entered mixed");
+			assert.deepEqual([given("mixed").at(-1), server("mixed").variables], [{ EXTRA: "entered mixed" }, [{ name: "TOKEN", set: false }, { name: "EXTRA", set: true }]]);
+			assert.equal(items.get(account("mixed"))!.TOKEN, "late mixed", "though it stays kept");
+			await servers.removeVariable("mixed", "TOKEN");
+			await restart();
+			assert.deepEqual([given("mixed").at(-1), items.get(account("mixed"))!.TOKEN], [{ EXTRA: "entered mixed" }, undefined]);
+			step("each entered again is used from then on, and a late value is not taken in with one set beside it");
+
+			// A write refused: the token's server stays marked; the value's goes on with the one it had.
+			mode = "refuse";
+			await assert.rejects(servers.save({ ...http("refused", { url: url("refused-b") }), token: "late refused" }), /The Keychain refused it\./);
+			await assert.rejects(servers.setVariable("steady", "TOKEN", "late steady"), /The Keychain refused it\./);
+			await assert.rejects(servers.setVariable("kept", "TOKEN", "late kept"), /The Keychain refused it\./);
+			mode = "take";
+			const from = await restart();
+			assert.deepEqual([only("refused", "none", from), server("refused").tokenNeedsEntry, given("steady").at(-1), given("kept").at(-1)], [true, true, { TOKEN: "new steady" }, { TOKEN: "legacy kept" }]);
+			step("a write refused leaves a token's server marked, and a value's with the one it had");
+
+			assert.ok(requests.every((request) => !request.authorization?.includes("late ")), "no late token was ever sent");
+			assert.deepEqual([sent("moved-b"), sent("back-b"), sent("refused-b")], [[], [], []]);
+			assert.ok(programs.every(([id]) => given(id).every((env) => Object.values(env).every((value) => !value.startsWith("late ")))), "nor any late value given");
+			const secret = /(?:legacy|late|new|entered) (?:moved|back|same|refused|keyed|prog|mixed|steady|kept|trim|added)/;
+			for (const text of [readFileSync(file, "utf8"), JSON.stringify(servers.list()), JSON.stringify(await credentials.list()), logged.join("\n")]) assert.doesNotMatch(text, secret);
+			const ids = (JSON.parse(readFileSync(file, "utf8")) as Row[]).flatMap((entry) => [entry.tokenBinding, entry.variablesBinding]).filter((id) => id !== undefined);
+			assert.ok(ids.length > 0 && new Set(ids).size === ids.length);
+			for (const text of [JSON.stringify(servers.list()), logged.join("\n")]) assert.ok(!/Binding/.test(text) && ids.every((id) => !text.includes(id)), "what the app is sent and the log hold neither id");
+			step("no token, value or id is in mcp.json, the index, the log or what the app is sent but the ids in mcp.json");
+			await servers.stop();
+
+			// Rows and secrets that do not name each other: one an earlier pi² rewrote, a damaged id, and values with no stamp or a stray one.
+			const odd = join(scratch, "late-odd");
+			mkdirSync(odd);
+			const [first, second] = [randomUUID(), randomUUID()];
+			const bound = (id: string, path: string, binding: string) => {
+				tokens.set(`mcp-${id}`, { type: "api_key", key: `odd ${id}`, boundTo: { v: 1, url: url(path), binding } });
+				listed.add(`mcp-${id}`);
+			};
+			bound("dropped", "dropped", first);
+			bound("elsewhere", "before", first);
+			bound("other", "other", second);
+			bound("damaged", "damaged", first);
+			tokens.set("mcp-plain", { type: "api_key", key: "odd plain" });
+			listed.add("mcp-plain");
+			items.set(account("unstamped"), { TOKEN: "odd unstamped" });
+			await new VariableValues(objects).writeStamped(account("stray"), { TOKEN: "odd stray" }, first, "the value");
+			await new VariableValues(objects).writeStamped(account("own"), { TOKEN: "odd own" }, first, "the value");
+			writeFileSync(join(odd, "mcp.json"), JSON.stringify([
+				http("dropped"), http("elsewhere"), http("other", { tokenBinding: first }), http("damaged", { tokenBinding: 1 }), http("plain", { tokenBinding: first }),
+				listing("unstamped", ["TOKEN"], { variablesBinding: first }), listing("stray", ["TOKEN"]), listing("own", ["TOKEN"], { variablesBinding: first }),
+			]));
+			servers = await started(odd);
+			assert.deepEqual(["dropped", "elsewhere", "other", "damaged", "plain"].map((id) => sent(id).at(-1)), ["Bearer odd dropped", "none", "none", "none", "none"]);
+			assert.deepEqual(["unstamped", "stray", "own"].map(given), [[], [], [{ TOKEN: "odd own" }]]);
+			step("a token goes only where it says, and values only to the row that names their stamp");
+
+			// A restore: a row kept unmarked takes the data folder's id, or its lack of one, since the Keychain is as it was.
+			const current = [http("a", { tokenBinding: first }), http("b"), listing("p", ["TOKEN"], { variablesBinding: first }), http("d", { tokenBinding: "damaged" }), listing("q", ["TOKEN"], { variablesBinding: null })];
+			const backup = [http("a", { tokenBinding: second }), http("b", { tokenBinding: second }), listing("p", ["TOKEN"]), http("d", { tokenBinding: second }), listing("q", ["TOKEN"], { variablesBinding: second })];
+			assert.deepEqual(JSON.parse(guardRestoredMcp(JSON.stringify(current), JSON.stringify(backup), () => true)!), [
+				current[0], current[1], current[2], { ...backup[3], tokenUnconfirmed: true }, { ...backup[4], variablesUnconfirmed: true },
+			]);
+			step("a restored server kept unmarked takes the data folder's id for its token or values, and a damaged one vouches for nothing");
+			noAmbient(out);
+		} finally {
+			mode = "take";
 			await servers.stop();
 			site.closeAllConnections();
 			await new Promise((resolve) => site.close(resolve));
