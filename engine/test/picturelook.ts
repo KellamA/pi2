@@ -27,6 +27,8 @@ process.env.PI2_LOGIN_SHELL ??= "off";
 // The choice of a model that looks at pictures changes settings.json, so it is the person's alone (#513): this stand-in
 // app bundle takes the test's own connection for the app's, as pictures.ts's does for its model choice.
 process.env.PI2_APP_BUNDLE ??= standInApp();
+const APP_BUNDLE = process.env.PI2_APP_BUNDLE;
+const KEPT = ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "PI2_RUN"];
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const folders: string[] = [];
 const services: string[] = [];
@@ -118,11 +120,20 @@ function assertStayedOnLoopback(when: string): void {
 async function start(name: string, home = newHome(name)): Promise<{ client: Client; engine: ChildProcess }> {
 	const service = testKeychain(`dev.pi2.credentials.test-look-${name}-${process.pid}`);
 	services.push(service);
-	// Keys for real providers in the test's own environment are not passed on, as in addedmodels.ts.
-	const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/(API_KEY|TOKEN|SECRET)/.test(name)));
+	// The engine is given only these of this process's variables, as in sidechat.ts: no provider's key or sign-in, no
+	// proxy, no Node options, nothing else that could change where or how it connects. Nothing is read here but the names.
+	// HOME stays this Mac's: the test Keychain service is found through it.
+	const kept = Object.fromEntries(KEPT.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
 	const engine = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(barrier)}`, main], {
-		// The filter takes out the demo's pace too, whose name holds TOKENS: it is given again.
-		env: { ...environment, PI2_DEMO_TOKENS_PER_SECOND: process.env.PI2_DEMO_TOKENS_PER_SECOND, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: service, PI2_DEMO_TEXT_MODEL: "1" },
+		env: {
+			...kept,
+			PI2_HOME: home,
+			PI2_KEYCHAIN_SERVICE: service,
+			PI2_APP_BUNDLE: APP_BUNDLE,
+			PI2_DEMO_TEXT_MODEL: "1",
+			PI2_DEMO_TOKENS_PER_SECOND: process.env.PI2_DEMO_TOKENS_PER_SECOND,
+			PI2_LOGIN_SHELL: process.env.PI2_LOGIN_SHELL,
+		},
 		stdio: ["ignore", "ignore", "inherit"],
 	});
 	engines.push(engine);
