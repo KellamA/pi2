@@ -24,7 +24,8 @@
 // folder of its own; one cut off after the move leaves nothing in place or staged, and the next vouches for nothing;
 // with stand-ins for the disk, a file, folder or link appearing under a guarded file's name, with hard links or without,
 // is left as it was, and without them a write cut off leaves its own file empty, removes nothing by name and leaves what
-// took its place as it was. Then the same through Providers, keys in memory and a stand-in server on 127.0.0.1: an endpoint
+// took its place as it was. Then the same through Providers, keys in memory, a stand-in server on 127.0.0.1, this process
+// fenced to loopback as the engines are and its environment a synthetic one with no provider's key or setting: an endpoint
 // restored to an address its key was not given for, whose key's entry again failed, stays held back through a restore
 // again, one whose write was cut off and the retry after it, and one with no key works at its restored address. A
 // program restored with another command or arguments is marked not to be given its variables' values, and a tool server
@@ -36,6 +37,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
+import { Socket } from "node:net";
 import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,8 +74,9 @@ const environment: NodeJS.ProcessEnv = {
 
 // Nothing here may reach a model provider or any other host (#1747): each engine refuses, in its own process and from
 // before its first line runs, every connection that is not to 127.0.0.1 or a Unix socket, at the socket, below fetch,
-// the HTTP clients and TLS, before any name is looked up. Each refusal is written down, so the test fails naming where,
-// even when the engine catches it and carries on.
+// the HTTP clients and TLS, before any name is looked up, so a redirect elsewhere is refused too. This process installs
+// the same barrier in itself below, before the Providers it opens on its own fixtures. Each refusal is written down, so
+// the test fails naming where, even when the engine or Providers catches it and carries on.
 const refusedLog = join(work, "refused-off-loopback.log");
 const barrier = `import fs from "node:fs";
 import net from "node:net";
@@ -95,7 +98,7 @@ net.Socket.prototype.connect = function (...args) {
 	return this;
 };`;
 
-/** Where the barrier refused a connection off loopback, in every engine of this test so far. */
+/** Where the barrier refused a connection off loopback, in every engine of this test and in this process so far. */
 function refusedOffLoopback(): string[] {
 	try {
 		return readFileSync(refusedLog, "utf8").split("\n").filter((line) => line !== "");
@@ -111,10 +114,44 @@ process.prependListener("exit", () => {
 	process.stderr.write(`backuppartial.ts: refused connections off loopback, to ${refused.join(", ")}. Nothing in this test may reach a provider.\n`);
 	process.exitCode = 1;
 });
-process.on("exit", () => {
+// A fallback for an exit that did not wait for the engines (a signal, process.exit): put first, before patience.ts's
+// listeners remove the test Keychain service's items, so that no engine of this test is still running then. Only the
+// handles of engines this test started and that have not ended are signalled, never a pid kept by number.
+process.prependListener("exit", () => {
 	for (const engine of engines) if (engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
+});
+process.on("exit", () => {
 	rmSync(work, { recursive: true, force: true });
 });
+
+// The same barrier in this process, fail-closed: whatever a Providers opened below on the test's own fixtures asks for,
+// at whatever address a catalog, an endpoint or a redirect names, reaches 127.0.0.1 or a Unix socket alone (#1747).
+const unfenced = Socket.prototype.connect;
+await import(`data:text/javascript,${encodeURIComponent(barrier)}`);
+assert.notEqual(Socket.prototype.connect, unfenced, "this process's own connections are fenced to loopback before any fixture");
+
+/**
+ * Replaces this process's environment with a synthetic one until the function it answers is called, which puts the real
+ * one back (#1747): no provider's key, token, proxy or other setting of the shell that ran the test reaches a Providers
+ * opened meanwhile, nor any file found through HOME, which names an empty folder of the test's own. The real one is put
+ * back first at exit too, so that patience.ts's clean-up of the test Keychain service runs with it whatever happened.
+ */
+function syntheticEnvironment(): () => void {
+	const real = { ...process.env };
+	const fixtureHome = join(work, "fixture-home");
+	mkdirSync(fixtureHome, { recursive: true });
+	const become = (values: NodeJS.ProcessEnv) => {
+		for (const name of Object.keys(process.env)) delete process.env[name];
+		for (const [name, value] of Object.entries(values)) if (value !== undefined) process.env[name] = value;
+	};
+	const restore = () => {
+		process.removeListener("exit", restore);
+		become(real);
+	};
+	process.prependListener("exit", restore);
+	become({ HOME: fixtureHome, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: real.TMPDIR });
+	return restore;
+}
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -150,91 +187,99 @@ for (const [name, owner] of [[othersLive, { pid: process.pid, home: join(work, "
 }
 mkdirSync(join(chosen, theirs));
 
-// ---- A backup killed part way
+// The engines' part. However it ends, by a throw too, every engine it started has exited, stopped by its own handle and
+// waited for, before anything after it runs and before the test's exit removes its Keychain service's items (#1747).
+try {
+	// ---- A backup killed part way
 
-writeFileSync(gate, "");
-let engine = start();
-let client = await EngineClient.connect(engine, home);
-assert.deepEqual((await client.call("engine.info")).backup, { unfinished: null }, "nothing to say on a new data folder");
-const killed = client.call("backup.create", { directory: chosen });
-killed.catch(() => {});
-await held();
-const cut = partials().filter((name) => ![othersLive, ownerGone, noOwner].includes(name));
-assert.equal(cut.length, 1, "the copy being made, marked .partial");
-assert.deepEqual(JSON.parse(readFileSync(join(chosen, cut[0]!, OWNER), "utf8")), { pid: engine.pid, home }, "with its owner inside");
-assert.deepEqual(partials(), [cut[0]!, othersLive].sort(), "the partials with no live writer removed before it began");
-assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(home, RECORD), "utf8")).running), [join(chosen, cut[0]!)], "and on the data folder's record");
-engine.kill("SIGKILL");
-await stop(engine);
-client.close();
-rmSync(gate);
-rmSync(`${gate}.started`);
-assert.ok(existsSync(join(chosen, cut[0]!)), "left behind by the kill");
-step("a backup into a chosen folder, killed part way, leaves its .partial with its owner, on the record");
+	writeFileSync(gate, "");
+	let engine = start();
+	let client = await EngineClient.connect(engine, home);
+	assert.deepEqual((await client.call("engine.info")).backup, { unfinished: null }, "nothing to say on a new data folder");
+	const killed = client.call("backup.create", { directory: chosen });
+	killed.catch(() => {});
+	await held();
+	const cut = partials().filter((name) => ![othersLive, ownerGone, noOwner].includes(name));
+	assert.equal(cut.length, 1, "the copy being made, marked .partial");
+	assert.deepEqual(JSON.parse(readFileSync(join(chosen, cut[0]!, OWNER), "utf8")), { pid: engine.pid, home }, "with its owner inside");
+	assert.deepEqual(partials(), [cut[0]!, othersLive].sort(), "the partials with no live writer removed before it began");
+	assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(home, RECORD), "utf8")).running), [join(chosen, cut[0]!)], "and on the data folder's record");
+	engine.kill("SIGKILL");
+	await stop(engine);
+	client.close();
+	rmSync(gate);
+	rmSync(`${gate}.started`);
+	assert.ok(existsSync(join(chosen, cut[0]!)), "left behind by the kill");
+	step("a backup into a chosen folder, killed part way, leaves its .partial with its owner, on the record");
 
-// ---- The next start removes it, and says the last backup did not finish
+	// ---- The next start removes it, and says the last backup did not finish
 
-engine = start();
-client = await EngineClient.connect(engine, home);
-assert.ok(!existsSync(join(chosen, cut[0]!)), "removed as the engine started");
-assert.ok(readFileSync(join(home, "engine.log"), "utf8").includes(`backup: removed the unfinished copy ${join(chosen, cut[0]!)}`), "and said in the log");
-assert.ok(existsSync(join(chosen, othersLive)), "another live process's copy stays");
-assert.ok(existsSync(join(chosen, theirs)), "a folder without the mark stays");
-assert.deepEqual(listed(), [], "no backup to offer");
-const status = (await client.call("engine.info")).backup;
-assert.equal(status.unfinished.folder, chosen);
-assert.equal(status.unfinished.reason, null, "the engine stopped while making it");
-assert.equal(typeof status.unfinished.startedAt, "number");
-assert.deepEqual(JSON.parse(readFileSync(join(home, RECORD), "utf8")).running, {}, "nothing left on the record");
-step("the next start removes it, lists no backup, and the Storage page is told the last backup did not finish");
+	engine = start();
+	client = await EngineClient.connect(engine, home);
+	assert.ok(!existsSync(join(chosen, cut[0]!)), "removed as the engine started");
+	assert.ok(readFileSync(join(home, "engine.log"), "utf8").includes(`backup: removed the unfinished copy ${join(chosen, cut[0]!)}`), "and said in the log");
+	assert.ok(existsSync(join(chosen, othersLive)), "another live process's copy stays");
+	assert.ok(existsSync(join(chosen, theirs)), "a folder without the mark stays");
+	assert.deepEqual(listed(), [], "no backup to offer");
+	const status = (await client.call("engine.info")).backup;
+	assert.equal(status.unfinished.folder, chosen);
+	assert.equal(status.unfinished.reason, null, "the engine stopped while making it");
+	assert.equal(typeof status.unfinished.startedAt, "number");
+	assert.deepEqual(JSON.parse(readFileSync(join(home, RECORD), "utf8")).running, {}, "nothing left on the record");
+	step("the next start removes it, lists no backup, and the Storage page is told the last backup did not finish");
 
-// ---- A copy cut off after its manifest is never restored
+	// ---- A copy cut off after its manifest is never restored
 
-{
-	const fake = join(work, "pi2-backup-20000101-000003.partial");
-	mkdirSync(fake);
-	writeFileSync(join(fake, "session.sqlite"), "");
-	writeFileSync(join(fake, "manifest.json"), JSON.stringify({ app: "pi2", format: 1, createdAt: 0 }));
-	const elsewhere = join(work, "restore-home");
-	mkdirSync(elsewhere);
-	assert.throws(() => restoreBackup(elsewhere, fake), /did not finish/);
-	const renamed = join(work, "renamed-by-hand");
-	mkdirSync(renamed);
-	for (const name of ["session.sqlite", "manifest.json"]) writeFileSync(join(renamed, name), readFileSync(join(fake, name)));
-	writeFileSync(join(renamed, OWNER), JSON.stringify({ pid: 1, home }));
-	assert.throws(() => restoreBackup(elsewhere, renamed), /did not finish/, "nor one renamed with its owner file still inside");
-	assert.deepEqual(readdirSync(elsewhere), [], "and nothing moved");
+	{
+		const fake = join(work, "pi2-backup-20000101-000003.partial");
+		mkdirSync(fake);
+		writeFileSync(join(fake, "session.sqlite"), "");
+		writeFileSync(join(fake, "manifest.json"), JSON.stringify({ app: "pi2", format: 1, createdAt: 0 }));
+		const elsewhere = join(work, "restore-home");
+		mkdirSync(elsewhere);
+		assert.throws(() => restoreBackup(elsewhere, fake), /did not finish/);
+		const renamed = join(work, "renamed-by-hand");
+		mkdirSync(renamed);
+		for (const name of ["session.sqlite", "manifest.json"]) writeFileSync(join(renamed, name), readFileSync(join(fake, name)));
+		writeFileSync(join(renamed, OWNER), JSON.stringify({ pid: 1, home }));
+		assert.throws(() => restoreBackup(elsewhere, renamed), /did not finish/, "nor one renamed with its owner file still inside");
+		assert.deepEqual(readdirSync(elsewhere), [], "and nothing moved");
+	}
+	step("a copy cut off after its manifest is refused by restore, by its name or its owner file");
+
+	// ---- Two backups into the same folder at once: neither removes the other's copy
+
+	writeFileSync(gate, "");
+	const first = client.call("backup.create", { directory: chosen });
+	await held();
+	const firstPartial = partials().find((name) => name !== othersLive)!;
+	assert.deepEqual(partials(), [firstPartial, othersLive].sort());
+	rmSync(`${gate}.started`);
+	// A second of its own, so that its folder has a name of its own.
+	await until("the next second", () => partialName() !== firstPartial);
+	const second = client.call("backup.create", { directory: chosen });
+	await held();
+	assert.equal(partials().length, 3, "the first's copy left alone by the second's tidying, beside its own");
+	assert.ok(existsSync(join(chosen, firstPartial)));
+	rmSync(gate);
+	const made = [(await first).path, (await second).path];
+	for (const path of made) {
+		assert.ok(existsSync(join(path, "manifest.json")) && existsSync(join(path, "session.sqlite")), `${path} whole`);
+		assert.ok(!existsSync(join(path, OWNER)), "with no owner file left in it");
+	}
+	assert.deepEqual(listed(), made.map((path) => path.slice(chosen.length + 1)).sort(), "both backups there");
+	assert.deepEqual(partials(), [othersLive], "and no copy of this engine's left");
+	assert.deepEqual((await client.call("engine.info")).backup, { unfinished: null }, "the page's line gone once a backup is whole");
+	client.close();
+	await stop(engine);
+	step("two backups into one folder at once each leave the other's copy alone, and both finish");
+	assert.deepEqual(refusedOffLoopback(), [], "no engine tried to connect off loopback (refused by the test's barrier)");
+	step("no engine, at either start, tried to connect off loopback");
+} finally {
+	// Each still running (none, when all went well) ended by its own handle, at once: a graceful stop could wait on a
+	// backup held at the gate.
+	await Promise.all(engines.map((one) => stop(one, "SIGKILL")));
 }
-step("a copy cut off after its manifest is refused by restore, by its name or its owner file");
-
-// ---- Two backups into the same folder at once: neither removes the other's copy
-
-writeFileSync(gate, "");
-const first = client.call("backup.create", { directory: chosen });
-await held();
-const firstPartial = partials().find((name) => name !== othersLive)!;
-assert.deepEqual(partials(), [firstPartial, othersLive].sort());
-rmSync(`${gate}.started`);
-// A second of its own, so that its folder has a name of its own.
-await until("the next second", () => partialName() !== firstPartial);
-const second = client.call("backup.create", { directory: chosen });
-await held();
-assert.equal(partials().length, 3, "the first's copy left alone by the second's tidying, beside its own");
-assert.ok(existsSync(join(chosen, firstPartial)));
-rmSync(gate);
-const made = [(await first).path, (await second).path];
-for (const path of made) {
-	assert.ok(existsSync(join(path, "manifest.json")) && existsSync(join(path, "session.sqlite")), `${path} whole`);
-	assert.ok(!existsSync(join(path, OWNER)), "with no owner file left in it");
-}
-assert.deepEqual(listed(), made.map((path) => path.slice(chosen.length + 1)).sort(), "both backups there");
-assert.deepEqual(partials(), [othersLive], "and no copy of this engine's left");
-assert.deepEqual((await client.call("engine.info")).backup, { unfinished: null }, "the page's line gone once a backup is whole");
-client.close();
-await stop(engine);
-step("two backups into one folder at once each leave the other's copy alone, and both finish");
-assert.deepEqual(refusedOffLoopback(), [], "no engine tried to connect off loopback (refused by the test's barrier)");
-step("no engine, at either start, tried to connect off loopback");
 
 // ---- A restore keeps each endpoint's key to the address it was given for (#1747)
 
@@ -620,12 +665,15 @@ step("no engine, at either start, tried to connect off loopback");
 		step("without hard links, a write cut off part way leaves its file empty, and never removes a file put there instead");
 
 		// The same through Providers, with keys in memory and a stand-in server: what each restore leaves is sent no key.
+		// This process is fenced to loopback (above), so a redirect too reaches nothing else, and its environment is a
+		// synthetic one meanwhile.
 		const sent: string[][] = [];
 		const standIn = createServer((request, response) => {
 			sent.push([request.url ?? "", String(request.headers.authorization)]);
 			response.writeHead(404, { "content-type": "application/json" }).end('{"error":{"message":"stand-in"}}');
 		});
 		await new Promise<void>((resolve) => standIn.listen(0, "127.0.0.1", resolve));
+		const real = syntheticEnvironment();
 		try {
 			const origin = `http://127.0.0.1:${(standIn.address() as { port: number }).port}`;
 			const at = (id: string, path: string) => ({ id, name: id, baseUrl: `${origin}/${path}/v1`, api: "openai-completions", models: [{ id: "m" }] });
@@ -674,8 +722,10 @@ step("no engine, at either start, tried to connect off loopback");
 			assert.deepEqual(await keys.read("custom-moved"), { type: "api_key", key: "moved-fixture-key" }, "the key kept is as it was");
 			assert.ok(!sent.some(([, key]) => key.includes("fixture-key")), `no key went anywhere: ${JSON.stringify(sent)}`);
 		} finally {
+			real();
 			standIn.close();
 		}
+		assert.deepEqual(refusedOffLoopback(), [], "no connection off loopback tried, by this process or an engine");
 		step("through Providers: a moved endpoint whose key's entry again failed stays held back through restores, a cut-off one and its retry; one with no key works");
 	}
 
@@ -766,6 +816,8 @@ step("no engine, at either start, tried to connect off loopback");
 			fetches.push(String(input instanceof Request ? input.url : input));
 			throw new Error("no request in this test");
 		}) as typeof fetch;
+		// Beneath the refusing fetch, this process's loopback fence (above) and a synthetic environment, as before.
+		const real = syntheticEnvironment();
 		try {
 			const keys = new InMemoryCredentialStore();
 			await keys.modify("keyed", async () => ({ type: "api_key", key: "keyed-fixture-key" }));
@@ -799,9 +851,11 @@ step("no engine, at either start, tried to connect off loopback");
 			assert.equal(readFileSync(join(home, "added-models.json"), "utf8"), addedThen, "opening it rewrites nothing");
 			assert.deepEqual(await keys.read("keyed"), { type: "api_key", key: "keyed-fixture-key" });
 		} finally {
+			real();
 			globalThis.fetch = realFetch;
 		}
 		assert.deepEqual(fetches, [], "no request was made");
+		assert.deepEqual(refusedOffLoopback(), [], "nor any connection off loopback tried, by this process or an engine");
 	}
 	step("a restored model added by hand whose template is gone is built on the catalog's address and headers, never its stale ones, or held; nothing is asked");
 }
