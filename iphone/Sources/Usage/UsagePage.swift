@@ -100,7 +100,7 @@ struct UsagePage: View {
 
             Section {
             } footer: {
-                Text("Cost is an estimate for models you pay for by use, such as an API key. Subscriptions, local models and use with no known price count tokens only and do not count towards the budget. Your provider can still charge for pictures whose price pi² does not know.")
+                Text("Cost is an estimate for models billed by use. Subscriptions and use with no known price are shown in tokens only and do not count towards the daily budget. Your provider or hosted server may still charge you, including for pictures whose price pi² does not know.")
                     .id("note")
             }
         }

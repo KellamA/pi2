@@ -34,8 +34,7 @@ struct UsageReading {
 
     // MARK: - Spending
 
-    /// An amount as the Mac's tiles give it: money when some of it was metered, otherwise tokens, since a subscription
-    /// or a local model has no bill.
+    /// An amount as the Mac's tiles give it: money and tokens when some of the use was metered, otherwise tokens only.
     struct Amount: Equatable {
         let title: String
         let value: String

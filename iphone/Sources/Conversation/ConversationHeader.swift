@@ -141,9 +141,8 @@ enum ConversationNames {
     }
 }
 
-/// Which conversations the phone shows, for the engine (`conversations.shown`): a model on the Mac stays loaded while
-/// a conversation using it is shown. Several screens can show conversations at once (a hub's Chat tab under an agent's
-/// screen), so each counts in and out.
+/// Tells the engine which conversations the phone shows (`conversations.shown`). Several screens can show conversations
+/// at once (a hub's Chat tab under an agent's screen), so each counts in and out.
 @MainActor
 enum ConversationShown {
     private static var counts: [Int: Int] = [:]
