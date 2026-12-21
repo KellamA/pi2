@@ -1314,6 +1314,110 @@ public struct McpServer: Codable, Equatable, Identifiable, Sendable {
     public let status: String
     public let error: String?
     public let tools: [Tool]
+    /// A server reached at a URL whose kept token pi² cannot confirm was saved for its address (#1747), as after a
+    /// restore: the engine connects without it. Absent from an engine before #1747, which reads as false.
+    public var tokenNeedsEntry: Bool? = nil
+    /// A server reached at a URL that the engine sends no token, as after a restore (#1747), with none listed under its
+    /// id: whether one is kept cannot be told, so it may need its token entered again, or need none. A restore at the
+    /// same address whose index lists none is one too. Absent from an engine before, which reads as false.
+    public var tokenMayNeedEntry: Bool? = nil
+    /// A server run as a program whose variables' values pi² cannot confirm were set for it (#1747): the engine does
+    /// not start it while it lists one, until one it needs is set again or the names are removed. Absent from an
+    /// engine before #1747, which reads as false.
+    public var variablesUnconfirmed: Bool? = nil
+    /// Whether the server is on, as `mcp.json` has it; an engine before #1747 sends it too, but nothing here needs it
+    /// except Enter Token…, which keeps it as it is.
+    public var enabled: Bool? = nil
+}
+
+/// What Settings › Tools says of a server the engine marked (#1747). Only the engine's marks decide it, never a
+/// variable's or a server's name, and nothing here holds or asks for a value.
+extension McpServer {
+    var tokenMarked: Bool { transport == "http" && tokenNeedsEntry == true }
+    /// Marked with no token listed: said as not known, never as a token kept.
+    private var tokenMayBeNeeded: Bool { transport == "http" && tokenMayNeedEntry == true && !tokenMarked }
+    /// Whether Enter Token… is offered: for either, so a restored server can be given its token without removing it.
+    var tokenEntryOffered: Bool { tokenMarked || tokenMayBeNeeded }
+    private var variablesMarked: Bool { transport == "stdio" && variablesUnconfirmed == true }
+
+    /// The line under the server's row, or nil when nothing needs saying.
+    public var entryNotice: String? {
+        if tokenMarked {
+            return "Its token is not sent: pi² cannot confirm it was saved for this address. If the server needs one, use Enter Token…."
+        }
+        if tokenMayBeNeeded {
+            return "No token is sent: pi² cannot tell whether one is kept for it, or was saved for this address. If the server needs one, use Enter Token…."
+        }
+        if variablesMarked {
+            return "It is not started: pi² cannot confirm its variables' values were set for this program. In Variables…, set again only the ones it needs and remove the ones it does not."
+        }
+        return nil
+    }
+
+    /// What the Variables… sheet says above the list while the values are not confirmed.
+    public var variablesNotice: String? {
+        variablesMarked
+            ? "pi² cannot confirm these values were set for this program, so the server is not started. Set again only the ones it needs and remove the ones it does not."
+            : nil
+    }
+
+    /// What a variable with no value says in the Variables… sheet: while the values are not confirmed, that one kept
+    /// is not to be counted on.
+    public var unsetVariableText: String {
+        variablesMarked ? "not confirmed: set it again if the server needs it" : "no value: the server does not get it"
+    }
+
+    /// The variables as the Variables… sheet lists them: while the values are not confirmed, none counts as set, so
+    /// each offers to be set again rather than replaced. Once the engine takes the mark off, each shows as it is.
+    public var variablesAsShown: [AgentVariable] {
+        let variables = variables ?? []
+        return variablesMarked ? variables.map { AgentVariable(name: $0.name, set: false) } : variables
+    }
+}
+
+/// Enter Token… for a server reached at a URL whose token the engine marked, with one listed or not (#1747): the token,
+/// for that server alone, at the address shown, with nothing else of it changed. Taken as the sheet opens; it sends only
+/// while the engine still lists exactly one row under the id, as it was then and still marked.
+public struct McpTokenEntry: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    /// The full address the token is for, shown as it is and sent back exactly so.
+    public let url: String
+    public let enabled: Bool
+
+    public enum Refusal: Error, Equatable, Sendable {
+        case blank
+        case changed
+
+        public var message: String {
+            switch self {
+            case .blank: "Enter the token."
+            case .changed: "This server changed while this was open, so nothing was sent. Close this and use Enter Token… again."
+            }
+        }
+    }
+
+    /// Nil unless the server is reached at a URL, marked with or without a token listed, and says whether it is on.
+    public init?(_ server: McpServer) {
+        guard server.tokenEntryOffered, let url = server.url, let enabled = server.enabled else { return nil }
+        id = server.id
+        name = server.name
+        self.url = url
+        self.enabled = enabled
+    }
+
+    /// Whether something was typed: white space alone is no token.
+    public static func isGiven(_ token: String) -> Bool {
+        !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The `mcp.save` to send with `token`, given the servers the engine lists now, or why none goes.
+    public func request(token: String, servers: [McpServer]) -> Result<[String: Any], Refusal> {
+        guard Self.isGiven(token) else { return .failure(.blank) }
+        let rows = servers.filter { $0.id == id }
+        guard rows.count == 1, let row = rows.first, McpTokenEntry(row) == self else { return .failure(.changed) }
+        return .success(["id": id, "name": name, "transport": "http", "url": url, "enabled": enabled, "token": token])
+    }
 }
 
 public struct McpEvent: Decodable, Sendable {
@@ -1637,6 +1741,58 @@ public struct EndpointConfig: Codable, Equatable, Sendable {
     public let baseUrl: String
     public let api: String
     public let models: [EndpointModel]
+    /// A key is kept under this endpoint's id that pi² cannot confirm was saved for its address (#1747, #1745): the
+    /// engine sends it nothing until it is saved with its key. Absent from an engine before #1747: false.
+    public var keyNeedsEntry: Bool? = nil
+    /// pi² cannot tell whether a key kept for this endpoint was saved for its address (#1747). Only a hint for a server
+    /// that needs a key: it never says the endpoint must go without one. Absent from an engine before #1747: false.
+    public var keyMayNeedEntry: Bool? = nil
+}
+
+/// What Settings › Providers says of an endpoint's key, from the engine's marks alone (#1747). Nothing here holds or
+/// shows a key, and a marked endpoint is never told that a blank field keeps the key saved.
+public enum EndpointKeyEntry: Equatable, Sendable {
+    case none
+    case needed
+    case mayBeNeeded
+
+    public init(_ endpoint: EndpointConfig?) {
+        if endpoint?.keyNeedsEntry == true {
+            self = .needed
+        } else if endpoint?.keyMayNeedEntry == true {
+            self = .mayBeNeeded
+        } else {
+            self = .none
+        }
+    }
+
+    /// The line under the endpoint's row, or nil when nothing needs saying.
+    public var notice: String? {
+        switch self {
+        case .none: nil
+        case .needed: "Enter its key again with Edit…: pi² cannot confirm it was saved for this address, so nothing is sent until then."
+        case .mayBeNeeded: "If this server needs a key, enter it again with Edit…: pi² cannot confirm one was saved for this address."
+        }
+    }
+
+    /// What the editor says under the key field, or nil when nothing needs saying.
+    public var editorNotice: String? {
+        switch self {
+        case .none: nil
+        case .needed: "pi² cannot confirm its key was saved for this address. Enter the key and save; saved with this field empty, the endpoint stays unused."
+        case .mayBeNeeded: "If this server needs a key, enter it and save: pi² cannot confirm one was saved for this address."
+        }
+    }
+
+    /// The key field's prompt: for a new endpoint (`editing` nil), for one being edited, and for a marked one.
+    public static func prompt(editing endpoint: EndpointConfig?) -> String {
+        guard endpoint != nil else { return "Optional" }
+        switch EndpointKeyEntry(endpoint) {
+        case .none: return "Leave empty to keep the one saved"
+        case .needed: return "Enter its key again"
+        case .mayBeNeeded: return "Its key, if the server needs one"
+        }
+    }
 }
 
 public struct ProviderInfo: Codable, Identifiable, Equatable, Sendable {
