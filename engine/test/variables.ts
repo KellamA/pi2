@@ -1401,3 +1401,39 @@ test("a command whose values are read as they move to an item of the agent's own
 	await f.refresh();
 	assert.deepEqual(await agentVariables(1), { [A]: a, [B]: b, [U]: replacement });
 });
+
+// #1756: a worktree's set-up command is taken from the conversation's agent before an await (worktrees.ts), and asks for the
+// values of that agent alone. Each change below is made in that await, after the agent was taken and before the values are asked.
+for (const change of ["another agent given the id", "the agent gone", "the conversation run as another agent"] as const) for (const kind of ["with values", "with none"] as const) {
+	test(`a command taken from an agent before ${change} is given nothing of the agent it runs as now (${kind})`, async (t) => {
+		const f = kind === "with values" ? await fixture(t) : await fixture(t, [], {});
+		const newer = "stand-in-newer-agent-secret", taken = agents[lead]!;
+		assert.deepEqual(await agentVariables(1, taken), kind === "with values" ? { [A]: a, [B]: b } : {}, "unchanged: its own");
+		if (change === "another agent given the id") {
+			await f.setProfile(lead, undefined);
+			await f.setProfile(lead, kind === "with values" ? structuredClone(profile) : [], randomUUID(), 1);
+			if (kind === "with values") await f.request("set", A, newer);
+		} else if (change === "the agent gone") await f.setProfile(lead, undefined);
+		else {
+			await f.request("set", A, newer, copy);
+			f.store.meta = { agentId: copy };
+		}
+		await refusedFor(f, agentVariables(1, taken), [a, b, newer]);
+		const now = change === "the agent gone" ? {} : change === "another agent given the id" && kind === "with none" ? {} : { [A]: newer };
+		assert.deepEqual(await agentVariables(1), now, "a command asked now, as before: the agent's it runs as now");
+	});
+}
+
+test("a command taken from an agent is given its values once its own binding gives it an incarnation meanwhile, and its own changes", async (t) => {
+	const proven = stamped({ [A]: a, [B]: b }, { [A]: true, [B]: true, [U]: false });
+	const f = await fixture(t, profile, structuredClone(proven.item), { stamp: proven.stamp });
+	const taken = agents[lead]!;
+	assert.equal(taken.incarnation, undefined, "as an engine before #1756 made it");
+	assert.equal(await f.request("set", U, replacement), "{}"); // Moves its values to an item of its own, with an incarnation.
+	assert.ok(uuid.test(agents[lead]!.incarnation!));
+	assert.deepEqual(await agentVariables(1, taken), { [A]: a, [B]: b, [U]: replacement });
+	const bound = agents[lead]!;
+	assert.equal(await f.request("remove", B), "{}");
+	assert.deepEqual(await agentVariables(1, bound), { [A]: a, [U]: replacement }, "as stored, not as the profile taken");
+	assert.deepEqual(f.logs, []);
+});

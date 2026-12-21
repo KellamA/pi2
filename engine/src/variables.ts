@@ -388,11 +388,16 @@ export async function copyAgentValues(from: string, to: string, names: readonly 
  * from the Keychain, rather than run a command without what the person gave it, and when the agent the conversation runs
  * as is replaced by another of its id, gone, or another agent while they are read (#1756), rather than run it with values
  * that may not be its own.
+ *
+ * `as`: the agent the command was taken from, for a command chosen before an await, as a worktree's set-up command is
+ * (worktrees.ts). Its values alone, and only while the conversation still runs as that agent, by its incarnation or one
+ * this engine's binding gave it since; otherwise it throws as above, with no variables to give too, rather than give the
+ * command another agent's values or run it for an agent that is gone.
  */
-export async function agentVariables(id: number): Promise<Record<string, string>> {
+export async function agentVariables(id: number, as?: AgentProfile): Promise<Record<string, string>> {
 	if (running === undefined) return {};
-	const agent = conversationAgent(running.meta(id), running.agents());
-	if (agent === undefined || !(agent.variables ?? []).some((variable) => variable.set)) return {};
+	const agent = as ?? conversationAgent(running.meta(id), running.agents());
+	if (agent === undefined || (as === undefined && !(agent.variables ?? []).some((variable) => variable.set))) return {};
 	try {
 		return await running.values(id, agent);
 	} catch (error) {

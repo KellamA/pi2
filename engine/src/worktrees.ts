@@ -905,13 +905,15 @@ export const worktrees: Feature = (_host, engine) => {
 	 * inherits, so that the next engine can know them if this one dies (`stopLeftOver`): a marker in its environment, and
 	 * its run's file, open (`newRun`).
 	 */
-	async function startSetup(id: number, root: string, command: string, beforeStep?: BeforeWorktreeStep): Promise<void> {
+	async function startSetup(id: number, root: string, command: string, agent: AgentProfile, beforeStep?: BeforeWorktreeStep): Promise<void> {
 		const run = `${id}-${Date.now()}`;
 		const started = Date.now();
-		// The variables the person gave the conversation's agent (variables.ts). Without them the command is not run.
+		// The variables the person gave the agent the command was taken from (variables.ts), and only while the conversation
+		// still runs as that agent: one deleted, replaced by another of its id, or run in its place meanwhile gives none of
+		// its values to this command (#1756). Without them the command is not run.
 		let variables: Record<string, string>;
 		try {
-			variables = await agentVariables(id);
+			variables = await agentVariables(id, agent);
 		} catch (error) {
 			const setup: Setup = { run, command, status: "failed", reason: `could not start: ${error instanceof Error ? error.message : String(error)}`, seconds: 0, output: "" };
 			engine.log("set-up for conversation", id, "could not start: the agent's variables could not be read");
@@ -1108,8 +1110,8 @@ export const worktrees: Feature = (_host, engine) => {
 		const agent = agentOf(meta, engine.agents());
 		const command = agent?.setup?.trim() ?? "";
 		const theirs = command === "" || agent?.cwd == null ? undefined : await repoOf(agent.cwd);
-		if (theirs !== undefined && realish(theirs.commonDir) === realish(repo.commonDir)) {
-			await startSetup(id, path, command, beforeStep).catch((error) => {
+		if (agent !== undefined && theirs !== undefined && realish(theirs.commonDir) === realish(repo.commonDir)) {
+			await startSetup(id, path, command, agent, beforeStep).catch((error) => {
 				if (error instanceof WorktreeStepRefused) throw error;
 				engine.log("could not start the set-up of conversation", id, error instanceof Error ? error.message : error);
 			});
