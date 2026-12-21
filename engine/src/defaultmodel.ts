@@ -56,14 +56,14 @@ export async function announceProviders(): Promise<void> {
 /**
  * The model an agent with none of its own starts a conversation on: the one chosen in Settings › General (#617) while
  * its provider offers it and it is not switched off; else the one last picked in a conversation, if still usable; else
- * the demo model.
+ * the demo model. A model that ran on this Mac is never passed by (`localChoice`).
  */
 export async function defaultModel(): Promise<ModelRef> {
 	const chosen = settings.agentDefault?.model;
 	const model =
-		chosen !== undefined && !hiddenModel(chosen) && (await usable(chosen))
+		chosen !== undefined && (localChoice(chosen) || (!hiddenModel(chosen) && (await usable(chosen))))
 			? chosen
-			: settings.defaultModel !== undefined && (await usable(settings.defaultModel))
+			: settings.defaultModel !== undefined && (localChoice(settings.defaultModel) || (await usable(settings.defaultModel)))
 				? settings.defaultModel
 				: { provider: DEMO_PROVIDER, modelId: DEMO_MODEL };
 	if (!sameModel(model, defaultNow)) {
@@ -78,6 +78,24 @@ export const sameModel = (a: ModelRef | null | undefined, b: ModelRef | null | u
 
 /** A catalog lookup for commits, without asking a provider. */
 export const offersModel = (model: ModelRef): boolean => providers?.models.getModel(model.provider, model.modelId) !== undefined;
+
+/**
+ * The provider of the models pi² ran on this Mac itself (#173). Named here, not taken from providers.ts, which no longer
+ * has it once that hosting is removed (#1738), while choices of those models stay stored. providers.ts keeps the same id
+ * from any endpoint of the person's (`endpoints.json`).
+ */
+export const RETIRED_LOCAL_PROVIDER = "local";
+
+/**
+ * A stored choice of a model that ran on this Mac (`local/<id>`) (#1736). It is held where it was made, never passed by
+ * for another model (the model used last, the demo model, a later side-chat tier, a cloud one, or an endpoint's model of
+ * the same id), since the person may have chosen it so that nothing left the Mac. While its provider still offers it, it
+ * is used as before, switched off in Models… or not. Once no provider has it (its pack removed, or pi² no longer running
+ * models itself), what runs on it ends at once with `no_model`, before any request, and asks for another model
+ * (conversationevents.ts), until the person chooses one. Nothing stored is changed. A model of any other provider that
+ * is not offered, or switched off, is passed by as before.
+ */
+export const localChoice = (model: ModelRef | null | undefined): model is ModelRef => model?.provider === RETIRED_LOCAL_PROVIDER;
 
 /** The thinking level of a conversation on the default model: the one chosen with it in Settings, else the model's own. */
 export function defaultModelThinking(model: ModelRef): string | null {
@@ -121,10 +139,11 @@ export async function usable(model: ModelRef): Promise<boolean> {
 /**
  * The model a new chat starts with: the one used last in a chat, else chat mode's default model, else the agent view's.
  * Choosing a default model in Settings forgets the last one used (`chat.set`), so the choice counts from the next chat.
+ * A model that ran on this Mac is never passed by, as for agents (`localChoice`).
  */
 export async function chatModel(): Promise<ModelRef> {
 	for (const wanted of [settings.lastChatModel, chatSettings(settings.chat).defaultModel]) {
-		if (wanted !== undefined && wanted !== null && (await usable(wanted))) return wanted;
+		if (wanted !== undefined && wanted !== null && (localChoice(wanted) || (await usable(wanted)))) return wanted;
 	}
 	return defaultModel();
 }
