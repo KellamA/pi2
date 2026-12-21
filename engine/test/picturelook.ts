@@ -9,14 +9,17 @@
 // that model in Usage; a picture read by a model that cannot see replaced with one line that says so and names `look`,
 // the bytes never reaching that model, while a model that can see still gets the picture; a file `read` could not
 // open, or that is no picture, refused.
+//
+// A provider's error is checked against a stand-in endpoint of the person's own on 127.0.0.1, which pi² sends to where it
+// was saved. Every engine here is started behind a barrier that refuses any connection off loopback, a redirect's
+// included, and the test fails naming where it was refused.
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
@@ -24,6 +27,8 @@ process.env.PI2_LOGIN_SHELL ??= "off";
 // The choice of a model that looks at pictures changes settings.json, so it is the person's alone (#513): this stand-in
 // app bundle takes the test's own connection for the app's, as pictures.ts's does for its model choice.
 process.env.PI2_APP_BUNDLE ??= standInApp();
+const APP_BUNDLE = process.env.PI2_APP_BUNDLE;
+const KEPT = ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "PI2_RUN"];
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const folders: string[] = [];
 const services: string[] = [];
@@ -73,11 +78,62 @@ function newHome(name: string): string {
 	return home;
 }
 
+// Nothing here may reach a real provider, whatever a change to how models are built or routed sends where (#1751: a
+// model added by hand to OpenAI was once sent to OpenAI itself, with this test's stand-in key). Each engine refuses, in
+// its own process, every connection that is not to 127.0.0.1 or a Unix socket: at the socket, below fetch, the HTTP
+// clients and TLS, so a redirect is refused too, and before any name is looked up. A refusal fails the connection as one
+// refused would, and is written down here, so the test can say where it was refused rather than only that it failed.
+const refusedLog = join(newHome("barrier"), "refused.log");
+const barrier = `import fs from "node:fs";
+import net from "node:net";
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+	const first = args[0];
+	const options = Array.isArray(first) ? first[0]
+		: first !== null && typeof first === "object" ? first
+		: typeof first === "string" && !/^\\d+$/.test(first) ? { path: first }
+		: { port: first, host: typeof args[1] === "string" ? args[1] : undefined };
+	if (typeof options?.path === "string" && options.path !== "") return connect.apply(this, args);
+	const host = options?.host || "localhost";
+	if (host === "127.0.0.1") return connect.apply(this, args);
+	const where = host + ":" + options?.port;
+	fs.appendFileSync(${JSON.stringify(refusedLog)}, where + "\\n");
+	process.stderr.write("picturelook.ts: refused a connection off loopback, to " + where + "\\n");
+	const error = Object.assign(new Error("picturelook.ts refused a connection off loopback, to " + where), { code: "ECONNREFUSED" });
+	process.nextTick(() => this.destroy(error));
+	return this;
+};`;
+
+/** Where the barrier refused a connection off loopback, in every engine of this test so far. */
+function refusedOffLoopback(): string[] {
+	try {
+		return readFileSync(refusedLog, "utf8").split("\n").filter((line) => line !== "");
+	} catch {
+		return [];
+	}
+}
+
+function assertStayedOnLoopback(when: string): void {
+	assert.deepEqual(refusedOffLoopback(), [], `${when}, an engine tried to connect off loopback (refused by the test's barrier). Nothing in this test may reach a real provider: check where models are now sent.`);
+}
+
 async function start(name: string, home = newHome(name)): Promise<{ client: Client; engine: ChildProcess }> {
 	const service = testKeychain(`dev.pi2.credentials.test-look-${name}-${process.pid}`);
 	services.push(service);
-	const engine = spawn(process.execPath, [main], {
-		env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: service, PI2_DEMO_TEXT_MODEL: "1" },
+	// The engine is given only these of this process's variables, as in sidechat.ts: no provider's key or sign-in, no
+	// proxy, no Node options, nothing else that could change where or how it connects. Nothing is read here but the names.
+	// HOME stays this Mac's: the test Keychain service is found through it.
+	const kept = Object.fromEntries(KEPT.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
+	const engine = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(barrier)}`, main], {
+		env: {
+			...kept,
+			PI2_HOME: home,
+			PI2_KEYCHAIN_SERVICE: service,
+			PI2_APP_BUNDLE: APP_BUNDLE,
+			PI2_DEMO_TEXT_MODEL: "1",
+			PI2_DEMO_TOKENS_PER_SECOND: process.env.PI2_DEMO_TOKENS_PER_SECOND,
+			PI2_LOGIN_SHELL: process.env.PI2_LOGIN_SHELL,
+		},
 		stdio: ["ignore", "ignore", "inherit"],
 	});
 	engines.push(engine);
@@ -261,6 +317,7 @@ assert.deepEqual(beforeRestart, { provider: "demo", modelId: "demo-1" }, "the ch
 		await stop(reopened.engine);
 	}
 }
+assertStayedOnLoopback("With the demo models alone");
 
 // ---- A provider's error is the tool's error, in plain words, and the conversation carries on.
 {
@@ -268,8 +325,11 @@ assert.deepEqual(beforeRestart, { provider: "demo", modelId: "demo-1" }, "the ch
 	const folder = join(home, "folder");
 	mkdirSync(folder);
 	writeFileSync(join(folder, "pic.png"), Buffer.from(RED, "base64"));
-	// A stand-in OpenAI on 127.0.0.1, at its limit, naming a key and a request id that must not reach the model.
+	// A stand-in OpenAI-compatible server on 127.0.0.1, at its limit, naming a key and a request id that must not reach
+	// the model. It answers every request so, and keeps what each was, so the test knows exactly what was sent.
+	const asked: { method: string; path: string; authorization: string | undefined }[] = [];
 	const standIn = createServer((request: IncomingMessage, response) => {
+		asked.push({ method: request.method ?? "", path: request.url ?? "", authorization: request.headers.authorization });
 		request.resume();
 		request.on("end", () =>
 			response.writeHead(429, { "content-type": "application/json", "x-should-retry": "false" }).end(
@@ -279,30 +339,50 @@ assert.deepEqual(beforeRestart, { provider: "demo", modelId: "demo-1" }, "the ch
 	});
 	await new Promise<void>((resolve) => standIn.listen(0, "127.0.0.1", resolve));
 	try {
-		// A model added by hand to OpenAI, on the stand-in's address: only a test can put one there (as addedmodels.ts does).
+		// An endpoint of the person's own on the stand-in's address, speaking OpenAI's Responses API, saved without a key (it
+		// is sent pi²'s stand-in for none) and with one model that takes pictures. pi² sends an endpoint's models to the
+		// address saved for it. A model added by hand to a built-in provider is not: it goes to that provider's own address
+		// (#1751), so it cannot stand in for one here.
 		const base = `http://127.0.0.1:${(standIn.address() as { port: number }).port}/v1`;
-		const template = getBuiltinModels("openai").find((model) => model.api === "openai-responses")!;
-		const stored = { ...template, id: "gpt-look-refused", name: "GPT Look Refused", baseUrl: base, input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
-		writeFileSync(
-			join(home, "added-models.json"),
-			JSON.stringify({ openai: [{ id: "gpt-look-refused", name: "GPT Look Refused", basedOn: "a-model-the-library-dropped", contextWindow: 100_000, maxTokens: 4096, vision: true, thinkingLevels: [], addedAt: 1, model: stored }] }),
-		);
 		const refused = await start("refused", home);
 		try {
-			await refused.client.call("providers.setKey", { id: "openai", key: "sk-test-not-real" });
-			await refused.client.until("the added model offered", () => refused.client.events.look?.models?.some((model: any) => model.id === "gpt-look-refused") === true);
-			await refused.client.call("look.setModel", { model: { provider: "openai", modelId: "gpt-look-refused" } });
-			await refused.client.until("the choice", () => refused.client.events.look?.model?.modelId === "gpt-look-refused");
+			const { id: provider } = await refused.client.call("endpoints.save", {
+				name: "Look Stand-in", baseUrl: base, api: "openai-responses", models: [{ id: "gpt-look-refused", name: "GPT Look Refused", vision: true }],
+			});
+			const looker = { provider: provider as string, modelId: "gpt-look-refused" };
+			const offered = await refused.client.until("the endpoint's model offered", () => refused.client.events.look?.models?.find((model: any) => model.provider === looker.provider));
+			const byKey = (a: { provider: string; id: string }, b: { provider: string; id: string }) => `${a.provider}/${a.id}`.localeCompare(`${b.provider}/${b.id}`);
+			assert.deepEqual(
+				refused.client.events.look.models.map(({ provider, id, name }: any) => ({ provider, id, name })).sort(byKey),
+				[{ provider: "demo", id: "demo-1", name: "Demo model (scripted)" }, { provider: looker.provider, id: looker.modelId, name: "GPT Look Refused" }].sort(byKey),
+				"the endpoint's model that takes pictures is offered under its own name, beside the demo model, and no model of a real provider",
+			);
+			assert.equal(offered.providerName, "Look Stand-in");
+			assert.equal(offered.price, null, "an endpoint's model has no price");
+			await refused.client.call("look.setModel", { model: looker });
+			assert.deepEqual(await refused.client.until("the choice", () => refused.client.events.look?.model?.provider === looker.provider && refused.client.events.look.model), looker);
+			assert.deepEqual(asked, [], "nothing is sent to the stand-in before the look call");
 			const { id: agentId } = await refused.client.call("agents.save", { agent: { name: "Blind", access: "read", model: { provider: "demo", modelId: "demo-text" }, cwd: folder } });
 			await refused.client.until("agent Blind", () => refused.client.events.agents?.agents?.some((x: any) => x.id === agentId));
 			const { id } = await refused.client.call("conversation.create", { agentId });
 			await refused.client.call("conversation.open", { id });
 			const answer = await refused.client.answer(id, '/tool look {"path":"pic.png","question":"What is in it?"}');
 			const result = refused.client.tool(id);
+			// Where the request went comes first: a request sent anywhere but the stand-in fails here, saying so.
+			assertStayedOnLoopback("Looking at a picture with an endpoint's model");
+			assert.deepEqual(asked, [{ method: "POST", path: "/v1/responses", authorization: "Bearer no-key" }], "one request, to the endpoint's own address, with no key of a real provider, and not retried after the limit");
 			assert.equal(result.isError, true, result.text);
-			assert.match(result.text, /^GPT Look Refused could not look at the picture: OpenAI API error \(429\) rate_limit_error: Rate limit reached for this project\./, result.text);
+			const providerSaid = `GPT Look Refused could not look at the picture: ${looker.provider} API error (429) rate_limit_error: Rate limit reached for this project.`;
+			assert.ok(result.text.startsWith(providerSaid), `${result.text}\n(expected to start: ${providerSaid})`);
 			assert.ok(!result.text.includes("sk-") && !result.text.includes("req_0123456789abcdef"), `no key or request id reaches the model: ${result.text}`);
+			if (result.details !== undefined) assert.deepEqual(result.details, { model: `${looker.provider}/${looker.modelId}`, modelName: "GPT Look Refused", pictures: 1 }, "the error is the model's that looked");
 			assert.match(answer, /The tool reported an error; its output is above\./, "the conversation carries on after the provider's error");
+			// A message after it is answered by the conversation's own model, and nothing more is sent to the stand-in.
+			const after = await refused.client.answer(id, "Carry on without the picture.");
+			assert.ok(after.trim() !== "", "the conversation's own model answers the next message");
+			assert.equal(refused.client.conversations.get(id)?.state?.failure ?? null, null, "and the conversation has not failed");
+			assert.equal(asked.length, 1, "nothing more is sent to the stand-in after the error");
+			assertStayedOnLoopback("After the provider's error");
 			step("a provider's limit is the tool's error in plain words, and the conversation carries on");
 		} finally {
 			refused.client.close();

@@ -597,9 +597,8 @@ private struct ModelsSheet: View {
     private var newIDs: Set<String> { Set(models.filter { $0.new == true }.map(\.id)) }
 
     private var visibleResult: ModelsRefresh.Provider? {
-        guard refresh.scope == provider.id, let result = refresh.result,
-              result.at >= (provider.refreshedAt ?? 0) else { return nil }
-        return result.providers.first { $0.id == provider.id }
+        guard refresh.scope == provider.id else { return nil }
+        return refresh.result?.shown(for: provider)
     }
 
     /// The models the search leaves: every word typed has to be in the model's name or its id.
