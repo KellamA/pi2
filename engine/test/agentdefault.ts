@@ -233,23 +233,35 @@ try {
 	assert.deepEqual((await client.startWith(byHand)).model, demo);
 	step("with a choice, picking a model in a conversation changes only that conversation; clearing the choice goes back to the model picked last");
 
-	// ---- A model that ran on this Mac, no longer there (#1736): held, never passed by for another
+	// ---- A model that ran on this Mac (#1736): never passed by for another
 
-	// Set up with no engine to run it, as local-models.json said before the local runtime was retired: the `local` provider
-	// lists it, so it can be chosen. Nothing is sent to it.
-	const localModels = join(home, "local-models.json");
 	const pack: Ref = { provider: "local", modelId: "pack-1736" };
-	writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack of #1736", pack: "pack-1736", path: join(work, "no-such-pack") }] }));
-	assert.deepEqual((await client.call("settings.setAgentDefault", { model: pack })).using, pack);
+	const localModels = join(home, "local-models.json");
+	// Until that hosting is removed (#1738), one set up here (with no engine to run it, as local-models.json said, and never
+	// sent anything) is the default as before, and stays it when switched off in Models…, rather than passing to the model
+	// picked last.
+	if (client.events.providers.providers.some((provider: any) => provider.id === "local")) {
+		writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack of #1736", pack: "pack-1736", path: join(work, "no-such-pack") }] }));
+		assert.deepEqual(await client.call("settings.setAgentDefault", { model: pack }), { model: pack, thinkingLevel: null, using: pack, fellBack: false });
+		assert.deepEqual((await client.startWith(byHand)).model, pack);
+		await client.call("providers.setHiddenModels", { id: "local", hidden: [pack.modelId] });
+		assert.deepEqual((await client.startWith(byHand)).model, pack, "switched off, it is still the default");
+		await client.call("providers.setHiddenModels", { id: "local", hidden: [] });
+		step("a default set up on this Mac is used while it is, switched off in Models… or not");
+	}
+	// As an older version stored it: an agent's own model (agents.save takes any model), and a schedule of that agent.
 	const { id: keeper } = await client.call("agents.save", { agent: { name: "Keeper", model: pack } });
 	await client.until("Keeper", () => client.agent(keeper));
-	// The model used last in a chat.
-	await client.call("conversation.create", { chat: true, model: pack });
 	const { id: round } = await client.call("schedules.save", { schedule: { title: "Keeper's round", agentId: keeper, prompt: "a scheduled round", repeat: { kind: "interval", minutes: 60 } } });
-	// Stopped, the pack gone, and started again: what an engine with no local runtime finds after an upgrade.
+	// Stopped, and started again with it not set up here: what an engine with no local runtime finds after an upgrade. The
+	// settings an older version wrote: it as the default for agents, switched off in Models…, and as the model picked last
+	// in a conversation and in a chat.
 	client.close();
 	await stop(engine);
-	rmSync(localModels);
+	rmSync(localModels, { force: true });
+	const older = JSON.parse(readFileSync(join(home, "settings.json"), "utf8"));
+	writeFileSync(join(home, "settings.json"), JSON.stringify({ ...older, agentDefault: { model: pack, thinkingLevel: null }, defaultModel: pack, lastChatModel: pack,
+		hiddenModels: { ...older.hiddenModels, local: [pack.modelId] } }, null, "\t"));
 	const settingsBefore = readFileSync(join(home, "settings.json"), "utf8");
 	engine = start();
 	client = await Client.connect(engine, home);
@@ -271,7 +283,7 @@ try {
 		"pack-1736 ran on this Mac, and is not set up here now. pi² has not sent this to any other model. Choose another model from the toolbar, then press Continue.");
 	assert.equal(client.items(following.id, "assistant").length, 0, "nothing answered it");
 	assert.equal(readFileSync(join(home, "settings.json"), "utf8"), settingsBefore, "nothing the person chose is rewritten");
-	step("after an upgrade with a model that ran on this Mac gone, the default for agents and a new chat stay on it; a message ends with no request and asks for another model; settings are not rewritten");
+	step("after an upgrade with a model that ran on this Mac gone, and switched off, the default for agents and a new chat stay on it; a message ends with no request and asks for another model; settings are not rewritten");
 
 	// Another model chosen: agents start on it.
 	assert.deepEqual(await client.call("settings.setAgentDefault", { model: text }), { model: text, thinkingLevel: null, using: text, fellBack: false });

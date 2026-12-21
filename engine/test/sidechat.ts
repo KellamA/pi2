@@ -1393,28 +1393,56 @@ try {
 	assert.deepEqual(c.state(anew.id)!.sideChatModel, { from: "project", gone: null, next: { ...demoText, thinkingLevel: null } }, "another project's own choice is untouched");
 	step("a side chat's model is the project's: its next side chat has it, a project with none starts from the last picked, a model is found by provider and id, and one removed is passed by and said");
 
-	// ---- A model that ran on this Mac, no longer there (#1736): held, not passed by for the orchestrator's
+	// ---- A model that ran on this Mac, no longer there (#1736): held, not passed by for another
 
-	// Set up with no engine to run it, as local-models.json said before the local runtime was retired: the `local` provider
-	// lists it, so it can be picked. Nothing is sent to it.
-	const localModels = join(home, "local-models.json");
 	const pack = { provider: "local", modelId: "pack-1736" };
-	writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack of #1736", pack: "pack-1736", path: join(home, "no-such-pack") }] }));
-	await c.call("conversation.configure", { id: ns, model: pack });
-	await c.until("the pack picked", () => c.state(ns)?.sideChatModel?.from === "project" && c.state(ns)?.sideChatModel?.next?.provider === "local");
-	rmSync(localModels);
-	const [answersBefore, requestsBefore, outboundBefore] = [c.items(ns, "assistant").length, failingRequests, proxied.length];
-	await c.call("submit", { id: ns, text: "Only on this Mac." });
-	const heldLocal = await c.until("held, not answered", () => c.items(ns, "user").some((item) => item.text === "Only on this Mac.") && c.state(ns)?.busy === false && c.state(ns)?.failure?.reason === "no_model" && c.state(ns));
-	assert.deepEqual(heldLocal.sideChatModel, { from: "none", gone: pack, next: null }, "the orchestrator's model, offered, is not taken in its place");
-	assert.equal(heldLocal.failure.detail, "No model is available for the side chat: sign in to its provider again in Settings › Providers, or choose a model that is offered in the menu below, then ask again.");
-	assert.deepEqual([c.items(ns, "assistant").length, failingRequests, proxied.length], [answersBefore, requestsBefore, outboundBefore], "no answer, and no request to any provider");
-	assert.deepEqual(chosenFor(N)?.model, pack, "the choice is kept as it was");
-	// Another model chosen in the menu: the next question is answered on it.
-	await c.call("conversation.configure", { id: ns, model: demoText });
-	await c.answer(ns, "And on the model chosen now?");
-	assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text");
-	step("a side chat's model that ran on this Mac and is gone is held, the question ending with no request, until another is chosen");
+	const noneOffered = "No model is available for the side chat: sign in to its provider again in Settings › Providers, or choose a model that is offered in the menu below, then ask again.";
+	/** Asks side chat `id`, which must end without a model: no answer, and no request to any provider. */
+	const heldIn = async (id: number, question: string) => {
+		const before = [c.items(id, "assistant").length, failingRequests, proxied.length];
+		await c.call("submit", { id, text: question });
+		const ended = await c.until(`${question} held`, () => c.items(id, "user").some((item) => item.text === question) && c.state(id)?.busy === false && c.state(id)?.failure?.reason === "no_model" && c.state(id));
+		assert.deepEqual([c.items(id, "assistant").length, failingRequests, proxied.length], before, "no answer, and no request to any provider");
+		return ended;
+	};
+	// The orchestrator agent's own model, as stored before that hosting was removed (agents.save takes any model), in a
+	// project with no conversation with its orchestrator (`sideChatOrchestrator`, main.ts). The model picked last for any
+	// side chat is still the one removed above, so the orchestrator's tier is the one asked.
+	const kept = await c.call("projects.create", { folder: null, name: "Kept on this Mac" });
+	const K = kept.id as string;
+	await c.call("conversation.delete", { id: kept.conversation });
+	await c.until("no conversation with its orchestrator", () => c.project(K)?.conversation === null);
+	const orchestratorK = c.project(K)!.orchestratorId as string;
+	const nameK = c.events.agents.agents.find((agent: Event) => agent.id === orchestratorK).name as string;
+	await c.call("agents.save", { agent: { id: orchestratorK, name: nameK, model: pack } });
+	const ks = (await c.call("sideChat.open", { projectId: K })).id as number;
+	await c.open(ks);
+	const fromOrchestrator = await heldIn(ks, "Only on this Mac, as its orchestrator is.");
+	assert.deepEqual([fromOrchestrator.sideChatModel.from, fromOrchestrator.sideChatModel.next, fromOrchestrator.failure.detail], ["none", null, noneOffered],
+		"the default for agents, offered, is not taken in its place");
+	// The orchestrator given another model on purpose: the next question is answered on it.
+	await c.call("agents.save", { agent: { id: orchestratorK, name: nameK, model: demoText } });
+	await c.answer(ks, "And on the orchestrator's model now?");
+	assert.equal(c.items(ks, "assistant").at(-1)!.model, "demo-text");
+	await c.call("conversation.archive", { id: ks });
+	step("an orchestrator's own model that ran on this Mac and is gone is held for its side chat, with no conversation with it, until another is chosen");
+
+	// Until that hosting is removed (#1738), a model set up on this Mac can still be picked: set up with no engine to run
+	// it, as local-models.json said, and never sent anything. Once gone, it is held, not passed by for a later tier.
+	if (c.events.providers.providers.some((provider: Event) => provider.id === "local")) {
+		const localModels = join(home, "local-models.json");
+		writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack of #1736", pack: "pack-1736", path: join(home, "no-such-pack") }] }));
+		await c.call("conversation.configure", { id: ns, model: pack });
+		await c.until("the pack picked", () => c.state(ns)?.sideChatModel?.from === "project" && c.state(ns)?.sideChatModel?.next?.provider === "local");
+		rmSync(localModels);
+		const picked = await heldIn(ns, "Only on this Mac.");
+		assert.deepEqual([picked.sideChatModel, picked.failure.detail], [{ from: "none", gone: pack, next: null }, noneOffered], "the orchestrator's model, offered, is not taken in its place");
+		assert.deepEqual(chosenFor(N)?.model, pack, "the choice is kept as it was");
+		await c.call("conversation.configure", { id: ns, model: demoText });
+		await c.answer(ns, "And on the model chosen now?");
+		assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text");
+		step("a side chat's pick that ran on this Mac and is gone is held, not passed by for a later tier, until another is chosen");
+	}
 
 	// ---- A provider signed out, checked by the question itself; and not one model offered (#1347)
 

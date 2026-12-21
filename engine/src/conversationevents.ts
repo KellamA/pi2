@@ -12,13 +12,14 @@ import { linesOf } from "./changes.ts";
 import { isChat } from "./chat.ts";
 import { type Client, send, type Subscription } from "./clients.ts";
 import { compactionErrorText } from "./compaction.ts";
+import { RETIRED_LOCAL_PROVIDER } from "./defaultmodel.ts";
 import { KEY_HIDDEN, maskKeys } from "./devices.ts";
 import type { Host } from "./extensions.ts";
 import { agents, chatOf, library, versions } from "./indexes.ts";
 import { storedNeeds } from "./needs.ts";
 import { FIRST_BYTES, FIRST_COUNT, ItemJSON, OLDER_BYTES, olderPart, partStart } from "./opening.ts";
 import { preparePlan } from "./plan.ts";
-import { LOCAL_PROVIDER, type Providers } from "./providers.ts";
+import type { Providers } from "./providers.ts";
 import { type Params, repeated, text } from "./requests.ts";
 import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
@@ -80,9 +81,9 @@ function contextOf(view: ConversationView, model: ModelRef | undefined) {
 function failureDetail(failure: { reason: string; detail?: string }, model: ModelRef | undefined): string | null {
 	const provider = model === undefined ? undefined : providers.models.getProvider(model.provider);
 	if (failure.reason === "no_model" && model !== undefined) {
-		// A model that ran on this Mac is held when it is not there now, never swapped for another (#1736, `missingLocal`).
+		// A model that ran on this Mac is held when it is not there now, never swapped for another (#1736, `localChoice`).
 		const what =
-			model.provider === LOCAL_PROVIDER
+			model.provider === RETIRED_LOCAL_PROVIDER
 				? `${model.modelId} ran on this Mac, and is not set up here now. pi² has not sent this to any other model.`
 				: provider === undefined
 					? `${model.modelId}'s provider, ${model.provider}, is no longer connected.`

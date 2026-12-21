@@ -44,7 +44,6 @@ import { noteSubChats, subChatsTool } from "./subchats.ts";
 import { ALLOWED_BY_EVERYTHING, type AgentProfile, type Inbox, type InboxItem, Library, type Meta, type ModelRef } from "./state.ts";
 import { type BeforeWorktreeStep, madeWorktrees, makeWorktree, repoOf, subChatBranch, subChatFolder, worktreeOf, WorktreeStepRefused } from "./worktrees.ts";
 import { limitOf } from "./limitwait.ts";
-import { missingLocal } from "./defaultmodel.ts";
 import { CARRY_ON, plainProviderError } from "./providererror.ts";
 import { nearlyUsedUp, usedUpUntil } from "./limits.ts";
 import { unlessMessaged } from "./heed.ts";
@@ -110,7 +109,7 @@ export type Host = {
 	 */
 	lookOffered?(conversationId: ConversationId, model: ModelRef | null | undefined): boolean;
 	/** How a conversation of `agent` is configured; a sub-chat goes without handing work on and scheduling. */
-	agentChange(agent: AgentProfile, options: { subChat: boolean; projectId?: string | null; model?: ModelRef }): Promise<AgentChange>;
+	agentChange(agent: AgentProfile, options: { subChat: boolean; projectId?: string | null }): Promise<AgentChange>;
 	answerText(conversationId: ConversationId, submissionAnswer: unknown): Promise<string>;
 	subChatUsage(conversationId: number, context: Context): Promise<string>;
 	/**
@@ -494,10 +493,7 @@ export function pi2Extension(host: Host): Extension {
 			}
 			const refusal = startWithRefusal(target);
 			if (refusal !== undefined) return { output: text(refusal), isError: true };
-			// The helper's own model that ran on this Mac and is not there now is kept, and its run ends asking for another,
-			// rather than started on the default for agents (#1736, `missingLocal`).
-			const profile = await host.agentChange(target, { subChat: true, projectId: host.meta(api.conversationId)?.projectId ?? null,
-				...(missingLocal(target.model) ? { model: target.model } : {}) });
+			const profile = await host.agentChange(target, { subChat: true, projectId: host.meta(api.conversationId)?.projectId ?? null });
 			// The helper works where its parent works now (its worktree, say), unless it has a project of its own elsewhere.
 			const here = (await api.snapshot(AgentDoc, api.conversationId, context))?.cwd ?? null;
 			const change = { ...profile, cwd: await subChatFolder(here, target.cwd) };

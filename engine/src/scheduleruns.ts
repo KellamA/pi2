@@ -7,7 +7,6 @@ import { randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { type AgentChange, type Conversation, type ConversationId, type Harness, type Tx } from "@earendil-works/pi-durable";
 import { carriedProjectFor } from "./carryover.ts";
-import { missingLocal } from "./defaultmodel.ts";
 import type { Host } from "./extensions.ts";
 import { nextInputModelIn } from "./followmodel.ts";
 import { agents } from "./indexes.ts";
@@ -270,9 +269,7 @@ async function fire(id: string, manual: boolean, confirm?: string): Promise<stri
 		const agent = agents[firesAs(schedule)] ?? Object.values(agents).sort((x, y) => x.createdAt - y.createdAt)[0];
 		if (agent === undefined) return;
 		if (agent.projectId !== undefined) refuseStartWith(agent);
-		// An agent's own model that ran on this Mac and is not there now is kept for the run, which then ends asking for
-		// another model, rather than started on the default for agents (#1736, `missingLocal`).
-		const change = await agentChange(agent, { subChat: false, ...(missingLocal(agent.model) ? { model: agent.model } : {}) });
+		const change = await agentChange(agent, { subChat: false });
 		const carriedInto = await carriedProjectFor(agent, change.cwd ?? null);
 		let note: string | undefined;
 		const now = Date.now();

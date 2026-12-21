@@ -2,7 +2,7 @@
 import { AgentDoc, type ConversationId, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import { isPutAway } from "./archive.ts";
 import { isChat } from "./chat.ts";
-import { defaultModelThinking, defaultNow, missingLocal, offersModel, sameModel } from "./defaultmodel.ts";
+import { defaultModelThinking, defaultNow, localChoice, offersModel, sameModel } from "./defaultmodel.ts";
 import { agents, library } from "./indexes.ts";
 import { inProject, type Project, Projects } from "./projects.ts";
 import { defaultThinking } from "./providers.ts";
@@ -26,8 +26,8 @@ function choice(id: number, meta: Meta | undefined, conversations: Record<string
 	if (project === undefined || project.earlier.includes(id)) return undefined;
 	const agent = agentFor();
 	if (agent === undefined) return undefined;
-	// A model of the agent's own that ran on this Mac and is not there now is held, not passed by for the default (#1736).
-	const own = agent.model !== null && (offersModel(agent.model) || missingLocal(agent.model));
+	// A model of the agent's own that ran on this Mac is held when it is not there now, not passed by for the default (#1736).
+	const own = agent.model !== null && (offersModel(agent.model) || localChoice(agent.model));
 	const model = own ? agent.model! : defaultNow;
 	return { model, thinkingLevel: agent.thinkingLevel ?? (own ? defaultThinking(model) : defaultModelThinking(model)) };
 }

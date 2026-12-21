@@ -213,11 +213,9 @@ try {
 
 	// ---- A model that ran on this Mac, no longer there (#1736): held, never passed by for another
 
-	// Set up with no engine to run it, as local-models.json said before the local runtime was retired, under the same id
-	// as an endpoint's model, which must not take its place. Nothing is sent to it.
-	const localModels = join(home, "local-models.json");
+	// As stored before that hosting was removed (agents.save takes any model), and not set up here, under the same id as
+	// an endpoint's model, which must not take its place.
 	const pack: Ref = { provider: "local", modelId: "stand-in" };
-	writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack of #1736", pack: "pack-1736", path: join(scratch, "no-such-pack") }] }));
 	const { id: replacement } = await c.call("endpoints.save", { name: "Replacement", baseUrl: standInUrl, api: "openai-completions", models: [{ id: "stand-in" }] });
 	await c.until("the replacement offered", () => c.events.providers.models.some((model: any) => model.provider === replacement));
 	const onEndpoint: Ref = { provider: replacement, modelId: "stand-in" };
@@ -225,11 +223,7 @@ try {
 	await c.open(idle);
 	await c.setModel(builder, pack);
 	await c.setModel(orchestratorId, pack);
-	await c.until("both say the pack", () => same(c.model(idle), pack) && same(c.model(orchestrator), pack), 60_000);
-	rmSync(localModels);
-	// Saved again, as the hub would, so that what each conversation follows is worked out with the pack gone.
-	await c.call("agents.save", { agent: { id: builder, name: c.agent(builder).name, description: "Builds, on this Mac" } });
-	await c.until("Builder saved again", () => c.agent(builder)?.description === "Builds, on this Mac");
+	await c.until("both say the pack, not the default for agents", () => same(c.model(idle), pack) && same(c.model(orchestrator), pack), 60_000);
 	const asked = () => Object.values(requests).reduce((sum, n) => sum + n, 0);
 	for (const [id, message] of [[idle, "a worker's private task"], [orchestrator, "an orchestrator's private task"]] as [number, string][]) {
 		const [before, askedBefore] = [c.answers(id).length, asked()];
